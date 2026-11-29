@@ -246,6 +246,8 @@ pub(crate) struct Advisor {
     rx: Option<Receiver<Msg>>,
     /// For follow-up work (the in-use check) on the same channel.
     tx: Option<Sender<Msg>>,
+    /// Stops live compression verification when this analysis is superseded.
+    probe_stop: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) running: bool,
     /// Why there is no report (no scan, a CSV, a filter).
     pub(crate) note: Option<&'static str>,
@@ -803,7 +805,7 @@ mod recheck_tests {
 }
 
 /// Everything the advisor works out for one tree. Runs off the UI thread.
-pub(crate) fn analyse(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64) -> (Report, Arc<Facts>) {
+pub(crate) fn analyse(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, stop: impl Fn() -> bool + Send + Clone + 'static) -> (Report, Arc<Facts>) {
     let mut facts = Facts::gather();
     facts.attach_usage(tree);
     // the built-in rules, then the user's own (approved proposals): never trusted
@@ -817,7 +819,7 @@ pub(crate) fn analyse(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: b
     }
     // privacy parts only with the setting on; off, nothing about them is read
     let active_packs = sprawl_advisor::community::for_analysis(&packs, &memory.community_on);
-    let adv = sprawl_advisor::advise_report(tree, &active_packs, &facts, privacy_on);
+    let adv = sprawl_advisor::advise_report_until(tree, &active_packs, &facts, privacy_on, stop);
     let (findings, held) = (adv.findings, adv.held);
     let (mut findings, kept) = memory.filter(findings);
     let refill_observations = memory.learning.refills(&findings, measured_at);
@@ -949,6 +951,7 @@ impl State {
 
     /// A newly selected source must not display or accept the preceding scan's analysis.
     pub(crate) fn advisor_scanning(&mut self) {
+        self.advisor.probe_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         self.advisor.report = None;
         self.advisor.rx = None;
         self.advisor.tx = None;
@@ -967,6 +970,7 @@ impl State {
     pub(crate) fn advisor_start(&mut self) {
         if self.job.is_some() { return self.advisor_scanning(); }
         // whatever was shown is for an earlier tree, and earlier jobs' answers are dropped
+        self.advisor.probe_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         self.advisor.report = None;
         self.advisor.rx = None;
         self.advisor.tx = None;
@@ -1014,12 +1018,16 @@ impl State {
         let privacy_on = self.privacy_on();
         let scan_before = self.scan_began;
         let measured_at = self.scan_began.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let probe_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.advisor.probe_stop = probe_stop.clone();
         std::thread::spawn(move || {
             // a fault in the rules ends this check, not the tab: it says so and offers Check again
-            let Some((r, facts)) = caught(|| analyse(&t, gen, &memory, privacy_on, measured_at)) else {
+            let stop = move || probe_stop.load(std::sync::atomic::Ordering::Relaxed);
+            let Some((r, facts)) = caught(|| analyse(&t, gen, &memory, privacy_on, measured_at, stop.clone())) else {
                 let _ = tx.send(Msg::Failed(gen));
                 return;
             };
+            if stop() { return; }
             let (root, allocated, errors) = (t.path_of(sprawl_core::ROOT), t.nodes[sprawl_core::ROOT].allocated, t.errors);
             if tx.send(Msg::Report(Box::new(r))).is_err() {
                 return;

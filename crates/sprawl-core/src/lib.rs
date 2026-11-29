@@ -47,6 +47,9 @@ pub mod attr {
     pub const COMPRESSED: u32 = 0x800;
     /// Sprawl's scan-only marker for IO_REPARSE_TAG_WOF; not a Windows attribute.
     pub const WOF: u32 = 0x8000_0000;
+    /// Sprawl's scan-only marker for a plain local file whose hidden WOF backing wasn't
+    /// checked. Stored per file so mixed scans and branch replacements keep their evidence.
+    pub const WOF_UNCHECKED: u32 = 0x4000_0000;
     pub const OFFLINE: u32 = 0x1000;
     pub const NOT_CONTENT_INDEXED: u32 = 0x2000;
     pub const ENCRYPTED: u32 = 0x4000;

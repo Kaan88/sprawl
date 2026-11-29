@@ -102,7 +102,7 @@ pub(crate) fn start() {
                         },
                         _ => None,
                     };
-                    answer(&line, disk, view, &index, cached, work)
+                    answer(&line, disk, view, &index, cached, work, until)
                 }).unwrap_or_else(|e| error(&e))
         });
         // the pipe's name was taken: by another Sprawl window (normal), or by a program of
@@ -191,12 +191,12 @@ impl View {
     }
 }
 
-fn answer(line: &str, disk: bool, view: Option<View>, index: &sprawl_advisor::mcp_scan::Index, cached: Option<Arc<Facts>>, cancel: Arc<sprawl_advisor::mcp_cancel::Cancel>) -> String {
+fn answer(line: &str, disk: bool, view: Option<View>, index: &sprawl_advisor::mcp_scan::Index, cached: Option<Arc<Facts>>, cancel: Arc<sprawl_advisor::mcp_cancel::Cancel>, until: Instant) -> String {
     use sprawl_advisor::mcp::answer_bridge_cancellable;
     let Some(View { tree, revision, scan_before, findings, found, facts: report_facts, memory }) = view else {
         let scanning = shared().lock().unwrap_or_else(|e| e.into_inner()).scanning;
         index.set_app_state(scanning, !crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed));
-        return answer_bridge_cancellable(line, None, None, None, &Memory::default(), "", None, index, disk, &mut |_| {}, cancel);
+        return answer_bridge_cancellable(line, None, None, None, &Memory::default(), "", None, index, disk, &mut |_| {}, cancel, until);
     };
     // A restricted client still sees only what the app has already published about this tree.
     let gathered;
@@ -209,7 +209,7 @@ fn answer(line: &str, disk: bool, view: Option<View>, index: &sprawl_advisor::mc
         scoped.as_ref()
     };
     let mut wanted = None;
-    let out = answer_bridge_cancellable(line, tree.as_deref(), scan_before, f, &memory, &findings, found.as_deref().map(|v| v.as_slice()), index, disk, &mut |x| wanted = Some(x), cancel.clone());
+    let out = answer_bridge_cancellable(line, tree.as_deref(), scan_before, f, &memory, &findings, found.as_deref().map(|v| v.as_slice()), index, disk, &mut |x| wanted = Some(x), cancel.clone(), until);
     if let Some(x) = wanted {
         let mut s = shared().lock().unwrap_or_else(|e| e.into_inner());
         if cancel.stopped() { return r#"{"ok":false,"text":"Sprawl cancelled the request."}"#.into(); }

@@ -342,7 +342,9 @@ impl State {
                 let tree = Arc::new(sprawl_core::scan_many_inventory(&roots, &p2).map_err(|_| OwnFailed::Unreadable)?);
                 if p2.is_cancelled() { return Err(OwnFailed::Unreadable); }
                 let measured_at = began.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                let (report, _) = crate::advisor::caught(|| crate::advisor::analyse(&tree, gen, &memory, privacy_on, measured_at)).ok_or(OwnFailed::Unreadable)?;
+                let stop = p2.clone();
+                let (report, _) = crate::advisor::caught(|| crate::advisor::analyse(&tree, gen, &memory, privacy_on, measured_at, move || stop.is_cancelled())).ok_or(OwnFailed::Unreadable)?;
+                if p2.is_cancelled() { return Err(OwnFailed::Unreadable); }
                 Ok(Own { tree, report, began, roots: roots.len(), unread })
             })();
             let _ = tx.send(own);

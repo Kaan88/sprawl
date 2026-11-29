@@ -77,7 +77,7 @@ pub fn export_csv(tree: &Tree, out: &mut impl Write) -> io::Result<()> {
         }
         if !(i == ROOT && synthetic) {
             let modified = n.modified.map(|t| local_time_string(system_to_filetime(t))).unwrap_or_default();
-            let attrs = if n.is_dir { n.attributes | attr::DIRECTORY } else { n.attributes };
+            let attrs = (if n.is_dir { n.attributes | attr::DIRECTORY } else { n.attributes }) & !attr::WOF_UNCHECKED;
             let (files, folders) = if n.is_dir { (n.files, n.folders) } else { (0, 0) };
             write!(w, "\"{}\",{},{},{},{},{},{}\r\n", quoted_path(&buf), n.size, n.allocated, modified, attrs, files, folders)?;
         }

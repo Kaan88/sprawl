@@ -825,7 +825,7 @@ mod tests {
         let mut nodes = vec![
             Node { name: r"C:\data".into(), is_dir: true, ..Default::default() },
             Node { name: "a".into(), is_dir: true, parent: Some(0), ..Default::default() },
-            Node { name: "x.bin".into(), size: 5000, allocated: 8192, files: 1, parent: Some(1), modified: Some(t0), ..Default::default() },
+            Node { name: "x.bin".into(), size: 5000, allocated: 8192, files: 1, parent: Some(1), modified: Some(t0), attributes: sprawl_core::attr::WOF_UNCHECKED, ..Default::default() },
             Node { name: "x.bin".into(), size: 10, allocated: 0, files: 1, parent: Some(0), modified: Some(t0 - Duration::from_secs(90)), attributes: 0x2, ..Default::default() },
             Node { name: "empty".into(), is_dir: true, parent: Some(0), ..Default::default() },
             Node { name: "old".into(), size: 1, allocated: 4096, files: 1, parent: Some(1), modified: None, ..Default::default() },

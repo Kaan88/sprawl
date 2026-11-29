@@ -2,8 +2,10 @@
 //! (`compact /exe:...`, which Sprawl runs when ticked: F1), letting OneDrive keep files online
 //! only, and moving big things to a drive with room (tips, for the user to do).
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use sprawl_core::{format_size, Tree, ROOT};
 
@@ -674,15 +676,16 @@ struct CompactSummary {
     has_exe: bool,
     blocked: bool,
     library: bool,
+    needs_wof: bool,
 }
 
-fn compact_summaries(tree: &Tree, never: &Never, stop: Option<&AtomicBool>) -> Option<Vec<CompactSummary>> {
+fn compact_summaries(tree: &Tree, never: &Never, stop_at: impl Fn(usize) -> bool) -> Option<Vec<CompactSummary>> {
     let tails = never.tail_matcher();
     let mut summary = vec![CompactSummary::default(); tree.nodes.len()];
     // Children always have higher indices. Each file's estimate and executable evidence
     // are read once, before deciding which of the directory scopes to show.
     for (n, node) in tree.nodes.iter().enumerate().rev() {
-        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) { return None; }
+        if stop_at(n) { return None; }
         let bad_attributes = unsafe_compression_attributes(node);
         let mut here = CompactSummary {
             blocked: bad_attributes || blocked_name(&node.name)
@@ -697,6 +700,7 @@ fn compact_summaries(tree: &Tree, never: &Never, stop: Option<&AtomicBool>) -> O
                 here.has_exe |= sub.has_exe;
                 here.blocked |= sub.blocked;
                 here.saving += sub.saving;
+                here.needs_wof |= sub.needs_wof;
                 if child.is_dir && child.size >= LIBRARY_CHILD {
                     large += 1;
                     with_exe += u64::from(sub.has_exe);
@@ -705,6 +709,7 @@ fn compact_summaries(tree: &Tree, never: &Never, stop: Option<&AtomicBool>) -> O
             here.library = with_exe >= 2 && with_exe * 3 >= large * 2;
         } else if !node.is_dir && !bad_attributes {
             here.has_exe = node.name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("exe"));
+            here.needs_wof = node.attributes & sprawl_core::attr::WOF_UNCHECKED != 0;
             if !node.is_compressed() && node.attributes & REPARSE == 0 && node.size >= 4096 {
                 here.saving = node.size as f64 * lzx_ratio(&node.extension());
             }
@@ -718,7 +723,7 @@ fn detected_members(tree: &Tree, policy: &CompactPolicy, stop: &AtomicBool) -> O
     if tree.nodes.is_empty() || !library_path(&tree.root_path) || unsafe_compression_attributes(&tree.nodes[ROOT]) {
         return Some(Vec::new());
     }
-    let summary = compact_summaries(tree, &policy.never, Some(stop))?;
+    let summary = compact_summaries(tree, &policy.never, |_| stop.load(Ordering::Relaxed))?;
     if !summary[ROOT].library { return Some(Vec::new()); }
     let mut members = Vec::new();
     for &c in &tree.nodes[ROOT].children {
@@ -731,13 +736,73 @@ fn detected_members(tree: &Tree, policy: &CompactPolicy, stop: &AtomicBool) -> O
     Some(members)
 }
 
-/// Worthwhile, non-overlapping compression scopes. Uses scan evidence, the in-memory
-/// Program folders list, and Windows' current personal-folder locations.
+/// Worthwhile, non-overlapping compression scopes. May read local file metadata to verify a
+/// candidate the scan didn't fully check. Run off the UI thread.
 pub fn compact(tree: &Tree) -> Vec<Finding> {
-    compact_in(tree, &CompactPolicy::current(), |p| sprawl_core::local::lexical(p).is_ok())
+    compact_until(tree, || false)
 }
 
-fn compact_in(tree: &Tree, policy: &CompactPolicy, is_local: impl Fn(&Path) -> bool) -> Vec<Finding> {
+/// As [`compact`], but also observes the caller's cancellation or earlier deadline.
+pub(crate) fn compact_until(tree: &Tree, stop: impl Fn() -> bool + Send + Clone + 'static) -> Vec<Finding> {
+    let until = Instant::now() + Duration::from_secs(25);
+    let stop = move || Instant::now() >= until || stop();
+    let watch = std::cell::OnceCell::new();
+    if stop() { return Vec::new(); }
+    compact_in(tree, &CompactPolicy::current(), |p| sprawl_core::local::lexical(p).is_ok(), &stop, |summary, n| {
+        // Only inventory candidates need a watcher. It interrupts blocking Windows calls
+        // where the driver supports it; the probe also checks stop between calls.
+        watch.get_or_init(|| crate::pipe::watch_current_io(stop.clone()).ok()).as_ref()?;
+        verify_compact(tree, summary, n, &stop, probe_compact_file)
+    })
+}
+
+/// None: not externally backed. Some: WOF, with its measured bytes on disk.
+fn probe_compact_file(parent: &sprawl_core::local::Directory, name: &str, stop: &dyn Fn() -> bool) -> io::Result<Option<u64>> {
+    if stop() { return Err(io::ErrorKind::Interrupted.into()); }
+    if !parent.child_externally_backed(name)? { return Ok(None); }
+    if stop() { return Err(io::ErrorKind::Interrupted.into()); }
+    sprawl_core::local::file_on_disk(&parent.path.join(name)).map(Some)
+}
+
+/// Reuse the scan's evidence where it is known; only pin folders with unchecked direct files.
+/// An incomplete probe or unreadable item invalidates the candidate, not just its estimate.
+fn verify_compact(tree: &Tree, summary: &[CompactSummary], root: usize, stop: &dyn Fn() -> bool,
+    mut probe: impl FnMut(&sprawl_core::local::Directory, &str, &dyn Fn() -> bool) -> io::Result<Option<u64>>,
+) -> Option<(f64, u64)> {
+    let mut pending = vec![root];
+    let mut saving = 0.0;
+    let mut allocated = tree.nodes[root].allocated;
+    while let Some(n) = pending.pop() {
+        let mut pinned = None;
+        for &c in &tree.nodes[n].children {
+            if stop() { return None; }
+            let child = &tree.nodes[c];
+            if !summary[c].needs_wof {
+                saving += summary[c].saving;
+            } else if child.is_dir {
+                pending.push(c);
+            } else {
+                if pinned.is_none() {
+                    pinned = Some(sprawl_core::local::directory(&tree.path_of(n)).ok()?);
+                    if stop() { return None; }
+                }
+                match probe(pinned.as_ref().unwrap(), &child.name, stop).ok()? {
+                    None => saving += summary[c].saving,
+                    Some(bytes) => {
+                        // The listing may already have reported the right allocation. A
+                        // live measurement can lower the estimate, never make it qualify.
+                        allocated = allocated.saturating_sub(child.allocated.saturating_sub(bytes));
+                    }
+                }
+            }
+        }
+    }
+    (!stop()).then_some((saving, allocated))
+}
+
+fn compact_in(tree: &Tree, policy: &CompactPolicy, is_local: impl Fn(&Path) -> bool, stop: &dyn Fn() -> bool,
+    verify: impl Fn(&[CompactSummary], usize) -> Option<(f64, u64)>,
+) -> Vec<Finding> {
     if tree.nodes.is_empty() || tree.method == sprawl_core::ScanMethod::Csv || !policy.never.complete() { return Vec::new(); }
     let roots: &[usize] = if tree.nodes[ROOT].name == sprawl_core::MULTIPLE { &tree.nodes[ROOT].children } else { &[ROOT] };
     let mut stack: Vec<_> = roots.iter().copied().filter(|&n| {
@@ -745,9 +810,12 @@ fn compact_in(tree: &Tree, policy: &CompactPolicy, is_local: impl Fn(&Path) -> b
         p.is_absolute() && is_local(&p)
     }).map(|n| (n, false)).collect();
     if stack.is_empty() { return Vec::new(); }
-    let Some(summary) = compact_summaries(tree, &policy.never, None) else { return Vec::new(); };
+    // A bridge stop check can poll a Windows event. Don't do that on every node during
+    // the in-memory pass; check each file once we start opening anything.
+    let Some(summary) = compact_summaries(tree, &policy.never, |n| n % 256 == 0 && stop()) else { return Vec::new(); };
     let mut out = Vec::new();
     while let Some((n, under_library)) = stack.pop() {
+        if stop() { break; }
         let node = &tree.nodes[n];
         if !node.is_dir || node.size < 2 * GB || unsafe_compression_attributes(node) { continue; }
         let path = tree.path_of(n);
@@ -764,10 +832,19 @@ fn compact_in(tree: &Tree, policy: &CompactPolicy, is_local: impl Fn(&Path) -> b
                 .filter(|&c| tree.nodes[c].is_dir && tree.nodes[c].size >= 2 * GB).map(|c| (c, library)));
             continue;
         };
-        if node.allocated < node.size - node.size / 10 { continue; }
+        let min_allocated = node.size - node.size / 10;
+        if node.allocated < min_allocated { continue; }
         let (alg, share) = if scope.program_files { ("xpress8k", 0.75) } else { ("xpress16k", 0.85) };
-        let saving = (here.saving * share) as u64;
-        if saving < GB { continue; }
+        if ((here.saving * share) as u64) < GB { continue; }
+        let (saving, allocated) = if here.needs_wof {
+            let Some(verified) = verify(&summary, n) else { continue; };
+            if stop() { break; }
+            verified
+        } else {
+            (here.saving, node.allocated)
+        };
+        let saving = (saving * share) as u64;
+        if saving < GB || allocated < min_allocated { continue; }
         let mut f = info(
             tree,
             n,
@@ -1035,13 +1112,140 @@ mod compress_tests {
     }
 
     fn offers(tree: &Tree, policy: &CompactPolicy) -> Vec<(PathBuf, String)> {
-        compact_in(tree, policy, |_| true).into_iter().map(|f| {
+        compact_in(tree, policy, |_| true, &|| false, |_, _| panic!("the fixture's WOF evidence is complete")).into_iter().map(|f| {
             let alg = match f.action.unwrap() {
                 Action::Tool { command } => compress_alg(&command).unwrap().to_owned(),
                 _ => panic!("not compression"),
             };
             (f.path, alg)
         }).collect()
+    }
+
+    /// Real, small files for the metadata calls, with synthetic sizes for the rule thresholds.
+    fn probe_fixture(files: &[(&str, u64)]) -> (sprawl_core::local::OwnedDir, Tree, CompactPolicy) {
+        let temp = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-compact-probe").unwrap();
+        for &(name, _) in files {
+            let path = temp.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![b'a'; 256 * 1024]).unwrap();
+        }
+        let mut tree = sprawl_core::walk::inventory(temp.path(), &sprawl_core::Progress::new()).unwrap();
+        for &(name, size) in files {
+            let n = crate::find_path(&tree, &temp.path().join(name)).unwrap();
+            assert_ne!(tree.nodes[n].attributes & sprawl_core::attr::WOF_UNCHECKED, 0);
+            tree.nodes[n].size = size;
+            tree.nodes[n].allocated = size;
+        }
+        tree.compute_totals();
+        let mut policy = policy(fixture_profile(temp.path()), &[]);
+        policy.allow_fixture_home = true;
+        (temp, tree, policy)
+    }
+
+    fn probe_offers(tree: &Tree, policy: &CompactPolicy, stop: &dyn Fn() -> bool,
+        probe: impl Fn(&sprawl_core::local::Directory, &str, &dyn Fn() -> bool) -> io::Result<Option<u64>>,
+    ) -> Vec<Finding> {
+        compact_in(tree, policy, |p| sprawl_core::local::lexical(p).is_ok(), stop,
+            |summary, n| verify_compact(tree, summary, n, stop, &probe))
+    }
+
+    #[test]
+    fn probes_only_candidate_subtrees() {
+        let (temp, mut tree, policy) = probe_fixture(&[
+            (r"steamapps\common\Candidate\bin\engine.exe", 4 * GB),
+            (r"steamapps\common\Small\small.txt", GB),
+            (r"steamapps\common\NoGain\archive.zip", 4 * GB),
+            (r"steamapps\common\LowAllocation\already.txt", 4 * GB),
+            (r"steamapps\common\Blocked\game.txt", 4 * GB),
+            (r"steamapps\common\Blocked\vault.kdbx", 1),
+            (r"Other\outside.txt", 6 * GB),
+        ]);
+        let low = crate::find_path(&tree, &temp.path().join(r"steamapps\common\LowAllocation\already.txt")).unwrap();
+        tree.nodes[low].allocated = GB;
+        tree.compute_totals();
+        let probed = std::cell::RefCell::new(Vec::new());
+        let found = probe_offers(&tree, &policy, &|| false, |parent, name, stop| {
+            probed.borrow_mut().push(parent.path.join(name));
+            probe_compact_file(parent, name, stop)
+        });
+        assert_eq!(probed.into_inner(), [temp.path().join(r"steamapps\common\Candidate\bin\engine.exe")]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, temp.path().join(r"steamapps\common\Candidate"));
+    }
+
+    #[test]
+    fn discovered_wof_removes_the_compression_offer() {
+        let file = r"steamapps\common\Candidate\payload.exe";
+        let (temp, tree, policy) = probe_fixture(&[(file, 4 * GB)]);
+        assert_eq!(probe_offers(&tree, &policy, &|| false, probe_compact_file).len(), 1);
+        let path = temp.path().join(file);
+        let compact = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\compact.exe");
+        let ran = std::process::Command::new(compact).args(["/c", "/exe:xpress4k"]).arg(&path)
+            .output().is_ok_and(|o| o.status.success());
+        let native = ran && sprawl_core::local::storage(&path).and_then(|file| file.externally_backed()).unwrap_or(false);
+        if !native { eprintln!("Native WOF unavailable; testing the same decision with a synthetic probe result"); }
+        let found = probe_offers(&tree, &policy, &|| false, |parent, name, stop| {
+            let allocation = if native {
+                probe_compact_file(parent, name, stop).expect("the pinned probe should be able to open the WOF file")
+                    .expect("the pinned probe should recognize a WOF file")
+            } else {
+                4096
+            };
+            assert!(allocation < 256 * 1024);
+            Ok(Some(allocation))
+        });
+        assert!(found.is_empty());
+        assert!(probe_offers(&tree, &policy, &|| false, |_, _, _| Ok(Some(4 * GB))).is_empty(),
+            "WOF also removes the estimated gain when the allocation gate still passes");
+    }
+
+    #[test]
+    fn discovered_wof_can_fail_the_allocation_gate_even_with_enough_remaining_gain() {
+        let (_temp, tree, policy) = probe_fixture(&[
+            (r"steamapps\common\Candidate\plain.txt", 3 * GB),
+            (r"steamapps\common\Candidate\packed.zip", 2 * GB),
+        ]);
+        assert_eq!(probe_offers(&tree, &policy, &|| false, |_, _, _| Ok(None)).len(), 1);
+        assert!(probe_offers(&tree, &policy, &|| false, |_, name, _| {
+            Ok((name == "packed.zip").then_some(4096))
+        }).is_empty());
+    }
+
+    #[test]
+    fn cancelled_probe_does_not_open_more_files_or_offer_the_candidate() {
+        let (_temp, tree, policy) = probe_fixture(&[
+            (r"steamapps\common\Candidate\one.txt", 4 * GB),
+            (r"steamapps\common\Candidate\two.txt", 4 * GB),
+        ]);
+        let cancelled = AtomicBool::new(false);
+        let calls = std::cell::Cell::new(0);
+        let found = probe_offers(&tree, &policy, &|| cancelled.load(Ordering::Relaxed), |_, _, _| {
+            calls.set(calls.get() + 1);
+            cancelled.store(true, Ordering::Relaxed);
+            Ok(None)
+        });
+        assert_eq!(calls.get(), 1);
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn unreadable_probe_is_not_treated_as_uncompressed() {
+        let file = r"steamapps\common\Candidate\gone.txt";
+        let (temp, tree, policy) = probe_fixture(&[(file, 4 * GB)]);
+        std::fs::remove_file(temp.path().join(file)).unwrap();
+        assert!(probe_offers(&tree, &policy, &|| false, probe_compact_file).is_empty());
+    }
+
+    #[test]
+    fn mft_and_csv_do_not_need_live_probes() {
+        use sprawl_core::ScanMethod;
+        let mut tree = fixture(r"D:\steamapps\common\Candidate", &[("game.exe", 4 * GB)]);
+        let policy = policy(None, &[]);
+        tree.method = ScanMethod::Mft;
+        assert_eq!(offers(&tree, &policy).len(), 1);
+        tree.method = ScanMethod::Csv;
+        tree.nodes[1].attributes |= sprawl_core::attr::WOF_UNCHECKED;
+        assert!(offers(&tree, &policy).is_empty());
     }
 
     #[test]
@@ -1191,7 +1395,7 @@ mod compress_tests {
         for root in [r"\\server\share\Library", r"X:\Mapped\Library"] {
             let tree = fixture(root, &[(r"One\payload.txt", 4 * GB)]);
             let policy = policy(None, &[Path::new(root)]);
-            assert!(compact_in(&tree, &policy, |_| false).is_empty(), "{root}");
+            assert!(compact_in(&tree, &policy, |_| false, &|| false, |_, _| panic!("no network probes")).is_empty(), "{root}");
         }
         let root = Path::new(r"\\server\share\Library");
         assert!(sprawl_core::local::lexical(root).is_err());
@@ -1297,7 +1501,7 @@ mod compress_tests {
             assert!(!crate::program_folders::allowed(Path::new(root), Some(home), &policy.never), "{root}");
             let tree = fixture(root, &[(r"One\payload.txt", 4 * GB)]);
             assert!(!policy.configured_parent(&Path::new(root).join("One")), "{root}");
-            assert!(compact_in(&tree, &policy, |_| true).is_empty(), "{root}");
+            assert!(offers(&tree, &policy).is_empty(), "{root}");
         }
         let policy = policy(Some(home), &[Path::new(r"D:\Games")]);
         assert!(policy.configured_parent(Path::new(r"D:\Games\One")));

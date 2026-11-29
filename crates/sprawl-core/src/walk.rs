@@ -98,10 +98,11 @@ pub fn walk(path: &Path, progress: &Progress) -> io::Result<Tree> {
     walk_with(path, progress, worker_count())
 }
 
-/// Detailed walk of an already pinned local folder, with a stop signal checked during enumeration.
-pub fn walk_local_until(root: crate::local::Directory, progress: &Progress, stop: &(dyn Fn() -> bool + Sync)) -> io::Result<Tree> {
+/// Fast inventory of an already pinned local folder, with a stop signal checked during
+/// enumeration and best-effort interruption of blocked worker I/O.
+pub fn inventory_local_until(root: crate::local::Directory, progress: &Progress, stop: &(dyn Fn() -> bool + Sync)) -> io::Result<Tree> {
     let scan = crate::local::ScanRoot { path: root.path.clone(), pinned: Some(root) };
-    walk_root(scan, progress, worker_count(), true, Some(stop), true)
+    walk_root(scan, progress, worker_count(), false, Some(stop), true)
 }
 
 /// Fast inventory for interactive scans and Cleaner discovery. Directory entries already
@@ -183,10 +184,9 @@ fn walk_root(scan: crate::local::ScanRoot, progress: &Progress, threads: usize, 
 
     let root_job = long_path(&abs);
     // the detailed walk pins every folder's whole chain instead; a share is listed as it is
-    let verify = if scan.pinned.is_some() && !detect_wof {
-        Some((dir::open(&root_job).and_then(|h| dir::real_path(&h))?, root_job.len()))
-    } else {
-        None
+    let verify = match scan.pinned.as_ref().filter(|_| !detect_wof) {
+        Some(root) => Some((dir::real_path(root.handle()?)?, root_job.len())),
+        None => None,
     };
     let shared = Shared {
         queue: Mutex::new(Queue { jobs: vec![Job { id: 0, path: root_job, top: NO_JOB }], pending: 1 }),
@@ -391,13 +391,20 @@ fn list_dir(
         if !dot && !excluded {
             let name = String::from_utf16_lossy(wname);
             let mut attrs = raw_attrs | if raw_attrs & attr::REPARSE_POINT != 0 && tag == 0x8000_0017 { attr::WOF } else { 0 };
-            if let Some(pinned) = pinned.as_ref().filter(|_| size > 0 && attrs & (attr::DIRECTORY | attr::REPARSE_POINT | attr::COMPRESSED | 0x1000 | 0x0004_0000 | 0x0040_0000) == 0) {
-                #[cfg(test)]
-                sh.progress.wof_probes.fetch_add(1, Ordering::Relaxed);
-                match pinned.child_externally_backed(&name) {
-                    Ok(true) => attrs |= attr::WOF,
-                    Ok(false) => {},
-                    Err(_) => sh.progress.add_errors(1),
+            if size > 0 && attrs & (attr::DIRECTORY | attr::REPARSE_POINT | attr::COMPRESSED | attr::OFFLINE | 0x0004_0000 | 0x0040_0000) == 0 {
+                if let Some(pinned) = &pinned {
+                    #[cfg(test)]
+                    sh.progress.wof_probes.fetch_add(1, Ordering::Relaxed);
+                    match pinned.child_externally_backed(&name) {
+                        Ok(true) => attrs |= attr::WOF,
+                        Ok(false) => {},
+                        Err(_) => {
+                            attrs |= attr::WOF_UNCHECKED;
+                            sh.progress.add_errors(1);
+                        }
+                    }
+                } else if sh.verify.is_some() {
+                    attrs |= attr::WOF_UNCHECKED;
                 }
             }
             let is_dir = attrs & attr::DIRECTORY != 0;
@@ -563,7 +570,7 @@ pub(crate) mod dir {
 
     /// Where the opened folder really is, with its volume (`\\?\Volume{...}`) and the names'
     /// own case, without a trailing `\`, in UTF-16 units as Windows gives them.
-    pub(super) fn real_path(h: &OwnedHandle) -> std::io::Result<Vec<u16>> {
+    pub(super) fn real_path(h: &impl AsRawHandle) -> std::io::Result<Vec<u16>> {
         const VOLUME_NAME_GUID: u32 = 0x1;
         let mut out = vec![0u16; 512];
         loop {
@@ -761,13 +768,29 @@ mod tests {
         assert_eq!(fast.nodes[ROOT].files, 1);
         assert_eq!(fast.errors, 0, "listing must not probe each ordinary file's WOF backing");
         assert_eq!(progress.wof_probes.load(Ordering::Relaxed), 0);
+        assert_ne!(fast.nodes[1].attributes & attr::WOF_UNCHECKED, 0);
         let detailed_progress = Progress::new();
         let detailed = walk(&dir, &detailed_progress).unwrap();
         assert_eq!(detailed.errors, 0);
         assert_eq!(detailed_progress.wof_probes.load(Ordering::Relaxed), 1, "explicit detailed walks retain WOF discovery");
+        assert_eq!(detailed.nodes[1].attributes & attr::WOF_UNCHECKED, 0);
         let many = crate::scan_many_inventory(&[dir.clone()], &Progress::new()).unwrap();
         assert_eq!(many.method, ScanMethod::Walk);
         assert_eq!(many.errors, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pinned_inventory_for_mcp_does_not_probe_plain_files() {
+        let dir = temp_dir("mcp-inventory-probes");
+        fs::create_dir(dir.join("nested")).unwrap();
+        fs::write(dir.join(r"nested\plain.bin"), [7; 8192]).unwrap();
+        let progress = Progress::new();
+        let tree = inventory_local_until(crate::local::directory(&dir).unwrap(), &progress, &|| false).unwrap();
+        assert_eq!((tree.nodes[ROOT].files, tree.nodes[ROOT].size, tree.errors), (1, 8192, 0));
+        assert_eq!(progress.wof_probes.load(Ordering::Relaxed), 0);
+        let stopped = inventory_local_until(crate::local::directory(&dir).unwrap(), &progress, &|| true);
+        assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
         fs::remove_dir_all(dir).unwrap();
     }
 

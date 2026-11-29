@@ -454,7 +454,7 @@ impl Directory {
 
     /// Query a listed plain child while this parent chain and the exact child remain pinned.
     /// Metadata access only: no file contents, cloud recall, or leaf redirection.
-    pub(crate) fn child_externally_backed(&self, name: &str) -> io::Result<bool> {
+    pub fn child_externally_backed(&self, name: &str) -> io::Result<bool> {
         let parts: Vec<_> = Path::new(name).components().collect();
         if !matches!(parts.as_slice(), [std::path::Component::Normal(_)]) || name.contains([':', '\\', '/', '\0', '*', '?']) {
             return Err(io::Error::other("Not one plain child name"));

@@ -267,6 +267,11 @@ pub const PROJECT_IDLE_DAYS: u64 = 30;
 /// Everything Rust can say without a model: rule findings (with their owner app filled in) and
 /// apps not used for [`UNUSED_DAYS`], all through the safety checks. A path is reported once.
 pub fn advise_all(tree: &Tree, packs: &[RulePack], facts: &facts::Facts) -> (Vec<Finding>, Vec<(Finding, safety::Rejection)>) {
+    advise_all_until(tree, packs, facts, || false)
+}
+
+/// Run the rules, with the caller's stop signal for live compression verification.
+fn advise_all_until(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, stop: impl Fn() -> bool + Send + Clone + 'static) -> (Vec<Finding>, Vec<(Finding, safety::Rejection)>) {
     let never = safety::Never::default_list();
     let mut found = rules::run(tree, packs);
     for f in &mut found {
@@ -293,7 +298,7 @@ pub fn advise_all(tree: &Tree, packs: &[RulePack], facts: &facts::Facts) -> (Vec
         .chain(installers::find(tree, facts, 10 << 20))
         .chain(exe_installers::find(tree, facts, 10 << 20))
         .chain(game_leftovers::find(tree, facts, 50 << 20))
-        .chain(remedies::compact(tree))
+        .chain(remedies::compact_until(tree, stop))
         .chain(remedies::onedrive(tree))
         .chain(remedies::moves(tree, &hidden::fixed_drives()));
     for f in extra {
@@ -358,15 +363,20 @@ pub struct Advice {
 /// `privacyCleaners`, off by default) the privacy parts in this account's browser profiles, in
 /// a list of their own. With it off, nothing about them is read or computed.
 pub fn advise_report(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, privacy_cleaners: bool) -> Advice {
+    advise_report_until(tree, packs, facts, privacy_cleaners, || false)
+}
+
+/// As [`advise_report`], stopping live compression verification if `stop` fires.
+pub fn advise_report_until(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, privacy_cleaners: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> Advice {
     let places = if privacy_cleaners { privacy::Places::current() } else { None };
-    advise_report_in(tree, packs, facts, privacy_cleaners, places.as_ref(), std::env::var_os("USERPROFILE").as_deref().map(Path::new), "")
+    advise_report_in(tree, packs, facts, privacy_cleaners, places.as_ref(), std::env::var_os("USERPROFILE").as_deref().map(Path::new), "", stop)
 }
 
 /// The registry root `advise_report_in` reads the fixed lists under: this account's HKCU in
 /// production; a test key, or one that isn't there, in the tests (which never read Explorer's
 /// own lists).
-pub(crate) fn advise_report_in(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, privacy_cleaners: bool, places: Option<&privacy::Places>, home: Option<&Path>, reg_root: &str) -> Advice {
-    let (findings, held) = advise_all(tree, packs, facts);
+pub(crate) fn advise_report_in(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, privacy_cleaners: bool, places: Option<&privacy::Places>, home: Option<&Path>, reg_root: &str, stop: impl Fn() -> bool + Send + Clone + 'static) -> Advice {
+    let (findings, held) = advise_all_until(tree, packs, facts, stop);
     let mut out = Advice { findings, held, ..Advice::default() };
     if !privacy_cleaners {
         return out;

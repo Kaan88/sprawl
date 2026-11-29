@@ -236,7 +236,7 @@ impl Held {
         s + ")\n\n"
     }
 
-    fn call(self: &Arc<Self>, name: &str, input: &Value, memory: &Memory, app_running: bool, cancel: &Cancel, preparers: &Workers) -> Result<String, String> {
+    fn call(self: &Arc<Self>, name: &str, input: &Value, memory: &Memory, app_running: bool, cancel: &Arc<Cancel>, until: Instant, preparers: &Workers) -> Result<String, String> {
         let note = self.note(app_running);
         cancel.check()?;
         let facts = self.facts_with(preparers, |tree| {
@@ -247,7 +247,10 @@ impl Held {
         cancel.check()?;
         let answer = match name {
             "scan_report" | "findings" => {
-                let found = self.findings_with(preparers, crate::mcp::rules_for)?;
+                // Preparation can outlive the "try again" reply, but the live verification
+                // in it never gets a fresh budget. Cache only findings it could verify.
+                let stop = cancel.clone();
+                let found = self.findings_with(preparers, move |tree, facts| crate::mcp::rules_for_until(tree, facts, stop, until))?;
                 cancel.check()?;
                 Ok(if name == "findings" { crate::mcp::findings_list(found) } else { crate::llm::report::build(&self.tree, facts, Some(found), None, None, &memory.labels) })
             }
@@ -475,7 +478,7 @@ impl ScanState {
                 p.is_cancelled()
             };
             // the folder walk, never the MFT: only what the user's own rights can list
-            let walked = sprawl_core::walk::walk_local_until(pinned, &p, &stop);
+            let walked = sprawl_core::walk::inventory_local_until(pinned, &p, &stop);
             w.check()?;
             let tree = walked.map_err(|e| format!("The scan of {} failed: {e}", r.display()))?;
             // into History as the app saves its own scans, when the user keeps History
@@ -642,10 +645,10 @@ impl Index {
     /// Answer a query tool from the freshest tree that holds the call's path (any tree when it
     /// names none): a scan made here, or History's newest full snapshot.
     pub fn answer(&self, name: &str, input: &Value, memory: &Memory, app_running: bool) -> Result<String, String> {
-        self.answer_cancellable(name, input, memory, app_running, &Cancel::default())
+        self.answer_cancellable(name, input, memory, app_running, &Arc::new(Cancel::default()), Instant::now() + crate::mcp::TOOL_LIMIT)
     }
 
-    pub(crate) fn answer_cancellable(&self, name: &str, input: &Value, memory: &Memory, app_running: bool, cancel: &Cancel) -> Result<String, String> {
+    pub(crate) fn answer_cancellable(&self, name: &str, input: &Value, memory: &Memory, app_running: bool, cancel: &Arc<Cancel>, until: Instant) -> Result<String, String> {
         if !crate::mcp::bridge_specs().iter().any(|t| t.name == name) {
             return Err(format!("there is no tool called {name}"));
         }
@@ -656,7 +659,7 @@ impl Index {
             None if app_running => format!("{NO_SCAN_OPEN} Call scan_path with a drive or folder."),
             None => "Sprawl isn't running and has no saved scan yet: call scan_path with a drive or folder.".into(),
         })?;
-        held.call(name, input, memory, app_running, cancel, &self.preparers)
+        held.call(name, input, memory, app_running, cancel, until, &self.preparers)
     }
 
     /// The tree to answer from, loading it from History when that is
@@ -754,7 +757,7 @@ mod tests {
         }), Err(e) if e == PREPARING_FINDINGS));
         started.recv_timeout(Duration::from_secs(2)).unwrap();
         let memory = Memory::default();
-        let call = |name| held.call(name, &json!({}), &memory, true, &Cancel::default(), &workers);
+        let call = |name| held.call(name, &json!({}), &memory, true, &Arc::new(Cancel::default()), Instant::now() + crate::mcp::TOOL_LIMIT, &workers);
         for name in ["scan_report", "findings", "scan_report", "findings"] {
             assert_eq!(call(name).unwrap_err(), PREPARING_FINDINGS);
         }
@@ -792,7 +795,7 @@ mod tests {
         let reply = |held: &Arc<Held>, name| crate::mcp::handle(
             &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name}}),
             &specs,
-            &mut |name, args| held.call(name, args, &memory, true, &Cancel::default(), &workers),
+            &mut |name, args| held.call(name, args, &memory, true, &Arc::new(Cancel::default()), Instant::now() + crate::mcp::TOOL_LIMIT, &workers),
         ).unwrap();
         for held in [&bad_facts, &bad_findings] {
             for name in ["findings", "scan_report", "findings"] {
@@ -850,7 +853,7 @@ mod tests {
         for (entry, original) in entries.iter().zip(&first_trees) {
             let held = index.history_tree(entry.clone()).unwrap();
             assert!(Arc::ptr_eq(&held, original), "A/B/A/B must not recreate a held tree");
-            let answer = held.call("findings", &json!({}), &memory, true, &Cancel::default(), &index.preparers).unwrap();
+            let answer = held.call("findings", &json!({}), &memory, true, &Arc::new(Cancel::default()), Instant::now() + crate::mcp::TOOL_LIMIT, &index.preparers).unwrap();
             assert!(answer.contains(&entry.root.display().to_string()) && answer.contains("none matched"), "{answer}");
         }
         // The same filename with a different native identity must not get the old preparation.
@@ -920,6 +923,9 @@ mod tests {
         let first = wait(ask("scan_path", json!({"path": p})));
         assert!(first.contains("done"), "{first}");
         assert!(first.contains("Not saved in History"), "{first}");
+        let held = ix.pick(Some(&dir)).unwrap();
+        let plain = held.tree.nodes.iter().find(|n| n.name == "a.bin").unwrap();
+        assert_ne!(plain.attributes & sprawl_core::attr::WOF_UNCHECKED, 0, "MCP uses the pinned inventory, not the detailed walk");
         let again = wait(ask("scan_path", json!({"path": format!("{p}\\inner")})));
         assert!(again.contains("rescan"), "{again}");
         assert!(ix.has_scan_for(&dir.join("inner")));

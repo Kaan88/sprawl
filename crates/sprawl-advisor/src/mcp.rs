@@ -129,9 +129,13 @@ pub struct Local<'a> {
 /// Sprawl's rules (built-in and the user's checked local packs) over `tree`, through the
 /// safety checks: what the app's Advisor would list, for a tree the app isn't showing.
 pub fn rules_for(tree: &Tree, facts: &Facts) -> Vec<Finding> {
+    rules_for_until(tree, facts, Arc::new(Cancel::default()), Instant::now() + TOOL_LIMIT)
+}
+
+pub(crate) fn rules_for_until(tree: &Tree, facts: &Facts, cancel: Arc<Cancel>, until: Instant) -> Vec<Finding> {
     let mut packs = vec![crate::rules::RulePack::builtin()];
     packs.extend(crate::memory::local_packs());
-    crate::advise_all(tree, &packs, facts).0
+    crate::advise_all_until(tree, &packs, facts, move || Instant::now() >= until || cancel.stopped()).0
 }
 
 /// The rules' findings as the `findings` tool lists them: one row each with its risk, the
@@ -177,16 +181,16 @@ impl<'a> Local<'a> {
     }
 
     pub fn call(&mut self, name: &str, input: &Value) -> Result<String, String> {
-        self.call_cancellable(name, input, &Cancel::default())
+        self.call_cancellable(name, input, &Arc::new(Cancel::default()), Instant::now() + TOOL_LIMIT)
     }
 
-    fn call_cancellable(&mut self, name: &str, input: &Value, cancel: &Cancel) -> Result<String, String> {
+    fn call_cancellable(&mut self, name: &str, input: &Value, cancel: &Arc<Cancel>, until: Instant) -> Result<String, String> {
         cancel.check()?;
         if !local_specs(self.mode).iter().any(|t| t.name == name) {
             return Err(format!("there is no tool called {name}"));
         }
         if name == "scan_report" {
-            let found = self.found.get_or_insert_with(|| rules_for(self.tree, self.facts));
+            let found = self.found.get_or_insert_with(|| rules_for_until(self.tree, self.facts, cancel.clone(), until));
             return Ok(crate::llm::report::build(self.tree, self.facts, Some(found), None, None, self.tools.memory_labels()));
         }
         let chat = matches!(self.mode, Mode::Chat { .. });
@@ -236,7 +240,7 @@ impl<'a> Local<'a> {
 
 const LATEST_PROTOCOL: &str = "2025-06-18";
 const SUPPORTED_PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26", LATEST_PROTOCOL];
-const TOOL_LIMIT: Duration = Duration::from_secs(25);
+pub(crate) const TOOL_LIMIT: Duration = Duration::from_secs(25);
 const PIPE_LIMIT: Duration = Duration::from_secs(5);
 const GUI_MAX_WAIT: Duration = Duration::from_millis(TOOL_LIMIT.as_millis() as u64 + 250);
 const WEB_CONSENT_LIMIT: Duration = Duration::from_secs(660);
@@ -651,7 +655,7 @@ impl User {
             request.cancel.check()?;
             self.settings.get_or_init(load_settings);
             let memory = self.memory.get_or_init(Memory::load_readonly);
-            self.index.answer_cancellable(name, input, memory, app_running, &request.cancel)
+            self.index.answer_cancellable(name, input, memory, app_running, &request.cancel, request.deadline)
         };
         let app_only = matches!(name, "cleaners" | "set_filter");
         if !app_only && path_of(input).is_some_and(|p| self.index.has_scan_for(&p)) { return local(false); }
@@ -690,7 +694,7 @@ pub fn main(args: &[String], load_settings: fn()) {
     std::thread::spawn(move || { load_settings(); driven(&args, tree_file, out_path, mode, recv); });
     serve(local_specs(mode), move |name, input, request| {
         let (reply, answer) = mpsc::channel();
-        send.try_send(DrivenCall { name: name.into(), input: input.clone(), cancel: request.cancel.clone(), reply })
+        send.try_send(DrivenCall { name: name.into(), input: input.clone(), cancel: request.cancel.clone(), until: request.deadline, reply })
             .map_err(|e| match e {
                 mpsc::TrySendError::Full(_) => "Sprawl is still busy with another report request; try again.",
                 mpsc::TrySendError::Disconnected(_) => "Sprawl couldn't start the report worker.",
@@ -712,6 +716,7 @@ struct DrivenCall {
     name: String,
     input: Value,
     cancel: Arc<Cancel>,
+    until: Instant,
     reply: mpsc::Sender<Result<String, String>>,
 }
 
@@ -734,7 +739,7 @@ fn driven(args: &[String], tree_file: PathBuf, out_path: Option<PathBuf>, mode: 
         local.out_path = out_path;
     }
     for call in recv {
-        let result = guarded(|| local.call_cancellable(&call.name, &call.input, &call.cancel));
+        let result = guarded(|| local.call_cancellable(&call.name, &call.input, &call.cancel, call.until));
         let _ = call.reply.send(result);
     }
 }
@@ -751,11 +756,11 @@ fn driven(args: &[String], tree_file: PathBuf, out_path: Option<PathBuf>, mode: 
 /// screen and what the app already published answer, and `facts` must be that published copy
 /// cut down to the tree (None: not published yet).
 pub fn answer_bridge(line: &str, tree: Option<&Tree>, scan_before: Option<std::time::SystemTime>, facts: Option<&Facts>, memory: &Memory, findings: &str, found: Option<&[Finding]>, index: &Index, disk: bool, filter: &mut dyn FnMut(String)) -> String {
-    answer_bridge_cancellable(line, tree, scan_before, facts, memory, findings, found, index, disk, filter, Arc::new(Cancel::default()))
+    answer_bridge_cancellable(line, tree, scan_before, facts, memory, findings, found, index, disk, filter, Arc::new(Cancel::default()), Instant::now() + TOOL_LIMIT)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn answer_bridge_cancellable(line: &str, tree: Option<&Tree>, scan_before: Option<std::time::SystemTime>, facts: Option<&Facts>, memory: &Memory, findings: &str, found: Option<&[Finding]>, index: &Index, disk: bool, filter: &mut dyn FnMut(String), cancel: Arc<Cancel>) -> String {
+pub fn answer_bridge_cancellable(line: &str, tree: Option<&Tree>, scan_before: Option<std::time::SystemTime>, facts: Option<&Facts>, memory: &Memory, findings: &str, found: Option<&[Finding]>, index: &Index, disk: bool, filter: &mut dyn FnMut(String), cancel: Arc<Cancel>, until: Instant) -> String {
     let reply = |ok: bool, text: String| json!({"ok": ok, "text": crate::llm::clip(text, 40_000)}).to_string();
     let req = match bridge_request(line) { Ok(req) => req, Err(error) => return reply(false, error) };
     if let Err(e) = cancel.check() { return reply(false, e); }
@@ -785,7 +790,7 @@ pub fn answer_bridge_cancellable(line: &str, tree: Option<&Tree>, scan_before: O
         if elsewhere.is_some() && !matches!(name, "cleaners" | "set_filter") && tree.is_some() { return elevated_only(); }
         if matches!(name, "growth" | "read_manifest") { return elevated_only(); }
     } else if elsewhere.is_some_and(|p| !matches!(name, "cleaners" | "set_filter") && index.has_scan_for(&p)) {
-        return as_reply(index.answer_cancellable(name, input, memory, true, &cancel));
+        return as_reply(index.answer_cancellable(name, input, memory, true, &cancel, until));
     }
     let Some(tree) = tree else { return reply(false, crate::mcp_scan::NO_SCAN_OPEN.into()) };
     // a whole-scan tool asked about another scan: the server answers it from its own or History's
