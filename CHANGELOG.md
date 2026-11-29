@@ -3,6 +3,11 @@
 Each release of Sprawl is listed here, newest first. The section for a version is what the
 in-app updater shows.
 
+## 1.0.12 — 2026-11-29
+
+- MCP server: scan_path is as fast as a scan in the app. It no longer opens every file to look for compression Windows hides from folder listings, which made a scan of C: take hours.
+- Compression: when a scan couldn't check every file for compression (without administrator rights, and every MCP scan), Sprawl checks the files of each folder it is about to suggest before suggesting it. A folder that is already compressed, or whose files can't be read in time, isn't suggested.
+
 ## 1.0.11 — 2026-11-27
 
 - Keep list: a Keep on a network drive, or on a drive letter that isn't there right now, no longer blocks every Delete, rename, clean-up and wipe on other drives. It stays on the list and still protects that path if the drive comes back as a local one. Any other problem with a Keep still stops the action, and a refusal caused by one Keep names it and points to Settings > Cleaning > Keep list.
