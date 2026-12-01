@@ -297,24 +297,61 @@ fn about(a: u64, b: u64) -> bool {
     a.abs_diff(b) <= a.max(b) / 200
 }
 
-/// What went since the baseline, for telling a move from growth. Every node under a gone
-/// folder is a candidate, outermost first: a gone folder is matched whole when it can be, and
-/// otherwise its subfolders and files are (a folder taken out of a pack that was then deleted,
-/// files moved out of a folder that was then deleted). A node is taken at most once, and never
-/// together with a folder above or below it, so nothing is offered twice (a moved folder and a
-/// copy of it: the copy stays growth).
+/// The entries of a size-sorted bucket whose size is about `size` (see [`about`]).
+fn window(bucket: &[(u64, usize)], size: u64) -> impl Iterator<Item = usize> + '_ {
+    let lo = size.saturating_sub(size / 199 + 1);
+    let hi = size.saturating_add(size / 199 + 1);
+    let from = bucket.partition_point(|&(s, _)| s < lo);
+    bucket[from..].iter().take_while(move |&&(s, _)| s <= hi).filter(move |&&(s, _)| about(s, size)).map(|&(_, e)| e)
+}
+
+/// A gone folder, as the pool offers it.
+struct GoneDir {
+    node: usize,
+    size: u64,
+    subs: Vec<String>,
+    /// Its own files' names (None when a scan names no files).
+    files: Option<Vec<String>>,
+}
+
+/// A gone or shrunk amount of a folder's own files, for scans that name no files.
+struct Shrink {
+    amount: u64,
+    /// The gone `<files>` node (None: a folder still here whose own files shrank).
+    node: Option<usize>,
+    /// Its folder's name in lower case, and whether that folder is a gone top.
+    owner: String,
+    top: bool,
+    used: bool,
+}
+
+/// What went since the baseline, for telling a move from growth.
+///
+/// - A new folder matches a gone one of about its size (1/200) with the same subfolders, and
+///   the same files when both scans name them. Under any name only a gone folder's top (the
+///   outermost gone node: a rename or a move of the whole); below the top only one of the same
+///   name (a folder taken out of a pack that was then deleted).
+/// - New files match gone files of the same name and size.
+/// - When a scan holds folders only, a folder's own files that grew match an amount that went
+///   from a folder's own files: a folder still here that shrank, a gone top's own files, or a
+///   gone folder of the same name as the new folder.
+///
+/// A node is taken at most once, and never together with a folder above or below it, so
+/// nothing is offered twice (a moved folder and a copy of it: the copy stays growth). The
+/// folders are indexed once, by name and by subfolders, each bucket sorted by size.
 struct MovePool<'a> {
     cur: &'a Tree,
     old: &'a Tree,
     /// Each node of `cur`'s old counterpart.
     of: &'a [Option<usize>],
-    /// Gone folders, outermost first: (old node, name in lower case).
-    dirs: Vec<(usize, String)>,
+    dirs: Vec<GoneDir>,
+    /// Gone folders by name in lower case, and gone tops by their subfolders: (size, entry).
+    by_name: HashMap<String, Vec<(u64, usize)>>,
+    by_subs: HashMap<Vec<String>, Vec<(u64, usize)>>,
     /// Gone files (the files of gone folders included), by (name in lower case, size).
     files: HashMap<(String, u64), Vec<usize>>,
-    /// Amounts of folders' own files that went, when a scan names no files: a found folder's
-    /// shrink (no node), or a gone folder's `<files>` total (its node).
-    shrank: Vec<(Option<usize>, u64)>,
+    /// Sorted by amount.
+    shrank: Vec<Shrink>,
     /// The old nodes taken, and the old nodes with something taken under them.
     taken: std::collections::HashSet<usize>,
     under: std::collections::HashSet<usize>,
@@ -346,16 +383,19 @@ fn file_names(t: &Tree, n: usize) -> Vec<String> {
 impl<'a> MovePool<'a> {
     fn new(cur: &'a Tree, old: &'a Tree, (of, gone): &'a (Vec<Option<usize>>, Vec<usize>)) -> Self {
         let light = history::folders_only(cur) || history::folders_only(old);
+        let tops: std::collections::HashSet<usize> = gone.iter().copied().collect();
         let mut p = MovePool {
             cur,
             old,
             of,
             dirs: Vec::new(),
+            by_name: HashMap::new(),
+            by_subs: HashMap::new(),
             files: HashMap::new(),
             shrank: Vec::new(),
             taken: Default::default(),
             under: Default::default(),
-            tops: gone.iter().copied().collect(),
+            tops,
             light,
         };
         // breadth first, so a folder comes before what is in it
@@ -366,12 +406,20 @@ impl<'a> MovePool<'a> {
                 let n = &old.nodes[g];
                 if n.is_dir {
                     if n.size > 0 {
-                        p.dirs.push((g, n.name.to_lowercase()));
+                        let e = p.dirs.len();
+                        let subs = sub_names(old, g);
+                        let name = n.name.to_lowercase();
+                        if p.tops.contains(&g) {
+                            p.by_subs.entry(subs.clone()).or_default().push((n.size, e));
+                        }
+                        p.by_name.entry(name).or_default().push((n.size, e));
+                        p.dirs.push(GoneDir { node: g, size: n.size, subs, files: (!light).then(|| file_names(old, g)) });
                     }
                     next.extend_from_slice(&n.children);
                 } else if n.name == FILES_HERE {
                     if light && n.size > 0 {
-                        p.shrank.push((Some(g), n.size));
+                        let owner = n.parent.unwrap_or(g);
+                        p.shrank.push(Shrink { amount: n.size, node: Some(g), owner: old.nodes[owner].name.to_lowercase(), top: p.tops.contains(&owner), used: false });
                     }
                 } else if n.size > 0 {
                     p.files.entry((n.name.to_lowercase(), n.size)).or_default().push(g);
@@ -384,11 +432,15 @@ impl<'a> MovePool<'a> {
                 if cur.nodes[c].is_dir {
                     let (then, now) = (own_files(old, o), own_files(cur, c));
                     if then > now {
-                        p.shrank.push((None, then - now));
+                        p.shrank.push(Shrink { amount: then - now, node: None, owner: String::new(), top: false, used: false });
                     }
                 }
             }
         }
+        for bucket in p.by_name.values_mut().chain(p.by_subs.values_mut()) {
+            bucket.sort_unstable();
+        }
+        p.shrank.sort_by_key(|s| s.amount);
         p
     }
 
@@ -419,23 +471,24 @@ impl<'a> MovePool<'a> {
         }
     }
 
-    /// The gone folder that new folder `k` is, moved or renamed: about its size, with the same
-    /// subfolders and (when both scans name files) the same files; the outermost that fits.
-    /// `same_name`: only one of its name.
+    /// The gone folder that new folder `k` is, moved or renamed (see [`MovePool`]). `same_name`:
+    /// the first pass, folders of the same name only.
     fn take_dir(&mut self, k: usize, same_name: bool) -> Option<u64> {
-        let (cur, old) = (self.cur, self.old);
-        let name = cur.nodes[k].name.to_lowercase();
+        let cur = self.cur;
+        let size = cur.nodes[k].size;
         let subs = sub_names(cur, k);
         let files = (!self.light).then(|| file_names(cur, k));
-        let g = self.dirs.iter().find(|(g, gname)| {
-            (!same_name || *gname == name)
-                && self.free(*g)
-                && about(cur.nodes[k].size, old.nodes[*g].size)
-                && sub_names(old, *g) == subs
-                && files.as_ref().is_none_or(|f| *f == file_names(old, *g))
-        })?.0;
+        let fits = |d: &GoneDir| d.subs == subs && match (&d.files, &files) { (Some(a), Some(b)) => a == b, _ => true };
+        let named = self.by_name.get(&cur.nodes[k].name.to_lowercase());
+        let mut hit = named.and_then(|b| window(b, size).find(|&e| fits(&self.dirs[e]) && self.free(self.dirs[e].node)));
+        if hit.is_none() && !same_name {
+            // under another name: a gone top only
+            hit = self.by_subs.get(&subs).and_then(|b| window(b, size).find(|&e| fits(&self.dirs[e]) && self.free(self.dirs[e].node)));
+        }
+        let d = &self.dirs[hit?];
+        let (g, got) = (d.node, d.size.min(size));
         self.take(g);
-        Some(old.nodes[g].size.min(cur.nodes[k].size))
+        Some(got)
     }
 
     /// A gone file of this name and size, not taken (nor a folder above it).
@@ -446,14 +499,25 @@ impl<'a> MovePool<'a> {
         true
     }
 
-    /// An amount of own files that went, about `grew`.
-    fn take_shrink(&mut self, grew: u64) -> Option<u64> {
-        let at = self.shrank.iter().position(|&(g, s)| about(s, grew) && g.is_none_or(|g| self.free(g)))?;
-        let (g, s) = self.shrank.swap_remove(at);
-        if let Some(g) = g {
+    /// An amount that went from a folder's own files, about `grew`, that a folder's own files
+    /// may have come from: `new_name` is the name of a new folder (None: a folder still here).
+    fn take_shrink(&mut self, grew: u64, new_name: Option<&str>) -> Option<u64> {
+        let lo = grew.saturating_sub(grew / 199 + 1);
+        let from = self.shrank.partition_point(|s| s.amount < lo);
+        let at = (from..self.shrank.len()).take_while(|&i| self.shrank[i].amount <= grew.saturating_add(grew / 199 + 1)).find(|&i| {
+            let s = &self.shrank[i];
+            !s.used
+                && about(s.amount, grew)
+                && match s.node {
+                    None => true,
+                    Some(g) => (s.top || new_name.is_some_and(|n| n.to_lowercase() == s.owner)) && self.free(g),
+                }
+        })?;
+        self.shrank[at].used = true;
+        if let Some(g) = self.shrank[at].node {
             self.take(g);
         }
-        Some(s.min(grew))
+        Some(self.shrank[at].amount.min(grew))
     }
 
     /// The bytes under grower `n` that came from elsewhere in the scan. `same_name`: the first
@@ -465,17 +529,23 @@ impl<'a> MovePool<'a> {
         while let Some(k) = stack.pop() {
             let node = &cur.nodes[k];
             if !node.is_dir && node.name == FILES_HERE {
-                // a new folder's own files in a light tree: a gone folder's own files of about
-                // the same total
-                if !same_name && self.of[k].is_none() && node.parent.is_some_and(|p| self.of[p].is_none()) {
-                    moved += self.take_shrink(node.size).unwrap_or(0);
-                }
                 continue;
             }
             match self.of[k] {
                 None if node.is_dir => match self.take_dir(k, same_name) {
                     Some(b) => moved += b,
-                    None => stack.extend_from_slice(&node.children),
+                    None => {
+                        // a new folder's own files, where a scan names no files: from a
+                        // folder's own files that went (review: Downloads into a new
+                        // Videos\Show, with a folders-only baseline and a full scan now)
+                        if self.light && !same_name {
+                            let own = own_files(cur, k);
+                            if own > 0 {
+                                moved += self.take_shrink(own, Some(&node.name)).unwrap_or(0);
+                            }
+                        }
+                        stack.extend(node.children.iter().copied().filter(|&c| !(self.light && !cur.nodes[c].is_dir)));
+                    }
                 },
                 None if !same_name => {
                     if self.take_file(&node.name, node.size) {
@@ -485,11 +555,11 @@ impl<'a> MovePool<'a> {
                 None => {}
                 Some(o) if node.is_dir => {
                     // a light scan names no files: a folder's own files that grew by about
-                    // what went from another folder's own files were moved, not made
+                    // what went from a folder's own files were moved, not made
                     if self.light && !same_name {
                         let grew = own_files(cur, k).saturating_sub(own_files(self.old, o));
                         if grew > 0 {
-                            moved += self.take_shrink(grew).unwrap_or(0);
+                            moved += self.take_shrink(grew, None).unwrap_or(0);
                         }
                     }
                     stack.extend_from_slice(&node.children);
@@ -758,6 +828,147 @@ mod tests {
         );
         assert_eq!(names(&g, &cur), [("new game".to_string(), 600)]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tree held in memory: `files` are paths under the root ("a\b\f.bin") and their sizes.
+    fn mem_tree(root: &Path, files: &[(String, u64)]) -> Tree {
+        let mut nodes = vec![sprawl_core::Node { name: root.display().to_string(), is_dir: true, ..Default::default() }];
+        let mut dirs: HashMap<String, usize> = HashMap::new();
+        for (path, size) in files {
+            let parts: Vec<&str> = path.split('\\').collect();
+            let mut at = 0usize;
+            let mut key = String::new();
+            for part in &parts[..parts.len() - 1] {
+                key.push('\\');
+                key.push_str(part);
+                at = *dirs.entry(key.clone()).or_insert_with(|| {
+                    let d = nodes.len();
+                    nodes.push(sprawl_core::Node { name: (*part).into(), is_dir: true, parent: Some(at), ..Default::default() });
+                    nodes[at].children.push(d);
+                    d
+                });
+            }
+            let f = nodes.len();
+            nodes.push(sprawl_core::Node { name: parts[parts.len() - 1].into(), size: *size, allocated: *size, files: 1, parent: Some(at), ..Default::default() });
+            nodes[at].children.push(f);
+        }
+        let mut t = Tree { volumes: Vec::new(), root_path: root.to_path_buf(), nodes, errors: 0, method: sprawl_core::ScanMethod::Walk };
+        t.compute_totals();
+        t
+    }
+
+    /// `old` saved to History 8 days ago (whole or folders-only), and the growth of `cur` from
+    /// it: as the scan (`cur_light` false) or saved folders-only and read back, as the growth
+    /// alert reads the daily light scan. The time growth() took is returned too.
+    fn grown_mem(tag: &str, old: &[(String, u64)], cur: &[(String, u64)], base_full: bool, cur_light: bool) -> (Growth, Tree, std::time::Duration) {
+        let dir = std::env::temp_dir().join(format!("sprawl-growth-mem-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (snaps, root) = (dir.join("snaps"), dir.join("root"));
+        std::fs::create_dir_all(&root).unwrap();
+        let old = mem_tree(&root, old);
+        history::prepare(&old, SystemTime::now() - Duration::from_secs(8 * 86_400), base_full).save(&snaps, u64::MAX).unwrap();
+        let mut cur = mem_tree(&root, cur);
+        let mut when = SystemTime::now();
+        if cur_light {
+            history::prepare(&cur, when, false).save(&snaps, u64::MAX).unwrap();
+            let e = history::list(&snaps).into_iter().max_by_key(|e| e.taken).unwrap();
+            cur = history::load(&e).unwrap();
+            when = e.taken;
+        }
+        let t0 = std::time::Instant::now();
+        let g = growth(&cur, &snaps, &Facts::from_apps(Vec::new()), None, when).unwrap();
+        let took = t0.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        (g, cur, took)
+    }
+
+    const MB: u64 = 1 << 20;
+
+    /// Review round 4: a deleted game with many folders and a different new game, folders-only
+    /// baseline. Some of the new game's folders are the sizes of the old one's, under other
+    /// names: none is a move, and the new game is reported whole.
+    #[test]
+    fn a_different_new_game_is_growth_beside_a_deleted_one() {
+        let leaves = |game: &str, prefix: &str| -> Vec<(String, u64)> { (0..300).map(|i| (format!("{game}\\{prefix}{i}\\d.pak"), (1 + i % 5) * MB)).collect() };
+        let mut old = leaves("GameB", "b");
+        old.push(("other\\o.txt".into(), 10));
+        let mut cur = leaves("GameC", "c");
+        cur.push(("other\\o.txt".into(), 10));
+        let total: u64 = cur.iter().map(|f| f.1).sum::<u64>() - 10;
+        for cur_light in [false, true] {
+            let (g, cur_t, _) = grown_mem(&format!("other-game-{cur_light}"), &old, &cur, false, cur_light);
+            assert_eq!(names(&g, &cur_t), [("GameC".to_string(), (total / MB) as i64)], "cur light {cur_light}");
+            assert_eq!(g.grew[0].moved, 0);
+        }
+    }
+
+    /// Review round 4 "game-update-in-place-plus-del": GameA's data grew 3 GB in place while
+    /// GameB (3 GB in its data folder) was deleted, folders-only baseline. The update is growth.
+    #[test]
+    fn an_update_in_place_is_growth_beside_a_deleted_game() {
+        let old = vec![("GameA\\data\\a.pak".to_string(), 1024 * MB), ("GameB\\data\\b.pak".to_string(), 3072 * MB), ("GameB\\bin\\b.exe".to_string(), MB)];
+        let cur = vec![("GameA\\data\\a.pak".to_string(), 1024 * MB), ("GameA\\data\\a2.pak".to_string(), 3072 * MB)];
+        for cur_light in [false, true] {
+            let (g, cur_t, _) = grown_mem(&format!("update-{cur_light}"), &old, &cur, false, cur_light);
+            assert_eq!(names(&g, &cur_t), [("data".to_string(), 3072)], "cur light {cur_light}");
+        }
+    }
+
+    /// Review round 4 "other-game-same-size-bin": GameA's bin grew by exactly the size of the
+    /// deleted GameB's bin, folders-only baseline: still growth (a gone folder's own files go
+    /// only to a new folder of its name, or from a gone top's own files).
+    #[test]
+    fn a_bin_the_size_of_a_deleted_one_is_growth() {
+        let old = vec![("GameA\\bin\\a.exe".to_string(), 10 * MB), ("GameB\\bin\\b.dll".to_string(), 700 * MB), ("GameB\\data\\b.pak".to_string(), 900 * MB)];
+        let cur = vec![("GameA\\bin\\a.exe".to_string(), 10 * MB), ("GameA\\bin\\a2.dll".to_string(), 700 * MB)];
+        let (g, cur_t, _) = grown_mem("same-bin", &old, &cur, false, false);
+        assert_eq!(names(&g, &cur_t), [("bin".to_string(), 700)]);
+    }
+
+    /// Review round 4: files moved from Downloads into a new Videos\Show, with a folders-only
+    /// baseline and a whole scan now (the Growth card's usual mode): a move, not "Show +600".
+    #[test]
+    fn files_moved_into_a_new_folder_with_a_folders_only_baseline() {
+        let (g, cur, dir) = grown_with(
+            "into-new",
+            false,
+            false,
+            &|d| {
+                for i in 0..3 {
+                    sparse(&d.join("Downloads").join(format!("ep{i}.mkv")), 200 << 20);
+                }
+                sparse(&d.join("Downloads").join("keep.txt"), 10);
+            },
+            &|d| {
+                for i in 0..3 {
+                    sparse(&d.join("Videos").join("Show").join("x"), 0);
+                    std::fs::rename(d.join("Downloads").join(format!("ep{i}.mkv")), d.join("Videos").join("Show").join(format!("ep{i}.mkv"))).unwrap();
+                }
+            },
+        );
+        assert_eq!(g.change, 0);
+        assert!(g.grew.is_empty(), "{:?}", names(&g, &cur));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review round 4: matching is indexed, not every gone folder for every new one. 20,000
+    /// folders renamed, 20,000 deleted and 20,000 new, whole and folders-only.
+    #[test]
+    fn matching_many_folders_is_quick() {
+        let game = |name: &str, prefix: &str, salt: u64| -> Vec<(String, u64)> { (0..20_000u64).map(|i| (format!("{name}\\{prefix}{i}\\f.bin"), MB + (i * 7919 + salt) % (64 * MB))).collect() };
+        let mut old = game("GameA", "a", 0);
+        old.extend(game("GameB", "b", 13));
+        let mut cur = game("GameA2", "a", 0);
+        cur.extend(game("GameC", "c", 29));
+        let limit = if cfg!(debug_assertions) { std::time::Duration::from_secs(20) } else { std::time::Duration::from_secs(1) };
+        for base_full in [true, false] {
+            let (g, cur_t, took) = grown_mem(&format!("many-{base_full}"), &old, &cur, base_full, false);
+            eprintln!("growth() with 20,000 + 20,000 folders, base whole {base_full}: {took:?}");
+            assert!(took < limit, "{took:?}");
+            let grew = names(&g, &cur_t);
+            assert_eq!(grew.len(), 1, "{grew:?}");
+            assert_eq!(grew[0].0, "GameC", "the rename isn't growth; the new game is");
+        }
     }
 
     /// The modes a move is checked in: (baseline whole, tree now folders-only).
