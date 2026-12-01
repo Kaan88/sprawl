@@ -190,11 +190,13 @@ impl State {
                 self.search.tile = None;
                 self.map_room();
             }
-            // F5 and File > Scan: the folder on screen again (the button scans what the box says)
-            "mScan" | "ScanButton" | "ScanSelectedDrive" => {
+            // F5, File > Scan and Scan again on the Scanned line: the folder on screen again (the
+            // button scans what the box says)
+            "mScan" | "ScanButton" | "ScanSelectedDrive" | "ScanAgain" => {
                 let idx = find::<Selector>(&self.root, "DriveBox").and_then(|c| c.SelectedIndex()).unwrap_or(0);
                 let current = self.tree.as_ref().filter(|t| t.method != sprawl_core::ScanMethod::Csv && t.nodes[ROOT].name != sprawl_core::MULTIPLE).map(|t| t.path_of(ROOT));
-                if let Some(path) = requested_scan(name, current, self.drives.get(idx.max(0) as usize)) {
+                let command = if name == "ScanAgain" { "mScan" } else { name };
+                if let Some(path) = requested_scan(command, current, self.drives.get(idx.max(0) as usize)) {
                     self.start_scan(path);
                 }
             }

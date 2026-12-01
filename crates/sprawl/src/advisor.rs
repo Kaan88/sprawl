@@ -237,7 +237,7 @@ const ADVISOR_COMMANDS: &[&str] = &[
     "AdvVerify", "AdvShowCmd", "AdvAiShow", "AdvAiTickSafe", "AdvFnSugTick", "AdvFnSugNo", "AdvLog", "AdvRejected", "AdvClean", "AdvCleanNow",
     "AdvReviewBack", "AdvCleanStop", "AdvCleanedOk", "AdvCleanMore", "AdvCleanLog", "AdvGrowOpen", "AdvGrowPaint", "AdvGrowHist", "AdvGrowTide", "AdvSelSafe",
     "AdvSelNone", "AdvSelGoal", "AdvAdmin", "AdvOwnOk", "AdvPrivOk", "AdvPvAgain", "AdvGoalOptions", "AdvGoalHide", "AdvGoalGreen", "AdvGoalCleanup",
-    "AdvGoalCompress", "AdvGoalMove",
+    "AdvGoalCompress", "AdvGoalMove", "AdvClDetails", "AdvTrayMore",
 ];
 
 #[derive(Default)]
@@ -943,7 +943,10 @@ impl State {
         if self.advisor.section != Section::Cleaners {
             self.advisor.section = Section::Findings;
         }
-        if !self.cl_ai_open() {
+        // a narrow Cleaners tab shows it in the details' place, for now only
+        if self.advisor.cleaners_tab_on() && self.cl_narrow() {
+            self.advisor.cl.ai_narrow = true;
+        } else if !self.cl_ai_open() {
             self.settings.set_bool("clAiOpen", true);
             self.persist_settings();
         }
@@ -1722,10 +1725,34 @@ impl State {
                 self.settings_open_at("ai");
                 return;
             }
+            // in a narrow window the Cleaners tab's AI column is opened for the moment, and the
+            // choice kept for a wide window stays as it was
+            "AdvClAiFold" if self.advisor.cleaners_tab_on() && self.cl_narrow() => {
+                self.advisor.cl.ai_narrow = !self.advisor.cl.ai_narrow;
+            }
             "AdvClAiFold" => {
                 let open = !self.cl_ai_open();
                 self.settings.set_bool("clAiOpen", open);
                 self.persist_settings();
+            }
+            "AdvTrayMore" => {
+                let more = !self.tray_more();
+                self.advisor.cl.tray_more = Some(more);
+            }
+            "AdvClDetails" => {
+                let (_, rows) = self.cl_status();
+                let body: String = rows
+                    .iter()
+                    .map(|(label, text)| {
+                        format!(
+                            r##"<Grid ColumnSpacing="14" Margin="0,0,0,8"><Grid.ColumnDefinitions><ColumnDefinition Width="92"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}"/><TextBlock Grid.Column="1" Text="{}" FontSize="{{$fs13}}" Foreground="{{$text1}}" TextWrapping="Wrap" IsTextSelectionEnabled="True"/></Grid>"##,
+                            ui::esc(label),
+                            text.split('\n').map(ui::esc).collect::<Vec<_>>().join("&#10;")
+                        )
+                    })
+                    .collect();
+                self.tell_rich("What the Cleaners list covers", format!(r##"<StackPanel MaxWidth="620">{body}</StackPanel>"##));
+                return;
             }
             "AdvEx0" | "AdvEx1" | "AdvEx2" | "AdvEx3" | "AdvEx4" | "AdvEx5" => {
                 let i = name[5..].parse::<usize>().unwrap_or(0);

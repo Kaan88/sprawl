@@ -1666,6 +1666,12 @@ impl State {
     pub(crate) fn fit_size(&mut self, w: f64, h: f64) {
         self.min_size();
         self.fit_width(w);
+        // the Cleaners tab's columns and the selection tray's fold follow the window's size:
+        // drawn again when it crosses where they change
+        let layout = |w: f64, h: f64| (crate::cleaners::cl_narrow(w), h >= crate::cleanup::TRAY_ROOM);
+        if layout(w, h) != layout(self.win_w, self.win_h) && self.view == crate::state::View::Advisor {
+            self.advisor.rerender = true;
+        }
         if (w - self.win_w).abs() >= 1.0 {
             self.win_w = w;
             self.wizard_fit();
@@ -1707,7 +1713,23 @@ impl State {
         if let Ok(c) = find::<ColumnDefinition>(&self.root, "TreeCol") {
             let _ = c.SetWidth(GridLength { Value: tree_share(w), GridUnitType: GridUnitType::Star });
         }
+        // the busy pill sits between the tabs and the Filter box: in a narrow window it gives
+        // way (its text trims) instead of lying over the Search tab
+        if let Ok(p) = find::<FrameworkElement>(&self.root, "BusyPill") {
+            let tabs = find::<FrameworkElement>(&self.root, "TabRow").ok().and_then(|t| t.ActualWidth().ok()).filter(|&a| a > 0.0).unwrap_or(TABS_W);
+            let _ = p.SetWidth(busy_width(w, tabs.max(TABS_W)));
+        }
     }
+}
+
+/// About how wide the tab row is (with counts on Advisor and Cleaners), before it is measured.
+const TABS_W: f64 = 470.0;
+
+/// The busy pill's width in a window `w` wide whose tabs take `tabs`: up to 260, at least 120,
+/// never over the tabs (the Filter box and the pill's margin take 352 on the right, the page's
+/// margins 24).
+fn busy_width(w: f64, tabs: f64) -> f64 {
+    (w - 24.0 - tabs - 352.0 - 12.0).clamp(120.0, 260.0)
 }
 
 #[cfg(test)]
@@ -1720,6 +1742,14 @@ mod tests {
         assert_eq!(map_share(true, 1000.0), 1.25);
         assert_eq!(map_share(false, 720.0), 1.25, "Search only");
         assert_eq!(map_share(true, 0.0), 1.25, "height not known yet");
+    }
+
+    /// At the smallest window the busy pill used to lie over the Search tab.
+    #[test]
+    fn the_busy_pill_stays_off_the_tabs() {
+        assert_eq!(busy_width(1680.0, TABS_W), 260.0);
+        let w = busy_width(MIN_WINDOW.0, TABS_W);
+        assert!(w >= 120.0 && 24.0 + TABS_W + w + 352.0 <= MIN_WINDOW.0 + 1.0, "{w}");
     }
 
     #[test]

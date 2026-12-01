@@ -204,6 +204,10 @@ pub(crate) struct Running {
 /// (Fable 1.0.4-1.0.5 P2-1). "Close anyway" stays the way out.
 const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// From this window height the selection tray opens its fold by itself (below it, the list
+/// needs the room: at the smallest window the full tray left it about 150 pixels).
+pub(crate) const TRAY_ROOM: f64 = 900.0;
+
 #[derive(Default)]
 pub(crate) struct Done {
     pub freed: u64,
@@ -1524,6 +1528,11 @@ impl State {
         x
     }
 
+    /// The selection tray's fold is open: the user's choice, else open in a tall window.
+    pub(crate) fn tray_more(&self) -> bool {
+        self.advisor.cl.tray_more.unwrap_or(self.win_h >= TRAY_ROOM)
+    }
+
     /// The bar above the findings: what is ticked, and the ways to tick and clean.
     pub(crate) fn cleanup_bar_xaml(&self, goal: &str) -> String {
         let picked = self.ticked_findings();
@@ -1555,33 +1564,58 @@ impl State {
                 self.size(on_disk), if up_to { "at least " } else { "about " }, self.size(on_disk.saturating_sub(bytes)), if up_to { "up to " } else { "about " }, self.size(bytes)
             )
         };
-        // B6: the count, Review and the tick buttons on one line, side by side; the other ways
-        // to tick on the next, the explanation last
+        // B6 and Fable's 1.0.11 note: one row (the count, Review, Preview) that always fits the
+        // smallest window; the other ways to tick, the sizes and the script behind a fold. A
+        // restart as administrator that items wait for stays on the row while it is folded.
+        let more = self.tray_more();
+        let none = picked.is_empty() && privacy == 0;
+        let admin_row = if admin_waiting && !more {
+            r##"<Button x:Name="AdvAdmin" VerticalAlignment="Center" ToolTipService.ToolTip="Some items need administrator rights."><StackPanel Orientation="Horizontal" Spacing="6"><FontIcon Glyph="&#xE7EF;" FontSize="{$fs13}" Foreground="{$warn}"/><TextBlock Text="Restart as administrator"/></StackPanel></Button>"##
+        } else { "" };
+        let fold = format!(
+            r##"<Button x:Name="AdvTrayMore" Grid.Column="1" VerticalAlignment="Center" Padding="8,2" FontSize="{{$fs12}}" CornerRadius="{{$rc4}}" Style="{{StaticResource SprawlSubtle}}" AutomationProperties.Name="{0}" ToolTipService.ToolTip="{0}"><StackPanel Orientation="Horizontal" Spacing="6"><TextBlock Text="{1}"/><FontIcon Glyph="{2}" FontSize="{{$fs12}}"/></StackPanel></Button>"##,
+            if more { "Fewer ways to tick" } else { "More ways to tick, sizes and the script" },
+            if more { "Less" } else { "More" },
+            if more { "&#xE70E;" } else { "&#xE70D;" }
+        );
         let mut x = format!(
-            r##"<Border Padding="12,10" CornerRadius="{{$rc8}}" Background="{{$surface3}}" BorderBrush="{{$line2}}" BorderThickness="1"><StackPanel Spacing="8">
-<StackPanel Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" {num} FontSize="{{$fs15}}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,6,0"/><Button x:Name="AdvClean" Content="Review selection..." Style="{{StaticResource SprawlPrimary}}" IsEnabled="{}"/>{prev}<Border Width="1" Height="22" Margin="4,0" Background="{{$edge}}" VerticalAlignment="Center"/><Button x:Name="AdvSelSafe" Content="Tick the safe ones" VerticalAlignment="Center"/><Button x:Name="AdvSelNone" Content="Untick all" VerticalAlignment="Center"/></StackPanel>
-{sizes}
-<StackPanel Orientation="Horizontal" Spacing="6"><TextBlock Text="Or tick enough for" FontSize="{{$fs12}}" VerticalAlignment="Center" Foreground="{{$text2}}"/><TextBox x:Name="AdvGoal" Width="64" PlaceholderText="{goal}"/><TextBlock Text="GB" FontSize="{{$fs12}}" VerticalAlignment="Center" Foreground="{{$text2}}"/><Button x:Name="AdvSelGoal" Content="Tick"/></StackPanel>
-{}"##,
+            r##"<Border Padding="12,8" CornerRadius="{{$rc8}}" Background="{{$surface3}}" BorderBrush="{{$line2}}" BorderThickness="1"><StackPanel Spacing="8">
+<Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" {num} FontSize="{{$fs15}}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,6,0"/>{first}{prev}{admin_row}</StackPanel>{fold}</Grid>
+"##,
             match (picked.is_empty(), privacy) {
                 (true, 0) => "Nothing ticked".to_string(),
                 (true, n) => format!("{} ticked", privacy_count(n)),
                 (false, 0) => format!("{} ticked · {}{}", picked.len(), if up_to { "up to " } else { "" }, self.size(bytes)),
                 (false, n) => format!("{} ticked · {}{}, and {}", picked.len(), if up_to { "up to " } else { "" }, self.size(bytes), privacy_count(n)),
             },
-            if picked.is_empty() && privacy == 0 { "False" } else { "True" },
-            if self.advisor.cleanup.auto && !picked.is_empty() {
-                ui::note("The safe ones are ticked.", "Change the ticks, then review them: nothing goes before you confirm.")
+            // nothing ticked (only a restart waits): the way to tick, not a Review with nothing in it
+            first = if none {
+                r##"<Button x:Name="AdvSelSafe" Content="Tick the safe ones" VerticalAlignment="Center"/>"##.to_string()
             } else {
-                ui::note("Review what is ticked:", "nothing goes before you confirm. Sprawl removes it itself and shows what was freed.")
+                r##"<Button x:Name="AdvClean" Content="Review selection..." Style="{StaticResource SprawlPrimary}"/>"##.to_string()
             },
-            prev = if self.advisor.cleaners_tab_on() {
+            prev = if self.advisor.cleaners_tab_on() && !none {
                 format!(
                     r##"<Button x:Name="AdvClPrev" Content="Preview" IsEnabled="{}" ToolTipService.ToolTip="The exact files that would go, counted now. Nothing is deleted."/>"##,
                     if picked.is_empty() || matches!(self.advisor.cl.preview, Some(crate::cleaners::PreviewRun::Counting(_))) { "False" } else { "True" }
                 )
             } else {
                 String::new()
+            },
+        );
+        if !more {
+            x += "</StackPanel></Border>";
+            return x;
+        }
+        x += &format!(
+            r##"<StackPanel Orientation="Horizontal" Spacing="6">{}<Button x:Name="AdvSelNone" Content="Untick all" VerticalAlignment="Center"/><Border Width="1" Height="22" Margin="4,0" Background="{{$edge}}" VerticalAlignment="Center"/><TextBlock Text="or tick enough for" FontSize="{{$fs12}}" VerticalAlignment="Center" Foreground="{{$text2}}"/><TextBox x:Name="AdvGoal" Width="64" PlaceholderText="{goal}"/><TextBlock Text="GB" FontSize="{{$fs12}}" VerticalAlignment="Center" Foreground="{{$text2}}"/><Button x:Name="AdvSelGoal" Content="Tick"/></StackPanel>
+{sizes}
+{}"##,
+            if none { "" } else { r##"<Button x:Name="AdvSelSafe" Content="Tick the safe ones" VerticalAlignment="Center"/>"## },
+            if self.advisor.cleanup.auto && !picked.is_empty() {
+                ui::note("The safe ones are ticked.", "Change the ticks, then review them: nothing goes before you confirm.")
+            } else {
+                ui::note("Review what is ticked:", "nothing goes before you confirm. Sprawl removes it itself and shows what was freed.")
             },
         );
         if admin_waiting {

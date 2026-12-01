@@ -45,6 +45,12 @@ fn box_takes(r: &Report, i: usize) -> bool {
 pub(crate) struct ClState {
     /// Open cleaners, by id.
     pub(crate) open: HashSet<String>,
+    /// The AI's column opened in a narrow window, where it stands in for the details (for
+    /// this session; the kept choice is for a wide window).
+    pub(crate) ai_narrow: bool,
+    /// The selection tray's fold (Tick the safe ones, tick enough for, the script...): opened
+    /// or closed by the user; None: open when the window is tall enough.
+    pub(crate) tray_more: Option<bool>,
     /// The part whose files are shown (and lit on the map), by its key.
     pub(crate) show: Option<String>,
     /// The map lens for the shown part: (tree generation, a code per node).
@@ -159,9 +165,33 @@ fn own_failed_drops(c: &mut crate::cleanup::Cleanup) {
 
 /// The folders left out of an own read, each with why Windows wouldn't open it: no guess that
 /// administrator rights would help.
-fn unread_line(unread: &[(std::path::PathBuf, String)]) -> String {
-    let names: Vec<String> = unread.iter().map(|(p, why)| format!("{} ({why})", p.display())).collect();
-    format!("Left out, as they couldn't be opened: {}", names.join("; "))
+/// Below this window width the Cleaners tab folds the AI's column (the list, the details and
+/// the AI need about 1,150 view pixels side by side).
+pub(crate) const CL_AI_ROOM: f64 = 1180.0;
+
+pub(crate) fn cl_narrow(win_w: f64) -> bool {
+    win_w > 0.0 && win_w < CL_AI_ROOM
+}
+
+/// The Cleaners tab's status: one line of counts, and the Details sheet's rows with the
+/// folders and reasons in full (proposal 4).
+fn status_parts(when: &str, roots: usize, scanning: bool, unread: &[(std::path::PathBuf, String)], out: &[std::path::PathBuf], drive: &str) -> (String, Vec<(&'static str, String)>) {
+    let mut line = vec![format!("Checked {when}"), format!("{roots} folders read")];
+    // the cleaners look at this account's and Windows' folders, wherever the scan is
+    let mut rows = vec![("Read", format!("The {roots} folders the cleaners look at (this account's and Windows' own, whatever drive is scanned), read for this tab {when}."))];
+    if scanning {
+        line.push("a scan is running: this list stays until it ends".into());
+    }
+    if !unread.is_empty() {
+        line.push(format!("{} couldn't be opened", unread.len()));
+        rows.push(("Not opened", unread.iter().map(|(p, why)| format!("{} ({why})", p.display())).collect::<Vec<_>>().join("\n")));
+    }
+    if !out.is_empty() {
+        line.push(format!("{} large {} left out (scan {drive} for them)", out.len(), if out.len() == 1 { "one" } else { "ones" }));
+        let names: Vec<String> = out.iter().map(|p| p.display().to_string()).collect();
+        rows.push(("Left out", format!("Large, so this quick read leaves them out: {}. Scan {drive} to see what they hold.", names.join(" and "))));
+    }
+    (line.join(" \u{00B7} "), rows)
 }
 
 /// Folders no cleaner knows are listed from this size.
@@ -1246,64 +1276,51 @@ impl State {
         let rows = self.cleaner_layout(r);
         let total: u64 = rows.iter().flat_map(|c| c.parts.iter()).filter(|p| !p.info).map(|p| self.part_true(r, p).0).sum();
         let apps = rows.iter().filter(|c| c.parts.iter().any(|p| p.bytes(r) > 0)).count();
-        // where the list comes from: this scan, or the tab's own read just now
-        let from = match self.advisor.cl.own.as_ref().filter(|_| self.own_active()) {
-            Some(o) => {
-                let mins = o.began.elapsed().map_or(0, |d| d.as_secs() / 60);
-                let when = match mins {
-                    0 => "just now".to_string(),
-                    1 => "a minute ago".to_string(),
-                    m if m < 120 => format!("{m} minutes ago"),
-                    m => format!("{} hours ago", m / 60),
-                };
-                let out = self.cleaner_roots_all().1;
-                // the cleaners look at this account's and Windows' folders, wherever the scan is
-                let mut s = format!("Checked {when}: the {} folders the cleaners look at (this account's and Windows' own, whatever drive is scanned), read for this tab", o.roots);
-                if self.job.is_some() {
-                    s += ". A scan is running: this list stays until it ends";
-                }
-                if !o.unread.is_empty() {
-                    s += &format!(". {}", unread_line(&o.unread));
-                }
-                if !out.is_empty() {
-                    let names: Vec<String> = out.iter().map(|p| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())).collect();
-                    s += &format!(". Left out of this quick read, as they are large: {}; scan {} for them", names.join(" and "), std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()));
-                }
-                s
-            }
-            None => match self.tree.as_ref() {
-                Some(t) => format!("From this scan of {}", t.root_path.display()),
-                None => String::new(),
-            },
+        // where the list comes from: one line of counts, the paths and reasons behind Details
+        let (from, details) = self.cl_status();
+        let link = if details.is_empty() {
+            String::new()
+        } else {
+            r##"<HyperlinkButton x:Name="AdvClDetails" Grid.Column="1" Content="Details" Padding="0" FontSize="{$fs12}" VerticalAlignment="Center" ToolTipService.ToolTip="What was read for this list, and what was left out"/>"##.to_string()
         };
         x += &format!(
-            r##"<Grid ColumnSpacing="12"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel><TextBlock {} FontSize="{{$fs15}}" TextWrapping="Wrap"><Run Text="{}" FontWeight="SemiBold"/><Run Text="{}" Foreground="{{$text2}}"/></TextBlock><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" TextWrapping="Wrap"/></StackPanel><StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">{}<Button x:Name="AdvRefresh" Content="Check again" IsEnabled="{}"/></StackPanel></Grid>"##,
+            r##"<Grid ColumnSpacing="12"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel><TextBlock {} FontSize="{{$fs15}}" TextWrapping="Wrap"><Run Text="{}" FontWeight="SemiBold"/><Run Text="{}" Foreground="{{$text2}}"/></TextBlock><Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{}" ToolTipService.ToolTip="{2}" FontSize="{{$fs12}}" Foreground="{{$text3}}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>{}</Grid></StackPanel><StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">{}<Button x:Name="AdvRefresh" Content="Check again" IsEnabled="{}"/></StackPanel></Grid>"##,
             crate::look::NUM,
             if total > 0 { self.size(total) } else { "Nothing to clean".into() },
             if total > 0 { format!(" in {apps} {}", if apps == 1 { "application" } else { "applications" }) } else { String::new() },
             ui::esc(&from),
+            link,
             if reading.is_some() { r##"<ProgressRing IsActive="True" Width="16" Height="16"/>"## } else { "" },
             if reading.is_some() || self.advisor.cleanup.running.is_some() { "False" } else { "True" },
         );
         // the list, the details and the AI side by side, each scrolling on its own: an answer
-        // never pushes the list or the details away
-        let ai = self.cl_ai_open();
+        // never pushes the list or the details away. In a narrow window the AI's column is
+        // folded; opened there, it takes the details' place (Astra R09)
+        let narrow = self.cl_narrow();
+        let ai = self.cl_ai_shown();
+        let side = !(narrow && ai);
+        let ai_col = if side { 2 } else { 1 };
         x += &format!(
-            r##"<Grid Grid.Row="1" ColumnSpacing="16"><Grid.ColumnDefinitions><ColumnDefinition Width="*" MinWidth="360"/><ColumnDefinition Width="340"/><ColumnDefinition Width="{}"/></Grid.ColumnDefinitions>"##,
-            if ai { "380" } else { "Auto" }
+            r##"<Grid Grid.Row="1" ColumnSpacing="16"><Grid.ColumnDefinitions><ColumnDefinition Width="*" MinWidth="360"/>{}<ColumnDefinition Width="{}"/></Grid.ColumnDefinitions>"##,
+            if side { r##"<ColumnDefinition Width="340"/>"## } else { "" },
+            match (ai, narrow) { (false, _) => "Auto", (true, false) => "380", (true, true) => "340" }
         );
         x += r##"<ScrollViewer x:Name="ClScroll" HorizontalScrollBarVisibility="Disabled" Padding="0,0,12,0"><StackPanel Spacing="4">"##;
         x += &self.cleaners_tab_list(r, &rows);
         x += "</StackPanel></ScrollViewer>";
-        x += r##"<ScrollViewer x:Name="ClSide" Grid.Column="1" HorizontalScrollBarVisibility="Disabled" Padding="0,0,10,0"><StackPanel Spacing="10">"##;
-        x += &self.cleaners_tab_side(r, &rows);
-        x += "</StackPanel></ScrollViewer>";
+        if side {
+            x += r##"<ScrollViewer x:Name="ClSide" Grid.Column="1" HorizontalScrollBarVisibility="Disabled" Padding="0,0,10,0"><StackPanel Spacing="10">"##;
+            x += &self.cleaners_tab_side(r, &rows);
+            x += "</StackPanel></ScrollViewer>";
+        }
         if ai {
-            x += r##"<Grid Grid.Column="2" RowSpacing="6"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions><Button x:Name="AdvClAiFold" HorizontalAlignment="Right" Padding="8,1" FontSize="{$fs12}" CornerRadius="{$rc4}" Style="{StaticResource SprawlSubtle}" Content="Hide the AI" ToolTipService.ToolTip="Fold the AI's column away"/><ScrollViewer x:Name="ClAiScroll" Grid.Row="1" HorizontalScrollBarVisibility="Disabled" Padding="0,0,10,0"><StackPanel Spacing="10">"##;
+            x += &format!(r##"<Grid Grid.Column="{ai_col}" RowSpacing="6"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions><Button x:Name="AdvClAiFold" HorizontalAlignment="Right" Padding="8,1" FontSize="{{$fs12}}" CornerRadius="{{$rc4}}" Style="{{StaticResource SprawlSubtle}}" Content="{}" ToolTipService.ToolTip="Fold the AI's column away"/><ScrollViewer x:Name="ClAiScroll" Grid.Row="1" HorizontalScrollBarVisibility="Disabled" Padding="0,0,10,0"><StackPanel Spacing="10">"##,
+                if side { "Hide the AI" } else { "Hide the AI, show the details" });
             x += &self.ai_column(r);
             x += "</StackPanel></ScrollViewer></Grid>";
         } else {
-            x += r##"<Button x:Name="AdvClAiFold" Grid.Column="2" VerticalAlignment="Top" Content="AI" ToolTipService.ToolTip="Show the AI's column"/>"##;
+            x += &format!(r##"<Button x:Name="AdvClAiFold" Grid.Column="{ai_col}" VerticalAlignment="Top" Content="AI" ToolTipService.ToolTip="{}"/>"##,
+                if narrow { "Show the AI's column in place of the details (the window is narrow)" } else { "Show the AI's column" });
         }
         x += "</Grid></Grid>";
         x
@@ -1312,6 +1329,34 @@ impl State {
     /// The AI's column on the Cleaners tab is open (the user's choice, kept).
     pub(crate) fn cl_ai_open(&self) -> bool {
         self.settings.bool("clAiOpen").unwrap_or(true)
+    }
+
+    /// The window is too narrow for the list, the details and the AI side by side.
+    pub(crate) fn cl_narrow(&self) -> bool {
+        cl_narrow(self.win_w)
+    }
+
+    /// The AI's column is on screen: the kept choice in a wide window; in a narrow one only
+    /// when opened there (it then stands in for the details), and the kept choice is left alone.
+    pub(crate) fn cl_ai_shown(&self) -> bool {
+        if self.cl_narrow() { self.advisor.cl.ai_narrow } else { self.cl_ai_open() }
+    }
+
+    /// The line under the Cleaners tab's total, and what its Details sheet holds (label, text).
+    pub(crate) fn cl_status(&self) -> (String, Vec<(&'static str, String)>) {
+        let Some(o) = self.advisor.cl.own.as_ref().filter(|_| self.own_active()) else {
+            return (self.tree.as_ref().map(|t| format!("From this scan of {}", t.root_path.display())).unwrap_or_default(), Vec::new());
+        };
+        let mins = o.began.elapsed().map_or(0, |d| d.as_secs() / 60);
+        let when = match mins {
+            0 => "just now".to_string(),
+            1 => "a minute ago".to_string(),
+            m if m < 120 => format!("{m} minutes ago"),
+            m => format!("{} hours ago", m / 60),
+        };
+        let out = self.cleaner_roots_all().1;
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        status_parts(&when, o.roots, self.job.is_some(), &o.unread, &out, &drive)
     }
 
     /// The applications, each with a tick for all its parts, and its parts under it when open.
@@ -2051,8 +2096,26 @@ mod own_failed_tests {
 
     #[test]
     fn an_unopened_folder_says_why_without_guessing() {
-        let line = unread_line(&[(std::path::PathBuf::from(r"C:\Windows\Temp"), "Access is denied. (os error 5)".into())]);
-        assert_eq!(line, r"Left out, as they couldn't be opened: C:\Windows\Temp (Access is denied. (os error 5))");
-        assert!(!line.contains("administrator"));
+        let unread = [(std::path::PathBuf::from(r"C:\Windows\Temp"), "Access is denied. (os error 5)".to_string()), (std::path::PathBuf::from(r"C:\Windows\LiveKernelReports"), "Access is denied. (os error 5)".to_string())];
+        let out = [std::path::PathBuf::from(r"C:\Windows.old"), std::path::PathBuf::from(r"C:\Windows\WinSxS")];
+        let (line, rows) = status_parts("just now", 9, false, &unread, &out, "C:");
+        // one line of counts (proposal 4): no paths, no OS error text
+        assert_eq!(line, "Checked just now \u{00B7} 9 folders read \u{00B7} 2 couldn't be opened \u{00B7} 2 large ones left out (scan C: for them)");
+        // the paths and reasons in full, in Details
+        let not_opened = &rows.iter().find(|r| r.0 == "Not opened").unwrap().1;
+        assert_eq!(not_opened, "C:\\Windows\\Temp (Access is denied. (os error 5))\nC:\\Windows\\LiveKernelReports (Access is denied. (os error 5))");
+        assert!(rows.iter().any(|r| r.0 == "Left out" && r.1.contains(r"C:\Windows.old and C:\Windows\WinSxS")));
+        assert!(!line.contains("administrator") && rows.iter().all(|r| !r.1.contains("administrator")));
+        // nothing left out: just the count
+        let (line, rows) = status_parts("2 minutes ago", 5, true, &[], &[], "C:");
+        assert_eq!(line, "Checked 2 minutes ago \u{00B7} 5 folders read \u{00B7} a scan is running: this list stays until it ends");
+        assert_eq!(rows.len(), 1);
+    }
+
+    /// Astra R09: below the room for three columns the AI's column is folded.
+    #[test]
+    fn the_ai_column_folds_in_a_narrow_window() {
+        assert!(cl_narrow(1000.0) && cl_narrow(1150.0));
+        assert!(!cl_narrow(1280.0) && !cl_narrow(0.0), "0: not measured yet");
     }
 }

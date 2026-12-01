@@ -697,6 +697,12 @@ impl State {
             let shown = scanned.is_some() && self.coverage.is_some();
             let _ = e.SetVisibility(if shown { crate::bindings::Microsoft::UI::Xaml::Visibility::Visible } else { crate::bindings::Microsoft::UI::Xaml::Visibility::Collapsed });
         }
+        // Scan again, beside the scan it repeats (F5): a folder or drive, not a CSV or a
+        // scan of several folders, which F5 can't scan as such
+        if let Ok(e) = find::<crate::bindings::Microsoft::UI::Xaml::UIElement>(&self.root, "ScanAgain") {
+            let again = scanned.is_some() && self.job.is_none() && self.tree.as_ref().is_some_and(|t| t.method != sprawl_core::ScanMethod::Csv && t.nodes[ROOT].name != sprawl_core::MULTIPLE);
+            let _ = e.SetVisibility(if again { crate::bindings::Microsoft::UI::Xaml::Visibility::Visible } else { crate::bindings::Microsoft::UI::Xaml::Visibility::Collapsed });
+        }
         text(&self.root, "DriveLabel", &drive_label(path));
         // A CSV file names any path it likes: asking a network path for its free space would
         // connect to that server just because the file was opened.

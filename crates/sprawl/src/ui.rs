@@ -1050,10 +1050,14 @@ pub fn page(drives: &[String]) -> String {
         <Grid.RowDefinitions><RowDefinition/><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
         <TextBlock x:Name="HeadLabel" Text="Selected:" Foreground="{{$text3}}" FontSize="{{$fs12}}"/>
         <TextBlock x:Name="SelText" {num} Grid.Column="1" Grid.ColumnSpan="2" Text="-" FontWeight="SemiBold" FontSize="{{$fs12}}" TextTrimming="CharacterEllipsis"/>
-        <StackPanel Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Orientation="Horizontal" Spacing="10">
+        <!-- the counts give way (trimmed), never Details or Scan again: a horizontal StackPanel
+             let the counts take all the room and cut "Details" to "Detai" at 1000 wide -->
+        <Grid Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" HorizontalAlignment="Left" ColumnSpacing="10">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <TextBlock x:Name="ScanInfo" {num} Text="Not scanned yet" FontSize="{{$fs12}}" Foreground="{{$text1}}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
-          <HyperlinkButton x:Name="CoverageDetails" Content="Details" Visibility="Collapsed" Padding="4,0" FontSize="{{$fs12}}" VerticalAlignment="Center" ToolTipService.ToolTip="What this scan covers: how it was read, what it couldn't read or skipped, and what isn't in it"/>
-        </StackPanel>
+          <HyperlinkButton x:Name="CoverageDetails" Grid.Column="1" Content="Details" Visibility="Collapsed" Padding="4,0" FontSize="{{$fs12}}" VerticalAlignment="Center" ToolTipService.ToolTip="What this scan covers: how it was read, what it couldn't read or skipped, and what isn't in it"/>
+          <Button x:Name="ScanAgain" Grid.Column="2" Visibility="Collapsed" Padding="4,2" MinWidth="0" MinHeight="0" Background="Transparent" BorderThickness="0" VerticalAlignment="Center" AutomationProperties.Name="Scan this folder again" ToolTipService.ToolTip="Scan this folder again (F5)"><FontIcon Glyph="&#xE72C;" FontSize="{{$fs12}}" Foreground="{{$link}}"/></Button>
+        </Grid>
         <TextBlock x:Name="DriveLabel" Text="Drive:" Grid.Row="2" Foreground="{{$text3}}" FontSize="{{$fs12}}"/>
         <TextBlock x:Name="DriveText" {num} Grid.Row="2" Grid.Column="1" Text="-" FontSize="{{$fs12}}" Foreground="{{$text1}}"/>
         <Grid Grid.Row="2" Grid.Column="2" VerticalAlignment="Center" Margin="10,0,0,0">

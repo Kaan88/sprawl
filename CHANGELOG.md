@@ -13,6 +13,10 @@ in-app updater shows.
 - Settings: History's snapshot count includes snapshots that are in use at that moment, so it no longer shows 0 while Clear would find some.
 - Search: the dupe: choice is called "Same name", and the line under the box says the names match but contents aren't compared.
 - Settings: "Reset this section" resets only the settings on screen, not the other sections of the same page. The line at the top says changes apply when you press Save; the few buttons that act at once (Keep list Add and Remove, clearing the AI log, clearing recent searches) say so.
+- Cleaners: fits the smallest window (1000 by 600). The selection bar is one row (what is ticked, Review, Preview, and Restart as administrator when items need it); the other ways to tick, the sizes and Save as a script are behind More, open by themselves in a tall window. In a narrow window the AI's column is folded; opened there, it takes the details' place.
+- Cleaners: the line under the total is one line of counts ("Checked just now · 9 folders read · 2 couldn't be opened · ..."); Details shows the folders and the reasons in full.
+- The Scanned line's Details link no longer gets cut off in a narrow window, and a Scan again button beside it scans the folder on screen again (F5).
+- The progress pill beside the tabs no longer covers the Search tab in a narrow window.
 - Setup: the first automatic update check waits until the setup wizard is finished or skipped, so nothing goes online before you have seen the Network page. The welcome says that recent searches are kept on this PC.
 
 ## 1.0.12 — 2026-11-29
