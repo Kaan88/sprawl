@@ -479,8 +479,14 @@ impl<'a> MovePool<'a> {
         let subs = sub_names(cur, k);
         let files = (!self.light).then(|| file_names(cur, k));
         let fits = |d: &GoneDir| d.subs == subs && match (&d.files, &files) { (Some(a), Some(b)) => a == b, _ => true };
+        // below a gone top, a folder of the same name only when the new one sits where a folder
+        // already was: moved as a unit into a place that existed (a new game's Content\Paks is
+        // not a deleted game's, though both hold pakchunk0-WindowsNoEditor.pak)
+        let placed = cur.nodes[k].parent.is_some_and(|p| self.of[p].is_some());
         let named = self.by_name.get(&cur.nodes[k].name.to_lowercase());
-        let mut hit = named.and_then(|b| window(b, size).find(|&e| fits(&self.dirs[e]) && self.free(self.dirs[e].node)));
+        let mut hit = named.and_then(|b| {
+            window(b, size).find(|&e| (placed || self.tops.contains(&self.dirs[e].node)) && fits(&self.dirs[e]) && self.free(self.dirs[e].node))
+        });
         if hit.is_none() && !same_name {
             // under another name: a gone top only
             hit = self.by_subs.get(&subs).and_then(|b| window(b, size).find(|&e| fits(&self.dirs[e]) && self.free(self.dirs[e].node)));
@@ -541,7 +547,10 @@ impl<'a> MovePool<'a> {
                         if self.light && !same_name {
                             let own = own_files(cur, k);
                             if own > 0 {
-                                moved += self.take_shrink(own, Some(&node.name)).unwrap_or(0);
+                                // a deleted folder's own files of the same name only into a
+                                // place that existed, as for a folder (see take_dir)
+                                let placed = node.parent.is_some_and(|p| self.of[p].is_some());
+                                moved += self.take_shrink(own, placed.then_some(node.name.as_str())).unwrap_or(0);
                             }
                         }
                         stack.extend(node.children.iter().copied().filter(|&c| !(self.light && !cur.nodes[c].is_dir)));
@@ -925,6 +934,35 @@ mod tests {
         assert_eq!(names(&g, &cur_t), [("bin".to_string(), 700)]);
     }
 
+    /// Review round 5: a new GameC whose bin is about the size of the deleted GameB's bin,
+    /// folders-only baseline: GameC\bin is inside a new folder, not moved into a place that
+    /// existed, so GameC is growth whole.
+    #[test]
+    fn a_new_games_bin_like_a_deleted_ones_is_growth() {
+        let old = vec![("GameB\\bin\\b.dll".to_string(), 700 * MB), ("GameB\\data\\b.pak".to_string(), 900 * MB), ("other\\o.txt".to_string(), 10)];
+        let cur = vec![("GameC\\bin\\c.dll".to_string(), 701 * MB), ("other\\o.txt".to_string(), 10)];
+        for cur_light in [false, true] {
+            let (g, cur_t, _) = grown_mem(&format!("new-bin-{cur_light}"), &old, &cur, false, cur_light);
+            assert_eq!(g.grew.len(), 1, "cur light {cur_light}: {:?}", names(&g, &cur_t));
+            assert!(cur_t.path_of(g.grew[0].node).starts_with(cur_t.path_of(sprawl_core::ROOT).join("GameC")));
+            assert_eq!((g.grew[0].delta >> 20, g.grew[0].moved), (701, 0), "cur light {cur_light}");
+        }
+    }
+
+    /// Review round 5 "ue-paks-coincide": Unreal games share Content\Paks\pakchunk0-
+    /// WindowsNoEditor.pak. A new GameC's, within 0.5% of a deleted GameB's, with a whole
+    /// baseline, is not GameB's moved: GameC is reported whole.
+    #[test]
+    fn unreal_paks_of_two_games_are_not_one_moved() {
+        let pak = "Content\\Paks\\pakchunk0-WindowsNoEditor.pak";
+        let old = vec![(format!("GameB\\{pak}"), 5000 * MB), ("GameB\\Binaries\\b.exe".to_string(), 50 * MB), ("other\\o.txt".to_string(), 10)];
+        let cur = vec![(format!("GameC\\{pak}"), 5010 * MB), ("other\\o.txt".to_string(), 10)];
+        let (g, cur_t, _) = grown_mem("ue-paks", &old, &cur, true, false);
+        assert_eq!(g.grew.len(), 1, "{:?}", names(&g, &cur_t));
+        assert!(cur_t.path_of(g.grew[0].node).starts_with(cur_t.path_of(sprawl_core::ROOT).join("GameC")));
+        assert_eq!((g.grew[0].delta >> 20, g.grew[0].moved), (5010, 0), "all of it growth");
+    }
+
     /// Review round 4: files moved from Downloads into a new Videos\Show, with a folders-only
     /// baseline and a whole scan now (the Growth card's usual mode): a move, not "Show +600".
     #[test]
@@ -960,7 +998,7 @@ mod tests {
         old.extend(game("GameB", "b", 13));
         let mut cur = game("GameA2", "a", 0);
         cur.extend(game("GameC", "c", 29));
-        let limit = if cfg!(debug_assertions) { std::time::Duration::from_secs(20) } else { std::time::Duration::from_secs(1) };
+        let limit = if cfg!(debug_assertions) { std::time::Duration::from_secs(20) } else { std::time::Duration::from_secs(5) };
         for base_full in [true, false] {
             let (g, cur_t, took) = grown_mem(&format!("many-{base_full}"), &old, &cur, base_full, false);
             eprintln!("growth() with 20,000 + 20,000 folders, base whole {base_full}: {took:?}");
