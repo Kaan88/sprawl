@@ -208,11 +208,34 @@ const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// needs the room: at the smallest window the full tray left it about 150 pixels).
 pub(crate) const TRAY_ROOM: f64 = 900.0;
 
-/// The most the open fold may take in a window `win_h` high (None: all it needs). The rest of
-/// the page takes about 520 at the smallest window; the fold gets what is left over that, and
-/// never less than one row of buttons and a line.
-pub(crate) fn tray_fold_max(win_h: f64) -> Option<f64> {
-    (win_h > 0.0 && win_h < TRAY_ROOM).then(|| (win_h - 520.0).clamp(72.0, 200.0))
+/// The selection tray's fold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Fold {
+    Closed,
+    /// A short window: two rows, no hint, nothing cut.
+    Compact,
+    /// Everything, the hint and the administrator line too.
+    Full,
+}
+
+/// How the tray is drawn: whether Restart as administrator sits on the top row, and the fold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TrayShape {
+    pub admin_on_top: bool,
+    pub fold: Fold,
+}
+
+/// `more`: the fold is open; `win_h`: the window's height; `admin_waiting`: items need a
+/// restart as administrator. That restart stays on the top row whenever the fold is closed
+/// or the window is short (review: opened at 1000x600 it fell below the cut).
+pub(crate) fn tray_shape(more: bool, win_h: f64, admin_waiting: bool) -> TrayShape {
+    let short = win_h > 0.0 && win_h < TRAY_ROOM;
+    let fold = match (more, short) {
+        (false, _) => Fold::Closed,
+        (true, true) => Fold::Compact,
+        (true, false) => Fold::Full,
+    };
+    TrayShape { admin_on_top: admin_waiting && fold != Fold::Full, fold }
 }
 
 #[derive(Default)]
@@ -1591,7 +1614,8 @@ impl State {
         // restart as administrator that items wait for stays on the row while it is folded.
         let more = self.tray_more();
         let none = picked.is_empty() && privacy == 0;
-        let admin_row = if admin_waiting && !more {
+        let shape = tray_shape(more, self.win_h, admin_waiting);
+        let admin_row = if shape.admin_on_top {
             r##"<Button x:Name="AdvAdmin" VerticalAlignment="Center" ToolTipService.ToolTip="Some items need administrator rights."><StackPanel Orientation="Horizontal" Spacing="6"><FontIcon Glyph="&#xE7EF;" FontSize="{$fs13}" Foreground="{$warn}"/><TextBlock Text="Restart as administrator"/></StackPanel></Button>"##
         } else { "" };
         let fold = format!(
@@ -1625,35 +1649,42 @@ impl State {
                 String::new()
             },
         );
-        if !more {
+        if shape.fold == Fold::Closed {
             x += "</StackPanel></Border>";
             return x;
         }
-        // opened in a short window, the fold scrolls in a box of its own, so the list keeps a
-        // few rows (review: at 1000x600 the open tray left the list about 30 pixels)
-        x += &match tray_fold_max(self.win_h) {
-            Some(h) => format!(r##"<ScrollViewer MaxHeight="{h:.0}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,12,0"><StackPanel Spacing="8">"##),
-            None => r##"<StackPanel Spacing="8">"##.to_string(),
-        };
-        x += &format!(
-            r##"<StackPanel Orientation="Horizontal" Spacing="6">{}<Button x:Name="AdvSelNone" Content="Untick all" VerticalAlignment="Center"/><Border Width="1" Height="22" Margin="4,0" Background="{{$edge}}" VerticalAlignment="Center"/><TextBlock Text="or tick enough for" FontSize="{{$fs12}}" VerticalAlignment="Center" Foreground="{{$text2}}"/><TextBox x:Name="AdvGoal" Width="64" PlaceholderText="{goal}"/><TextBlock Text="GB" FontSize="{{$fs12}}" VerticalAlignment="Center" Foreground="{{$text2}}"/><Button x:Name="AdvSelGoal" Content="Tick"/></StackPanel>
-{sizes}
-{}"##,
+        let ways = format!(
+            r##"<StackPanel Orientation="Horizontal" Spacing="6">{}<Button x:Name="AdvSelNone" Content="Untick all" VerticalAlignment="Center"/><Border Width="1" Height="22" Margin="4,0" Background="{{$edge}}" VerticalAlignment="Center"/><TextBlock Text="or tick enough for" FontSize="{{$fs12}}" VerticalAlignment="Center" Foreground="{{$text2}}"/><TextBox x:Name="AdvGoal" Width="64" PlaceholderText="{goal}"/><TextBlock Text="GB" FontSize="{{$fs12}}" VerticalAlignment="Center" Foreground="{{$text2}}"/><Button x:Name="AdvSelGoal" Content="Tick"/></StackPanel>"##,
             if none { "" } else { r##"<Button x:Name="AdvSelSafe" Content="Tick the safe ones" VerticalAlignment="Center"/>"## },
+        );
+        let export = r##"<Button x:Name="AdvExport" Padding="0" FontSize="{$fs12}" BorderThickness="0" Background="Transparent" Foreground="{$text3}" Content="Save as a script instead..."/>"##;
+        if shape.fold == Fold::Compact {
+            // a short window: the ways to tick, then the sizes and the script on one line;
+            // nothing in a box that cuts a line through (review), the hint left out
+            x += &ways;
+            x += &format!(
+                r##"<Grid ColumnSpacing="12"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><Border VerticalAlignment="Center">{sizes}</Border>{}<Border Grid.Column="2" VerticalAlignment="Center">{export}</Border></Grid>"##,
+                if self.advisor.cleaners_tab_on() { String::new() } else { r##"<Button x:Name="AdvGoalOptions" Grid.Column="1" Content="Compare options for this goal"/>"##.to_string() },
+            );
+            x += "</StackPanel></Border>";
+            return x;
+        }
+        x += &ways;
+        x += &format!(
+            "{sizes}{}",
             if self.advisor.cleanup.auto && !picked.is_empty() {
                 ui::note("The safe ones are ticked.", "Change the ticks, then review them: nothing goes before you confirm.")
             } else {
                 ui::note("Review what is ticked:", "nothing goes before you confirm. Sprawl removes it itself and shows what was freed.")
             },
         );
-        if admin_waiting {
+        if admin_waiting && !shape.admin_on_top {
             x += r##"<StackPanel Orientation="Horizontal" Spacing="8"><FontIcon Glyph="&#xE7EF;" FontSize="{$fs13}" Foreground="{$warn}"/><TextBlock Text="Some items need administrator rights." FontSize="{$fs12}" Foreground="{$text2}" VerticalAlignment="Center"/><Button x:Name="AdvAdmin" Content="Restart as administrator"/></StackPanel>"##;
         }
         if !self.advisor.cleaners_tab_on() {
             x += r##"<Button x:Name="AdvGoalOptions" Content="Compare options for this goal" HorizontalAlignment="Left"/>"##;
         }
-        x += r##"<Button x:Name="AdvExport" Padding="0" FontSize="{$fs12}" BorderThickness="0" Background="Transparent" Foreground="{$text3}" Content="Save as a script instead..."/>"##;
-        x += if tray_fold_max(self.win_h).is_some() { "</StackPanel></ScrollViewer>" } else { "</StackPanel>" };
+        x += export;
         x += "</StackPanel></Border>";
         x
     }
@@ -2258,18 +2289,29 @@ fn is_log_name(name: &str) -> bool {
         })
 }
 
+/// The " (n)" of a record's name (0 for the first of its second).
+fn log_number(name: &str) -> u32 {
+    name.strip_suffix(").txt").and_then(|s| s.rsplit_once(" (")).and_then(|(_, n)| n.parse().ok()).unwrap_or(0)
+}
+
 /// Keep the newest `keep` records in `dir` (their names sort by time) and remove the rest.
 fn prune_logs(dir: &std::path::Path, keep: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut logs: Vec<(String, std::path::PathBuf)> = rd
+    // oldest first by when each was written (a clock set wrong once can't keep a record for
+    // ever), then by its stamp and its number in that second ("(1)" after the plain one)
+    let mut logs: Vec<((Option<std::time::SystemTime>, String, u32), std::path::PathBuf)> = rd
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|e| e.file_name().to_str().filter(|n| is_log_name(n)).map(|n| (n.to_string(), e.path())))
+        .filter_map(|e| {
+            let name = e.file_name().to_str().filter(|n| is_log_name(n))?.to_string();
+            let written = e.metadata().ok().and_then(|m| m.modified().ok());
+            Some(((written, name[..19].to_string(), log_number(&name)), e.path()))
+        })
         .collect();
     if logs.len() <= keep {
         return;
     }
-    logs.sort();
+    logs.sort_by(|a, b| a.0.cmp(&b.0));
     for (_, p) in &logs[..logs.len() - keep] {
         let _ = std::fs::remove_file(p);
     }
@@ -2358,10 +2400,34 @@ mod admin_tests {
     /// list its rows; in a tall window it takes what it needs.
     #[test]
     fn the_open_tray_leaves_the_list_room() {
-        assert_eq!(tray_fold_max(600.0), Some(80.0));
-        assert_eq!(tray_fold_max(700.0), Some(180.0));
-        assert_eq!(tray_fold_max(1000.0), None);
-        assert_eq!(tray_fold_max(0.0), None, "not measured yet");
+        // review: opened at 1000x600 the restart fell below a box that cut its text
+        assert_eq!(tray_shape(true, 600.0, true), TrayShape { admin_on_top: true, fold: Fold::Compact });
+        assert_eq!(tray_shape(false, 600.0, true), TrayShape { admin_on_top: true, fold: Fold::Closed });
+        assert_eq!(tray_shape(true, 1000.0, true), TrayShape { admin_on_top: false, fold: Fold::Full });
+        assert_eq!(tray_shape(true, 600.0, false).admin_on_top, false);
+        assert_eq!(tray_shape(true, 0.0, false).fold, Fold::Full, "not measured yet");
+    }
+
+    /// Review nit: records are pruned by when they were written, and "(1)" is newer than the
+    /// plain one of the same second; a record stamped in the future can still go.
+    #[test]
+    fn logs_are_pruned_by_real_time() {
+        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str, secs: u64| {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+        };
+        at("2099-01-01 00.00.00.txt", 1_000);
+        at("2026-12-02 11.00.00 (1).txt", 2_000);
+        at("2026-12-02 11.00.00.txt", 2_000);
+        prune_logs(&dir, 2);
+        assert!(!dir.join("2099-01-01 00.00.00.txt").exists(), "written first, whatever its stamp");
+        prune_logs(&dir, 1);
+        assert!(dir.join("2026-12-02 11.00.00 (1).txt").exists(), "the later of the same second stays");
+        assert!(!dir.join("2026-12-02 11.00.00.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Fable on R11: each run has a log of its own (opened at that run, not at the oldest), and

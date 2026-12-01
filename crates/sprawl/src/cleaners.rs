@@ -200,6 +200,19 @@ impl ClState {
     pub(crate) fn want_details(&mut self) {
         self.ai_narrow = false;
     }
+
+    /// A part picked (its row clicked): the details pane shows it, or a second click on the
+    /// same part closes it. Picking one wants the details, so a narrow window shows them in
+    /// the AI column's place (review: the pick showed nowhere).
+    pub(crate) fn pick(&mut self, key: &str) {
+        self.preview = None;
+        if self.sel.as_deref() == Some(key) {
+            self.sel = None;
+        } else {
+            self.sel = Some(key.to_string());
+            self.want_details();
+        }
+    }
 }
 
 /// The Cleaners tab's status: one line of counts, and the Details sheet's rows with the
@@ -847,9 +860,7 @@ impl State {
             }
             "AdvClP" => {
                 let Some(p) = rows.iter().flat_map(|c| c.parts.iter()).nth(i) else { return };
-                let k = p.key.clone();
-                self.advisor.cl.preview = None;
-                self.advisor.cl.sel = if self.advisor.cl.sel.as_deref() == Some(k.as_str()) { None } else { Some(k) };
+                self.advisor.cl.pick(&p.key);
             }
             "AdvClT" => {
                 let Some(p) = rows.iter().flat_map(|c| c.parts.iter()).nth(i) else { return };
@@ -960,6 +971,10 @@ impl State {
                 } else {
                     let nodes: Vec<usize> = p.findings.iter().filter_map(|&k| r.nodes.get(k).copied().flatten()).collect();
                     self.advisor.cl.show = Some(p.key.clone());
+                    // its files show in the details pane, about this part
+                    if self.advisor.cl.sel.as_deref() != Some(p.key.as_str()) {
+                        self.advisor.cl.pick(&p.key);
+                    }
                     self.advisor.cl.want_details();
                     // the map lights the part only when it shows the tree the report's node
                     // numbers are of: not the tab's own read, nor a filtered view (those numbers
@@ -2159,8 +2174,13 @@ mod own_failed_tests {
     fn a_pick_brings_the_details_back_in_a_narrow_window() {
         let mut c = ClState { ai_narrow: true, ..Default::default() };
         assert_eq!(cl_columns(true, true, c.ai_narrow), (false, true));
-        c.want_details();
+        // the row's click (AdvClP): the part is picked and the details come back
+        c.pick("firefox.cache");
+        assert_eq!(c.sel.as_deref(), Some("firefox.cache"));
         assert_eq!(cl_columns(true, true, c.ai_narrow), (true, false));
+        // a second click closes it again
+        c.pick("firefox.cache");
+        assert_eq!(c.sel, None);
         // wide, nothing changes: both stay
         assert_eq!(cl_columns(false, true, c.ai_narrow), (true, true));
     }
