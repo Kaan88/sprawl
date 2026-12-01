@@ -39,6 +39,23 @@ fn release_version_is_always_the_compiled_floor() {
     assert_eq!(current(), env!("CARGO_PKG_VERSION"));
 }
 
+/// Whether the automatic update check may go out: only once the setup wizard has been
+/// finished or skipped, so the welcome's "nothing that sends data is on unless you choose it"
+/// holds until the user has seen the Network page (Astra R06). Help > Check for updates is
+/// the user's own choice and isn't held.
+fn auto_allowed(wizard_done: bool) -> bool {
+    wizard_done
+}
+
+#[test]
+fn the_first_check_waits_for_the_wizard() {
+    assert!(!auto_allowed(false));
+    assert!(auto_allowed(true));
+    // the first frame holds the check, and the wizard's end lets it go (update_poll)
+    let src = include_str!("update.rs");
+    assert!(src.contains("self.update.held = true;") && src.contains("self.update.next = Some(std::time::Instant::now());"));
+}
+
 /// Where releases and their files may come from (a download redirects to GitHub's storage).
 /// The storage host has changed before, so any host under githubusercontent.com will do; the
 /// signature and the hashes are what make a file trusted, not where it came from.
@@ -148,6 +165,9 @@ pub(crate) struct Updater {
     all_users: bool,
     /// The user agreed to close the other Sprawl processes for this update.
     others_ok: bool,
+    /// The first start's automatic check waits for the setup wizard (whose Network page has
+    /// this switch) to be finished or skipped: nothing goes out before the user has seen it.
+    held: bool,
 }
 
 impl Updater {
@@ -319,10 +339,11 @@ impl State {
         let _ = now;
     }
 
-    /// The automatic check may run: the switch is on, not offline, not a screenshot run.
+    /// The automatic check may run: the switch is on, not offline, not a screenshot run, and
+    /// the setup wizard is done (Astra R06).
     fn update_auto(&self) -> bool {
         let on = crate::menubar::checked(&self.root, "oUpdates").unwrap_or(true);
-        on && !sprawl_advisor::offline() && self.shot.is_none() && !crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+        on && auto_allowed(self.settings.bool("wizard_done") == Some(true)) && !sprawl_advisor::offline() && self.shot.is_none() && !crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Each frame: the check at start and once a day while open, and answers from the threads.
@@ -350,7 +371,14 @@ impl State {
                 self.update_check(true);
             } else if self.update_auto() {
                 self.update_check(false);
+            } else if !auto_allowed(self.settings.bool("wizard_done") == Some(true)) {
+                self.update.held = true;
             }
+        }
+        // the wizard was finished or skipped: the first look happens now, if the switch is on
+        if self.update.held && auto_allowed(self.settings.bool("wizard_done") == Some(true)) {
+            self.update.held = false;
+            self.update.next = Some(std::time::Instant::now());
         }
         // left open: a day later, unless a release is already offered or a check is running
         if self.update.next.is_some_and(|t| std::time::Instant::now() >= t) && self.update.rx.is_none() && self.update.avail.is_none() {

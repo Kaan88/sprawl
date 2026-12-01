@@ -11,6 +11,9 @@ in-app updater shows.
 - Growth: what grew, the Advisor's Growth card, the growth alert and the text given to the AI use each folder's real earlier size. A folder that lost a subfolder no longer shows as grown by what was added elsewhere in it, and a folder moved or renamed inside the scan isn't reported, or alerted, as new growth.
 - History: when a scan can't be saved to History, the status line says so. Snapshots that can't be read are counted in the History panel instead of disappearing from the slider without a word.
 - Settings: History's snapshot count includes snapshots that are in use at that moment, so it no longer shows 0 while Clear would find some.
+- Search: the dupe: choice is called "Same name", and the line under the box says the names match but contents aren't compared.
+- Settings: "Reset this section" resets only the settings on screen, not the other sections of the same page. The line at the top says changes apply when you press Save; the few buttons that act at once (Keep list Add and Remove, clearing the AI log, clearing recent searches) say so.
+- Setup: the first automatic update check waits until the setup wizard is finished or skipped, so nothing goes online before you have seen the Network page. The welcome says that recent searches are kept on this PC.
 
 ## 1.0.12 — 2026-11-29
 

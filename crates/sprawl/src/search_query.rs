@@ -108,7 +108,7 @@ impl Chip {
                 ("Compressed files and folders".into(), t("compressed:")),
                 ("Folders holding a match (child:)".into(), Pick::Prompt("child:")),
                 ("Folders with over 10,000 files inside".into(), t("childfilecount:>10000")),
-                ("Files or folders with a copy (dupe:)".into(), t("dupe:")),
+                ("Same name (dupe:)".into(), t("dupe:")),
                 ("Files the same size (sizedupe:)".into(), t("sizedupe:")),
                 ("Hidden and system".into(), t("attrib:hs")),
                 ("Paths over 260 characters".into(), t("len:>260")),
@@ -234,7 +234,7 @@ pub(crate) fn lit(text: &str) -> [Option<String>; 6] {
             WordKey::ChildFiles => add(format!("child files {}", w.value)),
             WordKey::Attrib => add(format!("attrib {}", w.value)),
             WordKey::Len => add(format!("path length {}", w.value)),
-            WordKey::Dupe => add("duplicates".into()),
+            WordKey::Dupe => add("same name".into()),
             WordKey::SizeDupe => add("same size".into()),
             _ => {
                 if w.exact {

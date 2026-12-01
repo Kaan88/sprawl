@@ -303,7 +303,11 @@ impl State {
         if let Some(e) = &self.search.reads.error {
             errors.push(e.clone());
         }
-        let hint = if errors.is_empty() {
+        // dupe: is a name match, and Delete sits beside the list it makes (Astra R07)
+        let names_only = Query::words(&self.search.reads.plain).iter().any(|w| w.key == sprawl_core::query::WordKey::Dupe && !w.not);
+        let hint = if errors.is_empty() && names_only {
+            "Same name: the names match (any case); contents are not compared, so these may not be copies.".to_string()
+        } else if errors.is_empty() {
             TIP.to_string()
         } else {
             let n = errors.len();

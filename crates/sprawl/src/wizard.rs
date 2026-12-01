@@ -387,8 +387,9 @@ fn map_animation_choice(saved: Option<bool>) -> usize {
     match saved { None => 0, Some(true) => 1, Some(false) => 2 }
 }
 
-fn reset_draft(draft: &mut HashMap<&'static str, String>, sec: Option<Sec>, elevated: bool) {
-    for p in PREFS.iter().filter(|p| sec.is_none_or(|s| s == p.sec) && (elevated || !crate::admin::is_switch(p.key))) {
+/// Stage the defaults: of the rows in `keys` (the group on screen), or of every setting.
+fn reset_draft(draft: &mut HashMap<&'static str, String>, keys: Option<&[&'static str]>, elevated: bool) {
+    for p in PREFS.iter().filter(|p| keys.is_none_or(|k| k.contains(&p.key)) && (elevated || !crate::admin::is_switch(p.key))) {
         if let Some(v) = p.default_value() {
             draft.insert(p.key, v);
         } else if matches!(p.key, "searchDrivesOn" | "searchColumns") {
@@ -903,7 +904,7 @@ impl State {
         self.wizard_fit();
         if settings {
             text(&self.root, "WizStep", "Settings");
-            text(&self.root, "WizDots", "Changes apply when you press Save; the buttons in a section act at once.");
+            text(&self.root, "WizDots", "Changes apply when you press Save.");
             text(&self.root, "WizNextText", "Save");
             shown(self, "WizBack", false);
             text(&self.root, "WizSkipText", "Cancel");
@@ -980,7 +981,7 @@ impl State {
             x += &help(crate::alert::task_status(wanted));
         }
         if !self.wizard_all && self.wizard_page == 0 {
-            x += r##"<TextBlock TextWrapping="Wrap" FontSize="{$fs13}" Foreground="{$text1}" Margin="0,4,0,6" Text="A few choices before you start, all optional: nothing that sends or keeps data is on unless you choose it, and each one is in Settings (Ctrl+Shift+S) too."/>"##;
+            x += r##"<TextBlock TextWrapping="Wrap" FontSize="{$fs13}" Foreground="{$text1}" Margin="0,4,0,6" Text="A few choices before you start, all optional: nothing that sends data is on unless you choose it, and each one is in Settings (Ctrl+Shift+S) too. Recent searches are kept on this PC; Scanning and search turns that off."/>"##;
             for (t, g, s, _) in WIZARD.iter().skip(1) {
                 x += &bullet(g, t, s);
             }
@@ -1140,6 +1141,7 @@ impl State {
                     b("PfB_logClear", "Clear")
                 );
                 x += &format!(r##"<StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">{}</StackPanel>"##, b("PfB_aiForget", "Forget what the AI said"));
+                x += &help("Clear and Forget take effect at once, without Save.");
             }
             "searchDrivesOn" => {
                 x += &help(p.help);
@@ -1199,11 +1201,13 @@ impl State {
                     r##"<Grid ColumnSpacing="8" Margin="0,4,0,0" MaxWidth="560" HorizontalAlignment="Left"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBox x:Name="PfKeepPath" PlaceholderText="A folder or file to keep, like D:\Photos"/><Button x:Name="PfB_keepAdd" Grid.Column="1" Content="Add"/></Grid>"##
                 );
                 buttons.push("PfB_keepAdd".into());
+                // a Keep protects at once: staging it behind Save could let a clean-up take it
+                x += &help("Add and Remove take effect at once, without Save.");
                 x += &page_controls("Keep", kept.len(), range, pages, buttons);
             }
             "recentSearches" => {
                 x += &help(p.help);
-                x += &b("PfB_recentClear", "Clear recent searches");
+                x += &b("PfB_recentClear", "Clear recent searches now");
             }
             "searchColumns" => {
                 x += &help(p.help);
@@ -1352,7 +1356,10 @@ impl State {
             "PfB_reset" | "PfB_resetAll" => {
                 let sec = Sec::ALL[self.prefs.sec.min(Sec::ALL.len() - 1)];
                 let elevated = sprawl_core::is_elevated();
-                reset_draft(&mut self.prefs.draft, (name != "PfB_resetAll").then_some(sec), elevated);
+                // "Reset this section": only the group on screen (Astra R04); the other groups
+                // of the category keep what they have
+                let shown = self.prefs.shown.clone();
+                reset_draft(&mut self.prefs.draft, (name != "PfB_resetAll").then_some(shown.as_slice()), elevated);
                 if name == "PfB_resetAll" {
                     self.theme_reset();
                 }
@@ -1363,7 +1370,7 @@ impl State {
                     self.prefs.ai_edited = true;
                     self.wizard_provider();
                 }
-                let admin = if !elevated && (name == "PfB_resetAll" || sec == Sec::Scanning) {
+                let admin = if !elevated && (name == "PfB_resetAll" || shown.iter().any(|k| crate::admin::is_switch(k))) {
                     " Administrator permissions are unchanged unless Sprawl runs as administrator."
                 } else { "" };
                 self.prefs.note = Some(format!("Defaults are staged. Save applies them; Cancel keeps your preferences.{admin}"));
@@ -2069,6 +2076,25 @@ mod card_tests {
             assert_eq!(d["adminUserTools"], if elevated { "0" } else { "1" });
             assert_eq!(d["neverTouch"], "C:\\Fixture", "Reset does not clear protected folders");
         }
+    }
+
+    /// Astra R04: "Reset this section" resets the group on screen, not the whole category.
+    #[test]
+    fn reset_this_section_is_the_group_on_screen() {
+        use super::{reset_draft, Sec, PREFS};
+        let mut checked = 0;
+        for sec in Sec::ALL {
+            let groups = sec.groups();
+            if groups.len() < 2 { continue; }
+            let with_default = |keys: &[&'static str]| keys.iter().copied().find(|k| PREFS.iter().any(|p| p.key == *k && p.default_value().is_some() && !crate::admin::is_switch(k)));
+            let (Some(a), Some(b)) = (with_default(groups[0].1), groups[1..].iter().find_map(|g| with_default(g.1))) else { continue };
+            let mut d: std::collections::HashMap<&'static str, String> = [(a, "changed".to_string()), (b, "changed".to_string())].into_iter().collect();
+            reset_draft(&mut d, Some(groups[0].1), true);
+            assert_ne!(d[a], "changed", "{a}: in the group on screen");
+            assert_eq!(d[b], "changed", "{b}: another group of {}", sec.title());
+            checked += 1;
+        }
+        assert!(checked > 0);
     }
 
     #[test]
