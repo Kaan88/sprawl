@@ -764,6 +764,8 @@ impl State {
     pub(crate) fn filter_changed(&mut self, text: String) {
         self.filter_text = text;
         self.filter_pending = Some(Instant::now());
+        // Search's Filter chip says it (the box is hidden there)
+        self.search_filter_chip();
     }
 
     /// Filter the whole tree by the filter box, on a worker; [`State::filter_poll`] shows it.

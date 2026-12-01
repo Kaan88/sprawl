@@ -15,6 +15,20 @@ use crate::ui;
 /// The hint line when nothing is wrong.
 const TIP: &str = "Enter goes to the results: Enter there opens, Ctrl+Enter shows it in the tree, Esc comes back here.   ? lists everything the box understands.";
 
+/// The Filter chip's words, from the Filter box (`typed`): what it holds is applied, or is a
+/// moment from being applied; a cleared box means the filtered view is about to go.
+fn filter_chip(typed: &str) -> Option<String> {
+    let f = typed.trim();
+    (!f.is_empty()).then(|| format!("Filter: {f}   \u{2715}"))
+}
+
+#[test]
+fn the_filter_chip_follows_the_filter_box() {
+    assert_eq!(filter_chip("*.log").as_deref(), Some("Filter: *.log   \u{2715}"));
+    assert_eq!(filter_chip(""), None, "cleared: the view is about to go");
+    assert_eq!(filter_chip("  "), None);
+}
+
 /// The help list as XAML: each example a button named `{prefix}{line}_{example}`.
 fn help_xaml(prefix: &str, intro: (&str, &str)) -> String {
     let mut x = format!(r##"<StackPanel {} Spacing="6">"##, ui::NS);
@@ -87,6 +101,12 @@ impl State {
                 off = crate::look::pick(crate::look::Pick::Chip, false),
             );
         }
+        // the scan's Filter box, which narrows what Search looks in: shown lit while a filter is
+        // on, and a click takes it off (the box itself is hidden on this tab; Astra R08)
+        x += &format!(
+            r##"<Button x:Name="ChipFilter" {on} Visibility="Collapsed" ToolTipService.ToolTip="The Filter box narrows the scan Search looks in. Click to take the filter off."><TextBlock x:Name="ChipFilterText" MaxWidth="280" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/></Button>"##,
+            on = crate::look::pick(crate::look::Pick::Chip, true),
+        );
         x += "</StackPanel>";
         let Ok(content) = load::<UIElement>(&x) else { return };
         let _ = host.SetChild(&content);
@@ -114,7 +134,27 @@ impl State {
                 }
             }
         }
+        if let Ok(b) = find::<ButtonBase>(&fe, "ChipFilter") {
+            if let Ok(t) = b.Click(|_, _| {
+                with(|s| s.set_filter(""));
+            }) {
+                keep(t);
+            }
+        }
         self.search.chips = Some(fe);
+        self.search_filter_chip();
+    }
+
+    /// The Filter chip: the pattern in the Filter box (applied or being applied), or hidden.
+    pub(crate) fn search_filter_chip(&self) {
+        let Some(fe) = &self.search.chips else { return };
+        let on = filter_chip(&self.filter_text);
+        if let Some(label) = &on {
+            text(fe, "ChipFilterText", label);
+        }
+        if let Ok(e) = find::<UIElement>(fe, "ChipFilter") {
+            let _ = e.SetVisibility(if on.is_some() { Visibility::Visible } else { Visibility::Collapsed });
+        }
     }
 
     /// A chip was clicked: lit, its words come out of the box; otherwise (or on its arrow) its
@@ -169,6 +209,7 @@ impl State {
                 crate::look::paint(fe, &name, crate::look::Pick::Chip, lit[k].is_some());
             }
         }
+        self.search_filter_chip();
     }
 
     /// An example from the help: added to what is typed.

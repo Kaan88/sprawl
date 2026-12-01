@@ -723,7 +723,7 @@ impl State {
                 s += &format!("\n{}", self.search.reads.notes.join("\n"));
             }
             if self.full_tree.is_some() {
-                s += &format!("\nThe scan is filtered by \u{201c}{}\u{201d}: only what matches it is searched. Empty the Filter box on the Tree tab to search everything.", self.filter);
+                s += &format!("\nThe scan is filtered by \u{201c}{}\u{201d}: only what matches it is searched. The Filter chip under the box takes it off, to search everything.", self.filter);
             }
             s
         } else {
