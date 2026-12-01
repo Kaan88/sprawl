@@ -143,6 +143,13 @@ pub(crate) fn ext_mode_for(width: f64) -> u8 {
     }
 }
 
+/// The File Types sort in mode `mode`: as it is, or by Size, biggest first, when its column is
+/// left out.
+pub(crate) fn ext_sort_for(mode: u8, sort: (usize, bool)) -> (usize, bool) {
+    let cols = ext_cols_of(mode);
+    if cols.get(sort.0).is_some_and(|c| c.width != 0.0) { sort } else { (4, true) }
+}
+
 /// The File Types columns of a mode of [`ext_mode_for`].
 pub(crate) fn ext_cols_of(mode: u8) -> &'static [Col] {
     match mode {
@@ -656,6 +663,13 @@ impl State {
             let mode = ext_mode_for(sv.ViewportWidth().unwrap_or(0.0));
             if mode != self.tables.ext_mode {
                 self.tables.ext_mode = mode;
+                // a sort on a column left out goes to Size (review: the list stayed sorted by a
+                // column no longer on screen)
+                let sort = ext_sort_for(mode, self.tables.ext_sort);
+                if sort != self.tables.ext_sort {
+                    self.tables.ext_sort = sort;
+                    self.sort_exts();
+                }
                 self.refresh_exts();
                 return;
             }
@@ -1985,6 +1999,12 @@ mod tests {
             assert_eq!(cols.len(), EXTS.len(), "same columns, so sorting by index holds");
         }
         assert_eq!(ext_mode_for(0.0), 0, "not measured yet");
+        // review: sorted by Allocated, then Allocated is left out: by Size
+        assert_eq!(EXTS[4].title, "Size");
+        assert_eq!(ext_sort_for(1, (5, true)), (4, true));
+        assert_eq!(ext_sort_for(2, (2, false)), (4, true), "File Type left out too");
+        assert_eq!(ext_sort_for(1, (6, false)), (6, false), "Files stays");
+        assert_eq!(ext_sort_for(0, (5, false)), (5, false));
         assert_eq!(ext_mode_for(408.0), 2, "1280 wide");
         assert_eq!(ext_mode_for(480.0), 1);
         assert_eq!(ext_cols_of(1)[5].width, 0.0, "Allocated goes first");

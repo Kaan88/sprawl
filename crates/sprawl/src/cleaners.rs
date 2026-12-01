@@ -173,6 +173,20 @@ pub(crate) fn cl_narrow(win_w: f64) -> bool {
     win_w > 0.0 && win_w < CL_AI_ROOM
 }
 
+/// The Cleaners tab's right-hand columns: (the details, the AI). Wide: both, the AI as the
+/// user keeps it. Narrow: one of them, the AI only while opened there (`ai_narrow`).
+pub(crate) fn cl_columns(narrow: bool, kept_open: bool, ai_narrow: bool) -> (bool, bool) {
+    if narrow { (!ai_narrow, ai_narrow) } else { (true, kept_open) }
+}
+
+impl ClState {
+    /// The details are wanted (a part picked, Preview pressed): in a narrow window they come
+    /// back in the AI column's place, or what was picked would show nowhere.
+    pub(crate) fn want_details(&mut self) {
+        self.ai_narrow = false;
+    }
+}
+
 /// The Cleaners tab's status: one line of counts, and the Details sheet's rows with the
 /// folders and reasons in full (proposal 4).
 fn status_parts(when: &str, roots: usize, scanning: bool, unread: &[(std::path::PathBuf, String)], out: &[std::path::PathBuf], drive: &str) -> (String, Vec<(&'static str, String)>) {
@@ -931,6 +945,7 @@ impl State {
                 } else {
                     let nodes: Vec<usize> = p.findings.iter().filter_map(|&k| r.nodes.get(k).copied().flatten()).collect();
                     self.advisor.cl.show = Some(p.key.clone());
+                    self.advisor.cl.want_details();
                     self.advisor.cl.lens = self.tree.as_ref().map(|t| {
                         let mut v = vec![0u8; t.nodes.len()];
                         let mut stack = nodes;
@@ -1297,8 +1312,7 @@ impl State {
         // never pushes the list or the details away. In a narrow window the AI's column is
         // folded; opened there, it takes the details' place (Astra R09)
         let narrow = self.cl_narrow();
-        let ai = self.cl_ai_shown();
-        let side = !(narrow && ai);
+        let (side, ai) = cl_columns(narrow, self.cl_ai_open(), self.advisor.cl.ai_narrow);
         let ai_col = if side { 2 } else { 1 };
         x += &format!(
             r##"<Grid Grid.Row="1" ColumnSpacing="16"><Grid.ColumnDefinitions><ColumnDefinition Width="*" MinWidth="360"/>{}<ColumnDefinition Width="{}"/></Grid.ColumnDefinitions>"##,
@@ -1334,12 +1348,6 @@ impl State {
     /// The window is too narrow for the list, the details and the AI side by side.
     pub(crate) fn cl_narrow(&self) -> bool {
         cl_narrow(self.win_w)
-    }
-
-    /// The AI's column is on screen: the kept choice in a wide window; in a narrow one only
-    /// when opened there (it then stands in for the details), and the kept choice is left alone.
-    pub(crate) fn cl_ai_shown(&self) -> bool {
-        if self.cl_narrow() { self.advisor.cl.ai_narrow } else { self.cl_ai_open() }
     }
 
     /// The line under the Cleaners tab's total, and what its Details sheet holds (label, text).
@@ -1769,6 +1777,7 @@ impl State {
             let _ = tx.send(items);
         });
         self.advisor.cl.preview = Some(PreviewRun::Counting(rx));
+        self.advisor.cl.want_details();
     }
 
     /// The preview, when counted: its numbers are the review's too.
@@ -2117,5 +2126,19 @@ mod own_failed_tests {
     fn the_ai_column_folds_in_a_narrow_window() {
         assert!(cl_narrow(1000.0) && cl_narrow(1150.0));
         assert!(!cl_narrow(1280.0) && !cl_narrow(0.0), "0: not measured yet");
+        assert_eq!(cl_columns(false, true, false), (true, true));
+        assert_eq!(cl_columns(true, true, false), (true, false), "narrow: folded, whatever is kept");
+    }
+
+    /// Review: narrow, with the AI's column opened, picking a part or Preview brings the
+    /// details back (they had nowhere to show).
+    #[test]
+    fn a_pick_brings_the_details_back_in_a_narrow_window() {
+        let mut c = ClState { ai_narrow: true, ..Default::default() };
+        assert_eq!(cl_columns(true, true, c.ai_narrow), (false, true));
+        c.want_details();
+        assert_eq!(cl_columns(true, true, c.ai_narrow), (true, false));
+        // wide, nothing changes: both stay
+        assert_eq!(cl_columns(false, true, c.ai_narrow), (true, true));
     }
 }

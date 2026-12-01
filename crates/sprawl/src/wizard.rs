@@ -1051,7 +1051,7 @@ impl State {
             x += &help(crate::alert::task_status(wanted));
         }
         if !self.wizard_all && self.wizard_page == 0 {
-            x += r##"<TextBlock TextWrapping="Wrap" FontSize="{$fs13}" Foreground="{$text1}" Margin="0,4,0,6" Text="A few choices before you start, all optional: nothing that sends data is on unless you choose it, and each one is in Settings (Ctrl+Shift+S) too. Recent searches are kept on this PC; Scanning and search turns that off."/>"##;
+            x += r##"<TextBlock TextWrapping="Wrap" FontSize="{$fs13}" Foreground="{$text1}" Margin="0,4,0,6" Text="A few choices before you start, all optional, and each one is in Settings (Ctrl+Shift+S) too. Once setup is finished or skipped, Sprawl looks on GitHub for a newer version (Network turns that off); nothing else that sends data is on unless you choose it. Recent searches are kept on this PC; Scanning and search turns that off."/>"##;
             for (t, g, s, _) in WIZARD.iter().skip(1) {
                 x += &bullet(g, t, s);
             }

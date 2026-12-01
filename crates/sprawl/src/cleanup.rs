@@ -208,6 +208,13 @@ const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// needs the room: at the smallest window the full tray left it about 150 pixels).
 pub(crate) const TRAY_ROOM: f64 = 900.0;
 
+/// The most the open fold may take in a window `win_h` high (None: all it needs). The rest of
+/// the page takes about 520 at the smallest window; the fold gets what is left over that, and
+/// never less than one row of buttons and a line.
+pub(crate) fn tray_fold_max(win_h: f64) -> Option<f64> {
+    (win_h > 0.0 && win_h < TRAY_ROOM).then(|| (win_h - 520.0).clamp(72.0, 200.0))
+}
+
 #[derive(Default)]
 pub(crate) struct Done {
     /// What the run's log says, and the file it was saved to (or why it couldn't be).
@@ -1622,6 +1629,12 @@ impl State {
             x += "</StackPanel></Border>";
             return x;
         }
+        // opened in a short window, the fold scrolls in a box of its own, so the list keeps a
+        // few rows (review: at 1000x600 the open tray left the list about 30 pixels)
+        x += &match tray_fold_max(self.win_h) {
+            Some(h) => format!(r##"<ScrollViewer MaxHeight="{h:.0}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,12,0"><StackPanel Spacing="8">"##),
+            None => r##"<StackPanel Spacing="8">"##.to_string(),
+        };
         x += &format!(
             r##"<StackPanel Orientation="Horizontal" Spacing="6">{}<Button x:Name="AdvSelNone" Content="Untick all" VerticalAlignment="Center"/><Border Width="1" Height="22" Margin="4,0" Background="{{$edge}}" VerticalAlignment="Center"/><TextBlock Text="or tick enough for" FontSize="{{$fs12}}" VerticalAlignment="Center" Foreground="{{$text2}}"/><TextBox x:Name="AdvGoal" Width="64" PlaceholderText="{goal}"/><TextBlock Text="GB" FontSize="{{$fs12}}" VerticalAlignment="Center" Foreground="{{$text2}}"/><Button x:Name="AdvSelGoal" Content="Tick"/></StackPanel>
 {sizes}
@@ -1640,6 +1653,7 @@ impl State {
             x += r##"<Button x:Name="AdvGoalOptions" Content="Compare options for this goal" HorizontalAlignment="Left"/>"##;
         }
         x += r##"<Button x:Name="AdvExport" Padding="0" FontSize="{$fs12}" BorderThickness="0" Background="Transparent" Foreground="{$text3}" Content="Save as a script instead..."/>"##;
+        x += if tray_fold_max(self.win_h).is_some() { "</StackPanel></ScrollViewer>" } else { "</StackPanel>" };
         x += "</StackPanel></Border>";
         x
     }
@@ -2196,14 +2210,27 @@ fn log_name(parts: Option<[u16; 6]>, n: u32) -> String {
 
 /// Write `text` to a new file in `dir`, never over another run's: the file it wrote.
 fn log_write(dir: &std::path::Path, parts: Option<[u16; 6]>, text: &str) -> std::io::Result<std::path::PathBuf> {
-    use std::io::Write;
+    log_write_with(dir, parts, text, &|f, bytes| {
+        use std::io::Write;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })
+}
+
+/// [`log_write`] with the writing given: a file that couldn't be written whole is removed, so
+/// no half record stands for the run (and the result card offers the text instead).
+fn log_write_with(dir: &std::path::Path, parts: Option<[u16; 6]>, text: &str, write: &dyn Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> std::io::Result<std::path::PathBuf> {
     std::fs::create_dir_all(dir)?;
     for n in 0..100 {
         let p = dir.join(log_name(parts, n));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
             Ok(mut f) => {
-                f.write_all(text.as_bytes())?;
-                f.sync_all()?;
+                if let Err(e) = write(&mut f, text.as_bytes()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&p);
+                    return Err(e);
+                }
+                prune_logs(dir, LOGS_KEPT);
                 return Ok(p);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -2211,6 +2238,41 @@ fn log_write(dir: &std::path::Path, parts: Option<[u16; 6]>, text: &str) -> std:
         }
     }
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many logs with the same time"))
+}
+
+/// How many clean-up records are kept: the newest.
+const LOGS_KEPT: usize = 50;
+
+/// Whether `name` is one of the records [`log_name`] makes ("2026-12-01 09.05.07.txt", or
+/// with " (n)" before ".txt"). Nothing else in the folder is ever removed.
+fn is_log_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".txt") else { return false };
+    let stamp = stem.split(" (").next().unwrap_or("");
+    let b = stamp.as_bytes();
+    b.len() == 19
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            10 => *c == b' ',
+            13 | 16 => *c == b'.',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+/// Keep the newest `keep` records in `dir` (their names sort by time) and remove the rest.
+fn prune_logs(dir: &std::path::Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut logs: Vec<(String, std::path::PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().to_str().filter(|n| is_log_name(n)).map(|n| (n.to_string(), e.path())))
+        .collect();
+    if logs.len() <= keep {
+        return;
+    }
+    logs.sort();
+    for (_, p) in &logs[..logs.len() - keep] {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 /// Record a clean-up in a file of its own (time, each item's path, what it freed and what
@@ -2292,6 +2354,16 @@ mod admin_tests {
     use super::*;
     use sprawl_advisor::finding::Source;
 
+    /// Review: opened at the smallest window, the fold scrolls in a capped box and leaves the
+    /// list its rows; in a tall window it takes what it needs.
+    #[test]
+    fn the_open_tray_leaves_the_list_room() {
+        assert_eq!(tray_fold_max(600.0), Some(80.0));
+        assert_eq!(tray_fold_max(700.0), Some(180.0));
+        assert_eq!(tray_fold_max(1000.0), None);
+        assert_eq!(tray_fold_max(0.0), None, "not measured yet");
+    }
+
     /// Fable on R11: each run has a log of its own (opened at that run, not at the oldest), and
     /// two runs in the same second never write into one file.
     #[test]
@@ -2306,6 +2378,24 @@ mod admin_tests {
         assert_eq!(b.file_name().unwrap(), "2026-12-01 09.05.07 (1).txt");
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "first run\r\n");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "second run\r\n");
+        // review: a record that can't be written whole is removed, not left half written
+        let failing = log_write_with(&dir, Some([2026, 12, 1, 9, 6, 0]), "x", &|f, _| {
+            use std::io::Write;
+            f.write_all(b"half")?;
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(failing.is_err());
+        assert!(!dir.join("2026-12-01 09.06.00.txt").exists(), "no half record");
+        // only the newest are kept, and nothing else in the folder is touched
+        std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
+        for s in 0..5u16 {
+            log_write(&dir, Some([2026, 12, 2, 10, 0, s]), "run").unwrap();
+        }
+        prune_logs(&dir, 3);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["2026-12-02 10.00.02.txt", "2026-12-02 10.00.03.txt", "2026-12-02 10.00.04.txt", "notes.txt"]);
+        assert!(is_log_name("2026-12-01 09.05.07 (1).txt") && !is_log_name("cleanup-log.txt"));
         // a folder that can't be made is an error to say, not silence
         let blocked = dir.join("a file");
         std::fs::write(&blocked, b"x").unwrap();

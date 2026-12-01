@@ -85,6 +85,27 @@ fn drive_label(path: &std::path::Path) -> String {
 }
 
 #[cfg(test)]
+mod scan_again_tests {
+    use super::scan_again_shown;
+    use sprawl_core::{Node, ScanMethod, Tree};
+
+    fn tree(name: &str, method: ScanMethod) -> Tree {
+        Tree { volumes: Vec::new(), root_path: r"C:\Data".into(), nodes: vec![Node { name: name.into(), is_dir: true, ..Default::default() }], errors: 0, method }
+    }
+
+    /// Review: Scan again hides while a scan runs and comes back when it ends.
+    #[test]
+    fn scan_again_follows_the_scan() {
+        let t = tree("Data", ScanMethod::Walk);
+        assert!(scan_again_shown(false, Some(&t)));
+        assert!(!scan_again_shown(true, Some(&t)), "a scan running");
+        assert!(!scan_again_shown(false, None));
+        assert!(!scan_again_shown(false, Some(&tree("Data", ScanMethod::Csv))));
+        assert!(!scan_again_shown(false, Some(&tree(sprawl_core::MULTIPLE, ScanMethod::Walk))));
+    }
+}
+
+#[cfg(test)]
 mod scan_result_tests {
     use super::{drive_label, scan_result};
 
@@ -248,6 +269,12 @@ thread_local! {
     pub(crate) static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
+/// Whether Scan again shows: no scan running, and the scan on screen (`tree`) is a folder or a
+/// drive (a CSV or a scan of several folders can't be scanned again as such).
+pub(crate) fn scan_again_shown(scanning: bool, tree: Option<&Tree>) -> bool {
+    !scanning && tree.is_some_and(|t| t.method != sprawl_core::ScanMethod::Csv && t.nodes[ROOT].name != sprawl_core::MULTIPLE)
+}
+
 /// Run `f` on the state unless it's already in use (an event raised while we change the UI).
 pub(crate) fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|s| match s.try_borrow_mut() {
@@ -388,6 +415,7 @@ impl State {
             *r2.lock().unwrap() = Some(prepared);
         });
         self.job = Some(Job { path: path.clone(), csv, progress, result, started: Instant::now(), last_layout: Instant::now(), roots, skips });
+        self.scan_again_state();
         if let Some((progress, _)) = self.advisor.cl.own_reading.take() { progress.cancel(); }
         self.advisor_scanning();
         self.scan_button(true);
@@ -457,6 +485,7 @@ impl State {
             }
             Some(res) => {
                 let job = self.job.take().unwrap();
+                self.scan_again_state();
                 timing("scan: from Scan to the result on the window's thread", job.started);
                 let t_ui = Instant::now();
                 // A drive selected while scanning supersedes this result, even if it finished
@@ -669,6 +698,17 @@ impl State {
     /// The header card: what was scanned (or is picked, before a scan) on one line, what the
     /// scan holds on the next, and the drive it lives on on its own line, so a folder's scan
     /// isn't read as the drive's numbers.
+    /// Scan again, beside the scan it repeats (F5): shown for a folder or drive on screen and no
+    /// scan running. Set when the header changes and when a scan starts or ends.
+    pub(crate) fn scan_again_state(&self) {
+        let header = find::<TextBlock>(&self.root, "SelText").ok().and_then(|t| t.Text().ok()).map(|h| h.to_string_lossy());
+        let on_screen = self.tree.as_ref().is_some_and(|t| header.as_deref() == Some(t.root_path.display().to_string().as_str()));
+        if let Ok(e) = find::<crate::bindings::Microsoft::UI::Xaml::UIElement>(&self.root, "ScanAgain") {
+            let again = scan_again_shown(self.job.is_some(), self.tree.as_deref().filter(|_| on_screen));
+            let _ = e.SetVisibility(if again { crate::bindings::Microsoft::UI::Xaml::Visibility::Visible } else { crate::bindings::Microsoft::UI::Xaml::Visibility::Collapsed });
+        }
+    }
+
     pub(crate) fn update_header(&self, path: &std::path::Path) {
         let scanned = self.tree.as_ref().filter(|t| t.root_path == path);
         text(&self.root, "HeadLabel", if scanned.is_some() { "Scanned:" } else { "Selected:" });
@@ -697,12 +737,7 @@ impl State {
             let shown = scanned.is_some() && self.coverage.is_some();
             let _ = e.SetVisibility(if shown { crate::bindings::Microsoft::UI::Xaml::Visibility::Visible } else { crate::bindings::Microsoft::UI::Xaml::Visibility::Collapsed });
         }
-        // Scan again, beside the scan it repeats (F5): a folder or drive, not a CSV or a
-        // scan of several folders, which F5 can't scan as such
-        if let Ok(e) = find::<crate::bindings::Microsoft::UI::Xaml::UIElement>(&self.root, "ScanAgain") {
-            let again = scanned.is_some() && self.job.is_none() && self.tree.as_ref().is_some_and(|t| t.method != sprawl_core::ScanMethod::Csv && t.nodes[ROOT].name != sprawl_core::MULTIPLE);
-            let _ = e.SetVisibility(if again { crate::bindings::Microsoft::UI::Xaml::Visibility::Visible } else { crate::bindings::Microsoft::UI::Xaml::Visibility::Collapsed });
-        }
+        self.scan_again_state();
         text(&self.root, "DriveLabel", &drive_label(path));
         // A CSV file names any path it likes: asking a network path for its free space would
         // connect to that server just because the file was opened.
