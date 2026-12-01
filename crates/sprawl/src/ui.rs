@@ -899,6 +899,21 @@ pub fn page(drives: &[String]) -> String {
                 ),
             ],
         ),
+        // the keyboard's way to sort the table on screen (its headers take only the pointer)
+        sub(
+            "Sort by",
+            vec![
+                item("mSortName", "Name", "", ""),
+                item("mSortSize", "Size", "", ""),
+                item("mSortAlloc", "Allocated", "", ""),
+                item("mSortModified", "Modified", "", ""),
+                item("mSortItems", "Items", "", ""),
+                item("mSortFiles", "Files", "", ""),
+                item("mSortFolder", "Folder", "", ""),
+                SEP,
+                item("mSortReverse", "Reverse Order", "", ""),
+            ],
+        ),
         toggle("oAuto", "Scan as Soon as a Drive Is Picked", true, "", ""),
         SEP,
         item("mAdmin", "Restart as Administrator", "", ""),

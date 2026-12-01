@@ -222,6 +222,30 @@ impl State {
                     self.reveal(c);
                 }
             }
+            // Options > Sort by: the table on screen, as a click on that header would
+            s if s.starts_with("mSort") => {
+                let title = match s {
+                    "mSortName" => "Name",
+                    "mSortSize" => "Size",
+                    "mSortAlloc" => "Allocated",
+                    "mSortModified" => "Modified",
+                    "mSortItems" => "Items",
+                    "mSortFiles" => "Files",
+                    "mSortFolder" => "Folder",
+                    _ => "",
+                };
+                let done = if s == "mSortReverse" { self.sort_reverse() } else { self.sort_by_title(title) };
+                if !done {
+                    let tab = match self.view {
+                        View::Tree => "Tree View",
+                        View::Files => "File View",
+                        View::Search => "Search",
+                        _ => "",
+                    };
+                    let why = if tab.is_empty() { "Sort by sorts the list in Tree View, File View or Search.".to_string() } else { format!("{tab} has no {title} column to sort by.") };
+                    text(&self.root, "FootLeft", &why);
+                }
+            }
             "mFilter" => {
                 if let Ok(b) = find::<UIElement>(&self.root, "FilterBox") {
                     let _ = b.Focus(FocusState::Programmatic);

@@ -449,6 +449,40 @@ impl State {
             Which::Main => self.main_cols().0,
         };
         let Some(c) = col_at(&cols, width, x) else { return };
+        self.sort_by_col(which, &cols, c);
+    }
+
+    /// Options > Sort by (the keyboard's way to sort, Astra R03): the main table of the tab on
+    /// screen by the column named `title`, as a click on its header would; the same column
+    /// again turns the order around. False when the tab has no such column shown.
+    pub(crate) fn sort_by_title(&mut self, title: &str) -> bool {
+        if !matches!(self.view, View::Tree | View::Files | View::Search) {
+            return false;
+        }
+        let cols = self.main_cols().0;
+        match sort_col_for(&cols, title) {
+            Some(c) => {
+                self.sort_by_col(Which::Main, &cols, c);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The main table's sort turned around, on the column it is sorted by.
+    pub(crate) fn sort_reverse(&mut self) -> bool {
+        if !matches!(self.view, View::Tree | View::Files | View::Search) {
+            return false;
+        }
+        let (cols, (c, _)) = self.main_cols();
+        if c >= cols.len() {
+            return false;
+        }
+        self.sort_by_col(Which::Main, &cols, c);
+        true
+    }
+
+    fn sort_by_col(&mut self, which: Which, cols: &[Col], c: usize) {
         if cols[c].key == Key::None {
             return;
         }
@@ -1879,6 +1913,18 @@ mod tests {
         assert_eq!(filter_step("*.exe", Some("*.dll"), Some("*.dll"), false), Filter);
     }
 
+    /// Astra R03: Options > Sort by finds the column on every tab, and not a hidden one.
+    #[test]
+    fn sort_by_names_its_column() {
+        assert_eq!(sort_col_for(TREE, "Name"), Some(0), "Folder is the tree's name column");
+        assert_eq!(sort_col_for(TREE, "Size"), Some(2), "Size, not % of Parent");
+        assert_eq!(sort_col_for(TREE, "Modified"), None);
+        assert_eq!(sort_col_for(TREE_NARROW, "Files"), None, "hidden in a narrow tree");
+        assert_eq!(sort_col_for(FILES, "Modified"), Some(3));
+        assert_eq!(sort_col_for(FILES, "Folder"), Some(4));
+        assert_eq!(sort_col_for(&shown_cols(FILES_LIKE, 0b01000), "Modified"), None, "hidden in Search");
+    }
+
     #[test]
     fn header_hit_test() {
         // fixed 118+92+92+84+84+150 = 620; a 1000 wide header leaves 380 for the name column
@@ -2051,6 +2097,15 @@ pub(crate) fn filter_step(wanted: &str, shown: Option<&str>, busy: Option<&str>,
         return FilterStep::Nothing;
     }
     FilterStep::Filter
+}
+
+/// The column Options > Sort by means with `title`: the shown one of that title (Name is the
+/// first column whatever it is called: Folder, File Name or Name).
+pub(crate) fn sort_col_for(cols: &[Col], title: &str) -> Option<usize> {
+    if title == "Name" {
+        return Some(0);
+    }
+    cols.iter().position(|c| c.title == title && c.width != 0.0 && c.key != Key::None)
 }
 
 /// The file-type table, biggest first.

@@ -19,6 +19,7 @@ in-app updater shows.
 - Cleaners: the line under the total is one line of counts ("Checked just now · 9 folders read · 2 couldn't be opened · ..."); Details shows the folders and the reasons in full.
 - The Scanned line's Details link no longer gets cut off in a narrow window, and a Scan again button beside it scans the folder on screen again (F5).
 - The progress pill beside the tabs no longer covers the Search tab in a narrow window.
+- Options > Sort by sorts the list on screen (Tree View, File View or Search) by Name, Size, Allocated, Modified, Items, Files or Folder, or reverses it, from the keyboard as well as by clicking a column header.
 - Setup: the first automatic update check waits until the setup wizard is finished or skipped, so nothing goes online before you have seen the Network page. The welcome says that recent searches are kept on this PC.
 
 ## 1.0.12 — 2026-11-29
