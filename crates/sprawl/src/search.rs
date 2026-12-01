@@ -1241,7 +1241,8 @@ fn filter_word(query: &str) -> Result<String, String> {
         return Err("Only names and patterns can become a filter (not sizes, groups, ! or folder:).".into());
     }
     // sizes, dates, "not" and every name:value part (folder:, ext:, case:, regex:, dupe: ...)
-    let left: Vec<&str> = words.iter().copied().filter(|w| w.starts_with(['>', '<', '!']) || w.contains(':')).collect();
+    // (each alternative of a|b or a;b too: `*.log|!*.old` would mean something else as a filter)
+    let left: Vec<&str> = words.iter().copied().filter(|w| w.split(['|', ';']).any(|alt| alt.starts_with(['>', '<', '!'])) || w.contains(':')).collect();
     if !left.is_empty() || q.kind == Kind::Folders {
         let named = if left.is_empty() { "folder:".to_string() } else { left.join(" ") };
         return Err(format!("A filter can't hold {named}: names and patterns only."));
@@ -1300,6 +1301,11 @@ mod filter_tests {
         // quotes are a search's own
         assert!(filter_word("\"setup\"").unwrap_err().contains("quotes"));
         assert!(filter_word("\"setup.exe\"|*.msi").is_err());
+        // review: an alternative that is a "not" or a size is refused too
+        for q in ["*.log|!*.old", "*.log;!*.old", "*.iso|>1gb", "a|<10mb"] {
+            assert!(filter_word(q).is_err(), "{q}");
+        }
+        assert!(filter_word("*.log|!*.old").unwrap_err().contains("*.log|!*.old"));
         // what goes, goes whole
         assert_eq!(filter_word("setup*").unwrap(), "setup*");
         assert_eq!(filter_word("  *.iso  ").unwrap(), "*.iso");

@@ -420,6 +420,32 @@ fn map_animation_choice(saved: Option<bool>) -> usize {
     match saved { None => 0, Some(true) => 1, Some(false) => 2 }
 }
 
+/// What a Reset button resets.
+#[derive(Debug, PartialEq)]
+struct ResetPlan<'a> {
+    /// The settings whose defaults are staged (None: all of them).
+    keys: Option<&'a [&'static str]>,
+    /// The Theme page's picks too.
+    theme: bool,
+    /// The AI provider (back to none, the typed key dropped).
+    provider: bool,
+    /// Administrator switches are among them (said: unchanged unless elevated).
+    admin: bool,
+}
+
+/// "Restore preference defaults" resets everything; "Reset this section" only the rows on
+/// screen (Astra R04). The provider is reset only when its own row is among them: the review
+/// found Reset on another AI group (Offline and downloads) turned the AI off on Save.
+fn reset_plan<'a>(name: &str, shown: &'a [&'static str]) -> ResetPlan<'a> {
+    let all = name == "PfB_resetAll";
+    ResetPlan {
+        keys: (!all).then_some(shown),
+        theme: all,
+        provider: all || shown.contains(&"ai"),
+        admin: all || shown.iter().any(|k| crate::admin::is_switch(k)),
+    }
+}
+
 /// Stage the defaults: of the rows in `keys` (the group on screen), or of every setting.
 fn reset_draft(draft: &mut HashMap<&'static str, String>, keys: Option<&[&'static str]>, elevated: bool) {
     for p in PREFS.iter().filter(|p| keys.is_none_or(|k| k.contains(&p.key)) && (elevated || !crate::admin::is_switch(p.key))) {
@@ -1444,23 +1470,21 @@ impl State {
                 self.prefs.note = Some("Screenshot mode cannot change or open profile data.".into());
             }
             "PfB_reset" | "PfB_resetAll" => {
-                let sec = Sec::ALL[self.prefs.sec.min(Sec::ALL.len() - 1)];
                 let elevated = sprawl_core::is_elevated();
-                // "Reset this section": only the group on screen (Astra R04); the other groups
-                // of the category keep what they have
                 let shown = self.prefs.shown.clone();
-                reset_draft(&mut self.prefs.draft, (name != "PfB_resetAll").then_some(shown.as_slice()), elevated);
-                if name == "PfB_resetAll" {
+                let plan = reset_plan(name, &shown);
+                reset_draft(&mut self.prefs.draft, plan.keys, elevated);
+                if plan.theme {
                     self.theme_reset();
                 }
-                if name == "PfB_resetAll" || sec == Sec::Ai {
+                if plan.provider {
                     select(self, "WizProvider", 0);
                     self.wizard_discard_secret();
                     self.prefs.ai_forget_key = None;
                     self.prefs.ai_edited = true;
                     self.wizard_provider();
                 }
-                let admin = if !elevated && (name == "PfB_resetAll" || shown.iter().any(|k| crate::admin::is_switch(k))) {
+                let admin = if !elevated && plan.admin {
                     " Administrator permissions are unchanged unless Sprawl runs as administrator."
                 } else { "" };
                 self.prefs.note = Some(format!("Defaults are staged. Save applies them; Cancel keeps your preferences.{admin}"));
@@ -2188,6 +2212,21 @@ mod card_tests {
         // all the words must be there, in any case
         assert!(find_settings("KEEP recent").iter().any(|h| h.2 == "searchHistory"));
         assert!(find_settings("zzzz-no-such-thing").is_empty());
+    }
+
+    /// Review: Reset on an AI page's other group leaves the provider alone; only Restore
+    /// preference defaults (or the provider's own group) resets it.
+    #[test]
+    fn reset_on_another_ai_group_keeps_the_provider() {
+        use super::{reset_plan, Sec};
+        for (group, keys) in Sec::Ai.groups().iter().filter(|g| !g.1.contains(&"ai")) {
+            let plan = reset_plan("PfB_reset", keys);
+            assert!(!plan.provider && !plan.theme, "{group}");
+            assert_eq!(plan.keys, Some(*keys));
+        }
+        assert!(Sec::Ai.groups().iter().any(|g| !g.1.contains(&"ai")), "an AI page without the provider");
+        let all = reset_plan("PfB_resetAll", &["offline"]);
+        assert!(all.provider && all.theme && all.keys.is_none());
     }
 
     /// Astra R04: "Reset this section" resets the group on screen, not the whole category.
