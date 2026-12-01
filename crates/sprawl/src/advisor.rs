@@ -237,7 +237,7 @@ const ADVISOR_COMMANDS: &[&str] = &[
     "AdvVerify", "AdvShowCmd", "AdvAiShow", "AdvAiTickSafe", "AdvFnSugTick", "AdvFnSugNo", "AdvLog", "AdvRejected", "AdvClean", "AdvCleanNow",
     "AdvReviewBack", "AdvCleanStop", "AdvCleanedOk", "AdvCleanMore", "AdvCleanLog", "AdvGrowOpen", "AdvGrowPaint", "AdvGrowHist", "AdvGrowTide", "AdvSelSafe",
     "AdvSelNone", "AdvSelGoal", "AdvAdmin", "AdvOwnOk", "AdvPrivOk", "AdvPvAgain", "AdvGoalOptions", "AdvGoalHide", "AdvGoalGreen", "AdvGoalCleanup",
-    "AdvGoalCompress", "AdvGoalMove", "AdvClDetails", "AdvTrayMore",
+    "AdvGoalCompress", "AdvGoalMove", "AdvClDetails", "AdvTrayMore", "AdvCleanCopy",
 ];
 
 #[derive(Default)]
@@ -1469,10 +1469,27 @@ impl State {
                 return;
             }
             "AdvCleanedOk" => self.advisor.cleanup.done = None,
+            // this run's own log (one file per run: it opens at this run, not at the oldest);
+            // a log that is gone or a Notepad that won't start is said, not ignored (Astra R11)
             "AdvCleanLog" => {
-                if let Some(p) = crate::cleanup::log_path().filter(|p| p.is_file()) {
-                    let _ = std::process::Command::new("notepad.exe").arg(p).spawn();
+                let log = self.advisor.cleanup.done.as_ref().and_then(|d| d.log.clone()).and_then(Result::ok);
+                let said = match log {
+                    Some(p) if p.is_file() => match crate::cleanup::open_log(&p) {
+                        Ok(()) => None,
+                        Err(e) => Some(format!("Notepad couldn't open the clean-up's record ({e}). It is at {}.", p.display())),
+                    },
+                    Some(p) => Some(format!("The clean-up's record is no longer at {}.", p.display())),
+                    None => Some("This clean-up has no record to open.".to_string()),
+                };
+                if let Some(s) = said {
+                    crate::state::text(&self.root, "FootLeft", &s);
                 }
+                return;
+            }
+            "AdvCleanCopy" => {
+                let summary = self.advisor.cleanup.done.as_ref().map(|d| d.summary.clone()).unwrap_or_default();
+                let ok = !summary.is_empty() && crate::win32::copy_text(self.hwnd, &summary);
+                crate::state::text(&self.root, "FootLeft", if ok { "Copied what the clean-up removed." } else { "Couldn't copy the summary." });
                 return;
             }
             "AdvCleanMore" => {

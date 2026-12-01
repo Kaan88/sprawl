@@ -210,6 +210,9 @@ pub(crate) const TRAY_ROOM: f64 = 900.0;
 
 #[derive(Default)]
 pub(crate) struct Done {
+    /// What the run's log says, and the file it was saved to (or why it couldn't be).
+    pub summary: String,
+    pub log: Option<Result<PathBuf, String>>,
     pub freed: u64,
     /// Items that freed something.
     pub items: usize,
@@ -1243,8 +1246,8 @@ impl State {
             return self.exit_now();
         }
         let Some(run) = self.advisor.cleanup.running.take() else { return };
-        log_run(&run.items, &run.held, run.stop.load(Ordering::Relaxed));
-        let mut done = Done { problems: run.held.clone(), stopped: run.stop.load(Ordering::Relaxed), ..Done::default() };
+        let (summary, log) = log_run(&run.items, &run.held, run.stop.load(Ordering::Relaxed));
+        let mut done = Done { problems: run.held.clone(), stopped: run.stop.load(Ordering::Relaxed), summary, log: Some(log), ..Done::default() };
         let learned_at = sprawl_advisor::learning::now();
         for it in &run.items {
             if let (true, Some(rule), ItemState::Done(o)) = (it.learn, &it.rule, &it.state) {
@@ -1477,11 +1480,23 @@ impl State {
                 }
             }
             x += &format!(
-                r##"<Border Padding="14,12" CornerRadius="{{$rc8}}" Background="{bg}" BorderBrush="{border}" BorderThickness="1"><StackPanel Spacing="6"><Grid><StackPanel Orientation="Horizontal" Spacing="10"><FontIcon Glyph="{glyph}" FontSize="{{$fs16}}" Foreground="{colour}"/><TextBlock Text="{}" {num} FontSize="{{$fs15}}" FontWeight="SemiBold"/></StackPanel><Button x:Name="AdvCleanedOk" HorizontalAlignment="Right" Content="OK"/></Grid>{reg}<TextBlock Text="{gone} The tree, the map and the findings are updated.{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/><StackPanel Orientation="Horizontal" Spacing="8"><Button x:Name="AdvCleanMore" Content="Find more with AI"/><Button x:Name="AdvCleanLog" Content="See what was removed"/></StackPanel>"##,
+                r##"<Border Padding="14,12" CornerRadius="{{$rc8}}" Background="{bg}" BorderBrush="{border}" BorderThickness="1"><StackPanel Spacing="6"><Grid><StackPanel Orientation="Horizontal" Spacing="10"><FontIcon Glyph="{glyph}" FontSize="{{$fs16}}" Foreground="{colour}"/><TextBlock Text="{}" {num} FontSize="{{$fs15}}" FontWeight="SemiBold"/></StackPanel><Button x:Name="AdvCleanedOk" HorizontalAlignment="Right" Content="OK"/></Grid>{reg}<TextBlock Text="{gone} The tree, the map and the findings are updated.{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/><StackPanel Orientation="Horizontal" Spacing="8"><Button x:Name="AdvCleanMore" Content="Find more with AI"/>{log}</StackPanel>"##,
                 ui::esc(&head),
                 self.tree.as_ref().and_then(|t| crate::win32::disk_space(&t.path_of(sprawl_core::ROOT))).map_or(String::new(), |(_, free)| ui::esc(&format!(" The disk now has {} free.", self.size(free)))),
-                num = crate::look::NUM
+                num = crate::look::NUM,
+                // the record of what went: its file, or why there is none and the text to copy
+                log = match &d.log {
+                    Some(Ok(_)) => r##"<Button x:Name="AdvCleanLog" Content="See what was removed"/>"##,
+                    Some(Err(_)) => r##"<Button x:Name="AdvCleanCopy" Content="Copy summary" ToolTipService.ToolTip="What this clean-up removed, as its record would have said"/>"##,
+                    None => "",
+                }
             );
+            if let Some(Err(e)) = &d.log {
+                x += &format!(
+                    r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$warn}}" TextWrapping="Wrap"/>"##,
+                    ui::esc(&format!("The clean-up finished, but its record couldn't be saved ({e}). Copy summary keeps what it removed."))
+                );
+            }
             // a privacy set held because its browser was open leads somewhere
             if !d.privacy_open.is_empty() {
                 x += &format!(
@@ -2157,18 +2172,53 @@ impl State {
     }
 }
 
-/// `%LOCALAPPDATA%\Sprawl\cleanup-log.txt`: what each clean-up removed, kept for the user.
-pub(crate) fn log_path() -> Option<std::path::PathBuf> {
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Sprawl").join("cleanup-log.txt"))
+/// `%LOCALAPPDATA%\Sprawl\Cleanup logs`: one file per clean-up, what it removed, kept for the
+/// user. (Before 1.0.13 every run was added to the end of one `cleanup-log.txt`, which opened
+/// at its oldest run; that file is left as it is.)
+pub(crate) fn log_dir() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Sprawl").join("Cleanup logs"))
 }
 
-/// Add a clean-up to the log (time, each item's path, what it freed and what couldn't go).
-fn log_run(items: &[Item], held: &[String], stopped: bool) {
-    let Some(p) = log_path() else { return };
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
+/// Open a run's log in Notepad, from the Windows folder (not whatever `notepad.exe` the
+/// search path finds first).
+pub(crate) fn open_log(p: &Path) -> std::io::Result<()> {
+    let sys = sprawl_install::setup::system_dir().map_err(|e| std::io::Error::other(e.to_string()))?;
+    let notepad = sys.parent().map_or_else(|| sys.join("notepad.exe"), |win| win.join("notepad.exe"));
+    let notepad = if notepad.is_file() { notepad } else { sys.join("notepad.exe") };
+    std::process::Command::new(notepad).arg(p).spawn().map(|_| ())
+}
+
+/// The file name of a run's log: its local time, so the folder lists them in order.
+fn log_name(parts: Option<[u16; 6]>, n: u32) -> String {
+    let stamp = parts.map_or_else(|| "cleanup".to_string(), |[y, mo, d, h, mi, s]| format!("{y:04}-{mo:02}-{d:02} {h:02}.{mi:02}.{s:02}"));
+    if n == 0 { format!("{stamp}.txt") } else { format!("{stamp} ({n}).txt") }
+}
+
+/// Write `text` to a new file in `dir`, never over another run's: the file it wrote.
+fn log_write(dir: &std::path::Path, parts: Option<[u16; 6]>, text: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    for n in 0..100 {
+        let p = dir.join(log_name(parts, n));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(mut f) => {
+                f.write_all(text.as_bytes())?;
+                f.sync_all()?;
+                return Ok(p);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
-    let mut s = format!("\r\n== {} (local time){}\r\n", sprawl_core::local_time(std::time::SystemTime::now()), if stopped { " (stopped)" } else { "" });
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many logs with the same time"))
+}
+
+/// Record a clean-up in a file of its own (time, each item's path, what it freed and what
+/// couldn't go). The text, and where it went or why it couldn't be saved (Astra R11: said on
+/// the result card, which then offers the text to copy).
+fn log_run(items: &[Item], held: &[String], stopped: bool) -> (String, Result<std::path::PathBuf, String>) {
+    let now = std::time::SystemTime::now();
+    let mut s = format!("== {} (local time){}\r\n", sprawl_core::local_time(now), if stopped { " (stopped)" } else { "" });
     for it in items {
         match &it.state {
             ItemState::Done(o) => {
@@ -2227,16 +2277,41 @@ fn log_run(items: &[Item], held: &[String], stopped: bool) {
     for h in held {
         s += &format!("held back: {h}\r\n");
     }
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-        let _ = f.write_all(s.as_bytes());
+    if crate::settings::read_only() {
+        return (s, Err("screenshot runs save nothing".into()));
     }
+    let saved = match log_dir() {
+        Some(dir) => log_write(&dir, sprawl_core::local_parts(now), &s).map_err(|e| e.to_string()),
+        None => Err("LOCALAPPDATA isn't set".into()),
+    };
+    (s, saved)
 }
 
 #[cfg(test)]
 mod admin_tests {
     use super::*;
     use sprawl_advisor::finding::Source;
+
+    /// Fable on R11: each run has a log of its own (opened at that run, not at the oldest), and
+    /// two runs in the same second never write into one file.
+    #[test]
+    fn each_clean_up_has_its_own_log() {
+        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let when = Some([2026, 12, 1, 9, 5, 7]);
+        assert_eq!(log_name(when, 0), "2026-12-01 09.05.07.txt");
+        let a = log_write(&dir, when, "first run\r\n").unwrap();
+        let b = log_write(&dir, when, "second run\r\n").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(b.file_name().unwrap(), "2026-12-01 09.05.07 (1).txt");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "first run\r\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "second run\r\n");
+        // a folder that can't be made is an error to say, not silence
+        let blocked = dir.join("a file");
+        std::fs::write(&blocked, b"x").unwrap();
+        assert!(log_write(&blocked.join("sub"), when, "x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn recycle_bin_is_never_ticked_or_offered_as_delete() {

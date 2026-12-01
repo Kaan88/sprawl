@@ -1030,6 +1030,8 @@ impl State {
                     "preventiondemo" => {
                         self.advisor.cleanup.done = Some(crate::cleanup::Done {
                             freed: 128 << 20, items: 2,
+                            // as a run whose record couldn't be saved shows it (R11)
+                            summary: "== demo\r\n".into(), log: Some(Err("screenshot runs save nothing".into())),
                             prevention: ["dev.npm-cache", "win.user-temp"].iter()
                                 .filter_map(|id| sprawl_advisor::prevention::for_rule(id)).collect(),
                             ..Default::default()
