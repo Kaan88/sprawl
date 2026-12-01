@@ -1141,9 +1141,7 @@ impl State {
         self.ai_count_poll();
         self.tick_status();
         for f in crate::bridge::take_filters(self.full_tree.as_ref().or(self.tree.as_ref())) {
-            if let Ok(t) = find::<TextBox>(&self.root, "FilterBox") {
-                let _ = t.SetText(&f.as_str().into());
-            }
+            self.set_filter(&f);
         }
         let Some(rx) = &self.advisor.rx else { return };
         let msgs: Vec<Msg> = rx.try_iter().collect();
@@ -3719,12 +3717,8 @@ impl State {
                     self.advisor.chat.status = None;
                     redraw = true;
                 }
-                ChatMsg::Event(ChatEvent::Filter(f)) => {
-                    // through the filter box, as if typed: it applies a moment later
-                    if let Ok(t) = find::<TextBox>(&self.root, "FilterBox") {
-                        let _ = t.SetText(&f.as_str().into());
-                    }
-                }
+                // into the filter box and applied, as if typed
+                ChatMsg::Event(ChatEvent::Filter(f)) => self.set_filter(&f),
                 ChatMsg::Event(ChatEvent::Suggest { parts, why, reasons }) => {
                     let (finds, parts): (Vec<String>, Vec<String>) = parts.into_iter().partition(|p| p.to_lowercase().starts_with("finding/"));
                     if !finds.is_empty() {
@@ -3990,6 +3984,9 @@ impl State {
         let mut head = String::new();
         if let Some(since) = g.since {
             head += &format!("{} since {}", signed(g.change), sprawl_advisor::facts::month_year(since));
+            if g.gone > 0 {
+                head += &format!(" ({} was in things no longer here)", self.size(g.gone));
+            }
         }
         if let Some(rate) = g.per_day {
             head += &format!("{}about {} a day", if head.is_empty() { "" } else { ", " }, signed(rate as i64));

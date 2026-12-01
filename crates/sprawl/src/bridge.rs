@@ -252,6 +252,14 @@ pub(crate) fn publish_memory(m: &Memory) {
 }
 
 /// Filters asked for since the last call.
+/// dev: a set_filter as the MCP tool queues it, for the tree published now (screenshot step
+/// `mcpfilter=`), so a run can see it reach the map from any tab.
+pub(crate) fn dev_queue_filter(filter: &str) {
+    let mut s = shared().lock().unwrap_or_else(|e| e.into_inner());
+    let (revision, tree) = (s.revision, s.tree.clone());
+    s.filters.push((revision, tree, filter.to_string()));
+}
+
 pub(crate) fn take_filters(map: Option<&Arc<Tree>>) -> Vec<String> {
     shared().lock().unwrap_or_else(|e| e.into_inner()).take_filters(map)
 }

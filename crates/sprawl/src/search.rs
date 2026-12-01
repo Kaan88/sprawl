@@ -1220,29 +1220,39 @@ impl State {
         let f = match filter_word(&self.search.query) {
             Ok(f) => f,
             Err(why) => {
-                text(&self.root, "SearchInfo", why);
+                text(&self.root, "SearchInfo", &why);
                 return;
             }
         };
-        if let Ok(b) = find::<crate::bindings::Microsoft::UI::Xaml::Controls::TextBox>(&self.root, "FilterBox") {
-            let _ = b.SetText(&f.into());
-        }
+        self.set_filter(&f);
         self.set_view(View::Files);
     }
 }
 
 /// The word "Use as filter" would put in the filter box, or what the Search line says instead.
-fn filter_word(query: &str) -> Result<String, &'static str> {
+/// Refused when any part of the search would be left out: the filter would then show more than
+/// the search did, under the search's own words.
+fn filter_word(query: &str) -> Result<String, String> {
     let q = Query::parse(query);
+    let words: Vec<&str> = query.split_whitespace().collect();
     // a group is not one pattern: its `<` and `>` would become letters of a filter meant
     // something else, and half of it would be sent
-    let words: Vec<&str> = query.split_whitespace().filter(|w| !w.starts_with(['>', '<', '!']) && !w.contains(':')).collect();
-    if words.is_empty() || q.kind == Kind::Folders || Query::has_group(query) {
-        return Err("Only names and patterns can become a filter (not sizes, ! or folder:).");
+    if words.is_empty() || Query::has_group(query) {
+        return Err("Only names and patterns can become a filter (not sizes, groups, ! or folder:).".into());
+    }
+    // sizes, dates, "not" and every name:value part (folder:, ext:, case:, regex:, dupe: ...)
+    let left: Vec<&str> = words.iter().copied().filter(|w| w.starts_with(['>', '<', '!']) || w.contains(':')).collect();
+    if !left.is_empty() || q.kind == Kind::Folders {
+        let named = if left.is_empty() { "folder:".to_string() } else { left.join(" ") };
+        return Err(format!("A filter can't hold {named}: names and patterns only."));
+    }
+    // a quoted name is a search's exact phrase; the filter box would take the quotes as letters
+    if words.iter().any(|w| w.contains('"')) {
+        return Err("A filter can't hold quotes: use the name or a pattern without them.".into());
     }
     // a search's space means "and", which a filter can't say
     if words.len() > 1 {
-        return Err("A filter takes one pattern (or a|b); it can't say \"this and that\".");
+        return Err("A filter takes one pattern (or a|b); it can't say \"this and that\".".into());
     }
     Ok(words[0].to_string())
 }
@@ -1275,6 +1285,65 @@ mod filter_tests {
         assert!(filter_word("report 2024").is_err());
         assert!(filter_word("folder:cache").is_err());
         assert!(filter_word("").is_err());
+    }
+
+    /// Astra R01a: nothing of the search is dropped on the way to the filter. Before, `*.iso
+    /// size:>1gb !archive` became `*.iso`.
+    #[test]
+    fn nothing_is_left_out_on_the_way() {
+        for q in ["*.iso size:>1gb !archive", "*.iso >1gb", "*.log !old", "ext:iso", "*.iso ext:iso", "case:Setup", "regex:^a", "dupe:", "*.tmp dupe:", "folder:cache *.log"] {
+            let e = filter_word(q).unwrap_err();
+            assert!(e.contains("A filter can't hold") || e.contains("Only names"), "{q}: {e}");
+        }
+        // the refusal names what can't go
+        assert!(filter_word("*.iso size:>1gb !archive").unwrap_err().contains("size:>1gb !archive"));
+        // quotes are a search's own
+        assert!(filter_word("\"setup\"").unwrap_err().contains("quotes"));
+        assert!(filter_word("\"setup.exe\"|*.msi").is_err());
+        // what goes, goes whole
+        assert_eq!(filter_word("setup*").unwrap(), "setup*");
+        assert_eq!(filter_word("  *.iso  ").unwrap(), "*.iso");
+    }
+
+    /// Astra R01b: the three ways a filter reaches the Filter box (Search's "Use as filter", the
+    /// AI chat, and the MCP set_filter tool) all go through `State::set_filter`, which applies
+    /// it itself. Setting the box's text and waiting for its TextChanged left the filter shown
+    /// but not applied whenever the box was collapsed (it is, on the Search tab): a collapsed
+    /// TextBox doesn't raise TextChanged.
+    #[test]
+    fn every_filter_goes_through_the_one_setter() {
+        let sources = [
+            ("search.rs", include_str!("search.rs")),
+            ("advisor.rs", include_str!("advisor.rs")),
+            ("state.rs", include_str!("state.rs")),
+            ("commands.rs", include_str!("commands.rs")),
+            ("main.rs", include_str!("main.rs")),
+            ("search_box.rs", include_str!("search_box.rs")),
+            ("search_query.rs", include_str!("search_query.rs")),
+        ];
+        let mut setters = 0;
+        for (name, src) in sources {
+            // only the setter writes the box's text (the dev `field=` step writes any box by name)
+            for (at, _) in src.match_indices("\"FilterBox\")") {
+                let line = &src[src[..at].rfind('\n').map_or(0, |i| i + 1)..];
+                let line = &line[..line.find('\n').unwrap_or(line.len())];
+                let next = &src[at..(at + 200).min(src.len())];
+                if next.contains("SetText") {
+                    assert!(name == "state.rs" && line.contains("let Ok(b)"), "{name}: the Filter box's text is set outside State::set_filter: {line}");
+                    setters += 1;
+                }
+            }
+        }
+        assert_eq!(setters, 1, "State::set_filter");
+        let search = include_str!("search.rs");
+        let advisor = include_str!("advisor.rs");
+        let after = |src: &'static str, what: &str, room: usize| -> &'static str {
+            let at = src.find(what).unwrap_or_else(|| panic!("{what}"));
+            &src[at..(at + room).min(src.len())]
+        };
+        assert!(after(search, "fn search_to_filter", 400).contains("self.set_filter(&f)"), "Use as filter");
+        assert!(after(advisor, "ChatMsg::Event(ChatEvent::Filter(f))", 200).contains("self.set_filter(&f)"), "the AI chat");
+        assert!(after(advisor, "for f in crate::bridge::take_filters(", 200).contains("self.set_filter(&f)"), "MCP set_filter");
     }
 }
 

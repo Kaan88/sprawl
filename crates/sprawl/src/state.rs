@@ -743,6 +743,17 @@ impl State {
 
     // ------------------------------------------------------------ filter
 
+    /// A filter from code (Search's "Use as filter" and its Filter chip, the AI chat, the MCP
+    /// set_filter tool): into the box, and applied as if typed. Not left to the box's
+    /// TextChanged: a collapsed box (on the Search tab) never raises it, and the filter was
+    /// shown but not applied (Astra R01). When the event does come, it repeats the same text.
+    pub(crate) fn set_filter(&mut self, text: &str) {
+        if let Ok(b) = find::<crate::bindings::Microsoft::UI::Xaml::Controls::TextBox>(&self.root, "FilterBox") {
+            let _ = b.SetText(&HSTRING::from(text));
+        }
+        self.filter_changed(text.to_string());
+    }
+
     /// The filter box changed; it's applied once typing pauses.
     pub(crate) fn filter_changed(&mut self, text: String) {
         self.filter_text = text;
@@ -1117,6 +1128,8 @@ impl State {
                         }
                     }
                     q if q.starts_with("chat=") => self.advisor_chat_dev(&q[5..]),
+                    // dev: the MCP set_filter tool's filter, queued as the bridge queues it
+                    q if q.starts_with("mcpfilter=") => crate::bridge::dev_queue_filter(&q[10..]),
                     "chatdemo" => self.advisor_chat_demo(),
                     // dev: an AI suggestion of every part in the scan
                     "suggestdemo" => self.suggest_demo(),
