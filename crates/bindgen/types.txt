@@ -315,3 +315,15 @@ Microsoft.UI.Composition.CompositionGradientBrush::MappingMode
 Microsoft.UI.Composition.CompositionColorGradientStopCollection::Append
 Microsoft.UI.Composition.CompositionColorGradientStopCollection::Clear
 Microsoft.UI.Composition.CompositionMappingMode
+# --- Settings: find a setting (a stock AutoSuggestBox) ---
+Microsoft.UI.Xaml.Controls.AutoSuggestBox::Text
+Microsoft.UI.Xaml.Controls.AutoSuggestBox::TextChanged
+Microsoft.UI.Xaml.Controls.AutoSuggestBox::QuerySubmitted
+Microsoft.UI.Xaml.Controls.AutoSuggestBox::SuggestionChosen
+Microsoft.UI.Xaml.Controls.AutoSuggestBox::IsSuggestionListOpen
+Microsoft.UI.Xaml.Controls.AutoSuggestBoxTextChangedEventArgs::Reason
+Microsoft.UI.Xaml.Controls.AutoSuggestionBoxTextChangeReason
+Microsoft.UI.Xaml.Controls.AutoSuggestBoxQuerySubmittedEventArgs::QueryText
+Microsoft.UI.Xaml.Controls.AutoSuggestBoxQuerySubmittedEventArgs::ChosenSuggestion
+Microsoft.UI.Xaml.Controls.AutoSuggestBoxSuggestionChosenEventArgs::SelectedItem
+Microsoft.UI.Xaml.Controls.ItemsControl::ItemsSource

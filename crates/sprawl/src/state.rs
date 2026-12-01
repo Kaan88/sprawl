@@ -901,6 +901,7 @@ impl State {
         // dev: a `kb=` step's Alt is let go of a few frames after its keys were read
         if self.shot_ticks % 30 == 10 && std::env::var("SPRAWL_SWITCH").is_ok_and(|v| v.contains("kb=")) {
             crate::win32::alt_state(false);
+            crate::win32::ctrl_state(false);
         }
         // dev: a `drag=` step's window, one size further each frame
         if let Some((from, to, k)) = SHOT_DRAG.with(|d| d.get()) {
@@ -1138,6 +1139,14 @@ impl State {
                         }
                     }
                     q if q.starts_with("chat=") => self.advisor_chat_dev(&q[5..]),
+                    // dev: words typed in Settings' find box (pffind=keep), and Enter in it
+                    q if q.starts_with("pffind=") => {
+                        if let Ok(b) = find::<crate::bindings::Microsoft::UI::Xaml::Controls::AutoSuggestBox>(&self.root, "PfFind") {
+                            let _ = b.SetText(&q[7..].into());
+                        }
+                        self.prefs_find_typed(&q[7..]);
+                    }
+                    "pffindgo" => self.prefs_find_go(None),
                     // dev: the MCP set_filter tool's filter, queued as the bridge queues it
                     q if q.starts_with("mcpfilter=") => crate::bridge::dev_queue_filter(&q[10..]),
                     "chatdemo" => self.advisor_chat_demo(),

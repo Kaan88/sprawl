@@ -773,6 +773,15 @@ pub fn post_keys(h: HWND, presses: &[&str]) {
         unsafe { PostMessageW(target, msg, usize::from(vk), l) };
     };
     for press in presses {
+        // dev: ctrl+f, with Ctrl held in this thread's keyboard state until the step's Alt is
+        // let go (state.rs)
+        if let Some(key) = press.strip_prefix("ctrl+") {
+            let Some(vk) = vk_of(key) else { continue };
+            ctrl_state(true);
+            post(0x100, vk, false, false);
+            post(0x101, vk, true, false);
+            continue;
+        }
         let (alt, key) = match press.strip_prefix("alt+") {
             Some(k) => (true, k),
             None => (false, *press),
@@ -801,6 +810,18 @@ pub fn alt_state(down: bool) {
     unsafe {
         GetKeyboardState(s.as_mut_ptr());
         for k in [0x12usize, 0xA4] {
+            s[k] = if down { 0x80 } else { 0 };
+        }
+        SetKeyboardState(s.as_ptr());
+    }
+}
+
+/// dev (screenshot runs): this thread's keyboard state with Ctrl down (or up again).
+pub fn ctrl_state(down: bool) {
+    let mut s = [0u8; 256];
+    unsafe {
+        GetKeyboardState(s.as_mut_ptr());
+        for k in [0x11usize, 0xA2] {
             s[k] = if down { 0x80 } else { 0 };
         }
         SetKeyboardState(s.as_ptr());

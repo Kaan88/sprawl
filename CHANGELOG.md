@@ -21,6 +21,7 @@ in-app updater shows.
 - The progress pill beside the tabs no longer covers the Search tab in a narrow window.
 - File Types: when the pane is narrow (as at 1280 wide), Allocated and then File Type are left out instead of cutting the Files count off mid-number.
 - File View and Search: the name column gets more of the room than the folder, and a long name ends in "..." with the whole name in a tooltip.
+- Settings: a "Find a setting" box above the sections (Ctrl+F). It lists the settings whose name or help has the words typed, each with its section; Enter or a click opens that section with the setting in focus. The sentence about Save now sits beside Save, in grey.
 - Advisor: with nothing found, the Sort and Show buttons for the empty list are gone and Find duplicate files comes first.
 - Options > Sort by sorts the list on screen (Tree View, File View or Search) by Name, Size, Allocated, Modified, Items, Files or Folder, or reverses it, from the keyboard as well as by clicking a column header.
 - Setup: the first automatic update check waits until the setup wizard is finished or skipped, so nothing goes online before you have seen the Network page. The welcome says that recent searches are kept on this PC.

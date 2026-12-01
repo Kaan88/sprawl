@@ -477,6 +477,27 @@ pub(crate) fn bind(root: &FrameworkElement) -> windows_core::Result<SwapChainPan
             with(|s| s.wizard_command(name));
         })?);
     }
+    // Settings: find a setting (a stock AutoSuggestBox: typed words list the matches; Enter or
+    // a pick opens the match's section with its row in focus)
+    {
+        use crate::bindings::Microsoft::UI::Xaml::Controls::{AutoSuggestBox, AutoSuggestionBoxTextChangeReason};
+        let fb = find::<AutoSuggestBox>(root, "PfFind")?;
+        keep(fb.TextChanged(|s, e| {
+            let typed = e.as_ref().and_then(|e| e.Reason().ok()).is_some_and(|r| r == AutoSuggestionBoxTextChangeReason::UserInput);
+            if !typed { return; }
+            let q = s.as_ref().and_then(|s| s.Text().ok()).map(|h| h.to_string_lossy()).unwrap_or_default();
+            with(|st| st.prefs_find_typed(&q));
+        })?);
+        keep(fb.QuerySubmitted(|_, e| {
+            let Some(e) = e.as_ref() else { return };
+            // the row picked, by its place in the list (None: Enter on the words, the first hit)
+            let chosen = e.ChosenSuggestion().ok();
+            with(|st| {
+                let at = chosen.as_ref().and_then(|c| st.prefs.find_items.iter().position(|i| i.as_ref() == Some(c)));
+                st.prefs_find_go(at)
+            });
+        })?);
+    }
     keep(find::<Selector>(root, "WizProvider")?.SelectionChanged(|_, _| {
         with(|s| { s.wizard_ai_changed(false); s.wizard_provider(); });
     })?);

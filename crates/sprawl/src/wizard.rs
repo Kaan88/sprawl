@@ -78,6 +78,10 @@ pub(crate) struct PrefUi {
     /// The registry backups, read once when the Cleaning section opens (and after a put back);
     /// None until then, so a render never reads the folder.
     registry_backups: Option<Vec<sprawl_advisor::regclean::BackupInfo>>,
+    /// What the find box lists: (section, group, key, the row's words), and the rows as given
+    /// to it (a pick is found among them).
+    find_hits: Vec<(usize, usize, &'static str, String)>,
+    pub(crate) find_items: Vec<Option<windows_core::IInspectable>>,
 }
 
 #[derive(Default)]
@@ -151,6 +155,34 @@ impl HistoryDiskUi {
         self.job = None;
         true
     }
+}
+
+/// The settings `query` finds (every word in a setting's name, help, group or section),
+/// those with the words in their name first: (section, group, key, "Name · Section > Group").
+/// Only settings on a page are offered.
+pub(crate) fn find_settings(query: &str) -> Vec<(usize, usize, &'static str, String)> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<(bool, usize, usize, &'static str, String)> = Vec::new();
+    for p in PREFS.iter() {
+        let Some(si) = Sec::ALL.iter().position(|s| *s == p.sec) else { continue };
+        let groups = p.sec.groups();
+        let Some(gi) = groups.iter().position(|g| g.1.contains(&p.key)) else { continue };
+        let group = groups[gi].0;
+        let name = if p.label.is_empty() { group } else { p.label };
+        let hay = format!("{name} {} {group} {}", p.help, p.sec.title()).to_lowercase();
+        if !words.iter().all(|w| hay.contains(w.as_str())) || hits.iter().any(|h| h.3 == p.key) {
+            continue;
+        }
+        let in_name = words.iter().all(|w| name.to_lowercase().contains(w.as_str()));
+        let home = if groups.len() > 1 { format!("{} > {group}", p.sec.title()) } else { p.sec.title().to_string() };
+        hits.push((!in_name, si, gi, p.key, format!("{name}  \u{00B7}  {home}")));
+    }
+    hits.sort_by_key(|h| h.0);
+    hits.truncate(12);
+    hits.into_iter().map(|(_, s, g, k, w)| (s, g, k, w)).collect()
 }
 
 fn labelled_row(name: &str, title: &str, field: &str) -> String {
@@ -286,12 +318,13 @@ pub fn xaml() -> String {
         </Grid>
         <Grid Grid.Row="1" ColumnSpacing="18">
           <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-          <StackPanel x:Name="PfNav" Width="200" Spacing="2" Visibility="Collapsed">{nav}</StackPanel>
+          <StackPanel x:Name="PfNav" Width="200" Spacing="2" Visibility="Collapsed"><AutoSuggestBox x:Name="PfFind" PlaceholderText="Find a setting (Ctrl+F)" QueryIcon="Find" UpdateTextOnSelect="False" AutomationProperties.Name="Find a setting" Margin="0,0,0,8"/>{nav}</StackPanel>
           <StackPanel Grid.Column="1" Spacing="4"><Border x:Name="PfTop"/><Border x:Name="PfGroupHost"/>{ai}<Border x:Name="PfHost"/></StackPanel>
         </Grid>
         <Grid Grid.Row="2">
           <Button x:Name="WizSkip" Background="Transparent" BorderThickness="0" Foreground="{{$label}}"><TextBlock x:Name="WizSkipText" Text="Skip setup"/></Button>
           <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+            <TextBlock x:Name="PfSaveNote" Text="Changes apply when you press Save." FontSize="{{$fs12}}" Foreground="{{$text3}}" VerticalAlignment="Center" Margin="0,0,8,0" Visibility="Collapsed"/>
             <Button x:Name="WizBack" Content="Back" MinWidth="90"/>
             <Button x:Name="WizNext" MinWidth="110" Style="{{StaticResource SprawlPrimary}}"><TextBlock x:Name="WizNextText" Text="Next"/></Button>
           </StackPanel>
@@ -639,6 +672,13 @@ impl State {
     /// Esc while the overlay is open closes it, as Cancel does. Not when a menu, a dropdown or a
     /// question is open over it (Esc closes that: main.rs gives the key to the question first).
     pub(crate) fn wizard_key(&mut self, key: i32) -> bool {
+        // Ctrl+F in Settings: to the find box
+        if key == 0x46 && self.wizard_all && self.wizard_shown() && !self.dialogs.open() && crate::win32::ctrl_shift_down() == (true, false) {
+            if let Ok(b) = find::<UIElement>(&self.root, "PfFind") {
+                let _ = b.Focus(FocusState::Keyboard);
+            }
+            return true;
+        }
         if key != 27 || !self.wizard_shown() || self.dialogs.open() || crate::menu::any_open() || self.popup_open() {
             return false;
         }
@@ -904,7 +944,10 @@ impl State {
         self.wizard_fit();
         if settings {
             text(&self.root, "WizStep", "Settings");
-            text(&self.root, "WizDots", "Changes apply when you press Save.");
+            // the sentence about Save sits beside Save, in hint grey: in the link colour at the
+            // top it looked like something to click (proposal 3)
+            text(&self.root, "WizDots", "");
+            shown(self, "PfSaveNote", true);
             text(&self.root, "WizNextText", "Save");
             shown(self, "WizBack", false);
             text(&self.root, "WizSkipText", "Cancel");
@@ -915,6 +958,7 @@ impl State {
             }
         } else {
             shown(self, "WizBack", true);
+            shown(self, "PfSaveNote", false);
             text(&self.root, "WizSkipText", "Skip setup");
             let p = self.wizard_page;
             text(&self.root, "WizStep", &format!("Step {} of {PAGES}: {}", p + 1, WIZARD[p].0));
@@ -1067,6 +1111,52 @@ impl State {
                 let _ = group.Focus(self.prefs.open_state);
             }
         }
+    }
+
+    /// The find box's words changed (typed): the settings that match, each with its home.
+    pub(crate) fn prefs_find_typed(&mut self, query: &str) {
+        use crate::bindings::Microsoft::UI::Xaml::Controls::AutoSuggestBox;
+        self.prefs.find_hits = find_settings(query);
+        let Ok(b) = find::<AutoSuggestBox>(&self.root, "PfFind") else { return };
+        let mut items: Vec<Option<windows_core::IInspectable>> = Vec::new();
+        for (_, _, _, shown) in &self.prefs.find_hits {
+            // the setting's name, and its home under it (the list is as narrow as the box)
+            let (name, home) = shown.split_once("  \u{00B7}  ").unwrap_or((shown.as_str(), ""));
+            let x = format!(
+                r##"<StackPanel {} Padding="0,3"><TextBlock Text="{}" FontSize="{{$fs12}}" TextTrimming="CharacterEllipsis"/><TextBlock Text="{}" FontSize="{{$fs11}}" Foreground="{{$text3}}" TextTrimming="CharacterEllipsis"/></StackPanel>"##,
+                ui::NS,
+                ui::esc(name),
+                ui::esc(home)
+            );
+            if let Ok(t) = load::<windows_core::IInspectable>(&x) {
+                items.push(Some(t));
+            }
+        }
+        if self.prefs.find_hits.is_empty() && !query.trim().is_empty() {
+            if let Ok(t) = load::<windows_core::IInspectable>(&format!(r##"<TextBlock {} Text="No setting matches." FontSize="{{$fs12}}" Foreground="{{$text3}}" IsHitTestVisible="False"/>"##, ui::NS)) {
+                items.push(Some(t));
+            }
+        }
+        self.prefs.find_items = items.clone();
+        let list: windows_collections::IVector<windows_core::IInspectable> = items.into();
+        let _ = b.SetItemsSource(&list);
+        let _ = b.SetIsSuggestionListOpen(!query.trim().is_empty());
+    }
+
+    /// Enter in the find box, or a hit picked: its section and group open, and its row has
+    /// the focus. `chosen` is the picked row of the list (None: Enter, the first hit).
+    pub(crate) fn prefs_find_go(&mut self, chosen: Option<usize>) {
+        let Some(&(sec, group, key, _)) = self.prefs.find_hits.get(chosen.unwrap_or(0)) else { return };
+        if !self.wizard_all || !self.wizard_shown() {
+            return;
+        }
+        // as a section's button does: what is typed on this page stays in the draft
+        self.prefs_harvest();
+        self.prefs.sec = sec;
+        self.prefs.group = group;
+        self.prefs.list_page = 0;
+        self.wizard_show();
+        self.wizard_focus_control(&format!("Pf_{key}"));
     }
 
     /// One setting's row.
@@ -2076,6 +2166,28 @@ mod card_tests {
             assert_eq!(d["adminUserTools"], if elevated { "0" } else { "1" });
             assert_eq!(d["neverTouch"], "C:\\Fixture", "Reset does not clear protected folders");
         }
+    }
+
+    /// Proposal 3: the find box names each hit's home, finds by help text too, and puts the
+    /// settings named by the words first.
+    #[test]
+    fn find_a_setting() {
+        use super::{find_settings, Sec};
+        assert!(find_settings("").is_empty() && find_settings("   ").is_empty());
+        let keep = find_settings("keep");
+        assert!(keep.len() >= 2, "{keep:?}");
+        // every hit opens a real section and group, and says where it lives
+        for (s, g, k, words) in &keep {
+            let sec = Sec::ALL[*s];
+            assert!(sec.groups()[*g].1.contains(k), "{k}");
+            assert!(words.contains(sec.title()), "{words}");
+        }
+        // the ones named "Keep ..." come before those that only say it in their help
+        let first_named = keep.iter().position(|h| h.3.to_lowercase().starts_with("keep"));
+        assert_eq!(first_named, Some(0), "{keep:?}");
+        // all the words must be there, in any case
+        assert!(find_settings("KEEP recent").iter().any(|h| h.2 == "searchHistory"));
+        assert!(find_settings("zzzz-no-such-thing").is_empty());
     }
 
     /// Astra R04: "Reset this section" resets the group on screen, not the whole category.
