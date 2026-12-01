@@ -2642,6 +2642,21 @@ impl State {
             format!(r##"<Button x:Name="{name}" Content="{label}" {}/>"##, crate::look::pick(crate::look::Pick::Chip, on))
         };
         let (s, o) = (self.advisor.sort, self.advisor.only);
+        let dupes = match &self.advisor.dupes_status {
+            Some(s) => format!(
+                r##"<StackPanel Orientation="Horizontal" Spacing="8"><TextBlock x:Name="AdvDupesStatus" Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" VerticalAlignment="Center"/><Button x:Name="AdvDupesStop" Content="Stop" Padding="8,1" FontSize="{{$fs12}}" CornerRadius="{{$rc4}}"/></StackPanel>"##,
+                ui::esc(s)
+            ),
+            None => format!(
+                r##"<StackPanel Orientation="Horizontal" Spacing="8"><Button x:Name="AdvDupes" Content="Find duplicate files" ToolTipService.ToolTip="Copies are confirmed byte for byte; hard links aren't copies."/><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" VerticalAlignment="Center" TextWrapping="Wrap"/></StackPanel>"##,
+                ui::esc(self.advisor.dupes_note.as_deref().unwrap_or(""))
+            ),
+        };
+        // nothing found (and nothing compressed to list): no Sort or Show for an empty list;
+        // the one thing that does something comes first (proposal 6)
+        if r.findings.is_empty() && self.advisor.memory.compressed.is_empty() && o != Only::Compressed {
+            x += &dupes;
+        } else {
         x += &format!(
             r##"<StackPanel Spacing="6"><StackPanel Orientation="Horizontal" Spacing="4"><TextBlock Text="Sort" FontSize="{{$fs12}}" Foreground="{{$text3}}" VerticalAlignment="Center" Margin="0,0,4,0"/>{}{}{}{}</StackPanel><Grid ColumnSpacing="12"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><StackPanel Orientation="Horizontal" Spacing="4"><TextBlock Text="Show" FontSize="{{$fs12}}" Foreground="{{$text3}}" VerticalAlignment="Center" Margin="0,0,4,0"/>{}{}{}{}</StackPanel><Border Grid.Column="1" HorizontalAlignment="Right">"##,
             chip("AdvSortRecommended", "Recommended", s == Sort::Recommended),
@@ -2654,17 +2669,9 @@ impl State {
             // only once Sprawl has compressed something
             if self.advisor.memory.compressed.is_empty() && o != Only::Compressed { String::new() } else { chip("AdvOnlyComp", &format!("Compressed ({})", self.advisor.memory.compressed.len()), o == Only::Compressed) },
         );
-        x += &match &self.advisor.dupes_status {
-            Some(s) => format!(
-                r##"<StackPanel Orientation="Horizontal" Spacing="8"><TextBlock x:Name="AdvDupesStatus" Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" VerticalAlignment="Center"/><Button x:Name="AdvDupesStop" Content="Stop" Padding="8,1" FontSize="{{$fs12}}" CornerRadius="{{$rc4}}"/></StackPanel>"##,
-                ui::esc(s)
-            ),
-            None => format!(
-                r##"<StackPanel Orientation="Horizontal" Spacing="8"><Button x:Name="AdvDupes" Content="Find duplicate files" ToolTipService.ToolTip="Copies are confirmed byte for byte; hard links aren't copies."/><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" VerticalAlignment="Center" TextWrapping="Wrap"/></StackPanel>"##,
-                ui::esc(self.advisor.dupes_note.as_deref().unwrap_or(""))
-            ),
-        };
+        x += &dupes;
         x += "</Border></Grid></StackPanel>";
+        }
         if o == Only::Compressed {
             x += &self.compressed_list();
             return x;
