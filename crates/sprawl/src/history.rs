@@ -20,10 +20,15 @@ pub(crate) struct Hist {
     pub entries: Vec<Entry>,
     /// 0..entries.len(); entries.len() is "now".
     pub pos: usize,
-    cache: HashMap<usize, Rc<Vec<u64>>>,
+    cache: HashMap<usize, Snap>,
     /// Sizes shown (None: as scanned) and the baseline the colours compare against.
     pub display: Option<Rc<Vec<u64>>>,
     pub base: Option<Rc<Vec<u64>>>,
+    /// Their real old sizes where those differ from the map's (see [`Snap::real`]).
+    display_real: Option<Rc<HashMap<usize, u64>>>,
+    base_real: Option<Rc<HashMap<usize, u64>>>,
+    /// Snapshots taken off the slider because they couldn't be read (said in the panel).
+    unreadable: usize,
     pub playing: bool,
     next: Instant,
     /// `State::tree_gen` it was opened for.
@@ -31,10 +36,23 @@ pub(crate) struct Hist {
     /// Snapshots being read and laid over the tree on a worker: (index, sizes) as each is done,
     /// `None` for one whose chain can't be read. Reading one is seconds on a big drive, which
     /// froze the window on every slider step.
-    job: Option<std::sync::mpsc::Receiver<(usize, Option<Vec<u64>>)>>,
+    job: Option<std::sync::mpsc::Receiver<(usize, Option<history::Then>)>>,
     /// The position on screen (`pos` may be ahead of it while its snapshot is read).
     shown: Option<usize>,
 }
+
+/// One snapshot held against the tree on screen.
+#[derive(Clone)]
+struct Snap {
+    /// Each node's size then, made of its parts still here: what the map lays out.
+    laid: Rc<Vec<u64>>,
+    /// Folders whose real size then differs from `laid` (they held things that are gone now):
+    /// their real size, for the words. The rest are as laid.
+    real: Rc<HashMap<usize, u64>>,
+}
+
+/// A save that failed on its worker, for the next frame to say (Astra R10).
+static SAVE_FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// How many snapshots' sizes are kept (each is 8 bytes a node: about 25 MB for a full C:).
 const KEEP: usize = 6;
@@ -124,11 +142,13 @@ impl State {
             let policy = history::Retention::load();
             if !policy.enabled { return; }
             // The save has released History's store lock before any diagnostic is written.
-            match pending.save_retained(&base, policy) {
-                Ok(report) => {
-                    if let Some(warning) = report.warning() { eprintln!("snapshot: {warning}"); }
-                }
-                Err(e) => eprintln!("snapshot: {e}"),
+            let said = match pending.save_retained(&base, policy) {
+                Ok(report) => report.warning(),
+                Err(e) => Some(format!("History couldn't save this scan: {e}")),
+            };
+            if let Some(said) = said {
+                eprintln!("snapshot: {said}");
+                *SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(said);
             }
         });
     }
@@ -164,7 +184,7 @@ impl State {
             return;
         }
         let n = entries.len();
-        self.hist = Some(Hist { entries, pos: n, cache: HashMap::new(), display: None, base: None, playing: false, next: Instant::now(), gen: self.tree_gen, job: None, shown: None });
+        self.hist = Some(Hist { entries, pos: n, cache: HashMap::new(), display: None, base: None, display_real: None, base_real: None, unreadable: 0, playing: false, next: Instant::now(), gen: self.tree_gen, job: None, shown: None });
         if let Ok(s) = find::<RangeBase>(&self.root, "HistSlider") {
             let _ = s.SetMaximum(n as f64);
             let _ = s.SetValue(n as f64);
@@ -219,7 +239,8 @@ impl State {
                 // a snapshot whose chain can't be read (a damaged file) is reported as none:
                 // the slider leaves it out instead of showing a map of nothing
                 let w = match history::load(&e) {
-                    Ok(old) => Some(history::project(&t, &old)),
+                    // the map's projection, and each folder's real size then
+                    Ok(old) => Some(history::Then { found: Vec::new(), ..history::then(&t, &old) }),
                     Err(err) => {
                         eprintln!("history: {err}");
                         None
@@ -237,7 +258,7 @@ impl State {
     /// shown as soon as what it needs is there. A snapshot whose chain can't be read (a damaged
     /// file) is taken off the slider, with the deltas built on it, silently.
     fn hist_poll(&mut self) {
-        let mut got: Vec<(usize, Option<Vec<u64>>)> = Vec::new();
+        let mut got: Vec<(usize, Option<history::Then>)> = Vec::new();
         if let Some(h) = self.hist.as_mut() {
             if let Some(rx) = &h.job {
                 loop {
@@ -256,7 +277,7 @@ impl State {
             match w {
                 Some(w) => {
                     let Some(h) = self.hist.as_mut() else { return };
-                    h.cache.insert(i, Rc::new(w));
+                    h.cache.insert(i, Snap { laid: Rc::new(w.laid), real: Rc::new(w.real) });
                     // keep the neighbours of where we are (what it needs is within one step)
                     let pos = h.pos;
                     while h.cache.len() > KEEP {
@@ -276,12 +297,13 @@ impl State {
     }
 
     /// Leave a snapshot that couldn't be read off the slider, and the deltas built on it: the
-    /// rest still plays, and nothing is said.
+    /// rest still plays, and the panel's line says how many were left out.
     fn hist_drop(&mut self, bad: usize) {
         let alive = {
             let Some(h) = self.hist.as_mut() else { return };
             if bad >= h.entries.len() { return; }
             let kill = history::dependents(&h.entries, bad);
+            h.unreadable += kill.iter().filter(|&&k| k < h.entries.len()).count();
             for &k in kill.iter().rev() {
                 if k < h.entries.len() {
                     h.entries.remove(k);
@@ -293,12 +315,16 @@ impl State {
             h.shown = None;
             h.display = None;
             h.base = None;
+            h.display_real = None;
+            h.base_real = None;
             let n = h.entries.len();
             h.pos = h.pos.min(n);
             n
         };
         if alive == 0 {
+            let lost = self.hist.as_ref().map_or(0, |h| h.unreadable);
             self.hist_close();
+            text(&self.root, "FootLeft", &unreadable_line(lost, true));
             return;
         }
         let pos = self.hist.as_ref().map_or(0, |h| h.pos);
@@ -342,14 +368,19 @@ impl State {
     fn hist_show(&mut self, pos: usize) {
         let Some(h) = &mut self.hist else { return };
         let n = h.entries.len();
-        let display = if pos < n { h.cache.get(&pos).cloned() } else { None };
-        let base = if pos > 0 { h.cache.get(&(pos - 1)).cloned() } else { None };
+        let display_snap = if pos < n { h.cache.get(&pos).cloned() } else { None };
+        let base_snap = if pos > 0 { h.cache.get(&(pos - 1)).cloned() } else { None };
+        let display = display_snap.as_ref().map(|s| s.laid.clone());
+        let base = base_snap.as_ref().map(|s| s.laid.clone());
         h.shown = Some(pos);
         crate::state::timing(&format!("History shows {pos} of {n}"), std::time::Instant::now());
         // the next step of a time-lapse counts from when this one is on screen
         h.next = Instant::now() + STEP;
         h.display = display.clone();
         h.base = base.clone();
+        h.display_real = display_snap.map(|s| s.real);
+        h.base_real = base_snap.as_ref().map(|s| s.real.clone());
+        let unreadable = h.unreadable;
         let when = if pos == n { "Now".to_string() } else { format!("{} ({})", ago(h.entries[pos].taken), local_time(h.entries[pos].taken)) };
         let prev = (pos > 0).then(|| h.entries[pos - 1].taken);
         text(&self.root, "HistWhen", &when);
@@ -360,16 +391,25 @@ impl State {
         }
 
         let t = self.tree.as_ref().unwrap();
-        let now_of = |k: usize| display.as_ref().map_or(t.nodes[k].size, |d| d[k]);
-        let info = match (&base, prev) {
+        let h = self.hist.as_ref().unwrap();
+        // the map's sizes, and the real ones for the words: a folder found by path weighed what
+        // its snapshot says, whatever of it is gone now (Astra R02)
+        let now_laid = |k: usize| display.as_ref().map_or(t.nodes[k].size, |d| d[k]);
+        let now_real = |k: usize| h.display_real.as_ref().and_then(|r| r.get(&k).copied()).unwrap_or_else(|| now_laid(k));
+        let base_real = |k: usize| base.as_ref().map_or(0, |b| h.base_real.as_ref().and_then(|r| r.get(&k).copied()).unwrap_or(b[k]));
+        let mut info = match (&base, prev) {
             (Some(b), Some(p)) => {
-                let d = now_of(ROOT) as i128 - b[ROOT] as i128;
-                format!("{} since the scan {} · {} snapshot{} in all", signed(d), ago(p), n, if n == 1 { "" } else { "s" })
+                let total = now_real(ROOT) as i128 - base_real(ROOT) as i128;
+                let here = now_laid(ROOT) as i128 - b[ROOT] as i128;
+                change_line(total, here, &ago(p), n)
             }
             _ => format!("The oldest snapshot. {} in all; move right or press play.", n),
         };
+        if unreadable > 0 {
+            info = format!("{info} {}", unreadable_line(unreadable, false));
+        }
         text(&self.root, "HistInfo", &info);
-        text(&self.root, "HistGrew", &base.as_ref().map(|b| grew_most(t, self.map_root, &now_of, b)).unwrap_or_default());
+        text(&self.root, "HistGrew", &base.as_ref().map(|_| grew_most(t, self.map_root, &now_real, &base_real)).unwrap_or_default());
         self.render_map();
     }
 
@@ -398,6 +438,10 @@ impl State {
     /// Called each frame: snapshots read meanwhile, and the time-lapse's next step once the
     /// one before has been on screen for a while.
     pub(crate) fn hist_tick(&mut self) {
+        // a snapshot save that failed on its worker: said once, in the footer
+        if let Some(said) = SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            text(&self.root, "FootLeft", &said);
+        }
         self.hist_poll();
         let Some(h) = &mut self.hist else { return };
         if !h.playing || h.shown != Some(h.pos) || Instant::now() < h.next {
@@ -421,9 +465,31 @@ impl State {
     }
 }
 
-/// Follow the growth down from `root` while one folder holds most of it.
-fn grew_most(t: &Tree, root: usize, now: &dyn Fn(usize) -> u64, base: &[u64]) -> String {
-    let delta = |k: usize| now(k) as i128 - base[k] as i128;
+/// The panel's line: the real change, and when part of it is in things not in the tree now
+/// (removed, moved out of view, renamed), how much is in what is still here and how much in those.
+fn change_line(total: i128, here: i128, ago: &str, n: usize) -> String {
+    let all = format!(" \u{00B7} {} snapshot{} in all", n, if n == 1 { "" } else { "s" });
+    let gone = total - here;
+    if gone == 0 {
+        return format!("{} since the scan {ago}{all}", signed(total));
+    }
+    format!("{} since the scan {ago}: {} in what is here now, {} in things no longer here{all}", signed(total), signed(here), signed(gone))
+}
+
+/// "2 snapshots couldn't be read and were left out." (`none_left`: History had nothing else).
+fn unreadable_line(n: usize, none_left: bool) -> String {
+    let (count, verb) = if n == 1 { ("1 snapshot".to_string(), "was") } else { (format!("{n} snapshots"), "were") };
+    if none_left {
+        format!("History couldn't read its earlier scans of this folder ({count} {verb} damaged or in use).")
+    } else {
+        format!("{count} couldn't be read and {verb} left out.")
+    }
+}
+
+/// Follow the growth down from `root` while one folder holds most of it. Sizes are real: a
+/// folder's old size includes what it held then that is gone now.
+fn grew_most(t: &Tree, root: usize, now: &dyn Fn(usize) -> u64, base: &dyn Fn(usize) -> u64) -> String {
+    let delta = |k: usize| now(k) as i128 - base(k) as i128;
     let total = delta(root);
     if total <= 0 {
         let shrank: i128 = -total;
@@ -433,7 +499,9 @@ fn grew_most(t: &Tree, root: usize, now: &dyn Fn(usize) -> u64, base: &[u64]) ->
     loop {
         let best = t.nodes[n].children.iter().copied().filter(|&c| t.nodes[c].is_dir).max_by_key(|&c| delta(c));
         match best {
-            Some(c) if delta(c) * 10 >= delta(n) * 6 && delta(c) > 0 => n = c,
+            // a folder that "grew" by much more than the whole took its bytes from elsewhere in
+            // the scan (moved or renamed in): not where the growth is
+            Some(c) if delta(c) * 10 >= delta(n) * 6 && delta(c) > 0 && delta(c) * 2 <= total * 3 => n = c,
             _ => break,
         }
     }
@@ -444,4 +512,43 @@ fn grew_most(t: &Tree, root: usize, now: &dyn Fn(usize) -> u64, base: &[u64]) ->
     let base_path = t.path_of(root);
     let shown = rel.strip_prefix(&base_path).map(|p| p.display().to_string()).unwrap_or_else(|_| rel.display().to_string());
     format!("Grew most: {} ({} of {})", shown, signed(delta(n)), signed(total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{change_line, grew_most, unreadable_line};
+    use sprawl_core::{Node, Tree};
+
+    /// root \ a (a\x), b
+    fn tree() -> Tree {
+        let node = |name: &str, parent: Option<usize>, children: Vec<usize>| Node { name: name.into(), is_dir: true, parent, children, ..Default::default() };
+        Tree { volumes: Vec::new(), root_path: r"C:\Data".into(), nodes: vec![node("Data", None, vec![1, 2]), node("a", Some(0), vec![3]), node("b", Some(0), Vec::new()), node("x", Some(1), Vec::new())], errors: 0, method: sprawl_core::ScanMethod::Walk }
+    }
+
+    /// Astra R02: 200 GB removed and 10 GB grown is -190 GB, said with both parts.
+    #[test]
+    fn the_line_says_the_real_change_and_what_is_gone() {
+        let gb = 1i128 << 30;
+        let line = change_line(-190 * gb, 10 * gb, "1 day ago", 3);
+        assert!(line.starts_with("\u{2212}190"), "{line}");
+        assert!(line.contains("+10") && line.contains("in what is here now") && line.contains("\u{2212}200") && line.contains("no longer here"), "{line}");
+        // nothing gone: the short line
+        assert_eq!(change_line(5 * gb, 5 * gb, "1 day ago", 1), format!("+{} since the scan 1 day ago \u{00B7} 1 snapshot in all", crate::format::size(5 << 30)));
+        assert!(unreadable_line(2, false).starts_with("2 snapshots couldn't be read"));
+        assert!(unreadable_line(1, true).contains("1 snapshot was"));
+    }
+
+    /// Per folder, the real old size: `a` lost 50 and `a\x` grew 20, so `a` shrank and the
+    /// whole grew by `b`'s 30; a folder moved in (more than the whole grew) isn't named.
+    #[test]
+    fn grew_most_uses_real_old_sizes() {
+        let t = tree();
+        let now = |k: usize| [130u64, 70, 60, 70][k];
+        let then = |k: usize| [100u64, 100, 30, 50][k];
+        assert_eq!(grew_most(&t, 0, &now, &then), format!("Grew most: b (+{} of +{})", crate::format::size(30), crate::format::size(30)));
+        // b got 60 moved in from a, the whole grew 1: not "b grew 60"
+        let now = |k: usize| [101u64, 41, 60, 41][k];
+        let then = |k: usize| [100u64, 100, 0, 100][k];
+        assert!(grew_most(&t, 0, &now, &then).contains("spread over many folders"), "{}", grew_most(&t, 0, &now, &then));
+    }
 }

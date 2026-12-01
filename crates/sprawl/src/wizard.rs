@@ -82,19 +82,20 @@ pub(crate) struct PrefUi {
 
 #[derive(Default)]
 struct HistoryDiskUi {
-    summary: Option<Result<(usize, u64), String>>,
+    /// (snapshots, bytes, of them unreadable right now)
+    summary: Option<Result<(usize, u64, usize), String>>,
     job: Option<(bool, Receiver<HistoryDiskUpdate>)>,
     note: Option<String>,
 }
 
 struct HistoryDiskUpdate {
-    summary: (usize, u64),
+    summary: Result<(usize, u64, usize), String>,
     note: Option<String>,
 }
 
 impl HistoryDiskUi {
     fn can_clear(&self) -> bool {
-        self.job.is_none() && matches!(self.summary, Some(Ok((n, _))) if n > 0)
+        self.job.is_none() && matches!(self.summary, Some(Ok((n, _, _))) if n > 0)
     }
 
     fn clearing(&self) -> bool {
@@ -112,8 +113,14 @@ impl HistoryDiskUi {
                     Err(e) => format!("No snapshots were cleared: {e}"),
                 }
             });
-            let entries = base.as_deref().map(sprawl_advisor::history::list).unwrap_or_default();
-            HistoryDiskUpdate { summary: (entries.len(), entries.iter().map(|e| e.bytes).sum()), note }
+            // counted as Clear counts them: a snapshot in use is still one (the lenient
+            // listing left it out and could say 0 while Clear found some)
+            let summary = match base.as_deref().map(sprawl_advisor::history::stored) {
+                None => Ok((0, 0, 0)),
+                Some(Ok(s)) => Ok(s),
+                Some(Err(e)) => Err(format!("Couldn't read History: {e}")),
+            };
+            HistoryDiskUpdate { summary, note }
         });
     }
 
@@ -134,7 +141,7 @@ impl HistoryDiskUi {
         let Some((clear, rx)) = &self.job else { return false; };
         match rx.try_recv() {
             Ok(update) => {
-                self.summary = Some(Ok(update.summary));
+                self.summary = Some(update.summary);
                 if let Some(note) = update.note { self.note = Some(note); }
             }
             Err(TryRecvError::Empty) => return false,
@@ -1217,7 +1224,8 @@ impl State {
                 x += &help(p.help);
                 let disk = &self.prefs.history_disk;
                 let summary = match &disk.summary {
-                    Some(Ok((n, bytes))) => format!("{n} snapshots, {}", self.size(*bytes)),
+                    Some(Ok((n, bytes, 0))) => format!("{n} snapshots, {}", self.size(*bytes)),
+                    Some(Ok((n, bytes, busy))) => format!("{n} snapshots, {} ({busy} in use right now)", self.size(*bytes)),
                     Some(Err(e)) => e.clone(),
                     None => "Checking History...".into(),
                 };
@@ -1995,18 +2003,18 @@ mod card_tests {
     fn history_clear_stays_disabled_until_its_worker_posts_the_result() {
         use super::{HistoryDiskUi, HistoryDiskUpdate};
         use std::time::{Duration, Instant};
-        let mut disk = HistoryDiskUi { summary: Some(Ok((4, 400))), ..Default::default() };
+        let mut disk = HistoryDiskUi { summary: Some(Ok((4, 400, 0))), ..Default::default() };
         assert!(disk.can_clear());
         let (started, entered) = std::sync::mpsc::channel();
         let (release, resume) = std::sync::mpsc::channel();
         disk.start_with(true, move || {
             started.send(()).unwrap();
             resume.recv_timeout(Duration::from_secs(5)).unwrap();
-            HistoryDiskUpdate { summary: (3, 300), note: Some("Deleted 1 snapshot. Could not clear 3.".into()) }
+            HistoryDiskUpdate { summary: Ok((3, 300, 3)), note: Some("Deleted 1 snapshot. Could not clear 3.".into()) }
         });
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(disk.clearing() && !disk.can_clear() && !disk.poll());
-        assert_eq!(disk.summary.as_ref().unwrap().as_ref().unwrap(), &(4, 400));
+        assert_eq!(disk.summary.as_ref().unwrap().as_ref().unwrap(), &(4, 400, 0));
         disk.start_with(true, || unreachable!("a clear is already running"));
         release.send(()).unwrap();
         let until = Instant::now() + Duration::from_secs(2);
@@ -2015,7 +2023,7 @@ mod card_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!disk.clearing() && disk.can_clear());
-        assert_eq!(disk.summary.as_ref().unwrap().as_ref().unwrap(), &(3, 300));
+        assert_eq!(disk.summary.as_ref().unwrap().as_ref().unwrap(), &(3, 300, 3));
         assert!(disk.note.as_deref().unwrap().contains("Could not clear 3"));
     }
 

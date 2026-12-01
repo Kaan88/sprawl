@@ -32,8 +32,10 @@ pub struct Growth {
     pub full_in_days: Option<f64>,
     /// The snapshot "what grew" compares with.
     pub since: Option<SystemTime>,
-    /// Total change since then.
+    /// Total change since then: the scanned folder's size now less its real size then.
     pub change: i64,
+    /// Of the size then, how much was in things not here now (removed, moved out or renamed).
+    pub gone: u64,
     pub grew: Vec<Grower>,
 }
 
@@ -49,7 +51,11 @@ impl Growth {
             s.push_str(".\n");
         }
         if let Some(t) = self.since {
-            s.push_str(&format!("Since {} it changed by {}. What grew most:\n", month_year(t), signed(self.change)));
+            s.push_str(&format!("Since {} it changed by {}", month_year(t), signed(self.change)));
+            if self.gone > 0 {
+                s.push_str(&format!(" ({} of what it held then is no longer there)", format_size(self.gone)));
+            }
+            s.push_str(". What grew most:\n");
             for g in &self.grew {
                 s.push_str(&format!("- {} {} ({})\n", tree.path_of(g.node).display(), signed(g.delta), g.why.join("; ")));
             }
@@ -206,38 +212,56 @@ pub fn growth(cur: &Tree, base: &Path, facts: &Facts, free: Option<u64>, scan_ti
         }
     }
     if let Some((e, old)) = baseline {
-        let was = history::project(cur, &old);
+        let then = history::then(cur, &old);
         g.since = Some(e.taken);
-        g.change = cur.nodes[ROOT].size as i64 - was[ROOT] as i64;
-        g.grew = growers(cur, &was, e.taken, facts);
+        g.change = cur.nodes[ROOT].size as i64 - then.total() as i64;
+        g.gone = then.gone();
+        g.grew = growers(cur, &then, e.taken, facts);
     }
     Some(g)
 }
 
 /// The folders that grew most, each the one that holds the growth (not a parent that only
-/// passes it on): at least 256 MB, at most 8.
-fn growers(cur: &Tree, was: &[u64], since: SystemTime, facts: &Facts) -> Vec<Grower> {
-    let delta = |n: usize| cur.nodes[n].size as i64 - was[n] as i64;
+/// passes it on): at least 256 MB, at most 8. The growth is followed down by what is still
+/// here (a folder that lost a big subfolder can still hold one that grew), but each folder's
+/// number is its real change: its size then is its own in the old snapshot, what it held that
+/// is gone now included, and 0 when it wasn't there.
+fn growers(cur: &Tree, then: &history::Then, since: SystemTime, facts: &Facts) -> Vec<Grower> {
+    let delta = |n: usize| cur.nodes[n].size as i64 - then.old(n).unwrap_or(0) as i64;
+    let here = |n: usize| cur.nodes[n].size as i64 - then.laid[n] as i64;
+    let root_change = delta(ROOT);
     let min = 256i64 << 20;
     let mut out = Vec::new();
     let mut stack = vec![ROOT];
     while let Some(n) = stack.pop() {
-        let d = delta(n);
+        let d = here(n);
         if d < min || !cur.nodes[n].is_dir {
             continue;
         }
+        // a folder that wasn't there then, while the whole didn't grow by about as much: moved
+        // or renamed inside the scan, not grown (it would raise a growth alert for nothing)
+        if then.old(n).is_none() && !new_is_growth(d, root_change) {
+            continue;
+        }
         // a child that holds most of it explains it better
-        let big: Vec<usize> = cur.nodes[n].children.iter().copied().filter(|&c| cur.nodes[c].is_dir && delta(c) >= min).collect();
-        let main = big.iter().copied().find(|&c| delta(c) * 10 >= d * 7);
+        let big: Vec<usize> = cur.nodes[n].children.iter().copied().filter(|&c| cur.nodes[c].is_dir && here(c) >= min).collect();
+        let main = big.iter().copied().find(|&c| here(c) * 10 >= d * 7);
         match main {
             Some(_) => stack.extend(big),
-            None if n != ROOT => out.push(n),
+            None if n != ROOT && delta(n) >= min => out.push(n),
             None => stack.extend(big),
         }
     }
     out.sort_by_key(|&n| std::cmp::Reverse(delta(n)));
     out.truncate(8);
     out.into_iter().map(|n| Grower { node: n, delta: delta(n), why: explain(cur, n, since, facts) }).collect()
+}
+
+/// Whether a folder that is new since the baseline, `delta` big, really is growth: the scanned
+/// folder's real total rose by at least half as much. Otherwise its bytes came from elsewhere
+/// in the scan (a move or a rename).
+pub fn new_is_growth(delta: i64, root_change: i64) -> bool {
+    root_change.saturating_mul(2) >= delta
 }
 
 /// What changed inside `n`: its app, how many files are new or changed, and their main types.
@@ -313,6 +337,76 @@ mod tests {
         assert_eq!(f[0].group(), crate::finding::Group::Know);
         assert!(f[0].title.starts_with("app grew by 300.0 MB in 8 days"), "{}", f[0].title);
         assert!(f[0].evidence[0].contains("then") && f[0].evidence.iter().any(|e| e.contains(".log")), "{:?}", f[0].evidence);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sparse file of `len` bytes (nothing is really written).
+    fn sparse(path: &Path, len: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(path).unwrap().set_len(len).unwrap();
+    }
+
+    /// The scan of `data` as History saved it 8 days ago, in `snaps`.
+    fn baseline(data: &Path, snaps: &Path) {
+        let old = sprawl_core::scan(data, |_| {}).unwrap();
+        history::prepare(&old, SystemTime::now() - Duration::from_secs(8 * 86_400), true).save(snaps, 1 << 30).unwrap();
+    }
+
+    /// Astra R02: a removed sibling is part of the change. The old total is the snapshot's own,
+    /// not the sum of what is still here, so 600 MB gone and 300 MB grown is -300 MB, not +300.
+    #[test]
+    fn a_removed_sibling_counts_in_the_change() {
+        let dir = std::env::temp_dir().join(format!("sprawl-growth-gone-{}", std::process::id()));
+        let (snaps, data) = (dir.join("snaps"), dir.join("data"));
+        let _ = std::fs::remove_dir_all(&dir);
+        sparse(&data.join("old").join("huge.bin"), 600 << 20);
+        sparse(&data.join("work").join("logs").join("a.log"), 1000);
+        sparse(&data.join("work").join("cache").join("c.bin"), 400 << 20);
+        baseline(&data, &snaps);
+        // `old` goes, `work\cache` goes, `work\logs` grows by 300 MB
+        std::fs::remove_dir_all(data.join("old")).unwrap();
+        std::fs::remove_dir_all(data.join("work").join("cache")).unwrap();
+        sparse(&data.join("work").join("logs").join("big.log"), 300 << 20);
+        let cur = sprawl_core::scan(&data, |_| {}).unwrap();
+        let g = growth(&cur, &snaps, &Facts::from_apps(Vec::new()), Some(10 << 30), SystemTime::now()).unwrap();
+        assert_eq!(g.change, (300i64 << 20) - (1000 << 20), "the real change");
+        assert_eq!(g.gone, 1000 << 20, "what was in the removed folders");
+        assert!(g.text(&cur).contains("no longer there"), "{}", g.text(&cur));
+        // `work` shrank overall (its cache went), but the folder inside it that grew is named,
+        // with its own real change
+        assert_eq!(g.grew.len(), 1, "{:?}", g.grew);
+        assert_eq!(cur.nodes[g.grew[0].node].name, "logs");
+        assert_eq!(g.grew[0].delta, 300 << 20);
+        // the History map still lays out only what is here
+        let old = history::load(&history::earlier(&snaps, &cur.path_of(ROOT), SystemTime::now())[0]).unwrap();
+        let then = history::then(&cur, &old);
+        assert_eq!(then.laid[ROOT], 1000);
+        assert_eq!(then.total(), (1000 << 20) + 1000);
+        let work = cur.nodes[ROOT].children.iter().copied().find(|&c| cur.nodes[c].name == "work").unwrap();
+        assert_eq!(then.old(work), Some((400 << 20) + 1000), "work's own old size, its cache included");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fable: a folder moved inside the scanned root didn't grow. With the root's real total
+    /// unchanged, the moved folder (new where it is now) is not a grower, so no alert names it.
+    #[test]
+    fn a_moved_folder_is_not_growth() {
+        let dir = std::env::temp_dir().join(format!("sprawl-growth-moved-{}", std::process::id()));
+        let (snaps, data) = (dir.join("snaps"), dir.join("data"));
+        let _ = std::fs::remove_dir_all(&dir);
+        sparse(&data.join("a").join("stuff").join("x.bin"), 600 << 20);
+        sparse(&data.join("b").join("keep.txt"), 10);
+        baseline(&data, &snaps);
+        std::fs::rename(data.join("a").join("stuff"), data.join("b").join("moved")).unwrap();
+        let cur = sprawl_core::scan(&data, |_| {}).unwrap();
+        let g = growth(&cur, &snaps, &Facts::from_apps(Vec::new()), Some(10 << 30), SystemTime::now()).unwrap();
+        assert_eq!(g.change, 0);
+        assert_eq!(g.gone, 600 << 20, "the folder isn't where it was");
+        assert!(g.grew.iter().all(|w| cur.nodes[w.node].name != "moved"), "{:?}", g.grew);
+        assert!(findings_over(&g, &cur, SystemTime::now(), 256 << 20).iter().all(|f| !f.title.starts_with("moved")));
+        // a new folder while the whole grew by as much is growth
+        assert!(new_is_growth(600 << 20, 600 << 20) && new_is_growth(600 << 20, 300 << 20));
+        assert!(!new_is_growth(600 << 20, 0) && !new_is_growth(600 << 20, -(600 << 20)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,6 +3,15 @@
 Each release of Sprawl is listed here, newest first. The section for a version is what the
 in-app updater shows.
 
+## Unreleased
+
+- Search: "Use as filter" applies the filter at once. Before, the Filter box showed the pattern but the tree, file list and map stayed unfiltered. The same fix covers a filter set by the AI chat or by the MCP set_filter tool while Search is open.
+- Search: "Use as filter" no longer drops parts of the search. A search with sizes, dates, "not" (!), quotes or name:value parts is refused with a line naming what can't go into a filter, and Search stays as it was.
+- History: the change since an earlier scan counts what was removed. Before, a folder deleted since then was left out, so 200 GB removed and 10 GB grown read as +10 GB; the panel now says -190 GB, with +10 GB in what is here now and -200 GB in things no longer here.
+- Growth: what grew, the Advisor's Growth card, the growth alert and the text given to the AI use each folder's real earlier size. A folder that lost a subfolder no longer shows as grown by what was added elsewhere in it, and a folder moved or renamed inside the scan isn't reported, or alerted, as new growth.
+- History: when a scan can't be saved to History, the status line says so. Snapshots that can't be read are counted in the History panel instead of disappearing from the slider without a word.
+- Settings: History's snapshot count includes snapshots that are in use at that moment, so it no longer shows 0 while Clear would find some.
+
 ## 1.0.12 — 2026-11-29
 
 - MCP server: scan_path is as fast as a scan in the app. It no longer opens every file to look for compression Windows hides from folder listings, which made a scan of C: take hours.

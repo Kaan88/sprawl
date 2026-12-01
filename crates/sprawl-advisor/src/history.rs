@@ -839,6 +839,34 @@ fn prune_locked(base: &sprawl_core::local::Directory, cap_bytes: u64, now: Syste
     apply_with(&entries, &plan, check, promote, remove_entry_checked).map(|(_, report)| report)
 }
 
+/// How many snapshots History holds and their bytes, counted as Clear History counts them:
+/// a snapshot that can't be opened now (in use, locked) is still one, with its size from the
+/// folder listing. Returns (snapshots, bytes, of them unreadable now).
+pub fn stored(base: &Path) -> io::Result<(usize, u64, usize)> {
+    let Some(base) = existing_store(base)? else { return Ok((0, 0, 0)); };
+    let rows = inventory(&base, &|| Ok(()))?;
+    let (mut n, mut bytes, mut unreadable) = (0, 0, 0);
+    // the failed rows don't say which file they were: their sizes come from a plain listing
+    let listed: u64 = fs::read_dir(&base.path)?
+        .flatten()
+        .filter(|d| d.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|d| fs::read_dir(d.path()).ok())
+        .flat_map(|files| files.flatten())
+        .filter(|f| f.file_name().to_str().and_then(stamp).is_some())
+        .filter_map(|f| f.metadata().ok().map(|m| m.len()))
+        .sum();
+    let mut readable_bytes = 0;
+    for r in rows {
+        n += 1;
+        match r {
+            Ok(e) => readable_bytes += e.bytes,
+            Err(_) => unreadable += 1,
+        }
+    }
+    bytes += if unreadable > 0 { listed.max(readable_bytes) } else { readable_bytes };
+    Ok((n, bytes, unreadable))
+}
+
 /// Clear History without stranding a dependent. Returns (deleted, not cleared).
 pub fn clear(base: &Path) -> io::Result<(usize, usize)> {
     crate::require_write()?;
@@ -1043,16 +1071,63 @@ pub(crate) fn remove_entry_checked(e: &Entry, check: &dyn Fn() -> io::Result<()>
 /// The size every node of `cur` had in `old` (0 where it didn't exist), consistent so folders
 /// are the sum of their children. Files a folders-only snapshot doesn't list individually get
 /// a share of that folder's old `<files>` total in proportion to their size now.
+/// For laying out the History map only: a folder's number here leaves out whatever it held then
+/// that isn't in `cur` any more. Sizes "then" for words (totals, what grew) come from [`then`].
 pub fn project(cur: &Tree, old: &Tree) -> Vec<u64> {
+    then(cur, old).laid
+}
+
+/// `cur` held against an older snapshot `old`.
+#[derive(Clone, Debug, Default)]
+pub struct Then {
+    /// [`project`]: each node's old size made of its children that are still here, for the map.
+    pub laid: Vec<u64>,
+    /// Folders (and the root) found by path in `old` whose old size was not what `laid` says,
+    /// because they also held things that are gone, moved out or renamed: their real old size.
+    pub real: HashMap<usize, u64>,
+    /// Whether a node of the same path and kind was in `old`.
+    pub found: Vec<bool>,
+}
+
+impl Then {
+    /// What node `n` really weighed in the old snapshot: None when it wasn't there.
+    pub fn old(&self, n: usize) -> Option<u64> {
+        self.found.get(n).copied().unwrap_or(false).then(|| self.real.get(&n).copied().unwrap_or(self.laid[n]))
+    }
+
+    /// The scanned root's real old total (0 when the old snapshot didn't hold it).
+    pub fn total(&self) -> u64 {
+        self.old(ROOT).unwrap_or(0)
+    }
+
+    /// The part of the old total that was in things not in the current tree: its real old total
+    /// less what the map lays out for it.
+    pub fn gone(&self) -> u64 {
+        self.total().saturating_sub(self.laid.first().copied().unwrap_or(0))
+    }
+}
+
+/// `cur` against `old`: the map's projection, and each matched node's real old size.
+pub fn then(cur: &Tree, old: &Tree) -> Then {
     let mut w = vec![0u64; cur.nodes.len()];
-    let Some(start) = find_path(old, &cur.path_of(ROOT)) else { return w };
+    let mut found = vec![false; cur.nodes.len()];
+    let mut matched_dirs: Vec<(usize, usize)> = Vec::new();
+    let Some(start) = find_path(old, &cur.path_of(ROOT)) else { return Then { laid: w, real: HashMap::new(), found } };
     let mut stack = vec![(ROOT, start)];
     while let Some((c, o)) = stack.pop() {
         let cn = &cur.nodes[c];
         if !cn.is_dir {
-            if !old.nodes[o].is_dir { w[c] = old.nodes[o].size; }
+            if !old.nodes[o].is_dir {
+                w[c] = old.nodes[o].size;
+                found[c] = true;
+            }
             continue;
         }
+        if !old.nodes[o].is_dir {
+            continue;
+        }
+        found[c] = true;
+        matched_dirs.push((c, o));
         let on = &old.nodes[o];
         let mut by_name: std::collections::HashMap<String, usize> = std::collections::HashMap::with_capacity(on.children.len());
         let mut files_here = None;
@@ -1073,6 +1148,7 @@ pub fn project(cur: &Tree, old: &Tree) -> Vec<u64> {
                         stack.push((k, ok));
                     } else {
                         w[k] = old.nodes[ok].size;
+                        found[k] = true;
                     }
                 }
                 _ if !kn.is_dir => shared.push(k),
@@ -1101,7 +1177,9 @@ pub fn project(cur: &Tree, old: &Tree) -> Vec<u64> {
             w[p] += w[i];
         }
     }
-    w
+    // a folder found by path weighed what the old snapshot says, whatever of it is gone now
+    let real = matched_dirs.into_iter().filter(|&(c, o)| old.nodes[o].size != w[c]).map(|(c, o)| (c, old.nodes[o].size)).collect();
+    Then { laid: w, real, found }
 }
 
 #[cfg(test)]
@@ -1399,6 +1477,19 @@ mod tests {
         let sub = sprawl_core::scan(&data.join("sub"), |_| {}).unwrap();
         assert_eq!(covering(&base, &data.join("sub")).len(), 2);
         assert_eq!(project(&sub, &first)[ROOT], 1000);
+        // Settings' count: a snapshot open elsewhere with no sharing is still counted (the
+        // lenient listing leaves it out)
+        let listed = list(&base);
+        let (n, bytes, busy) = stored(&base).unwrap();
+        assert_eq!((n, busy), (listed.len(), 0));
+        assert_eq!(bytes, listed.iter().map(|e| e.bytes).sum::<u64>());
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&all[1].file).unwrap();
+        assert_eq!(list(&base).len(), listed.len() - 1, "the lenient listing skips it");
+        let (n2, bytes2, busy2) = stored(&base).unwrap();
+        assert_eq!((n2, busy2), (listed.len(), 1));
+        assert_eq!(bytes2, bytes);
+        drop(held);
+        assert_eq!(stored(&std::env::temp_dir().join("dt-hist-none-at-all")).unwrap(), (0, 0, 0));
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&data);
     }
