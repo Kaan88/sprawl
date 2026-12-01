@@ -18,6 +18,7 @@ in-app updater shows.
 - Cleaners: fits the smallest window (1000 by 600). The selection bar is one row (what is ticked, Review, Preview, and Restart as administrator when items need it); the other ways to tick, the sizes and Save as a script are behind More, open by themselves in a tall window. In a narrow window the AI's column is folded; opened there, it takes the details' place, and picking a part or pressing Preview brings the details back. Opened More scrolls in a box of its own in a short window, so the list keeps its rows.
 - Cleaners: the line under the total is one line of counts ("Checked just now · 9 folders read · 2 couldn't be opened · ..."); Details shows the folders and the reasons in full.
 - The Scanned line's Details link no longer gets cut off in a narrow window, and a Scan again button beside it scans the folder on screen again (F5). It hides while a scan runs.
+- Cleaners: showing a part's files no longer closes Sprawl when the list comes from the tab's own read of the cleaners' folders (or the scan on screen is filtered); the map then doesn't light the part.
 - The progress pill beside the tabs no longer covers the Search tab in a narrow window.
 - File Types: when the pane is narrow (as at 1280 wide), Allocated and then File Type are left out instead of cutting the Files count off mid-number; a sort on a column left out turns to Size.
 - File View and Search: the name column gets more of the room than the folder, and a long name ends in "..." with the whole name in a tooltip.

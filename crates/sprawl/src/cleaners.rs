@@ -173,6 +173,21 @@ pub(crate) fn cl_narrow(win_w: f64) -> bool {
     win_w > 0.0 && win_w < CL_AI_ROOM
 }
 
+/// The map lens for a part: its nodes and everything under them lit. A node number that isn't
+/// in `t` is left out, never indexed.
+pub(crate) fn part_lens(t: &sprawl_core::Tree, nodes: Vec<usize>) -> Vec<u8> {
+    let mut v = vec![0u8; t.nodes.len()];
+    let mut stack = nodes;
+    while let Some(k) = stack.pop() {
+        if k >= v.len() {
+            continue;
+        }
+        v[k] = crate::search::LENS_MATCH;
+        stack.extend_from_slice(&t.nodes[k].children);
+    }
+    v
+}
+
 /// The Cleaners tab's right-hand columns: (the details, the AI). Wide: both, the AI as the
 /// user keeps it. Narrow: one of them, the AI only while opened there (`ai_narrow`).
 pub(crate) fn cl_columns(narrow: bool, kept_open: bool, ai_narrow: bool) -> (bool, bool) {
@@ -946,15 +961,12 @@ impl State {
                     let nodes: Vec<usize> = p.findings.iter().filter_map(|&k| r.nodes.get(k).copied().flatten()).collect();
                     self.advisor.cl.show = Some(p.key.clone());
                     self.advisor.cl.want_details();
-                    self.advisor.cl.lens = self.tree.as_ref().map(|t| {
-                        let mut v = vec![0u8; t.nodes.len()];
-                        let mut stack = nodes;
-                        while let Some(k) = stack.pop() {
-                            v[k] = crate::search::LENS_MATCH;
-                            stack.extend_from_slice(&t.nodes[k].children);
-                        }
-                        (self.tree_gen, Arc::new(v))
-                    });
+                    // the map lights the part only when it shows the tree the report's node
+                    // numbers are of: not the tab's own read, nor a filtered view (those numbers
+                    // indexed the scan on screen and panicked: own read of 1.6M nodes against a
+                    // 66-node scan)
+                    let same_tree = !self.own_active() && self.full_tree.is_none();
+                    self.advisor.cl.lens = self.tree.as_ref().filter(|_| same_tree).map(|t| (self.tree_gen, Arc::new(part_lens(t, nodes))));
                 }
                 self.map.drawn_once = false;
             }
@@ -2128,6 +2140,17 @@ mod own_failed_tests {
         assert!(!cl_narrow(1280.0) && !cl_narrow(0.0), "0: not measured yet");
         assert_eq!(cl_columns(false, true, false), (true, true));
         assert_eq!(cl_columns(true, true, false), (true, false), "narrow: folded, whatever is kept");
+    }
+
+    /// A part's lens never indexes past the tree it is drawn on (the tab's own read's node
+    /// numbers against a small scan on screen crashed the app).
+    #[test]
+    fn a_part_lens_stays_inside_its_tree() {
+        use sprawl_core::{Node, ScanMethod, Tree};
+        let node = |parent: Option<usize>, children: Vec<usize>| Node { is_dir: true, parent, children, ..Default::default() };
+        let t = Tree { volumes: Vec::new(), root_path: r"C:\Data".into(), nodes: vec![node(None, vec![1]), node(Some(0), vec![2]), node(Some(1), Vec::new())], errors: 0, method: ScanMethod::Walk };
+        let v = part_lens(&t, vec![1, 633_807]);
+        assert_eq!(v, vec![0, crate::search::LENS_MATCH, crate::search::LENS_MATCH]);
     }
 
     /// Review: narrow, with the AI's column opened, picking a part or Preview brings the
