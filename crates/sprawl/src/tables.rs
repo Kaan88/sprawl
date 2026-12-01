@@ -58,20 +58,22 @@ const TREE_NARROW: &[Col] = &[
     col("Files", 0.0, true, Key::Files),
     col("Owner", 0.0, false, Key::None),
 ];
+// The name tells two rows apart and gets 3 parts of the room; the folder is context, and is
+// shortened in the middle with its whole path in a tooltip (proposal 2)
 pub(crate) const FILES: &[Col] = &[
-    col("File Name", -2.0, false, Key::Name),
+    col("File Name", -3.0, false, Key::Name),
     col("Size", 92.0, true, Key::Size),
     col("Allocated", 92.0, true, Key::Alloc),
     col("Modified", 130.0, true, Key::Modified),
-    col("Folder", -3.0, false, Key::Folder),
+    col("Folder", -2.0, false, Key::Folder),
 ];
 /// The Search tab: files and folders together.
 pub(crate) const FILES_LIKE: &[Col] = &[
-    col("Name", -2.0, false, Key::Name),
+    col("Name", -3.0, false, Key::Name),
     col("Size", 92.0, true, Key::Size),
     col("Allocated", 92.0, true, Key::Alloc),
     col("Modified", 130.0, true, Key::Modified),
-    col("Folder", -3.0, false, Key::Folder),
+    col("Folder", -2.0, false, Key::Folder),
 ];
 /// `base` with the columns whose bit is set in `hidden` (bit i: column i) at width 0: nothing is
 /// drawn there and the others take the room. The first column is never hidden.
@@ -80,7 +82,7 @@ pub(crate) fn shown_cols(base: &[Col], hidden: u8) -> Vec<Col> {
 }
 
 /// The Folder column's width in characters for a table `width` wide: what the fixed columns
-/// leave, its 3 parts of 5, at about 6.5 pixels a character of 12 px text (0: not measured).
+/// leave, its share of it, at about 6.5 pixels a character of 12 px text (0: not measured).
 pub(crate) fn folder_chars(width: f64) -> usize {
     folder_chars_in(width, FILES)
 }
@@ -92,7 +94,9 @@ pub(crate) fn folder_chars_in(width: f64, cols: &[Col]) -> usize {
         return 0;
     }
     let fixed: f64 = cols.iter().map(|c| c.width).filter(|w| *w > 0.0).sum::<f64>() + 40.0;
-    (((width - fixed).max(0.0) * 3.0 / 5.0) / 6.5).max(16.0) as usize
+    let stars: f64 = cols.iter().map(|c| -c.width).filter(|w| *w > 0.0).sum();
+    let folder = cols.iter().find(|c| c.key == Key::Folder).map_or(0.0, |c| -c.width).max(0.0);
+    (((width - fixed).max(0.0) * folder / stars.max(1.0)) / 6.5).max(16.0) as usize
 }
 
 pub(crate) const EXTS: &[Col] = &[
@@ -104,6 +108,49 @@ pub(crate) const EXTS: &[Col] = &[
     col("Allocated", 80.0, true, Key::Alloc),
     col("Files", 70.0, true, Key::Files),
 ];
+/// The File Types pane when it is too narrow for every column (proposal 1: at 1280 wide it is
+/// about 408 inside and the fixed columns alone need 426, which cut Files off mid-number):
+/// Allocated, which repeats Size in most rows, goes first.
+const EXTS_NARROW: &[Col] = &[
+    col("", 22.0, false, Key::None),
+    col("Extension", 78.0, false, Key::Name),
+    col("File Type", -1.0, false, Key::Type),
+    col("Percent", 96.0, true, Key::Size),
+    col("Size", 80.0, true, Key::Size),
+    col("Allocated", 0.0, true, Key::Alloc),
+    col("Files", 70.0, true, Key::Files),
+];
+/// Narrower still: File Type goes too and Extension takes the room.
+const EXTS_TINY: &[Col] = &[
+    col("", 22.0, false, Key::None),
+    col("Extension", -1.0, false, Key::Name),
+    col("File Type", 0.0, false, Key::Type),
+    col("Percent", 96.0, true, Key::Size),
+    col("Size", 80.0, true, Key::Size),
+    col("Allocated", 0.0, true, Key::Alloc),
+    col("Files", 70.0, true, Key::Files),
+];
+
+/// Which File Types columns a pane `width` wide shows: 0 all (also before it is measured),
+/// 1 without Allocated, 2 without File Type too.
+pub(crate) fn ext_mode_for(width: f64) -> u8 {
+    if width <= 0.0 || width >= 520.0 {
+        0
+    } else if width >= 440.0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// The File Types columns of a mode of [`ext_mode_for`].
+pub(crate) fn ext_cols_of(mode: u8) -> &'static [Col] {
+    match mode {
+        0 => EXTS,
+        1 => EXTS_NARROW,
+        _ => EXTS_TINY,
+    }
+}
 
 const OVERSCAN: usize = 40;
 
@@ -116,6 +163,8 @@ pub(crate) enum Which {
 /// Sort order and what part of each table currently exists.
 pub(crate) struct Tables {
     compact_tree: bool,
+    /// The File Types pane's columns for its width ([`ext_mode_for`]).
+    ext_mode: u8,
     /// About how many characters the Folder column of File view and Search holds (0: not
     /// measured yet); longer paths are shortened in the middle to it.
     pub(crate) folder_chars: usize,
@@ -143,6 +192,7 @@ impl Default for Tables {
     fn default() -> Self {
         Tables {
             compact_tree: false,
+            ext_mode: 0,
             folder_chars: 0,
             tree_sort: (2, true),
             files_sort: (1, true),
@@ -161,7 +211,7 @@ impl Tables {
     /// The page was made again (the theme changed): what was drawn is drawn again, into new
     /// hosts. The sorts and the measured widths stay.
     pub(crate) fn restyle(&mut self) {
-        *self = Tables { compact_tree: self.compact_tree, folder_chars: self.folder_chars, tree_sort: self.tree_sort, files_sort: self.files_sort, ext_sort: self.ext_sort, ..Default::default() };
+        *self = Tables { compact_tree: self.compact_tree, ext_mode: self.ext_mode, folder_chars: self.folder_chars, tree_sort: self.tree_sort, files_sort: self.files_sort, ext_sort: self.ext_sort, ..Default::default() };
     }
 }
 
@@ -445,7 +495,7 @@ impl State {
 
     fn header_clicked_inner(&mut self, which: Which, x: f64, width: f64) {
         let cols: std::borrow::Cow<[Col]> = match which {
-            Which::Exts => std::borrow::Cow::Borrowed(EXTS),
+            Which::Exts => std::borrow::Cow::Borrowed(ext_cols_of(self.tables.ext_mode)),
             Which::Main => self.main_cols().0,
         };
         let Some(c) = col_at(&cols, width, x) else { return };
@@ -584,7 +634,7 @@ impl State {
     }
 
     pub(crate) fn refresh_exts(&mut self) {
-        let head = header(EXTS, self.tables.ext_sort);
+        let head = header(ext_cols_of(self.tables.ext_mode), self.tables.ext_sort);
         if head != self.tables.heads[1] {
             if let (Ok(h), Ok(el)) = (find::<Border>(&self.root, "ExtHeader"), load::<UIElement>(&head)) {
                 let _ = h.SetChild(&el);
@@ -602,6 +652,14 @@ impl State {
             Which::Exts => ("ExtScroll", self.exts.len()),
         };
         let Ok(sv) = find::<ScrollViewer>(&self.root, scroll) else { return };
+        if which == Which::Exts {
+            let mode = ext_mode_for(sv.ViewportWidth().unwrap_or(0.0));
+            if mode != self.tables.ext_mode {
+                self.tables.ext_mode = mode;
+                self.refresh_exts();
+                return;
+            }
+        }
         if which == Which::Main && !matches!(self.view, View::Files | View::Search) {
             let width = sv.ViewportWidth().unwrap_or(0.0);
             let compact = width > 0.0 && width < 900.0;
@@ -780,7 +838,7 @@ impl State {
         let modified = node.modified.map(fmt_time).unwrap_or_default();
         let folder = node.parent.map(|p| t.path_of(p).display().to_string()).unwrap_or_default();
         format!(
-            r##"<Grid x:Name="FRow{n}" Height="{height}" Background="{bg}">{cols}{sel_bar}<StackPanel Orientation="Horizontal" Spacing="8" Margin="10,0,0,0"><FontIcon Glyph="&#xE7C3;" FontSize="{{$fs13}}" Foreground="{fc}"/><TextBlock Text="{name}" VerticalAlignment="Center" FontSize="{{$fs12}}" TextTrimming="CharacterEllipsis"/></StackPanel>{c1}{c2}{c3}<TextBlock Grid.Column="4" Text="{short}" FontSize="{{$fs12}}" Foreground="{{$text3}}" VerticalAlignment="Center" Margin="10,0" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{folder}"/></Grid>"##,
+            r##"<Grid x:Name="FRow{n}" Height="{height}" Background="{bg}">{cols}{sel_bar}<Grid Margin="10,0,0,0" ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><FontIcon Glyph="&#xE7C3;" FontSize="{{$fs13}}" Foreground="{fc}"/><TextBlock Grid.Column="1" Text="{name}" VerticalAlignment="Center" FontSize="{{$fs12}}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{name}"/></Grid>{c1}{c2}{c3}<TextBlock Grid.Column="4" Text="{short}" FontSize="{{$fs12}}" Foreground="{{$text3}}" VerticalAlignment="Center" Margin="10,0" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{folder}"/></Grid>"##,
             height = row_height(),
             short = ui::esc(&crate::format::mid_path(&folder, self.tables.folder_chars)),
             cols = col_defs(FILES),
@@ -798,16 +856,19 @@ impl State {
         let sel = self.ext_selected.as_deref() == Some(e.ext.as_str());
         let (bg, sel_bar) = (self.row_bg(k, sel), row_bar(sel));
         let shown = if e.ext == "(none)" { String::new() } else { format!(".{}", e.ext) };
+        let cols = ext_cols_of(self.tables.ext_mode);
+        // a column left out has no cell (a width of 0 doesn't stop a cell drawing past it)
+        let has = |i: usize| cols[i].width != 0.0;
         format!(
             r##"<Grid Height="{height}" Background="{bg}">{cols}{sel_bar}<Border Width="12" Height="12" CornerRadius="{{$rc3}}" Background="{c}" Margin="8,0,0,0"/><TextBlock Grid.Column="1" Text="{ext}" FontSize="{{$fs12}}" VerticalAlignment="Center" Margin="8,0,0,0" TextTrimming="CharacterEllipsis"/><TextBlock Grid.Column="2" Text="{kind}" FontSize="{{$fs12}}" Foreground="{{$text2}}" VerticalAlignment="Center" Margin="10,0" TextTrimming="CharacterEllipsis"/>{bar}{c4}{c5}{c6}</Grid>"##,
             height = row_height(),
-            cols = col_defs(EXTS),
+            cols = col_defs(cols),
             c = self.ext_colour_hex(&e.ext),
             ext = ui::esc(&shown),
-            kind = ui::esc(&file_type(&e.ext)),
+            kind = if has(2) { ui::esc(&file_type(&e.ext)) } else { String::new() },
             bar = pct_bar(3, e.percent),
             c4 = cell(4, &self.size(e.size)),
-            c5 = cell(5, &self.size(e.alloc)),
+            c5 = if has(5) { cell(5, &self.size(e.alloc)) } else { String::new() },
             c6 = cell(6, &thousands(e.files)),
         )
     }
@@ -1806,11 +1867,11 @@ mod tests {
         assert_eq!(all.iter().map(|c| c.width).collect::<Vec<_>>(), FILES_LIKE.iter().map(|c| c.width).collect::<Vec<_>>());
         // Size (1) and Folder (4) hidden; bit 0 (Name) is ignored
         let some = shown_cols(FILES_LIKE, 0b10011);
-        assert_eq!(some.iter().map(|c| c.width).collect::<Vec<_>>(), [-2.0, 0.0, 92.0, 130.0, 0.0]);
-        assert_eq!(col_defs(&some), r##"<Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="0"/><ColumnDefinition Width="92"/><ColumnDefinition Width="130"/><ColumnDefinition Width="0"/></Grid.ColumnDefinitions>"##);
+        assert_eq!(some.iter().map(|c| c.width).collect::<Vec<_>>(), [-3.0, 0.0, 92.0, 130.0, 0.0]);
+        assert_eq!(col_defs(&some), r##"<Grid.ColumnDefinitions><ColumnDefinition Width="3*"/><ColumnDefinition Width="0"/><ColumnDefinition Width="92"/><ColumnDefinition Width="130"/><ColumnDefinition Width="0"/></Grid.ColumnDefinitions>"##);
         // a click goes to a column that is shown: Name takes everything the fixed ones leave
         assert_eq!(col_at(&some, 1000.0, 10.0), Some(0));
-        assert_eq!(col_at(&some, 1000.0, 700.0), Some(0), "Name is 2* of what 92+130 leave");
+        assert_eq!(col_at(&some, 1000.0, 700.0), Some(0), "Name is 3* of what 92+130 leave");
         assert_eq!(col_at(&some, 1000.0, 800.0), Some(2));
         assert_eq!(col_at(&some, 1000.0, 900.0), Some(3));
         assert_eq!(col_at(&some, 1000.0, 999.0), Some(3));
@@ -1911,6 +1972,32 @@ mod tests {
         assert_eq!(filter_step("*.dll", Some("*.dll"), Some("*.dll"), true), Filter);
         // typed on
         assert_eq!(filter_step("*.exe", Some("*.dll"), Some("*.dll"), false), Filter);
+    }
+
+    /// Proposal 1: the File Types pane's fixed columns always fit, so no number is cut.
+    #[test]
+    fn the_types_pane_drops_columns_before_cutting_one() {
+        let fixed = |cols: &[Col]| cols.iter().filter(|c| c.width > 0.0).map(|c| c.width).sum::<f64>();
+        for w in [300.0, 380.0, 408.0, 439.0, 440.0, 480.0, 519.0, 520.0, 700.0] {
+            let cols = ext_cols_of(ext_mode_for(w));
+            // room left for the flexible column, at least 40
+            assert!(fixed(cols) + 40.0 <= w || w < 386.0, "{w}: {}", fixed(cols));
+            assert_eq!(cols.len(), EXTS.len(), "same columns, so sorting by index holds");
+        }
+        assert_eq!(ext_mode_for(0.0), 0, "not measured yet");
+        assert_eq!(ext_mode_for(408.0), 2, "1280 wide");
+        assert_eq!(ext_mode_for(480.0), 1);
+        assert_eq!(ext_cols_of(1)[5].width, 0.0, "Allocated goes first");
+        assert_eq!((ext_cols_of(2)[1].width, ext_cols_of(2)[2].width), (-1.0, 0.0), "then File Type, and Extension flexes");
+    }
+
+    /// Proposal 2: the name gets 3 parts of the room, the folder 2.
+    #[test]
+    fn the_name_gets_the_room() {
+        assert_eq!(FILES[0].width, -3.0);
+        assert_eq!(FILES[4].width, -2.0);
+        // 1000 wide: 1000 - 314 fixed - 40 = 646 left, 2 of 5 for the folder, 6.5 a character
+        assert_eq!(folder_chars(1000.0), (646.0 * 2.0 / 5.0 / 6.5) as usize);
     }
 
     /// Astra R03: Options > Sort by finds the column on every tab, and not a hidden one.
