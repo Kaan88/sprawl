@@ -16,8 +16,10 @@ const DAY: f64 = 86_400.0;
 #[derive(Clone, Debug)]
 pub struct Grower {
     pub node: usize,
-    /// Bytes more (or less) than at `Growth::since`.
+    /// Bytes more than at `Growth::since`, less what moved in from elsewhere in the scan.
     pub delta: i64,
+    /// Bytes that are new in it but moved or were renamed from elsewhere in the scan.
+    pub moved: u64,
     /// Why, one point per line.
     pub why: Vec<String>,
 }
@@ -85,7 +87,7 @@ fn findings_over(g: &Growth, tree: &Tree, now: SystemTime, min: i64) -> Vec<crat
         .filter(|w| w.delta >= min && w.node < tree.nodes.len())
         .map(|w| {
             let node = &tree.nodes[w.node];
-            let was = (node.size as i64 - w.delta).max(0) as u64;
+            let was = (node.size as i64 - w.delta - w.moved as i64).max(0) as u64;
             let mut evidence = vec![format!(
                 "Grew by {} in the last {days} days: {} then, {} now (from the scans History kept)",
                 format_size(w.delta as u64),
@@ -216,7 +218,8 @@ pub fn growth(cur: &Tree, base: &Path, facts: &Facts, free: Option<u64>, scan_ti
         g.since = Some(e.taken);
         g.change = cur.nodes[ROOT].size as i64 - then.total() as i64;
         g.gone = then.gone();
-        g.grew = growers(cur, &then, e.taken, facts);
+        let gone = history::gone_items(cur, &old);
+        g.grew = growers(cur, &then, &gone, e.taken, facts);
     }
     Some(g)
 }
@@ -226,21 +229,22 @@ pub fn growth(cur: &Tree, base: &Path, facts: &Facts, free: Option<u64>, scan_ti
 /// here (a folder that lost a big subfolder can still hold one that grew), but each folder's
 /// number is its real change: its size then is its own in the old snapshot, what it held that
 /// is gone now included, and 0 when it wasn't there.
-fn growers(cur: &Tree, then: &history::Then, since: SystemTime, facts: &Facts) -> Vec<Grower> {
+///
+/// What moved in from elsewhere in the scan isn't growth: bytes under a folder that are new
+/// there and match, by name and size, something gone from elsewhere since the baseline (`gone`,
+/// [`history::gone_items`]) are taken off its number. A folder moved or renamed, loose files
+/// moved, several folders moved into one: none of them grew anything, and a folder left with
+/// less than the floor once they are off isn't listed (nor alerted). A new folder whose bytes
+/// match nothing gone is growth, whatever else was deleted meanwhile.
+fn growers(cur: &Tree, then: &history::Then, gone: &[(String, u64, bool)], since: SystemTime, facts: &Facts) -> Vec<Grower> {
     let delta = |n: usize| cur.nodes[n].size as i64 - then.old(n).unwrap_or(0) as i64;
     let here = |n: usize| cur.nodes[n].size as i64 - then.laid[n] as i64;
-    let root_change = delta(ROOT);
     let min = 256i64 << 20;
     let mut out = Vec::new();
     let mut stack = vec![ROOT];
     while let Some(n) = stack.pop() {
         let d = here(n);
         if d < min || !cur.nodes[n].is_dir {
-            continue;
-        }
-        // a folder that wasn't there then, while the whole didn't grow by about as much: moved
-        // or renamed inside the scan, not grown (it would raise a growth alert for nothing)
-        if then.old(n).is_none() && !new_is_growth(d, root_change) {
             continue;
         }
         // a child that holds most of it explains it better
@@ -252,16 +256,77 @@ fn growers(cur: &Tree, then: &history::Then, since: SystemTime, facts: &Facts) -
             None => stack.extend(big),
         }
     }
+    // the biggest first take what matches from the pool of what went
     out.sort_by_key(|&n| std::cmp::Reverse(delta(n)));
-    out.truncate(8);
-    out.into_iter().map(|n| Grower { node: n, delta: delta(n), why: explain(cur, n, since, facts) }).collect()
+    let mut pool = MovePool::new(gone);
+    let mut grew: Vec<Grower> = out
+        .into_iter()
+        .filter_map(|n| {
+            let moved = pool.moved_in(cur, then, n) as i64;
+            let grown = delta(n) - moved;
+            (grown >= min).then(|| {
+                let mut why = explain(cur, n, since, facts);
+                if moved > 0 {
+                    why.push(format!("{} more came from elsewhere in this folder, moved or renamed", format_size(moved as u64)));
+                }
+                Grower { node: n, delta: grown, moved: moved as u64, why }
+            })
+        })
+        .collect();
+    grew.sort_by_key(|g| std::cmp::Reverse(g.delta));
+    grew.truncate(8);
+    grew
 }
 
-/// Whether a folder that is new since the baseline, `delta` big, really is growth: the scanned
-/// folder's real total rose by at least half as much. Otherwise its bytes came from elsewhere
-/// in the scan (a move or a rename).
-pub fn new_is_growth(delta: i64, root_change: i64) -> bool {
-    root_change.saturating_mul(2) >= delta
+/// What went since the baseline, by (name, size): the folders and the files apart.
+struct MovePool {
+    dirs: HashMap<(String, u64), usize>,
+    files: HashMap<(String, u64), usize>,
+}
+
+impl MovePool {
+    fn new(gone: &[(String, u64, bool)]) -> Self {
+        let mut p = MovePool { dirs: HashMap::new(), files: HashMap::new() };
+        for (name, size, dir) in gone {
+            if *size == 0 {
+                continue;
+            }
+            *(if *dir { &mut p.dirs } else { &mut p.files }).entry((name.clone(), *size)).or_default() += 1;
+        }
+        p
+    }
+
+    fn take(map: &mut HashMap<(String, u64), usize>, key: (String, u64)) -> bool {
+        match map.get_mut(&key) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The bytes under `n` that are new there and match something gone: a folder whole by its
+    /// name and size, else file by file.
+    fn moved_in(&mut self, cur: &Tree, then: &history::Then, n: usize) -> u64 {
+        let mut moved = 0u64;
+        let mut stack = vec![n];
+        while let Some(k) = stack.pop() {
+            let node = &cur.nodes[k];
+            let new = then.old(k).is_none();
+            if new && node.size > 0 {
+                let key = (node.name.to_lowercase(), node.size);
+                if Self::take(if node.is_dir { &mut self.dirs } else { &mut self.files }, key) {
+                    moved += node.size;
+                    continue;
+                }
+            }
+            if node.is_dir {
+                stack.extend_from_slice(&node.children);
+            }
+        }
+        moved
+    }
 }
 
 /// What changed inside `n`: its app, how many files are new or changed, and their main types.
@@ -404,9 +469,83 @@ mod tests {
         assert_eq!(g.gone, 600 << 20, "the folder isn't where it was");
         assert!(g.grew.iter().all(|w| cur.nodes[w.node].name != "moved"), "{:?}", g.grew);
         assert!(findings_over(&g, &cur, SystemTime::now(), 256 << 20).iter().all(|f| !f.title.starts_with("moved")));
-        // a new folder while the whole grew by as much is growth
-        assert!(new_is_growth(600 << 20, 600 << 20) && new_is_growth(600 << 20, 300 << 20));
-        assert!(!new_is_growth(600 << 20, 0) && !new_is_growth(600 << 20, -(600 << 20)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The growth of `data` after `change`, from a baseline taken before it.
+    fn grown_after(tag: &str, setup: &dyn Fn(&Path), change: &dyn Fn(&Path)) -> (Growth, Tree, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("sprawl-growth-{tag}-{}", std::process::id()));
+        let (snaps, data) = (dir.join("snaps"), dir.join("data"));
+        let _ = std::fs::remove_dir_all(&dir);
+        setup(&data);
+        baseline(&data, &snaps);
+        change(&data);
+        let cur = sprawl_core::scan(&data, |_| {}).unwrap();
+        (growth(&cur, &snaps, &Facts::from_apps(Vec::new()), Some(10 << 30), SystemTime::now()).unwrap(), cur, dir)
+    }
+
+    /// Review: a 1 GB temp folder cleaned while a new 600 MB game folder appeared is real
+    /// growth of the game, though the whole shrank.
+    #[test]
+    fn new_growth_shows_while_something_else_was_deleted() {
+        let (g, cur, dir) = grown_after(
+            "delete-new",
+            &|d| {
+                sparse(&d.join("temp").join("t.tmp"), 1000 << 20);
+                sparse(&d.join("games").join("old").join("o.pak"), 10);
+            },
+            &|d| {
+                std::fs::remove_dir_all(d.join("temp")).unwrap();
+                sparse(&d.join("games").join("new game").join("g.pak"), 600 << 20);
+            },
+        );
+        assert!(g.change < 0);
+        let names: Vec<&str> = g.grew.iter().map(|w| cur.nodes[w.node].name.as_str()).collect();
+        assert_eq!(names, ["new game"], "{:?}", g.grew);
+        assert_eq!((g.grew[0].delta, g.grew[0].moved), (600 << 20, 0));
+        assert_eq!(findings_over(&g, &cur, SystemTime::now(), 256 << 20).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review probe "loose-move": loose files moved into an existing folder didn't grow it.
+    #[test]
+    fn loose_files_moved_in_are_not_growth() {
+        let (g, cur, dir) = grown_after(
+            "loose-move",
+            &|d| {
+                for i in 0..3 {
+                    sparse(&d.join("a").join(format!("f{i}.bin")), 200 << 20);
+                }
+                sparse(&d.join("b").join("keep.txt"), 10);
+            },
+            &|d| {
+                for i in 0..3 {
+                    std::fs::rename(d.join("a").join(format!("f{i}.bin")), d.join("b").join(format!("f{i}.bin"))).unwrap();
+                }
+            },
+        );
+        assert_eq!(g.change, 0);
+        assert!(g.grew.is_empty(), "{:?}", g.grew.iter().map(|w| (&cur.nodes[w.node].name, w.delta)).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review probe "two-moved-in": two folders moved into an existing one didn't grow it.
+    #[test]
+    fn two_folders_moved_in_are_not_growth() {
+        let (g, cur, dir) = grown_after(
+            "two-moved",
+            &|d| {
+                sparse(&d.join("a").join("x").join("x.bin"), 300 << 20);
+                sparse(&d.join("a").join("y").join("y.bin"), 300 << 20);
+                sparse(&d.join("b").join("keep.txt"), 10);
+            },
+            &|d| {
+                std::fs::rename(d.join("a").join("x"), d.join("b").join("x")).unwrap();
+                std::fs::rename(d.join("a").join("y"), d.join("b").join("y")).unwrap();
+            },
+        );
+        assert_eq!(g.change, 0);
+        assert!(g.grew.is_empty(), "{:?}", g.grew.iter().map(|w| (&cur.nodes[w.node].name, w.delta)).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

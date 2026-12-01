@@ -225,6 +225,10 @@ impl State {
     /// starts the next for wherever the slider is by then: a drag reads only where it stops).
     fn hist_fetch(&mut self) {
         let Some(t) = self.tree.clone() else { return };
+        // a filtered tree is held against old snapshots filtered the same way: the words then
+        // compare like with like (review of R02: a filtered root against the whole old one
+        // read as everything else having gone)
+        let filter = if self.full_tree.is_some() { self.filter.clone() } else { String::new() };
         let Some(h) = self.hist.as_mut() else { return };
         if h.job.is_some() {
             return;
@@ -240,7 +244,7 @@ impl State {
                 // the slider leaves it out instead of showing a map of nothing
                 let w = match history::load(&e) {
                     // the map's projection, and each folder's real size then
-                    Ok(old) => Some(history::Then { found: Vec::new(), ..history::then(&t, &old) }),
+                    Ok(old) => Some(history::Then { found: Vec::new(), ..snap_against(&t, &old, &filter) }),
                     Err(err) => {
                         eprintln!("history: {err}");
                         None
@@ -465,6 +469,17 @@ impl State {
     }
 }
 
+/// `cur` (the tree on screen, filtered by `filter` when that isn't empty) against the old
+/// snapshot `old`, filtered by the same pattern first, so the totals and what is gone are of
+/// what the filter lets through then and now.
+fn snap_against(cur: &Tree, old: &Tree, filter: &str) -> history::Then {
+    if filter.trim().is_empty() {
+        history::then(cur, old)
+    } else {
+        history::then(cur, &sprawl_core::filter_tree(old, filter.trim()))
+    }
+}
+
 /// The panel's line: the real change, and when part of it is in things not in the tree now
 /// (removed, moved out of view, renamed), how much is in what is still here and how much in those.
 fn change_line(total: i128, here: i128, ago: &str, n: usize) -> String {
@@ -499,9 +514,7 @@ fn grew_most(t: &Tree, root: usize, now: &dyn Fn(usize) -> u64, base: &dyn Fn(us
     loop {
         let best = t.nodes[n].children.iter().copied().filter(|&c| t.nodes[c].is_dir).max_by_key(|&c| delta(c));
         match best {
-            // a folder that "grew" by much more than the whole took its bytes from elsewhere in
-            // the scan (moved or renamed in): not where the growth is
-            Some(c) if delta(c) * 10 >= delta(n) * 6 && delta(c) > 0 && delta(c) * 2 <= total * 3 => n = c,
+            Some(c) if delta(c) * 10 >= delta(n) * 6 && delta(c) > 0 => n = c,
             _ => break,
         }
     }
@@ -538,17 +551,41 @@ mod tests {
         assert!(unreadable_line(1, true).contains("1 snapshot was"));
     }
 
+    /// Review blocker: History on a filtered tree compares it with the old snapshot filtered the
+    /// same way. Before, a `*.log` view against the whole old tree read as everything else gone.
+    #[test]
+    fn a_filtered_tree_is_held_against_a_filtered_snapshot() {
+        let dir = std::env::temp_dir().join(format!("sprawl-hist-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::create_dir_all(dir.join("big")).unwrap();
+        std::fs::write(dir.join("logs").join("a.log"), vec![1u8; 5000]).unwrap();
+        std::fs::write(dir.join("big").join("x.bin"), vec![1u8; 90_000]).unwrap();
+        let old = sprawl_core::scan(&dir, |_| {}).unwrap();
+        std::fs::write(dir.join("logs").join("b.log"), vec![1u8; 5000]).unwrap();
+        let now = sprawl_core::scan(&dir, |_| {}).unwrap();
+        let shown = sprawl_core::filter_tree(&now, "*.log");
+        let then = super::snap_against(&shown, &old, "*.log");
+        assert_eq!(then.total(), 5000, "the old *.log total, not the whole old folder");
+        assert_eq!(then.gone(), 0, "nothing that matches was removed");
+        let change = shown.nodes[sprawl_core::ROOT].size as i128 - then.total() as i128;
+        assert_eq!(change, 5000);
+        // unfiltered, the same as before
+        assert_eq!(super::snap_against(&now, &old, "").total(), 95_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Per folder, the real old size: `a` lost 50 and `a\x` grew 20, so `a` shrank and the
-    /// whole grew by `b`'s 30; a folder moved in (more than the whole grew) isn't named.
+    /// whole grew by `b`'s 30; a folder that grew while another shrank is still named.
     #[test]
     fn grew_most_uses_real_old_sizes() {
         let t = tree();
         let now = |k: usize| [130u64, 70, 60, 70][k];
         let then = |k: usize| [100u64, 100, 30, 50][k];
         assert_eq!(grew_most(&t, 0, &now, &then), format!("Grew most: b (+{} of +{})", crate::format::size(30), crate::format::size(30)));
-        // b got 60 moved in from a, the whole grew 1: not "b grew 60"
+        // b grew 60 while a lost 59 (review: it read "spread over many folders")
         let now = |k: usize| [101u64, 41, 60, 41][k];
         let then = |k: usize| [100u64, 100, 0, 100][k];
-        assert!(grew_most(&t, 0, &now, &then).contains("spread over many folders"), "{}", grew_most(&t, 0, &now, &then));
+        assert!(grew_most(&t, 0, &now, &then).starts_with("Grew most: b"), "{}", grew_most(&t, 0, &now, &then));
     }
 }
