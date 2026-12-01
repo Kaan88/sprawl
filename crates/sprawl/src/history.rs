@@ -36,7 +36,7 @@ pub(crate) struct Hist {
     /// Snapshots being read and laid over the tree on a worker: (index, sizes) as each is done,
     /// `None` for one whose chain can't be read. Reading one is seconds on a big drive, which
     /// froze the window on every slider step.
-    job: Option<std::sync::mpsc::Receiver<(usize, Option<history::Then>)>>,
+    job: Option<std::sync::mpsc::Receiver<(usize, Option<(history::Then, bool)>)>>,
     /// The position on screen (`pos` may be ahead of it while its snapshot is read).
     shown: Option<usize>,
 }
@@ -49,6 +49,8 @@ struct Snap {
     /// Folders whose real size then differs from `laid` (they held things that are gone now):
     /// their real size, for the words. The rest are as laid.
     real: Rc<HashMap<usize, u64>>,
+    /// A folders-only snapshot that the filter on screen couldn't be applied to.
+    unfiltered: bool,
 }
 
 /// A save that failed on its worker, for the next frame to say (Astra R10).
@@ -244,7 +246,10 @@ impl State {
                 // the slider leaves it out instead of showing a map of nothing
                 let w = match history::load(&e) {
                     // the map's projection, and each folder's real size then
-                    Ok(old) => Some(history::Then { found: Vec::new(), ..snap_against(&t, &old, &filter) }),
+                    Ok(old) => {
+                        let (then, filtered) = snap_against(&t, &old, &filter);
+                        Some((history::Then { found: Vec::new(), ..then }, filtered))
+                    }
                     Err(err) => {
                         eprintln!("history: {err}");
                         None
@@ -262,7 +267,7 @@ impl State {
     /// shown as soon as what it needs is there. A snapshot whose chain can't be read (a damaged
     /// file) is taken off the slider, with the deltas built on it, silently.
     fn hist_poll(&mut self) {
-        let mut got: Vec<(usize, Option<history::Then>)> = Vec::new();
+        let mut got: Vec<(usize, Option<(history::Then, bool)>)> = Vec::new();
         if let Some(h) = self.hist.as_mut() {
             if let Some(rx) = &h.job {
                 loop {
@@ -281,7 +286,8 @@ impl State {
             match w {
                 Some(w) => {
                     let Some(h) = self.hist.as_mut() else { return };
-                    h.cache.insert(i, Snap { laid: Rc::new(w.laid), real: Rc::new(w.real) });
+                    let (w, filtered) = w;
+                    h.cache.insert(i, Snap { laid: Rc::new(w.laid), real: Rc::new(w.real), unfiltered: !filtered });
                     // keep the neighbours of where we are (what it needs is within one step)
                     let pos = h.pos;
                     while h.cache.len() > KEEP {
@@ -374,6 +380,8 @@ impl State {
         let n = h.entries.len();
         let display_snap = if pos < n { h.cache.get(&pos).cloned() } else { None };
         let base_snap = if pos > 0 { h.cache.get(&(pos - 1)).cloned() } else { None };
+        // a folders-only scan can't be filtered: said, not compared (review round 2)
+        let unfiltered = display_snap.as_ref().is_some_and(|s| s.unfiltered) || base_snap.as_ref().is_some_and(|s| s.unfiltered);
         let display = display_snap.as_ref().map(|s| s.laid.clone());
         let base = base_snap.as_ref().map(|s| s.laid.clone());
         h.shown = Some(pos);
@@ -402,6 +410,7 @@ impl State {
         let now_real = |k: usize| h.display_real.as_ref().and_then(|r| r.get(&k).copied()).unwrap_or_else(|| now_laid(k));
         let base_real = |k: usize| base.as_ref().map_or(0, |b| h.base_real.as_ref().and_then(|r| r.get(&k).copied()).unwrap_or(b[k]));
         let mut info = match (&base, prev) {
+            _ if unfiltered => "That scan kept folder totals only, so the filter can't be applied to it; clear the filter to compare it.".to_string(),
             (Some(b), Some(p)) => {
                 let total = now_real(ROOT) as i128 - base_real(ROOT) as i128;
                 let here = now_laid(ROOT) as i128 - b[ROOT] as i128;
@@ -413,7 +422,7 @@ impl State {
             info = format!("{info} {}", unreadable_line(unreadable, false));
         }
         text(&self.root, "HistInfo", &info);
-        text(&self.root, "HistGrew", &base.as_ref().map(|_| grew_most(t, self.map_root, &now_real, &base_real)).unwrap_or_default());
+        text(&self.root, "HistGrew", &base.as_ref().filter(|_| !unfiltered).map(|_| grew_most(t, self.map_root, &now_real, &base_real)).unwrap_or_default());
         self.render_map();
     }
 
@@ -472,11 +481,18 @@ impl State {
 /// `cur` (the tree on screen, filtered by `filter` when that isn't empty) against the old
 /// snapshot `old`, filtered by the same pattern first, so the totals and what is gone are of
 /// what the filter lets through then and now.
-fn snap_against(cur: &Tree, old: &Tree, filter: &str) -> history::Then {
+///
+/// A folders-only snapshot names no files, so a filter can't be applied to it (filtering it
+/// would drop every folder's file total and read as all of it new): the second value is then
+/// false, and the map lays the tree out as it is now, unchanged, instead of comparing.
+fn snap_against(cur: &Tree, old: &Tree, filter: &str) -> (history::Then, bool) {
     if filter.trim().is_empty() {
-        history::then(cur, old)
+        (history::then(cur, old), true)
+    } else if history::folders_only(old) {
+        let laid: Vec<u64> = cur.nodes.iter().map(|n| n.size).collect();
+        (history::Then { laid, ..Default::default() }, false)
     } else {
-        history::then(cur, &sprawl_core::filter_tree(old, filter.trim()))
+        (history::then(cur, &sprawl_core::filter_tree(old, filter.trim())), true)
     }
 }
 
@@ -565,13 +581,38 @@ mod tests {
         std::fs::write(dir.join("logs").join("b.log"), vec![1u8; 5000]).unwrap();
         let now = sprawl_core::scan(&dir, |_| {}).unwrap();
         let shown = sprawl_core::filter_tree(&now, "*.log");
-        let then = super::snap_against(&shown, &old, "*.log");
+        let (then, filtered) = super::snap_against(&shown, &old, "*.log");
+        assert!(filtered);
         assert_eq!(then.total(), 5000, "the old *.log total, not the whole old folder");
         assert_eq!(then.gone(), 0, "nothing that matches was removed");
         let change = shown.nodes[sprawl_core::ROOT].size as i128 - then.total() as i128;
         assert_eq!(change, 5000);
         // unfiltered, the same as before
-        assert_eq!(super::snap_against(&now, &old, "").total(), 95_000);
+        assert_eq!(super::snap_against(&now, &old, "").0.total(), 95_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review round 2: a filter on a folders-only snapshot read History's saved file and found
+    /// every `<files>` total dropped, so the old total was 0 and all of it looked new. That
+    /// scan is said not to be filterable, and the map shows no change.
+    #[test]
+    fn a_folders_only_snapshot_is_not_filtered() {
+        use sprawl_advisor::history;
+        let dir = std::env::temp_dir().join(format!("sprawl-hist-light-filter-{}", std::process::id()));
+        let (snaps, data) = (dir.join("snaps"), dir.join("data"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(data.join("logs")).unwrap();
+        std::fs::write(data.join("logs").join("a.log"), vec![1u8; 5000]).unwrap();
+        std::fs::write(data.join("x.bin"), vec![1u8; 9000]).unwrap();
+        let old = sprawl_core::scan(&data, |_| {}).unwrap();
+        history::prepare(&old, std::time::SystemTime::now() - std::time::Duration::from_secs(86_400), false).save(&snaps, 1 << 30).unwrap();
+        let saved = history::load(&history::list(&snaps)[0]).unwrap();
+        assert!(history::folders_only(&saved));
+        std::fs::write(data.join("logs").join("b.log"), vec![1u8; 5000]).unwrap();
+        let shown = sprawl_core::filter_tree(&sprawl_core::scan(&data, |_| {}).unwrap(), "*.log");
+        let (then, filtered) = super::snap_against(&shown, &saved, "*.log");
+        assert!(!filtered, "said, not compared");
+        assert_eq!(then.laid[sprawl_core::ROOT], shown.nodes[sprawl_core::ROOT].size, "no change on the map, not all of it new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

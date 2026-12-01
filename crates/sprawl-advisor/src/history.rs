@@ -1107,43 +1107,43 @@ impl Then {
     }
 }
 
-/// What was in `old` under `cur`'s root and is not in `cur` at the same path: (name in lower
-/// case, size, is a folder). A gone folder is listed, and so is every file inside it (a folder
-/// renamed or moved keeps its files' names and sizes). For telling a move from growth.
-pub fn gone_items(cur: &Tree, old: &Tree) -> Vec<(String, u64, bool)> {
-    let mut out = Vec::new();
-    let Some(start) = find_path(old, &cur.path_of(ROOT)) else { return out };
+/// The old node of each node of `cur` (same path and kind) in `old`, None where it had none;
+/// and the old nodes under `cur`'s root that have no node in `cur` (outermost only: a gone
+/// folder stands for everything in it; `<files>` totals are never listed). For telling a move
+/// from growth.
+pub fn pairs(cur: &Tree, old: &Tree) -> (Vec<Option<usize>>, Vec<usize>) {
+    let mut of = vec![None; cur.nodes.len()];
+    let mut gone = Vec::new();
+    let Some(start) = find_path(old, &cur.path_of(ROOT)) else { return (of, gone) };
+    if cur.nodes[ROOT].is_dir != old.nodes[start].is_dir {
+        return (of, gone);
+    }
+    of[ROOT] = Some(start);
     let mut stack = vec![(ROOT, start)];
     while let Some((c, o)) = stack.pop() {
-        if !cur.nodes[c].is_dir || !old.nodes[o].is_dir {
+        if !cur.nodes[c].is_dir {
             continue;
         }
         let here: HashMap<&str, usize> = cur.nodes[c].children.iter().map(|&k| (cur.nodes[k].name.as_str(), k)).collect();
         for &ok in &old.nodes[o].children {
             let on = &old.nodes[ok];
-            if on.name == FILES_HERE && !on.is_dir {
-                continue;
-            }
             match here.get(on.name.as_str()) {
-                Some(&ck) if cur.nodes[ck].is_dir == on.is_dir => stack.push((ck, ok)),
-                _ => {
-                    // gone from here: it, and every file under it
-                    let mut inner = vec![ok];
-                    while let Some(g) = inner.pop() {
-                        let gn = &old.nodes[g];
-                        if gn.name == FILES_HERE && !gn.is_dir {
-                            continue;
-                        }
-                        out.push((gn.name.to_lowercase(), gn.size, gn.is_dir));
-                        if gn.is_dir {
-                            inner.extend_from_slice(&gn.children);
-                        }
-                    }
+                Some(&ck) if cur.nodes[ck].is_dir == on.is_dir => {
+                    of[ck] = Some(ok);
+                    stack.push((ck, ok));
                 }
+                _ if on.name == FILES_HERE && !on.is_dir => {}
+                _ => gone.push(ok),
             }
         }
     }
-    out
+    (of, gone)
+}
+
+/// Whether a tree holds folders only (each folder's files as one `<files>` total), as a
+/// light snapshot does.
+pub fn folders_only(t: &Tree) -> bool {
+    t.nodes.iter().any(|n| !n.is_dir && n.name == FILES_HERE)
 }
 
 /// `cur` against `old`: the map's projection, and each matched node's real old size.
