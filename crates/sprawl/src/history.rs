@@ -381,7 +381,15 @@ impl State {
         let display_snap = if pos < n { h.cache.get(&pos).cloned() } else { None };
         let base_snap = if pos > 0 { h.cache.get(&(pos - 1)).cloned() } else { None };
         // a folders-only scan can't be filtered: said, not compared (review round 2)
-        let unfiltered = display_snap.as_ref().is_some_and(|s| s.unfiltered) || base_snap.as_ref().is_some_and(|s| s.unfiltered);
+        let light_at = if display_snap.as_ref().is_some_and(|s| s.unfiltered) {
+            Some(pos)
+        } else if base_snap.as_ref().is_some_and(|s| s.unfiltered) {
+            pos.checked_sub(1)
+        } else {
+            None
+        };
+        let unfiltered = light_at.is_some();
+        let light_when = light_at.and_then(|i| h.entries.get(i)).map(|e| local_time(e.taken));
         let display = display_snap.as_ref().map(|s| s.laid.clone());
         let base = base_snap.as_ref().map(|s| s.laid.clone());
         h.shown = Some(pos);
@@ -410,7 +418,7 @@ impl State {
         let now_real = |k: usize| h.display_real.as_ref().and_then(|r| r.get(&k).copied()).unwrap_or_else(|| now_laid(k));
         let base_real = |k: usize| base.as_ref().map_or(0, |b| h.base_real.as_ref().and_then(|r| r.get(&k).copied()).unwrap_or(b[k]));
         let mut info = match (&base, prev) {
-            _ if unfiltered => "That scan kept folder totals only, so the filter can't be applied to it; clear the filter to compare it.".to_string(),
+            _ if unfiltered => unfiltered_line(light_when.as_deref().unwrap_or("")),
             (Some(b), Some(p)) => {
                 let total = now_real(ROOT) as i128 - base_real(ROOT) as i128;
                 let here = now_laid(ROOT) as i128 - b[ROOT] as i128;
@@ -505,6 +513,11 @@ fn change_line(total: i128, here: i128, ago: &str, n: usize) -> String {
         return format!("{} since the scan {ago}{all}", signed(total));
     }
     format!("{} since the scan {ago}: {} in what is here now, {} in things no longer here{all}", signed(total), signed(here), signed(gone))
+}
+
+/// The panel's line for a filter on screen and a folders-only scan of `when`.
+fn unfiltered_line(when: &str) -> String {
+    format!("History kept only folder totals for the scan of {when}, so the filter can't be applied to it. Clear the filter to compare.")
 }
 
 /// "2 snapshots couldn't be read and were left out." (`none_left`: History had nothing else).
