@@ -901,15 +901,12 @@ impl State {
                 } else {
                     let nodes: Vec<usize> = p.findings.iter().filter_map(|&k| r.nodes.get(k).copied().flatten()).collect();
                     self.advisor.cl.show = Some(p.key.clone());
-                    self.advisor.cl.lens = self.tree.as_ref().map(|t| {
-                        let mut v = vec![0u8; t.nodes.len()];
-                        let mut stack = nodes;
-                        while let Some(k) = stack.pop() {
-                            v[k] = crate::search::LENS_MATCH;
-                            stack.extend_from_slice(&t.nodes[k].children);
-                        }
-                        (self.tree_gen, Arc::new(v))
-                    });
+                    // the map lights the part only when it shows the tree the report's node
+                    // numbers are of: not the tab's own read, nor a filtered view (those numbers
+                    // indexed the scan on screen and panicked: own read of 1.6M nodes against a
+                    // 66-node scan)
+                    let same_tree = !self.own_active() && self.full_tree.is_none();
+                    self.advisor.cl.lens = self.tree.as_ref().filter(|_| same_tree).map(|t| (self.tree_gen, Arc::new(part_lens(t, nodes))));
                 }
                 self.map.drawn_once = false;
             }
@@ -2019,6 +2016,21 @@ fn unclaimed_question(list: &[(std::path::PathBuf, u64)]) -> String {
     )
 }
 
+/// The map lens for a part: its nodes and everything under them lit. A node number that isn't
+/// in `t` is left out, never indexed.
+pub(crate) fn part_lens(t: &sprawl_core::Tree, nodes: Vec<usize>) -> Vec<u8> {
+    let mut v = vec![0u8; t.nodes.len()];
+    let mut stack = nodes;
+    while let Some(k) = stack.pop() {
+        if k >= v.len() {
+            continue;
+        }
+        v[k] = crate::search::LENS_MATCH;
+        stack.extend_from_slice(&t.nodes[k].children);
+    }
+    v
+}
+
 #[cfg(test)]
 mod own_failed_tests {
     #[test]
@@ -2031,6 +2043,17 @@ mod own_failed_tests {
         assert!(super::unclaimed_question(&list[..1]).starts_with("Look inside this folder:"));
     }
     use super::*;
+
+    /// A part's lens never indexes past the tree it is drawn on (the tab's own read's node
+    /// numbers against a small scan on screen crashed the app).
+    #[test]
+    fn a_part_lens_stays_inside_its_tree() {
+        use sprawl_core::{Node, ScanMethod, Tree};
+        let node = |parent: Option<usize>, children: Vec<usize>| Node { is_dir: true, parent, children, ..Default::default() };
+        let t = Tree { volumes: Vec::new(), root_path: r"C:\Data".into(), nodes: vec![node(None, vec![1]), node(Some(0), vec![2]), node(Some(1), Vec::new())], errors: 0, method: ScanMethod::Walk };
+        let v = part_lens(&t, vec![1, 633_807]);
+        assert_eq!(v, vec![0, crate::search::LENS_MATCH, crate::search::LENS_MATCH]);
+    }
 
     #[test]
     fn a_failed_read_drops_the_old_reads_ticks_only() {
