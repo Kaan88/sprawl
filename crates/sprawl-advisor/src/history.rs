@@ -450,6 +450,39 @@ fn indexed_base<'a>(bases: &Bases<'a>, e: &Entry) -> Option<&'a Entry> {
     bases.get(&(dir, name)).copied().filter(|base| base.taken <= e.taken)
 }
 
+/// The deltas of a *complete* listing that can never be read: one whose header names no base
+/// (it is damaged), whose base isn't in its folder (lost, or stranded by a Sprawl before
+/// 1.0.11), or whose chain runs into such a delta. Nothing readable is built on one, so
+/// removing it strands nothing, and keeping it would switch trimming and Clear History off for
+/// good (every pass would find the same broken chain).
+///
+/// Only for a listing in which every snapshot file was opened: there a base that isn't listed
+/// isn't on disk. A file that is only in use for a moment fails the listing itself, and the
+/// pass, before this is asked. A chain that loops or is too deep is not lost but corrupt in a
+/// way this doesn't judge: it still stops the pass, as before.
+fn lost<'a>(entries: &'a [Entry], bases: &Bases<'a>, check: &dyn Fn() -> io::Result<()>) -> io::Result<HashSet<&'a Path>> {
+    let mut out = HashSet::new();
+    for e in entries.iter().filter(|e| e.delta) {
+        let mut cur = e;
+        let mut seen: Vec<&Path> = Vec::new();
+        let is_lost = loop {
+            check()?;
+            if !cur.delta || seen.len() > MAX_CHAIN || seen.contains(&cur.file.as_path()) { break false; }
+            if out.contains(cur.file.as_path()) { break true; }
+            seen.push(cur.file.as_path());
+            match indexed_base(bases, cur) {
+                Some(base) => cur = base,
+                None => break true,
+            }
+        };
+        if is_lost {
+            // every delta walked hangs from the lost one
+            out.extend(seen);
+        }
+    }
+    Ok(out)
+}
+
 /// True when a snapshot of a folder above `root` taken within the last day already shows it,
 /// and `root` has no later snapshot of its own. Scanning the folder again would add a point the
 /// slider can already show (the drive's snapshot, projected onto the folder), so nothing is
@@ -524,20 +557,27 @@ fn listed_entry(base: &Path, root: &Path, path: PathBuf, (taken, full, named_del
     let mut file = sprawl_core::local::file(&path, snapshot::MAX_FILE)?;
     let meta = file.file.metadata()?;
     let identity = file_id(&file.file)?;
-    let (delta, delta_base) = if named_delta { kind(&mut file.file) } else { (false, None) };
+    let (delta, delta_base) = if named_delta { kind(&mut file.file)? } else { (false, None) };
     Ok(Entry { root: root.to_path_buf(), taken, file: path, full, delta, bytes: meta.len(), delta_base, base: base.to_path_buf(), identity, modified: meta.modified().ok() })
 }
 
 /// A deletion pass must account for every snapshot. Remember failed opens as occupied
 /// slots so Clear History can still report a count; directory errors make the count unknown.
-fn inventory(base: &sprawl_core::local::Directory, check: &dyn Fn() -> io::Result<()>) -> io::Result<Vec<io::Result<Entry>>> {
+///
+/// The second number is the snapshot files in folders History can't tell the scanned root of
+/// (`root.txt` missing, or naming another folder). They are nobody's: nothing here reads,
+/// trims or deletes them, they are counted so Clear and Settings can say they are there, and
+/// they no longer stop the pass for every other root. A `root.txt` that is only in use still
+/// fails the pass.
+fn inventory(base: &sprawl_core::local::Directory, check: &dyn Fn() -> io::Result<()>) -> io::Result<(Vec<io::Result<Entry>>, usize)> {
     let mut out = Vec::new();
+    let mut strays = 0;
     for d in fs::read_dir(&base.path)? {
         check()?;
         let d = d?;
         if !d.file_type()?.is_dir() { continue; }
         let held = sprawl_core::local::directory(&d.path())?;
-        let mut root = None;
+        let mut root: Option<Option<PathBuf>> = None;
         for f in fs::read_dir(&held.path)? {
             check()?;
             let f = f?;
@@ -546,23 +586,34 @@ fn inventory(base: &sprawl_core::local::Directory, check: &dyn Fn() -> io::Resul
             // An empty bucket (or one with only staging files) has no dependencies.
             let root = match &mut root {
                 Some(root) => root,
-                slot => slot.insert(bucket_root(&held)?),
+                slot => slot.insert(match bucket_root(&held) {
+                    Ok(root) => Some(root),
+                    // in use or not permitted right now: not known, so the pass stops
+                    Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => return Err(e),
+                    Err(_) => None,
+                }),
             };
-            out.push(listed_entry(&base.path, root, f.path(), stamp));
+            match root {
+                Some(root) => out.push(listed_entry(&base.path, root, f.path(), stamp)),
+                None => strays += 1,
+            }
         }
     }
-    Ok(out)
+    Ok((out, strays))
 }
 
 /// What a snapshot file holds, from its own header: a delta and the file it continues, or a
 /// whole tree. A delta written whole when history is thinned keeps its file name (the deltas
 /// after it name that file), so the name no longer says which: the header does. A header that
-/// can't be read makes it a delta with no base: the slider hides it and pruning skips the pass.
-fn kind(file: &mut fs::File) -> (bool, Option<PathBuf>) {
+/// that is damaged or cut short makes it a delta with no base: the slider hides it and a
+/// trimming pass removes it ([`lost`]). A header that couldn't be read for another reason (the
+/// read was cancelled, the disk failed) is an error: the file isn't known to be damaged.
+fn kind(file: &mut fs::File) -> io::Result<(bool, Option<PathBuf>)> {
     match snapshot::read_header(&mut io::BufReader::new(file)) {
-        Ok((true, Some(base))) => (true, Some(PathBuf::from(base))),
-        Ok(_) => (false, None),
-        Err(_) => (true, None),
+        Ok((true, Some(base))) => Ok((true, Some(PathBuf::from(base)))),
+        Ok(_) => Ok((false, None)),
+        Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => Ok((true, None)),
+        Err(e) => Err(e),
     }
 }
 
@@ -626,6 +677,22 @@ pub fn plan(entries: &[Entry], cap_bytes: u64, now: SystemTime) -> Plan {
 }
 
 fn plan_checked(entries: &[Entry], cap_bytes: u64, now: SystemTime, full_per_root: usize, check: &dyn Fn() -> io::Result<()>) -> io::Result<Plan> {
+    // deltas that can never be read go, whatever the policy says of their age; the policy is
+    // then worked out for the rest, as if they weren't there
+    let gone: Vec<PathBuf> = lost(entries, &index_bases(entries, check)?, check)?.into_iter().map(Path::to_path_buf).collect();
+    let live: Vec<Entry>;
+    let entries = if gone.is_empty() {
+        entries
+    } else {
+        live = entries.iter().filter(|e| !gone.contains(&e.file)).cloned().collect();
+        &live[..]
+    };
+    let mut plan = plan_live(entries, cap_bytes, now, full_per_root, check)?;
+    plan.remove.extend(gone);
+    Ok(plan)
+}
+
+fn plan_live(entries: &[Entry], cap_bytes: u64, now: SystemTime, full_per_root: usize, check: &dyn Fn() -> io::Result<()>) -> io::Result<Plan> {
     let bases = index_bases(entries, check)?;
     let mut chains = HashMap::new();
     for e in entries.iter().filter(|e| e.delta) {
@@ -762,6 +829,7 @@ fn apply_with(entries: &[Entry], plan: &Plan, check: &dyn Fn() -> io::Result<()>
     let mut report = RetentionReport::default();
     if plan.remove.is_empty() && plan.promote.is_empty() { return Ok((Some(0), report)); }
     let bases = index_bases(entries, check)?;
+    let lost = lost(entries, &bases, check)?;
     let doomed: HashSet<&Path> = plan.remove.iter().map(PathBuf::as_path).collect();
     let mut promoted = HashSet::new();
     for path in &plan.promote {
@@ -777,6 +845,12 @@ fn apply_with(entries: &[Entry], plan: &Plan, check: &dyn Fn() -> io::Result<()>
     let mut spared = HashSet::new();
     let mut pending = Vec::new();
     for e in entries {
+        // A delta that can never be read has no bases to protect, and nothing readable is
+        // built on it: it goes as a leaf when the plan names it.
+        if lost.contains(e.file.as_path()) {
+            if doomed.contains(e.file.as_path()) { pending.push(vec![e]); }
+            continue;
+        }
         // Validate even chains not named by the plan. A damaged listing never authorises deletion.
         let Some(links) = walk_bases(e, |cur| indexed_base(&bases, cur), check)? else { return Ok((None, report)); };
         if doomed.contains(e.file.as_path()) {
@@ -821,6 +895,42 @@ pub fn prune(base: &Path, cap_bytes: u64, now: SystemTime) -> io::Result<Retenti
     prune_locked(&base, cap_bytes, now, crate::tuning::get(&crate::tuning::KEEP_FULL) as usize, &|| Ok(()), promote)
 }
 
+/// A staging file's name: `<pid>-<count>-<nanoseconds>.tmp`, all hex ([`crate::store::nonce`]).
+fn staging_name(name: &str) -> bool {
+    name.strip_suffix(".tmp").is_some_and(|stem| {
+        let parts: Vec<&str> = stem.split('-').collect();
+        parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.len() <= 32 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
+/// A staging file this old belongs to no save still running.
+const STAGING_STALE: Duration = Duration::from_secs(DAY);
+
+/// Remove the staging files a save left in a snapshot folder when its process was ended part
+/// way (an MCP server killed mid-save): nothing lists them and nothing else removes them. Only
+/// plain files named as [`staging_name`] says, a day old by the clock (a save in another
+/// process stages outside the lock, and its file is minutes old at most), each opened as
+/// itself and removed through that handle. Under the store lock, as all of trimming is.
+fn sweep_staging(base: &sprawl_core::local::Directory, now: SystemTime) {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(dirs) = fs::read_dir(&base.path) else { return };
+    for d in dirs.flatten() {
+        if !d.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+        let Ok(held) = sprawl_core::local::directory(&d.path()) else { continue };
+        let Ok(files) = fs::read_dir(&held.path) else { continue };
+        for f in files.flatten() {
+            if !f.file_name().to_str().is_some_and(staging_name) { continue; }
+            let Ok(file) = fs::OpenOptions::new().access_mode(0x0001_0080).share_mode(1 | 2 | 4).custom_flags(0x0020_0000 | 0x0010_0000).open(f.path()) else { continue };
+            let Ok(meta) = file.metadata() else { continue };
+            let plain = meta.is_file() && meta.file_attributes() & (0x400 | 0x1000 | 0x0004_0000 | 0x0040_0000) == 0;
+            let stale = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= STAGING_STALE);
+            if plain && stale {
+                let _ = delete(&file);
+            }
+        }
+    }
+}
+
 fn existing_store(base: &Path) -> io::Result<Option<sprawl_core::local::Directory>> {
     match sprawl_core::local::directory(base) {
         Ok(base) => Ok(Some(base)),
@@ -831,7 +941,8 @@ fn existing_store(base: &Path) -> io::Result<Option<sprawl_core::local::Director
 
 fn prune_locked(base: &sprawl_core::local::Directory, cap_bytes: u64, now: SystemTime, full_per_root: usize, check: &dyn Fn() -> io::Result<()>,
     promote: impl Fn(&Entry, &dyn Fn() -> io::Result<()>) -> io::Result<()>) -> io::Result<RetentionReport> {
-    let entries = inventory(base, check).and_then(|rows| rows.into_iter().collect::<io::Result<Vec<_>>>());
+    sweep_staging(base, SystemTime::now());
+    let entries = inventory(base, check).and_then(|(rows, _)| rows.into_iter().collect::<io::Result<Vec<_>>>());
     check()?;
     let Ok(mut entries) = entries else { return Ok(RetentionReport::default()); }; // An incomplete listing never authorises deletion.
     entries.sort_by(|a, b| (a.taken, &a.file).cmp(&(b.taken, &b.file)));
@@ -844,8 +955,9 @@ fn prune_locked(base: &sprawl_core::local::Directory, cap_bytes: u64, now: Syste
 /// folder listing. Returns (snapshots, bytes, of them unreadable now).
 pub fn stored(base: &Path) -> io::Result<(usize, u64, usize)> {
     let Some(base) = existing_store(base)? else { return Ok((0, 0, 0)); };
-    let rows = inventory(&base, &|| Ok(()))?;
-    let (mut n, mut bytes, mut unreadable) = (0, 0, 0);
+    let (rows, strays) = inventory(&base, &|| Ok(()))?;
+    // a snapshot in a folder History can't tell the root of is there, and can't be read
+    let (mut n, mut bytes, mut unreadable) = (strays, 0, strays);
     // the failed rows don't say which file they were: their sizes come from a plain listing
     let listed: u64 = fs::read_dir(&base.path)?
         .flatten()
@@ -867,7 +979,10 @@ pub fn stored(base: &Path) -> io::Result<(usize, u64, usize)> {
     Ok((n, bytes, unreadable))
 }
 
-/// Clear History without stranding a dependent. Returns (deleted, not cleared).
+/// Clear History without stranding a dependent. Returns (deleted, not cleared). A delta that
+/// can never be read ([`lost`]) is deleted like any other snapshot. What is not cleared: a
+/// snapshot in use, the snapshots it is built on, and the files of a folder History can't
+/// tell the scanned root of (those are left for the user to look at).
 pub fn clear(base: &Path) -> io::Result<(usize, usize)> {
     crate::require_write()?;
     let Some(base) = existing_store(base)? else { return Ok((0, 0)); };
@@ -876,8 +991,8 @@ pub fn clear(base: &Path) -> io::Result<(usize, usize)> {
         _ => e,
     })?;
     let check = || Ok(());
-    let rows = inventory(&base, &check)?;
-    let total = rows.len();
+    let (rows, strays) = inventory(&base, &check)?;
+    let total = rows.len() + strays;
     let Ok(entries) = rows.into_iter().collect::<io::Result<Vec<_>>>() else { return Ok((0, total)); };
     let plan = Plan { remove: entries.iter().map(|e| e.file.clone()).collect(), promote: Vec::new() };
     let deleted = apply_with(&entries, &plan, &check, promote, remove_entry_checked)?.0.unwrap_or(0);
@@ -1744,6 +1859,118 @@ mod tests {
         assert!(kept.iter().all(|e| load(e).is_ok()));
         assert_eq!(clear(&base).unwrap(), (3, 0));
         assert!(list(&base).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review P2-3: a delta whose base is already gone (stranded by a Sprawl before 1.0.11) or
+    /// whose header is damaged used to stop every trimming pass and every Clear History, for
+    /// good. In a complete listing it is a leaf nothing readable hangs from: trimming removes
+    /// it and goes on to enforce the cap, and Clear clears everything.
+    #[test]
+    fn a_stranded_or_damaged_delta_no_longer_switches_trimming_and_clear_off() {
+        for damage in ["base lost", "header damaged", "header cut short"] {
+            let (dir, base, entries, tip, cap, now) = same_second_pruning_fixture(&format!("stranded-{}", damage.len()));
+            let middle = entries.iter().find(|e| e.delta && e.file != tip).unwrap().file.clone();
+            match damage {
+                "base lost" => fs::remove_file(&middle).unwrap(),
+                "header damaged" => fs::write(&middle, b"not a snapshot at all").unwrap(),
+                _ => fs::write(&middle, &fs::read(&middle).unwrap()[..6]).unwrap(),
+            }
+            let left = if damage == "base lost" { 3 } else { 4 };
+            assert_eq!(stored(&base).unwrap().0, left);
+            assert!(covering(&base, &entries[0].root).iter().all(|e| e.file != tip), "{damage}: the slider never offers it");
+            // the cap is enforced again: the unreadable deltas go, then the old keyframe
+            prune(&base, cap, now).unwrap();
+            assert_eq!(list(&base), vec![entries[3].clone()], "{damage}");
+            assert_eq!(clear(&base).unwrap(), (1, 0), "{damage}");
+            fs::remove_dir_all(dir).unwrap();
+
+            let (dir, base, entries, tip, _, _) = same_second_pruning_fixture(&format!("stranded-clear-{}", damage.len()));
+            let middle = entries.iter().find(|e| e.delta && e.file != tip).unwrap().file.clone();
+            match damage {
+                "base lost" => fs::remove_file(&middle).unwrap(),
+                "header damaged" => fs::write(&middle, b"not a snapshot at all").unwrap(),
+                _ => fs::write(&middle, &fs::read(&middle).unwrap()[..6]).unwrap(),
+            }
+            assert_eq!(clear(&base).unwrap(), (left, 0), "{damage}: Clear History clears");
+            assert_eq!(stored(&base).unwrap(), (0, 0, 0));
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The other half of the same rule: a file that is only in use, or a chain that loops, is
+    /// not "lost". Nothing is deleted on that account (the tests around this one hold the
+    /// in-use cases; this is the plan's view).
+    #[test]
+    fn only_a_delta_with_no_base_at_all_is_lost() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let entries = [
+            chain_entry("C", now, "keyframe", None, 100),
+            chain_entry("C", now, "good", Some("keyframe"), 10),
+            chain_entry("C", now, "orphan", Some("never-there"), 10),
+            chain_entry("C", now, "on-orphan", Some("orphan"), 10),
+            chain_entry("C", now, "headerless", None, 10),
+        ];
+        let mut entries = entries.to_vec();
+        entries[4].delta = true;
+        let bases = index_bases(&entries, &|| Ok(())).unwrap();
+        let mut gone: Vec<&Path> = lost(&entries, &bases, &|| Ok(())).unwrap().into_iter().collect();
+        gone.sort();
+        assert_eq!(gone, [Path::new("headerless"), Path::new("on-orphan"), Path::new("orphan")]);
+        let plan = plan_checked(&entries, u64::MAX, now, 3, &|| Ok(())).unwrap();
+        let mut remove = plan.remove.clone();
+        remove.sort();
+        assert_eq!(remove, [PathBuf::from("headerless"), PathBuf::from("on-orphan"), PathBuf::from("orphan")], "the readable chain stays whole");
+        assert!(plan.promote.is_empty());
+        // a header that couldn't be read at all is an error, not a damaged file
+        let (dir, _) = scratch("kind");
+        let p = dir.join("x.df.dtsn");
+        fs::write(&p, b"DT").unwrap();
+        assert_eq!(kind(&mut fs::File::open(&p).unwrap()).unwrap(), (true, None), "cut short: damaged");
+        let mut write_only = fs::OpenOptions::new().write(true).open(&p).unwrap();
+        assert!(kind(&mut write_only).is_err(), "a read that failed says nothing about the file");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review P3-7: a save ended part way (its process killed) leaves `<nonce>.tmp` in the
+    /// snapshot folder. A trimming pass removes the stale ones and nothing else.
+    #[test]
+    fn stale_staging_files_are_swept_when_history_is_trimmed() {
+        let (dir, base, entries, _, _, now) = same_second_pruning_fixture("staging");
+        let bucket = entries[0].file.parent().unwrap().to_path_buf();
+        let aged = |name: &str, hours: u64| {
+            let f = fs::File::create(bucket.join(name)).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+            bucket.join(name)
+        };
+        let stale = aged("1a2b-0-17f3c0de9a.tmp", 49);
+        let fresh = aged("1a2b-1-17f3c0de9b.tmp", 1);
+        let mine = aged("notes.tmp", 49);
+        let other = aged("1a2b-0-17f3c0de9a.txt", 49);
+        assert!(staging_name("1a2b-0-17f3c0de9a.tmp") && !staging_name("notes.tmp") && !staging_name("1-2.tmp") && !staging_name("1-2-zz.tmp"));
+        prune(&base, u64::MAX, now).unwrap();
+        assert!(!stale.exists(), "a day old: no save still owns it");
+        assert!(fresh.exists() && mine.exists() && other.exists(), "a save in progress, and files that aren't staging files");
+        assert_eq!(list(&base), entries, "no snapshot was touched");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review P2-3, second part: a folder in History with no usable root.txt used to fail the
+    /// listing, so nothing was trimmed anywhere and Clear History returned an error. Its files
+    /// are counted and left alone; every other root is trimmed and cleared as usual.
+    #[test]
+    fn a_folder_without_its_root_does_not_stop_the_others() {
+        let (dir, base, entries, _, cap, now) = same_second_pruning_fixture("stray-bucket");
+        let stray = base.join("0123456789abcdef");
+        fs::create_dir_all(&stray).unwrap();
+        fs::write(stray.join(format!("{}.fo.dtsn", secs(now) - 5)), b"whose?").unwrap();
+        fs::write(stray.join("notes.txt"), b"not a snapshot").unwrap();
+        assert_eq!(stored(&base).unwrap().0, 5);
+        assert_eq!(stored(&base).unwrap().2, 1, "counted as one that can't be read");
+        prune(&base, cap, now).unwrap();
+        assert_eq!(list(&base), vec![entries[3].clone()], "the cap holds for the roots History knows");
+        assert_eq!(clear(&base).unwrap(), (1, 1), "the stray file is said, not deleted");
+        assert_eq!(fs::read_dir(&stray).unwrap().count(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
 

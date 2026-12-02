@@ -311,6 +311,22 @@ impl ScanWork {
     }
 }
 
+/// The last look at the time limit and at cancellation, after the History step. A scan whose
+/// snapshot was saved is done: History holds it, so it isn't then reported as failed because
+/// the limit or a cancel arrived while it was being saved (it was, with its snapshot kept).
+/// One that wasn't saved still ends as stopped when it was stopped.
+fn after_history(saved: bool, check: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if saved { Ok(()) } else { check() }
+}
+
+#[test]
+fn a_scan_whose_snapshot_was_saved_is_not_reported_failed() {
+    let stopped = || Err("The scan was cancelled.".to_string());
+    assert_eq!(after_history(true, stopped), Ok(()), "saved: done, whatever arrived meanwhile");
+    assert_eq!(after_history(false, stopped), Err("The scan was cancelled.".to_string()));
+    assert_eq!(after_history(false, || Ok(())), Ok(()));
+}
+
 type ScanThread = std::thread::JoinHandle<Result<ScanResult, String>>;
 
 struct Job {
@@ -485,6 +501,7 @@ impl ScanState {
             let base = if quiet { None } else { crate::history::base_dir() };
             let policy = if quiet { crate::history::Retention::parse(|_| None) } else { crate::history::Retention::load() };
             w.check()?;
+            let mut saved = false;
             let history = match (policy.enabled, base) {
                 (true, Some(base)) => {
                     w.saving.store(true, Ordering::Relaxed);
@@ -494,6 +511,7 @@ impl ScanState {
                     w.check()?;
                     match prepared.save_retained_until(&base, policy, &|| w.limit().is_some() || w.cancel.stopped()) {
                         Ok(report) => {
+                            saved = true;
                             let mut text = "Saved in Sprawl's History (folders only).".to_string();
                             if let Some(warning) = report.warning() {
                                 text.push(' ');
@@ -508,7 +526,7 @@ impl ScanState {
                 (false, _) => "Not saved in History (History is off in Sprawl's settings).".to_string(),
                 (true, None) => "Not saved in History (no place for it).".to_string(),
             };
-            w.check()?;
+            after_history(saved, || w.check())?;
             Ok(ScanResult::Tree(tree, history, w.started.elapsed().as_secs_f64()))
         }).map_err(|e| format!("Sprawl couldn't start a scan worker: {e}"))?;
         self.jobs.push(Job { id, root, taken, state: JobState::Running { work, handle } });
