@@ -2024,6 +2024,8 @@ mod tests {
     #[test]
     fn sort_by_names_its_column() {
         assert_eq!(sort_col_for(TREE, "Name"), Some(0), "Folder is the tree's name column");
+        assert_eq!(sort_col_for(TREE, "Folder"), None, "review P3-8: Sort by > Folder isn't Sort by > Name in Tree View");
+        assert_eq!(sort_col_for(TREE_NARROW, "Folder"), None);
         assert_eq!(sort_col_for(TREE, "Size"), Some(2), "Size, not % of Parent");
         assert_eq!(sort_col_for(TREE, "Modified"), None);
         assert_eq!(sort_col_for(TREE_NARROW, "Files"), None, "hidden in a narrow tree");
@@ -2206,13 +2208,15 @@ pub(crate) fn filter_step(wanted: &str, shown: Option<&str>, busy: Option<&str>,
     FilterStep::Filter
 }
 
-/// The column Options > Sort by means with `title`: the shown one of that title (Name is the
-/// first column whatever it is called: Folder, File Name or Name).
+/// The column Options > Sort by means with `title`: the shown one of that title. Name is the
+/// first column whatever it is called (Folder, File Name or Name), and only Name is: "Folder"
+/// is the column that says where a file is, which Tree View doesn't have, though its name
+/// column is titled so.
 pub(crate) fn sort_col_for(cols: &[Col], title: &str) -> Option<usize> {
     if title == "Name" {
         return Some(0);
     }
-    cols.iter().position(|c| c.title == title && c.width != 0.0 && c.key != Key::None)
+    cols.iter().enumerate().skip(1).find(|(_, c)| c.title == title && c.width != 0.0 && c.key != Key::None).map(|(i, _)| i)
 }
 
 /// The file-type table, biggest first.

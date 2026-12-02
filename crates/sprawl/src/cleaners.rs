@@ -221,6 +221,17 @@ fn status_parts(when: &str, roots: usize, scanning: bool, unread: &[(std::path::
     (line.join(" \u{00B7} "), rows)
 }
 
+/// The line under the Cleaners total and its Details link (`link`, or nothing). The line gives
+/// way, trimmed with its whole text in a tooltip; the link never does: with two `Auto` columns
+/// a long line ("a scan is running..." with both counts) pushed Details past the edge at 1000
+/// wide. The grid is as wide as what it holds, so the link stays beside a short line.
+fn status_row_xaml(from: &str, link: &str) -> String {
+    format!(
+        r##"<Grid ColumnSpacing="8" HorizontalAlignment="Left"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{0}" ToolTipService.ToolTip="{0}" FontSize="{{$fs12}}" Foreground="{{$text3}}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>{link}</Grid>"##,
+        ui::esc(from)
+    )
+}
+
 /// Folders no cleaner knows are listed from this size.
 const UNCLAIMED_MIN: u64 = 100 << 20;
 /// At most this many of them.
@@ -1311,12 +1322,11 @@ impl State {
             r##"<HyperlinkButton x:Name="AdvClDetails" Grid.Column="1" Content="Details" Padding="0" FontSize="{$fs12}" VerticalAlignment="Center" ToolTipService.ToolTip="What was read for this list, and what was left out"/>"##.to_string()
         };
         x += &format!(
-            r##"<Grid ColumnSpacing="12"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel><TextBlock {} FontSize="{{$fs15}}" TextWrapping="Wrap"><Run Text="{}" FontWeight="SemiBold"/><Run Text="{}" Foreground="{{$text2}}"/></TextBlock><Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{}" ToolTipService.ToolTip="{2}" FontSize="{{$fs12}}" Foreground="{{$text3}}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>{}</Grid></StackPanel><StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">{}<Button x:Name="AdvRefresh" Content="Check again" IsEnabled="{}"/></StackPanel></Grid>"##,
+            r##"<Grid ColumnSpacing="12"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel><TextBlock {} FontSize="{{$fs15}}" TextWrapping="Wrap"><Run Text="{}" FontWeight="SemiBold"/><Run Text="{}" Foreground="{{$text2}}"/></TextBlock>{}</StackPanel><StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">{}<Button x:Name="AdvRefresh" Content="Check again" IsEnabled="{}"/></StackPanel></Grid>"##,
             crate::look::NUM,
             if total > 0 { self.size(total) } else { "Nothing to clean".into() },
             if total > 0 { format!(" in {apps} {}", if apps == 1 { "application" } else { "applications" }) } else { String::new() },
-            ui::esc(&from),
-            link,
+            status_row_xaml(&from, &link),
             if reading.is_some() { r##"<ProgressRing IsActive="True" Width="16" Height="16"/>"## } else { "" },
             if reading.is_some() || self.advisor.cleanup.running.is_some() { "False" } else { "True" },
         );
@@ -2157,6 +2167,20 @@ mod own_failed_tests {
         let (line, rows) = status_parts("2 minutes ago", 5, true, &[], &[], "C:");
         assert_eq!(line, "Checked 2 minutes ago \u{00B7} 5 folders read \u{00B7} a scan is running: this list stays until it ends");
         assert_eq!(rows.len(), 1);
+    }
+
+    /// Review P3-5: the status line gives way to its Details link (a `*` column that trims),
+    /// and its tooltip is the whole line (it was the " in 3 applications" beside the total).
+    #[test]
+    fn the_status_line_gives_way_to_details() {
+        let (line, _) = status_parts("2 minutes ago", 5, true, &[(std::path::PathBuf::from(r"C:\a"), "denied".to_string())], &[std::path::PathBuf::from(r"C:\Windows.old")], "C:");
+        let x = status_row_xaml(&line, r##"<HyperlinkButton x:Name="AdvClDetails" Grid.Column="1" Content="Details"/>"##);
+        let cols: Vec<&str> = x.split("<ColumnDefinition Width=\"").skip(1).map(|c| c.split('"').next().unwrap()).collect();
+        assert_eq!(cols, ["*", "Auto"], "the line's column takes what is left; the link's is its own width");
+        assert!(x.contains("HorizontalAlignment=\"Left\""), "a short line keeps the link beside it");
+        let shown = ui::esc(&line);
+        assert_eq!(x.matches(shown.as_str()).count(), 2, "the text and its tooltip: {x}");
+        assert!(x.contains("TextTrimming=\"CharacterEllipsis\"") && x.ends_with("Content=\"Details\"/></Grid>"));
     }
 
     /// Astra R09: below the room for three columns the AI's column is folded.
