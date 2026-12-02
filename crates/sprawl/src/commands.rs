@@ -16,6 +16,35 @@ const TOGGLES: &[&str] = &["oAuto", "oHeader", "oTypes", "oTreemap", "oAlloc", "
 const UNITS: &[&str] = &["uDyn", "uB", "uKB", "uMB", "uGB", "uTB"];
 /// Room for the arguments of a restart as administrator. Windows' whole command line stops at
 /// 32,767 characters, the program's own path included.
+/// Why Restart as Administrator has to wait, when it does: the restart ends this copy at
+/// once, and that must not be in the middle of something that changes files. A clean-up was
+/// held already; a Delete or Overwrite from the tree, an uncompress and a free-space wipe were
+/// not, and ended part way. A scan only reads, so it doesn't hold the restart (the restart is
+/// what a scan that couldn't read everything asks for).
+fn admin_restart_refusal(cleanup: bool, deleting: bool, uncompress: bool, wiping: bool) -> Option<&'static str> {
+    if cleanup {
+        Some("A clean-up is running: restart as administrator when it has finished.")
+    } else if wiping {
+        Some("A free-space wipe is running: restart as administrator when it has finished or been stopped.")
+    } else if deleting {
+        Some("A Delete is running: restart as administrator when it has finished.")
+    } else if uncompress {
+        Some("Compression is being undone: restart as administrator when it has finished.")
+    } else {
+        None
+    }
+}
+
+/// Review P3-13: the restart waits for every file operation, not only a clean-up.
+#[test]
+fn restart_as_administrator_waits_for_file_operations() {
+    assert_eq!(admin_restart_refusal(false, false, false, false), None, "idle, or only scanning");
+    for (k, what) in ["clean-up", "Delete", "undone", "wipe"].iter().enumerate() {
+        let why = admin_restart_refusal(k == 0, k == 1, k == 2, k == 3).unwrap();
+        assert!(why.contains(what) && why.contains("restart as administrator when"), "{why}");
+    }
+}
+
 const ADMIN_ARGS_MAX: usize = 30_000;
 /// Kept free inside that for ` --ticks-left <n>`, which is added after the last tick.
 const TICKS_LEFT_ROOM: usize = 32;
@@ -273,7 +302,10 @@ impl State {
             "mTweaks" | "MapTweaks" => {
                 self.settings_open_at("map");
             }
-            "mAdmin" if self.advisor.cleanup.running.is_some() => text(&self.root, "FootLeft", "A clean-up is running: restart as administrator when it has finished."),
+            "mAdmin" if admin_restart_refusal(self.advisor.cleanup.running.is_some(), self.advisor.deleting.is_some(), self.advisor.uncompress.is_some(), self.advisor.wiping.is_some()).is_some() => {
+                let why = admin_restart_refusal(self.advisor.cleanup.running.is_some(), self.advisor.deleting.is_some(), self.advisor.uncompress.is_some(), self.advisor.wiping.is_some()).unwrap_or_default();
+                text(&self.root, "FootLeft", why);
+            }
             "mAdmin" => {
                 // each root the scan really had: a scan of several folders is named after the
                 // literal "Multiple", which the new copy would then try to scan (Fable P3-9)
@@ -691,7 +723,10 @@ impl State {
     pub(crate) fn apply_settings(&mut self) {
         crate::format::DECIMAL.store(self.settings.bool("decimal") == Some(true), std::sync::atomic::Ordering::Relaxed);
         // Work offline, and the thresholds (each held at its floor and ceiling)
-        sprawl_advisor::OFFLINE.store(self.settings.bool("offline") == Some(true), std::sync::atomic::Ordering::Relaxed);
+        sprawl_advisor::OFFLINE.store(self.settings.offline(), std::sync::atomic::Ordering::Relaxed);
+        if let Some(why) = self.settings.unreadable() {
+            text(&self.root, "FootLeft", &format!("Settings couldn't be read ({why}): Sprawl uses its defaults and works offline until settings.ini is put right."));
+        }
         // the administrator switches, as their store says now
         self.admin_flags();
         for k in sprawl_advisor::tuning::ALL {

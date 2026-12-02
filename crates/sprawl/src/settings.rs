@@ -20,6 +20,9 @@ type Values = BTreeMap<String, String>;
 pub struct Settings {
     values: Values,
     pending: BTreeMap<String, Option<String>>,
+    /// Why the settings file couldn't be read at start, when it couldn't: every value is then
+    /// a default, and what the user had switched off isn't known.
+    unreadable: Option<String>,
 }
 
 fn path() -> Option<PathBuf> {
@@ -74,13 +77,30 @@ impl Drop for SettingsLock {
 impl Settings {
     pub fn load() -> Self {
         if read_only() { return Self::default(); }
-        match path().map(|p| read(&p)).transpose() {
-            Ok(values) => Self { values: values.unwrap_or_default(), pending: BTreeMap::new() },
+        Self::load_at(path().as_deref())
+    }
+
+    fn load_at(path: Option<&Path>) -> Self {
+        match path.map(read).transpose() {
+            Ok(values) => Self { values: values.unwrap_or_default(), ..Self::default() },
             Err(e) => {
                 eprintln!("Couldn't read Sprawl settings: {e}");
-                Self::default()
+                Self { unreadable: Some(e.to_string()), ..Self::default() }
             }
         }
+    }
+
+    /// Work offline: switched on, or not known. A settings file that can't be read (one bad
+    /// line in a hand-edited file) used to mean "off", so Sprawl looked for updates and
+    /// allowed AI calls for a user who had switched them all off. Everything else about an
+    /// unreadable file already failed closed.
+    pub fn offline(&self) -> bool {
+        self.unreadable.is_some() || self.bool("offline") == Some(true)
+    }
+
+    /// Why the settings couldn't be read at start, to say on screen.
+    pub fn unreadable(&self) -> Option<&str> {
+        self.unreadable.as_deref()
     }
 
     /// A missing key is never evidence of consent. Only the explicit old all-drive switch
@@ -166,6 +186,31 @@ impl Settings {
     pub fn set_bool(&mut self, key: &str, on: bool) {
         self.set(key, if on { "1" } else { "0" });
     }
+}
+
+/// Review P3-12: a settings file that can't be read doesn't turn Work offline off.
+#[test]
+fn unreadable_settings_work_offline() {
+    let dir = std::env::temp_dir().join(format!("sprawl-settings-unreadable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Sprawl")).unwrap();
+    let file = dir.join("Sprawl").join("settings.ini");
+    // as saved with Work offline on, then hand-edited with one line that isn't key=value
+    std::fs::write(&file, "offline=1\r\noUpdates=0\r\n").unwrap();
+    let good = Settings::load_at(Some(&file));
+    assert!(good.offline() && good.unreadable().is_none());
+    std::fs::write(&file, "offline=1\r\noUpdates=0\r\nthis line is broken\r\n").unwrap();
+    let bad = Settings::load_at(Some(&file));
+    assert!(bad.get("offline").is_none(), "nothing of the file was taken");
+    assert!(bad.offline(), "not known is offline");
+    assert!(bad.unreadable().is_some_and(|why| why.contains("malformed line")), "{:?}", bad.unreadable());
+    // a file that says online, or no file at all (a first start), is online
+    std::fs::write(&file, "offline=0\r\n").unwrap();
+    assert!(!Settings::load_at(Some(&file)).offline());
+    std::fs::remove_file(&file).unwrap();
+    let first = Settings::load_at(Some(&file));
+    assert!(!first.offline() && first.unreadable().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(test)]
