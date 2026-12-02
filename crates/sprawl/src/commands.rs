@@ -966,7 +966,7 @@ impl State {
             if self.advisor.close_after_wipe { return; }
             self.ask(
                 "Close Sprawl?",
-                "Windows' cipher is still wiping the drive's free space.\n\nSprawl stops it, then closes. What cipher has already written stays written; the rest of the free space is left as it was.",
+                "Windows' cipher is still wiping the drive's free space.\n\nSprawl stops it, then closes. The rest of the free space is not overwritten. A cipher stopped part way can leave its temporary files on the drive (a folder named EFSTMPWP at its top), taking up the free space it had got through: if it does, Sprawl says so before it closes.",
                 "Stop and close",
                 false,
                 |s| {

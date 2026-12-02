@@ -762,6 +762,8 @@ fn main() {
         bridge::start();
         sprawl_advisor::config::migrate_old_folders();
         sprawl_advisor::overwrite::sweep_wipe_mounts();
+        // a wipe that was closed or ended part way left cipher's folder, the drive's free space in it
+        wiping::look_for_wipe_leftovers();
         // a key from before hosts were recorded stays with the server it was saved for
         sprawl_advisor::config::record_key_host();
     }

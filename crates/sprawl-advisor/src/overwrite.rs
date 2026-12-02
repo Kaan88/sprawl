@@ -1005,6 +1005,9 @@ pub struct Wiped {
     pub ok: bool,
     /// Cipher wasn't started.
     pub left_before_start: bool,
+    /// Cipher's `EFSTMPWP` folder, when it is still on the volume after the wipe ended: its
+    /// temporary files, which fill the free space it had reached.
+    pub scratch_left: Option<PathBuf>,
 }
 
 /// Wipe the approved volume: directly for the running Windows volume, privately mounted for
@@ -1033,7 +1036,7 @@ pub fn wipe_free_space(review: &WipeReview, data: &Path, stop: &AtomicBool) -> W
 fn not_wiped(why: String) -> Wiped {
     let mut outcome = crate::clean::Outcome::default();
     outcome.problems.push(why);
-    Wiped { outcome, ok: false, left_before_start: true }
+    Wiped { outcome, ok: false, left_before_start: true, scratch_left: None }
 }
 
 fn begin_wipe(review: &WipeReview, plan: &WipePlan, stop: &AtomicBool) -> Result<MarkerHold, String> {
@@ -1068,7 +1071,7 @@ struct MountGuard<M: Mount> {
 impl<M: Mount> Drop for MountGuard<M> {
     fn drop(&mut self) {
         if let Err(e) = self.mount.cleanup() {
-            let note = format!("Sprawl couldn't clean up its private mount {} ({e}). The next administrator launch will check for a leftover mount.", self.mount.path().display());
+            let note = mount_left_note(self.mount.path(), &e);
             eprintln!("{note}");
             *self.cleanup_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
         }
@@ -1123,10 +1126,38 @@ fn wipe_free_in<M: Mount>(review: &WipeReview, plan: WipePlan, stop: &AtomicBool
 fn wipe_finished(mut outcome: crate::clean::Outcome, scratch: &Path) -> Wiped {
     let ok = !outcome.stopped && !outcome.timed_out && !outcome.tool_unconfirmed
         && outcome.problems.is_empty() && outcome.more_problems == 0;
-    if scratch_present(scratch) || outcome.tool_unconfirmed {
+    let scratch_left = scratch_present(scratch).then(|| scratch.to_path_buf());
+    if scratch_left.is_some() {
+        outcome.notes.push(scratch_left_note(scratch));
+    } else if outcome.tool_unconfirmed {
         outcome.notes.push(scratch_instructions(scratch));
     }
-    Wiped { outcome, ok, left_before_start: false }
+    Wiped { outcome, ok, left_before_start: false, scratch_left }
+}
+
+/// What a wipe that ended with cipher's folder still there must say: the folder is not a few
+/// stray files, it is the free space cipher had filled.
+fn scratch_left_note(path: &Path) -> String {
+    format!("Cipher's temporary files are still on the drive, in {}. They take up the free space cipher had got through, so the drive can be almost full until that folder is deleted. Once cipher is no longer running, find that volume's current drive letter (don't assume the old letter is still right). Open it in File Explorer, show hidden and protected operating system files if needed, and delete EFSTMPWP yourself if you recognise it as cipher's temporary data. Leave anything unfamiliar alone. Sprawl leaves the folder alone and won't start a wipe while it exists.", path.display())
+}
+
+/// The note for a private mount that couldn't be detached: the volume is still reachable
+/// through that folder, so deleting the folder by hand would delete what the volume holds.
+fn mount_left_note(path: &Path, e: &std::io::Error) -> String {
+    format!("Sprawl couldn't clean up its private mount {} ({e}). The volume may still be attached there: don't delete or empty that folder yourself, in File Explorer or anywhere else, or what the volume holds goes with it. The next administrator launch of Sprawl checks for a leftover mount and detaches it.", path.display())
+}
+
+/// Of `roots` (drive roots), the ones with cipher's `EFSTMPWP` at the top: left by a
+/// free-space wipe that was stopped, or whose Sprawl was closed or ended while it ran. Only the
+/// name is asked for; nothing in it is read and no link is followed.
+pub fn leftover_scratch(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots.iter().map(|r| r.join("EFSTMPWP")).filter(|p| std::fs::symlink_metadata(p).is_ok()).collect()
+}
+
+/// What to say about the folders [`leftover_scratch`] found.
+pub fn leftover_scratch_words(found: &[PathBuf]) -> String {
+    let list: Vec<String> = found.iter().map(|p| p.display().to_string()).collect();
+    format!("{} {} there. A free-space wipe that was stopped, or whose Sprawl was closed while it ran, leaves cipher's temporary files in that folder: they take up the free space cipher had got through, so the drive can be almost full until the folder is deleted.\n\nIf no wipe is running, open the drive in File Explorer, show hidden and protected operating system files if needed, and delete EFSTMPWP yourself if you recognise it as cipher's temporary data. Leave anything unfamiliar alone. Sprawl leaves the folder alone and won't start a wipe on that drive while it exists.", list.join(" and "), if found.len() == 1 { "is" } else { "are" })
 }
 
 fn marker_refusal(p: &Path, e: std::io::Error) -> String {
@@ -1689,13 +1720,14 @@ mod tests {
         reported: Volume,
         attached: bool,
         fail_attach: bool,
+        fail_cleanup: bool,
         trace: Trace,
     }
 
     impl FakeMount {
         fn new(target: Volume, trace: Trace) -> Self {
             Self { path: fixture_volume(9).path().join(r"Sprawl\wipe-mounts-v1\mount-1-2-3"),
-                reported: target.clone(), target, attached: false, fail_attach: false, trace }
+                reported: target.clone(), target, attached: false, fail_attach: false, fail_cleanup: false, trace }
         }
         fn event(&self, s: &'static str) { self.trace.lock().unwrap().push(s); }
     }
@@ -1713,10 +1745,56 @@ mod tests {
         }
         fn path(&self) -> &Path { &self.path }
         fn cleanup(&mut self) -> std::io::Result<()> {
+            if self.fail_cleanup { return Err(std::io::Error::other("detach fixture failed")); }
             if self.attached { self.event("unmount"); }
             self.event("remove directory");
             Ok(())
         }
+    }
+
+    /// Review P3-9: a mount that couldn't be detached still reaches the whole volume; the
+    /// note says not to delete its folder by hand.
+    #[test]
+    fn a_mount_that_stays_attached_says_not_to_delete_its_folder() {
+        let base = temp("wipe-mount-left");
+        let review = fixture_review(1);
+        let plan = wipe_plan_in(base.join("wipe-E.txt"), &base);
+        let result = wipe_free_in(&review, plan, &AtomicBool::new(false),
+            || Ok(FakeMount { fail_cleanup: true, ..FakeMount::new(review.volume.clone(), Trace::default()) }),
+            |_, _, _, _| crate::clean::Outcome::default());
+        let note = result.outcome.notes.iter().find(|n| n.contains("private mount")).expect("the failed detach is said");
+        assert!(note.contains("detach fixture failed") && note.contains("mount-1-2-3"), "{note}");
+        assert!(note.contains("don't delete or empty that folder yourself") && note.contains("what the volume holds goes with it"), "{note}");
+    }
+
+    /// Review P2-2: a stopped wipe that left cipher's folder says what the folder is (the
+    /// drive's free space, filled), and a later start finds it by name alone.
+    #[test]
+    fn a_stopped_wipe_says_its_temporary_files_fill_the_drive() {
+        let base = temp("wipe-left-full");
+        let review = fixture_review(1);
+        let plan = wipe_plan_in(base.join("wipe-E.txt"), &base);
+        let scratch = plan.scratch.clone();
+        let result = wipe_free_in(&review, plan, &AtomicBool::new(false),
+            || Ok(FakeMount::new(review.volume.clone(), Trace::default())), |_, _, _, _pins| {
+            std::fs::create_dir(&scratch).unwrap();
+            std::fs::write(scratch.join("fil1.tmp"), "fixture").unwrap();
+            crate::clean::Outcome { stopped: true, ..Default::default() }
+        });
+        assert_eq!(result.scratch_left.as_deref(), Some(scratch.as_path()));
+        let note = &result.outcome.notes[0];
+        assert!(note.contains(&scratch.display().to_string()) && note.contains("almost full until that folder is deleted"), "{note}");
+        // the next start, on any drive: found by its name, nothing in it read or removed
+        let clean = temp("wipe-left-none");
+        assert_eq!(leftover_scratch(&[clean.to_path_buf(), base.to_path_buf(), base.join("no such drive")]), [scratch.clone()]);
+        let words = leftover_scratch_words(&[scratch.clone()]);
+        assert!(words.starts_with(&format!("{} is there.", scratch.display())) && words.contains("almost full"), "{words}");
+        assert_eq!(std::fs::read_to_string(scratch.join("fil1.tmp")).unwrap(), "fixture");
+        // a wipe that ends with no folder left has nothing to say about one
+        let plan = wipe_plan_in(clean.join("wipe-E.txt"), &clean);
+        let done = wipe_free_in(&review, plan, &AtomicBool::new(false),
+            || Ok(FakeMount::new(review.volume.clone(), Trace::default())), |_, _, _, _| crate::clean::Outcome::default());
+        assert!(done.ok && done.scratch_left.is_none() && done.outcome.notes.is_empty());
     }
 
     #[test]

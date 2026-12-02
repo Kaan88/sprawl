@@ -387,8 +387,10 @@ impl State {
         });
     }
 
-    /// Each frame: a free-space wipe that has finished.
+    /// Each frame: a free-space wipe that has finished; and, once after start, cipher's
+    /// folder found left on a drive.
     pub(crate) fn wipe_free_poll(&mut self) {
+        self.wipe_left_poll();
         let Some((rx, _)) = &self.advisor.wiping else { return };
         match rx.try_recv() {
             Ok(w) => {
@@ -396,10 +398,16 @@ impl State {
                 self.advisor.delete_stop = None;
                 self.wipe_card(false);
                 crate::state::text(&self.root, "FootLeft", "");
-                if self.advisor.close_after_wipe {
-                    return self.exit_now();
-                }
                 let (title, body) = wipe_words(&w);
+                if std::mem::take(&mut self.advisor.close_after_wipe) {
+                    // "Stop and close": closed at once when the wipe left nothing to say. What
+                    // it did leave (cipher's folder filling the drive, a mount still attached)
+                    // is said first, and Sprawl closes on the answer.
+                    if !says_before_closing(&w) {
+                        return self.exit_now();
+                    }
+                    return self.ask(title, &format!("{body}\n\nSprawl was asked to close and closes now."), "Close Sprawl", false, |s| s.exit_now());
+                }
                 self.tell(title, &body);
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -412,6 +420,21 @@ impl State {
                 }
                 self.tell("Free space wipe ended unexpectedly", "The wipe stopped without an answer. Scan the drive to see what is there now (nothing the drive holds was deleted by it).");
             }
+        }
+    }
+
+    /// Once, some frames after start: cipher's folder left at the top of a fixed drive (see
+    /// [`look_for_wipe_leftovers`]) is said, each folder once for as long as it stays.
+    fn wipe_left_poll(&mut self) {
+        let Some(found) = WIPE_LEFT.lock().ok().and_then(|mut slot| slot.take()) else { return };
+        let told = self.settings.get("wipeLeftTold").unwrap_or("").to_string();
+        let (news, remember) = leftover_news(&found, &told);
+        if remember != told {
+            self.settings.set("wipeLeftTold", remember);
+            self.persist_settings();
+        }
+        if !news.is_empty() {
+            self.tell("A free-space wipe left its temporary files", &overwrite::leftover_scratch_words(&news));
         }
     }
 
@@ -447,6 +470,38 @@ fn wipe_limits(root: &Path) -> Vec<String> {
     limits
 }
 
+/// What a start's look at the fixed drives found, for the first frame that asks.
+static WIPE_LEFT: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
+
+/// At start, off the window's thread: is cipher's `EFSTMPWP` at the top of a fixed drive? A
+/// wipe whose Sprawl was closed, ended or crashed leaves it there with the drive's free space
+/// in it, and nothing said so (the wipe's marker goes when its process does). Only the folder's
+/// name is asked for, on drives Windows calls fixed.
+pub(crate) fn look_for_wipe_leftovers() {
+    std::thread::spawn(|| {
+        let roots: Vec<PathBuf> = crate::win32::fixed_drives().into_iter().map(PathBuf::from).collect();
+        let found = overwrite::leftover_scratch(&roots);
+        if let Ok(mut slot) = WIPE_LEFT.lock() {
+            *slot = Some(found);
+        }
+    });
+}
+
+/// Of the folders found, the ones not said before; and what to remember as said: exactly
+/// those found now, so a folder that went and came back (another wipe) is said again.
+fn leftover_news(found: &[PathBuf], told: &str) -> (Vec<PathBuf>, String) {
+    let was: Vec<&str> = told.split('|').filter(|s| !s.is_empty()).collect();
+    let news = found.iter().filter(|p| !was.iter().any(|t| t.eq_ignore_ascii_case(&p.display().to_string()))).cloned().collect();
+    (news, found.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("|"))
+}
+
+/// After "Stop and close": whether the wipe's result has to be read before Sprawl closes.
+/// Cipher's folder still on the drive (it holds the free space cipher had filled), an end
+/// Windows hasn't confirmed, or a note such as a mount that is still attached.
+fn says_before_closing(w: &sprawl_advisor::overwrite::Wiped) -> bool {
+    w.scratch_left.is_some() || w.outcome.tool_unconfirmed || !w.outcome.notes.is_empty()
+}
+
 /// The card after a wipe: its title says what really happened, and the body is what cipher said.
 fn wipe_words(w: &sprawl_advisor::overwrite::Wiped) -> (&'static str, String) {
     let o = &w.outcome;
@@ -465,10 +520,10 @@ fn wipe_words(w: &sprawl_advisor::overwrite::Wiped) -> (&'static str, String) {
         "Windows' cipher was not started. Nothing was overwritten.".to_string()
     } else if o.stopped {
         title = "Free space wiping stopped";
-        "Windows' cipher was stopped before it finished. What it had written stays written; the rest of the free space was not overwritten.".to_string()
+        "Windows' cipher was stopped before it finished. The rest of the free space was not overwritten.".to_string()
     } else if o.timed_out {
         title = "Free space wipe ran out of time";
-        "Windows' cipher was still running after the week Sprawl allows and was ended. What it had written stays written; the rest of the free space was not overwritten.".to_string()
+        "Windows' cipher was still running after the week Sprawl allows and was ended. The rest of the free space was not overwritten.".to_string()
     } else if w.ok {
         "Windows' cipher wrote over the drive's free space three times: zeros, then ones, then random data. Deleted data is harder to recover now; it is not unrecoverable.".to_string()
     } else {
@@ -513,6 +568,7 @@ mod tests {
                 outcome: Outcome { stopped, timed_out: !stopped, tool_unconfirmed: true, ..Default::default() },
                 ok: false,
                 left_before_start: false,
+                scratch_left: None,
             };
             let (title, body) = wipe_words(&w);
             assert_eq!(title, "Free space wipe: end not confirmed");
@@ -530,10 +586,60 @@ mod tests {
             outcome: Outcome { problems: vec![r"Leave E:\EFSTMPWP alone unless you recognise cipher's temporary files.".into()], ..Default::default() },
             ok: false,
             left_before_start: true,
+            scratch_left: None,
         };
         let (title, body) = wipe_words(&w);
         assert_eq!(title, "Free space wipe not started");
         assert!(body.contains("Nothing was overwritten") && body.contains(r"E:\EFSTMPWP"));
+    }
+
+    /// Review P2-2: "Stop and close" used to close with the result unread, and a stopped wipe
+    /// leaves cipher's folder holding the drive's free space. The result is said first.
+    #[test]
+    fn stop_and_close_says_what_a_stopped_wipe_left() {
+        let scratch = PathBuf::from(r"E:\EFSTMPWP");
+        let left = Wiped {
+            outcome: Outcome { stopped: true, notes: vec![format!("Cipher's temporary files are still on the drive, in {}. the drive can be almost full until that folder is deleted.", scratch.display())], ..Default::default() },
+            ok: false,
+            left_before_start: false,
+            scratch_left: Some(scratch),
+        };
+        assert!(says_before_closing(&left));
+        let (title, body) = wipe_words(&left);
+        assert_eq!(title, "Free space wiping stopped");
+        assert!(body.contains(r"E:\EFSTMPWP") && body.contains("almost full"), "{body}");
+        assert!(!body.contains("stays written; the rest"), "no line that reads as if the drive were as before: {body}");
+        // nothing left behind, or cipher never started: closing at once is right
+        let clean = Wiped { outcome: Outcome { stopped: true, ..Default::default() }, ok: false, left_before_start: false, scratch_left: None };
+        assert!(!says_before_closing(&clean));
+        let never = Wiped { outcome: Outcome { problems: vec!["Stop was requested before cipher started.".into()], ..Default::default() }, ok: false, left_before_start: true, scratch_left: None };
+        assert!(!says_before_closing(&never));
+        let unconfirmed = Wiped { outcome: Outcome { stopped: true, tool_unconfirmed: true, ..Default::default() }, ok: false, left_before_start: false, scratch_left: None };
+        assert!(says_before_closing(&unconfirmed));
+    }
+
+    /// Review P2-2: after a crash or a kill nothing was said at the next start. Each folder
+    /// found is said once, and again only if it went and came back.
+    #[test]
+    fn a_leftover_wipe_folder_is_said_once_at_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("sprawl-wipe-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (e, f) = (dir.join("E"), dir.join("F"));
+        std::fs::create_dir_all(e.join("EFSTMPWP")).unwrap();
+        std::fs::create_dir_all(&f).unwrap();
+        let found = overwrite::leftover_scratch(&[e.clone(), f.clone()]);
+        assert_eq!(found, [e.join("EFSTMPWP")]);
+        let (news, told) = leftover_news(&found, "");
+        assert_eq!(news, found);
+        assert!(overwrite::leftover_scratch_words(&news).contains("almost full"));
+        // the next start: still there, already said
+        let (news, told2) = leftover_news(&found, &told.to_uppercase());
+        assert!(news.is_empty() && told2 == told);
+        // deleted, then left again by another wipe: said again
+        let (news, told3) = leftover_news(&[], &told);
+        assert!(news.is_empty() && told3.is_empty());
+        assert_eq!(leftover_news(&found, &told3).0, found);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
