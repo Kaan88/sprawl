@@ -1316,9 +1316,31 @@ pub fn pairs_with(cur: &Tree, old: &Tree, same: &[(usize, usize)]) -> (Vec<Optio
         }
     }
     if !same.is_empty() {
-        // a folder that is here under another path isn't gone
+        // a folder that is here under another path isn't gone. One that was inside a gone
+        // folder opens that folder up: what else it held is gone, each thing on its own, and
+        // the folders on the way down to the one that is here are neither here nor gone.
         let here: HashSet<usize> = same.iter().map(|&(_, o)| o).collect();
-        gone.retain(|g| !here.contains(g));
+        let mut tops: HashSet<usize> = gone.iter().copied().collect();
+        for &(_, o) in same {
+            let mut path = vec![o];
+            while !tops.contains(path.last().unwrap()) {
+                let Some(up) = old.nodes[*path.last().unwrap()].parent else { break };
+                path.push(up);
+            }
+            let Some(&top) = path.last().filter(|t| tops.contains(t) && **t != o) else { continue };
+            tops.remove(&top);
+            for pair in path.windows(2) {
+                let (below, above) = (pair[0], pair[1]);
+                for &k in old.nodes[above].children.iter().filter(|&&k| k != below) {
+                    let n = &old.nodes[k];
+                    if n.is_dir || !(nameless || n.name == FILES_HERE) {
+                        tops.insert(k);
+                    }
+                }
+            }
+        }
+        gone = tops.into_iter().filter(|g| !here.contains(g)).collect();
+        gone.sort_unstable();
     }
     (of, gone)
 }
