@@ -282,19 +282,49 @@ fn checked_keep_path(path: &Path, saved: bool, resolve: impl FnOnce(&Path) -> st
     }) {
         return Err(bad());
     }
+    // A share, saved as a Keep by a Sprawl before 1.0.10: no storage action reaches one
+    // (`lexical` refuses them all), so there is nothing to resolve and it is never probed. It
+    // stays on the list as spelled instead of refusing every action on every drive.
+    if saved && share_spelling(raw) {
+        return Ok(path.to_path_buf());
+    }
     let result = resolve(path);
     // New Keeps need an existing local item; an unresolved 8.3 name can't protect a long name.
-    if !saved || spelling.components().any(|c| matches!(c, Component::Normal(n) if n.to_string_lossy().contains('~'))) {
+    // Only a name of the 8.3 form can be one (`PROGRA~1`): `~backup` is an ordinary name.
+    if !saved || spelling.components().any(|c| matches!(c, Component::Normal(n) if short_alias_like(&n.to_string_lossy()))) {
         return result;
     }
     match result {
         // An ordinary name that is gone still counts on a local drive.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => sprawl_core::local::lexical(path),
+        // The item is there but can't be opened right now: a file in use (a running virtual
+        // machine's disk is open with no sharing), a locked range, access denied. The Keep
+        // protects its plain spelling meanwhile, as one on a missing drive does; before, it
+        // refused every Delete, rename, clean-up and wipe until the file was closed. A link
+        // on the way, or a path that resolves elsewhere, is not one of these and still refuses.
+        Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => sprawl_core::local::lexical(path),
         // Only the drive check can return this: storage actions reject the same drives, so
         // keep the spelling without probing a share or forgetting it if the letter returns.
         Err(e) => e.downcast::<sprawl_core::local::NonLocalDrive>().map(|e| e.0),
         result => result,
     }
+}
+
+/// `\\server\share\...` or `\\?\UNC\server\share\...`: a share's spelling, not a device's.
+fn share_spelling(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix(r"\\?\UNC\").or_else(|| raw.strip_prefix(r"\\").filter(|r| !r.starts_with(['?', '.']))) else { return false };
+    let mut parts = rest.split('\\');
+    let named = |c: Option<&str>| c.is_some_and(|c| !c.is_empty() && !c.starts_with(['.', '?']));
+    named(parts.next()) && named(parts.next())
+}
+
+/// A name of the form Windows gives a short (8.3) alias: at most 8 characters ending in `~`
+/// and digits, and an extension of at most 3. Any name with a `~` was taken for one before,
+/// so a Keep such as `E:\~backup` on an unplugged drive refused everything.
+fn short_alias_like(name: &str) -> bool {
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let Some((head, number)) = stem.rsplit_once('~') else { return false };
+    stem.chars().count() <= 8 && ext.chars().count() <= 3 && !head.is_empty() && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Reload on each worker dispatch and only add protections; never forget a path that
@@ -1145,6 +1175,94 @@ mod keep_store_tests {
         }).unwrap_err();
         assert!(why.contains(short.to_str().unwrap()) && why.contains(KEEP_LIST_SETTINGS), "{why}");
         assert!(seen.is_empty());
+    }
+
+    /// Review P2-4: a Keep that is there but in use (a running virtual machine's disk) doesn't
+    /// stop every action. Through the real open: the file is held with no sharing.
+    #[test]
+    fn a_keep_in_use_still_protects_and_does_not_block() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-keep-in-use").unwrap();
+        let disk = temp.path().join("VMs").join("win11.vhdx");
+        std::fs::create_dir(temp.path().join("VMs")).unwrap();
+        std::fs::write(&disk, b"disk").unwrap();
+        let other = temp.path().join("other.txt");
+        std::fs::write(&other, b"x").unwrap();
+        let resolve = |p: &Path| sprawl_core::local::storage(p).map(|held| held.path);
+        let running = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&disk).unwrap();
+        assert_eq!(resolve(&disk).unwrap_err().raw_os_error(), Some(32), "the pin itself can't open it");
+        let mut saved = Memory::fresh();
+        saved.decide(&disk, "my VM", Verdict::Keep);
+        let mut seen = Vec::new();
+        refresh_keeps_with(&mut seen, || Ok(saved.clone()), resolve).unwrap();
+        assert_eq!(seen, vec![disk.clone()]);
+        let spare = crate::clean::Spare { keep: seen.clone(), ..Default::default() };
+        assert!(spare.keeps(&disk) && !spare.keeps(&other));
+        assert!(keep_path(&disk).is_err(), "a new Keep still needs an item that can be opened");
+        drop(running);
+        refresh_keeps_with(&mut seen, || Ok(saved), resolve).unwrap();
+        assert_eq!(seen, vec![disk]);
+    }
+
+    /// The same for access denied and a locked range; a link on the way, a path that resolves
+    /// elsewhere and a short alias still refuse, whatever else is wrong with them.
+    #[test]
+    fn only_a_keep_that_is_there_but_busy_falls_back_to_its_spelling() {
+        let temp = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-keep-busy").unwrap();
+        let path = temp.path().join("Kept").join("file.bin");
+        for code in [5, 32, 33] {
+            let got = checked_keep_path(&path, true, |_| Err(std::io::Error::from_raw_os_error(code))).unwrap();
+            assert_eq!(got, path, "os error {code}");
+            assert!(checked_keep_path(&path, false, |_| Err(std::io::Error::from_raw_os_error(code))).is_err(), "not for a new Keep");
+            let alias = temp.path().join("KEPTFO~1").join("file.bin");
+            assert!(checked_keep_path(&alias, true, |_| Err(std::io::Error::from_raw_os_error(code))).is_err(), "an alias must resolve");
+        }
+        for refused in ["A scanned folder or ancestor is a junction or reparse point", "The opened folder resolved elsewhere"] {
+            assert!(checked_keep_path(&path, true, |_| Err(std::io::Error::other(refused))).is_err(), "{refused}");
+        }
+    }
+
+    /// Review P3-1: a Keep on a share (saved before 1.0.10) is carried as spelled and never
+    /// probed; a device path is still refused.
+    #[test]
+    fn a_saved_keep_on_a_share_does_not_block() {
+        for share in [r"\\nas\media\TV Shows", r"\\?\UNC\nas\media\TV Shows"] {
+            let mut saved = Memory::fresh();
+            saved.decide(Path::new(share), "old Keep", Verdict::Keep);
+            let local = PathBuf::from(r"D:\Games\Kept Game");
+            let mut seen = Vec::new();
+            saved.decide(&local, "local", Verdict::Keep);
+            refresh_keeps_with(&mut seen, || Ok(saved), |p| {
+                assert_eq!(p, local, "a share is never opened");
+                Ok(p.to_path_buf())
+            }).unwrap();
+            assert!(seen.contains(&PathBuf::from(share)) && seen.contains(&local), "{seen:?}");
+            let spare = crate::clean::Spare { keep: seen, ..Default::default() };
+            assert!(spare.keeps(&Path::new(share).join("episode.mkv")));
+            assert!(checked_keep_path(Path::new(share), false, |p| sprawl_core::local::lexical(p)).is_err(), "new Keeps must be local");
+        }
+        for device in [r"\\.\C:\keep", r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\keep", r"\\.\pipe\keep", r"\\server", r"\\\share\x"] {
+            let mut saved = Memory::fresh();
+            saved.decide(Path::new(device), "bad Keep", Verdict::Keep);
+            assert!(refresh_keeps_with(&mut Vec::new(), || Ok(saved), |p| sprawl_core::local::lexical(p)).is_err(), "{device}");
+        }
+    }
+
+    /// Review P3-2: `~` in an ordinary name isn't a short alias. A Keep `E:\~backup` on a
+    /// drive that isn't there, or gone from one that is, keeps its spelling.
+    #[test]
+    fn a_tilde_in_an_ordinary_name_is_not_a_short_alias() {
+        for (name, alias) in [("~backup", false), ("my~notes 2024", false), ("report~final.docx", false), ("a~b~c", false), ("~1", false), ("PROGRA~1", true), ("FRIEND~1", true), ("LO1F2~12", true), ("REPORT~1.DOC", true), ("A~1", true), ("LONGPERSONAL~1", false)] {
+            assert_eq!(short_alias_like(name), alias, "{name}");
+        }
+        let away = Path::new(r"Z:\~backup\photos");
+        let mut saved = Memory::fresh();
+        saved.decide(away, "on the USB stick", Verdict::Keep);
+        let mut seen = Vec::new();
+        refresh_keeps_with(&mut seen, || Ok(saved), |p| Err(std::io::Error::other(sprawl_core::local::NonLocalDrive(p.to_path_buf())))).unwrap();
+        assert_eq!(seen, vec![away.to_path_buf()]);
+        let gone = std::env::temp_dir().join("sprawl-no-such-folder").join("~backup");
+        assert_eq!(checked_keep_path(&gone, true, |_| Err(std::io::ErrorKind::NotFound.into())).unwrap(), sprawl_core::local::lexical(&gone).unwrap());
     }
 
     #[test]
