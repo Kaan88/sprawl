@@ -99,7 +99,8 @@ fn setup_parent() -> Option<PathBuf> {
 /// above can't be renamed). Both are held from the check until this process ends, not only
 /// until the elevated Setup starts: Setup opens its own file again by path while it runs, to
 /// read what it installs, and a file swapped in just after the administrator prompt would be
-/// installed with administrator rights.
+/// installed with administrator rights. Sprawl closes itself once Setup has started, so the
+/// hold lasts until that exit; from then on it is Setup's own open of its file that keeps it.
 pub(crate) struct HeldSetup {
     path: PathBuf,
     _file: std::fs::File,
