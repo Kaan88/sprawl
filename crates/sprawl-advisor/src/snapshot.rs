@@ -386,7 +386,8 @@ pub fn read_header(r: &mut impl Read) -> io::Result<(bool, Option<String>)> {
                 _ => Err(Cursor::bad()),
             }
         }
-        v => Err(io::Error::new(io::ErrorKind::InvalidData, format!("snapshot version {v} isn't supported"))),
+        // not damage: a later Sprawl wrote it (History never deletes a file on this account)
+        v => Err(io::Error::new(io::ErrorKind::Unsupported, format!("snapshot version {v} isn't supported"))),
     }
 }
 

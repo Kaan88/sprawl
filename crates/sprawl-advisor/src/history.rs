@@ -569,9 +569,10 @@ fn listed_entry(base: &Path, root: &Path, path: PathBuf, (taken, full, named_del
 /// trims or deletes them, they are counted so Clear and Settings can say they are there, and
 /// they no longer stop the pass for every other root. A `root.txt` that is only in use still
 /// fails the pass.
-fn inventory(base: &sprawl_core::local::Directory, check: &dyn Fn() -> io::Result<()>) -> io::Result<(Vec<io::Result<Entry>>, usize)> {
+fn inventory(base: &sprawl_core::local::Directory, check: &dyn Fn() -> io::Result<()>) -> io::Result<(Vec<io::Result<Entry>>, Vec<(PathBuf, usize)>)> {
     let mut out = Vec::new();
-    let mut strays = 0;
+    // each such folder, and how many snapshot files it holds
+    let mut strays: Vec<(PathBuf, usize)> = Vec::new();
     for d in fs::read_dir(&base.path)? {
         check()?;
         let d = d?;
@@ -595,7 +596,10 @@ fn inventory(base: &sprawl_core::local::Directory, check: &dyn Fn() -> io::Resul
             };
             match root {
                 Some(root) => out.push(listed_entry(&base.path, root, f.path(), stamp)),
-                None => strays += 1,
+                None => match strays.last_mut().filter(|(folder, _)| *folder == held.path) {
+                    Some((_, n)) => *n += 1,
+                    None => strays.push((held.path.clone(), 1)),
+                },
             }
         }
     }
@@ -607,7 +611,9 @@ fn inventory(base: &sprawl_core::local::Directory, check: &dyn Fn() -> io::Resul
 /// after it name that file), so the name no longer says which: the header does. A header that
 /// that is damaged or cut short makes it a delta with no base: the slider hides it and a
 /// trimming pass removes it ([`lost`]). A header that couldn't be read for another reason (the
-/// read was cancelled, the disk failed) is an error: the file isn't known to be damaged.
+/// read was cancelled, the disk failed) is an error: the file isn't known to be damaged. So is
+/// a header of a version this Sprawl doesn't know (`Unsupported`): a newer Sprawl's snapshot
+/// is not damage, and an older copy still on the PC must never delete it.
 fn kind(file: &mut fs::File) -> io::Result<(bool, Option<PathBuf>)> {
     match snapshot::read_header(&mut io::BufReader::new(file)) {
         Ok((true, Some(base))) => Ok((true, Some(PathBuf::from(base)))),
@@ -957,6 +963,7 @@ pub fn stored(base: &Path) -> io::Result<(usize, u64, usize)> {
     let Some(base) = existing_store(base)? else { return Ok((0, 0, 0)); };
     let (rows, strays) = inventory(&base, &|| Ok(()))?;
     // a snapshot in a folder History can't tell the root of is there, and can't be read
+    let strays: usize = strays.iter().map(|(_, n)| n).sum();
     let (mut n, mut bytes, mut unreadable) = (strays, 0, strays);
     // the failed rows don't say which file they were: their sizes come from a plain listing
     let listed: u64 = fs::read_dir(&base.path)?
@@ -984,19 +991,35 @@ pub fn stored(base: &Path) -> io::Result<(usize, u64, usize)> {
 /// snapshot in use, the snapshots it is built on, and the files of a folder History can't
 /// tell the scanned root of (those are left for the user to look at).
 pub fn clear(base: &Path) -> io::Result<(usize, usize)> {
+    clear_report(base).map(|c| (c.deleted, c.left))
+}
+
+/// What Clear History did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Cleared {
+    pub deleted: usize,
+    /// Snapshots still there, those of `unknown` included.
+    pub left: usize,
+    /// The folders History can't tell the scanned root of, each with how many snapshot files
+    /// it holds: left for the user to look at, and named so they can.
+    pub unknown: Vec<(PathBuf, usize)>,
+}
+
+/// [`clear`], with the folders it left alone.
+pub fn clear_report(base: &Path) -> io::Result<Cleared> {
     crate::require_write()?;
-    let Some(base) = existing_store(base)? else { return Ok((0, 0)); };
+    let Some(base) = existing_store(base)? else { return Ok(Cleared::default()); };
     let _turn = try_lock(&base.path).map_err(|e| match e.raw_os_error() {
         Some(32 | 33) => io::Error::new(io::ErrorKind::WouldBlock, "History is busy; try again shortly."),
         _ => e,
     })?;
     let check = || Ok(());
-    let (rows, strays) = inventory(&base, &check)?;
-    let total = rows.len() + strays;
-    let Ok(entries) = rows.into_iter().collect::<io::Result<Vec<_>>>() else { return Ok((0, total)); };
+    let (rows, unknown) = inventory(&base, &check)?;
+    let total = rows.len() + unknown.iter().map(|(_, n)| n).sum::<usize>();
+    let Ok(entries) = rows.into_iter().collect::<io::Result<Vec<_>>>() else { return Ok(Cleared { deleted: 0, left: total, unknown }); };
     let plan = Plan { remove: entries.iter().map(|e| e.file.clone()).collect(), promote: Vec::new() };
     let deleted = apply_with(&entries, &plan, &check, promote, remove_entry_checked)?.0.unwrap_or(0);
-    Ok((deleted, total - deleted))
+    Ok(Cleared { deleted, left: total - deleted, unknown })
 }
 
 /// Rebuilt trees kept for the slider: a chain is rebuilt once and moving the slider back and
@@ -1920,6 +1943,26 @@ mod tests {
         }
     }
 
+    /// Review round 2, R2-2: a delta in a snapshot format this Sprawl doesn't know (written by
+    /// a newer one) is not damage. Nothing is trimmed or cleared on its account, and it stays.
+    #[test]
+    fn a_snapshot_of_a_newer_format_is_never_deleted() {
+        let (dir, base, entries, tip, cap, now) = same_second_pruning_fixture("newer-format");
+        let middle = entries.iter().find(|e| e.delta && e.file != tip).unwrap().file.clone();
+        let mut newer = b"DTSN".to_vec();
+        newer.extend_from_slice(&99u32.to_le_bytes());
+        newer.extend_from_slice(b"a body only a later Sprawl can read");
+        fs::write(&middle, &newer).unwrap();
+        let err = kind(&mut fs::File::open(&middle).unwrap()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+        prune(&base, cap, now).unwrap();
+        assert!(entries.iter().all(|e| e.file.is_file()), "the pass stops: nothing is trimmed");
+        assert_eq!(fs::read(&middle).unwrap(), newer);
+        assert_eq!(clear(&base).unwrap(), (0, 4), "and Clear leaves all four, counted");
+        assert_eq!(fs::read(&middle).unwrap(), newer);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The other half of the same rule: a file that is only in use, or a chain that loops, is
     /// not "lost". Nothing is deleted on that account (the tests around this one hold the
     /// in-use cases; this is the plan's view).
@@ -1991,7 +2034,9 @@ mod tests {
         assert_eq!(stored(&base).unwrap().2, 1, "counted as one that can't be read");
         prune(&base, cap, now).unwrap();
         assert_eq!(list(&base), vec![entries[3].clone()], "the cap holds for the roots History knows");
-        assert_eq!(clear(&base).unwrap(), (1, 1), "the stray file is said, not deleted");
+        let cleared = clear_report(&base).unwrap();
+        assert_eq!((cleared.deleted, cleared.left), (1, 1), "the stray file is said, not deleted");
+        assert_eq!(cleared.unknown, [(sprawl_core::local::directory(&stray).unwrap().path.clone(), 1)], "and its folder is named");
         assert_eq!(fs::read_dir(&stray).unwrap().count(), 2);
         fs::remove_dir_all(dir).unwrap();
     }

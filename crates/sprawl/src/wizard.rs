@@ -97,6 +97,51 @@ struct HistoryDiskUpdate {
     note: Option<String>,
 }
 
+/// What Clear History says when it is done: how many went, how many are left, and where the
+/// ones are that it left alone because it can't tell whose they are.
+fn clear_note(cleared: std::io::Result<sprawl_advisor::history::Cleared>) -> String {
+    let c = match cleared {
+        Ok(c) => c,
+        Err(e) => return format!("No snapshots were cleared: {e}"),
+    };
+    let mut note = format!("Deleted {} snapshots of History.", c.deleted);
+    if c.left == 0 {
+        return note;
+    }
+    let unknown: usize = c.unknown.iter().map(|(_, n)| n).sum();
+    if c.left > unknown {
+        note += &format!(" Could not clear {}: in use, or needed by one that is. Try again when no scan is running.", c.left - unknown);
+    }
+    if unknown > 0 {
+        let folders: Vec<String> = c.unknown.iter().map(|(p, _)| p.display().to_string()).collect();
+        note += &format!(
+            " Left alone: {unknown} snapshot {} in {}, {} History can't tell the scanned folder of (root.txt is missing or names another folder). Delete {} yourself if {} only old snapshots.",
+            if unknown == 1 { "file" } else { "files" },
+            folders.join(" and "),
+            if folders.len() == 1 { "a folder" } else { "folders" },
+            if folders.len() == 1 { "it" } else { "them" },
+            if folders.len() == 1 { "it holds" } else { "they hold" },
+        );
+    }
+    note
+}
+
+/// Review round 2, R2-3: Clear History names the folder it left alone.
+#[test]
+fn clear_history_names_what_it_left() {
+    use sprawl_advisor::history::Cleared;
+    assert_eq!(clear_note(Ok(Cleared { deleted: 12, left: 0, unknown: Vec::new() })), "Deleted 12 snapshots of History.");
+    let busy = clear_note(Ok(Cleared { deleted: 1, left: 3, unknown: Vec::new() }));
+    assert_eq!(busy, "Deleted 1 snapshots of History. Could not clear 3: in use, or needed by one that is. Try again when no scan is running.");
+    let folder = std::path::PathBuf::from(r"C:\Users\me\AppData\Local\Sprawl\history\0123456789abcdef");
+    let stray = clear_note(Ok(Cleared { deleted: 4, left: 2, unknown: vec![(folder.clone(), 2)] }));
+    assert!(stray.starts_with("Deleted 4 snapshots of History. Left alone: 2 snapshot files in ") && stray.contains(&folder.display().to_string()), "{stray}");
+    assert!(!stray.contains("Could not clear"), "nothing else was left: {stray}");
+    let both = clear_note(Ok(Cleared { deleted: 0, left: 5, unknown: vec![(folder, 1)] }));
+    assert!(both.contains("Could not clear 4:") && both.contains("Left alone: 1 snapshot file in "), "{both}");
+    assert!(clear_note(Err(std::io::Error::other("History is busy; try again shortly."))).starts_with("No snapshots were cleared: History is busy"));
+}
+
 impl HistoryDiskUi {
     fn can_clear(&self) -> bool {
         self.job.is_none() && matches!(self.summary, Some(Ok((n, _, _))) if n > 0)
@@ -110,12 +155,7 @@ impl HistoryDiskUi {
         self.start_with(clear, move || {
             let base = sprawl_advisor::history::base_dir();
             let note = clear.then(|| {
-                let cleared = base.as_deref().map_or(Ok((0, 0)), sprawl_advisor::history::clear);
-                match cleared {
-                    Ok((n, 0)) => format!("Deleted {n} snapshots of History."),
-                    Ok((n, left)) => format!("Deleted {n} snapshots of History. Could not clear {left}."),
-                    Err(e) => format!("No snapshots were cleared: {e}"),
-                }
+                clear_note(base.as_deref().map_or(Ok(Default::default()), sprawl_advisor::history::clear_report))
             });
             // counted as Clear counts them: a snapshot in use is still one (the lenient
             // listing left it out and could say 0 while Clear found some)
