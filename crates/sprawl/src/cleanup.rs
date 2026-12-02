@@ -1273,7 +1273,11 @@ impl State {
             // undo later), memory saved, then Sprawl closes
             self.cleanup_finish();
             self.save_memory();
-            return self.exit_now();
+            if closes_after(self.advisor.cleanup.done.as_ref().and_then(|d| d.log.as_ref())) {
+                return self.exit_now();
+            }
+            crate::state::text(&self.root, "FootLeft", "Sprawl stayed open: this clean-up's record couldn't be saved. Copy summary keeps what was removed.");
+            return;
         }
         let Some(run) = self.advisor.cleanup.running.take() else { return };
         let (summary, log) = log_run(&run.items, &run.held, run.stop.load(Ordering::Relaxed));
@@ -2261,7 +2265,7 @@ fn log_write_with(dir: &std::path::Path, parts: Option<[u16; 6]>, text: &str, wr
                     let _ = std::fs::remove_file(&p);
                     return Err(e);
                 }
-                prune_logs(dir, LOGS_KEPT);
+                prune_logs(dir, LOGS_KEPT, Some(&p));
                 return Ok(p);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -2278,7 +2282,15 @@ const LOGS_KEPT: usize = 50;
 /// with " (n)" before ".txt"). Nothing else in the folder is ever removed.
 fn is_log_name(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".txt") else { return false };
-    let stamp = stem.split(" (").next().unwrap_or("");
+    // the stamp, then nothing or " (digits)": "2026-12-01 09.05.07 (my notes).txt" is the
+    // user's own file
+    let (stamp, number) = match stem.split_once(" (") {
+        Some((stamp, rest)) => (stamp, Some(rest)),
+        None => (stem, None),
+    };
+    if number.is_some_and(|n| !n.strip_suffix(')').is_some_and(|d| !d.is_empty() && d.len() <= 9 && d.bytes().all(|c| c.is_ascii_digit()))) {
+        return false;
+    }
     let b = stamp.as_bytes();
     b.len() == 19
         && b.iter().enumerate().all(|(i, c)| match i {
@@ -2295,7 +2307,9 @@ fn log_number(name: &str) -> u32 {
 }
 
 /// Keep the newest `keep` records in `dir` (their names sort by time) and remove the rest.
-fn prune_logs(dir: &std::path::Path, keep: usize) {
+/// `spare`, the record just written, is never removed, whatever the times of the others say
+/// (50 records written while the clock was ahead are all "newer" than it).
+fn prune_logs(dir: &std::path::Path, keep: usize, spare: Option<&std::path::Path>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     // oldest first by when each was written (a clock set wrong once can't keep a record for
     // ever), then by its stamp and its number in that second ("(1)" after the plain one)
@@ -2312,9 +2326,16 @@ fn prune_logs(dir: &std::path::Path, keep: usize) {
         return;
     }
     logs.sort_by(|a, b| a.0.cmp(&b.0));
-    for (_, p) in &logs[..logs.len() - keep] {
+    for (_, p) in logs[..logs.len() - keep].iter().filter(|(_, p)| spare != Some(p.as_path())) {
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// "Stop and close" closes once the run is recorded. When the record couldn't be saved Sprawl
+/// stays open instead: the result says so and offers the summary to copy, which closing would
+/// throw away with nobody told.
+pub(crate) fn closes_after(log: Option<&Result<std::path::PathBuf, String>>) -> bool {
+    !matches!(log, Some(Err(_)))
 }
 
 /// Record a clean-up in a file of its own (time, each item's path, what it freed and what
@@ -2422,11 +2443,66 @@ mod admin_tests {
         at("2099-01-01 00.00.00.txt", 1_000);
         at("2026-12-02 11.00.00 (1).txt", 2_000);
         at("2026-12-02 11.00.00.txt", 2_000);
-        prune_logs(&dir, 2);
+        prune_logs(&dir, 2, None);
         assert!(!dir.join("2099-01-01 00.00.00.txt").exists(), "written first, whatever its stamp");
-        prune_logs(&dir, 1);
+        prune_logs(&dir, 1, None);
         assert!(dir.join("2026-12-02 11.00.00 (1).txt").exists(), "the later of the same second stays");
         assert!(!dir.join("2026-12-02 11.00.00.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review P3-1: only "stamp.txt" and "stamp (n).txt" are records. A file the user named
+    /// after one is theirs, and pruning leaves it.
+    #[test]
+    fn only_records_are_pruned() {
+        assert!(is_log_name("2026-12-01 09.05.07.txt") && is_log_name("2026-12-01 09.05.07 (12).txt"));
+        for mine in ["2026-12-01 09.05.07 (my notes).txt", "2026-12-01 09.05.07 (1) copy.txt", "2026-12-01 09.05.07 ().txt", "2026-12-01 09.05.07 (1.txt", "2026-12-01 09.05.07 (1) (2).txt", "2026-12-01 09.05.07 - Copy.txt"] {
+            assert!(!is_log_name(mine), "{mine}");
+        }
+        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-mine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("2026-12-01 09.05.07 (my notes).txt"), b"mine").unwrap();
+        for s in 0..4u16 {
+            log_write(&dir, Some([2026, 12, 2, 10, 0, s]), "run").unwrap();
+        }
+        prune_logs(&dir, 1, None);
+        assert!(dir.join("2026-12-01 09.05.07 (my notes).txt").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "one record and the user's file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review P3-2: the kept records all carry times later than now (the clock was ahead, then
+    /// corrected). The record just written is the oldest by time, and still there to open.
+    #[test]
+    fn the_record_just_written_is_never_pruned() {
+        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(30 * 86_400);
+        for k in 0..LOGS_KEPT as u16 {
+            let f = std::fs::File::create(dir.join(log_name(Some([2027, 1, 1, 0, k / 60, k % 60]), 0))).unwrap();
+            f.set_modified(ahead).unwrap();
+        }
+        let new = log_write(&dir, Some([2026, 12, 2, 10, 0, 0]), "this run").unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "this run", "the record \"See what was removed\" opens");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), LOGS_KEPT + 1, "nothing newer went in its place");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review P3-3: "Stop and close" doesn't close on a record that couldn't be saved.
+    #[test]
+    fn stop_and_close_stays_open_when_the_record_failed() {
+        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-norecord-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // the record's folder is a file: the save fails as it would on a full or read-only disk
+        std::fs::write(dir.join("Cleanup logs"), b"x").unwrap();
+        let failed = log_write(&dir.join("Cleanup logs"), None, "run").map_err(|e| e.to_string());
+        assert!(failed.is_err());
+        assert!(!closes_after(Some(&failed)), "the result card says so and offers the summary");
+        let saved = log_write(&dir.join("logs"), None, "run").map_err(|e| e.to_string());
+        assert!(closes_after(Some(&saved)) && closes_after(None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2457,7 +2533,7 @@ mod admin_tests {
         for s in 0..5u16 {
             log_write(&dir, Some([2026, 12, 2, 10, 0, s]), "run").unwrap();
         }
-        prune_logs(&dir, 3);
+        prune_logs(&dir, 3, None);
         let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, ["2026-12-02 10.00.02.txt", "2026-12-02 10.00.03.txt", "2026-12-02 10.00.04.txt", "notes.txt"]);
