@@ -3,7 +3,7 @@
 Each release of Sprawl is listed here, newest first. The section for a version is what the
 in-app updater shows.
 
-## Unreleased
+## 1.0.13 — 2026-12-02
 
 - Search: "Use as filter" applies the filter at once. Before, the Filter box showed the pattern but the tree, file list and map stayed unfiltered. The same fix covers a filter set by the AI chat or by the MCP set_filter tool while Search is open.
 - Search: while the scan is filtered, a lit "Filter: *.log" chip sits with the other chips; clicking it takes the filter off. Before, the Filter box was hidden on the Search tab and the filter could only be cleared from another tab.
