@@ -77,7 +77,7 @@ enum Msg {
     Staged(String, Staged),
     Progress(String),
     /// Setup, downloaded and checked, held open so it can't change before it runs.
-    SetupReady(PathBuf, std::fs::File),
+    SetupReady(HeldSetup),
     /// A handed-over update: the elevated copy that handed it over has closed (or the wait
     /// ended), so its Update can carry on here.
     Resume,
@@ -94,12 +94,43 @@ fn setup_parent() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Sprawl"))
 }
 
+/// The checked Setup and what keeps it the file that was checked: its own handle (others may
+/// read and run it, not write, rename or delete it) and its folder's pin (the folder and those
+/// above can't be renamed). Both are held from the check until this process ends, not only
+/// until the elevated Setup starts: Setup opens its own file again by path while it runs, to
+/// read what it installs, and a file swapped in just after the administrator prompt would be
+/// installed with administrator rights.
+pub(crate) struct HeldSetup {
+    path: PathBuf,
+    _file: std::fs::File,
+    _dir: sprawl_core::local::Directory,
+}
+
+/// Hold `path`, a file in the pinned folder `dir`, as [`HeldSetup`] says, and give its handle
+/// to `check` before anyone is told it is ready.
+fn hold_setup(dir: sprawl_core::local::Directory, path: &std::path::Path, check: &dyn Fn(&mut std::fs::File) -> Result<(), String>) -> Result<HeldSetup, String> {
+    use std::io::Seek;
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_SHARE_READ only: others may read and run it, not change it
+    let mut held = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(path).map_err(|e| format!("could not hold Setup: {e}"))?;
+    if sprawl_install::setup::is_link(path) { return Err("Setup's file was replaced; nothing was run".into()); }
+    check(&mut held)?;
+    let _ = held.rewind();
+    Ok(HeldSetup { path: path.to_path_buf(), _file: held, _dir: dir })
+}
+
+/// What becomes of the held Setup once Windows was asked to start it: kept (by the caller, for
+/// as long as this process lives) when it started, let go when it didn't, so a Setup that
+/// never ran can be cleaned up and downloaded again.
+fn held_after_start(held: HeldSetup, started: bool) -> Option<HeldSetup> {
+    started.then_some(held)
+}
+
 /// Download Setup into a new folder of its own, check its size and SHA-256 against the signed
 /// list, then reopen it so no one else can write, rename or delete it, and check it again
 /// from that handle: what runs is what was checked.
-fn fetch_setup(a: &Avail, progress: &dyn Fn(String)) -> Result<(PathBuf, std::fs::File), String> {
-    use std::io::{Seek, Write};
-    use std::os::windows::fs::OpenOptionsExt;
+fn fetch_setup(a: &Avail, progress: &dyn Fn(String)) -> Result<HeldSetup, String> {
+    use std::io::Write;
     sprawl_install::setup::per_user_only()?;
     let (f, url) = a.setup.as_ref().ok_or(format!("this release has no Setup Sprawl can check. Get it from github.com/{REPO}/releases."))?;
     if f.name != sprawl_install::setup_name(&a.version) { return Err("the release's Setup has the wrong name".into()); }
@@ -109,7 +140,7 @@ fn fetch_setup(a: &Avail, progress: &dyn Fn(String)) -> Result<(PathBuf, std::fs
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let dir = parent.path.join(format!("setup-{}-{nanos}", std::process::id()));
     std::fs::create_dir(&dir).map_err(|e| format!("could not make a folder for Setup ({e})"))?;
-    let _dir = sprawl_core::local::directory(&dir).map_err(|e| e.to_string())?;
+    let pinned = sprawl_core::local::directory(&dir).map_err(|e| e.to_string())?;
     progress(format!("Downloading Setup ({:.1} MB)...", f.size as f64 / 1048576.0));
     let bytes = fetch(url, (f.size as usize).saturating_add(1).min(512 << 20))?;
     if bytes.len() as u64 != f.size || sprawl_install::sha256_hex(&bytes) != f.sha256 {
@@ -120,15 +151,49 @@ fn fetch_setup(a: &Avail, progress: &dyn Fn(String)) -> Result<(PathBuf, std::fs
         let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&p).map_err(|e| format!("could not save Setup: {e}"))?;
         out.write_all(&bytes).and_then(|_| out.sync_all()).map_err(|e| format!("could not save Setup: {e}"))?;
     }
-    // FILE_SHARE_READ only: others may read and run it, not change it
-    let mut held = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&p).map_err(|e| format!("could not hold Setup: {e}"))?;
-    if sprawl_install::setup::is_link(&p) { return Err("Setup's file was replaced; nothing was run".into()); }
-    let sha = sprawl_install::setup::hash_file(&mut held).map_err(|e| format!("could not check Setup: {e}"))?;
-    if sha != f.sha256 || held.metadata().map(|m| m.len()).ok() != Some(f.size) {
-        return Err("Setup changed after it downloaded; nothing was run".into());
-    }
-    let _ = held.rewind();
-    Ok((p, held))
+    hold_setup(pinned, &p, &|held| {
+        let sha = sprawl_install::setup::hash_file(held).map_err(|e| format!("could not check Setup: {e}"))?;
+        if sha != f.sha256 || held.metadata().map(|m| m.len()).ok() != Some(f.size) {
+            return Err("Setup changed after it downloaded; nothing was run".into());
+        }
+        Ok(())
+    })
+}
+
+/// Review P2-1: the checked Setup stays unchangeable after it started, not only until then.
+#[test]
+fn the_checked_setup_is_held_after_it_started() {
+    let base = std::env::temp_dir().join(format!("sprawl-held-setup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let made = |name: &str| {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("Sprawl-Setup.exe");
+        std::fs::write(&p, b"checked").unwrap();
+        let held = hold_setup(sprawl_core::local::directory(&dir).unwrap(), &p, &|_| Ok(())).unwrap();
+        (dir, p, held)
+    };
+    // what a program running as the user would try just after the administrator prompt
+    let swapped = |dir: &std::path::Path, p: &std::path::Path| {
+        let aside = p.with_extension("aside");
+        let renamed = std::fs::rename(p, &aside).is_ok();
+        if renamed {
+            std::fs::write(p, b"swapped").unwrap();
+        }
+        let written = std::fs::OpenOptions::new().write(true).open(p).is_ok();
+        let moved = std::fs::rename(dir, dir.with_extension("moved")).is_ok();
+        (renamed, written, moved)
+    };
+    let (dir, p, held) = made("started");
+    let kept = held_after_start(held, true);
+    assert!(kept.is_some(), "kept for as long as Sprawl lives");
+    assert_eq!(swapped(&dir, &p), (false, false, false), "Setup can't be renamed aside, written or have its folder moved while it runs");
+    assert_eq!(std::fs::read(&p).unwrap(), b"checked", "and others can still read and run it");
+    let (dir, p, held) = made("refused");
+    assert!(held_after_start(held, false).is_none());
+    assert_eq!(swapped(&dir, &p), (true, true, true), "a Setup that never started is let go");
+    drop(kept);
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// Setup folders from earlier updates (Setup has finished with them by the next start).
@@ -147,6 +212,8 @@ fn clean_setup_downloads() {
 #[derive(Default)]
 pub(crate) struct Updater {
     rx: Option<Receiver<Msg>>,
+    /// The Setup that was started, held as checked until Sprawl has closed.
+    setup_held: Option<HeldSetup>,
     avail: Option<Avail>,
     /// The check was asked for (Help menu): say so when there's nothing new, or it failed.
     manual: bool,
@@ -400,9 +467,9 @@ impl State {
                 text(&self.root, status, &s);
                 return;
             }
-            Msg::SetupReady(path, held) => {
+            Msg::SetupReady(held) => {
                 self.update.rx = None;
-                self.run_setup(&path, held);
+                self.run_setup(held);
             }
             Msg::Found(a) if self.update.all_users => {
                 self.update.rx = None;
@@ -587,7 +654,7 @@ impl State {
             let ptx = tx.clone();
             let r = guarded(|| fetch_setup(&a, &move |s| { let _ = ptx.send(Msg::Progress(s)); }));
             let _ = tx.send(match r {
-                Ok((p, f)) => Msg::SetupReady(p, f),
+                Ok(held) => Msg::SetupReady(held),
                 Err(e) => Msg::Failed(e),
             });
         });
@@ -595,7 +662,7 @@ impl State {
 
     /// Run the checked Setup as administrator (Windows asks), then close: Setup starts the new
     /// Sprawl when it is done.
-    fn run_setup(&mut self, path: &std::path::Path, held: std::fs::File) {
+    fn run_setup(&mut self, held: HeldSetup) {
         let status = if self.update.all_users { "FootLeft" } else { "UpdateStatus" };
         if self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() {
             self.update.applying = false;
@@ -604,8 +671,9 @@ impl State {
             return;
         }
         text(&self.root, status, "Starting Setup (Windows asks for administrator rights)...");
-        let started = crate::dialogs::run_elevated(self.hwnd, path, SETUP_ARGS);
-        drop(held);
+        let started = crate::dialogs::run_elevated(self.hwnd, &held.path, SETUP_ARGS);
+        // held until this process ends: Setup reads its own file again while it runs
+        self.update.setup_held = held_after_start(held, started);
         if !started {
             self.update.applying = false;
             self.update.all_users = false;
