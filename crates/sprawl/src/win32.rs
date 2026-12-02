@@ -647,6 +647,13 @@ pub fn hide(h: HWND) {
     }
 }
 
+/// Put a hidden window back on screen. From any thread.
+pub fn show(h: HWND) {
+    unsafe {
+        ShowWindow(h, 5); // SW_SHOW
+    }
+}
+
 /// Show without taking focus and put it behind the other windows.
 pub fn show_behind(h: HWND) {
     unsafe {

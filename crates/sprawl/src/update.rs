@@ -81,6 +81,13 @@ enum Msg {
     /// A handed-over update: the elevated copy that handed it over has closed (or the wait
     /// ended), so its Update can carry on here.
     Resume,
+    /// The Setup that was started ended with this exit code, not 0.
+    SetupFailed(u32),
+}
+
+/// What Sprawl says when it comes back after a Setup that failed.
+fn setup_failed_words(code: u32) -> String {
+    format!("Setup ended with a problem (exit code {code}) and may not have updated Sprawl. This copy is still the one installed. Try the update again, or get Setup from github.com/{REPO}/releases.")
 }
 
 /// "Always run as administrator" is on but this copy may not elevate: say why at start.
@@ -132,16 +139,51 @@ fn ended_within(process: &std::os::windows::io::OwnedHandle, limit: std::time::D
     unsafe { windows::Win32::System::Threading::WaitForSingleObject(HANDLE(process.as_raw_handle()), ms) == WAIT_OBJECT_0 }
 }
 
+/// How the Setup that was started ended: whether within the limit, and its exit code where
+/// its handle allows reading one (an elevated process's handle may not).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SetupEnd {
+    ended: bool,
+    code: Option<u32>,
+}
+
+/// What the hidden, waiting Sprawl does when Setup has ended.
+#[derive(Debug, PartialEq)]
+enum AfterSetup {
+    /// Setup finished (or nothing says it didn't): the new Sprawl is up, this copy goes.
+    Exit,
+    /// Setup ended with this exit code, not 0: nothing new was started and Setup said nothing
+    /// (it runs with its message boxes off), so this copy comes back and says so.
+    ComeBack(u32),
+}
+
+fn after_setup(end: SetupEnd) -> AfterSetup {
+    match end {
+        SetupEnd { ended: true, code: Some(code) } if code != 0 => AfterSetup::ComeBack(code),
+        _ => AfterSetup::Exit,
+    }
+}
+
+/// The exit code of a process that has ended, when the handle may be asked for it.
+fn exit_code(process: &std::os::windows::io::OwnedHandle) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    let mut code = 0u32;
+    unsafe { windows::Win32::System::Threading::GetExitCodeProcess(windows::Win32::Foundation::HANDLE(process.as_raw_handle()), &mut code) }.ok()?;
+    // STILL_ACTIVE: not an exit code
+    (code != 259).then_some(code)
+}
+
 /// Keep `held` (the checked Setup and its folder's pin) until `process`, the Setup that was
 /// started from it, has ended or `limit` has passed; then let go of it and run `then` (the
-/// app: exit). On a thread of its own, so the window's thread is never the one waiting. The
-/// thread's answer is whether Setup ended in time.
-fn close_when_ended(process: std::os::windows::io::OwnedHandle, held: HeldSetup, limit: std::time::Duration, then: impl FnOnce(bool) + Send + 'static) -> std::thread::JoinHandle<bool> {
+/// app: exit, or come back when Setup failed). On a thread of its own, so the window's thread
+/// is never the one waiting. The thread's answer is how Setup ended.
+fn close_when_ended(process: std::os::windows::io::OwnedHandle, held: HeldSetup, limit: std::time::Duration, then: impl FnOnce(SetupEnd) + Send + 'static) -> std::thread::JoinHandle<SetupEnd> {
     std::thread::spawn(move || {
         let ended = ended_within(&process, limit);
+        let end = SetupEnd { ended, code: if ended { exit_code(&process) } else { None } };
         drop(held);
-        then(ended);
-        ended
+        then(end);
+        end
     })
 }
 
@@ -224,6 +266,55 @@ fn setup_stand_in() {
         Err(e) => format!("could not read itself: {e}"),
     };
     std::fs::write(report, found).unwrap();
+    // a Setup that fails: its exit code is all it leaves
+    if let Some(code) = std::env::var("SPRAWL_TEST_SETUP_EXIT").ok().and_then(|c| c.parse().ok()) {
+        std::process::exit(code);
+    }
+}
+
+/// Review round 3, R3-2 (backlog): a Setup that ends with a problem (a non-zero exit code)
+/// used to end the hidden Sprawl without a word. The real exit code of a stand-in child that
+/// fails brings the window back; one that ends well, or outlives the limit, doesn't.
+#[test]
+fn a_failed_setup_brings_the_window_back() {
+    let dir = std::env::temp_dir().join(format!("sprawl-setup-fails-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let me = std::env::current_exe().unwrap();
+    let p = dir.join("Sprawl-Setup.exe");
+    std::fs::copy(&me, &p).unwrap();
+    let mut path = std::ffi::OsString::from(me.parent().unwrap());
+    path.push(";");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let mut ends = Vec::new();
+    for code in ["5", "0"] {
+        let report = dir.with_extension(format!("report{code}.txt"));
+        let held = hold_setup(sprawl_core::local::directory(&dir).unwrap(), &p, &|_| Ok(())).unwrap();
+        let child = std::process::Command::new(&p)
+            .args(["--exact", "update::setup_stand_in", "--ignored", "--test-threads", "1"])
+            .env("SPRAWL_TEST_SETUP_REPORT", &report)
+            .env("SPRAWL_TEST_SETUP_EXIT", code)
+            .env("PATH", &path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("the held Setup starts");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let end = close_when_ended(std::os::windows::io::OwnedHandle::from(child), held, std::time::Duration::from_secs(120), move |end| {
+            let _ = tx.send(after_setup(end));
+        })
+        .join()
+        .unwrap();
+        assert!(report.exists(), "the child ran");
+        let _ = std::fs::remove_file(&report);
+        ends.push((end, rx.recv().unwrap()));
+    }
+    assert_eq!(ends[0], (SetupEnd { ended: true, code: Some(5) }, AfterSetup::ComeBack(5)), "a failed Setup: back on screen, with its code");
+    assert_eq!(ends[1], (SetupEnd { ended: true, code: Some(0) }, AfterSetup::Exit));
+    // no code to read (an elevated process may not give one), or the limit passed: as before
+    assert_eq!(after_setup(SetupEnd { ended: true, code: None }), AfterSetup::Exit);
+    assert_eq!(after_setup(SetupEnd { ended: false, code: None }), AfterSetup::Exit);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Review round 2, R2-1: the hold lasts until Setup's process has ended, not until Sprawl has
@@ -258,9 +349,9 @@ fn the_setup_is_held_until_its_process_has_ended() {
         .expect("the held Setup starts");
     let exited = std::sync::Arc::new(AtomicBool::new(false));
     let (seen, report_then) = (exited.clone(), report.clone());
-    let waiter = close_when_ended(std::os::windows::io::OwnedHandle::from(child), held, std::time::Duration::from_secs(120), move |ended| {
+    let waiter = close_when_ended(std::os::windows::io::OwnedHandle::from(child), held, std::time::Duration::from_secs(120), move |end| {
         // the app exits here: Setup has ended, and it had read its file by then
-        assert!(ended && report_then.exists(), "the exit step runs after the child has ended");
+        assert!(end.ended && report_then.exists(), "the exit step runs after the child has ended");
         seen.store(true, Ordering::SeqCst);
     });
     // Sprawl's window is hidden by now and a watcher sees no window; the swap still fails,
@@ -273,7 +364,7 @@ fn the_setup_is_held_until_its_process_has_ended() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(tries > 5, "the child was busy first, as Setup's loader is: {tries}");
-    assert!(waiter.join().unwrap(), "the child ended within the limit");
+    assert_eq!(waiter.join().unwrap(), SetupEnd { ended: true, code: Some(0) }, "the child ended within the limit, well");
     assert!(exited.load(Ordering::SeqCst));
     assert_eq!(std::fs::read_to_string(&report).unwrap(), format!("read {size} bytes of {}", p.display()), "the child read the file that was checked");
     assert_eq!(swap_tried(&dir, &p), (true, true, true), "let go once Setup has ended");
@@ -285,7 +376,7 @@ fn the_setup_is_held_until_its_process_has_ended() {
     std::fs::write(dir2.join("Sprawl-Setup.exe"), b"x").unwrap();
     let held = hold_setup(sprawl_core::local::directory(&dir2).unwrap(), &dir2.join("Sprawl-Setup.exe"), &|_| Ok(())).unwrap();
     let ended = close_when_ended(std::os::windows::io::OwnedHandle::from(slow), held, std::time::Duration::from_millis(200), |_| {}).join().unwrap();
-    assert!(!ended, "the limit, not the child");
+    assert_eq!(ended, SetupEnd { ended: false, code: None }, "the limit, not the child");
     for d in [dir.with_extension("moved"), dir2] {
         let _ = std::fs::remove_dir_all(d);
     }
@@ -598,6 +689,14 @@ impl State {
                     });
                 }
             }
+            Msg::SetupFailed(code) => {
+                self.update.rx = None;
+                self.update.applying = false;
+                self.update.all_users = false;
+                crate::win32::show(self.hwnd);
+                crate::bridge::start();
+                text(&self.root, status, &setup_failed_words(code));
+            }
             Msg::Resume => {
                 self.update.rx = None;
                 text(&self.root, "UpdateStatus", "");
@@ -783,8 +882,21 @@ impl State {
             // Setup reads its own file again while it runs: the window goes, the hold stays
             // until Setup's process has ended, and only then does this copy exit
             Some(process) => {
+                // the new copy Setup starts serves the MCP pipe: this one gives it up first,
+                // or the new one finds the name taken and runs without its bridge
+                crate::bridge::stop();
                 crate::win32::hide(self.hwnd);
-                close_when_ended(process, held, SETUP_WAIT, |_| std::process::exit(0));
+                let (tx, rx) = channel();
+                self.update.rx = Some(rx);
+                let hwnd = self.hwnd;
+                close_when_ended(process, held, SETUP_WAIT, move |end| match after_setup(end) {
+                    AfterSetup::Exit => std::process::exit(0),
+                    // back on screen first: the frame that reads the message runs once it is
+                    AfterSetup::ComeBack(code) => {
+                        let _ = tx.send(Msg::SetupFailed(code));
+                        crate::win32::show(hwnd);
+                    }
+                });
             }
             // Windows gave no handle to wait on: as before, held for as long as this copy lives
             None => {

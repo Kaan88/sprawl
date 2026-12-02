@@ -190,10 +190,51 @@ mod ffi {
 #[cfg(windows)]
 /// Serve the app's pipe. `answer` gets each request line, and whether the client process runs
 /// as administrator (false when Windows can't say).
-pub fn serve(mut answer: impl FnMut(&str, bool) -> String) -> std::io::Result<()> {
+pub fn serve(answer: impl FnMut(&str, bool) -> String) -> std::io::Result<()> {
+    APP_STOP.store(false, Ordering::SeqCst);
+    APP_SERVING.store(true, Ordering::SeqCst);
+    let served = serve_until(&name()?, &APP_STOP, answer);
+    APP_SERVING.store(false, Ordering::SeqCst);
+    served
+}
+
+/// The app's own pipe: asked to stop, and still held.
+#[cfg(windows)]
+static APP_STOP: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static APP_SERVING: AtomicBool = AtomicBool::new(false);
+
+/// Give the app's pipe up: [`serve`] returns and its name is free for another Sprawl (the new
+/// copy an update starts while this one is still waiting, hidden, for Setup to end). Waits up
+/// to two seconds for the pipe to be closed; a request being answered is finished first.
+#[cfg(windows)]
+pub fn stop_serving() {
+    if !APP_SERVING.load(Ordering::SeqCst) {
+        return;
+    }
+    APP_STOP.store(true, Ordering::SeqCst);
+    if let Ok(name) = name() {
+        wake(&name);
+    }
+    let until = Instant::now() + Duration::from_secs(2);
+    while APP_SERVING.load(Ordering::SeqCst) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Connect to `name` and hang up, so a server waiting there for a client looks at its stop
+/// flag. Nothing is sent.
+#[cfg(windows)]
+fn wake(name: &str) {
+    let _ = std::fs::OpenOptions::new().read(true).write(true).open(name);
+}
+
+/// [`serve`] on the pipe `name`, until `stop` is set and the server has been woken.
+#[cfg(windows)]
+fn serve_until(name: &str, stop: &AtomicBool, mut answer: impl FnMut(&str, bool) -> String) -> std::io::Result<()> {
     use std::os::windows::io::FromRawHandle;
     let sid = sprawl_core::identity::account_sid()?;
-    let wide: Vec<u16> = name()?.encode_utf16().chain(Some(0)).collect();
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     // A protected DACL admits only this account. No inherited Everyone/Admins grants.
     let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid})").encode_utf16().chain(Some(0)).collect();
     let mut descriptor = std::ptr::null_mut();
@@ -213,7 +254,16 @@ pub fn serve(mut answer: impl FnMut(&str, bool) -> String) -> std::io::Result<()
         Err(e) => { unsafe { ffi::CloseHandle(h); } return Err(e); }
     };
     loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         let ok = unsafe { ffi::ConnectNamedPipe(h, std::ptr::null_mut()) } != 0 || std::io::Error::last_os_error().raw_os_error() == Some(ffi::ERROR_PIPE_CONNECTED);
+        if stop.load(Ordering::SeqCst) {
+            unsafe {
+                ffi::DisconnectNamedPipe(h);
+            }
+            break;
+        }
         let client = if ok { peer(h, false) } else { None };
         if let Some(client_elevated) = client {
             // the handle stays ours: the File is never dropped
@@ -255,11 +305,37 @@ pub fn serve(mut answer: impl FnMut(&str, bool) -> String) -> std::io::Result<()
             ffi::DisconnectNamedPipe(h);
         }
     }
-    #[allow(unreachable_code)]
-    {
-        unsafe { ffi::CloseHandle(h) };
-        Ok(())
+    unsafe { ffi::CloseHandle(h) };
+    Ok(())
+}
+
+/// Review round 3, R3-1 (backlog): a Sprawl that is about to wait, hidden, for Setup gives
+/// its pipe up, so the new copy Setup starts can serve it. While the pipe is served its name
+/// can't be taken; once stopped it can, at once.
+#[cfg(all(test, windows))]
+#[test]
+fn a_stopped_server_frees_the_pipes_name() {
+    let name = format!(r"\\.\pipe\sprawl-test-stop-{}", crate::store::nonce());
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let first_instance = || unsafe { ffi::CreateNamedPipeW(wide.as_ptr(), ffi::ACCESS_DUPLEX | ffi::FIRST_INSTANCE, ffi::REJECT_REMOTE, 1, 4096, 4096, 0, std::ptr::null()) };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stop2, name2) = (stop.clone(), name.clone());
+    let server = std::thread::spawn(move || serve_until(&name2, &stop2, |_, _| String::new()));
+    let until = Instant::now() + Duration::from_secs(10);
+    // wait until it serves (a client can connect; it hangs up without asking anything)
+    while std::fs::OpenOptions::new().read(true).write(true).open(&name).is_err() {
+        assert!(Instant::now() < until && !server.is_finished(), "the server never served");
+        std::thread::sleep(Duration::from_millis(20));
     }
+    // served: a second server (the new copy's bridge) is refused the name
+    assert_eq!(first_instance(), -1, "the name is taken while the first serves it");
+    assert!(!server.is_finished());
+    stop.store(true, Ordering::SeqCst);
+    wake(&name);
+    server.join().unwrap().unwrap();
+    let h = first_instance();
+    assert_ne!(h, -1, "free for the next server as soon as the first has stopped");
+    unsafe { ffi::CloseHandle(h) };
 }
 
 /// A connection to the app's pipe.

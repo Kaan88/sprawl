@@ -64,6 +64,12 @@ fn shared() -> &'static Mutex<Shared> {
     S.get_or_init(|| Mutex::new(Shared::default()))
 }
 
+/// Give the pipe up, for another Sprawl to serve (see `sprawl_advisor::pipe::stop_serving`).
+/// [`start`] serves it again.
+pub(crate) fn stop() {
+    sprawl_advisor::pipe::stop_serving();
+}
+
 /// Serve the pipe on its own thread (a second Sprawl window just doesn't get it).
 pub(crate) fn start() {
     std::thread::spawn(|| {
