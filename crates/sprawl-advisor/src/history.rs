@@ -1070,7 +1070,9 @@ pub(crate) fn remove_entry_checked(e: &Entry, check: &dyn Fn() -> io::Result<()>
 
 /// The size every node of `cur` had in `old` (0 where it didn't exist), consistent so folders
 /// are the sum of their children. Files a folders-only snapshot doesn't list individually get
-/// a share of that folder's old `<files>` total in proportion to their size now.
+/// a share of that folder's old `<files>` total in proportion to their size now; a folders-only
+/// tree's `<files>` total gets the sum of the files the old snapshot names in that folder.
+/// Names are matched without case.
 /// For laying out the History map only: a folder's number here leaves out whatever it held then
 /// that isn't in `cur` any more. Sizes "then" for words (totals, what grew) come from [`then`].
 pub fn project(cur: &Tree, old: &Tree) -> Vec<u64> {
@@ -1107,10 +1109,26 @@ impl Then {
     }
 }
 
-/// The old node of each node of `cur` (same path and kind) in `old`, None where it had none;
-/// and the old nodes under `cur`'s root that have no node in `cur` (outermost only: a gone
-/// folder stands for everything in it; `<files>` totals are never listed). For telling a move
-/// from growth.
+/// A name as two snapshots are matched by it: Windows names differ by more than case, so
+/// `games` and `Games` are one folder (renamed in case only, or spelled differently by a scan).
+pub(crate) fn fold(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.chars().any(char::is_uppercase) {
+        std::borrow::Cow::Owned(name.to_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
+
+/// [`fold`], or the name as it is in a folder that holds two names differing in case only.
+fn name_key(name: &str, exact: bool) -> std::borrow::Cow<'_, str> {
+    if exact { std::borrow::Cow::Borrowed(name) } else { fold(name) }
+}
+
+/// The old node of each node of `cur` (same path and kind, names compared without case) in
+/// `old`, None where it had none; and the old nodes under `cur`'s root that have no node in
+/// `cur` (outermost only: a gone folder stands for everything in it). `<files>` totals are
+/// never listed, and where `cur` holds folders only no old file is: its files have no names
+/// to miss. For telling a move from growth.
 pub fn pairs(cur: &Tree, old: &Tree) -> (Vec<Option<usize>>, Vec<usize>) {
     let mut of = vec![None; cur.nodes.len()];
     let mut gone = Vec::new();
@@ -1118,21 +1136,32 @@ pub fn pairs(cur: &Tree, old: &Tree) -> (Vec<Option<usize>>, Vec<usize>) {
     if cur.nodes[ROOT].is_dir != old.nodes[start].is_dir {
         return (of, gone);
     }
+    let nameless = folders_only(cur);
     of[ROOT] = Some(start);
     let mut stack = vec![(ROOT, start)];
     while let Some((c, o)) = stack.pop() {
         if !cur.nodes[c].is_dir {
             continue;
         }
-        let here: HashMap<&str, usize> = cur.nodes[c].children.iter().map(|&k| (cur.nodes[k].name.as_str(), k)).collect();
+        // names without case, unless this folder holds two that differ in case only (a
+        // case-sensitive folder): then exactly
+        let mut here: HashMap<std::borrow::Cow<'_, str>, usize> = HashMap::with_capacity(cur.nodes[c].children.len());
+        let mut exact = false;
+        for &k in &cur.nodes[c].children {
+            exact |= here.insert(fold(&cur.nodes[k].name), k).is_some();
+        }
+        if exact {
+            here = cur.nodes[c].children.iter().map(|&k| (std::borrow::Cow::Borrowed(cur.nodes[k].name.as_str()), k)).collect();
+        }
         for &ok in &old.nodes[o].children {
             let on = &old.nodes[ok];
-            match here.get(on.name.as_str()) {
-                Some(&ck) if cur.nodes[ck].is_dir == on.is_dir => {
+            match here.get(&name_key(&on.name, exact)) {
+                // each node now is one old node's, the first that asks
+                Some(&ck) if cur.nodes[ck].is_dir == on.is_dir && of[ck].is_none() => {
                     of[ck] = Some(ok);
                     stack.push((ck, ok));
                 }
-                _ if on.name == FILES_HERE && !on.is_dir => {}
+                _ if !on.is_dir && (nameless || on.name == FILES_HERE) => {}
                 _ => gone.push(ok),
             }
         }
@@ -1168,27 +1197,47 @@ pub fn then(cur: &Tree, old: &Tree) -> Then {
         found[c] = true;
         matched_dirs.push((c, o));
         let on = &old.nodes[o];
-        let mut by_name: std::collections::HashMap<String, usize> = std::collections::HashMap::with_capacity(on.children.len());
+        let mut by_name: std::collections::HashMap<std::borrow::Cow<'_, str>, usize> = std::collections::HashMap::with_capacity(on.children.len());
         let mut files_here = None;
+        // the old folder's named files, for a tree now that holds its files as one total
+        let mut named = 0u64;
+        let mut any_named = false;
+        // names without case, unless the old folder held two that differ in case only
+        let mut exact = false;
         for &k in &on.children {
             if old.nodes[k].name == FILES_HERE && !old.nodes[k].is_dir {
                 files_here = Some(old.nodes[k].size);
             } else {
-                by_name.insert(old.nodes[k].name.clone(), k);
+                if !old.nodes[k].is_dir {
+                    named += old.nodes[k].size;
+                    any_named = true;
+                }
+                exact |= by_name.insert(fold(&old.nodes[k].name), k).is_some();
             }
+        }
+        if exact {
+            by_name = on.children.iter().filter(|&&k| old.nodes[k].is_dir || old.nodes[k].name != FILES_HERE).map(|&k| (std::borrow::Cow::Borrowed(old.nodes[k].name.as_str()), k)).collect();
         }
         let direct_now: u64 = cn.children.iter().filter(|&&k| !cur.nodes[k].is_dir).map(|&k| cur.nodes[k].size).sum();
         let mut shared = Vec::new();
         for &k in &cn.children {
             let kn = &cur.nodes[k];
-            match by_name.get(&kn.name) {
-                Some(&ok) if old.nodes[ok].is_dir == kn.is_dir => {
+            // each old node is one node's now, the first that asks
+            match by_name.remove(&name_key(&kn.name, exact)) {
+                Some(ok) if old.nodes[ok].is_dir == kn.is_dir => {
                     if kn.is_dir {
                         stack.push((k, ok));
                     } else {
                         w[k] = old.nodes[ok].size;
                         found[k] = true;
                     }
+                }
+                // the tree now holds folders only and the old snapshot names its files: the
+                // folder's files then were all of them (before, this total got 0, every folder's
+                // old size read as 0 and the whole old total as gone)
+                _ if !kn.is_dir && kn.name == FILES_HERE && files_here.is_none() => {
+                    w[k] = named;
+                    found[k] = any_named;
                 }
                 _ if !kn.is_dir => shared.push(k),
                 _ => {}
