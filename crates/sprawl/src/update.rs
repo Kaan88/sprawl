@@ -96,11 +96,11 @@ fn setup_parent() -> Option<PathBuf> {
 
 /// The checked Setup and what keeps it the file that was checked: its own handle (others may
 /// read and run it, not write, rename or delete it) and its folder's pin (the folder and those
-/// above can't be renamed). Both are held from the check until this process ends, not only
-/// until the elevated Setup starts: Setup opens its own file again by path while it runs, to
-/// read what it installs, and a file swapped in just after the administrator prompt would be
-/// installed with administrator rights. Sprawl closes itself once Setup has started, so the
-/// hold lasts until that exit; from then on it is Setup's own open of its file that keeps it.
+/// above can't be renamed). Both are held from the check until Setup's process has ended, not
+/// only until it has started: Setup opens its own file again by path while it runs, to read
+/// what it installs, and a file swapped in just after the administrator prompt would be
+/// installed with administrator rights. So Sprawl doesn't close when Setup starts: it hides
+/// its window and waits for Setup's process ([`close_when_ended`]), holding both, then exits.
 pub(crate) struct HeldSetup {
     path: PathBuf,
     _file: std::fs::File,
@@ -120,11 +120,29 @@ fn hold_setup(dir: sprawl_core::local::Directory, path: &std::path::Path, check:
     Ok(HeldSetup { path: path.to_path_buf(), _file: held, _dir: dir })
 }
 
-/// What becomes of the held Setup once Windows was asked to start it: kept (by the caller, for
-/// as long as this process lives) when it started, let go when it didn't, so a Setup that
-/// never ran can be cleaned up and downloaded again.
-fn held_after_start(held: HeldSetup, started: bool) -> Option<HeldSetup> {
-    started.then_some(held)
+/// How long Sprawl waits, hidden, for a Setup it started: longer than any install takes. Then
+/// it exits anyway, so no hidden copy stays for good behind a Setup that hangs.
+const SETUP_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Whether `process` ended within `limit`.
+fn ended_within(process: &std::os::windows::io::OwnedHandle, limit: std::time::Duration) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    let ms = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1).min(u32::MAX - 1);
+    unsafe { windows::Win32::System::Threading::WaitForSingleObject(HANDLE(process.as_raw_handle()), ms) == WAIT_OBJECT_0 }
+}
+
+/// Keep `held` (the checked Setup and its folder's pin) until `process`, the Setup that was
+/// started from it, has ended or `limit` has passed; then let go of it and run `then` (the
+/// app: exit). On a thread of its own, so the window's thread is never the one waiting. The
+/// thread's answer is whether Setup ended in time.
+fn close_when_ended(process: std::os::windows::io::OwnedHandle, held: HeldSetup, limit: std::time::Duration, then: impl FnOnce(bool) + Send + 'static) -> std::thread::JoinHandle<bool> {
+    std::thread::spawn(move || {
+        let ended = ended_within(&process, limit);
+        drop(held);
+        then(ended);
+        ended
+    })
 }
 
 /// Download Setup into a new folder of its own, check its size and SHA-256 against the signed
@@ -161,40 +179,117 @@ fn fetch_setup(a: &Avail, progress: &dyn Fn(String)) -> Result<HeldSetup, String
     })
 }
 
-/// Review P2-1: the checked Setup stays unchangeable after it started, not only until then.
+/// What a program running as the user would try once the administrator prompt is answered:
+/// (Setup's file renamed aside and another put in its place, the file opened for writing, its
+/// folder renamed).
+#[cfg(test)]
+fn swap_tried(dir: &std::path::Path, p: &std::path::Path) -> (bool, bool, bool) {
+    let aside = p.with_extension("aside");
+    let renamed = std::fs::rename(p, &aside).is_ok();
+    if renamed {
+        std::fs::write(p, b"swapped").unwrap();
+    }
+    let written = std::fs::OpenOptions::new().write(true).open(p).is_ok();
+    let moved = std::fs::rename(dir, dir.with_extension("moved")).is_ok();
+    (renamed, written, moved)
+}
+
+/// Review P2-1: the checked Setup can't be changed while it is held, and can once let go.
 #[test]
-fn the_checked_setup_is_held_after_it_started() {
-    let base = std::env::temp_dir().join(format!("sprawl-held-setup-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let made = |name: &str| {
-        let dir = base.join(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("Sprawl-Setup.exe");
-        std::fs::write(&p, b"checked").unwrap();
-        let held = hold_setup(sprawl_core::local::directory(&dir).unwrap(), &p, &|_| Ok(())).unwrap();
-        (dir, p, held)
-    };
-    // what a program running as the user would try just after the administrator prompt
-    let swapped = |dir: &std::path::Path, p: &std::path::Path| {
-        let aside = p.with_extension("aside");
-        let renamed = std::fs::rename(p, &aside).is_ok();
-        if renamed {
-            std::fs::write(p, b"swapped").unwrap();
-        }
-        let written = std::fs::OpenOptions::new().write(true).open(p).is_ok();
-        let moved = std::fs::rename(dir, dir.with_extension("moved")).is_ok();
-        (renamed, written, moved)
-    };
-    let (dir, p, held) = made("started");
-    let kept = held_after_start(held, true);
-    assert!(kept.is_some(), "kept for as long as Sprawl lives");
-    assert_eq!(swapped(&dir, &p), (false, false, false), "Setup can't be renamed aside, written or have its folder moved while it runs");
+fn the_checked_setup_cannot_be_swapped_while_held() {
+    let dir = std::env::temp_dir().join(format!("sprawl-held-setup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("Sprawl-Setup.exe");
+    std::fs::write(&p, b"checked").unwrap();
+    let held = hold_setup(sprawl_core::local::directory(&dir).unwrap(), &p, &|_| Ok(())).unwrap();
+    assert_eq!(swap_tried(&dir, &p), (false, false, false), "not renamed aside, written, or its folder moved");
     assert_eq!(std::fs::read(&p).unwrap(), b"checked", "and others can still read and run it");
-    let (dir, p, held) = made("refused");
-    assert!(held_after_start(held, false).is_none());
-    assert_eq!(swapped(&dir, &p), (true, true, true), "a Setup that never started is let go");
-    drop(kept);
-    let _ = std::fs::remove_dir_all(&base);
+    drop(held);
+    assert_eq!(swap_tried(&dir, &p), (true, true, true), "a Setup that never started is let go");
+    let _ = std::fs::remove_dir_all(dir.with_extension("moved"));
+}
+
+/// The stand-in for Setup in the test below: this test program, started from the held copy of
+/// itself. Like Inno's loader it is busy for a moment first, then opens its own file again by
+/// path and reads it; it writes what it found where the test looks.
+#[test]
+#[ignore = "run by the_setup_is_held_until_its_process_has_ended, as its child"]
+fn setup_stand_in() {
+    let Some(report) = std::env::var_os("SPRAWL_TEST_SETUP_REPORT") else { return };
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let me = std::env::current_exe().unwrap();
+    let found = match std::fs::read(&me) {
+        Ok(bytes) => format!("read {} bytes of {}", bytes.len(), me.display()),
+        Err(e) => format!("could not read itself: {e}"),
+    };
+    std::fs::write(report, found).unwrap();
+}
+
+/// Review round 2, R2-1: the hold lasts until Setup's process has ended, not until Sprawl has
+/// closed its window. A stand-in child is started (not elevated) from the held file; while it
+/// runs, and before it has opened its own file again, nothing can be swapped; the child then
+/// reads the file that was checked; only after it has ended is the hold let go and the exit
+/// step run.
+#[test]
+fn the_setup_is_held_until_its_process_has_ended() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = std::env::temp_dir().join(format!("sprawl-setup-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(dir.with_extension("moved"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let me = std::env::current_exe().unwrap();
+    let p = dir.join("Sprawl-Setup.exe");
+    let size = std::fs::copy(&me, &p).unwrap();
+    let report = dir.with_extension("report.txt");
+    let _ = std::fs::remove_file(&report);
+    let held = hold_setup(sprawl_core::local::directory(&dir).unwrap(), &p, &|_| Ok(())).unwrap();
+    // the held file can be run: the hold shares reading
+    let mut path = std::ffi::OsString::from(me.parent().unwrap());
+    path.push(";");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let child = std::process::Command::new(&p)
+        .args(["--exact", "update::setup_stand_in", "--ignored", "--test-threads", "1"])
+        .env("SPRAWL_TEST_SETUP_REPORT", &report)
+        .env("PATH", path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the held Setup starts");
+    let exited = std::sync::Arc::new(AtomicBool::new(false));
+    let (seen, report_then) = (exited.clone(), report.clone());
+    let waiter = close_when_ended(std::os::windows::io::OwnedHandle::from(child), held, std::time::Duration::from_secs(120), move |ended| {
+        // the app exits here: Setup has ended, and it had read its file by then
+        assert!(ended && report_then.exists(), "the exit step runs after the child has ended");
+        seen.store(true, Ordering::SeqCst);
+    });
+    // Sprawl's window is hidden by now and a watcher sees no window; the swap still fails,
+    // for as long as the child lives
+    let mut tries = 0;
+    while !report.exists() {
+        assert!(!exited.load(Ordering::SeqCst), "not let go before the child had read its file");
+        assert_eq!(swap_tried(&dir, &p), (false, false, false), "held while Setup runs");
+        tries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(tries > 5, "the child was busy first, as Setup's loader is: {tries}");
+    assert!(waiter.join().unwrap(), "the child ended within the limit");
+    assert!(exited.load(Ordering::SeqCst));
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), format!("read {size} bytes of {}", p.display()), "the child read the file that was checked");
+    assert_eq!(swap_tried(&dir, &p), (true, true, true), "let go once Setup has ended");
+    // a Setup that outlives the limit: the wait ends, the hold is let go, the exit step runs
+    let slow = std::process::Command::new(std::env::var_os("ComSpec").unwrap()).args(["/c", "ping -n 4 127.0.0.1 >nul"]).spawn().unwrap();
+    let dir2 = dir.with_extension("slow");
+    let _ = std::fs::remove_dir_all(&dir2);
+    std::fs::create_dir_all(&dir2).unwrap();
+    std::fs::write(dir2.join("Sprawl-Setup.exe"), b"x").unwrap();
+    let held = hold_setup(sprawl_core::local::directory(&dir2).unwrap(), &dir2.join("Sprawl-Setup.exe"), &|_| Ok(())).unwrap();
+    let ended = close_when_ended(std::os::windows::io::OwnedHandle::from(slow), held, std::time::Duration::from_millis(200), |_| {}).join().unwrap();
+    assert!(!ended, "the limit, not the child");
+    for d in [dir.with_extension("moved"), dir2] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    let _ = std::fs::remove_file(&report);
 }
 
 /// Setup folders from earlier updates (Setup has finished with them by the next start).
@@ -672,21 +767,32 @@ impl State {
             return;
         }
         text(&self.root, status, "Starting Setup (Windows asks for administrator rights)...");
-        let started = crate::dialogs::run_elevated(self.hwnd, &held.path, SETUP_ARGS);
-        // held until this process ends: Setup reads its own file again while it runs
-        self.update.setup_held = held_after_start(held, started);
-        if !started {
+        let Some(process) = crate::dialogs::run_elevated_process(self.hwnd, &held.path, SETUP_ARGS) else {
+            // a Setup that never ran is let go, so it can be cleaned up and downloaded again
+            drop(held);
             self.update.applying = false;
             self.update.all_users = false;
             text(&self.root, status, "Setup didn't start: administrator rights were not given. Nothing was changed.");
             return;
-        }
+        };
         if let Some(p) = crate::win32::window_place(self.hwnd) {
             self.settings.set("window", p);
         }
         self.persist_settings();
-        if self.window.Close().is_err() {
-            std::process::exit(0);
+        match process {
+            // Setup reads its own file again while it runs: the window goes, the hold stays
+            // until Setup's process has ended, and only then does this copy exit
+            Some(process) => {
+                crate::win32::hide(self.hwnd);
+                close_when_ended(process, held, SETUP_WAIT, |_| std::process::exit(0));
+            }
+            // Windows gave no handle to wait on: as before, held for as long as this copy lives
+            None => {
+                self.update.setup_held = Some(held);
+                if self.window.Close().is_err() {
+                    std::process::exit(0);
+                }
+            }
         }
     }
 

@@ -640,6 +640,13 @@ fn explorer() -> std::process::Command {
     std::process::Command::new(exe)
 }
 
+/// Take the window off the screen and the taskbar; the program goes on.
+pub fn hide(h: HWND) {
+    unsafe {
+        ShowWindow(h, 0); // SW_HIDE
+    }
+}
+
 /// Show without taking focus and put it behind the other windows.
 pub fn show_behind(h: HWND) {
     unsafe {
