@@ -1245,6 +1245,13 @@ fn name_key(name: &str, exact: bool) -> std::borrow::Cow<'_, str> {
 /// never listed, and where `cur` holds folders only no old file is: its files have no names
 /// to miss. For telling a move from growth.
 pub fn pairs(cur: &Tree, old: &Tree) -> (Vec<Option<usize>>, Vec<usize>) {
+    pairs_with(cur, old, &[])
+}
+
+/// [`pairs`], with folders known to be the same though their paths differ (`same`: a folder
+/// of `cur` and the folder of `old` it was, renamed or moved). What is in them is paired by
+/// name from there on, as for folders that kept their path.
+pub fn pairs_with(cur: &Tree, old: &Tree, same: &[(usize, usize)]) -> (Vec<Option<usize>>, Vec<usize>) {
     let mut of = vec![None; cur.nodes.len()];
     let mut gone = Vec::new();
     let Some(start) = find_path(old, &cur.path_of(ROOT)) else { return (of, gone) };
@@ -1254,6 +1261,10 @@ pub fn pairs(cur: &Tree, old: &Tree) -> (Vec<Option<usize>>, Vec<usize>) {
     let nameless = folders_only(cur);
     of[ROOT] = Some(start);
     let mut stack = vec![(ROOT, start)];
+    for &(c, o) in same {
+        of[c] = Some(o);
+        stack.push((c, o));
+    }
     while let Some((c, o)) = stack.pop() {
         if !cur.nodes[c].is_dir {
             continue;
@@ -1281,6 +1292,11 @@ pub fn pairs(cur: &Tree, old: &Tree) -> (Vec<Option<usize>>, Vec<usize>) {
             }
         }
     }
+    if !same.is_empty() {
+        // a folder that is here under another path isn't gone
+        let here: HashSet<usize> = same.iter().map(|&(_, o)| o).collect();
+        gone.retain(|g| !here.contains(g));
+    }
     (of, gone)
 }
 
@@ -1292,11 +1308,17 @@ pub fn folders_only(t: &Tree) -> bool {
 
 /// `cur` against `old`: the map's projection, and each matched node's real old size.
 pub fn then(cur: &Tree, old: &Tree) -> Then {
+    then_with(cur, old, &[])
+}
+
+/// [`then`], with the folders of [`pairs_with`]'s `same` held against each other too.
+pub fn then_with(cur: &Tree, old: &Tree, same: &[(usize, usize)]) -> Then {
     let mut w = vec![0u64; cur.nodes.len()];
     let mut found = vec![false; cur.nodes.len()];
     let mut matched_dirs: Vec<(usize, usize)> = Vec::new();
     let Some(start) = find_path(old, &cur.path_of(ROOT)) else { return Then { laid: w, real: HashMap::new(), found } };
     let mut stack = vec![(ROOT, start)];
+    stack.extend_from_slice(same);
     while let Some((c, o)) = stack.pop() {
         let cn = &cur.nodes[c];
         if !cn.is_dir {

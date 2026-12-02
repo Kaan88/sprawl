@@ -219,8 +219,7 @@ pub fn growth(cur: &Tree, base: &Path, facts: &Facts, free: Option<u64>, scan_ti
         g.since = Some(e.taken);
         g.change = cur.nodes[ROOT].size as i64 - then.total() as i64;
         g.gone = then.gone();
-        let pairs = history::pairs(cur, &old);
-        g.grew = growers(cur, &then, &old, &pairs, e.taken, facts);
+        g.grew = growers(cur, &old, e.taken, facts);
     }
     Some(g)
 }
@@ -262,16 +261,40 @@ pub fn growth(cur: &Tree, base: &Path, facts: &Facts, free: Option<u64>, scan_ti
 /// 7. **A folder's number** is its size now, less its real size then, less what moved into it
 ///    from outside it. A move inside a folder (a subfolder renamed) changes nothing of the
 ///    folder's number: its size then already held the source.
+/// 8. **A unit that also changed** (a library renamed, and a game installed or patched in
+///    it): a unit of 16 MB or more that is no gone folder whole (rule 3) is still the gone top
+///    it most plainly is. The two must share their name or the name of a subfolder, be within
+///    twice each other's size, and hold more than half of the bigger one's bytes in the same
+///    places with exactly the same sizes ([`MovePool::same`]: going down both by name, files
+///    of the same name and size, or a folder's own files of the same total where a scan names
+///    no files). Such a unit is that folder, renamed: the two are paired as in
+///    rule 1, what is in them is paired by name, and every rule here then holds inside it, so
+///    only what changed in it has a number. A unit under half the same is new, whole.
 ///
 /// So what is called moved never exceeds what left somewhere else, and a folder's number can
 /// fall short of its real growth only by a same-size coincidence: a folder of the same name
-/// or the same subfolders (rule 3), a folder renamed in place (rule 3, folders-only scans) or,
-/// once for a reported folder, the same amount of loose files (rule 5), within 0.5%, went
-/// from elsewhere meanwhile. Anything else new is growth, whatever was deleted meanwhile, and
-/// a folder left with less than the floor once its moves are off isn't listed (nor alerted).
-fn growers(cur: &Tree, then: &history::Then, old: &Tree, pairs: &(Vec<Option<usize>>, Vec<usize>), since: SystemTime, facts: &Facts) -> Vec<Grower> {
-    let mut pool = MovePool::new(cur, old, pairs);
-    let (moved, within) = pool.match_all();
+/// or the same subfolders (rule 3), a folder renamed in place (rule 3, folders-only scans),
+/// once for a reported folder the same amount of loose files (rule 5), within 0.5%, went from
+/// elsewhere meanwhile; or a new folder is more than half the same, place by place, as one
+/// that went (rule 8), and then only what differs is its growth. Anything else new is growth,
+/// whatever was deleted meanwhile, and a folder left with less than the floor once its moves
+/// are off isn't listed (nor alerted).
+fn growers(cur: &Tree, old: &Tree, since: SystemTime, facts: &Facts) -> Vec<Grower> {
+    // rule 8 first, to a fixed point: a renamed folder can hold another (a few rounds at most)
+    let mut same: Vec<(usize, usize)> = Vec::new();
+    let mut rounds = 0;
+    let (mut pool, mut moved, mut within) = loop {
+        let mut pool = MovePool::new(cur, old, history::pairs_with(cur, old, &same));
+        let (moved, within) = pool.match_dirs();
+        rounds += 1;
+        let more = if rounds <= ADOPT_ROUNDS { pool.adopt() } else { Vec::new() };
+        if more.is_empty() {
+            break (pool, moved, within);
+        }
+        same.extend(more);
+    };
+    pool.match_files(&mut moved, &mut within);
+    let then = history::then_with(cur, old, &same);
     // what moved in from outside the folder; what the walk follows leaves every move out
     let outside = |n: usize| moved[n] - within[n];
     let delta = |n: usize| cur.nodes[n].size as i64 - then.old(n).unwrap_or(0) as i64 - outside(n) as i64;
@@ -321,18 +344,51 @@ fn growers(cur: &Tree, then: &history::Then, old: &Tree, pairs: &(Vec<Option<usi
     grew
 }
 
+/// Rule 8 is tried for units from this size, and for this many rounds (each pairs the trees
+/// again; a round is needed per renamed folder inside a renamed folder).
+const ADOPT_MIN: u64 = 16 << 20;
+const ADOPT_ROUNDS: usize = 4;
+/// Of the gone tops that share a name with a unit, this many of the nearest in size on each
+/// side are held against it.
+const ADOPT_NEAR: usize = 8;
+
 /// Sizes that differ by at most this part (1/200) are the same thing moved, give or take an
 /// edit: a folder renamed with a file in it changed is still the folder, moved.
 fn about(a: u64, b: u64) -> bool {
     a.abs_diff(b) <= a.max(b) / 200
 }
 
-/// The entries of a size-sorted bucket whose size is about `size` (see [`about`]).
-fn window(bucket: &[(u64, usize)], size: u64) -> impl Iterator<Item = usize> + '_ {
-    let lo = size.saturating_sub(size / 199 + 1);
-    let hi = size.saturating_add(size / 199 + 1);
-    let from = bucket.partition_point(|&(s, _)| s < lo);
-    bucket[from..].iter().take_while(move |&&(s, _)| s <= hi).filter(move |&&(s, _)| about(s, size)).map(|&(_, e)| e)
+/// Gone folders of one key, sorted by size, each offered until it is found taken: `next[i]` is
+/// the first place from `i` on that is still offered (or leads to it), so a run of taken
+/// folders is stepped over once and not again by every later asker. 60,000 folders of one size
+/// replaced in place were 23 s of looking past the taken ones.
+struct Bucket {
+    items: Vec<(u64, usize)>,
+    next: Vec<usize>,
+}
+
+impl Bucket {
+    fn new(mut items: Vec<(u64, usize)>) -> Self {
+        items.sort_unstable();
+        Bucket { next: (0..=items.len()).collect(), items }
+    }
+
+    /// The first place from `i` on that is still offered (`items.len()`: none).
+    fn live(&mut self, i: usize) -> usize {
+        let mut root = i;
+        while self.next[root] != root {
+            root = self.next[root];
+        }
+        let mut at = i;
+        while self.next[at] != root {
+            at = std::mem::replace(&mut self.next[at], root);
+        }
+        root
+    }
+
+    fn drop_at(&mut self, i: usize) {
+        self.next[i] = i + 1;
+    }
 }
 
 /// A gone folder, as the pool offers it.
@@ -344,18 +400,35 @@ struct GoneDir {
     files: Option<Vec<String>>,
 }
 
+/// What rule 3 compares besides the size, as one number: the subfolders' names and, where
+/// named, the files'. Folders are kept by it, so a bucket holds only folders that can match.
+fn shape(subs: &[String], files: &Option<Vec<String>>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    subs.hash(&mut h);
+    files.hash(&mut h);
+    h.finish()
+}
+
 /// What went since the baseline, and what of the tree now it turned out to be: the rules are
-/// on [`growers`]. The gone folders are indexed once, by name and by subfolders, each bucket
-/// sorted by size, so a new folder finds its candidates without looking at every gone one.
+/// on [`growers`]. The gone folders are indexed once, by what a new folder asks for (its name,
+/// its shape, its place), each bucket sorted by size, so a new folder finds its candidates
+/// without looking at every gone one.
 struct MovePool<'a> {
     cur: &'a Tree,
     old: &'a Tree,
     /// Each node of `cur`'s old counterpart.
-    of: &'a [Option<usize>],
+    of: Vec<Option<usize>>,
     dirs: Vec<GoneDir>,
-    /// Gone folders by name in lower case, and gone tops by their subfolders: (size, entry).
-    by_name: HashMap<String, Vec<(u64, usize)>>,
-    by_subs: HashMap<Vec<String>, Vec<(u64, usize)>>,
+    buckets: Vec<Bucket>,
+    /// Gone folders by (name in lower case, shape): all of them, and the tops only.
+    by_name: HashMap<(String, u64), usize>,
+    top_by_name: HashMap<(String, u64), usize>,
+    /// Gone tops by shape, and by (the folder they were in, shape).
+    top_by_shape: HashMap<u64, usize>,
+    top_by_place: HashMap<(usize, u64), usize>,
+    /// Gone tops by name, and by each subfolder's name, sorted by size (rule 8).
+    alike: HashMap<String, Vec<(u64, usize)>>,
     /// Gone files (the files of gone folders included), by (name in lower case, size). Empty
     /// when a scan names no files.
     files: HashMap<(String, u64), Vec<usize>>,
@@ -374,6 +447,10 @@ struct MovePool<'a> {
     /// The new folders of `cur` that are a gone folder, and everything inside them.
     matched: Vec<bool>,
     inside: Vec<bool>,
+    /// The new folders, a folder before what is in it, each with whether it is a unit; and
+    /// the new files ([`MovePool::match_dirs`] lists them).
+    new_dirs: Vec<(usize, bool)>,
+    new_files: Vec<usize>,
 }
 
 /// Whose own files an amount went from.
@@ -405,7 +482,7 @@ fn file_names(t: &Tree, n: usize) -> Vec<String> {
 }
 
 impl<'a> MovePool<'a> {
-    fn new(cur: &'a Tree, old: &'a Tree, (of, gone): &'a (Vec<Option<usize>>, Vec<usize>)) -> Self {
+    fn new(cur: &'a Tree, old: &'a Tree, (of, gone): (Vec<Option<usize>>, Vec<usize>)) -> Self {
         let light = history::folders_only(cur) || history::folders_only(old);
         let tops: std::collections::HashSet<usize> = gone.iter().copied().collect();
         let mut p = MovePool {
@@ -413,8 +490,12 @@ impl<'a> MovePool<'a> {
             old,
             of,
             dirs: Vec::new(),
+            buckets: Vec::new(),
             by_name: HashMap::new(),
-            by_subs: HashMap::new(),
+            top_by_name: HashMap::new(),
+            top_by_shape: HashMap::new(),
+            top_by_place: HashMap::new(),
+            alike: HashMap::new(),
             files: HashMap::new(),
             went: Vec::new(),
             went_used: Vec::new(),
@@ -424,9 +505,15 @@ impl<'a> MovePool<'a> {
             light,
             matched: vec![false; cur.nodes.len()],
             inside: vec![false; cur.nodes.len()],
+            new_dirs: Vec::new(),
+            new_files: Vec::new(),
         };
+        let mut by_name: HashMap<(String, u64), Vec<(u64, usize)>> = HashMap::new();
+        let mut top_by_name: HashMap<(String, u64), Vec<(u64, usize)>> = HashMap::new();
+        let mut top_by_shape: HashMap<u64, Vec<(u64, usize)>> = HashMap::new();
+        let mut top_by_place: HashMap<(usize, u64), Vec<(u64, usize)>> = HashMap::new();
         // breadth first, so a folder comes before what is in it
-        let mut level: Vec<usize> = gone.clone();
+        let mut level: Vec<usize> = gone;
         while !level.is_empty() {
             let mut next = Vec::new();
             for g in level {
@@ -435,16 +522,27 @@ impl<'a> MovePool<'a> {
                     if n.size > 0 {
                         let e = p.dirs.len();
                         let subs = sub_names(old, g);
+                        let files = (!light).then(|| file_names(old, g));
+                        let shape = shape(&subs, &files);
+                        let name = n.name.to_lowercase();
                         if p.tops.contains(&g) {
-                            p.by_subs.entry(subs.clone()).or_default().push((n.size, e));
+                            top_by_name.entry((name.clone(), shape)).or_default().push((n.size, e));
+                            top_by_shape.entry(shape).or_default().push((n.size, e));
+                            if let Some(parent) = n.parent {
+                                top_by_place.entry((parent, shape)).or_default().push((n.size, e));
+                            }
+                            p.alike.entry(name.clone()).or_default().push((n.size, e));
+                            for sub in subs.iter().filter(|s| **s != name) {
+                                p.alike.entry(sub.clone()).or_default().push((n.size, e));
+                            }
                             // rule 5: a gone top's own files
                             let own = own_files(old, g);
                             if light && own > 0 {
                                 p.went.push((own, Went::Gone(g)));
                             }
                         }
-                        p.by_name.entry(n.name.to_lowercase()).or_default().push((n.size, e));
-                        p.dirs.push(GoneDir { node: g, size: n.size, subs, files: (!light).then(|| file_names(old, g)) });
+                        by_name.entry((name, shape)).or_default().push((n.size, e));
+                        p.dirs.push(GoneDir { node: g, size: n.size, subs, files });
                     }
                     next.extend_from_slice(&n.children);
                 } else if !light && n.size > 0 && n.name != FILES_HERE {
@@ -455,7 +553,7 @@ impl<'a> MovePool<'a> {
         }
         if light {
             // rule 5: what went from the own files of a folder still here, the root's left out
-            for (c, o) in of.iter().enumerate().skip(ROOT + 1).filter_map(|(c, o)| o.map(|o| (c, o))) {
+            for (c, o) in p.of.iter().enumerate().skip(ROOT + 1).filter_map(|(c, o)| o.map(|o| (c, o))) {
                 if cur.nodes[c].is_dir {
                     let (then, now) = (own_files(old, o), own_files(cur, c));
                     if then > now {
@@ -464,8 +562,17 @@ impl<'a> MovePool<'a> {
                 }
             }
         }
-        for bucket in p.by_name.values_mut().chain(p.by_subs.values_mut()) {
-            bucket.sort_unstable();
+        let mut keep = |items: Vec<(u64, usize)>| {
+            p.buckets.push(Bucket::new(items));
+            p.buckets.len() - 1
+        };
+        let by_name: HashMap<_, _> = by_name.into_iter().map(|(k, v)| (k, keep(v))).collect();
+        let top_by_name: HashMap<_, _> = top_by_name.into_iter().map(|(k, v)| (k, keep(v))).collect();
+        let top_by_shape: HashMap<_, _> = top_by_shape.into_iter().map(|(k, v)| (k, keep(v))).collect();
+        let top_by_place: HashMap<_, _> = top_by_place.into_iter().map(|(k, v)| (k, keep(v))).collect();
+        (p.by_name, p.top_by_name, p.top_by_shape, p.top_by_place) = (by_name, top_by_name, top_by_shape, top_by_place);
+        for list in p.alike.values_mut() {
+            list.sort_unstable();
         }
         p.went.sort_unstable();
         p.went_used = vec![false; p.went.len()];
@@ -473,7 +580,7 @@ impl<'a> MovePool<'a> {
     }
 
     /// Whether old node `g` may still be taken: neither it, a folder above it (up to its gone
-    /// top), nor anything under it is.
+    /// top), nor anything under it is. Once false, false for good.
     fn free(&self, g: usize) -> bool {
         if self.taken.contains(&g) || self.under.contains(&g) {
             return false;
@@ -499,9 +606,11 @@ impl<'a> MovePool<'a> {
         }
     }
 
-    /// Rules 2 to 4, over the whole tree: the bytes moved in at or under each node of `cur`,
-    /// and how much of that came from inside the node itself (rule 7).
-    fn match_all(&mut self) -> (Vec<u64>, Vec<u64>) {
+    /// Rules 2 and 3, over the whole tree: the bytes moved in at or under each node of `cur`
+    /// as whole folders, and how much of that came from inside the node itself (rule 7). Both
+    /// are per node only until [`MovePool::match_files`] has added the files and summed them
+    /// up the tree.
+    fn match_dirs(&mut self) -> (Vec<u64>, Vec<u64>) {
         let cur = self.cur;
         let mut moved = vec![0u64; cur.nodes.len()];
         let mut within = vec![0u64; cur.nodes.len()];
@@ -548,22 +657,121 @@ impl<'a> MovePool<'a> {
                 }
             }
         }
-        for f in files {
+        self.new_dirs = dirs;
+        self.new_files = files;
+        (moved, within)
+    }
+
+    /// Rule 4, and then each folder's sum: what moved in under it (children come after
+    /// parents).
+    fn match_files(&mut self, moved: &mut [u64], within: &mut [u64]) {
+        let cur = self.cur;
+        for f in std::mem::take(&mut self.new_files) {
             if self.inside[f] {
                 continue;
             }
             if let Some(from) = self.take_file(&cur.nodes[f].name, cur.nodes[f].size) {
                 moved[f] = cur.nodes[f].size;
-                self.note_within(f, from, moved[f], &mut within);
+                self.note_within(f, from, moved[f], within);
             }
         }
-        // a folder: what moved in under it (children come after parents)
         for i in (1..cur.nodes.len()).rev() {
             if let Some(p) = cur.nodes[i].parent {
                 moved[p] += moved[i];
             }
         }
-        (moved, within)
+    }
+
+    /// Rule 8, after [`MovePool::match_dirs`]: the units that are no gone folder whole but are
+    /// plainly one that also changed, each with the gone top it is.
+    fn adopt(&mut self) -> Vec<(usize, usize)> {
+        let cur = self.cur;
+        let mut out = Vec::new();
+        for i in 0..self.new_dirs.len() {
+            let (k, unit) = self.new_dirs[i];
+            let size = cur.nodes[k].size;
+            if !unit || self.matched[k] || size < ADOPT_MIN {
+                continue;
+            }
+            // the gone tops of its name, or with a subfolder of the name of one of its own:
+            // the nearest in size, within twice
+            let mut names = vec![cur.nodes[k].name.to_lowercase()];
+            let mut subs: Vec<usize> = cur.nodes[k].children.iter().copied().filter(|&c| cur.nodes[c].is_dir).collect();
+            subs.sort_by_key(|&c| std::cmp::Reverse(cur.nodes[c].size));
+            names.extend(subs.iter().take(ADOPT_NEAR).map(|&c| cur.nodes[c].name.to_lowercase()));
+            let mut near: Vec<usize> = Vec::new();
+            for name in &names {
+                let Some(list) = self.alike.get(name) else { continue };
+                let at = list.partition_point(|&(s, _)| s < size);
+                let from = at.saturating_sub(ADOPT_NEAR);
+                let to = (at + ADOPT_NEAR).min(list.len());
+                near.extend(list[from..to].iter().filter(|&&(s, _)| s <= size.saturating_mul(2) && size <= s.saturating_mul(2)).map(|&(_, e)| e));
+            }
+            near.sort_unstable();
+            near.dedup();
+            let mut best: Option<(u64, usize)> = None;
+            for e in near {
+                let g = self.dirs[e].node;
+                if !self.free(g) {
+                    continue;
+                }
+                let same = self.same(k, g);
+                // more than half of the bigger of the two
+                if same > size.max(self.dirs[e].size) / 2 && best.is_none_or(|(b, _)| same > b) {
+                    best = Some((same, g));
+                }
+            }
+            if let Some((_, g)) = best {
+                self.take(g);
+                out.push((k, g));
+            }
+        }
+        out
+    }
+
+    /// Rule 8: the bytes of new folder `k` and gone folder `g` that are the same thing in the
+    /// same place. Going down both by name, each pair of folders counts its own files: those
+    /// of the same name and exact size, or, where a scan names no files, their total when it is
+    /// the same to the byte (an untouched folder's is; two games' main folders within 0.5% of
+    /// each other are not the same folder). A subfolder with no namesake counts whole when one
+    /// of exactly its size has none either (renamed where it is).
+    fn same(&self, k: usize, g: usize) -> u64 {
+        let (cur, old) = (self.cur, self.old);
+        let mut total = 0u64;
+        let mut stack = vec![(k, g)];
+        while let Some((k, g)) = stack.pop() {
+            let then: HashMap<String, usize> = old.nodes[g].children.iter().filter(|&&o| old.nodes[o].is_dir).map(|&o| (old.nodes[o].name.to_lowercase(), o)).collect();
+            let now: Vec<(String, usize)> = cur.nodes[k].children.iter().filter(|&&c| cur.nodes[c].is_dir).map(|&c| (cur.nodes[c].name.to_lowercase(), c)).collect();
+            if self.light {
+                let (x, y) = (own_files(cur, k), own_files(old, g));
+                if x == y {
+                    total += x;
+                }
+            } else {
+                let was: HashMap<String, u64> = old.nodes[g].children.iter().filter(|&&o| !old.nodes[o].is_dir).map(|&o| (old.nodes[o].name.to_lowercase(), old.nodes[o].size)).collect();
+                total += cur.nodes[k].children.iter().filter(|&&c| !cur.nodes[c].is_dir).filter(|&&c| was.get(&cur.nodes[c].name.to_lowercase()) == Some(&cur.nodes[c].size)).map(|&c| cur.nodes[c].size).sum::<u64>();
+            }
+            // a subfolder renamed where it is: one of exactly the size of one that has no
+            // namesake now
+            let names_now: std::collections::HashSet<&str> = now.iter().map(|(n, _)| n.as_str()).collect();
+            let mut left: HashMap<u64, usize> = HashMap::new();
+            for (_, &o) in then.iter().filter(|(n, _)| !names_now.contains(n.as_str())) {
+                *left.entry(old.nodes[o].size).or_default() += 1;
+            }
+            for (n, c) in &now {
+                match then.get(n) {
+                    Some(&o) => stack.push((*c, o)),
+                    None => {
+                        let size = cur.nodes[*c].size;
+                        if let Some(spare) = left.get_mut(&size).filter(|spare| **spare > 0 && size > 0) {
+                            *spare -= 1;
+                            total += size;
+                        }
+                    }
+                }
+            }
+        }
+        total
     }
 
     /// Rule 7: `bytes` moved from old node `from` to `to`: in every folder of `cur` that held
@@ -584,6 +792,28 @@ impl<'a> MovePool<'a> {
         }
     }
 
+    /// The first folder of bucket `b` of about `size` that is free and `fits`. A folder found
+    /// taken is dropped from the bucket on the way (it stays taken), so it is passed once.
+    fn pick(&mut self, b: usize, size: u64, fits: &dyn Fn(&GoneDir) -> bool) -> Option<usize> {
+        let lo = size.saturating_sub(size / 199 + 1);
+        let hi = size.saturating_add(size / 199 + 1);
+        let start = self.buckets[b].items.partition_point(|&(s, _)| s < lo);
+        let mut i = self.buckets[b].live(start);
+        while i < self.buckets[b].items.len() {
+            let (s, e) = self.buckets[b].items[i];
+            if s > hi {
+                break;
+            }
+            if !self.free(self.dirs[e].node) {
+                self.buckets[b].drop_at(i);
+            } else if about(s, size) && fits(&self.dirs[e]) {
+                return Some(e);
+            }
+            i = self.buckets[b].live(i + 1);
+        }
+        None
+    }
+
     /// Rule 3: the gone folder that new folder `k` is, moved or renamed, and the bytes of it.
     /// `unit`: `k` is the first new folder on its path. `same_name`: the first pass, folders
     /// of the same name only.
@@ -592,19 +822,24 @@ impl<'a> MovePool<'a> {
         let size = cur.nodes[k].size;
         let subs = sub_names(cur, k);
         let files = (!self.light).then(|| file_names(cur, k));
-        let fits = |d: &GoneDir| d.subs == subs && match (&d.files, &files) { (Some(a), Some(b)) => a == b, _ => true };
+        let shape = shape(&subs, &files);
+        let fits = |d: &GoneDir| d.subs == subs && d.files == files;
         // inside a gone top, a folder of the same name only for a unit: moved as one thing into
         // a place that existed (a new game's Content\Paks is not a deleted game's, though both
         // hold pakchunk0-WindowsNoEditor.pak)
-        let named = self.by_name.get(&cur.nodes[k].name.to_lowercase());
-        let mut hit = named.and_then(|b| window(b, size).find(|&e| (unit || self.tops.contains(&self.dirs[e].node)) && fits(&self.dirs[e]) && self.free(self.dirs[e].node)));
+        let key = (cur.nodes[k].name.to_lowercase(), shape);
+        let named = if unit { self.by_name.get(&key) } else { self.top_by_name.get(&key) }.copied();
+        let mut hit = named.and_then(|b| self.pick(b, size, &fits));
         if hit.is_none() && !same_name {
             // under another name: a gone top only; and with nothing but the size to go by
             // (no subfolders, no file names), only one gone from the same parent
             let telling = files.is_some() || !subs.is_empty();
-            let was_in = cur.nodes[k].parent.and_then(|p| self.of[p]);
-            let in_place = |d: &GoneDir| was_in.is_some() && self.old.nodes[d.node].parent == was_in;
-            hit = self.by_subs.get(&subs).and_then(|b| window(b, size).find(|&e| fits(&self.dirs[e]) && (telling || in_place(&self.dirs[e])) && self.free(self.dirs[e].node)));
+            let anywhere = if telling {
+                self.top_by_shape.get(&shape).copied()
+            } else {
+                cur.nodes[k].parent.and_then(|p| self.of[p]).and_then(|was_in| self.top_by_place.get(&(was_in, shape)).copied())
+            };
+            hit = anywhere.and_then(|b| self.pick(b, size, &fits));
         }
         let d = &self.dirs[hit?];
         let (g, got) = (d.node, d.size.min(size));
@@ -675,6 +910,7 @@ impl<'a> MovePool<'a> {
         self.went[i].0.min(grew)
     }
 }
+
 
 /// What changed inside `n`: its app, how many files are new or changed, and their main types.
 fn explain(cur: &Tree, n: usize, since: SystemTime, facts: &Facts) -> Vec<String> {
@@ -1103,6 +1339,16 @@ mod tests {
             assert_eq!(grew.len(), 1, "{grew:?}");
             assert_eq!(grew[0].0, "GameC", "the rename isn't growth; the new game is");
         }
+        // review round 8: 60,000 folders of one size replaced in place. Every one is about the
+        // size of every other, so each new folder used to look past all the gone ones already
+        // taken (23 s in a release build)
+        let same_size = |prefix: &str| -> Vec<(String, u64)> { (0..60_000u64).map(|i| (format!("Store\\{prefix}{i}\\f.bin"), MB)).collect() };
+        for base_full in [true, false] {
+            let (g, cur_t, took) = grown_mem(&format!("same-size-{base_full}"), &same_size("a"), &same_size("b"), base_full, false);
+            eprintln!("growth() with 60,000 folders of one size replaced, base whole {base_full}: {took:?}");
+            assert!(took < limit, "{took:?}");
+            assert!(g.grew.is_empty(), "{:?}", names(&g, &cur_t));
+        }
     }
 
     /// Every pair of snapshot kinds: (baseline whole, tree now folders-only).
@@ -1151,6 +1397,73 @@ mod tests {
             let (g, cur, _) = grown_mem(&format!("lib-grew-{base_full}-{cur_light}"), &library("SteamLibrary"), &now, base_full, cur_light);
             assert_eq!(names(&g, &cur), [("SteamLib2".to_string(), 300)], "base full {base_full}, cur light {cur_light}");
             assert!(g.grew[0].moved > 100_000 * MB);
+        }
+    }
+
+    /// Review round 8, R2-1: a library renamed or moved that also changed by more than 0.5%
+    /// (a game installed, a game patched) is still that library: only what changed in it is
+    /// named, in every pair of snapshot kinds. Before, with a folders-only scan, `common` was
+    /// reported with the whole 100 GB.
+    #[test]
+    fn a_renamed_library_that_changed_names_only_the_change() {
+        let old = library("SteamLibrary");
+        let installed = |top: &str| {
+            let mut v = library(top);
+            v.push((format!("{top}\\steamapps\\common\\GameD\\d.pak"), 2000 * MB));
+            v
+        };
+        let patched = |top: &str| {
+            let mut v = library(top);
+            let chunk = v.iter_mut().find(|f| f.0.ends_with("GameA\\data\\chunk0.pak")).unwrap();
+            chunk.1 += 1500 * MB;
+            v
+        };
+        for (tag, now, grew) in [
+            ("install", installed("SteamLib2"), ("GameD", 2000)),
+            ("patch", patched("SteamLib2"), ("data", 1500)),
+            ("move-patch", patched("Stuff\\SteamLibrary"), ("data", 1500)),
+        ] {
+            for (base_full, cur_light) in ALL {
+                let (g, cur, _) = grown_mem(&format!("lib-{tag}-{base_full}-{cur_light}"), &old, &now, base_full, cur_light);
+                assert_eq!(names(&g, &cur), [(grew.0.to_string(), grew.1)], "{tag}, base full {base_full}, cur light {cur_light}");
+                assert_eq!(g.grew[0].moved, 0, "{tag}: nothing moved into it, the library is where it was");
+                assert_eq!(g.change >> 20, grew.1);
+            }
+        }
+    }
+
+    /// The guard on rule 8: a new library is the deleted one only when more than half of it is
+    /// the same, place by place and byte for byte. Another library in the same layout (other
+    /// games; or the same games in other sizes) is new, whole.
+    #[test]
+    fn a_different_library_is_not_the_deleted_one() {
+        let old = library("SteamLibrary");
+        let mut other: Vec<(String, u64)> = list(&[("Docs\\d.txt", 10), ("Stuff\\s.txt", 10)]);
+        for (game, chunks) in [("GameX", 30u64), ("GameY", 55)] {
+            other.extend((0..chunks).map(|k| (format!("NewLib\\steamapps\\common\\{game}\\data\\part{k}.bin"), 1000 * MB + k)));
+        }
+        // the same games, every data file 3% bigger: nothing in it is byte for byte the old one
+        let resized: Vec<(String, u64)> = library("NewLib").into_iter().map(|(p, s)| if p.ends_with(".pak") { (p, s + s / 33) } else { (p, s) }).collect();
+        for (tag, now) in [("other", other), ("resized", resized)] {
+            let total = now.iter().filter(|f| f.0.starts_with("NewLib")).map(|f| f.1).sum::<u64>() >> 20;
+            for (base_full, cur_light) in ALL {
+                let (g, cur, _) = grown_mem(&format!("lib-{tag}-{base_full}-{cur_light}"), &old, &now, base_full, cur_light);
+                let grew: i64 = g.grew.iter().map(|w| w.delta >> 20).sum();
+                assert!(grew + 200 >= total as i64, "{tag}, base full {base_full}, cur light {cur_light}: all of it is growth, {:?} of {total}", names(&g, &cur));
+                assert!(g.grew.iter().all(|w| w.moved <= 200 * MB && cur.path_of(w.node).starts_with(cur.path_of(ROOT).join("NewLib"))), "{:?}", names(&g, &cur));
+            }
+        }
+    }
+
+    /// Rule 8 holds inside what it paired: a game renamed inside the renamed library is not
+    /// growth either, and the patch in another game is all that is named.
+    #[test]
+    fn a_rename_inside_a_renamed_library_that_changed() {
+        let mut now: Vec<(String, u64)> = library("SteamLib2").into_iter().map(|(p, s)| (p.replace("\\GameC\\", "\\GameC Remastered\\"), s)).collect();
+        now.push(("SteamLib2\\steamapps\\common\\GameA\\data\\patch.pak".into(), 1500 * MB));
+        for (base_full, cur_light) in ALL {
+            let (g, cur, _) = grown_mem(&format!("lib-inner-{base_full}-{cur_light}"), &library("SteamLibrary"), &now, base_full, cur_light);
+            assert_eq!(names(&g, &cur), [("data".to_string(), 1500)], "base full {base_full}, cur light {cur_light}");
         }
     }
 
