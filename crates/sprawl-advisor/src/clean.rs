@@ -228,6 +228,13 @@ pub struct Spare {
     /// changed after the scan is gone through, item by item, only when the scan knew it there
     /// by its id; otherwise it is held whole until it is scanned again. None: nothing is known.
     pub seen: Option<Seen>,
+    /// A Delete the user picked by hand from the scan and confirmed past a warning: the items
+    /// the warning named (see [`warned_set`]). Such an item, or anything inside one,
+    /// that is on the never-list only by its name ([`crate::safety::found_by_name`]: a vault, a
+    /// disk image, a test browser profile's files) and isn't in AppData goes too. None for
+    /// everything else (clean-ups, the Advisor, Overwrite, Search's other drives), which leaves
+    /// them alone; so is anything the warning didn't name (it appeared after the scan).
+    pub warned: Option<std::sync::Arc<Vec<PathBuf>>>,
 }
 
 /// What the scan saw at a path: which file was there (its id on the volume, see
@@ -285,11 +292,21 @@ pub fn seen_in(tree: std::sync::Arc<sprawl_core::Tree>) -> Seen {
 
 impl std::fmt::Debug for Spare {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Spare").field("since", &self.since).field("keep", &self.keep).field("seen", &self.seen.is_some()).finish()
+        f.debug_struct("Spare").field("since", &self.since).field("keep", &self.keep).field("seen", &self.seen.is_some()).field("warned", &self.warned).finish()
     }
 }
 
 impl Spare {
+    /// `p` is on the never-list by the end of its path and must stay (see [`Spare::warned`]).
+    fn protects(&self, p: &Path) -> bool {
+        never().path_hit(p).is_some_and(|e| !(crate::safety::found_by_name(e) && self.was_warned(p) && !never().in_app_data(&p.to_string_lossy())))
+    }
+
+    /// `p`, or a folder above it, is one of the items the Delete's warning named.
+    pub fn was_warned(&self, p: &Path) -> bool {
+        self.warned.as_ref().is_some_and(|w| w.iter().any(|w| within_ascii(p, w)))
+    }
+
     /// `p` is one of the kept paths, or inside one.
     pub fn keeps(&self, p: &Path) -> bool {
         self.kept_path(p).is_some()
@@ -336,6 +353,18 @@ impl Spare {
         // knew it): it stays, with all inside it.
         !known && self.seen.is_some() && p.parent().is_none_or(|d| win::open_attrs(d).map_or(true, |(_, i)| i.newest > ft))
     }
+}
+
+/// [`Spare::warned`] from the paths a Delete's warning named.
+pub fn warned_set(paths: impl IntoIterator<Item = PathBuf>) -> std::sync::Arc<Vec<PathBuf>> {
+    std::sync::Arc::new(paths.into_iter().collect())
+}
+
+/// `p` is `w` or inside it, name by name, ignoring case in ASCII letters only (as NTFS would
+/// for them): no other letters are folded, so a look-alike name never matches.
+fn within_ascii(p: &Path, w: &Path) -> bool {
+    let mut pc = p.components();
+    w.components().all(|c| pc.next().is_some_and(|d| d.as_os_str().to_string_lossy().eq_ignore_ascii_case(&c.as_os_str().to_string_lossy())))
 }
 
 fn lower(p: &Path) -> PathBuf {
@@ -1307,7 +1336,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             continue;
         }
         let name = k.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if never().path_hit(&k).is_some() {
+        if spare.protects(&k) {
             o.kept_protected += 1;
             continue;
         }
@@ -1404,7 +1433,7 @@ fn whole(p: &Path, spare: &Spare, stop: &AtomicBool) -> Option<(u64, u64)> {
     let readable = |p: &Path| list(p).ok().filter(|l| l.1 == 0).map(|l| l.0);
     let mut stack = readable(p)?;
     while let Some(k) = stack.pop() {
-        if stop.load(Ordering::Relaxed) || odd_name(&k) || never().path_hit(&k).is_some() || spare.keeps(&k) {
+        if stop.load(Ordering::Relaxed) || odd_name(&k) || spare.protects(&k) || spare.keeps(&k) {
             return None;
         }
         let (_h, info) = win::open_attrs(&k).ok()?;
@@ -3360,7 +3389,7 @@ mod tests {
             let scan = SystemTime::now();
             let seen = seen_now(&base);
             std::thread::sleep(Duration::from_millis(50));
-            Spare { since: Some(scan), keep: Vec::new(), seen }
+            Spare { since: Some(scan), keep: Vec::new(), seen, warned: None }
         };
         // 1. a whole old folder moved into the cache keeps its old times, as do the files in
         // it: it stays, and what the scan saw in the cache goes
@@ -3430,7 +3459,7 @@ mod tests {
         std::fs::create_dir_all(cache.join("new_dir")).unwrap();
         std::fs::write(cache.join("new_dir").join("x.bin"), vec![0u8; 7]).unwrap();
         std::fs::write(cache.join("new.dmp"), vec![0u8; 7]).unwrap();
-        let spare = Spare { since: Some(scan), keep: vec![], seen: seen.clone() };
+        let spare = Spare { since: Some(scan), keep: vec![], seen: seen.clone(), warned: None };
         let stop = AtomicBool::new(false);
 
         // Match counts only the new files it would have removed
@@ -3573,6 +3602,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A leftover test browser profile in a build folder (not in AppData: under the repository's
+    /// own target folder): what is on the never-list only by its name (cookies, a disk image)
+    /// stays unless the Spare names it as warned about (a Delete picked by hand), both one by one
+    /// and as one move to the bin. What the warning didn't name stays.
+    #[test]
+    fn named_items_go_only_when_warned() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let base = repo.join("target").join(format!("sprawl-named-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prof = base.join("target").join("work-mux").join("resume-mse-chrome");
+        if never().in_app_data(&prof.to_string_lossy()) {
+            eprintln!("skipped: the checkout is inside AppData, and this test needs a folder outside it");
+            return;
+        }
+        let make = || {
+            std::fs::create_dir_all(prof.join("Default").join("Network")).unwrap();
+            std::fs::write(prof.join("Default").join("Login Data"), vec![0u8; 10]).unwrap();
+            std::fs::write(prof.join("Default").join("Network").join("Cookies"), vec![0u8; 20]).unwrap();
+            std::fs::write(prof.join("disk.vhdx"), vec![0u8; 30]).unwrap();
+            std::fs::write(prof.join("a.txt"), vec![0u8; 40]).unwrap();
+        };
+        make();
+        // as every clean-up, the Advisor, Overwrite and Search's other drives: the named items stay
+        let o = run(&prof, &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        assert_eq!(o.kept_protected, 3, "{:?}", o.problems);
+        assert!(prof.join("Default").join("Network").join("Cookies").exists() && prof.join("disk.vhdx").exists());
+        assert!(prof.join("Default").join("Login Data").exists(), "a profile's Login Data, by its folder's name");
+        assert!(!prof.join("a.txt").exists());
+        // warned about one of them only (in another case): the other stays
+        make();
+        let only_disk = Spare { warned: Some(warned_set([PathBuf::from(prof.join("DISK.vhdx").to_string_lossy().to_string())])), ..Default::default() };
+        let o = run(&prof, &Action::Remove, &only_disk, &AtomicBool::new(false), &mut |_| {});
+        assert_eq!(o.kept_protected, 2, "{:?}", o.problems);
+        assert!(!prof.join("disk.vhdx").exists() && prof.join("Default").join("Network").join("Cookies").exists());
+        // a look-alike name (a Kelvin sign for the K) is not the warned item
+        assert!(within_ascii(Path::new(r"C:\X\K.VHDX"), Path::new(r"c:\x\k.vhdx")));
+        assert!(!within_ascii(Path::new(r"c:\x\k.vhdx"), Path::new("c:\\x\\\u{212A}.vhdx")));
+        assert!(within_ascii(Path::new(r"c:\x\a\b"), Path::new(r"C:\X\A")) && !within_ascii(Path::new(r"c:\x\ab"), Path::new(r"c:\x\a")));
+        // warned about the whole folder: all of it goes
+        make();
+        let warned = Spare { warned: Some(warned_set([prof.clone()])), ..Default::default() };
+        let o = run(&prof, &Action::Remove, &warned, &AtomicBool::new(false), &mut |_| {});
+        assert_eq!(o.kept_protected, 0, "{:?}", o.problems);
+        assert!(!prof.exists(), "{:?}", o.problems);
+        // and to the Recycle Bin as one move: `whole` doesn't hold it back
+        make();
+        assert!(whole(&prof, &Spare::default(), &AtomicBool::new(false)).is_none());
+        assert_eq!(whole(&prof, &warned, &AtomicBool::new(false)), Some((100, 4)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// In AppData (here the real temp folder, which is in it) an app may be using what is
+    /// protected by name: kept even when the warned set names it.
+    #[test]
+    fn named_items_in_app_data_stay_even_when_warned() {
+        let base = std::env::temp_dir().join(format!("sprawl-named-appdata-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        if !never().in_app_data(&base.to_string_lossy()) {
+            eprintln!("skipped: %TEMP% is not inside AppData here, and this test needs a folder in it");
+            return;
+        }
+        std::fs::create_dir_all(base.join("Default").join("Network")).unwrap();
+        std::fs::write(base.join("Default").join("Network").join("Cookies"), b"x").unwrap();
+        std::fs::write(base.join("a.txt"), b"x").unwrap();
+        let warned = Spare { warned: Some(warned_set([base.clone()])), ..Default::default() };
+        assert!(whole(&base, &warned, &AtomicBool::new(false)).is_none());
+        let o = run(&base, &Action::Remove, &warned, &AtomicBool::new(false), &mut |_| {});
+        assert_eq!(o.kept_protected, 1, "{:?}", o.problems);
+        assert!(base.join("Default").join("Network").join("Cookies").exists() && !base.join("a.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// The report's case: a temp folder with a mail store and a link inside. The finding is
     /// kept, the mail store carved out of it; the run leaves it and removes the link as a link.
     #[test]
@@ -3647,7 +3748,7 @@ mod tests {
         assert_eq!(preview(&base, &Action::Clear { days: 0 }, &none, 0).unwrap().bytes, 600);
         // made or changed after the scan began: stays
         let scan = std::sync::Arc::new(sprawl_core::walk::inventory(&base, &sprawl_core::Progress::new()).unwrap());
-        let spare = Spare { since: Some(SystemTime::now()), keep: Vec::new(), seen: Some(seen_in(scan)) };
+        let spare = Spare { since: Some(SystemTime::now()), keep: Vec::new(), seen: Some(seen_in(scan)), warned: None };
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(base.join("new.log"), vec![0u8; 50]).unwrap();
         assert_eq!(preview(&base, &m, &spare, 0).unwrap().bytes, 500, "the new log stays");
@@ -3700,13 +3801,13 @@ mod tests {
         let m = Action::Match { pattern: "*.log".into() };
         let since = Some(SystemTime::now());
         std::thread::sleep(Duration::from_millis(20));
-        let spare = Spare { since, keep: Vec::new(), seen: Some(seen) };
+        let spare = Spare { since, keep: Vec::new(), seen: Some(seen), warned: None };
         assert_eq!(preview(&base.join("two"), &m, &spare, 0).unwrap().bytes, 100, "the same volume: it goes");
         // the scan was of another volume (a drive letter given to another disk since): held,
         // though nothing changed since
         let mut other = scan;
         for v in &mut other.volumes { v.1 ^= 1; }
-        let spare = Spare { since, keep: Vec::new(), seen: Some(seen_in(std::sync::Arc::new(other))) };
+        let spare = Spare { since, keep: Vec::new(), seen: Some(seen_in(std::sync::Arc::new(other))), warned: None };
         assert_eq!(preview(&base.join("two"), &m, &spare, 0).unwrap().bytes, 0, "another volume: held");
         drop(owned);
     }
@@ -3772,7 +3873,7 @@ mod tests {
         // an existing file moved in after the scan keeps its birth and write times; only its
         // change time is new (Astra's case)
         std::fs::rename(base.join("mine.doc"), cache.join("mine.doc")).unwrap();
-        let spare = Spare { since: Some(scan), keep: Vec::new(), seen: seen.clone() };
+        let spare = Spare { since: Some(scan), keep: Vec::new(), seen: seen.clone(), warned: None };
         let stop = AtomicBool::new(false);
         let mut bin = test_bin(&base, 1 << 30);
         let o = run_with(&cache, &Action::Remove, &spare, Some(&mut bin), &stop, &mut |_| {});
@@ -4128,7 +4229,7 @@ mod tests {
         let seen = seen_now(&base);
         std::thread::sleep(Duration::from_millis(50));
         std::fs::write(mine.join("old").join("new.txt"), vec![0u8; 5]).unwrap();
-        let spare = Spare { since: Some(scan), keep: vec![mine.join("keep")], seen: seen.clone() };
+        let spare = Spare { since: Some(scan), keep: vec![mine.join("keep")], seen: seen.clone(), warned: None };
         let mut bin = test_bin(&base, 1 << 30);
         let o = run_with(&mine, &Action::Remove, &spare, Some(&mut bin), &stop, &mut |_| {});
         assert!(o.problems.is_empty(), "{:?}", o.problems);

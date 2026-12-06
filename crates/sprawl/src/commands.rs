@@ -829,8 +829,16 @@ impl State {
         None
     }
 
-    /// Why the selected item may not be deleted from here, if it may not.
+    /// Why the selected item may not be deleted from here, if it may not: everything on the
+    /// never-list refused (Overwrite goes by this).
     pub(crate) fn delete_refusal(&self, n: usize, path: &std::path::Path) -> Option<String> {
+        self.delete_refusal_with(n, path, false)
+    }
+
+    /// [`State::delete_refusal`]; with `named_ok` (a Delete the user picked by hand from the scan)
+    /// what is on the never-list only by its name, outside AppData, is not refused: the question
+    /// warns about it instead ([`named_warning`]).
+    pub(crate) fn delete_refusal_with(&self, n: usize, path: &std::path::Path, named_ok: bool) -> Option<String> {
         if let Some(why) = self.delete_busy_refusal() {
             return Some(why);
         }
@@ -844,12 +852,14 @@ impl State {
         if self.full_tree.is_some() && t.nodes[n].is_dir {
             return Some("A filter is on, so this folder holds more than you can see. Clear the filter to delete a whole folder.".into());
         }
-        if let Some(why) = path_refusal(path) {
+        if let Some(why) = path_refusal_with(path, named_ok) {
             return Some(why);
         }
         let never = sprawl_advisor::safety::Never::default_list();
-        if let Some((at, p)) = never.hit_inside(t, n) {
-            return Some(format!("This folder holds\n{at}\n\nwhich is protected ({p}). Delete the things around it one by one instead."));
+        let inside = never.hits_inside(t, n).into_iter().map(|(k, p)| (t.path_of(k).display().to_string(), p));
+        if let Some((at, p)) = inside.into_iter().find(|(at, _)| !named_ok || never.in_app_data(at)) {
+            let app = if named_ok { ", and in AppData, where an app may be using it" } else { "" };
+            return Some(format!("This folder holds\n{at}\n\nwhich is protected ({p}{app}). Delete the things around it one by one instead."));
         }
         match std::fs::symlink_metadata(path) {
             Ok(m) if m.is_dir() == t.nodes[n].is_dir => None,
@@ -928,8 +938,8 @@ impl State {
             let nodes = self.scan_targets_top();
             match nodes.as_slice() {
                 [] => self.say_pick(none),
-                [n] => self.delete_single(*n, permanent),
-                _ => self.delete_nodes(nodes, permanent),
+                [n] => self.delete_single(*n, permanent, Picked::ByHand),
+                _ => self.delete_nodes(nodes, permanent, Picked::ByHand),
             }
             return;
         }
@@ -942,7 +952,7 @@ impl State {
             }
             return;
         };
-        self.delete_single(n, permanent);
+        self.delete_single(n, permanent, Picked::ByHand);
     }
 
     /// A "pick first" note: in Search its own line, in File View a dialog (it has no such line).
@@ -954,13 +964,16 @@ impl State {
         }
     }
 
-    /// Delete one node of the scan: checked, then one confirm naming its path.
-    pub(crate) fn delete_single(&mut self, n: usize, permanent: bool) {
+    /// Delete one node of the scan: checked, then one confirm naming its path. [`Picked`] says
+    /// whether what is protected only by its name is warned about or refused.
+    pub(crate) fn delete_single(&mut self, n: usize, permanent: bool, picked: Picked) {
+        let by_hand = picked == Picked::ByHand;
         let Some(path) = self.tree.as_ref().filter(|t| n < t.nodes.len()).map(|t| t.path_of(n)) else { return };
-        if let Some(why) = self.delete_refusal(n, &path) {
+        if let Some(why) = self.delete_refusal_with(n, &path, by_hand) {
             self.tell("Not deleted", &why);
             return;
         }
+        let (warning, warned) = if by_hand { named_warning(self.tree.as_ref().unwrap(), &[n], &sprawl_advisor::safety::Never::default_list()) } else { (String::new(), None) };
         let node = &self.tree.as_ref().unwrap().nodes[n];
         let what = match (node.is_dir, permanent) {
             (true, true) => format!("Delete this folder permanently? It can't be brought back.\n\n{} files in {} folders, {}", node.files, node.folders, self.size(node.size)),
@@ -970,8 +983,10 @@ impl State {
         };
         let (title, yes) = if permanent { ("Delete permanently?", "Delete for good") } else { ("Move to the Recycle Bin?", "Move to the Recycle Bin") };
         let gen = self.tree_gen;
-        let text = format!("{what}\n\n{}\n\nNew, kept and protected items are left alone; every file is checked just before it changes.", path.display());
-        self.ask(title, &text, yes, permanent, move |s| s.delete_one(n, path, permanent, gen));
+        let left = if warned.is_some() { "New and kept items are left alone" } else { "New, kept and protected items are left alone" };
+        let text = format!("{warning}{what}\n\n{}\n\n{left}; every file is checked just before it changes.", path.display());
+        let danger = permanent || warned.is_some();
+        self.ask(title, &text, yes, danger, move |s| s.delete_one(n, path, permanent, gen, picked, warned));
     }
 
     /// The window's place and size, for next time.
@@ -1068,32 +1083,35 @@ impl State {
     }
 
     /// "Yes" to deleting `n`: checked again, then deleted.
-    fn delete_one(&mut self, n: usize, path: std::path::PathBuf, permanent: bool, gen: u64) {
+    fn delete_one(&mut self, n: usize, path: std::path::PathBuf, permanent: bool, gen: u64, picked: Picked, warned: Warned) {
+        let by_hand = picked == Picked::ByHand;
         if !self.still_same(gen, n, &path) {
             self.tell("Not deleted", &format!("The scan changed while the question was open, so nothing was deleted.\n\n{}", path.display()));
             return;
         }
-        if let Some(why) = self.delete_refusal(n, &path) {
+        if let Some(why) = self.delete_refusal_with(n, &path, by_hand) {
             self.tell("Not deleted", &why);
             return;
         }
-        self.manual_delete_paths(vec![path], permanent);
+        self.manual_delete_paths(vec![path], permanent, warned);
     }
 
     /// Delete with several rows picked: every one is checked first, then one confirm for all.
     fn delete_many(&mut self, permanent: bool) {
         let nodes = self.picked_nodes();
-        self.delete_nodes(nodes, permanent);
+        self.delete_nodes(nodes, permanent, Picked::ByHand);
     }
 
-    fn delete_nodes(&mut self, nodes: Vec<usize>, permanent: bool) {
+    /// Several nodes of the scan; [`Picked`] as in [`State::delete_single`].
+    fn delete_nodes(&mut self, nodes: Vec<usize>, permanent: bool, picked_by: Picked) {
+        let by_hand = picked_by == Picked::ByHand;
         let Some(t) = self.tree.clone() else { return };
         if nodes.is_empty() {
             return;
         }
         for &n in &nodes {
             let path = t.path_of(n);
-            if let Some(why) = self.delete_refusal(n, &path) {
+            if let Some(why) = self.delete_refusal_with(n, &path, by_hand) {
                 self.tell("Not deleted", &format!("{why}\n\n{}\n\nNothing was deleted.", path.display()));
                 return;
             }
@@ -1109,30 +1127,33 @@ impl State {
         let (title, yes) = if permanent { ("Delete permanently?", "Delete for good") } else { ("Move to the Recycle Bin?", "Move to the Recycle Bin") };
         let gen = self.tree_gen;
         let picked: Vec<(usize, std::path::PathBuf)> = nodes.iter().map(|&n| (n, t.path_of(n))).collect();
-        let text = format!("{what}\n\n{list}{more}");
-        self.ask(title, &text, yes, permanent, move |s| s.delete_many_now(picked, permanent, gen));
+        let (warning, warned) = if by_hand { named_warning(&t, &nodes, &sprawl_advisor::safety::Never::default_list()) } else { (String::new(), None) };
+        let text = format!("{warning}{what}\n\n{list}{more}");
+        let danger = permanent || warned.is_some();
+        self.ask(title, &text, yes, danger, move |s| s.delete_many_now(picked, permanent, gen, picked_by, warned));
     }
 
     /// "Yes" to deleting several: every one checked again (the same scan, each still where it
     /// was, each still allowed) before any goes, then deleted.
-    fn delete_many_now(&mut self, picked: Vec<(usize, std::path::PathBuf)>, permanent: bool, gen: u64) {
+    fn delete_many_now(&mut self, picked: Vec<(usize, std::path::PathBuf)>, permanent: bool, gen: u64, picked_by: Picked, warned: Warned) {
+        let by_hand = picked_by == Picked::ByHand;
         for (n, path) in &picked {
             if !self.still_same(gen, *n, path) {
                 self.tell("Not deleted", "The scan changed while the question was open, so nothing was deleted.");
                 return;
             }
-            if let Some(why) = self.delete_refusal(*n, path) {
+            if let Some(why) = self.delete_refusal_with(*n, path, by_hand) {
                 self.tell("Not deleted", &format!("{why}\n\n{}\n\nNothing was deleted.", path.display()));
                 return;
             }
         }
-        self.manual_delete_paths(picked.into_iter().map(|(_, p)| p).collect(), permanent);
+        self.manual_delete_paths(picked.into_iter().map(|(_, p)| p).collect(), permanent, warned);
     }
 
     /// Tree deletion uses the same handle-based walker as clean-up. It never asks the shell
     /// to recursively remove a stale pathname, and it always rescans partial outcomes. It runs
     /// on its own thread (1.0 ran it on the window's, which froze on a big folder).
-    fn manual_delete_paths(&mut self, paths: Vec<PathBuf>, permanent: bool) {
+    fn manual_delete_paths(&mut self, paths: Vec<PathBuf>, permanent: bool, warned: Warned) {
         // what the scan says they hold, for the card's bar
         let total: u64 = self.active_tree().map_or(0, |t| paths.iter().filter_map(|p| sprawl_advisor::find_path(&t, p)).map(|n| t.nodes[n].size).sum());
         let basis = DeleteBasis {
@@ -1141,6 +1162,7 @@ impl State {
             total,
             precheck: None,
             more: false,
+            warned,
         };
         self.manual_delete_with(paths, permanent, basis);
     }
@@ -1156,7 +1178,7 @@ impl State {
         // skipped by then (a folder skipped in Settings meanwhile is never deleted)
         let confirmed = self.advisor.memory.kept_paths();
         let skipped_at_confirmation = sprawl_advisor::exclusions::configured();
-        let DeleteBasis { since, seen, total, precheck, more } = basis;
+        let DeleteBasis { since, seen, total, precheck, more, warned } = basis;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.advisor.delete_stop = Some(stop.clone());
         let at = std::time::Instant::now();
@@ -1200,7 +1222,7 @@ impl State {
                     notes.push(format!("{}: not deleted, {why}", path.display()));
                     continue;
                 }
-                let spare = Spare { since: Some(since), keep, seen: seen.clone() };
+                let spare = Spare { since: Some(since), keep, seen: seen.clone(), warned: warned.clone() };
                 let mut bin = (!permanent).then(|| sprawl_advisor::recycle::bin_for(&path));
                 let outcome = clean::run_with(&path, &Action::Remove, &spare, bin.as_mut(), &stop, &mut |n| {
                     if last.elapsed().as_millis() >= 200 {
@@ -1335,7 +1357,24 @@ pub(crate) struct DeleteBasis {
     /// Rows from other drives or saved scans: the paths are reported with `DelMsg::Touched`
     /// instead of being read back into the scan on screen.
     pub more: bool,
+    /// A Delete picked by hand from the scan, confirmed past a warning: the items the warning
+    /// named go too ([`sprawl_advisor::clean::Spare::warned`]). None for the Advisor and for
+    /// Search's rows from other drives and saved scans.
+    pub warned: Warned,
 }
+
+/// How a Delete of the scan's nodes came about.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Picked {
+    /// The user picked it by hand in Tree, File View or Search (the scan's own rows): what is
+    /// protected only by its name, outside AppData, is warned about rather than refused.
+    ByHand,
+    /// Anything else (the Advisor's suggestion): everything on the never-list is refused.
+    Strict,
+}
+
+/// See [`DeleteBasis::warned`].
+pub(crate) type Warned = Option<std::sync::Arc<Vec<PathBuf>>>;
 
 /// What a Delete from the tree does, for the card's words.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1381,6 +1420,13 @@ pub(crate) fn spared_path_note(path: &std::path::Path, kept: &[PathBuf]) -> Stri
 /// it). The one list every Delete goes by: the scan's rows, and the Search tab's other-drive
 /// rows at the question and again in the worker just before each item.
 pub(crate) fn path_refusal(path: &std::path::Path) -> Option<String> {
+    path_refusal_with(path, false)
+}
+
+/// [`path_refusal`]; with `named_ok` (a Delete picked by hand from the scan, which warns instead)
+/// an entry that only names an item found anywhere ([`sprawl_advisor::safety::found_by_name`])
+/// doesn't refuse, unless the path is in AppData ([`sprawl_advisor::safety::Never::place_hit`]).
+pub(crate) fn path_refusal_with(path: &std::path::Path, named_ok: bool) -> Option<String> {
     if sprawl_advisor::exclusions::intersects(path, &sprawl_advisor::exclusions::configured()) {
         return Some("This path contains or is inside a folder excluded in Settings > Scanning.".into());
     }
@@ -1393,11 +1439,34 @@ pub(crate) fn path_refusal(path: &std::path::Path) -> Option<String> {
     if !never.complete() {
         return Some("Sprawl couldn't work out where Windows keeps its own folders, so it won't delete anything.".into());
     }
-    if let Some(p) = never.hit(&s) {
+    if let Some(p) = if named_ok { never.place_hit(&s) } else { never.hit(&s) } {
         return Some(format!("{s}\n\nis protected (it matches {p}). Deleting it could break Windows, an app or your profile."));
     }
     None
 }
+/// The warning put at the top of a hand-picked Delete's question when what goes is, or holds,
+/// items on the never-list only by their name: up to five (path and entry), then how many more;
+/// and every such item, for the worker ([`DeleteBasis::warned`]). Empty and None when there are
+/// none.
+pub(crate) fn named_warning(t: &sprawl_core::Tree, nodes: &[usize], never: &sprawl_advisor::safety::Never) -> (String, Warned) {
+    let mut hits: Vec<(String, String)> = Vec::new();
+    for &n in nodes {
+        let path = t.path_of(n).display().to_string();
+        if let Some(p) = never.all_hits(&path).into_iter().find(|h| sprawl_advisor::safety::found_by_name(h)) {
+            hits.push((path, p.to_string()));
+        }
+        hits.extend(never.hits_inside(t, n).into_iter().map(|(k, p)| (t.path_of(k).display().to_string(), p.to_string())));
+    }
+    if hits.is_empty() {
+        return (String::new(), None);
+    }
+    hits.sort();
+    let warned = sprawl_advisor::clean::warned_set(hits.iter().map(|(at, _)| PathBuf::from(at)));
+    let list: String = hits.iter().take(5).map(|(at, p)| format!("{at}  ({p})\n")).collect();
+    let more = if hits.len() > 5 { format!("...and {} more\n", hits.len() - 5) } else { String::new() };
+    (format!("Careful: this looks like saved passwords, cookies, site storage, chat data, a password vault, mail, a wallet or a disk image:\n{list}{more}\nGo ahead only if you don't need it (a test or leftover browser profile, say). Sprawl would normally leave these alone.\n\n"), Some(warned))
+}
+
 /// Take node `n` out of the tree after it was deleted: its totals come off every parent and the
 /// whole branch is emptied so file-type totals forget it.
 fn detach(t: &mut sprawl_core::Tree, n: usize, mut alloc: Option<&mut Vec<u64>>) {
@@ -1651,6 +1720,117 @@ pub(crate) fn tree_targets(marked: &std::collections::BTreeSet<usize>, selected:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hand-picked Delete on a leftover test browser profile outside AppData (here in the
+    /// repository's target folder): warned about (up to five items, then how many more), not
+    /// refused. Overwrite and Search's Delete still refuse; a place on the never-list, and what
+    /// is protected by name in AppData, is refused by every Delete.
+    #[test]
+    fn a_test_profile_is_warned_about_not_refused() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let base = repo.join("target").join(format!("sprawl-delete-warn-{}", std::process::id()));
+        let never = sprawl_advisor::safety::Never::default_list();
+        if never.in_app_data(&base.to_string_lossy()) {
+            eprintln!("skipped: the checkout is inside AppData, and this test needs a folder outside it");
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        let prof = base.join("target").join("work-mux").join("resume-mse-chrome");
+        std::fs::create_dir_all(prof.join("Default").join("Network")).unwrap();
+        std::fs::write(prof.join("Default").join("Login Data"), b"x").unwrap();
+        std::fs::write(prof.join("Default").join("Network").join("Cookies"), b"x").unwrap();
+        for i in 0..6 {
+            std::fs::write(prof.join(format!("disk{i}.vhdx")), b"x").unwrap();
+        }
+        let tb = base.join("Thunderbird").join("Profiles");
+        std::fs::create_dir_all(&tb).unwrap();
+        std::fs::write(tb.join("old.vhdx"), b"x").unwrap();
+        std::fs::write(base.join("notes.txt"), b"x").unwrap();
+        let tree = sprawl_core::scan(&base, |_| {}).unwrap();
+        let n = sprawl_advisor::find_path(&tree, &prof).unwrap();
+        // what Overwrite and every clean-up go by still finds it
+        assert!(never.hit_inside(&tree, n).is_some());
+        // the folder itself is no place on the never-list
+        assert!(path_refusal_with(&prof, true).is_none());
+        let (w, warned) = named_warning(&tree, &[n], &never);
+        assert!(w.starts_with("Careful:") && w.contains("cookies, site storage, chat data"), "{w}");
+        assert!(w.contains("Cookies") && w.contains("Login Data") && w.contains("...and 3 more"), "{w}");
+        // every hit is in the set the worker goes by, not only the five shown
+        let warned = warned.unwrap();
+        assert_eq!(warned.len(), 8);
+        let spare = sprawl_advisor::clean::Spare { warned: Some(warned), ..Default::default() };
+        assert!(spare.was_warned(&prof.join("disk5.vhdx")) && !spare.was_warned(&prof.join("a-new.vhdx")));
+        // one named item picked on its own: refused by the strict check, warned about by the tree's
+        let disk = prof.join("disk0.vhdx");
+        assert!(path_refusal(&disk).is_some() && path_refusal_with(&disk, true).is_none());
+        let d = sprawl_advisor::find_path(&tree, &disk).unwrap();
+        assert!(named_warning(&tree, &[d], &never).0.contains(r"?:\**\*.vhdx"));
+        // a named folder holding more named items: it and what is inside are listed and counted
+        let t = sprawl_advisor::find_path(&tree, &tb).unwrap();
+        let (w, warned) = named_warning(&tree, &[t], &never);
+        assert!(w.contains(r"?:\**\Thunderbird\Profiles") && w.contains("old.vhdx"), "{w}");
+        assert_eq!(warned.unwrap().len(), 2);
+        // nothing named: no warning
+        let notes = sprawl_advisor::find_path(&tree, &base.join("notes.txt")).unwrap();
+        assert_eq!(named_warning(&tree, &[notes], &never), (String::new(), None));
+        // a place, or a name in AppData, is refused either way
+        for p in [r"C:\Windows\System32", r"C:\Users\sam\AppData\Local\Google\Chrome\User Data\Default\Login Data", r"C:\Users\sam\AppData\Roaming\Telegram Desktop\tdata", r"C:\Users\sam\AppData\Roaming\SomeApp\Network\Cookies", r"C:\Users\sam\AppData\Local\Steam\htmlcache\Default\Login Data"] {
+            let p = std::path::Path::new(p);
+            assert!(path_refusal(p).is_some() && path_refusal_with(p, true).is_some(), "{}", p.display());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Which Deletes may warn instead of refusing: the ones the user picks by hand from the scan
+    /// (Tree, File View, Search's rows of the scan, the Search tab's Delete button), not the
+    /// Advisor's suggestion, and not Search's rows from other drives or saved scans.
+    #[test]
+    fn only_hand_picked_deletes_of_the_scan_may_warn() {
+        let commands = include_str!("commands.rs");
+        let advisor = include_str!("advisor.rs");
+        let search_delete = include_str!("search_delete.rs");
+        // `room` bytes from `what`, ending on a character boundary
+        let after = |src: &'static str, what: &str, room: usize| -> &'static str {
+            let at = src.find(what).unwrap_or_else(|| panic!("{what}"));
+            let mut end = (at + room).min(src.len());
+            while !src.is_char_boundary(end) {
+                end += 1;
+            }
+            &src[at..end]
+        };
+        // State::delete: File View and Search's scan rows, then Tree's marked rows and its selection
+        let delete = after(commands, "pub(crate) fn delete(&mut self, permanent: bool) {", 3000);
+        let delete = &delete[..delete.find("fn say_pick").unwrap()];
+        assert!(delete.contains("[n] => self.delete_single(*n, permanent, Picked::ByHand)"), "File View and Search, one");
+        assert!(delete.contains("_ => self.delete_nodes(nodes, permanent, Picked::ByHand)"), "File View and Search, several");
+        assert!(delete.contains("return self.delete_many(permanent);"), "Tree, several");
+        assert!(after(commands, "fn delete_many(&mut self, permanent: bool) {", 200).contains("self.delete_nodes(nodes, permanent, Picked::ByHand)"));
+        assert!(delete.contains("self.delete_single(n, permanent, Picked::ByHand);"), "Tree, one");
+        assert!(after(commands, "\"SearchDelete\" =>", 60).contains("self.delete(false)"), "the Search tab's button");
+        // Search's other drives first go by path, strictly
+        assert!(delete.contains("return self.delete_more(permanent);"));
+        assert!(search_delete.contains("more: true, warned: None }"));
+        // the Advisor: strict
+        assert!(after(advisor, "\"AdvDelete\" => {", 1500).contains("self.delete_single(n, false, crate::commands::Picked::Strict);"));
+        // and nothing else passes ByHand, in any file of the app (tests left out)
+        let mut by_hand = 0;
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let src = std::fs::read_to_string(&p).unwrap();
+                    let code = src.find("mod tests {").map_or(src.as_str(), |at| &src[..at]);
+                    let here = code.matches("Picked::ByHand)").count();
+                    assert!(here == 0 || p.ends_with("commands.rs"), "{}", p.display());
+                    by_hand += here;
+                }
+            }
+        }
+        assert_eq!(by_hand, 4);
+    }
 
     /// picks-19: a map tile whose row is folded away is still what Overwrite and delete asks
     /// about when nothing is marked, as Delete does; with a row marked, only the marked row.

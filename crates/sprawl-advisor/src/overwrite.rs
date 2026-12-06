@@ -1400,7 +1400,7 @@ mod tests {
         let parent_stream = stream_path(&parent, ":extra:$DATA");
         std::fs::write(&child_stream, b"CHILD-STREAM-KEEP").unwrap();
         std::fs::write(&parent_stream, b"PARENT-STREAM-KEEP").unwrap();
-        let spare = Spare { since: None, keep: vec![child.join("keep.txt")], seen: None };
+        let spare = Spare { since: None, keep: vec![child.join("keep.txt")], seen: None, warned: None };
         let stop = AtomicBool::new(false);
         let o = run(&parent, &spare, &stop, &mut |_| {});
         assert_eq!(o.files, 1, "{:?} {:?}", o.problems, o.damaged);
@@ -1418,7 +1418,7 @@ mod tests {
         let cut = SystemTime::now();
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&f, b"after the scan began").unwrap();
-        let spare = Spare { since: Some(cut), keep: Vec::new(), seen: None };
+        let spare = Spare { since: Some(cut), keep: Vec::new(), seen: None, warned: None };
         let stop = AtomicBool::new(false);
         let o = run(&f, &spare, &stop, &mut |_| {});
         assert_eq!((o.files, o.kept_new), (0, 1), "{:?}", o.problems);
@@ -1465,7 +1465,7 @@ mod tests {
         std::fs::write(root.join("go.bin"), vec![1u8; 10]).unwrap();
         let stay = root.join("stay.txt");
         std::fs::write(&stay, b"mine").unwrap();
-        let spare = Spare { since: None, keep: vec![stay.clone()], seen: None };
+        let spare = Spare { since: None, keep: vec![stay.clone()], seen: None, warned: None };
         let stop = AtomicBool::new(false);
         let o = run(&root, &spare, &stop, &mut |_| {});
         assert_eq!((o.files, o.kept_chosen), (1, 1), "{:?}", o.problems);

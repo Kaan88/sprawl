@@ -192,9 +192,67 @@ const NEVER: &[&str] = &[
     r"?:\**\Local Storage\leveldb",
     r"?:\**\IndexedDB\*.indexeddb.leveldb",
     r"?:\**\IndexedDB\*.indexeddb.blob",
-    r"?:\**\Login Data",
-    r"?:\**\Web Data",
+    // Saved passwords and forms, where a browser or an app keeps them for its user: a profile
+    // in a `User Data` folder (any Chromium browser, any drive), or an app's own folder in
+    // AppData (`AppData\Local\<app>`, `AppData\Roaming\<app>`, as Electron apps keep them).
+    // Not "anywhere": a test profile made by a tool or a build (`target\...\Default\Login Data`)
+    // is not one. The browsers' own folders above stay protected whole.
+    // a Chromium profile by its own folder name, as the Cookies entries above: kept by every
+    // clean-up wherever an app embeds one (Steam's htmlcache, NVIDIA's CefCache, Epic's overlay)
+    r"?:\**\Default\Login Data",
+    r"?:\**\Default\Web Data",
+    r"?:\**\Profile *\Login Data",
+    r"?:\**\Profile *\Web Data",
+    r"?:\**\User Data\*\Login Data",
+    r"?:\**\User Data\*\Web Data",
+    r"?:\**\AppData\Local\*\Login Data",
+    r"?:\**\AppData\Local\*\Web Data",
+    r"?:\**\AppData\Roaming\*\Login Data",
+    r"?:\**\AppData\Roaming\*\Web Data",
+    r"?:\**\AppData\Local\*\*\Login Data",
+    r"?:\**\AppData\Local\*\*\Web Data",
+    r"?:\**\AppData\Roaming\*\*\Login Data",
+    r"?:\**\AppData\Roaming\*\*\Web Data",
+    // an app's WebView2 profile, and an Electron app's partitions
+    r"?:\**\EBWebView\*\Login Data",
+    r"?:\**\EBWebView\*\Web Data",
+    r"?:\**\Partitions\*\Login Data",
+    r"?:\**\Partitions\*\Web Data",
 ];
+
+/// How many of an item's last names (its own and the folders' above it) an any-depth never-list
+/// entry can look at: the longest tail (`AppData\Local\<vendor>\<app>\Login Data`).
+pub const TAIL_DEPTH: usize = 5;
+
+/// Where apps keep their live data: a name-only hit here is refused by a Delete from the tree
+/// too (an app's cookies, a messenger's data, a browser channel the place list doesn't name).
+const APP_DATA: &[&str] = &[
+    r"?:\Users\*\AppData\**",
+    r"%USERPROFILE%\AppData\**",
+    r"%LOCALAPPDATA%\**",
+    r"%APPDATA%\**",
+    // a profile outside \Users, a Roaming folder redirected elsewhere
+    r"?:\**\AppData\Local\**",
+    r"?:\**\AppData\LocalLow\**",
+    r"?:\**\AppData\Roaming\**",
+];
+
+/// Adds to `names` (an item's last names, lower case, last first) those of `at` and the folders
+/// above it, up to [`TAIL_DEPTH`]. A root (no parent, or named by a whole path, as a scan's or
+/// an index's roots are) gives the names of its whole path, so a scan rooted deep is read as
+/// the disk is.
+pub fn push_names_above<N: Copy>(names: &mut Vec<String>, mut at: Option<N>, name: impl Fn(N) -> String, parent: impl Fn(N) -> Option<N>, path: impl Fn(N) -> std::path::PathBuf) {
+    while let Some(j) = at.filter(|_| names.len() < TAIL_DEPTH) {
+        let own = name(j);
+        if parent(j).is_none() || own.contains(['\\', ':']) {
+            names.extend(path(j).components().rev().map(|c| c.as_os_str().to_string_lossy().to_lowercase()));
+            names.truncate(TAIL_DEPTH);
+            return;
+        }
+        names.push(own.to_lowercase());
+        at = parent(j);
+    }
+}
 
 /// Folders that hold the user's own work.
 const USER_DATA: &[&str] = &[
@@ -324,6 +382,14 @@ fn cache_carve_out_applies(f: &Finding, path: &str, never: &Never, list: &[Cache
 /// opposed to one that names an item found anywhere (`?:\**\Login Data`) or one exact path.
 fn is_folder_cover(entry: &str) -> bool {
     entry.ends_with(r"\**") && !entry.starts_with(r"?:\**")
+}
+
+/// A never-list entry that names an item found anywhere by its name or the end of its path
+/// (`?:\**\*.kdbx`, `?:\**\Default\Cookies`, `?:\**\Thunderbird\Profiles\**`), as opposed to one
+/// that covers a place (Windows' folders, a browser's real `User Data`, a profile). A Delete from
+/// the tree warns about these and lets the user decide; every other action still refuses them.
+pub fn found_by_name(entry: &str) -> bool {
+    entry.starts_with(r"?:\**\")
 }
 
 /// Every `X:\...` spelling a path could stand for, with backslashes. `\\?\` and `\\.\` are
@@ -465,6 +531,23 @@ impl Never {
         self.patterns.iter().filter(|(_, pat)| forms.iter().any(|p| pat.matches(p) || pat.is_above(p))).map(|(s, _)| s.as_str()).collect()
     }
 
+    /// The first entry `path` falls under or holds that covers a place, not one found by name
+    /// ([`found_by_name`]): what a Delete from the tree still refuses.
+    ///
+    /// A name-only entry also counts when `path` lies in AppData ([`Never::in_app_data`]), where
+    /// an app is likely using it.
+    pub fn place_hit(&self, path: &str) -> Option<&str> {
+        let app_data = self.in_app_data(path);
+        self.all_hits(path).into_iter().find(|h| !found_by_name(h) || app_data)
+    }
+
+    /// `path` is inside a user's AppData (any account, and this one's wherever it was moved).
+    /// A path that can't be read as a drive or network path counts as inside.
+    pub fn in_app_data(&self, path: &str) -> bool {
+        let Some(forms) = drive_forms(path) else { return true };
+        APP_DATA.iter().map(|p| Pattern::new(p)).any(|pat| forms.iter().any(|f| pat.matches(f)))
+    }
+
     /// The `?:\**\<tail>` entries: (tail segments, the entry, what a name must end with to be
     /// worth the glob: `*.vhdx` -> `.vhdx`, or "" when the last segment has other wildcards).
     fn tails(&self) -> Vec<(&[String], &str, &str)> {
@@ -491,11 +574,7 @@ impl Never {
             if quick_match(&tails, raw) {
                 // the node's name and those of the folders above it, last first
                 let mut names = Vec::new();
-                let mut i = Some(k);
-                while let Some(j) = i.filter(|_| names.len() < 4) {
-                    names.push(tree.nodes[j].name.to_lowercase());
-                    i = tree.nodes[j].parent;
-                }
+                push_names_above(&mut names, Some(k), |j| tree.nodes[j].name.clone(), |j| tree.nodes[j].parent, |j| tree.path_of(j));
                 if let Some((_, s, _)) = tails.iter().find(|(t, _, _)| ends_with(&names, t)) {
                     out.push((k, *s));
                     continue;
@@ -522,7 +601,7 @@ impl Never {
     /// including what appeared after the scan, which [`Never::hits_inside`] can't see.
     pub fn path_hit(&self, path: &std::path::Path) -> Option<&str> {
         let mut names: Vec<String> = Vec::new();
-        for c in path.components().rev().take(4) {
+        for c in path.components().rev().take(TAIL_DEPTH) {
             names.push(c.as_os_str().to_string_lossy().to_lowercase());
         }
         self.tails().into_iter().find(|(t, _, _)| ends_with(&names, t)).map(|(_, s, _)| s)
@@ -833,14 +912,14 @@ impl<'a> TailMatcher<'a> {
     }
 
     /// The entry the item falls under, given its lower-case name and those of the folders above
-    /// it, last first (at most the last four are looked at).
+    /// it, last first (at most the last [`TAIL_DEPTH`] are looked at).
     pub fn hit(&self, names: &[String]) -> Option<&'a str> {
         self.tails.iter().find(|(t, _, _)| ends_with(names, t)).map(|(_, s, _)| *s)
     }
 
     pub(crate) fn at_path(&self, path: &std::path::Path) -> Option<&'a str> {
         if !self.maybe(path.file_name()?.to_str()?) { return None; }
-        let names: Vec<_> = path.components().rev().take(4).map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+        let names: Vec<_> = path.components().rev().take(TAIL_DEPTH).map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
         self.hit(&names)
     }
 }
@@ -1368,6 +1447,111 @@ mod tests {
         assert!(m.hit(&names(&["mail.ost", "x"])).is_some());
     }
 
+    /// Login Data and Web Data: protected in a real browser profile or an app's AppData folder,
+    /// not wherever a tool or a build left a test profile. And which entries are found by name
+    /// (the tree's Delete warns about those) and which cover a place (still refused).
+    #[test]
+    fn saved_passwords_only_where_a_browser_keeps_them() {
+        let never = Never::default_list();
+        for p in [
+            r"C:\Users\sam\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+            r"C:\Users\sam\AppData\Local\Google\Chrome\User Data\Profile 3\Web Data",
+            r"D:\Portable\Thorium\User Data\Default\Login Data",
+            r"C:\Users\sam\AppData\Roaming\SomeApp\Login Data",
+            r"C:\Users\sam\AppData\Local\SomeApp\Web Data",
+            r"C:\Users\sam\AppData\Local\Vendor\App\Login Data",
+            r"C:\Users\sam\AppData\Roaming\Vendor\App\Web Data",
+            r"D:\Apps\Thing\EBWebView\Default\Login Data",
+            r"C:\Users\sam\AppData\Local\Thing\EBWebView\Default\Web Data",
+            r"D:\Apps\Electron\Partitions\main\Login Data",
+            r"C:\Users\sam\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+            r"C:\Users\sam\AppData\Local\Microsoft\Edge\User Data\Default\Login Data",
+            r"C:\Users\sam\AppData\Local\BraveSoftware\Brave-Browser\User Data\Default\Login Data",
+        ] {
+            assert!(never.hit(p).is_some(), "{p}");
+            assert!(never.path_hit(std::path::Path::new(p)).is_some(), "{p}");
+        }
+        // not in a profile folder (`Default`, `Profile <n>`), nor where a browser or an app keeps
+        // them: not protected
+        for p in [r"C:\x\target\work\prof\Login Data", r"C:\Users\sam\Desktop\screenshot-tool\target\Web Data", r"D:\src\fixtures\Login Data"] {
+            assert!(never.hit(p).is_none(), "{p}: {:?}", never.all_hits(p));
+            assert!(never.path_hit(std::path::Path::new(p)).is_none(), "{p}");
+        }
+        // in a profile folder by its name: kept by every clean-up (Steam's htmlcache, which its
+        // built-in cleaner clears, NVIDIA's CefCache), and only warned about by a hand-picked
+        // Delete outside AppData
+        for p in [
+            r"C:\Users\sam\AppData\Local\Steam\htmlcache\Default\Login Data",
+            r"C:\Users\sam\AppData\Local\Steam\htmlcache\Default\Web Data",
+            r"C:\Users\sam\AppData\Local\NVIDIA Corporation\NVIDIA app\CefCache\Default\Login Data",
+            r"C:\Users\sam\AppData\Local\EpicGamesLauncher\Saved\webcache\Profile 1\Web Data",
+        ] {
+            assert!(never.hit(p).is_some() && never.path_hit(std::path::Path::new(p)).is_some(), "{p}");
+            assert!(never.place_hit(p).is_some(), "{p}: in AppData");
+        }
+        for p in [r"C:\x\target\work\prof\Default\Login Data", r"C:\Users\sam\Desktop\screenshot-tool\target\work-mux\resume-mse-chrome\Default\Web Data"] {
+            let hits = never.all_hits(p);
+            assert!(!hits.is_empty() && hits.iter().all(|h| found_by_name(h)) && never.place_hit(p).is_none(), "{p}: {hits:?}");
+        }
+        // the real profile is covered by its place too, so the tree's Delete still refuses it
+        let real = r"C:\Users\sam\AppData\Local\Google\Chrome\User Data\Default\Login Data";
+        assert!(never.place_hit(real).is_some());
+        assert!(never.place_hit(r"C:\Users\sam\AppData\Local\Google\Chrome").is_some(), "above a place");
+        assert!(never.place_hit(r"C:\Windows\System32").is_some());
+        // found by name only: a warning, not a refusal
+        for p in [r"D:\vms\a.vhdx", r"D:\work\target\prof\Default\Network\Cookies", r"D:\Portable\Thunderbird\Profiles\x", r"D:\keys\me.kdbx"] {
+            let hits = never.all_hits(p);
+            assert!(!hits.is_empty() && hits.iter().all(|h| found_by_name(h)), "{p}: {hits:?}");
+            assert!(never.place_hit(p).is_none(), "{p}");
+        }
+        // ... but in AppData, where an app may be using them, they are refused too
+        for p in [
+            r"C:\Users\sam\AppData\Roaming\Telegram Desktop\tdata",
+            r"C:\Users\sam\AppData\Local\Google\Chrome Beta\User Data\Default\Network\Cookies",
+            r"C:\Users\sam\AppData\Roaming\SomeElectronApp\Local Storage\leveldb",
+            // a profile outside \Users, a redirected Roaming folder, LocalLow
+            r"D:\Profiles\sam\AppData\Local\App\Default\Network\Cookies",
+            r"\\server\home\sam\AppData\Roaming\App\Local Storage\leveldb",
+            r"C:\Users\sam\AppData\LocalLow\App\Default\Cookies",
+        ] {
+            assert!(never.in_app_data(p) && never.place_hit(p).is_some(), "{p}");
+        }
+        // the user's case: a throwaway profile under the Desktop, only warned about
+        for p in [r"C:\Users\sam\Desktop\screenshot-tool\target\work-mux\resume-mse-chrome", r"C:\Users\sam\Desktop\screenshot-tool\target\work-mux\resume-mse-chrome\Default\Network\Cookies"] {
+            assert!(!never.in_app_data(p) && never.place_hit(p).is_none(), "{p}");
+        }
+        assert!(never.all_hits(r"C:\Users\sam\Desktop\screenshot-tool\target\work-mux\resume-mse-chrome\Default\Network\Cookies").iter().all(|h| found_by_name(h)));
+        // every tail fits what path_hit and hits_inside look at
+        assert!(never.tails().iter().all(|(t, _, _)| t.len() <= TAIL_DEPTH));
+        assert!(NEVER.iter().filter(|e| found_by_name(e)).all(|e| e.starts_with(r"?:\**\")));
+        assert!(!found_by_name(r"?:\Users\*\AppData\Local\Google\Chrome\User Data\**") && !found_by_name(r"%LOCALAPPDATA%"));
+    }
+
+    /// A scan rooted deep (at an `AppData\Roaming` folder): what is inside is found by the names
+    /// above the root too, as the clean-up's `path_hit` finds it on the disk.
+    #[test]
+    fn hits_inside_reads_the_names_above_the_scan_root() {
+        let base = std::env::temp_dir().join(format!("sprawl-deep-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        if !Never::default_list().in_app_data(&base.to_string_lossy()) {
+            eprintln!("skipped: %TEMP% is not inside AppData here, and this test needs a folder in it");
+            return;
+        }
+        let roaming = base.join("AppData").join("Roaming");
+        std::fs::create_dir_all(roaming.join("SomeApp")).unwrap();
+        std::fs::write(roaming.join("SomeApp").join("Login Data"), b"x").unwrap();
+        std::fs::write(roaming.join("SomeApp").join("other.txt"), b"x").unwrap();
+        let tree = sprawl_core::scan(&roaming, |_| {}).unwrap();
+        let never = Never::default_list();
+        let n = crate::find_path(&tree, &roaming.join("SomeApp")).unwrap();
+        let hits = never.hits_inside(&tree, n);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].1, r"?:\**\AppData\Roaming\*\Login Data");
+        assert!(never.path_hit(&roaming.join("SomeApp").join("Login Data")).is_some());
+        assert!(never.in_app_data(&tree.path_of(hits[0].0).to_string_lossy()), "the real temp folder is in AppData");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn never_list() {
         std::env::set_var("SystemDrive", "C:");
@@ -1548,7 +1732,7 @@ mod tests {
             std::fs::write(p, vec![1u8; n]).unwrap();
         };
         write(ud.join("Default").join("Cache").join("Cache_Data").join("f_000001"), 3000);
-        write(ud.join("Default").join("Cache").join("Login Data"), 10); // a protected name, somehow inside
+        write(ud.join("Default").join("Cache").join("vault.kdbx"), 10); // a protected name, somehow inside
         write(ud.join("Default").join("Login Data"), 100);
         write(ud.join("Default").join("Bookmarks"), 100);
         write(ud.join("Default").join("Network").join("Cookies"), 100);
@@ -1628,7 +1812,7 @@ mod tests {
         // the run: the cache goes, the protected name inside and the profile's files stay
         let o = crate::clean::run(&cache, &Action::Clear { days: 0 }, &crate::clean::Spare::default(), &std::sync::atomic::AtomicBool::new(false), &mut |_| {});
         assert_eq!((o.freed, o.kept_protected), (3000, 1), "{:?}", o.problems);
-        assert!(cache.exists() && cache.join("Login Data").exists() && !cache.join("Cache_Data").exists());
+        assert!(cache.exists() && cache.join("vault.kdbx").exists() && !cache.join("Cache_Data").exists());
         for k in [r"Default\Login Data", r"Default\Bookmarks", r"Default\Network\Cookies", r"Profile 2\Code Cache\js\a", r"Guest Profile\Cache\x"] {
             assert!(ud.join(k).exists(), "{k}");
         }
