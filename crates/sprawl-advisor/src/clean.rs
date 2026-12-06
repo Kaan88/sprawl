@@ -191,6 +191,13 @@ pub struct Outcome {
     pub shrink_attachment: Option<ShrinkAttachment>,
     /// Items left because they were created or changed after the scan.
     pub kept_new: u64,
+    /// Items new or changed since the scan that went anyway ([`Spare::take_new`]).
+    pub took_new: u64,
+    /// Files with other names (hard links) this run took one name of, by volume and id:
+    /// that stamps the file's change time, which is not a change since the scan for the
+    /// names still to come (cargo's `debug\app.exe` is `deps\app-hash.exe`).
+    #[doc(hidden)]
+    pub unlinked: std::collections::HashSet<(u64, u64)>,
     /// Items left because the user chose to keep them.
     pub kept_chosen: u64,
     /// The first Keep (or scan exclusion supplied as a Keep) that spared an item.
@@ -235,6 +242,60 @@ pub struct Spare {
     /// everything else (clean-ups, the Advisor, Overwrite, Search's other drives), which leaves
     /// them alone; so is anything the warning didn't name (it appeared after the scan).
     pub warned: Option<std::sync::Arc<Vec<PathBuf>>>,
+    /// A Delete the user picked by hand from the scan and confirmed after being told what is
+    /// new or changed since the scan (see [`surprises`]): such items go too, as does anything
+    /// that appears before the worker reaches it; they are counted in [`Outcome::took_new`].
+    /// False for everything else, which leaves them alone.
+    pub take_new: bool,
+}
+
+/// What a hand-picked Delete would otherwise leave alone, found before its question: items
+/// new or changed since the scan, and items on the Keep list. Every one is counted; the
+/// first few paths of each kind are kept for the question.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Surprises {
+    pub new: Vec<PathBuf>,
+    pub new_count: u64,
+    pub kept: Vec<PathBuf>,
+    pub kept_count: u64,
+    /// The Keep entries those kept items fall under (what the worker then doesn't keep).
+    pub keeps: Vec<PathBuf>,
+}
+
+/// Walk `paths` as a Delete with `spare` would, and say what it would leave alone as new since
+/// the scan or kept (a new folder counts as one item; Keeps inside it are still looked for).
+/// Never-list, oddly named, unreadable and link items are not counted: they stay either way.
+/// Stops early, with what it found so far, when `stop` is set.
+pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBool) -> Surprises {
+    let mut s = Surprises::default();
+    let mut stack: Vec<(PathBuf, bool)> = paths.iter().rev().map(|p| (p.clone(), false)).collect();
+    while let Some((p, in_new)) = stack.pop() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if odd_name(&p) || spare.protects(&p) {
+            continue;
+        }
+        if let Some(k) = spare.kept_path(&p) {
+            s.kept_count += 1;
+            if s.kept.len() < shown { s.kept.push(p.clone()); }
+            if !s.keeps.iter().any(|e| e == k) { s.keeps.push(k.to_path_buf()); }
+            continue;
+        }
+        let Ok((_h, info)) = win::open_attrs(&p) else { continue };
+        let mut now_new = in_new;
+        if !in_new && spare.is_new(&p, &info) {
+            s.new_count += 1;
+            if s.new.len() < shown { s.new.push(p.clone()); }
+            now_new = true;
+        }
+        if info.attrs & DIRECTORY != 0 && info.attrs & (REPARSE | crate::dupes::NOT_LOCAL) == 0 {
+            if let Ok((kids, _)) = list(&p) {
+                stack.extend(kids.into_iter().rev().map(|k| (k, now_new)));
+            }
+        }
+    }
+    s
 }
 
 /// What the scan saw at a path: which file was there (its id on the volume, see
@@ -1237,7 +1298,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
         Ok(x) => x,
         Err(e) => return o.problem(path, e),
     };
-    if spare.is_new(path, &info) {
+    if leave_new(spare, path, &info, o) {
         o.kept_new += 1;
         return;
     }
@@ -1266,6 +1327,8 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 Some(b) if info.attrs & REPARSE == 0 => {
                     if let Err(why) = recycle_one(path, &h, info.size, 1, b, o, progress) {
                         o.problem(path, why);
+                    } else if let (true, Some(v)) = (info.links > 1, info.volume) {
+                        o.unlinked.insert((v, info.id));
                     }
                 }
                 Some(_) => o.problem(path, LINK_LEFT),
@@ -1351,7 +1414,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 continue;
             }
         };
-        if spare.is_new(&k, &info) {
+        if leave_new(spare, &k, &info, o) {
             // Match only removes the files it names: what it wouldn't touch isn't counted
             if pattern.is_none_or(|p| info.attrs & DIRECTORY == 0 && like(&name, p)) {
                 o.kept_new += 1;
@@ -1408,6 +1471,8 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 Some(b) if info.attrs & REPARSE == 0 => {
                     if let Err(why) = recycle_one(&k, &h, info.size, 1, b, o, progress) {
                         o.problem(&k, why);
+                    } else if let (true, Some(v)) = (info.links > 1, info.volume) {
+                        o.unlinked.insert((v, info.id));
                     }
                 }
                 Some(_) => o.problem(&k, LINK_LEFT),
@@ -1415,6 +1480,28 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             }
         }
     }
+}
+
+/// The item at `p` stays as new since the scan ([`Spare::is_new`]). A file this run already took
+/// another name of counts as new only by its creation and write times: taking that name moved
+/// its change time, nothing else did. With [`Spare::take_new`] nothing stays; what was new is
+/// counted in [`Outcome::took_new`].
+fn leave_new(spare: &Spare, p: &Path, info: &win::Info, o: &mut Outcome) -> bool {
+    if !spare.is_new(p, info) {
+        return false;
+    }
+    let ours = info.attrs & DIRECTORY == 0 && info.volume.is_some_and(|v| o.unlinked.contains(&(v, info.id)));
+    if ours {
+        let written = win::Info { newest: info.written, attrs: info.attrs, tag: info.tag, size: info.size, links: info.links, created: info.created, written: info.written, id: info.id, volume: info.volume, id_exact: info.id_exact };
+        if !spare.is_new(p, &written) {
+            return false;
+        }
+    }
+    if spare.take_new {
+        o.took_new += 1;
+        return false;
+    }
+    true
 }
 
 /// Everything in folder `p` would go by a Remove: nothing in it is new since the scan (by the
@@ -1426,7 +1513,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
 fn whole(p: &Path, spare: &Spare, stop: &AtomicBool) -> Option<(u64, u64)> {
     let plain = |info: &win::Info| info.attrs & (REPARSE | crate::dupes::NOT_LOCAL) == 0;
     let own = win::open_attrs(p).ok()?.1;
-    if !plain(&own) || own.attrs & DIRECTORY == 0 || spare.is_new(p, &own) {
+    if !plain(&own) || own.attrs & DIRECTORY == 0 || (spare.is_new(p, &own) && !spare.take_new) {
         return None;
     }
     let (mut bytes, mut files) = (0u64, 0u64);
@@ -1437,7 +1524,7 @@ fn whole(p: &Path, spare: &Spare, stop: &AtomicBool) -> Option<(u64, u64)> {
             return None;
         }
         let (_h, info) = win::open_attrs(&k).ok()?;
-        if !plain(&info) || spare.is_new(&k, &info) {
+        if !plain(&info) || (spare.is_new(&k, &info) && !spare.take_new) {
             return None;
         }
         if info.attrs & DIRECTORY != 0 {
@@ -1464,6 +1551,9 @@ fn delete_one(p: &Path, h: &win::Handle, info: &win::Info, o: &mut Outcome, prog
         Ok(()) => {
             if info.attrs & DIRECTORY == 0 {
                 o.files += 1;
+                if info.links > 1 {
+                    if let Some(v) = info.volume { o.unlinked.insert((v, info.id)); }
+                }
                 // a link frees nothing; a file with other names keeps its data
                 let link = info.attrs & REPARSE != 0 && info.tag & NAME_SURROGATE != 0;
                 if !link && info.links <= 1 {
@@ -3389,7 +3479,7 @@ mod tests {
             let scan = SystemTime::now();
             let seen = seen_now(&base);
             std::thread::sleep(Duration::from_millis(50));
-            Spare { since: Some(scan), keep: Vec::new(), seen, warned: None }
+            Spare { since: Some(scan), keep: Vec::new(), seen, warned: None, take_new: false }
         };
         // 1. a whole old folder moved into the cache keeps its old times, as do the files in
         // it: it stays, and what the scan saw in the cache goes
@@ -3459,7 +3549,7 @@ mod tests {
         std::fs::create_dir_all(cache.join("new_dir")).unwrap();
         std::fs::write(cache.join("new_dir").join("x.bin"), vec![0u8; 7]).unwrap();
         std::fs::write(cache.join("new.dmp"), vec![0u8; 7]).unwrap();
-        let spare = Spare { since: Some(scan), keep: vec![], seen: seen.clone(), warned: None };
+        let spare = Spare { since: Some(scan), keep: vec![], seen: seen.clone(), warned: None, take_new: false };
         let stop = AtomicBool::new(false);
 
         // Match counts only the new files it would have removed
@@ -3748,7 +3838,7 @@ mod tests {
         assert_eq!(preview(&base, &Action::Clear { days: 0 }, &none, 0).unwrap().bytes, 600);
         // made or changed after the scan began: stays
         let scan = std::sync::Arc::new(sprawl_core::walk::inventory(&base, &sprawl_core::Progress::new()).unwrap());
-        let spare = Spare { since: Some(SystemTime::now()), keep: Vec::new(), seen: Some(seen_in(scan)), warned: None };
+        let spare = Spare { since: Some(SystemTime::now()), keep: Vec::new(), seen: Some(seen_in(scan)), warned: None, take_new: false };
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(base.join("new.log"), vec![0u8; 50]).unwrap();
         assert_eq!(preview(&base, &m, &spare, 0).unwrap().bytes, 500, "the new log stays");
@@ -3801,13 +3891,13 @@ mod tests {
         let m = Action::Match { pattern: "*.log".into() };
         let since = Some(SystemTime::now());
         std::thread::sleep(Duration::from_millis(20));
-        let spare = Spare { since, keep: Vec::new(), seen: Some(seen), warned: None };
+        let spare = Spare { since, keep: Vec::new(), seen: Some(seen), warned: None, take_new: false };
         assert_eq!(preview(&base.join("two"), &m, &spare, 0).unwrap().bytes, 100, "the same volume: it goes");
         // the scan was of another volume (a drive letter given to another disk since): held,
         // though nothing changed since
         let mut other = scan;
         for v in &mut other.volumes { v.1 ^= 1; }
-        let spare = Spare { since, keep: Vec::new(), seen: Some(seen_in(std::sync::Arc::new(other))), warned: None };
+        let spare = Spare { since, keep: Vec::new(), seen: Some(seen_in(std::sync::Arc::new(other))), warned: None, take_new: false };
         assert_eq!(preview(&base.join("two"), &m, &spare, 0).unwrap().bytes, 0, "another volume: held");
         drop(owned);
     }
@@ -3873,7 +3963,7 @@ mod tests {
         // an existing file moved in after the scan keeps its birth and write times; only its
         // change time is new (Astra's case)
         std::fs::rename(base.join("mine.doc"), cache.join("mine.doc")).unwrap();
-        let spare = Spare { since: Some(scan), keep: Vec::new(), seen: seen.clone(), warned: None };
+        let spare = Spare { since: Some(scan), keep: Vec::new(), seen: seen.clone(), warned: None, take_new: false };
         let stop = AtomicBool::new(false);
         let mut bin = test_bin(&base, 1 << 30);
         let o = run_with(&cache, &Action::Remove, &spare, Some(&mut bin), &stop, &mut |_| {});
@@ -4229,7 +4319,7 @@ mod tests {
         let seen = seen_now(&base);
         std::thread::sleep(Duration::from_millis(50));
         std::fs::write(mine.join("old").join("new.txt"), vec![0u8; 5]).unwrap();
-        let spare = Spare { since: Some(scan), keep: vec![mine.join("keep")], seen: seen.clone(), warned: None };
+        let spare = Spare { since: Some(scan), keep: vec![mine.join("keep")], seen: seen.clone(), warned: None, take_new: false };
         let mut bin = test_bin(&base, 1 << 30);
         let o = run_with(&mine, &Action::Remove, &spare, Some(&mut bin), &stop, &mut |_| {});
         assert!(o.problems.is_empty(), "{:?}", o.problems);
@@ -4359,5 +4449,109 @@ mod tests {
         let mut text = Outcome::default();
         tool("Write-Output 'çğış ok'", &AtomicBool::new(false), &mut text);
         assert!(text.output.iter().any(|l| l == "çğış ok"), "{:?}", text.output);
+    }
+
+    /// A dormant Rust build folder, scanned and left untouched, deletes completely with nothing
+    /// counted as new: cargo hard-links its outputs (debug\app.exe is deps\app-hash.exe), and
+    /// removing one name stamps the file's change time, which must not make the other name
+    /// look changed since the scan.
+    fn cargo_like(tag: &str) -> PathBuf {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let base = repo.join("target").join(format!("sprawl-cargo-{tag}-{}", std::process::id())).join("target");
+        let _ = std::fs::remove_dir_all(base.parent().unwrap());
+        let debug = base.join("debug");
+        for d in ["deps", r"build\app-1\out", r"incremental\app-2\s-1", r".fingerprint\app-3"] {
+            std::fs::create_dir_all(debug.join(d)).unwrap();
+        }
+        std::fs::write(base.join("CACHEDIR.TAG"), b"tag").unwrap();
+        std::fs::write(base.join(".rustc_info.json"), b"{}").unwrap();
+        for i in 0..20 {
+            std::fs::write(debug.join(r"incremental\app-2\s-1").join(format!("{i}.o")), vec![1u8; 100]).unwrap();
+            std::fs::write(debug.join("deps").join(format!("libdep{i}.rlib")), vec![2u8; 100]).unwrap();
+        }
+        for (dep, up) in [("app-hash.exe", "app.exe"), ("app-hash.pdb", "app.pdb"), ("libapp-hash.rlib", "libapp.rlib"), ("app-hash.d", "app.d")] {
+            std::fs::write(debug.join("deps").join(dep), vec![3u8; 100]).unwrap();
+            std::fs::hard_link(debug.join("deps").join(dep), debug.join(up)).unwrap();
+        }
+        base
+    }
+
+    fn scanned_now(base: &Path) -> Spare {
+        let scan = std::sync::Arc::new(sprawl_core::walk::inventory(base, &sprawl_core::Progress::new()).unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+        let since = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(50));
+        Spare { since: Some(since), keep: Vec::new(), seen: Some(seen_in(scan)), warned: None, take_new: false }
+    }
+
+    #[test]
+    fn a_dormant_build_folder_deletes_with_nothing_new() {
+        for bin in [false, true] {
+            let base = cargo_like(if bin { "dormant-bin" } else { "dormant" });
+            let spare = scanned_now(&base);
+            let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false));
+            assert_eq!((s.new_count, s.kept_count), (0, 0), "{s:?}");
+            if bin {
+                // the Recycle Bin path: only a check of what stays, nothing is sent to the bin
+                assert!(whole(&base, &spare, &AtomicBool::new(false)).is_some(), "nothing in it must stay");
+            } else {
+                let o = run(&base, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+                assert_eq!((o.kept_new, o.kept_chosen, o.kept_protected), (0, 0, 0), "{:?}", o.problems);
+                assert!(o.problems.is_empty(), "{:?}", o.problems);
+                assert!(!base.exists(), "all of it went");
+            }
+            let _ = std::fs::remove_dir_all(base.parent().unwrap());
+        }
+    }
+
+    /// Files that appear in a scanned folder after the scan: found before the question, then
+    /// deleted by a hand-picked Delete that takes them (and counted), kept by any other.
+    #[test]
+    fn new_items_go_only_when_the_delete_takes_them() {
+        for take in [false, true] {
+            let base = cargo_like(if take { "new-take" } else { "new-strict" });
+            let mut spare = scanned_now(&base);
+            for i in 0..7 {
+                std::fs::write(base.join("debug").join("deps").join(format!("fresh{i}.rlib")), b"new").unwrap();
+            }
+            std::fs::write(base.join("debug").join("fresh.exe"), b"new").unwrap();
+            let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false));
+            assert_eq!(s.new_count, 8, "{s:?}");
+            assert_eq!(s.new.len(), 5, "up to five listed");
+            spare.take_new = take;
+            let o = run(&base, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+            if take {
+                assert_eq!((o.kept_new, o.took_new), (0, 8), "{:?}", o.problems);
+                assert!(!base.exists(), "all of it went");
+            } else {
+                assert_eq!((o.kept_new, o.took_new), (8, 0));
+                assert!(base.join("debug").join("fresh.exe").exists());
+            }
+            let _ = std::fs::remove_dir_all(base.parent().unwrap());
+        }
+    }
+
+    /// Keep-list items are found and listed with their Keep entry; protected names stay even
+    /// when the Delete takes what is new.
+    #[test]
+    fn kept_items_are_listed_and_protected_ones_still_stay() {
+        let base = cargo_like("kept");
+        let keep = base.join("debug").join("build");
+        let mut spare = scanned_now(&base);
+        spare.keep = vec![keep.clone()];
+        let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false));
+        assert_eq!((s.kept_count, s.kept.clone(), s.keeps.clone()), (1, vec![keep.clone()], vec![keep.clone()]));
+        // a mail store appears after the scan: still on the never-list, taken or not
+        std::fs::write(base.join("debug").join("mail.pst"), b"mail").unwrap();
+        spare.take_new = true;
+        let o = run(&base, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+        assert_eq!((o.kept_chosen, o.kept_protected), (1, 1));
+        assert!(keep.exists() && base.join("debug").join("mail.pst").exists());
+        // without the Keep (the user went past it), the kept folder goes too
+        spare.keep.clear();
+        let o = run(&base, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+        assert_eq!((o.kept_chosen, o.kept_protected), (0, 1));
+        assert!(!keep.exists() && base.join("debug").join("mail.pst").exists());
+        let _ = std::fs::remove_dir_all(base.parent().unwrap());
     }
 }

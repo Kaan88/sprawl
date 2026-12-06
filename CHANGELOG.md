@@ -3,6 +3,12 @@
 Each release of Sprawl is listed here, newest first. The section for a version is what the
 in-app updater shows.
 
+## Unreleased
+
+- Fixed: deleting a build folder (such as a Rust `target` folder) could leave a few files behind with the note "kept 8 new", even though nothing had changed. Build tools give some files two names, and deleting the first name made the second look changed since the scan. Such a folder now goes completely.
+- When you delete something you picked by hand in the Tree, File View or Search, Sprawl first checks what is in there now ("Checking what is in there now..." at the bottom). If files were created or changed after the scan, or some are on your Keep list, the question says so at the top and lists up to five of each. Say yes and they are deleted too, along with anything that appears while the delete runs. Sprawl no longer skips them quietly.
+- What a delete still leaves alone is files another program has open, Windows' own folders and the other protected places, and protected items inside AppData. When something is left, the note now says why in plain words. The Advisor, the clean-ups and Overwrite and delete still leave new and kept items alone.
+
 ## 1.0.14 — 2026-12-06
 
 - Delete warns instead of refusing when what you picked by hand in the Tree, File View or Search (rows of the scan on screen) is, or holds, things Sprawl protects only by their name: a browser profile's saved passwords, cookies and site storage, chat data, password vaults, mail stores, wallets and disk images (a .vhdx, a .kdbx, a .pst). The question lists up to five of them at the top, in the red style, and says to go ahead only if you don't need them, such as a test or leftover browser profile; you decide. Only the items it listed go: anything like them that appears after the scan stays. These are still refused inside AppData, where an app may be using them, and Windows' folders, your real browser profiles and the other protected places are refused as before. The Advisor's Delete, Search's Delete of rows from other drives or saved scans, Overwrite and delete, and every clean-up still leave these items alone.
