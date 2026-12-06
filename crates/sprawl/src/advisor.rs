@@ -346,7 +346,7 @@ pub(crate) struct Advisor {
     /// Items new since the scan that the running Delete took, for the footer when it is done.
     pub(crate) delete_took_new: u64,
     /// Those of them its question didn't list (they appeared after the check).
-    pub(crate) delete_took_unasked: Vec<PathBuf>,
+    pub(crate) delete_took_late: crate::commands::Late,
     /// Draw the Advisor again on the next frame (a dropdown changed it).
     pub(crate) rerender: bool,
     /// The Delete running: what the scan said its items hold, what it does, how many.

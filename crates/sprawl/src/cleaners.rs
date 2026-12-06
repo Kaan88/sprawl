@@ -355,7 +355,8 @@ impl State {
             seen: self.active_tree().map(sprawl_advisor::clean::seen_in),
             warned: None,
             take_new: false,
-            take_root_replaced: false,
+            take_root_replaced: None,
+            asked: None,
         }
     }
 

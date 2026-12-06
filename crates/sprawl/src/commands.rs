@@ -824,6 +824,10 @@ impl State {
             || self.advisor.reading() || !self.shell_rescans.is_empty() {
             return Some("Deletion waits until scanning, Check again and other file operations finish; screenshot runs cannot delete.".into());
         }
+        // one Delete at a time: a hand-picked one may be checking before its question
+        if self.advisor.delete_check.is_some() {
+            return Some("Sprawl is still checking what is in the last Delete you picked. Wait for its question, or press Esc to cancel it.".into());
+        }
         // a dc:/da: search holds each match's folder open while it reads its time
         if self.search.reading_times() {
             return Some("Deletion waits until Search has read the times its dc: or da: word asks for, as it holds those folders open meanwhile.".into());
@@ -1104,7 +1108,8 @@ impl State {
             seen: self.active_tree().map(sprawl_advisor::clean::seen_in),
             warned: ask.warned.clone(),
             take_new: false,
-            take_root_replaced: false,
+            take_root_replaced: None,
+            asked: None,
         };
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1112,7 +1117,7 @@ impl State {
         std::thread::spawn(move || {
             let _ = tx.send(sprawl_advisor::clean::surprises(&paths, &spare, 5, &flag));
         });
-        self.advisor.delete_check = Some(DeleteCheck { rx, stop, gen: self.tree_gen, ask, prior });
+        self.advisor.delete_check = Some(DeleteCheck { rx, stop, gen: self.tree_gen, ask, prior, started: std::time::Instant::now() });
         self.check_card(true);
     }
 
@@ -1127,6 +1132,10 @@ impl State {
     /// The Delete's card while a check runs (its Stop cancels the check), or hidden.
     fn check_card(&self, on: bool) {
         use crate::bindings::Microsoft::UI::Xaml::FrameworkElement;
+        // the card is a running Delete's or wipe's then
+        if self.advisor.deleting.is_some() || self.advisor.wiping.is_some() {
+            return;
+        }
         let Ok(card) = crate::state::find::<UIElement>(&self.root, "DeleteCard") else { return };
         if !on {
             let _ = card.SetVisibility(Visibility::Collapsed);
@@ -1155,7 +1164,7 @@ impl State {
                 match c.prior {
                     // asked again only when there is more than the question said
                     Some(prior) if !found_more(&prior, &found) => (c.ask.then)(self, take_of(&found)),
-                    _ => self.delete_question(c.ask, found),
+                    _ => self.delete_question(c.ask, found, c.started),
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1166,16 +1175,16 @@ impl State {
         }
     }
 
-    /// The question, with what the check found at its top. A yes after more than a minute
-    /// checks again first, and asks again if more turned up meanwhile.
-    fn delete_question(&mut self, ask: CheckAsk, found: sprawl_advisor::clean::Surprises) {
+    /// The question, with what the check found at its top. A yes more than a minute after the
+    /// check began (`checked`) checks again first, and asks again if more turned up meanwhile.
+    fn delete_question(&mut self, ask: CheckAsk, found: sprawl_advisor::clean::Surprises, checked: std::time::Instant) {
         let extra = surprise_warning(&found);
         let danger = ask.danger || !extra.is_empty();
         let text = format!("{extra}{}{}", ask.warning, ask.text);
         let (title, yes) = (ask.title, ask.yes);
-        let asked = std::time::Instant::now();
         self.ask(title, &text, yes, danger, move |s| {
-            if asked.elapsed() > std::time::Duration::from_secs(60) {
+            // counted from when the check began: what it saw is that old
+            if checked.elapsed() > std::time::Duration::from_secs(60) {
                 s.start_check(ask, Some(found));
             } else {
                 (ask.then)(s, take_of(&found));
@@ -1309,8 +1318,10 @@ impl State {
             // list no longer has it
             let mut kept_seen = confirmed;
             let mut touched: Vec<PathBuf> = Vec::new();
-            let (mut took_new, mut took_paths) = (0u64, Vec::new());
-            let mut ctx = sprawl_advisor::clean::RunCtx::default();
+            let (mut took_new, mut unasked, mut unasked_paths, mut untracked) = (0u64, 0u64, Vec::new(), false);
+            let mut ctx = sprawl_advisor::clean::RunCtx::hand_picked();
+            // what the question listed, to tell apart what appears after it
+            let asked = take.asked.as_ref().filter(|_| take.new).map(|a| std::sync::Arc::new(sprawl_advisor::clean::Asked::new(a.iter().cloned(), take.kept.clone())));
             for path in paths {
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
                     notes.push(format!("{}: not deleted, the Delete was stopped", path.display()));
@@ -1338,8 +1349,9 @@ impl State {
                     notes.push(format!("{}: not deleted, {why}", path.display()));
                     continue;
                 }
-                let take_root_replaced = take.replaced.iter().any(|r| sprawl_advisor::clean::path_within(r, &path) && sprawl_advisor::clean::path_within(&path, r));
-                let spare = Spare { since: Some(since), keep, seen: seen.clone(), warned: warned.clone(), take_new: take.new, take_root_replaced };
+                let key = sprawl_advisor::clean::ascii_key(&path);
+                let take_root_replaced = take.replaced.iter().find(|r| sprawl_advisor::clean::ascii_key(&r.path) == key).map(|r| (r.id, r.volume));
+                let spare = Spare { since: Some(since), keep, seen: seen.clone(), warned: warned.clone(), take_new: take.new, take_root_replaced, asked: asked.clone() };
                 let mut bin = (!permanent).then(|| sprawl_advisor::recycle::bin_for(&path));
                 let outcome = clean::run_ctx(&path, &Action::Remove, &spare, bin.as_mut(), &stop, &mut ctx, &mut |n| {
                     if last.elapsed().as_millis() >= 200 {
@@ -1353,7 +1365,9 @@ impl State {
                     notes.push(spared_path_note(keep, &kept_seen));
                 }
                 took_new += outcome.took_new;
-                took_paths.extend(outcome.took_paths.iter().cloned());
+                unasked += outcome.unasked;
+                untracked |= outcome.untracked;
+                unasked_paths.extend(outcome.unasked_paths.iter().cloned());
                 if let Some(why) = left_note(&outcome) {
                     notes.push(format!("{}: {why}", path.display()));
                 }
@@ -1367,7 +1381,8 @@ impl State {
                 let _ = tx.send(DelMsg::Touched(touched));
             }
             if took_new > 0 {
-                let _ = tx.send(DelMsg::TookNew(took_new, unasked(took_paths, &take)));
+                unasked_paths.truncate(10);
+                let _ = tx.send(DelMsg::TookNew(took_new, Late { count: unasked, paths: unasked_paths, untracked }));
             }
             let _ = tx.send(DelMsg::Done(results, notes, Vec::new()));
         });
@@ -1397,9 +1412,9 @@ impl State {
                     self.delete_card(Some(bytes));
                 }
                 DelMsg::Touched(paths) => self.more_forget_deleted(&paths),
-                DelMsg::TookNew(n, unasked) => {
+                DelMsg::TookNew(n, late) => {
                     self.advisor.delete_took_new += n;
-                    self.advisor.delete_took_unasked.extend(unasked);
+                    self.advisor.delete_took_late = late;
                 }
                 DelMsg::Done(results, notes, damaged) => {
                     finished = true;
@@ -1408,11 +1423,7 @@ impl State {
                     self.advisor.delete_stop = None;
                     if self.advisor.close_after_delete { return self.exit_now(); }
                     let took = std::mem::take(&mut self.advisor.delete_took_new);
-                    let unasked = std::mem::take(&mut self.advisor.delete_took_unasked);
-                    let late = if unasked.is_empty() { String::new() } else {
-                        let list: String = unasked.iter().take(10).map(|p| format!("{}\n", p.display())).collect();
-                        format!("These appeared after Sprawl checked, so the question didn't list them. They were deleted too:\n{list}")
-                    };
+                    let late = late_text(&std::mem::take(&mut self.advisor.delete_took_late));
                     let foot = if took > 0 { format!("Done. {} also went: created or changed after the scan.", items(took)) } else { String::new() };
                     crate::state::text(&self.root, "FootLeft", &foot);
                     self.apply_rescans(results);
@@ -1512,7 +1523,7 @@ pub(crate) struct DeleteBasis {
 pub(crate) struct Take {
     pub new: bool,
     pub kept: Vec<PathBuf>,
-    pub replaced: Vec<PathBuf>,
+    pub replaced: Vec<sprawl_advisor::clean::Replaced>,
     pub warn_more: Vec<PathBuf>,
     pub asked: Option<Vec<PathBuf>>,
 }
@@ -1538,6 +1549,8 @@ pub(crate) struct DeleteCheck {
     pub gen: u64,
     pub ask: CheckAsk,
     pub prior: Option<sprawl_advisor::clean::Surprises>,
+    /// When the check began (see [`State::delete_question`]).
+    pub started: std::time::Instant,
 }
 
 /// What a yes to the question built from `found` takes. The one place a [`Take`] that takes
@@ -1546,32 +1559,48 @@ fn take_of(found: &sprawl_advisor::clean::Surprises) -> Take {
     Take { new: true, kept: found.kept_all.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone() }
 }
 
-/// A later check found something the earlier question didn't say.
+/// A later check found something the earlier question didn't say. When either found too many
+/// items to compare by path, it counts as more: the question is asked again.
 fn found_more(before: &sprawl_advisor::clean::Surprises, now: &sprawl_advisor::clean::Surprises) -> bool {
-    let new_paths = match (&before.all_new, &now.all_new) {
-        (Some(a), Some(b)) => b.iter().any(|p| !a.contains(p)),
-        _ => now.new_count > before.new_count,
-    };
-    new_paths
-        || now.kept_all.iter().any(|p| !before.kept_all.contains(p))
-        || now.replaced.iter().any(|p| !before.replaced.contains(p))
-        || now.named_count > before.named_count
-        || now.warn_more.iter().any(|p| !before.warn_more.contains(p))
+    use sprawl_advisor::clean::ascii_key;
+    let (Some(a), Some(b)) = (&before.all_new, &now.all_new) else { return true };
+    let set = |v: &[PathBuf]| v.iter().map(|p| ascii_key(p)).collect::<std::collections::HashSet<_>>();
+    let more = |was: &std::collections::HashSet<String>, is: &[PathBuf]| is.iter().any(|p| !was.contains(&ascii_key(p)));
+    more(&set(a), b)
+        || more(&set(&before.kept_all), &now.kept_all)
+        || now.replaced.iter().any(|r| !before.replaced.contains(r))
+        || more(&set(&before.warn_more), &now.warn_more)
 }
 
 /// The Keep list for a Delete that took `take`: every entry that covers, or lies inside, an
-/// item the question listed as kept is dropped (case ignored); the rest keep.
+/// item the question listed as kept is dropped (ASCII letters folded, as NTFS does); the rest
+/// keep.
 pub(crate) fn keeps_after(kept: &[PathBuf], take: &Take) -> Vec<PathBuf> {
-    use sprawl_advisor::clean::path_within;
-    kept.iter().filter(|k| !take.kept.iter().any(|p| path_within(p, k) || path_within(k, p))).cloned().collect()
+    use sprawl_advisor::clean::within_ascii;
+    kept.iter().filter(|k| !take.kept.iter().any(|p| within_ascii(p, k) || within_ascii(k, p))).cloned().collect()
 }
 
-/// Of the new items a Delete took, those the question didn't count (none when it counted too
-/// many to remember).
-fn unasked(took: Vec<PathBuf>, take: &Take) -> Vec<PathBuf> {
-    use sprawl_advisor::clean::path_within;
-    let Some(asked) = &take.asked else { return Vec::new() };
-    took.into_iter().filter(|p| !asked.iter().any(|a| path_within(p, a) && path_within(a, p))).collect()
+/// New items a hand-picked Delete took that its question didn't list: how many, the first ten,
+/// and whether some couldn't be told apart (the check found too many to remember).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Late {
+    pub count: u64,
+    pub paths: Vec<PathBuf>,
+    pub untracked: bool,
+}
+
+/// What the end of a Delete says about [`Late`] items; empty when there are none.
+fn late_text(l: &Late) -> String {
+    let mut out = String::new();
+    if l.count > 0 {
+        out.push_str("These appeared after Sprawl checked, so the question didn't list them. They were deleted too:\n");
+        out.push_str(&few_of(&l.paths, l.count, 10));
+    }
+    if l.untracked {
+        if !out.is_empty() { out.push('\n'); }
+        out.push_str("More items appeared than Sprawl could track, so it can't say which of those deleted were in the question.\n");
+    }
+    out
 }
 
 /// How a Delete of the scan's nodes came about.
@@ -1605,7 +1634,7 @@ pub(crate) enum DelMsg {
     Touched(Vec<PathBuf>),
     /// Items new or changed since the scan that went with a hand-picked Delete, and those of
     /// them its question didn't list.
-    TookNew(u64, Vec<PathBuf>),
+    TookNew(u64, Late),
     Done(Vec<(PathBuf, Option<sprawl_core::Tree>)>, Vec<String>, Vec<String>),
 }
 
@@ -1636,8 +1665,13 @@ fn left_alone(picked: Picked, warned: bool) -> &'static str {
 
 /// Up to five paths, then how many more.
 fn few(paths: &[PathBuf], count: u64) -> String {
-    let mut s: String = paths.iter().take(5).map(|p| format!("{}\n", p.display())).collect();
-    let shown = paths.len().min(5) as u64;
+    few_of(paths, count, 5)
+}
+
+/// Up to `at_most` paths, then how many more of `count`.
+fn few_of(paths: &[PathBuf], count: u64, at_most: usize) -> String {
+    let mut s: String = paths.iter().take(at_most).map(|p| format!("{}\n", p.display())).collect();
+    let shown = paths.len().min(at_most) as u64;
     if count > shown {
         s.push_str(&format!("...and {} more\n", count - shown));
     }
@@ -1649,8 +1683,8 @@ fn few(paths: &[PathBuf], count: u64) -> String {
 /// Empty when there is neither.
 pub(crate) fn surprise_warning(s: &sprawl_advisor::clean::Surprises) -> String {
     let mut out = String::new();
-    for p in &s.replaced {
-        out.push_str(&format!("This is not the folder that was scanned: another disk or folder is at {} now. Sizes shown are from the scan, not what is there. Everything in it will be deleted. Scan again first if you're not sure.\n\n", p.display()));
+    for r in &s.replaced {
+        out.push_str(&format!("This is not the folder that was scanned: another disk or folder is at {} now. Sizes shown are from the scan, not what is there. Everything in it will be deleted. Scan again first if you're not sure.\n\n", r.path.display()));
     }
     if s.new_count > 0 {
         let (were, they) = if s.new_count == 1 { ("was", "It'll") } else { ("were", "They'll") };
@@ -2235,7 +2269,7 @@ mod tests {
     /// apart, at the very top for the first.
     #[test]
     fn the_question_says_when_the_item_is_not_the_scanned_one() {
-        let s = sprawl_advisor::clean::Surprises { replaced: vec![PathBuf::from(r"D:\x")], named: vec![PathBuf::from(r"D:\x\a.kdbx")], named_count: 1, new_count: 2, new: vec![PathBuf::from(r"D:\x\n")], ..Default::default() };
+        let s = sprawl_advisor::clean::Surprises { replaced: vec![sprawl_advisor::clean::Replaced { path: PathBuf::from(r"D:\x"), id: 1, volume: None }], named: vec![PathBuf::from(r"D:\x\a.kdbx")], named_count: 1, new_count: 2, new: vec![PathBuf::from(r"D:\x\n")], ..Default::default() };
         let w = surprise_warning(&s);
         assert!(w.starts_with(r"This is not the folder that was scanned: another disk or folder is at D:\x now."), "{w}");
         assert!(w.contains("1 item in here was changed after the scan, and is protected by name") && w.contains(r"D:\x\a.kdbx"), "{w}");
@@ -2250,10 +2284,16 @@ mod tests {
         let kept = [PathBuf::from(r"c:\build\target\keep"), PathBuf::from(r"C:\Build"), PathBuf::from(r"C:\Build\Target\Keep\deep"), PathBuf::from(r"C:\Build\Target\Keeper"), PathBuf::from(r"D:\Other")];
         assert_eq!(keeps_after(&kept, &take), [PathBuf::from(r"C:\Build\Target\Keeper"), PathBuf::from(r"D:\Other")]);
         assert_eq!(keeps_after(&kept, &Take::default()), kept);
-        // what the question counted is not reported again; the rest is
-        let asked = Take { asked: Some(vec![PathBuf::from(r"C:\t\a")]), ..Default::default() };
-        assert_eq!(unasked(vec![PathBuf::from(r"c:\T\A"), PathBuf::from(r"C:\t\b")], &asked), [PathBuf::from(r"C:\t\b")]);
-        assert!(unasked(vec![PathBuf::from(r"C:\t\b")], &Take::default()).is_empty());
+        // ASCII folding only: a look-alike (a Kelvin sign for the K) is another name
+        let kelvin = Take { kept: vec![PathBuf::from("C:\\\u{212A}eep")], ..Default::default() };
+        assert_eq!(keeps_after(&[PathBuf::from(r"C:\keep")], &kelvin), [PathBuf::from(r"C:\keep")]);
+        // what went without being in the question is said, and so is not being able to tell
+        let late = Late { count: 12, paths: (0..10).map(|i| PathBuf::from(format!(r"C:\t\{i}"))).collect(), untracked: true };
+        let t = late_text(&late);
+        assert!(t.contains(r"C:\t\9") && t.contains("...and 2 more") && t.contains("More items appeared than Sprawl could track"), "{t}");
+        assert_eq!(late_text(&Late::default()), "");
+        // too many to compare by path: asked again
+        assert!(found_more(&sprawl_advisor::clean::Surprises::default(), &sprawl_advisor::clean::Surprises::default()));
         let before = sprawl_advisor::clean::Surprises { all_new: Some(vec![PathBuf::from(r"C:\t\a")]), ..Default::default() };
         assert!(!found_more(&before, &before.clone()));
         assert!(found_more(&before, &sprawl_advisor::clean::Surprises { all_new: Some(vec![PathBuf::from(r"C:\t\b")]), ..Default::default() }));

@@ -196,6 +196,11 @@ pub struct Outcome {
     pub took_new: u64,
     /// The first ten of them.
     pub took_paths: Vec<PathBuf>,
+    /// Of them, those the question didn't list ([`Spare::asked`]): how many, the first ten.
+    pub unasked: u64,
+    pub unasked_paths: Vec<PathBuf>,
+    /// Some went that can't be told apart from what the question listed (it had too many).
+    pub untracked: bool,
     /// Items left because the user chose to keep them.
     pub kept_chosen: u64,
     /// The first Keep (or scan exclusion supplied as a Keep) that spared an item.
@@ -249,9 +254,47 @@ pub struct Spare {
     /// False for everything else, which leaves new items alone.
     pub take_new: bool,
     /// The picked item isn't the one the scan saw there (another id or volume, or nothing was
-    /// there; see [`Spare::replaced`]) and the question said so: it goes all the same. False:
-    /// such an item is left alone with a note.
-    pub take_root_replaced: bool,
+    /// there; see [`Spare::replaced`]) and the question said so: it goes all the same, as long
+    /// as it is still the item the check found there (this id and volume). None: such an item
+    /// is left alone with a note.
+    pub take_root_replaced: Option<(u64, Option<u64>)>,
+    /// With [`Spare::take_new`]: what the question listed. A new item it didn't list goes too,
+    /// and is counted apart ([`Outcome::unasked`]). None: the check found too many to remember,
+    /// so what went can't be told apart ([`Outcome::untracked`]).
+    pub asked: Option<std::sync::Arc<Asked>>,
+}
+
+/// What a hand-picked Delete's question listed: the new items the check counted (by exact
+/// path, ASCII letters folded as NTFS does for them), and items whose insides go unlisted (the
+/// Keep-list items it showed).
+#[derive(Debug, Default)]
+pub struct Asked {
+    paths: std::collections::HashSet<String>,
+    within: Vec<PathBuf>,
+}
+
+impl Asked {
+    pub fn new(paths: impl IntoIterator<Item = PathBuf>, within: Vec<PathBuf>) -> Self {
+        Asked { paths: paths.into_iter().map(|p| ascii_key(&p)).collect(), within }
+    }
+
+    /// The question listed `p` (or a folder it is in that goes unlisted inside).
+    pub fn has(&self, p: &Path) -> bool {
+        self.paths.contains(&ascii_key(p)) || self.within.iter().any(|w| within_ascii(p, w))
+    }
+}
+
+/// `p` as a key that matches what NTFS would take for the same name: ASCII letters folded only.
+pub fn ascii_key(p: &Path) -> String {
+    p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
+/// A picked item that isn't the one the scan saw: where, and which item the check found there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Replaced {
+    pub path: PathBuf,
+    pub id: u64,
+    pub volume: Option<u64>,
 }
 
 /// What a hand-picked Delete would otherwise leave alone, found before its question. Every
@@ -269,7 +312,7 @@ pub struct Surprises {
     /// Every kept item's path (not only those shown): what the worker no longer keeps.
     pub kept_all: Vec<PathBuf>,
     /// Picked items that are not the items the scan saw at their paths.
-    pub replaced: Vec<PathBuf>,
+    pub replaced: Vec<Replaced>,
     /// Items protected by their name (a vault, saved passwords, a disk image) that are new or
     /// changed since the scan, in what the Delete's warning covers.
     pub named: Vec<PathBuf>,
@@ -277,7 +320,7 @@ pub struct Surprises {
     /// Those of them the warning didn't name themselves (made since, inside a warned folder):
     /// added to the warned set on yes, so they go; any other such item appearing later stays.
     pub warn_more: Vec<PathBuf>,
-    /// Every new item counted, to tell later which ones the question had. None past
+    /// Every new and named item counted, to tell later which ones the question had. None past
     /// [`ALL_NEW_CAP`] of them.
     pub all_new: Option<Vec<PathBuf>>,
 }
@@ -309,8 +352,12 @@ pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBo
         }
         let Ok((_h, info)) = win::open_attrs(&p) else { continue };
         let mut now_new = in_new;
+        let note = |s: &mut Surprises, p: &Path| match &mut s.all_new {
+            Some(all) if all.len() < ALL_NEW_CAP => all.push(p.to_path_buf()),
+            all => *all = None,
+        };
         if root && spare.replaced(&p, &info) {
-            s.replaced.push(p.clone());
+            s.replaced.push(Replaced { path: p.clone(), id: info.id, volume: info.volume });
             now_new = true;
         } else if never().path_hit(&p).is_some() {
             // not protected, so a name the warning covers: listed when new or changed
@@ -318,15 +365,13 @@ pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBo
                 s.named_count += 1;
                 if s.named.len() < shown { s.named.push(p.clone()); }
                 if !spare.warned_exactly(&p) { s.warn_more.push(p.clone()); }
+                note(&mut s, &p);
                 now_new = true;
             }
         } else if !in_new && spare.is_new(&p, &info) {
             s.new_count += 1;
             if s.new.len() < shown { s.new.push(p.clone()); }
-            match &mut s.all_new {
-                Some(all) if all.len() < ALL_NEW_CAP => all.push(p.clone()),
-                all => *all = None,
-            }
+            note(&mut s, &p);
             now_new = true;
         }
         if info.attrs & DIRECTORY != 0 && info.attrs & (REPARSE | crate::dupes::NOT_LOCAL) == 0 {
@@ -348,15 +393,38 @@ pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBo
 ///   ([`Spare::is_new`]). So each folder's state is noted when first met (changed since the
 ///   scan or not), and its time read back after each of the run's own changes in it: it counts
 ///   as changed only if it had changed before the run, or if its time moved since the run's own
-///   last change. FAT keeps times to 2 seconds only, so there a change in the same 2 seconds
-///   as the run's own may go unseen.
+///   last change. Its time is also read just before each of the run's own changes: moved since
+///   the last look, something else changed it, and from then on it counts as changed for good.
+///   What still goes unseen is a change by something else within the same clock tick as the
+///   run's own (the times have 100 ns steps on NTFS but move with the system clock's tick,
+///   about 16 ms; FAT keeps them to 2 seconds). Only a hand-picked Delete, which takes new
+///   items anyway, looks at folders so ([`RunCtx::hand_picked`]); every other run reads the
+///   folder's time as it is, as before.
 #[derive(Default, Debug)]
 pub struct RunCtx {
     unlinked: std::collections::HashSet<(u64, u64)>,
     stamps: std::collections::HashMap<PathBuf, (bool, Option<i64>)>,
+    /// The run's own changes to folders don't count as changes since the scan.
+    mask: bool,
 }
 
 impl RunCtx {
+    /// For a Delete picked by hand: the run's own changes to a folder are told apart.
+    pub fn hand_picked() -> Self {
+        RunCtx { mask: true, ..Default::default() }
+    }
+
+    /// The run is about to change something in folder `p`, whose time is `now`: if it moved
+    /// since the run last looked, something else changed it.
+    fn before_ours(&mut self, p: &Path, now: Option<i64>, since: Option<i64>) {
+        let (Some(now), Some(since)) = (now, since) else { return };
+        if let Some(e) = self.stamps.get_mut(&lower(p)) {
+            if match e.1 { Some(ours) => now != ours, None => now > since } {
+                e.0 = true;
+            }
+        }
+    }
+
     fn took_a_name(&mut self, info: &win::Info) {
         if info.attrs & DIRECTORY == 0 && info.links > 1 && info.id_exact {
             if let Some(v) = info.volume { self.unlinked.insert((v, info.id)); }
@@ -381,6 +449,9 @@ impl RunCtx {
 
     /// Folder `p`, whose time is `now`, changed since the scan by anything but this run.
     fn changed(&self, p: &Path, now: i64, since: i64) -> bool {
+        if !self.mask {
+            return now > since;
+        }
         match self.stamps.get(&lower(p)) {
             Some(&(before, Some(ours))) => before || now != ours,
             Some(&(before, None)) => before || now > since,
@@ -449,7 +520,7 @@ pub fn seen_in(tree: std::sync::Arc<sprawl_core::Tree>) -> Seen {
 
 impl std::fmt::Debug for Spare {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Spare").field("since", &self.since).field("keep", &self.keep).field("seen", &self.seen.is_some()).field("warned", &self.warned).field("take_new", &self.take_new).field("take_root_replaced", &self.take_root_replaced).finish()
+        f.debug_struct("Spare").field("since", &self.since).field("keep", &self.keep).field("seen", &self.seen.is_some()).field("warned", &self.warned).field("take_new", &self.take_new).field("take_root_replaced", &self.take_root_replaced).field("asked", &self.asked.is_some()).finish()
     }
 }
 
@@ -554,7 +625,7 @@ pub fn warned_set(paths: impl IntoIterator<Item = PathBuf>) -> std::sync::Arc<Ve
 
 /// `p` is `w` or inside it, name by name, ignoring case in ASCII letters only (as NTFS would
 /// for them): no other letters are folded, so a look-alike name never matches.
-fn within_ascii(p: &Path, w: &Path) -> bool {
+pub fn within_ascii(p: &Path, w: &Path) -> bool {
     let mut pc = p.components();
     w.components().all(|c| pc.next().is_some_and(|d| d.as_os_str().to_string_lossy().eq_ignore_ascii_case(&c.as_os_str().to_string_lossy())))
 }
@@ -573,9 +644,26 @@ fn filetime(t: SystemTime) -> i64 {
 }
 
 impl Outcome {
-    fn took(&mut self, p: &Path) {
+    fn took(&mut self, p: &Path, spare: &Spare) {
         self.took_new += 1;
         if self.took_paths.len() < 10 { self.took_paths.push(p.to_path_buf()); }
+        match &spare.asked {
+            Some(a) if a.has(p) => {}
+            Some(_) => {
+                self.unasked += 1;
+                if self.unasked_paths.len() < 10 { self.unasked_paths.push(p.to_path_buf()); }
+            }
+            None => self.untracked = true,
+        }
+    }
+
+    /// Add what `other` took (see [`Outcome::took`]).
+    fn took_with(&mut self, other: Outcome) {
+        self.took_new += other.took_new;
+        self.unasked += other.unasked;
+        self.untracked |= other.untracked;
+        for p in other.took_paths { if self.took_paths.len() < 10 { self.took_paths.push(p); } }
+        for p in other.unasked_paths { if self.unasked_paths.len() < 10 { self.unasked_paths.push(p); } }
     }
 
     fn kept(&mut self, keep: &Path) {
@@ -613,6 +701,7 @@ pub fn run(path: &Path, action: &Action, spare: &Spare, stop: &AtomicBool, progr
 /// can't go to the bin (none for this volume, too big for it) stays as it is, with the reason:
 /// it is never deleted instead. `progress` gets the bytes freed and sent to the bin so far.
 pub fn run_with(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Outcome {
+    // not hand-picked: folders' times are read as they are
     run_ctx(path, action, spare, bin, stop, &mut RunCtx::default(), progress)
 }
 
@@ -1451,7 +1540,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
     };
     let mut root_new = false;
     if spare.replaced(path, &info) {
-        if !spare.take_root_replaced {
+        if !spare.take_root_replaced.is_some_and(|(id, volume)| id == info.id && volume == info.volume) {
             // as anything new, for a Delete that leaves what is new; one told only about
             // what is inside says why
             if !spare.take_new {
@@ -1466,7 +1555,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             o.kept_new += 1;
             return;
         }
-        o.took(path);
+        o.took(path, spare);
         root_new = true;
     }
     // the path must still lead where it did: no folder above it swapped for a link
@@ -1492,6 +1581,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 }
                 // a file to the bin; a link can't go there, and is never deleted instead
                 Some(b) if info.attrs & REPARSE == 0 => {
+                    ctx.before_ours(parent, parent_now(), ft);
                     if let Err(why) = recycle_one(path, &h, info.size, 1, b, o, progress) {
                         o.problem(path, why);
                     } else {
@@ -1501,6 +1591,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 }
                 Some(_) => o.problem(path, LINK_LEFT),
                 None => {
+                    ctx.before_ours(parent, parent_now(), ft);
                     if delete_one(path, &h, &info, o, progress) {
                         // a delete is done when its handle closes: only then is the folder's time new
                         drop(h);
@@ -1527,6 +1618,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 o.stopped = true;
                 return;
             }
+            ctx.before_ours(parent, parent_now(), ft);
             match recycle_one(path, &h, w.bytes, w.files, b, o, progress) {
                 Ok(()) => {
                     w.count(o);
@@ -1568,6 +1660,10 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
         let Some(k) = top.kids.next() else {
             let f = stack.pop().unwrap();
             if f.remove {
+                match stack.last() {
+                    Some(t) => ctx.before_ours(&t.path, now_of(&t.h), ft),
+                    None => ctx.before_ours(parent, parent_now(), ft),
+                }
                 let gone = win::delete(&f.h);
                 let (fpath, _) = (f.path, drop(f.h));
                 match gone {
@@ -1616,7 +1712,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 }
                 continue;
             }
-            o.took(&k);
+            o.took(&k, spare);
         }
         let in_new = top.in_new || changed;
         if info.attrs & DIRECTORY != 0 && info.attrs & REPARSE == 0 {
@@ -1631,6 +1727,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                             o.stopped = true;
                             return;
                         }
+                        ctx.before_ours(&top.path, now_of(&top.h), ft);
                         match recycle_one(&k, &h, w.bytes, w.files, b, o, progress) {
                             Ok(()) => {
                                 w.count(o);
@@ -1666,12 +1763,16 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                     o.problem(&k, "left alone: a non-link reparse folder cannot be recycled safely");
                 } else if recycling {
                     o.problem(&k, LINK_LEFT);
-                } else if delete_one(&k, &h, &info, o, progress) {
+                } else if {
+                    ctx.before_ours(&top.path, now_of(&top.h), ft);
+                    delete_one(&k, &h, &info, o, progress)
+                } {
                     drop(h);
                     ctx.changed_by_us(&top.path, now_of(&top.h));
                 }
             }
         } else if pattern.is_none_or(|p| like(&name, p)) {
+            ctx.before_ours(&top.path, now_of(&top.h), ft);
             let gone = match bin.as_deref_mut() {
                 Some(_) if recycling_refused(&info) => {
                     o.problem(&k, "left alone: a cloud or non-link reparse file cannot be recycled safely");
@@ -1715,21 +1816,18 @@ fn fresh(spare: &Spare, p: &Path, info: &win::Info, ctx: &RunCtx, folder_changed
 }
 
 /// What [`whole`] found in a folder that can go as one.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 struct Whole {
     bytes: u64,
     files: u64,
-    /// Items in it new since the scan that go with it ([`Spare::take_new`]), and the first ten.
-    new: u64,
-    new_paths: Vec<PathBuf>,
+    /// Items in it new since the scan that go with it ([`Spare::take_new`]), as
+    /// [`Outcome::took`] counts them.
+    took: Outcome,
 }
 
 impl Whole {
     fn count(self, o: &mut Outcome) {
-        o.took_new += self.new;
-        for p in self.new_paths {
-            if o.took_paths.len() < 10 { o.took_paths.push(p); }
-        }
+        o.took_with(self.took);
     }
 }
 
@@ -1767,8 +1865,7 @@ fn whole(p: &Path, spare: &Spare, stop: &AtomicBool, ctx: &RunCtx, in_new: bool)
             if !spare.take_new {
                 return None;
             }
-            w.new += 1;
-            if w.new_paths.len() < 10 { w.new_paths.push(k.clone()); }
+            w.took.took(&k, spare);
         }
         if info.attrs & DIRECTORY != 0 {
             let now_new = inside_new || changed;
@@ -3725,7 +3822,7 @@ mod tests {
             let scan = SystemTime::now();
             let seen = seen_now(&base);
             std::thread::sleep(Duration::from_millis(50));
-            Spare { since: Some(scan), keep: Vec::new(), seen, warned: None, take_new: false, take_root_replaced: false }
+            Spare { since: Some(scan), keep: Vec::new(), seen, warned: None, take_new: false, take_root_replaced: None, asked: None }
         };
         // 1. a whole old folder moved into the cache keeps its old times, as do the files in
         // it: it stays, and what the scan saw in the cache goes
@@ -3795,7 +3892,7 @@ mod tests {
         std::fs::create_dir_all(cache.join("new_dir")).unwrap();
         std::fs::write(cache.join("new_dir").join("x.bin"), vec![0u8; 7]).unwrap();
         std::fs::write(cache.join("new.dmp"), vec![0u8; 7]).unwrap();
-        let spare = Spare { since: Some(scan), keep: vec![], seen: seen.clone(), warned: None, take_new: false, take_root_replaced: false };
+        let spare = Spare { since: Some(scan), keep: vec![], seen: seen.clone(), warned: None, take_new: false, take_root_replaced: None, asked: None };
         let stop = AtomicBool::new(false);
 
         // Match counts only the new files it would have removed
@@ -4084,7 +4181,7 @@ mod tests {
         assert_eq!(preview(&base, &Action::Clear { days: 0 }, &none, 0).unwrap().bytes, 600);
         // made or changed after the scan began: stays
         let scan = std::sync::Arc::new(sprawl_core::walk::inventory(&base, &sprawl_core::Progress::new()).unwrap());
-        let spare = Spare { since: Some(SystemTime::now()), keep: Vec::new(), seen: Some(seen_in(scan)), warned: None, take_new: false, take_root_replaced: false };
+        let spare = Spare { since: Some(SystemTime::now()), keep: Vec::new(), seen: Some(seen_in(scan)), warned: None, take_new: false, take_root_replaced: None, asked: None };
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(base.join("new.log"), vec![0u8; 50]).unwrap();
         assert_eq!(preview(&base, &m, &spare, 0).unwrap().bytes, 500, "the new log stays");
@@ -4137,13 +4234,13 @@ mod tests {
         let m = Action::Match { pattern: "*.log".into() };
         let since = Some(SystemTime::now());
         std::thread::sleep(Duration::from_millis(20));
-        let spare = Spare { since, keep: Vec::new(), seen: Some(seen), warned: None, take_new: false, take_root_replaced: false };
+        let spare = Spare { since, keep: Vec::new(), seen: Some(seen), warned: None, take_new: false, take_root_replaced: None, asked: None };
         assert_eq!(preview(&base.join("two"), &m, &spare, 0).unwrap().bytes, 100, "the same volume: it goes");
         // the scan was of another volume (a drive letter given to another disk since): held,
         // though nothing changed since
         let mut other = scan;
         for v in &mut other.volumes { v.1 ^= 1; }
-        let spare = Spare { since, keep: Vec::new(), seen: Some(seen_in(std::sync::Arc::new(other))), warned: None, take_new: false, take_root_replaced: false };
+        let spare = Spare { since, keep: Vec::new(), seen: Some(seen_in(std::sync::Arc::new(other))), warned: None, take_new: false, take_root_replaced: None, asked: None };
         assert_eq!(preview(&base.join("two"), &m, &spare, 0).unwrap().bytes, 0, "another volume: held");
         drop(owned);
     }
@@ -4209,7 +4306,7 @@ mod tests {
         // an existing file moved in after the scan keeps its birth and write times; only its
         // change time is new (Astra's case)
         std::fs::rename(base.join("mine.doc"), cache.join("mine.doc")).unwrap();
-        let spare = Spare { since: Some(scan), keep: Vec::new(), seen: seen.clone(), warned: None, take_new: false, take_root_replaced: false };
+        let spare = Spare { since: Some(scan), keep: Vec::new(), seen: seen.clone(), warned: None, take_new: false, take_root_replaced: None, asked: None };
         let stop = AtomicBool::new(false);
         let mut bin = test_bin(&base, 1 << 30);
         let o = run_with(&cache, &Action::Remove, &spare, Some(&mut bin), &stop, &mut |_| {});
@@ -4565,7 +4662,7 @@ mod tests {
         let seen = seen_now(&base);
         std::thread::sleep(Duration::from_millis(50));
         std::fs::write(mine.join("old").join("new.txt"), vec![0u8; 5]).unwrap();
-        let spare = Spare { since: Some(scan), keep: vec![mine.join("keep")], seen: seen.clone(), warned: None, take_new: false, take_root_replaced: false };
+        let spare = Spare { since: Some(scan), keep: vec![mine.join("keep")], seen: seen.clone(), warned: None, take_new: false, take_root_replaced: None, asked: None };
         let mut bin = test_bin(&base, 1 << 30);
         let o = run_with(&mine, &Action::Remove, &spare, Some(&mut bin), &stop, &mut |_| {});
         assert!(o.problems.is_empty(), "{:?}", o.problems);
@@ -4704,6 +4801,7 @@ mod tests {
     fn cargo_like(tag: &str) -> PathBuf {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         let base = repo.join("target").join(format!("sprawl-cargo-{tag}-{}", std::process::id())).join("target");
+        assert!(!never().in_app_data(&base.to_string_lossy()), "these tests need the repository outside AppData (its rules differ there): {}", base.display());
         let _ = std::fs::remove_dir_all(base.parent().unwrap());
         let debug = base.join("debug");
         for d in ["deps", r"build\app-1\out", r"incremental\app-2\s-1", r".fingerprint\app-3"] {
@@ -4717,7 +4815,7 @@ mod tests {
         }
         for (dep, up) in [("app-hash.exe", "app.exe"), ("app-hash.pdb", "app.pdb"), ("libapp-hash.rlib", "libapp.rlib"), ("app-hash.d", "app.d")] {
             std::fs::write(debug.join("deps").join(dep), vec![3u8; 100]).unwrap();
-            std::fs::hard_link(debug.join("deps").join(dep), debug.join(up)).unwrap();
+            std::fs::hard_link(debug.join("deps").join(dep), debug.join(up)).unwrap_or_else(|e| panic!("this test needs hard links on the repository's drive (NTFS): {e}"));
         }
         base
     }
@@ -4727,7 +4825,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let since = SystemTime::now();
         std::thread::sleep(Duration::from_millis(50));
-        Spare { since: Some(since), keep: Vec::new(), seen: Some(seen_in(scan)), warned: None, take_new: false, take_root_replaced: false }
+        Spare { since: Some(since), keep: Vec::new(), seen: Some(seen_in(scan)), warned: None, take_new: false, take_root_replaced: None, asked: None }
     }
 
     #[test]
@@ -4739,7 +4837,7 @@ mod tests {
             assert_eq!((s.new_count, s.kept_count), (0, 0), "{s:?}");
             if bin {
                 // the Recycle Bin path: only a check of what stays, nothing is sent to the bin
-                assert_eq!(whole(&base, &spare, &AtomicBool::new(false), &RunCtx::default(), false).map(|w| w.new), Some(0), "nothing in it must stay");
+                assert_eq!(whole(&base, &spare, &AtomicBool::new(false), &RunCtx::default(), false).map(|w| w.took.took_new), Some(0), "nothing in it must stay");
             } else {
                 let o = run(&base, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
                 assert_eq!((o.kept_new, o.kept_chosen, o.kept_protected), (0, 0, 0), "{:?}", o.problems);
@@ -4804,6 +4902,7 @@ mod tests {
     fn repo_dir(tag: &str) -> PathBuf {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         let base = repo.join("target").join(format!("sprawl-{tag}-{}", std::process::id()));
+        assert!(!never().in_app_data(&base.to_string_lossy()), "these tests need the repository outside AppData (its rules differ there): {}", base.display());
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         base
@@ -4825,12 +4924,17 @@ mod tests {
         std::fs::rename(&y, &x).unwrap();
         spare.take_new = true;
         let s = surprises(std::slice::from_ref(&x), &spare, 5, &AtomicBool::new(false));
-        assert_eq!((s.replaced.clone(), s.new_count), (vec![x.clone()], 0), "{s:?}");
+        let found = s.replaced.first().cloned().expect("the moved-in folder is found as not the scanned one");
+        assert_eq!((found.path.clone(), s.new_count), (x.clone(), 0), "{s:?}");
         let o = run(&x, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
         assert!(x.join("b.txt").exists() && o.problems.iter().any(|p| p.contains("not the item that was scanned")), "{:?}", o.problems);
         let strict = Spare { take_new: false, ..spare.clone() };
         assert_eq!(run(&x, &Action::Remove, &strict, &AtomicBool::new(false), &mut |_| {}).kept_new, 1);
-        let told = Spare { take_root_replaced: true, ..spare.clone() };
+        // told about another item than the one there now: stays
+        let other_item = Spare { take_root_replaced: Some((found.id ^ 1, found.volume)), ..spare.clone() };
+        run(&x, &Action::Remove, &other_item, &AtomicBool::new(false), &mut |_| {});
+        assert!(x.join("b.txt").exists());
+        let told = Spare { take_root_replaced: Some((found.id, found.volume)), ..spare.clone() };
         let o = run(&x, &Action::Remove, &told, &AtomicBool::new(false), &mut |_| {});
         assert!(!x.exists(), "{:?}", o.problems);
         assert_eq!(o.took_new, 0, "what is inside isn't counted as new again");
@@ -4842,7 +4946,7 @@ mod tests {
         let seen: Seen = std::sync::Arc::new(move |_p: &Path| SeenAt::Item(id, Some(vol ^ 1)));
         let other = Spare { since: Some(SystemTime::now()), seen: Some(seen), take_new: true, ..Default::default() };
         assert!(other.replaced(&z, &zi));
-        assert_eq!(surprises(std::slice::from_ref(&z), &other, 5, &AtomicBool::new(false)).replaced, vec![z.clone()]);
+        assert_eq!(surprises(std::slice::from_ref(&z), &other, 5, &AtomicBool::new(false)).replaced, vec![Replaced { path: z.clone(), id, volume: zi.volume }]);
         run(&z, &Action::Remove, &other, &AtomicBool::new(false), &mut |_| {});
         assert!(z.exists());
         let _ = std::fs::remove_dir_all(&base);
@@ -4858,13 +4962,12 @@ mod tests {
         let outside = base.parent().unwrap().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
-        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(base.join("debug").join("link")).arg(&outside).output().is_ok_and(|o| o.status.success());
-        if ok {
-            let o = run(&base, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
-            assert!(!base.exists(), "{:?}", o.problems);
-            assert!(outside.join("keep.txt").exists(), "the link's target stays");
-            assert_eq!(o.took_new, 1);
-        }
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(base.join("debug").join("link")).arg(&outside).output();
+        assert!(made.as_ref().is_ok_and(|o| o.status.success()), "this test needs mklink /J to work: {made:?}");
+        let o = run(&base, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+        assert!(!base.exists(), "{:?}", o.problems);
+        assert!(outside.join("keep.txt").exists(), "the link's target stays");
+        assert_eq!(o.took_new, 1);
         let _ = std::fs::remove_dir_all(base.parent().unwrap());
     }
 
@@ -4874,6 +4977,7 @@ mod tests {
     #[test]
     fn new_protected_names_stay_unless_listed() {
         let temp = std::env::temp_dir().join(format!("sprawl-newnamed-{}", std::process::id()));
+        assert!(never().in_app_data(&temp.to_string_lossy()), "this test needs %TEMP% inside AppData: {}", temp.display());
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(&temp).unwrap();
         std::fs::write(temp.join("a.txt"), b"a").unwrap();
@@ -4952,7 +5056,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let seen: Seen = std::sync::Arc::new(|_p: &Path| SeenAt::Unknown);
         let spare = Spare { since: Some(since), seen: Some(seen), ..Default::default() };
-        let mut ctx = RunCtx::default();
+        let mut ctx = RunCtx::hand_picked();
         for d in ["a", "b"] {
             let o = run_ctx(&base.join(d), &Action::Remove, &spare, None, &AtomicBool::new(false), &mut ctx, &mut |_| {});
             assert_eq!(o.kept_new, 0, "{d}: {:?}", o.problems);
@@ -4964,5 +5068,50 @@ mod tests {
         let o = run(&base.join("c"), &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
         assert!(o.kept_new > 0);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The run's own changes to a folder are told apart only for a hand-picked Delete, and a
+    /// change by something else between them counts for good.
+    #[test]
+    fn a_folder_changed_by_something_else_stays_changed() {
+        let f = Path::new(r"C:\x\f");
+        let plain = RunCtx::default();
+        assert!(plain.changed(f, 20, 10) && !plain.changed(f, 5, 10), "as before: the time against the scan");
+        let mut ctx = RunCtx::hand_picked();
+        ctx.met(f, 5, 10);
+        ctx.before_ours(f, Some(5), Some(10));
+        ctx.changed_by_us(f, Some(20));
+        assert!(!ctx.changed(f, 20, 10), "only the run's own change");
+        ctx.before_ours(f, Some(20), Some(10));
+        ctx.changed_by_us(f, Some(30));
+        assert!(!ctx.changed(f, 30, 10));
+        // something else moved it before the run's next change
+        ctx.before_ours(f, Some(31), Some(10));
+        ctx.changed_by_us(f, Some(40));
+        assert!(ctx.changed(f, 40, 10), "changed for good");
+        // a folder that had changed before the run was met so
+        let g = Path::new(r"C:\x\g");
+        ctx.met(g, 15, 10);
+        assert!(ctx.changed(g, 15, 10));
+    }
+
+    /// What the question listed is told apart from what appeared after it, by exact path with
+    /// ASCII letters folded, and inside a listed Keep item nothing is told.
+    #[test]
+    fn what_appears_after_the_question_is_counted_apart() {
+        let base = cargo_like("unasked");
+        let mut spare = scanned_now(&base);
+        std::fs::write(base.join("debug").join("before.exe"), b"new").unwrap();
+        let s = surprises(std::slice::from_ref(&base), &spare, 5, &AtomicBool::new(false));
+        assert_eq!(s.new_count, 1);
+        let listed: Vec<PathBuf> = s.all_new.clone().unwrap().into_iter().map(|p| PathBuf::from(p.to_string_lossy().to_uppercase())).collect();
+        spare.take_new = true;
+        spare.asked = Some(std::sync::Arc::new(Asked::new(listed, vec![base.join("debug").join("build")])));
+        std::fs::write(base.join("debug").join("after.exe"), b"new").unwrap();
+        std::fs::write(base.join("debug").join("build").join("inside.txt"), b"new").unwrap();
+        let o = run(&base, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+        assert!(!base.exists(), "{:?}", o.problems);
+        assert_eq!((o.took_new, o.unasked, o.unasked_paths.clone(), o.untracked), (3, 1, vec![base.join("debug").join("after.exe")], false));
+        let _ = std::fs::remove_dir_all(base.parent().unwrap());
     }
 }
