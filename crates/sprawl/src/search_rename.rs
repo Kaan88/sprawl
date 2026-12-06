@@ -170,7 +170,7 @@ fn more_folder_refusal(place: &crate::search_more::Place, id: usize, path: &Path
             // the item's last names (lower case, last first), as far as a never-list entry looks
             let mut names = vec![raw.to_lowercase()];
             let mut at = ix.parent(j);
-            while let Some(i) = at.filter(|_| names.len() < 4) {
+            while let Some(i) = at.filter(|_| names.len() < sprawl_advisor::safety::TAIL_DEPTH) {
                 names.push(ix.name(i).to_lowercase());
                 at = ix.parent(i);
             }

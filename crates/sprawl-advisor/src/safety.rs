@@ -203,7 +203,24 @@ const NEVER: &[&str] = &[
     r"?:\**\AppData\Local\*\Web Data",
     r"?:\**\AppData\Roaming\*\Login Data",
     r"?:\**\AppData\Roaming\*\Web Data",
+    r"?:\**\AppData\Local\*\*\Login Data",
+    r"?:\**\AppData\Local\*\*\Web Data",
+    r"?:\**\AppData\Roaming\*\*\Login Data",
+    r"?:\**\AppData\Roaming\*\*\Web Data",
+    // an app's WebView2 profile, and an Electron app's partitions
+    r"?:\**\EBWebView\*\Login Data",
+    r"?:\**\EBWebView\*\Web Data",
+    r"?:\**\Partitions\*\Login Data",
+    r"?:\**\Partitions\*\Web Data",
 ];
+
+/// How many of an item's last names (its own and the folders' above it) an any-depth never-list
+/// entry can look at: the longest tail (`AppData\Local\<vendor>\<app>\Login Data`).
+pub const TAIL_DEPTH: usize = 5;
+
+/// Where apps keep their live data: a name-only hit here is refused by a Delete from the tree
+/// too (an app's cookies, a messenger's data, a browser channel the place list doesn't name).
+const APP_DATA: &[&str] = &[r"?:\Users\*\AppData\**", r"%USERPROFILE%\AppData\**", r"%LOCALAPPDATA%\**", r"%APPDATA%\**"];
 
 /// Folders that hold the user's own work.
 const USER_DATA: &[&str] = &[
@@ -484,8 +501,19 @@ impl Never {
 
     /// The first entry `path` falls under or holds that covers a place, not one found by name
     /// ([`found_by_name`]): what a Delete from the tree still refuses.
+    ///
+    /// A name-only entry also counts when `path` lies in AppData ([`Never::in_app_data`]), where
+    /// an app is likely using it.
     pub fn place_hit(&self, path: &str) -> Option<&str> {
-        self.all_hits(path).into_iter().find(|h| !found_by_name(h))
+        let app_data = self.in_app_data(path);
+        self.all_hits(path).into_iter().find(|h| !found_by_name(h) || app_data)
+    }
+
+    /// `path` is inside a user's AppData (any account, and this one's wherever it was moved).
+    /// A path that can't be read as a drive or network path counts as inside.
+    pub fn in_app_data(&self, path: &str) -> bool {
+        let Some(forms) = drive_forms(path) else { return true };
+        APP_DATA.iter().map(|p| Pattern::new(p)).any(|pat| forms.iter().any(|f| pat.matches(f)))
     }
 
     /// The `?:\**\<tail>` entries: (tail segments, the entry, what a name must end with to be
@@ -515,7 +543,14 @@ impl Never {
                 // the node's name and those of the folders above it, last first
                 let mut names = Vec::new();
                 let mut i = Some(k);
-                while let Some(j) = i.filter(|_| names.len() < 4) {
+                while let Some(j) = i.filter(|_| names.len() < TAIL_DEPTH) {
+                    if tree.nodes[j].parent.is_none() || tree.nodes[j].name.contains(['\\', ':']) {
+                        // a scan's root is named by its whole path: its own names, last first
+                        let root = tree.path_of(j);
+                        names.extend(root.components().rev().map(|c| c.as_os_str().to_string_lossy().to_lowercase()));
+                        names.truncate(TAIL_DEPTH);
+                        break;
+                    }
                     names.push(tree.nodes[j].name.to_lowercase());
                     i = tree.nodes[j].parent;
                 }
@@ -545,7 +580,7 @@ impl Never {
     /// including what appeared after the scan, which [`Never::hits_inside`] can't see.
     pub fn path_hit(&self, path: &std::path::Path) -> Option<&str> {
         let mut names: Vec<String> = Vec::new();
-        for c in path.components().rev().take(4) {
+        for c in path.components().rev().take(TAIL_DEPTH) {
             names.push(c.as_os_str().to_string_lossy().to_lowercase());
         }
         self.tails().into_iter().find(|(t, _, _)| ends_with(&names, t)).map(|(_, s, _)| s)
@@ -856,14 +891,14 @@ impl<'a> TailMatcher<'a> {
     }
 
     /// The entry the item falls under, given its lower-case name and those of the folders above
-    /// it, last first (at most the last four are looked at).
+    /// it, last first (at most the last [`TAIL_DEPTH`] are looked at).
     pub fn hit(&self, names: &[String]) -> Option<&'a str> {
         self.tails.iter().find(|(t, _, _)| ends_with(names, t)).map(|(_, s, _)| *s)
     }
 
     pub(crate) fn at_path(&self, path: &std::path::Path) -> Option<&'a str> {
         if !self.maybe(path.file_name()?.to_str()?) { return None; }
-        let names: Vec<_> = path.components().rev().take(4).map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+        let names: Vec<_> = path.components().rev().take(TAIL_DEPTH).map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
         self.hit(&names)
     }
 }
@@ -1403,6 +1438,14 @@ mod tests {
             r"D:\Portable\Thorium\User Data\Default\Login Data",
             r"C:\Users\sam\AppData\Roaming\SomeApp\Login Data",
             r"C:\Users\sam\AppData\Local\SomeApp\Web Data",
+            r"C:\Users\sam\AppData\Local\Vendor\App\Login Data",
+            r"C:\Users\sam\AppData\Roaming\Vendor\App\Web Data",
+            r"D:\Apps\Thing\EBWebView\Default\Login Data",
+            r"C:\Users\sam\AppData\Local\Thing\EBWebView\Default\Web Data",
+            r"D:\Apps\Electron\Partitions\main\Login Data",
+            r"C:\Users\sam\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+            r"C:\Users\sam\AppData\Local\Microsoft\Edge\User Data\Default\Login Data",
+            r"C:\Users\sam\AppData\Local\BraveSoftware\Brave-Browser\User Data\Default\Login Data",
         ] {
             assert!(never.hit(p).is_some(), "{p}");
             assert!(never.path_hit(std::path::Path::new(p)).is_some(), "{p}");
@@ -1422,8 +1465,44 @@ mod tests {
             assert!(!hits.is_empty() && hits.iter().all(|h| found_by_name(h)), "{p}: {hits:?}");
             assert!(never.place_hit(p).is_none(), "{p}");
         }
+        // ... but in AppData, where an app may be using them, they are refused too
+        for p in [
+            r"C:\Users\sam\AppData\Roaming\Telegram Desktop\tdata",
+            r"C:\Users\sam\AppData\Local\Google\Chrome Beta\User Data\Default\Network\Cookies",
+            r"C:\Users\sam\AppData\Roaming\SomeElectronApp\Local Storage\leveldb",
+        ] {
+            assert!(never.in_app_data(p) && never.place_hit(p).is_some(), "{p}");
+        }
+        // the user's case: a throwaway profile under the Desktop, only warned about
+        for p in [r"C:\Users\sam\Desktop\screenshot-tool\target\work-mux\resume-mse-chrome", r"C:\Users\sam\Desktop\screenshot-tool\target\work-mux\resume-mse-chrome\Default\Network\Cookies"] {
+            assert!(!never.in_app_data(p) && never.place_hit(p).is_none(), "{p}");
+        }
+        assert!(never.all_hits(r"C:\Users\sam\Desktop\screenshot-tool\target\work-mux\resume-mse-chrome\Default\Network\Cookies").iter().all(|h| found_by_name(h)));
+        // every tail fits what path_hit and hits_inside look at
+        assert!(never.tails().iter().all(|(t, _, _)| t.len() <= TAIL_DEPTH));
         assert!(NEVER.iter().filter(|e| found_by_name(e)).all(|e| e.starts_with(r"?:\**\")));
         assert!(!found_by_name(r"?:\Users\*\AppData\Local\Google\Chrome\User Data\**") && !found_by_name(r"%LOCALAPPDATA%"));
+    }
+
+    /// A scan rooted deep (at an `AppData\Roaming` folder): what is inside is found by the names
+    /// above the root too, as the clean-up's `path_hit` finds it on the disk.
+    #[test]
+    fn hits_inside_reads_the_names_above_the_scan_root() {
+        let base = std::env::temp_dir().join(format!("sprawl-deep-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let roaming = base.join("AppData").join("Roaming");
+        std::fs::create_dir_all(roaming.join("SomeApp")).unwrap();
+        std::fs::write(roaming.join("SomeApp").join("Login Data"), b"x").unwrap();
+        std::fs::write(roaming.join("SomeApp").join("other.txt"), b"x").unwrap();
+        let tree = sprawl_core::scan(&roaming, |_| {}).unwrap();
+        let never = Never::default_list();
+        let n = crate::find_path(&tree, &roaming.join("SomeApp")).unwrap();
+        let hits = never.hits_inside(&tree, n);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].1, r"?:\**\AppData\Roaming\*\Login Data");
+        assert!(never.path_hit(&roaming.join("SomeApp").join("Login Data")).is_some());
+        assert!(never.in_app_data(&tree.path_of(hits[0].0).to_string_lossy()), "the real temp folder is in AppData");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -1838,7 +1838,8 @@ impl State {
                     self.tell("Not deleted", "The scan changed since this suggestion was made. Check again first.");
                     return;
                 }
-                self.delete_single(n, false);
+                // the Advisor's suggestion: everything on the never-list refused, as before
+                self.delete_single(n, false, false);
                 return;
             }
             "AdvExplore" => {

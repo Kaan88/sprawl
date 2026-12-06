@@ -353,7 +353,7 @@ impl State {
             since: Some(self.active_began()),
             keep: self.advisor.memory.kept_paths(),
             seen: self.active_tree().map(sprawl_advisor::clean::seen_in),
-            named_ok: false,
+            warned: None,
         }
     }
 
