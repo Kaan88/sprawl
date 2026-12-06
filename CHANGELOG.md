@@ -3,6 +3,11 @@
 Each release of Sprawl is listed here, newest first. The section for a version is what the
 in-app updater shows.
 
+## Unreleased
+
+- Start-up: the window no longer shows black before its page is drawn. It comes on screen with the page already there (on the Search tab, with the search box ready to type in).
+- Start-up: with "Always run as administrator" on, Sprawl asks for administrator rights first thing, before it loads anything else, so the copy that only hands over to the administrator one ends sooner and the window appears earlier.
+
 ## 1.0.13 — 2026-12-02
 
 - Search: "Use as filter" applies the filter at once. Before, the Filter box showed the pattern but the tree, file list and map stayed unfiltered. The same fix covers a filter set by the AI chat or by the MCP set_filter tool while Search is open.

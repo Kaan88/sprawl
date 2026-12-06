@@ -229,12 +229,8 @@ pub(crate) fn launch() -> windows_core::Result<()> {
     if a.shot.is_none() && a.resume.is_none() && settings.bool("oAlwaysAdmin") == Some(true) && !sprawl_core::is_elevated() && !sprawl_install::machine::may_elevate() {
         update::ADMIN_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    if a.shot.is_none() && a.resume.is_none() && settings.bool("oAlwaysAdmin") == Some(true) && !sprawl_core::is_elevated() && sprawl_install::machine::may_elevate() {
-        let args: Vec<String> = std::env::args_os().skip(1).map(|x| dialogs::quote(std::path::Path::new(&x))).collect();
-        if dialogs::restart_elevated(0, &args.join(" ")) {
-            std::process::exit(0);
-        }
-    }
+    // (the restart itself was asked for in `main`, before the runtime and the window: see
+    // `restart_elevated_first`; declined, this copy goes on without administrator rights)
     // the low-space check's task names this exe: renew it, so an update or a moved copy keeps it right
     if a.shot.is_none() && (settings.bool("alertLow") == Some(true) || settings.bool("alertGrowth") == Some(true)) {
         std::thread::spawn(|| alert::schedule(true));
@@ -273,6 +269,18 @@ pub(crate) fn launch() -> windows_core::Result<()> {
     }
     bench::mark("window: sized and themed");
     let hwnd = app::hwnd_of(&window)?;
+    // Cloaked before anything shows it (a remembered maximised place does): the window is there
+    // and active (typing reaches it) but on screen only from the page's first frame, never as
+    // the black it holds before that. A frame that never comes (a stuck device) still shows it
+    // after a moment.
+    if !win32::cloak(hwnd, true) {
+        bench::mark("window not cloaked (refused)");
+    }
+    keep(CompositionTarget::Rendered(move |_, _| uncloak_once(hwnd))?);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        uncloak_once(hwnd);
+    });
     win32::set_app_icon(hwnd);
     bench::mark("window: icon set");
 
@@ -410,7 +418,9 @@ pub(crate) fn launch() -> windows_core::Result<()> {
             s.wizard_show();
         }
         let restart = a.advisor && first.is_some();
-        let tab = look::start_tab(look::start_choice(s.settings.num("startTab")), s.settings.get("lastTab"), first.is_some(), restart);
+        // dev: a screenshot run reads no settings; SPRAWL_START_TAB=n stands for "Open Sprawl on"
+        let choice = s.settings.num("startTab").or_else(|| s.shot.as_ref().and(std::env::var("SPRAWL_START_TAB").ok()).and_then(|v| v.parse().ok()));
+        let tab = look::start_tab(look::start_choice(choice), s.settings.get("lastTab"), first.is_some(), restart);
         if restart {
             // ticks only become ticks for findings of the new report; the review still asks
             s.advisor.cleanup.pending = Some(a.ticks.iter().take(500).map(|p| crate::cleanup::key(p)).collect());
@@ -419,6 +429,7 @@ pub(crate) fn launch() -> windows_core::Result<()> {
         } else {
             s.open_on(tab);
         }
+        bench::mark(&format!("start tab opened ({tab})"));
         if a.folders.len() > 1 {
             s.start(state::Source::Folders(a.folders.clone()));
         } else if let Some(f) = first.clone().filter(|f| s.shot.is_some() && f.is_file() && f.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv"))) {
@@ -727,6 +738,42 @@ pub(crate) fn bind(root: &FrameworkElement) -> windows_core::Result<SwapChainPan
     Ok(panel)
 }
 
+/// The window on screen: once, at its first frame (or the fallback after a moment).
+fn uncloak_once(hwnd: win32::HWND) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let _ = win32::cloak(hwnd, false);
+        bench::mark("window uncloaked");
+    }
+}
+
+/// "Always run as administrator": ask for the elevated copy (the UAC prompt shows) first thing,
+/// before the pipe, the Windows App Runtime and the window are started in a copy that only
+/// hands over; true when it started, and this copy quits. Never for a hand-off, valid or not
+/// (that would loop back to an elevated copy), nor the helper that removes the per-user copy
+/// (it must stay without administrator rights); only a copy installed for all users (`launch`
+/// says why not, for the others). Declined, this copy goes on without administrator rights.
+fn restart_elevated_first() -> bool {
+    let a = args();
+    if a.shot.is_some() || a.resume.is_some() || a.remove_per_user || sprawl_core::is_elevated() || !sprawl_install::machine::may_elevate() {
+        return false;
+    }
+    if settings::Settings::load().bool("oAlwaysAdmin") != Some(true) {
+        return false;
+    }
+    let args: Vec<String> = std::env::args_os().skip(1).map(|x| dialogs::quote(std::path::Path::new(&x))).collect();
+    // ShellExecute wants COM; this thread's apartment is left for WinUI to set up, so the
+    // request goes from a thread of its own
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        dialogs::restart_elevated(0, &args.join(" "))
+    })
+    .join()
+    .unwrap_or(false)
+}
+
 fn main() {
     let screenshot = crate::args().shot.is_some();
     settings::READ_ONLY.store(screenshot, std::sync::atomic::Ordering::Relaxed);
@@ -755,6 +802,9 @@ fn main() {
         return;
     }
     bench::mark("main entered");
+    if restart_elevated_first() {
+        std::process::exit(0);
+    }
     if let Ok(exe) = std::env::current_exe() {
         sprawl_advisor::llm::set_mcp_exe(exe);
     }
