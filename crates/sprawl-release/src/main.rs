@@ -301,10 +301,10 @@ fn build() {
         files.push(FileEntry { name: name.to_string(), sha256: sha256_hex(&bytes), size: bytes.len() as u64 });
         std::fs::write(out.join(name), &bytes).unwrap_or_else(|e| fail(e));
     }
-    // the installer: Inno Setup 7 (installer/sprawl.iss), from the same files
-    let iscc = std::env::var_os("SPRAWL_ISCC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Inno Setup 7\ISCC.exe"));
+    // the installer: Inno Setup 6 (what GitHub's runners have) (installer/sprawl.iss), from the same files
+    let iscc = std::env::var_os("SPRAWL_ISCC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"));
     if !iscc.is_file() {
-        fail(format!("Inno Setup 7 not found at {} (set SPRAWL_ISCC)", iscc.display()));
+        fail(format!("Inno Setup 6 not found at {} (set SPRAWL_ISCC)", iscc.display()));
     }
     run(Command::new(&iscc)
         .arg("/Q")

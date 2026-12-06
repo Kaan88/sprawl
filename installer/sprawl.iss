@@ -1,4 +1,4 @@
-; Sprawl's installer, built with Inno Setup 7 by `sprawl-release build`:
+; Sprawl's installer, built with Inno Setup 6 by `sprawl-release build`:
 ;   ISCC /DAppVersion=<x.y.z> /DSourceDir=<folder with sprawl.exe> /O<out> sprawl.iss
 ; For all users, in Program Files: only administrators can change Sprawl's files there, so an
 ; elevated Sprawl can't be changed by other programs running as the user (until 1.0.4 Sprawl
