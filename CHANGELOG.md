@@ -3,10 +3,12 @@
 Each release of Sprawl is listed here, newest first. The section for a version is what the
 in-app updater shows.
 
-## Unreleased
+## 1.0.14 — 2026-12-06
 
 - Delete warns instead of refusing when what you picked by hand in the Tree, File View or Search (rows of the scan on screen) is, or holds, things Sprawl protects only by their name: a browser profile's saved passwords, cookies and site storage, chat data, password vaults, mail stores, wallets and disk images (a .vhdx, a .kdbx, a .pst). The question lists up to five of them at the top, in the red style, and says to go ahead only if you don't need them, such as a test or leftover browser profile; you decide. Only the items it listed go: anything like them that appears after the scan stays. These are still refused inside AppData, where an app may be using them, and Windows' folders, your real browser profiles and the other protected places are refused as before. The Advisor's Delete, Search's Delete of rows from other drives or saved scans, Overwrite and delete, and every clean-up still leave these items alone.
 - Login Data and Web Data (a browser's saved passwords and forms) are protected where a browser or an app keeps them: in a profile inside a "User Data" folder, in an app's WebView2 (EBWebView) or Electron (Partitions) profile, in an app's own folder in AppData, one or two levels down, or in a profile folder named like a browser's ("Default", "Profile 1"), as apps that embed a browser keep them (Steam, NVIDIA, Epic). A copy left anywhere else no longer counts as protected; one in a test profile's "Default" folder is listed in the Delete warning, not refused.
+- Start-up: the window no longer shows black before its page is drawn. It comes on screen with the page already there (on the Search tab, with the search box ready to type in).
+- Start-up: with "Always run as administrator" on, Sprawl asks for administrator rights first thing, before it loads anything else, so the copy that only hands over to the administrator one ends sooner and the window appears earlier.
 
 ## 1.0.13 — 2026-12-02
 

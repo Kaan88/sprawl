@@ -166,7 +166,7 @@ function Invoke-Run($sc) {
     $saved = @{}
     $vars = @{
         APPDATA = Join-Path $prof "Roaming"; LOCALAPPDATA = Join-Path $prof "Local"; TEMP = Join-Path $prof "Temp"; TMP = Join-Path $prof "Temp"
-        USERPROFILE = Join-Path $prof "Home"; SPRAWL_TIMING = "1"; SPRAWL_BENCH = "1"; SPRAWL_SWITCH = $sc.Steps
+        USERPROFILE = Join-Path $prof "Home"; SPRAWL_TIMING = "1"; SPRAWL_BENCH = "1"; SPRAWL_SWITCH = $sc.Steps; SPRAWL_START_TAB = "$($sc.StartTab)"
         SPRAWL_EMPTY = $(if ($sc.Data) { $null } else { "1" })
     }
     foreach ($k in $vars.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $vars[$k]) }

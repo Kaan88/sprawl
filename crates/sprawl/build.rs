@@ -39,9 +39,11 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_bootstrap)");
 
     if dll.exists() {
-        // OUT_DIR is target/<profile>/build/<pkg>-<hash>/out; the program goes in target/<profile>.
+        // OUT_DIR is target/<profile>/build/<pkg>-<hash>/out (older cargo) or
+        // target/<profile>/build/<pkg>/<hash>/out (newer); the program goes in target/<profile>,
+        // the folder holding `build`.
         let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-        if let Some(profile_dir) = out.ancestors().nth(3) {
+        if let Some(profile_dir) = out.ancestors().find(|a| a.file_name().is_some_and(|n| n == "build")).and_then(|b| b.parent()) {
             let dest = profile_dir.join("Microsoft.WindowsAppRuntime.Bootstrap.dll");
             if let Err(e) = fs::copy(&dll, &dest) {
                 println!("cargo:warning=could not copy Bootstrap.dll to {}: {e}", dest.display());

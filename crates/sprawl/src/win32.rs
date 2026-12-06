@@ -654,6 +654,20 @@ pub fn show(h: HWND) {
     }
 }
 
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: *const core::ffi::c_void, size: u32) -> i32;
+}
+
+/// Cloak a window (DWMWA_CLOAK) or uncloak it: cloaked, it is shown, active and drawn as usual,
+/// but the screen doesn't show it yet. A new window is cloaked until its page's first frame is
+/// drawn, so it never shows the black the window holds before that. From any thread.
+/// False when Windows refused (the window then shows as it always did).
+pub fn cloak(h: HWND, on: bool) -> bool {
+    let v: i32 = on.into();
+    unsafe { DwmSetWindowAttribute(h, 13, (&v as *const i32).cast(), 4) >= 0 } // DWMWA_CLOAK
+}
+
 /// Show without taking focus and put it behind the other windows.
 pub fn show_behind(h: HWND) {
     unsafe {
