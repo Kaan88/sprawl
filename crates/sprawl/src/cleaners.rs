@@ -354,6 +354,9 @@ impl State {
             keep: self.advisor.memory.kept_paths(),
             seen: self.active_tree().map(sprawl_advisor::clean::seen_in),
             warned: None,
+            take_new: false,
+            take_root_replaced: None,
+            asked: None,
         }
     }
 

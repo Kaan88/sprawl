@@ -341,6 +341,12 @@ pub(crate) struct Advisor {
     pub(crate) wiping: Option<(Receiver<sprawl_advisor::overwrite::Wiped>, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// Stops that Delete after the item it is on (closing Sprawl asks for this).
     pub(crate) delete_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// A hand-picked Delete looking at what is there now before its question.
+    pub(crate) delete_check: Option<crate::commands::DeleteCheck>,
+    /// Items new since the scan that the running Delete took, for the footer when it is done.
+    pub(crate) delete_took_new: u64,
+    /// Those of them its question didn't list (they appeared after the check).
+    pub(crate) delete_took_late: crate::commands::Late,
     /// Draw the Advisor again on the next frame (a dropdown changed it).
     pub(crate) rerender: bool,
     /// The Delete running: what the scan said its items hold, what it does, how many.
@@ -1131,6 +1137,7 @@ impl State {
         crate::bridge::publish_scanning(self.job.is_some());
         self.recheck_poll();
         self.uncompress_poll();
+        self.delete_check_poll();
         self.delete_poll();
         self.wipe_free_poll();
         self.more_prep_poll();

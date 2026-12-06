@@ -70,6 +70,7 @@ impl State {
         // the picks belong to the list they were made on
         let changed = self.view != v;
         if changed {
+            self.cancel_delete_check();
             self.marked.clear();
         }
         self.view = v;
@@ -289,6 +290,7 @@ impl State {
             "mUpdate" => self.update_check(true),
             "UpdateNow" | "UpdateLater" | "UpdateSkip" => self.update_command(name),
             "DeleteStop" => {
+                self.cancel_delete_check();
                 if let Some(stop) = &self.advisor.delete_stop {
                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
                     text(&self.root, "DeleteTitle", if self.advisor.wiping.is_some() { "Stopping cipher..." } else { "Stopping after the item it is on..." });
@@ -822,6 +824,10 @@ impl State {
             || self.advisor.reading() || !self.shell_rescans.is_empty() {
             return Some("Deletion waits until scanning, Check again and other file operations finish; screenshot runs cannot delete.".into());
         }
+        // one Delete at a time: a hand-picked one may be checking before its question
+        if self.advisor.delete_check.is_some() {
+            return Some("Sprawl is still checking what is in the last Delete you picked. Wait for its question, or press Esc to cancel it.".into());
+        }
         // a dc:/da: search holds each match's folder open while it reads its time
         if self.search.reading_times() {
             return Some("Deletion waits until Search has read the times its dc: or da: word asks for, as it holds those folders open meanwhile.".into());
@@ -983,10 +989,11 @@ impl State {
         };
         let (title, yes) = if permanent { ("Delete permanently?", "Delete for good") } else { ("Move to the Recycle Bin?", "Move to the Recycle Bin") };
         let gen = self.tree_gen;
-        let left = if warned.is_some() { "New and kept items are left alone" } else { "New, kept and protected items are left alone" };
-        let text = format!("{warning}{what}\n\n{}\n\n{left}; every file is checked just before it changes.", path.display());
+        let left = left_alone(picked, warned.is_some());
+        let text = format!("{what}\n\n{}\n\n{left}", path.display());
         let danger = permanent || warned.is_some();
-        self.ask(title, &text, yes, danger, move |s| s.delete_one(n, path, permanent, gen, picked, warned));
+        let ask = CheckAsk { paths: vec![path.clone()], title, yes, warning, text, danger, warned: warned.clone(), then: Box::new(move |s, take| s.delete_one(n, path, permanent, gen, picked, warned, take)) };
+        self.ask_after_check(picked, ask);
     }
 
     /// The window's place and size, for next time.
@@ -1075,6 +1082,116 @@ impl State {
         );
     }
 
+    /// Ask about a Delete. Picked by hand, first look (on another thread, "Checking..." on the
+    /// Delete's card meanwhile) at what is there now that the Delete would otherwise leave
+    /// alone: items new or changed since the scan, items on the Keep list, picked items that
+    /// aren't the ones scanned, new or changed items protected by name. They are put at the top
+    /// of the question, and a yes takes them too ([`Take`]). Anything else is asked at once and
+    /// takes nothing more.
+    fn ask_after_check(&mut self, picked: Picked, ask: CheckAsk) {
+        if picked == Picked::Strict {
+            let text = format!("{}{}", ask.warning, ask.text);
+            let then = ask.then;
+            self.ask(ask.title, &text, ask.yes, ask.danger, move |s| then(s, Take::default()));
+            return;
+        }
+        self.start_check(ask, None);
+    }
+
+    /// Run the check for `ask`; `prior` is what an earlier check of it found (the question was
+    /// open a long time: see [`State::delete_question`]).
+    fn start_check(&mut self, ask: CheckAsk, prior: Option<sprawl_advisor::clean::Surprises>) {
+        self.cancel_delete_check();
+        let spare = sprawl_advisor::clean::Spare {
+            since: Some(self.active_began()),
+            keep: self.advisor.memory.kept_paths(),
+            seen: self.active_tree().map(sprawl_advisor::clean::seen_in),
+            warned: ask.warned.clone(),
+            take_new: false,
+            take_root_replaced: None,
+            asked: None,
+        };
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (flag, paths) = (stop.clone(), ask.paths.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(sprawl_advisor::clean::surprises(&paths, &spare, 5, &flag));
+        });
+        self.advisor.delete_check = Some(DeleteCheck { rx, stop, gen: self.tree_gen, ask, prior, started: std::time::Instant::now() });
+        self.check_card(true);
+    }
+
+    /// Stop a running check, if any: nothing is asked or deleted (Esc, Stop, another view).
+    pub(crate) fn cancel_delete_check(&mut self) {
+        if let Some(c) = self.advisor.delete_check.take() {
+            c.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.check_card(false);
+        }
+    }
+
+    /// The Delete's card while a check runs (its Stop cancels the check), or hidden.
+    fn check_card(&self, on: bool) {
+        use crate::bindings::Microsoft::UI::Xaml::FrameworkElement;
+        // the card is a running Delete's or wipe's then
+        if self.advisor.deleting.is_some() || self.advisor.wiping.is_some() {
+            return;
+        }
+        let Ok(card) = crate::state::find::<UIElement>(&self.root, "DeleteCard") else { return };
+        if !on {
+            let _ = card.SetVisibility(Visibility::Collapsed);
+            return;
+        }
+        crate::state::text(&self.root, "DeleteTitle", "Checking what is in there now...");
+        crate::state::text(&self.root, "DeleteSub", "Nothing is deleted yet. Stop or Esc cancels.");
+        if let Ok(bar) = crate::state::find::<FrameworkElement>(&self.root, "DeleteBar") {
+            let _ = bar.SetWidth(0.0);
+        }
+        let _ = card.SetVisibility(Visibility::Visible);
+    }
+
+    /// Each frame: a hand-picked Delete's check, asked about once it is done.
+    pub(crate) fn delete_check_poll(&mut self) {
+        let Some(c) = &self.advisor.delete_check else { return };
+        match c.rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Ok(found) => {
+                let c = self.advisor.delete_check.take().unwrap();
+                self.check_card(false);
+                if c.gen != self.tree_gen {
+                    crate::state::text(&self.root, "FootLeft", "The scan changed while Sprawl was checking, so nothing was deleted.");
+                    return;
+                }
+                match c.prior {
+                    // asked again only when there is more than the question said
+                    Some(prior) if !found_more(&prior, &found) => (c.ask.then)(self, take_of(&found)),
+                    _ => self.delete_question(c.ask, found, c.started),
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.advisor.delete_check = None;
+                self.check_card(false);
+                crate::state::text(&self.root, "FootLeft", "Couldn't check what is in there now, so nothing was deleted.");
+            }
+        }
+    }
+
+    /// The question, with what the check found at its top. A yes more than a minute after the
+    /// check began (`checked`) checks again first, and asks again if more turned up meanwhile.
+    fn delete_question(&mut self, ask: CheckAsk, found: sprawl_advisor::clean::Surprises, checked: std::time::Instant) {
+        let extra = surprise_warning(&found);
+        let danger = ask.danger || !extra.is_empty();
+        let text = format!("{extra}{}{}", ask.warning, ask.text);
+        let (title, yes) = (ask.title, ask.yes);
+        self.ask(title, &text, yes, danger, move |s| {
+            // counted from when the check began: what it saw is that old
+            if checked.elapsed() > std::time::Duration::from_secs(60) {
+                s.start_check(ask, Some(found));
+            } else {
+                (ask.then)(s, take_of(&found));
+            }
+        });
+    }
+
     /// The scan the question was about is still the one on screen, with `n` still at `path`.
     /// Anything else (a rescan, a filter, another delete while the question was open) and
     /// nothing is deleted.
@@ -1083,7 +1200,7 @@ impl State {
     }
 
     /// "Yes" to deleting `n`: checked again, then deleted.
-    fn delete_one(&mut self, n: usize, path: std::path::PathBuf, permanent: bool, gen: u64, picked: Picked, warned: Warned) {
+    fn delete_one(&mut self, n: usize, path: std::path::PathBuf, permanent: bool, gen: u64, picked: Picked, warned: Warned, take: Take) {
         let by_hand = picked == Picked::ByHand;
         if !self.still_same(gen, n, &path) {
             self.tell("Not deleted", &format!("The scan changed while the question was open, so nothing was deleted.\n\n{}", path.display()));
@@ -1093,7 +1210,7 @@ impl State {
             self.tell("Not deleted", &why);
             return;
         }
-        self.manual_delete_paths(vec![path], permanent, warned);
+        self.manual_delete_paths(vec![path], permanent, warned, take);
     }
 
     /// Delete with several rows picked: every one is checked first, then one confirm for all.
@@ -1128,14 +1245,16 @@ impl State {
         let gen = self.tree_gen;
         let picked: Vec<(usize, std::path::PathBuf)> = nodes.iter().map(|&n| (n, t.path_of(n))).collect();
         let (warning, warned) = if by_hand { named_warning(&t, &nodes, &sprawl_advisor::safety::Never::default_list()) } else { (String::new(), None) };
-        let text = format!("{warning}{what}\n\n{list}{more}");
+        let text = format!("{what}\n\n{list}{more}\n{}", left_alone(picked_by, warned.is_some()));
         let danger = permanent || warned.is_some();
-        self.ask(title, &text, yes, danger, move |s| s.delete_many_now(picked, permanent, gen, picked_by, warned));
+        let paths: Vec<PathBuf> = picked.iter().map(|(_, p)| p.clone()).collect();
+        let ask = CheckAsk { paths, title, yes, warning, text, danger, warned: warned.clone(), then: Box::new(move |s, take| s.delete_many_now(picked, permanent, gen, picked_by, warned, take)) };
+        self.ask_after_check(picked_by, ask);
     }
 
     /// "Yes" to deleting several: every one checked again (the same scan, each still where it
     /// was, each still allowed) before any goes, then deleted.
-    fn delete_many_now(&mut self, picked: Vec<(usize, std::path::PathBuf)>, permanent: bool, gen: u64, picked_by: Picked, warned: Warned) {
+    fn delete_many_now(&mut self, picked: Vec<(usize, std::path::PathBuf)>, permanent: bool, gen: u64, picked_by: Picked, warned: Warned, take: Take) {
         let by_hand = picked_by == Picked::ByHand;
         for (n, path) in &picked {
             if !self.still_same(gen, *n, path) {
@@ -1147,13 +1266,13 @@ impl State {
                 return;
             }
         }
-        self.manual_delete_paths(picked.into_iter().map(|(_, p)| p).collect(), permanent, warned);
+        self.manual_delete_paths(picked.into_iter().map(|(_, p)| p).collect(), permanent, warned, take);
     }
 
     /// Tree deletion uses the same handle-based walker as clean-up. It never asks the shell
     /// to recursively remove a stale pathname, and it always rescans partial outcomes. It runs
     /// on its own thread (1.0 ran it on the window's, which froze on a big folder).
-    fn manual_delete_paths(&mut self, paths: Vec<PathBuf>, permanent: bool, warned: Warned) {
+    fn manual_delete_paths(&mut self, paths: Vec<PathBuf>, permanent: bool, warned: Warned, take: Take) {
         // what the scan says they hold, for the card's bar
         let total: u64 = self.active_tree().map_or(0, |t| paths.iter().filter_map(|p| sprawl_advisor::find_path(&t, p)).map(|n| t.nodes[n].size).sum());
         let basis = DeleteBasis {
@@ -1163,6 +1282,7 @@ impl State {
             precheck: None,
             more: false,
             warned,
+            take,
         };
         self.manual_delete_with(paths, permanent, basis);
     }
@@ -1178,7 +1298,9 @@ impl State {
         // skipped by then (a folder skipped in Settings meanwhile is never deleted)
         let confirmed = self.advisor.memory.kept_paths();
         let skipped_at_confirmation = sprawl_advisor::exclusions::configured();
-        let DeleteBasis { since, seen, total, precheck, more, warned } = basis;
+        let DeleteBasis { since, seen, total, precheck, more, warned, take } = basis;
+        // what the question listed by name goes too
+        let warned = if take.warn_more.is_empty() { warned } else { Some(sprawl_advisor::clean::warned_set(warned.iter().flat_map(|w| w.iter().cloned()).chain(take.warn_more.iter().cloned()))) };
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.advisor.delete_stop = Some(stop.clone());
         let at = std::time::Instant::now();
@@ -1196,6 +1318,10 @@ impl State {
             // list no longer has it
             let mut kept_seen = confirmed;
             let mut touched: Vec<PathBuf> = Vec::new();
+            let (mut took_new, mut unasked, mut unasked_paths, mut untracked) = (0u64, 0u64, Vec::new(), false);
+            let mut ctx = sprawl_advisor::clean::RunCtx::hand_picked();
+            // what the question listed, to tell apart what appears after it
+            let asked = take.asked.as_ref().filter(|_| take.new).map(|a| std::sync::Arc::new(sprawl_advisor::clean::Asked::new(a.iter().cloned(), take.kept.clone())));
             for path in paths {
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
                     notes.push(format!("{}: not deleted, the Delete was stopped", path.display()));
@@ -1212,7 +1338,8 @@ impl State {
                     notes.push(format!("{}: not deleted, {e}", path.display()));
                     continue;
                 }
-                let mut keep = kept_seen.clone();
+                // Keeps the user was shown and went past go; one added since still keeps
+                let mut keep = keeps_after(&kept_seen, &take);
                 keep.extend(skipped);
                 keep.extend(skipped_at_confirmation.iter().cloned());
                 // the last look at this very item, immediately before it goes (Search rows
@@ -1222,21 +1349,27 @@ impl State {
                     notes.push(format!("{}: not deleted, {why}", path.display()));
                     continue;
                 }
-                let spare = Spare { since: Some(since), keep, seen: seen.clone(), warned: warned.clone() };
+                let key = sprawl_advisor::clean::ascii_key(&path);
+                let take_root_replaced = take.replaced.iter().find(|r| sprawl_advisor::clean::ascii_key(&r.path) == key).map(|r| (r.id, r.volume));
+                let spare = Spare { since: Some(since), keep, seen: seen.clone(), warned: warned.clone(), take_new: take.new, take_root_replaced, asked: asked.clone() };
                 let mut bin = (!permanent).then(|| sprawl_advisor::recycle::bin_for(&path));
-                let outcome = clean::run_with(&path, &Action::Remove, &spare, bin.as_mut(), &stop, &mut |n| {
+                let outcome = clean::run_ctx(&path, &Action::Remove, &spare, bin.as_mut(), &stop, &mut ctx, &mut |n| {
                     if last.elapsed().as_millis() >= 200 {
                         last = std::time::Instant::now();
                         let _ = tx.send(DelMsg::Progress(before + n));
                     }
                 });
                 before += outcome.freed + outcome.recycled;
-                notes.extend(outcome.problems);
+                notes.extend(outcome.problems.iter().cloned());
                 if let Some(keep) = &outcome.first_kept_path {
                     notes.push(spared_path_note(keep, &kept_seen));
                 }
-                if outcome.kept_new + outcome.kept_chosen + outcome.kept_protected > 0 {
-                    notes.push(format!("{}: kept {} new, {} chosen and {} protected items", path.display(), outcome.kept_new, outcome.kept_chosen, outcome.kept_protected));
+                took_new += outcome.took_new;
+                unasked += outcome.unasked;
+                untracked |= outcome.untracked;
+                unasked_paths.extend(outcome.unasked_paths.iter().cloned());
+                if let Some(why) = left_note(&outcome) {
+                    notes.push(format!("{}: {why}", path.display()));
                 }
                 if more {
                     // not in the scan on screen: nothing to read back into it
@@ -1246,6 +1379,10 @@ impl State {
             }
             if more {
                 let _ = tx.send(DelMsg::Touched(touched));
+            }
+            if took_new > 0 {
+                unasked_paths.truncate(10);
+                let _ = tx.send(DelMsg::TookNew(took_new, Late { count: unasked, paths: unasked_paths, untracked }));
             }
             let _ = tx.send(DelMsg::Done(results, notes, Vec::new()));
         });
@@ -1275,13 +1412,20 @@ impl State {
                     self.delete_card(Some(bytes));
                 }
                 DelMsg::Touched(paths) => self.more_forget_deleted(&paths),
+                DelMsg::TookNew(n, late) => {
+                    self.advisor.delete_took_new += n;
+                    self.advisor.delete_took_late = late;
+                }
                 DelMsg::Done(results, notes, damaged) => {
                     finished = true;
                     self.delete_card(None);
                     self.advisor.deleting = None;
                     self.advisor.delete_stop = None;
                     if self.advisor.close_after_delete { return self.exit_now(); }
-                    crate::state::text(&self.root, "FootLeft", "");
+                    let took = std::mem::take(&mut self.advisor.delete_took_new);
+                    let late = late_text(&std::mem::take(&mut self.advisor.delete_took_late));
+                    let foot = if took > 0 { format!("Done. {} also went: created or changed after the scan.", items(took)) } else { String::new() };
+                    crate::state::text(&self.root, "FootLeft", &foot);
                     self.apply_rescans(results);
                     // files that took some of the overwrite are the first thing to say, and the
                     // list is never cut: each one is a file the user must know about
@@ -1293,7 +1437,10 @@ impl State {
                         }
                         self.tell("Some files were damaged", &body);
                     } else if !notes.is_empty() {
-                        self.tell("Some items were left alone", &notes_text(notes));
+                        let body = if late.is_empty() { notes_text(notes) } else { format!("{}\n\n{late}", notes_text(notes)) };
+                        self.tell("Some items were left alone", &body);
+                    } else if !late.is_empty() {
+                        self.tell("Deleted, with items that appeared meanwhile", &late);
                     }
                 }
             }
@@ -1361,6 +1508,99 @@ pub(crate) struct DeleteBasis {
     /// named go too ([`sprawl_advisor::clean::Spare::warned`]). None for the Advisor and for
     /// Search's rows from other drives and saved scans.
     pub warned: Warned,
+    /// A Delete picked by hand and confirmed past [`surprise_warning`]: what goes too.
+    pub take: Take,
+}
+
+/// What a hand-picked Delete takes that a Delete otherwise leaves alone, once the user said yes
+/// knowing it: anything new or changed since the scan inside the picked items (`new`, see
+/// [`sprawl_advisor::clean::Spare::take_new`]), the Keep entries covering or inside the kept
+/// items listed (`kept`), the picked items that aren't the ones scanned (`replaced`), and the
+/// name-protected items the check found besides those the warning named (`warn_more`).
+/// `asked`: every new item the check counted, to tell later which went without being in the
+/// question (None: too many to keep). Nothing for every other Delete.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Take {
+    pub new: bool,
+    pub kept: Vec<PathBuf>,
+    pub replaced: Vec<sprawl_advisor::clean::Replaced>,
+    pub warn_more: Vec<PathBuf>,
+    pub asked: Option<Vec<PathBuf>>,
+}
+
+/// What a hand-picked Delete's question is made of, kept while its check runs.
+pub(crate) struct CheckAsk {
+    pub paths: Vec<PathBuf>,
+    pub title: &'static str,
+    pub yes: &'static str,
+    /// The name-protected warning ([`named_warning`]), and the rest of the question.
+    pub warning: String,
+    pub text: String,
+    pub danger: bool,
+    pub warned: Warned,
+    pub then: Box<dyn FnOnce(&mut State, Take)>,
+}
+
+/// A hand-picked Delete's look at what is there now, before its question (see
+/// [`State::ask_after_check`]): for the scan `gen`; `prior` what an earlier look found.
+pub(crate) struct DeleteCheck {
+    pub rx: std::sync::mpsc::Receiver<sprawl_advisor::clean::Surprises>,
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub gen: u64,
+    pub ask: CheckAsk,
+    pub prior: Option<sprawl_advisor::clean::Surprises>,
+    /// When the check began (see [`State::delete_question`]).
+    pub started: std::time::Instant,
+}
+
+/// What a yes to the question built from `found` takes. The one place a [`Take`] that takes
+/// anything is made.
+fn take_of(found: &sprawl_advisor::clean::Surprises) -> Take {
+    Take { new: true, kept: found.kept_all.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone() }
+}
+
+/// A later check found something the earlier question didn't say. When either found too many
+/// items to compare by path, it counts as more: the question is asked again.
+fn found_more(before: &sprawl_advisor::clean::Surprises, now: &sprawl_advisor::clean::Surprises) -> bool {
+    use sprawl_advisor::clean::ascii_key;
+    let (Some(a), Some(b)) = (&before.all_new, &now.all_new) else { return true };
+    let set = |v: &[PathBuf]| v.iter().map(|p| ascii_key(p)).collect::<std::collections::HashSet<_>>();
+    let more = |was: &std::collections::HashSet<String>, is: &[PathBuf]| is.iter().any(|p| !was.contains(&ascii_key(p)));
+    more(&set(a), b)
+        || more(&set(&before.kept_all), &now.kept_all)
+        || now.replaced.iter().any(|r| !before.replaced.contains(r))
+        || more(&set(&before.warn_more), &now.warn_more)
+}
+
+/// The Keep list for a Delete that took `take`: every entry that covers, or lies inside, an
+/// item the question listed as kept is dropped (ASCII letters folded, as NTFS does); the rest
+/// keep.
+pub(crate) fn keeps_after(kept: &[PathBuf], take: &Take) -> Vec<PathBuf> {
+    use sprawl_advisor::clean::within_ascii;
+    kept.iter().filter(|k| !take.kept.iter().any(|p| within_ascii(p, k) || within_ascii(k, p))).cloned().collect()
+}
+
+/// New items a hand-picked Delete took that its question didn't list: how many, the first ten,
+/// and whether some couldn't be told apart (the check found too many to remember).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Late {
+    pub count: u64,
+    pub paths: Vec<PathBuf>,
+    pub untracked: bool,
+}
+
+/// What the end of a Delete says about [`Late`] items; empty when there are none.
+fn late_text(l: &Late) -> String {
+    let mut out = String::new();
+    if l.count > 0 {
+        out.push_str("These appeared after Sprawl checked, so the question didn't list them. They were deleted too:\n");
+        out.push_str(&few_of(&l.paths, l.count, 10));
+    }
+    if l.untracked {
+        if !out.is_empty() { out.push('\n'); }
+        out.push_str("More items appeared than Sprawl could track, so it can't say which of those deleted were in the question.\n");
+    }
+    out
 }
 
 /// How a Delete of the scan's nodes came about.
@@ -1392,6 +1632,9 @@ pub(crate) enum DelMsg {
     /// A Delete of Search rows from other drives or saved scans (there is no scan tree to read
     /// the paths back into): the paths it went through, to see which are gone.
     Touched(Vec<PathBuf>),
+    /// Items new or changed since the scan that went with a hand-picked Delete, and those of
+    /// them its question didn't list.
+    TookNew(u64, Late),
     Done(Vec<(PathBuf, Option<sprawl_core::Tree>)>, Vec<String>, Vec<String>),
 }
 
@@ -1404,6 +1647,74 @@ fn notes_text(notes: Vec<String>) -> String {
         text.push_str(&format!("\n...and {more} more"));
     }
     text
+}
+
+/// "1 item", "3 items".
+fn items(n: u64) -> String {
+    if n == 1 { "1 item".into() } else { format!("{n} items") }
+}
+
+/// The question's last line: what the Delete still leaves alone.
+fn left_alone(picked: Picked, warned: bool) -> &'static str {
+    match (picked, warned) {
+        (Picked::ByHand, _) => "Files another program has open, and protected places such as Windows' own folders, are left alone; every file is checked just before it changes.",
+        (Picked::Strict, true) => "New and kept items are left alone; every file is checked just before it changes.",
+        (Picked::Strict, false) => "New, kept and protected items are left alone; every file is checked just before it changes.",
+    }
+}
+
+/// Up to five paths, then how many more.
+fn few(paths: &[PathBuf], count: u64) -> String {
+    few_of(paths, count, 5)
+}
+
+/// Up to `at_most` paths, then how many more of `count`.
+fn few_of(paths: &[PathBuf], count: u64, at_most: usize) -> String {
+    let mut s: String = paths.iter().take(at_most).map(|p| format!("{}\n", p.display())).collect();
+    let shown = paths.len().min(at_most) as u64;
+    if count > shown {
+        s.push_str(&format!("...and {} more\n", count - shown));
+    }
+    s
+}
+
+/// The top of a hand-picked Delete's question when it would otherwise skip something: what is
+/// new or changed since the scan, and what is on the Keep list, said plainly with the paths.
+/// Empty when there is neither.
+pub(crate) fn surprise_warning(s: &sprawl_advisor::clean::Surprises) -> String {
+    let mut out = String::new();
+    for r in &s.replaced {
+        out.push_str(&format!("This is not the folder that was scanned: another disk or folder is at {} now. Sizes shown are from the scan, not what is there. Everything in it will be deleted. Scan again first if you're not sure.\n\n", r.path.display()));
+    }
+    if s.new_count > 0 {
+        let (were, they) = if s.new_count == 1 { ("was", "It'll") } else { ("were", "They'll") };
+        out.push_str(&format!("{} in here {were} created or changed after the scan, so not in what you see (a build or an app is probably still writing here). {they} be deleted too:\n{}\n", items(s.new_count), few(&s.new, s.new_count)));
+    }
+    if s.kept_count > 0 {
+        let (is, they) = if s.kept_count == 1 { ("is", "It'll") } else { ("are", "They'll") };
+        out.push_str(&format!("{} in here {is} on your Keep list, which Sprawl normally leaves alone. {they} be deleted too:\n{}\n", items(s.kept_count), few(&s.kept, s.kept_count)));
+    }
+    if s.named_count > 0 {
+        let (were, they) = if s.named_count == 1 { ("was", "It'll") } else { ("were", "They'll") };
+        out.push_str(&format!("{} in here {were} changed after the scan, and {} protected by name (a password vault, saved passwords, mail, a disk image and the like). {they} be deleted too:\n{}\n", items(s.named_count), if s.named_count == 1 { "is" } else { "are" }, few(&s.named, s.named_count)));
+    }
+    out
+}
+
+/// Why a Delete left part of an item, in plain words; None when nothing was left that way
+/// (problems such as a file in use come with their own reasons).
+fn left_note(o: &sprawl_advisor::clean::Outcome) -> Option<String> {
+    let mut parts = Vec::new();
+    if o.kept_new > 0 {
+        parts.push(format!("{} created or changed after the scan (scan again to see them)", items(o.kept_new)));
+    }
+    if o.kept_chosen > 0 {
+        parts.push(format!("{} on your Keep list or in a folder skipped in Settings", items(o.kept_chosen)));
+    }
+    if o.kept_protected > 0 {
+        parts.push(format!("{} Sprawl protects (passwords, mail, disk images and the like)", items(o.kept_protected)));
+    }
+    (!parts.is_empty()).then(|| format!("left alone: {}", parts.join("; ")))
 }
 
 /// The delete and overwrite workers put Keeps and scan exclusions in the same Spare.
@@ -1935,5 +2246,65 @@ mod tests {
         assert_eq!(t.nodes[ROOT].size, 10);
         assert!(!alive(&t, o) && alive(&t, a));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The question lists what is new and what is kept, up to five each, then how many more.
+    #[test]
+    fn the_question_lists_new_and_kept_items() {
+        let new: Vec<PathBuf> = (0..5).map(|i| PathBuf::from(format!(r"C:\w\target\n{i}"))).collect();
+        let s = sprawl_advisor::clean::Surprises { new: new.clone(), new_count: 8, kept: vec![PathBuf::from(r"C:\w\target\k")], kept_count: 1, keeps: vec![PathBuf::from(r"C:\w\target\k")], ..Default::default() };
+        let w = surprise_warning(&s);
+        assert!(w.starts_with("8 items in here were created or changed after the scan"), "{w}");
+        assert!(w.contains("They'll be deleted too:\n") && w.contains(r"C:\w\target\n4") && w.contains("...and 3 more"), "{w}");
+        assert!(w.contains("1 item in here is on your Keep list") && w.contains(r"C:\w\target\k"), "{w}");
+        assert_eq!(surprise_warning(&Default::default()), "");
+        assert!(!left_alone(Picked::ByHand, false).contains("New"));
+        assert!(left_alone(Picked::Strict, false).starts_with("New, kept"));
+        let o = sprawl_advisor::clean::Outcome { kept_protected: 2, ..Default::default() };
+        assert_eq!(left_note(&o).unwrap(), "left alone: 2 items Sprawl protects (passwords, mail, disk images and the like)");
+        assert_eq!(left_note(&Default::default()), None);
+    }
+
+    /// A picked item that isn't the one scanned, and changed name-protected items, are said
+    /// apart, at the very top for the first.
+    #[test]
+    fn the_question_says_when_the_item_is_not_the_scanned_one() {
+        let s = sprawl_advisor::clean::Surprises { replaced: vec![sprawl_advisor::clean::Replaced { path: PathBuf::from(r"D:\x"), id: 1, volume: None }], named: vec![PathBuf::from(r"D:\x\a.kdbx")], named_count: 1, new_count: 2, new: vec![PathBuf::from(r"D:\x\n")], ..Default::default() };
+        let w = surprise_warning(&s);
+        assert!(w.starts_with(r"This is not the folder that was scanned: another disk or folder is at D:\x now."), "{w}");
+        assert!(w.contains("1 item in here was changed after the scan, and is protected by name") && w.contains(r"D:\x\a.kdbx"), "{w}");
+        assert!(w.contains("2 items in here were created or changed after the scan"), "{w}");
+    }
+
+    /// The worker's Keep list: an entry covering, or inside, a kept item the question listed
+    /// goes, whatever its case; others keep.
+    #[test]
+    fn the_keeps_shown_are_dropped_and_no_others() {
+        let take = Take { kept: vec![PathBuf::from(r"C:\Build\Target\Keep")], ..Default::default() };
+        let kept = [PathBuf::from(r"c:\build\target\keep"), PathBuf::from(r"C:\Build"), PathBuf::from(r"C:\Build\Target\Keep\deep"), PathBuf::from(r"C:\Build\Target\Keeper"), PathBuf::from(r"D:\Other")];
+        assert_eq!(keeps_after(&kept, &take), [PathBuf::from(r"C:\Build\Target\Keeper"), PathBuf::from(r"D:\Other")]);
+        assert_eq!(keeps_after(&kept, &Take::default()), kept);
+        // ASCII folding only: a look-alike (a Kelvin sign for the K) is another name
+        let kelvin = Take { kept: vec![PathBuf::from("C:\\\u{212A}eep")], ..Default::default() };
+        assert_eq!(keeps_after(&[PathBuf::from(r"C:\keep")], &kelvin), [PathBuf::from(r"C:\keep")]);
+        // what went without being in the question is said, and so is not being able to tell
+        let late = Late { count: 12, paths: (0..10).map(|i| PathBuf::from(format!(r"C:\t\{i}"))).collect(), untracked: true };
+        let t = late_text(&late);
+        assert!(t.contains(r"C:\t\9") && t.contains("...and 2 more") && t.contains("More items appeared than Sprawl could track"), "{t}");
+        assert_eq!(late_text(&Late::default()), "");
+        // too many to compare by path: asked again
+        assert!(found_more(&sprawl_advisor::clean::Surprises::default(), &sprawl_advisor::clean::Surprises::default()));
+        let before = sprawl_advisor::clean::Surprises { all_new: Some(vec![PathBuf::from(r"C:\t\a")]), ..Default::default() };
+        assert!(!found_more(&before, &before.clone()));
+        assert!(found_more(&before, &sprawl_advisor::clean::Surprises { all_new: Some(vec![PathBuf::from(r"C:\t\b")]), ..Default::default() }));
+    }
+
+    /// Only a yes to the checked question takes anything: one place builds such a Take.
+    #[test]
+    fn a_take_that_takes_is_built_in_one_place() {
+        let code = include_str!("commands.rs");
+        let code = &code[..code.find("#[cfg(test)]").unwrap()];
+        assert_eq!(code.matches("Take { new: true").count(), 1);
+        assert_eq!(code.matches("take_of(").count(), 3, "defined, and used on a yes and on a quiet re-check");
     }
 }

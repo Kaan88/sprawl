@@ -775,6 +775,8 @@ impl State {
     }
 
     pub(crate) fn stop_scan(&mut self) {
+        // Esc: a Delete's check before its question stops too
+        self.cancel_delete_check();
         self.pending_scan = None;
         if let Some(j) = &self.job {
             j.progress.cancel();
