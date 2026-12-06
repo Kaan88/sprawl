@@ -228,6 +228,11 @@ pub struct Spare {
     /// changed after the scan is gone through, item by item, only when the scan knew it there
     /// by its id; otherwise it is held whole until it is scanned again. None: nothing is known.
     pub seen: Option<Seen>,
+    /// A Delete from the tree the user confirmed after being warned: items on the never-list
+    /// only by their name ([`crate::safety::found_by_name`]: a vault, a disk image, a browser
+    /// profile's files) go too. False for everything else (clean-ups, Overwrite, Search's
+    /// Delete), which leaves them alone.
+    pub named_ok: bool,
 }
 
 /// What the scan saw at a path: which file was there (its id on the volume, see
@@ -285,11 +290,16 @@ pub fn seen_in(tree: std::sync::Arc<sprawl_core::Tree>) -> Seen {
 
 impl std::fmt::Debug for Spare {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Spare").field("since", &self.since).field("keep", &self.keep).field("seen", &self.seen.is_some()).finish()
+        f.debug_struct("Spare").field("since", &self.since).field("keep", &self.keep).field("seen", &self.seen.is_some()).field("named_ok", &self.named_ok).finish()
     }
 }
 
 impl Spare {
+    /// `p` is on the never-list by the end of its path and must stay (see [`Spare::named_ok`]).
+    fn protects(&self, p: &Path) -> bool {
+        never().path_hit(p).is_some_and(|e| !(self.named_ok && crate::safety::found_by_name(e)))
+    }
+
     /// `p` is one of the kept paths, or inside one.
     pub fn keeps(&self, p: &Path) -> bool {
         self.kept_path(p).is_some()
@@ -1307,7 +1317,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             continue;
         }
         let name = k.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if never().path_hit(&k).is_some() {
+        if spare.protects(&k) {
             o.kept_protected += 1;
             continue;
         }
@@ -1404,7 +1414,7 @@ fn whole(p: &Path, spare: &Spare, stop: &AtomicBool) -> Option<(u64, u64)> {
     let readable = |p: &Path| list(p).ok().filter(|l| l.1 == 0).map(|l| l.0);
     let mut stack = readable(p)?;
     while let Some(k) = stack.pop() {
-        if stop.load(Ordering::Relaxed) || odd_name(&k) || never().path_hit(&k).is_some() || spare.keeps(&k) {
+        if stop.load(Ordering::Relaxed) || odd_name(&k) || spare.protects(&k) || spare.keeps(&k) {
             return None;
         }
         let (_h, info) = win::open_attrs(&k).ok()?;
@@ -3360,7 +3370,7 @@ mod tests {
             let scan = SystemTime::now();
             let seen = seen_now(&base);
             std::thread::sleep(Duration::from_millis(50));
-            Spare { since: Some(scan), keep: Vec::new(), seen }
+            Spare { since: Some(scan), keep: Vec::new(), seen, named_ok: false }
         };
         // 1. a whole old folder moved into the cache keeps its old times, as do the files in
         // it: it stays, and what the scan saw in the cache goes
@@ -3430,7 +3440,7 @@ mod tests {
         std::fs::create_dir_all(cache.join("new_dir")).unwrap();
         std::fs::write(cache.join("new_dir").join("x.bin"), vec![0u8; 7]).unwrap();
         std::fs::write(cache.join("new.dmp"), vec![0u8; 7]).unwrap();
-        let spare = Spare { since: Some(scan), keep: vec![], seen: seen.clone() };
+        let spare = Spare { since: Some(scan), keep: vec![], seen: seen.clone(), named_ok: false };
         let stop = AtomicBool::new(false);
 
         // Match counts only the new files it would have removed
@@ -3573,6 +3583,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A leftover test browser profile in a build folder: what is on the never-list only by its
+    /// name (cookies, a disk image) stays unless the Spare says the user was warned and went
+    /// ahead (the tree's Delete), both one by one and as one move to the bin.
+    #[test]
+    fn named_items_go_only_with_named_ok() {
+        let base = std::env::temp_dir().join(format!("sprawl-named-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prof = base.join("target").join("work-mux").join("resume-mse-chrome");
+        let make = || {
+            std::fs::create_dir_all(prof.join("Default").join("Network")).unwrap();
+            std::fs::write(prof.join("Default").join("Login Data"), vec![0u8; 10]).unwrap();
+            std::fs::write(prof.join("Default").join("Network").join("Cookies"), vec![0u8; 20]).unwrap();
+            std::fs::write(prof.join("disk.vhdx"), vec![0u8; 30]).unwrap();
+            std::fs::write(prof.join("a.txt"), vec![0u8; 40]).unwrap();
+        };
+        make();
+        // as every clean-up, Overwrite and Search's Delete: the named items stay
+        let o = run(&prof, &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        assert_eq!(o.kept_protected, 2, "{:?}", o.problems);
+        assert!(prof.join("Default").join("Network").join("Cookies").exists() && prof.join("disk.vhdx").exists());
+        assert!(!prof.join("a.txt").exists() && !prof.join("Default").join("Login Data").exists(), "Login Data outside a real profile is not protected");
+        // the tree's Delete, past the warning: all of it goes
+        make();
+        let warned = Spare { named_ok: true, ..Default::default() };
+        let o = run(&prof, &Action::Remove, &warned, &AtomicBool::new(false), &mut |_| {});
+        assert_eq!(o.kept_protected, 0, "{:?}", o.problems);
+        assert!(!prof.exists(), "{:?}", o.problems);
+        // and to the Recycle Bin as one move: `whole` doesn't hold it back
+        make();
+        assert!(whole(&prof, &Spare::default(), &AtomicBool::new(false)).is_none());
+        assert_eq!(whole(&prof, &warned, &AtomicBool::new(false)), Some((100, 4)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// The report's case: a temp folder with a mail store and a link inside. The finding is
     /// kept, the mail store carved out of it; the run leaves it and removes the link as a link.
     #[test]
@@ -3647,7 +3691,7 @@ mod tests {
         assert_eq!(preview(&base, &Action::Clear { days: 0 }, &none, 0).unwrap().bytes, 600);
         // made or changed after the scan began: stays
         let scan = std::sync::Arc::new(sprawl_core::walk::inventory(&base, &sprawl_core::Progress::new()).unwrap());
-        let spare = Spare { since: Some(SystemTime::now()), keep: Vec::new(), seen: Some(seen_in(scan)) };
+        let spare = Spare { since: Some(SystemTime::now()), keep: Vec::new(), seen: Some(seen_in(scan)), named_ok: false };
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(base.join("new.log"), vec![0u8; 50]).unwrap();
         assert_eq!(preview(&base, &m, &spare, 0).unwrap().bytes, 500, "the new log stays");
@@ -3700,13 +3744,13 @@ mod tests {
         let m = Action::Match { pattern: "*.log".into() };
         let since = Some(SystemTime::now());
         std::thread::sleep(Duration::from_millis(20));
-        let spare = Spare { since, keep: Vec::new(), seen: Some(seen) };
+        let spare = Spare { since, keep: Vec::new(), seen: Some(seen), named_ok: false };
         assert_eq!(preview(&base.join("two"), &m, &spare, 0).unwrap().bytes, 100, "the same volume: it goes");
         // the scan was of another volume (a drive letter given to another disk since): held,
         // though nothing changed since
         let mut other = scan;
         for v in &mut other.volumes { v.1 ^= 1; }
-        let spare = Spare { since, keep: Vec::new(), seen: Some(seen_in(std::sync::Arc::new(other))) };
+        let spare = Spare { since, keep: Vec::new(), seen: Some(seen_in(std::sync::Arc::new(other))), named_ok: false };
         assert_eq!(preview(&base.join("two"), &m, &spare, 0).unwrap().bytes, 0, "another volume: held");
         drop(owned);
     }
@@ -3772,7 +3816,7 @@ mod tests {
         // an existing file moved in after the scan keeps its birth and write times; only its
         // change time is new (Astra's case)
         std::fs::rename(base.join("mine.doc"), cache.join("mine.doc")).unwrap();
-        let spare = Spare { since: Some(scan), keep: Vec::new(), seen: seen.clone() };
+        let spare = Spare { since: Some(scan), keep: Vec::new(), seen: seen.clone(), named_ok: false };
         let stop = AtomicBool::new(false);
         let mut bin = test_bin(&base, 1 << 30);
         let o = run_with(&cache, &Action::Remove, &spare, Some(&mut bin), &stop, &mut |_| {});
@@ -4128,7 +4172,7 @@ mod tests {
         let seen = seen_now(&base);
         std::thread::sleep(Duration::from_millis(50));
         std::fs::write(mine.join("old").join("new.txt"), vec![0u8; 5]).unwrap();
-        let spare = Spare { since: Some(scan), keep: vec![mine.join("keep")], seen: seen.clone() };
+        let spare = Spare { since: Some(scan), keep: vec![mine.join("keep")], seen: seen.clone(), named_ok: false };
         let mut bin = test_bin(&base, 1 << 30);
         let o = run_with(&mine, &Action::Remove, &spare, Some(&mut bin), &stop, &mut |_| {});
         assert!(o.problems.is_empty(), "{:?}", o.problems);

@@ -3,6 +3,11 @@
 Each release of Sprawl is listed here, newest first. The section for a version is what the
 in-app updater shows.
 
+## Unreleased
+
+- Delete from the tree warns instead of refusing when a folder holds things Sprawl protects only by their name: saved passwords and cookies of a browser profile, password vaults, mail stores, wallets and disk images (a .vhdx, a .kdbx, a .pst). The question lists up to five of them at the top and says to go ahead only if you don't need them, such as a test or leftover browser profile; you decide. Windows' folders, your real browser profiles and the other protected places are still refused. Overwrite and delete, Search's Delete and every clean-up still leave these items alone.
+- Login Data and Web Data (a browser's saved passwords and forms) are protected where a browser or an app keeps them: in a profile inside a "User Data" folder, or in an app's own folder in AppData. A copy left anywhere else, such as a test profile in a build's target folder, no longer counts as protected.
+
 ## 1.0.13 — 2026-12-02
 
 - Search: "Use as filter" applies the filter at once. Before, the Filter box showed the pattern but the tree, file list and map stayed unfiltered. The same fix covers a filter set by the AI chat or by the MCP set_filter tool while Search is open.

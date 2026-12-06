@@ -192,8 +192,17 @@ const NEVER: &[&str] = &[
     r"?:\**\Local Storage\leveldb",
     r"?:\**\IndexedDB\*.indexeddb.leveldb",
     r"?:\**\IndexedDB\*.indexeddb.blob",
-    r"?:\**\Login Data",
-    r"?:\**\Web Data",
+    // Saved passwords and forms, where a browser or an app keeps them for its user: a profile
+    // in a `User Data` folder (any Chromium browser, any drive), or an app's own folder in
+    // AppData (`AppData\Local\<app>`, `AppData\Roaming\<app>`, as Electron apps keep them).
+    // Not "anywhere": a test profile made by a tool or a build (`target\...\Default\Login Data`)
+    // is not one. The browsers' own folders above stay protected whole.
+    r"?:\**\User Data\*\Login Data",
+    r"?:\**\User Data\*\Web Data",
+    r"?:\**\AppData\Local\*\Login Data",
+    r"?:\**\AppData\Local\*\Web Data",
+    r"?:\**\AppData\Roaming\*\Login Data",
+    r"?:\**\AppData\Roaming\*\Web Data",
 ];
 
 /// Folders that hold the user's own work.
@@ -324,6 +333,14 @@ fn cache_carve_out_applies(f: &Finding, path: &str, never: &Never, list: &[Cache
 /// opposed to one that names an item found anywhere (`?:\**\Login Data`) or one exact path.
 fn is_folder_cover(entry: &str) -> bool {
     entry.ends_with(r"\**") && !entry.starts_with(r"?:\**")
+}
+
+/// A never-list entry that names an item found anywhere by its name or the end of its path
+/// (`?:\**\*.kdbx`, `?:\**\Default\Cookies`, `?:\**\Thunderbird\Profiles\**`), as opposed to one
+/// that covers a place (Windows' folders, a browser's real `User Data`, a profile). A Delete from
+/// the tree warns about these and lets the user decide; every other action still refuses them.
+pub fn found_by_name(entry: &str) -> bool {
+    entry.starts_with(r"?:\**\")
 }
 
 /// Every `X:\...` spelling a path could stand for, with backslashes. `\\?\` and `\\.\` are
@@ -463,6 +480,12 @@ impl Never {
     pub fn all_hits(&self, path: &str) -> Vec<&str> {
         let Some(forms) = drive_forms(path) else { return vec!["(a path Sprawl can't check)"] };
         self.patterns.iter().filter(|(_, pat)| forms.iter().any(|p| pat.matches(p) || pat.is_above(p))).map(|(s, _)| s.as_str()).collect()
+    }
+
+    /// The first entry `path` falls under or holds that covers a place, not one found by name
+    /// ([`found_by_name`]): what a Delete from the tree still refuses.
+    pub fn place_hit(&self, path: &str) -> Option<&str> {
+        self.all_hits(path).into_iter().find(|h| !found_by_name(h))
     }
 
     /// The `?:\**\<tail>` entries: (tail segments, the entry, what a name must end with to be
@@ -1368,6 +1391,41 @@ mod tests {
         assert!(m.hit(&names(&["mail.ost", "x"])).is_some());
     }
 
+    /// Login Data and Web Data: protected in a real browser profile or an app's AppData folder,
+    /// not wherever a tool or a build left a test profile. And which entries are found by name
+    /// (the tree's Delete warns about those) and which cover a place (still refused).
+    #[test]
+    fn saved_passwords_only_where_a_browser_keeps_them() {
+        let never = Never::default_list();
+        for p in [
+            r"C:\Users\sam\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+            r"C:\Users\sam\AppData\Local\Google\Chrome\User Data\Profile 3\Web Data",
+            r"D:\Portable\Thorium\User Data\Default\Login Data",
+            r"C:\Users\sam\AppData\Roaming\SomeApp\Login Data",
+            r"C:\Users\sam\AppData\Local\SomeApp\Web Data",
+        ] {
+            assert!(never.hit(p).is_some(), "{p}");
+            assert!(never.path_hit(std::path::Path::new(p)).is_some(), "{p}");
+        }
+        for p in [r"C:\x\target\work\prof\Default\Login Data", r"C:\Users\sam\Desktop\screenshot-tool\target\work-mux\resume-mse-chrome\Default\Web Data"] {
+            assert!(never.hit(p).is_none(), "{p}: {:?}", never.all_hits(p));
+            assert!(never.path_hit(std::path::Path::new(p)).is_none(), "{p}");
+        }
+        // the real profile is covered by its place too, so the tree's Delete still refuses it
+        let real = r"C:\Users\sam\AppData\Local\Google\Chrome\User Data\Default\Login Data";
+        assert!(never.place_hit(real).is_some());
+        assert!(never.place_hit(r"C:\Users\sam\AppData\Local\Google\Chrome").is_some(), "above a place");
+        assert!(never.place_hit(r"C:\Windows\System32").is_some());
+        // found by name only: a warning, not a refusal
+        for p in [r"D:\vms\a.vhdx", r"D:\work\target\prof\Default\Network\Cookies", r"D:\Portable\Thunderbird\Profiles\x", r"D:\keys\me.kdbx"] {
+            let hits = never.all_hits(p);
+            assert!(!hits.is_empty() && hits.iter().all(|h| found_by_name(h)), "{p}: {hits:?}");
+            assert!(never.place_hit(p).is_none(), "{p}");
+        }
+        assert!(NEVER.iter().filter(|e| found_by_name(e)).all(|e| e.starts_with(r"?:\**\")));
+        assert!(!found_by_name(r"?:\Users\*\AppData\Local\Google\Chrome\User Data\**") && !found_by_name(r"%LOCALAPPDATA%"));
+    }
+
     #[test]
     fn never_list() {
         std::env::set_var("SystemDrive", "C:");
@@ -1548,7 +1606,7 @@ mod tests {
             std::fs::write(p, vec![1u8; n]).unwrap();
         };
         write(ud.join("Default").join("Cache").join("Cache_Data").join("f_000001"), 3000);
-        write(ud.join("Default").join("Cache").join("Login Data"), 10); // a protected name, somehow inside
+        write(ud.join("Default").join("Cache").join("vault.kdbx"), 10); // a protected name, somehow inside
         write(ud.join("Default").join("Login Data"), 100);
         write(ud.join("Default").join("Bookmarks"), 100);
         write(ud.join("Default").join("Network").join("Cookies"), 100);
@@ -1628,7 +1686,7 @@ mod tests {
         // the run: the cache goes, the protected name inside and the profile's files stay
         let o = crate::clean::run(&cache, &Action::Clear { days: 0 }, &crate::clean::Spare::default(), &std::sync::atomic::AtomicBool::new(false), &mut |_| {});
         assert_eq!((o.freed, o.kept_protected), (3000, 1), "{:?}", o.problems);
-        assert!(cache.exists() && cache.join("Login Data").exists() && !cache.join("Cache_Data").exists());
+        assert!(cache.exists() && cache.join("vault.kdbx").exists() && !cache.join("Cache_Data").exists());
         for k in [r"Default\Login Data", r"Default\Bookmarks", r"Default\Network\Cookies", r"Profile 2\Code Cache\js\a", r"Guest Profile\Cache\x"] {
             assert!(ud.join(k).exists(), "{k}");
         }

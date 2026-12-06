@@ -566,7 +566,7 @@ impl State {
         };
         self.search.more.picks.clear();
         self.search.more.sel = None;
-        let basis = crate::commands::DeleteBasis { since, seen: None, total, precheck: Some(Arc::new(precheck)), more: true };
+        let basis = crate::commands::DeleteBasis { since, seen: None, total, precheck: Some(Arc::new(precheck)), more: true, named_ok: false };
         self.manual_delete_with(paths, permanent, basis);
         if self.view == View::Search {
             self.refresh_rows();

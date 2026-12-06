@@ -132,9 +132,9 @@ const CHROMIUM_COOKIE_FILES: &[&str] = &[r"Network\Cookies"];
 const CHROMIUM_HISTORY_FILES: &[&str] = &["History", "Visited Links", "Top Sites", "Shortcuts"];
 const CHROMIUM_COOKIE_WAIVES: &[&str] = &[r"?:\**\Network\Cookies"];
 const AUTOFILL_FILES: &[&str] = &["Web Data"];
-/// Chromium's `Web Data` is held by name anywhere on the never-list, for every browser's copy:
-/// passed for this part's own file only (its exact profile path is checked too).
-const AUTOFILL_WAIVES: &[&str] = &[r"?:\**\Web Data"];
+/// Chromium's `Web Data` is held by name in any `User Data` profile on the never-list, for every
+/// browser's copy: passed for this part's own file only (its exact profile path is checked too).
+const AUTOFILL_WAIVES: &[&str] = &[r"?:\**\User Data\*\Web Data"];
 const AUTOFILL_WHY: &str = "Chrome keeps what you typed into web forms in a database called Web Data, in a table of its own. Sprawl takes the rows out of that table and nothing else. Saved addresses, payment cards, passwords, search engines and bookmarks stay. Up to five copies of the database are kept in %LOCALAPPDATA%\\Sprawl\\backups\\privacy, and copies older than 30 days are dropped. The file may not get smaller.";
 const EDGE_AUTOFILL_WHY: &str = "Edge keeps what you typed into web forms in a database called Web Data, in a table of its own. Sprawl takes the rows out of that table and nothing else. Saved addresses, payment cards, passwords, search engines and bookmarks stay. Up to five copies of the database are kept in %LOCALAPPDATA%\\Sprawl\\backups\\privacy, and copies older than 30 days are dropped. The file may not get smaller.";
 const BRAVE_AUTOFILL_WHY: &str = "Brave keeps what you typed into web forms in a database called Web Data, in a table of its own. Sprawl takes the rows out of that table and nothing else. Saved addresses, payment cards, passwords, search engines and bookmarks stay. Up to five copies of the database are kept in %LOCALAPPDATA%\\Sprawl\\backups\\privacy, and copies older than 30 days are dropped. The file may not get smaller.";
@@ -792,6 +792,11 @@ pub(crate) mod tests {
             for k in ["Login Data", "Web Data"] {
                 // a file this part edits on purpose is its own to waive
                 if p.files.iter().any(|f| f.eq_ignore_ascii_case(k)) {
+                    continue;
+                }
+                // Chromium's names, held by name in a `User Data` profile; Firefox keeps no such
+                // files (its profiles are held whole by their place)
+                if p.browser == "privacy.firefox" {
                     continue;
                 }
                 let hits = never.all_hits(&base.join("Default").join(k).to_string_lossy());
