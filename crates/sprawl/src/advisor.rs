@@ -1839,7 +1839,7 @@ impl State {
                     return;
                 }
                 // the Advisor's suggestion: everything on the never-list refused, as before
-                self.delete_single(n, false, false);
+                self.delete_single(n, false, crate::commands::Picked::Strict);
                 return;
             }
             "AdvExplore" => {

@@ -197,6 +197,12 @@ const NEVER: &[&str] = &[
     // AppData (`AppData\Local\<app>`, `AppData\Roaming\<app>`, as Electron apps keep them).
     // Not "anywhere": a test profile made by a tool or a build (`target\...\Default\Login Data`)
     // is not one. The browsers' own folders above stay protected whole.
+    // a Chromium profile by its own folder name, as the Cookies entries above: kept by every
+    // clean-up wherever an app embeds one (Steam's htmlcache, NVIDIA's CefCache, Epic's overlay)
+    r"?:\**\Default\Login Data",
+    r"?:\**\Default\Web Data",
+    r"?:\**\Profile *\Login Data",
+    r"?:\**\Profile *\Web Data",
     r"?:\**\User Data\*\Login Data",
     r"?:\**\User Data\*\Web Data",
     r"?:\**\AppData\Local\*\Login Data",
@@ -220,7 +226,33 @@ pub const TAIL_DEPTH: usize = 5;
 
 /// Where apps keep their live data: a name-only hit here is refused by a Delete from the tree
 /// too (an app's cookies, a messenger's data, a browser channel the place list doesn't name).
-const APP_DATA: &[&str] = &[r"?:\Users\*\AppData\**", r"%USERPROFILE%\AppData\**", r"%LOCALAPPDATA%\**", r"%APPDATA%\**"];
+const APP_DATA: &[&str] = &[
+    r"?:\Users\*\AppData\**",
+    r"%USERPROFILE%\AppData\**",
+    r"%LOCALAPPDATA%\**",
+    r"%APPDATA%\**",
+    // a profile outside \Users, a Roaming folder redirected elsewhere
+    r"?:\**\AppData\Local\**",
+    r"?:\**\AppData\LocalLow\**",
+    r"?:\**\AppData\Roaming\**",
+];
+
+/// Adds to `names` (an item's last names, lower case, last first) those of `at` and the folders
+/// above it, up to [`TAIL_DEPTH`]. A root (no parent, or named by a whole path, as a scan's or
+/// an index's roots are) gives the names of its whole path, so a scan rooted deep is read as
+/// the disk is.
+pub fn push_names_above<N: Copy>(names: &mut Vec<String>, mut at: Option<N>, name: impl Fn(N) -> String, parent: impl Fn(N) -> Option<N>, path: impl Fn(N) -> std::path::PathBuf) {
+    while let Some(j) = at.filter(|_| names.len() < TAIL_DEPTH) {
+        let own = name(j);
+        if parent(j).is_none() || own.contains(['\\', ':']) {
+            names.extend(path(j).components().rev().map(|c| c.as_os_str().to_string_lossy().to_lowercase()));
+            names.truncate(TAIL_DEPTH);
+            return;
+        }
+        names.push(own.to_lowercase());
+        at = parent(j);
+    }
+}
 
 /// Folders that hold the user's own work.
 const USER_DATA: &[&str] = &[
@@ -542,18 +574,7 @@ impl Never {
             if quick_match(&tails, raw) {
                 // the node's name and those of the folders above it, last first
                 let mut names = Vec::new();
-                let mut i = Some(k);
-                while let Some(j) = i.filter(|_| names.len() < TAIL_DEPTH) {
-                    if tree.nodes[j].parent.is_none() || tree.nodes[j].name.contains(['\\', ':']) {
-                        // a scan's root is named by its whole path: its own names, last first
-                        let root = tree.path_of(j);
-                        names.extend(root.components().rev().map(|c| c.as_os_str().to_string_lossy().to_lowercase()));
-                        names.truncate(TAIL_DEPTH);
-                        break;
-                    }
-                    names.push(tree.nodes[j].name.to_lowercase());
-                    i = tree.nodes[j].parent;
-                }
+                push_names_above(&mut names, Some(k), |j| tree.nodes[j].name.clone(), |j| tree.nodes[j].parent, |j| tree.path_of(j));
                 if let Some((_, s, _)) = tails.iter().find(|(t, _, _)| ends_with(&names, t)) {
                     out.push((k, *s));
                     continue;
@@ -1450,9 +1471,27 @@ mod tests {
             assert!(never.hit(p).is_some(), "{p}");
             assert!(never.path_hit(std::path::Path::new(p)).is_some(), "{p}");
         }
-        for p in [r"C:\x\target\work\prof\Default\Login Data", r"C:\Users\sam\Desktop\screenshot-tool\target\work-mux\resume-mse-chrome\Default\Web Data"] {
+        // not in a profile folder (`Default`, `Profile <n>`), nor where a browser or an app keeps
+        // them: not protected
+        for p in [r"C:\x\target\work\prof\Login Data", r"C:\Users\sam\Desktop\screenshot-tool\target\Web Data", r"D:\src\fixtures\Login Data"] {
             assert!(never.hit(p).is_none(), "{p}: {:?}", never.all_hits(p));
             assert!(never.path_hit(std::path::Path::new(p)).is_none(), "{p}");
+        }
+        // in a profile folder by its name: kept by every clean-up (Steam's htmlcache, which its
+        // built-in cleaner clears, NVIDIA's CefCache), and only warned about by a hand-picked
+        // Delete outside AppData
+        for p in [
+            r"C:\Users\sam\AppData\Local\Steam\htmlcache\Default\Login Data",
+            r"C:\Users\sam\AppData\Local\Steam\htmlcache\Default\Web Data",
+            r"C:\Users\sam\AppData\Local\NVIDIA Corporation\NVIDIA app\CefCache\Default\Login Data",
+            r"C:\Users\sam\AppData\Local\EpicGamesLauncher\Saved\webcache\Profile 1\Web Data",
+        ] {
+            assert!(never.hit(p).is_some() && never.path_hit(std::path::Path::new(p)).is_some(), "{p}");
+            assert!(never.place_hit(p).is_some(), "{p}: in AppData");
+        }
+        for p in [r"C:\x\target\work\prof\Default\Login Data", r"C:\Users\sam\Desktop\screenshot-tool\target\work-mux\resume-mse-chrome\Default\Web Data"] {
+            let hits = never.all_hits(p);
+            assert!(!hits.is_empty() && hits.iter().all(|h| found_by_name(h)) && never.place_hit(p).is_none(), "{p}: {hits:?}");
         }
         // the real profile is covered by its place too, so the tree's Delete still refuses it
         let real = r"C:\Users\sam\AppData\Local\Google\Chrome\User Data\Default\Login Data";
@@ -1470,6 +1509,10 @@ mod tests {
             r"C:\Users\sam\AppData\Roaming\Telegram Desktop\tdata",
             r"C:\Users\sam\AppData\Local\Google\Chrome Beta\User Data\Default\Network\Cookies",
             r"C:\Users\sam\AppData\Roaming\SomeElectronApp\Local Storage\leveldb",
+            // a profile outside \Users, a redirected Roaming folder, LocalLow
+            r"D:\Profiles\sam\AppData\Local\App\Default\Network\Cookies",
+            r"\\server\home\sam\AppData\Roaming\App\Local Storage\leveldb",
+            r"C:\Users\sam\AppData\LocalLow\App\Default\Cookies",
         ] {
             assert!(never.in_app_data(p) && never.place_hit(p).is_some(), "{p}");
         }
@@ -1490,6 +1533,10 @@ mod tests {
     fn hits_inside_reads_the_names_above_the_scan_root() {
         let base = std::env::temp_dir().join(format!("sprawl-deep-root-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
+        if !Never::default_list().in_app_data(&base.to_string_lossy()) {
+            eprintln!("skipped: %TEMP% is not inside AppData here, and this test needs a folder in it");
+            return;
+        }
         let roaming = base.join("AppData").join("Roaming");
         std::fs::create_dir_all(roaming.join("SomeApp")).unwrap();
         std::fs::write(roaming.join("SomeApp").join("Login Data"), b"x").unwrap();

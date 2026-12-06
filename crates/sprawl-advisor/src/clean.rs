@@ -229,12 +229,12 @@ pub struct Spare {
     /// by its id; otherwise it is held whole until it is scanned again. None: nothing is known.
     pub seen: Option<Seen>,
     /// A Delete the user picked by hand from the scan and confirmed past a warning: the items
-    /// the warning named (lower case, see [`warned_set`]). Such an item, or anything inside one,
+    /// the warning named (see [`warned_set`]). Such an item, or anything inside one,
     /// that is on the never-list only by its name ([`crate::safety::found_by_name`]: a vault, a
     /// disk image, a test browser profile's files) and isn't in AppData goes too. None for
     /// everything else (clean-ups, the Advisor, Overwrite, Search's other drives), which leaves
     /// them alone; so is anything the warning didn't name (it appeared after the scan).
-    pub warned: Option<std::sync::Arc<std::collections::HashSet<PathBuf>>>,
+    pub warned: Option<std::sync::Arc<Vec<PathBuf>>>,
 }
 
 /// What the scan saw at a path: which file was there (its id on the volume, see
@@ -304,7 +304,7 @@ impl Spare {
 
     /// `p`, or a folder above it, is one of the items the Delete's warning named.
     pub fn was_warned(&self, p: &Path) -> bool {
-        self.warned.as_ref().is_some_and(|w| p.ancestors().any(|a| w.contains(&lower(a))))
+        self.warned.as_ref().is_some_and(|w| w.iter().any(|w| within_ascii(p, w)))
     }
 
     /// `p` is one of the kept paths, or inside one.
@@ -356,8 +356,15 @@ impl Spare {
 }
 
 /// [`Spare::warned`] from the paths a Delete's warning named.
-pub fn warned_set(paths: impl IntoIterator<Item = PathBuf>) -> std::sync::Arc<std::collections::HashSet<PathBuf>> {
-    std::sync::Arc::new(paths.into_iter().map(|p| lower(&p)).collect())
+pub fn warned_set(paths: impl IntoIterator<Item = PathBuf>) -> std::sync::Arc<Vec<PathBuf>> {
+    std::sync::Arc::new(paths.into_iter().collect())
+}
+
+/// `p` is `w` or inside it, name by name, ignoring case in ASCII letters only (as NTFS would
+/// for them): no other letters are folded, so a look-alike name never matches.
+fn within_ascii(p: &Path, w: &Path) -> bool {
+    let mut pc = p.components();
+    w.components().all(|c| pc.next().is_some_and(|d| d.as_os_str().to_string_lossy().eq_ignore_ascii_case(&c.as_os_str().to_string_lossy())))
 }
 
 fn lower(p: &Path) -> PathBuf {
@@ -3605,7 +3612,10 @@ mod tests {
         let base = repo.join("target").join(format!("sprawl-named-ok-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let prof = base.join("target").join("work-mux").join("resume-mse-chrome");
-        assert!(!never().in_app_data(&prof.to_string_lossy()), "this test needs a folder outside AppData");
+        if never().in_app_data(&prof.to_string_lossy()) {
+            eprintln!("skipped: the checkout is inside AppData, and this test needs a folder outside it");
+            return;
+        }
         let make = || {
             std::fs::create_dir_all(prof.join("Default").join("Network")).unwrap();
             std::fs::write(prof.join("Default").join("Login Data"), vec![0u8; 10]).unwrap();
@@ -3616,15 +3626,20 @@ mod tests {
         make();
         // as every clean-up, the Advisor, Overwrite and Search's other drives: the named items stay
         let o = run(&prof, &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
-        assert_eq!(o.kept_protected, 2, "{:?}", o.problems);
+        assert_eq!(o.kept_protected, 3, "{:?}", o.problems);
         assert!(prof.join("Default").join("Network").join("Cookies").exists() && prof.join("disk.vhdx").exists());
-        assert!(!prof.join("a.txt").exists() && !prof.join("Default").join("Login Data").exists(), "Login Data outside a real profile is not protected");
+        assert!(prof.join("Default").join("Login Data").exists(), "a profile's Login Data, by its folder's name");
+        assert!(!prof.join("a.txt").exists());
         // warned about one of them only (in another case): the other stays
         make();
         let only_disk = Spare { warned: Some(warned_set([PathBuf::from(prof.join("DISK.vhdx").to_string_lossy().to_string())])), ..Default::default() };
         let o = run(&prof, &Action::Remove, &only_disk, &AtomicBool::new(false), &mut |_| {});
-        assert_eq!(o.kept_protected, 1, "{:?}", o.problems);
+        assert_eq!(o.kept_protected, 2, "{:?}", o.problems);
         assert!(!prof.join("disk.vhdx").exists() && prof.join("Default").join("Network").join("Cookies").exists());
+        // a look-alike name (a Kelvin sign for the K) is not the warned item
+        assert!(within_ascii(Path::new(r"C:\X\K.VHDX"), Path::new(r"c:\x\k.vhdx")));
+        assert!(!within_ascii(Path::new(r"c:\x\k.vhdx"), Path::new("c:\\x\\\u{212A}.vhdx")));
+        assert!(within_ascii(Path::new(r"c:\x\a\b"), Path::new(r"C:\X\A")) && !within_ascii(Path::new(r"c:\x\ab"), Path::new(r"c:\x\a")));
         // warned about the whole folder: all of it goes
         make();
         let warned = Spare { warned: Some(warned_set([prof.clone()])), ..Default::default() };
@@ -3644,7 +3659,10 @@ mod tests {
     fn named_items_in_app_data_stay_even_when_warned() {
         let base = std::env::temp_dir().join(format!("sprawl-named-appdata-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        assert!(never().in_app_data(&base.to_string_lossy()));
+        if !never().in_app_data(&base.to_string_lossy()) {
+            eprintln!("skipped: %TEMP% is not inside AppData here, and this test needs a folder in it");
+            return;
+        }
         std::fs::create_dir_all(base.join("Default").join("Network")).unwrap();
         std::fs::write(base.join("Default").join("Network").join("Cookies"), b"x").unwrap();
         std::fs::write(base.join("a.txt"), b"x").unwrap();

@@ -168,12 +168,9 @@ fn more_folder_refusal(place: &crate::search_more::Place, id: usize, path: &Path
         let raw = ix.name(j);
         if matcher.maybe(&raw) {
             // the item's last names (lower case, last first), as far as a never-list entry looks
-            let mut names = vec![raw.to_lowercase()];
-            let mut at = ix.parent(j);
-            while let Some(i) = at.filter(|_| names.len() < sprawl_advisor::safety::TAIL_DEPTH) {
-                names.push(ix.name(i).to_lowercase());
-                at = ix.parent(i);
-            }
+            // (an index's root by the names of its whole path, as Delete reads a scan's)
+            let mut names = Vec::new();
+            sprawl_advisor::safety::push_names_above(&mut names, Some(j), |i| ix.name(i), |i| ix.parent(i), |i| ix.path_of(i));
             if let Some(p) = matcher.hit(&names) {
                 let held = ix.path_of(j);
                 return Some(format!("This folder holds
