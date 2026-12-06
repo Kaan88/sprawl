@@ -3,7 +3,7 @@
 Each release of Sprawl is listed here, newest first. The section for a version is what the
 in-app updater shows.
 
-## Unreleased
+## 1.0.15 — 2026-12-06
 
 - Fixed: deleting a build folder (such as a Rust `target` folder) could leave a few files behind with the note "kept 8 new", even though nothing had changed. Build tools give some files two names, and deleting the first name made the second look changed since the scan. Such a folder now goes completely. The same was true, on scans that don't record file ids, of files left in a folder the delete had already started emptying, and of a second folder picked next to the first.
 - When you delete something you picked by hand in the Tree, File View or Search, Sprawl first checks what is in there now (the delete card says "Checking what is in there now..."; Stop or Esc cancels). If files were created or changed after the scan, or some are on your Keep list, the question says so at the top and lists up to five of each. Say yes and they are deleted too, along with anything that appears while the delete runs; if something appeared that the question didn't list, Sprawl tells you afterwards which items. Sprawl no longer skips them quietly. If the question stayed open for more than a minute, Sprawl checks again before deleting and asks again if more turned up.
