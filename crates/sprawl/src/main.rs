@@ -97,7 +97,12 @@ struct Args {
     from_setup: bool,
     /// Started by an elevated copy in Program Files, as the user, only to remove the per-user copy.
     remove_per_user: bool,
+    /// Started by "Always run as administrator"'s restart: never restarts again.
+    elevated_restart: bool,
 }
+
+/// Put first on the command line of "Always run as administrator"'s restart.
+const ELEVATED_RESTART_ARG: &str = "--elevated-restart";
 
 /// Setup's [Run] entries pass this (installer/sprawl.iss).
 const FROM_SETUP_ARG: &str = "--from-setup";
@@ -107,7 +112,7 @@ const REMOVE_PER_USER_ARG: &str = "--remove-per-user";
 pub(crate) const TICKS_LEFT_ARG: &str = "--ticks-left";
 
 fn args() -> Args {
-    let mut a = Args { shot: None, folders: Vec::new(), advisor: false, ticks: Vec::new(), ticks_left: 0, resume: None, from_setup: false, remove_per_user: false };
+    let mut a = Args { shot: None, folders: Vec::new(), advisor: false, ticks: Vec::new(), ticks_left: 0, resume: None, from_setup: false, remove_per_user: false, elevated_restart: false };
     let mut it = std::env::args_os().skip(1);
     while let Some(x) = it.next() {
         if x == "--screenshot" {
@@ -124,6 +129,8 @@ fn args() -> Args {
             a.from_setup = true;
         } else if x == REMOVE_PER_USER_ARG {
             a.remove_per_user = true;
+        } else if x == ELEVATED_RESTART_ARG {
+            a.elevated_restart = true;
         } else {
             a.folders.push(PathBuf::from(x));
         }
@@ -272,15 +279,29 @@ pub(crate) fn launch() -> windows_core::Result<()> {
     // Cloaked before anything shows it (a remembered maximised place does): the window is there
     // and active (typing reaches it) but on screen only from the page's first frame, never as
     // the black it holds before that. A frame that never comes (a stuck device) still shows it
-    // after a moment.
+    // 1.5 s after the window was shown; a start that fails before showing it, at once.
     if !win32::cloak(hwnd, true) {
         bench::mark("window not cloaked (refused)");
     }
-    keep(CompositionTarget::Rendered(move |_, _| uncloak_once(hwnd))?);
+    let (shown_tx, shown_rx) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        if shown_rx.recv().is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
         uncloak_once(hwnd);
     });
+    thread_local! {
+        /// The first-frame handler, dropped (unsubscribed) after its first call.
+        static FIRST_FRAME: std::cell::RefCell<Option<windows_core::EventRevoker>> = const { std::cell::RefCell::new(None) };
+    }
+    match CompositionTarget::Rendered(move |_, _| {
+        uncloak_once(hwnd);
+        let gone = FIRST_FRAME.with(|f| f.borrow_mut().take());
+        drop(gone);
+    }) {
+        Ok(r) => FIRST_FRAME.with(|f| *f.borrow_mut() = Some(r)),
+        Err(_) => uncloak_once(hwnd),
+    }
     win32::set_app_icon(hwnd);
     bench::mark("window: icon set");
 
@@ -312,6 +333,7 @@ pub(crate) fn launch() -> windows_core::Result<()> {
     } else {
         window.Activate()?;
     }
+    let _ = shown_tx.send(());
     bench::mark("window shown");
 
     let panel = bind(&root)?;
@@ -755,20 +777,35 @@ fn uncloak_once(hwnd: win32::HWND) {
 /// says why not, for the others). Declined, this copy goes on without administrator rights.
 fn restart_elevated_first() -> bool {
     let a = args();
-    if a.shot.is_some() || a.resume.is_some() || a.remove_per_user || sprawl_core::is_elevated() || !sprawl_install::machine::may_elevate() {
+    // a copy this restart started never restarts again (the elevation may not have taken)
+    if a.shot.is_some() || a.resume.is_some() || a.remove_per_user || a.elevated_restart || sprawl_core::is_elevated() || !sprawl_install::machine::may_elevate() {
         return false;
     }
     if settings::Settings::load().bool("oAlwaysAdmin") != Some(true) {
         return false;
     }
-    let args: Vec<String> = std::env::args_os().skip(1).map(|x| dialogs::quote(std::path::Path::new(&x))).collect();
+    // an argument with a quote in it can't be a folder, and isn't passed on to an elevated copy
+    let given: Vec<String> = std::env::args_os().skip(1).map(|x| x.to_string_lossy().into_owned()).collect();
+    if given.iter().any(|x| x.contains('"')) {
+        return false;
+    }
+    // Installed for all users now: the per-user copy is removed by this copy, as the user,
+    // before the restart (the elevated copy may run as another administrator account, whose
+    // profile doesn't hold it)
+    if sprawl_install::machine::is_protected_copy() && sprawl_install::machine::per_user_install().is_some() {
+        remove_per_user_copy();
+    }
+    let line = std::iter::once(ELEVATED_RESTART_ARG.to_string()).chain(given.iter().map(|x| dialogs::quote_arg(x))).collect::<Vec<_>>().join(" ");
     // ShellExecute wants COM; this thread's apartment is left for WinUI to set up, so the
     // request goes from a thread of its own
     std::thread::spawn(move || {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
+        let started = dialogs::restart_elevated(0, &line);
+        if com {
+            unsafe { CoUninitialize() };
         }
-        dialogs::restart_elevated(0, &args.join(" "))
+        started
     })
     .join()
     .unwrap_or(false)
@@ -802,6 +839,10 @@ fn main() {
         return;
     }
     bench::mark("main entered");
+    // the settings the restart reads are in the folder this moves them to
+    if !screenshot {
+        sprawl_advisor::config::migrate_old_folders();
+    }
     if restart_elevated_first() {
         std::process::exit(0);
     }
@@ -810,7 +851,6 @@ fn main() {
     }
     if !screenshot {
         bridge::start();
-        sprawl_advisor::config::migrate_old_folders();
         sprawl_advisor::overwrite::sweep_wipe_mounts();
         // a wipe that was closed or ended part way left cipher's folder, the drive's free space in it
         wiping::look_for_wipe_leftovers();
