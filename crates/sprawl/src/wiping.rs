@@ -324,12 +324,12 @@ impl State {
         } else {
             "Sprawl uses a private mount on a different fixed volume. If it can't verify the mount, nothing is wiped.\n\n"
         });
-        body.push_str("It can take hours, and the drive fills up while it runs: other programs may have less room until it finishes.\n\n");
+        body.push_str("It can take hours, and the drive fills up while it runs: other programs may have less room until it finishes. If you stop it, or Sprawl is closed part way, cipher's temporary files stay and keep the drive nearly full until you delete their folder.\n\n");
         body.push_str("What this cannot promise:\n");
         for line in wipe_limits(review.volume_path()) {
             body.push_str(&format!("- {line}\n"));
         }
-        body.push_str(&format!("- If cipher leaves {} behind, Sprawl won't delete it. Once cipher has stopped, check the folder in File Explorer and only delete it if it contains cipher's temporary data.\n", plan.scratch.display()));
+        body.push_str(&format!("- If cipher leaves its folder behind ({letter}\\EFSTMPWP; by its volume name, {}), Sprawl won't delete it. Once cipher has stopped, check the folder in File Explorer and only delete it if it contains cipher's temporary data.\n", plan.scratch.display()));
         body.push_str(&format!("- {OLDER_COPIES}\n\n"));
         body.push_str("Wiping the free space makes deleted data harder to recover; it does not make it unrecoverable.");
         self.ask(&format!("Wipe free space on {letter}?"), &body, "Wipe free space", true, move |s| s.wipe_free_start(review, marker_dir));
@@ -524,7 +524,7 @@ fn wipe_words(w: &sprawl_advisor::overwrite::Wiped) -> (&'static str, String) {
             "The wipe ran out of time, but Windows hasn't confirmed that cipher ended. It may still be running."
         } else {
             "Windows hasn't confirmed that cipher ended. It may still be running."
-        }.to_string()
+        }.to_string() + " Until it has ended the volume may stay attached in Sprawl's private folder; Sprawl detaches it at its next start as administrator."
     } else if w.left_before_start {
         title = "Free space wipe not started";
         "Windows' cipher was not started. Nothing was overwritten.".to_string()

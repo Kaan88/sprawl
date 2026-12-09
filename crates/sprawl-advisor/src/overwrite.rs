@@ -1161,7 +1161,7 @@ pub fn leftover_scratch_words(found: &[PathBuf]) -> String {
 }
 
 fn marker_refusal(p: &Path, e: std::io::Error) -> String {
-    format!("Not started: the wipe marker {} already exists or could not be safely checked or created ({e}). Sprawl left any existing marker alone. If another wipe is running, wait for it to finish.", p.display())
+    format!("Not started: the wipe marker {} already exists or could not be safely checked or created ({e}). Sprawl left any existing marker alone. If another wipe is running, wait for it to finish. If none is (a power cut or a crash during a wipe leaves the marker behind), delete that file yourself and start the wipe again.", p.display())
 }
 
 fn marker_place(p: &Path) -> std::io::Result<(&Path, &str)> {
