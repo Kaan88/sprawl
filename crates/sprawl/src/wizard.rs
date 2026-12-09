@@ -2001,6 +2001,9 @@ impl State {
         let putting = ai_edit && ai.provider.needs_key() && !key.trim().is_empty();
         let forget = self.prefs.ai_forget_key.take();
         let mut ai_changed = false;
+        // the AI part couldn't be saved (another window changed the same setting, say): the
+        // draft, the typed key and a pressed Forget stay open to try again
+        let mut ai_failed = None;
         if (ai_edit && ai != self.prefs.ai_orig) || putting || forget.is_some() {
             if let Some(e) = &self.prefs.ai_load_error {
                 notes.push(format!("AI settings and keys were not changed: the opening config couldn't be read ({e}). Reopen Settings after fixing it."));
@@ -2009,7 +2012,7 @@ impl State {
                     notes.extend(config::save_key_changes(saved, putting.then_some(key.as_str()), forget.as_ref()).into_iter().map(str::to_owned));
                 }) {
                     Ok((changed, ())) => ai_changed = changed || putting || forget.is_some(),
-                    Err(e) => notes.push(format!("AI settings and keys were not changed: {e}")),
+                    Err(e) => ai_failed = Some(e.to_string()),
                 }
             }
         }
@@ -2057,6 +2060,13 @@ impl State {
             if self.view == crate::state::View::Advisor {
                 self.render_advisor();
             }
+        }
+        if let Some(e) = ai_failed {
+            self.prefs.ai_forget_key = forget;
+            let rest = if notes.is_empty() { String::new() } else { format!(" Also: {}.", notes.join("; ")) };
+            self.prefs.note = Some(format!("AI settings and keys were not changed: {e}. The other settings were saved. Your AI draft is still open: press Save to try again.{rest}"));
+            self.wizard_show();
+            return;
         }
         self.wizard_hide();
         let msg = if notes.is_empty() { "Settings saved.".to_string() } else { format!("Not all settings could be applied: {}.", notes.join("; ")) };

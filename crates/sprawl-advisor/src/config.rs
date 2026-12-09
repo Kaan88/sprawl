@@ -456,7 +456,10 @@ pub fn record_key_host() {
     let mut moved = Vec::new();
     for s in &servers {
         let bare = bare_host(s);
-        if bare == *s || key_for_host(s).is_some() {
+        // A saved address that is the bare host itself owns the key under it: that key is in
+        // use where it is, not one from before 1.0.6, and is never copied to another port of
+        // the host (it was, at every start, and a forgotten key came back that way).
+        if bare == *s || key_for_host(s).is_some() || servers.iter().any(|other| *other == bare) {
             continue;
         }
         if let Some(k) = key_for_host(&bare) {
