@@ -3,6 +3,21 @@
 Each release of Sprawl is listed here, newest first. The section for a version is what the
 in-app updater shows.
 
+## 1.0.16 — 2026-12-09
+
+Fixes from two outside reviews of the code shipped in 1.0.10 to 1.0.13. Neither review found a way for Sprawl to delete or wipe the wrong thing.
+
+- Security: the records of clean-ups (`%LOCALAPPDATA%\Sprawl\Cleanup logs`) are written and tidied through a folder Sprawl opens and holds itself. Before, a link planted at that folder could make Sprawl, running as administrator, write and remove record files somewhere else.
+- AI settings: a key saved for an address such as `https://host` is no longer copied at every start to another AI on a different port of the same host (`https://host:8443`), and "Forget key" for it stays forgotten.
+- AI settings: when saving fails, Settings stays open with what you typed, and a "Forget key" you had asked for still happens at the next save.
+- Settings: when two Sprawl windows each change a list (folders left out of scans, program folders, the drives Search covers), both changes are kept. Before, the window that saved last undid the other's.
+- Keep list: a `~` in an ordinary file or folder name on the Keep list no longer holds back every clean-up a program's own tool does. A Keep on a card or disc that is out of its drive keeps protecting by its name. A whole-drive clean-up held back by a Keep says so.
+- Shrinking a virtual disk: a path with letters outside the console's own set (`Gökhan`) now works; before, it could never succeed. A disk that is already attached is left alone and Sprawl says so, rather than detaching it afterwards. Whether a disk was detached is asked of Windows, so another program reading the file no longer raises a false alarm. If Sprawl is closed while a disk is attached, the next start says which disk. The check that the path can be given to diskpart now comes before WSL is shut down.
+- Compression: Undo works from Sprawl's own record of what it compressed, so it still works after the folder stops counting as a program or game library, and files compressed the older NTFS way no longer keep the Undo record from being cleared. `Windows.old` and `ModifiableWindowsApps` are never compressed.
+- Free-space wipe: if a power cut left the wipe's marker behind, the refusal now says where it is and that it can be deleted by hand. The messages name cipher's folder by drive letter and say what Stop leaves behind.
+- Browser history and form data: each browser profile keeps its own copies of a database from before an edit (the last 5; ones older than 30 days go at the next edit); before, the profiles of one browser shared the 5. Old copies are cleared at every edit. A copy whose edit was interrupted is kept rather than removed first. The result says which folder the copy is in and how to put it back. A copy never overwrites an earlier one.
+- Browser history and form data: when an edit fails after the database was opened, the message says the edit was rolled back and that the file's time may have changed, so a new scan is needed before another try.
+
 ## 1.0.15 — 2026-12-06
 
 - Fixed: deleting a build folder (such as a Rust `target` folder) could leave a few files behind with the note "kept 8 new", even though nothing had changed. Build tools give some files two names, and deleting the first name made the second look changed since the scan. Such a folder now goes completely. The same was true, on scans that don't record file ids, of files left in a folder the delete had already started emptying, and of a second folder picked next to the first.
