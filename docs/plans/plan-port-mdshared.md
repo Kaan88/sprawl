@@ -83,7 +83,7 @@ gets measured.
 | --- | --- | --- | --- |
 | 1 | **Job 1: a picture that changes every frame.** Show a caller's BGRA frame each tick with no rescale and no second copy, repainting only its own area (roadmap CA11). | 3–4 days | An example app shows a 2560 × 1000 frame that changes every tick; the time per frame and the CPU use are written into the pull request, at 1440p and 4K. |
 | 2 | **Job 3: underline look for `segments`**, with the sliding line and count pills. | 1 day | Picture test matches `t1`'s tab row, light and dark. |
-| 3 | **Job 4: an icon face** for Segoe Fluent Icons in the text engine. The drawn glyphs stay for Linux. | 1 day | Sprawl's 53 icons draw at 12, 16 and 20 px. |
+| 3 | **Job 4: an icon face** for Segoe Fluent Icons in the text engine. The drawn glyphs stay for Linux. | 1 day | Sprawl's 45 icons draw at 12, 16 and 20 px. |
 | 4 | **Job 7: three rows on the window loop** (roadmap W12 to W14): a moved event, one call that cancels held presses, the dark title bar following a settings change. | 1–2 days | Each has a test or an example that shows it. |
 | 5 | **Job 2: a menu bar inside the window.** Alt lights it, access keys, arrow keys, and the open menu follows the pointer along the bar. Start from `menu` and `submenu`; the stale branch `feat/classic-widgets` is a reference, not a base. | 3–4 days | Keyboard-only use of File, Options and Help with a cascade works in an example; picture test matches `t1:menu`. |
 | 6 | **Job 5: a column chooser** for `table`: hide and reorder from the heading (roadmap L4). | 2–3 days | A right-click on a heading hides and shows a column, and the choice is remembered. |

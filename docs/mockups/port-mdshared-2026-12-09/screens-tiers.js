@@ -113,7 +113,7 @@
       return { html: top() + body({ over: mapTip(520, 86) }), pins: CHROME1.concat([
         [330, 320, 'ok', 'The tree: <code>outline</code> keeps which rows are open and asks for children only when a row opens, <code>table</code> gives the columns, and Sprawl draws each row. The 1.2 million items stay in Sprawl\'s own model.'],
         [568, 286, 'ok', 'The percent cell is the toolkit\'s cell meter: <code>slider::draw_progress_with</code>.'],
-        [56, 308, 'job', 'Sprawl\'s 53 icons are glyphs of the Segoe Fluent Icons font. The toolkit\'s text engine knows three faces (Ui, Semibold, Mono). Job 4 adds an icon face, so every icon keeps its exact shape.'],
+        [56, 308, 'job', 'Sprawl\'s 45 icons are glyphs of the Segoe Fluent Icons font. The toolkit\'s text engine knows three faces (Ui, Semibold, Mono). Job 4 adds an icon face, so every icon keeps its exact shape.'],
         [1060, 234, 'job', 'Showing and hiding columns from the heading. Job 5.'],
         [598, 557, 'ok', 'The map bar: <code>controls::button</code> in a joined group, <code>menu_button</code> for More views and Colour.'],
         [680, 730, 'job', 'The 3D map is drawn by Direct3D. Here each frame is copied back from the GPU and handed to the painter as a picture. The toolkit can show a picture (<code>picture</code>, <code>Painter::image</code>), but not one that changes every frame without a rescale and a second copy. Job 1.'],
