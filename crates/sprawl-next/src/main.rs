@@ -1,0 +1,561 @@
+//! Sprawl on the mdshared-ui toolkit: the port's front end (docs/plans/plan-port-mdshared.md),
+//! for now a preview that opens straight on the Search page.
+//!
+//! ```text
+//! sprawl-next [<folder>...] [--query <text>]   the window; each folder is read and searched,
+//!                                              with the box holding the text given
+//! sprawl-next --time-first-paint [<folder>...] prints the time from the process's creation to
+//!                                              the first frame on screen, and exits
+//! sprawl-next --screenshot <out.png> [<folder>...] [--query <text>] [--dark | --light]
+//!             [--scale <n>] [--size <w>x<h>]   draws the page into a picture, with no window
+//! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run)
+//! ```
+//!
+//! `MDSHARED_BACKGROUND=1` keeps the window behind the others and never gives it the keyboard,
+//! for runs nobody watches. With no folder given, the newest saved scans are searched, as the
+//! WinUI front end's Search tab does when no scan is on screen.
+//!
+//! The model is plain state ([`page::Page`]); `draw` paints from it and `event` changes it, as
+//! the toolkit's docs/PORTING.md asks. Workers (reading a place, one search) reach the loop only
+//! through the host's proxy.
+//!
+//! Deliberately not here: anything that deletes, renames, moves or writes a file, the settings
+//! file's writing, updates, elevation, and the other tabs.
+
+#![windows_subsystem = "windows"]
+
+mod clock;
+mod find;
+mod look;
+mod page;
+mod winicon;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use mdshared_ui::chrome::{self, WinButton};
+use mdshared_ui::cursor::Cursor;
+use mdshared_ui::gfx::{Gfx, Painter, Rect};
+use mdshared_ui::host::{self, App, Button, Config, Cx, Event, Presented, Proxy};
+use mdshared_ui::keys::KeyName;
+use mdshared_ui::rows::Nav;
+use mdshared_ui::scroll::BarPointer;
+use mdshared_ui::table::{self, HeaderHit};
+use mdshared_ui::textfield::FieldOutcome;
+use mdshared_ui::viewport::Viewport;
+use mdshared_ui::{platform, window};
+
+use find::{Hits, Pending, Place};
+use page::{caption, lay, Focus, Hover, Page, View};
+
+/// What a worker thread tells the loop.
+enum Msg {
+    /// The system's light or dark setting may have changed (the settings portal on Linux).
+    Theme,
+    /// A place is being read: its name meanwhile.
+    Reading(String),
+    /// A place was read, or could not be: its name while reading, and the result.
+    Place(String, Result<Place, String>),
+    /// A search's answer.
+    Hits(Hits),
+}
+
+/// The start-up moments `--time-first-paint` prints, each when it happened.
+#[derive(Default)]
+struct Marks {
+    main: Option<Instant>,
+    window: Option<Instant>,
+    drawn: Option<Instant>,
+    presented_hidden: Option<Instant>,
+}
+
+struct Next {
+    page: Page,
+    proxy: Option<Proxy<Msg>>,
+    /// The folders given on the command line, read once the window exists.
+    folders: Vec<PathBuf>,
+    /// The newest search asked for, and its cancel flag.
+    gen: u64,
+    cancel: Arc<AtomicBool>,
+    bar: BarPointer,
+    /// The caret's blink time, read from the system at start.
+    blink: Option<Duration>,
+    /// Where the pointer was last, for the wheel.
+    pointer: (f32, f32),
+    /// `--time-first-paint`: print the first frame's time and close.
+    time: bool,
+    marks: Marks,
+    /// `--seconds N`: when the window closes itself.
+    seconds: Option<u64>,
+}
+
+impl Next {
+    /// What lights up or takes a press at `(x, y)`.
+    fn target(&self, w: f32, h: f32, x: f32, y: f32) -> Option<Hover> {
+        if !chrome::NATIVE_FRAME {
+            for b in [WinButton::Close, WinButton::Max, WinButton::Min] {
+                if caption(w, b).contains(x, y) {
+                    return Some(Hover::Caption(b));
+                }
+            }
+        }
+        let l = lay(w, h);
+        if self.page.field.clear_rect(l.field).is_some_and(|r| r.contains(x, y)) {
+            return Some(Hover::Clear);
+        }
+        if let Some(hit) = self.page.table.hit(l.header, x, y) {
+            return Some(Hover::Header(hit));
+        }
+        self.page.rows(l.rows).row_at(l.rows, x, y).map(Hover::Row)
+    }
+
+    /// Starts the search for what the box holds now, on another thread, and cancels the one
+    /// before. With nothing to search or an empty box the rows empty at once.
+    fn search(&mut self) {
+        self.gen += 1;
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let text = self.page.field.text().to_string();
+        let Some(proxy) = self.proxy.clone() else { return };
+        if self.page.places.is_empty() || text.trim().is_empty() {
+            self.page.set_hits(Hits { gen: self.gen, ..Hits::default() }, self.gen);
+            return;
+        }
+        self.page.searching = true;
+        let (places, sort, gen, cancel) = (self.page.places.clone(), self.page.sort(), self.gen, self.cancel.clone());
+        std::thread::spawn(move || {
+            if let Some(hits) = find::search(&places, &text, sort, gen, &cancel) {
+                proxy.send(Msg::Hits(hits));
+            }
+        });
+    }
+
+    /// Lets go of every held press without acting: the window lost the keyboard in the middle
+    /// of it, or the scale changed, and no release is coming.
+    fn let_go(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.page.input.cancel();
+        self.page.field.cancel_press();
+        self.page.table.release();
+        self.bar.cancel();
+        self.page.pressed = None;
+        cx.request_redraw_all();
+    }
+
+    /// The scroll bar's view of the rows, and its bars, for the toolkit's bar pointer.
+    fn bars(&self, area: Rect) -> (Viewport, mdshared_ui::scroll::Bars) {
+        let rows = self.page.rows(area);
+        let mut vp = Viewport::new((0.0, f64::from(rows.content())), (0.0, f64::from(rows.view)));
+        vp.offset.1 = f64::from(rows.scroll);
+        (vp, (rows.thumb(area), None))
+    }
+
+    fn theme(&mut self, cx: &mut Cx<'_, Msg>, dark: bool) {
+        let hc = cx.high_contrast();
+        if dark != self.page.dark || hc != self.page.high_contrast {
+            self.page.set_theme(dark, hc);
+            cx.set_dark(dark);
+            cx.request_redraw_all();
+        }
+    }
+}
+
+impl App for Next {
+    type Message = Msg;
+
+    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.marks.window = Some(Instant::now());
+        self.proxy = Some(cx.proxy());
+        winicon::set(cx.window());
+        if cx.high_contrast() {
+            self.page.set_theme(self.page.dark, true);
+        }
+        self.blink = platform::caret_blink_time();
+        // The settings, the list of saved scans and every place are read on other threads: the
+        // box is on screen and takes typing first, and the results fill in when they are read.
+        let (proxy, folders) = (cx.proxy(), std::mem::take(&mut self.folders));
+        std::thread::spawn(move || {
+            let settings = sprawl_shell::settings::Settings::load();
+            sprawl_shell::format::DECIMAL.store(settings.bool("decimal") == Some(true), Ordering::Relaxed);
+            for Pending { label, read } in find::pending(&folders, &settings) {
+                if !proxy.send(Msg::Reading(label.clone())) {
+                    return;
+                }
+                let proxy = proxy.clone();
+                std::thread::spawn(move || {
+                    proxy.send(Msg::Place(label, read()));
+                });
+            }
+        });
+        let proxy = cx.proxy();
+        platform::watch_system_dark(move || {
+            proxy.send(Msg::Theme);
+        });
+        if let Some(s) = self.seconds {
+            cx.timer_at("close", cx.now() + Duration::from_secs(s));
+        }
+    }
+
+    fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        let (w, h) = cx.size();
+        let l = lay(w, h);
+        // the search box first: it answers its own presses, keys, menu and input method
+        let focused = self.page.focus == Focus::Field;
+        match self.page.field.on_event(cx, &mut self.page.input, l.field, focused, &event) {
+            FieldOutcome::Unused => {}
+            FieldOutcome::Focus => {
+                self.page.focus = Focus::Field;
+                cx.request_redraw_all();
+                return;
+            }
+            FieldOutcome::Edited => {
+                self.search();
+                cx.request_redraw_all();
+                return;
+            }
+            _ => return,
+        }
+        // then the results' scroll bar
+        let (mut vp, bars) = self.bars(l.rows);
+        let out = self.bar.input_event(cx, &mut vp, bars, &event);
+        if out.scrolled {
+            self.page.scroll = vp.offset.1 as f32;
+        }
+        if out.over {
+            if self.page.hover.take().is_some() {
+                cx.request_redraw_all();
+            }
+            return;
+        }
+        match event {
+            Event::PointerMove { x, y } => {
+                self.pointer = (x, y);
+                if self.page.table.dragging().is_some() {
+                    if self.page.table.drag(x) {
+                        cx.request_redraw_all();
+                    }
+                    return;
+                }
+                let t = self.target(w, h, x, y);
+                cx.set_cursor(match t {
+                    Some(Hover::Header(HeaderHit::Edge(_))) => Cursor::ResizeEw,
+                    None | Some(Hover::Row(_)) if self.page.field.text_rect(l.field).contains(x, y) => Cursor::Text,
+                    _ => Cursor::Default,
+                });
+                if t != self.page.hover {
+                    self.page.hover = t;
+                    cx.request_redraw_all();
+                }
+            }
+            Event::PointerLeave => {
+                if self.page.hover.take().is_some() {
+                    cx.request_redraw_all();
+                }
+            }
+            Event::Press { x, y, button: Button::Left, clicks } => {
+                let t = self.target(w, h, x, y);
+                match t {
+                    Some(Hover::Caption(_)) => self.page.pressed = t,
+                    Some(Hover::Header(_)) => {
+                        if table::header_check_hit(&self.page.table, l.header, 0, x, y) {
+                            self.page.toggle_all();
+                        } else if let Some(hit) = self.page.table.press(l.header, x, y) {
+                            self.page.pressed = Some(Hover::Header(hit));
+                        }
+                    }
+                    Some(Hover::Row(i)) => {
+                        self.page.focus = Focus::Rows;
+                        self.page.cursor = Some(i);
+                        let row = self.page.rows(l.rows).rect(l.rows, i);
+                        if self.page.table.column_at(row, x) == Some(0) {
+                            self.page.toggle_pick(i);
+                        }
+                    }
+                    Some(Hover::Clear) => {}
+                    None if y < chrome::TITLE_H => {
+                        if clicks == 2 {
+                            cx.title_double_click();
+                        } else {
+                            cx.drag_window();
+                        }
+                        return;
+                    }
+                    None => {}
+                }
+                cx.request_redraw_all();
+            }
+            Event::Release { x, y, button: Button::Left } => {
+                self.page.table.release();
+                let Some(held) = self.page.pressed.take() else { return };
+                cx.request_redraw_all();
+                if self.target(w, h, x, y) != Some(held) {
+                    return;
+                }
+                match held {
+                    Hover::Caption(WinButton::Close) => cx.exit(),
+                    Hover::Caption(WinButton::Max) => cx.toggle_maximize(),
+                    Hover::Caption(WinButton::Min) => cx.minimize(),
+                    Hover::Header(HeaderHit::Title(k)) => {
+                        if self.page.table.toggle_sort(k).is_some() {
+                            self.search();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Wheel { dy, .. } => {
+                if l.rows.contains(self.pointer.0, self.pointer.1) {
+                    let rows = self.page.rows(l.rows);
+                    let to = rows.clamp_scroll(rows.scroll - dy);
+                    if to != self.page.scroll {
+                        self.page.scroll = to;
+                        self.page.hover = self.target(w, h, self.pointer.0, self.pointer.1);
+                        cx.request_redraw_all();
+                    }
+                }
+            }
+            Event::Key(k) => {
+                let Some(name) = k.name else { return };
+                let rows = !self.page.hits.rows.is_empty();
+                match (self.page.focus, name) {
+                    (_, KeyName::Char('f')) if k.mods.ctrl => self.page.focus = Focus::Field,
+                    (Focus::Field, KeyName::Down | KeyName::Tab) if rows => {
+                        self.page.focus = Focus::Rows;
+                        if self.page.cursor.is_none() {
+                            self.page.nav(l.rows, Nav::Home);
+                        }
+                    }
+                    (Focus::Rows, KeyName::Escape | KeyName::Tab) => self.page.focus = Focus::Field,
+                    (Focus::Rows, KeyName::Up) if self.page.cursor == Some(0) => self.page.focus = Focus::Field,
+                    (Focus::Rows, KeyName::Up) => self.page.nav(l.rows, Nav::Up),
+                    (Focus::Rows, KeyName::Down) => self.page.nav(l.rows, Nav::Down),
+                    (Focus::Rows, KeyName::PageUp) => self.page.nav(l.rows, Nav::PageUp),
+                    (Focus::Rows, KeyName::PageDown) => self.page.nav(l.rows, Nav::PageDown),
+                    (Focus::Rows, KeyName::Home) => self.page.nav(l.rows, Nav::Home),
+                    (Focus::Rows, KeyName::End) => self.page.nav(l.rows, Nav::End),
+                    (Focus::Rows, KeyName::Space) if !k.repeat => {
+                        if let Some(c) = self.page.cursor {
+                            self.page.toggle_pick(c);
+                        }
+                    }
+                    _ => return,
+                }
+                cx.request_redraw_all();
+            }
+            Event::Theme { dark } => self.theme(cx, dark),
+            Event::Contrast(_) => {
+                let hc = cx.high_contrast();
+                self.page.set_theme(self.page.dark, hc);
+                cx.request_redraw_all();
+            }
+            Event::Focus(true) => cx.request_redraw_all(),
+            Event::Focus(false) | Event::PressLost { .. } | Event::Scale(_) => self.let_go(cx),
+            Event::CloseRequested => cx.exit(),
+            _ => {}
+        }
+    }
+
+    fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
+        match message {
+            Msg::Theme => {
+                let dark = platform::system_is_dark();
+                self.theme(cx, dark);
+            }
+            Msg::Reading(label) => {
+                self.page.reading.push(label);
+                cx.request_redraw_all();
+            }
+            Msg::Place(label, result) => {
+                if let Some(at) = self.page.reading.iter().position(|r| *r == label) {
+                    self.page.reading.remove(at);
+                }
+                match result {
+                    Ok(place) => self.page.places.push(Arc::new(place)),
+                    Err(why) => self.page.failed.push((label, why)),
+                }
+                // what is typed already is searched in the place that has just come
+                self.search();
+                cx.request_redraw_all();
+            }
+            Msg::Hits(hits) => {
+                if self.page.set_hits(hits, self.gen) {
+                    cx.request_redraw_all();
+                }
+            }
+        }
+    }
+
+    fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == "close" {
+            cx.exit();
+            return;
+        }
+        let (w, h) = cx.size();
+        let l = lay(w, h);
+        self.page.field.on_timer(cx, &mut self.page.input, l.field, name);
+        let (mut vp, bars) = self.bars(l.rows);
+        if self.bar.on_timer(cx, &mut vp, bars, name).scrolled {
+            self.page.scroll = vp.offset.1 as f32;
+        }
+    }
+
+    fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, _damage: Rect) {
+        let (w, h) = cx.size();
+        let active = cx.focused();
+        let focused = self.page.focus == Focus::Field && active;
+        let caret_on = self.page.field.field_mut().blink_caret(cx.anim(), "search", self.blink, focused);
+        self.page.paint(p, &View { w, h, active, maximized: cx.maximized(), caret_on, bar_active: self.bar.active().0 });
+        let field = lay(w, h).field;
+        if focused {
+            // the caret's blink redraws the field only
+            cx.animating(field);
+        }
+        // The input method is allowed while the box has the keyboard, its candidate window by
+        // the box's text. (The framed field gives no caret rectangle to place it exactly.)
+        let ime = self.page.focus == Focus::Field && !self.page.input.menu_open();
+        cx.set_ime_focus(ime.then(|| self.page.field.text_rect(field)));
+        if !chrome::NATIVE_FRAME {
+            // Windows 11's snap layouts over the maximize button, clear of the resize band
+            let mut max = caption(w, WinButton::Max);
+            if !cx.maximized() {
+                max.y += window::EDGE;
+                max.h -= window::EDGE;
+            }
+            cx.set_maximize_button(Some(max));
+        }
+        self.marks.drawn.get_or_insert_with(Instant::now);
+    }
+
+    fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
+        if !self.time || !report.ok {
+            return;
+        }
+        if !report.on_screen {
+            // the first frame goes to the window while it is still hidden
+            self.marks.presented_hidden.get_or_insert(report.at);
+            return;
+        }
+        // The first frame the system took for a window that is shown: it holds the search box,
+        // as every frame does. Timed from the process's creation as Windows recorded it.
+        let m = &self.marks;
+        let at = |t: Option<Instant>| t.map_or_else(|| "?".to_string(), |t| format!("{:.1}", clock::ms(t)));
+        println!("first paint: {:.1} ms", clock::ms(report.at));
+        println!(
+            "  from the process's creation{}: main entered {} ms, window made {} ms, first frame drawn {} ms, presented to the hidden window {} ms, shown and presented {:.1} ms",
+            if clock::known() { "" } else { " (NOT KNOWN: counted from main instead)" },
+            at(m.main),
+            at(m.window),
+            at(m.drawn),
+            at(m.presented_hidden),
+            clock::ms(report.at),
+        );
+        println!("  background {}, scale {}, size {:?}, window has the keyboard {}", cx.background(), cx.scale(), cx.size(), cx.focused());
+        self.time = false;
+        cx.exit();
+    }
+}
+
+/// What the command line asked for.
+#[derive(Default)]
+struct Args {
+    folders: Vec<PathBuf>,
+    time: bool,
+    seconds: Option<u64>,
+    shot: Option<PathBuf>,
+    query: String,
+    dark: Option<bool>,
+    scale: f32,
+    size: (f32, f32),
+}
+
+fn args() -> Args {
+    let mut a = Args { scale: 1.0, size: page::SIZE, ..Args::default() };
+    let mut it = std::env::args_os().skip(1);
+    while let Some(x) = it.next() {
+        let mut text = || it.next().map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+        match x.to_str() {
+            Some("--time-first-paint") => a.time = true,
+            Some("--seconds") => a.seconds = text().parse().ok(),
+            Some("--screenshot") => a.shot = it.next().map(PathBuf::from),
+            Some("--query") => a.query = text(),
+            Some("--dark") => a.dark = Some(true),
+            Some("--light") => a.dark = Some(false),
+            Some("--scale") => a.scale = text().parse().ok().filter(|s: &f32| s.is_finite() && *s >= 0.5 && *s <= 4.0).unwrap_or(1.0),
+            Some("--size") => {
+                let v = text();
+                if let Some((w, h)) = v.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))) {
+                    if w >= page::MIN_SIZE.0 && h >= page::MIN_SIZE.1 && w <= 8000.0 && h <= 8000.0 {
+                        a.size = (w, h);
+                    }
+                }
+            }
+            _ => a.folders.push(PathBuf::from(x)),
+        }
+    }
+    a
+}
+
+/// `--screenshot`: the Search page drawn into a bitmap and written as a PNG, with no window.
+/// The folders given are read and the query searched before the picture is drawn, on this
+/// thread. Nothing of the user's is read: no settings, no saved scans.
+fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
+    let dark = a.dark.unwrap_or_else(platform::system_is_dark);
+    let mut page = Page::new(dark, false);
+    for f in &a.folders {
+        match find::scan(f) {
+            Ok(place) => page.places.push(Arc::new(place)),
+            Err(why) => page.failed.push((f.display().to_string(), why)),
+        }
+    }
+    if !a.query.is_empty() {
+        page.field.field_mut().set_text(&a.query);
+        if let Some(hits) = find::search(&page.places, &a.query, page.sort(), 1, &AtomicBool::new(false)) {
+            page.set_hits(hits, 1);
+        }
+    }
+    let (w, h) = a.size;
+    let mut bmp = mdshared_text::Bitmap::new((w * a.scale).round() as u32, (h * a.scale).round() as u32);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, a.scale);
+    page.paint(&mut p, &View { w, h, active: true, maximized: false, caret_on: true, bar_active: false });
+    drop(p);
+    bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+fn main() {
+    let main = Instant::now();
+    clock::born();
+    let a = args();
+    if let Some(out) = &a.shot {
+        if let Err(e) = screenshot(&a, out) {
+            eprintln!("sprawl-next: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let dark = platform::system_is_dark();
+    let mut page = Page::new(dark, false);
+    if !a.query.is_empty() {
+        // searched as soon as a place is read
+        page.field.field_mut().set_text(&a.query);
+    }
+    let app = Next {
+        page,
+        proxy: None,
+        folders: a.folders,
+        gen: 0,
+        cancel: Arc::new(AtomicBool::new(false)),
+        bar: BarPointer::new(),
+        blink: None,
+        pointer: (-1.0, -1.0),
+        time: a.time,
+        marks: Marks { main: Some(main), ..Marks::default() },
+        seconds: a.seconds,
+    };
+    let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env();
+    if let Err(e) = host::run(config, app) {
+        eprintln!("sprawl-next: {e}");
+        std::process::exit(1);
+    }
+}

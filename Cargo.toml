@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sprawl-core", "crates/sprawl-advisor", "crates/sprawl-install", "crates/sprawl-shell", "crates/sprawl", "crates/sprawl-release", "crates/bindgen"]
+members = ["crates/sprawl-core", "crates/sprawl-advisor", "crates/sprawl-install", "crates/sprawl-shell", "crates/sprawl", "crates/sprawl-next", "crates/sprawl-release", "crates/bindgen"]
 default-members = ["crates/sprawl-core", "crates/sprawl-advisor", "crates/sprawl-install", "crates/sprawl-shell", "crates/sprawl"]
 
 [workspace.package]

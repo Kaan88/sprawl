@@ -1,0 +1,62 @@
+//! Build script: embeds the app icon (resource 1) and a version block, so Explorer, the taskbar
+//! and the file's Properties show them, as `crates/sprawl/build.rs` does for the WinUI front
+//! end. Without the Windows SDK's rc.exe the program builds with no icon and a warning.
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let ico = manifest.join("..").join("..").join("assets").join("sprawl.ico");
+    println!("cargo:rerun-if-changed={}", ico.display());
+    let v = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let n: Vec<u32> = v.split(['.', '-']).take(3).map(|p| p.parse().unwrap_or(0)).collect();
+    let (a, b, c) = (n.first().copied().unwrap_or(0), n.get(1).copied().unwrap_or(0), n.get(2).copied().unwrap_or(0));
+    let rc = format!(
+        r#"1 ICON "{ico}"
+1 VERSIONINFO
+FILEVERSION {a},{b},{c},0
+PRODUCTVERSION {a},{b},{c},0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Sprawl disk space analyser (preview of the port)"
+      VALUE "ProductName", "Sprawl"
+      VALUE "FileVersion", "{v}"
+      VALUE "ProductVersion", "{v}"
+      VALUE "OriginalFilename", "sprawl-next.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#,
+        ico = ico.display().to_string().replace('\\', "\\\\"),
+    );
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("sprawl-next.rc");
+    fs::write(&out, rc).expect("write sprawl-next.rc");
+    let Some(rc_exe) = find_rc() else {
+        println!("cargo:warning=rc.exe (Windows SDK) not found; the program will have no icon");
+        return;
+    };
+    let res = out.with_extension("res");
+    let ok = std::process::Command::new(&rc_exe).arg("/nologo").arg("/fo").arg(&res).arg(&out).status().is_ok_and(|s| s.success());
+    if ok {
+        println!("cargo:rustc-link-arg-bins={}", res.display());
+    } else {
+        println!("cargo:warning=rc.exe failed; the program will have no icon");
+    }
+}
+
+fn find_rc() -> Option<PathBuf> {
+    let kits = PathBuf::from(env::var_os("ProgramFiles(x86)")?).join("Windows Kits").join("10").join("bin");
+    let mut versions: Vec<PathBuf> = fs::read_dir(&kits).ok()?.flatten().map(|e| e.path()).filter(|p| p.join("x64").join("rc.exe").exists()).collect();
+    versions.sort();
+    versions.pop().map(|p| p.join("x64").join("rc.exe"))
+}

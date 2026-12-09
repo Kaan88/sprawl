@@ -1,0 +1,19 @@
+[package]
+name = "sprawl-next"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+description = "Sprawl on the mdshared-ui toolkit: the port's front end, a preview that opens on the Search page."
+
+# The toolkit, every crate at one commit of its `main` (its docs/PORTING.md, "Depend on it").
+# Move the pin on purpose: read the toolkit's docs/CHANGES.md since the old pin first.
+[dependencies]
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "66f29ecaa3c99e9f27b5c74d1a6978675aa45e75", features = ["host"] }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "66f29ecaa3c99e9f27b5c74d1a6978675aa45e75" }
+# The toolkit's own winit, named only to reach the window's handle for its icon (winicon.rs).
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
+sprawl-core = { path = "../sprawl-core" }
+sprawl-advisor = { path = "../sprawl-advisor" }
+sprawl-shell = { path = "../sprawl-shell" }
