@@ -436,8 +436,10 @@ impl State {
         if !news.is_empty() {
             self.tell("A free-space wipe left its temporary files", &overwrite::leftover_scratch_words(&news));
         }
-        if let Some(disk) = SHRINK_LEFT.lock().ok().and_then(|mut slot| slot.take()) {
-            self.tell("A virtual disk may still be attached", &format!("Sprawl was closed or ended while it was shrinking {}, and that file is still in use: Windows may still have it attached. WSL or Docker may not start until it is detached. Open Disk Management, find this disk, and choose Action > Detach VHD; or restart Windows.", disk.display()));
+        let disks = SHRINK_LEFT.lock().map(|mut slot| std::mem::take(&mut *slot)).unwrap_or_default();
+        if !disks.is_empty() {
+            let names = disks.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ");
+            self.tell("A virtual disk may still be attached", &format!("Sprawl was closed or ended while it was shrinking {names}, and that file is still in use: Windows may still have it attached. WSL or Docker may not start until it is detached. Open Disk Management, find this disk, and choose Action > Detach VHD; or restart Windows."));
         }
     }
 
@@ -476,8 +478,8 @@ fn wipe_limits(root: &Path) -> Vec<String> {
 /// What a start's look at the fixed drives found, for the first frame that asks.
 static WIPE_LEFT: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
 
-/// The disk file a shrink in an earlier Sprawl never finished with, still held at this start.
-static SHRINK_LEFT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// The disk files a shrink in an earlier Sprawl never finished with, still held at this start.
+static SHRINK_LEFT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// At start, off the window's thread: is cipher's `EFSTMPWP` at the top of a fixed drive? A
 /// wipe whose Sprawl was closed, ended or crashed leaves it there with the drive's free space
@@ -524,7 +526,7 @@ fn wipe_words(w: &sprawl_advisor::overwrite::Wiped) -> (&'static str, String) {
             "The wipe ran out of time, but Windows hasn't confirmed that cipher ended. It may still be running."
         } else {
             "Windows hasn't confirmed that cipher ended. It may still be running."
-        }.to_string() + " Until it has ended the volume may stay attached in Sprawl's private folder; Sprawl detaches it at its next start as administrator."
+        }.to_string() + " If this isn't the drive Windows runs from, the volume may stay attached in Sprawl's private folder until cipher has ended; Sprawl detaches it at its next start as administrator."
     } else if w.left_before_start {
         title = "Free space wipe not started";
         "Windows' cipher was not started. Nothing was overwritten.".to_string()

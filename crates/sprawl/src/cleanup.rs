@@ -2598,17 +2598,17 @@ mod admin_tests {
         for s in 0..3 {
             std::fs::write(elsewhere.join(format!("2026-12-02 10.00.0{s}.txt")), b"theirs").unwrap();
         }
-        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&logs).arg(&elsewhere).output().is_ok_and(|o| o.status.success());
-        if !made {
-            eprintln!("skipped: no junction could be made here");
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
         // the folder is a junction: nothing is written through it and nothing there is pruned
-        assert!(log_write(&logs, Some([2026, 12, 2, 11, 0, 0]), "run").is_err());
-        prune_logs(&logs, 1, None);
-        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 3, "nothing written or removed through the link");
-        std::fs::remove_dir(&logs).unwrap();
+        // (where no junction can be made, only this half is left out)
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&logs).arg(&elsewhere).output().is_ok_and(|o| o.status.success());
+        if made {
+            assert!(log_write(&logs, Some([2026, 12, 2, 11, 0, 0]), "run").is_err());
+            prune_logs(&logs, 1, None);
+            assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 3, "nothing written or removed through the link");
+            std::fs::remove_dir(&logs).unwrap();
+        } else {
+            eprintln!("the junction half was skipped: no junction could be made here");
+        }
         // a record with a second name (a hard link) is not removed by pruning
         std::fs::create_dir_all(&logs).unwrap();
         let outside = dir.join("outside.txt");

@@ -2064,7 +2064,7 @@ impl State {
         if let Some(e) = ai_failed {
             self.prefs.ai_forget_key = forget;
             let rest = if notes.is_empty() { String::new() } else { format!(" Also: {}.", notes.join("; ")) };
-            self.prefs.note = Some(format!("AI settings and keys were not changed: {e}. The other settings were saved. Your AI draft is still open: press Save to try again.{rest}"));
+            self.prefs.note = Some(format!("AI settings and keys were not changed: {e}. The other settings were saved. Your AI draft is still open. If another window changed the same AI setting, note what you typed, close Settings and open it again; otherwise press Save to try again.{rest}"));
             self.wizard_show();
             return;
         }

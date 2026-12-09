@@ -759,13 +759,11 @@ pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut
             if [false, true].into_iter().any(|docker| crate::remedies::shrink_command(path, docker) == *command) {
                 // said at the next start if this Sprawl ends before the disk is detached
                 #[cfg(not(test))]
-                crate::remedies::shrink_begins(path);
+                let recorded = crate::remedies::shrink_begins(path);
                 tool(command, stop, &mut o);
                 recover_shrink(path, &mut o, |out| tool(&crate::remedies::detach_command(path), &AtomicBool::new(false), out));
                 #[cfg(not(test))]
-                if matches!(o.shrink_attachment, None | Some(ShrinkAttachment::Detached)) && !o.timed_out && !o.tool_interrupted && !o.tool_unconfirmed {
-                    crate::remedies::shrink_ended();
-                }
+                crate::remedies::shrink_ended(path, shrink_record_done(&o, recorded));
             } else {
                 o.problem(path, "left alone: the shrink command doesn't match this virtual disk");
             }
@@ -801,6 +799,18 @@ pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut
         o.stopped = true;
     }
     o
+}
+
+/// Whether the record of a disk being shrunk can go. A detach Windows confirmed (the shrink's
+/// own, or the recovery's after a Stop) always lets it go. A run that never said it attached
+/// lets it go only when it ended by itself and the record wasn't there before it: a run refused
+/// because an earlier one left the disk attached must not clear that earlier run's record.
+fn shrink_record_done(o: &Outcome, recorded_before: bool) -> bool {
+    match o.shrink_attachment {
+        Some(ShrinkAttachment::Detached) => true,
+        None => !recorded_before && !o.timed_out && !o.tool_interrupted && !o.tool_unconfirmed,
+        Some(_) => false,
+    }
 }
 
 fn recover_shrink(path: &Path, shrink: &mut Outcome, detach: impl FnOnce(&mut Outcome)) {
@@ -5132,4 +5142,19 @@ mod tests {
         assert_eq!((o.took_new, o.unasked, o.unasked_paths.clone(), o.untracked), (3, 1, vec![base.join("debug").join("after.exe")], false));
         let _ = std::fs::remove_dir_all(base.parent().unwrap());
     }
-}
+}    /// The record of a disk being shrunk goes when Windows confirmed a detach (also after a
+    /// Stop whose recovery detached it); a run that never attached clears only its own record.
+    #[test]
+    fn the_shrink_record_goes_only_when_the_disk_is_known_detached() {
+        let o = |a: Option<ShrinkAttachment>| Outcome { shrink_attachment: a, ..Default::default() };
+        assert!(shrink_record_done(&o(Some(ShrinkAttachment::Detached)), false));
+        assert!(shrink_record_done(&Outcome { tool_interrupted: true, stopped: true, ..o(Some(ShrinkAttachment::Detached)) }, true));
+        assert!(!shrink_record_done(&o(Some(ShrinkAttachment::Attached)), false));
+        // refused before it attached anything
+        assert!(shrink_record_done(&o(None), false));
+        assert!(!shrink_record_done(&o(None), true), "an earlier run's record is not this run's to clear");
+        assert!(!shrink_record_done(&Outcome { timed_out: true, ..o(None) }, false));
+        assert!(!shrink_record_done(&Outcome { tool_unconfirmed: true, ..o(None) }, false));
+    }
+
+

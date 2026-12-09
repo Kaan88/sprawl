@@ -543,14 +543,15 @@ fn edit_database(kind: Edit, db: &Path, browser: &str, guard: &dyn Fn() -> Resul
         integrity(&ro)?;
         Schema::check(&ro, kind, browser)?;
     }
+    // an open that fails has read nothing and finished no log
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| format!("the database couldn't be opened for writing ({e})"))?;
     // from here the file is open for writing: a failure says what that may have left
-    edit_open(kind, db, browser, guard).map_err(|e| format!("{e}; {ROLLED_BACK}"))
+    edit_open(conn, kind, browser, guard).map_err(|e| format!("{e}; {ROLLED_BACK}"))
 }
 
 /// The read-write half of [`edit_database`].
-fn edit_open(kind: Edit, db: &Path, browser: &str, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
-    let mut conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-        .map_err(|e| format!("the database couldn't be opened for writing ({e})"))?;
+fn edit_open(mut conn: Connection, kind: Edit, browser: &str, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
     conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
     // every row keyed to a page that goes is removed by a statement of its own below, and each
     // one is counted; SQLite's own cascades would take some of them silently, so they are off
