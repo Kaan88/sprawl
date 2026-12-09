@@ -2,14 +2,14 @@
 
 use std::path::PathBuf;
 
-pub(crate) static DECIMAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static DECIMAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub(crate) fn unit_base() -> (f64, [&'static str; 5]) {
+pub fn unit_base() -> (f64, [&'static str; 5]) {
     if DECIMAL.load(std::sync::atomic::Ordering::Relaxed) { (1000.0, ["bytes", "KB", "MB", "GB", "TB"]) }
     else { (1024.0, ["bytes", "KiB", "MiB", "GiB", "TiB"]) }
 }
 
-pub(crate) fn size(v: u64) -> String {
+pub fn size(v: u64) -> String {
     let (base, labels) = unit_base();
     if v < base as u64 { return format!("{v} bytes"); }
     let mut amount = v as f64;
@@ -18,7 +18,7 @@ pub(crate) fn size(v: u64) -> String {
     format!("{amount:.1} {}", labels[unit])
 }
 
-pub(crate) fn thousands(v: u64) -> String {
+pub fn thousands(v: u64) -> String {
     let s = v.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -30,7 +30,7 @@ pub(crate) fn thousands(v: u64) -> String {
     out
 }
 
-pub(crate) fn file_type(ext: &str) -> String {
+pub fn file_type(ext: &str) -> String {
     let known = match ext {
         "(none)" => "(No Extension)",
         "exe" => "Application",
@@ -62,7 +62,7 @@ pub(crate) fn file_type(ext: &str) -> String {
 
 /// A long folder path shortened in the middle, so its drive and its last folders stay:
 /// `C:\Users\…\target\qw\media`. The whole path goes in the tooltip.
-pub(crate) fn mid_path(p: &str, max: usize) -> String {
+pub fn mid_path(p: &str, max: usize) -> String {
     // 0: the column isn't measured yet, the text trims as before
     if max == 0 || p.chars().count() <= max {
         return p.to_string();
@@ -98,7 +98,7 @@ pub(crate) fn mid_path(p: &str, max: usize) -> String {
 }
 
 /// A time as the user's local "2026-11-17 19:47" (the clock in the taskbar shows the same).
-pub(crate) fn fmt_time(t: std::time::SystemTime) -> String {
+pub fn fmt_time(t: std::time::SystemTime) -> String {
     if let Some([y, m, d, h, mi, _]) = sprawl_core::local_parts(t) {
         return format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}");
     }
@@ -123,11 +123,11 @@ fn fmt_utc(t: std::time::SystemTime) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, (rem % 3600) / 60)
 }
 
-pub(crate) fn stamp() -> String {
+pub fn stamp() -> String {
     fmt_time(std::time::SystemTime::now()).replace(':', ".")
 }
 
-pub(crate) fn user_dir(sub: &str) -> PathBuf {
+pub fn user_dir(sub: &str) -> PathBuf {
     let base = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let d = base.join(sub);
     if d.is_dir() { d } else { base }
