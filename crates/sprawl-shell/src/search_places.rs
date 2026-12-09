@@ -50,11 +50,11 @@ impl Place {
 }
 
 /// A drive or saved scan being read.
-pub struct Reading {
-    pub label: String,
-    pub drive: Option<String>,
-    pub progress: Option<Arc<sprawl_core::Progress>>,
-    pub rx: Receiver<Result<Place, String>>,
+struct Reading {
+    label: String,
+    drive: Option<String>,
+    progress: Option<Arc<sprawl_core::Progress>>,
+    rx: Receiver<Result<Place, String>>,
 }
 
 type StripEntry = (&'static str, String, Option<String>);
@@ -69,22 +69,36 @@ pub type CappedHits = (PlaceLists, PlaceRows, usize);
 #[derive(Default)]
 pub struct Places {
     /// Never reused: a row's place number always means the same place (None: gone).
-    pub places: Vec<Option<Arc<Place>>>,
-    pub snapshots_tried: bool,
-    pub reading: Vec<Reading>,
+    places: Vec<Option<Arc<Place>>>,
+    snapshots_tried: bool,
+    reading: Vec<Reading>,
     /// Reads that failed: (drive or label, why).
     failed: Vec<(String, String)>,
     /// Drives switched on (read, being read, or failed) and the ones switched off; both
     /// remembered between runs (`searchDrivesOn`, `searchDrivesOff`).
-    pub drives_on: BTreeSet<String>,
-    pub drives_off: BTreeSet<String>,
-    pub remembered: bool,
+    drives_on: BTreeSet<String>,
+    drives_off: BTreeSet<String>,
+    remembered: bool,
     /// What was deleted from the places, as (slot, run of ids): gone from the rows and from
     /// every later search, though the places keep what they read.
-    pub gone: Vec<(usize, std::ops::Range<u32>)>,
+    gone: Vec<(usize, std::ops::Range<u32>)>,
 }
 
 impl Places {
+    /// The slot indices identify places. A vacant slot stays vacant.
+    pub fn slots(&self) -> &[Option<Arc<Place>>] {
+        &self.places
+    }
+
+    pub fn drives_on(&self) -> &BTreeSet<String> {
+        &self.drives_on
+    }
+
+    /// Deleted item ranges for a worker's snapshot of these slots.
+    pub fn gone_ranges(&self) -> &[(usize, std::ops::Range<u32>)] {
+        &self.gone
+    }
+
     pub fn place(&self, k: usize) -> Option<&Place> {
         self.places.get(k).and_then(|p| p.as_deref())
     }
@@ -126,7 +140,23 @@ impl Places {
         self.places.iter().any(Option::is_some)
     }
 
-    /// Try loading saved scans once, when enabled and the cap permits it.
+    /// Load the remembered drive lists on first open. The callback runs only on the first
+    /// initialization. The caller can keep the current generation and picks.
+    pub fn initialize_scope(&mut self, drives: impl FnOnce() -> (BTreeSet<String>, BTreeSet<String>)) {
+        if !self.remembered {
+            self.remembered = true;
+            (self.drives_on, self.drives_off) = drives();
+        }
+    }
+
+    /// Mark the scope initialized before reconciling a settings change. The marker itself
+    /// leaves the generation and picks alone. Follow with the drive removals and scope reset.
+    pub fn mark_scope_remembered(&mut self) {
+        self.remembered = true;
+    }
+
+    /// True when the caller should load saved scans, once when enabled and the cap permits it.
+    /// Either way, the caller can keep the current generation and picks.
     pub fn try_saved_scans(&mut self, snapshots: Option<bool>, count: usize) -> bool {
         let skip = self.snapshots_tried || snapshots != Some(true) || count == 0;
         self.snapshots_tried = true;
@@ -147,7 +177,8 @@ impl Places {
         drives_to_read(fixed, cur, false, &self.drives_on, &self.drives_off, &busy)
     }
 
-    /// Load the saved scans selected when Search opens.
+    /// Queue the saved scans selected when Search opens. Keep the current generation and
+    /// picks until a read completes and [`Self::poll_reading`] asks for invalidation.
     pub fn read_saved(&mut self, newest: Vec<sprawl_advisor::history::Entry>) {
         for e in newest {
             let (tx, rx) = channel();
@@ -163,7 +194,8 @@ impl Places {
         }
     }
 
-    /// Start a drive read, keeping its old index searchable until the new one arrives.
+    /// True when a drive read started and the caller should refresh its status. Keep the old
+    /// index, generation and picks until [`Self::poll_reading`] asks for invalidation.
     pub fn read_drive(&mut self, root: String) -> bool {
         if self.reading.iter().any(|r| r.drive.as_deref() == Some(&root)) {
             return false;
@@ -188,7 +220,9 @@ impl Places {
         true
     }
 
-    /// The saved scans that overlap the scan on screen are no longer needed.
+    /// Discard saved scans that overlap the scan on screen. On true the caller must bump the
+    /// generation and invalidate picks before using results again.
+    #[must_use = "discarding a place requires a generation bump and pick invalidation"]
     pub fn forget_covered(&mut self, cur: &str) -> bool {
         let mut gone = false;
         for slot in self.places.iter_mut() {
@@ -203,7 +237,9 @@ impl Places {
         gone
     }
 
-    /// Collect one completed read. A pending read stays in place.
+    /// Collect one completed read. On true the caller must bump the generation and invalidate
+    /// picks, even on a failed read. On false the read is pending and stays in place.
+    #[must_use = "completing a read requires a generation bump and pick invalidation"]
     pub fn poll_reading(&mut self, i: usize) -> bool {
         match self.reading[i].rx.try_recv() {
             Err(TryRecvError::Empty) => false,
@@ -230,8 +266,11 @@ impl Places {
         }
     }
 
-    /// Remember the new scope and discard saved scans from the previous scope.
-    pub fn reset_scope(&mut self, on: BTreeSet<String>, off: BTreeSet<String>) {
+    /// Remember the new scope and discard saved scans after the caller has dropped the removed
+    /// drives. Always returns true: clear the old results, then bump the generation and
+    /// invalidate picks, even when the saved-scan slots were already empty.
+    #[must_use = "resetting scope requires a generation bump and pick invalidation"]
+    pub fn reset_scope(&mut self, on: BTreeSet<String>, off: BTreeSet<String>) -> bool {
         self.drives_on = on;
         self.drives_off = off;
         self.reading.retain(|r| r.drive.is_some());
@@ -239,10 +278,14 @@ impl Places {
             if p.as_ref().is_some_and(|p| p.drive.is_none()) { *p = None; }
         }
         self.snapshots_tried = false;
+        true
     }
 
     /// Drive `root` switched off: its read is stopped and forgotten, its place and failure go.
-    pub fn drop_drive(&mut self, root: &str) {
+    /// Always returns true: the caller must bump the generation and invalidate picks for each
+    /// drive removed from the scope, even when it had no index.
+    #[must_use = "dropping a drive requires a generation bump and pick invalidation"]
+    pub fn drop_drive(&mut self, root: &str) -> bool {
         for r in self.reading.iter().filter(|r| r.drive.as_deref() == Some(root)) {
             if let Some(p) = &r.progress {
                 p.cancel();
@@ -256,9 +299,20 @@ impl Places {
                 *slot = None;
             }
         }
+        true
     }
 
-    /// Change which drives are explicitly included or excluded by the user.
+    /// Record a verified deleted item range after removing it from the cached results.
+    /// True tells the caller to clear picks, recount the results and refresh the rows after
+    /// the batch. Keep the generation: the slot and all remaining item IDs still identify the
+    /// same items.
+    #[must_use = "recording a deleted range requires clearing picks and refreshing results"]
+    pub fn record_gone(&mut self, slot: usize, range: std::ops::Range<u32>) -> bool {
+        self.gone.push((slot, range));
+        true
+    }
+
+    /// The proposed drive lists after toggling `root`, for the caller to persist.
     pub fn toggle_drive(&self, root: String) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut on = self.drives_on.clone();
         let mut off = self.drives_off.clone();
@@ -325,6 +379,19 @@ impl Places {
             (false, false) => on.join(", "),
             (false, true) => "nothing yet".to_string(),
         }
+    }
+
+    /// Append a fixture place before publishing results or picks. Slots are append-only and
+    /// a vacant slot is never reused.
+    #[doc(hidden)]
+    pub fn push_place_for_test(&mut self, place: Arc<Place>) {
+        self.places.push(Some(place));
+    }
+
+    /// Queue a fixture read. Complete or cancel it through the same methods as a real read.
+    #[doc(hidden)]
+    pub fn queue_read_for_test(&mut self, label: String, drive: Option<String>, progress: Option<Arc<sprawl_core::Progress>>, rx: Receiver<Result<Place, String>>) {
+        self.reading.push(Reading { label, drive, progress, rx });
     }
 }
 

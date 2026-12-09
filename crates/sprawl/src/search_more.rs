@@ -161,14 +161,16 @@ pub(crate) fn sort_by(col: usize) -> SortBy {
 /// Reconcile the data already held by Search before starting new work. Dropping a saved
 /// scan's receiver ensures an old load cannot publish after a scope change.
 fn reconcile_scope(m: &mut More, on: BTreeSet<String>, off: BTreeSet<String>) {
-    let disabled: Vec<_> = m.scope.drives_on.difference(&on).cloned().collect();
+    let disabled: Vec<_> = m.scope.drives_on().difference(&on).cloned().collect();
     for d in disabled { more_drop_drive(m, &d); }
-    m.scope.reset_scope(on, off);
+    let bump = m.scope.reset_scope(on, off);
     m.running = None;
     m.hits.clear();
     m.all = Arc::new(Vec::new());
     m.total = 0;
-    m.bump();
+    if bump {
+        m.bump();
+    }
 }
 
 impl State {
@@ -190,7 +192,7 @@ impl State {
     pub(crate) fn more_settings_changed(&mut self) {
         let on = set_list(self.settings.get("searchDrivesOn").unwrap_or(""));
         let off = set_list(self.settings.get("searchDrivesOff").unwrap_or(""));
-        self.search.more.scope.remembered = true;
+        self.search.more.scope.mark_scope_remembered();
         reconcile_scope(&mut self.search.more, on, off);
         self.search.stamp += 1;
         self.cancel_prep();
@@ -204,12 +206,11 @@ impl State {
     /// that the current scan and those drives don't cover.
     pub(crate) fn more_open(&mut self) {
         if crate::settings::read_only() { return; }
-        if !self.search.more.scope.remembered {
-            self.search.more.scope.remembered = true;
-            let m = &mut self.search.more;
-            m.scope.drives_on = set_list(self.settings.get("searchDrivesOn").unwrap_or(""));
-            m.scope.drives_off = set_list(self.settings.get("searchDrivesOff").unwrap_or(""));
-        }
+        self.search.more.scope.initialize_scope(|| {
+            let on = set_list(self.settings.get("searchDrivesOn").unwrap_or(""));
+            let off = set_list(self.settings.get("searchDrivesOff").unwrap_or(""));
+            (on, off)
+        });
         self.more_forget_covered();
         self.more_all_drives();
         let count = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::SEARCH_SNAPSHOTS) as usize;
@@ -219,7 +220,7 @@ impl State {
         }
         let Some(base) = sprawl_advisor::history::base_dir() else { return };
         let cur = self.current_root();
-        let newest = saved_scans(sprawl_advisor::history::list(&base), cur.as_deref(), &self.search.more.scope.drives_on, count);
+        let newest = saved_scans(sprawl_advisor::history::list(&base), cur.as_deref(), self.search.more.scope.drives_on(), count);
         self.search.more.scope.read_saved(newest);
         self.render_more();
     }
@@ -229,7 +230,6 @@ impl State {
         let m = &self.search.more;
         let want = m.scope.drives_to_read(&Self::fixed_drives(), cur.as_deref());
         for d in want {
-            self.search.more.scope.drives_on.insert(d.clone());
             self.more_read(d);
         }
     }
@@ -259,7 +259,7 @@ impl State {
 
     /// Read a drive again (Refresh, or Try again after a failure).
     pub(crate) fn more_refresh(&mut self, root: String) {
-        if self.search.more.scope.drives_on.contains(&root) {
+        if self.search.more.scope.drives_on().contains(&root) {
             self.more_read(root);
         }
     }
@@ -299,8 +299,8 @@ impl State {
             self.render_more();
             return;
         }
-        let places = m.scope.places.clone();
-        let gone = m.scope.gone.clone();
+        let places = m.scope.slots().to_vec();
+        let gone = m.scope.gone_ranges().to_vec();
         let gen = m.gen;
         let text_q = self.search.query.clone();
         let sort = self.search.sort;
@@ -399,7 +399,7 @@ impl State {
         if m.hits_gen != m.gen || m.hits_query != self.search.query || m.hits_sort == sort || m.all.is_empty() {
             return;
         }
-        let places = m.scope.places.clone();
+        let places = m.scope.slots().to_vec();
         let all = m.all.clone();
         let (gen, q, total) = (m.gen, m.hits_query.clone(), m.total);
         let (tx, rx) = channel();
@@ -505,20 +505,19 @@ impl State {
             }
             let cur = norm(path);
             let m = &mut self.search.more;
-            for k in 0..m.scope.places.len() {
+            for k in 0..m.scope.slots().len() {
                 let Some(r) = m.place(k).and_then(|p| covered(&p.ix, &cur)) else { continue };
                 // (a root is never an item of its own to delete: covered() of a drive root is all)
                 if r.len() == m.place(k).map_or(0, |p| p.ix.len()) {
                     continue;
                 }
-                any = true;
                 let r2 = r.clone();
                 let all = Arc::make_mut(&mut m.all);
                 if let Some(list) = all.get_mut(k) {
                     list.retain(|id| !r2.contains(id));
                 }
                 m.hits.retain(|&(pk, id)| !(pk == k && r.contains(&(id as u32))));
-                m.scope.gone.push((k, r));
+                any |= m.scope.record_gone(k, r);
             }
         }
         if !any {
@@ -678,7 +677,7 @@ impl State {
         let cur = self.current_root();
         let offer = offered_drives(Self::fixed_drives(), cur.as_deref());
         let m = &self.search.more;
-        let shape = offer.iter().map(|d| format!("{d}{}", m.scope.drives_on.contains(d))).collect::<Vec<_>>().join(",") + if self.tree.is_some() { ";scan" } else { "" };
+        let shape = offer.iter().map(|d| format!("{d}{}", m.scope.drives_on().contains(d))).collect::<Vec<_>>().join(",") + if self.tree.is_some() { ";scan" } else { "" };
         if shape == m.toggles_shape && host.Child().is_ok() {
             return;
         }
@@ -694,7 +693,7 @@ impl State {
             rows.push(Row::Toggle {
                 name: format!("SxD{letter}"),
                 text: format!("Also drive {letter}:"),
-                checked: m.scope.drives_on.contains(d),
+                checked: m.scope.drives_on().contains(d),
                 key: String::new(),
                 mods: String::new(),
                 tip: format!("Search {} too: it is read now and kept in memory until Sprawl closes (remembered for next time). Choose again to leave it out.", ui::esc(d)),
@@ -723,7 +722,7 @@ impl State {
             let root = d.clone();
             let _ = crate::menu::on_mark(&fe, &format!("SxD{letter}"), move |on| {
                 with(|s| {
-                    if s.search.more.scope.drives_on.contains(&root) != on {
+                    if s.search.more.scope.drives_on().contains(&root) != on {
                         s.more_drive(letter);
                     }
                 });
@@ -734,8 +733,9 @@ impl State {
 
 /// Drive `root` switched off: its read, place, failure and picks go.
 fn more_drop_drive(m: &mut More, root: &str) {
-    m.scope.drop_drive(root);
-    m.bump();
+    if m.scope.drop_drive(root) {
+        m.bump();
+    }
 }
 
 use windows_core::Interface;
@@ -743,7 +743,7 @@ use windows_core::Interface;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search_places::Reading;
+    use crate::search_places::{compact_val, merge_capped};
     use sprawl_core::{Node, Tree};
     use std::time::SystemTime;
     use std::path::PathBuf;
@@ -760,25 +760,58 @@ mod tests {
         t
     }
 
-    fn place(t: &Tree, drive: &str) -> Option<Arc<Place>> {
-        Some(Arc::new(Place { ix: Arc::new(CompactIndex::build(t)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some(drive.into()) }))
+    fn place(t: &Tree, drive: &str) -> Arc<Place> {
+        Arc::new(Place { ix: Arc::new(CompactIndex::build(t)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some(drive.into()) })
+    }
+
+    #[test]
+    fn search_column_indices_choose_the_order_and_cap() {
+        use crate::tables::Key;
+
+        let d = tree("D:\\", &[("a.txt", false, 0, 5), ("b.txt", false, 0, 50), ("z.txt", false, 0, 1), ("Alpha", true, 0, 0), ("Zed", true, 0, 0)]);
+        let e = tree("E:\\", &[("c.txt", false, 0, 40), ("y.txt", false, 0, 2), ("Mid", true, 0, 0)]);
+        let places = [Some(place(&d, "D:\\")), None, Some(place(&e, "E:\\"))];
+        let cancel = AtomicBool::new(false);
+        let by = |key| sort_by(crate::search::COLS.iter().position(|c| c.key() == key).unwrap());
+        let names = |shown: &[(usize, usize)]| -> Vec<String> { shown.iter().map(|&(k, id)| places[k].as_ref().unwrap().ix.name(id as u32)).collect() };
+        let first_two = |all: &[Vec<u32>], key, desc| {
+            let by = by(key);
+            merge_capped(all, |k, id| places[k].as_ref().map(|p| compact_val(&p.ix, id, by, desc)), desc, 2)
+        };
+        let files = Query::parse("file:");
+        let all = places.iter().map(|p| p.as_ref().map_or_else(Vec::new, |p| p.ix.search(&files, &cancel).unwrap())).collect();
+
+        let (all, shown) = sort_and_cap(&places, all, (by(Key::Size), true), &cancel).unwrap();
+        assert_eq!(names(&shown), ["b.txt", "c.txt", "a.txt", "y.txt", "z.txt"]);
+        assert_eq!(names(&first_two(&all, Key::Size, true)), ["b.txt", "c.txt"]);
+        let (all, _) = sort_and_cap(&places, all, (by(Key::Name), false), &cancel).unwrap();
+        assert_eq!(names(&first_two(&all, Key::Name, false)), ["a.txt", "b.txt"]);
+        let (_, shown) = sort_and_cap(&places, all, (by(Key::Folder), false), &cancel).unwrap();
+        assert_eq!(names(&shown), ["a.txt", "b.txt", "z.txt", "c.txt", "y.txt"]);
+
+        let all = places.iter().map(|p| p.as_ref().map_or_else(Vec::new, |p| (1..p.ix.len() as u32).collect())).collect();
+        let (all, shown) = sort_and_cap(&places, all, (by(Key::Name), false), &cancel).unwrap();
+        assert_eq!(names(&shown), ["Alpha", "Mid", "Zed", "a.txt", "b.txt", "c.txt", "y.txt", "z.txt"]);
+        let (_, shown) = sort_and_cap(&places, all, (by(Key::Name), true), &cancel).unwrap();
+        assert_eq!(names(&shown), ["Zed", "Mid", "Alpha", "z.txt", "y.txt", "c.txt", "b.txt", "a.txt"]);
     }
 
     #[test]
     fn a_scope_change_cancels_removed_drives_and_discards_old_saved_scans() {
         let t = tree("D:\\", &[("one", false, 1, 1)]);
         let mut m = More::default();
-        m.scope.drives_on = set_list("d:\\,E:\\");
-        m.scope.places = vec![place(&t, "D:\\"), place(&t, "E:\\")];
+        m.scope.initialize_scope(|| (set_list("d:\\,E:\\"), BTreeSet::new()));
+        m.scope.push_place_for_test(place(&t, "D:\\"));
+        m.scope.push_place_for_test(place(&t, "E:\\"));
         let (tx, rx) = channel();
         let (saved_tx, saved_rx) = channel();
         let progress = sprawl_core::Progress::new();
-        m.scope.reading.push(Reading { label: "D".into(), drive: Some("D:\\".into()), progress: Some(progress.clone()), rx });
-        m.scope.reading.push(Reading { label: "Saved".into(), drive: None, progress: None, rx: saved_rx });
-        m.scope.snapshots_tried = true;
+        m.scope.queue_read_for_test("D".into(), Some("D:\\".into()), Some(progress.clone()), rx);
+        m.scope.queue_read_for_test("Saved".into(), None, None, saved_rx);
+        assert!(m.scope.try_saved_scans(Some(true), 1));
         reconcile_scope(&mut m, set_list("E:\\"), set_list("D:\\"));
-        assert!(progress.is_cancelled() && m.scope.places[0].is_none() && m.scope.places[1].is_some());
-        assert!(!m.scope.snapshots_tried && m.scope.reading.is_empty());
+        assert!(progress.is_cancelled() && m.scope.place(0).is_none() && m.scope.place(1).is_some());
+        assert!(m.scope.try_saved_scans(Some(true), 1) && !m.scope.is_reading());
         assert!(tx.send(Err("old drive".into())).is_err());
         assert!(saved_tx.send(Err("old snapshot".into())).is_err());
     }
@@ -815,21 +848,21 @@ mod tests {
         let mut m = More::default();
         let (tx, rx) = channel();
         let progress = sprawl_core::Progress::new();
-        m.scope.reading.push(Reading { label: "D:\\".into(), drive: Some("D:\\".into()), progress: Some(progress.clone()), rx });
-        m.scope.drives_on.insert("D:\\".into());
+        m.scope.queue_read_for_test("D:\\".into(), Some("D:\\".into()), Some(progress.clone()), rx);
+        m.scope.initialize_scope(|| (set_list("D:\\"), BTreeSet::new()));
         let t = tree("D:\\", &[("a", false, 0, 1)]);
-        m.scope.places.push(place(&t, "D:\\"));
+        m.scope.push_place_for_test(place(&t, "D:\\"));
         m.sel = Some((0, 1));
         let gen = m.gen;
         more_drop_drive(&mut m, "D:\\");
         assert!(progress.is_cancelled());
-        assert!(m.scope.reading.is_empty());
+        assert!(!m.scope.is_reading());
         assert!(m.place(0).is_none(), "its slot is empty, not reused");
         assert!(m.sel.is_none() && m.gen != gen);
         assert!(tx.send(Ok(Place { ix: Arc::new(CompactIndex::build(&t)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some("D:\\".into()) })).is_err(), "nobody takes the result");
         // a row of a slot that is gone, or an id past its index, is no item
         assert!(m.item(0, 1).is_none());
-        m.scope.places.push(place(&t, "D:\\"));
+        m.scope.push_place_for_test(place(&t, "D:\\"));
         assert!(m.item(1, 1).is_some());
         assert!(m.item(1, 99).is_none());
         assert!(m.item(7, 0).is_none());
