@@ -23,7 +23,7 @@ use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::controls::{icon_button, ChoiceLook};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
-use mdshared_ui::menu::{self, Menu};
+use mdshared_ui::menu::{Glass, Menu};
 use mdshared_ui::menu_strip::{self, MenuStrip};
 use mdshared_ui::press::Armed;
 use mdshared_ui::rows::{Nav, Rows};
@@ -71,7 +71,8 @@ pub mod icon {
 /// The menus' look, mdplay's (the owner's music player on the same toolkit, its `Look::menu_look`
 /// with its default look): the toolkit's rounded menu with 6 px corners, 26 px rows, the soft
 /// shadow at 0.6, 11 px for a separator, 13 px labels, a 4 px highlight corner and one column
-/// for ticks and icons.
+/// for ticks and icons. Sprawl's own on top: the fill is the toolkit's glass, the window under
+/// the menu blurred and tinted with the menu's colour (opaque under a contrast theme).
 pub fn menu_look() -> mdshared_ui::menu::Look {
     let mut look = mdshared_ui::menu::Look::ROUNDED;
     look.radius = 6.0;
@@ -82,8 +83,16 @@ pub fn menu_look() -> mdshared_ui::menu::Look {
     look.separator = 11.0;
     look.text = 13.0;
     look.one_lead = true;
+    look.glass = Some(GLASS);
     look
 }
+
+/// The menus' glass, the toolkit's own.
+const GLASS: Glass = Glass::DEFAULT;
+/// How far round a menu its blurred copy reads the frame: three of the blur's radii (the
+/// toolkit's docs/features/menu-frosted.md). A frame that takes a new copy must have drawn
+/// the page that far round the menu.
+pub const GLASS_REACH: f32 = 3.0 * GLASS.radius;
 
 /// The menus' palette, as mdplay makes its own: the window's, with the highlight a veil of
 /// the scheme's ink over the popup (a tenth of white on dark, 6.5 % of black on light).
@@ -152,6 +161,18 @@ pub fn lay(w: f32, h: f32) -> Lay {
     let note = Rect::new(pane.x + 1.0, pane.bottom() - 33.0, (pane.w - 2.0).max(0.0), 32.0);
     let rows = Rect::new(header.x, header.bottom(), header.w, (note.y - header.bottom()).max(0.0));
     Lay { title, menu, tabs, pane, field, help, recent, use_filter, map, chips, hint, header, rows, note, foot }
+}
+
+/// The smallest rectangle holding both; one of no size is left out.
+fn join(a: Rect, b: Rect) -> Rect {
+    if a.w <= 0.0 || a.h <= 0.0 {
+        return b;
+    }
+    if b.w <= 0.0 || b.h <= 0.0 {
+        return a;
+    }
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
 }
 
 /// The caption button's place: close at the edge, then maximize, then minimize.
@@ -237,7 +258,7 @@ impl Page {
             table.apply_setting(saved);
         }
         let logo = mdshared_text::image::decode(include_bytes!("../../../assets/sprawl-256.png"), mdshared_text::image::Limits::new(256, 256 * 256)).ok();
-        let mut strip = MenuStrip::new(vec![menus::file(), menus::options(settings), menus::help(settings)]).with_menu_look(menu_look());
+        let mut strip = MenuStrip::new(vec![menus::file(), menus::options(settings), menus::help(settings)]).with_menu_look(menu_look()).joined(true);
         strip.set_high_contrast(high_contrast);
         Page {
             dark,
@@ -457,6 +478,51 @@ impl Page {
         }
     }
 
+    /// Everything the open menus draw, as they were placed last: the bar's menu with its
+    /// submenus and its title's tab, the columns' menu, the search box's edit menu. `None` with
+    /// no menu open.
+    pub fn menu_bounds(&self) -> Option<Rect> {
+        let strip = self.strip.cascade().map(|c| join(c.presence_bounds(), self.strip.open().map_or(Rect::default(), |i| self.strip.tab_rect(i))));
+        let columns = self.col_menu.as_ref().map(|m| m.drawn_bounds());
+        [strip, columns, self.input.menu_bounds()].into_iter().flatten().reduce(join)
+    }
+
+    /// The page under the open menus is about to be drawn with something changed: each menu
+    /// takes a new blurred copy of it at its next draw (the toolkit's `under_changed`).
+    pub fn under_changed(&mut self) {
+        self.strip.under_changed();
+        if let Some(menu) = &mut self.col_menu {
+            menu.under_changed();
+        }
+        if let Some(menu) = self.input.menu_mut() {
+            menu.under_changed();
+        }
+        if let Some(menu) = self.input.edit_menu_mut() {
+            menu.under_changed();
+        }
+    }
+
+    /// A number that changes whenever [`paint`](Self::paint) would draw anything else under
+    /// the menus: everything the drawing reads but the menus themselves and the tab row's
+    /// sliding line (which the caller knows of). The caller compares it between frames while
+    /// a menu is open, to tell the menus when their blurred copy is of an old page.
+    pub fn under_stamp(&self, v: &View) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (v.w.to_bits(), v.h.to_bits(), v.active, v.maximized, v.caret_on, v.bar_active).hash(&mut h);
+        (self.dark, self.high_contrast, self.icon_face, self.tab, self.focus == Focus::Field, self.cursor, self.scroll.to_bits()).hash(&mut h);
+        // what is lit or pressed, the bar's titles (their underlines, and whether the bar has
+        // the keyboard, which takes the caret from the box)
+        format!("{:?} {:?}", self.hover, self.armed.held()).hash(&mut h);
+        (self.strip.access_visible(), self.strip.is_active(), self.field.clear_held()).hash(&mut h);
+        // the box, the answer and its ticks, the lines of text about them
+        (self.field.text(), self.hits.gen, self.hits.rows.len(), self.searching, self.picks.len(), &self.said).hash(&mut h);
+        (self.places.len(), &self.reading, self.failed.len()).hash(&mut h);
+        // the table: widths, sort, order, hidden columns, an edge or a title being dragged
+        (self.table.to_setting(), self.table.dragging()).hash(&mut h);
+        h.finish()
+    }
+
     /// Draws the whole window. Everything is painted every time; the painter's clip cuts it to
     /// the frame's damage. With an animator the tab row's line slides to a newly picked tab;
     /// without one (a picture) it is drawn at rest.
@@ -531,44 +597,10 @@ impl Page {
             menu.set_high_contrast(self.high_contrast);
             menu.draw(p, &mpal, v.w, v.h);
         }
-        self.paint_bar_menu(p, &mpal, &l, v);
-    }
-
-    /// The menu bar's open menu, joined to its title as mdplay's menus are to theirs (the
-    /// toolkit's `menu_join`): the title becomes a tab of the menu, in the menu's fill with
-    /// the menu's line round its top and sides, the seam between them open, one shadow round
-    /// both, and a small curve where the tab's side meets a wider menu's top.
-    fn paint_bar_menu(&mut self, p: &mut Painter, mpal: &Palette, l: &Lay, v: &View) {
-        let look = menu_look();
-        // Placed and kept from the bar down: a menu too tall for the room scrolls, and never
-        // opens upwards over its own title.
-        let area = Rect::new(0.0, l.menu.y, v.w, (v.h - l.menu.y).max(0.0));
-        // the tab: the open title's fill, carried down to the bar's foot where the menu hangs
-        let tab = self.strip.open().map(|i| (i, self.strip.title_rect(i))).map(|(i, r)| (i, Rect::new(r.x, r.y, r.w, l.menu.bottom() - r.y)));
-        let mut joined = None;
-        if let (Some((i, tab)), Some(cascade)) = (tab, self.strip.cascade_mut()) {
-            cascade.place_in(p, area);
-            joined = cascade.menu(0).map(|m| m.rect()).filter(|m| menu::joins(tab, *m)).map(|m| (i, tab, m));
-        }
-        if let Some((_, tab, _)) = joined {
-            menu::join_under(p, mpal, &look, tab);
-        }
-        menu_strip::draw_menus(p, mpal, &mut self.strip, area);
-        if let Some((i, tab, rect)) = joined {
-            if menu::join_over(p, mpal, &look, tab, rect) {
-                // the title's text again, over the tab, where the bar drew it
-                let (fill, strip_look) = (self.strip.title_rect(i), self.strip.look());
-                let title = self.strip.menu(i).map(|m| m.title().to_string()).unwrap_or_default();
-                let key = title.find('&');
-                let text = title.replacen('&', "", 1);
-                let x = fill.x + strip_look.pad;
-                p.text(Face::Ui, strip_look.text, x, fill.cy(), &text, mpal.text, f32::INFINITY);
-                if let Some(k) = key.filter(|_| self.strip.access_visible() && !chrome::NATIVE_FRAME) {
-                    let end = k + text[k..].chars().next().map_or(0, char::len_utf8);
-                    p.underline_range(Face::Ui, strip_look.text, x, fill.cy(), &text, k..end, mpal.text);
-                }
-            }
-        }
+        // The bar's menu is placed and kept from the bar's top down: it hangs flush under its
+        // title and is joined to it as a tab (the strip's joined mode), and one too tall for
+        // the room scrolls and never opens upwards over its own title.
+        menu_strip::draw_menus(p, &mpal, &mut self.strip, Rect::new(0.0, l.menu.y, v.w, (v.h - l.menu.y).max(0.0)));
     }
 
     /// The Search page inside the pane.
@@ -759,6 +791,70 @@ mod tests {
         assert_eq!(page.sort(), (SortBy::Name, true));
         assert!(page.sort_by(COL_MODIFIED));
         assert_eq!(page.sort(), (SortBy::Modified, true));
+    }
+
+    #[test]
+    fn the_menus_are_frosted_and_take_a_new_copy_only_when_told_the_page_under_them_changed() {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(SIZE.0 as u32, SIZE.1 as u32);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let v = View { w: SIZE.0, h: SIZE.1, active: true, maximized: false, caret_on: true, bar_active: false };
+        let mut page = page();
+        assert!(page.strip.is_joined() && menu_look().glass.is_some());
+        page.paint(&mut p, &v, None);
+        assert!(page.menu_bounds().is_none());
+        page.strip.open_menu(0);
+        let l = lay(v.w, v.h);
+        page.col_menu = Some(Menu::new(page.table.column_menu("Reset columns", |c| c), l.header.cx(), l.header.bottom(), false).with_look(menu_look()));
+        let taken = |page: &Page| (page.strip.cascade().and_then(|c| c.menu(0)).map(|m| m.glass_taken()), page.col_menu.as_ref().map(|m| m.glass_taken()));
+        page.paint(&mut p, &v, None);
+        page.paint(&mut p, &v, None);
+        assert_eq!(taken(&page), (Some(1), Some(1)), "one copy while nothing under the menus changes");
+        let bounds = page.menu_bounds().expect("menus are open");
+        let (bar, columns) = (page.strip.cascade().and_then(|c| c.menu(0)).map(|m| m.rect()).unwrap(), page.col_menu.as_ref().map(|m| m.rect()).unwrap());
+        for r in [bar, columns, page.strip.tab_rect(0)] {
+            assert!(bounds.x <= r.x && bounds.y <= r.y && bounds.right() >= r.right() && bounds.bottom() >= r.bottom(), "{r:?} in {bounds:?}");
+        }
+        // the page changes under them: the stamp says so, and the menus take a new copy
+        let before = page.under_stamp(&v);
+        assert_eq!(before, page.under_stamp(&v));
+        page.said = Some("Copied the path.".into());
+        assert_ne!(before, page.under_stamp(&v));
+        page.under_changed();
+        page.paint(&mut p, &v, None);
+        assert_eq!(taken(&page), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn the_stamp_of_the_page_under_the_menus_follows_what_is_drawn_there() {
+        let v = View { w: SIZE.0, h: SIZE.1, active: true, maximized: false, caret_on: true, bar_active: false };
+        let mut page = page();
+        let mut last = page.under_stamp(&v);
+        let mut differs = |page: &Page, v: &View, what: &str| {
+            let now = page.under_stamp(v);
+            assert_ne!(now, last, "{what}");
+            last = now;
+        };
+        differs(&page, &View { w: v.w - 1.0, ..v }, "the window's size");
+        differs(&page, &View { caret_on: false, ..v }, "the caret's blink");
+        differs(&page, &View { active: false, ..v }, "the window losing the keyboard");
+        differs(&page, &View { bar_active: true, ..v }, "the scroll bar lit");
+        page.set_hits(Hits { gen: 1, ..Hits::default() }, 1);
+        differs(&page, &v, "an answer");
+        page.scroll = 56.0;
+        differs(&page, &v, "the list scrolled");
+        page.hover = Some(Hover::Row(3));
+        differs(&page, &v, "a row lit");
+        page.tab = 0;
+        differs(&page, &v, "another tab");
+        page.reading.push("C:".into());
+        differs(&page, &v, "a place being read");
+        page.sort_reverse();
+        differs(&page, &v, "the sort");
+        page.field.field_mut().set_text("a");
+        differs(&page, &v, "the box's text");
+        page.set_theme(false, false);
+        differs(&page, &v, "the theme");
     }
 
     #[test]

@@ -127,6 +127,10 @@ struct Next {
     marks: Marks,
     /// `--seconds N`: when the window closes itself.
     seconds: Option<u64>,
+    /// While a menu is open: the page's stamp (`Page::under_stamp`) when the menus took their
+    /// blurred copy of it, and whether a frame wide enough for a new copy was asked for.
+    under: Option<u64>,
+    under_asked: bool,
 }
 
 /// Writes one setting into Sprawl's settings file on another thread, through Sprawl's own
@@ -740,7 +744,7 @@ impl App for Next {
         }
     }
 
-    fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, _damage: Rect) {
+    fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         let (w, h) = cx.size();
         let active = cx.focused();
         let l = lay(w, h);
@@ -748,14 +752,41 @@ impl App for Next {
         let focused = typing && active;
         let caret_on = self.page.field.field_mut().blink_caret(cx.anim(), "search", self.blink, focused);
         let view = View { w, h, active, maximized: cx.maximized(), caret_on, bar_active: self.bar.active().0 };
+        let sliding = self.tab_moved.is_some_and(|at| cx.now().saturating_duration_since(at) < TAB_SLIDE);
+        // The menus are frosted: each keeps a blurred copy of the page under it, taken when it
+        // opens. When this frame draws the page under an open menu with anything changed, the
+        // menus are told first, and take a new copy. The copy is read from the frame, which
+        // outside this frame's damage still holds the last frame's menu: a frame whose damage
+        // does not hold the menus and the blur's reach round them (the caret's blink, the
+        // tabs' line) leaves the copy as it is and asks for one that does.
+        let reach = self.page.menu_bounds().map(|b| within(b.inset(-page::GLASS_REACH), Rect::new(0.0, 0.0, w, h)));
+        match reach {
+            Some(reach) => {
+                let stamp = self.page.under_stamp(&view);
+                if sliding || self.under != Some(stamp) {
+                    if holds(damage, reach) || self.under_asked {
+                        self.page.under_changed();
+                        (self.under, self.under_asked) = (Some(stamp), false);
+                    } else {
+                        cx.request_redraw(reach);
+                        self.under_asked = true;
+                    }
+                }
+            }
+            None => (self.under, self.under_asked) = (None, false),
+        }
         self.page.paint(p, &view, Some(cx.anim()));
         if focused {
             // the caret's blink redraws the field only
             cx.animating(l.field);
         }
-        if self.tab_moved.is_some_and(|at| cx.now().saturating_duration_since(at) < TAB_SLIDE) {
-            // the line under the tabs is on its way to the tab just picked
+        if sliding {
+            // the line under the tabs is on its way to the tab just picked; an open menu over
+            // it takes a new copy on each of those frames
             cx.animating(l.tabs);
+            if let Some(reach) = reach {
+                cx.animating(reach);
+            }
         } else {
             self.tab_moved = None;
         }
@@ -804,6 +835,17 @@ impl App for Next {
         self.time = false;
         cx.exit();
     }
+}
+
+/// The part of `r` inside `area`.
+fn within(r: Rect, area: Rect) -> Rect {
+    let (x, y) = (r.x.max(area.x), r.y.max(area.y));
+    Rect::new(x, y, (r.right().min(area.right()) - x).max(0.0), (r.bottom().min(area.bottom()) - y).max(0.0))
+}
+
+/// Whether `outer` holds all of `inner`, to half a pixel.
+fn holds(outer: Rect, inner: Rect) -> bool {
+    outer.x <= inner.x + 0.5 && outer.y <= inner.y + 0.5 && outer.right() >= inner.right() - 0.5 && outer.bottom() >= inner.bottom() - 0.5
 }
 
 /// What the command line asked for.
@@ -967,6 +1009,8 @@ fn main() {
         time: a.time,
         marks,
         seconds: a.seconds,
+        under: None,
+        under_asked: false,
     };
     // `dark` is kept by the host through the system's settings changes (the toolkit's W14)
     let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env();

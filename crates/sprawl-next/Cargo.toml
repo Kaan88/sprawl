@@ -9,9 +9,10 @@ description = "Sprawl on the mdshared-ui toolkit: the port's front end, a previe
 
 # The toolkit, every crate at one commit of its `main` (its docs/PORTING.md, "Depend on it").
 # Move the pin on purpose: read the toolkit's docs/CHANGES.md since the old pin first.
+# Now at the head of its branch feat/frosted-menus (frosted menus, the menu bar's joined mode).
 [dependencies]
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "a1e966fb48250b79771b75b647d016c52780133e", features = ["host"] }
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "a1e966fb48250b79771b75b647d016c52780133e" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "807b0d4ce0458fa8279b3700fa2b6388909a52bc", features = ["host"] }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "807b0d4ce0458fa8279b3700fa2b6388909a52bc" }
 # The toolkit's own winit, named only to reach the window's handle for its icon (winicon.rs).
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 sprawl-core = { path = "../sprawl-core" }
