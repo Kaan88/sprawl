@@ -1,17 +1,19 @@
-//! The window's one page for now: the Search page, as plain state, one layout function and one
-//! drawing function. Nothing here knows the window host, so the same drawing serves the window
-//! and the `--screenshot` run's bitmap.
+//! The window as plain state, one layout function and one drawing function: the title row, the
+//! menu bar, the tab row and the Search page. Nothing here knows the window host, so the same
+//! drawing serves the window and the `--screenshot` run's bitmap.
 //!
 //! The caller (the host application in `main.rs`) owns the events: it asks [`lay`] where things
-//! are and changes the [`Page`]; [`Page::paint`] draws it and changes nothing but the field's
-//! own scroll (which the toolkit's field keeps so its caret stays in view).
+//! are and changes the [`Page`]; [`Page::paint`] draws it. Painting changes only what the
+//! toolkit's models keep from a drawing: the field's scroll, the menu bar's and the tabs'
+//! rectangles, and an open menu's place.
 //!
-//! Deliberately not here: the menu bar, the header cards, the map and the other tabs' pages
-//! (the port's later steps), and every command that deletes, renames or moves a file.
+//! Deliberately not here: the header cards, the map and the other tabs' pages (the port's
+//! later steps), and every command that deletes, renames or moves a file.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use mdshared_ui::anim::Animator;
 use mdshared_ui::check::Tick;
 use mdshared_ui::chrome::{self, WinButton};
 use mdshared_ui::controls::button::{self, Kind};
@@ -19,20 +21,25 @@ use mdshared_ui::controls::checkbox::State as TickState;
 use mdshared_ui::controls::chip::{self, Chip};
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::controls::{icon_button, ChoiceLook};
-use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
+use mdshared_ui::menu::Menu;
+use mdshared_ui::menu_strip::{self, MenuStrip};
+use mdshared_ui::press::Armed;
 use mdshared_ui::rows::{Nav, Rows};
 use mdshared_ui::scroll;
-use mdshared_ui::segments::{self, Segment};
-use mdshared_ui::table::{self, Align, Column, HeaderHit, HeaderStyle, RowState, Selection, Sort, SortMark, Table};
+use mdshared_ui::segments::{self, Segment, UnderlineState};
+use mdshared_ui::table::{self, Align, Column, ColumnChoice, HeaderHit, HeaderStyle, RowState, Selection, Sort, SortMark, Table};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
 use sprawl_core::compact::SortBy;
 use sprawl_shell::format::{fmt_time, size, thousands};
 use sprawl_shell::search_query::{self, CHIPS};
+use sprawl_shell::settings::Settings;
 
 use crate::find::{Hits, Place};
 use crate::look::{self, Ink};
+use crate::menus::{self, Cmd, COL_FOLDER, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TICK};
 
 /// The window's title before a scan is on screen, as the WinUI front end's.
 pub const TITLE: &str = "Sprawl";
@@ -41,21 +48,41 @@ pub const SIZE: (f32, f32) = (1360.0, 860.0);
 pub const MIN_SIZE: (f32, f32) = (900.0, 560.0);
 
 /// The tab row, in the WinUI front end's order. Only Search has a page in this build.
-const TABS: [&str; 5] = ["Tree View", "File View", "Advisor", "Cleaners", "Search"];
-const SEARCH_TAB: usize = 4;
+pub const TABS: [&str; 5] = ["Tree View", "File View", "Advisor", "Cleaners", "Search"];
+pub const SEARCH_TAB: usize = 4;
 /// A result row's height, logical px.
 pub const ROW_H: f32 = 28.0;
 /// The height of the controls in the search row.
 const CTL_H: f32 = field::HEIGHT;
-/// The column ids of the results table.
-const COL_TICK: u32 = 0;
-const COL_NAME: u32 = 1;
-const COL_SIZE: u32 = 2;
-const COL_MODIFIED: u32 = 3;
-const COL_FOLDER: u32 = 4;
+/// The settings key of the results table's columns: widths, sort, order and the hidden ones,
+/// as the toolkit's table writes them. A key of this front end's own, so the WinUI front end's
+/// `searchColsHidden` is left as it is.
+pub const TABLE_KEY: &str = "nextSearchColumns";
 
-/// Under the search box while it is empty: the words the box understands, in short (the full
-/// list is the WinUI front end's "?" button, not built here yet).
+/// Sprawl's icons, as code points of Windows' icon font (the WinUI front end's own).
+pub mod icon {
+    pub const SEARCH: char = '\u{E721}';
+    pub const RECENT: char = '\u{E81C}';
+    pub const MAP: char = '\u{E80A}';
+    pub const FILE: char = '\u{E7C3}';
+    pub const FOLDER: char = '\u{E8B7}';
+}
+
+/// The menus' look: the port mockup's 4 px round the rows, 4 px highlight corners and soft
+/// shadow. Its rows are 28 px, not the mockup's 32: the File menu has 25 rows, and at 32 it is
+/// taller than the room under the bar in the window's first size.
+pub fn menu_look() -> mdshared_ui::menu::Look {
+    let mut look = mdshared_ui::menu::Look::ROUNDED;
+    look.pad = 4.0;
+    look.inset = 4.0;
+    look.hover_radius = 4.0;
+    look.row = 28.0;
+    look.soft_shadow = true;
+    look
+}
+
+/// Under the search box: the words the box understands, in short (the full list is the WinUI
+/// front end's "?" button, not built here yet).
 const HINT: &str = "Type part of a name.  \\folder\\ keeps to a folder,  >1gb to a size,  ext:mp4 to a type.  Down goes to the results, Esc comes back here.";
 
 /// Which part has the keyboard.
@@ -65,10 +92,11 @@ pub enum Focus {
     Rows,
 }
 
-/// What the pointer is over, of the things that light up.
+/// What the pointer is over, of the things that light up or take a press.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hover {
     Caption(WinButton),
+    Tab(usize),
     Header(HeaderHit),
     Row(usize),
     Clear,
@@ -77,6 +105,7 @@ pub enum Hover {
 /// Where everything is, logical px, for a window `w` by `h`.
 pub struct Lay {
     pub title: Rect,
+    pub menu: Rect,
     pub tabs: Rect,
     pub pane: Rect,
     pub field: Rect,
@@ -94,9 +123,10 @@ pub struct Lay {
 
 pub fn lay(w: f32, h: f32) -> Lay {
     let title = Rect::new(0.0, 0.0, w, chrome::TITLE_H);
-    let tabs = Rect::new(20.0, title.bottom() + 6.0, (w - 40.0).max(0.0), segments::SEGMENT_H);
+    let menu = Rect::new(0.0, title.bottom(), w, menu_strip::HEIGHT);
+    let tabs = Rect::new(0.0, menu.bottom(), w, segments::UNDERLINE_H);
     let foot = Rect::new(0.0, h - 30.0, w, 30.0);
-    let top = tabs.bottom() + 10.0;
+    let top = tabs.bottom() + 6.0;
     let pane = Rect::new(20.0, top, (w - 40.0).max(0.0), (foot.y - 4.0 - top).max(0.0));
     let x = pane.x + 16.0;
     let field_w = (pane.w * 0.4).clamp(260.0, 520.0);
@@ -110,7 +140,7 @@ pub fn lay(w: f32, h: f32) -> Lay {
     let header = Rect::new(pane.x + 1.0, hint.bottom() + 8.0, (pane.w - 2.0).max(0.0), table::HEADER_H);
     let note = Rect::new(pane.x + 1.0, pane.bottom() - 33.0, (pane.w - 2.0).max(0.0), 32.0);
     let rows = Rect::new(header.x, header.bottom(), header.w, (note.y - header.bottom()).max(0.0));
-    Lay { title, tabs, pane, field, help, recent, use_filter, map, chips, hint, header, rows, note, foot }
+    Lay { title, menu, tabs, pane, field, help, recent, use_filter, map, chips, hint, header, rows, note, foot }
 }
 
 /// The caption button's place: close at the edge, then maximize, then minimize.
@@ -141,9 +171,17 @@ pub struct Page {
     pub high_contrast: bool,
     pub pal: Palette,
     pub ink: Ink,
+    /// Windows' icon font is there: Sprawl's icons are drawn from it, else the toolkit's own.
+    pub icon_face: bool,
+    pub strip: MenuStrip<Cmd>,
+    /// The tab shown, and where each tab was drawn last (the tabs are measured by the painter).
+    pub tab: usize,
+    pub tab_rects: Vec<Rect>,
     pub field: FramedField,
     pub input: FieldInput,
     pub table: Table,
+    /// The header's menu of columns, while it is open.
+    pub col_menu: Option<Menu<ColumnChoice>>,
     pub scroll: f32,
     pub places: Vec<Arc<Place>>,
     /// The places still being read, by name.
@@ -159,14 +197,21 @@ pub struct Page {
     /// The rows ticked, as (place, item).
     pub picks: HashSet<(u32, u32)>,
     pub hover: Option<Hover>,
-    /// The left press now held on a caption button or a header title.
-    pub pressed: Option<Hover>,
+    /// The left press now held on a caption button or a tab.
+    pub armed: Armed<Hover>,
+    /// What the last command had to say, shown in the footer until the next one.
+    pub said: Option<String>,
     logo: Option<mdshared_text::image::Image>,
 }
 
 impl Page {
-    pub fn new(dark: bool, high_contrast: bool) -> Page {
-        let mut field = FramedField::new().with_icon(glyph::SEARCH).with_placeholder("Search files and folders").with_undo();
+    /// The page as it opens. `settings` gives the menus' ticks and the table's saved columns;
+    /// `icon_face` says whether Windows' icon font can be drawn (the caller may set the field
+    /// later, once it has a painter's fonts to ask).
+    pub fn new(dark: bool, high_contrast: bool, settings: &Settings, icon_face: bool) -> Page {
+        // The box keeps its icon's room and draws no icon of its own (an empty path): the
+        // search icon is drawn over that room, from the icon font or the toolkit's drawing.
+        let mut field = FramedField::new().with_icon("").with_placeholder("Search files and folders").with_undo();
         field.set_escape_clears(true);
         let mut table = Table::new(vec![
             table::check_column(COL_TICK),
@@ -174,17 +219,28 @@ impl Page {
             Column::new(COL_SIZE, "Size", 96.0).min(72.0).align(Align::Right),
             Column::new(COL_MODIFIED, "Modified", 140.0).min(110.0),
             Column::new(COL_FOLDER, "Folder", 440.0).min(160.0).flex(2.0),
-        ]);
+        ])
+        .with_pinned(&[COL_TICK, COL_NAME]);
         table.set_sort(Some(Sort { column: COL_SIZE, descending: true }));
+        if let Some(saved) = settings.get(TABLE_KEY) {
+            table.apply_setting(saved);
+        }
         let logo = mdshared_text::image::decode(include_bytes!("../../../assets/sprawl-256.png"), mdshared_text::image::Limits::new(256, 256 * 256)).ok();
+        let mut strip = MenuStrip::new(vec![menus::file(), menus::options(settings), menus::help(settings)]).with_menu_look(menu_look());
+        strip.set_high_contrast(high_contrast);
         Page {
             dark,
             high_contrast,
             pal: look::palette(dark, high_contrast),
             ink: look::ink(dark),
+            icon_face,
+            strip,
+            tab: SEARCH_TAB,
+            tab_rects: Vec::new(),
             field,
             input: FieldInput::new(),
             table,
+            col_menu: None,
             scroll: 0.0,
             places: Vec::new(),
             reading: Vec::new(),
@@ -195,9 +251,20 @@ impl Page {
             cursor: None,
             picks: HashSet::new(),
             hover: None,
-            pressed: None,
+            armed: Armed::new(),
+            said: None,
             logo,
         }
+    }
+
+    /// The settings file was read (the window is made while it is, so the page opens with
+    /// none): the table's saved columns and the menus' ticks are taken from it.
+    pub fn apply_settings(&mut self, settings: &Settings) {
+        if let Some(saved) = settings.get(TABLE_KEY) {
+            self.table.apply_setting(saved);
+        }
+        self.strip.set_menu(1, menus::options(settings));
+        self.strip.set_menu(2, menus::help(settings));
     }
 
     /// Light or dark, or the contrast theme, changed: the colours are made again.
@@ -206,6 +273,12 @@ impl Page {
         self.high_contrast = high_contrast;
         self.pal = look::palette(dark, high_contrast);
         self.ink = look::ink(dark);
+        self.strip.set_high_contrast(high_contrast);
+    }
+
+    /// The Search page is the one shown.
+    pub fn on_search(&self) -> bool {
+        self.tab == SEARCH_TAB
     }
 
     /// What the results are sorted by, from the table's header.
@@ -218,6 +291,23 @@ impl Page {
             _ => SortBy::Size,
         };
         (by, s.descending)
+    }
+
+    /// Options, Sort by: the column with this id, biggest or newest first for sizes and
+    /// dates and A to Z for the rest. False when the table is sorted that way already.
+    pub fn sort_by(&mut self, column: u32) -> bool {
+        let to = Sort { column, descending: matches!(column, COL_SIZE | COL_MODIFIED) };
+        let changed = self.table.sort().map(|s| s.column) != Some(column);
+        if changed {
+            self.table.set_sort(Some(to));
+        }
+        changed
+    }
+
+    /// Options, Sort by, Reverse Order.
+    pub fn sort_reverse(&mut self) {
+        let s = self.table.sort().unwrap_or(Sort { column: COL_SIZE, descending: true });
+        self.table.set_sort(Some(Sort { descending: !s.descending, ..s }));
     }
 
     /// The rows' geometry in `area` (the layout's `rows`).
@@ -270,6 +360,16 @@ impl Page {
             rows.scroll = rows.reveal(c);
             self.scroll = rows.scroll;
         }
+    }
+
+    /// The full paths a command acts on: the ticked rows in the order on screen, or with none
+    /// ticked the keyboard's row. At most `most` of them.
+    pub fn target_paths(&self, most: usize) -> Vec<std::path::PathBuf> {
+        let path = |&(k, id): &(u32, u32)| self.places.get(k as usize).map(|p| p.ix.path_of(id));
+        if self.picks.is_empty() {
+            return self.cursor.and_then(|c| self.hits.rows.get(c)).and_then(path).into_iter().collect();
+        }
+        self.hits.rows.iter().filter(|r| self.picks.contains(r)).filter_map(path).take(most).collect()
     }
 
     /// The bytes of the ticked files (a ticked folder's total is not added to its files').
@@ -336,12 +436,24 @@ impl Page {
         parts.join("  ")
     }
 
-    /// Draws the whole page. Everything is painted every time; the painter's clip cuts it to
-    /// the frame's damage.
-    pub fn paint(&mut self, p: &mut Painter, v: &View) {
+    /// One of Sprawl's icons centred in `r`: from Windows' icon font when it is there, else
+    /// the toolkit's own drawing `stock`.
+    fn icon(&self, p: &mut Painter, code: char, stock: &str, size: f32, r: Rect, ink: Rgb) {
+        if self.icon_face {
+            p.system_icon(code, size, r, ink);
+        } else {
+            p.icon(stock, size, r.cx(), r.cy(), ink);
+        }
+    }
+
+    /// Draws the whole window. Everything is painted every time; the painter's clip cuts it to
+    /// the frame's damage. With an animator the tab row's line slides to a newly picked tab;
+    /// without one (a picture) it is drawn at rest.
+    pub fn paint(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>) {
         let (pal, ink) = (self.pal, self.ink);
         let l = lay(v.w, v.h);
-        p.fill(Rect::new(0.0, 0.0, v.w, v.h), pal.page);
+        let window = Rect::new(0.0, 0.0, v.w, v.h);
+        p.fill(window, pal.page);
 
         // the title row: the logo, the title, the caption buttons
         p.fill(l.title, pal.title);
@@ -353,33 +465,99 @@ impl Page {
         p.text(Face::Ui, 12.0, logo.right() + 10.0, l.title.cy(), TITLE, title_ink, (v.w - 220.0).max(0.0));
         if !chrome::NATIVE_FRAME {
             for b in [WinButton::Min, WinButton::Max, WinButton::Close] {
-                let t = Some(Hover::Caption(b));
-                chrome::draw_win_button(p, &pal, b, caption(v.w, b), v.maximized, self.hover == t, self.pressed == t && self.hover == t);
+                let t = Hover::Caption(b);
+                chrome::draw_win_button(p, &pal, b, caption(v.w, b), v.maximized, self.hover == Some(t), self.armed.shows_pressed(&t, self.hover.as_ref()));
             }
         }
 
-        // the tab row: Search is the page shown; the others have no page in this build
-        let tabs: Vec<Segment> = TABS.iter().map(|t| Segment::new(t)).collect();
-        let bar_w = segments::bar_width_with(p, &tabs).min(l.tabs.w);
-        segments::draw_selector_with(p, &pal, Rect::new(l.tabs.x, l.tabs.y, bar_w, l.tabs.h), &tabs, Some(SEARCH_TAB), None);
+        // the menu bar's titles (its open menu is drawn last)
+        self.strip.layout(p, l.menu);
+        menu_strip::draw_bar(p, &pal, &self.strip);
+
+        // the tab row
+        let tabs: Vec<Segment> = TABS.iter().enumerate().map(|(i, t)| if i == SEARCH_TAB { Segment::new(t).with_icon(glyph::SEARCH) } else { Segment::new(t) }).collect();
+        let tab_of = |h: Option<Hover>| match h {
+            Some(Hover::Tab(i)) => Some(i),
+            _ => None,
+        };
+        let state = UnderlineState { selected: Some(self.tab), hovered: tab_of(self.hover), pressed: tab_of(self.armed.held().copied()).filter(|_| self.armed.held() == self.hover.as_ref()), focused: None };
+        self.tab_rects = match anim {
+            Some(anim) => segments::draw_segments_underline_animated(p, &pal, anim, "tabs", l.tabs, &tabs, state),
+            None => segments::draw_segments_underline(p, &pal, l.tabs, &tabs, state),
+        };
 
         // the pane
         p.shadow_with(l.pane, 8.0, pal.dark, 0.35);
         p.frame(l.pane, 8.0, ink.card, pal.line);
+        if self.on_search() {
+            self.paint_search(p, v, &l);
+        } else {
+            let text = format!("{} is not in this preview yet.", TABS[self.tab]);
+            let w = p.measure(Face::Ui, 14.0, &text).min(l.pane.w);
+            p.text(Face::Ui, 14.0, l.pane.x + (l.pane.w - w) / 2.0, l.pane.y + l.pane.h / 3.0, &text, pal.faint, l.pane.w);
+        }
 
-        // the search row
-        let hover_clear = self.hover == Some(Hover::Clear);
-        let flook = field::Look { focused: self.focus == Focus::Field && v.active, hovered_clear: hover_clear, pressed_clear: self.field.clear_held(), high_contrast: self.high_contrast, ..field::Look::default() };
+        // the footer
+        let right = if self.on_search() && !self.places.is_empty() {
+            let searched: u64 = self.places.iter().map(|pl| pl.items()).sum();
+            let shown = if (self.hits.rows.len() as u64) < self.hits.total() { format!("{} found, the first {} shown", thousands(self.hits.total()), thousands(self.hits.rows.len() as u64)) } else { format!("{} found", thousands(self.hits.total())) };
+            format!("{shown}  |  {} items searched", thousands(searched))
+        } else {
+            String::new()
+        };
+        let right_w = p.text_right(Face::Ui, 12.0, l.foot.right() - 20.0, l.foot.cy(), &right, pal.faint);
+        let left = match &self.said {
+            Some(said) => said.clone(),
+            None if !self.picks.is_empty() => format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), size(self.picked_bytes())),
+            None => "Preview of the port: the Search page only. The other tabs, the map and every command that changes a file are not in this build.".to_string(),
+        };
+        p.text(Face::Ui, 12.0, 20.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 60.0 - right_w).max(0.0));
+
+        // the popups, over everything else: the field's edit menu, the columns' menu, the bar's
+        self.input.draw_menu(p, &pal, window);
+        if let Some(menu) = &mut self.col_menu {
+            menu.set_high_contrast(self.high_contrast);
+            menu.draw(p, &pal, v.w, v.h);
+        }
+        // placed and kept under the bar: a menu too tall for the room scrolls, and never
+        // opens upwards over its own title
+        menu_strip::draw_menus(p, &pal, &mut self.strip, Rect::new(0.0, l.menu.bottom(), v.w, (v.h - l.menu.bottom()).max(0.0)));
+    }
+
+    /// The Search page inside the pane.
+    fn paint_search(&mut self, p: &mut Painter, v: &View, l: &Lay) {
+        let (pal, ink) = (self.pal, self.ink);
+        // the search row; the box shows no caret while the menu bar has the keyboard
+        let box_focused = self.focus == Focus::Field && v.active && !self.strip.is_active();
+        let flook = field::Look { focused: box_focused, hovered_clear: self.hover == Some(Hover::Clear), pressed_clear: self.field.clear_held(), high_contrast: self.high_contrast, ..field::Look::default() };
         field::draw(p, &pal, l.field, &mut self.field, flook, v.caret_on);
+        if let Some(r) = self.field.icon_rect(l.field) {
+            self.icon(p, icon::SEARCH, glyph::SEARCH, 15.0, r, pal.muted);
+        }
         let off = button::Look { disabled: true, high_contrast: self.high_contrast, ..button::Look::default() };
         button::draw(p, &pal, l.help, "?", Kind::Secondary, off);
-        icon_button::draw(p, &pal, l.recent, glyph::RECENT, off);
+        if self.icon_face {
+            button::draw(p, &pal, l.recent, "", Kind::Secondary, off);
+            p.system_icon(icon::RECENT, 15.0, l.recent, pal.faint);
+        } else {
+            icon_button::draw(p, &pal, l.recent, glyph::RECENT, off);
+        }
         let (count, bad) = self.count_line();
         let count_x = l.recent.right() + 16.0;
         let count_room = (l.use_filter.x - 16.0 - count_x).max(0.0);
         p.text(Face::Semibold, 14.0, count_x, l.field.cy(), &count, if bad { pal.warn } else { pal.text }, count_room);
         button::draw(p, &pal, l.use_filter, "Use as filter", Kind::Secondary, off);
-        button::draw_with_icon(p, &pal, l.map, Some(glyph::TREEMAP), "Map", Kind::Secondary, off);
+        if self.icon_face {
+            // the button's own drawing takes only the toolkit's icons: the box is drawn bare,
+            // and the icon and the word are put in it as the button would put them
+            button::draw(p, &pal, l.map, "", Kind::Secondary, off);
+            let word = p.measure(Face::Ui, 13.0, "Map");
+            let x = l.map.x + (l.map.w - 16.0 - 7.0 - word) / 2.0;
+            p.system_icon(icon::MAP, 15.0, Rect::new(x, l.map.y, 16.0, l.map.h), pal.faint);
+            p.text(Face::Ui, 13.0, x + 23.0, l.map.cy(), "Map", pal.faint, word + 1.0);
+        } else {
+            button::draw_with_icon(p, &pal, l.map, Some(glyph::TREEMAP), "Map", Kind::Secondary, off);
+        }
 
         // the filter chips, lit from the words in the box, and what is searched
         let lit = search_query::lit(self.field.text());
@@ -408,9 +586,9 @@ impl Page {
             Some(Hover::Header(h)) => Some(h),
             _ => None,
         };
-        let held = matches!(self.pressed, Some(Hover::Header(_))) && self.pressed == self.hover;
-        let hot = self.table.dragging().map(HeaderHit::Edge).or(hot);
-        table::draw_header_styled(p, &pal, &self.table, l.header, hot, held, HeaderStyle::new().sort_mark(SortMark::Chevron).skip_untitled_edges(true));
+        let hot = self.table.dragging().map(HeaderHit::Edge).or(hot).filter(|_| self.col_menu.is_none());
+        table::draw_header_styled(p, &pal, &self.table, l.header, hot, false, HeaderStyle::new().sort_mark(SortMark::Chevron).skip_untitled_edges(true));
+        table::draw_header_move(p, &pal, &self.table, l.header);
         let all = match (self.picks.len(), self.hits.rows.len()) {
             (0, _) => TickState::Unchecked,
             (n, m) if n >= m => TickState::Checked,
@@ -421,7 +599,9 @@ impl Page {
 
         let rows = self.rows(l.rows);
         let clip = p.clip(l.rows);
-        let rows_focused = self.focus == Focus::Rows && v.active;
+        let rows_focused = self.focus == Focus::Rows && v.active && !self.strip.is_active();
+        let col = |id: u32| self.table.index_of(id).filter(|&k| self.table.is_shown(k));
+        let (c_name, c_size, c_modified, c_folder) = (col(COL_NAME), col(COL_SIZE), col(COL_MODIFIED), col(COL_FOLDER));
         for i in rows.visible() {
             let r = rows.rect(l.rows, i);
             let (k, id) = self.hits.rows[i];
@@ -442,28 +622,37 @@ impl Page {
             let quiet = if at_cursor && self.high_contrast { on_sel } else { pal.muted };
             table::draw_check(p, &pal, self.table.cell(r, 0), Tick { on: picked, enabled: true, focused: false });
             // the name: an icon, the stem, and the extension a step dimmer
-            let cell = self.table.cell(r, 1);
-            let dir = ix.is_dir(id);
-            let old = p.clip(cell);
-            p.icon(if dir { glyph::FOLDER } else { glyph::DOC }, 16.0, cell.x + 14.0, cell.cy(), if dir { pal.folder } else { quiet });
-            let name = ix.name(id);
-            let (tx, room) = (cell.x + 28.0, (cell.w - 28.0 - table::CELL_PAD).max(0.0));
-            let dot = if dir { None } else { name.rfind('.').filter(|&d| d > 0 && d + 1 < name.len()) };
-            match dot {
-                Some(d) if p.measure(Face::Ui, 13.0, &name) <= room => {
-                    let w = p.text(Face::Ui, 13.0, tx, cell.cy(), &name[..d], strong, room);
-                    p.text(Face::Ui, 13.0, tx + w, cell.cy(), &name[d..], if at_cursor && self.high_contrast { on_sel } else { pal.faint }, room - w);
+            if let Some(c) = c_name {
+                let cell = self.table.cell(r, c);
+                let dir = ix.is_dir(id);
+                let old = p.clip(cell);
+                let (code, stock) = if dir { (icon::FOLDER, glyph::FOLDER) } else { (icon::FILE, glyph::DOC) };
+                self.icon(p, code, stock, 15.0, Rect::new(cell.x + 6.0, cell.y, 16.0, cell.h), if dir { pal.folder } else { quiet });
+                let name = ix.name(id);
+                let (tx, room) = (cell.x + 28.0, (cell.w - 28.0 - table::CELL_PAD).max(0.0));
+                let dot = if dir { None } else { name.rfind('.').filter(|&d| d > 0 && d + 1 < name.len()) };
+                match dot {
+                    Some(d) if p.measure(Face::Ui, 13.0, &name) <= room => {
+                        let w = p.text(Face::Ui, 13.0, tx, cell.cy(), &name[..d], strong, room);
+                        p.text(Face::Ui, 13.0, tx + w, cell.cy(), &name[d..], if at_cursor && self.high_contrast { on_sel } else { pal.faint }, room - w);
+                    }
+                    _ => {
+                        p.text(Face::Ui, 13.0, tx, cell.cy(), &name, strong, room);
+                    }
                 }
-                _ => {
-                    p.text(Face::Ui, 13.0, tx, cell.cy(), &name, strong, room);
-                }
+                p.restore(old);
             }
-            p.restore(old);
-            table::draw_cell_text(p, self.table.cell(r, 2), Align::Right, &size(ix.size(id)), strong);
-            let when = ix.modified(id).map(fmt_time).unwrap_or_default();
-            table::draw_cell_text(p, self.table.cell(r, 3), Align::Left, &when, quiet);
-            let folder = ix.path_of(id).parent().map(|f| f.display().to_string()).unwrap_or_default();
-            table::draw_cell_text(p, self.table.cell(r, 4), Align::Left, &folder, quiet);
+            if let Some(c) = c_size {
+                table::draw_cell_text(p, self.table.cell(r, c), Align::Right, &size(ix.size(id)), strong);
+            }
+            if let Some(c) = c_modified {
+                let when = ix.modified(id).map(fmt_time).unwrap_or_default();
+                table::draw_cell_text(p, self.table.cell(r, c), Align::Left, &when, quiet);
+            }
+            if let Some(c) = c_folder {
+                let folder = ix.path_of(id).parent().map(|f| f.display().to_string()).unwrap_or_default();
+                table::draw_cell_text(p, self.table.cell(r, c), Align::Left, &folder, quiet);
+            }
         }
         if !any_rows {
             let (text, _) = self.count_line();
@@ -480,25 +669,6 @@ impl Page {
         p.fill(Rect::new(l.note.x, l.note.y, l.note.w, px), pal.line);
         let note = self.note_line();
         p.text(Face::Ui, 12.0, l.note.x + 15.0, l.note.cy(), &note, if self.failed.is_empty() { pal.faint } else { pal.warn }, (l.note.w - 30.0).max(0.0));
-
-        // the footer
-        let right = if any_rows || !self.places.is_empty() {
-            let searched: u64 = self.places.iter().map(|pl| pl.items()).sum();
-            let shown = if (self.hits.rows.len() as u64) < self.hits.total() { format!("{} found, the first {} shown", thousands(self.hits.total()), thousands(self.hits.rows.len() as u64)) } else { format!("{} found", thousands(self.hits.total())) };
-            format!("{shown}  |  {} items searched", thousands(searched))
-        } else {
-            String::new()
-        };
-        let right_w = p.text_right(Face::Ui, 12.0, l.foot.right() - 20.0, l.foot.cy(), &right, pal.faint);
-        let left = if self.picks.is_empty() {
-            "Preview of the port: the Search page only. The other tabs, the menus, the map and every command that changes a file are not in this build.".to_string()
-        } else {
-            format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), size(self.picked_bytes()))
-        };
-        p.text(Face::Ui, 12.0, 20.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 60.0 - right_w).max(0.0));
-
-        // the field's edit menu, over everything else
-        self.input.draw_menu(p, &pal, Rect::new(0.0, 0.0, v.w, v.h));
     }
 }
 
@@ -506,11 +676,15 @@ impl Page {
 mod tests {
     use super::*;
 
+    fn page() -> Page {
+        Page::new(true, false, &Settings::default(), false)
+    }
+
     #[test]
     fn the_layout_keeps_every_part_inside_the_window_at_the_first_and_the_least_size() {
         for (w, h) in [SIZE, MIN_SIZE] {
             let l = lay(w, h);
-            for r in [l.title, l.tabs, l.pane, l.field, l.help, l.recent, l.use_filter, l.map, l.chips, l.hint, l.header, l.rows, l.note, l.foot] {
+            for r in [l.title, l.menu, l.tabs, l.pane, l.field, l.help, l.recent, l.use_filter, l.map, l.chips, l.hint, l.header, l.rows, l.note, l.foot] {
                 assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= w + 0.01 && r.bottom() <= h + 0.01 && r.w > 0.0 && r.h > 0.0, "{r:?} in {w}x{h}");
             }
             assert!(l.recent.right() < l.use_filter.x, "the search row's two ends do not meet at {w}");
@@ -520,11 +694,40 @@ mod tests {
 
     #[test]
     fn the_header_names_the_sort_and_an_old_answer_is_dropped() {
-        let mut page = Page::new(true, false);
+        let mut page = page();
         assert_eq!(page.sort(), (SortBy::Size, true));
         page.table.toggle_sort(1);
         assert_eq!(page.sort().0, SortBy::Name);
         assert!(!page.set_hits(Hits { gen: 3, ..Hits::default() }, 4));
         assert!(page.set_hits(Hits { gen: 4, ..Hits::default() }, 4));
+    }
+
+    #[test]
+    fn sort_by_takes_the_column_once_and_reverse_order_turns_it_round() {
+        let mut page = page();
+        assert!(!page.sort_by(COL_SIZE), "sorted by size as it opens");
+        assert!(page.sort_by(COL_NAME));
+        assert_eq!(page.sort(), (SortBy::Name, false));
+        page.sort_reverse();
+        assert_eq!(page.sort(), (SortBy::Name, true));
+        assert!(page.sort_by(COL_MODIFIED));
+        assert_eq!(page.sort(), (SortBy::Modified, true));
+    }
+
+    #[test]
+    fn name_and_the_ticks_cannot_be_hidden_and_the_columns_come_back_from_the_saved_line() {
+        let mut page = page();
+        let k = |id| page.table.index_of(id).unwrap();
+        let (name, tick, folder, modified, size) = (k(COL_NAME), k(COL_TICK), k(COL_FOLDER), k(COL_MODIFIED), k(COL_SIZE));
+        assert!(!page.table.can_hide(name) && !page.table.can_hide(tick));
+        assert!(page.table.set_shown(modified, false));
+        assert!(page.table.move_before(folder, Some(size)));
+        let line = page.table.to_setting();
+        let mut s = Settings::default();
+        s.set(TABLE_KEY, &line);
+        let again = Page::new(true, false, &s, false);
+        assert!(!again.table.is_shown(modified));
+        assert_eq!(again.table.shown().collect::<Vec<_>>(), [tick, name, folder, size]);
+        assert_eq!(again.table.to_setting(), line);
     }
 }

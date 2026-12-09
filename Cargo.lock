@@ -1406,7 +1406,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "mdshared-app"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=66f29ecaa3c99e9f27b5c74d1a6978675aa45e75#66f29ecaa3c99e9f27b5c74d1a6978675aa45e75"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=a1e966fb48250b79771b75b647d016c52780133e#a1e966fb48250b79771b75b647d016c52780133e"
 dependencies = [
  "libc",
  "notify",
@@ -1416,7 +1416,7 @@ dependencies = [
 [[package]]
 name = "mdshared-text"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=66f29ecaa3c99e9f27b5c74d1a6978675aa45e75#66f29ecaa3c99e9f27b5c74d1a6978675aa45e75"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=a1e966fb48250b79771b75b647d016c52780133e#a1e966fb48250b79771b75b647d016c52780133e"
 dependencies = [
  "parley",
  "png",
@@ -1430,7 +1430,7 @@ dependencies = [
 [[package]]
 name = "mdshared-ui"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=66f29ecaa3c99e9f27b5c74d1a6978675aa45e75#66f29ecaa3c99e9f27b5c74d1a6978675aa45e75"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=a1e966fb48250b79771b75b647d016c52780133e#a1e966fb48250b79771b75b647d016c52780133e"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -1955,7 +1955,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
