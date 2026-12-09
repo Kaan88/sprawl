@@ -5142,7 +5142,8 @@ mod tests {
         assert_eq!((o.took_new, o.unasked, o.unasked_paths.clone(), o.untracked), (3, 1, vec![base.join("debug").join("after.exe")], false));
         let _ = std::fs::remove_dir_all(base.parent().unwrap());
     }
-}    /// The record of a disk being shrunk goes when Windows confirmed a detach (also after a
+
+    /// The record of a disk being shrunk goes when Windows confirmed a detach (also after a
     /// Stop whose recovery detached it); a run that never attached clears only its own record.
     #[test]
     fn the_shrink_record_goes_only_when_the_disk_is_known_detached() {
@@ -5156,5 +5157,4 @@ mod tests {
         assert!(!shrink_record_done(&Outcome { timed_out: true, ..o(None) }, false));
         assert!(!shrink_record_done(&Outcome { tool_unconfirmed: true, ..o(None) }, false));
     }
-
-
+}

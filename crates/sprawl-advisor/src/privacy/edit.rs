@@ -516,7 +516,12 @@ fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browse
         }
         Ok(rows) => {
             // a finished copy says so: prune can tell it from a try that never completed
-            if let Err(e) = std::fs::write(folder.join(COMPLETE), b"") {
+            // written through the folder as Sprawl holds it, like the copy itself
+            let marked = crate::store::ensure_dir(part_dir).and_then(|d| d.child(&leaf, false)).and_then(|d| {
+                use sprawl_core::local::{Disposition, Kind, SHARE_READ, WRITE_DATA};
+                d.open_in(COMPLETE, WRITE_DATA, SHARE_READ, Disposition::Create, Kind::File, true).map(drop)
+            });
+            if let Err(e) = marked {
                 notes.push(format!("the copy's complete marker couldn't be written, so it is kept for 30 days whatever comes after it ({}: {e})", folder.display()));
             }
             notes.extend(prune(part_dir, &leaf));
