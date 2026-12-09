@@ -105,10 +105,12 @@ fn uncompress_current(path: &Path, keep: &[PathBuf], excluded: &[PathBuf], polic
     if let Some(k) = crate::memory::overlapping_keep(path, keep) {
         return Err(format!("Nothing was uncompressed. {}.", crate::memory::keep_reason(k)));
     }
-    let scope = policy.scope(path)?;
-    if !live_eligible(path, scope.origin, policy, excluded, &AtomicBool::new(false), &mut CompressionBatch::default()) {
-        return Err("This record is no longer in a supported program folder or library. It was left alone.".into());
-    }
+    // The scope's protections are checked as now (the Never list, other accounts, Windows'
+    // own folders). Whether the folder still looks like a program library is not asked again:
+    // Sprawl compressed it when it did, and a library that has since lost its other games
+    // would leave these files compressed for good, with nothing in Sprawl to undo it.
+    // Uncompressing removes nothing.
+    policy.scope(path)?;
     uncompress_scope(path, keep, excluded, policy)
 }
 
@@ -233,10 +235,12 @@ fn uncompress_scope(path: &Path, keep: &[PathBuf], excluded: &[PathBuf], policy:
         offset = end;
     }
     let measured = sprawl_core::walk::walk(path, &sprawl_core::Progress::new()).map_err(|e| e.to_string())?;
-    if measured.errors != 0 || measured.nodes.iter().any(|n| n.is_compressed()) { return Err("Some files remain compressed or could not be checked; the record was kept.".into()); }
-    for (n, node) in measured.nodes.iter().enumerate().filter(|(_, node)| !node.is_dir) {
+    // A file with NTFS's own (older) compression was never Sprawl's: compressing skipped it
+    // and `compact /exe` leaves it. It doesn't keep the record; a folder's flag still does.
+    if measured.errors != 0 || measured.nodes.iter().any(|n| n.is_dir && n.is_compressed()) { return Err("Some files remain compressed or could not be checked; the record was kept.".into()); }
+    for (n, _) in measured.nodes.iter().enumerate().filter(|(_, node)| !node.is_dir) {
         let pinned = sprawl_core::local::storage(&measured.path_of(n)).map_err(|e| e.to_string())?;
-        if node.is_compressed() || pinned.externally_backed().map_err(|e| e.to_string())? {
+        if pinned.externally_backed().map_err(|e| e.to_string())? {
             return Err("Some WOF-backed files remain compressed; the record was kept.".into());
         }
     }
@@ -667,9 +671,9 @@ impl CompactPolicy {
         let allow_home_child = configured;
         #[cfg(test)]
         let allow_home_child = allow_home_child || self.allow_fixture_home;
-        if !path.is_absolute() || never.is_user_data(raw) || matches!(top, "windows" | "programdata")
+        if !path.is_absolute() || never.is_user_data(raw) || matches!(top, "windows" | "windows.old" | "programdata")
             || self.program_data.as_deref().is_some_and(|p| within(path, p) || within(p, path))
-            || segs.iter().any(|s| s == "windowsapps")
+            || segs.iter().any(|s| s == "windowsapps" || s == "modifiablewindowsapps")
             || crate::finding::other_account(path, self.home.as_deref())
             || self.home.as_deref().is_some_and(|h| within(h, path) || (within(path, h) && !allow_home_child))
         {
