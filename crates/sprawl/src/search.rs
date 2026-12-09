@@ -1325,7 +1325,7 @@ mod filter_tests {
             ("commands.rs", include_str!("commands.rs")),
             ("main.rs", include_str!("main.rs")),
             ("search_box.rs", include_str!("search_box.rs")),
-            ("search_query.rs", include_str!("search_query.rs")),
+            ("search_query.rs", include_str!("../../sprawl-shell/src/search_query.rs")),
         ];
         let mut setters = 0;
         for (name, src) in sources {

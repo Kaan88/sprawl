@@ -508,6 +508,7 @@ dependencies = [
  "sprawl-advisor",
  "sprawl-core",
  "sprawl-install",
+ "sprawl-shell",
  "windows",
  "windows-collections 0.100.0",
  "windows-core 0.100.0",
@@ -566,6 +567,15 @@ dependencies = [
  "getrandom 0.2.17",
  "serde_json",
  "sprawl-install",
+]
+
+[[package]]
+name = "sprawl-shell"
+version = "1.0.16"
+dependencies = [
+ "sprawl-advisor",
+ "sprawl-core",
+ "windows",
 ]
 
 [[package]]

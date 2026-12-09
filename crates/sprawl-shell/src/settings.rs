@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 /// Set for screenshot runs: nothing is written.
 pub static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub(crate) fn read_only() -> bool {
+pub fn read_only() -> bool {
     READ_ONLY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -182,7 +182,7 @@ impl Settings {
         Ok(())
     }
 
-    pub(crate) fn disk_enabled(key: &str) -> bool {
+    pub fn disk_enabled(key: &str) -> bool {
         if read_only() { return false; }
         path().and_then(|p| read(&p).ok()).and_then(|v| v.get(key).cloned())
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -217,7 +217,7 @@ impl Settings {
         }
     }
 
-    pub(crate) fn remove(&mut self, key: &str) {
+    pub fn remove(&mut self, key: &str) {
         self.values.remove(key);
         self.pending.insert(key.to_string(), None);
     }

@@ -11,6 +11,7 @@ build = "build.rs"
 sprawl-core = { path = "../sprawl-core" }
 sprawl-advisor = { path = "../sprawl-advisor" }
 sprawl-install = { path = "../sprawl-install" }
+sprawl-shell = { path = "../sprawl-shell" }
 windows-core = "0.100"
 windows-collections = "0.100"
 windows-reference = "0.100"
@@ -39,8 +40,6 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_System_Threading",
-    "Win32_Storage_FileSystem",
-    "Win32_System_IO",
     "Win32_UI_Accessibility",
     "Win32_System_Variant",
 ]

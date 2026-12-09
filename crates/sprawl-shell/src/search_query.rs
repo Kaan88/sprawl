@@ -13,7 +13,7 @@ use sprawl_core::query::{Kind, Query, Word, WordKey};
 
 /// The dropdowns under the box, in their order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Chip {
+pub enum Chip {
     Kind,
     Type,
     Size,
@@ -22,11 +22,11 @@ pub(crate) enum Chip {
     More,
 }
 
-pub(crate) const CHIPS: [Chip; 6] = [Chip::Kind, Chip::Type, Chip::Size, Chip::Modified, Chip::Where, Chip::More];
+pub const CHIPS: [Chip; 6] = [Chip::Kind, Chip::Type, Chip::Size, Chip::Modified, Chip::Where, Chip::More];
 
 /// What an option of a chip does.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Pick {
+pub enum Pick {
     /// The chip's words are replaced by this one.
     Term(String),
     /// The chip's words are replaced by this keyword, and the caret waits after it for a value.
@@ -65,7 +65,7 @@ pub(crate) fn type_term(f: u8) -> String {
 }
 
 impl Chip {
-    pub(crate) fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
             Chip::Kind => "Kind",
             Chip::Type => "Type",
@@ -77,7 +77,7 @@ impl Chip {
     }
 
     /// The options of its menu: what it says and what it does. `today` is "YYYY-MM-DD".
-    pub(crate) fn options(self, today: &str) -> Vec<(String, Pick)> {
+    pub fn options(self, today: &str) -> Vec<(String, Pick)> {
         let t = |s: &str| Pick::Term(s.to_string());
         match self {
             Chip::Kind => vec![("Files only".into(), t("file:")), ("Folders only".into(), t("folder:"))],
@@ -130,7 +130,7 @@ fn cap(s: &str) -> String {
 
 /// The `path:` word for "inside this folder": quoted, ending in `\` so the folder's own name
 /// as a prefix of another folder's does not match (`C:\Data\` is not `C:\Database`).
-pub(crate) fn folder_term(dir: &str) -> String {
+pub fn folder_term(dir: &str) -> String {
     format!("path:\"{}\\\"", dir.trim_end_matches('\\'))
 }
 
@@ -143,7 +143,7 @@ pub(crate) fn year_before(today: &str) -> String {
 }
 
 /// Today's date as "YYYY-MM-DD" (UTC: a day off around midnight does not matter here).
-pub(crate) fn today() -> String {
+pub fn today() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let z = secs.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
@@ -189,7 +189,7 @@ pub(crate) fn chips_of(w: &Word) -> Vec<Chip> {
 }
 
 /// What each chip shows when its words are in the box (None: not lit), in [`CHIPS`] order.
-pub(crate) fn lit(text: &str) -> [Option<String>; 6] {
+pub fn lit(text: &str) -> [Option<String>; 6] {
     let words = Query::words(text);
     let mut out: [Option<String>; 6] = Default::default();
     let on = |c: Chip| words.iter().filter(move |w| chips_of(w).contains(&c));
@@ -328,7 +328,7 @@ fn chip_edit(text: &str, w: &Word, chip: Chip) -> Option<Edit> {
 }
 
 /// `text` without `chip`'s words.
-pub(crate) fn remove(text: &str, chip: Chip) -> String {
+pub fn remove(text: &str, chip: Chip) -> String {
     let words = Query::words(text);
     let edits: Vec<Edit> = words.iter().filter_map(|w| chip_edit(text, w, chip)).collect();
     let (s, _) = apply(text, edits, 0);
@@ -336,7 +336,7 @@ pub(crate) fn remove(text: &str, chip: Chip) -> String {
 }
 
 /// `text` with `term` added at the end; the caret goes after it.
-pub(crate) fn append(text: &str, term: &str) -> (String, usize) {
+pub fn append(text: &str, term: &str) -> (String, usize) {
     let base = text.trim_end();
     let s = if base.is_empty() { term.to_string() } else { format!("{base} {term}") };
     let at = s.len();
@@ -345,7 +345,7 @@ pub(crate) fn append(text: &str, term: &str) -> (String, usize) {
 
 /// Picking `term` on `chip`: its words go, `term` is added. For More, only words of the same
 /// sort go (a depth replaces a depth; a regex a regex).
-pub(crate) fn put(text: &str, chip: Chip, term: &str) -> (String, usize) {
+pub fn put(text: &str, chip: Chip, term: &str) -> (String, usize) {
     let base = if chip == Chip::More {
         let key = if term.starts_with("depth:") {
             WordKey::Depth
@@ -383,7 +383,7 @@ pub(crate) fn put(text: &str, chip: Chip, term: &str) -> (String, usize) {
 
 /// `case:` or `exact:` in front of the last name word (after its other modifiers), or on its
 /// own at the end when there is none; the caret goes after the word.
-pub(crate) fn add_modifier(text: &str, m: &str) -> (String, usize) {
+pub fn add_modifier(text: &str, m: &str) -> (String, usize) {
     let words = Query::words(text);
     let Some(w) = words.iter().rev().find(|w| w.key == WordKey::Text && !w.path && !w.value.is_empty()) else {
         return append(text, m);
@@ -399,10 +399,10 @@ pub(crate) fn add_modifier(text: &str, m: &str) -> (String, usize) {
 
 /// The list under the box while a keyword is typed: what to put in place of `span`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Suggestions {
+pub struct Suggestions {
     pub(crate) span: Range<usize>,
     /// (shown, the word that replaces `span`)
-    pub(crate) items: Vec<(String, String)>,
+    pub items: Vec<(String, String)>,
 }
 
 const KEYWORDS: [&str; 27] = [
@@ -416,7 +416,7 @@ const MAX_EXT_SUGGESTIONS: usize = 12;
 
 /// The suggestions for the word that ends at `caret` (a byte offset), if it is a keyword
 /// being typed. `exts` are extensions to offer after `ext:` (the scan's, biggest first).
-pub(crate) fn suggest(text: &str, caret: usize, exts: &[String]) -> Option<Suggestions> {
+pub fn suggest(text: &str, caret: usize, exts: &[String]) -> Option<Suggestions> {
     let caret = caret.min(text.len());
     if !text.is_char_boundary(caret) {
         return None;
@@ -533,7 +533,7 @@ pub(crate) fn suggest(text: &str, caret: usize, exts: &[String]) -> Option<Sugge
 }
 
 /// Take suggestion `i`: the new text and the caret after it.
-pub(crate) fn take(text: &str, s: &Suggestions, i: usize) -> Option<(String, usize)> {
+pub fn take(text: &str, s: &Suggestions, i: usize) -> Option<(String, usize)> {
     let (_, word) = s.items.get(i)?;
     let span = s.span.start.min(text.len())..s.span.end.min(text.len());
     if !text.is_char_boundary(span.start) || !text.is_char_boundary(span.end) {
@@ -559,7 +559,7 @@ pub(crate) fn move_highlight(cur: Option<usize>, key: i32, n: usize) -> Option<u
 
 /// What a key in the box does while suggestions may be showing.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum BoxKey {
+pub enum BoxKey {
     /// Move the highlight to this.
     Highlight(Option<usize>),
     /// Take this suggestion.
@@ -573,7 +573,7 @@ pub(crate) enum BoxKey {
 }
 
 /// `open`: how many suggestions show (0 for none); `cur`: the highlighted one.
-pub(crate) fn box_key(key: i32, open: usize, cur: Option<usize>) -> BoxKey {
+pub fn box_key(key: i32, open: usize, cur: Option<usize>) -> BoxKey {
     let cur = cur.filter(|&i| i < open);
     match key {
         13 => match cur {
@@ -590,7 +590,7 @@ pub(crate) fn box_key(key: i32, open: usize, cur: Option<usize>) -> BoxKey {
 }
 
 /// A byte offset in `s` from a caret position in UTF-16 units (what the text box counts).
-pub(crate) fn byte_at(s: &str, utf16: usize) -> usize {
+pub fn byte_at(s: &str, utf16: usize) -> usize {
     let mut n = 0;
     for (i, c) in s.char_indices() {
         if n >= utf16 {
@@ -602,14 +602,14 @@ pub(crate) fn byte_at(s: &str, utf16: usize) -> usize {
 }
 
 /// The text box's position (UTF-16 units) of byte offset `b`.
-pub(crate) fn utf16_at(s: &str, b: usize) -> usize {
+pub fn utf16_at(s: &str, b: usize) -> usize {
     s[..b.min(s.len())].chars().map(char::len_utf16).sum()
 }
 
 // ------------------------------------------------------------ help
 
 /// The help list: the examples of a line (each can be put in the box) and what it does.
-pub(crate) fn help() -> Vec<(Vec<&'static str>, &'static str)> {
+pub fn help() -> Vec<(Vec<&'static str>, &'static str)> {
     sprawl_core::query::HELP
         .lines()
         .filter_map(|l| {
@@ -627,9 +627,9 @@ pub(crate) const MAX_RECENT: usize = 10;
 /// The searches the user pinned and the last ones run, newest first. Kept as text in the
 /// settings folder, one per line: `pin<TAB>query` or `recent<TAB>query`.
 #[derive(Default, Debug, PartialEq, Eq, Clone)]
-pub(crate) struct History {
-    pub(crate) pinned: Vec<String>,
-    pub(crate) recent: Vec<String>,
+pub struct History {
+    pub pinned: Vec<String>,
+    pub recent: Vec<String>,
 }
 
 fn clean(q: &str) -> String {
@@ -654,7 +654,7 @@ impl History {
         h
     }
 
-    pub(crate) fn to_text(&self) -> String {
+    pub fn to_text(&self) -> String {
         let mut s = String::new();
         for q in &self.pinned {
             s += &format!("pin\t{q}\r\n");
@@ -666,7 +666,7 @@ impl History {
     }
 
     /// A search was used: it goes first among the recent ones (a pinned one stays only pinned).
-    pub(crate) fn note(&mut self, q: &str) -> bool {
+    pub fn note(&mut self, q: &str) -> bool {
         let q = clean(q);
         if q.is_empty() || self.pinned.contains(&q) || self.recent.first() == Some(&q) {
             return false;
@@ -677,7 +677,7 @@ impl History {
         true
     }
 
-    pub(crate) fn pin(&mut self, q: &str) {
+    pub fn pin(&mut self, q: &str) {
         let q = clean(q);
         if q.is_empty() || self.pinned.contains(&q) {
             return;
@@ -686,12 +686,12 @@ impl History {
         self.pinned.push(q);
     }
 
-    pub(crate) fn unpin(&mut self, q: &str) {
+    pub fn unpin(&mut self, q: &str) {
         let q = clean(q);
         self.pinned.retain(|p| *p != q);
     }
 
-    pub(crate) fn is_pinned(&self, q: &str) -> bool {
+    pub fn is_pinned(&self, q: &str) -> bool {
         self.pinned.contains(&clean(q))
     }
 }
@@ -701,13 +701,13 @@ pub(crate) fn history_path() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Sprawl").join("searches.txt"))
 }
 
-pub(crate) fn history_load() -> History {
+pub fn history_load() -> History {
     if crate::settings::read_only() { return History::default(); }
     history_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| History::parse(&t)).unwrap_or_default()
 }
 
 /// Write it (nothing in a screenshot run); an empty history removes the file.
-pub(crate) fn history_save(h: &History) {
+pub fn history_save(h: &History) {
     if crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
