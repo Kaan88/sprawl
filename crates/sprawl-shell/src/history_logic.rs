@@ -12,7 +12,7 @@ const STEP: Duration = Duration::from_millis(1400);
 pub struct Hist {
     entries: Vec<Entry>,
     /// 0..entries.len(); entries.len() is "now".
-    pub pos: usize,
+    pos: usize,
     cache: HashMap<usize, Snap>,
     /// Sizes shown (None: as scanned) and the baseline the colours compare against.
     display: Option<Rc<Vec<u64>>>,
@@ -21,11 +21,11 @@ pub struct Hist {
     display_real: Option<Rc<HashMap<usize, u64>>>,
     base_real: Option<Rc<HashMap<usize, u64>>>,
     /// Snapshots taken off the slider because they couldn't be read (said in the panel).
-    pub unreadable: usize,
-    pub playing: bool,
+    unreadable: usize,
+    playing: bool,
     next: Instant,
     /// `State::tree_gen` it was opened for.
-    pub gen: u64,
+    gen: u64,
     /// Snapshots being read and laid over the tree on a worker: (index, sizes) as each is done,
     /// `None` for one whose chain can't be read. Reading one is seconds on a big drive, which
     /// froze the window on every slider step.
@@ -106,9 +106,30 @@ pub fn no_earlier_scans(off: bool) -> &'static str {
 }
 
 impl Hist {
+    /// Open at Now with an empty cache tied to the current tree generation.
     pub fn new(entries: Vec<Entry>, gen: u64) -> Self {
         let n = entries.len();
         Self { entries, pos: n, cache: HashMap::new(), display: None, base: None, display_real: None, base_real: None, unreadable: 0, playing: false, next: Instant::now(), gen, job: None, shown: None }
+    }
+
+    /// The requested slider position, which may still be loading.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// The tree generation this history was opened against.
+    pub fn generation(&self) -> u64 {
+        self.gen
+    }
+
+    /// The number of snapshots taken off the slider after a failed read.
+    pub fn unreadable_count(&self) -> usize {
+        self.unreadable
+    }
+
+    /// Whether playback is currently running.
+    pub fn is_playing(&self) -> bool {
+        self.playing
     }
 
     /// The snapshots position `pos` needs (its own, and the one before for the colours), and
@@ -162,6 +183,7 @@ impl Hist {
         h.job = Some(rx);
     }
 
+    /// Drain the worker results and release the read slot when the worker disconnects.
     pub fn hist_receive(&mut self) -> Vec<SnapshotRead> {
         let mut got: Vec<SnapshotRead> = Vec::new();
         if let Some(rx) = &self.job {
@@ -179,6 +201,7 @@ impl Hist {
         got
     }
 
+    /// Add a result while keeping the cache bounded around the requested position.
     pub fn hist_cache(&mut self, i: usize, w: (history::Then, bool)) {
         let h = self;
         let (w, filtered) = w;
@@ -196,6 +219,7 @@ impl Hist {
     }
 
     /// Leave an unreadable snapshot and dependent deltas off the slider.
+    /// Invalidate positions in the worker and cache, then clamp the requested position.
     pub fn hist_drop(&mut self, bad: usize) -> Option<usize> {
         let h = self;
         if bad >= h.entries.len() { return None; }
@@ -219,6 +243,7 @@ impl Hist {
         Some(n)
     }
 
+    /// Clamp the requested position to the slider and report whether its snapshots are ready.
     pub fn hist_seek(&mut self, pos: usize) -> (usize, bool) {
         let h = self;
         let n = h.entries.len();
@@ -238,7 +263,7 @@ impl Hist {
         format!("{} ({})", ago(h.entries[pos.min(n - 1)].taken), local_time(h.entries[pos.min(n - 1)].taken))
     }
 
-    /// Show a position whose snapshots are in the cache.
+    /// Show a cached position, updating the displayed sizes, comparison base, and playback deadline together.
     pub fn hist_show(&mut self, pos: usize, timing: impl FnOnce(&str, Instant)) -> (String, ShownSnapshot) {
         let h = self;
         let n = h.entries.len();
@@ -270,6 +295,7 @@ impl Hist {
         (when, ShownSnapshot { n, display, base, unfiltered, light_when, unreadable, prev })
     }
 
+    /// Toggle playback, reset its deadline, and report whether to restart at the first snapshot.
     pub fn hist_play(&mut self) -> (bool, bool) {
         let h = self;
         h.playing = !h.playing;
@@ -279,6 +305,7 @@ impl Hist {
         (playing, restart)
     }
 
+    /// Advance playback only after the current position is shown and its deadline has passed.
     pub fn hist_tick(&mut self) -> Option<(usize, bool)> {
         let h = self;
         if !h.playing || h.shown != Some(h.pos) || Instant::now() < h.next {

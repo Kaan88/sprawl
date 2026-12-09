@@ -148,7 +148,7 @@ impl State {
             }
         }
         let Some(h) = self.hist.as_ref() else { return };
-        let pos = h.pos;
+        let pos = h.position();
         if h.shown_ready(pos) {
             self.hist_show(pos);
         }
@@ -161,12 +161,12 @@ impl State {
         let Some(h) = self.hist.as_mut() else { return };
         let Some(alive) = h.hist_drop(bad) else { return };
         if alive == 0 {
-            let lost = self.hist.as_ref().map_or(0, |h| h.unreadable);
+            let lost = self.hist.as_ref().map_or(0, Hist::unreadable_count);
             self.hist_close();
             text(&self.root, "FootLeft", &unreadable_line(lost, true));
             return;
         }
-        let pos = self.hist.as_ref().map_or(0, |h| h.pos);
+        let pos = self.hist.as_ref().map_or(0, Hist::position);
         if let Ok(s) = find::<RangeBase>(&self.root, "HistSlider") {
             let _ = s.SetMaximum(alive as f64);
             if s.Value().map(|v| v.round() as usize) != Ok(pos) {
@@ -180,7 +180,7 @@ impl State {
     /// are read already; otherwise the map stays on the last one shown until they are.
     pub(crate) fn hist_seek(&mut self, pos: usize) {
         let Some(h) = &mut self.hist else { return };
-        if self.tree.is_none() || self.tree_gen != h.gen {
+        if self.tree.is_none() || self.tree_gen != h.generation() {
             self.hist_close();
             return;
         }

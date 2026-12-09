@@ -398,7 +398,7 @@ impl State {
             }
         }
         if self.wizard_all {
-            let sec = self.prefs.page.sec.min(Sec::ALL.len().saturating_sub(1));
+            let sec = self.prefs.page.section().min(Sec::ALL.len().saturating_sub(1));
             if let Ok(entry) = find::<UIElement>(&self.root, &format!("PfSec{sec}")) {
                 if entry.Visibility().is_ok_and(|v| v == Visibility::Visible) {
                     out.push(entry);
@@ -645,7 +645,7 @@ impl State {
         }
         self.advisor.memory_ready();
         draft.insert("communityFetch", if self.advisor.memory.community_off { "0" } else { "1" }.to_string());
-        self.prefs.page.orig = draft.clone();
+        self.prefs.page.begin_draft(&draft);
         self.prefs.draft = draft;
         self.prefs.note = None;
         self.prefs.clear_armed = false;
@@ -658,7 +658,7 @@ impl State {
         self.prefs.ai_load_error = loaded.as_ref().err().map(ToString::to_string);
         let ai = loaded.unwrap_or_default();
         let web = if ai.web_lookup { "1" } else { "0" }.to_string();
-        self.prefs.page.orig.insert("aiWebLookup", web.clone());
+        self.prefs.page.record_ai_web_lookup(web.clone());
         self.prefs.draft.insert("aiWebLookup", web);
         self.prefs.ai_orig = ai.clone();
         self.prefs.ai_custom = ai.custom.clone();
@@ -820,7 +820,7 @@ impl State {
             text(&self.root, "WizSkipText", "Cancel");
             for i in 0..Sec::ALL.len() {
                 {
-                    crate::look::paint(&self.root, &format!("PfSec{i}"), crate::look::Pick::Tab, i == self.prefs.page.sec);
+                    crate::look::paint(&self.root, &format!("PfSec{i}"), crate::look::Pick::Tab, i == self.prefs.page.section());
                 }
             }
         } else {
@@ -841,7 +841,7 @@ impl State {
     /// Build the rows of the page shown.
     pub(crate) fn prefs_render(&mut self) {
         let (top, keys): (String, Vec<&'static str>) = if self.wizard_all {
-            let sec = Sec::ALL[self.prefs.page.sec.min(Sec::ALL.len() - 1)];
+            let sec = Sec::ALL[self.prefs.page.section().min(Sec::ALL.len() - 1)];
             let groups = sec.groups();
             let keys = self.prefs.page.group_keys(groups);
             (page_title(sec.glyph(), sec.title(), ""), keys)
@@ -854,10 +854,10 @@ impl State {
             let _ = host.SetChild(&el);
         }
         if let Ok(host) = find::<Border>(&self.root, "PfGroupHost") {
-            let sec = Sec::ALL[self.prefs.page.sec.min(Sec::ALL.len() - 1)];
+            let sec = Sec::ALL[self.prefs.page.section().min(Sec::ALL.len() - 1)];
             let groups: Vec<_> = sec.groups().iter().map(|g| g.0).collect();
             let group = if self.wizard_all && groups.len() > 1 {
-                let x = labelled_row("PfGroup", "Section", &combo("PfGroup", &groups, self.prefs.page.group.min(groups.len() - 1)));
+                let x = labelled_row("PfGroup", "Section", &combo("PfGroup", &groups, self.prefs.page.group().min(groups.len() - 1)));
                 load::<FrameworkElement>(&x.replacen("<Grid ", &format!("<Grid {} ", ui::NS), 1)).ok()
             } else { None };
             let child = group.as_ref().and_then(|g| g.cast::<UIElement>().ok());
@@ -905,7 +905,7 @@ impl State {
             }
             x += &self.pref_row(p, &mut buttons);
         }
-        let theme_page = self.wizard_all && Sec::ALL[self.prefs.page.sec.min(Sec::ALL.len() - 1)] == Sec::Theme;
+        let theme_page = self.wizard_all && Sec::ALL[self.prefs.page.section().min(Sec::ALL.len() - 1)] == Sec::Theme;
         if theme_page {
             let (tx, tb) = self.prefs.theme.page();
             x += &tx;
@@ -915,7 +915,7 @@ impl State {
             buttons.push("PfB_reset".to_string());
         }
         x += "</StackPanel>";
-        self.prefs.page.shown = keys;
+        self.prefs.page.record_rendered_keys(keys);
         let fe = load::<FrameworkElement>(&x).ok();
         if let (Ok(host), Some(el)) = (find::<Border>(&self.root, "PfHost"), fe.as_ref()) {
             let _ = host.SetChild(el);
@@ -949,7 +949,7 @@ impl State {
     }
 
     pub(crate) fn prefs_history_poll(&mut self) {
-        if self.prefs.history_disk.poll() && self.wizard_shown() && self.prefs.page.shown.contains(&"historyDisk") {
+        if self.prefs.history_disk.poll() && self.wizard_shown() && self.prefs.page.shown().contains(&"historyDisk") {
             self.prefs_harvest();
             self.prefs_render();
         }
@@ -958,7 +958,7 @@ impl State {
     /// Dev screenshot step: select a zero-based group in the open Settings section.
     pub(crate) fn prefs_group_for_shot(&mut self, group: usize) {
         if self.shot.is_none() || !self.wizard_all || !self.wizard_shown() { return; }
-        match Sec::ALL.get(self.prefs.page.sec).copied() {
+        match Sec::ALL.get(self.prefs.page.section()).copied() {
             Some(Sec::Theme) if group < crate::themepage::GROUPS.len() => self.prefs_button(&format!("TmTab{group}")),
             Some(sec) if group < sec.groups().len() => self.prefs_group(group),
             _ => {}
@@ -966,7 +966,7 @@ impl State {
     }
 
     fn prefs_group(&mut self, group: usize) {
-        if self.prefs.page.group == group { return; }
+        if self.prefs.page.group() == group { return; }
         self.prefs_harvest();
         self.prefs.page.select_group(group);
         self.prefs.note = None;
@@ -982,10 +982,10 @@ impl State {
     /// The find box's words changed (typed): the settings that match, each with its home.
     pub(crate) fn prefs_find_typed(&mut self, query: &str) {
         use crate::bindings::Microsoft::UI::Xaml::Controls::AutoSuggestBox;
-        self.prefs.page.find_hits = find_settings(query);
+        self.prefs.page.record_find_results(find_settings(query));
         let Ok(b) = find::<AutoSuggestBox>(&self.root, "PfFind") else { return };
         let mut items: Vec<Option<windows_core::IInspectable>> = Vec::new();
-        for (_, _, _, shown) in &self.prefs.page.find_hits {
+        for (_, _, _, shown) in self.prefs.page.find_hits() {
             // the setting's name, and its home under it (the list is as narrow as the box)
             let (name, home) = shown.split_once("  \u{00B7}  ").unwrap_or((shown.as_str(), ""));
             let x = format!(
@@ -998,7 +998,7 @@ impl State {
                 items.push(Some(t));
             }
         }
-        if self.prefs.page.find_hits.is_empty() && !query.trim().is_empty() {
+        if self.prefs.page.find_hits().is_empty() && !query.trim().is_empty() {
             if let Ok(t) = load::<windows_core::IInspectable>(&format!(r##"<TextBlock {} Text="No setting matches." FontSize="{{$fs12}}" Foreground="{{$text3}}" IsHitTestVisible="False"/>"##, ui::NS)) {
                 items.push(Some(t));
             }
@@ -1012,7 +1012,7 @@ impl State {
     /// Enter in the find box, or a hit picked: its section and group open, and its row has
     /// the focus. `chosen` is the picked row of the list (None: Enter, the first hit).
     pub(crate) fn prefs_find_go(&mut self, chosen: Option<usize>) {
-        let Some(&(sec, group, key, _)) = self.prefs.page.find_hits.get(chosen.unwrap_or(0)) else { return };
+        let Some(&(sec, group, key, _)) = self.prefs.page.find_hits().get(chosen.unwrap_or(0)) else { return };
         if !self.wizard_all || !self.wizard_shown() {
             return;
         }
@@ -1101,9 +1101,9 @@ impl State {
                 x += &help(p.help);
                 let enabled_drives: Vec<String> = v.split(',').map(str::trim).filter(|d| !d.is_empty()).map(str::to_lowercase).collect();
                 let drives = State::fixed_drives_pub();
-                let (range, pages) = page_range(drives.len(), self.prefs.page.list_page);
-                self.prefs.page.drives = drives.iter().enumerate().skip(range.start).take(range.len()).map(|(i, d)| (i, d.clone())).collect();
-                for (i, d) in &self.prefs.page.drives {
+                let (range, pages) = page_range(drives.len(), self.prefs.page.list_page());
+                self.prefs.page.record_drive_rows(&drives, &range);
+                for (i, d) in self.prefs.page.drives() {
                     x += &format!(r##"<ToggleSwitch x:Name="PfDrv{i}" AutomationProperties.Name="{0}" OnContent="{0}" OffContent="{0}" IsOn="{1}" FontSize="{{$fs13}}"/>"##, ui::esc(d), on(if enabled_drives.contains(&d.to_lowercase()) { "1" } else { "0" }));
                 }
                 if drives.is_empty() {
@@ -1125,7 +1125,7 @@ impl State {
                     x += &help("Nothing added yet. Program Files is always checked.");
                 }
                 let add = b("PfB_progAdd", "Add folder...");
-                let (range, pages) = page_range(paths.len(), self.prefs.page.list_page);
+                let (range, pages) = page_range(paths.len(), self.prefs.page.list_page());
                 for (i, path) in paths.iter().enumerate().skip(range.start).take(range.len()) {
                     x += &format!(
                         r##"<Grid ColumnSpacing="8" Margin="0,4,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{0}" ToolTipService.ToolTip="{0}" FontFamily="Consolas" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" IsTextSelectionEnabled="True"/><Button x:Name="PfB_progDel{i}" Grid.Column="1" AutomationProperties.Name="Remove {0}" Content="Remove" Padding="8,1" FontSize="{{$fs12}}" CornerRadius="{{$rc4}}" VerticalAlignment="Top"/></Grid>"##,
@@ -1143,7 +1143,7 @@ impl State {
                 if kept.is_empty() {
                     x += &help("Nothing yet. Keep on a finding adds it here.");
                 }
-                let (range, pages) = page_range(kept.len(), self.prefs.page.list_page);
+                let (range, pages) = page_range(kept.len(), self.prefs.page.list_page());
                 for (i, k) in kept.iter().enumerate().skip(range.start).take(range.len()) {
                     x += &format!(
                         r##"<Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{0}" ToolTipService.ToolTip="{0}" FontFamily="Consolas" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/><Button x:Name="PfB_unkeep{i}" Grid.Column="1" AutomationProperties.Name="Remove {0}" Content="Remove" Padding="8,1" FontSize="{{$fs12}}" CornerRadius="{{$rc4}}"/></Grid>"##,
@@ -1199,7 +1199,7 @@ impl State {
                 if list.is_empty() {
                     x += &help("No backups yet. They are made when you clean a registry list in Cleaners.");
                 }
-                let (range, pages) = page_range(list.len(), self.prefs.page.list_page);
+                let (range, pages) = page_range(list.len(), self.prefs.page.list_page());
                 for (i, bk) in list.iter().enumerate().skip(range.start).take(range.len()) {
                     // the date comes from the file name's own stamp; a stamp too far out is
                     // skipped, never made to panic
@@ -1222,7 +1222,7 @@ impl State {
     /// Read the page's controls back into the draft (before the page changes, and on Save).
     pub(crate) fn prefs_harvest(&mut self) {
         let Some(fe) = self.prefs.fe.clone() else { return };
-        for k in self.prefs.page.shown.clone() {
+        for k in self.prefs.page.shown().to_vec() {
             let Some(p) = prefs::get(k) else { continue };
             let name = format!("Pf_{k}");
             let v = match &p.kind {
@@ -1231,7 +1231,7 @@ impl State {
                 Kind::Range(..) => find::<RangeBase>(&fe, &name).and_then(|r| r.Value()).ok().map(|v| v.round().to_string()),
                 Kind::Choice(..) => find::<Selector>(&fe, &name).and_then(|s| s.SelectedIndex()).ok().map(|i| i.max(0).to_string()),
                 Kind::Custom if k == "searchDrivesOn" => {
-                    let changes = self.prefs.page.drives.iter().filter_map(|(i, d)| {
+                    let changes = self.prefs.page.drives().iter().filter_map(|(i, d)| {
                         find::<ToggleSwitch>(&fe, &format!("PfDrv{i}")).and_then(|t| t.IsOn()).ok().map(|value| (d, value))
                     });
                     Some(wizard_logic::search_drives_draft(self.prefs.draft.get(k), changes))
@@ -1301,7 +1301,7 @@ impl State {
             }
             "PfB_reset" | "PfB_resetAll" => {
                 let elevated = sprawl_core::is_elevated();
-                let shown = self.prefs.page.shown.clone();
+                let shown = self.prefs.page.shown().to_vec();
                 let plan = reset_plan(name, &shown);
                 reset_draft(&mut self.prefs.draft, plan.keys, elevated);
                 if plan.theme {
@@ -1530,7 +1530,7 @@ impl State {
         // the list of models for this provider; a text box until (and unless) it arrives. An
         // OpenAI-compatible address is asked only on "Load models", never while it is typed;
         // nothing is asked while working offline
-        if self.prefs.page.shown.contains(&"ai") { self.wizard_local_models(); }
+        if self.prefs.page.shown().contains(&"ai") { self.wizard_local_models(); }
         self.wizard_models();
         self.wizard_provider_rows();
     }
@@ -1729,7 +1729,7 @@ impl State {
             return;
         }
         let mut notes: Vec<String> = Vec::new();
-        let changed = wizard_logic::changed_preferences(&self.prefs.draft, &self.prefs.page.orig, PREFS.iter().map(|p| (p.key, p)));
+        let changed = wizard_logic::changed_preferences(&self.prefs.draft, self.prefs.page.original_values(), PREFS.iter().map(|p| (p.key, p)));
         for (p, v) in &changed {
             let error = wizard_logic::preference_error(p.key, v, || match p.kind {
                 Kind::Number(k, unit) => wizard_logic::number_error(v, k.floor, k.max, p.label, unit),
@@ -1852,8 +1852,7 @@ impl State {
     fn pref_error(&mut self, key: &str, message: String) {
         if self.wizard_all {
             if let Some((sec, group)) = wizard_logic::error_group(key, Sec::ALL.into_iter().map(Sec::groups)) {
-                self.prefs.page.sec = sec;
-                self.prefs.page.group = group;
+                self.prefs.page.select_error(sec, group);
             }
         } else if let Some(i) = wizard_logic::error_page(key, WIZARD.iter().map(|p| p.3)) {
             self.wizard_page = i;

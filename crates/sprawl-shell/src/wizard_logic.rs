@@ -18,35 +18,98 @@ pub type SettingGroup = (&'static str, &'static [&'static str]);
 #[derive(Default)]
 pub struct PrefPage {
     /// The Settings section shown.
-    pub sec: usize,
-    pub group: usize,
-    pub list_page: usize,
+    sec: usize,
+    group: usize,
+    list_page: usize,
     /// The draft values as they were when the overlay opened.
-    pub orig: HashMap<&'static str, String>,
+    orig: HashMap<&'static str, String>,
     /// The settings on the page shown, read back into the draft before it changes.
-    pub shown: Vec<&'static str>,
+    shown: Vec<&'static str>,
     /// The fixed drives offered for Search, in the order shown.
-    pub drives: Vec<(usize, String)>,
-    pub find_hits: Vec<SettingsHit>,
+    drives: Vec<(usize, String)>,
+    find_hits: Vec<SettingsHit>,
 }
 
 impl PrefPage {
+    pub fn section(&self) -> usize {
+        self.sec
+    }
+
+    pub fn group(&self) -> usize {
+        self.group
+    }
+
+    pub fn list_page(&self) -> usize {
+        self.list_page
+    }
+
+    pub fn original_values(&self) -> &HashMap<&'static str, String> {
+        &self.orig
+    }
+
+    pub fn shown(&self) -> &[&'static str] {
+        &self.shown
+    }
+
+    pub fn drives(&self) -> &[(usize, String)] {
+        &self.drives
+    }
+
+    pub fn find_hits(&self) -> &[SettingsHit] {
+        &self.find_hits
+    }
+
+    /// Select a section and group together and start their list at its first page.
     pub fn select(&mut self, sec: usize, group: usize) {
         self.sec = sec;
         self.select_group(group);
     }
 
+    /// Select a group in the current section and reset pagination for that group's list.
     pub fn select_group(&mut self, group: usize) {
         self.group = group;
         self.list_page = 0;
     }
 
+    /// Reveal a setting with an error while preserving the current list page.
+    pub fn select_error(&mut self, sec: usize, group: usize) {
+        self.sec = sec;
+        self.group = group;
+    }
+
+    /// Advance the list page in the selected group. Rendering clamps it to the list length.
     pub fn next_list_page(&mut self) {
         self.list_page += 1;
     }
 
+    /// Go back within the selected list, keeping the page at zero if it is already first.
     pub fn previous_list_page(&mut self) {
         self.list_page = self.list_page.saturating_sub(1);
+    }
+
+    /// Capture the opening values for comparison with the draft on Save.
+    pub fn begin_draft(&mut self, draft: &HashMap<&'static str, String>) {
+        self.orig = draft.clone();
+    }
+
+    /// Add the loaded AI web lookup value to the baseline before setting the draft value.
+    pub fn record_ai_web_lookup(&mut self, value: String) {
+        self.orig.insert("aiWebLookup", value);
+    }
+
+    /// Track the keys for the page being rendered so the adapter harvests those same controls.
+    pub fn record_rendered_keys(&mut self, keys: Vec<&'static str>) {
+        self.shown = keys;
+    }
+
+    /// Keep the original drive indices so render and harvest agree on each toggle ID.
+    pub fn record_drive_rows(&mut self, drives: &[String], range: &std::ops::Range<usize>) {
+        self.drives = drives.iter().enumerate().skip(range.start).take(range.len()).map(|(i, d)| (i, d.clone())).collect();
+    }
+
+    /// Replace the hits in display order so a pick resolves to the matching setting.
+    pub fn record_find_results(&mut self, hits: Vec<SettingsHit>) {
+        self.find_hits = hits;
     }
 
     pub fn group_index(&self, groups: &[SettingGroup]) -> usize {
@@ -421,7 +484,28 @@ pub fn search_drives_draft<'a>(draft: Option<&String>, changes: impl IntoIterato
 
 #[cfg(test)]
 mod tests {
-    use super::card_size;
+    use super::{card_size, PrefPage};
+
+    #[test]
+    fn normal_navigation_resets_the_list_page() {
+        let mut page = PrefPage::default();
+        page.next_list_page();
+        page.select(2, 1);
+        assert_eq!((page.section(), page.group(), page.list_page()), (2, 1, 0));
+
+        page.next_list_page();
+        page.select_group(3);
+        assert_eq!((page.section(), page.group(), page.list_page()), (2, 3, 0));
+    }
+
+    #[test]
+    fn validation_navigation_preserves_the_list_page() {
+        let mut page = PrefPage::default();
+        page.select(2, 1);
+        page.next_list_page();
+        page.select_error(4, 3);
+        assert_eq!((page.section(), page.group(), page.list_page()), (4, 3, 1));
+    }
 
     #[test]
     fn numeric_edits_reject_punctuation_overflow_and_out_of_range_input() {
