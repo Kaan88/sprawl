@@ -868,13 +868,17 @@ impl ToolProtection {
             for part in p.components() {
                 if let std::path::Component::Normal(s) = part {
                     let s = s.to_string_lossy();
-                    if s.contains(['~', ':']) || s.ends_with(['.', ' ']) { break; }
+                    // only a name of the 8.3 form can be an alias: `~archive` is an ordinary name
+                    if crate::memory::short_alias_like(&s) || s.contains(':') || s.ends_with(['.', ' ']) { break; }
                 }
                 prefix.push(part.as_os_str());
             }
             crate::finding::within(&scope, &prefix) || crate::finding::within(&prefix, &scope)
         }) {
-            return Err(format!("the clean-up could reach a kept path. {}", crate::memory::keep_reason(kept)));
+            // a clean-up that works on a whole drive (Disk Clean-up for Windows.old) is held
+            // back by a Keep anywhere on it: say so, the Keep alone doesn't explain it
+            let whole = if scope.parent().is_none() { format!(" This clean-up works on the whole drive {}, so anything kept on it holds it back.", scope.display()) } else { String::new() };
+            return Err(format!("the clean-up could reach a kept path. {}{whole}", crate::memory::keep_reason(kept)));
         }
         if crate::exclusions::intersects(&scope, &self.skipped) {
             return Err("the clean-up could reach a folder in Settings > Scanning > Folders to skip".into());
@@ -4591,6 +4595,11 @@ mod tests {
             let policy = ToolProtection { kept: vec![kept.into()], skipped: vec![] };
             assert!(policy.check(root).is_err(), "{kept}");
         }
+        // a name that only has a `~` is an ordinary name: a Keep beside the scope does not hold it back
+        let beside = ToolProtection { kept: vec![r"C:\Cache\~archive\file".into()], skipped: vec![] };
+        assert!(beside.check(root).is_ok());
+        let whole = ToolProtection { kept: vec![r"C:\Cache\file".into()], skipped: vec![] };
+        assert!(whole.check(Path::new(r"C:\")).unwrap_err().contains("whole drive"));
         let policy = ToolProtection { kept: vec![], skipped: vec![r"C:\Cache".into()] };
         assert!(policy.check(root).is_err());
         for command in [
