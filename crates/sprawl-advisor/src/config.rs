@@ -521,7 +521,9 @@ pub fn migrate_old_folders() {
     for var in ["APPDATA", "LOCALAPPDATA"] {
         let Some(base) = std::env::var_os(var).map(PathBuf::from) else { continue };
         let (old, new) = (base.join("DiskTree"), base.join("Sprawl"));
-        if old.is_dir() && !new.exists() {
+        // the old folder as itself: a link standing at its name is left where it is
+        let plain = std::fs::symlink_metadata(&old).is_ok_and(|m| m.file_type().is_dir());
+        if plain && std::fs::symlink_metadata(&new).is_err() {
             let _ = std::fs::rename(&old, &new);
         }
     }
