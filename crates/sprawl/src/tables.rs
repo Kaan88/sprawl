@@ -1265,6 +1265,22 @@ mod menu_pick_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rows_use_the_winui_row_height() {
+        use crate::state::row_height;
+        use crate::tables_rows_logic::MAX_BODY;
+
+        let short = Rows { count: 1_000, off: 0.0, vh: 300.0, row_height };
+        let k = 8;
+        assert!(!short.scaled());
+        assert_eq!(short.y_of(k), k as f64 * row_height());
+        assert_eq!(short.at(short.y_of(k)), k);
+
+        let long = Rows { count: (MAX_BODY / row_height()).ceil() as usize + 1, ..short };
+        assert!(long.scaled());
+        assert_eq!(long.body(), MAX_BODY);
+    }
+
     /// The percentage bar's figure sits on a washed accent, so it reads on whatever accent
     /// the look uses: the fill at 45% over the track, the text in the page's brightest.
     #[test]
