@@ -170,6 +170,8 @@ pub struct Outcome {
     /// never added to `freed`. None when nothing was edited; Some(0) when the edit ran and found
     /// nothing left to take out.
     pub edited: Option<u64>,
+    /// The folder holding the copy of that database from before the edit, when rows went.
+    pub edit_backup: Option<PathBuf>,
     /// What couldn't go, and why (the first few).
     pub problems: Vec<String>,
     /// Problems past the ones kept.

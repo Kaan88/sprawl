@@ -255,6 +255,8 @@ pub(crate) struct Done {
     pub registry_items: usize,
     pub registry: Vec<sprawl_advisor::regclean::Done>,
     pub privacy_open: Vec<String>,
+    /// The folders holding the copies of databases edited in this run.
+    pub edit_backups: Vec<PathBuf>,
     /// Tools that finished but whose saving couldn't be measured.
     pub unmeasured: usize,
     /// Of `items`: deleted (by Sprawl, or by the program's own command), compressed in place,
@@ -395,6 +397,9 @@ fn done_words(d: &Done) -> String {
     }
     if d.privacy_items > 0 {
         parts.push(PV_DONE.into());
+    }
+    if let Some(text) = edit_backups_text(&d.edit_backups) {
+        parts.push(text);
     }
     if d.registry_items > 0 {
         parts.push(PV_REG_DONE.into());
@@ -1304,6 +1309,8 @@ impl State {
                     if let Some(reg) = &o.registry {
                         done.registry.push(reg.clone());
                     }
+                    // the copy is there whatever else was said about the item
+                    done.edit_backups.extend(o.edit_backup.clone());
                     if (o.problems.is_empty() && (o.files > 0 || o.edited.is_some())) || reg_went {
                         if it.rule.as_deref().is_some_and(sprawl_advisor::regclean::is_id) {
                             done.registry_items += 1;
@@ -2130,6 +2137,22 @@ impl State {
 pub(crate) const PV_REVIEW_HEAD: &str = "Privacy items, deleted without the Recycle Bin and not counted in the space above. Each one goes whole, or not at all, and only with its browser closed:";
 pub(crate) const PV_REG_REVIEW: &str = "Registry items: the list's values go, the key itself stays, and every value is copied to a backup first. After the clean-up, Put back writes the removed values back: values written since stay:";
 pub(crate) const PV_OK: &str = "I understand what each of these removes";
+/// Where the copies of the edited databases are, for the result card: the folder itself for one,
+/// the folder they share for several.
+pub(crate) fn edit_backups_text(folders: &[PathBuf]) -> Option<String> {
+    let first = folders.first()?;
+    if folders.len() == 1 {
+        return Some(format!("A copy of the database from before the edit is in {}. To put it back, close the browser and copy its files over the ones in the profile.", first.display()));
+    }
+    let mut shared = first.clone();
+    while !folders.iter().all(|f| f.starts_with(&shared)) {
+        if !shared.pop() {
+            break;
+        }
+    }
+    Some(format!("A copy of each edited database from before its edit is under {}. To put one back, close the browser and copy its files over the ones in the profile.", shared.display()))
+}
+
 pub(crate) const PV_DONE: &str = "The privacy items are done: files deleted, or rows taken out of their databases. An edited database may not get smaller.";
 pub(crate) const PV_REG_DONE: &str = "The Explorer registry lists were cleared. Explorer keeps some of them in memory: the change may only show after you sign out and back in.";
 
@@ -2365,7 +2388,12 @@ fn log_run(items: &[Item], held: &[String], stopped: bool) -> (String, Result<st
             ItemState::Done(o) => {
                 match o.edited {
                     // a database edited in place: rows, not bytes (a privacy part, never space)
-                    Some(rows) => s += &format!("{}\t{} rows taken out of the database, in one transaction\r\n", it.path.display(), rows),
+                    Some(rows) => {
+                        s += &format!("{}\t{} rows taken out of the database, in one transaction\r\n", it.path.display(), rows);
+                        if let Some(b) = &o.edit_backup {
+                            s += &format!("\t  the copy from before the edit: {}\r\n", b.display());
+                        }
+                    }
                     None => s += &format!("{}\tfreed {} bytes, {} files\r\n", it.path.display(), o.freed, o.files),
                 }
                 // a compress ran in Sprawl itself: what it did, file by file
