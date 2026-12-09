@@ -23,7 +23,7 @@ use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::controls::{icon_button, ChoiceLook};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
-use mdshared_ui::menu::Menu;
+use mdshared_ui::menu::{self, Menu};
 use mdshared_ui::menu_strip::{self, MenuStrip};
 use mdshared_ui::press::Armed;
 use mdshared_ui::rows::{Nav, Rows};
@@ -68,17 +68,28 @@ pub mod icon {
     pub const FOLDER: char = '\u{E8B7}';
 }
 
-/// The menus' look: the port mockup's 4 px round the rows, 4 px highlight corners and soft
-/// shadow. Its rows are 28 px, not the mockup's 32: the File menu has 25 rows, and at 32 it is
-/// taller than the room under the bar in the window's first size.
+/// The menus' look, mdplay's (the owner's music player on the same toolkit, its `Look::menu_look`
+/// with its default look): the toolkit's rounded menu with 6 px corners, 26 px rows, the soft
+/// shadow at 0.6, 11 px for a separator, 13 px labels, a 4 px highlight corner and one column
+/// for ticks and icons.
 pub fn menu_look() -> mdshared_ui::menu::Look {
     let mut look = mdshared_ui::menu::Look::ROUNDED;
-    look.pad = 4.0;
-    look.inset = 4.0;
+    look.radius = 6.0;
+    look.row = 26.0;
+    look.shadow_strength = 0.6;
     look.hover_radius = 4.0;
-    look.row = 28.0;
     look.soft_shadow = true;
+    look.separator = 11.0;
+    look.text = 13.0;
+    look.one_lead = true;
     look
+}
+
+/// The menus' palette, as mdplay makes its own: the window's, with the highlight a veil of
+/// the scheme's ink over the popup (a tenth of white on dark, 6.5 % of black on light).
+pub fn menu_pal(pal: &Palette) -> Palette {
+    let (veil, alpha) = if pal.dark { ([255, 255, 255], 0.10) } else { ([0, 0, 0], 0.065) };
+    Palette { hover: mdshared_ui::gfx::mix(pal.popup, veil, alpha), ..*pal }
 }
 
 /// Under the search box: the words the box understands, in short (the full list is the WinUI
@@ -238,7 +249,7 @@ impl Page {
             tab: SEARCH_TAB,
             tab_rects: Vec::new(),
             field,
-            input: FieldInput::new(),
+            input: FieldInput::new().menu_look(menu_look()),
             table,
             col_menu: None,
             scroll: 0.0,
@@ -514,14 +525,50 @@ impl Page {
         p.text(Face::Ui, 12.0, 20.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 60.0 - right_w).max(0.0));
 
         // the popups, over everything else: the field's edit menu, the columns' menu, the bar's
-        self.input.draw_menu(p, &pal, window);
+        let mpal = menu_pal(&pal);
+        self.input.draw_menu(p, &mpal, window);
         if let Some(menu) = &mut self.col_menu {
             menu.set_high_contrast(self.high_contrast);
-            menu.draw(p, &pal, v.w, v.h);
+            menu.draw(p, &mpal, v.w, v.h);
         }
-        // placed and kept under the bar: a menu too tall for the room scrolls, and never
-        // opens upwards over its own title
-        menu_strip::draw_menus(p, &pal, &mut self.strip, Rect::new(0.0, l.menu.bottom(), v.w, (v.h - l.menu.bottom()).max(0.0)));
+        self.paint_bar_menu(p, &mpal, &l, v);
+    }
+
+    /// The menu bar's open menu, joined to its title as mdplay's menus are to theirs (the
+    /// toolkit's `menu_join`): the title becomes a tab of the menu, in the menu's fill with
+    /// the menu's line round its top and sides, the seam between them open, one shadow round
+    /// both, and a small curve where the tab's side meets a wider menu's top.
+    fn paint_bar_menu(&mut self, p: &mut Painter, mpal: &Palette, l: &Lay, v: &View) {
+        let look = menu_look();
+        // Placed and kept from the bar down: a menu too tall for the room scrolls, and never
+        // opens upwards over its own title.
+        let area = Rect::new(0.0, l.menu.y, v.w, (v.h - l.menu.y).max(0.0));
+        // the tab: the open title's fill, carried down to the bar's foot where the menu hangs
+        let tab = self.strip.open().map(|i| (i, self.strip.title_rect(i))).map(|(i, r)| (i, Rect::new(r.x, r.y, r.w, l.menu.bottom() - r.y)));
+        let mut joined = None;
+        if let (Some((i, tab)), Some(cascade)) = (tab, self.strip.cascade_mut()) {
+            cascade.place_in(p, area);
+            joined = cascade.menu(0).map(|m| m.rect()).filter(|m| menu::joins(tab, *m)).map(|m| (i, tab, m));
+        }
+        if let Some((_, tab, _)) = joined {
+            menu::join_under(p, mpal, &look, tab);
+        }
+        menu_strip::draw_menus(p, mpal, &mut self.strip, area);
+        if let Some((i, tab, rect)) = joined {
+            if menu::join_over(p, mpal, &look, tab, rect) {
+                // the title's text again, over the tab, where the bar drew it
+                let (fill, strip_look) = (self.strip.title_rect(i), self.strip.look());
+                let title = self.strip.menu(i).map(|m| m.title().to_string()).unwrap_or_default();
+                let key = title.find('&');
+                let text = title.replacen('&', "", 1);
+                let x = fill.x + strip_look.pad;
+                p.text(Face::Ui, strip_look.text, x, fill.cy(), &text, mpal.text, f32::INFINITY);
+                if let Some(k) = key.filter(|_| self.strip.access_visible() && !chrome::NATIVE_FRAME) {
+                    let end = k + text[k..].chars().next().map_or(0, char::len_utf8);
+                    p.underline_range(Face::Ui, strip_look.text, x, fill.cy(), &text, k..end, mpal.text);
+                }
+            }
+        }
     }
 
     /// The Search page inside the pane.

@@ -8,7 +8,7 @@
 //!                                              the first frame on screen, and exits
 //! sprawl-next --screenshot <out.png> [<folder>...] [--query <text>] [--dark | --light]
 //!             [--scale <n>] [--size <w>x<h>] [--tab <n>] [--menu <title>[:<downs>]]
-//!             [--columns-menu] [--hide <column>]
+//!             [--by-pointer] [--columns-menu] [--hide <column>]
 //!                                              draws the window into a picture, with no window
 //! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run)
 //! ```
@@ -821,6 +821,9 @@ struct Args {
     /// down the keyboard went before Right), the columns' menu open, columns hidden.
     tab: Option<usize>,
     menu: Option<(String, usize)>,
+    /// Pictures only: the menu is opened by a press on its title, as the pointer opens it (no
+    /// access keys underlined), in place of the keyboard's way.
+    by_pointer: bool,
     columns_menu: bool,
     hide: Vec<String>,
 }
@@ -852,6 +855,7 @@ fn args() -> Args {
                 let (title, downs) = v.split_once(':').unwrap_or((&v, "0"));
                 a.menu = Some((title.to_string(), downs.parse().unwrap_or(0)));
             }
+            Some("--by-pointer") => a.by_pointer = true,
             Some("--columns-menu") => a.columns_menu = true,
             Some("--hide") => a.hide.push(text()),
             _ => a.folders.push(PathBuf::from(x)),
@@ -896,7 +900,12 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     page.paint(&mut p, &view, None);
     if let Some((title, downs)) = &a.menu {
         let at = ["file", "options", "help"].iter().position(|t| t.eq_ignore_ascii_case(title)).ok_or_else(|| format!("no menu {title}"))?;
-        page.strip.open_menu(at);
+        if a.by_pointer {
+            let title = page.strip.title_rect(at);
+            let _ = page.strip.press(title.cx(), title.cy());
+        } else {
+            page.strip.open_menu(at);
+        }
         for _ in 0..*downs {
             page.strip.key(&KeyName::Down, Mods::default());
         }
