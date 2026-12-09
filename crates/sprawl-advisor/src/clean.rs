@@ -755,8 +755,15 @@ pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut
         Action::Tool { command } if crate::remedies::is_shrink(action) => {
             // The attachment signal only authorizes recovery for the very path in this command.
             if [false, true].into_iter().any(|docker| crate::remedies::shrink_command(path, docker) == *command) {
+                // said at the next start if this Sprawl ends before the disk is detached
+                #[cfg(not(test))]
+                crate::remedies::shrink_begins(path);
                 tool(command, stop, &mut o);
                 recover_shrink(path, &mut o, |out| tool(&crate::remedies::detach_command(path), &AtomicBool::new(false), out));
+                #[cfg(not(test))]
+                if matches!(o.shrink_attachment, None | Some(ShrinkAttachment::Detached)) && !o.timed_out && !o.tool_interrupted && !o.tool_unconfirmed {
+                    crate::remedies::shrink_ended();
+                }
             } else {
                 o.problem(path, "left alone: the shrink command doesn't match this virtual disk");
             }

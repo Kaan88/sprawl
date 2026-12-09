@@ -351,13 +351,25 @@ pub fn detach_command(path: &Path) -> String {
     if path.to_string_lossy().contains(['"', '\r', '\n', '\0']) { return format!("{DETACH}throw 'The virtual disk path cannot be passed safely to diskpart.'"); }
     let q = ps_quote(&path.display().to_string());
     let diskpart = ps_quote(&sys.join("diskpart.exe").display().to_string());
+    let storage = ps_quote(&sys.join(r"WindowsPowerShell\v1.0\Modules\Storage\Storage.psd1").display().to_string());
+    // Windows is asked whether the disk is still attached: opening the file would also fail
+    // while a backup or a virus scanner reads a disk that is detached.
     format!(
-        "{DETACH}$p = {q}\n\
+        "{DETACH}$p = {q}\n{DISKPART_PATH}\
          \"select vdisk file=`\"$p`\"`ndetach vdisk noerr`nexit\" | & {diskpart} | Out-Null\n\
          Start-Sleep -Seconds 1\n\
-         try {{ [System.IO.File]::Open($p, 'Open', 'Read', 'None').Close() }} catch {{ throw 'The disk file is still in use.' }}"
+         Import-Module -Name {storage} -ErrorAction Stop\n\
+         if ((Storage\\Get-DiskImage -ImagePath $p -ErrorAction Stop).Attached) {{ throw 'Windows says the disk is still attached.' }}"
     )
 }
+
+/// diskpart reads its commands in the console's code page, and Windows PowerShell pipes text
+/// to a program as ASCII unless told otherwise: a path with other letters ("Gökhan") arrived
+/// as "G?khan". The pipe uses the console's code page; a path it can't hold is refused with
+/// the reason before anything is changed.
+const DISKPART_PATH: &str = "$enc = [Console]::InputEncoding\n\
+    if ($enc.GetString($enc.GetBytes($p)) -ne $p) { throw 'This path has letters that diskpart cannot be given on this PC (they are not in its console code page): nothing was changed.' }\n\
+    $OutputEncoding = $enc\n";
 
 /// The command is one of Sprawl's own shrink commands.
 pub fn is_shrink(a: &Action) -> bool {
@@ -378,6 +390,42 @@ pub fn in_place(a: &Action) -> bool {
 pub(crate) const SHRINK_ATTACHED: &str = "SPRAWL_SHRINK_ATTACHED";
 pub(crate) const SHRINK_DISMOUNTING: &str = "SPRAWL_SHRINK_DISMOUNTING";
 pub(crate) const SHRINK_DETACHED: &str = "SPRAWL_SHRINK_DETACHED";
+
+/// `%LOCALAPPDATA%\Sprawl\shrink-attached.txt`: the disk file a shrink is working on, written
+/// before the shrink starts and removed once the disk is known to be detached. A Sprawl that
+/// was closed, crashed or lost power part way leaves it, and the next start reads it.
+fn shrink_record() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Sprawl").join("shrink-attached.txt"))
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn shrink_begins(path: &Path) {
+    if let Some(record) = shrink_record() {
+        let _ = crate::write_local(&record, path.display().to_string().as_bytes(), true);
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn shrink_ended() {
+    if let Some(record) = shrink_record() {
+        let _ = crate::remove_local(&record);
+    }
+}
+
+/// At start: the disk file an earlier shrink never finished with, when it is still held (so
+/// probably still attached). The record is removed either way: it is said once.
+pub fn shrink_left_attached() -> Option<PathBuf> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let record = shrink_record()?;
+    let text = std::fs::read_to_string(&record).ok()?;
+    let _ = crate::remove_local(&record);
+    let path = PathBuf::from(text.trim());
+    if !path.is_absolute() || text.len() > 4096 { return None; }
+    match std::fs::OpenOptions::new().read(true).share_mode(0).open(&path) {
+        Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => Some(path),
+        _ => None,
+    }
+}
 
 pub(crate) fn absence_probe(names: &str) -> String { format!("Get-Process {names} -ErrorAction Ignore") }
 
@@ -403,9 +451,10 @@ pub fn shrink_command(path: &Path, docker: bool) -> String {
         "{SHRINK}{docker_check}{wsl} --shutdown\n\
          Start-Sleep -Seconds 3\n\
          if ({wsl_processes}) {{ throw 'WSL is still running after wsl --shutdown: nothing was changed.' }}\n\
-         $p = {q}\n\
+         $p = {q}\n{DISKPART_PATH}\
          $a = (Get-Item -LiteralPath $p).Length\n\
          Import-Module -Name {storage} -ErrorAction Stop\n\
+         if ((Storage\\Get-DiskImage -ImagePath $p -ErrorAction Stop).Attached) {{ throw 'This virtual disk is already attached, by you or by another program: nothing was changed. Detach it first (Disk Management: Action > Detach VHD), then try again.' }}\n\
          $mounted = Storage\\Mount-DiskImage -ImagePath $p -Access ReadOnly -NoDriveLetter -PassThru -ErrorAction Stop\n\
          if ($mounted.Attached -ne $true) {{ throw 'Windows did not confirm the virtual disk was attached.' }}\n\
          [Console]::Out.WriteLine([string][char]30 + '{SHRINK_ATTACHED}'); [Console]::Out.Flush()\n\
@@ -1777,7 +1826,9 @@ mod shrink_tests {
             assert_eq!(lines.next().map(str::trim), Some("0"), "{cmd}\n{text}");
             // the only variables are the script's own: the path's `$x` is inside quotes
             let vars = lines.next().unwrap_or("").trim().to_string();
-            assert!(vars.split(',').all(|v| ["p", "a", "b", "mounted", "true"].contains(&v)), "{vars}");
+            assert!(vars.split(',').all(|v| ["p", "a", "b", "mounted", "true", "enc", "OutputEncoding"].contains(&v)), "{vars}");
+            // a disk someone else attached is refused before the mount
+            assert!(cmd.find("$OutputEncoding = $enc").unwrap() < cmd.find("Get-DiskImage").unwrap() && cmd.find("Get-DiskImage").unwrap() < cmd.find("Mount-DiskImage").unwrap());
             let shutdown = cmd.find("--shutdown").unwrap();
             let mount = cmd.find(r"Storage\Mount-DiskImage").unwrap();
             let check = cmd.find("if ($mounted.Attached -ne $true)").unwrap();

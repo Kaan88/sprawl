@@ -436,6 +436,9 @@ impl State {
         if !news.is_empty() {
             self.tell("A free-space wipe left its temporary files", &overwrite::leftover_scratch_words(&news));
         }
+        if let Some(disk) = SHRINK_LEFT.lock().ok().and_then(|mut slot| slot.take()) {
+            self.tell("A virtual disk may still be attached", &format!("Sprawl was closed or ended while it was shrinking {}, and that file is still in use: Windows may still have it attached. WSL or Docker may not start until it is detached. Open Disk Management, find this disk, and choose Action > Detach VHD; or restart Windows.", disk.display()));
+        }
     }
 
     /// The card over the window while cipher runs. It doesn't block anything; Stop ends it.
@@ -473,6 +476,9 @@ fn wipe_limits(root: &Path) -> Vec<String> {
 /// What a start's look at the fixed drives found, for the first frame that asks.
 static WIPE_LEFT: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
 
+/// The disk file a shrink in an earlier Sprawl never finished with, still held at this start.
+static SHRINK_LEFT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
 /// At start, off the window's thread: is cipher's `EFSTMPWP` at the top of a fixed drive? A
 /// wipe whose Sprawl was closed, ended or crashed leaves it there with the drive's free space
 /// in it, and nothing said so (the wipe's marker goes when its process does). Only the folder's
@@ -481,6 +487,10 @@ pub(crate) fn look_for_wipe_leftovers() {
     std::thread::spawn(|| {
         let roots: Vec<PathBuf> = crate::win32::fixed_drives().into_iter().map(PathBuf::from).collect();
         let found = overwrite::leftover_scratch(&roots);
+        let disk = sprawl_advisor::remedies::shrink_left_attached();
+        if let Ok(mut slot) = SHRINK_LEFT.lock() {
+            *slot = disk;
+        }
         if let Ok(mut slot) = WIPE_LEFT.lock() {
             *slot = Some(found);
         }
