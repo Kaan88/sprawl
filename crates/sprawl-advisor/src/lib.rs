@@ -118,6 +118,14 @@ pub fn write_local(path: &Path, bytes: &[u8], replace: bool) -> std::io::Result<
     store::write_atomic(&parent.path, name, replace, |f| f.write_all(bytes))
 }
 
+/// One of this account's folders, made where missing and held: every folder on the way is
+/// opened as itself, so a link planted on the way is refused, never followed. What is in it
+/// is then opened through the hold ([`sprawl_core::local::Directory::open_in`]).
+pub fn held_dir(path: &Path) -> std::io::Result<sprawl_core::local::Directory> {
+    require_write()?;
+    store::ensure_dir(path)
+}
+
 /// Remove a file of Sprawl's own through its handle: the folders on the way held, the file
 /// opened as itself (a link at its name, or a file with other names, is left and refused).
 /// Nothing there is not an error.

@@ -170,6 +170,8 @@ pub struct Outcome {
     /// never added to `freed`. None when nothing was edited; Some(0) when the edit ran and found
     /// nothing left to take out.
     pub edited: Option<u64>,
+    /// The folder holding the copy of that database from before the edit, when rows went.
+    pub edit_backup: Option<PathBuf>,
     /// What couldn't go, and why (the first few).
     pub problems: Vec<String>,
     /// Problems past the ones kept.
@@ -755,8 +757,13 @@ pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut
         Action::Tool { command } if crate::remedies::is_shrink(action) => {
             // The attachment signal only authorizes recovery for the very path in this command.
             if [false, true].into_iter().any(|docker| crate::remedies::shrink_command(path, docker) == *command) {
+                // said at the next start if this Sprawl ends before the disk is detached
+                #[cfg(not(test))]
+                let recorded = crate::remedies::shrink_begins(path);
                 tool(command, stop, &mut o);
                 recover_shrink(path, &mut o, |out| tool(&crate::remedies::detach_command(path), &AtomicBool::new(false), out));
+                #[cfg(not(test))]
+                crate::remedies::shrink_ended(path, shrink_record_done(&o, recorded));
             } else {
                 o.problem(path, "left alone: the shrink command doesn't match this virtual disk");
             }
@@ -792,6 +799,18 @@ pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut
         o.stopped = true;
     }
     o
+}
+
+/// Whether the record of a disk being shrunk can go. A detach Windows confirmed (the shrink's
+/// own, or the recovery's after a Stop) always lets it go. A run that never said it attached
+/// lets it go only when it ended by itself and the record wasn't there before it: a run refused
+/// because an earlier one left the disk attached must not clear that earlier run's record.
+fn shrink_record_done(o: &Outcome, recorded_before: bool) -> bool {
+    match o.shrink_attachment {
+        Some(ShrinkAttachment::Detached) => true,
+        None => !recorded_before && !o.timed_out && !o.tool_interrupted && !o.tool_unconfirmed,
+        Some(_) => false,
+    }
 }
 
 fn recover_shrink(path: &Path, shrink: &mut Outcome, detach: impl FnOnce(&mut Outcome)) {
@@ -861,13 +880,17 @@ impl ToolProtection {
             for part in p.components() {
                 if let std::path::Component::Normal(s) = part {
                     let s = s.to_string_lossy();
-                    if s.contains(['~', ':']) || s.ends_with(['.', ' ']) { break; }
+                    // only a name of the 8.3 form can be an alias: `~archive` is an ordinary name
+                    if crate::memory::short_alias_like(&s) || s.contains(':') || s.ends_with(['.', ' ']) { break; }
                 }
                 prefix.push(part.as_os_str());
             }
             crate::finding::within(&scope, &prefix) || crate::finding::within(&prefix, &scope)
         }) {
-            return Err(format!("the clean-up could reach a kept path. {}", crate::memory::keep_reason(kept)));
+            // a clean-up that works on a whole drive (Disk Clean-up for Windows.old) is held
+            // back by a Keep anywhere on it: say so, the Keep alone doesn't explain it
+            let whole = if scope.parent().is_none() { format!(" This clean-up works on the whole drive {}, so anything kept on it holds it back.", scope.display()) } else { String::new() };
+            return Err(format!("the clean-up could reach a kept path. {}{whole}", crate::memory::keep_reason(kept)));
         }
         if crate::exclusions::intersects(&scope, &self.skipped) {
             return Err("the clean-up could reach a folder in Settings > Scanning > Folders to skip".into());
@@ -4584,6 +4607,11 @@ mod tests {
             let policy = ToolProtection { kept: vec![kept.into()], skipped: vec![] };
             assert!(policy.check(root).is_err(), "{kept}");
         }
+        // a name that only has a `~` is an ordinary name: a Keep beside the scope does not hold it back
+        let beside = ToolProtection { kept: vec![r"C:\Cache\~archive\file".into()], skipped: vec![] };
+        assert!(beside.check(root).is_ok());
+        let whole = ToolProtection { kept: vec![r"C:\Cache\file".into()], skipped: vec![] };
+        assert!(whole.check(Path::new(r"C:\")).unwrap_err().contains("whole drive"));
         let policy = ToolProtection { kept: vec![], skipped: vec![r"C:\Cache".into()] };
         assert!(policy.check(root).is_err());
         for command in [
@@ -5113,5 +5141,20 @@ mod tests {
         assert!(!base.exists(), "{:?}", o.problems);
         assert_eq!((o.took_new, o.unasked, o.unasked_paths.clone(), o.untracked), (3, 1, vec![base.join("debug").join("after.exe")], false));
         let _ = std::fs::remove_dir_all(base.parent().unwrap());
+    }
+
+    /// The record of a disk being shrunk goes when Windows confirmed a detach (also after a
+    /// Stop whose recovery detached it); a run that never attached clears only its own record.
+    #[test]
+    fn the_shrink_record_goes_only_when_the_disk_is_known_detached() {
+        let o = |a: Option<ShrinkAttachment>| Outcome { shrink_attachment: a, ..Default::default() };
+        assert!(shrink_record_done(&o(Some(ShrinkAttachment::Detached)), false));
+        assert!(shrink_record_done(&Outcome { tool_interrupted: true, stopped: true, ..o(Some(ShrinkAttachment::Detached)) }, true));
+        assert!(!shrink_record_done(&o(Some(ShrinkAttachment::Attached)), false));
+        // refused before it attached anything
+        assert!(shrink_record_done(&o(None), false));
+        assert!(!shrink_record_done(&o(None), true), "an earlier run's record is not this run's to clear");
+        assert!(!shrink_record_done(&Outcome { timed_out: true, ..o(None) }, false));
+        assert!(!shrink_record_done(&Outcome { tool_unconfirmed: true, ..o(None) }, false));
     }
 }

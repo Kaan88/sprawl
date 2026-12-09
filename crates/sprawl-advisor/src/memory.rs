@@ -302,7 +302,9 @@ fn checked_keep_path(path: &Path, saved: bool, resolve: impl FnOnce(&Path) -> st
         // protects its plain spelling meanwhile, as one on a missing drive does; before, it
         // refused every Delete, rename, clean-up and wipe until the file was closed. A link
         // on the way, or a path that resolves elsewhere, is not one of these and still refuses.
-        Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => sprawl_core::local::lexical(path),
+        // So is one on a drive with nothing in it (21: a card reader or disc drive Windows
+        // lists as fixed, its card or disc taken out).
+        Err(e) if matches!(e.raw_os_error(), Some(5 | 21 | 32 | 33)) => sprawl_core::local::lexical(path),
         // Only the drive check can return this: storage actions reject the same drives, so
         // keep the spelling without probing a share or forgetting it if the letter returns.
         Err(e) => e.downcast::<sprawl_core::local::NonLocalDrive>().map(|e| e.0),
@@ -321,7 +323,7 @@ fn share_spelling(raw: &str) -> bool {
 /// A name of the form Windows gives a short (8.3) alias: at most 8 characters ending in `~`
 /// and digits, and an extension of at most 3. Any name with a `~` was taken for one before,
 /// so a Keep such as `E:\~backup` on an unplugged drive refused everything.
-fn short_alias_like(name: &str) -> bool {
+pub(crate) fn short_alias_like(name: &str) -> bool {
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
     let Some((head, number)) = stem.rsplit_once('~') else { return false };
     stem.chars().count() <= 8 && ext.chars().count() <= 3 && !head.is_empty() && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())

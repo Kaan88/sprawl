@@ -531,13 +531,13 @@ pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
                         if rows == 0 {
                             continue 'part;
                         }
-                        let backups = backup_root().map_or_else(|| "Sprawl's data folder".to_string(), |r| r.join(part.backup_name()).display().to_string());
+                        let backups = backup_root().map_or_else(|| "Sprawl's data folder".to_string(), |r| r.join(part.backup_name()).join(edit::profile_key(&files[0])).display().to_string());
                         let evidence = vec![
                             part.cost.to_string(),
                             part.why.to_string(),
                             where_it_is,
                             format!("At least {rows} row{} would go, in {}", if rows == 1 { "" } else { "s" }, files[0].display()),
-                            format!("A checked copy is kept in {backups} before it is edited; the last {KEEP_BACKUPS} copies are kept."),
+                            format!("A checked copy is kept in {backups} before it is edited; the last {KEEP_BACKUPS} copies are kept; ones older than 30 days go at the next edit."),
                             closed,
                             DELETED_NOTE.to_string(),
                         ];

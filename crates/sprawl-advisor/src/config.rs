@@ -456,7 +456,10 @@ pub fn record_key_host() {
     let mut moved = Vec::new();
     for s in &servers {
         let bare = bare_host(s);
-        if bare == *s || key_for_host(s).is_some() {
+        // A saved address that is the bare host itself owns the key under it: that key is in
+        // use where it is, not one from before 1.0.6, and is never copied to another port of
+        // the host (it was, at every start, and a forgotten key came back that way).
+        if bare == *s || key_for_host(s).is_some() || servers.iter().any(|other| *other == bare) {
             continue;
         }
         if let Some(k) = key_for_host(&bare) {
@@ -521,7 +524,9 @@ pub fn migrate_old_folders() {
     for var in ["APPDATA", "LOCALAPPDATA"] {
         let Some(base) = std::env::var_os(var).map(PathBuf::from) else { continue };
         let (old, new) = (base.join("DiskTree"), base.join("Sprawl"));
-        if old.is_dir() && !new.exists() {
+        // the old folder as itself: a link standing at its name is left where it is
+        let plain = std::fs::symlink_metadata(&old).is_ok_and(|m| m.file_type().is_dir());
+        if plain && std::fs::symlink_metadata(&new).is_err() {
             let _ = std::fs::rename(&old, &new);
         }
     }

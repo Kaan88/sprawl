@@ -255,6 +255,8 @@ pub(crate) struct Done {
     pub registry_items: usize,
     pub registry: Vec<sprawl_advisor::regclean::Done>,
     pub privacy_open: Vec<String>,
+    /// The folders holding the copies of databases edited in this run.
+    pub edit_backups: Vec<PathBuf>,
     /// Tools that finished but whose saving couldn't be measured.
     pub unmeasured: usize,
     /// Of `items`: deleted (by Sprawl, or by the program's own command), compressed in place,
@@ -395,6 +397,9 @@ fn done_words(d: &Done) -> String {
     }
     if d.privacy_items > 0 {
         parts.push(PV_DONE.into());
+    }
+    if let Some(text) = edit_backups_text(&d.edit_backups) {
+        parts.push(text);
     }
     if d.registry_items > 0 {
         parts.push(PV_REG_DONE.into());
@@ -1304,6 +1309,8 @@ impl State {
                     if let Some(reg) = &o.registry {
                         done.registry.push(reg.clone());
                     }
+                    // the copy is there whatever else was said about the item
+                    done.edit_backups.extend(o.edit_backup.clone());
                     if (o.problems.is_empty() && (o.files > 0 || o.edited.is_some())) || reg_went {
                         if it.rule.as_deref().is_some_and(sprawl_advisor::regclean::is_id) {
                             done.registry_items += 1;
@@ -2130,6 +2137,22 @@ impl State {
 pub(crate) const PV_REVIEW_HEAD: &str = "Privacy items, deleted without the Recycle Bin and not counted in the space above. Each one goes whole, or not at all, and only with its browser closed:";
 pub(crate) const PV_REG_REVIEW: &str = "Registry items: the list's values go, the key itself stays, and every value is copied to a backup first. After the clean-up, Put back writes the removed values back: values written since stay:";
 pub(crate) const PV_OK: &str = "I understand what each of these removes";
+/// Where the copies of the edited databases are, for the result card: the folder itself for one,
+/// the folder they share for several.
+pub(crate) fn edit_backups_text(folders: &[PathBuf]) -> Option<String> {
+    let first = folders.first()?;
+    if folders.len() == 1 {
+        return Some(format!("A copy of the database from before the edit is in {}. To put it back, close the browser and copy its files over the ones in the profile.", first.display()));
+    }
+    let mut shared = first.clone();
+    while !folders.iter().all(|f| f.starts_with(&shared)) {
+        if !shared.pop() {
+            break;
+        }
+    }
+    Some(format!("A copy of each edited database from before its edit is under {}. To put one back, close the browser and copy its files over the ones in the profile.", shared.display()))
+}
+
 pub(crate) const PV_DONE: &str = "The privacy items are done: files deleted, or rows taken out of their databases. An edited database may not get smaller.";
 pub(crate) const PV_REG_DONE: &str = "The Explorer registry lists were cleared. Explorer keeps some of them in memory: the change may only show after you sign out and back in.";
 
@@ -2255,18 +2278,22 @@ fn log_write(dir: &std::path::Path, parts: Option<[u16; 6]>, text: &str) -> std:
 /// [`log_write`] with the writing given: a file that couldn't be written whole is removed, so
 /// no half record stands for the run (and the result card offers the text instead).
 fn log_write_with(dir: &std::path::Path, parts: Option<[u16; 6]>, text: &str, write: &dyn Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> std::io::Result<std::path::PathBuf> {
-    std::fs::create_dir_all(dir)?;
+    use sprawl_core::local::{dispose, Disposition, Kind, DELETE, SHARE_READ, WRITE_DATA};
+    // Sprawl may be elevated and this folder is the user's own: it is held with every folder
+    // above it, and each record is made and removed through that hold, so a link planted at
+    // the folder or at a record's name is refused, never followed.
+    let held = sprawl_advisor::held_dir(dir)?;
     for n in 0..100 {
-        let p = dir.join(log_name(parts, n));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+        let name = log_name(parts, n);
+        match held.open_in(&name, WRITE_DATA | DELETE, SHARE_READ, Disposition::Create, Kind::File, true) {
             Ok(mut f) => {
                 if let Err(e) = write(&mut f, text.as_bytes()) {
-                    drop(f);
-                    let _ = std::fs::remove_file(&p);
+                    let _ = dispose(&f);
                     return Err(e);
                 }
-                prune_logs(dir, LOGS_KEPT, Some(&p));
-                return Ok(p);
+                drop(f);
+                prune_held(&held, LOGS_KEPT, Some(&name));
+                return Ok(held.path.join(name));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -2309,25 +2336,37 @@ fn log_number(name: &str) -> u32 {
 /// Keep the newest `keep` records in `dir` (their names sort by time) and remove the rest.
 /// `spare`, the record just written, is never removed, whatever the times of the others say
 /// (50 records written while the clock was ahead are all "newer" than it).
-fn prune_logs(dir: &std::path::Path, keep: usize, spare: Option<&std::path::Path>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+#[cfg(test)]
+fn prune_logs(dir: &std::path::Path, keep: usize, spare: Option<&str>) {
+    if let Ok(held) = sprawl_core::local::directory(dir) {
+        prune_held(&held, keep, spare);
+    }
+}
+
+/// [`prune_logs`] in a held folder: each record is opened through the hold as itself (a plain
+/// file with one name; a link at a record's name is left) and removed through that handle.
+fn prune_held(held: &sprawl_core::local::Directory, keep: usize, spare: Option<&str>) {
+    use sprawl_core::local::{dispose, Disposition, Kind, DELETE, SHARE_READ};
+    let open = |name: &str| held.open_in(name, DELETE, SHARE_READ, Disposition::Open, Kind::File, true);
+    let Ok(names) = held.names() else { return };
     // oldest first by when each was written (a clock set wrong once can't keep a record for
     // ever), then by its stamp and its number in that second ("(1)" after the plain one)
-    let mut logs: Vec<((Option<std::time::SystemTime>, String, u32), std::path::PathBuf)> = rd
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|e| {
-            let name = e.file_name().to_str().filter(|n| is_log_name(n))?.to_string();
-            let written = e.metadata().ok().and_then(|m| m.modified().ok());
-            Some(((written, name[..19].to_string(), log_number(&name)), e.path()))
+    let mut logs: Vec<((Option<std::time::SystemTime>, String, u32), String)> = names
+        .into_iter()
+        .filter(|n| is_log_name(n))
+        .filter_map(|name| {
+            let written = open(&name).ok()?.metadata().ok().and_then(|m| m.modified().ok());
+            Some(((written, name[..19].to_string(), log_number(&name)), name))
         })
         .collect();
     if logs.len() <= keep {
         return;
     }
     logs.sort_by(|a, b| a.0.cmp(&b.0));
-    for (_, p) in logs[..logs.len() - keep].iter().filter(|(_, p)| spare != Some(p.as_path())) {
-        let _ = std::fs::remove_file(p);
+    for (_, name) in logs[..logs.len() - keep].iter().filter(|(_, n)| spare != Some(n.as_str())) {
+        if let Ok(f) = open(name) {
+            let _ = dispose(&f);
+        }
     }
 }
 
@@ -2349,7 +2388,12 @@ fn log_run(items: &[Item], held: &[String], stopped: bool) -> (String, Result<st
             ItemState::Done(o) => {
                 match o.edited {
                     // a database edited in place: rows, not bytes (a privacy part, never space)
-                    Some(rows) => s += &format!("{}\t{} rows taken out of the database, in one transaction\r\n", it.path.display(), rows),
+                    Some(rows) => {
+                        s += &format!("{}\t{} rows taken out of the database, in one transaction\r\n", it.path.display(), rows);
+                        if let Some(b) = &o.edit_backup {
+                            s += &format!("\t  the copy from before the edit: {}\r\n", b.display());
+                        }
+                    }
                     None => s += &format!("{}\tfreed {} bytes, {} files\r\n", it.path.display(), o.freed, o.files),
                 }
                 // a compress ran in Sprawl itself: what it did, file by file
@@ -2542,6 +2586,39 @@ mod admin_tests {
         let blocked = dir.join("a file");
         std::fs::write(&blocked, b"x").unwrap();
         assert!(log_write(&blocked.join("sub"), when, "x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_at_the_log_folder_or_at_a_record_is_never_followed() {
+        let dir = std::env::temp_dir().join(format!("sprawl-log-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (elsewhere, logs) = (dir.join("elsewhere"), dir.join("Cleanup logs"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        for s in 0..3 {
+            std::fs::write(elsewhere.join(format!("2026-12-02 10.00.0{s}.txt")), b"theirs").unwrap();
+        }
+        // the folder is a junction: nothing is written through it and nothing there is pruned
+        // (where no junction can be made, only this half is left out)
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&logs).arg(&elsewhere).output().is_ok_and(|o| o.status.success());
+        if made {
+            assert!(log_write(&logs, Some([2026, 12, 2, 11, 0, 0]), "run").is_err());
+            prune_logs(&logs, 1, None);
+            assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 3, "nothing written or removed through the link");
+            std::fs::remove_dir(&logs).unwrap();
+        } else {
+            eprintln!("the junction half was skipped: no junction could be made here");
+        }
+        // a record with a second name (a hard link) is not removed by pruning
+        std::fs::create_dir_all(&logs).unwrap();
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"theirs").unwrap();
+        std::fs::hard_link(&outside, logs.join("2026-12-02 09.00.00.txt")).unwrap();
+        log_write(&logs, Some([2026, 12, 2, 11, 0, 1]), "run").unwrap();
+        prune_logs(&logs, 0, None);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"theirs");
+        assert!(logs.join("2026-12-02 09.00.00.txt").exists(), "a file with another name is left");
+        assert!(!logs.join("2026-12-02 11.00.01.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

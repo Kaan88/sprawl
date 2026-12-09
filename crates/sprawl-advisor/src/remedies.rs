@@ -105,10 +105,12 @@ fn uncompress_current(path: &Path, keep: &[PathBuf], excluded: &[PathBuf], polic
     if let Some(k) = crate::memory::overlapping_keep(path, keep) {
         return Err(format!("Nothing was uncompressed. {}.", crate::memory::keep_reason(k)));
     }
-    let scope = policy.scope(path)?;
-    if !live_eligible(path, scope.origin, policy, excluded, &AtomicBool::new(false), &mut CompressionBatch::default()) {
-        return Err("This record is no longer in a supported program folder or library. It was left alone.".into());
-    }
+    // The scope's protections are checked as now (the Never list, other accounts, Windows'
+    // own folders). Whether the folder still looks like a program library is not asked again:
+    // Sprawl compressed it when it did, and a library that has since lost its other games
+    // would leave these files compressed for good, with nothing in Sprawl to undo it.
+    // Uncompressing removes nothing.
+    policy.scope_as(path, &policy.never, true)?;
     uncompress_scope(path, keep, excluded, policy)
 }
 
@@ -233,10 +235,12 @@ fn uncompress_scope(path: &Path, keep: &[PathBuf], excluded: &[PathBuf], policy:
         offset = end;
     }
     let measured = sprawl_core::walk::walk(path, &sprawl_core::Progress::new()).map_err(|e| e.to_string())?;
-    if measured.errors != 0 || measured.nodes.iter().any(|n| n.is_compressed()) { return Err("Some files remain compressed or could not be checked; the record was kept.".into()); }
-    for (n, node) in measured.nodes.iter().enumerate().filter(|(_, node)| !node.is_dir) {
+    // A file with NTFS's own (older) compression was never Sprawl's: compressing skipped it
+    // and `compact /exe` leaves it. It doesn't keep the record; a folder's flag still does.
+    if measured.errors != 0 || measured.nodes.iter().any(|n| n.is_dir && n.is_compressed()) { return Err("Some files remain compressed or could not be checked; the record was kept.".into()); }
+    for (n, _) in measured.nodes.iter().enumerate().filter(|(_, node)| !node.is_dir) {
         let pinned = sprawl_core::local::storage(&measured.path_of(n)).map_err(|e| e.to_string())?;
-        if node.is_compressed() || pinned.externally_backed().map_err(|e| e.to_string())? {
+        if pinned.externally_backed().map_err(|e| e.to_string())? {
             return Err("Some WOF-backed files remain compressed; the record was kept.".into());
         }
     }
@@ -351,13 +355,26 @@ pub fn detach_command(path: &Path) -> String {
     if path.to_string_lossy().contains(['"', '\r', '\n', '\0']) { return format!("{DETACH}throw 'The virtual disk path cannot be passed safely to diskpart.'"); }
     let q = ps_quote(&path.display().to_string());
     let diskpart = ps_quote(&sys.join("diskpart.exe").display().to_string());
+    let storage = ps_quote(&sys.join(r"WindowsPowerShell\v1.0\Modules\Storage\Storage.psd1").display().to_string());
+    // Windows is asked whether the disk is still attached: opening the file would also fail
+    // while a backup or a virus scanner reads a disk that is detached.
     format!(
-        "{DETACH}$p = {q}\n\
+        "{DETACH}$p = {q}\n{DISKPART_PATH}\
          \"select vdisk file=`\"$p`\"`ndetach vdisk noerr`nexit\" | & {diskpart} | Out-Null\n\
          Start-Sleep -Seconds 1\n\
-         try {{ [System.IO.File]::Open($p, 'Open', 'Read', 'None').Close() }} catch {{ throw 'The disk file is still in use.' }}"
+         Import-Module -Name {storage} -ErrorAction Stop\n\
+         if ((Storage\\Get-DiskImage -ImagePath $p -ErrorAction Stop).Attached) {{ throw 'Windows says the disk is still attached.' }}"
     )
 }
+
+/// diskpart reads its commands in the console's code page, and Windows PowerShell pipes text
+/// to a program as ASCII unless told otherwise: a path with other letters ("Gökhan") arrived
+/// as "G?khan". The pipe uses the console's code page; a path it can't hold is refused with
+/// the reason before anything is changed.
+const DISKPART_PATH: &str = "$enc = [Console]::InputEncoding\n\
+    if ($enc.CodePage -eq 65001) { $enc = New-Object System.Text.UTF8Encoding }\n\
+    if ([string]::CompareOrdinal($enc.GetString($enc.GetBytes($p)), $p) -ne 0) { throw 'This path has letters that diskpart cannot be given on this PC (they are not in its console code page): nothing was changed.' }\n\
+    $OutputEncoding = $enc\n";
 
 /// The command is one of Sprawl's own shrink commands.
 pub fn is_shrink(a: &Action) -> bool {
@@ -378,6 +395,109 @@ pub fn in_place(a: &Action) -> bool {
 pub(crate) const SHRINK_ATTACHED: &str = "SPRAWL_SHRINK_ATTACHED";
 pub(crate) const SHRINK_DISMOUNTING: &str = "SPRAWL_SHRINK_DISMOUNTING";
 pub(crate) const SHRINK_DETACHED: &str = "SPRAWL_SHRINK_DETACHED";
+
+/// `%LOCALAPPDATA%\Sprawl\shrink-attached.txt`: the disk files a shrink is working on or left
+/// attached, one a line. A line is written before the shrink starts and taken out once that
+/// disk is known to be detached. A Sprawl that was closed, crashed or lost power part way
+/// leaves it, and the next start reads it.
+fn shrink_record() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Sprawl").join("shrink-attached.txt"))
+}
+
+/// The record, open in the Sprawl that wrote it for as long as that Sprawl runs: another Sprawl
+/// starting meanwhile can't open it alone, so it leaves the record (and the user) alone.
+static SHRINK_HELD: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+/// The record's lines that can be a disk file's path: `X:\...`, nothing else (never a share, a
+/// device or a pipe: the record lies where any program of this account can write).
+fn shrink_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| {
+            let b = l.as_bytes();
+            b.len() > 3 && b.len() < 1024 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && !l[2..].contains([':', '"', '*', '?', '<', '>', '|', '\0']) && !l.contains(r"\\")
+        })
+        .map(str::to_string)
+        .take(32)
+        .collect()
+}
+
+fn shrink_rewrite(record: &Path, lines: &[String], held: &mut Option<std::fs::File>) {
+    use std::os::windows::fs::OpenOptionsExt;
+    *held = None;
+    if lines.is_empty() {
+        let _ = crate::remove_local(record);
+        return;
+    }
+    let _ = crate::write_local(record, lines.join("\r\n").as_bytes(), true);
+    // shared in full: only an open that asks to be alone (the next start's) is refused
+    *held = std::fs::OpenOptions::new().read(true).share_mode(7).custom_flags(0x0020_0000).open(record).ok();
+}
+
+fn shrink_read(record: &Path) -> Vec<String> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut text = String::new();
+    if let Ok(f) = std::fs::OpenOptions::new().read(true).share_mode(7).custom_flags(0x0020_0000).open(record) {
+        if f.metadata().is_ok_and(|m| m.is_file()) {
+            let _ = f.take(64 * 1024).read_to_string(&mut text);
+        }
+    }
+    shrink_lines(&text)
+}
+
+/// Record that a shrink of `path` starts. True when the record already named it: an earlier
+/// shrink in this Sprawl left it attached, or couldn't say.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn shrink_begins(path: &Path) -> bool {
+    let Some(record) = shrink_record() else { return false };
+    let Ok(mut held) = SHRINK_HELD.lock() else { return false };
+    let me = path.display().to_string();
+    let mut lines = shrink_read(&record);
+    let was = lines.iter().any(|l| l.eq_ignore_ascii_case(&me));
+    if !was {
+        lines.push(me);
+    }
+    shrink_rewrite(&record, &lines, &mut held);
+    was
+}
+
+/// The shrink of `path` is over. Its line goes only when the disk is known to be detached;
+/// lines of other disks stay.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn shrink_ended(path: &Path, detached: bool) {
+    if !detached {
+        return;
+    }
+    let Some(record) = shrink_record() else { return };
+    let Ok(mut held) = SHRINK_HELD.lock() else { return };
+    let me = path.display().to_string();
+    let lines: Vec<String> = shrink_read(&record).into_iter().filter(|l| !l.eq_ignore_ascii_case(&me)).collect();
+    shrink_rewrite(&record, &lines, &mut held);
+}
+
+/// At start: the disk files an earlier Sprawl's shrink never finished with that are still held
+/// (so probably still attached). The record is removed either way, so it is said once; a record
+/// another running Sprawl holds is that Sprawl's, and is left as it is.
+pub fn shrink_left_attached() -> Vec<PathBuf> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    let Some(record) = shrink_record() else { return Vec::new() };
+    // alone, and as itself (never through a link)
+    let Ok(f) = std::fs::OpenOptions::new().read(true).share_mode(0).custom_flags(0x0020_0000).open(&record) else { return Vec::new() };
+    let mut text = String::new();
+    if f.metadata().is_ok_and(|m| m.is_file()) {
+        let _ = (&f).take(64 * 1024).read_to_string(&mut text);
+    }
+    drop(f);
+    let _ = crate::remove_local(&record);
+    shrink_lines(&text)
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| sprawl_core::local::lexical(p).is_ok())
+        .filter(|p| matches!(std::fs::OpenOptions::new().read(true).share_mode(0).open(p), Err(e) if matches!(e.raw_os_error(), Some(32 | 33))))
+        .collect()
+}
 
 pub(crate) fn absence_probe(names: &str) -> String { format!("Get-Process {names} -ErrorAction Ignore") }
 
@@ -400,12 +520,12 @@ pub fn shrink_command(path: &Path, docker: bool) -> String {
     let storage = ps_quote(&sys.join(r"WindowsPowerShell\v1.0\Modules\Storage\Storage.psd1").display().to_string());
     let wsl_processes = absence_probe("vmmem, vmmemWSL");
     format!(
-        "{SHRINK}{docker_check}{wsl} --shutdown\n\
+        "{SHRINK}$p = {q}\n{DISKPART_PATH}{docker_check}{wsl} --shutdown\n\
          Start-Sleep -Seconds 3\n\
          if ({wsl_processes}) {{ throw 'WSL is still running after wsl --shutdown: nothing was changed.' }}\n\
-         $p = {q}\n\
          $a = (Get-Item -LiteralPath $p).Length\n\
          Import-Module -Name {storage} -ErrorAction Stop\n\
+         if ((Storage\\Get-DiskImage -ImagePath $p -ErrorAction Stop).Attached) {{ throw 'This virtual disk is already attached, by you, by another program or by an earlier shrink that did not finish: nothing was changed. Detach it first (Disk Management: Action > Detach VHD), then try again.' }}\n\
          $mounted = Storage\\Mount-DiskImage -ImagePath $p -Access ReadOnly -NoDriveLetter -PassThru -ErrorAction Stop\n\
          if ($mounted.Attached -ne $true) {{ throw 'Windows did not confirm the virtual disk was attached.' }}\n\
          [Console]::Out.WriteLine([string][char]30 + '{SHRINK_ATTACHED}'); [Console]::Out.Flush()\n\
@@ -608,6 +728,13 @@ impl CompactPolicy {
     }
 
     fn scope_with_never(&self, path: &Path, never: &Never) -> Result<CompactScope, String> {
+        self.scope_as(path, never, false)
+    }
+
+    /// `undo`: for uncompressing what Sprawl's own record names. Folders that an earlier
+    /// Sprawl would compress and this one won't (`Windows.old`, `ModifiableWindowsApps`) can
+    /// still be uncompressed, or their record could never be undone.
+    fn scope_as(&self, path: &Path, never: &Never, undo: bool) -> Result<CompactScope, String> {
         if !never.complete() { return Err("The protected Windows folders couldn't be checked.".into()); }
         let raw = path.to_str().ok_or("This folder name can't be checked.")?;
         let segs = segments(raw.strip_prefix(r"\\?\").unwrap_or(raw));
@@ -618,9 +745,9 @@ impl CompactPolicy {
         let allow_home_child = configured;
         #[cfg(test)]
         let allow_home_child = allow_home_child || self.allow_fixture_home;
-        if !path.is_absolute() || never.is_user_data(raw) || matches!(top, "windows" | "programdata")
+        if !path.is_absolute() || never.is_user_data(raw) || matches!(top, "windows" | "programdata") || (!undo && top == "windows.old")
             || self.program_data.as_deref().is_some_and(|p| within(path, p) || within(p, path))
-            || segs.iter().any(|s| s == "windowsapps")
+            || segs.iter().any(|s| s == "windowsapps" || (!undo && s == "modifiablewindowsapps"))
             || crate::finding::other_account(path, self.home.as_deref())
             || self.home.as_deref().is_some_and(|h| within(h, path) || (within(path, h) && !allow_home_child))
         {
@@ -1688,6 +1815,15 @@ mod shrink_tests {
     use std::path::PathBuf;
     use super::*;
 
+    /// The record of disks being shrunk lies where any program of this account can write: only
+    /// plain `X:\` paths are read from it, never a share, a device or a pipe.
+    #[test]
+    fn the_record_of_attached_disks_takes_only_plain_drive_paths() {
+        let text = "C:\\Users\\a\\ext4.vhdx\r\n\\\\server\\share\\x.vhdx\r\n\\\\.\\pipe\\x\r\n\\\\?\\C:\\x.vhdx\r\nrelative.vhdx\r\nC:\\a\\\\b.vhdx\r\nC:\\a:stream\r\n  D:\\G\u{f6}khan\\data.vhdx  \r\n\r\n";
+        assert_eq!(shrink_lines(text), ["C:\\Users\\a\\ext4.vhdx", "D:\\G\u{f6}khan\\data.vhdx"]);
+        assert!(shrink_lines("").is_empty());
+    }
+
     fn disk_finding(path: &Path, bytes: u64, id: &str) -> Finding {
         Finding {
             path: path.to_path_buf(),
@@ -1777,7 +1913,9 @@ mod shrink_tests {
             assert_eq!(lines.next().map(str::trim), Some("0"), "{cmd}\n{text}");
             // the only variables are the script's own: the path's `$x` is inside quotes
             let vars = lines.next().unwrap_or("").trim().to_string();
-            assert!(vars.split(',').all(|v| ["p", "a", "b", "mounted", "true"].contains(&v)), "{vars}");
+            assert!(vars.split(',').all(|v| ["p", "a", "b", "mounted", "true", "enc", "OutputEncoding"].contains(&v)), "{vars}");
+            // a disk someone else attached is refused before the mount
+            assert!(cmd.find("$OutputEncoding = $enc").unwrap() < cmd.find("Get-DiskImage").unwrap() && cmd.find("Get-DiskImage").unwrap() < cmd.find("Mount-DiskImage").unwrap());
             let shutdown = cmd.find("--shutdown").unwrap();
             let mount = cmd.find(r"Storage\Mount-DiskImage").unwrap();
             let check = cmd.find("if ($mounted.Attached -ne $true)").unwrap();

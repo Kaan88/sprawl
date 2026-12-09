@@ -23,6 +23,28 @@ pub struct Settings {
     /// Why the settings file couldn't be read at start, when it couldn't: every value is then
     /// a default, and what the user had switched off isn't known.
     unreadable: Option<String>,
+    /// A list setting's value before this window first changed it (since the last save): what
+    /// another window added to the list meanwhile is told apart from what this one removed.
+    bases: Values,
+}
+
+/// The settings that are lists, and what separates their items. Two windows that each add to
+/// one both keep their item: a save puts this window's additions and removals on the list as
+/// it is on disk now, instead of writing its own copy over it.
+const LISTS: [(&str, char); 3] = [("scanExclude", ';'), ("programFolders", ';'), ("searchDrivesOn", ',')];
+
+/// `mine` (this window's list, edited from `base`) put onto `theirs` (the list on disk now).
+fn merge_list(base: &str, mine: &str, theirs: &str, sep: char) -> String {
+    let items = |s: &str| -> Vec<String> { s.split(sep).map(str::trim).filter(|i| !i.is_empty()).map(str::to_string).collect() };
+    let has = |list: &[String], item: &str| list.iter().any(|i| i.eq_ignore_ascii_case(item));
+    let (base, mine) = (items(base), items(mine));
+    let mut out: Vec<String> = items(theirs).into_iter().filter(|i| !has(&base, i) || has(&mine, i)).collect();
+    for item in &mine {
+        if !has(&base, item) && !has(&out, item) {
+            out.push(item.clone());
+        }
+    }
+    out.join(&sep.to_string())
 }
 
 fn path() -> Option<PathBuf> {
@@ -133,6 +155,18 @@ impl Settings {
         let _locked = SettingsLock::take(path)?;
         let mut disk = read(path)?;
         disk.entry(SCHEMA.into()).or_insert_with(|| VERSION.into());
+        // a list another window changed since this one read it: both windows' changes stay
+        let mut merged = Vec::new();
+        for (key, sep) in LISTS {
+            let (Some(Some(mine)), Some(base)) = (self.pending.get(key), self.bases.get(key)) else { continue };
+            let theirs = disk.get(key).map_or("", String::as_str);
+            if theirs != base && theirs != mine {
+                merged.push((key.to_string(), merge_list(base, mine, theirs, sep)));
+            }
+        }
+        for (key, value) in &merged {
+            self.pending.insert(key.clone(), Some(value.clone()));
+        }
         for (key, value) in &self.pending {
             match value {
                 Some(v) if !key.contains(['=', '\r', '\n']) && !v.contains(['\r', '\n']) => { disk.insert(key.clone(), v.clone()); }
@@ -143,6 +177,8 @@ impl Settings {
         let text: String = disk.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect();
         sprawl_advisor::write_local(path, text.as_bytes(), true)?;
         self.pending.clear();
+        self.bases.clear();
+        self.values.extend(merged);
         Ok(())
     }
 
@@ -173,6 +209,9 @@ impl Settings {
     pub fn set(&mut self, key: &str, value: impl ToString) {
         let value = value.to_string();
         if self.get(key) != Some(&value) {
+            if LISTS.iter().any(|(list, _)| *list == key) && !self.bases.contains_key(key) {
+                self.bases.insert(key.to_string(), self.get(key).unwrap_or("").to_string());
+            }
             self.values.insert(key.to_string(), value.clone());
             self.pending.insert(key.to_string(), Some(value));
         }
@@ -243,6 +282,28 @@ mod tests {
         assert_eq!((disk[SCHEMA].as_str(), disk["scanExclude"].as_str(), disk["window"].as_str()), (VERSION, "D:\\Private", "placed"));
         assert!(!disk.contains_key("snapshots"));
         assert!(!disk.contains_key("searchDrivesOn"));
+    }
+
+    #[test]
+    fn two_windows_adding_to_a_list_both_keep_their_item() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-settings").unwrap();
+        let p = dir.path().join("Sprawl").join("settings.ini");
+        let mut first = Settings::default();
+        first.set("scanExclude", "D:\\Old;D:\\Gone");
+        first.save_at(&p).unwrap();
+        let (mut a, mut b) = (Settings::load_at(Some(&p)), Settings::load_at(Some(&p)));
+        a.set("scanExclude", "D:\\Old;D:\\Gone;D:\\Private");
+        a.save_at(&p).unwrap();
+        // the other window, which never saw D:\Private, removes one and adds one
+        b.set("scanExclude", "D:\\Old;E:\\Mine");
+        b.save_at(&p).unwrap();
+        assert_eq!(read(&p).unwrap()["scanExclude"], "D:\\Old;D:\\Private;E:\\Mine");
+        assert_eq!(b.get("scanExclude"), Some("D:\\Old;D:\\Private;E:\\Mine"), "the window shows what was saved");
+        // with nothing changed elsewhere, the list is saved exactly as typed
+        b.set("scanExclude", "E:\\Mine");
+        b.save_at(&p).unwrap();
+        assert_eq!(read(&p).unwrap()["scanExclude"], "E:\\Mine");
+        assert_eq!(merge_list("C:\\", "C:\\,D:\\", "c:\\,E:\\", ','), "c:\\,E:\\,D:\\");
     }
 
     #[test]

@@ -9,9 +9,11 @@
 //!    remove it meanwhile; its side files are held while they are copied, then let go.
 //! 2. a copy of each goes into Sprawl's backup folder, made through folders Sprawl opens and
 //!    pins itself (never through a link), and the copy is read back and compared with the
-//!    original byte for byte. If any of that fails, nothing is edited. Copies are named in UTC
-//!    (so the newest sort last), the last [`KEEP_BACKUPS`] per part are kept, and copies older
-//!    than 30 days are dropped; a copy that brought no edit is removed.
+//!    original byte for byte. If any of that fails, nothing is edited. Each profile has a folder
+//!    of its own per part, and each copy is a folder made new in it, named in UTC (so the newest
+//!    sort last): the last [`KEEP_BACKUPS`] per part and profile are kept, and copies older than
+//!    30 days are dropped at every edit, whether it took anything out or not; a copy that
+//!    brought no edit is removed.
 //! 3. the format is checked on a read-only connection first: `PRAGMA integrity_check` answers
 //!    ok, the tables and columns Sprawl uses are there, and for Firefox the schema version is
 //!    one Sprawl was written for. A database refused here is never opened for writing, which
@@ -55,8 +57,35 @@ pub const PLACES_VERSIONS: std::ops::RangeInclusive<i64> = 52..=89;
 /// `formhistory.sqlite`: 5 since Firefox 57; Firefox itself refuses anything below 3.
 pub const FORMS_VERSIONS: std::ops::RangeInclusive<i64> = 3..=5;
 
-/// How many copies of one part's database are kept; the oldest goes as a new one is made.
+/// How many copies of one part's database are kept for one profile; the oldest goes as a new
+/// one is made.
 pub const KEEP_BACKUPS: usize = 5;
+
+/// What a failed edit says once the database had been opened for writing: no row went, but
+/// SQLite may have finished the browser's own log, so the file is not byte for byte as it was.
+const ROLLED_BACK: &str = "the edit was rolled back and no rows were taken out. The file's time may have changed, so scan again before another try; a -wal or -journal file left beside it is the browser's own, and it finishes it at its next start";
+
+/// The folder one profile's copies of a part's database are kept in, below the part's folder:
+/// the profile folder's own name (as far as it is plain letters) and a number made from its
+/// whole path, so two profiles never share a folder or a count of copies kept.
+pub(crate) fn profile_key(db: &Path) -> String {
+    let profile = db.parent().unwrap_or(db);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for u in profile.as_os_str().to_string_lossy().to_lowercase().encode_utf16() {
+        for b in u.to_le_bytes() {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let name: String = profile
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+        .take(40)
+        .collect();
+    format!("{}-{:08x}", if name.is_empty() { "profile" } else { &name }, hash as u32)
+}
 
 /// `%LOCALAPPDATA%\Sprawl\backups\privacy`: where a database is copied before Sprawl edits it.
 /// Nothing else of Sprawl's lives here; the copy is kept for the user to put back by hand.
@@ -435,7 +464,9 @@ fn apply(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browser: &str,
 /// [`apply`], with `guard` run once the transaction is open and again just before it is
 /// committed: the browser may start between the check before the edit and the commit, and the
 /// edit must not land if it did. Anything that goes wrong after the copy removes the copy and
-/// leaves the database as SQLite found it; anything that couldn't be removed is a note.
+/// leaves the database as SQLite found it; anything that couldn't be removed is a note. `folder`
+/// is made new: one that is already there is somebody's earlier copy, and it is neither written
+/// into nor removed.
 #[allow(clippy::too_many_arguments)]
 fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browser: &str, spare: &Spare, guard: &dyn Fn() -> Result<(), String>, notes: &mut Vec<String>) -> Result<u64, String> {
     let held = crate::clean::hold_plain(db, spare)?;
@@ -448,8 +479,16 @@ fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browse
     }
     let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_string).ok_or_else(|| "a file's name couldn't be read".to_string());
     let Some(part_dir) = folder.parent() else { return Err("the backup folder's place couldn't be read".into()) };
+    let no_folder = |e: std::io::Error| format!("a backup folder couldn't be made ({}: {e})", folder.display());
+    let leaf = name(folder)?;
+    {
+        use sprawl_core::local::{Disposition, Kind, READ_DATA, SHARE_READ, SHARE_WRITE};
+        let parent = crate::store::ensure_dir(part_dir).map_err(no_folder)?;
+        // made as new, or not at all: nothing of this try's is in it yet, so nothing is removed
+        parent.open_in(&leaf, READ_DATA, SHARE_READ | SHARE_WRITE, Disposition::Create, Kind::Folder, false).map_err(no_folder)?;
+    }
     let copied: Result<(), String> = (|| {
-        let dir = crate::store::ensure_dir(folder).map_err(|e| format!("a backup folder couldn't be made ({e})"))?;
+        let dir = crate::store::ensure_dir(part_dir).and_then(|d| d.child(&leaf, false)).map_err(no_folder)?;
         copy_checked(&held, &dir, &name(db)?)?;
         for (s, h) in &held_sides {
             copy_checked(h, &dir, &name(s)?)?;
@@ -471,15 +510,21 @@ fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browse
             if let Some(n) = remove_copy(part_dir, folder) {
                 notes.push(n);
             }
+            // copies past their 30 days go at every edit, not only at one that took rows out
+            notes.extend(prune(part_dir, &leaf));
             Ok(0)
         }
         Ok(rows) => {
-            let keep = folder.file_name().and_then(|n| n.to_str()).unwrap_or("");
             // a finished copy says so: prune can tell it from a try that never completed
-            if let Err(e) = std::fs::write(folder.join(COMPLETE), b"") {
-                notes.push(format!("the copy's complete marker couldn't be written ({}: {e})", folder.display()));
+            // written through the folder as Sprawl holds it, like the copy itself
+            let marked = crate::store::ensure_dir(part_dir).and_then(|d| d.child(&leaf, false)).and_then(|d| {
+                use sprawl_core::local::{Disposition, Kind, SHARE_READ, WRITE_DATA};
+                d.open_in(COMPLETE, WRITE_DATA, SHARE_READ, Disposition::Create, Kind::File, true).map(drop)
+            });
+            if let Err(e) = marked {
+                notes.push(format!("the copy's complete marker couldn't be written, so it is kept for 30 days whatever comes after it ({}: {e})", folder.display()));
             }
-            notes.extend(prune(part_dir, keep));
+            notes.extend(prune(part_dir, &leaf));
             Ok(rows)
         }
         Err(e) => {
@@ -487,6 +532,7 @@ fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browse
             if let Some(n) = remove_copy(part_dir, folder) {
                 notes.push(n);
             }
+            notes.extend(prune(part_dir, &leaf));
             Err(e)
         }
     }
@@ -502,8 +548,15 @@ fn edit_database(kind: Edit, db: &Path, browser: &str, guard: &dyn Fn() -> Resul
         integrity(&ro)?;
         Schema::check(&ro, kind, browser)?;
     }
-    let mut conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    // an open that fails has read nothing and finished no log
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|e| format!("the database couldn't be opened for writing ({e})"))?;
+    // from here the file is open for writing: a failure says what that may have left
+    edit_open(conn, kind, browser, guard).map_err(|e| format!("{e}; {ROLLED_BACK}"))
+}
+
+/// The read-write half of [`edit_database`].
+fn edit_open(mut conn: Connection, kind: Edit, browser: &str, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
     conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
     // every row keyed to a page that goes is removed by a statement of its own below, and each
     // one is counted; SQLite's own cascades would take some of them silently, so they are off
@@ -523,7 +576,7 @@ fn edit_database(kind: Edit, db: &Path, browser: &str, guard: &dyn Fn() -> Resul
     guard()?;
     let mut rows = 0u64;
     for (sql, counts) in schema.statements(kind) {
-        let n = tx.execute(&sql, []).map_err(|e| format!("the edit was rolled back ({e})"))? as u64;
+        let n = tx.execute(&sql, []).map_err(|e| format!("a delete failed ({e})"))? as u64;
         if counts {
             rows += n;
         }
@@ -541,7 +594,7 @@ fn edit_database(kind: Edit, db: &Path, browser: &str, guard: &dyn Fn() -> Resul
         Ok(true) | Err(()) => return Err(unknown(browser)),
     }
     guard()?;
-    tx.commit().map_err(|e| format!("the edit was rolled back ({e})"))?;
+    tx.commit().map_err(|e| format!("the edit couldn't be kept ({e})"))?;
     Ok(rows)
 }
 
@@ -559,11 +612,8 @@ fn foreign_key_orphan(conn: &Connection) -> Result<bool, ()> {
 fn copy_checked(src: &crate::clean::HeldFile, dir: &sprawl_core::local::Directory, name: &str) -> Result<(), String> {
     use sprawl_core::local::{Disposition, Kind, READ_DATA, SHARE_READ, SHARE_WRITE, WRITE_DATA};
     let mut out = dir
-        .open_in(name, WRITE_DATA, SHARE_READ, Disposition::OpenOrCreate, Kind::File, true)
+        .open_in(name, WRITE_DATA, SHARE_READ, Disposition::Create, Kind::File, true)
         .map_err(|e| format!("a copy of {name} couldn't be made ({e})"))?;
-    // a name already there (an earlier partial copy) is emptied first: the copy is exactly the
-    // original, never its start with the old end left behind
-    out.set_len(0).map_err(|e| format!("a copy of {name} couldn't be made ({e})"))?;
     src.copy_to(&mut out).map_err(|e| format!("a copy of {name} couldn't be written ({e})"))?;
     out.sync_all().map_err(|e| format!("a copy of {name} couldn't be saved ({e})"))?;
     drop(out);
@@ -583,10 +633,19 @@ const COMPLETE: &str = "complete";
 /// Keep the newest [`KEEP_BACKUPS`] complete copies in `part_dir`, and drop any older than 30
 /// days; the copy just written is never one of them, and each goes through the pinned folder's
 /// handle (only folders named like a copy are considered, and never a link). A folder without the
-/// [`COMPLETE`] marker is a try that never finished: it is removed first and never counts as one
-/// of the copies kept, so a copy that can't be removed cannot push a real one out.
+/// [`COMPLETE`] marker is either a try Sprawl was stopped in the middle of or a good copy whose
+/// marker couldn't be written; either way it may be the only copy from before an edit, so it
+/// never goes before its 30 days and never counts as one of the copies kept.
 fn prune(part_dir: &Path, keep: &str) -> Vec<String> {
+    prune_to(part_dir, keep, KEEP_BACKUPS)
+}
+
+/// [`prune`], keeping `cap` complete copies (the one named `keep` among them).
+fn prune_to(part_dir: &Path, keep: &str, cap: usize) -> Vec<String> {
     let mut notes = Vec::new();
+    if std::fs::symlink_metadata(part_dir).is_err() {
+        return notes;
+    }
     let Ok(dir) = crate::store::ensure_dir(part_dir) else { return notes };
     let Ok(names) = dir.names() else { return notes };
     let cutoff = stamp_before(30 * 86_400);
@@ -597,11 +656,15 @@ fn prune(part_dir: &Path, keep: &str) -> Vec<String> {
     };
     let (marked, unmarked): (Vec<String>, Vec<String>) = old.into_iter().partition(|n| complete(n));
     for n in &unmarked {
-        if let Err(e) = dir.remove_tree(n) {
-            notes.push(format!("a copy that never finished couldn't be removed ({}: {e})", part_dir.join(n).display()));
+        if cutoff.as_deref().is_some_and(|c| n.as_str() < c) {
+            if let Err(e) = dir.remove_tree(n) {
+                notes.push(format!("an old copy couldn't be removed ({}: {e})", part_dir.join(n).display()));
+            }
         }
     }
-    let excess = marked.len().saturating_sub(KEEP_BACKUPS.saturating_sub(1));
+    // the copy just made counts as one of the kept ones only when it is still there
+    let mine = usize::from(!keep.is_empty() && std::fs::symlink_metadata(part_dir.join(keep)).is_ok());
+    let excess = marked.len().saturating_sub(cap.saturating_sub(mine));
     let mut removed = 0usize;
     for n in &marked {
         let too_old = cutoff.as_deref().is_some_and(|c| n.as_str() < c);
@@ -780,7 +843,8 @@ pub(crate) fn run(
         Ok(s) => s,
         Err(e) => return o.problem(file, format!("{e}; {whole}")),
     };
-    let folder = root.join(part.backup_name()).join(&stamp);
+    let part_root = root.join(part.backup_name());
+    let folder = part_root.join(profile_key(file)).join(&stamp);
     // the browser may start between the check just made and the commit: the guard runs after
     // the transaction is open and again before it is kept
     let b = part.browser();
@@ -801,10 +865,18 @@ pub(crate) fn run(
     match apply_guarded(kind, file, &sides, &folder, browser, spare, &guard, &mut o.notes) {
         Ok(rows) => {
             o.edited = Some(rows);
+            if rows > 0 {
+                o.edit_backup = Some(folder.clone());
+            }
             progress(0);
         }
+        // one that got as far as opening the database says itself what that left
+        Err(e) if e.ends_with(ROLLED_BACK) => o.problem(file, e),
         Err(e) => o.problem(file, format!("{e}; {whole}")),
     }
+    // copies made before each profile had a folder of its own lie in the part's folder itself:
+    // nothing is added to them any more, so only their 30 days apply
+    o.notes.extend(prune_to(&part_root, "", usize::MAX));
 }
 
 #[cfg(test)]
@@ -1333,17 +1405,74 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let db_path = base.join("places.sqlite");
         places_db(&db_path, 89);
         let folder = base.join("copy");
-        std::fs::create_dir_all(&folder).unwrap();
         let stuck = folder.join("stuck");
-        std::fs::write(&stuck, b"x").unwrap();
-        // held with no sharing: the folder cannot be emptied, so it cannot be removed
-        let held = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&stuck).unwrap();
+        let held = std::cell::RefCell::new(None);
         let mut notes = Vec::new();
-        let guard = || Err::<(), String>("Firefox started while the database was being edited".into());
+        // the copy is made by then: a file in it held with no sharing means the folder cannot be
+        // emptied, so it cannot be removed
+        let guard = || {
+            std::fs::write(&stuck, b"x").unwrap();
+            *held.borrow_mut() = Some(std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&stuck).unwrap());
+            Err::<(), String>("Firefox started while the database was being edited".into())
+        };
         let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &folder, "Firefox", &Spare::default(), &guard, &mut notes).unwrap_err();
         assert!(err.contains("started"), "{err}");
+        assert!(err.ends_with(ROLLED_BACK), "it says what an edit that had begun leaves: {err}");
         assert!(notes.iter().any(|n| n.contains("couldn't be removed")), "{notes:?}");
         drop(held);
+    }
+
+    /// The copy's folder is made new. One already there (a clock put back to an earlier time) is
+    /// an earlier copy: nothing is edited, and that copy is neither written into nor removed.
+    #[test]
+    fn a_copy_folder_already_there_is_never_reused() {
+        let base = dir("reuse");
+        let db_path = base.join("formhistory.sqlite");
+        forms_db(&db_path);
+        let before = std::fs::read(&db_path).unwrap();
+        let folder = base.join("backups").join("2026-11-23-03-50-12-123456");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("formhistory.sqlite"), b"an earlier copy").unwrap();
+        let err = apply(Edit::FirefoxForms, &db_path, &[], &folder, "Firefox", &Spare::default()).unwrap_err();
+        assert!(err.contains("backup folder couldn't be made"), "{err}");
+        assert!(!err.contains("rolled back"), "the database was never opened: {err}");
+        assert_eq!(std::fs::read(folder.join("formhistory.sqlite")).unwrap(), b"an earlier copy");
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+    }
+
+    /// Two profiles of one browser keep their copies apart, so one profile's edits never push
+    /// the other's copies out; the folder's name is plain whatever the profile is called.
+    #[test]
+    fn each_profile_has_its_own_copies() {
+        let a = profile_key(Path::new(r"C:\Users\sam\AppData\Roaming\Mozilla\Firefox\Profiles\abc.default\places.sqlite"));
+        let b = profile_key(Path::new(r"C:\Users\sam\AppData\Roaming\Mozilla\Firefox\Profiles\xyz.work\places.sqlite"));
+        assert_ne!(a, b);
+        assert!(a.starts_with("abc_default-") && a.len() == "abc_default-".len() + 8, "{a}");
+        assert_eq!(a, profile_key(Path::new(r"c:\users\SAM\AppData\Roaming\Mozilla\Firefox\Profiles\abc.default\places.sqlite")), "one profile however its path is spelled");
+        // two Chromium profiles with one name in different places
+        assert_ne!(profile_key(Path::new(r"C:\a\User Data\Default\Web Data")), profile_key(Path::new(r"C:\b\User Data\Default\Web Data")));
+        assert!(!is_stamp(&a));
+    }
+
+    /// Copies past their 30 days go at an edit that found nothing to take out, too.
+    #[test]
+    fn old_copies_go_when_an_edit_takes_nothing_out() {
+        let base = dir("stale0");
+        let db_path = base.join("formhistory.sqlite");
+        forms_db(&db_path);
+        open(&db_path).execute_batch("DELETE FROM moz_formhistory").unwrap();
+        let part_dir = base.join("backups").join("privacy.firefox-forms");
+        let old = stamp_before(40 * 86_400).unwrap();
+        std::fs::create_dir_all(part_dir.join(&old)).unwrap();
+        std::fs::write(part_dir.join(&old).join(COMPLETE), b"").unwrap();
+        let recent = stamp_before(86_400).unwrap();
+        std::fs::create_dir_all(part_dir.join(&recent)).unwrap();
+        std::fs::write(part_dir.join(&recent).join(COMPLETE), b"").unwrap();
+        let now = stamp().unwrap();
+        assert_eq!(apply(Edit::FirefoxForms, &db_path, &[], &part_dir.join(&now), "Firefox", &Spare::default()).unwrap(), 0);
+        assert!(!part_dir.join(&old).exists(), "a copy 40 days old is dropped");
+        assert!(part_dir.join(&recent).exists(), "a newer one stays");
+        assert!(!part_dir.join(&now).exists(), "and the edit that took nothing keeps no copy");
     }
 
     /// Copies are named so they sort by when they were made, and only such folders are pruned.
@@ -1397,11 +1526,11 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert!(part_dir.join(&now).exists());
     }
 
-    /// A stamped folder without the complete marker is a try that never finished: it is removed
-    /// (or reported if it can't be) and never counts as one of the copies kept.
+    /// A stamped folder without the complete marker may be the only copy from before an edit
+    /// (Sprawl stopped mid-way, or the marker couldn't be written): it stays for its 30 days,
+    /// then goes, and never counts as one of the copies kept.
     #[test]
-    fn a_copy_that_never_finished_is_removed_and_never_counts() {
-        use std::os::windows::fs::OpenOptionsExt;
+    fn a_copy_without_its_marker_is_kept_for_its_thirty_days_and_never_counts() {
         let base = dir("unmarked");
         let db_path = base.join("formhistory.sqlite");
         forms_db(&db_path);
@@ -1411,20 +1540,20 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
             std::fs::create_dir_all(part_dir.join(&n)).unwrap();
             std::fs::write(part_dir.join(&n).join(COMPLETE), b"").unwrap();
         }
-        // a folder that stopped before its copy was complete, and can't be removed
+        // a copy with no marker from this morning, and one from 40 days ago
         let half = stamp_before(12 * 3600).unwrap();
         std::fs::create_dir_all(part_dir.join(&half)).unwrap();
-        let stuck = part_dir.join(&half).join("stuck");
-        std::fs::write(&stuck, b"x").unwrap();
-        let held = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&stuck).unwrap();
+        std::fs::write(part_dir.join(&half).join("formhistory.sqlite"), b"from before an edit").unwrap();
+        let stale = stamp_before(40 * 86_400).unwrap();
+        std::fs::create_dir_all(part_dir.join(&stale)).unwrap();
         let now = stamp().unwrap();
         let mut notes = Vec::new();
         let ok = || Ok::<(), String>(());
         assert_eq!(apply_guarded(Edit::FirefoxForms, &db_path, &[], &part_dir.join(&now), "Firefox", &Spare::default(), &ok, &mut notes).unwrap(), 2);
-        assert!(part_dir.join(&half).exists(), "the half copy stayed: it is held open");
-        assert!(notes.iter().any(|n| n.contains("never finished")), "{notes:?}");
-        assert_eq!(std::fs::read_dir(&part_dir).unwrap().count(), KEEP_BACKUPS + 1, "five real copies and the stuck half one, which counts as none");
-        drop(held);
+        assert!(part_dir.join(&half).exists(), "the unmarked copy stayed");
+        assert!(!part_dir.join(&stale).exists(), "the one past 30 days went");
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(std::fs::read_dir(&part_dir).unwrap().count(), KEEP_BACKUPS + 1, "five real copies and the unmarked one, which counts as none");
     }
 
     /// A browser that starts once the edit has begun is caught twice - after the transaction
