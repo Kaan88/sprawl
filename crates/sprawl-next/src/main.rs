@@ -1,8 +1,9 @@
 //! Sprawl on the mdshared-ui toolkit: the port's front end (docs/plans/plan-port-mdshared.md).
 //! The window is built round the pages: the title row, the menu bar with every command of the
 //! WinUI front end, the three header cards with the drive picker and Scan, the tab row with the
-//! filter box, the footer and the row menu. Of the pages, Search is built; the other tabs are
-//! slots (`tabs.rs`) that show a placeholder until their pages come. It opens on Search.
+//! filter box, the footer and the row menu. Of the pages, Search, Tree View, File View and
+//! Cleaners are built; the Advisor's slot (`tabs.rs`) shows a placeholder until its page comes.
+//! It opens on Search.
 //!
 //! ```text
 //! sprawl-next [<folder>...] [--query <text>]   the window; each folder is read and searched,
@@ -15,6 +16,7 @@
 //!             [--filter <text>] [--no-header] [--drive-list] [--row-menu <row>]
 //!             [--pick <row>] [--focus filter]
 //!             [--settings <section> [--group <n>] [--find <text>]]
+//!             [--cleaners <step>...]           (with --tab 3: see CleanersPage::picture_steps)
 //!                                              draws the window into a picture, with no window
 //! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run,
 //!                                              which writes no settings)
