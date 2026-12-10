@@ -375,11 +375,14 @@ pub const ALL_NEW_CAP: usize = 10_000;
 /// name-protected items inside it are still looked for). What stays whatever the answer
 /// (protected places and names not warned about, odd names, links, unreadable items) is not
 /// counted. Stops early, with what it found so far, when `stop` is set.
-pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBool) -> Surprises {
+///
+/// Err, with why, when it couldn't look: Windows wouldn't show cloud placeholders as they are
+/// on this thread, so nothing was read. Nothing it says is known then, and the Delete must not
+/// go ahead: a yes takes new items it wasn't told about ([`Spare::asked`]).
+pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBool) -> Result<Surprises, String> {
     let mut s = Surprises { all_new: Some(Vec::new()), ..Default::default() };
-    // cloud placeholders seen as they are, as the Delete will see them ([`run_ctx`]); where
-    // Windows won't show them, nothing is read: the Delete then touches nothing either
-    let Ok(_shown) = win::expose_placeholders() else { return s };
+    // cloud placeholders seen as they are, as the Delete will see them ([`run_ctx`])
+    let _shown = win::expose_placeholders()?;
     let mut stack: Vec<(PathBuf, bool, bool)> = paths.iter().rev().map(|p| (p.clone(), false, true)).collect();
     while let Some((p, in_new, root)) = stack.pop() {
         if stop.load(Ordering::Relaxed) {
@@ -425,7 +428,7 @@ pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBo
             }
         }
     }
-    s
+    Ok(s)
 }
 
 /// What a Delete of several items learns as it goes, kept from one item to the next.
@@ -6537,7 +6540,7 @@ pub(crate) mod tests {
         for bin in [false, true] {
             let base = cargo_like(if bin { "dormant-bin" } else { "dormant" });
             let spare = scanned_now(&base);
-            let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false));
+            let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false)).unwrap();
             assert_eq!((s.new_count, s.kept_count), (0, 0), "{s:?}");
             if bin {
                 // the Recycle Bin path: only a check of what stays, nothing is sent to the bin
@@ -6563,7 +6566,7 @@ pub(crate) mod tests {
                 std::fs::write(base.join("debug").join("deps").join(format!("fresh{i}.rlib")), b"new").unwrap();
             }
             std::fs::write(base.join("debug").join("fresh.exe"), b"new").unwrap();
-            let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false));
+            let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false)).unwrap();
             assert_eq!(s.new_count, 8, "{s:?}");
             assert_eq!(s.new.len(), 5, "up to five listed");
             spare.take_new = take;
@@ -6587,7 +6590,7 @@ pub(crate) mod tests {
         let keep = base.join("debug").join("build");
         let mut spare = scanned_now(&base);
         spare.keep = vec![keep.clone()];
-        let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false));
+        let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false)).unwrap();
         assert_eq!((s.kept_count, s.kept.clone(), s.keeps.clone()), (1, vec![keep.clone()], vec![keep.clone()]));
         // a mail store appears after the scan: still on the never-list, taken or not
         std::fs::write(base.join("debug").join("mail.pst"), b"mail").unwrap();
@@ -6627,7 +6630,7 @@ pub(crate) mod tests {
         std::fs::rename(&x, base.join("x.old")).unwrap();
         std::fs::rename(&y, &x).unwrap();
         spare.take_new = true;
-        let s = surprises(std::slice::from_ref(&x), &spare, 5, &AtomicBool::new(false));
+        let s = surprises(std::slice::from_ref(&x), &spare, 5, &AtomicBool::new(false)).unwrap();
         let found = s.replaced.first().cloned().expect("the moved-in folder is found as not the scanned one");
         assert_eq!((found.path.clone(), s.new_count), (x.clone(), 0), "{s:?}");
         let o = run(&x, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
@@ -6650,7 +6653,7 @@ pub(crate) mod tests {
         let seen: Seen = std::sync::Arc::new(move |_p: &Path| SeenAt::Item(id, Some(vol ^ 1)));
         let other = Spare { since: Some(SystemTime::now()), seen: Some(seen), take_new: true, ..Default::default() };
         assert!(other.replaced(&z, &zi));
-        assert_eq!(surprises(std::slice::from_ref(&z), &other, 5, &AtomicBool::new(false)).replaced, vec![Replaced { path: z.clone(), id, volume: zi.volume }]);
+        assert_eq!(surprises(std::slice::from_ref(&z), &other, 5, &AtomicBool::new(false)).unwrap().replaced, vec![Replaced { path: z.clone(), id, volume: zi.volume }]);
         run(&z, &Action::Remove, &other, &AtomicBool::new(false), &mut |_| {});
         assert!(z.exists());
         let _ = std::fs::remove_dir_all(&base);
@@ -6690,7 +6693,7 @@ pub(crate) mod tests {
         spare.warned = Some(warned_set([temp.clone()]));
         std::fs::create_dir_all(temp.join("Default").join("Network")).unwrap();
         std::fs::write(temp.join("Default").join("Network").join("Cookies"), b"x").unwrap();
-        let s = surprises(std::slice::from_ref(&temp), &spare, 5, &AtomicBool::new(false));
+        let s = surprises(std::slice::from_ref(&temp), &spare, 5, &AtomicBool::new(false)).unwrap();
         assert_eq!(s.named_count, 0, "{s:?}");
         let o = run(&temp, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
         assert!(temp.join("Default").join("Network").join("Cookies").exists() && !temp.join("a.txt").exists(), "{:?}", o.problems);
@@ -6702,7 +6705,7 @@ pub(crate) mod tests {
         spare.warned = Some(warned_set([base.clone()]));
         let disk = base.join("debug").join("new.vhdx");
         std::fs::write(&disk, b"disk").unwrap();
-        let s = surprises(std::slice::from_ref(&base), &spare, 5, &AtomicBool::new(false));
+        let s = surprises(std::slice::from_ref(&base), &spare, 5, &AtomicBool::new(false)).unwrap();
         assert_eq!((s.named_count, s.warn_more.clone(), s.new_count), (1, vec![disk.clone()], 0), "{s:?}");
         let o = run(&base, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
         assert_eq!(o.kept_protected, 1, "{:?}", o.problems);
@@ -6806,7 +6809,7 @@ pub(crate) mod tests {
         let base = cargo_like("unasked");
         let mut spare = scanned_now(&base);
         std::fs::write(base.join("debug").join("before.exe"), b"new").unwrap();
-        let s = surprises(std::slice::from_ref(&base), &spare, 5, &AtomicBool::new(false));
+        let s = surprises(std::slice::from_ref(&base), &spare, 5, &AtomicBool::new(false)).unwrap();
         assert_eq!(s.new_count, 1);
         let listed: Vec<PathBuf> = s.all_new.clone().unwrap().into_iter().map(|p| PathBuf::from(p.to_string_lossy().to_uppercase())).collect();
         spare.take_new = true;
@@ -7163,7 +7166,7 @@ pub(crate) mod tests {
         let paths = [base.join("item")];
         assert!(win::set_placeholder_mode(1).is_some_and(|m| m >= 0));
         win::MODES_SEEN.with(|m| *m.borrow_mut() = Some(Vec::new()));
-        let s = surprises(&paths, &Spare::default(), 5, &AtomicBool::new(false));
+        let s = surprises(&paths, &Spare::default(), 5, &AtomicBool::new(false)).unwrap();
         let seen = win::MODES_SEEN.with(|m| m.borrow_mut().take()).unwrap();
         assert_eq!(s.new_count, 0);
         assert!(seen.len() >= 4 && seen.iter().all(|m| *m == Some(2)), "every item read with placeholders shown: {seen:?}");
@@ -7174,9 +7177,31 @@ pub(crate) mod tests {
         win::EXPOSE_FAILS.with(|f| f.set(false));
         let seen = win::MODES_SEEN.with(|m| m.borrow_mut().take()).unwrap();
         assert!(seen.is_empty(), "nothing was read: {seen:?}");
-        assert_eq!(s, Surprises { all_new: Some(Vec::new()), ..Default::default() });
+        assert!(s.is_err(), "a refusal, not an empty finding: {s:?}");
         win::set_placeholder_mode(before);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 5 #1: a check before a hand-picked Delete that Windows wouldn't
+    /// let look says so, and the Delete doesn't go ahead, even where the Delete's own thread
+    /// could look: a yes takes new items the question didn't list, and this question listed
+    /// nothing. The app goes ahead only on what a check found (`delete_check_poll`), as here.
+    #[test]
+    fn a_refused_delete_check_stops_the_delete() {
+        let base = cargo_like("refused-check");
+        let mut spare = scanned_now(&base);
+        std::fs::write(base.join("debug").join("new.exe"), b"new").unwrap();
+        win::EXPOSE_FAILS.with(|f| f.set(true));
+        let found = surprises(std::slice::from_ref(&base), &spare, 5, &AtomicBool::new(false));
+        win::EXPOSE_FAILS.with(|f| f.set(false));
+        if let Ok(found) = &found {
+            spare.take_new = true;
+            spare.asked = found.all_new.clone().map(|a| std::sync::Arc::new(Asked::new(a, found.kept_all.clone())));
+            let _ = run(&base, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+        }
+        assert!(base.join("debug").join("new.exe").exists(), "the new file the question didn't list stays");
+        assert!(found.is_err(), "the check says it couldn't look");
+        let _ = std::fs::remove_dir_all(base.parent().unwrap());
     }
 
     /// Astra on PR 27, round 4 #6: Preview holds the folders above the item while it opens it,
@@ -7223,7 +7248,7 @@ pub(crate) mod tests {
         assert_eq!(win::placeholder_mode(), Some(0), "Preview puts 0 back");
         let o = run(&base.join("item"), &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
         assert_eq!(win::placeholder_mode(), Some(0), "the run puts 0 back");
-        let _ = surprises(std::slice::from_ref(&base), &Spare::default(), 5, &AtomicBool::new(false));
+        let _ = surprises(std::slice::from_ref(&base), &Spare::default(), 5, &AtomicBool::new(false)).unwrap();
         assert_eq!(win::placeholder_mode(), Some(0), "the Delete's check puts 0 back");
         let seen = win::MODES_SEEN.with(|m| m.borrow_mut().take()).unwrap();
         assert!(!base.join("item").exists(), "{:?}", o.problems);

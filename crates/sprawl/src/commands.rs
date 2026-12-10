@@ -1080,10 +1080,10 @@ impl State {
                     crate::state::text(&self.root, "FootLeft", "The scan changed while Sprawl was checking, so nothing was deleted.");
                     return;
                 }
-                match c.prior {
-                    // asked again only when there is more than the question said
-                    Some(prior) if !found_more(&prior, &found) => (c.ask.then)(self, take_of(&found)),
-                    _ => self.delete_question(c.ask, found, c.started),
+                match after_check(found, c.prior) {
+                    AfterCheck::Refused(why) => self.tell("Not deleted", &format!("Sprawl couldn't check what is in there now, so nothing was deleted.\n\n{why}.")),
+                    AfterCheck::Go(take) => (c.ask.then)(self, take),
+                    AfterCheck::Ask(found) => self.delete_question(c.ask, found, c.started),
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1463,7 +1463,8 @@ pub(crate) struct CheckAsk {
 /// A hand-picked Delete's look at what is there now, before its question (see
 /// [`State::ask_after_check`]): for the scan `gen`; `prior` what an earlier look found.
 pub(crate) struct DeleteCheck {
-    pub rx: std::sync::mpsc::Receiver<sprawl_advisor::clean::Surprises>,
+    /// What the check found, or why it couldn't look.
+    pub rx: std::sync::mpsc::Receiver<Result<sprawl_advisor::clean::Surprises, String>>,
     pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub gen: u64,
     pub ask: CheckAsk,
@@ -1476,6 +1477,32 @@ pub(crate) struct DeleteCheck {
 /// anything is made.
 fn take_of(found: &sprawl_advisor::clean::Surprises) -> Take {
     Take { new: true, kept: found.kept_all.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone() }
+}
+
+/// What follows a hand-picked Delete's check.
+enum AfterCheck {
+    /// It couldn't look (see [`sprawl_advisor::clean::surprises`]): nothing is deleted, and
+    /// the user is told why.
+    Refused(String),
+    /// The question, with what it found.
+    Ask(sprawl_advisor::clean::Surprises),
+    /// A re-check found nothing the question didn't say: the yes stands, taking this.
+    Go(Take),
+}
+
+/// What follows the check that found `found`; `prior` is what the question already said, for
+/// a re-check after a yes. A refusal stops the Delete, first check or re-check alike: a yes
+/// takes new items the question didn't list, so it is never built from a check that didn't look.
+fn after_check(found: Result<sprawl_advisor::clean::Surprises, String>, prior: Option<sprawl_advisor::clean::Surprises>) -> AfterCheck {
+    let found = match found {
+        Ok(f) => f,
+        Err(why) => return AfterCheck::Refused(why),
+    };
+    match prior {
+        // asked again only when there is more than the question said
+        Some(prior) if !found_more(&prior, &found) => AfterCheck::Go(take_of(&found)),
+        _ => AfterCheck::Ask(found),
+    }
 }
 
 /// A later check found something the earlier question didn't say. When either found too many
@@ -2221,5 +2248,20 @@ mod tests {
         let code = &code[..code.find("#[cfg(test)]").unwrap()];
         assert_eq!(code.matches("Take { new: true").count(), 1);
         assert_eq!(code.matches("take_of(").count(), 3, "defined, and used on a yes and on a quiet re-check");
+    }
+
+    /// Astra on PR 27, round 5 #1: a check that couldn't look stops the Delete, the first one
+    /// and the re-check after a long-open question alike; one that looked goes on as before.
+    #[test]
+    fn a_refused_check_stops_the_delete() {
+        use sprawl_advisor::clean::Surprises;
+        let listed = Surprises { all_new: Some(vec![PathBuf::from(r"C:	")]), new_count: 1, ..Default::default() };
+        let refused = || Err::<Surprises, String>("Windows wouldn't show cloud files as they are on this thread (error -1)".into());
+        assert!(matches!(after_check(refused(), None), AfterCheck::Refused(w) if w.contains("cloud files")));
+        assert!(matches!(after_check(refused(), Some(listed.clone())), AfterCheck::Refused(_)), "the re-check too");
+        assert!(matches!(after_check(Ok(listed.clone()), None), AfterCheck::Ask(_)));
+        assert!(matches!(after_check(Ok(listed.clone()), Some(listed.clone())), AfterCheck::Go(t) if t.new && t.asked == listed.all_new));
+        let more = Surprises { all_new: Some(vec![PathBuf::from(r"C:	")]), ..Default::default() };
+        assert!(matches!(after_check(Ok(more), Some(listed)), AfterCheck::Ask(_)));
     }
 }
