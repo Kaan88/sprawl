@@ -762,9 +762,6 @@ mod tests {
     fn builtin_parts_are_outside_the_never_list() {
         std::env::set_var("SystemDrive", "C:");
         std::env::set_var("SystemRoot", r"C:\Windows");
-        std::env::set_var("LOCALAPPDATA", r"C:\Users\sam\AppData\Local");
-        std::env::set_var("APPDATA", r"C:\Users\sam\AppData\Roaming");
-        std::env::set_var("USERPROFILE", r"C:\Users\sam");
         std::env::set_var("ProgramData", r"C:\ProgramData");
         let never = crate::safety::Never::default_list();
         let pack = RulePack::builtin();
@@ -802,8 +799,7 @@ mod tests {
     /// and the catalogue finds them by rule id.
     #[test]
     fn a_cleaner_finds_its_parts() {
-        let dir = std::env::temp_dir().join(format!("sprawl-cl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-cl");
         std::fs::create_dir_all(dir.join("App").join("Cache")).unwrap();
         std::fs::create_dir_all(dir.join("App").join("logs")).unwrap();
         std::fs::write(dir.join("App").join("Cache").join("a.bin"), vec![1u8; 2 << 20]).unwrap();
@@ -833,9 +829,6 @@ mod tests {
     /// What the AI proposes is made plain and amber, and checked like a hand-made pack.
     #[test]
     fn ai_cleaners_are_checked() {
-        std::env::set_var("LOCALAPPDATA", r"C:\Users\sam\AppData\Local");
-        std::env::set_var("APPDATA", r"C:\Users\sam\AppData\Roaming");
-        std::env::set_var("USERPROFILE", r"C:\Users\sam");
         let c: Cleaner = serde_json::from_value(serde_json::json!({
             "id": "Tool X!", "name": "Tool X", "group": "Other", "running": ["ToolX.exe"],
             "part": [{"id": "cache", "title": "Cache", "risk": "green", "paths": ["%LOCALAPPDATA%\\ToolX\\Cache"], "why": "copies"}]
@@ -877,8 +870,7 @@ mod tests {
 
     #[test]
     fn unclaimed_folders_are_found() {
-        let dir = std::env::temp_dir().join(format!("sprawl-uncl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-uncl");
         for d in ["Known", "Unknown", "Microsoft", "Tiny"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }

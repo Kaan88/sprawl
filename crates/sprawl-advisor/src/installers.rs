@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn installed_packages_anywhere_but_not_repair_sources() {
-        let dir = std::env::temp_dir().join(format!("sprawl-installers-{}", std::process::id()));
+        let dir = crate::fixtures::dir("sprawl-installers");
         std::fs::create_dir_all(dir.join("offline")).unwrap();
         std::fs::create_dir_all(dir.join("repair")).unwrap();
         std::fs::create_dir_all(dir.join("app")).unwrap();

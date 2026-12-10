@@ -939,6 +939,10 @@ mod tests {
         fs::write(dir.join("a.txt"), vec![0u8; 100]).unwrap();
         fs::write(sub.join("b.bin"), vec![0u8; 300]).unwrap();
         fs::write(sub.join("c.txt"), vec![0u8; 50]).unwrap();
+        // temp_dir() can be an 8.3 short name (as on a runner) while a scan says every folder
+        // the long way: the test's own paths must say it the same way
+        let dir = crate::canonical_root(&dir);
+        let sub = dir.join("sub");
 
         let tree = scan(&dir, |_| {}).unwrap();
         let root = &tree.nodes[ROOT];
@@ -974,6 +978,10 @@ mod tests {
         let (a, b) = (base.join("a"), base.join("b"));
         fs::create_dir_all(a.join("inner")).unwrap();
         fs::create_dir_all(&b).unwrap();
+        // temp_dir() can be an 8.3 short name (as on a runner) while a scan says every folder
+        // the long way: the test's own paths must say it the same way
+        let base = crate::canonical_root(&base);
+        let (a, b) = (base.join("a"), base.join("b"));
         fs::write(a.join("inner").join("x.bin"), vec![0u8; 700]).unwrap();
         fs::write(b.join("y.txt"), vec![0u8; 300]).unwrap();
 

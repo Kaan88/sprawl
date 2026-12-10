@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn unexplained_folders_exclude_known_owners_and_rules() {
-        let dir = std::env::temp_dir().join(format!("sprawl-unknown-{}", std::process::id())).join("Documents");
+        let dir = crate::fixtures::dir("sprawl-unknown").join("Documents");
         for d in ["Unknown/Inner", "Owned"] { std::fs::create_dir_all(dir.join(d)).unwrap(); std::fs::write(dir.join(d).join("a.bin"), vec![0u8; 300]).unwrap(); }
         let tree = sprawl_core::scan(&dir, |_| {}).unwrap();
         let facts = Facts::from_apps(vec![crate::facts::App { name: "Known".into(), publisher: None, kind: crate::facts::AppKind::Installed, locations: vec![dir.join("Owned")], last_used: None, how_to_remove: "Settings".into() }]);
@@ -274,8 +274,7 @@ mod tests {
     /// nothing inside.
     #[test]
     fn a_labelled_folder_is_left_out_of_the_unexplained_list() {
-        let dir = std::env::temp_dir().join(format!("sprawl-unexplained-label-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-unexplained-label");
         for d in ["Named", "Unnamed"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
             std::fs::write(dir.join(d).join("a.bin"), vec![0u8; 400]).unwrap();
@@ -296,8 +295,7 @@ mod tests {
     /// doesn't bring its subfolders onto the list. A wildcard label hides nothing.
     #[test]
     fn a_labelled_folder_takes_what_is_inside_it_off_the_list() {
-        let dir = std::env::temp_dir().join(format!("sprawl-unexplained-inner-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-unexplained-inner");
         std::fs::create_dir_all(dir.join("Named").join("Inner")).unwrap();
         std::fs::write(dir.join("Named").join("Inner").join("a.bin"), vec![0u8; 900]).unwrap();
         let tree = sprawl_core::scan(&dir, |_| {}).unwrap();
@@ -318,8 +316,7 @@ mod tests {
     /// below it.
     #[test]
     fn a_label_on_a_container_folder_hides_nothing_below_it() {
-        let dir = std::env::temp_dir().join(format!("sprawl-unexplained-container-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-unexplained-container");
         std::fs::create_dir_all(dir.join("Users").join("Deep").join("Big")).unwrap();
         std::fs::write(dir.join("Users").join("Deep").join("Big").join("a.bin"), vec![0u8; 900]).unwrap();
         let tree = sprawl_core::scan(&dir, |_| {}).unwrap();

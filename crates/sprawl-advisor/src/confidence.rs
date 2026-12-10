@@ -118,8 +118,7 @@ mod tests {
 
     #[test]
     fn confidence_comes_from_the_signals() {
-        let base = std::env::temp_dir().join(format!("sprawl-conf-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-conf");
         let old = base.join("old");
         let fresh = base.join("fresh");
         std::fs::create_dir_all(&old).unwrap();
