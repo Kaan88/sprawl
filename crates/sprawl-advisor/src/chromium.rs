@@ -205,8 +205,7 @@ mod tests {
     #[test]
     fn an_electron_app_is_recognised_and_only_its_caches_offered() {
         // a profile's AppData, built where a test may write
-        let base = std::env::temp_dir().join(format!("sprawl-chromium-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-chromium");
         let base = base.join("Users").join("sam").join("AppData");
         let app = base.join("Roaming").join("chatapp");
         write(&app.join("Local State"), 10);
