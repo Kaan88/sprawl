@@ -367,7 +367,11 @@ fn compress_scope_in(reviewed: &ReviewedCompression, spare: &crate::clean::Spare
 /// Tests: per folder compressed, whether its workers' guard is to fail, and the placeholder
 /// mode each worker had once guarded.
 #[cfg(test)]
-pub(crate) static WORKERS: std::sync::Mutex<Vec<(PathBuf, bool, Vec<Option<i8>>)>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static WORKERS: std::sync::Mutex<Vec<WorkerTest>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests: a folder, whether its workers' guard fails, the modes they had once guarded.
+#[cfg(test)]
+pub(crate) type WorkerTest = (PathBuf, bool, Vec<Option<i8>>);
 
 #[cfg(test)]
 fn worker_test_fails(path: &Path) -> bool {
