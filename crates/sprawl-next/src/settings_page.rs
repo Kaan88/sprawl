@@ -1398,12 +1398,12 @@ impl SettingsPage {
             }
             Slot::Act(a @ (Act::OpenRoaming | Act::OpenLocal)) => Outcome::Open(*a),
             Slot::Act(Act::NotWired(why)) => {
-                self.note = Some((format!("Not wired in this preview yet: {why}."), false));
+                self.note = Some((format!("Not available here: {why}."), false));
                 Outcome::Redraw
             }
             Slot::Pref("uninstaller") => {
                 // TODO(wizard.rs `PfB_uninstaller`): the system's file dialog (`platform::pick_file_async`).
-                self.note = Some(("Not wired in this preview yet: PfB_uninstaller, the file dialog.".into(), false));
+                self.note = Some(("Not available here: PfB_uninstaller, the file dialog.".into(), false));
                 Outcome::Redraw
             }
             _ => Outcome::Redraw,
@@ -1833,7 +1833,7 @@ mod tests {
         let draft = r.page.draft.get("programFolders").to_string();
         let out = r.page.pressed(Some(&Slot::Act(Act::NotWired("PfB_progAdd"))), None);
         assert_eq!(out, Outcome::Redraw);
-        assert!(r.page.note().is_some_and(|(t, _)| t.contains("Not wired")));
+        assert!(r.page.note().is_some_and(|(t, _)| t.starts_with("Not available here")));
         assert_eq!(r.page.draft.get("programFolders"), draft);
     }
 
@@ -2171,6 +2171,31 @@ mod tests {
         r.page.pointer_move(x, y);
         r.page.pointer_leave();
         assert_eq!(r.page.value("lift"), dragged);
+    }
+
+    /// What the window does not read (the keep list, the backups, Community cleaners) is said
+    /// to be not available here, never "Nothing yet" or Off as if it were known; the alerts and
+    /// Search's saved scans say when they take effect.
+    #[test]
+    fn what_the_window_does_not_read_says_not_available_here() {
+        let notes = |page: &mut SettingsPage| page.find_shown(|b| Some(b.form.rows().iter().filter_map(|r| match r {
+            mdshared_ui::settings::Row::Toggle { label, .. } => Some(label.clone()),
+            _ => None,
+        }).collect::<Vec<_>>())).unwrap();
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page = SettingsPage::new(Settings::default(), Env::default(), Store::Never, 0);
+        open(&mut r, Sec::Cleaning);
+        let shown = notes(&mut r.page);
+        assert!(shown.iter().any(|l| l.contains("does not read the keep list")), "{shown:?}");
+        assert!(shown.iter().any(|l| l.contains("does not read the backups")), "{shown:?}");
+        assert!(!shown.iter().any(|l| l.starts_with("Nothing yet") || l.starts_with("No backups yet")), "{shown:?}");
+        open(&mut r, Sec::Ai);
+        let why = r.page.find_shown(|b| b.id_of("communityFetch").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
+        assert!(why.is_some_and(|w| w.contains("does not read it")));
+        // with the lists read (the stand-ins), they are shown as they are
+        r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+        open(&mut r, Sec::Cleaning);
+        assert!(notes(&mut r.page).iter().all(|l| !l.starts_with("Not available here")));
     }
 
     /// Ten fixed drives at the smallest window: Search's drive rows come a page at a time, so its

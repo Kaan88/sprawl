@@ -14,6 +14,10 @@ use sprawl_shell::wizard_logic;
 
 use crate::settings_data::{not_wired, not_wired_reason, typed, Draft, OPEN_LOCAL, OPEN_ROAMING, RECOVERY};
 
+/// What a row says of what this preview does not read (the keep list, the backups, what the
+/// saved scans take): never a count or a "Nothing yet" it does not know.
+const NOT_READ: &str = "Not available here";
+
 /// The results table's columns Settings > Search can hide, by their place in `COL_KEYS` less
 /// one (Name, the first, is always shown).
 pub const COLUMN_TITLES: [&str; 4] = ["Size", "Allocated", "Modified", "Folder"];
@@ -121,6 +125,12 @@ fn help_of(p: &Pref) -> String {
     match p.key {
         "privacyCleaners" => "Cookies, history and Explorer's recent lists. Never ticked for you.".into(),
         "scanExclude" => "Full paths separated by semicolons".into(),
+        // read once, at start: what Search has loaded stays until then
+        "searchSnapshots" => "Search here takes a change at its next start".into(),
+        "snapshots" => "This preview's Search takes a change at its next start".into(),
+        // the WinUI front end's Save also sets up (or removes) the scheduled check; this one
+        // saves the switch only, and Sprawl renews the task when it next starts
+        "alertLow" | "alertGrowth" => "Saved here; Sprawl sets up its scheduled check at its next start".into(),
         "startTab" | "oAlwaysAdmin" | "alertDailyScan" | "offline" | "searchHistory" | "snapshot_cap_mb" => first_sentence(p.help),
         _ => String::new(),
     }
@@ -310,16 +320,22 @@ impl<'a> Rows<'a> {
             }
             "recentSearches" => {
                 // TODO(wizard.rs `PfB_recentClear`): clears the recent searches of the Search tab.
-                let said = if env.recent == 1 { "1 kept".to_string() } else { format!("{} kept", env.recent) };
+                let said = match env.recent {
+                    Some(1) => "1 kept".to_string(),
+                    Some(n) => format!("{n} kept"),
+                    None => NOT_READ.to_string(),
+                };
                 self.action(Act::NotWired("PfB_recentClear: clear the recent searches"), p.label, "Clear recent searches now", &said);
             }
             "neverTouch" => {
                 // Add and Remove act at once on the Advisor's memory, so they are left for the
                 // step that wires the Advisor in (`PfB_keepAdd`, `PfB_unkeep<i>`, memory::keep_path).
-                if env.kept.is_empty() {
-                    self.note("Nothing yet. Keep on a finding adds it here.");
+                match &env.kept {
+                    None => self.note("Not available here: this preview does not read the keep list."),
+                    Some(kept) if kept.is_empty() => self.note("Nothing yet. Keep on a finding adds it here."),
+                    Some(_) => {}
                 }
-                for (i, path) in env.kept.clone().into_iter().enumerate() {
+                for (i, path) in env.kept.clone().unwrap_or_default().into_iter().enumerate() {
                     let id = self.add(Slot::Act(Act::NotWired("PfB_unkeep: memory.unkeep_path")), |id| Row::action(id, path, "Remove"));
                     let _ = i;
                     self.mark(id, Mark::Controls(RowControls::new().button("Remove")));
@@ -328,18 +344,20 @@ impl<'a> Rows<'a> {
                 self.mark(id, Mark::Suffix(FieldSuffix::new().button("Add")));
             }
             "registryBackups" => {
-                for (i, line) in env.backups.clone().into_iter().enumerate() {
+                for (i, line) in env.backups.clone().unwrap_or_default().into_iter().enumerate() {
                     let id = self.add(Slot::Act(Act::NotWired("PfB_regBack: registry_put_back")), |id| Row::action(id, line, "Put back"));
                     let _ = i;
                     self.mark(id, Mark::Controls(RowControls::new().button("Put back")));
                 }
-                if env.backups.is_empty() {
-                    self.note("No backups yet. They are made when you clean a registry list in Cleaners.");
+                match &env.backups {
+                    None => self.note("Not available here: this preview does not read the backups."),
+                    Some(b) if b.is_empty() => self.note("No backups yet. They are made when you clean a registry list in Cleaners."),
+                    Some(_) => {}
                 }
                 self.action(Act::NotWired("PfB_browserBackups: open the browser backup folder"), "Browser database backups", "Open browser backup folder", "");
             }
             "historyDisk" => {
-                let said = env.history.clone().unwrap_or_else(|| "Counting\u{2026}".into());
+                let said = env.history.clone().unwrap_or_else(|| NOT_READ.into());
                 // TODO(wizard.rs `PfB_histClear`, HistoryDiskUpdate): Clear deletes every saved
                 // snapshot and asks twice; it goes through the safety gate when it is built.
                 self.action(Act::NotWired("PfB_histClear: sprawl_advisor::history clear, with its second press"), p.label, "Clear\u{2026}", &said);
@@ -433,9 +451,10 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
             r.key = None;
         }
         match *name {
-            "Keep list" => r.describe(name, "Add and Remove take effect at once, without Save."),
-            "Privacy and backups" => r.describe(name, "Put back takes effect at once, without Save."),
-            "Logs and integrations" => r.describe(name, "Clear and Forget take effect at once, without Save."),
+            // the buttons act at once in Sprawl; here they do nothing, and say so
+            "Keep list" => r.describe(name, "Not available here: in Sprawl, Add and Remove take effect at once."),
+            "Privacy and backups" => r.describe(name, "Not available here: in Sprawl, Put back takes effect at once."),
+            "Logs and integrations" => r.describe(name, "Not available here: in Sprawl, Clear and Forget take effect at once."),
             _ => {}
         }
     }
@@ -554,7 +573,7 @@ impl Built {
                 match slot {
                     // the AI rows: shown as the draft of a provider that is saved by the AI step
                     Slot::Act(Act::NotWired(why)) if why.starts_with("Wiz") => {
-                        self.form.set_disabled(id, Some("Not wired in this preview yet".into()));
+                        self.form.set_disabled(id, Some("Not available here: change it in Sprawl".into()));
                     }
                     Slot::Act(Act::NotWired(why)) if why.starts_with("PfB_mcpCopy") => {
                         self.form.set_disabled(id, Some("Not available here: this preview has no MCP server".into()));
@@ -583,7 +602,9 @@ impl Built {
             if let (true, Some(value)) = (values, value) {
                 self.form.set_value(id, value);
             }
-            let reason = if not_wired(key) {
+            let reason = if *key == "communityFetch" && d.env.community.is_none() {
+                Some("Not available here: this preview does not read it")
+            } else if not_wired(key) {
                 Some(not_wired_reason(key))
             } else if offline && matches!(*key, "oUpdates" | "communityFetch" | "aiWebLookup") {
                 Some("Work offline is on")

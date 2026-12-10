@@ -36,19 +36,21 @@ pub enum Store {
     Never,
 }
 
-/// What the page shows that Sprawl's settings file does not hold. The window's host fills it
-/// (the drives, the keep list); [`Env::demo`] fills it with stand-ins for pictures and tests.
+/// What the page shows that Sprawl's settings file does not hold. The window's host fills what
+/// it reads (the drives, the AI provider, the administrator switches); what it does not read is
+/// None, and the page says "Not available here" rather than a count or "Nothing yet" it does
+/// not know. [`Env::demo`] fills it all with stand-ins for pictures and tests.
 #[derive(Clone, Default)]
 pub struct Env {
     /// The fixed drives Search may read: the root (`D:\`) and the volume's name.
     pub drives: Vec<(String, String)>,
     /// The Advisor's keep list.
-    pub kept: Vec<String>,
+    pub kept: Option<Vec<String>>,
     /// The registry backups, one line each.
-    pub backups: Vec<String>,
+    pub backups: Option<Vec<String>>,
     /// How many recent searches are kept.
-    pub recent: usize,
-    /// What the saved scans take, said in words (`None`: not known yet).
+    pub recent: Option<usize>,
+    /// What the saved scans take, said in words.
     pub history: Option<String>,
     /// The AI request log's size, and how many folder labels the AI gave.
     pub log: String,
@@ -61,7 +63,7 @@ pub struct Env {
     /// "Scan with Sprawl" is in Explorer's menu now (read, never changed here).
     pub explorer: bool,
     /// Community cleaners are fetched.
-    pub community: bool,
+    pub community: Option<bool>,
     /// The AI provider as saved.
     pub ai: AiConfig,
     /// A key is saved for the provider.
@@ -73,16 +75,16 @@ impl Env {
     pub fn demo() -> Env {
         Env {
             drives: vec![("D:\\".into(), "Data".into()), ("E:\\".into(), "Archive".into())],
-            kept: vec!["D:\\Photos".into(), "C:\\Work\\Tax".into()],
-            backups: vec!["Explorer recent lists  \u{b7}  2 Dec 2026  \u{b7}  41 values".into()],
-            recent: 12,
+            kept: Some(vec!["D:\\Photos".into(), "C:\\Work\\Tax".into()]),
+            backups: Some(vec!["Explorer recent lists  \u{b7}  2 Dec 2026  \u{b7}  41 values".into()]),
+            recent: Some(12),
             history: Some("38 snapshots, 412 MiB".into()),
             log: "214 KiB".into(),
             labels: "31 folder labels".into(),
             elevated: false,
             admin: Vec::new(),
             explorer: false,
-            community: false,
+            community: Some(false),
             ai: AiConfig { provider: Provider::ClaudeCode, model: "claude-sonnet".into(), ..AiConfig::default() },
             has_key: false,
         }
@@ -189,7 +191,7 @@ pub fn initial(settings: &Settings, env: &Env, p: &Pref) -> Option<String> {
         }
         "uninstaller" | "scanExclude" | "programFolders" | "searchDrivesOn" => settings.get(p.key).unwrap_or("").to_string(),
         "searchColumns" => settings.get("searchColsHidden").unwrap_or("").to_string(),
-        "communityFetch" => on(env.community),
+        "communityFetch" => on(env.community == Some(true)),
         "oExplorer" => on(env.explorer),
         // the five live in a store only an administrator can write: as it was read
         k if is_admin(k) => on(env.admin.iter().any(|(a, v)| *a == k && *v)),
@@ -234,7 +236,7 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         "searchHistory" => "Not available here: this preview keeps no recent searches",
         "searchDrivesOn" => "Not available here: this preview's Search reads no other drive",
         "startTab" | "afterScan" | "oTreemap" => "Not available here: this preview does not act on it",
-        _ => "Not wired in this preview yet",
+        _ => "Not available here",
     }
 }
 
