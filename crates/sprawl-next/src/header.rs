@@ -544,7 +544,7 @@ mod tests {
         let mut h = Header::new(false);
         h.selected = Some(PathBuf::from(r"C:\"));
         let asked = h.ask_space();
-        assert!(!h.set_space(Path::new(r"D:\"), asked, Some((r"C:\".into(), (100, 40)))), "asked for a drive picked before");
+        assert!(!h.set_space(Path::new(r"D:\"), asked, Some((100, 40))), "asked for a drive picked before");
         assert_eq!(h.space, None);
         assert!(h.set_space(Path::new(r"C:\"), asked, Some((100, 40))));
         assert_eq!(h.space, Some((100, 40)));
@@ -567,7 +567,7 @@ mod tests {
     fn the_picker_keeps_its_drive_when_the_list_is_read_again() {
         let d = |r: &str| Drive { root: r.into(), label: "Local Disk".into(), kind: 3 };
         let mut h = Header::new(true);
-        h.set_drives(vec![d(r"C:\"), d(r"X:\")], Some((100, 40)));
+        h.set_drives(vec![d(r"C:\"), d(r"X:\")], Some((r"C:\".into(), (100, 40))));
         assert_eq!(h.picked_root().as_deref(), Some(r"C:\"));
         assert_eq!(h.subject(), Some(Path::new(r"C:\")), "the first drive is named before a scan");
         assert_eq!(h.drive.selected_label(), "[C:] Local Disk");

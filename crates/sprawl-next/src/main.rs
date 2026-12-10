@@ -46,32 +46,32 @@
 //! Deliberately not here: anything that deletes, renames, moves or shrinks a file, updates,
 //! elevation (those menu rows are greyed), the map, and the other tabs' pages.
 
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod clock;
-mod file_view;
-mod find;
-mod header;
-mod listing;
-mod look;
-mod menus;
-mod page;
-mod rowmenu;
-mod search_ui;
-mod tabs;
-mod tree_view;
-mod views_body;
+pub(crate) mod file_view;
+pub(crate) mod find;
+pub(crate) mod header;
+pub(crate) mod listing;
+pub(crate) mod look;
+pub(crate) mod menus;
+pub(crate) mod page;
+pub(crate) mod rowmenu;
+pub(crate) mod search_ui;
+pub(crate) mod tabs;
+pub(crate) mod tree_view;
+pub(crate) mod views_body;
 // The Settings page's model and forms have items only its tests and the hosting's later
 // steps use.
 #[allow(dead_code)]
-mod settings_data;
+pub(crate) mod settings_data;
 mod settings_host;
 #[allow(dead_code)]
-mod settings_page;
+pub(crate) mod settings_page;
 #[allow(dead_code)]
-mod settings_rows;
+pub(crate) mod settings_rows;
 #[allow(dead_code)]
-mod settings_theme;
+pub(crate) mod settings_theme;
 mod winicon;
 
 use std::path::{Path, PathBuf};
@@ -206,15 +206,14 @@ pub(crate) enum Msg {
     HistoryLanded(Result<HistoryWrite, String>),
     HistoryRecovered(Result<(), String>),
     SettingsSaveFailed(settings_data::SaveAttempt, String),
-    SettingsSavedLate(settings_data::SaveAttempt, Settings),
+    SettingsSavedLate(settings_data::SaveAttempt, Settings, Option<u64>),
     SearchScopeLanded(u64, Result<ScopeWrite, String>),
-    SettingsScopeLanded(ScopeWrite),
     SavedScanList(u64, Vec<sprawl_advisor::history::Entry>),
     /// Scan number `gen` reports on this progress from now on: one made with the folders it
     /// skips, read on its worker.
     Skipping(u64, Arc<Progress>),
     /// Scan number `gen` ended: its tree, or why there is none.
-    Scanned(u64, std::io::Result<Tree>),
+    Scanned(u64, Option<drives::VolumeStamp>, std::io::Result<Tree>),
     /// The filter box's view of the scan: its pattern, the tree it was made from, the result.
     Filtered(String, Arc<Tree>, Tree),
     /// A folder (or a CSV file) was picked in Windows' dialog opened for scan request `ask`
@@ -362,6 +361,7 @@ struct Next {
     scan_pending: bool,
     scope_saving: bool,
     scope_attempt: u64,
+    scope_applied: Option<u64>,
     search_reads_due: Option<Instant>,
     saved_scan_request: u64,
     bar: BarPointer,
@@ -391,7 +391,8 @@ struct Next {
     /// The drives have been asked for (once the first frame is on screen).
     drives_asked: bool,
     drive_request_pending: bool,
-    fixed_inventory: drives::FixedVolumes,
+    fixed_inventory: Option<drives::FixedVolumes>,
+    scan_volume: Option<drives::VolumeStamp>,
     #[cfg(test)]
     saved_fixture: Option<PathBuf>,
     #[cfg(test)]
@@ -453,13 +454,13 @@ struct ScopeEdit {
 }
 
 #[derive(Debug)]
-struct ScopeWrite {
+pub(crate) struct ScopeWrite {
     revision: u64,
     lists: (String, String),
 }
 
 /// A saved setting and the result of clearing recent searches on its writer thread.
-struct HistoryWrite {
+pub(crate) struct HistoryWrite {
     keep: bool,
     cleared: Option<Result<Option<search_query::History>, String>>,
     sequence: Option<u64>,
@@ -633,10 +634,7 @@ impl SettingsWriter {
             let history_changed = staged.has_pending_key("searchHistory");
             let scope_changed = ["searchDrivesOn", "searchDrivesOff", "oSearchDrives"].iter().any(|key| staged.has_pending_key(key));
             let written = attempt.write(&mut staged, save).map(|()| staged).map_err(|e| format!("Couldn't save the settings: {e}"));
-            let scope = written.as_ref().ok().filter(|_| scope_changed).map(|s| ScopeWrite {
-                revision: revision.fetch_add(1, Ordering::SeqCst) + 1,
-                lists: (s.get("searchDrivesOn").unwrap_or("").into(), s.get("searchDrivesOff").unwrap_or("").into()),
-            });
+            let scope = (written.is_ok() && scope_changed).then(|| revision.fetch_add(1, Ordering::SeqCst) + 1);
             let mut failed = None;
             if let Some(s) = written.as_ref().ok().filter(|_| history_changed) {
                 let keep = sprawl_shell::search_logic::search_keeps_history(s);
@@ -651,8 +649,7 @@ impl SettingsWriter {
                 match late {
                     Ok(written) => {
                         if let Some(post) = &post {
-                            if let Some(scope) = scope { post.send(Msg::SettingsScopeLanded(scope)); }
-                            post.send(Msg::SettingsSavedLate(attempt, written));
+                            post.send(Msg::SettingsSavedLate(attempt, written, scope));
                         }
                     }
                     Err(why) => {
@@ -700,7 +697,7 @@ fn save_settings_with(batch: &[(&'static str, String)], mut s: Settings, save: i
 
 /// How long a Save waits for the writer before reporting that it is still in flight.
 const SETTINGS_FLUSH: Duration = Duration::from_secs(5);
-const SAVE_WAIT_TIMEOUT: &str = "Saving the settings took longer than";
+pub(crate) const SAVE_WAIT_TIMEOUT: &str = "Saving the settings took longer than";
 /// Closing also waits for the history lock after the settings lock (each can take 3 s).
 const SETTINGS_CLOSE_WAIT: Duration = Duration::from_secs(8);
 const SEARCH_TIMER: &str = "search";
@@ -836,6 +833,7 @@ impl Next {
             scan_pending: false,
             scope_saving: false,
             scope_attempt: 0,
+            scope_applied: None,
             search_reads_due: None,
             saved_scan_request: 0,
             bar: BarPointer::new(),
@@ -853,7 +851,8 @@ impl Next {
             under_asked: false,
             drives_asked: false,
             drive_request_pending: false,
-            fixed_inventory: Default::default(),
+            fixed_inventory: None,
+            scan_volume: None,
             #[cfg(test)]
             saved_fixture: None,
             #[cfg(test)]
@@ -1021,12 +1020,27 @@ impl Next {
         });
     }
 
-    fn accept_search_drive_inventory(&mut self, inventory: drives::DriveInventory, space: DriveSpace, scope: Rect) {
+    fn accept_search_drive_inventory(&mut self, inventory: drives::DriveInventory, space: DriveSpace, scope: Rect) -> bool {
         self.drive_request_pending = false;
-        let changed: Vec<_> = self.fixed_inventory.iter().filter(|(root, before)| {
+        let changed: Vec<_> = self.fixed_inventory.iter().flatten().filter(|(root, before)| {
             before.is_none() || inventory.fixed.get(*root) != Some(*before)
         }).map(|(root, _)| root.clone()).collect();
-        self.fixed_inventory = inventory.fixed;
+        self.fixed_inventory = Some(inventory.fixed);
+        let fixed = self.fixed_inventory.as_ref().unwrap();
+        let old_count = self.page.places.len();
+        self.page.places.retain(|p| p.volume.as_ref().is_none_or(|volume| volume.matches(fixed)));
+        let places_removed = old_count != self.page.places.len();
+        let scan_replaced = self.scan_volume.as_ref().is_some_and(|volume| !volume.matches(fixed));
+        if scan_replaced {
+            self.scan_volume = None;
+            self.page.tree = None;
+            self.page.filtered = None;
+            self.page.held = false;
+            self.filtering = None;
+            self.page.header.scanned = None;
+            self.scan_line = None;
+            self.page.header.status = "The drive changed. Scan it again to see its files.".into();
+        }
         for root in &changed {
             let _ = self.page.more.drop_drive(root);
         }
@@ -1037,10 +1051,11 @@ impl Next {
         if let Some(sp) = self.settings_open.as_mut() {
             sp.set_drives(settings_host::fixed(&self.page));
         }
+        if scan_replaced { self.tree_changed(); }
         let (on, _) = self.page.settings.search_drive_lists(&self.page.fixed_search_drives());
         if &on != self.page.more.drives_on() {
             self.search_settings_changed();
-        } else if !changed.is_empty() {
+        } else if !scan_replaced && (places_removed || !changed.is_empty()) {
             self.other_search_places_changed();
         }
         if self.page.on_search() {
@@ -1049,6 +1064,7 @@ impl Next {
                 self.page.ui.menu = Some((search_ui::Anchor::Scope, self.page.scope_menu(scope)));
             }
         }
+        scan_replaced
     }
 
     fn start_search_drive(&mut self, root: String) {
@@ -1124,7 +1140,9 @@ impl Next {
         match result {
             Ok(write) => {
                 self.scope_saving = false;
-                if !self.apply_scope_write(write) { self.search(); }
+                if !self.apply_scope_write(write) && self.scope_applied == self.scope_revision() {
+                    self.search();
+                }
             }
             Err(why) => {
                 if self.scope_saving {
@@ -1136,8 +1154,13 @@ impl Next {
         }
     }
 
+    fn scope_revision(&self) -> Option<u64> {
+        self.writer.as_ref().map(|writer| writer.scope_revision.load(Ordering::SeqCst))
+    }
+
     fn apply_scope_write(&mut self, write: ScopeWrite) -> bool {
-        if self.writer.as_ref().is_some_and(|writer| writer.scope_revision.load(Ordering::SeqCst) == write.revision) {
+        if self.scope_revision() == Some(write.revision) {
+            self.scope_applied = Some(write.revision);
             self.apply_scope_lists(write.lists.0, write.lists.1);
             true
         } else {
@@ -1844,11 +1867,17 @@ impl Next {
         // start_scan reads them, each time a scan starts: on the worker, before the walk
         let progress = Progress::new();
         let swapping = proxy.clone();
+        let volume_path = match &source { Source::Folder(path) => Some(path.clone()), Source::Csv(_) => None };
         let read = scan_reader(source, sprawl_advisor::exclusions::configured, progress.clone(), move |own| {
             swapping.send(Msg::Skipping(gen, own));
         });
         std::thread::spawn(move || {
-            proxy.send(Msg::Scanned(gen, read()));
+            let stamp = || volume_path.as_deref().and_then(drives::volume_stamp);
+            let volume = stamp();
+            let result = read().and_then(|tree| {
+                if stamp() == volume { Ok(tree) } else { Err(std::io::Error::other("The drive changed during the scan")) }
+            });
+            proxy.send(Msg::Scanned(gen, volume, result));
         });
         self.set_title(cx, Some(&subject));
         self.page.header.job = Some(Job { subject, progress, started: Instant::now() });
@@ -1895,7 +1924,7 @@ impl Next {
 
     /// A scan ended: the tree goes on screen and the cards say how it went, or the scan on
     /// screen stays and the status line says why there is no new one.
-    fn scanned(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, result: std::io::Result<Tree>) {
+    fn scanned(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, volume: Option<drives::VolumeStamp>, result: std::io::Result<Tree>) {
         if gen != self.scan_gen {
             return;
         }
@@ -1910,8 +1939,15 @@ impl Next {
         // cancellation wins over a worker that finished meanwhile (the WinUI front end's
         // scan_result)
         let result = if job.progress.is_cancelled() { Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped")) } else { result };
+        let result = result.and_then(|tree| {
+            if self.fixed_inventory.as_ref().zip(volume.as_ref()).is_some_and(|(fixed, stamp)| !stamp.matches(fixed)) {
+                return Err(std::io::Error::other("The drive changed during the scan"));
+            }
+            Ok(tree)
+        });
         match result {
             Ok(tree) => {
+                self.scan_volume = volume;
                 let csv = tree.method == sprawl_core::ScanMethod::Csv;
                 let root = if csv { tree.root_path.clone() } else { job.subject.clone() };
                 let line = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method));
@@ -1978,13 +2014,12 @@ impl Next {
                 }
                 self.settings_save_failed(why);
             }
-            Msg::SettingsSavedLate(attempt, written) => {
-                if let Some(saved_mode) = self.late_settings_saved(view, attempt, &written) {
+            Msg::SettingsSavedLate(attempt, written, scope) => {
+                if let Some(saved_mode) = self.late_settings_saved(view, attempt, &written, scope) {
                     mode(self, saved_mode);
                 }
             }
             Msg::SearchScopeLanded(attempt, landed) => self.search_scope_landed(attempt, landed),
-            Msg::SettingsScopeLanded(landed) => { self.apply_scope_write(landed); }
             Msg::SavedScanList(request, entries) => self.take_saved_scan_list(request, entries),
             other => return Some(other),
         }
@@ -2038,10 +2073,12 @@ impl Next {
         self.scan_pending = true;
         let (Some(post), seq) = (self.post.clone(), self.place_seq) else { return };
         let latest = self.place_latest.clone();
+        let volume = self.scan_volume.clone();
         std::thread::spawn(move || {
             // a reading that a newer one has overtaken is not made, nor finished
             let wanted = || latest.load(Ordering::Relaxed) == seq;
-            if let Some(place) = find::of_scan_until(tree, wanted).filter(|_| wanted()) {
+            if let Some(mut place) = find::of_scan_until(tree, wanted).filter(|_| wanted()) {
+                place.volume = volume;
                 post.send(Msg::ScanPlace(seq, place));
             }
         });
@@ -2998,7 +3035,7 @@ impl Next {
 }
 
 /// The window as the views' commands see it: its size and whether it has the keyboard.
-fn view_of(cx: &Cx<'_, Msg>) -> View {
+pub(crate) fn view_of(cx: &Cx<'_, Msg>) -> View {
     let (w, h) = cx.size();
     View { w, h, active: cx.focused(), maximized: cx.maximized(), caret_on: false, bar_active: false }
 }
@@ -3503,6 +3540,9 @@ impl App for Next {
                     self.page.reading.remove(at);
                 }
                 match result {
+                    Ok(place) if self.fixed_inventory.as_ref().zip(place.volume.as_ref()).is_some_and(|(fixed, stamp)| !stamp.matches(fixed)) => {
+                        self.page.failed.push((label, "The drive changed while reading this folder.".into()));
+                    }
                     Ok(place) => {
                         self.page.places.push(Arc::new(place));
                         if self.page.ui.reads.dates.is_empty() { self.page.places_changed(); }
@@ -3528,16 +3568,18 @@ impl App for Next {
             Msg::Folder(None) => {}
             Msg::Drives(list, space) => {
                 let (w, h) = cx.size();
-                self.accept_search_drive_inventory(list, space, self.page.lay(w, h).scope);
+                if self.accept_search_drive_inventory(list, space, self.page.lay(w, h).scope) {
+                    self.set_title(cx, None);
+                }
             }
             Msg::Skipping(gen, own) => self.skipping(gen, own),
-            Msg::Scanned(gen, result) => self.scanned(cx, gen, result),
+            Msg::Scanned(gen, volume, result) => self.scanned(cx, gen, volume, result),
             Msg::Filtered(pattern, base, tree) => self.filtered(pattern, base, tree),
             Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
             Msg::Picked(..) => return,
             Msg::Said(text) => self.page.said = Some(text),
             Msg::ScanPlace(..) | Msg::SearchWorkerExited(_) | Msg::HistoryLanded(_) | Msg::HistoryRecovered(_) | Msg::SettingsSaveFailed(..) | Msg::SettingsSavedLate(..) |
-            Msg::SearchScopeLanded(..) | Msg::SettingsScopeLanded(_) | Msg::SavedScanList(..) => unreachable!("handled by search_message"),
+            Msg::SearchScopeLanded(..) | Msg::SavedScanList(..) => unreachable!("handled by search_message"),
             Msg::Space(subject, asked, space) => {
                 if !self.page.header.set_space(&subject, asked, space) {
                     return;
@@ -3667,7 +3709,7 @@ impl App for Next {
     }
 
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
-        Next::presented(self, FramePresentation::from(report), |next, at| next.finish_first_paint(cx, at));
+        Next::presented(self, FramePresentation::from(report), discover_search_drives, |next, at| next.finish_first_paint(cx, at));
     }
 }
 
@@ -3685,7 +3727,7 @@ impl From<&Presented> for FramePresentation {
 }
 
 impl Next {
-    fn presented(&mut self, report: FramePresentation, finish_timing: impl FnOnce(&mut Self, Instant)) {
+    fn presented(&mut self, report: FramePresentation, discover: impl FnOnce() -> (drives::DriveInventory, DriveSpace) + Send + 'static, finish_timing: impl FnOnce(&mut Self, Instant)) {
         if !report.ok {
             return;
         }
@@ -3694,7 +3736,7 @@ impl Next {
             self.recover_history_on_startup();
             // The drive picker's list, read once the first frame is up: asking every drive
             // for its label can wake a sleeping disk, and the window need not wait for it.
-            self.request_search_drive_inventory(discover_search_drives);
+            self.request_search_drive_inventory(discover);
         }
         if !self.time {
             return;
@@ -3850,7 +3892,7 @@ fn holds(outer: Rect, inner: Rect) -> bool {
 
 /// What the command line asked for.
 #[derive(Default)]
-struct Args {
+pub(crate) struct Args {
     folders: Vec<PathBuf>,
     time: bool,
     seconds: Option<u64>,
@@ -4197,7 +4239,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
 /// Settings... shows it. Its store is the one that never writes, and its drives and lists are
 /// [`settings_data::Env::demo`]'s (ten drives with `<section>+drives`): nothing of the user's is
 /// read or written.
-fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &mut Gfx, out: &std::path::Path) -> Result<(), String> {
+pub(crate) fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &mut Gfx, out: &std::path::Path) -> Result<(), String> {
     let (id, shown, env) = settings_host::picture_section(section);
     let sec = sprawl_shell::prefs::Sec::by_id(id).ok_or_else(|| format!("no section {section}"))?;
     let at = sprawl_shell::prefs::Sec::ALL.iter().position(|s| *s == sec).unwrap_or(0);
@@ -4258,6 +4300,10 @@ fn main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod places_host;
 
 #[cfg(test)]
 mod tests {
@@ -5041,7 +5087,7 @@ mod tests {
 
     /// The window with a search worker that is a queue the test runs by hand, so `search()` really
     /// dispatches.
-    fn dispatching() -> (Next, std::sync::mpsc::Receiver<SearchJob>) {
+    pub(super) fn dispatching() -> (Next, std::sync::mpsc::Receiver<SearchJob>) {
         let mut n = next();
         let (tx, rx) = std::sync::mpsc::channel();
         n.search_tx = Some(tx);
@@ -5050,7 +5096,7 @@ mod tests {
 
     /// Runs the newest job asked for, as the worker runs it, and gives its answer to the page as
     /// the window does (`Msg::Hits`).
-    fn answer(n: &mut Next, rx: &std::sync::mpsc::Receiver<SearchJob>) -> bool {
+    pub(super) fn answer(n: &mut Next, rx: &std::sync::mpsc::Receiver<SearchJob>) -> bool {
         let job = rx.try_iter().last().expect("a search was asked for");
         let hits = run_job(&job).expect("not cancelled");
         n.page.set_hits(hits, n.gen)
@@ -5061,7 +5107,7 @@ mod tests {
         p.ix.name(id)
     }
 
-    fn fixture_inventory(roots: &[(&str, u32)]) -> drives::DriveInventory {
+    pub(super) fn fixture_inventory(roots: &[(&str, u32)]) -> drives::DriveInventory {
         drives::DriveInventory {
             drives: roots.iter().map(|(root, _)| Drive { root: (*root).into(), label: "Fixture".into(), kind: 3 }).collect(),
             fixed: roots.iter().map(|(root, serial)| ((*root).into(), Some((*serial, "fixture".into())))).collect(),
@@ -5160,6 +5206,96 @@ mod tests {
         assert_eq!(saved.get("searchDrivesOff"), Some(r"D:\,F:\"));
         assert_eq!(saved.bool("oSearchDrives"), Some(false));
         assert!(saved.get("settingsSchema").is_none());
+    }
+
+    #[test]
+    fn late_settings_scope_cannot_release_the_queued_dropdown() {
+        let folder = temp("queued-dropdown");
+        let file = folder.path().join("Sprawl/settings.ini");
+        sprawl_advisor::write_local(&file, b"searchDrivesOn=\r\n", false).unwrap();
+        let (mut n, messages) = scope_window(&file);
+        discover_fixture(&mut n, &messages, &[(r"D:\", 1), (r"E:\", 2)]);
+        let (search, answers) = std::sync::mpsc::channel();
+        n.search_tx = Some(search);
+        let fixture = folder_of("queued-dropdown-scan", &[("live.bin", 10)]);
+        n.page.places.push(Arc::new(scan_place_of(fixture.path())));
+        n.set_box("ext:bin", 7);
+        assert!(answer(&mut n, &answers));
+        let (finish_save, save_gate) = std::sync::mpsc::channel();
+        let (finish_dropdown, dropdown_gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(save_gate));
+        sp.draft.set("searchDrivesOn", r"E:\");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        n.settings_open = Some(sp);
+        n.writer.as_ref().unwrap().tx.send(SettingsJob::Write(Box::new(move || {
+            let _ = dropdown_gate.recv();
+            None
+        }))).ok().unwrap();
+        n.toggle_search_drive(r"D:\".into());
+        finish_save.send(()).unwrap();
+        deliver_settings_message(&mut n, &messages);
+        assert!(n.scope_saving);
+        assert!(answers.try_recv().is_err() && !n.page.live());
+        finish_dropdown.send(()).unwrap();
+        deliver_settings_message(&mut n, &messages);
+        assert!(!n.scope_saving && answer(&mut n, &answers));
+        assert_eq!(n.page.more.on_list(), ["D:", "E:"]);
+    }
+
+    #[test]
+    fn late_snapshot_opt_out_drops_the_saved_search_rows() {
+        let folder = temp("late-snapshot-optout");
+        let file = folder.path().join("Sprawl/settings.ini");
+        sprawl_advisor::write_local(&file, b"snapshots=1\r\n", false).unwrap();
+        let (mut n, messages) = scope_window(&file);
+        let (search, answers) = std::sync::mpsc::channel();
+        n.search_tx = Some(search);
+        let dir = folder_of("late-snapshot-tree", &[("snapshot.bin", 15)]);
+        let history = folder_of("late-snapshot-history", &[]);
+        let tree = sprawl_core::scan_auto(dir.path(), &Progress::new()).unwrap();
+        sprawl_advisor::history::prepare(&tree, std::time::SystemTime::now(), true).save(history.path(), 1 << 20).unwrap();
+        n.saved_fixture = Some(history.path().into());
+        n.set_box("ext:bin", 7);
+        n.open_search_places();
+        deliver_settings_message(&mut n, &messages);
+        collect_place_reads(&mut n);
+        assert!(answer(&mut n, &answers));
+        assert_eq!(n.page.hits.rows.len(), 1);
+        let (resume, wait) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(wait));
+        sp.draft.set("snapshots", "0");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        n.settings_open = Some(sp);
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut n, &messages);
+        assert_eq!(n.page.settings.bool("snapshots"), Some(false));
+        assert!(n.page.live() && n.page.hits.rows.is_empty() && !n.page.more.has_places());
+    }
+
+    #[test]
+    fn legacy_settings_drive_edit_keeps_another_writers_removal() {
+        let folder = temp("legacy-settings-drive-delta");
+        let file = folder.path().join("Sprawl/settings.ini");
+        sprawl_advisor::write_local(&file, b"oSearchDrives=1\r\n", false).unwrap();
+        let (mut a, a_inbox) = scope_window(&file);
+        let (mut b, b_inbox) = scope_window(&file);
+        let fixed = [(r"C:\", 1), (r"D:\", 2), (r"E:\", 3)];
+        discover_fixture(&mut a, &a_inbox, &fixed);
+        discover_fixture(&mut b, &b_inbox, &fixed);
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut settings = settings_over_within(&mut a, &file, Duration::from_millis(30), Some(gate));
+        settings.set_drives(settings_host::fixed(&a.page));
+        assert_eq!(settings.draft.get("searchDrivesOn"), r"C:\,D:\,E:\");
+        settings.draft.set("searchDrivesOn", r"C:\,E:\");
+        assert_eq!(settings.save(), settings_page::Outcome::Redraw);
+        a.settings_open = Some(settings);
+        b.toggle_search_drive(r"E:\".into());
+        deliver_settings_message(&mut b, &b_inbox);
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_eq!(a.page.more.on_list(), ["C:"]);
+        assert_eq!(Settings::load_from(&file).get("searchDrivesOn"), Some(r"C:\"));
+        assert_eq!(Settings::load_from(&file).get("searchDrivesOff"), Some(r"D:\,E:\"));
     }
 
     #[test]
@@ -5979,7 +6115,7 @@ mod tests {
         n.time = false;
 
         let present = |n: &mut Next, ok, on_screen| {
-            n.presented(FramePresentation { ok, on_screen, at: Instant::now() }, |_, _| {
+            n.presented(FramePresentation { ok, on_screen, at: Instant::now() }, || (fixture_inventory(&[]), None), |_, _| {
                 panic!("startup recovery is independent of first-paint timing");
             });
         };
@@ -5998,7 +6134,14 @@ mod tests {
         let history = search_query::history_load_at(&path);
         assert!(history.recent.is_empty(), "startup cleared recents before UI delivery");
         assert_eq!(history.pinned, ["pinned one"]);
-        deliver_settings_message(&mut n, &inbox);
+        for _ in 0..2 {
+            let message = inbox.recv_timeout(Duration::from_secs(5)).unwrap();
+            if let Msg::Drives(list, space) = message {
+                n.accept_search_drive_inventory(list, space, n.page.lay(WINDOW.w, WINDOW.h).scope);
+            } else {
+                assert!(n.search_message(&WINDOW, message, |_, _| {}).is_none());
+            }
+        }
         assert!(n.page.said.is_none());
         assert!(inbox.try_recv().is_err(), "later frames do not enqueue another recovery");
 
@@ -6007,7 +6150,14 @@ mod tests {
         n.history_store = search_ui::HistoryStore::Disk(blocked);
         n.drives_asked = false;
         present(&mut n, true, true);
-        deliver_settings_message(&mut n, &inbox);
+        for _ in 0..2 {
+            let message = inbox.recv_timeout(Duration::from_secs(5)).unwrap();
+            if let Msg::Drives(list, space) = message {
+                n.accept_search_drive_inventory(list, space, n.page.lay(WINDOW.w, WINDOW.h).scope);
+            } else {
+                assert!(n.search_message(&WINDOW, message, |_, _| {}).is_none());
+            }
+        }
         assert!(n.page.said.as_deref().is_some_and(|why| why.contains("recent searches")));
     }
 
