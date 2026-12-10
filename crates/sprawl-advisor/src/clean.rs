@@ -3322,15 +3322,25 @@ pub(crate) mod win {
 
     /// Tests: a reparse point that isn't a link (no name-surrogate bit) on the folder at `p`,
     /// which may hold items (the directory bit, as a cloud folder's tag has). No filter owns the
-    /// tag; [`clear_test_reparse`] takes it off again.
+    /// tag; it is taken off again when the [`TestReparse`] returned is dropped.
     #[cfg(test)]
-    pub(crate) fn set_test_reparse(p: &Path) -> std::io::Result<()> {
-        test_reparse(p, 0x0009_00A4, 4)
+    pub(crate) fn set_test_reparse(p: &Path) -> std::io::Result<TestReparse> {
+        test_reparse(p, 0x0009_00A4, 4)?;
+        Ok(TestReparse(p.to_path_buf()))
     }
 
+    /// Tests: the tag [`set_test_reparse`] put on a folder, taken off when this is dropped, also
+    /// when the test panics first, so the fixture folder is left easy to delete.
     #[cfg(test)]
-    pub(crate) fn clear_test_reparse(p: &Path) -> std::io::Result<()> {
-        test_reparse(p, 0x0009_00AC, 0)
+    #[must_use = "the tag comes off as soon as this is dropped"]
+    pub(crate) struct TestReparse(PathBuf);
+
+    #[cfg(test)]
+    impl Drop for TestReparse {
+        fn drop(&mut self) {
+            // the folder may be gone (a run deleted it): nothing left to take the tag off
+            let _ = test_reparse(&self.0, 0x0009_00AC, 0);
+        }
     }
 
     /// FSCTL_SET_REPARSE_POINT or FSCTL_DELETE_REPARSE_POINT with a REPARSE_GUID_DATA_BUFFER:
@@ -5022,15 +5032,33 @@ mod tests {
         std::fs::create_dir_all(&special).unwrap();
         std::fs::write(special.join("inside.bin"), b"inside").unwrap();
         std::fs::write(cache.join("x.bin"), vec![0u8; 11]).unwrap();
-        win::set_test_reparse(&special).unwrap();
+        let tag = win::set_test_reparse(&special).unwrap();
         let info = win::open_attrs(&special).unwrap().1;
         assert!(info.attrs & REPARSE != 0 && info.tag & NAME_SURROGATE == 0 && info.attrs & crate::dupes::NOT_LOCAL == 0, "a special folder, not a link: {:#x} {:#x}", info.attrs, info.tag);
         let o = run(&cache, &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
-        win::clear_test_reparse(&special).unwrap();
+        drop(tag);
         assert!(special.join("inside.bin").exists() && !cache.join("x.bin").exists(), "{:?}", o.problems);
         assert_eq!((o.freed, o.files, o.kept_new), (11, 1, 0), "{:?}", o.problems);
         assert_eq!(o.problems.len(), 1, "{:?}", o.problems);
         assert!(o.problems[0].contains("special") && o.problems[0].contains("isn't empty"), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Fable on PR 23: the test tag comes off when its guard is dropped, also when the test
+    /// panics while it is on, so the fixture folder isn't left with a tag no filter owns.
+    #[test]
+    fn a_test_reparse_tag_comes_off_when_the_test_panics() {
+        let base = crate::fixtures::dir("sprawl-reparse-guard");
+        let special = base.join("special");
+        std::fs::create_dir(&special).unwrap();
+        let at = special.clone();
+        let r = std::panic::catch_unwind(move || {
+            let _tag = win::set_test_reparse(&at).unwrap();
+            assert_ne!(win::open_attrs(&at).unwrap().1.attrs & REPARSE, 0, "the tag is on");
+            panic!("a test failing while the tag is on");
+        });
+        assert!(r.is_err(), "the test inside panicked");
+        assert_eq!(win::open_attrs(&special).unwrap().1.attrs & REPARSE, 0, "the tag came off");
         let _ = std::fs::remove_dir_all(&base);
     }
 
