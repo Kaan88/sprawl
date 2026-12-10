@@ -36,6 +36,10 @@ mod find;
 mod look;
 mod menus;
 mod page;
+// The Settings page (Part 4, step 1): a model and a page of its own, drawn by `--settings` for
+// now; the window shell takes it in when the branches meet.
+#[allow(dead_code)]
+mod settings_data;
 mod winicon;
 
 use std::path::PathBuf;
