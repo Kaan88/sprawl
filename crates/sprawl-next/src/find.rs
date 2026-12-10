@@ -192,7 +192,7 @@ pub fn search(places: &[Arc<Place>], text: &str, (by, desc): (SortBy, bool), gen
         hits.rows.push((k as u32, lists[k][pos[k]]));
         pos[k] += 1;
         heads[k] = head(k, pos[k]);
-        if hits.rows.len() % 4096 == 0 && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        if hits.rows.len().is_multiple_of(4096) && cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
     }
@@ -219,11 +219,11 @@ mod tests {
         let place = Arc::new(scan(&dir).unwrap());
         assert_eq!(place.items(), 4);
         let cancel = AtomicBool::new(false);
-        let all = search(&[place.clone()], "file:", (SortBy::Size, true), 7, &cancel).unwrap();
+        let all = search(std::slice::from_ref(&place), "file:", (SortBy::Size, true), 7, &cancel).unwrap();
         assert_eq!((all.gen, all.files, all.folders, all.bytes), (7, 3, 0, 5400));
         let names: Vec<String> = all.rows.iter().map(|&(_, id)| place.ix.name(id)).collect();
         assert_eq!(names, ["big.bin", "report.txt", "notes.md"]);
-        let some = search(&[place.clone()], "ext:txt", (SortBy::Size, true), 8, &cancel).unwrap();
+        let some = search(std::slice::from_ref(&place), "ext:txt", (SortBy::Size, true), 8, &cancel).unwrap();
         assert_eq!((some.files, some.rows.len()), (1, 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -233,9 +233,9 @@ mod tests {
         let dir = fixture("two");
         let place = Arc::new(scan(&dir).unwrap());
         let cancel = AtomicBool::new(false);
-        let none = search(&[place.clone()], "  ", (SortBy::Size, true), 1, &cancel).unwrap();
+        let none = search(std::slice::from_ref(&place), "  ", (SortBy::Size, true), 1, &cancel).unwrap();
         assert!(none.rows.is_empty() && none.error.is_none());
-        let bad = search(&[place.clone()], "dm:2026-13", (SortBy::Size, true), 2, &cancel).unwrap();
+        let bad = search(std::slice::from_ref(&place), "dm:2026-13", (SortBy::Size, true), 2, &cancel).unwrap();
         assert!(bad.rows.is_empty() && bad.error.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
