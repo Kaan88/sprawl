@@ -1841,6 +1841,14 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                     o.problem(k, format!("left as it is: it holds a cloud or offline folder ({}), so its age can't be told", p.display()));
                     false
                 }
+                Age::Special(p) if p == *k => {
+                    o.problem(k, SPECIAL_FOLDER);
+                    false
+                }
+                Age::Special(p) => {
+                    o.problem(k, format!("left as it is: it holds a special folder that isn't a link ({}), so its age can't be told", p.display()));
+                    false
+                }
             })
             .collect(),
         None => kids,
@@ -2551,14 +2559,18 @@ enum Age {
     Odd(PathBuf),
     /// ...or couldn't be read, and why...
     Unread(PathBuf, String),
-    /// ...or is a cloud or offline folder, which isn't listed (listing it can download it).
+    /// ...or is a cloud or offline folder, which isn't listed (listing it can download it)...
     Cloud(PathBuf),
+    /// ...or is a folder with a reparse point that isn't a link, which isn't listed either (a
+    /// cloud folder's tag can come without any cloud or offline bit).
+    Special(PathBuf),
 }
 
 /// Created or changed after `cut`: itself, or anything below it (links not followed). A folder
 /// that can't be read, or only in part, a cloud or offline folder (not listed: listing it can
-/// download it), or a name Windows would mistake, can't be told old (so it stays, and so does
-/// all of the item it is in). The first of these met decides.
+/// download it), a folder with a reparse point that isn't a link (not listed: it may be a cloud
+/// folder), or a name Windows would mistake, can't be told old (so it stays, and so does all of
+/// the item it is in). The first of these met decides.
 fn age(p: &Path, cut: SystemTime) -> Age {
     let mut stack = vec![p.to_path_buf()];
     while let Some(p) = stack.pop() {
@@ -2575,7 +2587,11 @@ fn age(p: &Path, cut: SystemTime) -> Age {
         if m.is_dir() && attrs(&m) & crate::dupes::NOT_LOCAL != 0 {
             return Age::Cloud(p);
         }
-        if m.is_dir() && attrs(&m) & REPARSE == 0 {
+        // std's is_dir leaves out a link (a reparse point with the name-surrogate bit)
+        if m.is_dir() && attrs(&m) & REPARSE != 0 {
+            return Age::Special(p);
+        }
+        if m.is_dir() {
             match list(&p) {
                 Ok((kids, 0)) => stack.extend(kids),
                 Ok((_, n)) => return Age::Unread(p, format!("{n} of its entries couldn't be read")),
@@ -4929,6 +4945,54 @@ mod tests {
         assert_eq!(o.problems.len(), 2, "{:?}", o.problems);
         assert!(o.problems.iter().any(|p| p.contains(r"cache\old:") && p.contains("it holds a cloud or offline folder") && p.contains("so its age can't be told")), "{:?}", o.problems);
         assert!(o.problems.iter().any(|p| p.contains("cloud2:") && p.contains("left alone: a cloud or offline folder")), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// PR 27: Clear's first pick doesn't list a folder with a reparse point that isn't a link
+    /// (a cloud folder's tag can come without any cloud or offline bit), so, as with a cloud
+    /// folder, it can't tell the age of the item it is in: that root child stays whole, old
+    /// neighbours included, said as a problem; one that is itself a root child stays with its
+    /// reason. A link is not such a folder: the root child holding one is still cleared, the
+    /// link removed as itself. Preview agrees. All of it is old by every time.
+    #[test]
+    fn clear_keeps_whole_what_holds_a_special_folder_it_doesnt_list() {
+        let base = race_fixture("sprawl-clear-age-special");
+        let cache = base.join("cache");
+        let old = cache.join("old");
+        let (inner, top) = (old.join("special"), cache.join("special2"));
+        let mut tags = Vec::new();
+        for c in [&inner, &top] {
+            std::fs::create_dir(c).unwrap();
+            std::fs::write(c.join("in.bin"), b"old").unwrap();
+            aged(&c.join("in.bin"), 40);
+            tags.push(win::set_test_reparse(c).unwrap());
+            let info = win::open_attrs(c).unwrap().1;
+            assert!(info.attrs & REPARSE != 0 && info.tag & NAME_SURROGATE == 0 && info.attrs & crate::dupes::NOT_LOCAL == 0, "{:#x} {:#x}", info.attrs, info.tag);
+            aged(c, 40);
+        }
+        aged(&old, 40);
+        // a root child holding an old file and a junction
+        let (linked, target) = (cache.join("linked"), base.join("target"));
+        std::fs::create_dir(&linked).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(linked.join("l.bin"), vec![0u8; 4]).unwrap();
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(linked.join("j")).arg(&target).output();
+        assert!(made.as_ref().is_ok_and(|o| o.status.success()), "this test needs mklink /J to work: {made:?}");
+        for p in [linked.join("l.bin"), linked.join("j"), linked.clone()] {
+            aged(&p, 40);
+        }
+        let action = Action::Clear { days: 7 };
+        let p = preview(&cache, &action, &Spare::default(), 0).unwrap();
+        let o = run_with(&cache, &action, &Spare::default(), None, &AtomicBool::new(false), &mut |_| {});
+        assert!(inner.join("in.bin").exists() && top.join("in.bin").exists(), "{:?}", o.problems);
+        assert!(old.join("a.bin").exists() && old.join("b.bin").exists() && old.join("deep").join("c.bin").exists(), "what is old beside it stays: {:?}", o.problems);
+        assert!(!linked.exists() && target.exists(), "the folder holding a link is cleared: {:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (9, 2, 0, 0), "only top.bin and l.bin go: {:?}", o.problems);
+        assert_eq!((p.bytes, p.files), (o.freed, o.files), "Preview agrees");
+        assert_eq!(o.problems.len(), 2, "{:?}", o.problems);
+        assert!(o.problems.contains(&format!("{}: left as it is: it holds a special folder that isn't a link ({}), so its age can't be told", old.display(), inner.display())), "{:?}", o.problems);
+        assert!(o.problems.contains(&format!("{}: {SPECIAL_FOLDER}", top.display())), "{:?}", o.problems);
+        drop(tags);
         let _ = std::fs::remove_dir_all(&base);
     }
 
