@@ -5340,6 +5340,52 @@ mod tests {
     }
 
     #[test]
+    fn a_reopened_theme_draft_follows_a_late_save_until_the_user_edits_that_theme() {
+        for edited in [false, true] {
+            let (mut n, _dir, file, inbox) = writing_window("theme-reopened", None);
+            let (resume, gate) = std::sync::mpsc::channel();
+            let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+            sp.draft.set(settings_data::MODE_KEY, "1");
+            assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+            assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+            let out = sp.cancel();
+            n.settings_open = Some(sp);
+            n.route_settings_outcome(&WINDOW, out, |n, out| {
+                assert_eq!(out, settings_page::Outcome::Closed);
+                n.settings_open = None;
+            });
+
+            let show_mode = |n: &mut Next, mode| {
+                n.mode = mode;
+                n.page.set_theme(mode == 2, false);
+            };
+            let mut reopened = settings_over(&mut n, &file);
+            assert_eq!(reopened.draft.index(settings_data::MODE_KEY), 0);
+            assert!(!reopened.draft.dirty());
+            if edited {
+                reopened.draft.set(settings_data::MODE_KEY, "2");
+                n.route_settings_outcome(&WINDOW, settings_page::Outcome::Mode(2), |n, out| {
+                    assert_eq!(out, settings_page::Outcome::Mode(2));
+                    show_mode(n, 2);
+                });
+            }
+            n.settings_open = Some(reopened);
+
+            resume.send(()).unwrap();
+            let done = inbox.recv_timeout(Duration::from_secs(5)).expect("late Save finished");
+            assert!(n.search_message(&WINDOW, done, show_mode).is_none());
+            assert_eq!(Settings::load_from(&file).get(settings_data::MODE_KEY), Some("1"));
+            let expected_mode = if edited { 2 } else { 1 };
+            assert_eq!((n.mode, n.page.dark), (expected_mode, edited), "visible mode of the reopened page");
+            let draft = &mut n.settings_open.as_mut().unwrap().draft;
+            assert_eq!(draft.index(settings_data::MODE_KEY), expected_mode);
+            assert_eq!(draft.dirty(), edited);
+            draft.set(settings_data::MODE_KEY, "1");
+            assert!(!draft.dirty(), "Light is the reopened draft's baseline");
+        }
+    }
+
+    #[test]
     fn a_late_theme_save_updates_the_baseline_but_keeps_the_new_preview() {
         let (mut n, _dir, file, inbox) = writing_window("late-theme-preview", None);
         let (resume, gate) = std::sync::mpsc::channel();

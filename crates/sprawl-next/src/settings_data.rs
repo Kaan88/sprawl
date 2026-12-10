@@ -466,10 +466,29 @@ impl Draft {
         }
     }
 
+    /// A late Save from the previous draft changes the reopened draft's theme baseline.
+    /// Keep a theme the user picked in the reopened draft.
+    fn follow_saved_theme(&mut self, written: &Settings) {
+        let edited = self.values.get(MODE_KEY) != self.orig.get(MODE_KEY) || self.outstanding.contains_key(MODE_KEY);
+        match written.get(MODE_KEY) {
+            Some(mode) => self.settings.remember(MODE_KEY, mode),
+            None => self.settings.forget(MODE_KEY),
+        }
+        let value = saved_mode(written).to_string();
+        if !edited {
+            self.values.insert(MODE_KEY, value.clone());
+        }
+        self.orig.insert(MODE_KEY, value);
+    }
+
     /// Apply a late completion to its own draft. Keep edits made after submission and
     /// skip keys already confirmed by a newer Save. Returns whether this is the latest attempt.
-    pub fn late_saved(&mut self, attempt: SaveAttempt, written: &Settings) -> Option<bool> {
+    pub fn late_saved(&mut self, attempt: SaveAttempt, written: &Settings, follow_theme: bool) -> Option<bool> {
         if !Arc::ptr_eq(&self.identity, &attempt.draft) {
+            if follow_theme {
+                self.follow_saved_theme(written);
+                return Some(false);
+            }
             return None;
         }
         self.save_finished(&attempt);

@@ -286,12 +286,13 @@ impl Next {
         let keys: Vec<_> = attempt.keys().filter(|&key| {
             self.settings_applied.get(key).is_none_or(|&applied| applied < sequence)
         }).collect();
+        let theme = keys.contains(&settings_data::MODE_KEY);
         if let Some(sp) = self.settings_open.as_mut() {
-            sp.late_saved(attempt, written);
+            sp.late_saved(attempt, written, theme);
         }
         self.settings_applied.extend(keys.iter().map(|&key| (key, sequence)));
         let saved = self.apply_saved_settings(view, written, &keys);
-        saved.filter(|_| keys.contains(&settings_data::MODE_KEY)).map(|mode| {
+        saved.filter(|_| theme).map(|mode| {
             self.settings_open.as_ref().map_or(mode, |sp| sp.draft.index(settings_data::MODE_KEY))
         })
     }
