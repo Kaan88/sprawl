@@ -1932,12 +1932,7 @@ impl Next {
     fn open_paths(&self, paths: Vec<PathBuf>) {
         let Some(proxy) = self.proxy.clone() else { return };
         std::thread::spawn(move || {
-            // each is opened; the footer says the last one's line
-            let mut said = None;
-            for p in &paths {
-                said = Some(open_path(p));
-            }
-            if let Some(said) = said {
+            if let Some(said) = open_each(&paths, open_path) {
                 proxy.send(Msg::Said(said));
             }
         });
@@ -1955,12 +1950,21 @@ impl Next {
     }
 }
 
+fn open_each(paths: &[PathBuf], mut open: impl FnMut(&Path) -> Result<String, String>) -> Option<Result<String, String>> {
+    paths.iter().map(|path| open(path))
+        .reduce(|previous, next| if previous.is_err() { previous } else { next })
+}
+
 /// Opens `path` with Explorer; what the footer says about it.
 fn open_path(path: &Path) -> Result<String, String> {
+    open_path_with(path, |p| std::process::Command::new(explorer()).arg(p).spawn().map(|_| ()))
+}
+
+fn open_path_with(path: &Path, launch: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<String, String> {
     let Ok(m) = std::fs::metadata(path) else {
         return Err(format!("{} isn't there any more. Scan again to update the results.", path.display()));
     };
-    let _ = std::process::Command::new(explorer()).arg(path).spawn();
+    launch(path).map_err(|err| format!("Couldn't open {}: {err}", path.display()))?;
     Ok(format!("{} {}", if m.is_dir() { "Opened" } else { "Opening" }, path.display()))
 }
 
@@ -3940,6 +3944,39 @@ mod tests {
             pg.handle(&Event::Release { x, y, button: Button::Left });
             assert!(pg.ticked_keys().is_empty(), "stale tick, resize={resize}");
         }
+    }
+
+    #[test]
+    fn an_open_batch_preserves_failures_and_still_tries_every_path() {
+        let paths = [PathBuf::from("one"), PathBuf::from("two"), PathBuf::from("three")];
+        for failed in [Some(0), Some(1), Some(2), None] {
+            let mut called = Vec::new();
+            let result = open_each(&paths, |path| {
+                called.push(path.to_path_buf());
+                if failed == Some(called.len() - 1) { Err("open failed".into()) } else { Ok(path.display().to_string()) }
+            });
+            assert_eq!(called, paths);
+            assert_eq!(result, Some(failed.map_or(Ok("three".into()), |_| Err("open failed".into()))));
+        }
+        assert!(open_each(&[], |_| panic!("nothing to open")).is_none());
+    }
+
+    #[test]
+    fn an_explorer_spawn_error_reaches_the_mandatory_cleaners_slot() {
+        let dir = two_folders();
+        let path = dir.path().join("keep");
+        let pg = Rc::new(RefCell::new(cleaners_page::tests::page()));
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(RoutedCleaners(pg.clone()));
+        n.page.tab = page::CLEANERS_TAB;
+        pg.borrow_mut().act(&cleaners_page::Hit::Why("An older Cleaners note.".into()));
+        let result = open_path_with(&path, |attempt| {
+            assert_eq!(attempt, path);
+            Err(std::io::Error::other("fixture Explorer failure"))
+        });
+        n.worker_note(result);
+        assert!(pg.borrow().bar_pieces().first().is_some_and(|p|
+            p.keep && p.text.contains("fixture Explorer failure")));
     }
 
     #[test]

@@ -927,7 +927,7 @@ impl CleanersPage {
         if !self.memory_loaded {
             return;
         }
-        if let Some((now, definitions)) = rows::ticks_to_remember(r, &self.rows, self.cleanup.ticked(), &self.memory) {
+        if let Some((now, definitions)) = rows::ticks_to_remember_in(r, &self.rows, self.cleanup.ticked(), &self.memory, |i| self.tickable(i)) {
             self.memory.cleaner_ticks = now;
             self.memory.cleaner_tick_definitions = definitions;
             self.save_memory();
@@ -977,6 +977,7 @@ impl CleanersPage {
 
     fn finish_save(&mut self, got: Result<(), String>) {
         let Some((mine, _)) = self.saves.going.take() else { return };
+        let previous_error = self.saves.error.take();
         match got {
             Ok(()) => {
                 self.memory_base = Some(mine);
@@ -984,7 +985,11 @@ impl CleanersPage {
             }
             Err(e) => self.saves.error = Some(e),
         }
-        self.invalidate_hits();
+        let summary_changed = previous_error.is_some() != self.saves.error.is_some();
+        let details_changed = self.sel == Some(Sel::Status) && previous_error != self.saves.error;
+        if summary_changed || details_changed {
+            self.invalidate_hits();
+        }
         if std::mem::take(&mut self.saves.again) {
             self.save_memory();
         }
@@ -1249,8 +1254,18 @@ impl CleanersPage {
     }
 
     fn install_procs(&mut self, look: ProcessLook) {
-        if self.procs.as_ref().is_none_or(|(at, _)| look.0 >= *at) {
-            self.procs = Some(look);
+        if self.procs.as_ref().is_some_and(|(at, _)| look.0 < *at) {
+            return;
+        }
+        let previous = self.procs.as_ref().and_then(|(_, processes)| processes.as_ref());
+        let current = look.1.as_ref();
+        let rows_changed = previous != current && self.report().is_some_and(|report| {
+            report.findings.iter().chain(&report.privacy).any(|f| {
+                rows::app_open(report, f, previous) != rows::app_open(report, f, current)
+            })
+        });
+        self.procs = Some(look);
+        if rows_changed {
             self.invalidate_hits();
         }
     }
@@ -1598,9 +1613,9 @@ impl CleanersPage {
             return false;
         }
         let Some(r) = self.report() else { return false };
-        let out = self.roots.as_ref().map(|r| r.1.clone()).unwrap_or_default();
+        let out = self.roots.as_ref().map(|r| r.1.as_slice()).unwrap_or_default();
         let Some(d) = c.def.map(|k| &r.catalogue[k]) else { return false };
-        d.parts.iter().find(|x| x.rule == p.key).is_some_and(|x| !x.paths.is_empty() && x.paths.iter().all(|path| sprawl_advisor::cleaners::left_out(path, &out)))
+        d.parts.iter().find(|x| x.rule == p.key).is_some_and(|x| !x.paths.is_empty() && x.paths.iter().all(|path| sprawl_advisor::cleaners::left_out(path, out)))
     }
 
     /// Whether the user turned community cleaner `c` on (for its definition as it is now).
@@ -2005,10 +2020,9 @@ impl CleanersPage {
         let r = &o.report;
         self.note_required = false;
         let allowed: Vec<_> = r.findings.iter().zip(&r.counted).zip(&o.eligibility)
-            .map(|((f, &counted), e)| counted && !e.quiet && rows::goal_may_pick(f)).collect();
+            .map(|((f, &counted), e)| counted && e.bulk(f) && rows::goal_may_pick(f)).collect();
         let plan = sprawl_advisor::plan::plan_in(&r.findings, &allowed, need, |i| o.eligibility[i].other_account);
-        let ticked = plan.picked.into_iter().filter(|&i| o.eligibility[i].bulk(&r.findings[i]))
-            .map(|i| key(&r.findings[i].path)).collect();
+        let ticked = plan.picked.into_iter().map(|i| key(&r.findings[i].path)).collect();
         self.cleanup.select_enough(ticked);
         let size = crate::listing::size;
         let picked = self.ticked_findings(r);
@@ -2334,22 +2348,8 @@ impl Fixture {
     }
 
     fn expand(&self, pattern: &str) -> String {
-        let joined = |part| self.dir.path.join(part);
         let expanded = sprawl_advisor::rules::expand_with(pattern, |key| {
-            let p = match key.to_ascii_lowercase().as_str() {
-                "systemdrive" => self.dir.path.clone(),
-                "systemroot" | "windir" => joined("Windows"),
-                "userprofile" => self.home.clone(),
-                "localappdata" => self.places.local.clone(),
-                "appdata" => self.places.roaming.clone(),
-                "temp" | "tmp" => self.places.local.join("Temp"),
-                "programdata" => joined("ProgramData"),
-                "programfiles" | "programw6432" => joined("Program Files"),
-                "programfiles(x86)" => joined("Program Files (x86)"),
-                "public" => joined(r"Users\Public"),
-                _ => return None,
-            };
-            Some(p.to_string_lossy().into_owned())
+            sprawl_advisor::rules::fixture_location(&self.dir.path, &self.home, &self.places, key)
         });
         match expanded.strip_prefix("?:") {
             Some(tail) => format!("{}{tail}", self.dir.path.display()),
@@ -2369,7 +2369,7 @@ impl Fixture {
                 *p = self.expand(p);
             }
         }
-        FixtureAnalysis { home: self.home.clone(), places: self.places.clone(), packs: vec![pack], owner_tools: false }
+        FixtureAnalysis { drive: self.dir.path.clone(), home: self.home.clone(), places: self.places.clone(), packs: vec![pack], owner_tools: false }
     }
 
     fn roots(&self, privacy: bool) -> Vec<PathBuf> {

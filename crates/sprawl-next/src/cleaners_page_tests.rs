@@ -280,17 +280,22 @@ fn fixture_ticks_ignore_both_ambient_profile_values() {
         let mut firefox = findings().remove(0);
         let account = PathBuf::from(r"X:\Users\FixtureAccount");
         firefox.path = account.join(FF_CACHE);
+        firefox.remedy = Remedy::Command;
+        firefox.set_action(Action::Tool { command: "sprawl-fixture-owner.exe /cache".into() }, false);
         let key = key(&firefox.path);
         let report = report_of(OWN_GEN + 1, vec![firefox], Vec::new());
         let mut pg = CleanersPage::new();
         let mut own = own_of(report);
-        let fixture = FixtureAnalysis { home: account, places: places(), packs: Vec::new(), owner_tools: false };
+        let fixture = FixtureAnalysis { drive: PathBuf::from(r"X:\"), home: account, places: places(), packs: Vec::new(), owner_tools: true };
         own.eligibility = TickEligibility::for_report(&own.report, Some(&fixture));
         pg.take(own);
         assert_eq!(pg.safe().0, HashSet::from([key.clone()]));
         pg.act(&Hit::AppTick("app.firefox".into()));
         assert_eq!(pg.ticked_keys(), BTreeSet::from([key]));
         assert_eq!(pg.ticked_sum().0, 1);
+        assert_eq!(pg.memory.cleaner_ticks, ["web.firefox-cache"]);
+        let fingerprint = sprawl_advisor::cleaners::selection_fingerprint(&pg.report().unwrap().catalogue, "web.firefox-cache").unwrap();
+        assert_eq!(pg.memory.cleaner_tick_definitions.get("web.firefox-cache"), Some(&fingerprint));
         return;
     }
     for profile in [r"X:\Users\FixtureAccount", r"X:\Users\UnrelatedAccount"] {
@@ -443,6 +448,20 @@ fn writing_page() -> CleanersPage {
     pg.inline = true;
     pg.take(own(OWN_GEN + 1));
     pg
+}
+
+#[test]
+fn a_goal_chooses_the_smaller_eligible_cache_over_a_held_tool() {
+    let mut held = finding("app.chrome/cache", CHROME, 2 << 30, Risk::Green);
+    held.remedy = Remedy::Command;
+    held.set_action(Action::Tool { command: "sprawl-fixture-owner.exe /cache".into() }, false);
+    let eligible = finding("app.discord/cache", DISCORD, 1 << 30, Risk::Green);
+    let mut pg = CleanersPage::new();
+    pg.take(own_of(report_of(OWN_GEN + 1, vec![held, eligible], Vec::new())));
+    pg.goal.field_mut().set_text("1");
+    assert!(pg.act(&Hit::GoalTick));
+    assert_eq!(pg.ticked_keys(), keys(&[DISCORD]));
+    assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Ticked ")));
 }
 
 #[test]
@@ -1172,6 +1191,48 @@ fn every_unavailable_control_says_why() {
 }
 
 #[test]
+fn a_process_refresh_keeps_a_press_when_its_row_is_unchanged() {
+    for (names, expect_tick) in [(&[][..], true), (&["sprawl-fixture-unrelated.exe"][..], true), (&["chrome.exe"][..], false)] {
+        let next = names.iter().map(|name| name.to_string()).collect::<HashSet<_>>();
+        let mut pg = page().wired(None, None, Some(Arc::new(move || Some(next.clone()))));
+        pg.procs = Some((Instant::now() - PROCS_FRESH, Some(HashSet::new())));
+        pg.act(&Hit::App("app.chrome".into()));
+        let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+        let tick = hit_rect(&geo, &Hit::PartTick("app.chrome/cache".into())).unwrap();
+        press(&mut pg, tick);
+        pg.refresh_procs(Instant::now());
+        assert!(pg.poll_procs());
+        release(&mut pg, tick);
+        assert_eq!(pg.ticked_keys().contains(&key(&home().join(CHROME))), expect_tick, "{names:?}");
+    }
+}
+
+#[test]
+fn a_save_result_keeps_a_press_when_its_visible_status_is_unchanged() {
+    for (before, after, show_details, expect_tick) in [
+        (None, None, false, true),
+        (Some("old"), Some("old"), true, true),
+        (Some("old"), Some("new"), false, true),
+        (Some("old"), Some("new"), true, false),
+        (None, Some("new"), false, false),
+        (Some("old"), None, false, false),
+    ] {
+        let mut pg = saving_page(Arc::new(move |_, _| after.map_or(Ok(()), |reason| Err(reason.to_string()))));
+        pg.saves.error = before.map(str::to_owned);
+        if show_details {
+            pg.act(&Hit::StatusDetails);
+        }
+        pg.save_memory();
+        let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+        let tick = hit_rect(&geo, &Hit::AppTick("app.chrome".into())).unwrap();
+        press(&mut pg, tick);
+        assert!(pg.poll_saves());
+        release(&mut pg, tick);
+        assert_eq!(pg.ticked_keys().contains(&key(&home().join(CHROME))), expect_tick, "{before:?}, {after:?}, {show_details}");
+    }
+}
+
+#[test]
 fn the_programs_running_are_looked_at_again_as_the_look_ages() {
     let looks = Arc::new(Mutex::new(0));
     let l = looks.clone();
@@ -1245,7 +1306,7 @@ fn full_paint_uses_the_fixture_owner_tool_eligibility() {
     let chosen = key(&f.path);
     let report = report_of(OWN_GEN + 1, vec![f], Vec::new());
     let mut own = own_of(report);
-    let mut fixture = FixtureAnalysis { home: home(), places: places(), packs: Vec::new(), owner_tools: true };
+    let mut fixture = FixtureAnalysis { drive: PathBuf::from(r"X:\"), home: home(), places: places(), packs: Vec::new(), owner_tools: true };
     let mut pg = CleanersPage::new();
     own.eligibility = TickEligibility::for_report(&own.report, Some(&fixture));
     pg.take(own);

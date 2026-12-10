@@ -706,7 +706,7 @@ pub(crate) mod tests {
         let tree = sprawl_core::scan(&base, |_| {}).unwrap();
         edit::REFUSE_ROW_READS.set(true);
         let report = std::panic::catch_unwind(|| crate::advise_cleaners_fixture(
-            &tree, &[], &crate::facts::Facts::default(), &base, &places, true,
+            &tree, &[], &crate::facts::Facts::default(), &base, &base, &places, true,
         ));
         edit::REFUSE_ROW_READS.set(false);
         let unchanged = std::fs::read(&editable).unwrap() == before;

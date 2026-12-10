@@ -521,7 +521,14 @@ pub fn quick_roots(catalogue: &[CleanerDef]) -> (Vec<std::path::PathBuf>, Vec<st
 
 /// Whether `path` (a part's path, as written) is in a folder `quick_roots` left out.
 pub fn left_out(path: &str, out: &[std::path::PathBuf]) -> bool {
-    let p = crate::rules::expand(path).to_lowercase();
+    left_out_with(path, out, crate::rules::expand)
+}
+
+fn left_out_with(path: &str, out: &[std::path::PathBuf], resolve: impl FnOnce(&str) -> String) -> bool {
+    if out.is_empty() {
+        return false;
+    }
+    let p = resolve(path).to_lowercase();
     out.iter().any(|o| {
         let o = o.to_string_lossy().trim_end_matches('\\').to_lowercase();
         p == o || p.starts_with(&format!("{o}\\"))
@@ -687,6 +694,11 @@ mod tests {
         // the small Windows places stay in it
         assert!(!left_out(r"%SystemRoot%\Temp", &out) && !left_out(r"%SystemRoot%\Minidump", &out));
         assert!(!left_out(r"%SystemRoot%\WinSxSFake", &out));
+    }
+
+    #[test]
+    fn no_omitted_roots_need_no_path_expansion() {
+        assert!(!left_out_with(r"%SystemRoot%\Cache", &[], |_| panic!("expanded a path with no omitted roots")));
     }
 
     #[test]

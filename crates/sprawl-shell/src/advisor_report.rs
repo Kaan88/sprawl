@@ -119,6 +119,7 @@ impl LiveSources for Sealed {
 }
 
 pub struct FixtureAnalysis {
+    pub drive: PathBuf,
     pub home: PathBuf,
     pub places: sprawl_advisor::privacy::Places,
     pub packs: Vec<RulePack>,
@@ -183,7 +184,7 @@ fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, mea
     // privacy parts only with the setting on; off, nothing about them is read
     let active_packs = sprawl_advisor::community::for_analysis(&packs, &memory.community_on);
     let adv = match fixture {
-        Some(f) => sprawl_advisor::advise_cleaners_fixture(tree, &active_packs, &facts, &f.home, &f.places, privacy_on),
+        Some(f) => sprawl_advisor::advise_cleaners_fixture(tree, &active_packs, &facts, &f.drive, &f.home, &f.places, privacy_on),
         None => live.advise(tree, &active_packs, &facts, privacy_on, stop),
     };
     let (findings, held) = (adv.findings, adv.held);
@@ -317,6 +318,36 @@ mod tests {
     }
 
     #[test]
+    fn fixture_system_folders_hold_generic_cache_rules() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sealed-system").unwrap();
+        let drive = dir.path();
+        let home = drive.join(r"Users\Ada");
+        let protected = [drive.join(r"Windows\Cache"), drive.join(r"Program Files\Cache"),
+            drive.join(r"ProgramData\Microsoft\Cache"), drive.join(r"System Volume Information\Cache")];
+        let ordinary = drive.join(r"Sample\Cache");
+        for cache in protected.iter().chain(std::iter::once(&ordinary)) {
+            std::fs::create_dir_all(cache).unwrap();
+            std::fs::File::create(cache.join("data")).unwrap().set_len(1 << 20).unwrap();
+        }
+        let paths = protected.iter().chain(std::iter::once(&ordinary))
+            .map(|path| format!("'{}'", path.display())).collect::<Vec<_>>().join(", ");
+        let pack = RulePack::parse(&format!("[pack]\nname = 'fixture'\n[[cleaner]]\nid = 'fixture.system'\nname = 'Sample'\n[[cleaner.part]]\nid = 'cache'\ntitle = 'Cache'\nrisk = 'green'\npaths = [{paths}]\nwhy = 'fixture'\n")).unwrap();
+        let tree = Arc::new(sprawl_core::scan(drive, |_| {}).unwrap());
+        let fixture = FixtureAnalysis {
+            drive: dir.path().to_path_buf(),
+            packs: vec![pack],
+            owner_tools: false,
+            places: sprawl_advisor::privacy::Places { local: home.join("Local"), roaming: home.join("Roaming") },
+            home,
+        };
+        let (report, _) = analyse_in(&tree, 1, &Memory::fresh(), false, 0, Some(&fixture), || false, &NoLiveSources);
+        assert!(report.findings.iter().any(|f| f.path == ordinary));
+        for path in protected {
+            assert!(report.held.iter().any(|(f, _)| f.path == path), "generic cache under {} should be held", path.display());
+        }
+    }
+
+    #[test]
     fn fixture_analysis_uses_supplied_packs_and_presence_without_any_live_source() {
         let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sealed-report").unwrap();
         let home = dir.path().to_path_buf();
@@ -334,6 +365,7 @@ mod tests {
         let pack = RulePack::parse(&format!("[pack]\nname = 'fixture'\n[[cleaner]]\nid = 'fixture.present'\nname = 'Sample'\npresent = ['{}']\n[[cleaner.part]]\nid = 'cache'\ntitle = 'Cache'\nrisk = 'green'\npaths = ['{}\\Cache', '{}']\nwhy = 'fixture'\n", present.display(), present.display(), protected_cache.display())).unwrap();
         let tree = Arc::new(sprawl_core::scan(&home, |_| {}).unwrap());
         let fixture = FixtureAnalysis {
+            drive: dir.path().to_path_buf(),
             packs: vec![pack],
             owner_tools: false,
             places: sprawl_advisor::privacy::Places { local, roaming: home.join("Roaming") },
