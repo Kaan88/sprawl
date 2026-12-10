@@ -3106,6 +3106,30 @@ mod tests {
         assert_eq!(listing::units(), 2, "KB on screen");
     }
 
+    /// The window asked to close with a change not saved, and Ctrl+S pressed at its prompt: the
+    /// change goes through the window's writer, after a menu's write still waiting there, and
+    /// the window then closes (the page says Quit).
+    #[test]
+    fn ctrl_s_at_the_close_prompt_saves_through_the_writer_and_closes() {
+        let dir = temp("close-save");
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"keepMe=1\r\n", false).unwrap();
+        let mut n = next();
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        n.page.set_switch("oHeader", false);
+        n.write_setting("oHeader", "0".into());
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("decimal", "1");
+        assert_eq!(sp.ask_close(), settings_page::Outcome::Redraw);
+        assert!(sp.closing());
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        assert_eq!(sp.key(&KeyName::Char('s'), ctrl, None), settings_page::Outcome::Quit);
+        assert!(!sp.closing() && !sp.draft.dirty());
+        let disk = Settings::load_from(&file);
+        assert_eq!((disk.get("decimal"), disk.get("oHeader"), disk.get("keepMe")), (Some("1"), Some("0"), Some("1")));
+    }
+
     /// A save the writer could not make comes back to the page as why, and the draft is kept.
     #[test]
     fn a_settings_save_the_writer_could_not_make_keeps_the_draft() {
@@ -3126,8 +3150,9 @@ mod tests {
         assert!(n.draft_writer().is_none());
     }
 
-    /// The results table's columns changed (a column hidden from its menu) and kept through
-    /// `save_table`; a Settings Save of an unrelated setting then leaves the table as it is.
+    /// The results table's columns changed (a column resized, one hidden from its menu) and kept
+    /// through `save_table`; a Settings Save of an unrelated setting then leaves the table as
+    /// it is.
     #[test]
     fn a_table_change_then_an_unrelated_settings_save_keeps_the_table_as_it_is() {
         let dir = temp("table-save");
@@ -3140,7 +3165,11 @@ mod tests {
         let mut n = Next::new(Page::new(true, false, &start, false), None, Vec::new(), true, None, Marks::default());
         n.saves = true;
         n.writer = Some(writer_over(&file, None));
-        // the Modified column hidden, as its menu does, and the layout kept
+        // the Folder column resized, as a drag of its edge ends, and the Modified column hidden
+        // from the columns' menu: each kept, as the window keeps them
+        let folder = n.page.table.columns().iter().position(|c| c.title == "Folder").unwrap();
+        n.page.table.set_width(folder, 300.0);
+        n.save_table();
         let k = n.page.table.columns().iter().position(|c| c.title == "Modified").unwrap();
         n.page.table.set_shown(k, false);
         n.save_table();

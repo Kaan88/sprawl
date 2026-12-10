@@ -1116,7 +1116,8 @@ impl SettingsPage {
             return Outcome::Redraw;
         }
         if is_save_key(key, mods) {
-            return self.save();
+            // while the window is closing, Save is the prompt's own: save, then close
+            return if self.closing { self.hit_done(Hit::CloseSave) } else { self.save() };
         }
         if self.focus == Focus::Find {
             return self.find_key(key);
@@ -1873,6 +1874,29 @@ mod tests {
         let save = r.page.button_rect("close-save");
         assert_eq!(r.click(save), Outcome::Redraw);
         assert!(!r.page.closing() && r.page.note().is_some_and(|(_, bad)| bad));
+    }
+
+    /// Ctrl+S while the window asks about the changes not saved is the prompt's Save and close:
+    /// the changes are written and the window closes; with a value that cannot be saved the
+    /// prompt goes, the window stays, and the bar says why (not that Sprawl is closing).
+    #[test]
+    fn ctrl_s_during_the_close_prompt_saves_and_closes() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::General);
+        r.toggle("decimal");
+        assert_eq!(r.page.ask_close(), Outcome::Redraw);
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        assert_eq!(r.page.key(&KeyName::Char('s'), ctrl, None), Outcome::Quit);
+        assert!(!r.page.closing());
+        assert!(std::fs::read_to_string(r.file()).unwrap().contains("decimal=1"));
+        // a value that cannot be saved: the window stays, and the bar has why
+        r.page.draft.set("tuneLaterDays", "9999");
+        r.page.ask_close();
+        assert_eq!(r.page.key(&KeyName::Char('s'), ctrl, None), Outcome::Redraw);
+        assert!(!r.page.closing(), "the prompt is gone");
+        assert!(r.page.note().is_some_and(|(t, bad)| bad && t.contains("whole number")));
+        r.draw();
+        assert!(r.page.button_rect("save").w > 0.0, "the bar's own buttons are back");
     }
 
     /// Ctrl+S saves; Ctrl+Shift+S is the window's shortcut that opens Settings, and does
