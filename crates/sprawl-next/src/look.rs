@@ -25,16 +25,18 @@ pub struct Ink {
     pub text0: Rgb,
     /// A lit filter chip's wash: the accent, faintly, over the card.
     pub wash: Rgb,
+    /// A link, and an icon that acts as one ("scan this again").
+    pub link: Rgb,
 }
 
 /// The Ink surfaces the palette has no field for.
 pub fn ink(dark: bool) -> Ink {
     if dark {
         let card = rgb(0x191C26);
-        Ink { ground: rgb(0x11131A), card, row: rgb(0x212533), stripe: mix(card, rgb(0xFFFFFF), 0.022), edge: mix(card, rgb(0xA0B4FF), 0.22), text0: rgb(0xFFFFFF), wash: mix(card, rgb(0x93C5C9), 0.15) }
+        Ink { ground: rgb(0x11131A), card, row: rgb(0x212533), stripe: mix(card, rgb(0xFFFFFF), 0.022), edge: mix(card, rgb(0xA0B4FF), 0.22), text0: rgb(0xFFFFFF), wash: mix(card, rgb(0x93C5C9), 0.15), link: rgb(0x8FB4FF) }
     } else {
         let card = rgb(0xF6F7FC);
-        Ink { ground: rgb(0xE9ECF4), card, row: rgb(0xFFFFFF), stripe: mix(card, rgb(0x1B2A60), 0.025), edge: mix(card, rgb(0x1B2A60), 0.26), text0: rgb(0x0B0E16), wash: mix(card, rgb(0x2C7C84), 0.13) }
+        Ink { ground: rgb(0xE9ECF4), card, row: rgb(0xFFFFFF), stripe: mix(card, rgb(0x1B2A60), 0.025), edge: mix(card, rgb(0x1B2A60), 0.26), text0: rgb(0x0B0E16), wash: mix(card, rgb(0x2C7C84), 0.13), link: rgb(0x0040C2) }
     }
 }
 

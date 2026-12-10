@@ -1,17 +1,20 @@
 //! The window as plain state, one layout function and one drawing function: the title row, the
-//! menu bar, the tab row and the Search page. Nothing here knows the window host, so the same
-//! drawing serves the window and the `--screenshot` run's bitmap.
+//! menu bar, the header cards (`header.rs`), the tab row with the filter box, the pane with the
+//! tab's body (`tabs.rs`; the Search page is drawn here), the footer, and the popups over them
+//! (the row menu is `rowmenu.rs`'s). Nothing here knows the window host, so the same drawing
+//! serves the window and the `--screenshot` run's bitmap.
 //!
 //! The caller (the host application in `main.rs`) owns the events: it asks [`lay`] where things
 //! are and changes the [`Page`]; [`Page::paint`] draws it. Painting changes only what the
 //! toolkit's models keep from a drawing: the field's scroll, the menu bar's and the tabs'
 //! rectangles, and an open menu's place.
 //!
-//! Deliberately not here: the header cards, the map and the other tabs' pages (the port's
-//! later steps), and every command that deletes, renames or moves a file.
+//! Deliberately not here: the map and the other tabs' pages (the port's later steps), and every
+//! command that deletes, renames or moves a file.
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use mdshared_ui::anim::Animator;
 use mdshared_ui::check::Tick;
@@ -33,13 +36,17 @@ use mdshared_ui::table::{self, Align, Column, ColumnChoice, HeaderHit, HeaderSty
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
 use sprawl_core::compact::SortBy;
+use sprawl_core::{Tree, ROOT};
 use sprawl_shell::format::{fmt_time, size, thousands};
 use sprawl_shell::search_query::{self, CHIPS};
 use sprawl_shell::settings::Settings;
 
 use crate::find::{Hits, Place};
+use crate::header::{self, Header};
 use crate::look::{self, Ink};
-use crate::menus::{self, Cmd, COL_FOLDER, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TICK};
+use crate::menus::{self, Cmd, Ticks, COL_FOLDER, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TICK};
+use crate::rowmenu::RowMenu;
+use crate::tabs::{self, Frame, Slot};
 
 /// The window's title before a scan is on screen, as the WinUI front end's.
 pub const TITLE: &str = "Sprawl";
@@ -47,13 +54,19 @@ pub const TITLE: &str = "Sprawl";
 pub const SIZE: (f32, f32) = (1360.0, 860.0);
 pub const MIN_SIZE: (f32, f32) = (900.0, 560.0);
 
-/// The tab row, in the WinUI front end's order. Only Search has a page in this build.
+/// The tab row, in the WinUI front end's order (the About tab it hides is left out). Only
+/// Search has a page in this build; the others are slots (`tabs.rs`).
 pub const TABS: [&str; 5] = ["Tree View", "File View", "Advisor", "Cleaners", "Search"];
 pub const SEARCH_TAB: usize = 4;
 /// A result row's height, logical px.
 pub const ROW_H: f32 = 28.0;
 /// The height of the controls in the search row.
 const CTL_H: f32 = field::HEIGHT;
+/// The filter box's width at the tab row's right end, and its placeholder, the WinUI front end's.
+const FILTER_W: f32 = 340.0;
+const FILTER_HINT: &str = "Filter: *.mp4;  node_modules;  *\\cache\\*";
+/// The footer's line before anything else is said there.
+const FOOT_TIP: &str = "Preview of the port: the map, Tree View and File View come next. Nothing here deletes, renames or moves a file.";
 /// The settings key of the results table's columns: widths, sort, order and the hidden ones,
 /// as the toolkit's table writes them. A key of this front end's own, so the WinUI front end's
 /// `searchColsHidden` is left as it is.
@@ -110,6 +123,8 @@ const HINT: &str = "Type part of a name.  \\folder\\ keeps to a folder,  >1gb to
 pub enum Focus {
     Field,
     Rows,
+    /// The filter box at the tab row's right.
+    Filter,
 }
 
 /// What the pointer is over, of the things that light up or take a press.
@@ -120,13 +135,23 @@ pub enum Hover {
     Header(HeaderHit),
     Row(usize),
     Clear,
+    /// The header's drive picker, its Scan (or Stop) button, and "scan this again".
+    Drive,
+    Scan,
+    Rescan,
+    /// The filter box's clear button.
+    FilterClear,
 }
 
 /// Where everything is, logical px, for a window `w` by `h`.
 pub struct Lay {
     pub title: Rect,
     pub menu: Rect,
+    /// The header cards' row (no height while Options > Show > Header is off).
+    pub cards: Rect,
     pub tabs: Rect,
+    /// The filter box, at the tab row's right end.
+    pub filter: Rect,
     pub pane: Rect,
     pub field: Rect,
     pub help: Rect,
@@ -141,12 +166,15 @@ pub struct Lay {
     pub foot: Rect,
 }
 
-pub fn lay(w: f32, h: f32) -> Lay {
+/// Where everything is for a window `w` by `h`, with the header cards shown or not.
+pub fn lay(w: f32, h: f32, show_header: bool) -> Lay {
     let title = Rect::new(0.0, 0.0, w, chrome::TITLE_H);
     let menu = Rect::new(0.0, title.bottom(), w, menu_strip::HEIGHT);
-    let tabs = Rect::new(0.0, menu.bottom(), w, segments::UNDERLINE_H);
+    let cards = Rect::new(0.0, menu.bottom(), w, if show_header { header::ROW_H } else { 0.0 });
+    let tabs = Rect::new(0.0, cards.bottom(), w, segments::UNDERLINE_H);
+    let filter = Rect::new((w - 20.0 - FILTER_W).max(0.0), tabs.cy() - field::HEIGHT / 2.0, FILTER_W, field::HEIGHT);
     let foot = Rect::new(0.0, h - 30.0, w, 30.0);
-    let top = tabs.bottom() + 6.0;
+    let top = tabs.bottom() + 2.0;
     let pane = Rect::new(20.0, top, (w - 40.0).max(0.0), (foot.y - 4.0 - top).max(0.0));
     let x = pane.x + 16.0;
     let field_w = (pane.w * 0.4).clamp(260.0, 520.0);
@@ -160,7 +188,7 @@ pub fn lay(w: f32, h: f32) -> Lay {
     let header = Rect::new(pane.x + 1.0, hint.bottom() + 8.0, (pane.w - 2.0).max(0.0), table::HEADER_H);
     let note = Rect::new(pane.x + 1.0, pane.bottom() - 33.0, (pane.w - 2.0).max(0.0), 32.0);
     let rows = Rect::new(header.x, header.bottom(), header.w, (note.y - header.bottom()).max(0.0));
-    Lay { title, menu, tabs, pane, field, help, recent, use_filter, map, chips, hint, header, rows, note, foot }
+    Lay { title, menu, cards, tabs, filter, pane, field, help, recent, use_filter, map, chips, hint, header, rows, note, foot }
 }
 
 /// The smallest rectangle holding both; one of no size is left out.
@@ -234,6 +262,29 @@ pub struct Page {
     /// What the last command had to say, shown in the footer until the next one.
     pub said: Option<String>,
     logo: Option<mdshared_text::image::Image>,
+    /// The settings as read at start, with this build's own switches kept up to date: the
+    /// menus' ticks are made from them.
+    pub settings: Settings,
+    /// The three header cards, and whether they are shown (Options > Show > Header).
+    pub header: Header,
+    pub show_header: bool,
+    /// The filter box at the tab row's right, and its input state (its edit menu, the input
+    /// method).
+    pub filter: FramedField,
+    pub filter_input: FieldInput,
+    /// Each tab's body, in the order of [`TABS`].
+    pub slots: Vec<Slot>,
+    /// The count pill each tab shows, when its page has one to show (the Advisor's findings,
+    /// the Cleaners' cleaners; those pages bring them).
+    pub counts: [Option<u64>; 5],
+    /// The row menu, while it is open.
+    pub row_menu: Option<RowMenu>,
+    /// The scan on screen, whole, and the filter box's view of it while a filter is on (its
+    /// pattern with it).
+    pub tree: Option<Arc<Tree>>,
+    pub filtered: Option<(String, Arc<Tree>)>,
+    /// The window's title: "[the scan's root]  -  Sprawl", or Sprawl alone.
+    pub title: String,
 }
 
 impl Page {
@@ -258,7 +309,8 @@ impl Page {
             table.apply_setting(saved);
         }
         let logo = mdshared_text::image::decode(include_bytes!("../../../assets/sprawl-256.png"), mdshared_text::image::Limits::new(256, 256 * 256)).ok();
-        let mut strip = MenuStrip::new(vec![menus::file(), menus::options(settings), menus::help(settings)]).with_menu_look(menu_look()).joined(true);
+        let ticks = Ticks::from(settings);
+        let mut strip = MenuStrip::new(vec![menus::file(), menus::options(settings, ticks), menus::help(settings)]).with_menu_look(menu_look()).joined(true);
         strip.set_high_contrast(high_contrast);
         Page {
             dark,
@@ -286,6 +338,17 @@ impl Page {
             armed: Armed::new(),
             said: None,
             logo,
+            settings: settings.clone(),
+            header: Header::new(ticks.auto_scan),
+            show_header: ticks.header,
+            filter: FramedField::new().with_placeholder(FILTER_HINT).with_undo(),
+            filter_input: FieldInput::new().menu_look(menu_look()),
+            slots: tabs::slots(),
+            counts: [None; 5],
+            row_menu: None,
+            tree: None,
+            filtered: None,
+            title: TITLE.into(),
         }
     }
 
@@ -295,8 +358,34 @@ impl Page {
         if let Some(saved) = settings.get(TABLE_KEY) {
             self.table.apply_setting(saved);
         }
-        self.strip.set_menu(1, menus::options(settings));
+        let ticks = Ticks::from(settings);
+        self.show_header = ticks.header;
+        self.header.auto_scan = ticks.auto_scan;
+        self.settings = settings.clone();
+        self.strip.set_menu(1, menus::options(settings, ticks));
         self.strip.set_menu(2, menus::help(settings));
+    }
+
+    /// Options > Show > Header, or Scan as Soon as a Drive Is Picked, changed: the setting is
+    /// kept and the Options menu ticks it.
+    pub fn set_switch(&mut self, key: &str, on: bool) {
+        match key {
+            "oHeader" => self.show_header = on,
+            "oAuto" => self.header.auto_scan = on,
+            _ => return,
+        }
+        self.settings.set_bool(key, on);
+        self.strip.set_menu(1, menus::options(&self.settings, Ticks { header: self.show_header, auto_scan: self.header.auto_scan }));
+    }
+
+    /// Where everything is now, for a window `w` by `h`.
+    pub fn lay(&self, w: f32, h: f32) -> Lay {
+        lay(w, h, self.show_header)
+    }
+
+    /// The scan on screen as the views show it: the filter's view while a filter is on.
+    pub fn shown_tree(&self) -> Option<&Arc<Tree>> {
+        self.filtered.as_ref().map(|(_, t)| t).or(self.tree.as_ref())
     }
 
     /// Light or dark, or the contrast theme, changed: the colours are made again.
@@ -479,12 +568,14 @@ impl Page {
     }
 
     /// Everything the open menus draw, as they were placed last: the bar's menu with its
-    /// submenus and its title's tab, the columns' menu, the search box's edit menu. `None` with
-    /// no menu open.
+    /// submenus and its title's tab, the columns' menu, the row menu, the drive picker's list,
+    /// the two boxes' edit menus. `None` with no menu open.
     pub fn menu_bounds(&self) -> Option<Rect> {
         let strip = self.strip.cascade().map(|c| join(c.presence_bounds(), self.strip.open().map_or(Rect::default(), |i| self.strip.tab_rect(i))));
         let columns = self.col_menu.as_ref().map(|m| m.drawn_bounds());
-        [strip, columns, self.input.menu_bounds()].into_iter().flatten().reduce(join)
+        let rows = self.row_menu.as_ref().map(|m| m.menu.drawn_bounds());
+        let drives = self.header.drive.menu().map(|m| m.drawn_bounds());
+        [strip, columns, rows, drives, self.input.menu_bounds(), self.filter_input.menu_bounds()].into_iter().flatten().reduce(join)
     }
 
     /// The page under the open menus is about to be drawn with something changed: each menu
@@ -498,6 +589,18 @@ impl Page {
             menu.under_changed();
         }
         if let Some(menu) = self.input.edit_menu_mut() {
+            menu.under_changed();
+        }
+        if let Some(menu) = self.filter_input.menu_mut() {
+            menu.under_changed();
+        }
+        if let Some(menu) = self.filter_input.edit_menu_mut() {
+            menu.under_changed();
+        }
+        if let Some(m) = &mut self.row_menu {
+            m.menu.under_changed();
+        }
+        if let Some(menu) = self.header.drive.menu_mut() {
             menu.under_changed();
         }
     }
@@ -520,6 +623,13 @@ impl Page {
         (self.places.len(), &self.reading, self.failed.len()).hash(&mut h);
         // the table: widths, sort, order, hidden columns, an edge or a title being dragged
         (self.table.to_setting(), self.table.dragging()).hash(&mut h);
+        // the window round the page: the cards, the title, the filter box, the tabs' pills,
+        // the scan on screen and the tab's body
+        let hd = &self.header;
+        (self.show_header, hd.status_line(Instant::now()), hd.ended, hd.drive.selected(), hd.drives.len(), hd.auto_scan).hash(&mut h);
+        (hd.scanned.as_ref().map(|s| (s.root.clone(), s.bytes, s.files)), hd.selected.clone(), hd.space).hash(&mut h);
+        (&self.title, self.filter.text(), self.focus == Focus::Filter, self.filter.clear_held(), self.counts).hash(&mut h);
+        (self.tree.as_ref().map(Arc::as_ptr), self.filtered.as_ref().map(|(f, _)| f.clone()), self.slots.get(self.tab).map(Slot::stamp)).hash(&mut h);
         h.finish()
     }
 
@@ -528,7 +638,7 @@ impl Page {
     /// without one (a picture) it is drawn at rest.
     pub fn paint(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>) {
         let (pal, ink) = (self.pal, self.ink);
-        let l = lay(v.w, v.h);
+        let l = self.lay(v.w, v.h);
         let window = Rect::new(0.0, 0.0, v.w, v.h);
         p.fill(window, pal.page);
 
@@ -539,7 +649,7 @@ impl Page {
             p.image(&img.rgba, img.width, img.height, logo, 0.0, 1.0);
         }
         let title_ink = if v.active { pal.muted } else { pal.faint };
-        p.text(Face::Ui, 12.0, logo.right() + 10.0, l.title.cy(), TITLE, title_ink, (v.w - 220.0).max(0.0));
+        p.text(Face::Ui, 12.0, logo.right() + 10.0, l.title.cy(), &self.title, title_ink, (v.w - 220.0).max(0.0));
         if !chrome::NATIVE_FRAME {
             for b in [WinButton::Min, WinButton::Max, WinButton::Close] {
                 let t = Hover::Caption(b);
@@ -551,51 +661,85 @@ impl Page {
         self.strip.layout(p, l.menu);
         menu_strip::draw_bar(p, &pal, &self.strip);
 
-        // the tab row
-        let tabs: Vec<Segment> = TABS.iter().enumerate().map(|(i, t)| if i == SEARCH_TAB { Segment::new(t).with_icon(glyph::SEARCH) } else { Segment::new(t) }).collect();
+        // the header cards; their bar runs on the animator while a scan reads
+        let mut anim = anim;
+        if self.show_header {
+            let pressed = self.armed.held().copied().filter(|_| self.armed.held() == self.hover.as_ref());
+            let look = header::Look { pal, ink, high_contrast: self.high_contrast, icon_face: self.icon_face, hover: self.hover, pressed, now: Instant::now() };
+            self.header.paint(p, l.cards, &look, anim.as_deref_mut(), self.logo.as_ref());
+        }
+
+        // the tab row, its count pills, and the filter box at its right end
+        let tabs: Vec<Segment> = TABS
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let s = if i == SEARCH_TAB { Segment::new(t).with_icon(glyph::SEARCH) } else { Segment::new(t) };
+                match self.counts[i] {
+                    Some(n) => s.with_count(n),
+                    None => s,
+                }
+            })
+            .collect();
         let tab_of = |h: Option<Hover>| match h {
             Some(Hover::Tab(i)) => Some(i),
             _ => None,
         };
         let state = UnderlineState { selected: Some(self.tab), hovered: tab_of(self.hover), pressed: tab_of(self.armed.held().copied()).filter(|_| self.armed.held() == self.hover.as_ref()), focused: None };
+        let row = Rect::new(l.tabs.x, l.tabs.y, (l.filter.x - 16.0 - l.tabs.x).max(0.0), l.tabs.h);
         self.tab_rects = match anim {
-            Some(anim) => segments::draw_segments_underline_animated(p, &pal, anim, "tabs", l.tabs, &tabs, state),
-            None => segments::draw_segments_underline(p, &pal, l.tabs, &tabs, state),
+            Some(anim) => segments::draw_segments_underline_animated(p, &pal, anim, "tabs", row, &tabs, state),
+            None => segments::draw_segments_underline(p, &pal, row, &tabs, state),
         };
+        let filter_focused = self.focus == Focus::Filter && v.active && !self.strip.is_active();
+        let flook = field::Look { focused: filter_focused, hovered_clear: self.hover == Some(Hover::FilterClear), pressed_clear: self.filter.clear_held(), high_contrast: self.high_contrast, ..field::Look::default() };
+        // on the window's ground, its placeholder and clear button in the quiet ink, as the
+        // mockup's filter box
+        field::draw(p, &Palette { field: ink.ground, muted: pal.faint, ..pal }, l.filter, &mut self.filter, flook, v.caret_on);
 
-        // the pane
+        // the pane, and the tab's body in it
         p.shadow_with(l.pane, 8.0, pal.dark, 0.35);
         p.frame(l.pane, 8.0, ink.card, pal.line);
         if self.on_search() {
             self.paint_search(p, v, &l);
-        } else {
-            let text = format!("{} is not in this preview yet.", TABS[self.tab]);
-            let w = p.measure(Face::Ui, 14.0, &text).min(l.pane.w);
-            p.text(Face::Ui, 14.0, l.pane.x + (l.pane.w - w) / 2.0, l.pane.y + l.pane.h / 3.0, &text, pal.faint, l.pane.w);
+        } else if let Some(slot) = self.slots.get_mut(self.tab) {
+            let focused = v.active && !self.strip.is_active() && self.focus == Focus::Rows;
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: self.filtered.as_ref().map(|(_, t)| t).or(self.tree.as_ref()), focused };
+            slot.paint(p, l.pane, &f, TABS[self.tab]);
         }
 
-        // the footer
+        // the footer: what was said or picked at the left, what is on screen at the right
         let right = if self.on_search() && !self.places.is_empty() {
             let searched: u64 = self.places.iter().map(|pl| pl.items()).sum();
             let shown = if (self.hits.rows.len() as u64) < self.hits.total() { format!("{} found, the first {} shown", thousands(self.hits.total()), thousands(self.hits.rows.len() as u64)) } else { format!("{} found", thousands(self.hits.total())) };
             format!("{shown}  |  {} items searched", thousands(searched))
+        } else if let Some(t) = self.shown_tree().filter(|_| !self.on_search()) {
+            let n = &t.nodes[ROOT];
+            format!("{} items  |  {}", thousands(n.items()), size(n.size))
         } else {
             String::new()
         };
-        let right_w = p.text_right(Face::Ui, 12.0, l.foot.right() - 20.0, l.foot.cy(), &right, pal.faint);
+        let right_w = p.text_right(Face::Ui, 12.0, l.foot.right() - 24.0, l.foot.cy(), &right, pal.faint);
         let left = match &self.said {
             Some(said) => said.clone(),
-            None if !self.picks.is_empty() => format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), size(self.picked_bytes())),
-            None => "Preview of the port: the Search page only. The other tabs, the map and every command that changes a file are not in this build.".to_string(),
+            None if self.on_search() && !self.picks.is_empty() => format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), size(self.picked_bytes())),
+            None => FOOT_TIP.to_string(),
         };
-        p.text(Face::Ui, 12.0, 20.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 60.0 - right_w).max(0.0));
+        p.text(Face::Ui, 12.0, 24.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 72.0 - right_w).max(0.0));
 
-        // the popups, over everything else: the field's edit menu, the columns' menu, the bar's
+        // the popups, over everything else: the boxes' edit menus, the picker's list, the
+        // columns' menu, the row menu, the bar's
         let mpal = menu_pal(&pal);
         self.input.draw_menu(p, &mpal, window);
+        self.filter_input.draw_menu(p, &mpal, window);
+        self.header.draw_list(p, &mpal, window);
         if let Some(menu) = &mut self.col_menu {
             menu.set_high_contrast(self.high_contrast);
             menu.draw(p, &mpal, v.w, v.h);
+        }
+        if let Some(m) = &mut self.row_menu {
+            let danger = if pal.dark && !self.high_contrast { mdshared_ui::infobar::DARK_ERROR_INK } else { pal.danger };
+            m.draw(p, &mpal, v.w, v.h, self.high_contrast, danger);
         }
         // The bar's menu is placed and kept from the bar's top down: it hangs flush under its
         // title and is joined to it as a tab (the strip's joined mode), and one too tall for
@@ -762,12 +906,16 @@ mod tests {
     #[test]
     fn the_layout_keeps_every_part_inside_the_window_at_the_first_and_the_least_size() {
         for (w, h) in [SIZE, MIN_SIZE] {
-            let l = lay(w, h);
-            for r in [l.title, l.menu, l.tabs, l.pane, l.field, l.help, l.recent, l.use_filter, l.map, l.chips, l.hint, l.header, l.rows, l.note, l.foot] {
-                assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= w + 0.01 && r.bottom() <= h + 0.01 && r.w > 0.0 && r.h > 0.0, "{r:?} in {w}x{h}");
+            for shown in [true, false] {
+                let l = lay(w, h, shown);
+                for r in [l.title, l.menu, l.tabs, l.filter, l.pane, l.field, l.help, l.recent, l.use_filter, l.map, l.chips, l.hint, l.header, l.rows, l.note, l.foot] {
+                    assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= w + 0.01 && r.bottom() <= h + 0.01 && r.w > 0.0 && r.h > 0.0, "{r:?} in {w}x{h}");
+                }
+                assert_eq!(l.cards.h > 0.0, shown);
+                assert!(l.filter.y >= l.tabs.y && l.filter.bottom() <= l.tabs.bottom() && l.pane.y >= l.tabs.bottom(), "the filter box sits in the tab row");
+                assert!(l.recent.right() < l.use_filter.x, "the search row's two ends do not meet at {w}");
+                assert!(l.rows.h >= 4.0 * ROW_H, "room for results at {h}");
             }
-            assert!(l.recent.right() < l.use_filter.x, "the search row's two ends do not meet at {w}");
-            assert!(l.rows.h >= 4.0 * ROW_H, "room for results at {h}");
         }
     }
 
@@ -804,7 +952,7 @@ mod tests {
         page.paint(&mut p, &v, None);
         assert!(page.menu_bounds().is_none());
         page.strip.open_menu(0);
-        let l = lay(v.w, v.h);
+        let l = lay(v.w, v.h, true);
         page.col_menu = Some(Menu::new(page.table.column_menu("Reset columns", |c| c), l.header.cx(), l.header.bottom(), false).with_look(menu_look()));
         let taken = |page: &Page| (page.strip.cascade().and_then(|c| c.menu(0)).map(|m| m.glass_taken()), page.col_menu.as_ref().map(|m| m.glass_taken()));
         page.paint(&mut p, &v, None);
@@ -855,6 +1003,14 @@ mod tests {
         differs(&page, &v, "the box's text");
         page.set_theme(false, false);
         differs(&page, &v, "the theme");
+        page.set_switch("oHeader", false);
+        differs(&page, &v, "the header hidden");
+        page.filter.field_mut().set_text("*.mp4");
+        differs(&page, &v, "the filter's text");
+        page.tree = Some(Arc::new(Tree { nodes: vec![sprawl_core::Node::default()], ..Tree::default() }));
+        differs(&page, &v, "a scan on screen");
+        page.header.status = "Scan stopped.".into();
+        differs(&page, &v, "the status line");
     }
 
     #[test]

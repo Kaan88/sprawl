@@ -1,5 +1,5 @@
-//! The window's icon on Windows: the program's own icon resource (number 1, embedded by
-//! `build.rs`) given to the window, so the taskbar and Alt+Tab show Sprawl's icon.
+//! The window's icon on Windows, and its handle: the program's own icon resource (number 1,
+//! embedded by `build.rs`) given to the window, so the taskbar and Alt+Tab show Sprawl's icon.
 //!
 //! The toolkit's host sets no window icon on Windows (its `Config::icon_png` is the X11 icon
 //! only), so this stands in until the host has one; it is the WinUI front end's
@@ -33,10 +33,20 @@ pub fn set(window: &winit::window::Window) {
         let inst = GetModuleHandleW(std::ptr::null());
         // ICON_BIG takes SM_CXICON by SM_CYICON, ICON_SMALL SM_CXSMICON by SM_CYSMICON
         for (which, cx, cy) in [(1usize, 11, 12), (0usize, 49, 50)] {
-            let icon = LoadImageW(inst, 1 as *const u16, IMAGE_ICON, GetSystemMetrics(cx), GetSystemMetrics(cy), 0);
+            let icon = LoadImageW(inst, std::ptr::without_provenance::<u16>(1), IMAGE_ICON, GetSystemMetrics(cx), GetSystemMetrics(cy), 0);
             if icon != 0 {
                 SendMessageW(hwnd, WM_SETICON, which, icon);
             }
         }
+    }
+}
+
+/// The window's Win32 handle, for a system call that needs an owner window (Explorer's own
+/// menu, `sprawl_shell::shellmenu`). None when the window is not a Win32 window.
+pub fn hwnd(window: &winit::window::Window) -> Option<isize> {
+    let handle = window.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
     }
 }

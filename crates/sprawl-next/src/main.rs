@@ -1,5 +1,8 @@
-//! Sprawl on the mdshared-ui toolkit: the port's front end (docs/plans/plan-port-mdshared.md),
-//! for now a preview that opens straight on the Search page.
+//! Sprawl on the mdshared-ui toolkit: the port's front end (docs/plans/plan-port-mdshared.md).
+//! The window is built round the pages: the title row, the menu bar with every command of the
+//! WinUI front end, the three header cards with the drive picker and Scan, the tab row with the
+//! filter box, the footer and the row menu. Of the pages, Search is built; the other tabs are
+//! slots (`tabs.rs`) that show a placeholder until their pages come. It opens on Search.
 //!
 //! ```text
 //! sprawl-next [<folder>...] [--query <text>]   the window; each folder is read and searched,
@@ -8,7 +11,9 @@
 //!                                              the first frame on screen, and exits
 //! sprawl-next --screenshot <out.png> [<folder>...] [--query <text>] [--dark | --light]
 //!             [--scale <n>] [--size <w>x<h>] [--tab <n>] [--menu <title>[:<downs>]]
-//!             [--by-pointer] [--columns-menu] [--hide <column>]
+//!             [--by-pointer] [--columns-menu] [--hide <column>] [--scan <folder>]
+//!             [--filter <text>] [--no-header] [--drive-list] [--row-menu <row>]
+//!             [--pick <row>] [--focus filter]
 //!                                              draws the window into a picture, with no window
 //! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run)
 //! ```
@@ -18,33 +23,40 @@
 //! WinUI front end's Search tab does when no scan is on screen.
 //!
 //! The model is plain state ([`page::Page`]); `draw` paints from it and `event` changes it, as
-//! the toolkit's docs/PORTING.md asks. Workers (reading a place, one search, a settings save)
-//! reach the loop only through the host's proxy, or not at all.
+//! the toolkit's docs/PORTING.md asks. Workers (a scan, reading a place, one search, the filter,
+//! the drives, a settings save, a CSV export, a dialog) reach the loop only through the host's
+//! proxy. Nothing runs before the first frame but reading the settings file: the drives are
+//! asked for once that frame is on screen, and a scan starts only when asked.
 //!
-//! What it writes: two settings of its own in Sprawl's settings file, the window's place
-//! (`nextWindow`) and the results table's columns (`nextSearchColumns`), through Sprawl's own
-//! settings code, which keeps every other line. A `--screenshot` or `--time-first-paint` run
-//! writes nothing.
+//! What it writes: settings of its own in Sprawl's settings file (the window's place
+//! `nextWindow`, the results table's columns `nextSearchColumns`) and the two switches it
+//! shares with the WinUI front end (`oHeader`, `oAuto`), through Sprawl's own settings code,
+//! which keeps every other line; and a CSV export when asked. A `--screenshot` or
+//! `--time-first-paint` run writes nothing.
 //!
-//! Deliberately not here: anything that deletes, renames or moves a file, updates, elevation,
-//! and the other tabs' pages.
+//! Deliberately not here: anything that deletes, renames, moves or shrinks a file, updates,
+//! elevation (those menu rows are greyed), the map, and the other tabs' pages.
 
 #![windows_subsystem = "windows"]
 
 mod clock;
 mod find;
+mod header;
 mod look;
 mod menus;
 mod page;
+mod rowmenu;
+mod tabs;
 mod winicon;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mdshared_ui::chrome::{self, WinButton};
 use mdshared_ui::cursor::Cursor;
+use mdshared_ui::dropdown::Outcome as Pick;
 use mdshared_ui::gfx::{Gfx, Painter, Rect};
 use mdshared_ui::host::{self, App, Button, Config, Cx, Event, Presented, Proxy};
 use mdshared_ui::keys::{KeyName, Mods};
@@ -57,20 +69,38 @@ use mdshared_ui::textfield::FieldOutcome;
 use mdshared_ui::viewport::Viewport;
 use mdshared_ui::window_state::Saver;
 use mdshared_ui::{platform, press, segments, submenu, window};
+use sprawl_core::{Progress, Tree, ROOT};
+use sprawl_shell::commands_logic::{self, requested_scan};
+use sprawl_shell::drives::{self, Drive};
+use sprawl_shell::format::{size, stamp, thousands, user_dir};
 use sprawl_shell::settings::Settings;
+use sprawl_shell::shellmenu::{self, Shown};
+use sprawl_shell::tables_logic::{filter_step, FilterStep};
 
 use find::{Hits, Pending, Place};
+use header::{Job, Scanned};
 use menus::Cmd;
-use page::{caption, lay, Focus, Hover, Page, View};
+use page::{caption, Focus, Hover, Page, View};
+use rowmenu::{RowCmd, RowMenu, Surface, Target};
+use tabs::{Frame, Took};
 
 /// The settings key of the window's place, as the toolkit's `window_state` writes it. A key
 /// of this front end's own: the WinUI front end's `window` holds another form.
 const PLACE_KEY: &str = "nextWindow";
 /// How long the tab row's line slides, with room to spare (the toolkit's move is 167 ms).
 const TAB_SLIDE: Duration = Duration::from_millis(400);
+/// How long the filter box waits after a keystroke before it filters.
+const FILTER_WAIT: Duration = Duration::from_millis(250);
+/// At most this many results open (Open) or show in Explorer at once, as the WinUI front end's.
+const MAX_OPEN: usize = 10;
+/// The Windows menu's switch as administrator, and its name (the WinUI front end's admin.rs).
+const SHELL_MENU_KEY: &str = "adminShellMenu";
+const SHELL_MENU_WHAT: &str = "The Windows menu";
+/// The footer's tip after a folder walk, the WinUI front end's.
+const ADMIN_TIP: &str = "Tip: Options > Restart as Administrator reads the MFT directly, which is much faster on big drives.";
 
 /// What a worker thread tells the loop.
-enum Msg {
+pub(crate) enum Msg {
     /// The system's light or dark setting may have changed (the settings portal on Linux).
     Theme,
     /// A place is being read: its name meanwhile.
@@ -79,6 +109,23 @@ enum Msg {
     Place(String, Result<Place, String>),
     /// A search's answer.
     Hits(Hits),
+    /// The drives, and the free space of the first one's volume.
+    Drives(Vec<Drive>, Option<(u64, u64)>),
+    /// Scan number `gen` ended: its tree, or why there is none.
+    Scanned(u64, std::io::Result<Tree>),
+    /// The filter box's view of the scan: its pattern, the tree it was made from, the result.
+    Filtered(String, Arc<Tree>, Tree),
+    /// A folder (or a CSV file) was picked in Windows' dialog; None when it was cancelled.
+    Picked(Option<Source>),
+    /// A line for the footer from a worker (a CSV export's result).
+    Said(String),
+}
+
+/// What a scan reads.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Source {
+    Folder(PathBuf),
+    Csv(PathBuf),
 }
 
 /// The start-up moments `--time-first-paint` prints, each when it happened.
@@ -120,8 +167,10 @@ struct Next {
     tab_moved: Option<Instant>,
     /// The caret's blink time, read from the system at start.
     blink: Option<Duration>,
-    /// Where the pointer was last, for the wheel.
+    /// Where the pointer was last, for the wheel and the menus.
     pointer: (f32, f32),
+    /// The modifiers held now (Shift+right-click, Shift for Explorer's extended verbs).
+    mods: Mods,
     /// `--time-first-paint`: print the first frame's time and close.
     time: bool,
     marks: Marks,
@@ -131,6 +180,13 @@ struct Next {
     /// blurred copy of it, and whether a frame wide enough for a new copy was asked for.
     under: Option<u64>,
     under_asked: bool,
+    /// The drives have been asked for (once the first frame is on screen).
+    drives_asked: bool,
+    /// The newest scan started, and the one asked for while another was stopping.
+    scan_gen: u64,
+    pending: Option<Source>,
+    /// The filter pattern being made on a thread, if one is.
+    filtering: Option<String>,
 }
 
 /// Writes one setting into Sprawl's settings file on another thread, through Sprawl's own
@@ -159,13 +215,21 @@ impl Next {
                 }
             }
         }
+        let l = self.page.lay(w, h);
+        if self.page.show_header {
+            if let Some(t) = self.page.header.target(x, y) {
+                return Some(t);
+            }
+        }
         if let Some(i) = segments::selector_at(&self.page.tab_rects, x, y) {
             return Some(Hover::Tab(i));
+        }
+        if self.page.filter.clear_rect(l.filter).is_some_and(|r| r.contains(x, y)) {
+            return Some(Hover::FilterClear);
         }
         if !self.page.on_search() {
             return None;
         }
-        let l = lay(w, h);
         if self.page.field.clear_rect(l.field).is_some_and(|r| r.contains(x, y)) {
             return Some(Hover::Clear);
         }
@@ -201,7 +265,7 @@ impl Next {
     /// can hold a press is in the list; the table is called by hand, as the toolkit says.
     fn let_go(&mut self, cx: &mut Cx<'_, Msg>) {
         let p = &mut self.page;
-        press::let_go_all(&mut [&mut p.field, &mut p.input, &mut self.bar, &mut p.armed]);
+        press::let_go_all(&mut [&mut p.field, &mut p.input, &mut p.filter, &mut p.filter_input, &mut p.header.drive, &mut self.bar, &mut p.armed]);
         p.table.cancel();
         self.header_down = false;
         cx.request_redraw_all();
@@ -231,8 +295,11 @@ impl Next {
         }
     }
 
-    /// Closes the window, the place it has now saved first.
+    /// Closes the window, the place it has now saved first. A scan still reading is stopped.
     fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(job) = &self.page.header.job {
+            job.progress.cancel();
+        }
         if let Some(value) = self.place.capture_now(cx.window()).filter(|_| self.saves) {
             save_setting(PLACE_KEY, value, true);
         }
@@ -244,7 +311,207 @@ impl Next {
         if i < page::TABS.len() && i != self.page.tab {
             self.page.tab = i;
             self.page.col_menu = None;
+            self.page.row_menu = None;
+            self.page.hover = None;
+            if self.page.focus == Focus::Rows && !self.page.on_search() {
+                self.page.focus = Focus::Field;
+            }
             self.tab_moved = Some(cx.now());
+        }
+    }
+
+    /// The window's title follows the scan on screen, as the WinUI front end's `scan_title`.
+    fn set_title(&mut self, cx: &mut Cx<'_, Msg>, root: Option<&Path>) {
+        match root {
+            Some(r) => {
+                self.page.title = format!("[{}]  -  Sprawl", r.display());
+                cx.set_title(&format!("[{}] - Sprawl", r.display()));
+            }
+            None => {
+                self.page.title = page::TITLE.into();
+                cx.set_title(page::TITLE);
+            }
+        }
+    }
+
+    /// Starts reading `source`. A scan already reading is stopped first, and this one starts
+    /// when it has (the WinUI front end's `pending_scan`).
+    fn start_scan(&mut self, cx: &mut Cx<'_, Msg>, source: Source) {
+        if let Some(job) = &self.page.header.job {
+            job.progress.cancel();
+            self.pending = Some(source);
+            self.page.header.status = "Stopping the previous scan before switching source...".into();
+            return;
+        }
+        let Some(proxy) = self.proxy.clone() else { return };
+        self.scan_gen += 1;
+        let gen = self.scan_gen;
+        let progress = Progress::new();
+        let subject = match &source {
+            Source::Folder(p) | Source::Csv(p) => p.clone(),
+        };
+        let reading = progress.clone();
+        std::thread::spawn(move || {
+            let result = match &source {
+                Source::Folder(p) => sprawl_core::scan_auto(p, &reading),
+                Source::Csv(p) => sprawl_core::load_csv(p, &reading),
+            };
+            proxy.send(Msg::Scanned(gen, result));
+        });
+        self.set_title(cx, Some(&subject));
+        self.page.header.job = Some(Job { subject, progress, started: Instant::now() });
+        self.page.said = None;
+    }
+
+    /// File > Stop Scan, Esc, and Stop: the scan reading is told to stop.
+    fn stop_scan(&mut self) {
+        self.pending = None;
+        if let Some(job) = &self.page.header.job {
+            job.progress.cancel();
+            self.page.header.status = "Stopping...".into();
+        }
+    }
+
+    /// A scan ended: the tree goes on screen and the cards say how it went, or the scan on
+    /// screen stays and the status line says why there is no new one.
+    fn scanned(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, result: std::io::Result<Tree>) {
+        if gen != self.scan_gen {
+            return;
+        }
+        let Some(job) = self.page.header.job.take() else { return };
+        let hd = &mut self.page.header;
+        hd.ended = true;
+        let secs = job.started.elapsed().as_secs_f64();
+        // a source picked while this one was stopping supersedes it
+        if let Some(source) = self.pending.take() {
+            return self.start_scan(cx, source);
+        }
+        // cancellation wins over a worker that finished meanwhile (the WinUI front end's
+        // scan_result)
+        let result = if job.progress.is_cancelled() { Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped")) } else { result };
+        match result {
+            Ok(tree) => {
+                let csv = tree.method == sprawl_core::ScanMethod::Csv;
+                let root = if csv { tree.root_path.clone() } else { job.subject.clone() };
+                hd.status = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method));
+                hd.scanned = Some(Scanned::of(&tree, root.clone(), secs));
+                // a CSV names any path it likes: a network one is not asked for its free space
+                let remote = root.to_string_lossy().starts_with(r"\\");
+                hd.space = if csv && remote { None } else { drives::disk_space(&root) };
+                if tree.method == sprawl_core::ScanMethod::Walk && !sprawl_core::is_elevated() {
+                    self.page.said = Some(ADMIN_TIP.into());
+                }
+                self.page.tree = Some(Arc::new(tree));
+                self.page.filtered = None;
+                self.filtering = None;
+                self.set_title(cx, Some(&root));
+                self.tree_changed();
+                // a new scan starts unfiltered; the filter box is applied again right away
+                if !self.page.filter.text().trim().is_empty() {
+                    self.apply_filter(true);
+                }
+            }
+            Err(e) => {
+                let mut msg = if e.kind() == std::io::ErrorKind::Interrupted { "Scan stopped.".to_string() } else { format!("Scan failed: {e}") };
+                let previous = hd.scanned.as_ref().map(|s| s.root.clone());
+                match previous {
+                    Some(root) => {
+                        msg += &format!(" Showing previous scan: {}.", root.display());
+                        self.page.header.status = msg;
+                        self.set_title(cx, Some(&root));
+                    }
+                    None => {
+                        self.page.header.status = msg;
+                        self.set_title(cx, None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The views' tree was replaced: every built body is told.
+    fn tree_changed(&mut self) {
+        let shown = self.page.shown_tree().cloned();
+        for slot in &mut self.page.slots {
+            if let Some(body) = slot.body() {
+                body.tree_changed(shown.as_ref());
+            }
+        }
+    }
+
+    /// The filter box's text is applied to the scan on screen, on another thread: the views
+    /// then show the files that match and the folders that hold them (the WinUI front end's
+    /// `filter_again`). `again`: the scan under it changed, so the same pattern is made anew.
+    fn apply_filter(&mut self, again: bool) {
+        let pattern = self.page.filter.text().trim().to_string();
+        let shown = self.page.filtered.as_ref().map(|(f, _)| f.as_str());
+        match filter_step(&pattern, shown, self.filtering.as_deref(), again) {
+            FilterStep::Nothing => {
+                if pattern.is_empty() {
+                    self.filtering = None;
+                }
+            }
+            FilterStep::Unfilter => {
+                self.filtering = None;
+                self.page.filtered = None;
+                self.tree_changed();
+            }
+            FilterStep::Filter => {
+                let (Some(base), Some(proxy)) = (self.page.tree.clone(), self.proxy.clone()) else { return };
+                self.page.header.status = format!("Filtering by \"{pattern}\"...");
+                self.filtering = Some(pattern.clone());
+                std::thread::spawn(move || {
+                    let tree = sprawl_core::filter_tree(&base, &pattern);
+                    proxy.send(Msg::Filtered(pattern, base, tree));
+                });
+            }
+        }
+    }
+
+    /// A filtered view is ready: shown, unless the scan under it changed meanwhile (then it is
+    /// made again), and made again when the box was typed on while it was made.
+    fn filtered(&mut self, pattern: String, base: Arc<Tree>, tree: Tree) {
+        if self.filtering.as_deref() != Some(pattern.as_str()) {
+            return;
+        }
+        self.filtering = None;
+        if !self.page.tree.as_ref().is_some_and(|t| Arc::ptr_eq(t, &base)) {
+            return self.apply_filter(true);
+        }
+        let (found, bytes) = (tree.nodes[ROOT].files, tree.nodes[ROOT].size);
+        self.page.header.status = format!("Filter \"{pattern}\": {} files, {}", thousands(found), size(bytes));
+        self.page.filtered = Some((pattern, Arc::new(tree)));
+        self.tree_changed();
+        if self.page.filter.text().trim() != self.page.filtered.as_ref().map_or("", |(f, _)| f.as_str()) {
+            self.apply_filter(false);
+        }
+    }
+
+    /// The scan Scan (or F5, or "scan this again") asks for: `command` as the WinUI front end
+    /// names it.
+    fn scan_command(&mut self, cx: &mut Cx<'_, Msg>, command: &str) {
+        let current = commands_logic::current_scan(self.page.tree.as_deref());
+        let picked = self.page.header.picked_root();
+        if let Some(path) = requested_scan(command, current, picked.as_ref()) {
+            self.start_scan(cx, Source::Folder(path));
+        }
+    }
+
+    /// The paths a File menu command acts on: on the Search page the picked results (or the
+    /// keyboard's row), at most `most`. The other tabs' rows come with their pages.
+    fn command_paths(&self, most: usize) -> Vec<PathBuf> {
+        if self.page.on_search() {
+            self.page.target_paths(most)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// A switch of the Options menu turned over: kept, saved, and the window drawn for it.
+    fn switch(&mut self, key: &'static str, on: bool) {
+        self.page.set_switch(key, on);
+        if self.saves {
+            save_setting(key, if on { "1" } else { "0" }.into(), false);
         }
     }
 
@@ -253,14 +520,37 @@ impl Next {
         self.page.said = None;
         match cmd {
             Cmd::Off => {}
+            Cmd::ScanAgain => self.scan_command(cx, "mScan"),
+            Cmd::SelectFolder => {
+                let Some(proxy) = self.proxy.clone() else { return };
+                platform::pick_folder_async(None, move |p| {
+                    proxy.send(Msg::Picked(p.map(Source::Folder)));
+                });
+            }
+            Cmd::OpenCsv => {
+                let Some(proxy) = self.proxy.clone() else { return };
+                platform::pick_files_async(None, "CSV files", &["csv"], move |v| {
+                    proxy.send(Msg::Picked(v.into_iter().next().map(Source::Csv)));
+                });
+            }
+            Cmd::StopScan => self.stop_scan(),
+            Cmd::NewInstance => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).spawn();
+                }
+            }
             Cmd::SearchNames => {
                 self.show_tab(cx, page::SEARCH_TAB);
                 self.page.focus = Focus::Field;
                 self.page.field.field_mut().select_all();
             }
+            Cmd::Filter => {
+                self.page.focus = Focus::Filter;
+                self.page.filter.field_mut().select_all();
+            }
             Cmd::Explore => {
                 // as the WinUI front end: every picked result, up to ten windows
-                let paths = self.page.target_paths(10);
+                let paths = self.command_paths(MAX_OPEN);
                 if paths.is_empty() {
                     self.page.said = Some("Explore Folder: pick a result first.".into());
                 }
@@ -268,17 +558,43 @@ impl Next {
                     platform::reveal_in_file_manager(&p);
                 }
             }
+            Cmd::CommandPrompt => match self.command_paths(1).pop() {
+                Some(p) => command_prompt(p),
+                None => self.page.said = Some("Command Prompt Here: pick a result first.".into()),
+            },
             Cmd::CopyPath => {
-                let paths = self.page.target_paths(100_000);
+                let paths = self.command_paths(100_000);
                 if paths.is_empty() {
                     self.page.said = Some("Copy Path: pick a result first.".into());
                 } else {
-                    let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\r\n");
-                    let ok = platform::set_clipboard_text(&text);
-                    self.page.said = Some(if !ok { "Couldn't put the path on the clipboard.".into() } else if paths.len() == 1 { "Copied the path.".into() } else { format!("Copied {} paths.", paths.len()) });
+                    self.page.said = Some(copy_paths(&paths));
+                }
+            }
+            Cmd::ExportCsv => {
+                // WizTree's format, so the file loads back here or in WizTree; as the WinUI
+                // front end, nothing with no scan on screen
+                if let (Some(tree), Some(proxy)) = (self.page.tree.clone(), self.proxy.clone()) {
+                    std::thread::spawn(move || {
+                        let path = user_dir("Documents").join(format!("Sprawl export {}.csv", stamp()));
+                        let res = std::fs::File::create(&path).and_then(|f| {
+                            let mut w = std::io::BufWriter::new(f);
+                            sprawl_core::export_csv(&tree, &mut w)?;
+                            std::io::Write::flush(&mut w)
+                        });
+                        proxy.send(Msg::Said(commands_logic::save_result(&path, res)));
+                    });
                 }
             }
             Cmd::Exit => return self.quit(cx),
+            Cmd::ShowHeader => {
+                let on = !self.page.show_header;
+                self.switch("oHeader", on);
+                self.page.header.drive.close();
+            }
+            Cmd::AutoScan => {
+                let on = !self.page.header.auto_scan;
+                self.switch("oAuto", on);
+            }
             Cmd::Sort(column) => {
                 if self.page.sort_by(column) {
                     self.search();
@@ -290,8 +606,217 @@ impl Next {
                 self.search();
                 self.save_table();
             }
+            Cmd::Tab(i) => self.show_tab(cx, i),
         }
         cx.request_redraw_all();
+    }
+
+    /// Runs a row of the row menu on what it was opened for.
+    fn run_row(&mut self, cx: &mut Cx<'_, Msg>, cmd: RowCmd, target: Target) {
+        self.page.said = None;
+        let first = target.paths.first().cloned();
+        match cmd {
+            RowCmd::Off => {}
+            RowCmd::Open => {
+                if target.surface == Surface::Search {
+                    // every picked result: a file with its program, a folder in Explorer
+                    if target.paths.len() > MAX_OPEN {
+                        self.page.said = Some(commands_logic::open_limit_note(target.paths.len(), MAX_OPEN));
+                    } else {
+                        for p in &target.paths {
+                            self.open_path(p);
+                        }
+                    }
+                } else if let Some(p) = first {
+                    let _ = std::process::Command::new(explorer()).arg(p).spawn();
+                }
+            }
+            RowCmd::Explore => {
+                for p in target.paths.iter().take(MAX_OPEN) {
+                    platform::reveal_in_file_manager(p);
+                }
+            }
+            RowCmd::ScanHere => {
+                if let Some(p) = first {
+                    let folder = if p.is_dir() { p } else { p.parent().map(Path::to_path_buf).unwrap_or(p) };
+                    if folder.exists() {
+                        self.show_tab(cx, 0);
+                        self.start_scan(cx, Source::Folder(folder));
+                    } else {
+                        self.page.said = Some("That folder is gone.".into());
+                    }
+                }
+            }
+            RowCmd::CommandPrompt => {
+                if let Some(p) = first {
+                    command_prompt(p);
+                }
+            }
+            RowCmd::CopyPath => self.page.said = Some(copy_paths(&target.paths)),
+            RowCmd::Windows => {
+                if let Some(p) = first {
+                    self.windows_menu(cx, p, target.on_scan, target.paths.len());
+                }
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// "Windows menu...": Explorer's own menu for one row, at the pointer. What it does is not
+    /// checked by Sprawl; refused for several rows, a network path, a row of a scan still
+    /// reading, and as administrator unless allowed (the WinUI front end's `shell_menu`).
+    fn windows_menu(&mut self, cx: &mut Cx<'_, Msg>, path: PathBuf, on_scan: bool, picked: usize) {
+        if on_scan && self.page.header.job.is_some() {
+            self.page.said = Some("A scan is running: the Windows menu for its rows is back when it has finished.".into());
+            return;
+        }
+        if let Some(why) = shellmenu::unavailable(picked) {
+            self.page.said = Some(format!("Windows menu: {why}"));
+            return;
+        }
+        if sprawl_core::local::lexical(&path).is_err() {
+            self.page.said = Some("Windows menu: not for network folders, which Sprawl shows read only. Open the folder in Explorer instead.".into());
+            return;
+        }
+        let Some(owner) = winicon::hwnd(cx.window()) else { return };
+        let allowed = sprawl_shell::admin_store::get(SHELL_MENU_KEY);
+        // the menu runs its own loop until it closes: no press of this window is held after it
+        self.let_go(cx);
+        match shellmenu::show(owner, &path, allowed, SHELL_MENU_WHAT, self.mods.shift) {
+            Ok(Shown::Closed) => {}
+            Ok(Shown::Ran(verb)) => {
+                if on_scan {
+                    // the reread of the row's folder comes with the views that show the scan
+                    let what = if verb.is_empty() { "That".to_string() } else { format!("\u{201c}{verb}\u{201d}") };
+                    self.page.said = Some(format!("{what} ran outside Sprawl's checks; press F5 to read the scan again."));
+                }
+            }
+            Err(why) => self.page.said = Some(format!("Windows menu: {why}")),
+        }
+    }
+
+    /// Opens the row menu for Search result `i`, at `(x, y)`: on every picked result when `i`
+    /// is one of them, else on `i` alone, which the keyboard's row moves to and the other picks
+    /// are let go (the WinUI front end's `menu_pick`).
+    fn search_row_menu(&mut self, i: usize, x: f32, y: f32, by_key: bool) {
+        let Some(&row) = self.page.hits.rows.get(i) else { return };
+        if !self.page.picks.contains(&row) {
+            self.page.picks.clear();
+        }
+        self.page.cursor = Some(i);
+        self.page.focus = Focus::Rows;
+        let paths = self.page.target_paths(100_000);
+        // a result comes from a saved scan or a folder read at start, never the scan on screen
+        self.open_row_menu(Target { surface: Surface::Search, paths, on_scan: false }, x, y, by_key);
+    }
+
+    /// Opens the row menu on `target` at `(x, y)`.
+    fn open_row_menu(&mut self, target: Target, x: f32, y: f32, by_key: bool) {
+        self.page.table.cancel();
+        self.header_down = false;
+        self.page.hover = None;
+        self.page.col_menu = None;
+        let allowed = !sprawl_core::elevation().unwrap_or(true) || sprawl_shell::admin_store::get(SHELL_MENU_KEY);
+        let mut m = RowMenu::new(target, x, y, page::menu_look(), self.page.icon_face, allowed);
+        if by_key {
+            m.menu.step(true);
+        }
+        self.page.row_menu = Some(m);
+    }
+
+    /// Gives the open row menu an event; true when it took it. While it is open it is a popup.
+    fn row_menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some(m) = &mut self.page.row_menu else { return false };
+        let menu = &mut m.menu;
+        let mut chosen = None;
+        match event {
+            Event::PointerMove { x, y } => {
+                self.pointer = (*x, *y);
+                let _ = menu.route_pointer(*x, *y);
+                cx.set_cursor(Cursor::Default);
+            }
+            Event::Press { x, y, button: Button::Left, .. } => match menu.click(*x, *y) {
+                submenu::Outcome::Chosen(c) => chosen = Some(c),
+                submenu::Outcome::Outside | submenu::Outcome::Close => {
+                    self.page.row_menu = None;
+                    cx.forget_click();
+                }
+                _ => {}
+            },
+            Event::Press { .. } => self.page.row_menu = None,
+            Event::Release { .. } | Event::Text(_) | Event::MenuKey { .. } => {}
+            Event::Wheel { dy, .. } => {
+                let _ = menu.route_wheel(self.pointer.0, self.pointer.1, *dy);
+            }
+            Event::Key(k) => match k.name {
+                Some(KeyName::Escape) => self.page.row_menu = None,
+                Some(KeyName::Up) => menu.step(false),
+                Some(KeyName::Down) => menu.step(true),
+                Some(KeyName::Enter | KeyName::Space) if !k.repeat => chosen = menu.chosen(),
+                _ => {}
+            },
+            _ => return false,
+        }
+        if let Some(cmd) = chosen {
+            if let Some(m) = self.page.row_menu.take() {
+                self.run_row(cx, cmd, m.target);
+            }
+        }
+        cx.request_redraw_all();
+        true
+    }
+
+    /// Gives the drive picker's open list an event; true when it took it.
+    fn drive_list_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let field = self.page.header.picker_at;
+        let drive = &mut self.page.header.drive;
+        if !drive.is_open() {
+            return false;
+        }
+        let out = match event {
+            Event::PointerMove { x, y } => {
+                self.pointer = (*x, *y);
+                cx.set_cursor(Cursor::Default);
+                if drive.pointer(*x, *y) {
+                    cx.request_redraw_all();
+                }
+                return true;
+            }
+            Event::Press { x, y, .. } => drive.press(field, *x, *y),
+            Event::Release { x, y, button: Button::Left } => drive.release(field, *x, *y),
+            Event::Wheel { dy, .. } => {
+                if drive.wheel(self.pointer.0, self.pointer.1, *dy) {
+                    cx.request_redraw_all();
+                }
+                return true;
+            }
+            Event::Key(k) => match &k.name {
+                Some(name) => drive.key(field, name, k.mods),
+                None => return true,
+            },
+            Event::Text(_) | Event::MenuKey { .. } | Event::Release { .. } => return true,
+            _ => return false,
+        };
+        if out == Pick::Closed {
+            cx.forget_click();
+        }
+        self.picked(cx, out);
+        cx.request_redraw_all();
+        true
+    }
+
+    /// The drive picker said `out`: a new drive is scanned at once when Options says so, and
+    /// with nothing scanned the facts card names it (the WinUI front end's `ScanSelectedDrive`).
+    fn picked(&mut self, cx: &mut Cx<'_, Msg>, out: Pick) {
+        if let Pick::Changed(_) = out {
+            if self.page.header.auto_scan {
+                self.scan_command(cx, "ScanSelectedDrive");
+            } else if self.page.header.scanned.is_none() {
+                let root = self.page.header.picked_root().map(PathBuf::from);
+                self.page.header.space = root.as_deref().and_then(drives::disk_space);
+                self.page.header.selected = root;
+            }
+        }
     }
 
     /// Gives the menu bar an event; true when the event was the bar's and goes no further.
@@ -371,6 +896,7 @@ impl Next {
         self.page.table.cancel();
         self.header_down = false;
         self.page.hover = None;
+        self.page.row_menu = None;
         self.page.col_menu = Some(Menu::new(self.page.table.column_menu("Reset columns", |c| c), x, y, false).with_look(page::menu_look()));
         cx.request_redraw_all();
     }
@@ -422,6 +948,76 @@ impl Next {
         cx.request_redraw_all();
         true
     }
+
+    /// Gives the shown tab's built body an event; true when it took it.
+    fn body_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event, view: &View) -> bool {
+        let l = self.page.lay(view.w, view.h);
+        let focused = view.active && !self.page.strip.is_active() && self.page.focus == Focus::Rows;
+        let page = &mut self.page;
+        let tree = page.filtered.as_ref().map(|(_, t)| t.clone()).or_else(|| page.tree.clone());
+        let Some(body) = page.slots.get_mut(page.tab).and_then(|s| s.body()) else { return false };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused };
+        match body.event(cx, event, l.pane, &f) {
+            Took::Unused => false,
+            Took::Used => {
+                if matches!(event, Event::Press { .. }) {
+                    self.page.focus = Focus::Rows;
+                }
+                true
+            }
+            Took::RowMenu { surface, paths, on_scan, x, y, by_key } => {
+                self.page.focus = Focus::Rows;
+                self.open_row_menu(Target { surface, paths, on_scan }, x, y, by_key);
+                cx.request_redraw_all();
+                true
+            }
+            Took::WindowsMenu { path, on_scan } => {
+                self.windows_menu(cx, path, on_scan, 1);
+                cx.request_redraw_all();
+                true
+            }
+        }
+    }
+}
+
+/// Explorer, which opens a folder in a window and a file with its default program.
+fn explorer() -> PathBuf {
+    std::env::var_os("SystemRoot").map(|w| PathBuf::from(w).join("explorer.exe")).unwrap_or_else(|| "explorer.exe".into())
+}
+
+impl Next {
+    /// Open on a result: Explorer opens it (the WinUI front end's `search_open`); one that is
+    /// gone is said so.
+    fn open_path(&mut self, path: &Path) {
+        let Ok(m) = std::fs::metadata(path) else {
+            self.page.said = Some(format!("{} isn't there any more. Scan again to update the results.", path.display()));
+            return;
+        };
+        let _ = std::process::Command::new(explorer()).arg(path).spawn();
+        self.page.said = Some(format!("{} {}", if m.is_dir() { "Opened" } else { "Opening" }, path.display()));
+    }
+}
+
+/// A command prompt in `p`'s folder (a file's own folder), in a console of its own.
+fn command_prompt(mut p: PathBuf) {
+    if !p.is_dir() {
+        p.pop();
+    }
+    use std::os::windows::process::CommandExt;
+    // CREATE_NEW_CONSOLE: this program has none to share
+    let _ = std::process::Command::new("cmd.exe").arg("/K").current_dir(p).creation_flags(0x10).spawn();
+}
+
+/// `paths` on the clipboard, one a line; what the footer says about it.
+fn copy_paths(paths: &[PathBuf]) -> String {
+    let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\r\n");
+    if !platform::set_clipboard_text(&text) {
+        "Couldn't put the path on the clipboard.".into()
+    } else if paths.len() == 1 {
+        "Copied the path.".into()
+    } else {
+        format!("Copied {} paths.", paths.len())
+    }
 }
 
 impl App for Next {
@@ -438,8 +1034,8 @@ impl App for Next {
             self.page.set_theme(self.page.dark, true);
         }
         self.blink = platform::caret_blink_time();
-        // the settings, read meanwhile: the table's columns, the menus' ticks, and the window
-        // where it was left
+        // the settings, read meanwhile: the table's columns, the menus' ticks, whether the
+        // header is shown, and the window where it was left
         let settings = self.settings.take().and_then(|reading| reading.join().ok()).unwrap_or_default();
         sprawl_shell::format::DECIMAL.store(settings.bool("decimal") == Some(true), Ordering::Relaxed);
         self.page.apply_settings(&settings);
@@ -474,7 +1070,10 @@ impl App for Next {
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         let (w, h) = cx.size();
-        let l = lay(w, h);
+        let l = self.page.lay(w, h);
+        if let Event::Modifiers(m) = &event {
+            self.mods = *m;
+        }
         // a press the window lost is let go of, everywhere, before anything else
         if press::is_lost(&event) {
             self.let_go(cx);
@@ -482,6 +1081,8 @@ impl App for Next {
                 // Alt+Tab took the keyboard: the release of Alt never comes, and menus close
                 self.page.strip.close();
                 self.page.col_menu = None;
+                self.page.row_menu = None;
+                self.page.header.drive.close();
             }
             return;
         }
@@ -493,9 +1094,26 @@ impl App for Next {
                 return;
             }
         }
-        // the popups first: the header's menu of columns, then the menu bar
-        if self.columns_event(cx, &event) || self.strip_event(cx, &event) {
+        // the popups first: the menus of columns and rows, the picker's list, then the bar
+        if self.columns_event(cx, &event) || self.row_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
             return;
+        }
+        // the filter box, on every tab: it answers its own presses, keys, menu and input method
+        let filter_focused = self.page.focus == Focus::Filter;
+        match self.page.filter.on_event(cx, &mut self.page.filter_input, l.filter, filter_focused, &event) {
+            FieldOutcome::Unused => {}
+            FieldOutcome::Focus => {
+                self.page.focus = Focus::Filter;
+                cx.request_redraw_all();
+                return;
+            }
+            FieldOutcome::Edited => {
+                self.page.said = None;
+                cx.timer_at("filter", cx.now() + FILTER_WAIT);
+                cx.request_redraw_all();
+                return;
+            }
+            _ => return,
         }
         if self.page.on_search() {
             // the search box: it answers its own presses, keys, menu and input method
@@ -527,6 +1145,18 @@ impl App for Next {
                 }
                 return;
             }
+        } else if !matches!(event, Event::Key(_)) || self.page.focus == Focus::Rows {
+            // the tab's own page, when it has one; the window's chrome keeps its presses
+            let over_chrome = match &event {
+                Event::Press { x, y, .. } | Event::PointerMove { x, y } => !l.pane.contains(*x, *y),
+                _ => false,
+            };
+            if !over_chrome {
+                let view = View { w, h, active: cx.focused(), maximized: cx.maximized(), caret_on: false, bar_active: false };
+                if self.body_event(cx, &event, &view) {
+                    return;
+                }
+            }
         }
         match event {
             Event::PointerMove { x, y } => {
@@ -539,9 +1169,10 @@ impl App for Next {
                     return;
                 }
                 let t = self.target(w, h, x, y);
+                let in_text = (self.page.on_search() && self.page.field.text_rect(l.field).contains(x, y)) || self.page.filter.text_rect(l.filter).contains(x, y);
                 cx.set_cursor(match t {
                     Some(Hover::Header(HeaderHit::Edge(_))) => Cursor::ResizeEw,
-                    None | Some(Hover::Row(_)) if self.page.on_search() && self.page.field.text_rect(l.field).contains(x, y) => Cursor::Text,
+                    None | Some(Hover::Row(_)) if in_text => Cursor::Text,
                     _ => Cursor::Default,
                 });
                 if t != self.page.hover {
@@ -557,8 +1188,12 @@ impl App for Next {
             Event::Press { x, y, button: Button::Left, clicks } => {
                 let t = self.target(w, h, x, y);
                 match t {
-                    Some(Hover::Caption(_) | Hover::Tab(_)) => {
+                    Some(Hover::Caption(_) | Hover::Tab(_) | Hover::Scan | Hover::Rescan) => {
                         self.page.armed.press(t.unwrap_or(Hover::Clear));
+                    }
+                    Some(Hover::Drive) => {
+                        let out = self.page.header.drive.press(self.page.header.picker_at, x, y);
+                        self.picked(cx, out);
                     }
                     Some(Hover::Header(_)) => {
                         if table::header_check_hit(&self.page.table, l.header, 0, x, y) {
@@ -575,7 +1210,7 @@ impl App for Next {
                             self.page.toggle_pick(i);
                         }
                     }
-                    Some(Hover::Clear) => {}
+                    Some(Hover::Clear | Hover::FilterClear) => {}
                     None if y < chrome::TITLE_H => {
                         if clicks == 2 {
                             cx.title_double_click();
@@ -588,12 +1223,25 @@ impl App for Next {
                 }
                 cx.request_redraw_all();
             }
-            // a secondary press on the header: the menu that hides, shows and resets columns
-            Event::Press { x, y, button: Button::Right, .. } => {
-                if matches!(self.target(w, h, x, y), Some(Hover::Header(_))) {
-                    self.open_columns(cx, x, y);
+            // a secondary press: the header's menu of columns, or a result's row menu (with
+            // Shift held, Explorer's own menu at once)
+            Event::Press { x, y, button: Button::Right, .. } => match self.target(w, h, x, y) {
+                Some(Hover::Header(_)) => self.open_columns(cx, x, y),
+                Some(Hover::Row(i)) if self.mods.shift => {
+                    if let Some(&(k, id)) = self.page.hits.rows.get(i) {
+                        if let Some(p) = self.page.places.get(k as usize).map(|p| p.ix.path_of(id)) {
+                            self.page.cursor = Some(i);
+                            self.windows_menu(cx, p, false, 1);
+                        }
+                    }
+                    cx.request_redraw_all();
                 }
-            }
+                Some(Hover::Row(i)) => {
+                    self.search_row_menu(i, x, y, false);
+                    cx.request_redraw_all();
+                }
+                _ => {}
+            },
             Event::Release { x, y, button: Button::Left } => {
                 if std::mem::take(&mut self.header_down) {
                     match self.page.table.release_at(l.header, x, y) {
@@ -609,6 +1257,12 @@ impl App for Next {
                     cx.request_redraw_all();
                     return;
                 }
+                if self.page.header.drive.pressed() {
+                    let out = self.page.header.drive.release(self.page.header.picker_at, x, y);
+                    self.picked(cx, out);
+                    cx.request_redraw_all();
+                    return;
+                }
                 let over = self.target(w, h, x, y);
                 let Some(fired) = self.page.armed.release(over.as_ref()) else {
                     cx.request_redraw_all();
@@ -618,7 +1272,16 @@ impl App for Next {
                     Hover::Caption(WinButton::Close) => return self.quit(cx),
                     Hover::Caption(WinButton::Max) => cx.toggle_maximize(),
                     Hover::Caption(WinButton::Min) => cx.minimize(),
-                    Hover::Tab(i) => self.show_tab(cx, i),
+                    Hover::Tab(i) => {
+                        self.show_tab(cx, i);
+                        if i == page::SEARCH_TAB {
+                            self.page.focus = Focus::Field;
+                        }
+                    }
+                    // Scan scans what the picker says; while a scan reads, it is Stop
+                    Hover::Scan if self.page.header.job.is_some() => self.stop_scan(),
+                    Hover::Scan => self.scan_command(cx, "ScanButton"),
+                    Hover::Rescan => self.scan_command(cx, "ScanAgain"),
                     _ => {}
                 }
                 cx.request_redraw_all();
@@ -634,22 +1297,29 @@ impl App for Next {
                     }
                 }
             }
-            // the Menu key or Shift+F10 on the results: the columns' menu, by the keyboard
-            Event::MenuKey { .. } if self.page.on_search() && self.page.focus == Focus::Rows => {
-                self.open_columns(cx, l.header.x + 40.0, l.header.bottom());
-            }
+            // the Menu key or Shift+F10 on the results: the keyboard's row's menu, or with no
+            // row the columns' menu
+            Event::MenuKey { .. } if self.page.on_search() && self.page.focus == Focus::Rows => self.menu_key(cx, &l),
             Event::Key(k) => {
                 let Some(name) = k.name else { return };
+                // Esc stops a scan when nothing on the page took it
+                if name == KeyName::Escape && self.page.header.job.is_some() && !k.repeat {
+                    self.stop_scan();
+                    cx.request_redraw_all();
+                    return;
+                }
                 // the menu bar's shortcuts, which work with its menus closed
-                let shortcut = match (&name, k.mods) {
-                    (KeyName::Char('f'), Mods { ctrl: true, shift: false, alt: false, .. }) => Some(Cmd::SearchNames),
-                    (KeyName::Char('e'), Mods { ctrl: true, shift: false, alt: false, .. }) => Some(Cmd::Explore),
-                    (KeyName::Char('p'), Mods { ctrl: true, shift: true, alt: false, .. }) => Some(Cmd::CopyPath),
-                    _ => None,
-                };
-                if let Some(cmd) = shortcut {
+                if let Some(cmd) = menus::shortcut(&name, k.mods) {
                     if !k.repeat {
                         self.run(cx, cmd);
+                    }
+                    return;
+                }
+                if self.page.focus == Focus::Filter {
+                    // Esc, Enter and Tab leave the filter box for the page
+                    if matches!(name, KeyName::Escape | KeyName::Enter | KeyName::Tab) {
+                        self.page.focus = if self.page.on_search() { Focus::Field } else { Focus::Rows };
+                        cx.request_redraw_all();
                     }
                     return;
                 }
@@ -658,7 +1328,7 @@ impl App for Next {
                 }
                 let rows = !self.page.hits.rows.is_empty();
                 match (self.page.focus, name) {
-                    (Focus::Rows, KeyName::F(10)) if k.mods.shift => return self.open_columns(cx, l.header.x + 40.0, l.header.bottom()),
+                    (Focus::Rows, KeyName::F(10)) if k.mods.shift => return self.menu_key(cx, &l),
                     (Focus::Field, KeyName::Down | KeyName::Tab) if rows => {
                         self.page.focus = Focus::Rows;
                         if self.page.cursor.is_none() {
@@ -702,7 +1372,6 @@ impl App for Next {
             }
             Msg::Reading(label) => {
                 self.page.reading.push(label);
-                cx.request_redraw_all();
             }
             Msg::Place(label, result) => {
                 if let Some(at) = self.page.reading.iter().position(|r| *r == label) {
@@ -714,14 +1383,20 @@ impl App for Next {
                 }
                 // what is typed already is searched in the place that has just come
                 self.search();
-                cx.request_redraw_all();
             }
             Msg::Hits(hits) => {
-                if self.page.set_hits(hits, self.gen) {
-                    cx.request_redraw_all();
+                if !self.page.set_hits(hits, self.gen) {
+                    return;
                 }
             }
+            Msg::Drives(list, space) => self.page.header.set_drives(list, space),
+            Msg::Scanned(gen, result) => self.scanned(cx, gen, result),
+            Msg::Filtered(pattern, base, tree) => self.filtered(pattern, base, tree),
+            Msg::Picked(Some(source)) => self.start_scan(cx, source),
+            Msg::Picked(None) => return,
+            Msg::Said(text) => self.page.said = Some(text),
         }
+        cx.request_redraw_all();
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
@@ -733,10 +1408,16 @@ impl App for Next {
                 }
                 return;
             }
+            "filter" => {
+                self.apply_filter(false);
+                cx.request_redraw_all();
+                return;
+            }
             _ => {}
         }
         let (w, h) = cx.size();
-        let l = lay(w, h);
+        let l = self.page.lay(w, h);
+        self.page.filter.on_timer(cx, &mut self.page.filter_input, l.filter, name);
         self.page.field.on_timer(cx, &mut self.page.input, l.field, name);
         let (mut vp, bars) = self.bars(l.rows);
         if self.bar.on_timer(cx, &mut vp, bars, name).scrolled {
@@ -747,10 +1428,20 @@ impl App for Next {
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         let (w, h) = cx.size();
         let active = cx.focused();
-        let l = lay(w, h);
-        let typing = self.page.on_search() && self.page.focus == Focus::Field && !self.page.strip.is_active() && self.page.col_menu.is_none();
+        let l = self.page.lay(w, h);
+        let popup = self.page.strip.is_active() || self.page.col_menu.is_some() || self.page.row_menu.is_some() || self.page.header.drive.is_open();
+        // the box with the keyboard: the search box on its page, or the filter box on any
+        let typing = match self.page.focus {
+            Focus::Field => self.page.on_search() && !popup,
+            Focus::Filter => !popup,
+            Focus::Rows => false,
+        };
         let focused = typing && active;
-        let caret_on = self.page.field.field_mut().blink_caret(cx.anim(), "search", self.blink, focused);
+        let caret_on = if self.page.focus == Focus::Filter {
+            self.page.filter.field_mut().blink_caret(cx.anim(), "filter", self.blink, focused)
+        } else {
+            self.page.field.field_mut().blink_caret(cx.anim(), "search", self.blink, focused)
+        };
         let view = View { w, h, active, maximized: cx.maximized(), caret_on, bar_active: self.bar.active().0 };
         let sliding = self.tab_moved.is_some_and(|at| cx.now().saturating_duration_since(at) < TAB_SLIDE);
         // The menus are frosted: each keeps a blurred copy of the page under it, taken when it
@@ -776,9 +1467,17 @@ impl App for Next {
             None => (self.under, self.under_asked) = (None, false),
         }
         self.page.paint(p, &view, Some(cx.anim()));
+        let ime_rect = match self.page.focus {
+            Focus::Filter => l.filter,
+            _ => l.field,
+        };
         if focused {
-            // the caret's blink redraws the field only
-            cx.animating(l.field);
+            // the caret's blink redraws its box only
+            cx.animating(ime_rect);
+        }
+        if self.page.header.job.is_some() && self.page.show_header {
+            // the bar runs and the count of items read goes up while a scan reads
+            cx.animating(header::cards(l.cards).select);
         }
         if sliding {
             // the line under the tabs is on its way to the tab just picked; an open menu over
@@ -790,10 +1489,12 @@ impl App for Next {
         } else {
             self.tab_moved = None;
         }
-        // The input method is allowed while the box has the keyboard, its candidate window by
+        // The input method is allowed while a box has the keyboard, its candidate window by
         // the box's text. (The framed field gives no caret rectangle to place it exactly.)
-        let ime = typing && !self.page.input.menu_open();
-        cx.set_ime_focus(ime.then(|| self.page.field.text_rect(l.field)));
+        let menu_open = self.page.input.menu_open() || self.page.filter_input.menu_open();
+        let ime = typing && !menu_open;
+        let text_rect = if self.page.focus == Focus::Filter { self.page.filter.text_rect(l.filter) } else { self.page.field.text_rect(l.field) };
+        cx.set_ime_focus(ime.then_some(text_rect));
         if !chrome::NATIVE_FRAME {
             // Windows 11's snap layouts over the maximize button, clear of the resize band
             let mut max = caption(w, WinButton::Max);
@@ -807,7 +1508,22 @@ impl App for Next {
     }
 
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
-        if !self.time || !report.ok {
+        if !report.ok {
+            return;
+        }
+        if report.on_screen && !self.drives_asked && !self.time {
+            // The drive picker's list, read once the first frame is up: asking every drive
+            // for its label can wake a sleeping disk, and the window need not wait for it.
+            self.drives_asked = true;
+            if let Some(proxy) = self.proxy.clone() {
+                std::thread::spawn(move || {
+                    let list = drives::drives();
+                    let space = list.first().and_then(|d| drives::disk_space(Path::new(&d.root)));
+                    proxy.send(Msg::Drives(list, space));
+                });
+            }
+        }
+        if !self.time {
             return;
         }
         if !report.on_screen {
@@ -834,6 +1550,21 @@ impl App for Next {
         println!("  background {}, scale {}, size {:?}, window has the keyboard {}, icon font {}", cx.background(), cx.scale(), cx.size(), cx.focused(), self.page.icon_face);
         self.time = false;
         cx.exit();
+    }
+}
+
+impl Next {
+    /// The Menu key or Shift+F10 on the results: the keyboard's row's menu under the row, or
+    /// with no row the columns' menu.
+    fn menu_key(&mut self, cx: &mut Cx<'_, Msg>, l: &page::Lay) {
+        match self.page.cursor {
+            Some(i) => {
+                let r = self.page.rows(l.rows).rect(l.rows, i);
+                self.search_row_menu(i, r.x + 40.0, r.bottom(), true);
+                cx.request_redraw_all();
+            }
+            None => self.open_columns(cx, l.header.x + 40.0, l.header.bottom()),
+        }
     }
 }
 
@@ -868,6 +1599,16 @@ struct Args {
     by_pointer: bool,
     columns_menu: bool,
     hide: Vec<String>,
+    /// Pictures only: a folder scanned as the scan on screen (the header's facts, the title),
+    /// the filter box's text (applied to that scan), the header hidden, the drive picker's list
+    /// open, the row menu open on a result, results picked, and the filter box focused.
+    scan: Option<PathBuf>,
+    filter: String,
+    no_header: bool,
+    drive_list: bool,
+    row_menu: Option<usize>,
+    pick: Vec<usize>,
+    focus_filter: bool,
 }
 
 fn args() -> Args {
@@ -900,6 +1641,13 @@ fn args() -> Args {
             Some("--by-pointer") => a.by_pointer = true,
             Some("--columns-menu") => a.columns_menu = true,
             Some("--hide") => a.hide.push(text()),
+            Some("--scan") => a.scan = it.next().map(PathBuf::from),
+            Some("--filter") => a.filter = text(),
+            Some("--no-header") => a.no_header = true,
+            Some("--drive-list") => a.drive_list = true,
+            Some("--row-menu") => a.row_menu = text().parse().ok(),
+            Some("--pick") => a.pick.extend(text().parse::<usize>().ok()),
+            Some("--focus") => a.focus_filter = text() == "filter",
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
@@ -908,7 +1656,8 @@ fn args() -> Args {
 
 /// `--screenshot`: the window drawn into a bitmap and written as a PNG, with no window.
 /// The folders given are read and the query searched before the picture is drawn, on this
-/// thread. Nothing of the user's is read or written: no settings, no saved scans.
+/// thread. Nothing of the user's is read or written: no settings, no saved scans, no drives
+/// (the picker lists the scanned folder's own drive, named plainly).
 fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
     let dark = a.dark.unwrap_or_else(platform::system_is_dark);
@@ -917,6 +1666,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     if let Some(tab) = a.tab {
         page.tab = tab;
     }
+    page.show_header = !a.no_header;
     for title in &a.hide {
         let k = page.table.columns().iter().position(|c| c.title.eq_ignore_ascii_case(title)).ok_or_else(|| format!("no column {title}"))?;
         page.table.set_shown(k, false);
@@ -933,12 +1683,42 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
             page.set_hits(hits, 1);
         }
     }
+    for &i in &a.pick {
+        page.toggle_pick(i);
+    }
+    if let Some(folder) = &a.scan {
+        let started = Instant::now();
+        let tree = sprawl_core::scan_auto(folder, &Progress::new()).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let secs = started.elapsed().as_secs_f64();
+        let hd = &mut page.header;
+        let root_text = folder.display().to_string();
+        let letter = root_text.get(..3).filter(|r| r.ends_with(":\\")).unwrap_or(r"X:\").to_string();
+        hd.set_drives(vec![Drive { root: letter, label: "Local Disk".into(), kind: 3 }], None);
+        hd.status = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method));
+        hd.scanned = Some(Scanned::of(&tree, folder.clone(), secs));
+        hd.space = drives::disk_space(folder);
+        hd.ended = true;
+        page.title = format!("[{}]  -  Sprawl", folder.display());
+        let tree = Arc::new(tree);
+        if !a.filter.is_empty() {
+            let filtered = sprawl_core::filter_tree(&tree, a.filter.trim());
+            page.header.status = format!("Filter \"{}\": {} files, {}", a.filter.trim(), thousands(filtered.nodes[ROOT].files), size(filtered.nodes[ROOT].size));
+            page.filtered = Some((a.filter.trim().to_string(), Arc::new(filtered)));
+        }
+        page.tree = Some(tree);
+    }
+    if !a.filter.is_empty() {
+        page.filter.field_mut().set_text(&a.filter);
+    }
+    if a.focus_filter {
+        page.focus = Focus::Filter;
+    }
     let (w, h) = a.size;
     let view = View { w, h, active: true, maximized: false, caret_on: true, bar_active: false };
     let mut bmp = mdshared_text::Bitmap::new((w * a.scale).round() as u32, (h * a.scale).round() as u32);
     let mut p = Painter::new(&mut bmp, &mut gfx, a.scale);
-    // drawn once so the bar and the header know their places, then the menu asked for is
-    // opened as the keyboard or a secondary press would open it, and the picture drawn
+    // drawn once so the bar, the header and the rows know their places, then the menu asked
+    // for is opened as the keyboard or a press would open it, and the picture drawn
     page.paint(&mut p, &view, None);
     if let Some((title, downs)) = &a.menu {
         let at = ["file", "options", "help"].iter().position(|t| t.eq_ignore_ascii_case(title)).ok_or_else(|| format!("no menu {title}"))?;
@@ -955,15 +1735,35 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
             page.strip.key(&KeyName::Right, Mods::default());
         }
     }
+    let l = page.lay(w, h);
     if a.columns_menu {
-        let l = lay(w, h);
         let at = page.table.cell(l.header, 2);
         let mut menu = Menu::new(page.table.column_menu("Reset columns", |c| c), at.cx(), l.header.bottom(), false).with_look(page::menu_look());
         menu.step(true);
         page.col_menu = Some(menu);
     }
+    if a.drive_list {
+        let field = page.header.picker_at;
+        let _ = page.header.drive.press(field, field.cx(), field.cy());
+        let _ = page.header.drive.release(field, field.cx(), field.cy());
+    }
+    if let Some(i) = a.row_menu {
+        // as a right-click on the row's name would open it, the pointer then on its fourth row
+        let Some(&row) = page.hits.rows.get(i) else { return Err(format!("no result {i}")) };
+        if !page.picks.contains(&row) {
+            page.picks.clear();
+        }
+        page.cursor = Some(i);
+        page.focus = Focus::Rows;
+        let r = page.rows(l.rows).rect(l.rows, i);
+        let target = Target { surface: Surface::Search, paths: page.target_paths(100_000), on_scan: false };
+        let mut m = RowMenu::new(target, r.x + 150.0, r.cy(), page::menu_look(), page.icon_face, true);
+        for _ in 0..4 {
+            m.menu.step(true);
+        }
+        page.row_menu = Some(m);
+    }
     page.paint(&mut p, &view, None);
-    drop(p);
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
 }
 
@@ -1006,11 +1806,16 @@ fn main() {
         tab_moved: None,
         blink: None,
         pointer: (-1.0, -1.0),
+        mods: Mods::default(),
         time: a.time,
         marks,
         seconds: a.seconds,
         under: None,
         under_asked: false,
+        drives_asked: false,
+        scan_gen: 0,
+        pending: None,
+        filtering: None,
     };
     // `dark` is kept by the host through the system's settings changes (the toolkit's W14)
     let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env();
