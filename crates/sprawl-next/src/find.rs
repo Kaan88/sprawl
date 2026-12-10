@@ -117,7 +117,7 @@ pub struct Pending {
 /// Settings > Scanning's list as the WinUI front end's scans take it (none for a picture).
 pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
     let progress = sprawl_core::Progress::with_exclusions(skips);
-    let tree = sprawl_core::scan_auto(folder, &progress).map_err(|e| e.to_string())?;
+    let tree = super::scan_folder(folder, &progress).map_err(|e| e.to_string())?;
     Ok(Place { volume: None, ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: false, exts: Vec::new(), slot: None, nodes: None })
 }
 
@@ -725,7 +725,7 @@ mod tests {
     #[test]
     fn a_place_read_at_start_inside_the_scans_folder_is_left_out_whole() {
         let dir = fixture("inside");
-        let live = Arc::new(of_scan(Arc::new(sprawl_core::scan_auto(&dir, &sprawl_core::Progress::new()).unwrap())));
+        let live = Arc::new(of_scan(Arc::new(sprawl_core::walk::inventory(&dir, &sprawl_core::Progress::new()).unwrap())));
         let sub = Arc::new(scan(&dir.join("docs"), &[]).unwrap());
         let hits = search(&[live.clone(), sub.clone()], "file:", ReadDates::default(), (By::Size, true), 1, &AtomicBool::new(false)).unwrap();
         assert_eq!((hits.files, hits.rows.len()), (3, 3), "docs' two files once, from the scan");

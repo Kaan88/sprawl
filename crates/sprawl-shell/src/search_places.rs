@@ -202,15 +202,11 @@ impl Places {
     /// index, generation and picks until [`Self::poll_reading`] asks for invalidation.
     pub fn read_drive(&mut self, root: String) -> bool {
         let path = std::path::PathBuf::from(&root);
-        self.read_drive_at(root, path)
+        self.read_drive_using(root, sprawl_advisor::exclusions::configured, move |progress| sprawl_core::scan_auto(&path, progress))
     }
 
     #[doc(hidden)]
-    pub fn read_drive_at(&mut self, root: String, path: std::path::PathBuf) -> bool {
-        self.read_drive_with(root, path, sprawl_advisor::exclusions::configured)
-    }
-
-    fn read_drive_with(&mut self, root: String, path: std::path::PathBuf, exclusions: impl FnOnce() -> Vec<std::path::PathBuf> + Send + 'static) -> bool {
+    pub fn read_drive_using(&mut self, root: String, exclusions: impl FnOnce() -> Vec<std::path::PathBuf> + Send + 'static, read: impl FnOnce(&sprawl_core::Progress) -> std::io::Result<sprawl_core::Tree> + Send + 'static) -> bool {
         if self.reading.iter().any(|r| r.drive.as_deref() == Some(&root)) {
             return false;
         }
@@ -222,7 +218,7 @@ impl Places {
             if p2.is_cancelled() { return; }
             p2.set_exclusions(&exclusions());
             if p2.is_cancelled() { return; }
-            let r = match sprawl_core::scan_auto(&path, &p2) {
+            let r = match read(&p2) {
                 // switched off meanwhile: nobody waits for it
                 _ if p2.is_cancelled() => return,
                 Ok(t) => {
@@ -291,12 +287,16 @@ impl Places {
     pub fn reset_scope(&mut self, on: BTreeSet<String>, off: BTreeSet<String>) -> bool {
         self.drives_on = on;
         self.drives_off = off;
+        self.reset_saved_scans();
+        true
+    }
+
+    pub fn reset_saved_scans(&mut self) {
         self.reading.retain(|r| r.drive.is_some());
         for p in &mut self.places {
             if p.as_ref().is_some_and(|p| p.drive.is_none()) { *p = None; }
         }
         self.snapshots_tried = false;
-        true
     }
 
     /// The drive lists changed (Search in, Settings): each drive switched off is dropped (its
@@ -345,9 +345,15 @@ impl Places {
 
     /// The proposed drive lists after toggling `root`, for the caller to persist.
     pub fn toggle_drive(&self, root: String) -> (BTreeSet<String>, BTreeSet<String>) {
+        let enabled = !self.drives_on.contains(&root);
+        self.drive_choice(root, enabled)
+    }
+
+    pub fn drive_choice(&self, root: String, enabled: bool) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut on = self.drives_on.clone();
         let mut off = self.drives_off.clone();
-        if on.remove(&root) {
+        if !enabled {
+            on.remove(&root);
             off.insert(root);
         } else {
             off.remove(&root);
@@ -688,6 +694,11 @@ pub fn set_list(s: &str) -> BTreeSet<String> {
 
 /// The newest full saved scan of each uncovered root, up to the requested count.
 pub fn saved_scans(entries: Vec<sprawl_advisor::history::Entry>, cur: Option<&str>, drives_on: &BTreeSet<String>, count: usize) -> Vec<sprawl_advisor::history::Entry> {
+    saved_scans_with(entries, cur, drives_on, count, |_| true)
+}
+
+/// Select saved scans after checking additional overlap rules for the caller’s live places.
+pub fn saved_scans_with(entries: Vec<sprawl_advisor::history::Entry>, cur: Option<&str>, drives_on: &BTreeSet<String>, count: usize, eligible: impl Fn(&str) -> bool) -> Vec<sprawl_advisor::history::Entry> {
     // the newest full snapshot of each root, newest roots first
     let mut newest: Vec<sprawl_advisor::history::Entry> = Vec::new();
     for e in entries.into_iter().rev().filter(|e| e.full) {
@@ -695,7 +706,7 @@ pub fn saved_scans(entries: Vec<sprawl_advisor::history::Entry>, cur: Option<&st
             continue;
         }
         let r = norm(&e.root);
-        if cur.is_some_and(|c| within(c, &r) || within(&r, c)) {
+        if !eligible(&r) || cur.is_some_and(|c| within(c, &r) || within(&r, c)) {
             continue;
         }
         // a drive read now is newer than any saved scan on it
@@ -715,17 +726,30 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn a_drive_fixture_uses_the_supplied_exclusions_and_reader() {
+        let mut places = Places::default();
+        let fixture = PathBuf::from(r"Q:\fixture");
+        let skip = fixture.join("skip");
+        let path = skip.clone();
+        let (observed, events) = channel();
+        assert!(places.read_drive_using(r"Q:\".into(), move || vec![skip], move |progress| {
+            observed.send(progress.excludes(&path)).unwrap();
+            Ok(tree(r"Q:\fixture", &[("kept.bin", false, 0, 4)]))
+        }));
+        assert!(events.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
     fn a_drive_can_be_cancelled_while_its_worker_resolves_exclusions() {
         let (entered, worker) = channel();
         let (release, resume) = channel();
         let root = r"Q:\";
         let mut places = Places::default();
-        let path = std::env::temp_dir().join("unused-cancelled-drive-fixture");
-        assert!(places.read_drive_with(root.into(), path, move || {
+        assert!(places.read_drive_using(root.into(), move || {
             entered.send(std::thread::current().id()).unwrap();
             let _ = resume.recv_timeout(std::time::Duration::from_secs(2));
             Vec::new()
-        }));
+        }, |_| panic!("cancelled read reached its reader")));
         assert_ne!(worker.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), std::thread::current().id());
         let progress = places.reading[0].progress.clone().unwrap();
         assert!(!progress.is_cancelled());

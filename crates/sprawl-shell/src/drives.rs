@@ -143,6 +143,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tests_that_contact_windows_volumes_are_opt_in() {
+        let listed = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--list", "--ignored"]).output().unwrap();
+        assert!(listed.status.success());
+        let listed = String::from_utf8(listed.stdout).unwrap();
+        assert!(listed.contains("the_pc_has_drives_and_each_is_named_as_the_picker_says_it: test"));
+        assert!(listed.contains("a_volume_that_is_not_there_gives_no_numbers: test"));
+    }
+
+    #[test]
+    #[ignore = "opt-in test of this Windows machine’s drive inventory"]
     fn the_pc_has_drives_and_each_is_named_as_the_picker_says_it() {
         let all = drives();
         assert!(!all.is_empty(), "a Windows PC has at least one drive");
@@ -154,6 +165,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "opt-in test of Windows volume queries"]
     fn a_volume_that_is_not_there_gives_no_numbers() {
         assert_eq!(disk_space(Path::new(r"?:\no-such-volume")), None);
     }

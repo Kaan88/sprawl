@@ -122,7 +122,7 @@ pub enum Pop {
     /// Option `.1` of chip `.0`.
     Chip(usize, usize),
     Saved(Saved),
-    Drive(String),
+    Drive(String, bool),
     /// A row that only informs.
     Nothing,
 }
@@ -280,8 +280,9 @@ pub fn scope_menu(places: &[std::sync::Arc<Place>], more: &sprawl_shell::search_
         items.push(Item::new(Pop::Nothing, "This scan: always searched").enabled(false));
     }
     for (i, d) in offer.iter().enumerate() {
-        let item = Item::new(Pop::Drive(d.clone()), format!("Also drive {}", d.trim_end_matches('\\')))
-            .checked(more.drives_on().contains(d));
+        let included = more.drives_on().contains(d);
+        let item = Item::new(Pop::Drive(d.clone(), !included), format!("Also drive {}", d.trim_end_matches('\\')))
+            .checked(included);
         items.push(if i == 0 && !items.is_empty() { item.sep() } else { item });
     }
     if offer.is_empty() {
