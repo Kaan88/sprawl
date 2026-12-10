@@ -23,7 +23,21 @@
 //! - anything created or changed after the scan stays ([`Spare::since`]), and so does anything
 //!   the user chose to keep ([`Spare::keep`]), at any depth; both are counted. An item the scan
 //!   can't tell for sure (no id) stays in a folder that holds anything else the run could
-//!   remove or refuse ([`crowd`]).
+//!   remove or refuse ([`crowd`]), and, as one of a plan's items, beside another of them
+//!   ([`plan_crowded`]).
+//!
+//! What may go, in one rule: only what the user reviewed and the scan saw unchanged. Every
+//! item that goes was reviewed, and this run's own rules judge it unchanged since the scan.
+//! Those rules don't hang on the order the run meets things in: the run's own deletes move
+//! folder times, so what could go first in a folder is counted before anything there is
+//! touched. Preview, given the same plan, counts exactly what the run frees. A change to this
+//! code may add reasons to keep, never a reason to delete. What a run spared before only
+//! because its own earlier delete happened to move a time is not a rule, and isn't kept as one.
+//!
+//! What that costs where scans have no exact ids (FAT, exFAT and ReFS): nothing there can be
+//! told for sure, so an item goes only when nothing else in its folder could go or be refused,
+//! and a plan's item only when no other item of the plan is beside it. Much less is cleaned on
+//! such drives than on NTFS.
 //!
 //! External clean-ups require a built-in rule and a reviewed, checked scope.
 
@@ -2219,8 +2233,7 @@ fn in_crowd(e: &Path, spare: &Spare, pattern: Option<&str>) -> bool {
 /// such an item went hung on what the walk had met first in its folder, and Preview, which
 /// deletes nothing, counted it either way. With the crowd known before anything in the folder
 /// is touched, the answer is the same in every walk order and Preview counts what the run
-/// frees; and an item goes only where nothing else in its folder could have gone before it in
-/// any earlier version, so it goes only where those went too.
+/// frees. The items of a plan side by side are held the same way ([`plan_crowded`]).
 fn crowd(kids: &[PathBuf], spare: &Spare, pattern: Option<&str>) -> usize {
     kids.iter().filter(|k| in_crowd(k, spare, pattern)).count()
 }
