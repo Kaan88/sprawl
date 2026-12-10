@@ -330,7 +330,7 @@ pub fn pct_cell(p: &mut Painter, skin: &Skin, cell: Rect, pct: f64, text: Rgb) {
     look.radius = Some(3.0);
     look.min_fill = Some(0.0);
     look.track = Some(skin.pal.line);
-    look.fill = Some(mix(skin.pal.line, skin.pal.accent, 0.45));
+    look.fill = Some(mix(skin.ink.card, skin.pal.accent, 0.55));
     look.high_contrast = skin.high_contrast;
     slider::draw_progress_with(p, &skin.pal, bar, percent_fraction(pct), look);
     p.text_right(Face::Ui, 12.0, bar.right() - 6.0, bar.cy(), &percent_text(pct), text);
@@ -975,9 +975,7 @@ pub(crate) mod tests {
             }
         }
         let rows = All(4);
-        let mut p = Picks::default();
-        p.marked = [1, 2, 4].into_iter().collect();
-        p.selected = Some(4);
+        let p = Picks { marked: [1, 2, 4].into_iter().collect(), selected: Some(4) };
         assert_eq!(p.targets(&rows, &t), [1, 4]);
         assert!(p.footer(&rows, &t).starts_with("2 picked"), "{}", p.footer(&rows, &t));
         // a lone keyboard row is what a command acts on

@@ -1139,7 +1139,6 @@ fn view_screenshot(a: &Args, out: &std::path::Path, kind: &str, dark: bool, gfx:
     let right_w = p.text_right(Face::Ui, 12.0, foot.right() - 20.0, foot.cy(), &right, skin.pal.faint);
     p.text(Face::Ui, 12.0, 20.0, foot.cy(), &left, skin.pal.faint, (foot.w - 60.0 - right_w).max(0.0));
     view.draw_menu(&mut p, &skin, w, h);
-    drop(p);
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
 }
 
