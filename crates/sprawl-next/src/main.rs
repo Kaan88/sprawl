@@ -4560,6 +4560,9 @@ mod tests {
             // an answer from before the change comes late: dropped
             let late = find::search(&n.page.places, ".bin", n.page.sort(), then.0, &AtomicBool::new(false)).unwrap();
             assert!(!n.page.set_hits(Hits { place_gen: then.1, ..late }, n.gen));
+            // and one stamped with the newest search but searched in the old places: dropped too
+            let stale_places = find::search(&n.page.places, ".bi", n.page.sort(), n.gen, &AtomicBool::new(false)).unwrap();
+            assert!(!n.page.set_hits(Hits { place_gen: then.1, ..stale_places }, n.gen), "{change}: of other places");
             // the scan's new reading comes: searched, and that answer acts
             let shown = n.page.shown_tree().cloned().unwrap();
             let seq = n.place_seq;
