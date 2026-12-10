@@ -278,7 +278,9 @@ impl<'a> Rows<'a> {
 
     /// The rows of a setting built by its own code.
     fn custom(&mut self, p: &'static Pref) {
-        let env = &self.d.env;
+        // the draft outlives this builder: its lists are read while rows are added
+        let d = self.d;
+        let env = &d.env;
         match p.key {
             "programFolders" => {
                 let paths = sprawl_advisor::program_folders::parse(self.d.get("programFolders")).unwrap_or_default();
@@ -303,11 +305,11 @@ impl<'a> Rows<'a> {
                 // a page of them at a time, as the WinUI front end shows them (ten drives would
                 // not fit a small window)
                 let (range, pages) = wizard_logic::page_range(env.drives.len(), self.list_page);
-                for (root, name) in env.drives[range.clone()].to_vec() {
+                for (root, name) in &env.drives[range.clone()] {
                     let drive = root.trim_end_matches('\\').to_string();
                     let label = if name.is_empty() { format!("Also read drive {drive}") } else { format!("Also read drive {drive} ({name})") };
                     let value = on.contains(&root.to_lowercase());
-                    self.add(Slot::Drive(root), |id| Row::toggle(id, label, value));
+                    self.add(Slot::Drive(root.clone()), |id| Row::toggle(id, label, value));
                 }
                 self.pages("searchDrivesOn", "Drives", range, env.drives.len(), pages);
             }
