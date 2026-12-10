@@ -290,7 +290,7 @@ impl Next {
             sp.late_saved(attempt, written);
         }
         self.settings_applied.extend(keys.iter().map(|&key| (key, sequence)));
-        self.apply_saved_settings(view, written, &keys)
+        self.apply_saved_settings(view, written, &keys).filter(|_| keys.contains(&settings_data::MODE_KEY))
     }
 
     fn apply_saved_settings(&mut self, view: &View, written: &Settings, keys: &[&'static str]) -> Option<usize> {

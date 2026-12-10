@@ -113,7 +113,11 @@ pub enum WriteError {
     Waiting(String),
 }
 
-static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+/// Options and the Settings draft share the window's order of writes.
+pub(crate) fn next_save_sequence() -> u64 {
+    static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Default)]
 struct SaveDraft {
@@ -394,7 +398,7 @@ impl Draft {
                 }
             }
         }
-        self.sequence = SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        self.sequence = next_save_sequence();
         let attempt = SaveAttempt {
             draft: self.identity.clone(),
             sequence: self.sequence,
