@@ -289,7 +289,7 @@ pub struct Gpu {
     cb_mesh: ID3D11Buffer,
     mesh_buf: ID3D11Buffer,
     mesh_cap: usize,
-    msaa: Option<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11DepthStencilView)>,
+    msaa: Option<Targets>,
     /// Antialiasing: samples per pixel (1 = off).
     samples: u32,
     d2d: ID2D1DeviceContext,
@@ -310,6 +310,28 @@ pub struct Gpu {
 }
 
 type Captured = (u32, u32, Vec<u8>);
+type Targets = (ID3D11Texture2D, ID3D11RenderTargetView, ID3D11DepthStencilView);
+
+fn grow_buffer<T, B>(buffer: &mut B, capacity: &mut usize, need: usize, allocate: impl FnOnce(usize) -> Result<B, String>) -> Result<(), String> {
+    if need > *capacity {
+        let next = need.checked_next_power_of_two().ok_or("vertex capacity overflow")?;
+        let bytes = next.checked_mul(std::mem::size_of::<T>()).ok_or("vertex buffer size overflow")?;
+        if u32::try_from(bytes).is_err() {
+            return Err("vertex buffer exceeds the D3D11 byte limit".into());
+        }
+        let replacement = allocate(bytes)?;
+        *buffer = replacement;
+        *capacity = next;
+    }
+    Ok(())
+}
+
+fn replace_targets<T>(targets: &mut Option<T>, samples: &mut u32, want: u32, allocate: impl FnOnce() -> Result<T, String>) -> Result<(), String> {
+    let replacement = allocate()?;
+    *targets = Some(replacement);
+    *samples = want;
+    Ok(())
+}
 
 fn checked_capture(present: windows::core::HRESULT, lost: &mut bool, capture: Option<Result<Captured, String>>) -> Result<Option<Captured>, String> {
     *lost = matches!(present, DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DEVICE_HUNG);
@@ -651,7 +673,7 @@ impl Gpu {
             captured: None,
             inverse_scale: true,
         };
-        gpu.make_targets()?;
+        gpu.msaa = Some(Self::make_targets(&gpu.device, gpu.px, gpu.samples)?);
         Ok(gpu)
     }
 
@@ -680,13 +702,10 @@ impl Gpu {
         if n == self.samples && self.msaa.is_some() {
             return Ok(());
         }
-        self.samples = n;
-        self.make_targets()
+        replace_targets(&mut self.msaa, &mut self.samples, n, || Self::make_targets(&self.device, self.px, n))
     }
 
-    fn make_targets(&mut self) -> Result<(), String> {
-        self.msaa = None;
-        let (w, h) = self.px;
+    fn make_targets(device: &ID3D11Device, (w, h): (u32, u32), samples: u32) -> Result<Targets, String> {
         let tex = |fmt: DXGI_FORMAT, bind: D3D11_BIND_FLAG| -> Result<ID3D11Texture2D, String> {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -694,23 +713,22 @@ impl Gpu {
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: fmt,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: self.samples, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: bind.0 as u32,
                 ..Default::default()
             };
             let mut t = None;
-            hr(unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut t)) }, "CreateTexture2D")?;
+            hr(unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }, "CreateTexture2D")?;
             t.ok_or_else(|| "texture".into())
         };
         let color = tex(FORMAT, D3D11_BIND_RENDER_TARGET)?;
         let depth = tex(DXGI_FORMAT_D24_UNORM_S8_UINT, D3D11_BIND_DEPTH_STENCIL)?;
         let mut rtv = None;
         let mut dsv = None;
-        hr(unsafe { self.device.CreateRenderTargetView(&color, None, Some(&mut rtv)) }, "CreateRenderTargetView")?;
-        hr(unsafe { self.device.CreateDepthStencilView(&depth, None, Some(&mut dsv)) }, "CreateDepthStencilView")?;
-        self.msaa = Some((color, rtv.ok_or("rtv")?, dsv.ok_or("dsv")?));
-        Ok(())
+        hr(unsafe { device.CreateRenderTargetView(&color, None, Some(&mut rtv)) }, "CreateRenderTargetView")?;
+        hr(unsafe { device.CreateDepthStencilView(&depth, None, Some(&mut dsv)) }, "CreateDepthStencilView")?;
+        Ok((color, rtv.ok_or("rtv")?, dsv.ok_or("dsv")?))
     }
 
     /// New panel size (DIPs) or composition scale.
@@ -724,6 +742,7 @@ impl Gpu {
         if px == self.px && scale == self.scale && self.msaa.is_some() && self.swap_size() == px {
             return Ok(());
         }
+        let targets = Self::make_targets(&self.device, px, self.samples)?;
         // ResizeBuffers fails while anything still holds the old buffers: Direct2D's target, a
         // view bound to the context, or a view already let go of but not yet destroyed (D3D11
         // destroys them when the context next flushes). So: unbind, clear, flush, then resize.
@@ -732,7 +751,6 @@ impl Gpu {
             self.ctx.OMSetRenderTargets(None, None);
             self.ctx.ClearState();
         }
-        self.msaa = None;
         unsafe { self.ctx.Flush() };
         let resized = if dev_resize_fails() {
             Err("ResizeBuffers: failed on purpose (SPRAWL_RESIZE_FAIL)".to_string())
@@ -742,15 +760,11 @@ impl Gpu {
                 "ResizeBuffers",
             )
         };
-        if resized.is_ok() {
-            self.px = px;
-            self.scale = scale;
-            set_inverse_scale(&self.swap, if self.inverse_scale { scale } else { (1.0, 1.0) });
-        }
-        // the targets again at the size the swap chain has now, so the map keeps drawing even
-        // when the resize failed (the caller tries it again)
-        self.make_targets()?;
         resized?;
+        self.px = px;
+        self.scale = scale;
+        self.msaa = Some(targets);
+        set_inverse_scale(&self.swap, if self.inverse_scale { scale } else { (1.0, 1.0) });
         let got = self.swap_size();
         if got != px {
             return Err(format!("the swap chain is {}x{} after resizing it to {}x{}", got.0, got.1, px.0, px.1));
@@ -794,10 +808,13 @@ impl Gpu {
         };
         let ctx = &self.ctx;
         let need = f.instances.len().max(f.stars.len());
-        if need > self.inst_cap {
-            self.inst_cap = need.next_power_of_two();
-            self.inst = buffer(&self.device, self.inst_cap * std::mem::size_of::<Instance>(), D3D11_BIND_VERTEX_BUFFER, true, None)?;
-        }
+        grow_buffer::<Instance, _>(&mut self.inst, &mut self.inst_cap, need, |bytes| {
+            buffer(&self.device, bytes, D3D11_BIND_VERTEX_BUFFER, true, None)
+        })?;
+        let (nt, nl) = (f.mesh.len(), f.lines.len());
+        grow_buffer::<Vertex, _>(&mut self.mesh_buf, &mut self.mesh_cap, nt + nl, |bytes| {
+            buffer(&self.device, bytes, D3D11_BIND_VERTEX_BUFFER, true, None)
+        })?;
         unsafe {
             let consts = Constants {
                 vp: f.vp,
@@ -851,12 +868,7 @@ impl Gpu {
                 ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
                 ctx.DrawInstanced(6, f.stars.len() as u32, 0, 0);
             }
-            let (nt, nl) = (f.mesh.len(), f.lines.len());
             if nt + nl > 0 {
-                if nt + nl > self.mesh_cap {
-                    self.mesh_cap = (nt + nl).next_power_of_two();
-                    self.mesh_buf = buffer(&self.device, self.mesh_cap * std::mem::size_of::<Vertex>(), D3D11_BIND_VERTEX_BUFFER, true, None)?;
-                }
                 let mut all = Vec::with_capacity(nt + nl);
                 all.extend_from_slice(f.mesh);
                 all.extend_from_slice(f.lines);
@@ -1010,6 +1022,31 @@ unsafe fn write<T: Copy>(ctx: &ID3D11DeviceContext, buf: &ID3D11Buffer, data: &[
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_allocation_does_not_advertise_space_for_the_next_frame() {
+        fn check<T>() {
+            let stride = std::mem::size_of::<T>();
+            let mut buffer = vec![0; 4 * stride];
+            let mut capacity = 4;
+            assert!(super::grow_buffer::<T, _>(&mut buffer, &mut capacity, 5, |_| Err("allocation failed".into())).is_err());
+            assert_eq!((capacity, buffer.len()), (4, 4 * stride));
+            super::grow_buffer::<T, _>(&mut buffer, &mut capacity, 7, |bytes| Ok(vec![0; bytes])).unwrap();
+            assert_eq!((capacity, buffer.len()), (8, 8 * stride));
+        }
+        check::<super::Instance>();
+        check::<super::Vertex>();
+    }
+
+    #[test]
+    fn a_failed_aa_allocation_keeps_the_previous_targets_and_sample_count() {
+        let mut targets = Some("single sample");
+        let mut samples = 1;
+        assert!(super::replace_targets(&mut targets, &mut samples, 4, || Err("allocation failed".into())).is_err());
+        assert_eq!((targets, samples), (Some("single sample"), 1));
+        super::replace_targets(&mut targets, &mut samples, 4, || Ok("four samples")).unwrap();
+        assert_eq!((targets, samples), (Some("four samples"), 4));
+    }
+
     #[test]
     fn a_present_or_readback_error_does_not_publish_a_capture() {
         use super::*;
