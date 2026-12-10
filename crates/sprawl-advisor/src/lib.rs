@@ -380,6 +380,17 @@ pub fn advise_report_until(tree: &Tree, packs: &[RulePack], facts: &facts::Facts
     advise_report_in(tree, packs, facts, privacy_cleaners, places.as_ref(), std::env::var_os("USERPROFILE").as_deref().map(Path::new), "", stop)
 }
 
+/// [`advise_report_until`] for a run that may not read the user's own registry (a picture of
+/// a fixture profile): the fixed Explorer lists are looked for under a key that is never there,
+/// so none is read.
+pub fn advise_report_sealed(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, privacy_cleaners: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> Advice {
+    let places = if privacy_cleaners { privacy::Places::current() } else { None };
+    advise_report_in(tree, packs, facts, privacy_cleaners, places.as_ref(), std::env::var_os("USERPROFILE").as_deref().map(Path::new), SEALED_REGISTRY, stop)
+}
+
+/// The key a sealed run looks for the fixed registry lists under: not there.
+pub const SEALED_REGISTRY: &str = r"Software\Sprawl-sealed-run-reads-no-lists";
+
 /// The registry root `advise_report_in` reads the fixed lists under: this account's HKCU in
 /// production; a test key, or one that isn't there, in the tests (which never read Explorer's
 /// own lists).

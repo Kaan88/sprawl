@@ -368,7 +368,8 @@ pub fn draw(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
         if let Some((top, h)) = geo.sel_top {
             let view_h = geo.list.h;
             if top < pg.list_scroll || top + h > pg.list_scroll + view_h {
-                pg.list_scroll = (top + h + 2.0 * APP_H - view_h).max(0.0);
+                // a row or two after it, but never its own top out of view
+                pg.list_scroll = (top + h + 2.0 * APP_H - view_h).min(top).max(0.0);
                 again = true;
             }
         }

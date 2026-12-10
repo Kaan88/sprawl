@@ -756,6 +756,11 @@ fn a_pictures_read_reads_only_inside_its_fixture_and_shows_it_as_c() {
     let own = a.own.unwrap();
     assert_eq!(own.roots, 1, "only the folder inside the fixture");
     assert!(a.memory.is_none() && a.procs == Some(HashSet::new()), "no memory read, nothing running");
+    // nor the machine's programs or its registry lists, privacy cleaners on or not
+    let a = read(Job { roots: vec![inside.clone()], memory: None, privacy_on: true, gen: OWN_GEN + 3, progress: Progress::new(), profile: false });
+    let own = a.own.unwrap();
+    assert!(own.report.facts.apps.is_empty(), "no installed programs gathered");
+    assert!(own.report.registry_counts.is_empty() && !own.report.privacy.iter().any(|f| f.path.starts_with("HKCU")), "no registry list read");
     // a fixture's own folder: a sibling whose name starts the same is outside it
     let twin = root.join("drive2");
     std::fs::create_dir_all(&twin).unwrap();
@@ -947,4 +952,20 @@ fn estimated_sizes_say_up_to_wherever_they_are_shown() {
     pg.goal.field_mut().set_text("20");
     pg.act(&Hit::GoalTick);
     assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Only up to ")), "{:?}", pg.note);
+}
+
+#[test]
+fn a_part_brought_into_view_shows_its_top_in_a_short_list() {
+    let mut pg = page();
+    for id in ["app.chrome", "app.firefox", "app.discord", "app.slack"] {
+        pg.act(&Hit::App(id.into()));
+    }
+    // Chrome's cache ticked, its cost under its title: a tall row
+    pg.act(&Hit::PartTick("app.chrome/cache".into()));
+    pg.act(&Hit::Part("app.chrome/cache".into()));
+    pg.reveal = true;
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    let (top, h) = geo.sel_top.unwrap();
+    assert!(h + 80.0 > geo.list.h, "a row and two after it don't fit: {h} in {}", geo.list.h);
+    assert!(top >= pg.list_scroll - 0.5 && top + h.min(geo.list.h) <= pg.list_scroll + geo.list.h + 0.5, "{top} {h} at {} in {}", pg.list_scroll, geo.list.h);
 }

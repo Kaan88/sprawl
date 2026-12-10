@@ -81,7 +81,14 @@ impl Report {
 
 /// Everything the advisor works out for one tree. Runs off the UI thread.
 pub fn analyse(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, stop: impl Fn() -> bool + Send + Clone + 'static) -> (Report, Arc<Facts>) {
-    let mut facts = Facts::gather();
+    analyse_in(tree, gen, memory, privacy_on, measured_at, false, stop)
+}
+
+/// [`analyse`] for a run that may not read the machine's own (a picture of a fixture profile,
+/// `sealed`): no installed programs are gathered and no registry list is read; what is in
+/// `tree` is analysed as [`analyse`] does.
+pub fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, sealed: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> (Report, Arc<Facts>) {
+    let mut facts = if sealed { Facts::from_apps(Vec::new()) } else { Facts::gather() };
     facts.attach_usage(tree);
     // the built-in rules, then the user's own (approved proposals): never trusted
     let mut packs = vec![RulePack::builtin()];
@@ -94,7 +101,7 @@ pub fn analyse(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, me
     }
     // privacy parts only with the setting on; off, nothing about them is read
     let active_packs = sprawl_advisor::community::for_analysis(&packs, &memory.community_on);
-    let adv = sprawl_advisor::advise_report_until(tree, &active_packs, &facts, privacy_on, stop);
+    let adv = if sealed { sprawl_advisor::advise_report_sealed(tree, &active_packs, &facts, privacy_on, stop) } else { sprawl_advisor::advise_report_until(tree, &active_packs, &facts, privacy_on, stop) };
     let (findings, held) = (adv.findings, adv.held);
     let (mut findings, kept) = memory.filter(findings);
     let refill_observations = memory.learning.refills(&findings, measured_at);
@@ -180,7 +187,7 @@ pub fn analyse(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, me
         privacy_rows: privacy_rows(&adv.privacy),
         privacy: adv.privacy,
         privacy_held: adv.privacy_held.into_iter().map(|(f, why)| (f, why.to_string())).collect(),
-        registry_counts: if privacy_on { sprawl_advisor::regclean::counts() } else { Default::default() },
+        registry_counts: if privacy_on && !sealed { sprawl_advisor::regclean::counts() } else { Default::default() },
     };
     (r, facts)
 }

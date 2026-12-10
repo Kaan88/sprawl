@@ -50,7 +50,7 @@ use sprawl_advisor::config::Provider;
 use sprawl_advisor::memory::Memory;
 use sprawl_advisor::{Finding, Risk, Source};
 use sprawl_core::{Progress, Tree};
-use sprawl_shell::advisor_report::{analyse, Report};
+use sprawl_shell::advisor_report::{analyse_in, Report};
 use sprawl_shell::cleaners_logic::{status_parts, OwnFailed, UNCLAIMED_MAX, UNCLAIMED_MIN};
 use sprawl_shell::cleaners_rows::{self as rows, app_tick_takes, box_takes, cleaner_layout, own_failed_drops, ClRow, PartRow, OWN_GEN};
 use sprawl_shell::cleanup_logic::{enough_ticks, key, safe_ticks, still_tickable, untickable, Cleanup, SelectionContext};
@@ -1768,7 +1768,7 @@ fn read_folders(roots: Vec<PathBuf>, memory: &Memory, privacy_on: bool, gen: u64
     }
     let measured_at = began.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let stop = progress.clone();
-    let (report, _) = sprawl_shell::advisor_logic::caught(|| analyse(&tree, gen, memory, privacy_on, measured_at, move || stop.is_cancelled())).ok_or(OwnFailed::Unreadable)?;
+    let (report, _) = sprawl_shell::advisor_logic::caught(|| analyse_in(&tree, gen, memory, privacy_on, measured_at, !profile, move || stop.is_cancelled())).ok_or(OwnFailed::Unreadable)?;
     if progress.is_cancelled() {
         return Err(OwnFailed::Unreadable);
     }
