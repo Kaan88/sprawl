@@ -1082,14 +1082,28 @@ impl Cleanup {
     /// ([`crate::advisor_logic::inside_another`]): `counted` is made again, and a covered
     /// finding's tick goes. Preview and the run then take each file once, in one item.
     pub fn tick_promoted(&mut self, i: usize, findings: &[Finding], counted: &mut Vec<bool>) {
-        *counted = findings.iter().map(|f| !crate::advisor_logic::inside_another(findings, f)).collect();
-        for (f, _) in findings.iter().zip(counted.iter()).filter(|(_, c)| !**c) {
+        let Some(at) = findings.get(i).map(|f| f.path.clone()) else { return };
+        // only what lies under it: any other row keeps its tick
+        self.recount(findings, counted, |p| p != at.as_path() && sprawl_advisor::finding::within(p, &at));
+        self.tick_forced(key(&at));
+    }
+
+    /// The report's findings changed (some added, such as duplicates or the AI's; some gone):
+    /// `counted` is made again ([`crate::advisor_logic::counted_of`]), and a ticked row that is
+    /// inside another item now, and wasn't, loses its tick.
+    pub fn findings_changed(&mut self, findings: &[Finding], counted: &mut Vec<bool>) {
+        let was: HashSet<String> = findings.iter().zip(counted.iter()).filter(|(_, c)| !**c).map(|(f, _)| key(&f.path)).collect();
+        self.recount(findings, counted, |p| !was.contains(&key(p)));
+    }
+
+    /// `counted` made again for `findings`; the ticks go from rows now inside another item for
+    /// which `untick` holds.
+    fn recount(&mut self, findings: &[Finding], counted: &mut Vec<bool>, untick: impl Fn(&Path) -> bool) {
+        *counted = crate::advisor_logic::counted_of(findings);
+        for (f, _) in findings.iter().zip(counted.iter()).filter(|(f, c)| !**c && untick(&f.path)) {
             let k = key(&f.path);
             self.ticked.remove(&k);
             self.ai_ticked.remove(&k);
-        }
-        if let Some(f) = findings.get(i) {
-            self.tick_forced(key(&f.path));
         }
     }
 
@@ -3824,6 +3838,40 @@ mod run_tests {
         }
         assert!(c.recount_due(), "due once it ended");
         assert!(!c.recount_due(), "and only once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra on PR 27, round 6 #3: which rows another covers is made again whenever findings
+    /// change: a copy Find duplicates adds inside a promoted folder is covered, not tickable;
+    /// promoting a folder takes ticks only from rows under it.
+    #[test]
+    fn coverage_follows_the_findings() {
+        let dir = fixture("coverage");
+        let parent = folder(&dir, "parent");
+        let mut info = finding(&parent, Risk::Green, Remedy::Info, Action::Remove);
+        (info.action, info.command) = (None, None);
+        // a row inside a Delete nobody ticked, ticked all the same
+        let other = folder(&dir, "other");
+        let inner = folder(&other, "inner");
+        let mut findings = vec![info.clone(), finding(&other, Risk::Green, Remedy::Delete, Action::Remove), finding(&inner, Risk::Green, Remedy::Delete, Action::Remove)];
+        let mut counted = crate::advisor_logic::counted_of(&findings);
+        assert_eq!(counted, [true, true, false]);
+        let mut c = Cleanup::default();
+        c.toggle(key(&inner));
+        findings[0] = forced_delete(&info);
+        c.tick_promoted(0, &findings, &mut counted);
+        assert!(c.ticked().contains(&key(&inner)), "a row not under the promoted folder keeps its tick");
+        // Find duplicates adds a copy inside the promoted folder
+        let copy = parent.join("copy.bin");
+        std::fs::write(&copy, b"x").unwrap();
+        findings.push(finding(&copy, Risk::Orange, Remedy::Delete, Action::Remove));
+        counted.push(true);
+        c.toggle(key(&copy));
+        c.findings_changed(&findings, &mut counted);
+        assert!(!counted[3], "covered by the promoted folder");
+        assert_eq!(untickable(&findings[3], counted[3]), Some("Inside another item"));
+        assert!(!c.ticked().contains(&key(&copy)), "and its tick went");
+        assert!(c.ticked().contains(&key(&inner)), "the other still ticked");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

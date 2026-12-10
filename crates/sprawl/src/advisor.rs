@@ -632,7 +632,7 @@ pub(crate) fn analyse(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: b
     let nodes: Vec<Option<usize>> = findings.iter().map(|f| sprawl_advisor::find_path(tree, &f.path)).collect();
     let mut lens = vec![0u8; tree.nodes.len()];
     // inside another finding: shown, but its bytes are already in that one's
-    let counted: Vec<bool> = findings.iter().map(|f| !inside_another(&findings, f)).collect();
+    let counted: Vec<bool> = sprawl_shell::advisor_logic::counted_of(&findings);
     for (f, n) in findings.iter().zip(&nodes) {
         let Some(n) = *n else { continue };
         let code = lens_code(f);
@@ -2760,6 +2760,8 @@ impl State {
             r.nodes.push(n);
             r.findings.push(f);
         }
+        // which rows another covers, made again for the findings as they are now
+        self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
         // what the model asked to remember, and its proposed rules (checked again here)
         let m = &mut self.advisor.memory;
         for p in &run.prefs {
@@ -2820,6 +2822,7 @@ impl State {
             r.counted.push(true);
             r.findings.push(f);
         }
+        self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
         self.advisor.open = None;
         self.advisor.in_use = None;
     }
@@ -2851,6 +2854,7 @@ impl State {
             r.counted.push(true);
             r.findings.push(gf);
         }
+        self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
     }
 
     /// Look for duplicate files of 50 MB or more, in the background (reads up to 40 GB).
@@ -3000,6 +3004,7 @@ impl State {
         r.findings.remove(i);
         r.nodes.remove(i);
         r.counted.remove(i);
+        self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
         r.kept.push((f, verdict));
         // the lens without it
         let mut lens = vec![0u8; t.nodes.len()];

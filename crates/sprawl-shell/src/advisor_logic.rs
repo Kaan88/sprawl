@@ -96,6 +96,12 @@ pub fn risk_hex(r: Risk) -> &'static str {
     }
 }
 
+/// For each finding of `all`: it counts, not being below another that would remove it too
+/// ([`inside_another`]). The one way a report's `counted` is made, whenever its findings change.
+pub fn counted_of(all: &[Finding]) -> Vec<bool> {
+    all.iter().map(|f| !inside_another(all, f)).collect()
+}
+
 /// `f` is below another finding in `all` that would remove it too (one with something to run;
 /// an information finding above it doesn't count).
 pub fn inside_another(all: &[Finding], f: &Finding) -> bool {
