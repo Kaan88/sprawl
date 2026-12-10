@@ -15,3 +15,4 @@ pub mod tables_rows_logic;
 pub mod drives;
 pub mod shellmenu;
 pub mod admin_store;
+pub mod explorer_menu;
