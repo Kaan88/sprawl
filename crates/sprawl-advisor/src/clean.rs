@@ -21,7 +21,9 @@
 //! - anything on the never-list by the end of its path (a disk image, a vault, a mail profile)
 //!   stays, also when it appeared after the scan;
 //! - anything created or changed after the scan stays ([`Spare::since`]), and so does anything
-//!   the user chose to keep ([`Spare::keep`]), at any depth; both are counted.
+//!   the user chose to keep ([`Spare::keep`]), at any depth; both are counted. An item the scan
+//!   can't tell for sure (no id) stays in a folder that holds anything else the run could
+//!   remove or refuse ([`crowd`]).
 //!
 //! External clean-ups require a built-in rule and a reviewed, checked scope.
 
@@ -420,7 +422,8 @@ pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBo
 ///   run's own (the times have 100 ns steps on NTFS but move with the system clock's tick,
 ///   about 16 ms; FAT keeps them to 2 seconds). Only a hand-picked Delete, which takes new
 ///   items anyway, looks at folders so ([`RunCtx::hand_picked`]); every other run reads the
-///   folder's time as it is, as before.
+///   folder's time as it is, as before, and holds an item it can't tell for sure wherever
+///   anything else in its folder could go before it ([`crowd`]).
 #[derive(Default, Debug)]
 pub struct RunCtx {
     unlinked: std::collections::HashSet<(u64, u64)>,
@@ -634,8 +637,15 @@ impl Spare {
         // knew it): it stays, with all inside it.
         !known && self.seen.is_some() && match folder_changed {
             Some(changed) => changed(),
-            None => p.parent().is_none_or(|d| win::open_attrs(d).map_or(true, |(_, i)| i.newest > ft)),
+            None => self.folder_changed_now(p),
         }
+    }
+
+    /// The folder `p` is in changed since the scan, by its times now (or it can't be read, or
+    /// there is none). False without a scan time.
+    fn folder_changed_now(&self, p: &Path) -> bool {
+        let Some(since) = self.since else { return false };
+        p.parent().is_none_or(|d| win::open_attrs(d).map_or(true, |(_, i)| i.newest > filetime(since)))
     }
 }
 
@@ -1284,22 +1294,41 @@ pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_b
     if top.attrs & crate::dupes::NOT_LOCAL != 0 {
         return Some(out);
     }
-    let mut stack: Vec<PathBuf> = list(path).ok()?.0;
-    if let Some(cut) = cut {
-        stack.retain(|k| age(k, cut) == Age::Old);
-    }
-    while let Some(k) = stack.pop() {
+    // each item with its folder's crowd, as the run counts it ([`crowd`]): the root's leaves
+    // out what Clear's first pick finds recent
+    let kids = list(path).ok()?.0;
+    let mut root_crowd = crowd(&kids, spare, pattern);
+    let kids: Vec<PathBuf> = match cut {
+        Some(cut) => kids
+            .into_iter()
+            .filter(|k| match age(k, cut) {
+                Age::Old => true,
+                Age::Recent => {
+                    root_crowd -= usize::from(in_crowd(k, spare, pattern));
+                    false
+                }
+                _ => false,
+            })
+            .collect(),
+        None => kids,
+    };
+    let mut stack: Vec<(PathBuf, usize)> = kids.into_iter().map(|k| (k, root_crowd)).collect();
+    while let Some((k, crowd_here)) = stack.pop() {
         let name = k.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if odd_name(&k) || never().path_hit(&k).is_some() || spare.keeps(&k) {
             continue;
         }
         let Ok((_, m)) = win::open_attrs(&k) else { continue };
-        if new(&k, &m) || cut_ft.is_some_and(|cut| new_by_cut(&m, cut, &ctx)) {
+        // new by the run's own test, its folder's crowd counted as the run counts it
+        let crowded = !ctx.mask && crowd_here > usize::from(in_crowd(&k, spare, pattern));
+        if spare.is_new_in(&k, &m, Some(&|| crowded || spare.folder_changed_now(&k))) || cut_ft.is_some_and(|cut| new_by_cut(&m, cut, &ctx)) {
             continue;
         }
         if plain_dir(&m) {
             if m.attrs & crate::dupes::NOT_LOCAL == 0 {
-                stack.extend(list(&k).map(|l| l.0).unwrap_or_default());
+                let l = list(&k).map(|l| l.0).unwrap_or_default();
+                let n = crowd(&l, spare, pattern);
+                stack.extend(l.into_iter().map(|c| (c, n)));
             }
         // a folder with a reparse point counts nothing: the run removes a link as itself, frees
         // nothing by it, and leaves every other one, and a link that is cloud or offline
@@ -1638,6 +1667,8 @@ struct Frame {
     /// For a folder to delete whose listing was read whole: the names it gave, each with the
     /// id of the item the walk opened there ([`arrived`]).
     listed: Option<Listed>,
+    /// How many of its entries are in its crowd ([`crowd`]).
+    crowd: usize,
 }
 
 impl Frame {
@@ -1847,6 +1878,9 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
         }
         Err(e) => return o.problem(path, e),
     };
+    // the root's crowd: its entries but those Clear's first pick finds recent (neither this run
+    // nor an earlier one ever touches those)
+    let mut root_crowd = crowd(&kids, spare, pattern);
     // Clear leaves what is new; that is decided for the root's own children only, each one
     // left counted once, by why it stays
     let kids: Vec<PathBuf> = match cut {
@@ -1856,6 +1890,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 Age::Old => true,
                 Age::Recent => {
                     o.kept_recent += 1;
+                    root_crowd -= usize::from(in_crowd(k, spare, pattern));
                     false
                 }
                 Age::Odd(p) if p == *k => {
@@ -1910,7 +1945,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
     let now_of = |h: &win::Handle| win::info(h).ok().map(|i| i.newest);
     let remove = matches!(action, Action::Remove) && !recycling;
     let listed_root = listed(&kids, remove, root_whole);
-    let mut stack = vec![Frame { h, path: path.to_path_buf(), kids: kids.into_iter(), remove, in_new: root_new, listed: listed_root }];
+    let mut stack = vec![Frame { h, path: path.to_path_buf(), kids: kids.into_iter(), remove, in_new: root_new, listed: listed_root, crowd: root_crowd }];
     while let Some(top) = stack.last_mut() {
         if stop.load(Ordering::Relaxed) {
             o.stopped = true;
@@ -1973,7 +2008,10 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             o.kept_recent += 1;
             continue;
         }
-        let changed = fresh(spare, &k, &info, ctx, &|| ft.is_some_and(|ft| ctx.changed(&top.path, now_of(&top.h).unwrap_or(i64::MAX), ft)));
+        // an item the scan can't tell for sure, in a folder whose crowd holds anything else,
+        // stays ([`crowd`]): only a hand-picked Delete tells its own changes apart
+        let crowded = !ctx.mask && top.crowd > usize::from(in_crowd(&k, spare, pattern));
+        let changed = fresh(spare, &k, &info, ctx, &|| crowded || ft.is_some_and(|ft| ctx.changed(&top.path, now_of(&top.h).unwrap_or(i64::MAX), ft)));
         // protected by its name, new, and never shown by the warning: stays
         if (changed || top.in_new) && spare.named_inside_only(&k) {
             o.kept_protected += 1;
@@ -2028,9 +2066,10 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                     }
                     let remove = pattern.is_none() && !recycling;
                     let listed = listed(&kids, remove, unread == 0);
+                    let crowd = crowd(&kids, spare, pattern);
                     #[cfg(test)]
                     AFTER_LIST.with(|h| if let Some(f) = h.borrow_mut().as_mut() { f(&k) });
-                    stack.push(Frame { h, path: k, kids: kids.into_iter(), remove, in_new, listed })
+                    stack.push(Frame { h, path: k, kids: kids.into_iter(), remove, in_new, listed, crowd })
                 }
                 Err(e) => o.problem(&k, e),
             }
@@ -2080,6 +2119,30 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             }
         }
     }
+}
+
+/// Entry `e` of a folder's listing is in the folder's crowd: anything this run, or an earlier
+/// version of it, could remove or refuse there. That is every entry but one the user keeps
+/// and, for Match, one whose name the pattern doesn't take (Match removes only files it names,
+/// and never a folder).
+fn in_crowd(e: &Path, spare: &Spare, pattern: Option<&str>) -> bool {
+    !spare.keeps(e) && pattern.is_none_or(|p| e.file_name().is_some_and(|n| like(&n.to_string_lossy(), p)))
+}
+
+/// How many entries of a folder's listing `kids` are in its crowd ([`in_crowd`]).
+///
+/// The rule it serves, in every run but a hand-picked Delete (which tells its own changes to a
+/// folder apart, [`RunCtx`]): an item the scan can't tell for sure (no id, or not one it can
+/// match) stays, as new, when its folder's crowd holds anything but the item itself. The run's
+/// own delete, or a move to the bin, in that folder moves the folder's time, and an item with
+/// no id in a folder changed since the scan stays ([`Spare::is_new_in`]): so before, whether
+/// such an item went hung on what the walk had met first in its folder, and Preview, which
+/// deletes nothing, counted it either way. With the crowd known before anything in the folder
+/// is touched, the answer is the same in every walk order and Preview counts what the run
+/// frees; and an item goes only where nothing else in its folder could have gone before it in
+/// any earlier version, so it goes only where those went too.
+fn crowd(kids: &[PathBuf], spare: &Spare, pattern: Option<&str>) -> usize {
+    kids.iter().filter(|k| in_crowd(k, spare, pattern)).count()
 }
 
 /// The item at `p` is new or changed since the scan ([`Spare::is_new_in`], `folder_changed`
@@ -2151,8 +2214,13 @@ fn whole(p: &Path, spare: &Spare, stop: &AtomicBool, ctx: &RunCtx, in_new: bool,
     }
     let mut w = Whole::default();
     let readable = |p: &Path| list(p).ok().filter(|l| l.1 == 0).map(|l| l.0);
-    let mut stack: Vec<(PathBuf, bool)> = readable(p)?.into_iter().map(|k| (k, in_new)).collect();
-    while let Some((k, inside_new)) = stack.pop() {
+    // each entry with whether it is inside what is new, and its folder's crowd ([`crowd`])
+    let entries = |l: Vec<PathBuf>, new: bool| {
+        let n = crowd(&l, spare, None);
+        l.into_iter().map(move |k| (k, new, n))
+    };
+    let mut stack: Vec<(PathBuf, bool, usize)> = entries(readable(p)?, in_new).collect();
+    while let Some((k, inside_new, crowd_here)) = stack.pop() {
         if stop.load(Ordering::Relaxed) || odd_name(&k) || spare.protects(&k) || spare.keeps(&k) {
             return None;
         }
@@ -2164,8 +2232,10 @@ fn whole(p: &Path, spare: &Spare, stop: &AtomicBool, ctx: &RunCtx, in_new: bool,
         if cut.is_some_and(|cut| new_by_cut(&info, cut, ctx)) {
             return None;
         }
-        // nothing in `p` was changed by this run yet: its folders' own times say it
-        let changed = fresh(spare, &k, &info, ctx, &|| k.parent().is_none_or(|d| win::open_attrs(d).map_or(true, |(_, i)| spare.since.is_none_or(|s| i.newest > filetime(s)))));
+        // nothing in `p` was changed by this run yet: its folders' own times say it, and an item
+        // the scan can't tell for sure stays in a crowded folder, as one by one
+        let crowded = !ctx.mask && crowd_here > usize::from(in_crowd(&k, spare, None));
+        let changed = fresh(spare, &k, &info, ctx, &|| crowded || k.parent().is_none_or(|d| win::open_attrs(d).map_or(true, |(_, i)| spare.since.is_none_or(|s| i.newest > filetime(s)))));
         if (changed || inside_new) && spare.named_inside_only(&k) {
             return None;
         }
@@ -2177,7 +2247,7 @@ fn whole(p: &Path, spare: &Spare, stop: &AtomicBool, ctx: &RunCtx, in_new: bool,
         }
         if info.attrs & DIRECTORY != 0 {
             let now_new = inside_new || changed;
-            stack.extend(readable(&k)?.into_iter().map(|c| (c, now_new)));
+            stack.extend(entries(readable(&k)?, now_new));
         } else {
             w.bytes += info.size;
             w.files += 1;
@@ -6668,6 +6738,17 @@ mod tests {
         assert!(!shrink_record_done(&Outcome { tool_unconfirmed: true, ..o(None) }, false));
     }
 
+    /// Tests: the file or folder at `p` marked offline, as a cloud placeholder is.
+    fn mark_offline(p: &Path) {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = p.is_dir();
+        // FILE_WRITE_ATTRIBUTES; FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT
+        let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000 | 0x0020_0000).open(p).unwrap();
+        win::set_attributes(&f, if folder { DIRECTORY | 0x1000 } else { 0x1000 }).unwrap();
+        drop(f);
+        assert_ne!(win::open_attrs(p).unwrap().1.attrs & crate::dupes::NOT_LOCAL, 0, "marked offline: {}", p.display());
+    }
+
     /// Astra on PR 27, round 3 #1: the clean-up and Preview see cloud placeholders as they are
     /// (their reparse point, their cloud and offline bits), whatever mode Windows gave the
     /// program or the thread: the thread's mode is "shown" before the first item is read, and
@@ -6711,6 +6792,79 @@ mod tests {
         assert!(seen.is_empty(), "nothing was read: {seen:?}");
         assert_eq!(win::placeholder_mode(), Some(1));
         win::set_placeholder_mode(before);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 3 #2: an item the scan can't tell for sure stays when anything
+    /// else in its folder could go or be refused, in a run other than a hand-picked Delete.
+    /// Three old files, one of them offline (known by its id, it stays, refused) and two the scan
+    /// has no id for:
+    /// in all six orders nothing goes (at `4e8ba54` the offline file went, at `39ecebf` the
+    /// first unidentified one met went), and Preview counts what the run frees. Alone in its
+    /// folder, or beside only what Clear finds recent, such an item still goes, and Preview
+    /// counts it.
+    #[test]
+    fn an_unidentified_item_stays_in_a_crowded_folder_in_every_order() {
+        let base = crate::fixtures::dir("sprawl-crowd");
+        let roles = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        let actions = [("remove", Action::Remove), ("clear", Action::Clear { days: 0 }), ("match", Action::Match { pattern: "*.bin".into() })];
+        let old = filetime(SystemTime::now() - Duration::from_secs(10 * 86_400));
+        let (mut cases, mut ids) = (Vec::new(), std::collections::HashMap::new());
+        for (name, _) in &actions {
+            for (i, order) in roles.iter().enumerate() {
+                // its own parent, which nothing changes after the scan time
+                let case = base.join(format!("{name}-{i}")).join("case");
+                std::fs::create_dir_all(&case).unwrap();
+                for (n, f) in ["a.bin", "b.bin", "c.bin"].iter().enumerate() {
+                    std::fs::write(case.join(f), vec![0u8; 3 + 2 * n]).unwrap();
+                    // role 0: the offline file, which the scan knows by its id
+                    if order[n] == 0 {
+                        mark_offline(&case.join(f));
+                        let info = win::open_attrs(&case.join(f)).unwrap().1;
+                        assert!(info.id_exact && info.volume.is_some());
+                        ids.insert(lower(&case.join(f)), SeenAt::Item(info.id, info.volume));
+                    }
+                }
+                cases.push(case);
+            }
+        }
+        // alone in its folder; beside a recent file only, for Clear by age
+        let alone = base.join("alone").join("case");
+        std::fs::create_dir_all(&alone).unwrap();
+        std::fs::write(alone.join("u.bin"), vec![0u8; 9]).unwrap();
+        let aged = base.join("aged").join("case");
+        std::fs::create_dir_all(&aged).unwrap();
+        std::fs::write(aged.join("old.bin"), vec![0u8; 13]).unwrap();
+        win::set_times(&aged.join("old.bin"), old).unwrap();
+        std::fs::write(aged.join("recent.bin"), vec![0u8; 17]).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let since = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(50));
+        // a scan with no id for the others (as on FAT or ReFS, where it has none at all)
+        let seen: Seen = std::sync::Arc::new(move |p: &Path| ids.get(&lower(p)).copied().unwrap_or(SeenAt::Unknown));
+        let spare = Spare { since: Some(since), seen: Some(seen), ..Default::default() };
+        let mut cases = cases.into_iter();
+        for (name, action) in &actions {
+            for order in roles {
+                let case = cases.next().unwrap();
+                let p = preview(&case, action, &spare, 0).unwrap();
+                let o = run(&case, action, &spare, &AtomicBool::new(false), &mut |_| {});
+                let left: Vec<bool> = ["a.bin", "b.bin", "c.bin"].iter().map(|f| case.join(f).exists()).collect();
+                assert_eq!(left, [true; 3], "{name} {order:?}: everything stays: {:?}", o.problems);
+                assert_eq!((o.freed, o.files, o.kept_new), (0, 0, 2), "{name} {order:?}: {:?}", o.problems);
+                assert_eq!((p.bytes, p.files), (o.freed, o.files), "{name} {order:?}: Preview agrees");
+                assert_eq!(o.problems.len(), 1, "{name} {order:?}: only the offline file is said: {:?}", o.problems);
+            }
+        }
+        let p = preview(&alone, &Action::Remove, &spare, 0).unwrap();
+        let o = run(&alone, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+        assert!(!alone.exists(), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_new, p.bytes, p.files), (9, 1, 0, 9, 1), "{:?}", o.problems);
+        let clear = Action::Clear { days: 1 };
+        let p = preview(&aged, &clear, &spare, 0).unwrap();
+        let o = run(&aged, &clear, &spare, &AtomicBool::new(false), &mut |_| {});
+        assert!(!aged.join("old.bin").exists() && aged.join("recent.bin").exists(), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_new, o.kept_recent, p.bytes, p.files), (13, 1, 0, 1, 13, 1), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
