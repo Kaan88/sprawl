@@ -126,7 +126,8 @@ fn tree() -> Arc<Tree> {
 }
 
 fn own_of(report: Report) -> Own {
-    Own { tree: tree(), report, began: SystemTime::now(), roots: 3, unread: Vec::new(), derived: Derived::default() }
+    let eligibility = TickEligibility::gather(&report, Some(&home()), |f| fixture_tool_held(f, false));
+    Own { tree: tree(), report, began: SystemTime::now(), roots: 3, unread: Vec::new(), derived: Derived::default(), eligibility }
 }
 
 fn own(gen: u64) -> Own {
@@ -264,6 +265,34 @@ fn the_rows_and_the_totals_are_the_reports() {
     let mut pg = pg;
     pg.act(&Hit::Rail(Entry::Kind(GROUPS.iter().position(|g| *g == "Chat").unwrap())));
     assert_eq!(pg.shown_rows(), vec![row(&pg, "app.discord"), row(&pg, "app.slack")]);
+}
+
+#[test]
+fn fixture_ticks_ignore_both_ambient_profile_values() {
+    const CHILD: &str = "SPRAWL_TEST_FIXTURE_TICK_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let mut firefox = findings().remove(0);
+        let account = PathBuf::from(r"X:\Users\FixtureAccount");
+        firefox.path = account.join(FF_CACHE);
+        let key = key(&firefox.path);
+        let report = report_of(OWN_GEN + 1, vec![firefox], Vec::new());
+        let mut pg = CleanersPage::new();
+        let mut own = own_of(report);
+        let fixture = FixtureAnalysis { home: account, places: places(), packs: Vec::new(), owner_tools: false };
+        own.eligibility = TickEligibility::for_report(&own.report, Some(&fixture));
+        pg.take(own);
+        assert_eq!(pg.safe().0, HashSet::from([key.clone()]));
+        pg.act(&Hit::AppTick("app.firefox".into()));
+        assert_eq!(pg.ticked_keys(), BTreeSet::from([key]));
+        assert_eq!(pg.ticked_sum().0, 1);
+        return;
+    }
+    for profile in [r"X:\Users\FixtureAccount", r"X:\Users\UnrelatedAccount"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cleaners_page::tests::fixture_ticks_ignore_both_ambient_profile_values"])
+            .env(CHILD, "1").env("USERPROFILE", profile).output().unwrap();
+        assert!(output.status.success(), "{profile}: {}", String::from_utf8_lossy(&output.stdout));
+    }
 }
 
 #[test]
@@ -512,6 +541,11 @@ fn drawn(pg: &mut CleanersPage, w: f32, h: f32, dark: bool) -> (Rect, Geo) {
 }
 
 fn drawn_with_focus(pg: &mut CleanersPage, w: f32, h: f32, dark: bool, focused: bool) -> (Rect, Geo) {
+    let (pane, geo, _) = painted(pg, w, h, dark, focused);
+    (pane, geo)
+}
+
+fn painted(pg: &mut CleanersPage, w: f32, h: f32, dark: bool, focused: bool) -> (Rect, Geo, mdshared_text::Bitmap) {
     let mut gfx = Gfx::new();
     let mut bmp = mdshared_text::Bitmap::new(w as u32, h as u32);
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
@@ -522,7 +556,7 @@ fn drawn_with_focus(pg: &mut CleanersPage, w: f32, h: f32, dark: bool, focused: 
     let mut pane = crate::page::lay(w, h, true).pane;
     pane.h = h - 10.0 - pane.y;
     crate::cleaners_draw::draw(pg, &mut p, pane, &f);
-    (pane, pg.geo.clone())
+    (pane, pg.geo.clone(), bmp)
 }
 
 fn hit_rect(geo: &Geo, h: &Hit) -> Option<Rect> {
@@ -1126,12 +1160,43 @@ fn the_headline_rail_legend_and_group_draw_the_estimate_qualifier() {
     let mut f = findings();
     f[1].set_action(Action::Clear { days: 7 }, false);
     let mut pg = page();
+    let (pane, _, exact) = painted(&mut pg, 900.0, 560.0, true, true);
     pg.take(own_of(report_of(OWN_GEN + 2, f, Vec::new())));
-    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
-    let missing: Vec<_> = ["headline", "rail all", "rail kind", "legend", "group"].into_iter().filter(|surface| {
+    let (_, geo, estimated) = painted(&mut pg, 900.0, 560.0, true, true);
+    let missing: Vec<_> = ["headline", "rail all", "rail kind", "group"].into_iter().filter(|surface| {
         !geo.rendered_sizes.iter().any(|(where_, label)| where_ == surface && label.starts_with("up to "))
     }).collect();
     assert!(missing.is_empty(), "missing estimates at {missing:?}: {:?}", geo.rendered_sizes);
+    let stride = exact.pixels.len() / exact.height as usize;
+    let top = (pane.y as usize + 67) * stride;
+    let bottom = top + 16 * stride;
+    assert!(exact.pixels[top..bottom] != estimated.pixels[top..bottom],
+        "the estimated and exact sizes must paint different text in the legend");
+}
+
+#[test]
+fn full_paint_uses_the_fixture_owner_tool_eligibility() {
+    let mut f = findings().remove(0);
+    f.remedy = Remedy::Command;
+    f.set_action(Action::Tool { command: "sprawl-fixture-tool.exe /cache".into() }, true);
+    let chosen = key(&f.path);
+    let report = report_of(OWN_GEN + 1, vec![f], Vec::new());
+    let mut own = own_of(report);
+    let mut fixture = FixtureAnalysis { home: home(), places: places(), packs: Vec::new(), owner_tools: true };
+    let mut pg = CleanersPage::new();
+    own.eligibility = TickEligibility::for_report(&own.report, Some(&fixture));
+    pg.take(own);
+    let _ = painted(&mut pg, 900.0, 560.0, true, true);
+    assert_eq!(pg.safe().0, HashSet::from([chosen]));
+    assert_eq!(pg.app_state(&pg.rows[0]), Some(TickState::Unchecked));
+
+    let mut own = pg.own.take().unwrap();
+    fixture.owner_tools = false;
+    own.eligibility = TickEligibility::for_report(&own.report, Some(&fixture));
+    pg.take(own);
+    let _ = painted(&mut pg, 900.0, 560.0, false, true);
+    assert!(pg.safe().0.is_empty());
+    assert_eq!(pg.app_state(&pg.rows[0]), None);
 }
 
 #[test]

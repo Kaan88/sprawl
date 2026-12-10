@@ -405,8 +405,6 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
 
     // the summary takes the legend's real height: a narrow window wraps it
     let (kinds, values) = kind_values(pg);
-    #[cfg(test)]
-    d.rendered_sizes.extend(values.iter().map(|value| ("legend", value.clone())));
     let parts: Vec<BarPart> = kinds.iter().zip(&values).map(|(k, v)| BarPart::new(k.1 as f32, kind_colour(GROUPS[k.0]), GROUPS[k.0], v)).collect();
     let legend_w = pane.w - 32.0;
     let legend_h = if parts.is_empty() || pg.report().is_none() { 16.0 } else { stackbar::legend(d.p, Rect::new(0.0, 0.0, legend_w, 16.0), None, &parts).height };
@@ -685,7 +683,7 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
             // disabled, and says why
             let why = match pg.report() {
                 None => Some(WHY_NOT_READ),
-                Some(r) if sprawl_shell::cleaners_rows::usual_keys(r, &pg.memory, pg.cleanup.ticked()).is_empty() => Some(WHY_NO_USUAL),
+                Some(_) if pg.usual_keys().is_empty() => Some(WHY_NO_USUAL),
                 Some(_) => None,
             };
             d.button_left_of(&mut right, cy, 26.0, "Tick my usual ones", None, Kind::Secondary, Hit::Usual, why);

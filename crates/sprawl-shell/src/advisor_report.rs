@@ -88,6 +88,8 @@ pub struct FixtureAnalysis {
     pub home: PathBuf,
     pub places: sprawl_advisor::privacy::Places,
     pub packs: Vec<RulePack>,
+    /// Whether owner tools are eligible in this fixture's selection UI.
+    pub owner_tools: bool,
 }
 
 pub fn analyse_fixture(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, fixture: &FixtureAnalysis) -> (Report, Arc<Facts>) {
@@ -287,17 +289,28 @@ mod tests {
         // A literal percent-delimited segment must stay part of a fixture path, even if
         // the process also defines a variable by that name.
         let present = home.join("Sample %APPDATA%");
-        std::fs::create_dir(&present).unwrap();
-        let pack = RulePack::parse(&format!("[pack]\nname = 'fixture'\n[[cleaner]]\nid = 'fixture.present'\nname = 'Sample'\npresent = ['{}']\n[[cleaner.part]]\nid = 'cache'\ntitle = 'Cache'\nrisk = 'green'\npaths = ['{}\\Cache']\nwhy = 'fixture'\n", present.display(), present.display())).unwrap();
+        let local = home.join("Local %APPDATA%");
+        let catalogue_cache = present.join("Cache");
+        let shape_cache = local.join(r"Uncatalogued\Cache");
+        let protected_cache = local.join(r"1Password\Cache");
+        for cache in [&catalogue_cache, &shape_cache, &protected_cache] {
+            std::fs::create_dir_all(cache).unwrap();
+            std::fs::File::create(cache.join("data")).unwrap().set_len(1 << 20).unwrap();
+        }
+        let pack = RulePack::parse(&format!("[pack]\nname = 'fixture'\n[[cleaner]]\nid = 'fixture.present'\nname = 'Sample'\npresent = ['{}']\n[[cleaner.part]]\nid = 'cache'\ntitle = 'Cache'\nrisk = 'green'\npaths = ['{}\\Cache', '{}']\nwhy = 'fixture'\n", present.display(), present.display(), protected_cache.display())).unwrap();
         let tree = Arc::new(sprawl_core::scan(&home, |_| {}).unwrap());
         let fixture = FixtureAnalysis {
             packs: vec![pack],
-            places: sprawl_advisor::privacy::Places { local: home.join("Local"), roaming: home.join("Roaming") },
+            owner_tools: false,
+            places: sprawl_advisor::privacy::Places { local, roaming: home.join("Roaming") },
             home,
         };
         let (report, _) = analyse_in(&tree, 1, &Memory::fresh(), true, 0, Some(&fixture), || false, &NoLiveSources);
         let i = report.catalogue.iter().position(|d| d.id == "fixture.present").unwrap();
         assert_eq!(report.presence[i], Presence::InScan);
         assert!(report.registry_counts.is_empty());
+        assert!(report.findings.iter().any(|f| f.path == catalogue_cache), "literal rule path");
+        assert!(report.findings.iter().any(|f| f.path == shape_cache), "literal shape root");
+        assert!(report.held.iter().any(|(f, _)| f.path == protected_cache), "protected in supplied LocalAppData");
     }
 }

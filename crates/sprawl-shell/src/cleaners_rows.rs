@@ -236,6 +236,10 @@ pub fn app_open(r: &Report, f: &Finding, now: Option<&HashSet<String>>) -> Optio
 
 /// The paths "Tick my usual ones" would tick, of those not ticked already.
 pub fn usual_keys(r: &Report, memory: &Memory, ticked: &HashSet<String>) -> Vec<String> {
+    usual_keys_in(r, memory, ticked, |i| auto_takes(r, i))
+}
+
+pub fn usual_keys_in(r: &Report, memory: &Memory, ticked: &HashSet<String>, auto_takes: impl Fn(usize) -> bool) -> Vec<String> {
     let usual = &memory.usual;
     if usual.is_empty() {
         return Vec::new();
@@ -243,7 +247,7 @@ pub fn usual_keys(r: &Report, memory: &Memory, ticked: &HashSet<String>) -> Vec<
     r.findings
         .iter()
         .enumerate()
-        .filter(|(i, f)| auto_takes(r, *i) && matches!(&f.source, Source::Rule(id) if usual.contains(id)
+        .filter(|(i, f)| auto_takes(*i) && matches!(&f.source, Source::Rule(id) if usual.contains(id)
             && sprawl_advisor::cleaners::selection_fingerprint(&r.catalogue, id).is_some_and(|fp| memory.usual_definitions.get(id) == Some(&fp))))
         .map(|(_, f)| key(&f.path))
         .filter(|k| !ticked.contains(k))
@@ -253,10 +257,14 @@ pub fn usual_keys(r: &Report, memory: &Memory, ticked: &HashSet<String>) -> Vec<
 /// The ticks the Cleaners tab puts back when it opens: the user's own from last time, for parts
 /// whose definition is still the one they were ticked for, of what Sprawl would tick itself.
 pub fn remembered_keys(r: &Report, rows: &[ClRow], memory: &Memory) -> Vec<String> {
+    remembered_keys_in(r, rows, memory, |i| auto_takes(r, i))
+}
+
+pub fn remembered_keys_in(r: &Report, rows: &[ClRow], memory: &Memory, auto_takes: impl Fn(usize) -> bool) -> Vec<String> {
     let want = &memory.cleaner_ticks;
     rows.iter().flat_map(|c| c.parts.iter()).filter(|p| want.contains(&p.key)
         && sprawl_advisor::cleaners::selection_fingerprint(&r.catalogue, &p.key).is_some_and(|fp| memory.cleaner_tick_definitions.get(&p.key) == Some(&fp)))
-        .flat_map(|p| p.tickable(r).filter(|&i| auto_takes(r, i)).map(|i| key(&r.findings[i].path))).collect()
+        .flat_map(|p| p.findings.iter().copied().filter(|&i| auto_takes(i)).map(|i| key(&r.findings[i].path))).collect()
 }
 
 /// What the Cleaners tab remembers after the user changed a tick: the parts of this report

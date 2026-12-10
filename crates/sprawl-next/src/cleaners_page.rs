@@ -52,8 +52,8 @@ use sprawl_advisor::{Finding, Risk, Source};
 use sprawl_core::{Progress, Tree};
 use sprawl_shell::advisor_report::{analyse, analyse_fixture, FixtureAnalysis, Report};
 use sprawl_shell::cleaners_logic::{status_parts, OwnFailed, UNCLAIMED_MAX, UNCLAIMED_MIN};
-use sprawl_shell::cleaners_rows::{self as rows, app_tick_takes, box_takes, cleaner_layout, own_failed_drops, ClRow, PartRow, OWN_GEN};
-use sprawl_shell::cleanup_logic::{enough_ticks, key, safe_ticks, still_tickable, untickable, Cleanup, SelectionContext};
+use sprawl_shell::cleaners_rows::{self as rows, app_tick_takes, cleaner_layout, own_failed_drops, ClRow, PartRow, OWN_GEN};
+use sprawl_shell::cleanup_logic::{key, safe_tick_candidate, untickable_in, Cleanup, SelectionContext};
 use sprawl_shell::settings::Settings;
 
 use crate::tabs::{Body, Frame, Picture, Took};
@@ -174,6 +174,55 @@ pub struct Own {
     /// What the page shows of this read that costs a walk or a file to work out, worked out
     /// once with it (on the read's worker), never on a draw.
     pub derived: Derived,
+    eligibility: Vec<TickEligibility>,
+}
+
+struct TickEligibility {
+    why_not: Option<&'static str>,
+    other_account: bool,
+    held: bool,
+    quiet: bool,
+}
+
+impl TickEligibility {
+    fn for_report(report: &Report, fixture: Option<&FixtureAnalysis>) -> Vec<Self> {
+        match fixture {
+            Some(f) => Self::gather(report, Some(&f.home), |finding| fixture_tool_held(finding, f.owner_tools)),
+            None => {
+                let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+                Self::gather(report, home.as_deref(), resolve_live_tool)
+            }
+        }
+    }
+
+    fn gather(report: &Report, home: Option<&Path>, held: impl Fn(&Finding) -> bool) -> Vec<Self> {
+        report.findings.iter().zip(&report.counted).map(|(f, &counted)| Self {
+            why_not: untickable_in(f, counted, home),
+            other_account: sprawl_advisor::finding::other_account(&f.path, home),
+            held: held(f),
+            quiet: report.quiet.contains(&key(&f.path)),
+        }).collect()
+    }
+
+    fn bulk(&self, f: &Finding) -> bool {
+        self.why_not.is_none() && !self.other_account && !self.held && !self.quiet && !f.privacy()
+    }
+}
+
+#[cfg(not(test))]
+fn resolve_live_tool(f: &Finding) -> bool {
+    sprawl_shell::cleanup_logic::held_in_app(f).is_some()
+}
+
+#[cfg(test)]
+fn resolve_live_tool(_: &Finding) -> bool {
+    panic!("Cleaners tried to probe the host's owner-tool eligibility");
+}
+
+fn fixture_tool_held(f: &Finding, owner_tools: bool) -> bool {
+    !owner_tools && sprawl_advisor::clean::action(f).is_some_and(|(action, admin)| {
+        admin || matches!(action, sprawl_advisor::finding::Action::Tool { .. })
+    })
 }
 
 /// What a read's report shows that is worked out once with it: the folders no cleaner knows,
@@ -196,7 +245,7 @@ impl Derived {
         let mut unclaimed = match fixture {
             Some(places) => {
                 let roots = [&places.local, &places.roaming].map(|p| p.to_string_lossy().into_owned());
-                sprawl_advisor::cleaners::unclaimed_in(tree, catalogue, UNCLAIMED_MIN, &roots)
+                sprawl_advisor::cleaners::unclaimed_fixture(tree, catalogue, UNCLAIMED_MIN, &roots)
             }
             None => sprawl_advisor::cleaners::unclaimed(tree, catalogue, UNCLAIMED_MIN),
         };
@@ -700,7 +749,9 @@ impl CleanersPage {
         if self.cleanup.ticked_for() != Some(gen) {
             // ticks the user chose stay, for findings that are still there and can be ticked
             if !self.cleanup.auto() && self.cleanup.ticked_for().is_some() {
-                let kept = still_tickable(&r.findings, &r.counted, self.cleanup.ticked());
+                let kept = r.findings.iter().zip(&o.eligibility)
+                    .filter(|(_, e)| e.why_not.is_none()).map(|(f, _)| key(&f.path))
+                    .filter(|k| self.cleanup.ticked().contains(k)).collect();
                 self.cleanup.keep_ticks(kept, gen);
             } else {
                 self.cleanup.no_ticks(gen);
@@ -730,7 +781,7 @@ impl CleanersPage {
         if !self.usual_ticks {
             return;
         }
-        let keys = rows::remembered_keys(r, &self.rows, &self.memory);
+        let keys = rows::remembered_keys_in(r, &self.rows, &self.memory, |i| self.auto_takes(r, i));
         self.cleanup.tick_remembered(keys);
     }
 
@@ -925,11 +976,31 @@ impl CleanersPage {
         self.report().is_some_and(|r| self.cleanup.ticked().contains(&key(&r.findings[i].path)))
     }
 
+    fn auto_takes(&self, r: &Report, i: usize) -> bool {
+        let f = &r.findings[i];
+        matches!(f.risk, Risk::Green | Risk::Amber) && self.own.as_ref().is_some_and(|o| o.eligibility[i].bulk(f))
+    }
+
+    pub fn usual_keys(&self) -> Vec<String> {
+        self.report().map_or_else(Vec::new, |r| rows::usual_keys_in(r, &self.memory, self.cleanup.ticked(), |i| self.auto_takes(r, i)))
+    }
+
+    fn tickable(&self, i: usize) -> bool {
+        self.own.as_ref().is_some_and(|o| o.eligibility[i].why_not.is_none())
+    }
+
+    fn ticked_findings(&self, r: &Report) -> Vec<(usize, Finding)> {
+        self.cleanup.ticked_findings_in(&r.findings, |i| self.tickable(i))
+    }
+
     /// The findings an application's tick takes: its safe and amber space parts (privacy parts
     /// are ticked one by one), what can be ticked, never another account's.
     pub fn app_takes(&self, c: &ClRow) -> Vec<usize> {
-        let Some(r) = self.report() else { return Vec::new() };
-        c.parts.iter().filter(|p| app_tick_takes(p)).flat_map(|p| p.tickable(r)).filter(|&i| box_takes(r, i)).collect()
+        let Some(o) = &self.own else { return Vec::new() };
+        c.parts.iter().filter(|p| app_tick_takes(p)).flat_map(|p| p.findings.iter().copied()).filter(|&i| {
+            let f = &o.report.findings[i];
+            f.risk <= Risk::Orange && o.eligibility[i].bulk(f)
+        }).collect()
     }
 
     /// An application's tick: none (nothing it can take), on, off, or mixed.
@@ -955,15 +1026,14 @@ impl CleanersPage {
 
     /// A part's tick: None when it has nothing that can be ticked, else whether all of it is.
     pub fn part_state(&self, p: &PartRow) -> Option<bool> {
-        let r = self.report()?;
-        let t: Vec<usize> = p.tickable(r).collect();
+        let t: Vec<usize> = p.findings.iter().copied().filter(|&i| self.tickable(i)).collect();
         (!t.is_empty()).then(|| t.iter().all(|&i| self.is_ticked(i)))
     }
 
     /// Why a part with something in it can't be ticked.
     pub fn part_why_not(&self, p: &PartRow) -> Option<&'static str> {
-        let r = self.report()?;
-        p.findings.first().and_then(|&i| untickable(&r.findings[i], r.counted[i])).filter(|w| !w.is_empty())
+        let o = self.own.as_ref()?;
+        p.findings.first().and_then(|&i| o.eligibility[i].why_not).filter(|w| !w.is_empty())
     }
 
     /// A part's risk as its findings were checked (the safety checks raise a catalogue's risk:
@@ -1097,7 +1167,7 @@ impl CleanersPage {
                 seen.extend(p.findings.iter().copied());
             }
         }
-        n += self.cleanup.ticked_findings(&r.findings, &r.counted).iter().filter(|(i, _)| !seen.contains(i)).count();
+        n += self.ticked_findings(r).iter().filter(|(i, _)| !seen.contains(i)).count();
         let privacy = if self.privacy_on { self.cleanup.ticked_privacy(&r.privacy).len() } else { 0 };
         n + privacy
     }
@@ -1109,7 +1179,7 @@ impl CleanersPage {
     pub fn ticked_pieces(&self) -> Vec<Piece> {
         use sprawl_shell::cleanup_logic::Fate;
         let Some(r) = self.report() else { return Vec::new() };
-        let picked = self.cleanup.ticked_findings(&r.findings, &r.counted);
+        let picked = self.ticked_findings(r);
         let mut out = Vec::new();
         let mut fates: Vec<Fate> = picked.iter().map(|(_, f)| sprawl_shell::cleanup_logic::outcome(f, self.recycle_on)).collect();
         fates.sort_by_key(|f| *f as u8);
@@ -1271,7 +1341,7 @@ impl CleanersPage {
     #[allow(dead_code)] // the review's own words, for the review sheet of the Advisor step
     pub fn ticked_fates(&self) -> String {
         let Some(r) = self.report() else { return String::new() };
-        let picked = self.cleanup.ticked_findings(&r.findings, &r.counted);
+        let picked = self.ticked_findings(r);
         let privacy = if self.privacy_on { self.cleanup.ticked_privacy(&r.privacy).len() } else { 0 };
         let outcomes: Vec<sprawl_shell::cleanup_logic::Fate> = picked.iter().map(|(_, f)| sprawl_shell::cleanup_logic::outcome(f, self.recycle_on)).collect();
         sprawl_shell::cleanup_logic::lead_line(&outcomes, privacy)
@@ -1281,7 +1351,7 @@ impl CleanersPage {
     /// and what they take on disk now.
     pub fn ticked_sum(&self) -> (usize, usize, u64, bool, u64) {
         let Some(r) = self.report() else { return (0, 0, 0, false, 0) };
-        let picked = self.cleanup.ticked_findings(&r.findings, &r.counted);
+        let picked = self.ticked_findings(r);
         let privacy = if self.privacy_on { self.cleanup.ticked_privacy(&r.privacy).len() } else { 0 };
         let bytes = picked.iter().map(|(_, f)| self.cleanup.review_size(f).0).sum();
         let up_to = picked.iter().any(|(_, f)| self.cleanup.review_size(f).1);
@@ -1297,12 +1367,17 @@ impl CleanersPage {
 
     /// What "Tick the safe ones" ticks, what that frees, and whether that is "up to".
     pub fn safe(&self) -> (HashSet<String>, u64, bool) {
-        let Some(r) = self.report() else { return (HashSet::new(), 0, false) };
-        let safe = safe_ticks(&r.findings, &r.counted, &r.quiet);
-        let picked: Vec<&Finding> = r.findings.iter().zip(&r.counted).filter(|(f, c)| **c && safe.contains(&key(&f.path))).map(|(f, _)| f).collect();
-        let bytes = picked.iter().map(|f| self.cleanup.review_size(f).0).sum();
-        let up_to = picked.iter().any(|f| self.cleanup.review_size(f).1);
-        (safe, bytes, up_to)
+        let Some(o) = &self.own else { return (HashSet::new(), 0, false) };
+        let mut keys = HashSet::new();
+        let mut bytes = 0;
+        let mut up_to = false;
+        for (f, _) in o.report.findings.iter().zip(&o.eligibility).filter(|(f, e)| e.bulk(f) && safe_tick_candidate(f)) {
+            let (size, estimate) = self.cleanup.review_size(f);
+            bytes += size;
+            up_to |= estimate;
+            keys.insert(key(&f.path));
+        }
+        (keys, bytes, up_to)
     }
 
     /// The privacy rows of browsers (not Explorer's), and the Explorer lists' parts.
@@ -1414,8 +1489,10 @@ impl CleanersPage {
                 self.cleanup.toggle_privacy(k);
             }
             Hit::Usual => {
-                let Some(r) = self.report() else { return false };
-                let keys = rows::usual_keys(r, &self.memory, self.cleanup.ticked());
+                if self.report().is_none() {
+                    return false;
+                }
+                let keys = self.usual_keys();
                 // nothing to tick: said, and nothing ticked or remembered
                 if keys.is_empty() {
                     self.note = Some(WHY_NO_USUAL.into());
@@ -1552,7 +1629,7 @@ impl CleanersPage {
     fn tick_part(&mut self, k: &str) -> bool {
         let Some(r) = self.report() else { return false };
         let Some((_, p)) = self.part_by_key(k) else { return false };
-        let keys: Vec<String> = p.tickable(r).map(|i| key(&r.findings[i].path)).collect();
+        let keys: Vec<String> = p.findings.iter().copied().filter(|&i| self.tickable(i)).map(|i| key(&r.findings[i].path)).collect();
         self.cleanup.tick_many(keys);
         self.remember_ticks();
         true
@@ -1567,12 +1644,17 @@ impl CleanersPage {
             self.note = Some("Type how many GB you need, like 20.".into());
             return;
         };
-        let Some(r) = self.own.as_ref().map(|o| &o.report) else { return };
+        let Some(o) = &self.own else { return };
+        let r = &o.report;
         self.note_required = false;
-        let (ticked, _) = enough_ticks(&r.findings, &r.counted, &r.quiet, need, rows::goal_may_pick);
+        let allowed: Vec<_> = r.findings.iter().zip(&r.counted).zip(&o.eligibility)
+            .map(|((f, &counted), e)| counted && !e.quiet && rows::goal_may_pick(f)).collect();
+        let plan = sprawl_advisor::plan::plan_in(&r.findings, &allowed, need, |i| o.eligibility[i].other_account);
+        let ticked = plan.picked.into_iter().filter(|&i| o.eligibility[i].bulk(&r.findings[i]))
+            .map(|i| key(&r.findings[i].path)).collect();
         self.cleanup.select_enough(ticked);
         let size = crate::listing::size;
-        let picked = self.cleanup.ticked_findings(&r.findings, &r.counted);
+        let picked = self.ticked_findings(r);
         let got: u64 = picked.iter().map(|(_, f)| self.cleanup.review_size(f).0).sum();
         let up_to = if picked.iter().any(|(_, f)| self.cleanup.review_size(f).1) { "up to " } else { "" };
         // what costs something to get back is named, so it isn't ticked unnoticed: a warning
@@ -1915,7 +1997,7 @@ impl Fixture {
                 *p = self.expand(p);
             }
         }
-        FixtureAnalysis { home: self.home.clone(), places: self.places.clone(), packs: vec![pack] }
+        FixtureAnalysis { home: self.home.clone(), places: self.places.clone(), packs: vec![pack], owner_tools: false }
     }
 
     fn roots(&self, privacy: bool) -> Vec<PathBuf> {
@@ -1926,11 +2008,7 @@ impl Fixture {
         }
         let mut roots = vec![places.local, places.roaming, self.home.join(r"AppData\LocalLow")];
         for pattern in catalogue.iter().flat_map(|d| &d.parts).flat_map(|p| &p.paths) {
-            let expanded = self.expand(pattern);
-            if expanded.contains('%') {
-                continue;
-            }
-            let path: PathBuf = Path::new(&expanded).components()
+            let path: PathBuf = Path::new(pattern).components()
                 .take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?'])).collect();
             if let Some(parent) = path.parent().filter(|p| Self::under(&self.dir.path, p) && *p != self.home) {
                 roots.push(parent.to_path_buf());
@@ -1976,7 +2054,8 @@ fn read_folders(roots: Vec<PathBuf>, memory: &Memory, privacy_on: bool, gen: u64
         return Err(OwnFailed::Unreadable);
     }
     let derived = Derived::of(&tree, &report.catalogue, memory, fixture.map(|f| &f.places));
-    Ok(Own { tree, report, began, roots: roots.len(), unread, derived })
+    let eligibility = TickEligibility::for_report(&report, fixture);
+    Ok(Own { tree, report, began, roots: roots.len(), unread, derived, eligibility })
 }
 
 /// "just now", "a minute ago", "5 minutes ago", "3 hours ago" (1.0.16's `cl_status`).
