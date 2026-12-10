@@ -253,7 +253,9 @@ impl SettingsWriter {
 
 /// The settings writer's `save`: the keys written into Sprawl's settings file through Sprawl's
 /// own settings code, which reads the file again under its lock and changes only these keys.
-/// A file that cannot be read is left alone, and said so.
+/// A file that cannot be read is left alone, and said so. The file's `settingsSchema` is not
+/// stamped from here: this front end does not run the WinUI front end's Search-drive migration,
+/// which a stamp would tell it had been done (`Settings::save_unstamped`).
 fn save_settings_file(batch: &[(&'static str, String)]) -> Result<(), String> {
     let mut s = Settings::load();
     if let Some(why) = s.unreadable() {
@@ -262,7 +264,7 @@ fn save_settings_file(batch: &[(&'static str, String)]) -> Result<(), String> {
     for (key, value) in batch {
         s.set(key, value.clone());
     }
-    s.save().map_err(|e| format!("Couldn't save the settings: {e}"))
+    s.save_unstamped().map_err(|e| format!("Couldn't save the settings: {e}"))
 }
 
 /// How long closing waits for the settings to be written (the file's lock waits up to 3 s).
