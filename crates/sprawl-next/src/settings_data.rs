@@ -193,7 +193,8 @@ pub struct Draft {
     sequence: u64,
     saved_at: HashMap<&'static str, u64>,
     outstanding: HashMap<&'static str, u64>,
-    outstanding_history: Option<HistoryChoice>,
+    /// The last submitted history choice survives failed writes independently of `outstanding`.
+    history_submission: Option<(u64, HistoryChoice)>,
 }
 
 /// The light or dark choice kept under `theme`.
@@ -320,7 +321,7 @@ impl Draft {
     /// [`snapshot`] of the store, which has nothing staged.
     pub fn new(settings: Settings, env: Env, store: Store) -> Draft {
         let values = Self::read(&settings, &env);
-        Draft { settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), outstanding_history: None }
+        Draft { settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_submission: None }
     }
 
     fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
@@ -399,7 +400,7 @@ impl Draft {
             if p.key == "searchHistory" {
                 let keep = self.get(p.key) == "1";
                 // A Save that only retries this value must not turn it into a newer choice.
-                let choice = self.outstanding_history.filter(|choice| choice.keep == keep).unwrap_or_else(|| {
+                let choice = self.history_submission.map(|(_, choice)| choice).filter(|choice| choice.keep == keep).unwrap_or_else(|| {
                     let at = history_choice_time();
                     match &self.store {
                         Store::Real => HistoryChoice::for_profile(keep, at),
@@ -437,6 +438,9 @@ impl Draft {
             values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).collect(),
             retries: changed.iter().filter(|p| self.outstanding.contains_key(p.key)).map(|p| p.key).collect(),
         };
+        if let Some(choice) = submitted_history {
+            self.history_submission = Some((attempt.sequence, choice));
+        }
         let written = match (&self.store, self.writer.as_mut()) {
             (Store::Never, _) => return Err("This run does not save settings.".into()),
             // in its turn with the window's other writes (unstamped there, as every save of this
@@ -446,9 +450,6 @@ impl Draft {
                 Err(WriteError::Failed(why)) => return Err(why),
                 Err(WriteError::Waiting(why)) => {
                     self.outstanding.extend(changed.iter().map(|p| (p.key, self.sequence)));
-                    if submitted_history.is_some() {
-                        self.outstanding_history = submitted_history;
-                    }
                     return Err(why);
                 }
             },
@@ -466,7 +467,7 @@ impl Draft {
             self.outstanding.remove(p.key);
         }
         if submitted_history.is_some() {
-            self.outstanding_history = None;
+            self.history_submission = None;
         }
         Ok(changed.into_iter().map(|p| p.key).collect())
     }
@@ -480,9 +481,6 @@ impl Draft {
             for key in attempt.keys() {
                 if self.outstanding.get(key) == Some(&attempt.sequence) {
                     self.outstanding.remove(key);
-                    if key == "searchHistory" {
-                        self.outstanding_history = None;
-                    }
                 }
             }
         }
@@ -514,6 +512,9 @@ impl Draft {
             return None;
         }
         self.save_finished(&attempt);
+        if self.history_submission.is_some_and(|(sequence, _)| sequence == attempt.sequence) {
+            self.history_submission = None;
+        }
         let mut saved = Self::read(written, &self.env);
         let mut applied = false;
         for (key, submitted) in attempt.values {

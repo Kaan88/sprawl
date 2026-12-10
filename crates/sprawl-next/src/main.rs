@@ -4928,7 +4928,7 @@ mod tests {
     /// A window that writes its settings into `file` (made with `keepMe=1`), through a writer
     /// whose first write waits for the gate given, and posts to the channel returned.
     fn writing_window(tag: &str, gate: Option<std::sync::mpsc::Receiver<()>>) -> (Next, sprawl_core::local::OwnedDir, PathBuf, std::sync::mpsc::Receiver<Msg>) {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round10/fixtures");
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round11/fixtures");
         std::fs::create_dir_all(&target).unwrap();
         let dir = sprawl_core::local::OwnedDir::create_in(&target, tag).unwrap();
         let file = dir.path().join("Sprawl").join("settings.ini");
@@ -5184,6 +5184,65 @@ mod tests {
         let disk = Settings::load_from(&file);
         assert_eq!(disk.get(sprawl_shell::settings::SEARCH_HISTORY_AT), opt_out.get(sprawl_shell::settings::SEARCH_HISTORY_AT));
         assert_eq!(disk.bool("decimal"), Some(true), "the separate units setting was written");
+    }
+
+    fn retry_history_after_a_failed_save(late: bool) {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (mut a, _dir, file, a_inbox) = writing_window("history-failed-save", None);
+        let (mut b, b_inbox) = another_history_window(&file);
+        b.saved_pick(search_ui::Saved::Keep(false));
+        deliver_settings_message(&mut b, &b_inbox);
+        a.page.settings = Settings::load_from(&file);
+
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = if late {
+            settings_over_within(&mut a, &file, Duration::from_millis(30), Some(gate))
+        } else {
+            settings_over(&mut a, &file)
+        };
+        // An exclusive open blocks the real settings write. The directory metadata lookup
+        // can still capture the original history choice.
+        let busy = std::fs::OpenOptions::new().write(true).share_mode(0).open(&file).unwrap();
+        sp.draft.set("searchHistory", "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        if late {
+            assert!(sp.note().is_some_and(|(why, bad)| bad && why.starts_with(SAVE_WAIT_TIMEOUT)));
+            a.settings_open = Some(sp);
+            resume.send(()).unwrap();
+            let failed = a_inbox.recv_timeout(Duration::from_secs(5)).expect("late Save failure");
+            assert!(matches!(failed, Msg::SettingsSaveFailed(..)));
+            assert!(a.search_message(&WINDOW, failed, |_, _| {}).is_none());
+            sp = a.settings_open.take().unwrap();
+        }
+        assert!(sp.note().is_some_and(|(why, bad)| bad && why.starts_with("Couldn't save the settings")));
+        assert!(sp.draft.dirty());
+        assert_eq!(sp.draft.get("searchHistory"), "1");
+        drop(busy);
+
+        turn_history_on_then_off(&mut b, &b_inbox, &file);
+        let opt_out = Settings::load_from(&file);
+        let ini = file.clone();
+        sp.draft.writer = a.draft_writer_with(move |s| s.save_unstamped_to(&ini), SETTINGS_FLUSH);
+        sp.draft.set("decimal", "1");
+        let out = sp.save();
+        assert!(matches!(out, settings_page::Outcome::Saved(ref keys) if keys.contains(&"decimal")), "{out:?}");
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_latest_opt_out(&a, &mut b, &file);
+        let disk = Settings::load_from(&file);
+        assert_eq!(disk.get(sprawl_shell::settings::SEARCH_HISTORY_AT), opt_out.get(sprawl_shell::settings::SEARCH_HISTORY_AT));
+        assert_eq!(disk.bool("decimal"), Some(true), "the unrelated units change still landed");
+        assert_eq!(sp.draft.get("searchHistory"), "0");
+    }
+
+    #[test]
+    fn a_timely_failed_save_does_not_renew_a_history_enable() {
+        retry_history_after_a_failed_save(false);
+    }
+
+    #[test]
+    fn a_late_failed_save_does_not_renew_a_history_enable() {
+        retry_history_after_a_failed_save(true);
     }
 
     #[test]
