@@ -220,12 +220,12 @@ pub struct Lay {
 
 /// Where everything is for a window `w` by `h`, with the header cards shown or not, and the strip
 /// under the results one line high.
+#[cfg(test)]
 pub fn lay(w: f32, h: f32, show_header: bool) -> Lay {
     lay_strip(w, h, show_header, STRIP_LEAST)
 }
 
-/// [`lay`], with the strip under the results `strip_h` high: no less than one line, and never so
-/// high that the results have room for fewer than four rows.
+/// Lay out the page with room for the place strip and at least four results.
 pub fn lay_strip(w: f32, h: f32, show_header: bool, strip_h: f32) -> Lay {
     let title = Rect::new(0.0, 0.0, w, chrome::TITLE_H);
     let menu = Rect::new(0.0, title.bottom(), w, menu_strip::HEIGHT);
