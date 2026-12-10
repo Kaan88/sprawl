@@ -298,6 +298,10 @@ pub struct Page {
     /// line says it is filtering, until the box's view of the new scan is made. (The whole of
     /// it is never shown under a box that asks for less.)
     pub held: bool,
+    /// The filter pattern being made on a thread, if one is: until its view lands, the scan on
+    /// screen counts as filtered for what advises on it (the Advisor), though the views keep
+    /// what they show meanwhile.
+    pub filtering: Option<String>,
     /// The window's title: "[the scan's root]  -  Sprawl", or Sprawl alone.
     pub title: String,
     /// The page's draw revision: counts the changes [`under_stamp`](Self::under_stamp) does not
@@ -379,6 +383,7 @@ impl Page {
             began: None,
             scan_id: 0,
             held: false,
+            filtering: None,
             title: TITLE.into(),
             rev: 0,
         }
@@ -511,9 +516,9 @@ impl Page {
         }
     }
 
-    /// A filter is on: its view is on screen, or a new scan waits for it.
+    /// A filter is on: its view is on screen, a new scan waits for it, or it is being made.
     pub fn filter_on(&self) -> bool {
-        self.held || self.filtered.is_some()
+        self.held || self.filtered.is_some() || self.filtering.is_some()
     }
 
     /// The scan on screen as the views show it: the filter's view while a filter is on, and
@@ -795,7 +800,7 @@ impl Page {
         // the busy bar of a scan runs by itself: a new step of it every 33 ms while one is running
         hd.job.as_ref().map(|j| Instant::now().saturating_duration_since(j.started).as_millis() / 33).hash(&mut h);
         (&self.title, self.filter.text(), self.focus == Focus::Filter, self.filter.clear_held(), self.counts).hash(&mut h);
-        (self.tree.as_ref().map(Arc::as_ptr), self.filtered.as_ref().map(|(f, _)| f.clone()), self.held, self.slots.get(self.tab).map(Slot::stamp)).hash(&mut h);
+        (self.tree.as_ref().map(Arc::as_ptr), self.filtered.as_ref().map(|(f, _)| f.clone()), self.held, self.filtering.is_some(), self.slots.get(self.tab).map(Slot::stamp)).hash(&mut h);
         h.finish()
     }
 
@@ -938,8 +943,9 @@ impl Page {
             menu.draw(p, &mpal, v.w, v.h);
         }
         let shown = self.shown_tree().cloned();
+        let filtered = self.filter_on();
         if let Some(slot) = self.slots.get_mut(self.tab) {
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false, whole: self.tree.as_ref(), began: self.began, scan_id: self.scan_id, scanning: self.header.job.is_some(), filtered: self.held || self.filtered.is_some() };
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false, whole: self.tree.as_ref(), began: self.began, scan_id: self.scan_id, scanning: self.header.job.is_some(), filtered };
             slot.paint_menu(p, v.w, v.h, &f);
         }
         if let Some(m) = &mut self.row_menu {

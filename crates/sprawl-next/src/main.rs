@@ -270,8 +270,6 @@ struct Next {
     /// The newest scan request ([`ask_scan`](Self::ask_scan)): an answer worked out on a worker
     /// for an older one (a folder looked up, a dialog) starts nothing.
     scan_ask: u64,
-    /// The filter pattern being made on a thread, if one is.
-    filtering: Option<String>,
     /// The status line of the last scan that came on screen ("Scan complete in ..."), said again
     /// when its whole is shown again after a filter.
     scan_line: Option<String>,
@@ -561,7 +559,6 @@ impl Next {
             scan_gen: 0,
             pending: None,
             scan_ask: 0,
-            filtering: None,
             scan_line: None,
             export: None,
             writer: None,
@@ -577,7 +574,7 @@ impl Next {
             return Ok(None);
         }
         let shown = self.page.filtered.as_ref().map_or("", |(f, _)| f.as_str());
-        if self.filtering.is_some() || self.page.filter.text().trim() != shown {
+        if self.page.filtering.is_some() || self.page.filter.text().trim() != shown {
             return Err("Export CSV: the filter is still being worked out; export once its view is on screen.");
         }
         Ok(self.page.shown_tree().cloned())
@@ -802,7 +799,7 @@ impl Next {
             return;
         }
         self.page.tree = Some(Arc::new(t));
-        if self.page.filtered.is_some() || self.filtering.is_some() {
+        if self.page.filtered.is_some() || self.page.filtering.is_some() {
             self.apply_filter(true);
         } else {
             self.tree_changed();
@@ -988,7 +985,7 @@ impl Next {
                 self.page.tree = Some(Arc::new(tree));
                 self.page.scan_id = gen;
                 self.page.filtered = None;
-                self.filtering = None;
+                self.page.filtering = None;
                 // with text in the filter box the views wait for its view of the new scan,
                 // which is made right away; the whole scan is never shown under it
                 self.page.held = !self.page.filter.text().trim().is_empty();
@@ -1027,11 +1024,11 @@ impl Next {
     fn apply_filter(&mut self, again: bool) {
         let pattern = self.page.filter.text().trim().to_string();
         let shown = self.page.filtered.as_ref().map(|(f, _)| f.as_str());
-        match filter_step(&pattern, shown, self.filtering.as_deref(), again) {
+        match filter_step(&pattern, shown, self.page.filtering.as_deref(), again) {
             FilterStep::Nothing if pattern.is_empty() => {
                 // a filter being made or a new scan held for one the box no longer asks for:
                 // the whole scan is shown, and the status line says so again
-                let was_filtering = self.filtering.take().is_some();
+                let was_filtering = self.page.filtering.take().is_some();
                 if std::mem::take(&mut self.page.held) {
                     self.tree_changed();
                     self.facts_follow_view();
@@ -1043,12 +1040,12 @@ impl Next {
             FilterStep::Nothing => {
                 // the box asks again for the view on screen (typed on and back while another
                 // was made): the status line says what is shown
-                if let Some(note) = self.page.filtered.as_ref().filter(|(f, _)| *f == pattern && self.filtering.is_none()).map(|(f, t)| filter_note(f, t)) {
+                if let Some(note) = self.page.filtered.as_ref().filter(|(f, _)| *f == pattern && self.page.filtering.is_none()).map(|(f, t)| filter_note(f, t)) {
                     self.view_status(note);
                 }
             }
             FilterStep::Unfilter => {
-                self.filtering = None;
+                self.page.filtering = None;
                 self.page.filtered = None;
                 self.page.held = false;
                 self.tree_changed();
@@ -1058,7 +1055,7 @@ impl Next {
             FilterStep::Filter => {
                 let Some(base) = self.page.tree.clone() else { return };
                 self.view_status(format!("Filtering by \"{pattern}\"...").into());
-                self.filtering = Some(pattern.clone());
+                self.page.filtering = Some(pattern.clone());
                 if let Some(proxy) = self.proxy.clone() {
                     std::thread::spawn(move || {
                         let tree = sprawl_core::filter_tree(&base, &pattern);
@@ -1073,10 +1070,10 @@ impl Next {
     /// and of the scan on screen; else the one the box asks for now is made (the views keep
     /// what they show meanwhile, and the status line says it is filtering).
     fn filtered(&mut self, pattern: String, base: Arc<Tree>, tree: Tree) {
-        if self.filtering.as_deref() != Some(pattern.as_str()) {
+        if self.page.filtering.as_deref() != Some(pattern.as_str()) {
             return;
         }
-        self.filtering = None;
+        self.page.filtering = None;
         if !self.page.tree.as_ref().is_some_and(|t| Arc::ptr_eq(t, &base)) {
             return self.apply_filter(true);
         }
@@ -3030,9 +3027,9 @@ mod tests {
         // typed in the filter box, not yet applied: refused
         n.page.filter.field_mut().set_text("*.mp4");
         assert!(n.export_scope().is_err());
-        n.filtering = Some("*.mp4".into());
+        n.page.filtering = Some("*.mp4".into());
         assert!(n.export_scope().is_err(), "being made");
-        n.filtering = None;
+        n.page.filtering = None;
         let filtered = Arc::new(sprawl_core::filter_tree(&whole, "*.mp4"));
         n.page.filtered = Some(("*.mp4".into(), filtered.clone()));
         let scope = n.export_scope().unwrap().unwrap();
@@ -3135,14 +3132,14 @@ mod tests {
         n.page.tree = Some(one.clone());
         n.page.filter.field_mut().set_text("*.mp4");
         n.apply_filter(false);
-        assert_eq!(n.filtering.as_deref(), Some("*.mp4"));
+        assert_eq!(n.page.filtering.as_deref(), Some("*.mp4"));
         assert!(n.page.header.status.text().starts_with("Filtering by"));
         // typed on while it was made (the box's wait not over yet): the older view is not put
         // up, the new one is asked for
         n.page.filter.field_mut().set_text("a.*");
         n.filtered("*.mp4".into(), one.clone(), sprawl_core::filter_tree(&one, "*.mp4"));
         assert!(n.page.filtered.is_none(), "not put up");
-        assert_eq!(n.filtering.as_deref(), Some("a.*"), "the box's own is being made");
+        assert_eq!(n.page.filtering.as_deref(), Some("a.*"), "the box's own is being made");
         assert!(n.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &one)), "the views keep what they showed");
         n.filtered("a.*".into(), one.clone(), sprawl_core::filter_tree(&one, "a.*"));
         assert_eq!(n.page.filtered.as_ref().map(|(f, _)| f.as_str()), Some("a.*"));
@@ -3157,9 +3154,9 @@ mod tests {
         assert!(n.page.shown_tree().is_none(), "the whole new scan is not shown under the box");
         assert!(n.page.header.status.text().starts_with("Filtering by"));
         // a result made from the old scan is made again for the new one
-        n.filtering = Some("a.*".into());
+        n.page.filtering = Some("a.*".into());
         n.filtered("a.*".into(), one.clone(), sprawl_core::filter_tree(&one, "a.*"));
-        assert!(n.page.shown_tree().is_none() && n.filtering.as_deref() == Some("a.*"));
+        assert!(n.page.shown_tree().is_none() && n.page.filtering.as_deref() == Some("a.*"));
         n.filtered("a.*".into(), two.clone(), sprawl_core::filter_tree(&two, "a.*"));
         assert_eq!(n.page.shown_tree().map(|t| t.nodes[ROOT].size), Some(70));
         // the box emptied while a new scan waits: the whole scan is shown
@@ -4063,6 +4060,42 @@ mod tests {
         assert_eq!(n.page.counts[2], None, "no advice under a filter, even before its view is there");
         // the filter cleared: the same scan is looked at
         n.page.held = false;
+        for _ in 0..2 {
+            n.page.paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &WINDOW, None);
+        }
+        assert!(n.page.counts[2].is_some());
+    }
+
+    #[test]
+    fn the_first_filter_on_a_scan_counts_as_filtered_until_its_view_lands() {
+        let mut n = next();
+        let mut adv = crate::advisor_page::AdvisorPage::new(std::rc::Rc::new(std::cell::RefCell::new(cleaners_page::CleanersPage::new())));
+        adv.picture = true;
+        n.page.slots[2] = tabs::Slot::built(adv);
+        n.page.tab = 2;
+        let whole = crate::clean_flow::tests::tree();
+        n.page.tree = Some(whole.clone());
+        n.page.began = Some(std::time::SystemTime::now());
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(WINDOW.w as u32, WINDOW.h as u32);
+        // a filter typed on the scan on screen, before the Advisor looked at it: its view is
+        // being made, and the views keep the whole scan meanwhile
+        n.page.filter.field_mut().set_text("*.mp4");
+        n.apply_filter(false);
+        assert!(n.page.filtered.is_none() && n.page.filtering.is_some());
+        assert!(n.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &whole)));
+        // the Advisor shown meanwhile: no advice made of the whole scan under the filter
+        for _ in 0..2 {
+            n.page.paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &WINDOW, None);
+        }
+        assert_eq!(n.page.counts[2], None, "no advice while the filter is being made");
+        // its view lands: still filtered
+        n.filtered("*.mp4".into(), whole.clone(), sprawl_core::filter_tree(&whole, "*.mp4"));
+        n.page.paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &WINDOW, None);
+        assert_eq!(n.page.counts[2], None);
+        // the box emptied: the whole scan is advised on again
+        n.page.filter.field_mut().set_text("");
+        n.apply_filter(false);
         for _ in 0..2 {
             n.page.paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &WINDOW, None);
         }
