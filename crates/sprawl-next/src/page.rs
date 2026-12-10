@@ -13,6 +13,7 @@
 //! command that deletes, renames or moves a file.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -250,6 +251,12 @@ pub fn fit_chips(wanted: &[(f32, bool)], room: f32, extra: usize) -> Vec<f32> {
     out
 }
 
+/// How many suggestions fit under the box in the window laid out as `l` (at least one): the
+/// list shows that many, and the keys reach no further.
+pub fn suggest_room(l: &Lay) -> usize {
+    (((l.foot.y - l.field.bottom() - 16.0) / SUGGEST_ROW).floor() as usize).max(1)
+}
+
 /// The help list, made once.
 pub fn help_list() -> &'static [(Vec<&'static str>, &'static str)] {
     static LIST: std::sync::OnceLock<Vec<(Vec<&'static str>, &'static str)>> = std::sync::OnceLock::new();
@@ -332,8 +339,14 @@ pub struct Page {
     /// The places that could not be read: (name, why).
     pub failed: Vec<(String, String)>,
     pub hits: Hits,
+    /// The places' generation: counts every change of [`places`](Self::places) and every reading
+    /// of the scan on screen begun (the places are about to change). An answer carries the one it
+    /// was searched in, and is taken and acted on only while it is still this one.
+    pub place_gen: u64,
     /// A search is running: the rows on screen are the last answer's.
     pub searching: bool,
+    /// How many result rows the last paint drew (each row in view is drawn: none is left out).
+    pub drawn_rows: usize,
     pub focus: Focus,
     /// The row the keyboard is on.
     pub cursor: Option<usize>,
@@ -425,7 +438,9 @@ impl Page {
             reading: Vec::new(),
             failed: Vec::new(),
             hits: Hits::default(),
+            place_gen: 0,
             searching: false,
+            drawn_rows: 0,
             focus: Focus::Field,
             cursor: None,
             last_press: None,
@@ -550,11 +565,10 @@ impl Page {
     }
 
     /// The tree on screen was replaced (a new scan, a filter on or off): every built body is told,
-    /// and a row menu open on a view's rows closes, since its rows are of the old tree.
+    /// and a row menu open on rows closes: a view's rows are of the old tree, and Search's results
+    /// of the places the old tree was one of.
     pub fn tree_changed(&mut self) {
-        if self.row_menu.as_ref().is_some_and(|m| m.target.surface != Surface::Search) {
-            self.row_menu = None;
-        }
+        self.row_menu = None;
         let shown = self.shown_tree().cloned();
         for slot in &mut self.slots {
             if let Some(body) = slot.body() {
@@ -626,7 +640,7 @@ impl Page {
     /// and a row menu open on a result are for the old ones and go. An answer to an older search
     /// is dropped (false).
     pub fn set_hits(&mut self, hits: Hits, newest: u64) -> bool {
-        if hits.gen != newest {
+        if hits.gen != newest || hits.place_gen != self.place_gen {
             return false;
         }
         if self.row_menu.as_ref().is_some_and(|m| m.target.surface == Surface::Search) {
@@ -644,6 +658,24 @@ impl Page {
             self.focus = Focus::Field;
         }
         true
+    }
+
+    /// The answer on screen is no longer the one to act on (a newer search, the places about to
+    /// change): it stays shown and says "Searching..." while the box has words, and a row menu
+    /// open on it closes. Its rows act again only once a new answer is in.
+    pub fn invalidate(&mut self) {
+        self.searching = !self.field.text().trim().is_empty();
+        if self.row_menu.as_ref().is_some_and(|m| m.target.surface == Surface::Search) {
+            self.row_menu = None;
+        }
+        self.touch();
+    }
+
+    /// The places changed (one added, the scan's replaced or gone), or are about to: an answer
+    /// searched in them before is of other places.
+    pub fn places_changed(&mut self) {
+        self.place_gen += 1;
+        self.touch();
     }
 
     /// Every tick taken off.
@@ -689,22 +721,42 @@ impl Page {
         }
     }
 
-    /// The full paths a command acts on: the ticked rows in the order on screen, or with none
-    /// ticked the keyboard's row. At most `most` of them.
-    /// Each path once (two places may hold the same file), and none while the rows on screen are
-    /// not the answer to what the box holds now.
-    pub fn target_paths(&self, most: usize) -> Vec<std::path::PathBuf> {
-        if !self.actionable() {
+    /// The rows a command acts on: the ticked rows in the order on screen, or with none ticked
+    /// the keyboard's row; none unless the rows are [`live`](Self::live).
+    pub fn target_rows(&self) -> Vec<(u32, u32)> {
+        if !self.live() {
             return Vec::new();
         }
-        let path = |&row: &(u32, u32)| self.hits.item(row).map(|(p, id)| p.ix.path_of(id));
-        let rows: Vec<&(u32, u32)> = if self.picks.is_empty() {
-            self.cursor.and_then(|c| self.hits.rows.get(c)).into_iter().collect()
+        if self.picks.is_empty() {
+            self.cursor.and_then(|c| self.hits.rows.get(c)).copied().into_iter().collect()
         } else {
-            self.hits.rows.iter().filter(|r| self.picks.contains(r)).collect()
-        };
+            self.hits.rows.iter().filter(|r| self.picks.contains(r)).copied().collect()
+        }
+    }
+
+    /// The full paths of `rows` of the answer on screen, each once (two places may hold the same
+    /// file), at most `most` of them.
+    pub fn paths_of(&self, rows: &[(u32, u32)], most: usize) -> Vec<std::path::PathBuf> {
         let mut seen = HashSet::new();
-        rows.into_iter().filter_map(path).filter(|p| seen.insert(p.to_string_lossy().to_lowercase())).take(most).collect()
+        rows.iter().filter_map(|&row| self.hits.item(row).map(|(p, id)| p.ix.path_of(id))).filter(|p| seen.insert(p.to_string_lossy().to_lowercase())).take(most).collect()
+    }
+
+    /// The row menu's target for results `rows` of the answer on screen: their count (two rows
+    /// of one file are two), whether all are of the scan on screen, and the answer they are of.
+    /// Their paths are made when a command is chosen and its limit is known.
+    pub fn search_target(&self, rows: Vec<(u32, u32)>) -> crate::rowmenu::Target {
+        crate::rowmenu::Target {
+            surface: Surface::Search,
+            paths: Vec::new(),
+            picked: rows.len(),
+            on_scan: self.rows_on_scan(&rows),
+            search: Some(crate::rowmenu::SearchRows { rows, gen: self.hits.gen, place_gen: self.place_gen }),
+        }
+    }
+
+    /// The full paths a command acts on ([`target_rows`](Self::target_rows)), at most `most`.
+    pub fn target_paths(&self, most: usize) -> Vec<std::path::PathBuf> {
+        self.paths_of(&self.target_rows(), most)
     }
 
     /// The scan's extensions for what `ext:` suggests (the first 60, biggest first).
@@ -722,7 +774,35 @@ impl Page {
     /// The rows on screen answer what the box holds now and no search is running: only then do
     /// Open, the menus and the commands act on them (the rows stay shown while a newer search runs).
     pub fn actionable(&self) -> bool {
-        !self.searching && self.hits.query == self.ui.reads.plain
+        !self.searching && self.hits.query == self.ui.reads.plain && self.hits.place_gen == self.place_gen
+    }
+
+    /// The results are on screen and are the answer to act on: the one predicate every press,
+    /// key and command on them asks (not while the help list hides them, nor while a newer
+    /// search or a change of the places is pending).
+    pub fn live(&self) -> bool {
+        self.on_search() && !self.help_shown() && self.actionable()
+    }
+
+    /// The box's words read once for as long as they stay the same: the query, the tip under the
+    /// box and the chips they light.
+    pub fn parsed(&self) -> Rc<search_ui::Parsed> {
+        let (text, reads) = (self.field.text(), &self.ui.reads);
+        let mut slot = self.ui.parsed.borrow_mut();
+        if let Some(p) = slot.as_ref().filter(|p| p.text == text && p.plain == reads.plain && p.error == reads.error) {
+            return p.clone();
+        }
+        self.ui.fills.set(self.ui.fills.get() + 1);
+        let p = Rc::new(search_ui::Parsed {
+            text: text.to_string(),
+            plain: reads.plain.clone(),
+            error: reads.error.clone(),
+            query: sprawl_core::query::Query::parse(&reads.plain),
+            hint: sprawl_shell::search_logic::search_hint(reads),
+            lit: search_query::lit(text),
+        });
+        *slot = Some(p.clone());
+        p
     }
 
     /// Whether the rows `rows` come from the scan on screen (not a folder read at start or a saved scan).
@@ -742,16 +822,17 @@ impl Page {
             return (String::new(), false);
         }
         let reads = &self.ui.reads;
-        let (_, unclear) = sprawl_shell::search_logic::search_hint(reads);
+        let (_, unclear) = self.parsed().hint;
         if unclear {
             let why = if reads.error.is_none() { "Nothing searched: a word can't be understood (see below the box)" } else { "Nothing searched (see below the box)" };
             return (why.into(), true);
         }
-        if let Some(e) = &self.hits.error {
-            return (e.clone(), true);
-        }
+        // pending first: an older answer's error is not this search's
         if self.searching {
             return ("Searching...".into(), false);
+        }
+        if let Some(e) = &self.hits.error {
+            return (e.clone(), true);
         }
         if self.places.is_empty() {
             return (if self.reading.is_empty() { "Nothing to search yet".into() } else { "Reading...".into() }, false);
@@ -782,19 +863,20 @@ impl Page {
     }
 
     /// What the no-match panel says: the shared wording, over the places searched.
-    fn none_text(&self) -> String {
+    pub fn none_text(&self) -> String {
         let q = self.field.text().trim();
         let has_scan = self.places.iter().any(|p| p.scan);
         let drives: Vec<String> = self.places.iter().filter(|p| !p.scan).map(|p| p.root.display().to_string()).collect();
         let filter = self.filtered.as_ref().map(|(f, _)| f.as_str());
-        sprawl_shell::search_reads::none_message(q, has_scan, &drives, &self.ui.reads, filter)
+        // this preview reads no other drive, so it offers none to add
+        sprawl_shell::search_reads::none_message_with(q, has_scan, &drives, &self.ui.reads, filter, false)
     }
 
     /// The panel over the results while nothing matches (the WinUI front end's SearchNone), and
     /// nothing while a search runs, a word is not understood or there is nothing to search.
     fn paint_nothing(&self, p: &mut Painter, l: &Lay) {
         let pal = self.pal;
-        let (_, unclear) = sprawl_shell::search_logic::search_hint(&self.ui.reads);
+        let (_, unclear) = self.parsed().hint;
         if self.searching || unclear || self.hits.error.is_some() || self.places.is_empty() || !self.reading.is_empty() {
             return;
         }
@@ -867,7 +949,7 @@ impl Page {
 
     /// The suggestions under the box while a keyword is typed, over everything under them.
     fn paint_suggestions(&mut self, p: &mut Painter, l: &Lay) {
-        let room_rows = (((l.foot.y - l.field.bottom() - 16.0) / SUGGEST_ROW).floor() as usize).max(1);
+        let room_rows = suggest_room(l);
         self.ui.suggest_rows.clear();
         let (pal, ink) = (self.pal, self.ink);
         let Some(s) = self.ui.suggest.as_ref().filter(|_| self.focus == Focus::Field && !self.ui.menu_open()) else { return };
@@ -887,6 +969,23 @@ impl Page {
             self.ui.suggest_rows.push(row);
         }
         let _ = ink;
+    }
+
+    /// The footer's right end on Search: what was found and listed, and the items searched (those
+    /// of the places the search went through, less what the overlap rules left out).
+    pub fn search_footer(&self) -> String {
+        if self.field.text().trim().is_empty() {
+            return String::new();
+        }
+        if self.searching {
+            return "Searching...".to_string();
+        }
+        let shown = if self.hits.capped.is_some() {
+            format!("{} found, {} listed", thousands(self.hits.total()), thousands(self.hits.rows.len() as u64))
+        } else {
+            format!("{} found", thousands(self.hits.total()))
+        };
+        format!("{shown}  |  {} items searched", thousands(self.hits.searched))
     }
 
     /// The line at the foot of the pane: where the results come from.
@@ -1138,15 +1237,7 @@ impl Page {
         let right = if let Some((_, r)) = &body_foot {
             r.clone()
         } else if self.on_search() && !self.places.is_empty() {
-            let searched: u64 = self.places.iter().map(|pl| pl.items()).sum();
-            let shown = if self.searching {
-                "Searching...".to_string()
-            } else if self.hits.capped.is_some() {
-                format!("{} found, the first {} shown", thousands(self.hits.total()), thousands(self.hits.rows.len() as u64))
-            } else {
-                format!("{} found", thousands(self.hits.total()))
-            };
-            format!("{shown}  |  {} items searched", thousands(searched))
+            self.search_footer()
         } else if let Some(t) = self.shown_tree().filter(|_| !self.on_search()) {
             let n = &t.nodes[ROOT];
             format!("{} items  |  {}", thousands(n.items()), crate::listing::size(n.size))
@@ -1235,7 +1326,8 @@ impl Page {
         // the filter chips, lit from the words in the box (a lit chip ends in its cross and a
         // press takes its words out; an unlit one has an arrow and opens its options), the
         // Filter chip while the filter box holds a pattern, and what is searched
-        let lit = search_query::lit(self.field.text());
+        let parsed = self.parsed();
+        let lit = &parsed.lit;
         self.ui.chips.clear();
         let mut x = l.chips.x;
         let room = (l.scope.x - 8.0 - l.chips.x).max(0.0);
@@ -1282,7 +1374,7 @@ impl Page {
         let word = format!("Search in: {scope}");
         p.text(Face::Ui, 12.0, l.scope.x + 10.0, l.scope.cy(), &word, pal.muted, (l.scope.w - 34.0).max(0.0));
         p.icon(glyph::DOWN, 10.0, l.scope.right() - 14.0, l.scope.cy(), pal.muted);
-        let (mut hint, bad_hint) = sprawl_shell::search_logic::search_hint(&self.ui.reads);
+        let (mut hint, bad_hint) = parsed.hint.clone();
         // the shared tip promises Ctrl+Enter (show in the tree), which this build has not got yet
         if hint.starts_with("Enter goes to the results") {
             hint = HINT_HERE.to_string();
@@ -1306,7 +1398,8 @@ impl Page {
             _ => TickState::Mixed,
         };
         let any_rows = !self.hits.rows.is_empty();
-        table::draw_header_check(p, &pal, self.table.cell(l.header, 0), all, Tick { on: all == TickState::Checked, enabled: any_rows, focused: false });
+        // the tick for every row takes a press only while the rows are the answer to act on
+        table::draw_header_check(p, &pal, self.table.cell(l.header, 0), all, Tick { on: all == TickState::Checked, enabled: any_rows && self.live(), focused: false });
 
         let rows = self.rows(l.rows);
         let clip = p.clip(l.rows);
@@ -1314,15 +1407,14 @@ impl Page {
         let col = |id: u32| self.table.index_of(id).filter(|&k| self.table.is_shown(k));
         let (c_name, c_size, c_modified, c_folder) = (col(COL_NAME), col(COL_SIZE), col(COL_MODIFIED), col(COL_FOLDER));
         // the box's words parsed once for as long as they stay the same
-        if self.ui.parsed.as_ref().is_none_or(|(t, _)| *t != self.ui.reads.plain) {
-            self.ui.parsed = Some((self.ui.reads.plain.clone(), sprawl_core::query::Query::parse(&self.ui.reads.plain)));
-        }
-        let parsed = self.ui.parsed.take();
-        let hl_query = parsed.as_ref().map(|(_, q)| q);
+        let hl_query = Some(&parsed.query);
+        self.drawn_rows = 0;
         for i in rows.visible() {
             let r = rows.rect(l.rows, i);
             let (k, id) = self.hits.rows[i];
+            // the answer's rows index its own places: each resolves
             let Some((place, _)) = self.hits.item((k, id)) else { continue };
+            self.drawn_rows += 1;
             let ix = &place.ix;
             let picked = self.picks.contains(&(k, id));
             if i % 2 == 1 {
@@ -1386,7 +1478,6 @@ impl Page {
                 table::draw_cell_text(p, cell, Align::Left, &folder, quiet);
             }
         }
-        self.ui.parsed = parsed;
         let helping = self.help_shown();
         if helping {
             self.paint_help(p, l, v);
@@ -1454,6 +1545,33 @@ mod tests {
         // the places are named in "Search in"
         assert_eq!(search_ui::scope_label(&page.places, 0), "this scan");
         assert_eq!(search_ui::scope_label(&page.places, 2), "this scan, 2 reading");
+    }
+
+    #[test]
+    fn the_boxs_words_are_read_once_per_text_for_the_count_the_hint_the_chips_and_the_names() {
+        let mut page = page();
+        let text = "report ext:jpg";
+        page.field.field_mut().set_text(text);
+        page.ui.reads = sprawl_shell::search_reads::reads_for(text, std::time::SystemTime::now(), None, &Default::default());
+        let fills = page.ui.fills.get();
+        assert_eq!(page.count_line().0, "Nothing to search yet");
+        assert_eq!(page.ui.fills.get(), fills + 1, "the count line takes the reading");
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(SIZE.0 as u32, SIZE.1 as u32);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let v = View { w: SIZE.0, h: SIZE.1, active: true, maximized: false, caret_on: true, bar_active: false };
+        page.paint(&mut p, &v, None);
+        page.paint(&mut p, &v, None);
+        let _ = page.count_line();
+        assert_eq!(page.ui.fills.get(), fills + 1, "the hint, the chips and the names take the same reading");
+        assert_eq!(page.parsed().lit, search_query::lit(text));
+        assert_eq!(page.parsed().hint, sprawl_shell::search_logic::search_hint(&page.ui.reads));
+        // new words: read once more
+        page.field.field_mut().set_text("report");
+        page.ui.reads = sprawl_shell::search_reads::reads_for("report", std::time::SystemTime::now(), None, &Default::default());
+        page.paint(&mut p, &v, None);
+        let _ = page.count_line();
+        assert_eq!(page.ui.fills.get(), fills + 2);
     }
 
     #[test]
@@ -1642,7 +1760,7 @@ mod tests {
     fn a_row_menu_closes_when_the_rows_it_was_opened_on_are_replaced() {
         use crate::rowmenu::Target;
         let mut page = page();
-        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![std::path::PathBuf::from(r"C:\old")], picked: 1, on_scan: surface != Surface::Search }, 10.0, 10.0, menu_look(), false, true));
+        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![std::path::PathBuf::from(r"C:\old")], picked: 1, on_scan: surface != Surface::Search, search: None }, 10.0, 10.0, menu_look(), false, true));
         for surface in [Surface::Tree, Surface::Files] {
             page.row_menu = menu(surface);
             page.set_hits(Hits { gen: 1, ..Hits::default() }, 1);
@@ -1650,9 +1768,11 @@ mod tests {
             page.tree_changed();
             assert!(page.row_menu.is_none(), "a new scan or filter closes {surface:?}'s menu");
         }
+        // a new scan or filter changes the places the results were searched in: a menu on a result closes too
         page.row_menu = menu(Surface::Search);
         page.tree_changed();
-        assert!(page.row_menu.is_some(), "a new scan leaves a menu on a result open");
+        assert!(page.row_menu.is_none(), "a new scan closes a menu on a result");
+        page.row_menu = menu(Surface::Search);
         assert!(!page.set_hits(Hits { gen: 1, ..Hits::default() }, 2) && page.row_menu.is_some(), "an old answer changes nothing");
         assert!(page.set_hits(Hits { gen: 2, ..Hits::default() }, 2));
         assert!(page.row_menu.is_none(), "a new answer closes a menu on a result");

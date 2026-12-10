@@ -27,11 +27,49 @@ pub enum Saved {
     Keep,
 }
 
-/// Where the saved and recent searches are written: the disk in a window that keeps them, a
+/// Where the saved and recent searches are written: their file in a window that keeps them, a
 /// memory log (each state written) in a run that writes nothing.
 pub enum HistoryStore {
-    Disk,
+    Disk(std::path::PathBuf),
     Memory(Vec<History>),
+}
+
+impl HistoryStore {
+    /// The history as it is kept now in its file; None in memory, where the window's copy is it.
+    pub fn load(&self) -> Option<History> {
+        match self {
+            HistoryStore::Disk(path) => Some(sq::history_load_at(path)),
+            // the window's copy is the memory's history
+            HistoryStore::Memory(_) => None,
+        }
+    }
+
+    /// `change` made to the history as it is kept now (the file read again under its lock, so
+    /// what another window wrote meanwhile stays; in memory, `cache`) and kept: the history as
+    /// kept after, or why it could not be.
+    pub fn update(&mut self, cache: &History, change: impl FnOnce(&mut History)) -> Result<History, String> {
+        match self {
+            HistoryStore::Disk(path) => sq::history_update_at(path, change),
+            HistoryStore::Memory(log) => {
+                let mut h = cache.clone();
+                change(&mut h);
+                log.push(h.clone());
+                Ok(h)
+            }
+        }
+    }
+}
+
+/// The box's words read once per text ([`Page::parsed`](crate::page::Page::parsed)): what they
+/// were read from (the box's text, the words searched and what cannot be used), the query, the
+/// tip or what is wrong under the box, and the chips each word lights.
+pub struct Parsed {
+    pub text: String,
+    pub plain: String,
+    pub error: Option<String>,
+    pub query: sprawl_core::query::Query,
+    pub hint: (String, bool),
+    pub lit: [Option<String>; 6],
 }
 
 /// What a row of an open menu of the page does.
@@ -76,8 +114,9 @@ pub struct SearchUi {
     pub highlight: Option<usize>,
     /// Where the chips were drawn last, in order of [`CHIPS`].
     pub chips: Vec<Rect>,
-    /// The box's words parsed, for the highlight of each name: made once per text.
-    pub parsed: Option<(String, sprawl_core::query::Query)>,
+    /// The box's words read, made once per text, and how many times they were made.
+    pub parsed: std::cell::RefCell<Option<std::rc::Rc<Parsed>>>,
+    pub fills: std::cell::Cell<u64>,
     /// Where the Filter chip was drawn last, while the filter box holds a pattern.
     pub filter_chip: Option<Rect>,
     /// How far the help list is scrolled, and how many lines it had when drawn last.

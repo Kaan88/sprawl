@@ -225,11 +225,7 @@ impl Next {
             Outcome::Redraw => {}
             Outcome::Closed => return self.close_settings(cx),
             Outcome::Quit => {
-                // a Save made at the close prompt is applied too, before the window goes
-                let keys = self.settings_open.as_mut().map(|sp| std::mem::take(&mut sp.saved_on_close)).unwrap_or_default();
-                if !keys.is_empty() {
-                    self.take_saved(&crate::view_of(cx), &keys);
-                }
+                self.quit_saved(&crate::view_of(cx));
                 return self.quit(cx);
             }
             Outcome::Saved(keys) => {
@@ -253,6 +249,15 @@ impl Next {
             }
         }
         cx.request_redraw_all();
+    }
+
+    /// The page said Quit: a Save made at its close prompt is applied first, as any Save is
+    /// ([`take_saved`](Self::take_saved)), before the window goes.
+    pub(crate) fn quit_saved(&mut self, view: &View) {
+        let keys = self.settings_open.as_mut().map(|sp| std::mem::take(&mut sp.saved_on_close)).unwrap_or_default();
+        if !keys.is_empty() {
+            self.take_saved(view, &keys);
+        }
     }
 
     /// What the window takes of a Save of settings `keys`: their values in its own copy, and

@@ -59,15 +59,28 @@ pub enum Surface {
 pub struct Target {
     pub surface: Surface,
     /// The rows' full paths, in the order on screen: the row pressed, or every picked row when
-    /// the row pressed is one of them.
+    /// the row pressed is one of them. Empty on Search, whose results are [`search`](Self::search)'s
+    /// rows, resolved once a command and its limit are known.
     pub paths: Vec<PathBuf>,
     /// How many rows are picked, which the Windows menu is refused for when it is more than
-    /// one: `paths.len()` on Search, the top-most picked rows from a view (whose `paths` is the
-    /// primary row alone).
+    /// one: the results' rows on Search (two rows of one file are two), the top-most picked rows
+    /// from a view (whose `paths` is the primary row alone).
     pub picked: usize,
     /// The rows are of the scan on screen (a Search result may come from a saved scan or
     /// another drive, which the tree and the map do not hold).
     pub on_scan: bool,
+    /// On Search: the results the menu was opened on and the answer they are of.
+    pub search: Option<SearchRows>,
+}
+
+/// Search results a menu was opened on: (place, item) rows of the answer numbered `gen`, searched
+/// in the places numbered `place_gen`. A command runs on them only while that answer is the one on
+/// screen and still to be acted on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchRows {
+    pub rows: Vec<(u32, u32)>,
+    pub gen: u64,
+    pub place_gen: u64,
 }
 
 /// The open row menu and what it acts on.
@@ -126,7 +139,8 @@ fn rows(target: &Target, windows_allowed: bool) -> Vec<Row> {
     out.push(Row { hint: "Shift+Delete", red: true, ..row(RowCmd::Off, "Delete Permanently", '\u{E74D}', glyph::DELETE, false) });
     out.push(Row { red: true, ..row(RowCmd::Off, "Overwrite and delete...", '\u{E74D}', glyph::SHIELD, false) });
     // Explorer's own menu: one row at a time, and as administrator only when allowed
-    let windows = windows_allowed && sprawl_shell::shellmenu::unavailable(target.picked).is_none() && !target.paths.is_empty();
+    let any = !target.paths.is_empty() || target.search.as_ref().is_some_and(|s| !s.rows.is_empty());
+    let windows = windows_allowed && sprawl_shell::shellmenu::unavailable(target.picked).is_none() && any;
     out.push(Row { sep: true, ..row(RowCmd::Windows, "Windows menu...", '\u{E7C4}', glyph::MORE, windows) });
     out
 }
@@ -185,7 +199,7 @@ mod tests {
     use super::*;
 
     fn target(surface: Surface, n: usize) -> Target {
-        Target { surface, paths: (0..n).map(|i| PathBuf::from(format!(r"X:\f{i}"))).collect(), picked: n, on_scan: false }
+        Target { surface, paths: (0..n).map(|i| PathBuf::from(format!(r"X:\f{i}"))).collect(), picked: n, on_scan: false, search: None }
     }
 
     fn texts(rows: &[Row]) -> Vec<&str> {
