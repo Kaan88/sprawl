@@ -310,7 +310,9 @@ impl Draft {
             });
         }
         match &self.store {
-            Store::Real => staged.save().map_err(|e| format!("Couldn't save the settings: {e}"))?,
+            // unstamped, as every save of this front end: the WinUI one's legacy migration
+            // still runs (`Settings::save_unstamped`)
+            Store::Real => staged.save_unstamped().map_err(|e| format!("Couldn't save the settings: {e}"))?,
             Store::File(path) => staged.save_to(path).map_err(|e| format!("Couldn't save the settings: {e}"))?,
             Store::Never => return Err("This run does not save settings.".into()),
         }

@@ -59,9 +59,9 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, _id: 
 
 /// Show Explorer's menu for `path` at the mouse pointer, and run what is chosen. `allowed`:
 /// the user allowed it as administrator (Settings > Scanning); an elevated Sprawl refuses
-/// without it, naming the switch as `allow_name` does. `shift`: Shift is held, which adds the
-/// extended verbs, as in Explorer.
-pub fn show(owner: isize, path: &Path, allowed: bool, allow_name: &str, shift: bool) -> Result<Shown, String> {
+/// without it, naming the switch as `allow_name` does. `shift`: whether Shift is held, which adds
+/// the extended verbs, as in Explorer; asked just before Explorer's menu is filled.
+pub fn show(owner: isize, path: &Path, allowed: bool, allow_name: &str, shift: impl FnOnce() -> bool) -> Result<Shown, String> {
     // an elevation Windows can't confirm counts as elevated
     if sprawl_core::elevation().unwrap_or(true) && !allowed {
         return Err(format!("Not as administrator. You can allow it in Settings > Scanning ({allow_name})."));
@@ -82,7 +82,7 @@ pub fn show(owner: isize, path: &Path, allowed: bool, allow_name: &str, shift: b
             let menu = CreatePopupMenu().map_err(|e| e.to_string())?;
             const FIRST: u32 = 1;
             // CMF_NORMAL; Shift held adds the extended verbs, as in Explorer
-            let flags = if shift { 0x100 } else { 0 };
+            let flags = if shift() { 0x100 } else { 0 };
             let q = cm.QueryContextMenu(menu, 0, FIRST, 0x7FFF, flags);
             if q.is_err() {
                 let _ = DestroyMenu(menu);
@@ -168,7 +168,16 @@ mod tests {
         assert_eq!(super::unavailable(0), None);
         // as administrator without the setting, show() itself refuses before touching the shell
         if sprawl_core::is_elevated() {
-            assert!(super::show(0, std::path::Path::new(r"C:\Windows"), false, "The Windows menu", false).is_err_and(|e| e.contains("Settings > Scanning")));
+            assert!(super::show(0, std::path::Path::new(r"C:\Windows"), false, "The Windows menu", || panic!("Shift is not read for a refusal")).is_err_and(|e| e.contains("Settings > Scanning")));
         }
+    }
+
+    /// Shift is read where the WinUI front end read it before the menu moved here: as Explorer's
+    /// menu is filled, after the checks, not when the caller decided to show it.
+    #[test]
+    fn shift_is_read_only_once_the_menu_is_being_filled() {
+        let gone = std::env::temp_dir().join(format!("sprawl-shellmenu-gone-{}", std::process::id())).join("x.txt");
+        let r = super::show(0, &gone, true, "The Windows menu", || panic!("Shift read before the checks"));
+        assert!(r.is_err_and(|e| e.contains("is gone")));
     }
 }

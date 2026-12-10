@@ -12,6 +12,7 @@
 //! TODO(port): F2 rename, Delete and Shift+Delete (`State::delete` in the WinUI front end's
 //! `commands.rs`), Ctrl+C of the picked files, and the row menu's commands (`menu.rs`).
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use mdshared_ui::gfx::{Face, Painter, Rect};
@@ -20,10 +21,10 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::table::{self, Align, Column, Sort, Table};
 use sprawl_shell::format::{fmt_time, mid_path};
 use sprawl_shell::settings::Settings;
-use sprawl_shell::tables_logic::{self as logic, Ranks, DEFAULT_SORTS, FILES};
+use sprawl_shell::tables_logic::{self as logic, DEFAULT_SORTS, FILES};
 use sprawl_shell::tables_rows_logic as rows_logic;
 
-use crate::listing::{size, draw_card, draw_row_bg, geo, icon, panes, row_inks, vk, Grid, Headed, Hot, Picks, Reaction, RowNodes, Scan, Skin, Types, ROW_H};
+use crate::listing::{size, draw_card, draw_row_bg, geo, icon, panes, row_inks, vk, Grid, Headed, Hot, Picks, Reaction, RowNodes, Scan, Skin, Top, Types};
 use crate::tree_view::Focus;
 
 /// The settings key of the file list's columns: widths, sort, order and the hidden ones, as the
@@ -73,16 +74,16 @@ pub struct FileView {
     pub focus: Focus,
     pub picks: Picks,
     scan: Option<Arc<Scan>>,
-    /// Every file, in the order of the sort.
-    files: Vec<usize>,
-    ranks: Arc<Ranks>,
+    /// Every file, in the order of the sort: the scan's own list while the order is the one it
+    /// was made in, copied only when a sort changes it.
+    files: Arc<Vec<usize>>,
     sort: (usize, bool),
 }
 
 impl FileView {
     /// A view with no scan; `settings` gives the columns the user left.
     pub fn new(settings: &Settings) -> FileView {
-        let mut v = FileView { grid: Grid::new(file_table(), COLUMNS_KEY), types: Types::new(None), focus: Focus::Tree, picks: Picks::default(), scan: None, files: Vec::new(), ranks: Arc::new(Ranks::default()), sort: DEFAULT_SORTS.files };
+        let mut v = FileView { grid: Grid::new(file_table(), COLUMNS_KEY), types: Types::new(None), focus: Focus::Tree, picks: Picks::default(), scan: None, files: Arc::new(Vec::new()), sort: DEFAULT_SORTS.files };
         v.apply_settings(settings);
         v
     }
@@ -103,19 +104,27 @@ impl FileView {
     pub fn set_scan(&mut self, scan: Option<Arc<Scan>>) {
         self.types.set_scan(scan.as_deref());
         self.files = scan.as_ref().map(|s| s.files.clone()).unwrap_or_default();
-        self.ranks = scan.as_ref().map(|s| s.ranks.clone()).unwrap_or_default();
+        let made_in = scan.as_ref().map(|s| s.files_sort);
         self.scan = scan;
         self.picks = Picks::default();
-        self.grid.scroll = 0.0;
-        if self.sort != DEFAULT_SORTS.files {
+        self.grid.reset_for_scan();
+        // the worker sorted the list as File View's saved sort says; one that has changed since
+        // is sorted here
+        if made_in.is_some_and(|m| m != self.sort) {
             self.sort_list();
         }
+    }
+
+    /// The order the list is kept in now: the cache of scans makes the next one in it.
+    pub fn sort_in_use(&self) -> (usize, bool) {
+        self.sort
     }
 
     pub fn scan(&self) -> Option<&Arc<Scan>> {
         self.scan.as_ref()
     }
 
+    #[cfg(test)]
     pub fn sort(&self) -> (usize, bool) {
         self.sort
     }
@@ -134,14 +143,11 @@ impl FileView {
 
     // ------------------------------------------------------------------ sorting
 
-    /// Orders the list by the sort, making the name and folder places first if they are not
-    /// there (`State::sort_files`).
+    /// Orders the list by the sort (`State::sort_files`), with the name and folder places when
+    /// the worker has made them, else by comparing.
     fn sort_list(&mut self) {
         let Some(scan) = self.scan.clone() else { return };
-        if !self.ranks.fits(&scan.tree) {
-            self.ranks = Arc::new(Ranks::of(&scan.tree));
-        }
-        logic::sort_file_list(&scan.tree, &scan.alloc, &self.ranks, self.sort, &mut self.files);
+        logic::sort_file_list(&scan.tree, &scan.alloc, &scan.ranks(), self.sort, Arc::make_mut(&mut self.files).as_mut_slice());
     }
 
     /// Sorts by column `c` as a click on its title does (`next_sort`): another column starts
@@ -155,7 +161,7 @@ impl FileView {
         let before = self.sort;
         self.sort = logic::next_sort(c, col.key(), before);
         self.grid.table.set_sort(Some(Sort { column: self.sort.0 as u32, descending: self.sort.1 }));
-        let turned = before.0 == self.sort.0 && before.1 != self.sort.1 && self.scan.as_ref().is_some_and(|s| logic::reverse_file_list(&s.tree, &s.alloc, &self.ranks, before.0, &mut self.files));
+        let turned = before.0 == self.sort.0 && before.1 != self.sort.1 && self.scan.clone().is_some_and(|s| logic::reverse_file_list(&s.tree, &s.alloc, &s.ranks(), before.0, Arc::make_mut(&mut self.files).as_mut_slice()));
         if !turned {
             self.sort_list();
         }
@@ -183,7 +189,7 @@ impl FileView {
 
     pub fn footer_left(&self) -> String {
         match &self.scan {
-            Some(scan) => self.picks.footer(&FileRows(&self.files), &scan.tree),
+            Some(scan) => self.picks.footer(&scan.tree),
             None => String::new(),
         }
     }
@@ -192,19 +198,38 @@ impl FileView {
         self.scan.as_ref().map(|s| s.footer_right()).unwrap_or_default()
     }
 
-    /// What a command acts on: the picked files, or the keyboard's row.
+    /// What a delete acts on: the picked files, or the keyboard's row.
+    #[cfg(test)]
     pub fn targets(&self) -> Vec<usize> {
         match &self.scan {
-            Some(scan) => self.picks.targets(&FileRows(&self.files), &scan.tree),
+            Some(scan) => self.picks.targets(&scan.tree),
             None => Vec::new(),
+        }
+    }
+
+    /// The row a single-item command acts on: the one clicked or the keyboard is on.
+    pub fn primary(&self) -> Option<usize> {
+        self.picks.primary()
+    }
+
+    /// Every file picked.
+    pub fn picked(&self) -> Vec<usize> {
+        self.picks.picked(&FileRows(&self.files))
+    }
+
+    /// The top-most picked rows and their size (worked out once for the picks as they are).
+    pub fn top(&self) -> Rc<Top> {
+        match &self.scan {
+            Some(scan) => self.picks.top(&scan.tree),
+            None => Rc::new(Top { nodes: Vec::new(), size: 0 }),
         }
     }
 
     // ------------------------------------------------------------------ drawing
 
-    /// Draws the view in `area`: the files on the left, the file types on the right. `bar_active`
-    /// lights the scroll bar the pointer is on. Only the rows on screen are worked on.
-    pub fn draw(&mut self, p: &mut Painter, skin: &Skin, area: Rect, bar_active: bool) {
+    /// Draws the view in `area`: the files on the left, the file types on the right. `bars` says
+    /// which of the two scroll bars the pointer is on, to light it. Only the rows on screen are worked on.
+    pub fn draw(&mut self, p: &mut Painter, skin: &Skin, area: Rect, bars: (bool, bool)) {
         let (left, right) = panes(area);
         let g = geo(left);
         self.grid.layout(&g);
@@ -252,15 +277,11 @@ impl FileView {
                     }
                 }
             }
-            None => {
-                let text = "Nothing scanned yet.";
-                let w = p.measure(Face::Ui, 13.0, text).min(g.rows.w);
-                p.text(Face::Ui, 13.0, g.rows.x + (g.rows.w - w) / 2.0, g.rows.y + (g.rows.h / 3.0).max(ROW_H), text, skin.pal.faint, g.rows.w);
-            }
+            None => self.grid.draw_note(p, skin, g.rows),
         }
         p.restore(clip);
-        self.grid.draw_bar(p, skin, &g, self.files.len(), bar_active);
-        self.types.draw(p, skin, self.scan.as_deref(), right, false);
+        self.grid.draw_bar(p, skin, &g, self.files.len(), bars.0);
+        self.types.draw(p, skin, self.scan.as_deref(), right, bars.1);
     }
 
     /// The open menu of columns, over everything the host drew, in its window `w` by `h`.
@@ -297,7 +318,6 @@ impl FileView {
     /// A press at `(x, y)`. While the columns' menu is open the host gives events to
     /// [`Grid::menu_event`] on `self.grid` first.
     pub fn press(&mut self, area: Rect, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> Reaction {
-        let _ = clicks;
         let (right, g) = self.geos(area);
         if button == Button::Left && self.types.press(right, x, y) {
             self.focus = Focus::Types;
@@ -325,8 +345,10 @@ impl FileView {
             self.picks.menu_on(self.files[k]);
             return Reaction { redraw: true, row_menu: Some((x, y)), ..Reaction::default() };
         }
-        // Ctrl adds or takes away a row, Shift picks the run from the keyboard's row
-        self.picks.click(&FileRows(&self.files), k, mods.ctrl, mods.shift);
+        // Ctrl adds or takes away a row, Shift picks the run from the keyboard's row; neither on
+        // a double click, which picks the row alone (`row_tapped_inner`)
+        let (ctrl, shift) = if clicks >= 2 { (false, false) } else { (mods.ctrl, mods.shift) };
+        self.picks.click(&FileRows(&self.files), k, ctrl, shift);
         Reaction::redraw()
     }
 
@@ -366,7 +388,7 @@ impl FileView {
 
     /// The keyboard's row, or the first.
     fn key_row(&self) -> usize {
-        self.picks.selected.and_then(|n| FileRows(&self.files).row_of(n)).unwrap_or(0)
+        self.picks.selected().and_then(|n| FileRows(&self.files).row_of(n)).unwrap_or(0)
     }
 
     fn reveal(&mut self, area: Rect) {
@@ -377,7 +399,8 @@ impl FileView {
 
     /// The menu key or Shift+F10: the row menu at the keyboard's row.
     pub fn menu_key(&mut self, area: Rect) -> Reaction {
-        let Some(n) = self.picks.selected.filter(|&n| self.files.contains(&n)) else { return Reaction::default() };
+        // with no row of the keyboard's in the list the first row is the one (`row_menu_by_key`)
+        let Some(n) = self.picks.selected().filter(|&n| self.files.contains(&n)).or_else(|| self.files.first().copied()) else { return Reaction::default() };
         self.picks.menu_on(n);
         self.reveal(area);
         let (_, g) = self.geos(area);
@@ -397,7 +420,7 @@ impl FileView {
         let Some(scan) = self.scan.clone() else { return Reaction::default() };
         let (ctrl, shift) = (k.mods.ctrl, k.mods.shift);
         match name {
-            KeyName::Escape if !self.picks.marked.is_empty() => {
+            KeyName::Escape if !self.picks.marked().is_empty() => {
                 self.picks.drop_marks();
                 return Reaction::redraw();
             }
@@ -424,7 +447,7 @@ impl FileView {
                 let typed = rows_logic::typed_prefix(code);
                 let Some(i) = rows_logic::type_find(at, count, &typed, |i| scan.tree.nodes[self.files[i]].name.to_lowercase()) else { return Reaction::default() };
                 if !rows_logic::type_find_keeps_picks(at, i) {
-                    self.picks.marked.clear();
+                    self.picks.clear_marks();
                 }
                 self.picks.step(&FileRows(&self.files), at, i, false, true);
                 self.reveal(area);
@@ -442,6 +465,7 @@ impl FileView {
 mod tests {
     use super::*;
     use crate::listing::tests::tree_of;
+    use crate::listing::ROW_H;
     use mdshared_ui::host::KeyPress;
 
     const AREA: Rect = Rect { x: 0.0, y: 0.0, w: 1200.0, h: 400.0 };
@@ -498,9 +522,9 @@ mod tests {
             v.sort_by_column(c);
             v.sort_by_column(c);
             let turned = v.files().to_vec();
-            let mut sorted = v.scan().unwrap().files.clone();
             let s = v.scan().unwrap().clone();
-            logic::sort_file_list(&s.tree, &s.alloc, &v.ranks, v.sort(), &mut sorted);
+            let mut sorted = s.files.to_vec();
+            logic::sort_file_list(&s.tree, &s.alloc, &s.ranks(), v.sort(), &mut sorted);
             assert_eq!(turned, sorted, "column {c}");
         }
     }
@@ -530,28 +554,28 @@ mod tests {
         let at = |k: usize| (g.rows.x + 100.0, g.rows.y + ROW_H * k as f32 + ROW_H / 2.0);
         let (x, y) = at(1);
         v.press(AREA, x, y, Button::Left, 1, Mods::default());
-        assert_eq!(v.picks.selected, Some(6));
+        assert_eq!(v.picks.selected(), Some(6));
         let (x, y) = at(3);
         v.press(AREA, x, y, Button::Left, 1, Mods { ctrl: true, ..Mods::default() });
-        assert_eq!(v.picks.marked.iter().copied().collect::<Vec<_>>(), [2, 6]);
+        assert_eq!(v.picks.marked().iter().copied().collect::<Vec<_>>(), [2, 6]);
         let (x, y) = at(4);
         v.press(AREA, x, y, Button::Left, 1, Mods { shift: true, ..Mods::default() });
-        assert_eq!(v.picks.marked.iter().copied().collect::<Vec<_>>(), [2, 8]);
+        assert_eq!(v.picks.marked().iter().copied().collect::<Vec<_>>(), [2, 8]);
         assert!(v.footer_left().starts_with("2 picked"), "{}", v.footer_left());
         key(&mut v, KeyName::Escape, Mods::default());
-        assert!(v.picks.marked.is_empty());
+        assert!(v.picks.marked().is_empty());
         key(&mut v, KeyName::Home, Mods::default());
         key(&mut v, KeyName::Down, Mods { shift: true, ..Mods::default() });
         key(&mut v, KeyName::Down, Mods { shift: true, ..Mods::default() });
-        assert_eq!(v.picks.marked.iter().copied().collect::<Vec<_>>(), [4, 6, 7]);
+        assert_eq!(v.picks.marked().iter().copied().collect::<Vec<_>>(), [4, 6, 7]);
         assert_eq!(v.targets(), [4, 6, 7]);
         key(&mut v, KeyName::Char('a'), Mods { ctrl: true, ..Mods::default() });
-        assert_eq!(v.picks.marked.len(), 5);
+        assert_eq!(v.picks.marked().len(), 5);
         // the picks stay with their files when the order changes
         v.sort_by_column(0);
-        assert_eq!(v.picks.marked.len(), 5);
+        assert_eq!(v.picks.marked().len(), 5);
         key(&mut v, KeyName::Char('w'), Mods::default());
-        assert_eq!(v.picks.selected, Some(7));
+        assert_eq!(v.picks.selected(), Some(7));
     }
 
     #[test]
@@ -588,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn a_million_file_list_draws_the_rows_on_screen_only() {
+    fn a_list_of_twenty_thousand_files_draws_the_rows_on_screen_only() {
         let mut items = vec![("d", 0usize, 0u64, true)];
         for i in 0..20_000u64 {
             items.push(("file.dat", 1, i % 997, false));
@@ -599,6 +623,6 @@ mod tests {
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let mut bmp = mdshared_text::Bitmap::new(1200, 400);
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-        v.draw(&mut p, &Skin::new(false, false, false), AREA, false);
+        v.draw(&mut p, &Skin::new(false, false, false), AREA, (false, false));
     }
 }

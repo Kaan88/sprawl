@@ -61,6 +61,10 @@ pub struct Target {
     /// The rows' full paths, in the order on screen: the row pressed, or every picked row when
     /// the row pressed is one of them.
     pub paths: Vec<PathBuf>,
+    /// How many rows are picked, which the Windows menu is refused for when it is more than
+    /// one: `paths.len()` on Search, the top-most picked rows from a view (whose `paths` is the
+    /// primary row alone).
+    pub picked: usize,
     /// The rows are of the scan on screen (a Search result may come from a saved scan or
     /// another drive, which the tree and the map do not hold).
     pub on_scan: bool,
@@ -122,7 +126,7 @@ fn rows(target: &Target, windows_allowed: bool) -> Vec<Row> {
     out.push(Row { hint: "Shift+Delete", red: true, ..row(RowCmd::Off, "Delete Permanently", '\u{E74D}', glyph::DELETE, false) });
     out.push(Row { red: true, ..row(RowCmd::Off, "Overwrite and delete...", '\u{E74D}', glyph::SHIELD, false) });
     // Explorer's own menu: one row at a time, and as administrator only when allowed
-    let windows = windows_allowed && sprawl_shell::shellmenu::unavailable(target.paths.len()).is_none() && !target.paths.is_empty();
+    let windows = windows_allowed && sprawl_shell::shellmenu::unavailable(target.picked).is_none() && !target.paths.is_empty();
     out.push(Row { sep: true, ..row(RowCmd::Windows, "Windows menu...", '\u{E7C4}', glyph::MORE, windows) });
     out
 }
@@ -181,7 +185,7 @@ mod tests {
     use super::*;
 
     fn target(surface: Surface, n: usize) -> Target {
-        Target { surface, paths: (0..n).map(|i| PathBuf::from(format!(r"X:\f{i}"))).collect(), on_scan: false }
+        Target { surface, paths: (0..n).map(|i| PathBuf::from(format!(r"X:\f{i}"))).collect(), picked: n, on_scan: false }
     }
 
     fn texts(rows: &[Row]) -> Vec<&str> {

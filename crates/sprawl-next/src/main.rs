@@ -25,7 +25,7 @@
 //!
 //! The model is plain state ([`page::Page`]); `draw` paints from it and `event` changes it, as
 //! the toolkit's docs/PORTING.md asks. Workers (a scan, reading a place, one search, the filter,
-//! the drives, a settings save, a CSV export, a dialog) reach the loop only through the host's
+//! the drives, the settings writer, a CSV export, a dialog) reach the loop only through the host's
 //! proxy. Nothing runs before the first frame but reading the settings file: the drives are
 //! asked for once that frame is on screen, and a scan starts only when asked.
 //!
@@ -89,7 +89,7 @@ use mdshared_ui::{platform, press, segments, submenu, window};
 use sprawl_core::{Progress, Tree, ROOT};
 use sprawl_shell::commands_logic::{self, requested_scan};
 use sprawl_shell::drives::{self, Drive};
-use sprawl_shell::format::{size, stamp, thousands, user_dir};
+use sprawl_shell::format::{stamp, thousands, user_dir};
 use sprawl_shell::settings::Settings;
 use sprawl_shell::shellmenu::{self, Shown};
 use sprawl_shell::tables_logic::{filter_step, FilterStep};
@@ -116,6 +116,9 @@ const SHELL_MENU_WHAT: &str = "The Windows menu";
 /// The footer's tip after a folder walk, the WinUI front end's.
 const ADMIN_TIP: &str = "Tip: Options > Restart as Administrator reads the MFT directly, which is much faster on big drives.";
 
+/// File > Open CSV's dialog is open (one at a time).
+static CSV_DIALOG: AtomicBool = AtomicBool::new(false);
+
 /// What a worker thread tells the loop.
 pub(crate) enum Msg {
     /// The system's light or dark setting may have changed (the settings portal on Linux).
@@ -136,6 +139,14 @@ pub(crate) enum Msg {
     Picked(Option<Source>),
     /// A line for the footer from a worker (a CSV export's result).
     Said(String),
+    /// The free space of the volume `subject` is on, read on a worker: (total, free) bytes.
+    Space(PathBuf, Option<(u64, u64)>),
+    /// "Scan here": the folder of the row it was asked on, worked out on a worker; None when
+    /// it is gone.
+    ScanHere(Option<PathBuf>),
+    /// A worker finished the scan the views show (nothing to carry: the views take it from
+    /// their cache when they are drawn).
+    Prepared,
 }
 
 /// What a scan reads.
@@ -209,25 +220,193 @@ struct Next {
     pending: Option<Source>,
     /// The filter pattern being made on a thread, if one is.
     filtering: Option<String>,
+    /// The CSV export being written, if one is: one at a time, and waited for at close.
+    export: Option<std::thread::JoinHandle<()>>,
+    /// The thread that writes the settings, once one was written.
+    writer: Option<SettingsWriter>,
 }
 
-/// Writes one setting into Sprawl's settings file on another thread, through Sprawl's own
-/// settings code: the file is read again under its lock and only this key changes. A file that
-/// cannot be read is left alone. `wait` holds the caller until it is written (at close).
-fn save_setting(key: &'static str, value: String, wait: bool) {
-    let job = std::thread::spawn(move || {
-        let mut s = Settings::load();
-        if s.unreadable().is_none() {
-            s.set(key, value);
-            let _ = s.save();
-        }
-    });
-    if wait {
-        let _ = job.join();
+/// A request to the settings writer.
+enum SettingsJob {
+    Set(&'static str, String),
+    /// Answer on this once everything asked for before is written.
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// The one thread that writes this window's settings, in the order they were asked for. What
+/// has queued up while it wrote is written together, a key's newest value winning, through
+/// `save`; what `save` says went wrong goes to `report` (the footer).
+struct SettingsWriter {
+    tx: std::sync::mpsc::Sender<SettingsJob>,
+}
+
+impl SettingsWriter {
+    fn spawn(mut save: impl FnMut(&[(&'static str, String)]) -> Result<(), String> + Send + 'static, report: impl Fn(String) + Send + 'static) -> SettingsWriter {
+        let (tx, rx) = std::sync::mpsc::channel::<SettingsJob>();
+        std::thread::spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let (mut batch, mut done): (Vec<(&'static str, String)>, Vec<std::sync::mpsc::Sender<()>>) = (Vec::new(), Vec::new());
+                for job in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+                    match job {
+                        SettingsJob::Set(key, value) => match batch.iter_mut().find(|(k, _)| *k == key) {
+                            Some(kept) => kept.1 = value,
+                            None => batch.push((key, value)),
+                        },
+                        SettingsJob::Flush(answer) => done.push(answer),
+                    }
+                }
+                if !batch.is_empty() {
+                    if let Err(why) = save(&batch) {
+                        report(why);
+                    }
+                }
+                for answer in done {
+                    let _ = answer.send(());
+                }
+            }
+        });
+        SettingsWriter { tx }
+    }
+
+    /// `key` is to be `value`.
+    fn set(&self, key: &'static str, value: String) {
+        let _ = self.tx.send(SettingsJob::Set(key, value));
+    }
+
+    /// Waits until everything asked for before is written, at most `most`; false if it was not.
+    fn flush(&self, most: Duration) -> bool {
+        let (answer, done) = std::sync::mpsc::channel();
+        self.tx.send(SettingsJob::Flush(answer)).is_ok() && done.recv_timeout(most).is_ok()
     }
 }
 
+/// The settings writer's `save`: the keys written into Sprawl's settings file through Sprawl's
+/// own settings code, which reads the file again under its lock and changes only these keys.
+/// A file that cannot be read is left alone, and said so. The file's `settingsSchema` is not
+/// stamped from here: this front end does not run the WinUI front end's Search-drive migration,
+/// which a stamp would tell it had been done (`Settings::save_unstamped`).
+fn save_settings_file(batch: &[(&'static str, String)]) -> Result<(), String> {
+    let mut s = Settings::load();
+    if let Some(why) = s.unreadable() {
+        return Err(format!("Settings couldn't be read ({why}), so this change wasn't saved."));
+    }
+    for (key, value) in batch {
+        s.set(key, value.clone());
+    }
+    s.save_unstamped().map_err(|e| format!("Couldn't save the settings: {e}"))
+}
+
+/// How long closing waits for the settings to be written (the file's lock waits up to 3 s).
+const SETTINGS_FLUSH: Duration = Duration::from_secs(5);
+
+/// Writes `tree` in WizTree's CSV format into a new file in `dir`, named as the WinUI front end
+/// names its export ("Sprawl export <stamp>.csv"). An existing file is never opened for writing:
+/// the file is made with `create_new`, and when the name is taken (an export in the same
+/// minute) " (2)", " (3)" and so on are added. The path written, or the one that failed.
+fn export_new(dir: &Path, stamp: &str, tree: &Tree) -> (PathBuf, std::io::Result<()>) {
+    for n in 1..=1000 {
+        let name = if n == 1 { format!("Sprawl export {stamp}.csv") } else { format!("Sprawl export {stamp} ({n}).csv") };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => {
+                let mut w = std::io::BufWriter::new(f);
+                let res = sprawl_core::export_csv(tree, &mut w).and_then(|()| std::io::Write::flush(&mut w));
+                return (path, res);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return (path, Err(e)),
+        }
+    }
+    let path = dir.join(format!("Sprawl export {stamp}.csv"));
+    (path, Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a thousand exports of this minute are there already")))
+}
+
+/// The folder a scan command reads, worked out as the WinUI front end's `command` does:
+/// "scan this again" on the facts card (`ScanAgain`) is F5's `mScan`, the folder on screen;
+/// the Scan button and a drive picked read the picker's drive.
+fn scan_target(command: &str, current: Option<PathBuf>, picked: Option<&String>) -> Option<PathBuf> {
+    let command = if command == "ScanAgain" { "mScan" } else { command };
+    requested_scan(command, current, picked)
+}
+
+/// The status line once the filter box's view of the scan is on screen, the WinUI front end's.
+fn filter_note(pattern: &str, tree: &Tree) -> String {
+    format!("Filter \"{pattern}\": {} files, {}", thousands(tree.nodes[ROOT].files), crate::listing::size(tree.nodes[ROOT].size))
+}
+
+/// The menu bar's command for a key that is one of its shortcuts, and whether the key is the
+/// system repeating it. Each is the window's before a box's: the boxes' own editing keys are
+/// Ctrl+A, C, X, V, Z and Y, and the only shortcut among those as a box reads them (it does
+/// not look at Shift for Copy) is Ctrl+Shift+C, Copy file and size info.
+fn window_shortcut(event: &Event) -> Option<(Cmd, bool)> {
+    let Event::Key(k) = event else { return None };
+    menus::shortcut(k.name.as_ref()?, k.mods).map(|cmd| (cmd, k.repeat))
+}
+
+/// What reading `source` takes: the progress it reports on, made with `skips` (the folders not
+/// read) as the WinUI front end makes it (`Progress::with_exclusions`), and the read itself, for
+/// a worker to run.
+fn scan_reader(source: Source, skips: &[PathBuf]) -> (Arc<Progress>, impl FnOnce() -> std::io::Result<Tree> + Send) {
+    let progress = Progress::with_exclusions(skips);
+    let reading = progress.clone();
+    let read = move || match &source {
+        Source::Folder(p) => sprawl_core::scan_auto(p, &reading),
+        Source::Csv(p) => sprawl_core::load_csv(p, &reading),
+    };
+    (progress, read)
+}
+
 impl Next {
+    /// The window's state before it opens: `page` as made, the settings being read on
+    /// `settings`, the folders to read, and whether this is a timing run (which writes nothing).
+    fn new(page: Page, settings: Option<std::thread::JoinHandle<Settings>>, folders: Vec<PathBuf>, time: bool, seconds: Option<u64>, marks: Marks) -> Next {
+        Next {
+            page,
+            proxy: None,
+            settings,
+            folders,
+            gen: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            bar: BarPointer::new(),
+            header_down: false,
+            place: Saver::new(),
+            saves: !time,
+            tab_moved: None,
+            blink: None,
+            pointer: (-1.0, -1.0),
+            mods: Mods::default(),
+            time,
+            marks,
+            seconds,
+            under: None,
+            under_asked: false,
+            drives_asked: false,
+            settings_open: None,
+            title_before: None,
+            mode: 0,
+            scan_gen: 0,
+            pending: None,
+            filtering: None,
+            export: None,
+            writer: None,
+        }
+    }
+
+    /// The tree File > Export CSV writes: the scan as the views show it (the filter's view while
+    /// a filter is on), as the WinUI front end exports the tree it shows. None with no scan on
+    /// screen (nothing is done, as there); Err while the filter box's text is still being
+    /// worked out, so what is written is never a view the box no longer asks for.
+    fn export_scope(&self) -> Result<Option<Arc<Tree>>, &'static str> {
+        if self.page.tree.is_none() {
+            return Ok(None);
+        }
+        let shown = self.page.filtered.as_ref().map_or("", |(f, _)| f.as_str());
+        if self.filtering.is_some() || self.page.filter.text().trim() != shown {
+            return Err("Export CSV: the filter is still being worked out; export once its view is on screen.");
+        }
+        Ok(self.page.shown_tree().cloned())
+    }
+
     /// What lights up or takes a press at `(x, y)`.
     fn target(&self, w: f32, h: f32, x: f32, y: f32) -> Option<Hover> {
         if !chrome::NATIVE_FRAME {
@@ -313,9 +492,26 @@ impl Next {
     }
 
     /// The results table's columns changed (a width, the sort, the order, a hidden one): saved.
-    fn save_table(&self) {
-        if self.saves {
-            save_setting(page::TABLE_KEY, self.page.table.to_setting(), false);
+    fn save_table(&mut self) {
+        self.write_setting(page::TABLE_KEY, self.page.table.to_setting());
+    }
+
+    /// Writes `key` into the settings file, through the window's one writer (made the first time
+    /// it is needed). Nothing in a timing run.
+    fn write_setting(&mut self, key: &'static str, value: String) {
+        if !self.saves {
+            return;
+        }
+        if self.writer.is_none() {
+            let proxy = self.proxy.clone();
+            self.writer = Some(SettingsWriter::spawn(save_settings_file, move |why| {
+                if let Some(proxy) = &proxy {
+                    proxy.send(Msg::Said(why));
+                }
+            }));
+        }
+        if let Some(w) = &self.writer {
+            w.set(key, value);
         }
     }
 
@@ -325,7 +521,15 @@ impl Next {
             job.progress.cancel();
         }
         if let Some(value) = self.place.capture_now(cx.window()).filter(|_| self.saves) {
-            save_setting(PLACE_KEY, value, true);
+            self.write_setting(PLACE_KEY, value);
+        }
+        // every setting asked for is written before the window goes
+        if let Some(w) = &self.writer {
+            w.flush(SETTINGS_FLUSH);
+        }
+        // a CSV export being written is finished, not cut off
+        if let Some(export) = self.export.take() {
+            let _ = export.join();
         }
         cx.exit();
     }
@@ -333,8 +537,9 @@ impl Next {
     /// Shows tab `i`.
     fn show_tab(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         if i < page::TABS.len() && i != self.page.tab {
+            // the picks made on the tab go with it (a lost keyboard only lets go of presses)
             if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
-                body.hide();
+                body.leave();
             }
             self.page.tab = i;
             self.page.col_menu = None;
@@ -376,17 +581,14 @@ impl Next {
         let Some(proxy) = self.proxy.clone() else { return };
         self.scan_gen += 1;
         let gen = self.scan_gen;
-        let progress = Progress::new();
         let subject = match &source {
             Source::Folder(p) | Source::Csv(p) => p.clone(),
         };
-        let reading = progress.clone();
+        // the folders Settings > Scanning says to skip, read as the WinUI front end's
+        // start_scan reads them, each time a scan starts
+        let (progress, read) = scan_reader(source, &sprawl_advisor::exclusions::configured());
         std::thread::spawn(move || {
-            let result = match &source {
-                Source::Folder(p) => sprawl_core::scan_auto(p, &reading),
-                Source::Csv(p) => sprawl_core::load_csv(p, &reading),
-            };
-            proxy.send(Msg::Scanned(gen, result));
+            proxy.send(Msg::Scanned(gen, read()));
         });
         self.set_title(cx, Some(&subject));
         self.page.header.job = Some(Job { subject, progress, started: Instant::now() });
@@ -427,17 +629,22 @@ impl Next {
                 hd.scanned = Some(Scanned::of(&tree, root.clone(), secs));
                 // a CSV names any path it likes: a network one is not asked for its free space
                 let remote = root.to_string_lossy().starts_with(r"\\");
-                hd.space = if csv && remote { None } else { drives::disk_space(&root) };
+                hd.space = None;
+                if !(csv && remote) {
+                    self.ask_space(root.clone());
+                }
                 if tree.method == sprawl_core::ScanMethod::Walk && !sprawl_core::is_elevated() {
                     self.page.said = Some(ADMIN_TIP.into());
                 }
                 self.page.tree = Some(Arc::new(tree));
                 self.page.filtered = None;
                 self.filtering = None;
+                // with text in the filter box the views wait for its view of the new scan,
+                // which is made right away; the whole scan is never shown under it
+                self.page.held = !self.page.filter.text().trim().is_empty();
                 self.set_title(cx, Some(&root));
                 self.tree_changed();
-                // a new scan starts unfiltered; the filter box is applied again right away
-                if !self.page.filter.text().trim().is_empty() {
+                if self.page.held {
                     self.apply_filter(true);
                 }
             }
@@ -471,30 +678,43 @@ impl Next {
         let pattern = self.page.filter.text().trim().to_string();
         let shown = self.page.filtered.as_ref().map(|(f, _)| f.as_str());
         match filter_step(&pattern, shown, self.filtering.as_deref(), again) {
+            FilterStep::Nothing if pattern.is_empty() => {
+                self.filtering = None;
+                // a new scan held for a filter the box no longer asks for: shown whole
+                if std::mem::take(&mut self.page.held) {
+                    self.tree_changed();
+                }
+            }
             FilterStep::Nothing => {
-                if pattern.is_empty() {
-                    self.filtering = None;
+                // the box asks again for the view on screen (typed on and back while another
+                // was made): the status line says what is shown
+                if let Some((f, t)) = self.page.filtered.as_ref().filter(|(f, _)| *f == pattern && self.filtering.is_none()) {
+                    self.page.header.status = filter_note(f, t);
                 }
             }
             FilterStep::Unfilter => {
                 self.filtering = None;
                 self.page.filtered = None;
+                self.page.held = false;
                 self.tree_changed();
             }
             FilterStep::Filter => {
-                let (Some(base), Some(proxy)) = (self.page.tree.clone(), self.proxy.clone()) else { return };
+                let Some(base) = self.page.tree.clone() else { return };
                 self.page.header.status = format!("Filtering by \"{pattern}\"...");
                 self.filtering = Some(pattern.clone());
-                std::thread::spawn(move || {
-                    let tree = sprawl_core::filter_tree(&base, &pattern);
-                    proxy.send(Msg::Filtered(pattern, base, tree));
-                });
+                if let Some(proxy) = self.proxy.clone() {
+                    std::thread::spawn(move || {
+                        let tree = sprawl_core::filter_tree(&base, &pattern);
+                        proxy.send(Msg::Filtered(pattern, base, tree));
+                    });
+                }
             }
         }
     }
 
-    /// A filtered view is ready: shown, unless the scan under it changed meanwhile (then it is
-    /// made again), and made again when the box was typed on while it was made.
+    /// A filtered view is ready. It goes on screen only when it is still what the box asks for
+    /// and of the scan on screen; else the one the box asks for now is made (the views keep
+    /// what they show meanwhile, and the status line says it is filtering).
     fn filtered(&mut self, pattern: String, base: Arc<Tree>, tree: Tree) {
         if self.filtering.as_deref() != Some(pattern.as_str()) {
             return;
@@ -503,13 +723,14 @@ impl Next {
         if !self.page.tree.as_ref().is_some_and(|t| Arc::ptr_eq(t, &base)) {
             return self.apply_filter(true);
         }
-        let (found, bytes) = (tree.nodes[ROOT].files, tree.nodes[ROOT].size);
-        self.page.header.status = format!("Filter \"{pattern}\": {} files, {}", thousands(found), size(bytes));
-        self.page.filtered = Some((pattern, Arc::new(tree)));
-        self.tree_changed();
-        if self.page.filter.text().trim() != self.page.filtered.as_ref().map_or("", |(f, _)| f.as_str()) {
-            self.apply_filter(false);
+        if self.page.filter.text().trim() != pattern {
+            // typed on while it was made: an older view is not put up
+            return self.apply_filter(false);
         }
+        self.page.header.status = filter_note(&pattern, &tree);
+        self.page.filtered = Some((pattern, Arc::new(tree)));
+        self.page.held = false;
+        self.tree_changed();
     }
 
     /// The scan Scan (or F5, or "scan this again") asks for: `command` as the WinUI front end
@@ -517,27 +738,35 @@ impl Next {
     fn scan_command(&mut self, cx: &mut Cx<'_, Msg>, command: &str) {
         let current = commands_logic::current_scan(self.page.tree.as_deref());
         let picked = self.page.header.picked_root();
-        if let Some(path) = requested_scan(command, current, picked.as_ref()) {
+        if let Some(path) = scan_target(command, current, picked.as_ref()) {
             self.start_scan(cx, Source::Folder(path));
         }
     }
 
     /// The paths a File menu command acts on: on the Search page the picked results (or the
-    /// keyboard's row), at most `most`. The other tabs' rows come with their pages.
+    /// keyboard's row), at most `most`; on another tab its view's primary row alone, as the
+    /// WinUI front end's `menu_paths` and `menu_primary_path` take `selected_path` off Search.
     fn command_paths(&self, most: usize) -> Vec<PathBuf> {
         if self.page.on_search() {
             self.page.target_paths(most)
         } else {
-            Vec::new()
+            self.page.slots.get(self.page.tab).and_then(|s| s.primary_path()).into_iter().take(most).collect()
+        }
+    }
+
+    /// What the rows of the page shown are called in a note: Search's results, a view's rows.
+    fn row_word(&self) -> &'static str {
+        if self.page.on_search() {
+            "a result"
+        } else {
+            "a row"
         }
     }
 
     /// A switch of the Options menu turned over: kept, saved, and the window drawn for it.
     fn switch(&mut self, key: &'static str, on: bool) {
         self.page.set_switch(key, on);
-        if self.saves {
-            save_setting(key, if on { "1" } else { "0" }.into(), false);
-        }
+        self.write_setting(key, if on { "1" } else { "0" }.into());
     }
 
     /// Runs a command of the menu bar (or its shortcut).
@@ -553,9 +782,15 @@ impl Next {
                 });
             }
             Cmd::OpenCsv => {
+                // one file, as the WinUI front end's pick_csv: the toolkit's picker takes several
                 let Some(proxy) = self.proxy.clone() else { return };
-                platform::pick_files_async(None, "CSV files", &["csv"], move |v| {
-                    proxy.send(Msg::Picked(v.into_iter().next().map(Source::Csv)));
+                if platform::dialog_open() || CSV_DIALOG.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::spawn(move || {
+                    let file = rfd::FileDialog::new().add_filter("CSV files", &["csv"]).add_filter("All files", &["*"]).pick_file();
+                    CSV_DIALOG.store(false, Ordering::SeqCst);
+                    proxy.send(Msg::Picked(file.map(Source::Csv)));
                 });
             }
             Cmd::StopScan => self.stop_scan(),
@@ -578,7 +813,7 @@ impl Next {
                 // as the WinUI front end: every picked result, up to ten windows
                 let paths = self.command_paths(MAX_OPEN);
                 if paths.is_empty() {
-                    self.page.said = Some("Explore Folder: pick a result first.".into());
+                    self.page.said = Some(format!("Explore Folder: pick {} first.", self.row_word()));
                 }
                 for p in paths {
                     platform::reveal_in_file_manager(&p);
@@ -586,29 +821,35 @@ impl Next {
             }
             Cmd::CommandPrompt => match self.command_paths(1).pop() {
                 Some(p) => command_prompt(p),
-                None => self.page.said = Some("Command Prompt Here: pick a result first.".into()),
+                None => self.page.said = Some(format!("Command Prompt Here: pick {} first.", self.row_word())),
             },
             Cmd::CopyPath => {
                 let paths = self.command_paths(100_000);
                 if paths.is_empty() {
-                    self.page.said = Some("Copy Path: pick a result first.".into());
+                    self.page.said = Some(format!("Copy Path: pick {} first.", self.row_word()));
                 } else {
                     self.page.said = Some(copy_paths(&paths));
                 }
             }
             Cmd::ExportCsv => {
                 // WizTree's format, so the file loads back here or in WizTree; as the WinUI
-                // front end, nothing with no scan on screen
-                if let (Some(tree), Some(proxy)) = (self.page.tree.clone(), self.proxy.clone()) {
-                    std::thread::spawn(move || {
-                        let path = user_dir("Documents").join(format!("Sprawl export {}.csv", stamp()));
-                        let res = std::fs::File::create(&path).and_then(|f| {
-                            let mut w = std::io::BufWriter::new(f);
-                            sprawl_core::export_csv(&tree, &mut w)?;
-                            std::io::Write::flush(&mut w)
-                        });
-                        proxy.send(Msg::Said(commands_logic::save_result(&path, res)));
-                    });
+                // front end, nothing with no scan on screen. One export at a time, into a file
+                // of its own (never over an earlier one), waited for at close.
+                if self.export.as_ref().is_some_and(|e| !e.is_finished()) {
+                    self.page.said = Some("Export CSV: the last export is still being written.".into());
+                } else {
+                    match self.export_scope() {
+                        Ok(Some(tree)) => {
+                            if let Some(proxy) = self.proxy.clone() {
+                                self.export = Some(std::thread::spawn(move || {
+                                    let (path, res) = export_new(&user_dir("Documents"), &stamp(), &tree);
+                                    proxy.send(Msg::Said(commands_logic::save_result(&path, res)));
+                                }));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(why) => self.page.said = Some(why.into()),
+                    }
                 }
             }
             Cmd::Exit => return self.quit(cx),
@@ -654,8 +895,17 @@ impl Next {
                     self.page.said = Some("Copy file and size info: open Tree View or File View first.".into());
                 }
             }
-            // folding and the parent are Tree View's, whichever tab is shown
+            // folding and the parent are Tree View's, whichever tab is shown: from File View the
+            // row the user had there is carried over, and the commands that move the picture
+            // show Tree View (`reveal` of the WinUI front end, which shows it)
             Cmd::View(v) => {
+                let from = self.page.tab;
+                if from != page::TREE_TAB && matches!(v, ViewCmd::SelectParent | ViewCmd::ExpandAll) {
+                    self.carry_row(cx, from);
+                }
+                if from != page::TREE_TAB && matches!(v, ViewCmd::SelectParent | ViewCmd::ReselectChild) {
+                    self.show_tab(cx, page::TREE_TAB);
+                }
                 self.view_command(cx, page::TREE_TAB, v);
             }
             Cmd::ShowTypes => {
@@ -667,9 +917,7 @@ impl Next {
             }
             Cmd::Units(name) => {
                 self.page.set_units(name);
-                if self.saves {
-                    save_setting("units", name.into(), false);
-                }
+                self.write_setting("units", name.into());
             }
             Cmd::Tab(i) => self.show_tab(cx, i),
         }
@@ -688,9 +936,7 @@ impl Next {
                     if target.paths.len() > MAX_OPEN {
                         self.page.said = Some(commands_logic::open_limit_note(target.paths.len(), MAX_OPEN));
                     } else {
-                        for p in &target.paths {
-                            self.open_path(p);
-                        }
+                        self.open_paths(target.paths.clone());
                     }
                 } else if let Some(p) = first {
                     let _ = std::process::Command::new(explorer()).arg(p).spawn();
@@ -702,14 +948,11 @@ impl Next {
                 }
             }
             RowCmd::ScanHere => {
-                if let Some(p) = first {
-                    let folder = if p.is_dir() { p } else { p.parent().map(Path::to_path_buf).unwrap_or(p) };
-                    if folder.exists() {
-                        self.show_tab(cx, 0);
-                        self.start_scan(cx, Source::Folder(folder));
-                    } else {
-                        self.page.said = Some("That folder is gone.".into());
-                    }
+                // the disk is asked on a worker; the scan starts when it answers
+                if let (Some(p), Some(proxy)) = (first, self.proxy.clone()) {
+                    std::thread::spawn(move || {
+                        proxy.send(Msg::ScanHere(folder_to_scan(p)));
+                    });
                 }
             }
             RowCmd::CommandPrompt => {
@@ -729,7 +972,7 @@ impl Next {
             }
             RowCmd::Windows => {
                 if let Some(p) = first {
-                    self.windows_menu(cx, p, target.on_scan, target.paths.len());
+                    self.windows_menu(cx, p, target.on_scan, target.picked);
                 }
             }
         }
@@ -756,7 +999,8 @@ impl Next {
         let allowed = sprawl_shell::admin_store::get(SHELL_MENU_KEY);
         // the menu runs its own loop until it closes: no press of this window is held after it
         self.let_go(cx);
-        match shellmenu::show(owner, &path, allowed, SHELL_MENU_WHAT, self.mods.shift) {
+        let shift = self.mods.shift;
+        match shellmenu::show(owner, &path, allowed, SHELL_MENU_WHAT, move || shift) {
             Ok(Shown::Closed) => {}
             Ok(Shown::Ran(verb)) => {
                 if on_scan {
@@ -781,7 +1025,8 @@ impl Next {
         self.page.focus = Focus::Rows;
         let paths = self.page.target_paths(100_000);
         // a result comes from a saved scan or a folder read at start, never the scan on screen
-        self.open_row_menu(Target { surface: Surface::Search, paths, on_scan: false }, x, y, by_key);
+        let picked = paths.len();
+        self.open_row_menu(Target { surface: Surface::Search, paths, picked, on_scan: false }, x, y, by_key);
     }
 
     /// Opens the row menu on `target` at `(x, y)`.
@@ -887,8 +1132,11 @@ impl Next {
                 self.scan_command(cx, "ScanSelectedDrive");
             } else if self.page.header.scanned.is_none() {
                 let root = self.page.header.picked_root().map(PathBuf::from);
-                self.page.header.space = root.as_deref().and_then(drives::disk_space);
-                self.page.header.selected = root;
+                self.page.header.space = None;
+                self.page.header.selected = root.clone();
+                if let Some(root) = root {
+                    self.ask_space(root);
+                }
             }
         }
     }
@@ -1048,6 +1296,20 @@ impl Next {
         !done.refused
     }
 
+    /// The row the user had on tab `from` becomes the row Tree View is on, so a command of Tree
+    /// View's from another tab acts on it and not on what Tree View had picked out of sight.
+    fn carry_row(&mut self, cx: &mut Cx<'_, Msg>, from: usize) -> bool {
+        let Some(node) = self.page.slots.get_mut(from).and_then(|s| s.body()).and_then(|b| b.targets().primary_node) else { return false };
+        let (w, h) = cx.size();
+        let l = self.page.lay(w, h);
+        let view = View { w, h, active: cx.focused(), maximized: cx.maximized(), caret_on: false, bar_active: false };
+        let page = &mut self.page;
+        let tree = page.shown_tree().cloned();
+        let Some(body) = page.slots.get_mut(page::TREE_TAB).and_then(|s| s.body()) else { return false };
+        let f = Frame { view: &view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false };
+        body.carry(node, l.pane, &f)
+    }
+
     /// Options > Sort by on a view's table: a column the table does not show says so, as the
     /// WinUI front end's `sort_refusal` does.
     fn sort_view(&mut self, cx: &mut Cx<'_, Msg>, cmd: ViewCmd, title: &str) {
@@ -1058,12 +1320,11 @@ impl Next {
         }
     }
 
-    /// Keeps a setting of this front end's own: in the page's copy, and in the file.
+    /// Keeps a setting of this front end's own: in the page's copy (recorded, never staged
+    /// there), and in the file through the settings writer.
     fn keep(&mut self, key: &'static str, line: String) {
-        self.page.settings.set(key, line.clone());
-        if self.saves {
-            save_setting(key, line, false);
-        }
+        self.page.settings.remember(key, line.clone());
+        self.write_setting(key, line);
     }
 
     /// Gives the shown body's open popup (the columns' menu) an event; true when it took it.
@@ -1081,7 +1342,7 @@ impl Next {
         let l = self.page.lay(view.w, view.h);
         let focused = view.active && !self.page.strip.is_active() && self.page.focus == Focus::Rows;
         let page = &mut self.page;
-        let tree = page.filtered.as_ref().map(|(_, t)| t.clone()).or_else(|| page.tree.clone());
+        let tree = page.shown_tree().cloned();
         let Some(body) = page.slots.get_mut(page.tab).and_then(|s| s.body()) else { return false };
         let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused };
         match body.event(cx, event, l.pane, &f) {
@@ -1101,14 +1362,14 @@ impl Next {
                 cx.request_redraw_all();
                 true
             }
-            Took::RowMenu { surface, paths, on_scan, x, y, by_key } => {
+            Took::RowMenu { surface, paths, picked, on_scan, x, y, by_key } => {
                 self.page.focus = Focus::Rows;
-                self.open_row_menu(Target { surface, paths, on_scan }, x, y, by_key);
+                self.open_row_menu(Target { surface, paths, picked, on_scan }, x, y, by_key);
                 cx.request_redraw_all();
                 true
             }
-            Took::WindowsMenu { path, on_scan } => {
-                self.windows_menu(cx, path, on_scan, 1);
+            Took::WindowsMenu { path, on_scan, picked } => {
+                self.windows_menu(cx, path, on_scan, picked);
                 cx.request_redraw_all();
                 true
             }
@@ -1122,26 +1383,60 @@ fn explorer() -> PathBuf {
 }
 
 impl Next {
-    /// Open on a result: Explorer opens it (the WinUI front end's `search_open`); one that is
-    /// gone is said so.
-    fn open_path(&mut self, path: &Path) {
-        let Ok(m) = std::fs::metadata(path) else {
-            self.page.said = Some(format!("{} isn't there any more. Scan again to update the results.", path.display()));
-            return;
-        };
-        let _ = std::process::Command::new(explorer()).arg(path).spawn();
-        self.page.said = Some(format!("{} {}", if m.is_dir() { "Opened" } else { "Opening" }, path.display()));
+    /// Open on results: Explorer opens each (the WinUI front end's `search_open`); one that is
+    /// gone is said so. On a worker, since a path may be on a sleeping disk or a share.
+    fn open_paths(&self, paths: Vec<PathBuf>) {
+        let Some(proxy) = self.proxy.clone() else { return };
+        std::thread::spawn(move || {
+            // each is opened; the footer says the last one's line
+            let mut said = None;
+            for p in &paths {
+                said = Some(open_path(p));
+            }
+            if let Some(said) = said {
+                proxy.send(Msg::Said(said));
+            }
+        });
+    }
+
+    /// The free space of `subject`'s volume, asked on a worker (the disk may be asleep or a
+    /// share slow to answer); the facts card shows it if it still names `subject` then.
+    fn ask_space(&self, subject: PathBuf) {
+        let Some(proxy) = self.proxy.clone() else { return };
+        std::thread::spawn(move || {
+            let space = drives::disk_space(&subject);
+            proxy.send(Msg::Space(subject, space));
+        });
     }
 }
 
-/// A command prompt in `p`'s folder (a file's own folder), in a console of its own.
+/// Opens `path` with Explorer; what the footer says about it.
+fn open_path(path: &Path) -> String {
+    let Ok(m) = std::fs::metadata(path) else {
+        return format!("{} isn't there any more. Scan again to update the results.", path.display());
+    };
+    let _ = std::process::Command::new(explorer()).arg(path).spawn();
+    format!("{} {}", if m.is_dir() { "Opened" } else { "Opening" }, path.display())
+}
+
+/// The folder "Scan here" reads for the row at `p`: the row itself when it is a folder, else its
+/// own folder. None when that is gone.
+fn folder_to_scan(p: PathBuf) -> Option<PathBuf> {
+    let folder = if p.is_dir() { p } else { p.parent().map(Path::to_path_buf).unwrap_or(p) };
+    folder.exists().then_some(folder)
+}
+
+/// A command prompt in `p`'s folder (a file's own folder), in a console of its own. On a
+/// worker: whether `p` is a folder is asked of the disk.
 fn command_prompt(mut p: PathBuf) {
-    if !p.is_dir() {
-        p.pop();
-    }
-    use std::os::windows::process::CommandExt;
-    // CREATE_NEW_CONSOLE: this program has none to share
-    let _ = std::process::Command::new("cmd.exe").arg("/K").current_dir(p).creation_flags(0x10).spawn();
+    std::thread::spawn(move || {
+        if !p.is_dir() {
+            p.pop();
+        }
+        use std::os::windows::process::CommandExt;
+        // CREATE_NEW_CONSOLE: this program has none to share
+        let _ = std::process::Command::new("cmd.exe").arg("/K").current_dir(p).creation_flags(0x10).spawn();
+    });
 }
 
 /// `paths` on the clipboard, one a line; what the footer says about it.
@@ -1162,6 +1457,11 @@ impl App for Next {
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         self.marks.window = Some(Instant::now());
         self.proxy = Some(cx.proxy());
+        // the views' scans are made on workers, which wake the window when one is ready
+        let proxy = cx.proxy();
+        views_body::wake_with(move || {
+            proxy.send(Msg::Prepared);
+        });
         winicon::set(cx.window());
         self.marks.step("window icon set");
         self.page.icon_face = cx.gfx().is_some_and(|g| g.has_system_icon(page::icon::SEARCH));
@@ -1245,6 +1545,14 @@ impl App for Next {
         }
         // the popups first: the menus of columns and rows, the picker's list, then the bar
         if self.columns_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
+            return;
+        }
+        // the menu bar's shortcuts, which work with its menus closed, before the boxes and the
+        // tab's page: a box would take Ctrl+Shift+C as its own Copy
+        if let Some((cmd, repeat)) = window_shortcut(&event) {
+            if !repeat {
+                self.run(cx, cmd);
+            }
             return;
         }
         // the filter box, on every tab: it answers its own presses, keys, menu and input method
@@ -1457,13 +1765,6 @@ impl App for Next {
                     cx.request_redraw_all();
                     return;
                 }
-                // the menu bar's shortcuts, which work with its menus closed
-                if let Some(cmd) = menus::shortcut(&name, k.mods) {
-                    if !k.repeat {
-                        self.run(cx, cmd);
-                    }
-                    return;
-                }
                 if self.page.focus == Focus::Filter {
                     // Esc, Enter and Tab leave the filter box for the page
                     if matches!(name, KeyName::Escape | KeyName::Enter | KeyName::Tab) {
@@ -1549,6 +1850,17 @@ impl App for Next {
             Msg::Picked(Some(source)) => self.start_scan(cx, source),
             Msg::Picked(None) => return,
             Msg::Said(text) => self.page.said = Some(text),
+            Msg::Space(subject, space) => {
+                if !self.page.header.set_space(&subject, space) {
+                    return;
+                }
+            }
+            Msg::ScanHere(Some(folder)) => {
+                self.show_tab(cx, 0);
+                self.start_scan(cx, Source::Folder(folder));
+            }
+            Msg::ScanHere(None) => self.page.said = Some("That folder is gone.".into()),
+            Msg::Prepared => {}
         }
         cx.request_redraw_all();
     }
@@ -1558,7 +1870,7 @@ impl App for Next {
             "close" => return self.close_window(cx),
             "place" => {
                 if let Some(value) = self.place.capture(cx.now(), cx.window()).filter(|_| self.saves) {
-                    save_setting(PLACE_KEY, value, false);
+                    self.write_setting(PLACE_KEY, value);
                 }
                 return;
             }
@@ -1869,7 +2181,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         }
     }
     for f in &a.folders {
-        match find::scan(f) {
+        match find::scan(f, &[]) {
             Ok(place) => page.places.push(Arc::new(place)),
             Err(why) => page.failed.push((f.display().to_string(), why)),
         }
@@ -1905,7 +2217,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let tree = Arc::new(tree);
         if !a.filter.is_empty() {
             let filtered = sprawl_core::filter_tree(&tree, a.filter.trim());
-            page.header.status = format!("Filter \"{}\": {} files, {}", a.filter.trim(), thousands(filtered.nodes[ROOT].files), size(filtered.nodes[ROOT].size));
+            page.header.status = filter_note(a.filter.trim(), &filtered);
             page.filtered = Some((a.filter.trim().to_string(), Arc::new(filtered)));
         }
         page.tree = Some(tree);
@@ -1952,8 +2264,8 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         }
         page.focus = Focus::Rows;
     }
-    if let Some(Took::RowMenu { surface, paths, on_scan, x, y, .. }) = view_row_menu {
-        let mut m = RowMenu::new(Target { surface, paths, on_scan }, x, y, page::menu_look(), page.icon_face, true);
+    if let Some(Took::RowMenu { surface, paths, picked, on_scan, x, y, .. }) = view_row_menu {
+        let mut m = RowMenu::new(Target { surface, paths, picked, on_scan }, x, y, page::menu_look(), page.icon_face, true);
         for _ in 0..4 {
             m.menu.step(true);
         }
@@ -1979,7 +2291,8 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         page.cursor = Some(i);
         page.focus = Focus::Rows;
         let r = page.rows(l.rows).rect(l.rows, i);
-        let target = Target { surface: Surface::Search, paths: page.target_paths(100_000), on_scan: false };
+        let paths = page.target_paths(100_000);
+        let target = Target { surface: Surface::Search, picked: paths.len(), paths, on_scan: false };
         let mut m = RowMenu::new(target, r.x + 150.0, r.cy(), page::menu_look(), page.icon_face, true);
         for _ in 0..4 {
             m.menu.step(true);
@@ -2040,38 +2353,256 @@ fn main() {
         // searched as soon as a place is read
         page.field.field_mut().set_text(&a.query);
     }
-    let app = Next {
-        page,
-        proxy: None,
-        settings: Some(reading),
-        folders: a.folders,
-        gen: 0,
-        cancel: Arc::new(AtomicBool::new(false)),
-        bar: BarPointer::new(),
-        header_down: false,
-        place: Saver::new(),
-        saves: !a.time,
-        tab_moved: None,
-        blink: None,
-        pointer: (-1.0, -1.0),
-        mods: Mods::default(),
-        time: a.time,
-        marks,
-        seconds: a.seconds,
-        under: None,
-        under_asked: false,
-        drives_asked: false,
-        settings_open: None,
-        title_before: None,
-        mode: 0,
-        scan_gen: 0,
-        pending: None,
-        filtering: None,
-    };
+    let app = Next::new(page, Some(reading), a.folders, a.time, a.seconds, marks);
     // `dark` is kept by the host through the system's settings changes (the toolkit's W14)
     let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env();
     if let Err(e) = host::run(config, app) {
         eprintln!("sprawl-next: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listing::tests::tree_of;
+
+    /// The window's state as `main` makes it, with no window: no proxy, so no worker starts.
+    fn next() -> Next {
+        Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), true, None, Marks::default())
+    }
+
+    /// A folder of its own in the temp folder, removed when dropped.
+    fn temp(tag: &str) -> sprawl_core::local::OwnedDir {
+        sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), &format!("sprawl-next-{tag}")).unwrap()
+    }
+
+    #[test]
+    fn an_export_never_writes_over_a_file_and_takes_the_next_free_name() {
+        let dir = temp("export");
+        let tree = tree_of(&[("a.bin", 0, 10, false)]);
+        let earlier = dir.path().join("Sprawl export 2026-12-10 10.15.csv");
+        std::fs::write(&earlier, b"an earlier export").unwrap();
+        let (path, res) = export_new(dir.path(), "2026-12-10 10.15", &tree);
+        res.unwrap();
+        assert_eq!(path, dir.path().join("Sprawl export 2026-12-10 10.15 (2).csv"));
+        assert_eq!(std::fs::read(&earlier).unwrap(), b"an earlier export", "the earlier file is untouched");
+        let (third, res) = export_new(dir.path(), "2026-12-10 10.15", &tree);
+        res.unwrap();
+        assert_eq!(third, dir.path().join("Sprawl export 2026-12-10 10.15 (3).csv"));
+        // what was written loads back as the tree it was made from
+        let back = sprawl_core::load_csv(&path, &Progress::new()).unwrap();
+        assert_eq!(back.nodes[ROOT].size, 10);
+        // the first name is the WinUI front end's own
+        let (first, _) = export_new(dir.path(), "2026-12-10 10.16", &tree);
+        assert_eq!(first.file_name().unwrap(), "Sprawl export 2026-12-10 10.16.csv");
+    }
+
+    #[test]
+    fn export_writes_the_tree_the_views_show_and_waits_for_a_filter_being_worked_out() {
+        let mut n = next();
+        assert!(matches!(n.export_scope(), Ok(None)), "nothing with no scan on screen");
+        let whole = Arc::new(tree_of(&[("a.mp4", 0, 10, false), ("b.txt", 0, 20, false)]));
+        n.page.tree = Some(whole.clone());
+        assert!(n.export_scope().unwrap().is_some_and(|t| Arc::ptr_eq(&t, &whole)));
+        // typed in the filter box, not yet applied: refused
+        n.page.filter.field_mut().set_text("*.mp4");
+        assert!(n.export_scope().is_err());
+        n.filtering = Some("*.mp4".into());
+        assert!(n.export_scope().is_err(), "being made");
+        n.filtering = None;
+        let filtered = Arc::new(sprawl_core::filter_tree(&whole, "*.mp4"));
+        n.page.filtered = Some(("*.mp4".into(), filtered.clone()));
+        let scope = n.export_scope().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&scope, &filtered), "the filter's view, as the WinUI front end exports its shown tree");
+        assert_eq!(scope.nodes[ROOT].size, 10);
+    }
+
+    #[test]
+    fn scan_this_again_reads_the_folder_on_screen_not_the_picked_drive() {
+        let (shown, drive) = (PathBuf::from(r"D:\Projects"), r"C:\".to_string());
+        // what the facts card's button and F5 send, mapped as the WinUI front end maps them
+        assert_eq!(scan_target("ScanAgain", Some(shown.clone()), Some(&drive)), Some(shown.clone()));
+        assert_eq!(scan_target("ScanAgain", Some(shown.clone()), Some(&drive)), requested_scan("mScan", Some(shown.clone()), Some(&drive)));
+        assert_eq!(scan_target("mScan", Some(shown.clone()), Some(&drive)), Some(shown.clone()));
+        // the Scan button and a drive picked read the picker's drive
+        for command in ["ScanButton", "ScanSelectedDrive"] {
+            assert_eq!(scan_target(command, Some(shown.clone()), Some(&drive)), Some(PathBuf::from(r"C:\")));
+        }
+        // the facts card offers it with a scan on screen; with none it falls back as F5 does
+        assert_eq!(scan_target("ScanAgain", None, Some(&drive)), Some(PathBuf::from(r"C:\")));
+        assert!(commands_logic::SCAN_COMMANDS.contains(&"ScanAgain"));
+    }
+
+    /// A view whose keyboard's row is at `path`.
+    struct OnRow(Option<PathBuf>);
+    impl tabs::Body for OnRow {
+        fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
+        fn primary_path(&self) -> Option<PathBuf> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn the_file_menus_row_commands_take_the_shown_views_primary_row() {
+        let mut n = next();
+        let row = PathBuf::from(r"C:\fixture\docs");
+        n.page.slots[page::TREE_TAB] = tabs::Slot::built(OnRow(Some(row.clone())));
+        n.page.slots[page::FILES_TAB] = tabs::Slot::built(OnRow(None));
+        n.page.tab = page::TREE_TAB;
+        assert_eq!(n.command_paths(MAX_OPEN), std::slice::from_ref(&row));
+        assert_eq!(n.command_paths(1), [row]);
+        n.page.tab = page::FILES_TAB;
+        assert!(n.command_paths(MAX_OPEN).is_empty(), "no row, nothing");
+        n.page.tab = 2;
+        assert!(n.command_paths(MAX_OPEN).is_empty(), "a tab with no page");
+        n.page.tab = page::SEARCH_TAB;
+        assert!(n.command_paths(MAX_OPEN).is_empty(), "Search's own: no result picked");
+    }
+
+    fn key(name: KeyName, ctrl: bool, shift: bool) -> Event {
+        Event::Key(mdshared_ui::host::KeyPress { name: Some(name), mods: Mods { ctrl, shift, ..Mods::default() }, text: None, repeat: false })
+    }
+
+    #[test]
+    fn ctrl_shift_c_is_the_windows_even_with_a_box_focused_and_a_boxs_own_keys_stay_its_own() {
+        // a box would take it: the toolkit's field reads Ctrl+Shift+C as its own Copy
+        let mut field = mdshared_ui::textfield::TextField::new();
+        assert_eq!(field.handle_key(&KeyName::Char('c'), Mods { ctrl: true, shift: true, ..Mods::default() }, None, false), Some(false));
+        // so the window looks first
+        assert_eq!(window_shortcut(&key(KeyName::Char('c'), true, true)), Some((Cmd::View(ViewCmd::CopyInfo), false)));
+        for (c, shift) in [('a', false), ('c', false), ('x', false), ('v', false), ('z', false), ('z', true), ('y', false)] {
+            assert_eq!(window_shortcut(&key(KeyName::Char(c), true, shift)), None, "Ctrl+{}{c} is the box's", if shift { "Shift+" } else { "" });
+        }
+        assert_eq!(window_shortcut(&key(KeyName::F(5), false, false)), Some((Cmd::ScanAgain, false)));
+        assert_eq!(window_shortcut(&key(KeyName::Char('f'), true, true)), Some((Cmd::Filter, false)));
+        assert_eq!(window_shortcut(&key(KeyName::Escape, false, false)), None, "Esc is the page's");
+        assert_eq!(window_shortcut(&Event::Text("c".into())), None);
+    }
+
+    #[test]
+    fn a_filter_view_goes_up_only_while_the_box_asks_for_it_and_a_new_scan_waits_for_its_own() {
+        let mut n = next();
+        let one = Arc::new(tree_of(&[("a.mp4", 0, 10, false), ("b.txt", 0, 20, false), ("c.mp4", 0, 40, false)]));
+        n.page.tree = Some(one.clone());
+        n.page.filter.field_mut().set_text("*.mp4");
+        n.apply_filter(false);
+        assert_eq!(n.filtering.as_deref(), Some("*.mp4"));
+        assert!(n.page.header.status.starts_with("Filtering by"));
+        // typed on while it was made (the box's wait not over yet): the older view is not put
+        // up, the new one is asked for
+        n.page.filter.field_mut().set_text("a.*");
+        n.filtered("*.mp4".into(), one.clone(), sprawl_core::filter_tree(&one, "*.mp4"));
+        assert!(n.page.filtered.is_none(), "not put up");
+        assert_eq!(n.filtering.as_deref(), Some("a.*"), "the box's own is being made");
+        assert!(n.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &one)), "the views keep what they showed");
+        n.filtered("a.*".into(), one.clone(), sprawl_core::filter_tree(&one, "a.*"));
+        assert_eq!(n.page.filtered.as_ref().map(|(f, _)| f.as_str()), Some("a.*"));
+        assert!(n.page.header.status.starts_with("Filter \"a.*\": 1 files, "));
+        // a new scan with text in the box: nothing shown until its own view is made
+        let two = Arc::new(tree_of(&[("a.mp4", 0, 70, false), ("z.txt", 0, 5, false)]));
+        n.page.tree = Some(two.clone());
+        n.page.filtered = None;
+        n.page.held = true;
+        n.page.tree_changed();
+        n.apply_filter(true);
+        assert!(n.page.shown_tree().is_none(), "the whole new scan is not shown under the box");
+        assert!(n.page.header.status.starts_with("Filtering by"));
+        // a result made from the old scan is made again for the new one
+        n.filtering = Some("a.*".into());
+        n.filtered("a.*".into(), one.clone(), sprawl_core::filter_tree(&one, "a.*"));
+        assert!(n.page.shown_tree().is_none() && n.filtering.as_deref() == Some("a.*"));
+        n.filtered("a.*".into(), two.clone(), sprawl_core::filter_tree(&two, "a.*"));
+        assert_eq!(n.page.shown_tree().map(|t| t.nodes[ROOT].size), Some(70));
+        // the box emptied while a new scan waits: the whole scan is shown
+        n.page.held = true;
+        n.page.filtered = None;
+        n.page.filter.field_mut().set_text("");
+        n.apply_filter(false);
+        assert!(!n.page.held && n.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &two)));
+    }
+
+    #[test]
+    fn settings_are_written_by_one_writer_in_order_the_newest_value_winning_and_flushed() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+        // the file as the writer leaves it, and each write it made; nothing of the user's
+        let file: Arc<Mutex<BTreeMap<&'static str, String>>> = Arc::default();
+        let writes: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (f, w, s) = (file.clone(), writes.clone(), said.clone());
+        let writer = SettingsWriter::spawn(
+            move |batch| {
+                // a slow disk: what is asked for meanwhile queues up behind this write
+                std::thread::sleep(Duration::from_millis(30));
+                w.lock().unwrap().push(batch.len());
+                if batch.iter().any(|(k, _)| *k == "bad") {
+                    return Err("Couldn't save the settings: denied".into());
+                }
+                f.lock().unwrap().extend(batch.iter().cloned());
+                Ok(())
+            },
+            move |why| s.lock().unwrap().push(why),
+        );
+        for v in 0..20 {
+            writer.set("nextWindow", format!("place {v}"));
+            writer.set(page::TABLE_KEY, format!("columns {v}"));
+        }
+        writer.set("units", "uGB".into());
+        assert!(writer.flush(Duration::from_secs(5)), "flushed at close");
+        let file_now = file.lock().unwrap().clone();
+        assert_eq!(file_now.get("nextWindow").map(String::as_str), Some("place 19"), "the newest value wins");
+        assert_eq!(file_now.get(page::TABLE_KEY).map(String::as_str), Some("columns 19"));
+        assert_eq!(file_now.get("units").map(String::as_str), Some("uGB"));
+        assert!(writes.lock().unwrap().len() < 41, "what queued up was written together: {:?}", writes.lock().unwrap());
+        writer.set("bad", "1".into());
+        assert!(writer.flush(Duration::from_secs(5)));
+        assert_eq!(*said.lock().unwrap(), ["Couldn't save the settings: denied"], "an error is said, not dropped");
+        // a timing run writes nothing, and makes no writer
+        let mut n = next();
+        n.write_setting("units", "uGB".into());
+        assert!(n.writer.is_none());
+        // what the window keeps is recorded in its copy, which stages nothing to write back
+        n.keep("nextTreeColumns", "a line".into());
+        assert_eq!(n.page.settings.get("nextTreeColumns"), Some("a line"));
+        assert!(!n.page.settings.has_pending());
+    }
+
+    #[test]
+    fn scan_here_reads_a_rows_folder_or_a_files_own_and_nothing_that_is_gone() {
+        let dir = two_folders();
+        let keep = dir.path().join("keep");
+        assert_eq!(folder_to_scan(keep.clone()), Some(keep.clone()));
+        assert_eq!(folder_to_scan(keep.join("keep.bin")), Some(keep.clone()));
+        assert_eq!(folder_to_scan(dir.path().join("gone").join("x.bin")), None);
+        assert!(open_path(&dir.path().join("gone")).contains("isn't there any more"));
+    }
+
+    /// A folder with `keep\a.bin` (100 bytes) and `skip\b.bin` (5000 bytes).
+    fn two_folders() -> sprawl_core::local::OwnedDir {
+        let dir = temp("skips");
+        for (sub, n) in [("keep", 100), ("skip", 5000)] {
+            std::fs::create_dir(dir.path().join(sub)).unwrap();
+            std::fs::write(dir.path().join(sub).join(format!("{sub}.bin")), vec![b'x'; n]).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn the_folders_settings_says_to_skip_are_not_read_by_a_scan_nor_by_a_folder_read_at_start() {
+        let dir = two_folders();
+        // the list as Settings > Scanning keeps it, parsed by the WinUI front end's own code
+        let skips = sprawl_advisor::exclusions::parse(&dir.path().join("skip").display().to_string()).unwrap();
+        let (progress, read) = scan_reader(Source::Folder(dir.path().to_path_buf()), &skips);
+        assert!(progress.excludes(&dir.path().join("skip").join("skip.bin")));
+        let tree = read().unwrap();
+        assert!(!tree.nodes.iter().any(|n| n.name == "skip.bin"), "nothing under the skipped folder");
+        assert_eq!(tree.nodes[ROOT].size, 100);
+        // with no list, both are read
+        let (_, read) = scan_reader(Source::Folder(dir.path().to_path_buf()), &[]);
+        assert_eq!(read().unwrap().nodes[ROOT].size, 5100);
+        // a folder given at start, for Search
+        let place = find::scan(dir.path(), &skips).unwrap();
+        assert!(place.ix.len() > 1 && (0..place.ix.len() as u32).all(|id| place.ix.name(id) != "skip.bin"));
     }
 }

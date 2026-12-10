@@ -101,12 +101,11 @@ pub fn apply_tuning(s: &Settings) {
 /// may have moved on in the window since the page opened).
 pub fn with_saved(s: &Settings, from: &Settings, saved: &[&'static str]) -> Settings {
     let mut s = s.clone();
-    // TODO(merge with port/window): `Settings::remember`, so that the window's copy stages
-    // nothing; this branch's window never saves its copy
+    // the window's copy is only read from: the file was written by the draft's own save
     for k in saved.iter().flat_map(|k| settings_data::stored_keys(k)) {
         match from.get(k) {
-            Some(v) => s.set(k, v),
-            None => s.remove(k),
+            Some(v) => s.remember(k, v),
+            None => s.forget(k),
         }
     }
     s
@@ -395,8 +394,8 @@ mod tests {
     #[test]
     fn a_save_puts_back_nothing_but_its_own_keys() {
         let mut window = Settings::default();
-        window.set(crate::page::TABLE_KEY, "the layout now");
-        window.set("units", "uKB");
+        window.remember(crate::page::TABLE_KEY, "the layout now");
+        window.remember("units", "uKB");
         let mut page_copy = Settings::default();
         page_copy.set(crate::page::TABLE_KEY, "the layout when Settings opened");
         page_copy.set("units", "uKB");
@@ -407,8 +406,9 @@ mod tests {
         assert_eq!(after.get(crate::page::TABLE_KEY), Some("the layout now"));
         assert_eq!((after.get("decimal"), after.get("searchDrivesOn"), after.get("searchDrivesOff")), (Some("1"), Some("D:\\"), Some("")));
         // a key the save removed (Map animations back to Follow Windows) goes
-        window.set("animate", "1");
+        window.remember("animate", "1");
         assert_eq!(with_saved(&window, &page_copy, &["animate"]).get("animate"), None);
+        assert!(!after.has_pending() && !with_saved(&window, &page_copy, &["animate"]).has_pending(), "the window's copy stages nothing");
     }
 
     #[test]

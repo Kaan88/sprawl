@@ -26,6 +26,8 @@ pub struct Settings {
     /// A list setting's value before this window first changed it (since the last save): what
     /// another window added to the list meanwhile is told apart from what this one removed.
     bases: Values,
+    /// This save is not to stamp `settingsSchema` ([`save_unstamped`](Self::save_unstamped)).
+    unstamped: bool,
 }
 
 /// The settings that are lists, and what separates their items. Two windows that each add to
@@ -156,6 +158,16 @@ impl Settings {
         self.save_at_controlled(path, read_only())
     }
 
+    /// [`save`](Self::save), but a file with no `settingsSchema` is left without one: for a
+    /// front end that does not run [`migrate_search`](Self::migrate_search) (the mdshared-ui
+    /// port), whose stamp would tell the WinUI front end the migration had been done.
+    pub fn save_unstamped(&mut self) -> io::Result<()> {
+        self.unstamped = true;
+        let saved = self.save();
+        self.unstamped = false;
+        saved
+    }
+
     fn save_at_controlled(&mut self, locate: impl FnOnce() -> Option<PathBuf>, sandbox: bool) -> io::Result<()> {
         if sandbox { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Screenshot mode does not save settings")); }
         self.save_at(&locate().ok_or_else(|| io::Error::other("APPDATA is not set"))?)
@@ -165,7 +177,9 @@ impl Settings {
         if self.pending.is_empty() { return Ok(()); }
         let _locked = SettingsLock::take(path)?;
         let mut disk = read(path)?;
-        disk.entry(SCHEMA.into()).or_insert_with(|| VERSION.into());
+        if !self.unstamped {
+            disk.entry(SCHEMA.into()).or_insert_with(|| VERSION.into());
+        }
         // a list another window changed since this one read it: both windows' changes stay
         let mut merged = Vec::new();
         for (key, sep) in LISTS {
@@ -226,6 +240,22 @@ impl Settings {
             self.values.insert(key.to_string(), value.clone());
             self.pending.insert(key.to_string(), Some(value));
         }
+    }
+
+    /// `key` is `value` in this copy only: nothing is staged for a save. For a copy kept to read
+    /// from (the menus' ticks) whose writes go to the file through another instance.
+    pub fn remember(&mut self, key: &str, value: impl ToString) {
+        self.values.insert(key.to_string(), value.to_string());
+    }
+
+    /// `key` is unset in this copy only, as [`remember`](Self::remember): nothing is staged.
+    pub fn forget(&mut self, key: &str) {
+        self.values.remove(key);
+    }
+
+    /// Whether this copy has changes staged that a save would write.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     pub fn remove(&mut self, key: &str) {
@@ -295,6 +325,41 @@ mod tests {
         assert!(!disk.contains_key("searchDrivesOn"));
     }
 
+    /// The port's save before the WinUI front end ran its Search-drive migration (`commands.rs`,
+    /// `migrate_search` at start): the migration still runs afterwards.
+    #[test]
+    fn an_unstamped_save_leaves_the_legacy_search_migration_to_the_winui_front_end() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-settings").unwrap();
+        let p = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&p, b"oSearchDrives=1\r\nsearchDrivesOff=D:\\\r\n", false).unwrap();
+        let mut next = Settings::load_at(Some(&p));
+        next.set("nextWindow", "placed");
+        next.unstamped = true;
+        next.save_at(&p).unwrap();
+        next.unstamped = false;
+        let disk = read(&p).unwrap();
+        assert!(!disk.contains_key(SCHEMA), "no stamp");
+        assert_eq!((disk["nextWindow"].as_str(), disk["oSearchDrives"].as_str()), ("placed", "1"), "the key written, the rest kept");
+        // the WinUI front end's start: its migration runs, as it would have before
+        let mut winui = Settings::load_at(Some(&p));
+        assert!(winui.migrate_search(|| vec!["C:\\".into(), "D:\\".into()]));
+        assert_eq!(winui.get("searchDrivesOn"), Some("C:\\"));
+        winui.save_at(&p).unwrap();
+        assert_eq!(read(&p).unwrap()[SCHEMA], VERSION, "its own save stamps");
+        // a stamped save first, as before this change, had it skip the migration
+        sprawl_advisor::write_local(&p, b"oSearchDrives=1\r\n", true).unwrap();
+        let mut stamped = Settings::load_at(Some(&p));
+        stamped.set("nextWindow", "placed");
+        stamped.save_at(&p).unwrap();
+        assert!(!Settings::load_at(Some(&p)).migrate_search(|| vec!["C:\\".into()]));
+        // a file stamped already keeps its stamp through an unstamped save
+        let mut again = Settings::load_at(Some(&p));
+        again.set("units", "uGB");
+        again.unstamped = true;
+        again.save_at(&p).unwrap();
+        assert_eq!(read(&p).unwrap()[SCHEMA], VERSION);
+    }
+
     #[test]
     fn two_windows_adding_to_a_list_both_keep_their_item() {
         let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-settings").unwrap();
@@ -335,6 +400,16 @@ mod tests {
         s.set("scanExclude", "D:\\Private");
         let r = s.save_at_controlled(|| panic!("screenshot cannot inspect the profile"), true);
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_remembered_value_is_read_back_and_never_staged() {
+        let mut s = Settings::default();
+        s.remember("units", "uGB");
+        assert_eq!(s.get("units"), Some("uGB"));
+        assert!(!s.has_pending());
+        s.set("units", "uMB");
+        assert!(s.has_pending());
     }
 
     #[test]

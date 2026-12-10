@@ -2728,6 +2728,7 @@ version = "1.0.16"
 dependencies = [
  "mdshared-text",
  "mdshared-ui",
+ "rfd",
  "sprawl-advisor",
  "sprawl-core",
  "sprawl-shell",

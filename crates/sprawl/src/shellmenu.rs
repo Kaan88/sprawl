@@ -52,8 +52,8 @@ impl crate::state::State {
         }
         // the switch itself, checked again inside show() against the elevation it finds there
         let allowed = self.admin_on(&crate::admin::SHELL_MENU);
-        let shift = crate::win32::ctrl_shift_down().1;
-        match shellmenu::show(self.hwnd, &path, allowed, crate::admin::SHELL_MENU.what, shift) {
+        // Shift is read where it was before the menu moved to sprawl-shell: as the menu is filled
+        match shellmenu::show(self.hwnd, &path, allowed, crate::admin::SHELL_MENU.what, || crate::win32::ctrl_shift_down().1) {
             Ok(Shown::Closed) => {}
             Ok(Shown::Ran(verb)) => {
                 let Some(root) = self.tree.as_ref().map(|t| t.path_of(sprawl_core::ROOT)).filter(|_| in_scan) else { return };

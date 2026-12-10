@@ -45,7 +45,7 @@ use crate::find::{Hits, Place};
 use crate::header::{self, Header};
 use crate::look::{self, Ink};
 use crate::menus::{self, Cmd, Ticks, COL_FOLDER, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TICK};
-use crate::rowmenu::RowMenu;
+use crate::rowmenu::{RowMenu, Surface};
 use crate::tabs::{self, Frame, Slot};
 
 /// The window's title before a scan is on screen, as the WinUI front end's.
@@ -69,7 +69,7 @@ const CTL_H: f32 = field::HEIGHT;
 const FILTER_W: f32 = 340.0;
 const FILTER_HINT: &str = "Filter: *.mp4;  node_modules;  *\\cache\\*";
 /// The footer's line before anything else is said there.
-const FOOT_TIP: &str = "Preview of the port: the map, Tree View and File View come next. Nothing here deletes, renames or moves a file.";
+const FOOT_TIP: &str = "Preview of the port: the map, Advisor and Cleaners come next. Nothing here deletes, renames or moves a file.";
 /// The settings key of the results table's columns: widths, sort, order and the hidden ones,
 /// as the toolkit's table writes them. A key of this front end's own, so the WinUI front end's
 /// `searchColsHidden` is left as it is.
@@ -286,6 +286,10 @@ pub struct Page {
     /// pattern with it).
     pub tree: Option<Arc<Tree>>,
     pub filtered: Option<(String, Arc<Tree>)>,
+    /// A new scan came while the filter box has text: the views show nothing, and the status
+    /// line says it is filtering, until the box's view of the new scan is made. (The whole of
+    /// it is never shown under a box that asks for less.)
+    pub held: bool,
     /// The window's title: "[the scan's root]  -  Sprawl", or Sprawl alone.
     pub title: String,
 }
@@ -351,6 +355,7 @@ impl Page {
             row_menu: None,
             tree: None,
             filtered: None,
+            held: false,
             title: TITLE.into(),
         }
     }
@@ -385,14 +390,16 @@ impl Page {
             "oTypes" => crate::listing::set_types_shown(on),
             _ => return,
         }
-        self.settings.set_bool(key, on);
+        // the page's copy is read for the menus' ticks; the file is written by the window's
+        // settings writer, so nothing is staged here
+        self.settings.remember(key, if on { "1" } else { "0" });
         self.options_menu();
     }
 
     /// Options > Sizes in: the unit is kept (`uDyn`, `uB`, `uKB`, `uMB`, `uGB`, `uTB`) and ticked.
     pub fn set_units(&mut self, name: &'static str) {
         crate::listing::set_units(name);
-        self.settings.set("units", name.to_string());
+        self.settings.remember("units", name);
         self.options_menu();
     }
 
@@ -406,8 +413,12 @@ impl Page {
         lay(w, h, self.show_header)
     }
 
-    /// The tree on screen was replaced (a new scan, a filter on or off): every built body is told.
+    /// The tree on screen was replaced (a new scan, a filter on or off): every built body is told,
+    /// and a row menu open on a view's rows closes, since its rows are of the old tree.
     pub fn tree_changed(&mut self) {
+        if self.row_menu.as_ref().is_some_and(|m| m.target.surface != Surface::Search) {
+            self.row_menu = None;
+        }
         let shown = self.shown_tree().cloned();
         for slot in &mut self.slots {
             if let Some(body) = slot.body() {
@@ -416,8 +427,12 @@ impl Page {
         }
     }
 
-    /// The scan on screen as the views show it: the filter's view while a filter is on.
+    /// The scan on screen as the views show it: the filter's view while a filter is on, and
+    /// nothing while a new scan waits for the filter box's view of it ([`held`](Self::held)).
     pub fn shown_tree(&self) -> Option<&Arc<Tree>> {
+        if self.held {
+            return None;
+        }
         self.filtered.as_ref().map(|(_, t)| t).or(self.tree.as_ref())
     }
 
@@ -471,18 +486,24 @@ impl Page {
         r
     }
 
-    /// A new answer: the rows change, so the place in the list, the keyboard's row and the
-    /// ticks are for the old ones and go. An answer to an older search is dropped (false).
+    /// A new answer: the rows change, so the place in the list, the keyboard's row, the ticks
+    /// and a row menu open on a result are for the old ones and go. An answer to an older search
+    /// is dropped (false).
     pub fn set_hits(&mut self, hits: Hits, newest: u64) -> bool {
         if hits.gen != newest {
             return false;
+        }
+        if self.row_menu.as_ref().is_some_and(|m| m.target.surface == Surface::Search) {
+            self.row_menu = None;
         }
         self.hits = hits;
         self.searching = false;
         self.scroll = 0.0;
         self.cursor = None;
         self.picks.clear();
-        if self.hits.rows.is_empty() {
+        // the results' rows had the keyboard and are gone: it goes back to the search box. Only
+        // then: another tab's rows, or the filter box, keep it
+        if self.hits.rows.is_empty() && self.on_search() && self.focus == Focus::Rows {
             self.focus = Focus::Field;
         }
         true
@@ -657,6 +678,13 @@ impl Page {
         (self.strip.access_visible(), self.strip.is_active(), self.field.clear_held()).hash(&mut h);
         // the box, the answer and its ticks, the lines of text about them
         (self.field.text(), self.hits.gen, self.hits.rows.len(), self.searching, self.picks.len(), &self.said).hash(&mut h);
+        // which results are ticked, not only how many: one tick moved to another row draws
+        // differently (a sum of each tick's own hash, so the set's order does not matter)
+        self.picks.iter().fold(0u64, |sum, pick| {
+            let mut one = std::collections::hash_map::DefaultHasher::new();
+            pick.hash(&mut one);
+            sum.wrapping_add(one.finish())
+        }).hash(&mut h);
         (self.places.len(), &self.reading, self.failed.len()).hash(&mut h);
         // the table: widths, sort, order, hidden columns, an edge or a title being dragged
         (self.table.to_setting(), self.table.dragging()).hash(&mut h);
@@ -665,8 +693,10 @@ impl Page {
         let hd = &self.header;
         (self.show_header, hd.status_line(Instant::now()), hd.ended, hd.drive.selected(), hd.drives.len(), hd.auto_scan).hash(&mut h);
         (hd.scanned.as_ref().map(|s| (s.root.clone(), s.bytes, s.files)), hd.selected.clone(), hd.space).hash(&mut h);
+        // the busy bar of a scan runs by itself: a new step of it every 33 ms while one is running
+        hd.job.as_ref().map(|j| Instant::now().saturating_duration_since(j.started).as_millis() / 33).hash(&mut h);
         (&self.title, self.filter.text(), self.focus == Focus::Filter, self.filter.clear_held(), self.counts).hash(&mut h);
-        (self.tree.as_ref().map(Arc::as_ptr), self.filtered.as_ref().map(|(f, _)| f.clone()), self.slots.get(self.tab).map(Slot::stamp)).hash(&mut h);
+        (self.tree.as_ref().map(Arc::as_ptr), self.filtered.as_ref().map(|(f, _)| f.clone()), self.held, self.slots.get(self.tab).map(Slot::stamp)).hash(&mut h);
         h.finish()
     }
 
@@ -750,10 +780,13 @@ impl Page {
         }
         if self.on_search() {
             self.paint_search(p, v, &l);
-        } else if let Some(slot) = self.slots.get_mut(self.tab) {
+        } else {
+            let shown = self.shown_tree().cloned();
             let focused = v.active && !self.strip.is_active() && self.focus == Focus::Rows;
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: self.filtered.as_ref().map(|(_, t)| t).or(self.tree.as_ref()), focused };
-            slot.paint(p, l.pane, &f, TABS[self.tab]);
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused };
+            if let Some(slot) = self.slots.get_mut(self.tab) {
+                slot.paint(p, l.pane, &f, TABS[self.tab]);
+            }
         }
 
         // the footer: what was said or picked at the left, what is on screen at the right
@@ -766,7 +799,7 @@ impl Page {
             format!("{shown}  |  {} items searched", thousands(searched))
         } else if let Some(t) = self.shown_tree().filter(|_| !self.on_search()) {
             let n = &t.nodes[ROOT];
-            format!("{} items  |  {}", thousands(n.items()), size(n.size))
+            format!("{} items  |  {}", thousands(n.items()), crate::listing::size(n.size))
         } else {
             String::new()
         };
@@ -774,7 +807,7 @@ impl Page {
         let left = match &self.said {
             Some(said) => said.clone(),
             None if body_foot.as_ref().is_some_and(|(l, _)| !l.is_empty()) => body_foot.map(|(l, _)| l).unwrap_or_default(),
-            None if self.on_search() && !self.picks.is_empty() => format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), size(self.picked_bytes())),
+            None if self.on_search() && !self.picks.is_empty() => format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), crate::listing::size(self.picked_bytes())),
             None => FOOT_TIP.to_string(),
         };
         p.text(Face::Ui, 12.0, 24.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 72.0 - right_w).max(0.0));
@@ -789,8 +822,9 @@ impl Page {
             menu.set_high_contrast(self.high_contrast);
             menu.draw(p, &mpal, v.w, v.h);
         }
+        let shown = self.shown_tree().cloned();
         if let Some(slot) = self.slots.get_mut(self.tab) {
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: self.filtered.as_ref().map(|(_, t)| t).or(self.tree.as_ref()), focused: false };
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false };
             slot.paint_menu(p, v.w, v.h, &f);
         }
         if let Some(m) = &mut self.row_menu {
@@ -1067,6 +1101,59 @@ mod tests {
         differs(&page, &v, "a scan on screen");
         page.header.status = "Scan stopped.".into();
         differs(&page, &v, "the status line");
+    }
+
+    #[test]
+    fn an_empty_answer_gives_the_keyboard_back_to_the_box_only_from_searchs_own_rows() {
+        let mut page = page();
+        let mut gen = 0;
+        let mut empty = |page: &mut Page| {
+            gen += 1;
+            assert!(page.set_hits(Hits { gen, ..Hits::default() }, gen));
+        };
+        page.focus = Focus::Rows;
+        empty(&mut page);
+        assert_eq!(page.focus, Focus::Field, "Search's rows had it");
+        page.focus = Focus::Filter;
+        empty(&mut page);
+        assert_eq!(page.focus, Focus::Filter, "the filter box keeps it");
+        for tab in [TREE_TAB, FILES_TAB] {
+            page.tab = tab;
+            page.focus = Focus::Rows;
+            empty(&mut page);
+            assert_eq!(page.focus, Focus::Rows, "{}'s rows keep it", TABS[tab]);
+        }
+    }
+
+    #[test]
+    fn the_pages_copy_of_the_settings_records_switches_and_units_and_stages_no_write() {
+        let mut page = page();
+        page.set_switch("oHeader", false);
+        page.set_switch("oAuto", true);
+        // (Sizes in goes through the same remember; not set here, as the unit is the views'
+        // global, which other tests read)
+        assert_eq!((page.settings.bool("oHeader"), page.settings.bool("oAuto")), (Some(false), Some(true)));
+        assert!(!page.settings.has_pending(), "the writer writes the file; this copy only reads");
+    }
+
+    #[test]
+    fn a_row_menu_closes_when_the_rows_it_was_opened_on_are_replaced() {
+        use crate::rowmenu::Target;
+        let mut page = page();
+        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![std::path::PathBuf::from(r"C:\old")], picked: 1, on_scan: surface != Surface::Search }, 10.0, 10.0, menu_look(), false, true));
+        for surface in [Surface::Tree, Surface::Files] {
+            page.row_menu = menu(surface);
+            page.set_hits(Hits { gen: 1, ..Hits::default() }, 1);
+            assert!(page.row_menu.is_some(), "a new search answer leaves a view's menu open");
+            page.tree_changed();
+            assert!(page.row_menu.is_none(), "a new scan or filter closes {surface:?}'s menu");
+        }
+        page.row_menu = menu(Surface::Search);
+        page.tree_changed();
+        assert!(page.row_menu.is_some(), "a new scan leaves a menu on a result open");
+        assert!(!page.set_hits(Hits { gen: 1, ..Hits::default() }, 2) && page.row_menu.is_some(), "an old answer changes nothing");
+        assert!(page.set_hits(Hits { gen: 2, ..Hits::default() }, 2));
+        assert!(page.row_menu.is_none(), "a new answer closes a menu on a result");
     }
 
     #[test]
