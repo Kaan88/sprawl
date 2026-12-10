@@ -200,10 +200,54 @@ fn has_table(conn: &Connection, table: &str) -> Result<bool, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Every table a Firefox history edit deletes from or updates (whether or not this database has
+/// it).
+const FIREFOX_HISTORY_TABLES: &[&str] = &[
+    "moz_historyvisits",
+    "moz_places",
+    "moz_historyvisits_extra",
+    "moz_annos",
+    "moz_inputhistory",
+    "moz_places_extra",
+    "moz_places_metadata",
+    "moz_places_metadata_search_queries",
+    "moz_newtab_shortcuts_interaction",
+    "moz_origins",
+    "moz_meta",
+];
+
+/// The tables a Firefox form history edit deletes from.
+const FIREFOX_FORMS_TABLES: &[&str] = &["moz_formhistory"];
+
+/// A trigger kept in the database file itself (`sqlite_master`) on one of `tables`: its name
+/// and table, or None. Firefox makes its own triggers TEMP, on its own connection, so none is
+/// kept in the file; one that is was put there by something else, and an edit would set it
+/// off, running writes Sprawl never counted or checked.
+fn persistent_trigger(conn: &Connection, tables: &[&str]) -> Result<Option<(String, String)>, String> {
+    let mut stmt = conn.prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+    for row in rows {
+        let (name, table) = row.map_err(|e| e.to_string())?;
+        if tables.iter().any(|t| t.eq_ignore_ascii_case(&table)) {
+            return Ok(Some((name, table)));
+        }
+    }
+    Ok(None)
+}
+
 impl Schema {
     /// The format Sprawl expects, or the message "this version of <browser> ..." (`browser` is
     /// empty while measuring for the review, when no message is shown).
     fn check(conn: &Connection, kind: Edit, browser: &str) -> Result<Schema, String> {
+        // a trigger Sprawl doesn't know, on a table the edit touches: not edited at all
+        let touched = match kind {
+            Edit::FirefoxHistory => FIREFOX_HISTORY_TABLES,
+            Edit::FirefoxForms => FIREFOX_FORMS_TABLES,
+            Edit::ChromiumAutofill => &[],
+        };
+        if let Some((name, table)) = persistent_trigger(conn, touched).map_err(|_| unknown(browser))? {
+            return Err(format!("the database has a trigger Sprawl doesn't know (\"{name}\" on {table}): the edit would set it off, so nothing was changed"));
+        }
         let wrong = || unknown(browser);
         let need = |table: &str, cols: &[&str]| -> Result<(), String> {
             let got = columns(conn, table).map_err(|_| wrong())?;
@@ -1190,8 +1234,10 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let db_path = base.join("places.sqlite");
         {
             let c = places_db(&db_path, 89);
-            // the last statement (on moz_origins) fails after the visits and pages have gone
-            c.execute_batch("CREATE TRIGGER stop_origins BEFORE DELETE ON moz_origins BEGIN SELECT RAISE(ABORT, 'no'); END;").unwrap();
+            // a statement after the deletes fails, once the visits and pages have gone: the
+            // kept pages can't all be marked for a new ranking under a unique index (no
+            // trigger: one on a table the edit touches is refused before anything runs)
+            c.execute_batch("UPDATE moz_places SET recalc_frecency = id + 10; CREATE UNIQUE INDEX one_recalc ON moz_places (recalc_frecency);").unwrap();
         }
         let err = apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap_err();
         assert!(err.contains("rolled back"), "{err}");
@@ -1202,6 +1248,35 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_annos"), 3);
         assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_origins"), 4);
 
+    }
+
+    /// Round 5 #3: a trigger kept in the file on a table the edit touches (Firefox keeps none:
+    /// its own are TEMP) is refused before the edit, and the database is left byte for byte;
+    /// the review doesn't offer it either. One on a table the edit never touches is fine.
+    #[test]
+    fn a_persistent_trigger_on_a_table_the_edit_touches_holds_it() {
+        let base = dir("trigger");
+        let db_path = base.join("places.sqlite");
+        {
+            let c = places_db(&db_path, 89);
+            // a delete from moz_meta would quietly empty the bookmarks
+            c.execute_batch("CREATE TRIGGER planted AFTER DELETE ON moz_meta BEGIN DELETE FROM moz_bookmarks; END;").unwrap();
+        }
+        let before = std::fs::read(&db_path).unwrap();
+        let err = apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap_err();
+        assert!(err.contains("trigger Sprawl doesn't know (\"planted\" on moz_meta)") && err.contains("nothing was changed"), "{err}");
+        assert_eq!(std::fs::read(&db_path).unwrap(), before, "the database is unchanged");
+        assert_eq!(rows(Edit::FirefoxHistory, &db_path), None, "not offered in the review");
+        // form history: the same
+        let forms = base.join("formhistory.sqlite");
+        { let c = forms_db(&forms); c.execute_batch("CREATE TRIGGER planted BEFORE DELETE ON moz_formhistory BEGIN SELECT 1; END;").unwrap(); }
+        let before = std::fs::read(&forms).unwrap();
+        assert!(apply(Edit::FirefoxForms, &forms, &[], &base.join("bk-forms"), "Firefox", &Spare::default()).unwrap_err().contains("trigger Sprawl doesn't know"));
+        assert_eq!(std::fs::read(&forms).unwrap(), before);
+        // on a table no statement touches: edited as usual
+        let other = base.join("other.sqlite");
+        { let c = places_db(&other, 89); c.execute_batch("CREATE TRIGGER elsewhere AFTER INSERT ON moz_keywords BEGIN SELECT 1; END;").unwrap(); }
+        assert_eq!(apply(Edit::FirefoxHistory, &other, &[], &base.join("bk-other"), "Firefox", &Spare::default()).unwrap(), 26);
     }
 
     /// A file with another name (a hard link) is refused, and one that changed since the scan.
