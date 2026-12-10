@@ -178,7 +178,8 @@ pub struct SettingsPage {
     geo: Geometry,
     /// Where the pointer was last, for the wheel and the cursor.
     pointer: (f32, f32),
-    /// The page of the program folders shown.
+    /// The page of a long list shown (the program folders, the drives): one for both, as in the
+    /// WinUI front end, back to the first whenever another section or group is picked.
     list_page: usize,
     /// How many edits the draft has had: a form that took fewer takes the draft's values
     /// before it is shown.
@@ -319,14 +320,14 @@ impl SettingsPage {
     pub fn open(&mut self, sec: usize) {
         self.sec = sec.min(Sec::ALL.len() - 1);
         self.group = 0;
-        self.list_page = 0;
+        self.first_page();
         self.close_find();
     }
 
     /// Picks group `g` of the open section (the rail's second level).
     pub fn pick_group(&mut self, g: usize) {
         self.group = g;
-        self.list_page = 0;
+        self.first_page();
         if let Some(id) = self.built_all().and_then(|b| b.first.get(g).copied()) {
             if let Some(b) = self.built[self.sec].as_mut() {
                 b.form.focus_row(id);
@@ -334,12 +335,23 @@ impl SettingsPage {
         }
     }
 
+    /// A long list's first page: the forms made for another page are made again (a form keeps
+    /// the page it was made with).
+    fn first_page(&mut self) {
+        if self.list_page != 0 {
+            self.list_page = 0;
+            self.remake();
+        }
+    }
+
     /// The fixed drives came (they are read after the window's first frame): the forms that
-    /// list them are made again.
+    /// list them, Search's, are made again, and no other.
     pub fn set_drives(&mut self, drives: Vec<(String, String)>) {
         if self.draft.env.drives != drives {
             self.draft.env.drives = drives;
-            self.remake();
+            let search = Sec::ALL.iter().position(|s| *s == Sec::Search).unwrap_or(0);
+            self.built[search] = None;
+            self.one.retain(|(sec, _), _| *sec != search);
         }
     }
 
@@ -1317,12 +1329,15 @@ impl SettingsPage {
                 }
                 Outcome::Redraw
             }
-            Slot::Pages => {
+            Slot::Pages(list) => {
                 // the pill is Previous, the button Next
                 if press.is_some_and(|p| p.slot == CtlSlot::Pill) {
                     self.list_page = self.list_page.saturating_sub(1);
                 } else {
-                    let n = sprawl_advisor::program_folders::parse(self.draft.get("programFolders")).map_or(0, |p| p.len());
+                    let n = match *list {
+                        "searchDrivesOn" => self.draft.env.drives.len(),
+                        _ => sprawl_advisor::program_folders::parse(self.draft.get("programFolders")).map_or(0, |p| p.len()),
+                    };
                     let (_, pages) = sprawl_shell::wizard_logic::page_range(n, self.list_page);
                     self.list_page = (self.list_page + 1).min(pages.saturating_sub(1));
                 }
@@ -2007,13 +2022,82 @@ mod tests {
             assert!(!r.page.scrolls(), "the Folders group fits ({scale})");
             let items = |r: &mut Rig| r.page.find_shown(|b| Some(b.slots.iter().filter_map(|s| if let Slot::Item(_, i) = s { Some(*i) } else { None }).collect::<Vec<_>>())).unwrap();
             assert_eq!(items(&mut r), [0, 1, 2, 3]);
-            let pages = r.page.find_shown(|b| b.slots.iter().position(|s| *s == Slot::Pages)).map(|i| i as u32 + 1).unwrap();
+            let pages = r.page.find_shown(|b| b.slots.iter().position(|s| *s == Slot::Pages("programFolders"))).map(|i| i as u32 + 1).unwrap();
             let i = r.page.find_shown(|b| b.form.rows().iter().position(|row| row.id() == Some(pages))).unwrap();
             let next = r.page.find_shown(|b| Some(b.form.slot_rect(i, mdshared_ui::settings::Slot::Button))).unwrap();
             r.click(next);
             assert_eq!(items(&mut r), [4, 5, 6, 7]);
             assert!(!r.page.scrolls());
         }
+    }
+
+    /// Ten fixed drives at the smallest window: Search's drive rows come a page at a time, so its
+    /// group fits; they are shown fixed (this preview's Search reads no other drive), their pages
+    /// still turn, and a drive's switch is not written by Save.
+    #[test]
+    fn ten_drives_are_paged_shown_fixed_and_fit_the_smallest_window() {
+        for scale in [1.0, 1.5] {
+            let mut r = Rig::new(crate::page::MIN_SIZE, scale, true);
+            r.page.draft.env.drives = (0..10).map(|i| (format!("{}:\\", (b'D' + i) as char), format!("Disk {i}"))).collect();
+            r.page.remake();
+            open(&mut r, Sec::Search);
+            assert!(!r.page.scrolls(), "the drives' group fits ({scale})");
+            let drives = |r: &mut Rig| r.page.find_shown(|b| Some(b.slots.iter().filter_map(|s| if let Slot::Drive(d) = s { Some(d.clone()) } else { None }).collect::<Vec<_>>())).unwrap();
+            assert_eq!(drives(&mut r), ["D:\\", "E:\\", "F:\\", "G:\\"]);
+            let why = r.page.find_shown(|b| b.slots.iter().position(|s| matches!(s, Slot::Drive(_))).and_then(|i| b.form.disabled_reason(i as u32 + 1).map(str::to_string)));
+            assert!(why.is_some_and(|w| w.starts_with("Not available here")));
+            let pages = r.page.find_shown(|b| b.slots.iter().position(|s| *s == Slot::Pages("searchDrivesOn"))).map(|i| i as u32 + 1).unwrap();
+            let i = r.page.find_shown(|b| b.form.rows().iter().position(|row| row.id() == Some(pages))).unwrap();
+            let next = r.page.find_shown(|b| Some(b.form.slot_rect(i, mdshared_ui::settings::Slot::Button))).unwrap();
+            r.click(next);
+            assert_eq!(drives(&mut r), ["H:\\", "I:\\", "J:\\", "K:\\"]);
+            assert!(!r.page.scrolls());
+            // the draft's drive list (were it changed) is not saved
+            r.page.draft.set("searchDrivesOn", "D:\\");
+            assert_eq!(r.page.save(), Outcome::Redraw, "nothing to save");
+            assert!(!std::fs::read_to_string(r.file()).unwrap().contains("searchDrives"));
+        }
+    }
+
+    /// A list's page is back to the first when the page goes to another section and comes back,
+    /// in the forms kept as well as in the count.
+    #[test]
+    fn a_list_turned_to_its_second_page_shows_its_first_after_another_section() {
+        let folders: Vec<String> = (1..=9).map(|i| format!("D:\\Programs\\Suite {i}")).collect();
+        let mut r = Rig::new(crate::page::MIN_SIZE, 1.0, true);
+        r.page.draft.set("programFolders", folders.join(";"));
+        r.page.remake();
+        open(&mut r, Sec::Scanning);
+        let items = |r: &mut Rig| r.page.find_shown(|b| Some(b.slots.iter().filter_map(|s| if let Slot::Item(_, i) = s { Some(*i) } else { None }).collect::<Vec<_>>())).unwrap();
+        let pages = r.page.find_shown(|b| b.slots.iter().position(|s| *s == Slot::Pages("programFolders"))).map(|i| i as u32 + 1).unwrap();
+        let i = r.page.find_shown(|b| b.form.rows().iter().position(|row| row.id() == Some(pages))).unwrap();
+        let next = r.page.find_shown(|b| Some(b.form.slot_rect(i, mdshared_ui::settings::Slot::Button))).unwrap();
+        r.click(next);
+        assert_eq!(items(&mut r), [4, 5, 6, 7]);
+        open(&mut r, Sec::General);
+        open(&mut r, Sec::Scanning);
+        assert_eq!(items(&mut r), [0, 1, 2, 3], "the first page again");
+        // and by the rail's group
+        r.click(next);
+        assert_eq!(items(&mut r), [4, 5, 6, 7]);
+        r.page.pick_group(0);
+        r.draw();
+        assert_eq!(items(&mut r), [0, 1, 2, 3]);
+    }
+
+    /// Drives that come late remake Search's forms only: another section's form, with its
+    /// focus and scroll, is kept.
+    #[test]
+    fn late_drives_remake_only_the_search_forms() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::General);
+        open(&mut r, Sec::Search);
+        let general = Sec::ALL.iter().position(|s| *s == Sec::General).unwrap();
+        let search = r.page.section();
+        assert!(r.page.built[general].is_some() && r.page.built[search].is_some());
+        r.page.set_drives(vec![("F:\\".into(), "Media".into())]);
+        assert!(r.page.built[general].is_some(), "General's form is kept");
+        assert!(r.page.built[search].is_none(), "Search's is made again");
     }
 
     /// The Theme page picks the layout its preview fits: at 1200 px the columns would be too

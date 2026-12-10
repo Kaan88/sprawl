@@ -37,8 +37,8 @@ pub enum Slot {
     /// An entry of a list kept in the draft (`programFolders`), with its Remove button: its
     /// place in the whole list.
     Item(&'static str, usize),
-    /// The row that pages a long list (`programFolders`): Previous and Next.
-    Pages,
+    /// The row that pages a long list (`programFolders`, `searchDrivesOn`): Previous and Next.
+    Pages(&'static str),
     /// A button.
     Act(Act),
     /// An option of the Theme page, by its key: fixed, as the looks it picks are not drawn yet.
@@ -245,6 +245,18 @@ impl<'a> Rows<'a> {
         }
     }
 
+    /// The row that turns the pages of list `list` (`what` names its items), when it has more
+    /// than one: which are shown, and Previous and Next.
+    fn pages(&mut self, list: &'static str, what: &str, range: std::ops::Range<usize>, n: usize, pages: usize) {
+        if pages > 1 {
+            let said = format!("{what} {} to {} of {n}", range.start + 1, range.end);
+            let id = self.add(Slot::Pages(list), |id| Row::action(id, said, "Next"));
+            let back = if range.start > 0 { "Previous" } else { "" };
+            let next = if range.end < n { "Next" } else { "" };
+            self.mark(id, Mark::Controls(RowControls::new().pill(back).pill_pressable(true).button(next)));
+        }
+    }
+
     /// The rows of a setting built by its own code.
     fn custom(&mut self, p: &'static Pref) {
         let env = &self.d.env;
@@ -262,25 +274,23 @@ impl<'a> Rows<'a> {
                     let id = self.add(Slot::Item("programFolders", i), |id| Row::action(id, text, "Remove"));
                     self.mark(id, Mark::Controls(RowControls::new().button("Remove")));
                 }
-                if pages > 1 {
-                    let said = format!("Folders {} to {} of {}", range.start + 1, range.end, paths.len());
-                    let id = self.add(Slot::Pages, |id| Row::action(id, said, "Next"));
-                    let back = if range.start > 0 { "Previous" } else { "" };
-                    let next = if range.end < paths.len() { "Next" } else { "" };
-                    self.mark(id, Mark::Controls(RowControls::new().pill(back).pill_pressable(true).button(next)));
-                }
+                self.pages("programFolders", "Folders", range, paths.len(), pages);
             }
             "searchDrivesOn" => {
                 let on: Vec<String> = self.d.get("searchDrivesOn").split(',').map(|s| s.trim().to_lowercase()).collect();
                 if env.drives.is_empty() {
                     self.note("No fixed drive found.");
                 }
-                for (root, name) in env.drives.clone() {
+                // a page of them at a time, as the WinUI front end shows them (ten drives would
+                // not fit a small window)
+                let (range, pages) = wizard_logic::page_range(env.drives.len(), self.list_page);
+                for (root, name) in env.drives[range.clone()].to_vec() {
                     let drive = root.trim_end_matches('\\').to_string();
                     let label = if name.is_empty() { format!("Also read drive {drive}") } else { format!("Also read drive {drive} ({name})") };
                     let value = on.contains(&root.to_lowercase());
                     self.add(Slot::Drive(root), |id| Row::toggle(id, label, value));
                 }
+                self.pages("searchDrivesOn", "Drives", range, env.drives.len(), pages);
             }
             "searchColumns" => {
                 let hidden = hidden_from(self.d.get("searchColumns"));
@@ -537,9 +547,12 @@ impl Built {
                     Slot::Act(Act::NotWired(why)) if why.starts_with("PfB_mcpCopy") => {
                         self.form.set_disabled(id, Some("Not available here: this preview has no MCP server".into()));
                     }
-                    // the columns follow the setting they are kept in
+                    // the columns and the drives follow the setting they are kept in
                     Slot::Column(_) if not_wired("searchColumns") => {
                         self.form.set_disabled(id, Some(not_wired_reason("searchColumns").into()));
+                    }
+                    Slot::Drive(_) if not_wired("searchDrivesOn") => {
+                        self.form.set_disabled(id, Some(not_wired_reason("searchDrivesOn").into()));
                     }
                     _ => {}
                 }

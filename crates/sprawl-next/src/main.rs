@@ -2645,13 +2645,13 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
 
 /// `--screenshot` with `--settings`: the window with the Settings page open, as Options >
 /// Settings... shows it. Its store is the one that never writes, and its drives and lists are
-/// [`settings_data::Env::demo`]'s: nothing of the user's is read or written.
+/// [`settings_data::Env::demo`]'s (ten drives with `<section>+drives`): nothing of the user's is
+/// read or written.
 fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &mut Gfx, out: &std::path::Path) -> Result<(), String> {
-    use settings_data::Env;
-    let (id, shown) = settings_host::picture_section(section);
+    let (id, shown, env) = settings_host::picture_section(section);
     let sec = sprawl_shell::prefs::Sec::by_id(id).ok_or_else(|| format!("no section {section}"))?;
     let at = sprawl_shell::prefs::Sec::ALL.iter().position(|s| *s == sec).unwrap_or(0);
-    let mut sp = settings_host::build(shown, Env::demo(), settings_host::store_for(false), at, page, page.dark);
+    let mut sp = settings_host::build(shown, env, settings_host::store_for(false), at, page, page.dark);
     sp.group = a.group;
     if !a.find.is_empty() {
         sp.find_text(&a.find);

@@ -112,12 +112,14 @@ pub fn with_saved(s: &Settings, from: &Settings, saved: &[&'static str]) -> Sett
     s
 }
 
-/// A picture's section (`--settings <id>`): its id, and the settings shown. `treemap` is `map`;
-/// `<id>+folders` lists nine program folders (stand-ins), to see the list paged.
-pub fn picture_section(section: &str) -> (&str, Settings) {
-    let (id, folders) = match section.strip_suffix("+folders") {
-        Some(id) => (id, true),
-        None => (section, false),
+/// A picture's section (`--settings <id>`): its id, the settings shown and what the page is
+/// told of the system ([`Env::demo`]'s stand-ins). `treemap` is `map`; `<id>+folders` lists nine
+/// program folders, `<id>+drives` ten fixed drives (stand-ins), to see the lists paged.
+pub fn picture_section(section: &str) -> (&str, Settings, Env) {
+    let (id, folders, drives) = match (section.strip_suffix("+folders"), section.strip_suffix("+drives")) {
+        (Some(id), _) => (id, true, false),
+        (_, Some(id)) => (id, false, true),
+        _ => (section, false, false),
     };
     let id = if id.eq_ignore_ascii_case("treemap") { "map" } else { id };
     let mut s = Settings::default();
@@ -125,7 +127,11 @@ pub fn picture_section(section: &str) -> (&str, Settings) {
         let list: Vec<String> = (1..=9).map(|i| format!("D:\\Programs\\Suite {i}\\Applications and their tools")).collect();
         s.set("programFolders", list.join(";"));
     }
-    (id, s)
+    let mut env = Env::demo();
+    if drives {
+        env.drives = (0..10u8).map(|i| (format!("{}:\\", (b'D' + i) as char), format!("Disk {}", i + 1))).collect();
+    }
+    (id, s, env)
 }
 
 /// Whether the window is dark in `mode` when the system is `system`.
@@ -446,10 +452,12 @@ mod tests {
 
     #[test]
     fn a_picture_can_show_a_long_program_folder_list() {
-        let (id, s) = picture_section("scanning+folders");
+        let (id, s, _) = picture_section("scanning+folders");
         assert_eq!(id, "scanning");
         assert_eq!(s.get("programFolders").map(|v| v.split(';').count()), Some(9));
         assert_eq!(picture_section("treemap").0, "map");
+        let (id, _, env) = picture_section("search+drives");
+        assert_eq!((id, env.drives.len()), ("search", 10));
     }
 
     #[test]

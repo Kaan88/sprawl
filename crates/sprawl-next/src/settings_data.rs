@@ -216,12 +216,13 @@ pub fn is_admin(key: &str) -> bool {
 /// - Always run as administrator, which has the next start ask to elevate: left to Sprawl;
 /// - what the preview would save and not act on, where it has the thing they change: the
 ///   results table's columns (it keeps its own), recent searches (it keeps none, so turning
-///   them off would clear nothing), where it opens, what a scan ends on, and the map (it has
-///   none).
+///   them off would clear nothing), the other drives Search may read (its Search reads none of
+///   them, and a write of the drive keys would also reset another window's Off list and the
+///   legacy switch), where it opens, what a scan ends on, and the map (it has none).
 pub fn not_wired(key: &str) -> bool {
     is_admin(key)
         || matches!(key, "aiWebLookup" | "communityFetch" | "oExplorer" | "ai" | "mcp" | "oAlwaysAdmin")
-        || matches!(key, "searchColumns" | "searchHistory" | "startTab" | "afterScan" | "oTreemap")
+        || matches!(key, "searchColumns" | "searchHistory" | "searchDrivesOn" | "startTab" | "afterScan" | "oTreemap")
 }
 
 /// Why a setting is fixed, in the words its row gives.
@@ -231,6 +232,7 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         "oAlwaysAdmin" | "oExplorer" | "communityFetch" | "aiWebLookup" => "Not available here: change it in Sprawl",
         "searchColumns" => "Not available here: this preview's results keep their own columns",
         "searchHistory" => "Not available here: this preview keeps no recent searches",
+        "searchDrivesOn" => "Not available here: this preview's Search reads no other drive",
         "startTab" | "afterScan" | "oTreemap" => "Not available here: this preview does not act on it",
         _ => "Not wired in this preview yet",
     }
@@ -667,12 +669,14 @@ pub(crate) mod tests {
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
         d.set("searchDrivesOn", "D:\\");
         d.set("searchMaxHits", "123457");
-        assert_eq!(d.save().unwrap(), ["searchDrivesOn", "searchMaxHits"]);
+        assert_eq!(d.save().unwrap(), ["searchMaxHits"]);
         let saved = Settings::load_from(&file);
-        for k in stored_keys("searchDrivesOn").iter().chain(stored_keys("searchMaxHits")) {
-            assert!(saved.get(k).is_some(), "{k}");
-        }
         assert_eq!(saved.get("searchMaxHits"), Some("123457"), "a typed number is kept as typed");
+        // the drives Search may read are not this preview's to write (its Search reads none):
+        // none of their keys is touched, so another window's Off list and the legacy switch stay
+        for k in stored_keys("searchDrivesOn") {
+            assert!(saved.get(k).is_none(), "{k}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
