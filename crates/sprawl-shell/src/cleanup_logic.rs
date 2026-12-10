@@ -17,7 +17,9 @@ use sprawl_core::Tree;
 #[derive(Default)]
 pub struct Cleanup {
     context: Option<SelectionContext>,
-    confirmation_selection: Option<(HashSet<String>, HashSet<String>, Option<String>)>,
+    /// What the consent boxes were ticked for: the ticks, the privacy ticks, the one row under
+    /// review, and where things go (the Recycle Bin setting).
+    confirmation_selection: Option<(HashSet<String>, HashSet<String>, Option<String>, bool)>,
     /// Ticked findings, by lower-case path.
     ticked: HashSet<String>,
     /// The compression the user picked for a compress item (B1), by lower-case path.
@@ -110,8 +112,12 @@ impl Cleanup {
         self.measuring = None;
     }
 
-    pub fn sync_confirmation_selection(&mut self) -> bool {
-        let next = (self.ticked.clone(), self.privacy_ticked.clone(), self.single.clone());
+    /// The consent boxes hold only for what they were ticked for: the same ticks, and the same
+    /// destination (`bin_on`, the Recycle Bin setting now: "to the Recycle Bin" isn't consent
+    /// to delete for good). Anything else clears them, and true: the review shows the new
+    /// fates, and nothing runs until they are ticked again.
+    pub fn sync_confirmation_selection(&mut self, bin_on: bool) -> bool {
+        let next = (self.ticked.clone(), self.privacy_ticked.clone(), self.single.clone(), bin_on);
         if self.confirmation_selection.as_ref() == Some(&next) { return false; }
         self.own_ok = false;
         self.privacy_ok = false;
@@ -2918,7 +2924,7 @@ mod selection_context_tests {
         let mut c = Cleanup::default();
         c.bind(Some(context(&a, finding.clone(), definitions.clone())));
         c.ticked.insert(key(&finding.path));
-        c.sync_confirmation_selection();
+        c.sync_confirmation_selection(false);
         c.own_ok = true;
         c.privacy_ok = true;
         assert!(!c.bind(Some(context(&a, finding.clone(), definitions.clone()))));
@@ -2940,8 +2946,23 @@ mod selection_context_tests {
         c.own_ok = true;
         c.privacy_ok = true;
         c.privacy_ticked.insert("new privacy selection".into());
-        assert!(c.sync_confirmation_selection());
+        assert!(c.sync_confirmation_selection(false));
         assert!(!c.own_ok && !c.privacy_ok);
+    }
+
+    /// Astra on PR 27, round 7 #2: consent given for the Recycle Bin isn't consent to delete
+    /// for good: turning recycling off clears the boxes, and the review asks again.
+    #[test]
+    fn consent_is_bound_to_the_destination() {
+        let mut c = Cleanup::default();
+        c.ticked.insert(r"c:\data\mine".into());
+        c.sync_confirmation_selection(true);
+        c.own_ok = true;
+        c.privacy_ok = true;
+        assert!(!c.sync_confirmation_selection(true), "nothing changed");
+        assert!(c.own_ok() && c.privacy_ok);
+        assert!(c.sync_confirmation_selection(false), "recycling off: the selection changed");
+        assert!(!c.own_ok() && !c.privacy_ok, "consent given again before anything runs");
     }
 
     /// Astra 1.0.3 review: the Advisor reading the tree again after a clean-up shows no report

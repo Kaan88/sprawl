@@ -43,10 +43,12 @@ impl State {
 
     pub(crate) fn cleanup_context_sync(&mut self) -> bool {
         let unchanged = self.advisor.cleanup.bound_to(self.active_tree(), self.advice().map(|r| (&r.findings[..], &r.privacy[..], &r.catalogue[..])));
-        if unchanged { return self.advisor.cleanup.sync_confirmation_selection(); }
+        // consent is for this destination too: a changed Recycle Bin setting asks again
+        let bin_on = self.recycle_on();
+        if unchanged { return self.advisor.cleanup.sync_confirmation_selection(bin_on); }
         let next = self.selection_context();
         let changed = self.advisor.cleanup.bind(next);
-        let selection_changed = self.advisor.cleanup.sync_confirmation_selection();
+        let selection_changed = self.advisor.cleanup.sync_confirmation_selection(bin_on);
         if changed { self.advisor.cl.preview = None; }
         changed || selection_changed
     }
