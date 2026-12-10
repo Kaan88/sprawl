@@ -529,8 +529,7 @@ fn is_profile(p: &std::path::Path) -> bool {
     p.parent().is_some_and(|u| u.components().count() == 3 && u.file_name().is_some_and(|n| n.eq_ignore_ascii_case("users")))
 }
 
-/// Whether `def`'s application is in the scan, elsewhere on this PC, or not here. `found`: the
-/// cleaner has findings in this scan.
+/// The scan contains an application path or a finding belonging to the cleaner.
 pub fn presence_in_scan(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool) -> bool {
     found || (!def.present.is_empty() && !crate::rules::matching_nodes(tree,
         &def.present.iter().map(|p| crate::rules::Pattern::new(p)).collect::<Vec<_>>()).is_empty())

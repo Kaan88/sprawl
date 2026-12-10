@@ -13,7 +13,7 @@ use sprawl_advisor::memory::{self, Memory, Verdict};
 use sprawl_advisor::{Finding, Remedy, RulePack, Source};
 use sprawl_core::Tree;
 
-use crate::advisor_findings::{privacy_rows, PrivRow};
+use crate::advisor_findings::{fixture_privacy_rows, privacy_rows, PrivRow};
 use crate::advisor_logic::{inside_another, lens_code};
 
 pub struct Report {
@@ -239,7 +239,10 @@ fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, mea
         list_min,
         findings,
         privacy_on,
-        privacy_rows: privacy_rows(&adv.privacy),
+        privacy_rows: match fixture {
+            Some(f) => fixture_privacy_rows(&adv.privacy, &f.places),
+            None => privacy_rows(&adv.privacy),
+        },
         privacy: adv.privacy,
         privacy_held: adv.privacy_held.into_iter().map(|(f, why)| (f, why.to_string())).collect(),
         registry_counts: if privacy_on && fixture.is_none() { live.registry_counts() } else { Default::default() },

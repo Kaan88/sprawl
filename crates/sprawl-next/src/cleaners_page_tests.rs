@@ -829,6 +829,8 @@ fn a_pictures_read_reads_only_inside_its_fixture_and_shows_it_as_c() {
     assert!(own.report.facts.apps.is_empty(), "no installed programs gathered");
     assert!(own.report.registry_counts.is_empty() && !own.report.privacy.iter().any(|f| f.path.starts_with("HKCU")), "no registry list read");
     assert!(own.report.privacy.iter().any(|f| f.path == profile.join(r"Network\Cookies")), "{:?}", own.report.privacy_held);
+    assert_eq!(own.report.privacy_rows.len(), 1, "privacy rows use the supplied fixture locations");
+    assert_eq!(own.report.privacy_rows[0].label, "Chrome · Default");
     // a fixture's own folder: a sibling whose name starts the same is outside it
     let twin = root.join("drive2");
     std::fs::create_dir_all(&twin).unwrap();
@@ -1110,6 +1112,7 @@ fn a_refresh_collapses_the_folder_file_list() {
 fn fixture_path_display_keeps_original_unicode_boundaries() {
     let mut pg = page();
     pg.fixture = Some(PathBuf::from(r"D:\Fİxture"));
+    assert_eq!(pg.shown_text("İ D:\\Fİxture\\é"), "İ C:\\é");
     assert_eq!(pg.shown_text("Önce İ D:\\FİXTURE\\a.txt, sonra d:\\fi\u{307}xture\\b.txt."),
         r"Önce İ C:\a.txt, sonra C:\b.txt.");
 }
