@@ -52,8 +52,34 @@ pub const GAP: f32 = 10.0;
 /// Under the last row, so no row's fill reaches into the card's rounded corners.
 const FOOT: f32 = 6.0;
 
+// The window's two view switches, global as the WinUI front end's are. Under test each test's
+// thread has its own, so a test that changes them races no other test.
+#[cfg(not(test))]
 static UNITS: AtomicU8 = AtomicU8::new(0);
+#[cfg(not(test))]
 static TYPES_ON: AtomicBool = AtomicBool::new(true);
+#[cfg(test)]
+thread_local! {
+    static UNITS: AtomicU8 = const { AtomicU8::new(0) };
+    static TYPES_ON: AtomicBool = const { AtomicBool::new(true) };
+}
+
+#[cfg(not(test))]
+fn units_cell<R>(f: impl FnOnce(&AtomicU8) -> R) -> R {
+    f(&UNITS)
+}
+#[cfg(test)]
+fn units_cell<R>(f: impl FnOnce(&AtomicU8) -> R) -> R {
+    UNITS.with(f)
+}
+#[cfg(not(test))]
+fn types_cell<R>(f: impl FnOnce(&AtomicBool) -> R) -> R {
+    f(&TYPES_ON)
+}
+#[cfg(test)]
+fn types_cell<R>(f: impl FnOnce(&AtomicBool) -> R) -> R {
+    TYPES_ON.with(f)
+}
 
 /// Options > Sizes in: the settings' `units` value (`uDyn`, `uB`, `uKB`, `uMB`, `uGB`, `uTB`; any
 /// other is best fit). Read by [`size`], which every size on the views' rows and footers goes
@@ -67,28 +93,28 @@ pub fn set_units(name: &str) {
         "uTB" => 5,
         _ => 0,
     };
-    UNITS.store(n, Ordering::Relaxed);
+    units_cell(|u| u.store(n, Ordering::Relaxed));
 }
 
 /// Which unit sizes are shown in (the settings' `units`, as a number): part of what the drawing
 /// depends on.
 pub fn units() -> u8 {
-    UNITS.load(Ordering::Relaxed)
+    units_cell(|u| u.load(Ordering::Relaxed))
 }
 
 /// Options > Show > File Types: the pane beside the list, or the list over the whole area.
 pub fn set_types_shown(on: bool) {
-    TYPES_ON.store(on, Ordering::Relaxed);
+    types_cell(|t| t.store(on, Ordering::Relaxed));
 }
 
 /// Whether the File Types pane is shown beside the list.
 pub fn types_shown() -> bool {
-    TYPES_ON.load(Ordering::Relaxed)
+    types_cell(|t| t.load(Ordering::Relaxed))
 }
 
 /// `v` bytes in the unit chosen (`State::size_with` of the WinUI front end).
 pub fn size(v: u64) -> String {
-    let power = match UNITS.load(Ordering::Relaxed) {
+    let power = match units() {
         0 => return sprawl_shell::format::size(v),
         1 => return thousands(v),
         n => n as i32 - 1,
@@ -547,7 +573,7 @@ pub fn geo(card: Rect) -> Geo {
 
 /// The two panes of a view in `area`: the list two thirds wide, the file types the rest.
 pub fn panes(area: Rect) -> (Rect, Rect) {
-    if !TYPES_ON.load(Ordering::Relaxed) {
+    if !types_shown() {
         return (area, Rect::new(area.right(), area.y, 0.0, area.h));
     }
     let room = (area.w - GAP).max(0.0);
