@@ -316,8 +316,9 @@ impl D<'_, '_> {
                 at += self.p.text(Face::Ui, 12.0, at, cy, sep, t.t3, room);
                 so_far += sep;
             }
-            at += self.p.text(Face::Ui, 12.0, at, cy, &piece.text, tone_colour(&t, piece.tone), (x + room - at).max(0.0) + 1.0);
-            so_far += &piece.text;
+            let text = crate::cleaners_page::piece_text(piece, i == 0);
+            at += self.p.text(Face::Ui, 12.0, at, cy, &text, tone_colour(&t, piece.tone), (x + room - at).max(0.0) + 1.0);
+            so_far += &text;
         }
         so_far
     }

@@ -77,6 +77,8 @@ pub const WHY_BUSY: &str = "The folders the cleaners look at are being read now.
 pub const WHY_NO_USUAL: &str = "None of your usual ones is here to tick, or they are all ticked already.";
 pub const WHY_FETCH_OFF: &str = "Community cleaners are turned off: turn them on in Settings > AI and connections.";
 pub const WHY_OFFLINE: &str = "Sprawl is set to stay offline: change it in Settings > AI and connections.";
+const MEMORY_SAVE_SUMMARY: &str = "Couldn't save Advisor memory. See Details.";
+const AMBER_WARNING: &str = "takes time to get back";
 const MEMORY_READ_SUMMARY: &str = "Couldn't read Advisor memory. Saving is off. See Details.";
 /// The timer of a text selection that scrolls at the edge of the goal box.
 pub const GOAL_TIMER: &str = "cleaners-goal";
@@ -609,6 +611,7 @@ impl CleanersPage {
             std::thread::spawn(work);
         }
         self.reading = Some(Reading { progress, rx, memory_rev: self.memory_rev });
+        self.invalidate_hits();
         self.touch();
     }
 
@@ -794,6 +797,7 @@ impl CleanersPage {
             }
             Err(e) => self.saves.error = Some(e),
         }
+        self.invalidate_hits();
         if std::mem::take(&mut self.saves.again) {
             self.save_memory();
         }
@@ -863,6 +867,7 @@ impl CleanersPage {
     fn install_procs(&mut self, look: ProcessLook) {
         if self.procs.as_ref().is_none_or(|(at, _)| look.0 >= *at) {
             self.procs = Some(look);
+            self.invalidate_hits();
         }
     }
 
@@ -1130,7 +1135,7 @@ impl CleanersPage {
             out.push(match risk {
                 Risk::Green => Piece::new("comes back by itself", false, Tone::Quiet),
                 // what a goal ticked of it, named
-                Risk::Amber => Piece::new(self.goal_amber.clone().unwrap_or_else(|| "takes time to get back".into()), true, Tone::Warn),
+                Risk::Amber => Piece::new(self.goal_amber.clone().unwrap_or_else(|| AMBER_WARNING.into()), true, Tone::Warn),
                 Risk::Orange => Piece::new("your own files", true, Tone::Warn),
                 Risk::Red => Piece::new("never", true, Tone::Warn),
             });
@@ -1156,8 +1161,8 @@ impl CleanersPage {
         if self.memory_error.is_some() {
             out.push(Piece::new(MEMORY_READ_SUMMARY, true, Tone::Warn));
         }
-        if let Some(e) = self.save_error() {
-            out.push(Piece::new(format!("Couldn't save what the advisor remembers: {e}"), true, Tone::Warn));
+        if self.save_error().is_some() {
+            out.push(Piece::new(MEMORY_SAVE_SUMMARY, true, Tone::Warn));
         }
         let ticked = self.ticked_pieces();
         let note = match (&self.note, &self.window_note) {
@@ -1212,11 +1217,14 @@ impl CleanersPage {
         let (line, mut details) = self.own.as_ref().map_or_else(|| (String::new(), Vec::new()), |o| {
             let when = minutes_ago(o.began);
             let out = self.roots.as_ref().map(|r| r.1.as_slice()).unwrap_or_default();
-            let drive = sprawl_shell::cleaners_logic::sys_drive();
+            let drive = if self.policy.profile { sprawl_shell::cleaners_logic::sys_drive() } else { "C:".into() };
             status_parts(&when, o.roots, false, &o.unread, out, &drive)
         });
         if let Some(error) = &self.memory_error {
             details.insert(0, ("Advisor memory", error.clone()));
+        }
+        if let Some(error) = self.save_error() {
+            details.insert(0, ("Saving Advisor memory", error.to_string()));
         }
         (line, details)
     }
@@ -1337,6 +1345,7 @@ impl CleanersPage {
 
     /// A press taken (its release on the same thing): what it does. True when the page changed.
     pub fn act(&mut self, hit: &Hit) -> bool {
+        self.invalidate_hits();
         self.note = None;
         self.note_required = true;
         self.note_first = false;
@@ -1571,8 +1580,8 @@ impl CleanersPage {
         let amber: Vec<String> = picked.iter().filter(|(_, f)| f.risk == Risk::Amber).map(|(_, f)| f.title.clone()).collect();
         self.goal_amber = match amber.len() {
             0 => None,
-            1..=3 => Some(format!("takes time to get back: {}", amber.join(", "))),
-            n => Some(format!("takes time to get back: {} and {} more", amber[..3].join(", "), n - 3)),
+            1..=3 => Some(format!("{AMBER_WARNING}: {}", amber.join(", "))),
+            n => Some(format!("{AMBER_WARNING}: {} and {} more", amber[..3].join(", "), n - 3)),
         };
         self.note = Some(if got >= need {
             format!("Ticked {up_to}{} of findings for the {} you need.", size(got), size(need))
@@ -1755,6 +1764,14 @@ impl CleanersPage {
     }
 }
 
+pub fn piece_text(piece: &Piece, first: bool) -> std::borrow::Cow<'_, str> {
+    if first && piece.tone == Tone::Warn && piece.text.starts_with(AMBER_WARNING) {
+        format!("T{}", &piece.text[1..]).into()
+    } else {
+        piece.text.as_str().into()
+    }
+}
+
 /// Pieces joined as they read: after a sentence a space, else a middle dot.
 pub fn joined(pieces: &[Piece]) -> String {
     let mut s = String::new();
@@ -1762,7 +1779,7 @@ pub fn joined(pieces: &[Piece]) -> String {
         if !s.is_empty() {
             s += if s.ends_with('.') { " " } else { " \u{b7} " };
         }
-        s += &p.text;
+        s += &piece_text(p, s.is_empty());
     }
     s
 }
@@ -2256,6 +2273,7 @@ impl Body for CleanersPage {
                 self.note_first = false;
             }
             self.window_note = said.map(str::to_string);
+            self.invalidate_hits();
             self.touch();
         }
     }
@@ -2265,6 +2283,7 @@ impl Body for CleanersPage {
         self.note = Some(reason.into());
         self.note_required = true;
         self.note_first = true;
+        self.invalidate_hits();
         self.touch();
     }
 

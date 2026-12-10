@@ -954,7 +954,7 @@ fn saves_go_one_at_a_time_on_a_worker_merged_with_the_last_saved_and_failures_ar
     pg.act(&Hit::PartTick("app.discord/cache".into()));
     assert_eq!(pg.flush_saves(Duration::from_secs(5)).unwrap_err(), "Couldn't save what the Advisor remembers: the disk is full");
     assert_eq!(pg.save_error(), Some("the disk is full"));
-    assert!(pg.bar_pieces().iter().any(|p| p.keep && p.text == "Couldn't save what the advisor remembers: the disk is full"));
+    assert!(pg.bar_pieces().iter().any(|p| p.keep && p.text == MEMORY_SAVE_SUMMARY));
 }
 
 #[test]
@@ -1162,11 +1162,58 @@ fn mandatory_bar_text_wraps_and_the_goals_named_warning_tracks_the_ticks() {
     pg.act(&Hit::Why(reason.clone()));
     let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
     assert!(geo.bar_message.1 > 20.0, "mandatory text has a full-width area");
-    assert!(geo.bar_message.0.contains(&amber) && geo.bar_message.0.contains(&reason));
+    assert!(geo.bar_message.0.to_lowercase().contains(&amber.to_lowercase()) && geo.bar_message.0.contains(&reason));
     pg.act(&Hit::Rail(Entry::All));
     assert_eq!(pg.goal_amber.as_deref(), Some(amber.as_str()));
     pg.act(&Hit::Untick);
     assert!(pg.goal_amber.is_none());
+}
+
+#[test]
+fn changing_rows_refuses_a_fresh_click_before_repaint() {
+    for change in [Hit::Rail(Entry::Kind(GROUPS.iter().position(|g| *g == "Chat").unwrap())), Hit::App("app.chrome".into())] {
+        let mut pg = page();
+        let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+        let tick = hit_rect(&geo, &Hit::AppTick("app.firefox".into())).unwrap();
+        let change = hit_rect(&geo, &change).unwrap();
+        press(&mut pg, change);
+        release(&mut pg, change);
+        press(&mut pg, tick);
+        release(&mut pg, tick);
+        assert!(pg.ticked_keys().is_empty());
+    }
+}
+
+#[test]
+fn the_save_worker_error_leaves_the_list_reachable_and_details_scrollable() {
+    let error = format!("line 37: {}\nexpected a table", "long-parser-token".repeat(300));
+    let returned = error.clone();
+    let mut pg = saving_page(Arc::new(move |_, _| Err(returned.clone())));
+    pg.inline = false;
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    assert!(pg.flush_saves(Duration::from_secs(5)).is_err());
+    let (pane, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!(geo.bar_message.0.contains("Couldn't save Advisor memory. See Details.") && geo.bar_message.1 < 65.0);
+    assert!(geo.list.y >= pane.y && geo.list.bottom() < pane.bottom() && geo.list.h >= 70.0);
+    assert!(hit_rect(&geo, &Hit::AppTick("app.chrome".into())).is_some());
+    let hit = hit_rect(&geo, &Hit::StatusDetails).unwrap();
+    press(&mut pg, hit);
+    release(&mut pg, hit);
+    let (_, details) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!(details.side_bar.is_some() && details.side_content > details.side.h);
+    assert!(pg.status().1.contains(&("Saving Advisor memory", error)));
+}
+
+#[test]
+fn the_amber_warning_starts_the_bar_with_a_capital_and_keeps_the_goal_colon() {
+    let mut pg = page();
+    pg.goal.field_mut().set_text("20");
+    pg.act(&Hit::GoalTick);
+    let (fitted, _) = crate::cleaners_draw::fit_pieces(&mut |s| s.len() as f32, &pg.bar_pieces(), 0.0);
+    assert!(joined(&fitted).starts_with("Takes time to get back: "));
+    pg.goal_amber = None;
+    let (fitted, _) = crate::cleaners_draw::fit_pieces(&mut |s| s.len() as f32, &pg.bar_pieces(), 0.0);
+    assert_eq!(joined(&fitted), "Takes time to get back");
 }
 
 #[test]
