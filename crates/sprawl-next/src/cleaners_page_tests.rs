@@ -516,6 +516,10 @@ fn everything_drawn_is_inside_the_pane_and_the_three_columns_split_it() {
             let (_, end) = drawn(&mut pg, w, h, dark);
             let (files, explorer) = (hit_rect(&end, &Hit::Files).unwrap(), hit_rect(&end, &Hit::Explorer).unwrap());
             assert!(files.right() <= explorer.x || files.bottom() <= explorer.y, "{files:?} {explorer:?}");
+            // whole, inside the pane's margin: not cut at its edge
+            for b in [files, explorer] {
+                assert!(b.right() <= end.side.right() - 13.0 && b.w > 100.0, "{b:?} in {:?} ({w}x{h})", end.side);
+            }
             // the rail, the list and the details side by side, the list the widest at 1360
             assert!(geo.list.x >= pane.x + 200.0 && geo.side.x > geo.list.right() - 1.0, "{geo:?}");
             if w > 1000.0 {
@@ -574,6 +578,7 @@ fn a_read_installed_between_press_and_release_cant_redirect_the_click() {
     f[0].bytes = 5 << 30;
     pg.take(own_of(report_of(OWN_GEN + 2, f, Vec::new())));
     assert_eq!(pg.rows[0].id, "app.firefox");
+    assert!(pg.held().is_none() && pg.geo.hits.is_empty(), "the press let go, the old places forgotten");
     release(&mut pg, r);
     pg.poll();
     assert_eq!(pg.ticked_keys(), BTreeSet::new(), "nothing ticked");
