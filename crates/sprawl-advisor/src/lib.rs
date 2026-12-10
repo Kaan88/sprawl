@@ -382,8 +382,8 @@ pub fn advise_report_until(tree: &Tree, packs: &[RulePack], facts: &facts::Facts
 
 /// The Cleaners findings of an isolated fixture. Its scan, rule packs and profile locations
 /// are supplied by the caller. The wider Advisor inventory needs machine sources.
-pub fn advise_cleaners_fixture(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, home: &Path, places: &privacy::Places, privacy_cleaners: bool) -> Advice {
-    let never = safety::Never::fixture(home, places);
+pub fn advise_cleaners_fixture(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, drive: &Path, home: &Path, places: &privacy::Places, privacy_cleaners: bool) -> Advice {
+    let never = safety::Never::fixture(drive, home, places);
     let mut found = rules::run_fixture(tree, packs);
     let mut seen: std::collections::HashSet<_> = found.iter().map(|f| f.path.to_string_lossy().to_lowercase()).collect();
     for f in chromium::find_in(tree, facts, &seen, cleaners::part_min(), &never) {

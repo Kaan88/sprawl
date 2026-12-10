@@ -274,17 +274,22 @@ fn fixture_ticks_ignore_both_ambient_profile_values() {
         let mut firefox = findings().remove(0);
         let account = PathBuf::from(r"X:\Users\FixtureAccount");
         firefox.path = account.join(FF_CACHE);
+        firefox.remedy = Remedy::Command;
+        firefox.set_action(Action::Tool { command: "sprawl-fixture-owner.exe /cache".into() }, false);
         let key = key(&firefox.path);
         let report = report_of(OWN_GEN + 1, vec![firefox], Vec::new());
         let mut pg = CleanersPage::new();
         let mut own = own_of(report);
-        let fixture = FixtureAnalysis { home: account, places: places(), packs: Vec::new(), owner_tools: false };
+        let fixture = FixtureAnalysis { drive: PathBuf::from(r"X:\"), home: account, places: places(), packs: Vec::new(), owner_tools: true };
         own.eligibility = TickEligibility::for_report(&own.report, Some(&fixture));
         pg.take(own);
         assert_eq!(pg.safe().0, HashSet::from([key.clone()]));
         pg.act(&Hit::AppTick("app.firefox".into()));
         assert_eq!(pg.ticked_keys(), BTreeSet::from([key]));
         assert_eq!(pg.ticked_sum().0, 1);
+        assert_eq!(pg.memory.cleaner_ticks, ["web.firefox-cache"]);
+        let fingerprint = sprawl_advisor::cleaners::selection_fingerprint(&pg.report().unwrap().catalogue, "web.firefox-cache").unwrap();
+        assert_eq!(pg.memory.cleaner_tick_definitions.get("web.firefox-cache"), Some(&fingerprint));
         return;
     }
     for profile in [r"X:\Users\FixtureAccount", r"X:\Users\UnrelatedAccount"] {
@@ -1238,7 +1243,7 @@ fn full_paint_uses_the_fixture_owner_tool_eligibility() {
     let chosen = key(&f.path);
     let report = report_of(OWN_GEN + 1, vec![f], Vec::new());
     let mut own = own_of(report);
-    let mut fixture = FixtureAnalysis { home: home(), places: places(), packs: Vec::new(), owner_tools: true };
+    let mut fixture = FixtureAnalysis { drive: PathBuf::from(r"X:\"), home: home(), places: places(), packs: Vec::new(), owner_tools: true };
     let mut pg = CleanersPage::new();
     own.eligibility = TickEligibility::for_report(&own.report, Some(&fixture));
     pg.take(own);

@@ -791,7 +791,7 @@ impl CleanersPage {
         if !self.memory_loaded {
             return;
         }
-        if let Some((now, definitions)) = rows::ticks_to_remember(r, &self.rows, self.cleanup.ticked(), &self.memory) {
+        if let Some((now, definitions)) = rows::ticks_to_remember_in(r, &self.rows, self.cleanup.ticked(), &self.memory, |i| self.tickable(i)) {
             self.memory.cleaner_ticks = now;
             self.memory.cleaner_tick_definitions = definitions;
             self.save_memory();
@@ -1280,9 +1280,9 @@ impl CleanersPage {
             return false;
         }
         let Some(r) = self.report() else { return false };
-        let out = self.roots.as_ref().map(|r| r.1.clone()).unwrap_or_default();
+        let out = self.roots.as_ref().map(|r| r.1.as_slice()).unwrap_or_default();
         let Some(d) = c.def.map(|k| &r.catalogue[k]) else { return false };
-        d.parts.iter().find(|x| x.rule == p.key).is_some_and(|x| !x.paths.is_empty() && x.paths.iter().all(|path| sprawl_advisor::cleaners::left_out(path, &out)))
+        d.parts.iter().find(|x| x.rule == p.key).is_some_and(|x| !x.paths.is_empty() && x.paths.iter().all(|path| sprawl_advisor::cleaners::left_out(path, out)))
     }
 
     /// Whether the user turned community cleaner `c` on (for its definition as it is now).
@@ -1976,22 +1976,8 @@ impl Fixture {
     }
 
     fn expand(&self, pattern: &str) -> String {
-        let joined = |part| self.dir.path.join(part);
         let expanded = sprawl_advisor::rules::expand_with(pattern, |key| {
-            let p = match key.to_ascii_lowercase().as_str() {
-                "systemdrive" => self.dir.path.clone(),
-                "systemroot" | "windir" => joined("Windows"),
-                "userprofile" => self.home.clone(),
-                "localappdata" => self.places.local.clone(),
-                "appdata" => self.places.roaming.clone(),
-                "temp" | "tmp" => self.places.local.join("Temp"),
-                "programdata" => joined("ProgramData"),
-                "programfiles" | "programw6432" => joined("Program Files"),
-                "programfiles(x86)" => joined("Program Files (x86)"),
-                "public" => joined(r"Users\Public"),
-                _ => return None,
-            };
-            Some(p.to_string_lossy().into_owned())
+            sprawl_advisor::rules::fixture_location(&self.dir.path, &self.home, &self.places, key)
         });
         match expanded.strip_prefix("?:") {
             Some(tail) => format!("{}{tail}", self.dir.path.display()),
@@ -2011,7 +1997,7 @@ impl Fixture {
                 *p = self.expand(p);
             }
         }
-        FixtureAnalysis { home: self.home.clone(), places: self.places.clone(), packs: vec![pack], owner_tools: false }
+        FixtureAnalysis { drive: self.dir.path.clone(), home: self.home.clone(), places: self.places.clone(), packs: vec![pack], owner_tools: false }
     }
 
     fn roots(&self, privacy: bool) -> Vec<PathBuf> {

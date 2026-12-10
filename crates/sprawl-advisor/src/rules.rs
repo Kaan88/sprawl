@@ -33,7 +33,7 @@
 //! Paths take `%VAR%` environment variables, `*` and `?` inside one segment, and `**` for any
 //! number of segments. Matching ignores case. `{path}` in a command becomes the matched path.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sprawl_core::{Tree, MULTIPLE, ROOT};
 use serde::Deserialize;
@@ -303,6 +303,24 @@ pub fn expand_with(s: &str, mut value: impl FnMut(&str) -> Option<String>) -> St
     }
     out.push_str(rest);
     out
+}
+
+/// An environment name resolved only against a Cleaners fixture.
+pub fn fixture_location(drive: &Path, home: &Path, places: &crate::privacy::Places, name: &str) -> Option<String> {
+    let path = match name.to_ascii_lowercase().as_str() {
+        "systemdrive" => drive.to_path_buf(),
+        "systemroot" | "windir" => drive.join("Windows"),
+        "userprofile" => home.to_path_buf(),
+        "localappdata" => places.local.clone(),
+        "appdata" => places.roaming.clone(),
+        "temp" | "tmp" => places.local.join("Temp"),
+        "programdata" => drive.join("ProgramData"),
+        "programfiles" | "programw6432" => drive.join("Program Files"),
+        "programfiles(x86)" => drive.join("Program Files (x86)"),
+        "public" => drive.join(r"Users\Public"),
+        _ => return None,
+    };
+    Some(path.to_string_lossy().into_owned())
 }
 
 /// `*` and `?` within one segment.

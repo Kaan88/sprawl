@@ -445,6 +445,7 @@ fn drive_forms(path: &str) -> Option<Vec<String>> {
 }
 
 struct FixturePlaces {
+    drive: std::path::PathBuf,
     home: std::path::PathBuf,
     app_data: crate::privacy::Places,
 }
@@ -453,16 +454,9 @@ impl FixturePlaces {
     fn patterns(&self, source: &str) -> impl Iterator<Item = (String, Pattern)> {
         let mut resolved = true;
         let expanded = crate::rules::expand_with(source, |name| {
-            let path = match name {
-                "USERPROFILE" => &self.home,
-                "LOCALAPPDATA" => &self.app_data.local,
-                "APPDATA" => &self.app_data.roaming,
-                _ => {
-                    resolved = false;
-                    return None;
-                }
-            };
-            Some(path.to_string_lossy().into_owned())
+            let value = crate::rules::fixture_location(&self.drive, &self.home, &self.app_data, name);
+            resolved &= value.is_some();
+            value
         });
         let relocated = [
             (r"?:\Users\*\AppData\Local", &self.app_data.local),
@@ -472,7 +466,10 @@ impl FixturePlaces {
             let tail = source.strip_prefix(prefix)?;
             (tail.is_empty() || tail.starts_with('\\')).then(|| format!("{}{tail}", path.display()))
         });
-        [resolved.then_some(expanded), relocated].into_iter().flatten()
+        // Keep the any-depth name patterns as written so their tail checks also work.
+        let on_drive = source.strip_prefix("?:").filter(|_| !found_by_name(source))
+            .map(|tail| format!("{}{tail}", self.drive.display()));
+        [resolved.then_some(expanded), relocated, on_drive].into_iter().flatten()
             .map(|path| { let pattern = Pattern::expanded(&path); (path, pattern) })
     }
 }
@@ -482,8 +479,8 @@ impl Never {
         Self::from_locations(std::env::var("USERPROFILE").ok().as_deref(), personal_places())
     }
 
-    pub(crate) fn fixture(home: &std::path::Path, places: &crate::privacy::Places) -> Never {
-        let fixture = FixturePlaces { home: home.to_path_buf(), app_data: places.clone() };
+    pub(crate) fn fixture(drive: &std::path::Path, home: &std::path::Path, places: &crate::privacy::Places) -> Never {
+        let fixture = FixturePlaces { drive: drive.to_path_buf(), home: home.to_path_buf(), app_data: places.clone() };
         let patterns = NEVER.iter().flat_map(|p| fixture.patterns(p)).collect();
         // Only the fixture profile's personal folders affect risk. The whole fixture
         // may itself be stored inside a Documents folder.

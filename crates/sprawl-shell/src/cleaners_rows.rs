@@ -271,15 +271,19 @@ pub fn remembered_keys_in(r: &Report, rows: &[ClRow], memory: &Memory, auto_take
 /// ticked whole now, with the parts remembered before that aren't in it, and the definition
 /// each was ticked for. None: nothing changed from what `memory` holds.
 pub fn ticks_to_remember(r: &Report, rows: &[ClRow], ticked: &HashSet<String>, memory: &Memory) -> Option<(Vec<String>, BTreeMap<String, String>)> {
+    ticks_to_remember_in(r, rows, ticked, memory, |i| untickable(&r.findings[i], r.counted[i]).is_none())
+}
+
+pub fn ticks_to_remember_in(r: &Report, rows: &[ClRow], ticked: &HashSet<String>, memory: &Memory, tickable: impl Fn(usize) -> bool) -> Option<(Vec<String>, BTreeMap<String, String>)> {
     // the parts of this report as ticked now; remembered parts not here stay remembered
-    let here: HashSet<&str> = rows.iter().flat_map(|c| c.parts.iter()).filter(|p| p.tickable(r).next().is_some()).map(|p| p.key.as_str()).collect();
+    let here: HashSet<&str> = rows.iter().flat_map(|c| c.parts.iter()).filter(|p| p.findings.iter().copied().any(&tickable)).map(|p| p.key.as_str()).collect();
     let mut now: Vec<String> = memory.cleaner_ticks.iter().filter(|k| !here.contains(k.as_str())).cloned().collect();
     now.extend(
         rows.iter()
             .flat_map(|c| c.parts.iter())
             .filter(|p| {
-                let t: Vec<usize> = p.tickable(r).collect();
-                !t.is_empty() && t.iter().all(|&i| ticked.contains(&key(&r.findings[i].path)))
+                let mut eligible = p.findings.iter().copied().filter(|&i| tickable(i)).peekable();
+                eligible.peek().is_some() && eligible.all(|i| ticked.contains(&key(&r.findings[i].path)))
             })
             .map(|p| p.key.clone()),
     );
