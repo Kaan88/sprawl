@@ -13,18 +13,11 @@ use mdshared_ui::host::{Button, Cx, Event};
 use mdshared_ui::submenu;
 use sprawl_map::scene::Mode;
 
-use crate::map::{BarItem, HistPart, MapCmd, MapHover, Show};
+use crate::map::{BarItem, HistPart, MapCmd, MapHover, MapLayer, Show};
 use crate::menus::Cmd;
 use crate::page::{self, View};
 use crate::rowmenu::{Surface, Target};
 use crate::{Msg, Next};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MapLayer {
-    Absent,
-    Down,
-    Ready(u64),
-}
 
 pub(crate) trait MapFrameHost {
     fn now(&self) -> Instant;
@@ -654,7 +647,9 @@ mod tests {
     const VIEW: View = View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
 
     fn map_window(mode: Mode) -> (Next, Rect) {
-        let mut page = Page::new(true, false, &Default::default(), false);
+        let mut settings = sprawl_shell::settings::Settings::default();
+        settings.remember("animate", "1");
+        let mut page = Page::new(true, false, &settings, false);
         let tree = Arc::new(tree_of(&[("folder", 0, 0, true), ("one.bin", 1, 500, false), ("two.txt", 0, 100, false)]));
         page.tab = FILES_TAB;
         page.tree = Some(tree.clone());
@@ -709,6 +704,9 @@ mod tests {
         fn draw_map(&mut self, m: &mut crate::map::MapView, slot: Rect, _: (u32, u32), busy: bool, read_back: bool) {
             self.read_back = read_back;
             self.busy = busy;
+            if !m.gpu_retry.ready() {
+                return;
+            }
             m.drawn_once = true;
             m.frame_slot = Some(slot);
             m.presented = Some(slot);
@@ -764,10 +762,44 @@ mod tests {
             n.page.map.layer_create_retry.fail(now, Duration::from_secs(1));
         }
         assert!(n.page.map.layer_create_retry.exhausted());
-        n.event(Event::LayersRebuilt, |n, _, redraw, create| {
+        n.event(Event::LayersRebuilt, MapLayer::Absent, |n, _, redraw, create| {
             assert!(redraw && create);
             assert!(n.page.map.layer_create_retry.ready());
         });
+    }
+
+    #[test]
+    fn a_confirmed_rebuild_rearms_rendering_without_forgiving_composition_failures() {
+        let (mut n, slot) = map_window(Mode::Map);
+        let mut host = Headless::new();
+        let dispatch = |_: &mut Next, _: Event, redraw: bool, create: bool| assert!(redraw && !create);
+        for _ in 0..3 {
+            n.page.map.gpu_retry.fail(host.now, Duration::from_secs(1));
+        }
+        assert!(n.page.map.gpu_retry.exhausted());
+
+        host.layer = MapLayer::Down;
+        n.event(Event::LayersRebuilt, host.layer, dispatch);
+        assert!(n.page.map.gpu_retry.exhausted(), "an unusable target cannot rearm rendering");
+        host.layer = MapLayer::Ready(1);
+        host.frame(&mut n);
+        assert!(!n.page.map.drawn_once, "the exhausted renderer cannot draw before the rebuild event");
+
+        for generation in 1..=3 {
+            host.layer = MapLayer::Ready(generation);
+            n.event(Event::LayersRebuilt, host.layer, dispatch);
+            let (frame, _) = host.frame(&mut n);
+            assert!(n.page.map.drawn_once, "a confirmed recovery must draw at the same size");
+            assert_eq!(frame, Some((slot, true)));
+            host.place(&mut n, frame);
+            assert!(n.map_presented(host.now, MapLayer::Ready(generation + 1), true));
+            host.now += Duration::from_secs(1);
+        }
+        host.layer = MapLayer::Ready(4);
+        n.event(Event::LayersRebuilt, host.layer, dispatch);
+        assert!(n.page.map.layer_retry.exhausted());
+        assert_eq!(host.frame(&mut n).0, Some((slot, false)));
+        assert!(host.read_back);
     }
 
     #[test]
@@ -916,7 +948,7 @@ mod tests {
 
     fn event(n: &mut Next, event: Event) -> (bool, Redraw) {
         let mut result = (false, Redraw::Nothing);
-        n.event(event, |n, event, _, _| result = n.map_event(&VIEW, Instant::now(), &event));
+        n.event(event, MapLayer::Absent, |n, event, _, _| result = n.map_event(&VIEW, Instant::now(), &event));
         result
     }
 

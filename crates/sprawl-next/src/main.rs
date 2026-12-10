@@ -1848,11 +1848,11 @@ impl Next {
         finish(self, settings, bench_folder);
     }
 
-    fn event(&mut self, event: Event, dispatch: impl FnOnce(&mut Self, Event, bool, bool)) {
+    fn event(&mut self, event: Event, map_layer: map::MapLayer, dispatch: impl FnOnce(&mut Self, Event, bool, bool)) {
         self.record_pointer(&event);
         let rebuilt = event == Event::LayersRebuilt;
         let resized = matches!(event, Event::Resize { .. } | Event::Scale(_));
-        let mut create = rebuilt && self.page.map.layers_rebuilt();
+        let mut create = rebuilt && self.page.map.layers_rebuilt(map_layer);
         if resized {
             self.page.map.rearm_retries();
             create |= self.map_layer_tried && self.page.map.layer.is_none();
@@ -2251,7 +2251,12 @@ impl App for Next {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        Next::event(self, event, |app, event, rebuilt, create| {
+        let map_layer = if event == Event::LayersRebuilt {
+            map_host::MapFrameHost::map_layer(cx, &self.page.map)
+        } else {
+            map::MapLayer::Absent
+        };
+        Next::event(self, event, map_layer, |app, event, rebuilt, create| {
             if rebuilt {
                 cx.request_redraw_all();
             }

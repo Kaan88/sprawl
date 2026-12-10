@@ -147,6 +147,13 @@ impl Retry {
     pub fn reset(&mut self) { *self = Self::default(); }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MapLayer {
+    Absent,
+    Down,
+    Ready(u64),
+}
+
 pub struct MapView {
     pub scene: Scene,
     pub galaxy: Galaxy,
@@ -816,15 +823,21 @@ impl MapView {
 
     /// The layers were made again (a lost device of the host's): the swap chain goes on the new
     /// target at the next frame.
-    pub fn layers_rebuilt(&mut self) -> bool {
+    pub(crate) fn layers_rebuilt(&mut self, target: MapLayer) -> bool {
         self.attached = None;
-        if self.layer.is_none() {
-            self.layer_create_retry.reset();
-            return true;
+        match target {
+            MapLayer::Absent => {
+                self.layer_create_retry.reset();
+                true
+            }
+            // A usable target lets the renderer try again. Automatic rebuilds can follow
+            // failed composition, so only a composed frame clears that separate budget.
+            MapLayer::Ready(_) => {
+                self.gpu_retry.reset();
+                false
+            }
+            MapLayer::Down => false,
         }
-        // An automatic rebuild is also reported after a failed composition. It must not
-        // erase the failure budget for the existing layer.
-        false
     }
 
     pub fn rearm_retries(&mut self) {
