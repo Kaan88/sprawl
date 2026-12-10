@@ -217,14 +217,13 @@ pub fn is_admin(key: &str) -> bool {
 ///   the Advisor's memory, Explorer's menu, the administrator store;
 /// - Always run as administrator, which has the next start ask to elevate: left to Sprawl;
 /// - what the preview would save and not act on, where it has the thing they change: the
-///   results table's columns (it keeps its own), recent searches (it keeps none, so turning
-///   them off would clear nothing), the other drives Search may read (its Search reads none of
+///   results table's columns (it keeps its own), the other drives Search may read (its Search reads none of
 ///   them, and a write of the drive keys would also reset another window's Off list and the
 ///   legacy switch), where it opens, what a scan ends on, and the map (it has none).
 pub fn not_wired(key: &str) -> bool {
     is_admin(key)
         || matches!(key, "aiWebLookup" | "communityFetch" | "oExplorer" | "ai" | "mcp" | "oAlwaysAdmin")
-        || matches!(key, "searchColumns" | "searchHistory" | "searchDrivesOn" | "startTab" | "afterScan" | "oTreemap")
+        || matches!(key, "searchColumns" | "searchDrivesOn" | "startTab" | "afterScan" | "oTreemap")
 }
 
 /// Why a setting is fixed, in the words its row gives.
@@ -233,7 +232,6 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         k if is_admin(k) => "Set in Sprawl running as administrator",
         "oAlwaysAdmin" | "oExplorer" | "communityFetch" | "aiWebLookup" => "Not available here: change it in Sprawl",
         "searchColumns" => "Not available here: this preview's results keep their own columns",
-        "searchHistory" => "Not available here: this preview keeps no recent searches",
         "searchDrivesOn" => "Not available here: this preview's Search reads no other drive",
         "startTab" | "afterScan" | "oTreemap" => "Not available here: this preview does not act on it",
         _ => "Not available here",
@@ -677,7 +675,7 @@ pub(crate) mod tests {
         // a light or dark the window does not know is Like Windows, as the window reads it
         assert_eq!(d.get("theme"), "0");
         assert_eq!(saved_mode(&d.settings), 0);
-        for k in ["oAlwaysAdmin", "adminClaudeCode", "oExplorer", "searchColumns", "searchHistory", "startTab", "afterScan", "oTreemap"] {
+        for k in ["oAlwaysAdmin", "adminClaudeCode", "oExplorer", "searchColumns", "startTab", "afterScan", "oTreemap"] {
             assert!(not_wired(k), "{k}");
         }
     }
