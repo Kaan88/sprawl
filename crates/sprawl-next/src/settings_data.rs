@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use sprawl_advisor::config::{AiConfig, Provider};
 use sprawl_shell::prefs::{self, Kind, Pref, Sec, PREFS};
@@ -104,7 +105,14 @@ pub struct Invalid {
 /// settings are written in their turn with the window's other writes, and the settings as
 /// written come back (a list another window changed meanwhile holds both windows' items), or
 /// why they were not.
-pub type Writer = Box<dyn FnMut(Settings) -> Result<Settings, String>>;
+pub type Writer = Box<dyn FnMut(Settings, SaveAttempt) -> Result<Settings, String>>;
+
+/// Identifies the submitting draft and the values it asked this Save to write.
+pub struct SaveAttempt {
+    draft: Arc<()>,
+    sequence: u64,
+    values: Vec<(&'static str, String)>,
+}
 
 /// The draft, and what it was when the page opened.
 pub struct Draft {
@@ -117,6 +125,9 @@ pub struct Draft {
     pub writer: Option<Writer>,
     values: HashMap<&'static str, String>,
     orig: HashMap<&'static str, String>,
+    identity: Arc<()>,
+    sequence: u64,
+    saved_at: HashMap<&'static str, u64>,
 }
 
 /// The light or dark choice kept under `theme`.
@@ -242,7 +253,7 @@ impl Draft {
     /// [`snapshot`] of the store, which has nothing staged.
     pub fn new(settings: Settings, env: Env, store: Store) -> Draft {
         let values = Self::read(&settings, &env);
-        Draft { settings, env, store, writer: None, orig: values.clone(), values }
+        Draft { settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::new(()), sequence: 0, saved_at: HashMap::new() }
     }
 
     fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
@@ -323,11 +334,17 @@ impl Draft {
                 _ => {}
             });
         }
+        self.sequence += 1;
+        let attempt = SaveAttempt {
+            draft: self.identity.clone(),
+            sequence: self.sequence,
+            values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).collect(),
+        };
         let written = match (&self.store, self.writer.as_mut()) {
             (Store::Never, _) => return Err("This run does not save settings.".into()),
             // in its turn with the window's other writes (unstamped there, as every save of this
             // front end: the WinUI one's legacy migration still runs)
-            (_, Some(write)) => write(staged)?,
+            (_, Some(write)) => write(staged, attempt)?,
             (Store::Real, None) => return Err("Couldn't save the settings: this window has no settings writer.".into()),
             (Store::File(path), None) => {
                 staged.save_to(path).map_err(|e| format!("Couldn't save the settings: {e}"))?;
@@ -337,7 +354,47 @@ impl Draft {
         self.settings = written;
         self.values = Self::read(&self.settings, &self.env);
         self.orig = self.values.clone();
+        self.saved_at.extend(changed.iter().map(|p| (p.key, self.sequence)));
         Ok(changed.into_iter().map(|p| p.key).collect())
+    }
+
+    /// Apply a late completion to its own draft. Keep edits made after submission and
+    /// skip keys already confirmed by a newer Save. Returns whether this is the latest attempt.
+    pub fn late_saved(&mut self, attempt: SaveAttempt, written: &Settings) -> Option<bool> {
+        if !Arc::ptr_eq(&self.identity, &attempt.draft) {
+            return None;
+        }
+        let mut saved = Self::read(written, &self.env);
+        let mut applied = false;
+        for (key, submitted) in attempt.values {
+            if self.saved_at.get(key).is_some_and(|&at| at >= attempt.sequence) {
+                continue;
+            }
+            for &stored in stored_keys(key) {
+                match written.get(stored) {
+                    Some(value) => self.settings.remember(stored, value),
+                    None => self.settings.forget(stored),
+                }
+            }
+            let edited = self.get(key) != submitted;
+            match saved.remove(key) {
+                Some(value) => {
+                    if !edited {
+                        self.values.insert(key, value.clone());
+                    }
+                    self.orig.insert(key, value);
+                }
+                None => {
+                    if !edited {
+                        self.values.remove(key);
+                    }
+                    self.orig.remove(key);
+                }
+            }
+            self.saved_at.insert(key, attempt.sequence);
+            applied = true;
+        }
+        applied.then_some(attempt.sequence == self.sequence)
     }
 
     /// Reset: the defaults of `keys` (those on screen) staged in the draft, as the WinUI front end's

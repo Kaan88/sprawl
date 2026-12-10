@@ -942,13 +942,16 @@ impl Page {
     }
 
     /// What the no-match panel says: the shared wording, over the places searched.
-    pub fn none_text(&self) -> String {
+    pub fn none_text(&self) -> Option<String> {
+        if self.hits.places.is_empty() {
+            return None;
+        }
         let q = self.field.text().trim();
         let has_scan = self.hits.places.iter().any(|p| p.scan);
         let drives: Vec<String> = self.hits.places.iter().filter(|p| !p.scan).map(|p| p.root.display().to_string()).collect();
         let filter = self.filtered.as_ref().map(|(f, _)| f.as_str());
         let can_add = self.offered_drives().iter().any(|d| !self.more.drives_on().contains(d));
-        search_reads::none_message_with(q, has_scan, &drives, &self.ui.reads, filter, can_add)
+        Some(search_reads::none_message_with(q, has_scan, &drives, &self.ui.reads, filter, can_add))
     }
 
     /// The panel over the results while nothing matches (the WinUI front end's SearchNone), and
@@ -959,7 +962,7 @@ impl Page {
         if self.searching || unclear || self.hits.error.is_some() || self.places.is_empty() || !self.reading.is_empty() || self.more.is_reading() {
             return;
         }
-        let text = self.none_text();
+        let Some(text) = self.none_text() else { return };
         let mut y = l.rows.y + 23.0;
         for (i, line) in text.lines().enumerate() {
             let ink = if i == 0 { pal.text } else { pal.muted };

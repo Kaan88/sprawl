@@ -191,6 +191,8 @@ pub(crate) enum Msg {
     Place(String, Result<Place, String>),
     /// A search's answer.
     Hits(Hits),
+    /// The worker exited, possibly with a search still awaiting its answer.
+    SearchWorkerExited(u64),
     /// The view on screen read as a place for Search (its names, sizes and times): the reading
     /// numbered `.0`.
     ScanPlace(u64, Place),
@@ -202,7 +204,9 @@ pub(crate) enum Msg {
     /// Save, a Save at the close prompt), whenever that was: what the file now says, or why the
     /// menu's write failed.
     HistoryLanded(Result<HistoryWrite, String>),
+    HistoryRecovered(Result<(), String>),
     SettingsSaveFailed(String),
+    SettingsSavedLate(settings_data::SaveAttempt, Settings),
     SearchScopeLanded(Result<(String, String), String>),
     SavedScanList(u64, Vec<sprawl_advisor::history::Entry>),
     /// Scan number `gen` reports on this progress from now on: one made with the folders it
@@ -245,11 +249,22 @@ fn search_drive_lists(settings: &Settings) -> (std::collections::BTreeSet<String
 
 /// The search worker: it takes each newest job ([`next_job`]) and gives `answer` the answers of
 /// those not cancelled on the way, until the window is gone.
-fn search_worker(rx: std::sync::mpsc::Receiver<SearchJob>, answer: impl Fn(Hits)) {
+fn search_worker(rx: std::sync::mpsc::Receiver<SearchJob>, run: impl Fn(&SearchJob) -> Option<Hits>, answer: impl Fn(Hits)) {
     while let Ok(next) = next_job(&rx) {
-        if let Some(hits) = next.as_ref().and_then(run_job) {
+        if let Some(hits) = next.as_ref().and_then(&run) {
             answer(hits);
         }
+    }
+}
+
+struct SearchWorkerExit {
+    worker: u64,
+    post: Poster,
+}
+
+impl Drop for SearchWorkerExit {
+    fn drop(&mut self) {
+        self.post.send(Msg::SearchWorkerExited(self.worker));
     }
 }
 
@@ -387,6 +402,8 @@ struct Next {
     /// Where searches are sent: the search worker's queue (made when first needed; a test puts
     /// its own here and runs the jobs itself).
     search_tx: Option<std::sync::mpsc::Sender<SearchJob>>,
+    search_worker_id: u64,
+    search_sent: Option<u64>,
     pending: Option<Source>,
     /// The newest scan request ([`ask_scan`](Self::ask_scan)): an answer worked out on a worker
     /// for an older one (a folder looked up, a dialog) starts nothing.
@@ -425,7 +442,7 @@ struct HistoryWrite {
 
 impl HistoryWrite {
     fn landed(keep: bool, path: Option<&Path>) -> Self {
-        let cleared = path.filter(|_| !keep).map(|p| search_query::history_update_at(p, |h| h.recent.clear()));
+        let cleared = path.filter(|_| !keep).map(search_ui::clear_history_if_off);
         Self { keep, cleared }
     }
 
@@ -537,6 +554,19 @@ impl SettingsWriter {
         }
     }
 
+    fn recover_history(&self, path: PathBuf, post: Poster) {
+        let reply = post.clone();
+        let job = move || {
+            let result = search_ui::clear_history_if_off(&path).map(|_| ());
+            let error = result.as_ref().err().cloned();
+            reply.send(Msg::HistoryRecovered(result));
+            error
+        };
+        if self.tx.send(SettingsJob::Write(Box::new(job))).is_err() {
+            post.send(Msg::HistoryRecovered(Err("Sprawl's settings writer stopped before clearing recent searches.".into())));
+        }
+    }
+
     /// Waits until everything asked for before is written, at most `most`. Err says what was
     /// not: a save that failed since the last flush, a writer that did not answer in time.
     fn flush(&self, most: Duration) -> Result<(), String> {
@@ -552,9 +582,10 @@ impl SettingsWriter {
 
     /// Writes the staged keys and handles any history clear before returning the Save result.
     /// A failed Save whose caller stopped waiting is posted and kept for the close note.
-    fn write_now(&self, mut staged: Settings, save: impl FnOnce(&mut Settings) -> std::io::Result<()> + Send + 'static, most: Duration, post: Option<Poster>, history_path: Option<PathBuf>) -> Result<Settings, String> {
+    fn write_now(&self, draft: (Settings, settings_data::SaveAttempt), save: impl FnOnce(&mut Settings) -> std::io::Result<()> + Send + 'static, most: Duration, post: Option<Poster>, history_path: Option<PathBuf>) -> Result<Settings, String> {
         let (answer, done) = std::sync::mpsc::sync_channel(0);
         let job = move || {
+            let (mut staged, attempt) = draft;
             let history_changed = staged.has_pending_key("searchHistory");
             let written = save(&mut staged).map(|()| staged).map_err(|e| format!("Couldn't save the settings: {e}"));
             let mut failed = None;
@@ -566,11 +597,20 @@ impl SettingsWriter {
                     post.send(Msg::HistoryLanded(Ok(landed)));
                 }
             }
-            if let Err(std::sync::mpsc::SendError(Err(why))) = answer.send(written) {
-                if let Some(post) = &post {
-                    post.send(Msg::SettingsSaveFailed(why.clone()));
+            if let Err(std::sync::mpsc::SendError(late)) = answer.send(written) {
+                match late {
+                    Ok(written) => {
+                        if let Some(post) = &post {
+                            post.send(Msg::SettingsSavedLate(attempt, written));
+                        }
+                    }
+                    Err(why) => {
+                        if let Some(post) = &post {
+                            post.send(Msg::SettingsSaveFailed(why.clone()));
+                        }
+                        failed = Some(why);
+                    }
                 }
-                failed = Some(why);
             }
             failed
         };
@@ -578,7 +618,7 @@ impl SettingsWriter {
         self.tx.send(SettingsJob::Write(Box::new(job))).map_err(|_| stopped())?;
         match done.recv_timeout(most) {
             Ok(answer) => answer,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!("Saving the settings took longer than {} seconds, so they may not have been saved: press Save again.", most.as_secs())),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!("{SAVE_WAIT_TIMEOUT} {} seconds, so they may not have been saved: press Save again.", most.as_secs())),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
         }
     }
@@ -609,6 +649,7 @@ fn save_settings_with(batch: &[(&'static str, String)], mut s: Settings, save: i
 
 /// How long a Save waits for the writer before reporting that it is still in flight.
 const SETTINGS_FLUSH: Duration = Duration::from_secs(5);
+const SAVE_WAIT_TIMEOUT: &str = "Saving the settings took longer than";
 /// Closing also waits for the history lock after the settings lock (each can take 3 s).
 const SETTINGS_CLOSE_WAIT: Duration = Duration::from_secs(8);
 const SEARCH_TIMER: &str = "search";
@@ -769,6 +810,8 @@ impl Next {
             },
             place_latest: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             search_tx: None,
+            search_worker_id: 0,
+            search_sent: None,
             pending: None,
             scan_ask: 0,
             filtering: None,
@@ -865,19 +908,19 @@ impl Next {
             return;
         }
         let job = SearchJob { places: self.page.places.clone(), text, dates, sort: self.page.sort(), gen: self.gen, place_gen, cancel: self.cancel.clone() };
-        if let Some(tx) = self.searcher() {
-            if let Err(std::sync::mpsc::SendError(job)) = tx.send(job) {
-                self.search_tx = None;
-                self.page.set_hits(Hits {
-                    gen: job.gen,
-                    place_gen: job.place_gen,
-                    query: job.text,
-                    dates: job.dates,
-                    error: Some("Search stopped. Change the query to try again.".into()),
-                    ..Hits::default()
-                }, self.gen);
-            } else {
-                self.page.date_reading = !dates.is_empty();
+        if self.search_tx.is_none() {
+            self.start_search_worker(run_job);
+        }
+        if let Some(tx) = &self.search_tx {
+            match tx.send(job) {
+                Ok(()) => {
+                    self.search_sent = Some(self.gen);
+                    self.page.date_reading = !dates.is_empty();
+                }
+                Err(_) => {
+                    self.search_tx = None;
+                    self.search_stopped();
+                }
             }
         }
     }
@@ -1008,18 +1051,37 @@ impl Next {
 
     /// The one thread that searches, made when first asked: a search sent while it runs one waits,
     /// and of those that wait only the newest is run (a cancelled one is not).
-    fn searcher(&mut self) -> Option<&std::sync::mpsc::Sender<SearchJob>> {
-        if self.search_tx.is_none() {
-            let proxy = self.proxy.clone()?;
-            let (tx, rx) = std::sync::mpsc::channel::<SearchJob>();
-            std::thread::spawn(move || {
-                search_worker(rx, |hits| {
-                    proxy.send(Msg::Hits(hits));
-                });
-            });
-            self.search_tx = Some(tx);
+    fn start_search_worker(&mut self, run: impl Fn(&SearchJob) -> Option<Hits> + Send + 'static) {
+        let Some(post) = self.post.clone() else { return };
+        self.search_worker_id += 1;
+        let worker = self.search_worker_id;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _exit = SearchWorkerExit { worker, post: post.clone() };
+            search_worker(rx, run, |hits| post.send(Msg::Hits(hits)));
+        });
+        self.search_tx = Some(tx);
+    }
+
+    fn search_worker_exited(&mut self, worker: u64) {
+        if worker != self.search_worker_id {
+            return;
         }
-        self.search_tx.as_ref()
+        self.search_tx = None;
+        if self.search_sent.take() == Some(self.gen) && self.page.searching {
+            self.search_stopped();
+        }
+    }
+
+    fn search_stopped(&mut self) {
+        self.page.set_hits(Hits {
+            gen: self.gen,
+            place_gen: self.page.place_gen,
+            query: self.page.ui.reads.plain.clone(),
+            dates: self.page.ui.reads.dates,
+            error: Some("Search stopped. Change the query to try again.".into()),
+            ..Hits::default()
+        }, self.gen);
     }
 
     /// The box's text changed (typed, or written by a chip, an example or a saved search): the
@@ -1184,6 +1246,21 @@ impl Next {
             Err(why) => self.settings_save_failed(why),
         }
         self.page.touch();
+    }
+
+    /// Schedule any unfinished opt-out once the window has presented its first visible frame.
+    fn first_visible_frame(&mut self, visible: bool) -> bool {
+        if !visible || self.drives_asked || self.time {
+            return false;
+        }
+        self.drives_asked = true;
+        if self.saves && !sprawl_shell::search_logic::search_keeps_history(&self.page.settings) {
+            if let (Some(path), Some(post)) = (self.history_store.disk_path(), self.post.clone()) {
+                let path = path.to_path_buf();
+                self.settings_writer().recover_history(path, post);
+            }
+        }
+        true
     }
 
     fn settings_save_failed(&mut self, why: String) {
@@ -1498,7 +1575,7 @@ impl Next {
         let writer = self.settings_writer().clone();
         let post = self.post.clone();
         let path = self.history_store.disk_path().map(Path::to_path_buf);
-        Some(Box::new(move |staged| writer.write_now(staged, save.clone(), most, post.clone(), path.clone())))
+        Some(Box::new(move |staged, attempt| writer.write_now((staged, attempt), save.clone(), most, post.clone(), path.clone())))
     }
 
     /// Closes the window, the place it has now saved first. A scan still reading is stopped.
@@ -1716,8 +1793,16 @@ impl Next {
     fn search_message(&mut self, active: bool, message: Msg) -> Option<Msg> {
         match message {
             Msg::ScanPlace(seq, place) => self.take_scan_place(active, seq, place),
+            Msg::SearchWorkerExited(worker) => self.search_worker_exited(worker),
             Msg::HistoryLanded(landed) => self.history_landed(landed),
+            Msg::HistoryRecovered(Ok(_)) => self.page.ui.history = None,
+            Msg::HistoryRecovered(Err(why)) => self.page.said = Some(why),
             Msg::SettingsSaveFailed(why) => self.settings_save_failed(why),
+            Msg::SettingsSavedLate(attempt, written) => {
+                if let Some(sp) = self.settings_open.as_mut() {
+                    sp.late_saved(attempt, &written);
+                }
+            }
             Msg::SearchScopeLanded(landed) => self.search_scope_landed(landed),
             Msg::SavedScanList(request, entries) => self.take_saved_scan_list(request, entries),
             other => return Some(other),
@@ -3270,7 +3355,7 @@ impl App for Next {
             Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
             Msg::Picked(..) => return,
             Msg::Said(text) => self.page.said = Some(text),
-            Msg::ScanPlace(..) | Msg::HistoryLanded(_) | Msg::SettingsSaveFailed(_) |
+            Msg::ScanPlace(..) | Msg::SearchWorkerExited(_) | Msg::HistoryLanded(_) | Msg::HistoryRecovered(_) | Msg::SettingsSaveFailed(_) | Msg::SettingsSavedLate(..) |
             Msg::SearchScopeLanded(_) | Msg::SavedScanList(..) => unreachable!("handled by search_message"),
             Msg::Space(subject, asked, space) => {
                 if !self.page.header.set_space(&subject, asked, space) {
@@ -3406,10 +3491,9 @@ impl App for Next {
         if !report.ok {
             return;
         }
-        if report.on_screen && !self.drives_asked && !self.time {
+        if self.first_visible_frame(report.on_screen) {
             // The drive picker's list, read once the first frame is up: asking every drive
             // for its label can wake a sleeping disk, and the window need not wait for it.
-            self.drives_asked = true;
             if let Some(proxy) = self.proxy.clone() {
                 std::thread::spawn(move || {
                     let list = drives::drives();
@@ -3806,7 +3890,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         }
         page = app.page;
         app.search_tx.take();
-        std::thread::spawn(move || search_worker(rx, |_| {}));
+        std::thread::spawn(move || search_worker(rx, run_job, |_| {}));
     } else if !a.query.is_empty() {
         picture_search(&mut page);
     }
@@ -5192,7 +5276,7 @@ mod tests {
         n.page.places_changed();
         type_in(&mut n, "nothing-like-this");
         assert!(answer(&mut n, &rx));
-        let none = n.page.none_text();
+        let none = n.page.none_text().expect("a complete search has a no-match headline");
         assert!(none.starts_with("No") || none.contains("nothing-like-this"), "{none}");
         assert!(!none.contains("add a drive"), "{none}");
     }
@@ -5205,7 +5289,9 @@ mod tests {
     /// A window that writes its settings into `file` (made with `keepMe=1`), through a writer
     /// whose first write waits for the gate given, and posts to the channel returned.
     fn writing_window(tag: &str, gate: Option<std::sync::mpsc::Receiver<()>>) -> (Next, sprawl_core::local::OwnedDir, PathBuf, std::sync::mpsc::Receiver<Msg>) {
-        let dir = temp(tag);
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round5/fixtures");
+        std::fs::create_dir_all(&target).unwrap();
+        let dir = sprawl_core::local::OwnedDir::create_in(&target, tag).unwrap();
         let file = dir.path().join("Sprawl").join("settings.ini");
         sprawl_advisor::write_local(&file, b"keepMe=1\r\n", false).unwrap();
         let mut n = next();
@@ -5297,6 +5383,110 @@ mod tests {
         deliver_settings_message(&mut n, &inbox);
         assert_eq!((n.history().recent.len(), n.history().pinned.len()), (0, 1));
         assert_eq!(n.page.settings.get("searchHistory"), Some("0"));
+    }
+
+    #[test]
+    fn a_delayed_opt_out_clear_preserves_a_query_recorded_after_reenable() {
+        let (mut a, _dir, file, a_inbox) = writing_window("delayed-opt-out", None);
+        let (written, off_landed) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let ini = file.clone();
+        a.writer = Some(SettingsWriter::spawn(move |batch| {
+            save_settings_with(batch, Settings::load_from(&ini), |s| s.save_unstamped_to(&ini))?;
+            written.send(()).unwrap();
+            wait.recv().unwrap();
+            Ok(())
+        }, |_| {}));
+        a.set_keep_history(false);
+        off_landed.recv_timeout(Duration::from_secs(5)).expect("A wrote the opt-out");
+        assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(false));
+
+        let mut b = next();
+        b.saves = true;
+        b.writer = Some(writer_over(&file, None));
+        let path = file.with_file_name("searches.txt");
+        b.history_store = search_ui::HistoryStore::Disk(path.clone());
+        let (post, b_inbox) = std::sync::mpsc::channel();
+        b.post = Some(Poster::Test(post));
+        b.set_keep_history(true);
+        deliver_settings_message(&mut b, &b_inbox);
+        type_in(&mut b, "query after re-enable");
+        let l = b.page.lay(WINDOW.w, WINDOW.h);
+        b.search_key(KeyName::Enter, Mods::default(), false, &l);
+        let before = std::fs::read(&path).unwrap();
+
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_eq!(a.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+        assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(true));
+        let history = search_query::history_load_at(&path);
+        assert_eq!(history.recent.first().map(String::as_str), Some("query after re-enable"));
+        assert_eq!(history.pinned, ["pinned one"]);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn first_visible_frame_finishes_an_interrupted_opt_out_on_the_writer() {
+        let (resume, gate) = std::sync::mpsc::channel();
+        let (mut n, _dir, file, inbox) = writing_window("startup-recovery", Some(gate));
+        let path = file.with_file_name("searches.txt");
+        let mut settings = Settings::load_from(&file);
+        settings.set_bool("searchHistory", false);
+        settings.save_unstamped_to(&file).unwrap();
+        n.page.settings = Settings::load_from(&file);
+        n.time = false;
+
+        assert!(!n.first_visible_frame(false));
+        assert_eq!(search_query::history_load_at(&path).recent, ["r1", "r2"]);
+        n.writer.as_ref().unwrap().set("oAuto", "0".into());
+        assert!(n.first_visible_frame(true));
+        assert!(!n.first_visible_frame(true));
+        assert_eq!(search_query::history_load_at(&path).recent, ["r1", "r2"], "the first frame did not wait for the writer");
+        resume.send(()).unwrap();
+        assert_eq!(n.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+        let history = search_query::history_load_at(&path);
+        assert!(history.recent.is_empty(), "startup cleared recents before UI delivery");
+        assert_eq!(history.pinned, ["pinned one"]);
+        deliver_settings_message(&mut n, &inbox);
+        assert!(n.page.said.is_none());
+
+        let blocked = path.with_file_name("blocked-history");
+        std::fs::create_dir(&blocked).unwrap();
+        n.history_store = search_ui::HistoryStore::Disk(blocked);
+        n.drives_asked = false;
+        assert!(n.first_visible_frame(true));
+        deliver_settings_message(&mut n, &inbox);
+        assert!(n.page.said.as_deref().is_some_and(|why| why.contains("recent searches")));
+    }
+
+    #[test]
+    fn a_late_save_rebases_the_open_draft_and_preserves_edits_since_submission() {
+        let (mut n, _dir, file, inbox) = writing_window("late-save-draft", None);
+        let (resume, wait) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(100), Some(wait));
+        sp.draft.set("searchHistory", "0");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, bad)| bad && why.contains("took longer")));
+        sp.draft.set("oAuto", "0");
+        n.settings_open = Some(sp);
+
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut n, &inbox);
+        deliver_settings_message(&mut n, &inbox);
+        assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(false));
+
+        let ini = file.clone();
+        let writer = n.draft_writer_with(move |s| s.save_unstamped_to(&ini), SETTINGS_FLUSH);
+        let sp = n.settings_open.as_mut().unwrap();
+        sp.draft.writer = writer;
+        assert_eq!(sp.draft.get("oAuto"), "0", "edits after submission survived");
+        sp.draft.set("searchHistory", "1");
+        let out = sp.save();
+        assert!(matches!(out, settings_page::Outcome::Saved(ref keys) if keys.contains(&"searchHistory") && keys.contains(&"oAuto")), "{out:?}: {:?}", sp.note());
+        n.route_settings_outcome(&WINDOW, out, |_, effect| assert_eq!(effect, settings_page::Outcome::Mode(0)));
+        let disk = Settings::load_from(&file);
+        assert_eq!(disk.bool("searchHistory"), Some(true));
+        assert_eq!(disk.bool("oAuto"), Some(false));
     }
 
     #[test]
@@ -5672,6 +5862,32 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_that_panics_after_receiving_a_job_settles_search_and_is_replaced() {
+        let dir = folder_of("worker-panics", &[("a.bin", 10)]);
+        let mut n = next();
+        let (post, inbox) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(post));
+        n.page.places.push(Arc::new(scan_place_of(dir.path())));
+        n.start_search_worker(|job| panic!("test worker accepted search {}", job.gen));
+        type_in(&mut n, "a");
+        assert!(n.page.searching, "the job made it into the worker's queue");
+        let exit = inbox.recv_timeout(Duration::from_secs(5)).expect("worker exit notification");
+        assert!(matches!(exit, Msg::SearchWorkerExited(_)));
+        assert!(n.search_message(true, exit).is_none());
+        assert!(!n.page.searching);
+        assert!(n.page.hits.error.as_deref().is_some_and(|why| why.contains("Search stopped")));
+        assert!(n.search_tx.is_none());
+
+        type_in(&mut n, "a.bin");
+        let Msg::Hits(hits) = inbox.recv_timeout(Duration::from_secs(5)).expect("replacement worker result") else {
+            panic!("expected a search result");
+        };
+        assert!(n.page.set_hits(hits, n.gen));
+        assert_eq!(n.page.hits.files, 1);
+        assert!(n.page.hits.error.is_none());
+    }
+
+    #[test]
     fn a_disconnected_search_worker_settles_the_answer_with_an_error() {
         let dir = folder_of("worker-stopped", &[("a.bin", 10)]);
         for place in [
@@ -5730,7 +5946,7 @@ mod tests {
         // the worker starts with three waiting, as when typing outran it
         let (to, answers) = std::sync::mpsc::channel::<Hits>();
         let worker = std::thread::spawn(move || {
-            search_worker(rx, move |h| {
+            search_worker(rx, run_job, move |h| {
                 to.send(h).unwrap();
             })
         });
@@ -5904,6 +6120,21 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_extension_query_has_no_no_match_panel() {
+        let dir = folder_of("incomplete-extension", &[("a.bin", 10)]);
+        let (mut n, rx) = dispatching();
+        n.page.places.push(Arc::new(scan_place_of(dir.path())));
+        type_in(&mut n, "ext:");
+        assert!(answer(&mut n, &rx));
+        assert!(n.page.none_text().is_none(), "{:?}", n.page.none_text());
+
+        type_in(&mut n, "ext:zzzz");
+        assert!(answer(&mut n, &rx));
+        let none = n.page.none_text().expect("a complete query gets a no-match panel");
+        assert!(none.contains("ext:zzzz") && none.contains("in this scan"), "{none}");
+    }
+
+    #[test]
     fn no_match_headline_names_only_the_places_the_job_searched() {
         let live = folder_of("headline-live", &[("sub/a.bin", 10)]);
         let skipped = live.path().join("sub");
@@ -5917,7 +6148,7 @@ mod tests {
         n.page.places_changed();
         type_in(&mut n, "a-name-that-isnt-in-the-fixtures");
         assert!(answer(&mut n, &rx));
-        let none = n.page.none_text();
+        let none = n.page.none_text().expect("a complete search has a no-match headline");
         assert!(none.contains("this scan"), "{none}");
         assert!(none.contains(other.path().to_str().unwrap()), "{none}");
         assert!(!none.contains(skipped.to_str().unwrap()), "{none}");

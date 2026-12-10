@@ -27,6 +27,26 @@ pub enum Saved {
     Keep,
 }
 
+/// Read the preference beside a disk history while holding the history lock.
+fn keeps_history_at(path: &std::path::Path) -> Result<bool, String> {
+    let stored = sprawl_shell::settings::Settings::load_from(&path.with_file_name("settings.ini"));
+    if let Some(why) = stored.unreadable() {
+        return Err(format!("Couldn't check whether to keep recent searches: {why}"));
+    }
+    Ok(sprawl_shell::search_logic::search_keeps_history(&stored))
+}
+
+/// Finish an opt-out if the stored preference still calls for it.
+pub fn clear_history_if_off(path: &std::path::Path) -> Result<History, String> {
+    sq::history_change_at(path, |h| {
+        if keeps_history_at(path)? || h.recent.is_empty() {
+            return Ok(false);
+        }
+        h.recent.clear();
+        Ok(true)
+    })
+}
+
 /// Where the saved and recent searches are written: their file in a window that keeps them, a
 /// memory log (each state written) in a run that writes nothing.
 pub enum HistoryStore {
@@ -45,14 +65,7 @@ impl HistoryStore {
     /// Decide whether to record the query while holding the history lock.
     pub fn note(&mut self, cache: &History, settings: &sprawl_shell::settings::Settings, q: &str) -> Result<History, String> {
         if let Some(path) = self.disk_path() {
-            let ini = path.with_file_name("settings.ini");
-            return sq::history_change_at(path, |h| {
-                let stored = sprawl_shell::settings::Settings::load_from(&ini);
-                if let Some(why) = stored.unreadable() {
-                    return Err(format!("Couldn't check whether to keep recent searches: {why}"));
-                }
-                Ok(sprawl_shell::search_logic::search_keeps_history(&stored) && h.note(q))
-            });
+            return sq::history_change_at(path, |h| Ok(keeps_history_at(path)? && h.note(q)));
         }
         let mut h = cache.clone();
         if let Self::Memory(log) = self {
