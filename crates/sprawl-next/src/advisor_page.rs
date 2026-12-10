@@ -520,8 +520,16 @@ impl AdvisorPage {
             Some(_) if filtered => Some(WHY_FILTER),
             _ => None,
         };
+        let unblocked = self.blocked.is_some() && blocked.is_none();
         if blocked != self.blocked {
             self.blocked = blocked;
+            // an analysis begun before a filter came on is dropped: it would install advice
+            // under the filter
+            if blocked.is_some() {
+                if let Some(a) = self.analysing.take() {
+                    a.progress.cancel();
+                }
+            }
             self.forget_rows();
             self.touch();
         }
@@ -532,7 +540,8 @@ impl AdvisorPage {
         };
         if same {
             let stalled = self.report.is_none() || self.analysed.as_ref().zip(self.whole.as_ref()).is_some_and(|(a, w)| !Arc::ptr_eq(a, w));
-            if self.blocked.is_none() && !scanning && self.whole.is_some() && self.analysing.is_none() && stalled && (was_scanning || self.report.is_none() && self.gen == 0) {
+            // the filter cleared (or a scan ended) with no report of this scan: it is looked at
+            if self.blocked.is_none() && !scanning && self.whole.is_some() && self.analysing.is_none() && stalled && (was_scanning || unblocked || self.report.is_none() && self.gen == 0) {
                 self.start_analysis();
             }
             return;
@@ -1705,13 +1714,10 @@ fn show_in_explorer(path: &std::path::Path) {
 }
 
 /// The window's scan as the Advisor takes it: the whole scan, when it began, whether a scan
-/// reads, and whether the window shows a filter's view of it.
+/// reads, and whether a filter is on (its view on screen, or a new scan held for its view: the
+/// window says so, as it is never told by a missing view).
 fn frame_scan<'a>(f: &Frame<'a>) -> (Option<&'a Arc<Tree>>, Option<SystemTime>, bool, bool) {
-    let filtered = match (f.tree, f.whole) {
-        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
-        _ => false,
-    };
-    (f.whole, f.began, f.scanning, filtered)
+    (f.whole, f.began, f.scanning, f.filtered)
 }
 
 impl AdvisorPage {

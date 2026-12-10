@@ -48,6 +48,9 @@ pub struct Frame<'a> {
     pub whole: Option<&'a Arc<Tree>>,
     pub began: Option<std::time::SystemTime>,
     pub scanning: bool,
+    /// A filter is on: its view on screen, or a new scan held for its view (then `tree` is
+    /// None). The Advisor gives no advice while it is.
+    pub filtered: bool,
 }
 
 /// What a picture's run asks of a view (`--expand`, `--pick`, `--pick-run`, `--sort`, `--show`,

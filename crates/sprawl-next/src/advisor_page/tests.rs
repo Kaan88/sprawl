@@ -95,7 +95,7 @@ fn drawn(pg: &mut AdvisorPage, w: f32, h: f32, dark: bool) -> Rect {
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
     let (pal, ink) = (crate::look::palette(dark, false), crate::look::ink(dark));
     let view = crate::page::View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scanning: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scanning: false, filtered: false };
     let mut pane = crate::page::lay(w, h, true).pane;
     pane.h = h - 10.0 - pane.y;
     crate::advisor_draw::draw(pg, &mut p, pane, &f);
@@ -940,7 +940,7 @@ fn painted(pg: &mut AdvisorPage) {
     let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
     let view = crate::page::View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
     let t = pg.whole.clone();
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: t.as_ref(), focused: true, whole: t.as_ref(), began: pg.began, scanning: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: t.as_ref(), focused: true, whole: t.as_ref(), began: pg.began, scanning: false, filtered: false };
     let mut pane = crate::page::lay(1360.0, 860.0, true).pane;
     pane.h = 860.0 - 10.0 - pane.y;
     Body::paint(pg, &mut p, pane, &f);
@@ -1002,6 +1002,25 @@ fn a_sealed_runs_advice_opens_nothing_of_the_users_or_the_machines() {
 }
 
 #[test]
+fn an_analysis_begun_before_a_filter_is_dropped_and_clearing_it_looks_again() {
+    let mut pg = page_with(vec![], Policy::SEALED);
+    let (whole, began) = (pg.whole.clone(), pg.began);
+    // a report was made before (the page's generation is past its first)
+    pg.start_analysis();
+    assert!(pg.poll_analysis() && pg.gen > 0);
+    pg.report = None;
+    pg.start_analysis();
+    // a filter comes on before it is taken in: it is dropped
+    pg.scan(whole.as_ref(), began, false, true);
+    assert_eq!(pg.blocked, Some(WHY_FILTER));
+    assert!(!pg.poll_analysis() && pg.report.is_none(), "no advice made before the filter is put up under it");
+    // the filter cleared: the scan is looked at again
+    pg.scan(whole.as_ref(), began, false, false);
+    assert!(pg.analysing(), "looked at again");
+    assert!(pg.poll_analysis() && pg.report.is_some());
+}
+
+#[test]
 fn a_report_owed_after_put_back_is_made_when_the_advisor_shows() {
     let mut pg = page(vec![cache()]);
     // a window's page (a picture's run never puts anything back)
@@ -1010,7 +1029,7 @@ fn a_report_owed_after_put_back_is_made_when_the_advisor_shows() {
     let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
     let view = crate::page::View { w: 900.0, h: 560.0, active: true, maximized: false, caret_on: false, bar_active: false };
     let whole = pg.whole.clone();
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: whole.as_ref(), focused: true, whole: whole.as_ref(), began: pg.began, scanning: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: whole.as_ref(), focused: true, whole: whole.as_ref(), began: pg.began, scanning: false, filtered: false };
     pg.settle_shown(&f);
     assert!(!pg.cl.borrow().flow.remake_advisor);
     assert!(pg.analysing() || pg.checked_at.is_some(), "made again");

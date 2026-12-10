@@ -1637,9 +1637,9 @@ impl Next {
         let l = self.page.lay(view.w, view.h);
         let page = &mut self.page;
         let tree = page.shown_tree().cloned();
-        let (whole, began, scanning) = (page.tree.clone(), page.began, page.header.job.is_some());
+        let (whole, began, scanning, filtered) = (page.tree.clone(), page.began, page.header.job.is_some(), page.filter_on());
         let body = page.slots.get_mut(tab).and_then(|s| s.body())?;
-        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, scanning };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, scanning, filtered };
         Some(body.command(cmd, l.pane, &f))
     }
 
@@ -1711,9 +1711,9 @@ impl Next {
         let l = self.page.lay(view.w, view.h);
         let page = &mut self.page;
         let tree = page.shown_tree().cloned();
-        let (whole, began, scanning) = (page.tree.clone(), page.began, page.header.job.is_some());
+        let (whole, began, scanning, filtered) = (page.tree.clone(), page.began, page.header.job.is_some(), page.filter_on());
         let Some(body) = page.slots.get_mut(page::TREE_TAB).and_then(|s| s.body()) else { return Done { refused: true, ..Done::default() } };
-        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, scanning };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, scanning, filtered };
         body.carry(node, l.pane, &f)
     }
 
@@ -1787,9 +1787,9 @@ impl Next {
         let focused = view.active && !self.page.strip.is_active() && self.page.focus == Focus::Rows;
         let page = &mut self.page;
         let tree = page.shown_tree().cloned();
-        let (whole, began, scanning) = (page.tree.clone(), page.began, page.header.job.is_some());
+        let (whole, began, scanning, filtered) = (page.tree.clone(), page.began, page.header.job.is_some(), page.filter_on());
         let Some(body) = page.slots.get_mut(page.tab).and_then(|s| s.body()) else { return false };
-        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused, whole: whole.as_ref(), began, scanning };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused, whole: whole.as_ref(), began, scanning, filtered };
         match body.event(cx, event, l.pane, &f) {
             Took::Unused => false,
             Took::Used => {
@@ -2776,7 +2776,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let tree = page.shown_tree().cloned();
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
         let whole = page.tree.clone();
-        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: true, whole: whole.as_ref(), began: page.began, scanning: false };
+        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: true, whole: whole.as_ref(), began: page.began, scanning: false, filtered: page.filter_on() };
         if let Some(body) = page.slots.get_mut(page.tab).and_then(|s| s.body()) {
             view_row_menu = body.picture(&pic, l.pane, &f)?;
         }
@@ -3524,7 +3524,7 @@ mod tests {
         let l = n.page.lay(WINDOW.w, WINDOW.h);
         let tree = n.page.shown_tree().cloned();
         let (pal, ink) = (n.page.pal, n.page.ink);
-        let f = Frame { view: &WINDOW, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: tree.as_ref(), focused: true, whole: None, began: None, scanning: false };
+        let f = Frame { view: &WINDOW, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: tree.as_ref(), focused: true, whole: None, began: None, scanning: false, filtered: false };
         let pic = Picture { picks: rows.to_vec(), ..Picture::default() };
         body(n, page::FILES_TAB).picture(&pic, l.pane, &f).unwrap();
     }
@@ -3785,6 +3785,32 @@ mod tests {
         assert_eq!(saved.len(), 2);
         assert_eq!(saved[1].0.cleaner_ticks, ["app.discord/cache", "app.firefox/startup"]);
         assert_eq!(saved[1].1.cleaner_ticks, ["app.discord/cache"]);
+    }
+
+    #[test]
+    fn a_scan_held_for_its_filtered_view_is_not_advised_on() {
+        let mut n = next();
+        // the Advisor of a picture's run (its report made on the window's thread, sealed)
+        let mut adv = crate::advisor_page::AdvisorPage::new(std::rc::Rc::new(std::cell::RefCell::new(cleaners_page::CleanersPage::new())));
+        adv.picture = true;
+        n.page.slots[2] = tabs::Slot::built(adv);
+        n.page.tab = 2;
+        n.page.tree = Some(crate::clean_flow::tests::tree());
+        n.page.began = Some(std::time::SystemTime::now());
+        // a new scan held for the filter box's view of it: no view on screen yet
+        n.page.held = true;
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(WINDOW.w as u32, WINDOW.h as u32);
+        for _ in 0..2 {
+            n.page.paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &WINDOW, None);
+        }
+        assert_eq!(n.page.counts[2], None, "no advice under a filter, even before its view is there");
+        // the filter cleared: the same scan is looked at
+        n.page.held = false;
+        for _ in 0..2 {
+            n.page.paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &WINDOW, None);
+        }
+        assert!(n.page.counts[2].is_some());
     }
 
     #[test]

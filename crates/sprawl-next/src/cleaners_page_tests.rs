@@ -541,7 +541,7 @@ fn drawn_with_focus(pg: &mut CleanersPage, w: f32, h: f32, dark: bool, focused: 
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
     let (pal, ink) = (look::palette(dark, false), look::ink(dark));
     let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused, whole: None, began: None, scanning: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused, whole: None, began: None, scanning: false, filtered: false };
     // as the window lays it out for this page: no footer, the pane down to 10 px above the edge
     let mut pane = crate::page::lay(w, h, true).pane;
     pane.h = h - 10.0 - pane.y;

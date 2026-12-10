@@ -970,7 +970,7 @@ mod tests {
     fn with_frame<R>(tree: Option<&Arc<Tree>>, f: impl FnOnce(&Frame) -> R) -> R {
         let (pal, ink) = (look::palette(true, false), look::ink(true));
         let view = View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
-        f(&Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree, focused: true, whole: None, began: None, scanning: false })
+        f(&Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree, focused: true, whole: None, began: None, scanning: false, filtered: false })
     }
 
     #[test]

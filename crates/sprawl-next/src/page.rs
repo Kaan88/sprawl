@@ -507,6 +507,11 @@ impl Page {
         }
     }
 
+    /// A filter is on: its view is on screen, or a new scan waits for it.
+    pub fn filter_on(&self) -> bool {
+        self.held || self.filtered.is_some()
+    }
+
     /// The scan on screen as the views show it: the filter's view while a filter is on, and
     /// nothing while a new scan waits for the filter box's view of it ([`held`](Self::held)).
     pub fn shown_tree(&self) -> Option<&Arc<Tree>> {
@@ -881,7 +886,7 @@ impl Page {
             let shown = self.shown_tree().cloned();
             let focused = v.active && self.focus == Focus::Rows && !self.strip.is_active()
                 && self.col_menu.is_none() && self.row_menu.is_none() && !self.header.drive.is_open();
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused, whole: self.tree.as_ref(), began: self.began, scanning: self.header.job.is_some() };
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused, whole: self.tree.as_ref(), began: self.began, scanning: self.header.job.is_some(), filtered: self.filter_on() };
             if let Some(slot) = self.slots.get_mut(self.tab) {
                 // with no footer, what the window said shows in the page's own bar
                 if slot.hides_footer() {
@@ -930,7 +935,7 @@ impl Page {
         }
         let shown = self.shown_tree().cloned();
         if let Some(slot) = self.slots.get_mut(self.tab) {
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false, whole: self.tree.as_ref(), began: self.began, scanning: self.header.job.is_some() };
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false, whole: self.tree.as_ref(), began: self.began, scanning: self.header.job.is_some(), filtered: self.held || self.filtered.is_some() };
             slot.paint_menu(p, v.w, v.h, &f);
         }
         if let Some(m) = &mut self.row_menu {
