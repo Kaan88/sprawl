@@ -69,7 +69,7 @@ pub enum InUse {
     Done(Option<sprawl_advisor::inuse::Checked>),
 }
 
-pub fn risk_code(r: Risk) -> u8 {
+fn risk_code(r: Risk) -> u8 {
     match r {
         Risk::Green => 1,
         Risk::Amber => 2,

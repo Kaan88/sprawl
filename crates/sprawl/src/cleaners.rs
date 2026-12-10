@@ -2002,7 +2002,7 @@ impl State {
             let name = &row.label;
             let tip = if row.tip.is_empty() { String::new() } else { format!(r##" ToolTipService.ToolTip="{}""##, ui::esc(&row.tip)) };
             x += &format!(r##"<StackPanel Spacing="1" Margin="34,2,0,4"><TextBlock Text="{}" FontSize="{{$fs13}}"{tip}/>"##, ui::esc(name));
-            for &i in &row.parts {
+            for &i in row.parts() {
                 let f = &r.privacy[i];
                 let browser = match &f.source {
                     Source::Rule(id) => sprawl_advisor::privacy::part(id),

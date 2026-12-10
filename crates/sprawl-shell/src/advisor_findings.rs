@@ -11,8 +11,16 @@ pub struct PrivRow {
     pub label: String,
     /// The tooltip (a profile folder when its name differs), or empty.
     pub tip: String,
-    /// Its parts (indices into `Report::privacy`).
-    pub parts: Vec<usize>,
+    /// Its parts (indices into `Report::privacy`); read through [`PrivRow::parts`], so only
+    /// [`privacy_rows`] decides which findings a row stands for.
+    parts: Vec<usize>,
+}
+
+impl PrivRow {
+    /// The row's parts: indices into the `privacy` list [`privacy_rows`] was given.
+    pub fn parts(&self) -> &[usize] {
+        &self.parts
+    }
 }
 
 /// The Privacy group's rows: `privacy` by browser and profile, each profile by the name the
@@ -49,7 +57,7 @@ pub fn privacy_rows(privacy: &[Finding]) -> Vec<PrivRow> {
 }
 
 /// What a risk means, in the words the user reads.
-pub fn risk_words(r: Risk) -> &'static str {
+fn risk_words(r: Risk) -> &'static str {
     match r {
         Risk::Green => "Safe to delete (apps rebuild it)",
         Risk::Amber => "Can be re-downloaded or rebuilt (takes time)",
