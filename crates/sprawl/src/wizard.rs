@@ -17,35 +17,23 @@ use crate::bindings::Microsoft::UI::Xaml::{FocusState, FrameworkElement, UIEleme
 use crate::prefs::{self, Kind, Pref, Sec, PREFS, WIZARD};
 use crate::state::{find, keep, load, text, with, State};
 use crate::ui;
+use crate::wizard_logic::{self, ai_needs_save, choice_number, clear_note, map_animation_choice, on, page_range, request_allowed, switch_draft, PrefPage, SettingsHit};
+
+pub(crate) use crate::wizard_logic::card_size;
 
 pub const PAGES: usize = WIZARD.len();
 
 /// Every control of the overlay that is wired once: buttons, then the sections.
 pub const BUTTONS: [&str; 16] = ["WizBack", "WizNext", "WizSkip", "WizLoadModels", "WizUseDetected", "WizForgetKey", "WizRemoveAi", "PfSec0", "PfSec1", "PfSec2", "PfSec3", "PfSec4", "PfSec5", "PfSec6", "PfSec7", "PfSec8"];
 
-const LIST_ROWS: usize = 4;
-
-fn page_range(n: usize, page: usize) -> (std::ops::Range<usize>, usize) {
-    let start = page.min(n.saturating_sub(1) / LIST_ROWS) * LIST_ROWS;
-    (start..(start + LIST_ROWS).min(n), n.div_ceil(LIST_ROWS).max(1))
-}
-
 /// The overlay's state while it is open.
 #[derive(Default)]
 pub(crate) struct PrefUi {
-    /// The Settings section shown.
-    pub(crate) sec: usize,
-    group: usize,
-    list_page: usize,
-    /// The values as chosen so far (key: value as text), and as they were when it opened.
+    page: PrefPage,
+    /// The values as chosen so far (key: value as text).
     pub(crate) draft: HashMap<&'static str, String>,
-    orig: HashMap<&'static str, String>,
-    /// The settings on the page shown, read back into the draft before it changes.
-    shown: Vec<&'static str>,
     /// The page's loaded content (its controls are found in it).
     pub(crate) fe: Option<FrameworkElement>,
-    /// The fixed drives offered for Search, in the order shown.
-    drives: Vec<(usize, String)>,
     focus_name: Option<String>,
     ai_orig: AiConfig,
     ai_load_error: Option<String>,
@@ -78,68 +66,20 @@ pub(crate) struct PrefUi {
     /// The registry backups, read once when the Cleaning section opens (and after a put back);
     /// None until then, so a render never reads the folder.
     registry_backups: Option<Vec<sprawl_advisor::regclean::BackupInfo>>,
-    /// What the find box lists: (section, group, key, the row's words), and the rows as given
-    /// to it (a pick is found among them).
-    find_hits: Vec<(usize, usize, &'static str, String)>,
     pub(crate) find_items: Vec<Option<windows_core::IInspectable>>,
 }
 
 #[derive(Default)]
 struct HistoryDiskUi {
     /// (snapshots, bytes, of them unreadable right now)
-    summary: Option<Result<(usize, u64, usize), String>>,
+    summary: Option<wizard_logic::HistoryDiskSummary>,
     job: Option<(bool, Receiver<HistoryDiskUpdate>)>,
     note: Option<String>,
 }
 
 struct HistoryDiskUpdate {
-    summary: Result<(usize, u64, usize), String>,
+    summary: wizard_logic::HistoryDiskSummary,
     note: Option<String>,
-}
-
-/// What Clear History says when it is done: how many went, how many are left, and where the
-/// ones are that it left alone because it can't tell whose they are.
-fn clear_note(cleared: std::io::Result<sprawl_advisor::history::Cleared>) -> String {
-    let c = match cleared {
-        Ok(c) => c,
-        Err(e) => return format!("No snapshots were cleared: {e}"),
-    };
-    let mut note = format!("Deleted {} snapshots of History.", c.deleted);
-    if c.left == 0 {
-        return note;
-    }
-    let unknown: usize = c.unknown.iter().map(|(_, n)| n).sum();
-    if c.left > unknown {
-        note += &format!(" Could not clear {}: in use, or needed by one that is. Try again when no scan is running.", c.left - unknown);
-    }
-    if unknown > 0 {
-        let folders: Vec<String> = c.unknown.iter().map(|(p, _)| p.display().to_string()).collect();
-        note += &format!(
-            " Left alone: {unknown} snapshot {} in {}, {} History can't tell the scanned folder of (root.txt is missing or names another folder). Delete {} yourself if {} only old snapshots.",
-            if unknown == 1 { "file" } else { "files" },
-            folders.join(" and "),
-            if folders.len() == 1 { "a folder" } else { "folders" },
-            if folders.len() == 1 { "it" } else { "them" },
-            if folders.len() == 1 { "it holds" } else { "they hold" },
-        );
-    }
-    note
-}
-
-/// Review round 2, R2-3: Clear History names the folder it left alone.
-#[test]
-fn clear_history_names_what_it_left() {
-    use sprawl_advisor::history::Cleared;
-    assert_eq!(clear_note(Ok(Cleared { deleted: 12, left: 0, unknown: Vec::new() })), "Deleted 12 snapshots of History.");
-    let busy = clear_note(Ok(Cleared { deleted: 1, left: 3, unknown: Vec::new() }));
-    assert_eq!(busy, "Deleted 1 snapshots of History. Could not clear 3: in use, or needed by one that is. Try again when no scan is running.");
-    let folder = std::path::PathBuf::from(r"C:\Users\me\AppData\Local\Sprawl\history\0123456789abcdef");
-    let stray = clear_note(Ok(Cleared { deleted: 4, left: 2, unknown: vec![(folder.clone(), 2)] }));
-    assert!(stray.starts_with("Deleted 4 snapshots of History. Left alone: 2 snapshot files in ") && stray.contains(&folder.display().to_string()), "{stray}");
-    assert!(!stray.contains("Could not clear"), "nothing else was left: {stray}");
-    let both = clear_note(Ok(Cleared { deleted: 0, left: 5, unknown: vec![(folder, 1)] }));
-    assert!(both.contains("Could not clear 4:") && both.contains("Left alone: 1 snapshot file in "), "{both}");
-    assert!(clear_note(Err(std::io::Error::other("History is busy; try again shortly."))).starts_with("No snapshots were cleared: History is busy"));
 }
 
 impl HistoryDiskUi {
@@ -197,32 +137,12 @@ impl HistoryDiskUi {
     }
 }
 
-/// The settings `query` finds (every word in a setting's name, help, group or section),
-/// those with the words in their name first: (section, group, key, "Name · Section > Group").
-/// Only settings on a page are offered.
-pub(crate) fn find_settings(query: &str) -> Vec<(usize, usize, &'static str, String)> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    if words.is_empty() {
-        return Vec::new();
-    }
-    let mut hits: Vec<(bool, usize, usize, &'static str, String)> = Vec::new();
-    for p in PREFS.iter() {
-        let Some(si) = Sec::ALL.iter().position(|s| *s == p.sec) else { continue };
-        let groups = p.sec.groups();
-        let Some(gi) = groups.iter().position(|g| g.1.contains(&p.key)) else { continue };
-        let group = groups[gi].0;
-        let name = if p.label.is_empty() { group } else { p.label };
-        let hay = format!("{name} {} {group} {}", p.help, p.sec.title()).to_lowercase();
-        if !words.iter().all(|w| hay.contains(w.as_str())) || hits.iter().any(|h| h.3 == p.key) {
-            continue;
-        }
-        let in_name = words.iter().all(|w| name.to_lowercase().contains(w.as_str()));
-        let home = if groups.len() > 1 { format!("{} > {group}", p.sec.title()) } else { p.sec.title().to_string() };
-        hits.push((!in_name, si, gi, p.key, format!("{name}  \u{00B7}  {home}")));
-    }
-    hits.sort_by_key(|h| h.0);
-    hits.truncate(12);
-    hits.into_iter().map(|(_, s, g, k, w)| (s, g, k, w)).collect()
+fn find_settings(query: &str) -> Vec<SettingsHit> {
+    let rows = PREFS.iter().filter_map(|p| {
+        let si = Sec::ALL.iter().position(|s| *s == p.sec)?;
+        Some((si, p.key, p.label, p.help, p.sec.title(), p.sec.groups()))
+    });
+    wizard_logic::find_settings(query, rows)
 }
 
 fn labelled_row(name: &str, title: &str, field: &str) -> String {
@@ -247,9 +167,8 @@ fn combo(name: &str, items: &[&str], pick: usize) -> String {
 
 fn page_controls(prefix: &str, n: usize, range: std::ops::Range<usize>, pages: usize, buttons: &mut Vec<String>) -> String {
     if pages == 1 { return String::new(); }
-    let page = range.start / LIST_ROWS;
     let mut nav = String::new();
-    for (step, title, enabled) in [("Prev", "Previous", page > 0), ("Next", "Next", page + 1 < pages)] {
+    for (step, title, enabled) in wizard_logic::page_navigation(&range, pages) {
         let name = format!("PfB_page{step}{prefix}");
         if enabled { buttons.push(name.clone()); }
         nav += &format!(r##"<Button x:Name="{name}" IsEnabled="{enabled}" Content="{title}"/>"##);
@@ -259,31 +178,6 @@ fn page_controls(prefix: &str, n: usize, range: std::ops::Range<usize>, pages: u
 
 fn button(name: &str, t: &str) -> String {
     format!(r##"<Button x:Name="{name}" Content="{}"/>"##, ui::esc(t))
-}
-
-/// Check a newly picked Program folder the way a scan opens one: a plain local folder, held
-/// while checked, returned in its long, canonical spelling. Existing entries are never read
-/// again here, so a disconnected drive keeps the spelling it was saved with.
-fn checked_program_folder(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    if !sprawl_advisor::program_folders::storable(path) {
-        return Err("A folder name with ';' can't be stored here: semicolons separate the folders. Rename it or choose another folder.".into());
-    }
-    if path.parent().is_none() {
-        return Err("A drive itself can't be a program folder. Choose a folder on it.".into());
-    }
-    let held = sprawl_core::local::directory(path).map_err(|e| format!("That folder can't be used ({e}). Choose a plain local folder."))?;
-    let path = held.path.clone();
-    if path.parent().is_none() {
-        return Err("A drive itself can't be a program folder. Choose a folder on it.".into());
-    }
-    if let Some(home) = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from) {
-        let home = sprawl_core::canonical_root(&home);
-        if crate::cleanup::key(&path).trim_end_matches('\\') == crate::cleanup::key(&home).trim_end_matches('\\') {
-            return Err("Your user profile folder itself can't be a program folder. Choose a folder inside it.".into());
-        }
-    }
-    sprawl_advisor::program_folders::validate_library(&path)?;
-    Ok(path)
 }
 
 fn page_title(glyph: &str, title: &str, sub: &str) -> String {
@@ -377,13 +271,6 @@ pub fn xaml() -> String {
 
 /// The card's size: 940x680 for Settings and 640x610 for the wizard, but never more than the
 /// window less a margin each side (0 = the window isn't laid out yet: the usual size).
-pub(crate) fn card_size(settings: bool, win_w: f64, win_h: f64) -> (f64, f64) {
-    const MARGIN: f64 = 24.0;
-    let (w, h) = if settings { (940.0, 680.0) } else { (640.0, 610.0) };
-    let cap = |want: f64, win: f64| if win > 0.0 { want.min((win - 2.0 * MARGIN).max(240.0)) } else { want };
-    (cap(w, win_w), cap(h, win_h))
-}
-
 fn shown(s: &State, name: &str, on: bool) {
     if let Ok(e) = find::<UIElement>(&s.root, name) {
         let _ = e.SetVisibility(if on { Visibility::Visible } else { Visibility::Collapsed });
@@ -419,82 +306,12 @@ fn set_field(s: &State, name: &str, v: &str) {
     }
 }
 
-fn on(v: &str) -> &'static str {
-    if v == "1" {
-        "True"
-    } else {
-        "False"
-    }
+fn reset_plan<'a>(name: &str, shown: &'a [&'static str]) -> wizard_logic::ResetPlan<'a> {
+    wizard_logic::reset_plan(name, shown, crate::admin::is_switch)
 }
 
-fn choice_number(s: &str, min: u64, max: u64) -> Option<u64> {
-    let v = s.trim();
-    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) { return None; }
-    v.parse().ok().filter(|n| (min..=max).contains(n))
-}
-
-fn switch_draft(draft: &HashMap<&'static str, String>, key: &str) -> bool {
-    draft.get(key).is_some_and(|v| v == "1")
-}
-
-fn request_allowed(draft_offline: bool, saved_offline: bool) -> bool {
-    !draft_offline && !saved_offline
-}
-
-fn ai_needs_save(edited: bool, old_web: bool, web: bool, secret: &str) -> bool {
-    edited || old_web != web || !secret.trim().is_empty()
-}
-
-fn uninstaller_path(value: &str) -> Result<Option<std::path::PathBuf>, String> {
-    let v = value.trim().trim_matches('"');
-    if v.is_empty() { return Ok(None); }
-    let path = std::path::PathBuf::from(v);
-    if path.is_absolute() && path.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")) && path.is_file() {
-        Ok(Some(path))
-    } else {
-        Err("Choose an existing .exe file or leave Uninstaller empty.".into())
-    }
-}
-
-fn map_animation_choice(saved: Option<bool>) -> usize {
-    match saved { None => 0, Some(true) => 1, Some(false) => 2 }
-}
-
-/// What a Reset button resets.
-#[derive(Debug, PartialEq)]
-struct ResetPlan<'a> {
-    /// The settings whose defaults are staged (None: all of them).
-    keys: Option<&'a [&'static str]>,
-    /// The Theme page's picks too.
-    theme: bool,
-    /// The AI provider (back to none, the typed key dropped).
-    provider: bool,
-    /// Administrator switches are among them (said: unchanged unless elevated).
-    admin: bool,
-}
-
-/// "Restore preference defaults" resets everything; "Reset this section" only the rows on
-/// screen (Astra R04). The provider is reset only when its own row is among them: the review
-/// found Reset on another AI group (Offline and downloads) turned the AI off on Save.
-fn reset_plan<'a>(name: &str, shown: &'a [&'static str]) -> ResetPlan<'a> {
-    let all = name == "PfB_resetAll";
-    ResetPlan {
-        keys: (!all).then_some(shown),
-        theme: all,
-        provider: all || shown.contains(&"ai"),
-        admin: all || shown.iter().any(|k| crate::admin::is_switch(k)),
-    }
-}
-
-/// Stage the defaults: of the rows in `keys` (the group on screen), or of every setting.
 fn reset_draft(draft: &mut HashMap<&'static str, String>, keys: Option<&[&'static str]>, elevated: bool) {
-    for p in PREFS.iter().filter(|p| keys.is_none_or(|k| k.contains(&p.key)) && (elevated || !crate::admin::is_switch(p.key))) {
-        if let Some(v) = p.default_value() {
-            draft.insert(p.key, v);
-        } else if matches!(p.key, "searchDrivesOn" | "searchColumns") {
-            draft.insert(p.key, String::new());
-        }
-    }
+    wizard_logic::reset_draft(draft, keys, elevated, PREFS.iter().map(|p| (p.key, p)), crate::admin::is_switch, Pref::default_value);
 }
 
 /// The focus the overlay gives its page: the keyboard's with a ring when it was opened from the
@@ -581,7 +398,7 @@ impl State {
             }
         }
         if self.wizard_all {
-            let sec = self.prefs.sec.min(Sec::ALL.len().saturating_sub(1));
+            let sec = self.prefs.page.section().min(Sec::ALL.len().saturating_sub(1));
             if let Ok(entry) = find::<UIElement>(&self.root, &format!("PfSec{sec}")) {
                 if entry.Visibility().is_ok_and(|v| v == Visibility::Visible) {
                     out.push(entry);
@@ -803,18 +620,14 @@ impl State {
         // and only the section moves
         if self.wizard_shown() {
             self.prefs_harvest();
-            self.prefs.sec = sec;
-            self.prefs.group = group;
-            self.prefs.list_page = 0;
+            self.prefs.page.select(sec, group);
             self.wizard_show();
             self.wizard_focus_arm(keyboard);
             return;
         }
         self.wizard_all = true;
         self.prefs_begin();
-        self.prefs.sec = sec;
-        self.prefs.group = group;
-        self.prefs.list_page = 0;
+        self.prefs.page.select(sec, group);
         self.wizard_show();
         shown(self, "Wizard", true);
         self.wizard_focus_arm(keyboard);
@@ -832,7 +645,7 @@ impl State {
         }
         self.advisor.memory_ready();
         draft.insert("communityFetch", if self.advisor.memory.community_off { "0" } else { "1" }.to_string());
-        self.prefs.orig = draft.clone();
+        self.prefs.page.begin_draft(&draft);
         self.prefs.draft = draft;
         self.prefs.note = None;
         self.prefs.clear_armed = false;
@@ -845,7 +658,7 @@ impl State {
         self.prefs.ai_load_error = loaded.as_ref().err().map(ToString::to_string);
         let ai = loaded.unwrap_or_default();
         let web = if ai.web_lookup { "1" } else { "0" }.to_string();
-        self.prefs.orig.insert("aiWebLookup", web.clone());
+        self.prefs.page.record_ai_web_lookup(web.clone());
         self.prefs.draft.insert("aiWebLookup", web);
         self.prefs.ai_orig = ai.clone();
         self.prefs.ai_custom = ai.custom.clone();
@@ -897,28 +710,16 @@ impl State {
         })
     }
 
-    /// Translate the validated draft to the same persistent keys as the contextual controls.
     fn stage_pref(s: &mut crate::settings::Settings, p: &Pref, v: &str) {
-        let idx = |n: usize| v.parse::<usize>().unwrap_or(0).min(n.saturating_sub(1));
-        match p.key {
-            "units" => s.set("units", prefs::UNIT_ITEMS[idx(prefs::UNIT_ITEMS.len())]),
-            "aa" => s.set("aa", prefs::AA_ITEMS[idx(prefs::AA_ITEMS.len())]),
-            "animate" if v == "0" => s.remove("animate"),
-            "animate" => s.set_bool("animate", v == "1"),
-            "lift" | "cushion" | "tilt" => s.set(p.key, v.parse::<f32>().unwrap_or(0.0) * if p.key == "tilt" { 0.008 } else { 0.01 }),
-            "snapshot_cap_mb" => s.set(p.key, prefs::CAPS_MB[idx(prefs::CAPS_MB.len())]),
-            "uninstaller" => s.set(p.key, v.trim().trim_matches('"')),
-            "scanExclude" | "programFolders" | "palette" | "theme" | "afterScan" | "startTab" | "alertFreeGb" | "alertGrowGb" => s.set(p.key, v.trim()),
-            "searchColumns" => s.set("searchColsHidden", v),
-            "searchDrivesOn" => { s.set(p.key, v); s.set("searchDrivesOff", ""); s.set_bool("oSearchDrives", false); }
-            "aiWebLookup" | "oExplorer" | "communityFetch" => {}
-            k if crate::admin::is_switch(k) => {}
-            _ => match p.kind {
+        let choices = wizard_logic::PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
+        wizard_logic::stage_pref(s, p.key, v, choices, |s| {
+            if crate::admin::is_switch(p.key) { return; }
+            match p.kind {
                 Kind::Switch(_) => s.set_bool(p.key, v == "1"),
                 Kind::Number(k, _) => s.set(p.key, choice_number(v, k.floor, k.max).unwrap_or(k.default)),
                 _ => {}
-            },
-        }
+            }
+        });
     }
 
     /// Put the committed choice into use. Settings read by the operation need no side effect.
@@ -1019,7 +820,7 @@ impl State {
             text(&self.root, "WizSkipText", "Cancel");
             for i in 0..Sec::ALL.len() {
                 {
-                    crate::look::paint(&self.root, &format!("PfSec{i}"), crate::look::Pick::Tab, i == self.prefs.sec);
+                    crate::look::paint(&self.root, &format!("PfSec{i}"), crate::look::Pick::Tab, i == self.prefs.page.section());
                 }
             }
         } else {
@@ -1027,11 +828,11 @@ impl State {
             shown(self, "PfSaveNote", false);
             text(&self.root, "WizSkipText", "Skip setup");
             let p = self.wizard_page;
-            text(&self.root, "WizStep", &format!("Step {} of {PAGES}: {}", p + 1, WIZARD[p].0));
-            text(&self.root, "WizDots", &(0..PAGES).map(|i| if i == p { "●" } else { "○" }).collect::<Vec<_>>().join(" "));
-            text(&self.root, "WizNextText", if p + 1 == PAGES { "Finish" } else { "Next" });
+            text(&self.root, "WizStep", &wizard_logic::step_title(p, PAGES, WIZARD[p].0));
+            text(&self.root, "WizDots", &wizard_logic::step_dots(p, PAGES));
+            text(&self.root, "WizNextText", wizard_logic::step_action(p, PAGES));
             if let Ok(b) = find::<Control>(&self.root, "WizBack") {
-                let _ = b.SetIsEnabled(p > 0);
+                let _ = b.SetIsEnabled(wizard_logic::step_back_enabled(p));
             }
         }
         self.prefs_render();
@@ -1040,9 +841,9 @@ impl State {
     /// Build the rows of the page shown.
     pub(crate) fn prefs_render(&mut self) {
         let (top, keys): (String, Vec<&'static str>) = if self.wizard_all {
-            let sec = Sec::ALL[self.prefs.sec.min(Sec::ALL.len() - 1)];
+            let sec = Sec::ALL[self.prefs.page.section().min(Sec::ALL.len() - 1)];
             let groups = sec.groups();
-            let keys = groups.get(self.prefs.group.min(groups.len().saturating_sub(1))).map_or_else(Vec::new, |g| g.1.to_vec());
+            let keys = self.prefs.page.group_keys(groups);
             (page_title(sec.glyph(), sec.title(), ""), keys)
         } else {
             let (title, glyph, sub, keys) = WIZARD[self.wizard_page.min(PAGES - 1)];
@@ -1053,10 +854,10 @@ impl State {
             let _ = host.SetChild(&el);
         }
         if let Ok(host) = find::<Border>(&self.root, "PfGroupHost") {
-            let sec = Sec::ALL[self.prefs.sec.min(Sec::ALL.len() - 1)];
+            let sec = Sec::ALL[self.prefs.page.section().min(Sec::ALL.len() - 1)];
             let groups: Vec<_> = sec.groups().iter().map(|g| g.0).collect();
             let group = if self.wizard_all && groups.len() > 1 {
-                let x = labelled_row("PfGroup", "Section", &combo("PfGroup", &groups, self.prefs.group.min(groups.len() - 1)));
+                let x = labelled_row("PfGroup", "Section", &combo("PfGroup", &groups, self.prefs.page.group().min(groups.len() - 1)));
                 load::<FrameworkElement>(&x.replacen("<Grid ", &format!("<Grid {} ", ui::NS), 1)).ok()
             } else { None };
             let child = group.as_ref().and_then(|g| g.cast::<UIElement>().ok());
@@ -1104,7 +905,7 @@ impl State {
             }
             x += &self.pref_row(p, &mut buttons);
         }
-        let theme_page = self.wizard_all && Sec::ALL[self.prefs.sec.min(Sec::ALL.len() - 1)] == Sec::Theme;
+        let theme_page = self.wizard_all && Sec::ALL[self.prefs.page.section().min(Sec::ALL.len() - 1)] == Sec::Theme;
         if theme_page {
             let (tx, tb) = self.prefs.theme.page();
             x += &tx;
@@ -1114,7 +915,7 @@ impl State {
             buttons.push("PfB_reset".to_string());
         }
         x += "</StackPanel>";
-        self.prefs.shown = keys;
+        self.prefs.page.record_rendered_keys(keys);
         let fe = load::<FrameworkElement>(&x).ok();
         if let (Ok(host), Some(el)) = (find::<Border>(&self.root, "PfHost"), fe.as_ref()) {
             let _ = host.SetChild(el);
@@ -1148,7 +949,7 @@ impl State {
     }
 
     pub(crate) fn prefs_history_poll(&mut self) {
-        if self.prefs.history_disk.poll() && self.wizard_shown() && self.prefs.shown.contains(&"historyDisk") {
+        if self.prefs.history_disk.poll() && self.wizard_shown() && self.prefs.page.shown().contains(&"historyDisk") {
             self.prefs_harvest();
             self.prefs_render();
         }
@@ -1157,7 +958,7 @@ impl State {
     /// Dev screenshot step: select a zero-based group in the open Settings section.
     pub(crate) fn prefs_group_for_shot(&mut self, group: usize) {
         if self.shot.is_none() || !self.wizard_all || !self.wizard_shown() { return; }
-        match Sec::ALL.get(self.prefs.sec).copied() {
+        match Sec::ALL.get(self.prefs.page.section()).copied() {
             Some(Sec::Theme) if group < crate::themepage::GROUPS.len() => self.prefs_button(&format!("TmTab{group}")),
             Some(sec) if group < sec.groups().len() => self.prefs_group(group),
             _ => {}
@@ -1165,10 +966,9 @@ impl State {
     }
 
     fn prefs_group(&mut self, group: usize) {
-        if self.prefs.group == group { return; }
+        if self.prefs.page.group() == group { return; }
         self.prefs_harvest();
-        self.prefs.group = group;
-        self.prefs.list_page = 0;
+        self.prefs.page.select_group(group);
         self.prefs.note = None;
         self.prefs.clear_armed = false;
         self.prefs_render();
@@ -1182,10 +982,10 @@ impl State {
     /// The find box's words changed (typed): the settings that match, each with its home.
     pub(crate) fn prefs_find_typed(&mut self, query: &str) {
         use crate::bindings::Microsoft::UI::Xaml::Controls::AutoSuggestBox;
-        self.prefs.find_hits = find_settings(query);
+        self.prefs.page.record_find_results(find_settings(query));
         let Ok(b) = find::<AutoSuggestBox>(&self.root, "PfFind") else { return };
         let mut items: Vec<Option<windows_core::IInspectable>> = Vec::new();
-        for (_, _, _, shown) in &self.prefs.find_hits {
+        for (_, _, _, shown) in self.prefs.page.find_hits() {
             // the setting's name, and its home under it (the list is as narrow as the box)
             let (name, home) = shown.split_once("  \u{00B7}  ").unwrap_or((shown.as_str(), ""));
             let x = format!(
@@ -1198,7 +998,7 @@ impl State {
                 items.push(Some(t));
             }
         }
-        if self.prefs.find_hits.is_empty() && !query.trim().is_empty() {
+        if self.prefs.page.find_hits().is_empty() && !query.trim().is_empty() {
             if let Ok(t) = load::<windows_core::IInspectable>(&format!(r##"<TextBlock {} Text="No setting matches." FontSize="{{$fs12}}" Foreground="{{$text3}}" IsHitTestVisible="False"/>"##, ui::NS)) {
                 items.push(Some(t));
             }
@@ -1212,15 +1012,13 @@ impl State {
     /// Enter in the find box, or a hit picked: its section and group open, and its row has
     /// the focus. `chosen` is the picked row of the list (None: Enter, the first hit).
     pub(crate) fn prefs_find_go(&mut self, chosen: Option<usize>) {
-        let Some(&(sec, group, key, _)) = self.prefs.find_hits.get(chosen.unwrap_or(0)) else { return };
+        let Some(&(sec, group, key, _)) = self.prefs.page.find_hits().get(chosen.unwrap_or(0)) else { return };
         if !self.wizard_all || !self.wizard_shown() {
             return;
         }
         // as a section's button does: what is typed on this page stays in the draft
         self.prefs_harvest();
-        self.prefs.sec = sec;
-        self.prefs.group = group;
-        self.prefs.list_page = 0;
+        self.prefs.page.select(sec, group);
         self.wizard_show();
         self.wizard_focus_control(&format!("Pf_{key}"));
     }
@@ -1303,9 +1101,9 @@ impl State {
                 x += &help(p.help);
                 let enabled_drives: Vec<String> = v.split(',').map(str::trim).filter(|d| !d.is_empty()).map(str::to_lowercase).collect();
                 let drives = State::fixed_drives_pub();
-                let (range, pages) = page_range(drives.len(), self.prefs.list_page);
-                self.prefs.drives = drives.iter().enumerate().skip(range.start).take(range.len()).map(|(i, d)| (i, d.clone())).collect();
-                for (i, d) in &self.prefs.drives {
+                let (range, pages) = page_range(drives.len(), self.prefs.page.list_page());
+                self.prefs.page.record_drive_rows(&drives, &range);
+                for (i, d) in self.prefs.page.drives() {
                     x += &format!(r##"<ToggleSwitch x:Name="PfDrv{i}" AutomationProperties.Name="{0}" OnContent="{0}" OffContent="{0}" IsOn="{1}" FontSize="{{$fs13}}"/>"##, ui::esc(d), on(if enabled_drives.contains(&d.to_lowercase()) { "1" } else { "0" }));
                 }
                 if drives.is_empty() {
@@ -1327,7 +1125,7 @@ impl State {
                     x += &help("Nothing added yet. Program Files is always checked.");
                 }
                 let add = b("PfB_progAdd", "Add folder...");
-                let (range, pages) = page_range(paths.len(), self.prefs.list_page);
+                let (range, pages) = page_range(paths.len(), self.prefs.page.list_page());
                 for (i, path) in paths.iter().enumerate().skip(range.start).take(range.len()) {
                     x += &format!(
                         r##"<Grid ColumnSpacing="8" Margin="0,4,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{0}" ToolTipService.ToolTip="{0}" FontFamily="Consolas" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" IsTextSelectionEnabled="True"/><Button x:Name="PfB_progDel{i}" Grid.Column="1" AutomationProperties.Name="Remove {0}" Content="Remove" Padding="8,1" FontSize="{{$fs12}}" CornerRadius="{{$rc4}}" VerticalAlignment="Top"/></Grid>"##,
@@ -1345,7 +1143,7 @@ impl State {
                 if kept.is_empty() {
                     x += &help("Nothing yet. Keep on a finding adds it here.");
                 }
-                let (range, pages) = page_range(kept.len(), self.prefs.list_page);
+                let (range, pages) = page_range(kept.len(), self.prefs.page.list_page());
                 for (i, k) in kept.iter().enumerate().skip(range.start).take(range.len()) {
                     x += &format!(
                         r##"<Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{0}" ToolTipService.ToolTip="{0}" FontFamily="Consolas" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/><Button x:Name="PfB_unkeep{i}" Grid.Column="1" AutomationProperties.Name="Remove {0}" Content="Remove" Padding="8,1" FontSize="{{$fs12}}" CornerRadius="{{$rc4}}"/></Grid>"##,
@@ -1383,12 +1181,7 @@ impl State {
             "historyDisk" => {
                 x += &help(p.help);
                 let disk = &self.prefs.history_disk;
-                let summary = match &disk.summary {
-                    Some(Ok((n, bytes, 0))) => format!("{n} snapshots, {}", self.size(*bytes)),
-                    Some(Ok((n, bytes, busy))) => format!("{n} snapshots, {} ({busy} in use right now)", self.size(*bytes)),
-                    Some(Err(e)) => e.clone(),
-                    None => "Checking History...".into(),
-                };
+                let summary = wizard_logic::history_disk_summary(&disk.summary, |bytes| self.size(bytes));
                 let clear = if disk.clearing() {
                     r#"<Button x:Name="PfB_histClear" Content="Clearing..." IsEnabled="False"/>"#.into()
                 } else if disk.can_clear() {
@@ -1406,7 +1199,7 @@ impl State {
                 if list.is_empty() {
                     x += &help("No backups yet. They are made when you clean a registry list in Cleaners.");
                 }
-                let (range, pages) = page_range(list.len(), self.prefs.list_page);
+                let (range, pages) = page_range(list.len(), self.prefs.page.list_page());
                 for (i, bk) in list.iter().enumerate().skip(range.start).take(range.len()) {
                     // the date comes from the file name's own stamp; a stamp too far out is
                     // skipped, never made to panic
@@ -1429,7 +1222,7 @@ impl State {
     /// Read the page's controls back into the draft (before the page changes, and on Save).
     pub(crate) fn prefs_harvest(&mut self) {
         let Some(fe) = self.prefs.fe.clone() else { return };
-        for k in self.prefs.shown.clone() {
+        for k in self.prefs.page.shown().to_vec() {
             let Some(p) = prefs::get(k) else { continue };
             let name = format!("Pf_{k}");
             let v = match &p.kind {
@@ -1438,13 +1231,10 @@ impl State {
                 Kind::Range(..) => find::<RangeBase>(&fe, &name).and_then(|r| r.Value()).ok().map(|v| v.round().to_string()),
                 Kind::Choice(..) => find::<Selector>(&fe, &name).and_then(|s| s.SelectedIndex()).ok().map(|i| i.max(0).to_string()),
                 Kind::Custom if k == "searchDrivesOn" => {
-                    let mut on: std::collections::BTreeSet<_> = self.prefs.draft.get(k).into_iter().flat_map(|s| s.split(',')).map(str::trim).filter(|d| !d.is_empty()).map(str::to_ascii_uppercase).collect();
-                    for (i, d) in &self.prefs.drives {
-                        if let Ok(value) = find::<ToggleSwitch>(&fe, &format!("PfDrv{i}")).and_then(|t| t.IsOn()) {
-                            if value { on.insert(d.clone()); } else { on.remove(d); }
-                        }
-                    }
-                    Some(on.into_iter().collect::<Vec<_>>().join(","))
+                    let changes = self.prefs.page.drives().iter().filter_map(|(i, d)| {
+                        find::<ToggleSwitch>(&fe, &format!("PfDrv{i}")).and_then(|t| t.IsOn()).ok().map(|value| (d, value))
+                    });
+                    Some(wizard_logic::search_drives_draft(self.prefs.draft.get(k), changes))
                 }
                 Kind::Custom if k == "searchColumns" => {
                     let mut hidden = 0;
@@ -1503,15 +1293,15 @@ impl State {
         }
         match name {
             n if n.starts_with("Tm") => self.theme_button(n),
-            n if n.starts_with("PfB_pageNext") => self.prefs.list_page += 1,
-            n if n.starts_with("PfB_pagePrev") => self.prefs.list_page = self.prefs.list_page.saturating_sub(1),
+            n if n.starts_with("PfB_pageNext") => self.prefs.page.next_list_page(),
+            n if n.starts_with("PfB_pagePrev") => self.prefs.page.previous_list_page(),
             n if crate::settings::read_only() && matches!(n, "PfB_data" | "PfB_local" | "PfB_browserBackups" | "PfB_logOpen" | "PfB_logClear" | "PfB_aiForget" | "PfB_histClear" | "PfB_keepAdd" | "PfB_recentClear")
                 || crate::settings::read_only() && (n.starts_with("PfB_regBack") || n.starts_with("PfB_unkeep")) => {
                 self.prefs.note = Some("Screenshot mode cannot change or open profile data.".into());
             }
             "PfB_reset" | "PfB_resetAll" => {
                 let elevated = sprawl_core::is_elevated();
-                let shown = self.prefs.shown.clone();
+                let shown = self.prefs.page.shown().to_vec();
                 let plan = reset_plan(name, &shown);
                 reset_draft(&mut self.prefs.draft, plan.keys, elevated);
                 if plan.theme {
@@ -1579,7 +1369,7 @@ impl State {
             }
             "PfB_progAdd" => {
                 if let Some(picked) = crate::dialogs::pick_setting_folder(self.hwnd, "Select a program folder") {
-                    match checked_program_folder(&picked) {
+                    match wizard_logic::checked_program_folder(&picked, crate::cleanup::key) {
                         Err(e) => self.prefs.note = Some(e),
                         Ok(path) => {
                             let mut paths = sprawl_advisor::program_folders::parse(self.prefs.draft.get("programFolders").map_or("", String::as_str)).unwrap_or_default();
@@ -1713,34 +1503,34 @@ impl State {
 
     /// The provider list changed: show the fields that provider needs.
     pub(crate) fn wizard_provider(&mut self) {
-        let p = Provider::ALL[selected(self, "WizProvider").min(Provider::ALL.len() - 1)];
+        let p = wizard_logic::provider_at(selected(self, "WizProvider"));
         // a key typed for one provider never goes to another (Fable 1.0.4-1.0.5 P2-4)
         thread_local! { static TYPED_FOR: std::cell::Cell<Option<Provider>> = const { std::cell::Cell::new(None) }; }
         if TYPED_FOR.with(|t| t.replace(Some(p))).is_some_and(|q| q != p) {
             self.wizard_discard_secret();
         }
-        shown(self, "WizKeyRow", p.needs_key());
-        shown(self, "WizUrlRow", p == Provider::OpenAi);
-        shown(self, "WizLoadModels", matches!(p, Provider::OpenAi | Provider::Anthropic));
+        let fields = wizard_logic::provider_fields(p);
+        shown(self, "WizKeyRow", fields.key);
+        shown(self, "WizUrlRow", fields.url);
+        shown(self, "WizLoadModels", fields.load_models);
         if p == Provider::OpenAi {
             let i = sprawl_advisor::llm::models::preset_index(&field(self, "WizUrl"));
             if i != selected(self, "WizUrlPreset") {
                 select(self, "WizUrlPreset", i);
             }
         }
-        shown(self, "WizCodexRisk", p == Provider::Codex);
-        shown(self, "WizModelRow", p != Provider::Off);
+        shown(self, "WizCodexRisk", fields.codex_risk);
+        shown(self, "WizModelRow", fields.model);
         if p != Provider::OpenAi { shown(self, "WizRemoveAi", false); }
-        // an empty model, or another provider's default, becomes this provider's default
         let m = field(self, "WizModel").trim().to_string();
-        if p != Provider::Off && (m.is_empty() || Provider::ALL.iter().any(|q| q.default_model() == m)) {
+        if wizard_logic::use_default_model(p, &m) {
             set_field(self, "WizModel", p.default_model());
         }
         self.wizard_key_hint(p);
         // the list of models for this provider; a text box until (and unless) it arrives. An
         // OpenAI-compatible address is asked only on "Load models", never while it is typed;
         // nothing is asked while working offline
-        if self.prefs.shown.contains(&"ai") { self.wizard_local_models(); }
+        if self.prefs.page.shown().contains(&"ai") { self.wizard_local_models(); }
         self.wizard_models();
         self.wizard_provider_rows();
     }
@@ -1765,7 +1555,7 @@ impl State {
     }
 
     fn wizard_local_models(&mut self) {
-        let p = Provider::ALL[selected(self, "WizProvider").min(Provider::ALL.len() - 1)];
+        let p = wizard_logic::provider_at(selected(self, "WizProvider"));
         if self.wizard_request_allowed() && matches!(p, Provider::ClaudeCode | Provider::Codex) {
             self.wiz_models.want(p, "", "");
         }
@@ -1782,7 +1572,7 @@ impl State {
         self.prefs.ai_edited = true;
         if address {
             self.wizard_discard_secret();
-            let provider = Provider::ALL[selected(self, "WizProvider").min(Provider::ALL.len() - 1)];
+            let provider = wizard_logic::provider_at(selected(self, "WizProvider"));
             self.wizard_key_hint(provider);
             self.wizard_models();
         }
@@ -1794,7 +1584,7 @@ impl State {
         let target = config::CredentialTarget::for_provider(p, &url);
         let forget = target.is_some() && target.as_ref() == self.prefs.ai_forget_key.as_ref();
         if let Ok(k) = find::<PasswordBox>(&self.root, "WizKey") {
-            let hint = if forget { "Key will be removed on Save" } else if has { "Saved key; leave empty to keep it" } else { "Paste an API key" };
+            let hint = wizard_logic::key_hint(forget, has);
             let _ = k.SetPlaceholderText(&hint.into());
         }
         shown(self, "WizForgetKey", has && !forget);
@@ -1847,7 +1637,7 @@ impl State {
 
     /// The web-lookup switch shows only once a provider is chosen.
     fn wizard_provider_rows(&self) {
-        let p = Provider::ALL[selected(self, "WizProvider").min(Provider::ALL.len() - 1)];
+        let p = wizard_logic::provider_at(selected(self, "WizProvider"));
         if let Some(fe) = &self.prefs.fe {
             if let Ok(e) = find::<UIElement>(fe, "PfRow_aiWebLookup") {
                 let _ = e.SetVisibility(if p == Provider::Off { Visibility::Collapsed } else { Visibility::Visible });
@@ -1865,7 +1655,7 @@ impl State {
             }
             "WizBack" => {
                 self.prefs_harvest();
-                self.wizard_page = self.wizard_page.saturating_sub(1);
+                self.wizard_page = wizard_logic::previous_step(self.wizard_page);
                 self.wizard_show();
             }
             "WizUseDetected" => {
@@ -1884,7 +1674,7 @@ impl State {
                 if !self.wizard_request_allowed() {
                     return;
                 }
-                let p = Provider::ALL[selected(self, "WizProvider").min(Provider::ALL.len() - 1)];
+                let p = wizard_logic::provider_at(selected(self, "WizProvider"));
                 self.wiz_models.reset();
                 self.wiz_models.want(p, &field(self, "WizUrl"), &typed_key(self));
                 self.wizard_models();
@@ -1913,15 +1703,13 @@ impl State {
                 self.prefs_harvest();
                 self.prefs.note = None;
                 self.prefs.clear_armed = false;
-                self.prefs.sec = n[5..].parse().unwrap_or(0);
-                self.prefs.group = 0;
-                self.prefs.list_page = 0;
+                self.prefs.page.select(n[5..].parse().unwrap_or(0), 0);
                 self.wizard_show();
             }
             "WizNext" if self.wizard_all => self.wizard_finish(),
             // Cancel: nothing is saved, and the look tried on the Theme page goes back
             "WizSkip" if self.wizard_all => self.wizard_cancel(),
-            "WizNext" if self.wizard_page + 1 < PAGES => {
+            "WizNext" if wizard_logic::has_next_step(self.wizard_page, PAGES) => {
                 self.prefs_harvest();
                 self.wizard_page += 1;
                 self.wizard_show();
@@ -1941,24 +1729,12 @@ impl State {
             return;
         }
         let mut notes: Vec<String> = Vec::new();
-        let changed: Vec<(&'static Pref, String)> = PREFS
-            .iter()
-            .filter(|p| p.key != "aiWebLookup")
-            .filter_map(|p| {
-                let v = self.prefs.draft.get(p.key)?;
-                (self.prefs.orig.get(p.key) != Some(v)).then(|| (p, v.clone()))
-            })
-            .collect();
+        let changed = wizard_logic::changed_preferences(&self.prefs.draft, self.prefs.page.original_values(), PREFS.iter().map(|p| (p.key, p)));
         for (p, v) in &changed {
-            let error = match p.key {
-                "scanExclude" => sprawl_advisor::exclusions::parse(v).err(),
-                "programFolders" => sprawl_advisor::program_folders::parse(v).err(),
-                "uninstaller" => uninstaller_path(v).err(),
-                _ => match p.kind {
-                    Kind::Number(k, unit) if choice_number(v, k.floor, k.max).is_none() => Some(format!("{}: enter a whole number from {} to {} {unit}.", p.label, k.floor, k.max)),
-                    _ => None,
-                },
-            };
+            let error = wizard_logic::preference_error(p.key, v, || match p.kind {
+                Kind::Number(k, unit) => wizard_logic::number_error(v, k.floor, k.max, p.label, unit),
+                _ => None,
+            });
             if let Some(e) = error {
                 self.pref_error(p.key, e);
                 return;
@@ -1966,19 +1742,19 @@ impl State {
         }
         let web = switch_draft(&self.prefs.draft, "aiWebLookup");
         let key = typed_key(self);
-        let name: String = field(self, "WizAiName").trim().chars().filter(|c| !c.is_control()).take(40).collect();
+        let name = wizard_logic::ai_name(&field(self, "WizAiName"));
         let ai_edit = ai_needs_save(self.prefs.ai_edited || name != self.prefs.ai_orig.custom, self.prefs.ai_orig.web_lookup, web, &key);
         let mut ai = self.prefs.ai_orig.clone();
         if ai_edit {
-            ai.provider = Provider::ALL[selected(self, "WizProvider").min(Provider::ALL.len() - 1)];
+            ai.provider = wizard_logic::provider_at(selected(self, "WizProvider"));
             ai.web_lookup = web;
             ai.model = self.wizard_model();
             ai.base_url = field(self, "WizUrl").trim().to_string();
             ai.custom = if ai.provider == Provider::OpenAi { name } else { String::new() };
             ai.customs = self.prefs.ai_customs.clone();
             ai.efforts = self.prefs.ai_efforts.clone();
-            if ai.provider == Provider::OpenAi && !ai.base_url.is_empty() && sprawl_advisor::llm::agent::host_of(&ai.base_url).is_none() {
-                self.pref_error("ai", "Enter a valid server address, or choose a service from the dropdown.".into());
+            if let Some(error) = wizard_logic::ai_address_error(&ai) {
+                self.pref_error("ai", error);
                 return;
             }
             if !ai.keep_custom(&self.prefs.ai_custom) {
@@ -2075,14 +1851,10 @@ impl State {
 
     fn pref_error(&mut self, key: &str, message: String) {
         if self.wizard_all {
-            for (sec, s) in Sec::ALL.into_iter().enumerate() {
-                if let Some(group) = s.groups().iter().position(|g| g.1.contains(&key)) {
-                    self.prefs.sec = sec;
-                    self.prefs.group = group;
-                    break;
-                }
+            if let Some((sec, group)) = wizard_logic::error_group(key, Sec::ALL.into_iter().map(Sec::groups)) {
+                self.prefs.page.select_error(sec, group);
             }
-        } else if let Some(i) = WIZARD.iter().position(|p| p.3.contains(&key)) {
+        } else if let Some(i) = wizard_logic::error_page(key, WIZARD.iter().map(|p| p.3)) {
             self.wizard_page = i;
         }
         self.prefs.note = Some(message);
@@ -2118,25 +1890,22 @@ impl State {
     }
 
     fn wizard_choices(&self, current: &str) -> Option<Vec<String>> {
-        let mut list = self.wiz_models.choices(current)?;
-        if current.is_empty() { list.insert(0, String::new()); }
-        Some(list)
+        wizard_logic::wizard_choices(self.wiz_models.choices(current), current)
     }
 
     fn wizard_effort(&self) {
         let Ok(host) = find::<Border>(&self.root, "WizEffortHost") else { return };
-        let provider = Provider::ALL[selected(self, "WizProvider").min(Provider::ALL.len() - 1)];
+        let provider = wizard_logic::provider_at(selected(self, "WizProvider"));
         let model = self.wizard_model();
         let levels = sprawl_advisor::llm::effort::levels(provider, &field(self, "WizUrl"), &model);
         if levels.is_empty() {
             let _ = host.SetChild(None::<&UIElement>);
             return;
         }
-        let default = sprawl_advisor::llm::effort::sprawl_default(provider, &levels)
-            .map_or_else(|| "Default (provider)".to_string(), |d| format!("Default ({d})"));
+        let default = wizard_logic::effort_default(provider, &levels);
         let mut names = vec![default.as_str()];
         names.extend(levels.iter().map(String::as_str));
-        let pick = self.prefs.ai_efforts.get(&model).and_then(|v| levels.iter().position(|l| l == v)).map_or(0, |i| i + 1);
+        let pick = wizard_logic::effort_pick(&levels, self.prefs.ai_efforts.get(&model));
         let x = labelled_row("WizEffort", "Reasoning effort", &combo("WizEffort", &names, pick));
         let Ok(fe) = load::<FrameworkElement>(&x.replacen("<Grid ", &format!("<Grid {} ", ui::NS), 1)) else { return };
         let _ = host.SetChild(&fe);
@@ -2158,16 +1927,14 @@ impl State {
     fn wizard_model(&self) -> String {
         let typed = field(self, "WizModel").trim().to_string();
         let pick = find::<Border>(&self.root, "WizModelHost").ok().and_then(|h| h.Child().ok()).and_then(|c| windows_core::Interface::cast::<Selector>(&c).ok()).and_then(|s| s.SelectedIndex().ok());
-        match (pick, self.wizard_choices(&typed)) {
-            (Some(i), Some(list)) => usize::try_from(i).ok().and_then(|i| list.get(i).cloned()).unwrap_or(typed),
-            _ => typed,
-        }
+        let choices = self.wizard_choices(&typed);
+        wizard_logic::wizard_model(typed, pick, choices)
     }
 }
 
 #[cfg(test)]
 mod card_tests {
-    use super::{card_size, focus_state, xaml};
+    use super::{focus_state, xaml};
     use crate::bindings::Microsoft::UI::Xaml::FocusState;
 
     #[test]
@@ -2196,34 +1963,6 @@ mod card_tests {
         assert!(!disk.clearing() && disk.can_clear());
         assert_eq!(disk.summary.as_ref().unwrap().as_ref().unwrap(), &(3, 300, 3));
         assert!(disk.note.as_deref().unwrap().contains("Could not clear 3"));
-    }
-
-    #[test]
-    fn numeric_edits_reject_punctuation_overflow_and_out_of_range_input() {
-        use super::choice_number as read;
-        assert_eq!(read(" 15 ", 1, 30), Some(15));
-        for invalid in ["1.5", "1,5", "1e1", "-1", " ", "0", "31", "18446744073709551616"] {
-            assert_eq!(read(invalid, 1, 30), None, "{invalid}");
-        }
-    }
-
-    #[test]
-    fn unrelated_settings_do_not_write_ai_but_key_and_web_changes_do() {
-        use super::ai_needs_save as needs;
-        assert!(!needs(false, false, false, " "));
-        assert!(!needs(false, true, true, ""));
-        assert!(needs(true, false, false, ""));
-        assert!(needs(false, false, true, ""));
-        assert!(needs(false, false, false, "fixture key"));
-    }
-
-    #[test]
-    fn either_saved_or_draft_offline_blocks_a_request() {
-        use super::request_allowed as allowed;
-        assert!(allowed(false, false));
-        assert!(!allowed(true, false));
-        assert!(!allowed(false, true));
-        assert!(!allowed(true, true));
     }
 
     #[test]
@@ -2299,25 +2038,8 @@ mod card_tests {
     }
 
     #[test]
-    fn the_last_keep_page_still_contains_every_entry() {
-        let n = 213;
-        let (first, pages) = super::page_range(n, 0);
-        assert!(pages > 1 && first.start == 0);
-        let all: Vec<_> = (0..pages).flat_map(|i| super::page_range(n, i).0).collect();
-        assert_eq!(all, (0..n).collect::<Vec<_>>());
-        assert_eq!(super::page_range(n, pages).0.end, n);
+    fn the_overlay_has_no_scroll_viewer() {
         assert!(!xaml().contains("<ScrollViewer"));
-    }
-
-    #[test]
-    fn the_card_keeps_its_size_with_room_and_shrinks_without() {
-        assert_eq!(card_size(true, 1680.0, 1080.0), (940.0, 680.0));
-        assert_eq!(card_size(false, 1680.0, 1080.0), (640.0, 610.0));
-        assert_eq!(card_size(true, 0.0, 0.0), (940.0, 680.0));
-        assert_eq!(card_size(true, 1000.0, 560.0), (940.0, 512.0));
-        assert_eq!(card_size(true, 760.0, 520.0), (712.0, 472.0));
-        assert_eq!(card_size(false, 500.0, 300.0), (452.0, 252.0));
-        assert_eq!(card_size(true, 100.0, 100.0), (240.0, 240.0));
     }
 
     /// The overlay covers the window, so Tab must stay in it: the root cycles the tab order, and

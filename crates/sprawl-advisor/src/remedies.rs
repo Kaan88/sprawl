@@ -255,6 +255,15 @@ impl ReviewedCompression {
     pub fn matches(&self, path: &Path, command: &str) -> bool { self.path == path && self.command == command }
 }
 
+#[cfg(feature = "test-support")]
+impl ReviewedCompression {
+    /// A receipt for `path` and `command` as the review would make it, without reading the
+    /// folder. Only for another crate's tests (feature `test-support`).
+    pub fn for_test(path: &Path, command: &str) -> Self {
+        Self { path: path.to_path_buf(), command: command.into(), id: (0, 0), origin: Origin::Other }
+    }
+}
+
 pub fn review_compression(path: &Path, command: &str) -> Result<ReviewedCompression, String> {
     review_compression_in(path, command, &CompactPolicy::current())
 }

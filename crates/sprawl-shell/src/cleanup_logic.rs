@@ -1,0 +1,3429 @@
+//! The clean-up's ticks, checks, run and words, shared by the front ends: what is ticked, what a
+//! run takes and leaves, how it went. Nothing here draws anything.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::Instant;
+
+use sprawl_advisor::clean::{self, Action, Outcome};
+use sprawl_advisor::cleaners::Closed;
+use sprawl_advisor::{Finding, Remedy, Risk, Source};
+use sprawl_core::Tree;
+
+/// The ticks and the clean-up's state, kept in the Advisor.
+#[derive(Default)]
+pub struct Cleanup {
+    context: Option<SelectionContext>,
+    confirmation_selection: Option<(HashSet<String>, HashSet<String>, Option<String>)>,
+    /// Ticked findings, by lower-case path.
+    ticked: HashSet<String>,
+    /// The compression the user picked for a compress item (B1), by lower-case path.
+    algs: std::collections::HashMap<String, String>,
+    /// The report generation the default ticks were set for.
+    ticked_for: Option<u64>,
+    /// Ticks carried over a restart as administrator, for the first report.
+    pending: Option<HashSet<String>>,
+    /// How many ticks did not fit on that restart's command line, to say once.
+    pending_left: usize,
+    /// The review panel is open.
+    review: bool,
+    /// External commands shown as runnable in the review, not just ticked.
+    reviewed_tools: std::cell::RefCell<std::collections::HashMap<(PathBuf, String), Result<clean::ReviewedExternal, String>>>,
+    reviewed_compressions: std::cell::RefCell<std::collections::HashMap<(PathBuf, String), Result<sprawl_advisor::remedies::ReviewedCompression, String>>>,
+    /// "These are my own files and I want them gone" is ticked.
+    own_ok: bool,
+    /// The ticks are the ones Sprawl chose.
+    auto: bool,
+    /// The review is for this one finding (its row's Clean up...), not for the ticks.
+    single: Option<String>,
+    pub running: Option<Running>,
+    /// The last clean-up's result, shown until dismissed.
+    pub done: Option<Done>,
+    /// What a pattern or keep-days item would free now, counted when the review opens (by path key).
+    pub measured: std::collections::HashMap<String, u64>,
+    measuring: Option<Receiver<(String, u64)>>,
+    /// Ticked privacy parts (Report::privacy), by lower-case path: only ever by the user, one by
+    /// one. A set that went is unticked; one held back stays ticked for "Check again".
+    privacy_ticked: HashSet<String>,
+    /// "I understand what each of these removes" is ticked.
+    privacy_ok: bool,
+    /// A row Sprawl doesn't tick that was clicked once (R7c), by lower-case path: the row says
+    /// why it isn't ticked, and a second click ticks it.
+    armed: Option<String>,
+    /// Ticked from the AI's suggestion (R9), by lower-case path: shown in the AI's purple
+    /// until the user touches the row.
+    ai_ticked: HashSet<String>,
+}
+
+pub struct SelectionContext {
+    tree: std::sync::Weak<Tree>,
+    findings: Vec<Finding>,
+    privacy: Vec<Finding>,
+    definitions: Vec<sprawl_advisor::cleaners::CleanerDef>,
+}
+
+impl SelectionContext {
+    /// The tree and the report the ticks are made on.
+    pub fn new(tree: &Arc<Tree>, findings: Vec<Finding>, privacy: Vec<Finding>, definitions: Vec<sprawl_advisor::cleaners::CleanerDef>) -> Self {
+        SelectionContext { tree: Arc::downgrade(tree), findings, privacy, definitions }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.tree.upgrade().zip(other.tree.upgrade()).is_some_and(|(a, b)| Arc::ptr_eq(&a, &b))
+            && self.findings == other.findings && self.privacy == other.privacy && self.definitions == other.definitions
+    }
+
+    fn unchanged(&self, finding: &Finding, next: &Self) -> bool {
+        self.findings.iter().chain(&self.privacy).any(|old| old == finding)
+            && match &finding.source {
+                Source::Rule(id) => sprawl_advisor::cleaners::selection_fingerprint(&self.definitions, id)
+                    == sprawl_advisor::cleaners::selection_fingerprint(&next.definitions, id),
+                _ => true,
+            }
+    }
+}
+
+impl Cleanup {
+    pub fn begin_review(&mut self) {
+        self.reviewed_tools.get_mut().clear();
+        self.reviewed_compressions.get_mut().clear();
+        self.review = true;
+    }
+
+    pub fn clear_privacy_selection(&mut self) {
+        self.privacy_ticked.clear();
+        self.privacy_ok = false;
+        self.review = false;
+        self.reviewed_tools.get_mut().clear();
+        self.reviewed_compressions.get_mut().clear();
+        self.confirmation_selection = None;
+        self.measuring = None;
+    }
+
+    pub fn sync_confirmation_selection(&mut self) -> bool {
+        let next = (self.ticked.clone(), self.privacy_ticked.clone(), self.single.clone());
+        if self.confirmation_selection.as_ref() == Some(&next) { return false; }
+        self.own_ok = false;
+        self.privacy_ok = false;
+        self.reviewed_tools.get_mut().clear();
+        self.reviewed_compressions.get_mut().clear();
+        self.confirmation_selection = Some(next);
+        true
+    }
+
+    pub fn bind(&mut self, next: Option<SelectionContext>) -> bool {
+        if self.context.as_ref().zip(next.as_ref()).is_some_and(|(a, b)| a.same(b)) || self.context.is_none() && next.is_none() { return false; }
+        // No report for now (the Advisor reading the tree again after a clean-up): the ticks
+        // wait, still bound to the findings they were made on, and are reconciled with the next
+        // report when it comes. Nothing can run meanwhile: there is nothing to review.
+        if next.is_none() {
+            let had = self.review || self.single.is_some() || self.armed.is_some() || self.own_ok || self.privacy_ok;
+            self.own_ok = false;
+            self.privacy_ok = false;
+            self.review = false;
+            self.single = None;
+            self.armed = None;
+            self.measuring = None;
+            return had;
+        }
+        if let Some(old) = &self.context {
+            self.ticked.retain(|path| next.as_ref().is_some_and(|n| n.findings.iter().any(|f| key(&f.path) == *path && old.unchanged(f, n))));
+            self.privacy_ticked.retain(|path| next.as_ref().is_some_and(|n| n.privacy.iter().any(|f| key(&f.path) == *path && old.unchanged(f, n))));
+        }
+        self.own_ok = false;
+        self.privacy_ok = false;
+        self.review = false;
+        self.single = None;
+        self.armed = None;
+        self.ai_ticked.clear();
+        self.measured.clear();
+        self.measuring = None;
+        self.context = next;
+        true
+    }
+}
+
+/// The ticks and the consents, read: the front end draws them, and changes them only through
+/// the named steps below.
+impl Cleanup {
+    /// Ticked findings, by lower-case path.
+    pub fn ticked(&self) -> &HashSet<String> {
+        &self.ticked
+    }
+
+    /// The report generation the ticks were set for.
+    pub fn ticked_for(&self) -> Option<u64> {
+        self.ticked_for
+    }
+
+    /// Ticks carried over a restart as administrator, waiting for the first report.
+    pub fn pending(&self) -> Option<&HashSet<String>> {
+        self.pending.as_ref()
+    }
+
+    /// The review panel is open.
+    pub fn is_reviewing(&self) -> bool {
+        self.review
+    }
+
+    /// "These are my own files and I want them gone" is ticked.
+    pub fn own_ok(&self) -> bool {
+        self.own_ok
+    }
+
+    /// "I understand what each of these removes" is ticked.
+    pub fn privacy_ok(&self) -> bool {
+        self.privacy_ok
+    }
+
+    /// The ticks are the ones Sprawl chose.
+    pub fn auto(&self) -> bool {
+        self.auto
+    }
+
+    /// The finding a one-row review is for, by lower-case path.
+    pub fn single(&self) -> Option<&str> {
+        self.single.as_deref()
+    }
+
+    /// The row a first click armed (R7c), by lower-case path.
+    pub fn armed(&self) -> Option<&str> {
+        self.armed.as_deref()
+    }
+
+    /// Ticked from the AI's suggestion (R9) and not touched since, by lower-case path.
+    pub fn ai_ticked(&self) -> &HashSet<String> {
+        &self.ai_ticked
+    }
+
+    /// Ticked privacy parts, by lower-case path.
+    pub fn privacy_ticked(&self) -> &HashSet<String> {
+        &self.privacy_ticked
+    }
+}
+
+/// The ticks and the consents, changed: each step as the front end took it.
+impl Cleanup {
+    /// The ticks carried over a restart as administrator, for the first report, and how many
+    /// did not fit on its command line, to say once.
+    pub fn carry_over(&mut self, ticks: HashSet<String>, left: usize) {
+        self.pending = Some(ticks);
+        self.pending_left = left;
+    }
+
+    /// The user's pick of compression for the compress item at `k`.
+    pub fn set_alg(&mut self, k: String, alg: String) {
+        self.algs.insert(k, alg);
+    }
+
+    /// Tick or untick "These are my own files and I want them gone".
+    pub fn toggle_own_ok(&mut self) {
+        self.own_ok = !self.own_ok;
+    }
+
+    /// Tick or untick "I understand what each of these removes".
+    pub fn toggle_privacy_ok(&mut self) {
+        self.privacy_ok = !self.privacy_ok;
+    }
+
+    /// Open the review for the one finding at `k` (its row's Clean up...).
+    pub fn review_one(&mut self, k: String) {
+        self.single = Some(k);
+        self.begin_review();
+        self.own_ok = false;
+    }
+
+    /// Open the review for the ticks.
+    pub fn review_ticks(&mut self) {
+        self.single = None;
+        self.begin_review();
+        self.own_ok = false;
+        self.privacy_ok = false;
+    }
+
+    /// Back from the review to the list.
+    pub fn leave_review(&mut self) {
+        self.review = false;
+        self.single = None;
+    }
+
+    /// Close the review, the rest as it is.
+    pub fn close_review(&mut self) {
+        self.review = false;
+    }
+
+    /// Tick all of `keys`, the user's own now.
+    pub fn tick_more(&mut self, keys: impl IntoIterator<Item = String>) {
+        self.ticked.extend(keys);
+        self.single = None;
+        self.own_ok = false;
+        self.auto = false;
+    }
+
+    /// Untick all of `keys`.
+    pub fn untick_many(&mut self, keys: impl IntoIterator<Item = String>) {
+        for k in keys {
+            self.ticked.remove(&k);
+        }
+        self.single = None;
+        self.own_ok = false;
+        self.auto = false;
+    }
+
+    /// Tick `keys` from the AI's suggestion: marked as the AI's until the user touches them.
+    pub fn tick_from_ai(&mut self, keys: impl IntoIterator<Item = String>) {
+        for k in keys {
+            self.ticked.insert(k.clone());
+            self.ai_ticked.insert(k);
+        }
+        self.single = None;
+        self.own_ok = false;
+        self.auto = false;
+    }
+
+    /// Put back the ticks the Cleaners tab remembers (`keys`).
+    pub fn tick_remembered(&mut self, keys: impl IntoIterator<Item = String>) {
+        self.ticked.extend(keys);
+        self.own_ok = false;
+    }
+
+    /// The ticks are `ticked`, what "Tick enough" chose.
+    pub fn select_enough(&mut self, ticked: HashSet<String>) {
+        self.ticked = ticked;
+        self.auto = false;
+    }
+
+    /// The ticks are exactly `keys`, a goal's option: nothing else ticked, the review closed.
+    pub fn tick_goal(&mut self, keys: HashSet<String>) {
+        self.ticked = keys;
+        self.ai_ticked.clear();
+        self.privacy_ticked.clear();
+        self.privacy_ok = false;
+        self.own_ok = false;
+        self.single = None;
+        self.auto = false;
+        self.review = false;
+    }
+
+    /// Nothing ticked, privacy parts included.
+    pub fn untick_all(&mut self) {
+        self.ticked.clear();
+        self.privacy_ticked.clear();
+        self.privacy_ok = false;
+        self.single = None;
+        self.own_ok = false;
+    }
+
+    /// The ticks, the review and the consents all dropped, with the report they were for.
+    pub fn forget_ticks(&mut self) {
+        self.ticked.clear();
+        self.ticked_for = None;
+        self.review = false;
+        self.single = None;
+        self.privacy_ticked.clear();
+        self.privacy_ok = false;
+        self.ai_ticked.clear();
+        self.own_ok = false;
+    }
+
+    /// `running` started: the review closes and the last result goes.
+    pub fn started(&mut self, running: Running) {
+        self.review = false;
+        self.single = None;
+        self.done = None;
+        self.running = Some(running);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn revoking_privacy_keeps_normal_ticks_but_closes_the_review() {
+    let mut c = Cleanup { privacy_ok: true, review: true, ..Cleanup::default() };
+    c.privacy_ticked.insert("private item".into());
+    c.ticked.insert("space item".into());
+    c.clear_privacy_selection();
+    assert!(!c.privacy_ok && !c.review && c.privacy_ticked.is_empty());
+    assert!(c.ticked.contains("space item"));
+}
+
+pub struct Item {
+    pub path: PathBuf,
+    pub title: String,
+    pub bytes: u64,
+    pub state: ItemState,
+    /// The rule (a cleaner part) it came from, if any: what it freed is remembered for it.
+    pub rule: Option<String>,
+    /// It goes to the Recycle Bin (the user's own files, with the setting on).
+    pub recycle: bool,
+    /// A privacy part's set: not counted in what was freed.
+    pub privacy: bool,
+    /// The tool command it runs, written into the clean-up log with its output (R7).
+    pub command: Option<String>,
+    /// Advice shown only if this item actually removed something.
+    pub prevention: Option<&'static str>,
+    pub learn: bool,
+    /// What happens to it (deleted, to the bin, compressed in place...), as the review said.
+    pub fate: Fate,
+    /// The clean-up is over and its folder is being read again for what is left.
+    pub measuring: bool,
+}
+
+pub enum ItemState {
+    Waiting,
+    Running(u64),
+    Done(Outcome),
+}
+
+pub struct Running {
+    items: Vec<Item>,
+    rx: Receiver<Msg>,
+    stop: Arc<AtomicBool>,
+
+    /// What each item's folder holds now: None when it is gone.
+    rescans: Vec<(PathBuf, Option<Tree>)>,
+    /// Ticked items that didn't pass the checks again, and why.
+    held: Vec<String>,
+    /// When Stop was pressed: past [`STOP_WAIT`] the item in hand says it is finishing.
+    stop_at: Option<Instant>,
+    /// That was said.
+    told_wait: bool,
+}
+
+/// How long Stop waits for the item in hand before saying it can't be stopped part way. The
+/// run is never ended while its worker still acts: its result (what was freed, a compress to
+/// record, the rescan) would be lost, and the guards that read `running` would stop guarding
+/// (Fable 1.0.4-1.0.5 P2-1). "Close anyway" stays the way out.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// From this window height the selection tray opens its fold by itself (below it, the list
+/// needs the room: at the smallest window the full tray left it about 150 pixels).
+pub const TRAY_ROOM: f64 = 900.0;
+
+/// The selection tray's fold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fold {
+    Closed,
+    /// A short window: two rows, no hint, nothing cut.
+    Compact,
+    /// Everything, the hint and the administrator line too.
+    Full,
+}
+
+/// How the tray is drawn: whether Restart as administrator sits on the top row, and the fold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrayShape {
+    pub admin_on_top: bool,
+    pub fold: Fold,
+}
+
+/// `more`: the fold is open; `win_h`: the window's height; `admin_waiting`: items need a
+/// restart as administrator. That restart stays on the top row whenever the fold is closed
+/// or the window is short (review: opened at 1000x600 it fell below the cut).
+pub fn tray_shape(more: bool, win_h: f64, admin_waiting: bool) -> TrayShape {
+    let short = win_h > 0.0 && win_h < TRAY_ROOM;
+    let fold = match (more, short) {
+        (false, _) => Fold::Closed,
+        (true, true) => Fold::Compact,
+        (true, false) => Fold::Full,
+    };
+    TrayShape { admin_on_top: admin_waiting && fold != Fold::Full, fold }
+}
+
+#[derive(Default)]
+pub struct Done {
+    /// What the run's log says, and the file it was saved to (or why it couldn't be).
+    pub summary: String,
+    pub log: Option<Result<PathBuf, String>>,
+    pub freed: u64,
+    /// Items that freed something.
+    pub items: usize,
+    /// Sent to the Recycle Bin (freed when the bin is emptied), and the items that sent some.
+    pub recycled: u64,
+    pub recycled_items: usize,
+    /// Privacy sets that went, and the browsers that held one back (open).
+    pub privacy_items: usize,
+    /// Registry parts that went, with the backup each can be put back from.
+    pub registry_items: usize,
+    pub registry: Vec<sprawl_advisor::regclean::Done>,
+    pub privacy_open: Vec<String>,
+    /// The folders holding the copies of databases edited in this run.
+    pub edit_backups: Vec<PathBuf>,
+    /// Tools that finished but whose saving couldn't be measured.
+    pub unmeasured: usize,
+    /// Of `items`: deleted (by Sprawl, or by the program's own command), compressed in place,
+    /// copies made links, virtual disks shrunk. Only the first deletes anything.
+    pub deleted_items: usize,
+    pub compressed_items: usize,
+    pub linked_items: usize,
+    pub shrunk_items: usize,
+    /// Files compressed, found compressed already, and left because a program had them open.
+    pub compressed_files: usize,
+    pub already_compressed: usize,
+    pub in_use: usize,
+    /// Left because they were new since the scan, or kept by the user.
+    pub kept_new: u64,
+    pub kept_chosen: u64,
+    pub kept_protected: u64,
+    pub first_kept_path: Option<PathBuf>,
+    pub problems: Vec<String>,
+    pub stopped: bool,
+    pub output: Vec<String>,
+    pub prevention: Vec<&'static str>,
+}
+
+enum Msg {
+    Start(usize),
+    Progress(usize, u64),
+    /// The item's clean-up is over; its folder is being read again.
+    Measuring(usize),
+    /// (item, how it went, a scan of what is there now: None when it is gone, or not read)
+    Finished(usize, Outcome, Option<Option<Tree>>),
+    End,
+}
+
+/// One folder read again after it was cleaned. A plain walk: exact and quick for one folder,
+/// where the volume's MFT (when elevated) would read the whole drive, maybe not yet seeing
+/// what was just deleted. The quick listing a scan uses (sizes, times and attributes from the
+/// folder entries): the detailed walk opens every file for hidden compression and pins every
+/// folder's whole chain, which took many minutes on a 600,000-file Temp folder.
+pub fn rescan(p: &std::path::Path) -> std::io::Result<Tree> {
+    sprawl_core::walk::inventory(p, &sprawl_advisor::exclusions::progress())
+}
+
+/// `path` read again after its clean-up: None when it can't be read (or Stop was pressed,
+/// the tree then keeps what it had), Some(None) when it is gone. `detailed` opens every file
+/// for its compression (after a compress, where the on-disk sizes are the point).
+fn rescan_after(path: &Path, detailed: bool, stop: Option<&Arc<AtomicBool>>) -> Option<Option<Tree>> {
+    let path = sprawl_core::local::lexical(path).ok()?;
+    let _parent = sprawl_core::local::directory(path.parent().unwrap_or(&path)).ok()?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let progress = sprawl_advisor::exclusions::progress();
+            // Stop also ends the reading: a watcher passes it on until the walk returns
+            let done = Arc::new(AtomicBool::new(false));
+            if let Some(stop) = stop {
+                let (p, s, d) = (progress.clone(), stop.clone(), done.clone());
+                std::thread::spawn(move || {
+                    while !d.load(Ordering::Relaxed) {
+                        if s.load(Ordering::Relaxed) {
+                            p.cancel();
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                });
+            }
+            let tree = if detailed { sprawl_core::walk::walk(&path, &progress) } else { sprawl_core::walk::inventory(&path, &progress) };
+            done.store(true, Ordering::Relaxed);
+            tree.ok().map(Some)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+fn complete_size(scan: Option<&Option<Tree>>) -> Option<u64> {
+    match scan? {
+        None => Some(0),
+        Some(tree) if tree.errors == 0 => tree.nodes.get(sprawl_core::ROOT).map(|n| n.size),
+        _ => None,
+    }
+}
+
+/// A running item's state: a compress by how far through it is (the review's size is the
+/// folder's), anything else by what it freed so far.
+pub fn running_label(it: &Item, so_far: u64) -> String {
+    match it.fate {
+        _ if it.measuring => "Measuring what's left...".to_string(),
+        Fate::Compress if it.bytes > 0 => format!("Compressing... {}%, {} of {}", (so_far.min(it.bytes) * 100 / it.bytes).min(99), crate::format::size(so_far.min(it.bytes)), crate::format::size(it.bytes)),
+        Fate::Compress => "Compressing...".to_string(),
+        _ if it.privacy => "Removing...".to_string(),
+        _ if it.recycle => format!("To the Recycle Bin... {}", crate::format::size(so_far)),
+        _ => format!("Removing... {}", crate::format::size(so_far)),
+    }
+}
+
+/// The done banner's second line: what happened to the items, by what each did. Only a delete
+/// says deleted: compressed, linked and shrunk items are all still there.
+pub fn done_words(d: &Done) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match (d.deleted_items > 0, d.recycled > 0) {
+        (true, true) => parts.push("Caches were deleted for good; your own files are in the Recycle Bin, and their space is freed when the bin is emptied.".into()),
+        (false, true) => parts.push("Your files are in the Recycle Bin: Explorer can put them back, and their space is freed when the bin is emptied.".into()),
+        (true, false) => parts.push(if d.compressed_items + d.linked_items + d.shrunk_items > 0 { "The caches were deleted for good." } else { "They were deleted for good." }.into()),
+        (false, false) => {}
+    }
+    if d.compressed_items > 0 || d.compressed_files + d.already_compressed > 0 {
+        let mut s = format!("Compressed in place: nothing was deleted, every file opens as before{}.", if d.compressed_files > 0 { format!(" ({} files compressed)", d.compressed_files) } else { String::new() });
+        if d.compressed_files == 0 && d.already_compressed > 0 {
+            s = "It was compressed already: nothing was changed or deleted.".into();
+        }
+        if d.in_use > 0 {
+            s += &format!(" {} file(s) a program had open were left as they were: close it and compress again for those.", d.in_use);
+        }
+        s += " Undo it under Compressed.";
+        parts.push(s);
+    }
+    if d.linked_items > 0 {
+        parts.push("Copies now share one file on disk: every path still opens the same content.".into());
+    }
+    if d.shrunk_items > 0 {
+        parts.push("The virtual disk was shrunk in place: nothing inside it was deleted.".into());
+    }
+    if d.privacy_items > 0 {
+        parts.push(PV_DONE.into());
+    }
+    if let Some(text) = edit_backups_text(&d.edit_backups) {
+        parts.push(text);
+    }
+    if d.registry_items > 0 {
+        parts.push(PV_REG_DONE.into());
+    }
+    if parts.is_empty() {
+        parts.push("Nothing was removed.".into());
+    }
+    parts.join(" ")
+}
+
+pub fn succeeded(out: &Outcome) -> bool { !out.stopped && !out.timed_out && !out.tool_unconfirmed && out.problems.is_empty() && out.more_problems == 0 }
+
+/// A compress of `path` that ended (`ok`: with no problems) goes into the Compressed list.
+fn note_compressed(list: &mut Vec<sprawl_advisor::memory::Compressed>, path: &str, alg: &str, now: u64, bytes: u64, freed: u64, d: &sprawl_core::wof::Done, ok: bool) {
+    // only a pass through every file stops it being offered, which the scan alone can't
+    // tell; one stopped or with files busy, changed or failing keeps its retry
+    let complete = ok && !d.stopped && d.in_use + d.failed + d.changed == 0;
+    let same = |r: &sprawl_advisor::memory::Compressed| r.path.eq_ignore_ascii_case(path);
+    // a retry that found nothing more to compress (the files done already are left out of
+    // its plan, the busy ones didn't get smaller or are gone) still completes a partial one
+    let completes = complete && list.iter().any(|r| same(r) && r.partial);
+    // compressed now (some files or all), or found compressed already by an earlier run:
+    // recorded, so it can be undone
+    if freed == 0 && d.compressed == 0 && !(ok && d.already > 0) && !completes {
+        return;
+    }
+    // an earlier run's saving is kept: a run over files compressed already saves no more
+    let earlier = list.iter().filter(|r| same(r)).map(|r| r.saved).max().unwrap_or(0);
+    list.retain(|r| !same(r));
+    // never over what the folder holds (or, if more, what this run measured)
+    let saved = earlier.saturating_add(freed).min(bytes.max(freed));
+    list.push(sprawl_advisor::memory::Compressed { path: path.to_string(), alg: alg.to_string(), when: now, saved, size: bytes, partial: !complete });
+}
+
+fn review_changed(before: &Finding, now: &Finding) -> bool {
+    before.path != now.path || before.risk != now.risk || before.remedy != now.remedy
+        || before.action != now.action || before.admin != now.admin || before.command != now.command
+        || before.carved != now.carved || before.builtin != now.builtin || before.trusted != now.trusted
+}
+
+fn credit_tool(out: &mut Outcome, before: Option<u64>, after: Option<u64>) {
+    out.freed = 0;
+    if !succeeded(out) { return; }
+    match before.zip(after) {
+        Some((before, after)) => out.freed = before.saturating_sub(after),
+        // done, but unmeasured: told apart from a failure, still credited nothing (Astra)
+        None => out.saving_unknown = true,
+    }
+}
+
+pub fn key(p: &std::path::Path) -> String {
+    p.to_string_lossy().to_lowercase()
+}
+
+/// Why a part whose application must be closed can't be cleaned now, or None when it can:
+/// one of `exes` runs, a program has one of its files open, or Windows can't say.
+fn still_open(path: &std::path::Path, app: &str, exes: &[String]) -> Option<String> {
+    let now = sprawl_advisor::procs::running();
+    match sprawl_advisor::procs::any_running(exes, now.as_ref()) {
+        Some(false) => {}
+        Some(true) => return Some(format!("{}: left alone, {app} is open", path.display())),
+        None => return Some(format!("{}: left alone, Windows couldn't say whether {app} is open", path.display())),
+    }
+    let files = sprawl_advisor::inuse::files_on_disk(path, sprawl_advisor::inuse::MAX_FILES);
+    if !files.complete {
+        return Some(format!("{}: left alone, not every file could be checked for use (unreadable, linked or too many files)", path.display()));
+    }
+    let files = files.files;
+    if files.is_empty() {
+        return None;
+    }
+    match sprawl_advisor::inuse::in_use(&files) {
+        Some(names) if names.is_empty() => None,
+        Some(names) => Some(format!("{}: left alone, in use by {}", path.display(), names.join(", "))),
+        None => Some(format!("{}: left alone, Windows couldn't say which programs use it", path.display())),
+    }
+}
+
+/// The built-in rules whose command is Windows' own clean-up of the whole PC (C, 1.0.4): DISM
+/// on the component store, emptying the Recycle Bin, Disk Clean-up for Windows.old. They act on
+/// Windows, not on one account's folders, so the "another account's" gate doesn't apply; they
+/// still need administrator where they do (held with "Restart as administrator"), and run only
+/// as the built-in pack wrote them. Never a user's or the AI's rule.
+pub const MACHINE_WIDE: &[&str] = &["win.component-store", "win.windows-old"];
+
+pub fn machine_wide(f: &Finding) -> bool {
+    // (and git's own clean-ups of a repository, D: git acts on the folder it is named)
+    f.builtin && f.trusted && matches!(&f.source, Source::Rule(id) if MACHINE_WIDE.contains(&id.as_str())
+        || id == sprawl_advisor::devgit::WORKTREE || id == sprawl_advisor::devgit::GIT_GC)
+}
+
+/// Why a finding can't be ticked, or None when it can.
+pub fn untickable(f: &Finding, counted: bool) -> Option<&'static str> {
+    if !matches!(f.remedy, Remedy::Delete | Remedy::Command) || f.risk == Risk::Red {
+        return Some("");
+    }
+    let Some((action, _)) = clean::action(f) else { return Some("") };
+    if !counted {
+        return Some("Inside another item");
+    }
+    // a tool's own clean-up acts on the account running it: only the user's own folders (a
+    // compress acts on the files named, for every account alike)
+    if matches!(action, Action::Tool { .. }) && !sprawl_advisor::remedies::is_compress(&action) && !machine_wide(f) {
+        let mine = std::env::var_os("USERPROFILE").is_some_and(|home| PathBuf::from(key(&f.path)).starts_with(PathBuf::from(home.to_string_lossy().to_lowercase())));
+        if !mine {
+            return Some("Another account's");
+        }
+    }
+    None
+}
+
+/// R7c: whether a finding Sprawl doesn't tick may be ticked on a second click: a tip or a
+/// folder left behind holding the user's files, made a delete of the whole path to the Recycle
+/// Bin. Never Red, a model's finding, a privacy part, another account's, a whole folder of the
+/// profile (Downloads, Documents...) or above it, Windows or programs, OneDrive (deleting there
+/// deletes in the cloud too), or a tip whose win isn't the folder's size (compress, free up).
+pub fn second_try(f: &Finding, counted: bool) -> bool {
+    if f.forced_from.is_some() || untickable(f, counted).is_none() || !counted {
+        return false;
+    }
+    if f.risk == Risk::Red || !matches!(f.remedy, Remedy::Info | Remedy::Move) || f.action.is_some() || f.command.is_some() || f.gain.is_some() {
+        return false;
+    }
+    if matches!(f.source, Source::Model(_)) || !f.builtin || f.privacy() || f.other_account() {
+        return false;
+    }
+    // the interrupted-link notice names several files and Sprawl must touch none of them: a
+    // "tick it anyway" delete would take only the first (Fable backlog P3-5)
+    if matches!(&f.source, Source::Rule(id) if id == sprawl_advisor::dupes::INTERRUPTED || id == clean::RECYCLE_BIN_RULE) {
+        return false;
+    }
+    if second_try_place_refused(&PathBuf::from(key(&f.path))) {
+        return false;
+    }
+    // what the deletion checks would refuse anyway gets no box (they run again at the click,
+    // with links and the scan's root, and at Clean up)
+    static NEVER: std::sync::OnceLock<sprawl_advisor::safety::Never> = std::sync::OnceLock::new();
+    let never = NEVER.get_or_init(sprawl_advisor::safety::Never::default_list);
+    never.hit(&f.path.to_string_lossy()).is_none()
+}
+
+/// The places [`second_try`] never makes a delete of, by lower-case path.
+fn second_try_place_refused(p: &Path) -> bool {
+    let low = |v: &str| std::env::var_os(v).map(|x| PathBuf::from(x.to_string_lossy().to_lowercase()));
+    // a drive's root, or a file or folder right in it (pagefile.sys, Windows, Users...)
+    // (`c:` `\` and a name are three components)
+    if p.components().count() <= 3 {
+        return true;
+    }
+    for v in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+        if low(v).is_some_and(|d| p.starts_with(&d)) {
+            return true;
+        }
+    }
+    if let Some(home) = low("USERPROFILE") {
+        // the profile, what holds it, and its own folders whole (Downloads, AppData...)
+        if home.starts_with(p) || p.parent().is_some_and(|q| q == home) {
+            return true;
+        }
+        for sub in ["appdata\\local", "appdata\\roaming", "appdata\\locallow"] {
+            if p == home.join(sub) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// "3 hours" when the scan began an hour or more before `now`; None for a fresh one.
+pub fn scan_age_words(began: std::time::SystemTime, now: std::time::SystemTime) -> Option<String> {
+    scan_age_words_after(began, now, sprawl_advisor::tuning::get(&sprawl_advisor::tuning::OLD_SCAN_MINUTES))
+}
+
+/// [`scan_age_words`] with the warning from `after` minutes (Settings, at least 5).
+pub fn scan_age_words_after(began: std::time::SystemTime, now: std::time::SystemTime, after: u64) -> Option<String> {
+    let mins = now.duration_since(began).ok()?.as_secs() / 60;
+    match mins {
+        m if m < after.max(1) => None,
+        0..=59 => Some(format!("{mins} minutes")),
+        60..=119 => Some("an hour".into()),
+        120..=2879 => Some(format!("{} hours", mins / 60)),
+        _ => Some(format!("{} days", mins / 1440)),
+    }
+}
+
+/// Whether `f` goes to the Recycle Bin instead of being deleted: the user's own files (orange),
+/// with Settings > Cleaning's "Send my own files to the Recycle Bin" on (`on`). Caches (green,
+/// amber) are deleted: recycling them would free nothing. A program's own clean-up command
+/// decides for itself.
+pub fn goes_to_bin(f: &Finding, on: bool) -> bool {
+    // ticked on a second click: always, whatever the setting (R7c)
+    if f.forced_from.is_some() {
+        return true;
+    }
+    // a link (F4) deletes nothing: the kept copy holds the bytes
+    on && f.risk >= Risk::Orange && !f.privacy() && !f.links() && !matches!(clean::action(f), Some((Action::Tool { .. }, _)))
+}
+
+
+/// Whether `f` may be in a sum of space, a tick Sprawl makes, the usual set or a suggestion:
+/// never a privacy part. The report keeps those apart already; this holds every such place to it.
+pub fn counts_as_space(f: &Finding) -> bool {
+    !f.privacy()
+}
+
+/// What "Tick the safe ones" may tick.
+pub fn safe_tick(f: &Finding, counted: bool) -> bool {
+    counts_as_space(f) && untickable(f, counted).is_none() && held_in_app(f).is_none() && f.risk == Risk::Green && !sprawl_advisor::remedies::compresses(f) && !sprawl_advisor::remedies::shrinks(f) && f.builtin && !f.heuristic() && !f.other_account() && !matches!(f.source, Source::Model(_)) && f.bytes >= 1 << 20
+}
+
+/// It needs administrator rights and this Sprawl doesn't have them: it can be ticked (for a
+/// script), but the in-app clean-up holds it back.
+pub fn needs_admin(f: &Finding) -> bool {
+    clean::action(f).is_some_and(|(_, admin)| admin) && !sprawl_core::is_elevated()
+}
+
+/// Why the in-app clean-up holds a ticked item back before it starts: it needs administrator,
+/// or (elevated) its command starts a program from a folder the user can change.
+pub fn held_in_app(f: &Finding) -> Option<String> {
+    if needs_admin(f) {
+        return Some("needs administrator: restart as administrator, or save as a script".into());
+    }
+    match clean::action(f) {
+        Some((Action::Tool { command }, _)) => clean::elevated_refusal(&command),
+        _ => None,
+    }
+}
+
+
+/// Why the run would leave `f` as it is: [`held_in_app`], or a Recycle Bin it should go to
+/// that its drive doesn't have (a network drive). Sprawl never deletes for good instead.
+/// `bin_on`: Settings > Cleaning, "Send my own files to the Recycle Bin".
+pub fn held_here(f: &Finding, bin_on: bool) -> Option<String> {
+    held_in_app(f).or_else(|| {
+        let why = goes_to_bin(f, bin_on).then(|| sprawl_advisor::recycle::no_bin(&f.path)).flatten()?;
+        Some(format!("{why}, so it would stay: Sprawl doesn't delete for good what is meant for the bin. Turn \"Send my own files to the Recycle Bin\" off in Settings to delete such files for good"))
+    })
+}
+
+/// Of `among`, the keys of the findings that are there and can be ticked.
+pub fn still_tickable(findings: &[Finding], counted: &[bool], among: &HashSet<String>) -> HashSet<String> {
+    findings.iter().zip(counted).filter(|(f, c)| untickable(f, **c).is_none()).map(|(f, _)| key(&f.path)).filter(|k| among.contains(k)).collect()
+}
+
+/// What "Tick the safe ones" ticks: what comes back by itself, from Sprawl's own rules (not a
+/// guess by shape), inside the user's own profile, 1 MB or more. `quiet`: what the report keeps
+/// out of the way.
+pub fn safe_ticks(findings: &[Finding], counted: &[bool], quiet: &HashSet<String>) -> HashSet<String> {
+    findings.iter().zip(counted).filter(|(f, c)| safe_tick(f, **c) && !quiet.contains(&key(&f.path))).map(|(f, _)| key(&f.path)).collect()
+}
+
+/// What "Tick enough for `need` bytes" ticks, and what that frees: the plan's choice (green
+/// first, then amber). `may_pick`: whether the goal may pick a finding at all.
+pub fn enough_ticks(findings: &[Finding], counted: &[bool], quiet: &HashSet<String>, need: u64, may_pick: impl Fn(&Finding) -> bool) -> (HashSet<String>, u64) {
+    // never what can't be undone (emptying the bin, Windows.old) or git's removals: the user
+    // ticks those by hand (Fable 1.0.4-1.0.5 P2-5)
+    let allowed: Vec<bool> = findings.iter().zip(counted).map(|(f, &c)| c && !quiet.contains(&key(&f.path)) && may_pick(f)).collect();
+    let plan = sprawl_advisor::plan::plan(findings, &allowed, need);
+    let ticked: HashSet<String> = plan.picked.iter().filter(|&&i| !sprawl_advisor::remedies::compresses(&findings[i]) && !sprawl_advisor::remedies::shrinks(&findings[i]) && counts_as_space(&findings[i]) && untickable(&findings[i], counted[i]).is_none() && held_in_app(&findings[i]).is_none()).map(|&i| key(&findings[i].path)).collect();
+    let bytes = findings.iter().filter(|f| ticked.contains(&key(&f.path))).map(|f| f.bytes).sum();
+    (ticked, bytes)
+}
+
+/// R7c: `f` as the second click on its row makes it: a delete of the whole path to the Recycle
+/// Bin. It is not ticked before the deletion checks pass for it as such.
+pub fn forced_delete(f: &Finding) -> Finding {
+    let mut g = f.clone();
+    g.forced_from = Some(g.remedy);
+    g.remedy = Remedy::Delete;
+    g.risk = g.risk.max(Risk::Orange);
+    g.on_path = true;
+    // Sprawl writes this command itself (the same Remove a left-behind folder gets)
+    g.trusted = true;
+    g.set_action(Action::Remove, false);
+    g.evidence.push("You ticked this yourself: all of it goes to the Recycle Bin".into());
+    g
+}
+
+/// What a review shows: the findings that would run (with their place in the list), and those
+/// held back, each with its reason.
+pub type ReviewSplit = (Vec<(usize, Finding)>, Vec<(Finding, String)>);
+
+/// One item of a run as its worker takes it: the path, what is done to it, the application
+/// that must be closed (with its programs), whether it goes to the Recycle Bin, whether it is
+/// a privacy set, and the external command or the compression exactly as the review showed it.
+type Work = (PathBuf, Action, Option<(String, Vec<String>)>, bool, bool, Option<clean::ReviewedExternal>, Option<sprawl_advisor::remedies::ReviewedCompression>);
+
+/// A run as [`Cleanup::plan_run`] made it: each piece of work with its row, in the order they
+/// run. Only `plan_run` makes one and only [`Running::start`] takes it, so no work or row is
+/// built or paired by hand.
+pub struct PlannedRun {
+    work: Vec<Work>,
+    items: Vec<Item>,
+}
+
+impl PlannedRun {
+    /// The rows, one per piece of work, in the order they run.
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+}
+
+impl Cleanup {
+    /// Whether the ticks are bound to this tree and this report (its findings, privacy parts
+    /// and cleaner definitions) as they are now.
+    pub fn bound_to(&self, tree: Option<Arc<Tree>>, report: Option<(&[Finding], &[Finding], &[sprawl_advisor::cleaners::CleanerDef])>) -> bool {
+        self.context.as_ref().zip(tree).zip(report).is_some_and(|((old, tree), (findings, privacy, definitions))|
+            old.tree.upgrade().is_some_and(|previous| Arc::ptr_eq(&previous, &tree))
+                && old.findings == findings && old.privacy == privacy && old.definitions == definitions)
+    }
+
+    /// An explicit user change to a finding keeps their ticks, but requires fresh consent.
+    pub fn accept_context(&mut self, next: Option<SelectionContext>) {
+        self.context = next;
+        self.own_ok = false;
+        self.privacy_ok = false;
+        self.measured.clear();
+        self.measuring = None;
+    }
+
+    /// The ticks carried over a restart as administrator become report `gen`'s ticks: how many
+    /// did not fit on that restart's command line, to say once.
+    pub fn adopt_pending(&mut self, ticked: HashSet<String>, gen: u64) -> usize {
+        self.ticked = ticked;
+        self.ticked_for = Some(gen);
+        self.auto = false;
+        self.pending = None;
+        std::mem::take(&mut self.pending_left)
+    }
+
+    /// Report `gen` keeps the ticks the user chose that still apply (`kept`).
+    pub fn keep_ticks(&mut self, kept: HashSet<String>, gen: u64) {
+        self.ticked = kept;
+        self.ticked_for = Some(gen);
+        self.review = false;
+        self.single = None;
+    }
+
+    /// Report `gen` starts with nothing ticked.
+    pub fn no_ticks(&mut self, gen: u64) {
+        self.ticked.clear();
+        self.ticked_for = Some(gen);
+        self.review = false;
+        self.own_ok = false;
+        self.single = None;
+        self.auto = false;
+    }
+
+    /// The ticked findings of a report, in list order (index, finding).
+    pub fn ticked_findings(&self, findings: &[Finding], counted: &[bool]) -> Vec<(usize, Finding)> {
+        findings
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| {
+                let k = key(&f.path);
+                let chosen = match &self.single {
+                    Some(one) => *one == k,
+                    None => self.ticked.contains(&k),
+                };
+                chosen && untickable(f, counted[*i]).is_none()
+            })
+            .map(|(i, f)| (i, self.with_choices(f)))
+            .collect()
+    }
+
+    /// `f` as the user set it up: a compress with the algorithm they picked. The clean-up's
+    /// checks then run on that command.
+    pub fn with_choices(&self, f: &Finding) -> Finding {
+        self.algs.get(&key(&f.path))
+            .and_then(|alg| sprawl_advisor::remedies::with_compress_alg(f, alg))
+            .unwrap_or_else(|| f.clone())
+    }
+
+    /// The algorithm a compress item will use: the user's pick, or the one Sprawl chose.
+    pub fn compress_alg_of(&self, f: &Finding) -> Option<String> {
+        let f = self.with_choices(f);
+        match sprawl_advisor::clean::action(&f) {
+            Some((sprawl_advisor::clean::Action::Tool { command }, _)) => sprawl_advisor::remedies::compress_alg(&command).map(str::to_string),
+            _ => None,
+        }
+    }
+
+    /// The ticked ones of a report's privacy parts. Never for a one-row review.
+    pub fn ticked_privacy(&self, privacy: &[Finding]) -> Vec<Finding> {
+        if self.single.is_some() {
+            return Vec::new();
+        }
+        privacy.iter().filter(|f| self.privacy_ticked.contains(&key(&f.path))).cloned().collect()
+    }
+
+    /// Tick or untick the privacy part at `k` (the user's own tick: the only way one is ticked).
+    pub fn toggle_privacy(&mut self, k: String) {
+        if !self.privacy_ticked.remove(&k) {
+            self.privacy_ticked.insert(k);
+        }
+        self.privacy_ok = false;
+        self.single = None;
+    }
+
+    /// Tick or untick the finding at `f`.
+    pub fn toggle(&mut self, f: String) {
+        // the user's own now
+        self.ai_ticked.remove(&f);
+        if !self.ticked.remove(&f) {
+            self.ticked.insert(f);
+        }
+        // the ticks are what counts now, and a changed set is confirmed again
+        self.single = None;
+        self.own_ok = false;
+        self.auto = false;
+    }
+
+    /// R7c: a click on a row Sprawl doesn't tick. The first arms it (false: the row says why it
+    /// isn't ticked); the second disarms it (true: it may be made a delete and ticked).
+    pub fn second_click(&mut self, k: &str) -> bool {
+        if self.armed.as_deref() != Some(k) {
+            self.armed = Some(k.to_string());
+            return false;
+        }
+        self.armed = None;
+        true
+    }
+
+    /// R7c: tick the row a second click made a delete, once the deletion checks passed for it.
+    pub fn tick_forced(&mut self, k: String) {
+        self.ticked.insert(k);
+        self.single = None;
+        self.own_ok = false;
+        self.auto = false;
+    }
+
+    /// Tick all of `keys` (a cleaner's part), or untick them when they are all ticked already.
+    pub fn tick_many(&mut self, keys: Vec<String>) {
+        if keys.is_empty() {
+            return;
+        }
+        if keys.iter().all(|k| self.ticked.contains(k)) {
+            for k in &keys {
+                self.ticked.remove(k);
+            }
+        } else {
+            self.ticked.extend(keys);
+        }
+        self.single = None;
+        self.own_ok = false;
+        self.auto = false;
+    }
+
+    /// The ticks are `safe`, the ones Sprawl chose (on the user's request).
+    pub fn select_safe(&mut self, safe: HashSet<String>) {
+        self.ticked = safe;
+        self.single = None;
+        self.own_ok = false;
+        self.auto = true;
+    }
+
+    /// A count of what the ticked "up to" findings would free is still going.
+    pub fn is_measuring(&self) -> bool {
+        self.measuring.is_some()
+    }
+
+    /// Count again, on a thread, what the run would free for each of `findings` that is an
+    /// estimate; the answers replace the earlier ones as they come.
+    pub fn measure(&mut self, findings: Vec<Finding>, spare: clean::Spare) {
+        let work: Vec<(PathBuf, Action)> = findings.into_iter().filter(|f| f.estimate()).filter_map(|f| Some((f.path.clone(), clean::action(&f)?.0))).collect();
+        let c = self;
+        if work.is_empty() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for (p, a) in work {
+                if let Some(b) = clean::would_free(&p, &a, &spare) {
+                    if tx.send((key(&p), b)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        c.measuring = Some(rx);
+    }
+
+    /// The answers of [`Cleanup::measure`] so far, taken in: None when no count is going, else
+    /// whether any came, and whether the count is over.
+    pub fn poll_measured(&mut self) -> Option<(bool, bool)> {
+        let rx = self.measuring.as_ref()?;
+        let mut got = Vec::new();
+        let done = loop {
+            match rx.try_recv() {
+                Ok(m) => got.push(m),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
+            }
+        };
+        if done {
+            self.measuring = None;
+        }
+        let any = !got.is_empty();
+        self.measured.extend(got);
+        Some((any, done))
+    }
+
+    /// The size the review shows for a ticked finding: counted now, or "up to" the scan's.
+    pub fn review_size(&self, f: &Finding) -> (u64, bool) {
+        match self.measured.get(&key(&f.path)) {
+            Some(&b) => (b, false),
+            None => match f.gain {
+                Some(g) => (g, true),
+                None => (f.bytes, f.estimate()),
+            },
+        }
+    }
+
+    /// The review's two lists: what would run (`picked`), and what the run will hold back,
+    /// with its reason (shown, and not counted). An external command or a compression is
+    /// reviewed here once, and that review is what [`Cleanup::plan_run`] later asks for.
+    /// `kept_paths`: what the user keeps, read only when a command needs it.
+    pub fn review_split(&self, all: Vec<(usize, Finding)>, kept_paths: impl FnOnce() -> Vec<PathBuf>, bin_on: bool) -> ReviewSplit {
+        // what the run will hold back is shown with its reason, and not counted
+        let policy = all.iter().any(|(_, f)| external_command(f).is_some())
+            .then(|| clean::ToolProtection::load(&kept_paths()));
+        let mut held = Vec::new();
+        let mut picked = Vec::new();
+        let mut reviewed = self.reviewed_tools.borrow_mut();
+        for (i, f) in all {
+            let compression_error = compression_command(&f).and_then(|command| {
+                // Redraws must not replace the identity that was shown at review.
+                let mut receipts = self.reviewed_compressions.borrow_mut();
+                receipts.entry((f.path.clone(), command.clone()))
+                    .or_insert_with(|| sprawl_advisor::remedies::review_compression(&f.path, &command))
+                    .as_ref().err().cloned()
+            });
+            let tool = external_command(&f);
+            let tool_error = tool.as_ref().zip(policy.as_ref()).and_then(|(command, policy)| {
+                let held_here = held_here(&f, bin_on);
+                reviewed.entry((f.path.clone(), command.clone())).or_insert_with(|| {
+                    if let Some(why) = held_here { return Err(why); }
+                    policy.as_ref().map_err(String::clone).and_then(|policy| clean::review_external(&f, policy))
+                }).as_ref().err().cloned()
+            });
+            if let Some(why) = compression_error.or(tool_error).or_else(|| held_here(&f, bin_on)) {
+                held.push((f, why));
+            } else {
+                picked.push((i, f));
+            }
+        }
+        (picked, held)
+    }
+
+    /// What a review row says under its title: a command as it was reviewed, a link, or the
+    /// path. `what`: the words for its risk.
+    pub fn review_row_words(&self, f: &Finding, what: &str, bin_on: bool) -> String {
+        let reviewed = self.reviewed_tools.borrow();
+        match clean::action(f) {
+            Some((Action::Tool { command }, _)) => match reviewed.get(&(f.path.clone(), command.clone())) {
+                Some(Ok(receipt)) => format!("{what} · {}", receipt.description()),
+                _ => format!("{what} · runs: {command}"),
+            },
+            Some((Action::Link { keep, copies }, _)) => format!("{} to {}, compared again first", if copies.len() == 1 { "1 copy made a link".to_string() } else { format!("{} copies made links", copies.len()) }, keep.display()),
+            // not "gone for good": the bin can give it back (its group says so)
+            _ if goes_to_bin(f, bin_on) => {
+                let what = if f.forced_from.is_some() { "You ticked it yourself" } else if f.risk == Risk::Orange { "Your own files" } else { what };
+                format!("{what} · {}", f.path.display())
+            }
+            _ => format!("{what} · {}", f.path.display()),
+        }
+    }
+
+    /// Of the ticked findings, those the run may take as far as the review goes, and the
+    /// reasons for the rest. A command held back on screen cannot become runnable behind that
+    /// review, even if another instance removed a protection. The executor also checks current
+    /// protections.
+    pub fn shown_as_runnable(&self, picked: Vec<(usize, Finding)>) -> (Vec<(usize, Finding)>, Vec<String>) {
+        let reviewed = self.reviewed_tools.borrow();
+        let mut held = Vec::new();
+        let picked: Vec<_> = picked.into_iter().filter(|(_, f)| {
+            let Some(command) = external_command(f) else { return true; };
+            if self.review && reviewed.get(&(f.path.clone(), command)).is_some_and(|r| r.as_ref().is_ok_and(|r| r.matches_finding(f))) { return true; }
+            held.push(format!("{}: not cleaned, the external command wasn't shown as runnable in this review", f.title));
+            false
+        }).collect();
+        (picked, held)
+    }
+
+    /// What a run takes, from what is ticked: each of `ticked` is checked again, and becomes
+    /// one piece of work and its row, or a line in `held` saying why it stays. `t`: the whole
+    /// scan (not a filtered view of it). `spare`: what the run leaves, with the Keep list as
+    /// it is on disk now. `part_gate` and `app_open`: the application a cleaner's part needs
+    /// closed, and whether it is open.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_run(
+        &self,
+        ticked: impl Iterator<Item = Finding>,
+        held: &mut Vec<String>,
+        t: &Tree,
+        never: &sprawl_advisor::safety::Never,
+        spare: &clean::Spare,
+        bin_on: bool,
+        part_gate: impl Fn(&Finding) -> Option<(String, Vec<String>)>,
+        app_open: impl Fn(&Finding) -> Option<(String, Closed)>,
+    ) -> PlannedRun {
+        let mut work = Vec::new();
+        let mut items = Vec::new();
+        // the privacy sets after the rest, checked the same way (their own set checks inside)
+        for f in ticked {
+            if let Some(why) = held_here(&f, bin_on) {
+                held.push(format!("{}: not cleaned, {why}", f.title));
+                continue;
+            }
+            if let Some(keep) = spare.kept_path(&f.path) {
+                held.push(format!("{}: not cleaned. {}", f.title, sprawl_advisor::memory::keep_reason(keep)));
+                continue;
+            }
+            // the same checks as when it was found, against this scan; a registry part has no
+            // path in the tree: its own module reads the fixed keys again and backs them up. A
+            // finding merely *named* registry.* without an executable action never skips this.
+            let registry_action = matches!(f.action, Some(Action::Reg { .. })) && clean::action(&f).is_some();
+            let f = if registry_action {
+                f
+            } else {
+                match sprawl_advisor::safety::check(&f, t, never) {
+                    Ok(current) if review_changed(&f, &current) => {
+                        held.push(format!("{}: its risk or cleanup scope changed. Check again and review the updated item before cleaning it.", f.title));
+                        continue;
+                    }
+                    Ok(f) => f,
+                    Err(why) => {
+                        held.push(format!("{}: not cleaned, {why}", f.title));
+                        continue;
+                    }
+                }
+            };
+            let Some((action, _)) = clean::action(&f) else {
+                held.push(format!("{}: not cleaned, its command is not one Sprawl can run", f.title));
+                continue;
+            };
+            let reviewed = if let Some(command) = external_command(&f) {
+                let tools = self.reviewed_tools.borrow();
+                let Some(Ok(receipt)) = tools.get(&(f.path.clone(), command)).filter(|r| r.as_ref().is_ok_and(|r| r.matches_finding(&f))) else {
+                    held.push(format!("{}: not cleaned, review the external command again", f.title));
+                    continue;
+                };
+                Some(receipt.clone())
+            } else { None };
+            let compression = if let Some(command) = compression_command(&f) {
+                let reviewed = self.reviewed_compressions.borrow();
+                let Some(Ok(receipt)) = reviewed.get(&(f.path.clone(), command.clone())).filter(|receipt|
+                    self.review && receipt.as_ref().is_ok_and(|r| r.matches(&f.path, &command))) else {
+                    held.push(format!("{}: not compressed, review the directory again", f.title));
+                    continue;
+                };
+                Some(receipt.clone())
+            } else { None };
+            // its application must be closed: checked now, and again just before it runs
+            let gate = part_gate(&f);
+            if let Some((app, Closed::Must)) = app_open(&f) {
+                held.push(format!("{}: not cleaned, {app} is open. Close it, then clean up again.", f.title));
+                continue;
+            }
+            let recycle = goes_to_bin(&f, bin_on);
+            work.push((f.path.clone(), action, gate, recycle, f.privacy(), reviewed, compression));
+            items.push(Item {
+                path: f.path.clone(),
+                title: f.title.clone(),
+                bytes: f.bytes,
+                state: ItemState::Waiting,
+                measuring: false,
+                rule: match &f.source {
+                    sprawl_advisor::Source::Rule(r) => Some(r.clone()),
+                    sprawl_advisor::Source::Model(_) => None,
+                },
+                recycle,
+                privacy: f.privacy(),
+                prevention: sprawl_advisor::prevention::for_finding(&f),
+                learn: !f.privacy() && !f.heuristic()
+                    && matches!(f.source, Source::Rule(_)) && !f.links()
+                    && !sprawl_advisor::remedies::compresses(&f) && !sprawl_advisor::remedies::shrinks(&f),
+                command: match clean::action(&f) {
+                    Some((Action::Tool { command }, _)) => Some(command),
+                    _ => None,
+                },
+                fate: outcome(&f, bin_on),
+            });
+        }
+        PlannedRun { work, items }
+    }
+
+    /// What ran no longer counts as ticked (only the items that started: a stopped batch's
+    /// waiting ones stay ticked); the other ticks stay as they were.
+    pub fn untick_started(&mut self, items: &[Item]) {
+        let c = self;
+        for it in items.iter().filter(|it| !matches!(it.state, ItemState::Waiting)) {
+            c.ticked.remove(&key(&it.path));
+        }
+        c.auto = false;
+    }
+}
+
+/// What a look at the run's worker asks of the screen.
+#[derive(Default)]
+pub struct Polled {
+    /// Rows whose state text changed, in the order it changed: (item, text).
+    pub labels: Vec<(usize, String)>,
+    /// A row started or finished: the panel is drawn again.
+    pub redraw: bool,
+    /// The worker is done.
+    pub ended: bool,
+}
+
+/// What the run's worker asks of Windows and does to the disk, besides reading folders again:
+/// [`Live`] in the app, the calls the worker always made; a harmless stand-in in the tests.
+trait Effects: Send + 'static {
+    /// The privacy cleaners' setting, read from disk now.
+    fn privacy_on(&self) -> bool;
+    /// [`still_open`].
+    fn still_open(&self, path: &Path, app: &str, exes: &[String]) -> Option<String>;
+    /// [`sprawl_advisor::memory::refresh_keeps`].
+    fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String>;
+    /// The item's clean-up itself: a reviewed external command, a reviewed compression, or
+    /// Sprawl's own run.
+    #[allow(clippy::too_many_arguments)]
+    fn execute(
+        &self,
+        path: &Path,
+        action: &Action,
+        reviewed: Option<&clean::ReviewedExternal>,
+        compression: Option<&sprawl_advisor::remedies::ReviewedCompression>,
+        spare: &clean::Spare,
+        bin: Option<&mut Result<sprawl_advisor::recycle::Bin, String>>,
+        stop: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+        batch: &mut sprawl_advisor::remedies::CompressionBatch,
+    ) -> Outcome;
+}
+
+/// The app's [`Effects`].
+struct Live;
+
+impl Effects for Live {
+    fn privacy_on(&self) -> bool {
+        crate::settings::Settings::disk_enabled(sprawl_advisor::privacy::SETTING)
+    }
+
+    fn still_open(&self, path: &Path, app: &str, exes: &[String]) -> Option<String> {
+        still_open(path, app, exes)
+    }
+
+    fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
+        sprawl_advisor::memory::refresh_keeps(keep)
+    }
+
+    fn execute(
+        &self,
+        path: &Path,
+        action: &Action,
+        reviewed: Option<&clean::ReviewedExternal>,
+        compression: Option<&sprawl_advisor::remedies::ReviewedCompression>,
+        spare: &clean::Spare,
+        bin: Option<&mut Result<sprawl_advisor::recycle::Bin, String>>,
+        stop: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+        batch: &mut sprawl_advisor::remedies::CompressionBatch,
+    ) -> Outcome {
+        if let Some(reviewed) = reviewed {
+            clean::run_reviewed_external(reviewed, spare, stop)
+        } else if let Some(receipt) = compression {
+            clean::run_reviewed_compression(path, receipt, spare, stop, progress, batch)
+        } else {
+            clean::run_with(path, action, spare, bin, stop, progress)
+        }
+    }
+}
+
+impl Running {
+    /// Start the run's worker on `plan`, in order, one item at a time. `held`: the ticked items
+    /// that didn't pass the checks again.
+    pub fn start(plan: PlannedRun, held: Vec<String>, spare: clean::Spare) -> Running {
+        Running::start_with(plan, held, spare, Live)
+    }
+
+    /// [`Running::start`] with the worker's effects given.
+    fn start_with(plan: PlannedRun, held: Vec<String>, mut spare: clean::Spare, fx: impl Effects) -> Running {
+        let PlannedRun { work, items } = plan;
+        let (tx, rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        std::thread::spawn(move || {
+            // each volume's Recycle Bin, found once; what this run sends counts against its room
+            let mut bins: std::collections::HashMap<String, Result<sprawl_advisor::recycle::Bin, String>> = Default::default();
+            let mut compression_batch = sprawl_advisor::remedies::CompressionBatch::default();
+            for (i, (path, action, gate, recycle, privacy, reviewed, compression)) in work.into_iter().enumerate() {
+                if stop2.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = tx.send(Msg::Start(i));
+                if privacy && !fx.privacy_on() {
+                    let mut out = Outcome::default();
+                    out.problems.push("Privacy cleaners are off or their setting couldn't be read.".into());
+                    let _ = tx.send(Msg::Finished(i, out, None));
+                    continue;
+                }
+                // an application that must be closed: the process list and the files' users,
+                // just before; an answer Windows can't give counts as open
+                if let Some((app, exes)) = &gate {
+                    if let Some(why) = fx.still_open(&path, app, exes) {
+                        let mut out = Outcome::default();
+                        out.problems.push(why);
+                        let _ = tx.send(Msg::Finished(i, out, None));
+                        continue;
+                    }
+                }
+                let mut last = Instant::now();
+                let bin = recycle.then(|| {
+                    let vol = path.to_string_lossy().chars().take(2).collect::<String>().to_uppercase();
+                    bins.entry(vol).or_insert_with(|| sprawl_advisor::recycle::bin_for(&path))
+                });
+                let tool = matches!(action, Action::Tool { .. });
+                // a compress measures what it saved on each file it compresses: the folder isn't
+                // read twice more for it
+                let compress = sprawl_advisor::remedies::is_compress(&action);
+                let in_place = sprawl_advisor::remedies::in_place(&action);
+                let before = if compress { None }
+                    else if in_place { sprawl_advisor::remedies::on_disk(&path) }
+                    else if tool { complete_size(rescan_after(&path, false, None).as_ref()) } else { None };
+                if let Err(why) = fx.refresh_keeps(&mut spare.keep) {
+                    let mut out = Outcome::default();
+                    out.problems.push(why);
+                    let _ = tx.send(Msg::Finished(i, out, None));
+                    continue;
+                }
+                if let Some(keep) = spare.kept_path(&path) {
+                    let mut out = Outcome::default();
+                    out.problems.push(format!("Not cleaned after review. {}.", sprawl_advisor::memory::keep_reason(keep)));
+                    let _ = tx.send(Msg::Finished(i, out, None));
+                    continue;
+                }
+                let mut progress = |freed| {
+                    if last.elapsed().as_millis() >= 200 {
+                        last = Instant::now();
+                        let _ = tx.send(Msg::Progress(i, freed));
+                    }
+                };
+                let mut out = fx.execute(&path, &action, reviewed.as_ref(), compression.as_ref(), &spare, bin, &stop2, &mut progress, &mut compression_batch);
+                if out.tool_unconfirmed {
+                    // Do not measure a still-running command as finished or continue the batch.
+                    let _ = tx.send(Msg::Finished(i, out, None));
+                    break;
+                }
+                // what is there now, for the tree
+                let _ = tx.send(Msg::Measuring(i));
+                let now = rescan_after(&path, compress, Some(&stop2));
+                if compress {
+                    // what the files compressed now saved, also when it was stopped part way
+                    out.freed = out.compress.as_ref().map_or(0, |d| d.before.saturating_sub(d.after));
+                } else if tool {
+                    let after = if in_place { sprawl_advisor::remedies::on_disk(&path) }
+                        else { complete_size(now.as_ref()) };
+                    credit_tool(&mut out, before, after);
+                }
+                let _ = tx.send(Msg::Finished(i, out, now));
+            }
+            let _ = tx.send(Msg::End);
+        });
+        Running { items, rx, stop, rescans: Vec::new(), held, stop_at: None, told_wait: false }
+    }
+
+    /// The rows, one per piece of work, in the order they run.
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    /// Stop pressed: nothing after the item in hand starts. The first press starts the wait
+    /// before the item in hand says it is finishing.
+    pub fn request_stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.stop_at.get_or_insert_with(Instant::now);
+    }
+
+    /// The worker's messages so far, taken into the rows, and what the screen must do.
+    pub fn poll(&mut self) -> Polled {
+        let run = self;
+        let mut polled = Polled::default();
+        for m in run.rx.try_iter().collect::<Vec<_>>() {
+            match m {
+                Msg::Start(i) => {
+                    if let Some(it) = run.items.get_mut(i) {
+                        it.state = ItemState::Running(0);
+                    }
+                    polled.redraw = true;
+                }
+                Msg::Progress(i, freed) => {
+                    if let Some(it) = run.items.get_mut(i) {
+                        it.state = ItemState::Running(freed);
+                        polled.labels.push((i, running_label(it, freed)));
+                    }
+                }
+                Msg::Measuring(i) => {
+                    if let Some(it) = run.items.get_mut(i) {
+                        it.measuring = true;
+                        let so_far = match it.state { ItemState::Running(f) => f, _ => 0 };
+                        polled.labels.push((i, running_label(it, so_far)));
+                    }
+                }
+                Msg::Finished(i, out, now) => {
+                    if let Some(it) = run.items.get_mut(i) {
+                        if let Some(now) = now {
+                            run.rescans.push((it.path.clone(), now));
+                        }
+                        it.state = ItemState::Done(out);
+                    }
+                    polled.redraw = true;
+                }
+                Msg::End => polled.ended = true,
+            }
+        }
+        // Stop pressed and the item in hand still not back (a big file being compressed, a
+        // rescan of a large folder, a slow drive): nothing after it starts, and the run ends
+        // when it does
+        if !polled.ended && !run.told_wait && run.stop_at.is_some_and(|t| t.elapsed() >= STOP_WAIT) {
+            run.told_wait = true;
+            for (i, it) in run.items.iter().enumerate() {
+                if matches!(it.state, ItemState::Running(_)) {
+                    polled.labels.push((i, "Finishing this item: Windows can't stop it part way. Nothing after it starts.".to_string()));
+                }
+            }
+        }
+        polled
+    }
+
+    /// The run is over: its record is written, and what it did is counted, and remembered in
+    /// `memory` (which the caller saves). A privacy set that went is unticked in `cleanup`; one
+    /// held back stays ticked for "Check again".
+    pub fn tally(&self, cleanup: &mut Cleanup, memory: &mut sprawl_advisor::memory::Memory) -> Done {
+        self.tally_with(&mut cleanup.privacy_ticked, memory, log_run)
+    }
+
+    /// [`Running::tally`] with the record's writing given.
+    fn tally_with(&self, privacy_ticked: &mut HashSet<String>, memory: &mut sprawl_advisor::memory::Memory, record: impl FnOnce(&[Item], &[String], bool) -> (String, Result<PathBuf, String>)) -> Done {
+        let run = self;
+        let (summary, log) = record(&run.items, &run.held, run.stop.load(Ordering::Relaxed));
+        let mut done = Done { problems: run.held.clone(), stopped: run.stop.load(Ordering::Relaxed), summary, log: Some(log), ..Done::default() };
+        let learned_at = sprawl_advisor::learning::now();
+        for it in &run.items {
+            if let (true, Some(rule), ItemState::Done(o)) = (it.learn, &it.rule, &it.state) {
+                if succeeded(o) && o.freed > 0 {
+                    let remaining = run.rescans.iter().find(|(p, _)| p == &it.path).and_then(|(_, t)| match t {
+                        None => Some(0), Some(t) if t.errors == 0 => Some(t.nodes[sprawl_core::ROOT].size), _ => None,
+                    });
+                    if remaining.is_some() { memory.learning.success(&it.path, rule, o.freed, remaining, learned_at); }
+                }
+            }
+        }
+        for it in &run.items {
+            if let ItemState::Done(o) = &it.state {
+                // a privacy set: counted on its own, never in what was freed; one that went is
+                // unticked, one held back stays ticked for "Check again"
+                if it.privacy {
+                    let browser = it.rule.as_deref().and_then(sprawl_advisor::privacy::part).map(|p| p.browser().short);
+                    // a registry part went when its values did; it has its backup to put back
+                    let reg_went = o.registry.as_ref().is_some_and(|r| r.removed > 0) && o.problems.is_empty();
+                    if let Some(reg) = &o.registry {
+                        done.registry.push(reg.clone());
+                    }
+                    // the copy is there whatever else was said about the item
+                    done.edit_backups.extend(o.edit_backup.clone());
+                    if (o.problems.is_empty() && (o.files > 0 || o.edited.is_some())) || reg_went {
+                        if it.rule.as_deref().is_some_and(sprawl_advisor::regclean::is_id) {
+                            done.registry_items += 1;
+                        } else {
+                            done.privacy_items += 1;
+                        }
+                        privacy_ticked.remove(&key(&it.path));
+                    } else {
+                        for who in o.problems.iter().filter_map(|p| holder(p, browser)) {
+                            if !done.privacy_open.contains(&who) {
+                                done.privacy_open.push(who);
+                            }
+                        }
+                    }
+                    done.problems.extend(o.problems.iter().map(|p| format!("{}: {p}", it.title)));
+                    // not a failure, but something the user should see: a copy left behind
+                    done.problems.extend(o.notes.iter().map(|n| format!("{}: {n}", it.title)));
+                    continue;
+                }
+                if o.freed > 0 {
+                    done.items += 1;
+                }
+                // what happened to it, for the banner's words: only a delete deletes
+                match it.fate {
+                    Fate::Compress => {
+                        if let Some(c) = &o.compress {
+                            done.compressed_files += c.compressed;
+                            done.already_compressed += c.already;
+                            done.in_use += c.in_use;
+                        }
+                        if o.freed > 0 { done.compressed_items += 1; }
+                    }
+                    Fate::Link if o.freed > 0 => done.linked_items += 1,
+                    Fate::Shrink if o.freed > 0 => done.shrunk_items += 1,
+                    Fate::Gone | Fate::Tool if o.freed > 0 => done.deleted_items += 1,
+                    _ => {}
+                }
+                if o.recycled > 0 {
+                    done.recycled_items += 1;
+                }
+                done.freed += o.freed;
+                done.recycled += o.recycled;
+                if o.saving_unknown && succeeded(o) { done.unmeasured += 1; }
+                done.kept_new += o.kept_new;
+                done.kept_chosen += o.kept_chosen;
+                done.kept_protected += o.kept_protected;
+                if done.first_kept_path.is_none() {
+                    done.first_kept_path.clone_from(&o.first_kept_path);
+                }
+                done.problems.extend(o.problems.iter().take(3).cloned());
+                if o.more_problems > 0 || o.problems.len() > 3 {
+                    done.problems.push(format!("{}: and {} more", it.title, o.more_problems + o.problems.len().saturating_sub(3) as u64));
+                }
+                done.output.extend(o.output.iter().cloned());
+                if succeeded(o) && (o.freed > 0 || o.recycled > 0) {
+                    if let Some(tip) = it.prevention {
+                        if !done.prevention.contains(&tip) { done.prevention.push(tip); }
+                    }
+                }
+                // remembered as done when most of it went, never over the user's own Keep
+                let kept = memory.hides(&it.path).is_some_and(|d| d.verdict == sprawl_advisor::memory::Verdict::Keep);
+                // (a compress is remembered under Compressed instead, complete or not)
+                if it.fate != Fate::Compress && succeeded(o) && o.freed.saturating_add(o.recycled) > 0 && o.freed.saturating_add(o.recycled) >= it.bytes / 2 && !kept {
+                    memory.decide(&it.path, &it.title, sprawl_advisor::memory::Verdict::Done);
+                }
+            }
+        }
+        // what each cleaner part really freed this time, for the AI's numbers next time
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut freed: std::collections::BTreeMap<String, u64> = Default::default();
+        for it in &run.items {
+            if let (Some(rule), ItemState::Done(o), false) = (&it.rule, &it.state, it.privacy) {
+                if !succeeded(o) || o.freed == 0 { continue; }
+                *freed.entry(rule.clone()).or_default() += o.freed;
+            }
+        }
+        for (rule, b) in freed {
+            memory.freed.insert(rule, (b, now));
+        }
+        // the folders compressed, for "Compressed" and Uncompress (F1)
+        for it in &run.items {
+            let (Some(c), ItemState::Done(o)) = (&it.command, &it.state) else { continue };
+            let Some(alg) = sprawl_advisor::remedies::compress_alg(c) else { continue };
+            // compressed now (some files or all), or found compressed already by an earlier run:
+            // recorded, so it can be undone
+            let Some(d) = &o.compress else { continue };
+            note_compressed(&mut memory.compressed, &it.path.display().to_string(), alg, now, it.bytes, o.freed, d, succeeded(o));
+        }
+        done
+    }
+
+    /// What each item's folder holds now, to bring the tree up to date: None when it is gone.
+    pub fn into_rescans(self) -> Vec<(PathBuf, Option<Tree>)> {
+        self.rescans
+    }
+}
+
+impl Running {
+    /// The running panel's first line. `size`: a size in the user's units.
+    pub fn headline(&self, size: &dyn Fn(u64) -> String) -> String {
+        let run = self;
+        // a compress reports what it has gone through, not what it freed
+        let freed: u64 = run.items.iter().filter(|it| !it.recycle && !it.privacy).map(|it| match &it.state {
+            ItemState::Running(_) if it.fate == Fate::Compress => 0,
+            ItemState::Running(f) => *f,
+            ItemState::Done(o) => o.freed,
+            ItemState::Waiting => 0,
+        }).sum();
+        let only_compress = run.items.iter().all(|it| it.fate == Fate::Compress);
+        // a compress's saving is measured when it ends: meanwhile, how far through it is
+        let through: u64 = run.items.iter().map(|it| match &it.state {
+            ItemState::Running(f) => (*f).min(it.bytes),
+            ItemState::Done(_) => it.bytes,
+            ItemState::Waiting => 0,
+        }).sum();
+        let total: u64 = run.items.iter().map(|it| it.bytes).sum();
+        if only_compress && freed == 0 { format!("Compressing... {} of {} gone through", size(through), size(total)) }
+            else if only_compress { format!("Compressing... {} of {} gone through, {} saved so far", size(through), size(total), size(freed)) }
+            else { format!("Cleaning up... {} freed so far", size(freed)) }
+    }
+}
+
+impl Done {
+    /// The run did something and left nothing to warn of.
+    pub fn fine(&self) -> bool {
+        let d = self;
+        d.problems.is_empty() && !d.stopped && d.freed + d.recycled + (d.privacy_items + d.registry_items) as u64 + d.unmeasured as u64 > 0
+    }
+
+    /// The result card's first line. `size`: a size in the user's units.
+    pub fn headline(&self, size: &dyn Fn(u64) -> String) -> String {
+        let d = self;
+        let items = if d.items == 1 { "1 item".to_string() } else { format!("{} items", d.items) };
+        let head = match (d.stopped, d.items) {
+            (true, 0) if d.recycled == 0 && d.privacy_items + d.registry_items == 0 => "Stopped. Nothing was freed.".to_string(),
+            (false, 0) if d.recycled == 0 && d.privacy_items + d.registry_items == 0 => "Nothing was freed.".to_string(),
+            (true, 0) => "Stopped.".to_string(),
+            (false, 0) => String::new(),
+            (true, _) => format!("Stopped. Freed {} from {items}.", size(d.freed)),
+            (false, _) => format!("Freed {} from {items}.", size(d.freed)),
+        };
+        let binned = if d.recycled_items == 1 { "1 item".to_string() } else { format!("{} items", d.recycled_items) };
+        let head = match d.recycled {
+            0 => head,
+            r => format!("{head} {} ({binned}) sent to the Recycle Bin.", size(r)).trim().to_string(),
+        };
+        let head = match d.unmeasured {
+            0 => head,
+            n => {
+                let head = if head == "Nothing was freed." { String::new() } else { head };
+                let what = if n == 1 { "1 tool finished; what it saved couldn't be measured.".to_string() } else { format!("{n} tools finished; what they saved couldn't be measured.") };
+                format!("{head} {what}").trim().to_string()
+            }
+        };
+        match d.privacy_items + d.registry_items {
+            0 => head,
+            n => format!("{head} {} removed.", privacy_count(n)).trim().to_string(),
+        }
+    }
+
+    /// What the run left alone and why, for "Left alone: ...": None when it left nothing.
+    pub fn left_alone(&self) -> Option<String> {
+        let d = self;
+        if d.kept_new + d.kept_chosen + d.kept_protected > 0 {
+            let mut parts = Vec::new();
+            if d.kept_new > 0 {
+                parts.push(format!("{} new since the scan", d.kept_new));
+            }
+            if d.kept_chosen > 0 {
+                parts.push(format!("{} you chose to keep", d.kept_chosen));
+            }
+            if d.kept_protected > 0 {
+                parts.push(format!("{} protected (mail stores, disk images and the like)", d.kept_protected));
+            }
+            return Some(parts.join(", "));
+        }
+        None
+    }
+}
+
+/// Whether a finding that can be ticked waits for a restart as administrator.
+pub fn admin_waiting(findings: &[Finding], counted: &[bool]) -> bool {
+    findings.iter().zip(counted).any(|(f, c)| untickable(f, *c).is_none() && needs_admin(f))
+}
+
+/// The selection bar's count: how many are ticked and what they free. `bytes`: that size, as
+/// text.
+pub fn bar_title(picked: usize, privacy: usize, up_to: bool, bytes: &str) -> String {
+    match (picked == 0, privacy) {
+        (true, 0) => "Nothing ticked".to_string(),
+        (true, n) => format!("{} ticked", privacy_count(n)),
+        (false, 0) => format!("{} ticked · {}{}", picked, if up_to { "up to " } else { "" }, bytes),
+        (false, n) => format!("{} ticked · {}{}, and {}", picked, if up_to { "up to " } else { "" }, bytes, privacy_count(n)),
+    }
+}
+
+/// B2: what the ticked items take on disk now, and about what is left after.
+pub fn bar_sizes(on_disk: u64, bytes: u64, up_to: bool, size: &dyn Fn(u64) -> String) -> String {
+    format!(
+        "On disk now {}  ·  after {}{}  ·  frees {}{}",
+        size(on_disk), if up_to { "at least " } else { "about " }, size(on_disk.saturating_sub(bytes)), if up_to { "up to " } else { "about " }, size(bytes)
+    )
+}
+
+/// The review's title: what would be cleaned up, and about how much. `bytes`, `up_to`: what
+/// `picked` frees ([`Cleanup::review_size`]); `privacy`: the ticked privacy items.
+pub fn review_title(picked: &[(usize, Finding)], privacy: usize, bytes: u64, up_to: bool, size: &dyn Fn(u64) -> String) -> String {
+    // the privacy items: by number, never in the space
+    // a shrink's win is known only after it ran (F3)
+    let unknown = picked.iter().any(|(_, f)| sprawl_advisor::remedies::shrinks(f));
+    let space = match picked.len() {
+        0 => String::new(),
+        n => format!(
+            "{}, {}",
+            if n == 1 { "1 item".to_string() } else { format!("{n} items") },
+            if unknown && bytes == 0 {
+                "the space known only after".to_string()
+            } else if unknown {
+                format!("{} and more", size(bytes))
+            } else if up_to {
+                format!("up to {}", size(bytes))
+            } else {
+                format!("about {}", size(bytes))
+            }
+        ),
+    };
+    match (space.is_empty(), privacy) {
+        // everything ticked is held back
+        (true, 0) => "Nothing ticked can run now".to_string(),
+        (_, 0) => format!("Clean up {space}?"),
+        (true, n) => format!("Clean up {}?", privacy_count(n)),
+        (false, n) => format!("Clean up {space}, and {}?", privacy_count(n)),
+    }
+}
+
+/// The review's third line: how the run goes about it, for what Sprawl removes itself and for
+/// what a program's own clean-up removes. `began`: when the scan began.
+pub fn review_method(picked: &[(usize, Finding)], began: std::time::SystemTime) -> String {
+    let tools = picked.iter().filter(|(_, f)| external_command(f).is_some()).count();
+    let in_place = picked.iter().filter(|(_, f)| sprawl_advisor::remedies::compresses(f) || sprawl_advisor::remedies::shrinks(f)).count();
+    let own = format!(
+        "Sprawl removes them itself. Links inside are never followed: deleted for good, a link is removed as a link; with the Recycle Bin it stays where it is (what it points to stays either way). Files a program has locked are skipped, and anything created or changed since the scan began ({}) is left alone, as is anything you chose to keep.",
+        sprawl_core::local_time(began)
+    );
+    let tool = "Sprawl checks the program's cleanup scope again before launching it. An unknown scope or one that reaches a kept path or skipped folder is held back. Inside an allowed scope the program decides what goes, including files new since the scan.";
+    let mut text = Vec::new();
+    if tools + in_place < picked.len() { text.push(own.as_str()); }
+    if tools > 0 { text.push(tool); }
+    text.join(" ")
+}
+
+/// Of what the user keeps (`kept`), what is inside a ticked folder that Sprawl removes itself:
+/// it stays, and the review says which.
+pub fn kept_inside(kept: Vec<PathBuf>, picked: &[(usize, Finding)]) -> Vec<PathBuf> {
+    kept
+        .into_iter()
+        .filter(|k| {
+            let k = PathBuf::from(key(k));
+            picked.iter().any(|(_, f)| !matches!(clean::action(f), Some((Action::Tool { .. }, _))) && k.starts_with(PathBuf::from(key(&f.path))))
+        })
+        .collect()
+}
+
+/// The words of the review's "my own files" box, by what happens to the user's own files.
+pub fn own_ok_words(picked: &[(usize, Finding)], bin_on: bool) -> &'static str {
+    // all of the user's own go to the bin: they can be brought back from there
+    // copies made links lose nothing, but behave as one file from then on (F4)
+    let mine = || picked.iter().filter(|(_, f)| f.risk >= Risk::Orange);
+    let all_links = mine().all(|(_, f)| f.links());
+    let all_binned = mine().all(|(_, f)| goes_to_bin(f, bin_on) || f.links());
+    if all_links {
+        "These are my own files: make the copies links (then a change to one changes all)"
+    } else if all_binned {
+        "These are my own files and I want them gone (to the Recycle Bin)"
+    } else {
+        "These are my own files, I want them gone, and I know they can't be brought back"
+    }
+}
+
+/// Whether the review's button is the red one: anything is deleted for good (privacy sets skip
+/// the Recycle Bin too). Otherwise everything can be brought back or is a cleaner's own
+/// clean-up.
+pub fn review_is_danger(outcomes: &[Fate], privacy: usize) -> bool {
+    outcomes.contains(&Fate::Gone) || privacy != 0
+}
+
+impl Cleanup {
+    /// A review group's heading: what happens to its items, how many, and their size.
+    pub fn review_group_heading(&self, o: Fate, picked: &[(usize, Finding)], bin_on: bool, size: &dyn Fn(u64) -> String) -> String {
+        let of: Vec<&Finding> = picked.iter().map(|(_, f)| f).filter(|f| outcome(f, bin_on) == o).collect();
+        let total: u64 = of.iter().map(|f| self.review_size(f).0).sum();
+        let n = if of.len() == 1 { "1 item".to_string() } else { format!("{} items", of.len()) };
+        let total = if o == Fate::Link || total == 0 { String::new() } else { format!(" · {}", size(total)) };
+        format!("{} · {n}{total}", o.heading())
+    }
+
+    /// Whether the review's button may be pressed: something would run, and each box the
+    /// review shows is ticked (`own`: it shows the "my own files" box).
+    pub fn review_can_run(&self, picked: usize, privacy: usize, own: bool) -> bool {
+        !((picked == 0 && privacy == 0) || (own && !self.own_ok) || (privacy != 0 && !self.privacy_ok))
+    }
+}
+
+pub fn external_command(f: &Finding) -> Option<String> {
+    let (action, _) = clean::action(f)?;
+    if !clean::is_external_cleanup(&action) { return None; }
+    match action { Action::Tool { command } => Some(command), _ => None }
+}
+
+fn compression_command(f: &Finding) -> Option<String> {
+    let (action, _) = clean::action(f)?;
+    if !sprawl_advisor::remedies::is_compress(&action) { return None; }
+    match action { Action::Tool { command } => Some(command), _ => None }
+}
+
+/// What a clean-up does to one item, as the review groups them: the order is the review's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fate {
+    /// Deleted, not to the Recycle Bin.
+    Gone = 0,
+    Bin = 1,
+    /// Its own program's clean-up command runs.
+    Tool = 2,
+    /// Copies made links: nothing is deleted.
+    Link = 3,
+    /// Compressed in place (compact.exe): nothing is deleted, and it can be undone.
+    Compress = 4,
+    /// A virtual disk file shrunk: nothing inside it is deleted.
+    Shrink = 5,
+}
+
+impl Fate {
+    pub fn heading(self) -> &'static str {
+        match self {
+            Fate::Gone => "Deleted for good",
+            Fate::Bin => "To the Recycle Bin",
+            Fate::Tool => "Cleaned by its own program (it decides what goes; usually not to the Recycle Bin)",
+            Fate::Link => "Copies made links",
+            Fate::Compress => "Compressed in place (nothing deleted; can be undone)",
+            Fate::Shrink => "Virtual disk shrunk (nothing inside it deleted)",
+        }
+    }
+}
+
+/// The same tests the run uses: a command, a link, the bin, or deleted for good.
+pub fn outcome(f: &Finding, bin_on: bool) -> Fate {
+    if sprawl_advisor::remedies::shrinks(f) {
+        return Fate::Shrink;
+    }
+    if sprawl_advisor::remedies::compresses(f) {
+        return Fate::Compress;
+    }
+    match clean::action(f) {
+        Some((Action::Tool { .. }, _)) => Fate::Tool,
+        _ if f.links() => Fate::Link,
+        _ if goes_to_bin(f, bin_on) => Fate::Bin,
+        _ => Fate::Gone,
+    }
+}
+
+/// The review's first line, from the same outcomes as its groups and button: what is deleted
+/// for good (privacy sets included: they never go to the Recycle Bin), what goes to the bin,
+/// and what only changes in place.
+pub fn lead_line(outcomes: &[Fate], privacy: usize) -> String {
+    let count = |o: Fate| outcomes.iter().filter(|x| **x == o).count();
+    let (gone, bin) = (count(Fate::Gone), count(Fate::Bin));
+    let mut s: Vec<&str> = Vec::new();
+    // each group named for what it is, never "the rest": compressed or linked items aren't
+    // deleted at all (privacy wording promises nothing about recovery: deleted, not to the bin)
+    match (gone > 0, privacy > 0) {
+        (true, true) => s.push("What is under \"Deleted for good\", and the privacy items, are deleted without the Recycle Bin."),
+        (true, false) if outcomes.iter().all(|o| *o == Fate::Gone) => s.push("Deleted for good, not sent to the Recycle Bin."),
+        (true, false) => s.push("What is under \"Deleted for good\" is deleted without the Recycle Bin."),
+        (false, true) => s.push("The privacy items are deleted without the Recycle Bin."),
+        (false, false) => {}
+    }
+    if bin > 0 {
+        // named whenever anything else is in the review too (a tool's clean-up, links...):
+        // an unqualified "Sent to the Recycle Bin" would read as the whole review's fate
+        s.push(if privacy > 0 || outcomes.iter().any(|o| *o != Fate::Bin) {
+            "What is under \"To the Recycle Bin\" goes there: Explorer can put it back, and its space is freed when the bin is emptied. What can't go to the bin is left as it is."
+        } else {
+            "Sent to the Recycle Bin: Explorer can put them back. Their space is freed when the bin is emptied. What can't go to the bin (too big for it, or a drive without one) is left as it is."
+        });
+    }
+    if count(Fate::Tool) > 0 {
+        s.push("A program's own clean-up decides what it removes, usually for good rather than to the Recycle Bin.");
+    }
+    if count(Fate::Link) > 0 {
+        s.push(if outcomes.iter().all(|o| *o == Fate::Link) && privacy == 0 {
+            "Nothing is deleted: each copy becomes a link to the one kept, so every path still opens the same file. Then a change to one changes all."
+        } else {
+            "Copies made links keep their contents: the kept one holds the bytes, and copies with an extra stream (data of their own, such as a download mark) are left as they are."
+        });
+    }
+    if count(Fate::Compress) > 0 {
+        s.push("Compressed in place: nothing is deleted, and it can be undone.");
+    }
+    if count(Fate::Shrink) > 0 {
+        s.push("Virtual disks are shrunk: nothing inside them is deleted.");
+    }
+    s.join(" ")
+}
+
+/// The review's button, naming what it does: "Delete 2 for good, recycle 1". Privacy sets are
+/// counted as sets, in the same part as what is deleted for good (none goes to the bin).
+pub fn final_action(outcomes: &[Fate], privacy: usize) -> String {
+    let count = |o: Fate| outcomes.iter().filter(|x| **x == o).count();
+    let gone = count(Fate::Gone);
+    let mut parts = Vec::new();
+    // privacy sets go in the same clause, which says the Recycle Bin is skipped for all of it
+    match (gone, privacy) {
+        (0, 0) => {}
+        (n, 0) => parts.push(format!("delete {n} for good")),
+        (0, p) => parts.push(format!("delete {} without the Recycle Bin", privacy_count(p))),
+        (n, p) => parts.push(format!("delete {n} {} and {} without the Recycle Bin", if n == 1 { "item" } else { "items" }, privacy_count(p))),
+    }
+    let forever = parts.len();
+    for (o, word) in [(Fate::Bin, "recycle {}"), (Fate::Tool, "run {} clean-up"), (Fate::Link, "link {}"), (Fate::Compress, "compress {}"), (Fate::Shrink, "shrink {}")] {
+        let n = count(o);
+        if n > 0 {
+            let s = word.replace("{}", &n.to_string());
+            parts.push(if o == Fate::Tool && n > 1 { s + "s" } else { s });
+        }
+    }
+    if parts.is_empty() {
+        return "Clean up now".into();
+    }
+    // too many for a button: what is deleted for good is always named, the rest counted
+    if parts.len() > 3 {
+        let rest = outcomes.len() - gone;
+        parts = if forever > 0 { vec![parts.swap_remove(0), format!("clean up {rest} more")] } else { vec!["clean up now".to_string()] };
+    }
+    let s = parts.join(", ");
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or(s)
+}
+
+
+/// The privacy wording of the review and the result card, held to `privacy::PROMISE_WORDS`.
+pub const PV_REVIEW_HEAD: &str = "Privacy items, deleted without the Recycle Bin and not counted in the space above. Each one goes whole, or not at all, and only with its browser closed:";
+pub const PV_REG_REVIEW: &str = "Registry items: the list's values go, the key itself stays, and every value is copied to a backup first. After the clean-up, Put back writes the removed values back: values written since stay:";
+pub const PV_OK: &str = "I understand what each of these removes";
+/// Where the copies of the edited databases are, for the result card: the folder itself for one,
+/// the folder they share for several.
+pub fn edit_backups_text(folders: &[PathBuf]) -> Option<String> {
+    let first = folders.first()?;
+    if folders.len() == 1 {
+        return Some(format!("A copy of the database from before the edit is in {}. To put it back, close the browser and copy its files over the ones in the profile.", first.display()));
+    }
+    let mut shared = first.clone();
+    while !folders.iter().all(|f| f.starts_with(&shared)) {
+        if !shared.pop() {
+            break;
+        }
+    }
+    Some(format!("A copy of each edited database from before its edit is under {}. To put one back, close the browser and copy its files over the ones in the profile.", shared.display()))
+}
+
+pub const PV_DONE: &str = "The privacy items are done: files deleted, or rows taken out of their databases. An edited database may not get smaller.";
+pub const PV_REG_DONE: &str = "The Explorer registry lists were cleared. Explorer keeps some of them in memory: the change may only show after you sign out and back in.";
+
+/// "1 privacy item", "3 privacy items".
+pub fn privacy_count(n: usize) -> String {
+    if n == 1 { "1 privacy item".into() } else { format!("{n} privacy items") }
+}
+
+/// Who held a privacy set back, from the executor's reason: its browser when that was open (or
+/// Windows couldn't say), else the programs Windows named as using its files.
+pub fn holder(problem: &str, browser: Option<&str>) -> Option<String> {
+    if let Some(b) = browser.filter(|b| problem.contains(&format!("{b} is open")) || problem.contains(&format!("whether {b} is open"))) {
+        return Some(b.to_string());
+    }
+    let rest = problem.split_once("in use by ")?.1;
+    Some(rest.split_once(';').map_or(rest, |(names, _)| names).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// What a set held back by an open program asks of the user.
+pub fn close_then(browsers: &[String]) -> String {
+    format!("Close {}, then Check again.", browsers.join(" and "))
+}
+
+
+/// `%LOCALAPPDATA%\Sprawl\Cleanup logs`: one file per clean-up, what it removed, kept for the
+/// user. (Before 1.0.13 every run was added to the end of one `cleanup-log.txt`, which opened
+/// at its oldest run; that file is left as it is.)
+pub fn log_dir() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Sprawl").join("Cleanup logs"))
+}
+
+
+/// The file name of a run's log: its local time, so the folder lists them in order.
+fn log_name(parts: Option<[u16; 6]>, n: u32) -> String {
+    let stamp = parts.map_or_else(|| "cleanup".to_string(), |[y, mo, d, h, mi, s]| format!("{y:04}-{mo:02}-{d:02} {h:02}.{mi:02}.{s:02}"));
+    if n == 0 { format!("{stamp}.txt") } else { format!("{stamp} ({n}).txt") }
+}
+
+/// Write `text` to a new file in `dir`, never over another run's: the file it wrote.
+fn log_write(dir: &std::path::Path, parts: Option<[u16; 6]>, text: &str) -> std::io::Result<std::path::PathBuf> {
+    log_write_with(dir, parts, text, &|f, bytes| {
+        use std::io::Write;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })
+}
+
+/// [`log_write`] with the writing given: a file that couldn't be written whole is removed, so
+/// no half record stands for the run (and the result card offers the text instead).
+fn log_write_with(dir: &std::path::Path, parts: Option<[u16; 6]>, text: &str, write: &dyn Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> std::io::Result<std::path::PathBuf> {
+    use sprawl_core::local::{dispose, Disposition, Kind, DELETE, SHARE_READ, WRITE_DATA};
+    // Sprawl may be elevated and this folder is the user's own: it is held with every folder
+    // above it, and each record is made and removed through that hold, so a link planted at
+    // the folder or at a record's name is refused, never followed.
+    let held = sprawl_advisor::held_dir(dir)?;
+    for n in 0..100 {
+        let name = log_name(parts, n);
+        match held.open_in(&name, WRITE_DATA | DELETE, SHARE_READ, Disposition::Create, Kind::File, true) {
+            Ok(mut f) => {
+                if let Err(e) = write(&mut f, text.as_bytes()) {
+                    let _ = dispose(&f);
+                    return Err(e);
+                }
+                drop(f);
+                prune_held(&held, LOGS_KEPT, Some(&name));
+                return Ok(held.path.join(name));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many logs with the same time"))
+}
+
+/// How many clean-up records are kept: the newest.
+const LOGS_KEPT: usize = 50;
+
+/// Whether `name` is one of the records [`log_name`] makes ("2026-12-01 09.05.07.txt", or
+/// with " (n)" before ".txt"). Nothing else in the folder is ever removed.
+fn is_log_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".txt") else { return false };
+    // the stamp, then nothing or " (digits)": "2026-12-01 09.05.07 (my notes).txt" is the
+    // user's own file
+    let (stamp, number) = match stem.split_once(" (") {
+        Some((stamp, rest)) => (stamp, Some(rest)),
+        None => (stem, None),
+    };
+    if number.is_some_and(|n| !n.strip_suffix(')').is_some_and(|d| !d.is_empty() && d.len() <= 9 && d.bytes().all(|c| c.is_ascii_digit()))) {
+        return false;
+    }
+    let b = stamp.as_bytes();
+    b.len() == 19
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            10 => *c == b' ',
+            13 | 16 => *c == b'.',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+/// The " (n)" of a record's name (0 for the first of its second).
+fn log_number(name: &str) -> u32 {
+    name.strip_suffix(").txt").and_then(|s| s.rsplit_once(" (")).and_then(|(_, n)| n.parse().ok()).unwrap_or(0)
+}
+
+/// Keep the newest `keep` records in `dir` (their names sort by time) and remove the rest.
+/// `spare`, the record just written, is never removed, whatever the times of the others say
+/// (50 records written while the clock was ahead are all "newer" than it).
+#[cfg(test)]
+fn prune_logs(dir: &std::path::Path, keep: usize, spare: Option<&str>) {
+    if let Ok(held) = sprawl_core::local::directory(dir) {
+        prune_held(&held, keep, spare);
+    }
+}
+
+/// [`prune_logs`] in a held folder: each record is opened through the hold as itself (a plain
+/// file with one name; a link at a record's name is left) and removed through that handle.
+fn prune_held(held: &sprawl_core::local::Directory, keep: usize, spare: Option<&str>) {
+    use sprawl_core::local::{dispose, Disposition, Kind, DELETE, SHARE_READ};
+    let open = |name: &str| held.open_in(name, DELETE, SHARE_READ, Disposition::Open, Kind::File, true);
+    let Ok(names) = held.names() else { return };
+    // oldest first by when each was written (a clock set wrong once can't keep a record for
+    // ever), then by its stamp and its number in that second ("(1)" after the plain one)
+    let mut logs: Vec<((Option<std::time::SystemTime>, String, u32), String)> = names
+        .into_iter()
+        .filter(|n| is_log_name(n))
+        .filter_map(|name| {
+            let written = open(&name).ok()?.metadata().ok().and_then(|m| m.modified().ok());
+            Some(((written, name[..19].to_string(), log_number(&name)), name))
+        })
+        .collect();
+    if logs.len() <= keep {
+        return;
+    }
+    logs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, name) in logs[..logs.len() - keep].iter().filter(|(_, n)| spare != Some(n.as_str())) {
+        if let Ok(f) = open(name) {
+            let _ = dispose(&f);
+        }
+    }
+}
+
+/// "Stop and close" closes once the run is recorded. When the record couldn't be saved Sprawl
+/// stays open instead: the result says so and offers the summary to copy, which closing would
+/// throw away with nobody told.
+pub fn closes_after(log: Option<&Result<std::path::PathBuf, String>>) -> bool {
+    !matches!(log, Some(Err(_)))
+}
+
+/// Record a clean-up in a file of its own (time, each item's path, what it freed and what
+/// couldn't go). The text, and where it went or why it couldn't be saved (Astra R11: said on
+/// the result card, which then offers the text to copy).
+fn log_run(items: &[Item], held: &[String], stopped: bool) -> (String, Result<std::path::PathBuf, String>) {
+    let now = std::time::SystemTime::now();
+    let mut s = format!("== {} (local time){}\r\n", sprawl_core::local_time(now), if stopped { " (stopped)" } else { "" });
+    for it in items {
+        match &it.state {
+            ItemState::Done(o) => {
+                match o.edited {
+                    // a database edited in place: rows, not bytes (a privacy part, never space)
+                    Some(rows) => {
+                        s += &format!("{}\t{} rows taken out of the database, in one transaction\r\n", it.path.display(), rows);
+                        if let Some(b) = &o.edit_backup {
+                            s += &format!("\t  the copy from before the edit: {}\r\n", b.display());
+                        }
+                    }
+                    None => s += &format!("{}\tfreed {} bytes, {} files\r\n", it.path.display(), o.freed, o.files),
+                }
+                // a compress ran in Sprawl itself: what it did, file by file
+                let alg = it.command.as_deref().and_then(sprawl_advisor::remedies::compress_alg);
+                if let (Some(alg), Some(d)) = (alg, &o.compress) {
+                    s += &format!("\t  compressed in place ({alg}, in Sprawl): {} compressed, {} compressed already, {} in use, {} changed since the plan, {} failed{}{}\r\n",
+                        d.compressed, d.already, d.in_use, d.changed, d.failed,
+                        if d.unmeasured > 0 { format!(", {} not measured", d.unmeasured) } else { String::new() },
+                        if d.stopped { ", stopped" } else { "" });
+                    if let Some(e) = &d.first_error {
+                        s += &format!("\t  first error: {e}\r\n");
+                    }
+                } else if alg.is_some() {
+                    s += "\t  compress in place (in Sprawl): not started\r\n";
+                } else if let Some(c) = &it.command {
+                    // a tool's command, as run, and the last lines it wrote (R7)
+                    s += &format!("\t  ran: {c}\r\n");
+                    for l in &o.output {
+                        s += &format!("\t  | {l}\r\n");
+                    }
+                }
+                if o.recycled > 0 {
+                    s += &format!("\t  sent to the Recycle Bin: {} bytes, {} files\r\n", o.recycled, o.recycled_files);
+                }
+                if let Some(r) = &o.registry {
+                    s += &format!("\t  registry values removed: {} ({})\r\n\t  backup: {}\r\n", r.removed, r.title, r.backup.display());
+                }
+                if o.kept_new > 0 {
+                    s += &format!("\t  left {} items new since the scan\r\n", o.kept_new);
+                }
+                if o.kept_chosen > 0 {
+                    s += &format!("\t  left {} items you chose to keep\r\n", o.kept_chosen);
+                }
+                if let Some(keep) = &o.first_kept_path {
+                    s += &format!("\t  {}.\r\n", sprawl_advisor::memory::keep_reason(keep));
+                }
+                for pr in &o.problems {
+                    s += &format!("\t  not removed: {pr}\r\n");
+                }
+                if o.more_problems > 0 {
+                    s += &format!("\t  and {} more not removed\r\n", o.more_problems);
+                }
+                for n in &o.notes {
+                    s += &format!("\t  note: {n}\r\n");
+                }
+            }
+            _ => s += &format!("{}\tnot started\r\n", it.path.display()),
+        }
+    }
+    for h in held {
+        s += &format!("held back: {h}\r\n");
+    }
+    if crate::settings::read_only() {
+        return (s, Err("screenshot runs save nothing".into()));
+    }
+    let saved = match log_dir() {
+        Some(dir) => log_write(&dir, sprawl_core::local_parts(now), &s).map_err(|e| e.to_string()),
+        None => Err("LOCALAPPDATA isn't set".into()),
+    };
+    (s, saved)
+}
+
+#[cfg(test)]
+mod admin_tests {
+    use super::*;
+    use sprawl_advisor::finding::Source;
+
+    /// Review: opened at the smallest window, the fold scrolls in a capped box and leaves the
+    /// list its rows; in a tall window it takes what it needs.
+    #[test]
+    fn the_open_tray_leaves_the_list_room() {
+        // review: opened at 1000x600 the restart fell below a box that cut its text
+        assert_eq!(tray_shape(true, 600.0, true), TrayShape { admin_on_top: true, fold: Fold::Compact });
+        assert_eq!(tray_shape(false, 600.0, true), TrayShape { admin_on_top: true, fold: Fold::Closed });
+        assert_eq!(tray_shape(true, 1000.0, true), TrayShape { admin_on_top: false, fold: Fold::Full });
+        assert_eq!(tray_shape(true, 600.0, false).admin_on_top, false);
+        assert_eq!(tray_shape(true, 0.0, false).fold, Fold::Full, "not measured yet");
+    }
+
+    /// Review nit: records are pruned by when they were written, and "(1)" is newer than the
+    /// plain one of the same second; a record stamped in the future can still go.
+    #[test]
+    fn logs_are_pruned_by_real_time() {
+        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str, secs: u64| {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+        };
+        at("2099-01-01 00.00.00.txt", 1_000);
+        at("2026-12-02 11.00.00 (1).txt", 2_000);
+        at("2026-12-02 11.00.00.txt", 2_000);
+        prune_logs(&dir, 2, None);
+        assert!(!dir.join("2099-01-01 00.00.00.txt").exists(), "written first, whatever its stamp");
+        prune_logs(&dir, 1, None);
+        assert!(dir.join("2026-12-02 11.00.00 (1).txt").exists(), "the later of the same second stays");
+        assert!(!dir.join("2026-12-02 11.00.00.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review P3-1: only "stamp.txt" and "stamp (n).txt" are records. A file the user named
+    /// after one is theirs, and pruning leaves it.
+    #[test]
+    fn only_records_are_pruned() {
+        assert!(is_log_name("2026-12-01 09.05.07.txt") && is_log_name("2026-12-01 09.05.07 (12).txt"));
+        for mine in ["2026-12-01 09.05.07 (my notes).txt", "2026-12-01 09.05.07 (1) copy.txt", "2026-12-01 09.05.07 ().txt", "2026-12-01 09.05.07 (1.txt", "2026-12-01 09.05.07 (1) (2).txt", "2026-12-01 09.05.07 - Copy.txt"] {
+            assert!(!is_log_name(mine), "{mine}");
+        }
+        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-mine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("2026-12-01 09.05.07 (my notes).txt"), b"mine").unwrap();
+        for s in 0..4u16 {
+            log_write(&dir, Some([2026, 12, 2, 10, 0, s]), "run").unwrap();
+        }
+        prune_logs(&dir, 1, None);
+        assert!(dir.join("2026-12-01 09.05.07 (my notes).txt").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "one record and the user's file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review P3-2: the kept records all carry times later than now (the clock was ahead, then
+    /// corrected). The record just written is the oldest by time, and still there to open.
+    #[test]
+    fn the_record_just_written_is_never_pruned() {
+        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(30 * 86_400);
+        for k in 0..LOGS_KEPT as u16 {
+            let f = std::fs::File::create(dir.join(log_name(Some([2027, 1, 1, 0, k / 60, k % 60]), 0))).unwrap();
+            f.set_modified(ahead).unwrap();
+        }
+        let new = log_write(&dir, Some([2026, 12, 2, 10, 0, 0]), "this run").unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "this run", "the record \"See what was removed\" opens");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), LOGS_KEPT + 1, "nothing newer went in its place");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review P3-3: "Stop and close" doesn't close on a record that couldn't be saved.
+    #[test]
+    fn stop_and_close_stays_open_when_the_record_failed() {
+        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-norecord-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // the record's folder is a file: the save fails as it would on a full or read-only disk
+        std::fs::write(dir.join("Cleanup logs"), b"x").unwrap();
+        let failed = log_write(&dir.join("Cleanup logs"), None, "run").map_err(|e| e.to_string());
+        assert!(failed.is_err());
+        assert!(!closes_after(Some(&failed)), "the result card says so and offers the summary");
+        let saved = log_write(&dir.join("logs"), None, "run").map_err(|e| e.to_string());
+        assert!(closes_after(Some(&saved)) && closes_after(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fable on R11: each run has a log of its own (opened at that run, not at the oldest), and
+    /// two runs in the same second never write into one file.
+    #[test]
+    fn each_clean_up_has_its_own_log() {
+        let dir = std::env::temp_dir().join(format!("sprawl-cleanup-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let when = Some([2026, 12, 1, 9, 5, 7]);
+        assert_eq!(log_name(when, 0), "2026-12-01 09.05.07.txt");
+        let a = log_write(&dir, when, "first run\r\n").unwrap();
+        let b = log_write(&dir, when, "second run\r\n").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(b.file_name().unwrap(), "2026-12-01 09.05.07 (1).txt");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "first run\r\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "second run\r\n");
+        // review: a record that can't be written whole is removed, not left half written
+        let failing = log_write_with(&dir, Some([2026, 12, 1, 9, 6, 0]), "x", &|f, _| {
+            use std::io::Write;
+            f.write_all(b"half")?;
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(failing.is_err());
+        assert!(!dir.join("2026-12-01 09.06.00.txt").exists(), "no half record");
+        // only the newest are kept, and nothing else in the folder is touched
+        std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
+        for s in 0..5u16 {
+            log_write(&dir, Some([2026, 12, 2, 10, 0, s]), "run").unwrap();
+        }
+        prune_logs(&dir, 3, None);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["2026-12-02 10.00.02.txt", "2026-12-02 10.00.03.txt", "2026-12-02 10.00.04.txt", "notes.txt"]);
+        assert!(is_log_name("2026-12-01 09.05.07 (1).txt") && !is_log_name("cleanup-log.txt"));
+        // a folder that can't be made is an error to say, not silence
+        let blocked = dir.join("a file");
+        std::fs::write(&blocked, b"x").unwrap();
+        assert!(log_write(&blocked.join("sub"), when, "x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_at_the_log_folder_or_at_a_record_is_never_followed() {
+        let dir = std::env::temp_dir().join(format!("sprawl-log-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (elsewhere, logs) = (dir.join("elsewhere"), dir.join("Cleanup logs"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        for s in 0..3 {
+            std::fs::write(elsewhere.join(format!("2026-12-02 10.00.0{s}.txt")), b"theirs").unwrap();
+        }
+        // the folder is a junction: nothing is written through it and nothing there is pruned
+        // (where no junction can be made, only this half is left out)
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&logs).arg(&elsewhere).output().is_ok_and(|o| o.status.success());
+        if made {
+            assert!(log_write(&logs, Some([2026, 12, 2, 11, 0, 0]), "run").is_err());
+            prune_logs(&logs, 1, None);
+            assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 3, "nothing written or removed through the link");
+            std::fs::remove_dir(&logs).unwrap();
+        } else {
+            eprintln!("the junction half was skipped: no junction could be made here");
+        }
+        // a record with a second name (a hard link) is not removed by pruning
+        std::fs::create_dir_all(&logs).unwrap();
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"theirs").unwrap();
+        std::fs::hard_link(&outside, logs.join("2026-12-02 09.00.00.txt")).unwrap();
+        log_write(&logs, Some([2026, 12, 2, 11, 0, 1]), "run").unwrap();
+        prune_logs(&logs, 0, None);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"theirs");
+        assert!(logs.join("2026-12-02 09.00.00.txt").exists(), "a file with another name is left");
+        assert!(!logs.join("2026-12-02 11.00.01.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A privacy part as the engine makes one (cookies of a Chrome profile).
+    fn privacy_finding(risk: Risk) -> Finding {
+        let path = PathBuf::from(r"C:\Users\Sam\AppData\Local\Google\Chrome\User Data\Default\Network\Cookies");
+        let mut f = Finding {
+            path: path.clone(),
+            owner: Some("Google Chrome".into()),
+            bytes: 2 << 20,
+            risk,
+            remedy: Remedy::Delete,
+            command: None,
+            title: "Chrome: Cookies (Sam)".into(),
+            evidence: vec![],
+            confidence: 1.0,
+            source: Source::Rule("privacy.chrome/cookies".into()),
+            allow_protected: false,
+            trusted: true,
+            builtin: true,
+            on_path: true,
+            action: None,
+            admin: false,
+            carved: Vec::new(),
+            gain: None,
+            forced_from: None,
+        };
+        f.set_action(Action::Set { part: "privacy.chrome/cookies".into(), files: vec![path] }, false);
+        f
+    }
+
+    /// Every place that sums, ticks, plans, saves or suggests skips a privacy part, whatever its
+    /// risk or size: the headline sums and "Tick the safe ones" (counts_as_space, safe_tick),
+    /// "tick enough for N GB" (the plan, and counts_as_space after it), the usual set
+    /// (counts_as_space), the saved script, and the Recycle Bin.
+    #[test]
+    fn privacy_parts_are_never_summed_ticked_planned_or_saved() {
+        for risk in [Risk::Green, Risk::Amber, Risk::Orange] {
+            let f = privacy_finding(risk);
+            assert!(f.privacy());
+            assert!(!counts_as_space(&f), "headline sums and the usual set");
+            assert!(!safe_tick(&f, true), "Tick the safe ones");
+            assert!(sprawl_advisor::plan::plan(std::slice::from_ref(&f), &[true], 1).picked.is_empty(), "tick enough for N GB");
+            let s = sprawl_advisor::export::script(&[&f], r"C:\", std::time::SystemTime::now());
+            assert!(!s.contains("Cookies"), "the saved script");
+            assert!(!goes_to_bin(&f, true), "a privacy set is never recycled");
+        }
+    }
+
+    /// A registry part (Run box history) is a privacy part too: never in a sum, never ticked for
+    /// the user, never to the Recycle Bin, never written to a script.
+    #[test]
+    fn registry_parts_are_privacy_parts_too() {
+        let mut f = Finding {
+            path: PathBuf::from(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU"),
+            owner: Some("Windows Explorer".into()),
+            bytes: 0,
+            risk: Risk::Amber,
+            remedy: Remedy::Delete,
+            command: None,
+            title: "Windows Explorer: Run box history".into(),
+            evidence: vec![],
+            confidence: 1.0,
+            source: Source::Rule("registry.explorer/runmru".into()),
+            allow_protected: false,
+            trusted: true,
+            builtin: true,
+            on_path: false,
+            action: None,
+            admin: false,
+            carved: Vec::new(),
+            gain: None,
+            forced_from: None,
+        };
+        f.set_action(Action::Reg { part: "registry.explorer/runmru".into() }, false);
+        assert!(f.privacy() && f.registry() && f.command.is_none());
+        assert!(!counts_as_space(&f), "never in a space total");
+        assert!(!goes_to_bin(&f, true), "never to the Recycle Bin");
+        let s = sprawl_advisor::export::script(&[&f], r"C:\", std::time::SystemTime::now());
+        assert!(!s.contains("RunMRU") && !s.contains("registry"), "never in a saved script: {s}");
+    }
+
+    /// Only the user's own files go to the Recycle Bin, and only with the setting on; caches and
+    /// a program's own clean-up command are not recycled.
+    #[test]
+    fn only_own_files_go_to_the_bin() {
+        let mk = |risk: Risk, action: Action| {
+            let mut f = Finding {
+                path: PathBuf::from(r"C:\Users\Sam\Old project"),
+                owner: None,
+                bytes: 1 << 20,
+                risk,
+                remedy: Remedy::Delete,
+                command: None,
+                title: "x".into(),
+                evidence: vec![],
+                confidence: 1.0,
+                source: Source::Rule("t".into()),
+                allow_protected: false,
+                trusted: true,
+                builtin: true,
+                on_path: true,
+                action: None,
+                admin: false,
+                carved: Vec::new(),
+                gain: None,
+                forced_from: None,
+            };
+            f.set_action(action, false);
+            f
+        };
+        assert!(goes_to_bin(&mk(Risk::Orange, Action::Remove), true));
+        assert!(goes_to_bin(&mk(Risk::Orange, Action::Match { pattern: "*.iso".into() }), true));
+        assert!(!goes_to_bin(&mk(Risk::Orange, Action::Remove), false), "the setting off: deleted");
+        assert!(!goes_to_bin(&mk(Risk::Green, Action::Remove), true), "a cache frees nothing in the bin");
+        assert!(!goes_to_bin(&mk(Risk::Amber, Action::Clear { days: 0 }), true));
+        assert!(!goes_to_bin(&mk(Risk::Orange, Action::Tool { command: "npm cache clean --force".into() }), true), "a tool decides itself");
+    }
+
+    #[test]
+    fn an_item_that_needs_administrator_can_be_ticked_for_a_script() {
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Users\Sam"));
+        let mut f = Finding {
+            path: home.join(r"AppData\Local\Temp"),
+            owner: None,
+            bytes: 1 << 20,
+            risk: Risk::Green,
+            remedy: Remedy::Delete,
+            command: None,
+            title: "Temp".into(),
+            evidence: vec![],
+            confidence: 1.0,
+            source: Source::Rule("t".into()),
+            allow_protected: false,
+            trusted: true,
+            builtin: true,
+            on_path: true,
+            action: None,
+            admin: false,
+            carved: Vec::new(),
+            gain: None,
+            forced_from: None,
+        };
+        f.set_action(Action::Clear { days: 7 }, true);
+        // tickable either way; the in-app run holds it back only when not elevated
+        assert_eq!(untickable(&f, true), None);
+        assert_eq!(held_in_app(&f).is_some(), !sprawl_core::is_elevated());
+        f.set_action(Action::Clear { days: 7 }, false);
+        assert_eq!(held_in_app(&f), None);
+    }
+
+    /// What a gone application left that holds the user's work is shown only: no tick. One
+    /// without stays tickable, through the own-files box.
+    #[test]
+    fn a_leftover_holding_the_users_work_cannot_be_ticked() {
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Users\Sam"));
+        let mut f = Finding {
+            path: home.join(r"AppData\Local\GoneGame"),
+            owner: None,
+            bytes: 100 << 20,
+            risk: Risk::Orange,
+            remedy: Remedy::Info,
+            command: None,
+            title: "GoneGame (left behind, holds your saved games)".into(),
+            evidence: vec![],
+            confidence: 0.6,
+            source: Source::Rule(sprawl_advisor::leftovers::ID.into()),
+            allow_protected: false,
+            trusted: true,
+            builtin: true,
+            on_path: true,
+            action: None,
+            admin: false,
+            carved: Vec::new(),
+            gain: None,
+            forced_from: None,
+        };
+        assert!(untickable(&f, true).is_some());
+        f.remedy = Remedy::Delete;
+        f.set_action(Action::Remove, false);
+        assert_eq!(untickable(&f, true), None);
+        assert!(f.risk >= Risk::Orange, "the own-files box is needed");
+    }
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::*;
+
+    #[test]
+    fn tool_credit_needs_success_and_complete_comparable_sizes() {
+        for (before, after, expected) in [(Some(100), Some(40), 60), (Some(100), Some(100), 0),
+            (Some(100), Some(120), 0), (None, Some(0), 0), (Some(100), None, 0)] {
+            let mut out = Outcome::default();
+            credit_tool(&mut out, before, after);
+            assert_eq!(out.freed, expected);
+            // unmeasured is not a failure, and credits nothing
+            assert!(succeeded(&out));
+            assert_eq!(out.saving_unknown, before.is_none() || after.is_none());
+        }
+        for mut out in [Outcome { problems: vec!["tool failed".into()], ..Default::default() },
+            Outcome { stopped: true, ..Default::default() }, Outcome { more_problems: 1, ..Default::default() }] {
+            out.freed = 900;
+            credit_tool(&mut out, Some(1000), Some(1));
+            assert_eq!(out.freed, 0, "failure cannot become a successful saving");
+            assert!(!succeeded(&out));
+        }
+        let tree = |errors| Tree { volumes: Vec::new(), root_path: r"C:\Data".into(), nodes: vec![sprawl_core::Node { size: 40, ..Default::default() }], errors, method: sprawl_core::ScanMethod::Walk };
+        assert_eq!(complete_size(None), None);
+        assert_eq!(complete_size(Some(&None)), Some(0));
+        assert_eq!(complete_size(Some(&Some(tree(1)))), None);
+        assert_eq!(complete_size(Some(&Some(tree(0)))), Some(40));
+    }
+}
+
+#[cfg(test)]
+mod selection_context_tests {
+    use super::*;
+
+    #[test]
+    fn changed_definitions_actions_and_selection_require_fresh_consent() {
+        let tree = || Arc::new(Tree { volumes: Vec::new(), root_path: r"C:\Data".into(), nodes: vec![sprawl_core::Node::default()], errors: 0, method: sprawl_core::ScanMethod::Walk });
+        let a = tree();
+        let b = tree();
+        let definitions = sprawl_advisor::cleaners::catalogue(&[sprawl_advisor::rules::RulePack::builtin()]);
+        let rule = &definitions[0].parts[0].rule;
+        let finding: Finding = serde_json::from_value(serde_json::json!({"path": "C:\\Data\\item", "bytes": 10, "risk": "amber", "remedy": "delete", "title": "item", "evidence": [], "confidence": 1.0, "source": {"kind": "rule", "id": rule}})).unwrap();
+        let context = |tree: &Arc<Tree>, f: Finding, defs: Vec<sprawl_advisor::cleaners::CleanerDef>| SelectionContext { tree: Arc::downgrade(tree), findings: vec![f], privacy: vec![], definitions: defs };
+        let mut c = Cleanup::default();
+        c.bind(Some(context(&a, finding.clone(), definitions.clone())));
+        c.ticked.insert(key(&finding.path));
+        c.sync_confirmation_selection();
+        c.own_ok = true;
+        c.privacy_ok = true;
+        assert!(!c.bind(Some(context(&a, finding.clone(), definitions.clone()))));
+        assert!(c.own_ok && c.privacy_ok);
+        assert!(c.bind(Some(context(&b, finding.clone(), definitions.clone()))));
+        assert!(c.ticked.contains(&key(&finding.path)), "an identical action may stay selected after a fresh scan");
+        assert!(!c.own_ok && !c.privacy_ok);
+        let mut changed = definitions.clone();
+        changed[0].text.push_str("\n# changed");
+        assert!(c.bind(Some(context(&b, finding.clone(), changed))));
+        assert!(c.ticked.is_empty(), "same rule ID cannot carry a tick to another definition");
+        c.ticked.insert(key(&finding.path));
+        let mut raised = finding.clone();
+        raised.risk = Risk::Orange;
+        assert!(review_changed(&finding, &raised), "live revalidation cannot silently raise the consent requirement");
+        assert!(!review_changed(&finding, &finding));
+        c.bind(Some(context(&b, raised, definitions)));
+        assert!(c.ticked.is_empty(), "raised risk cannot inherit the old tick");
+        c.own_ok = true;
+        c.privacy_ok = true;
+        c.privacy_ticked.insert("new privacy selection".into());
+        assert!(c.sync_confirmation_selection());
+        assert!(!c.own_ok && !c.privacy_ok);
+    }
+
+    /// Astra 1.0.3 review: the Advisor reading the tree again after a clean-up shows no report
+    /// for a moment; the other ticks wait for the new one, and stay where it still has them.
+    #[test]
+    fn ticks_wait_through_a_refresh_with_no_report() {
+        let a = Arc::new(Tree { volumes: Vec::new(), root_path: r"C:\Data".into(), nodes: vec![sprawl_core::Node::default()], errors: 0, method: sprawl_core::ScanMethod::Walk });
+        let b = Arc::new((*a).clone());
+        let item = |p: &str| -> Finding { serde_json::from_value(serde_json::json!({"path": p, "bytes": 10, "risk": "green", "remedy": "delete", "title": "x", "evidence": [], "confidence": 1.0, "source": {"kind": "model", "id": "m"}})).unwrap() };
+        let (one, two) = (item(r"C:\Data\one"), item(r"C:\Data\two"));
+        let ctx = |t: &Arc<Tree>, f: Vec<Finding>| SelectionContext { tree: Arc::downgrade(t), findings: f, privacy: vec![], definitions: vec![] };
+        let mut c = Cleanup::default();
+        c.bind(Some(ctx(&a, vec![one.clone(), two.clone()])));
+        c.ticked.insert(key(&one.path));
+        c.ticked.insert(key(&two.path));
+        c.bind(None);
+        assert_eq!(c.ticked.len(), 2, "no report: the ticks wait");
+        // the refreshed report: `one` went (cleaned), `two` is as it was
+        c.bind(Some(ctx(&b, vec![two.clone()])));
+        assert_eq!(c.ticked.iter().collect::<Vec<_>>(), [&key(&two.path)]);
+    }
+}
+
+#[cfg(test)]
+mod age_tests {
+    #[test]
+    fn an_old_scan_says_how_old() {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let after = |m: u64| t + std::time::Duration::from_secs(m * 60);
+        assert_eq!(super::scan_age_words(t, after(59)), None);
+        assert_eq!(super::scan_age_words(t, after(61)).as_deref(), Some("an hour"));
+        assert_eq!(super::scan_age_words(t, after(185)).as_deref(), Some("3 hours"));
+        assert_eq!(super::scan_age_words(t, after(3 * 1440)).as_deref(), Some("3 days"));
+        // a clock set back: nothing to say
+        assert_eq!(super::scan_age_words(after(10), t), None);
+        // the user's own warning time
+        assert_eq!(super::scan_age_words_after(t, after(20), 15).as_deref(), Some("20 minutes"));
+        assert_eq!(super::scan_age_words_after(t, after(20), 30), None);
+    }
+}
+
+#[cfg(test)]
+mod machine_wide_tests {
+    use super::*;
+
+    fn dism(builtin: bool, id: &str) -> Finding {
+        let mut f = Finding {
+            path: r"C:\Windows\WinSxS".into(), owner: None, bytes: 5 << 30, risk: Risk::Green,
+            remedy: Remedy::Command, command: None, title: "Windows component store".into(), evidence: vec![],
+            confidence: 0.9, source: Source::Rule(id.into()), allow_protected: true,
+            trusted: builtin, builtin, on_path: true, action: None, admin: false,
+            carved: vec![], gain: None, forced_from: None,
+        };
+        f.set_action(Action::Tool { command: "DISM /Online /Cleanup-Image /StartComponentCleanup".into() }, true);
+        f
+    }
+
+    /// DISM from the built-in pack can be ticked (it acts on Windows, not an account's
+    /// folders); the same command from anything else is still another account's.
+    #[test]
+    fn windows_own_clean_ups_can_be_ticked() {
+        assert_eq!(untickable(&dism(true, "win.component-store"), true), None);
+        assert_eq!(untickable(&dism(false, "win.component-store"), true), Some(""), "not the built-in pack: no action at all");
+        assert_eq!(untickable(&dism(true, "user.dism"), true), Some("Another account's"));
+        // git's own clean-ups of a repository act on the folder named, too
+        assert_eq!(untickable(&dism(true, sprawl_advisor::devgit::WORKTREE), true), None);
+    }
+}
+
+#[cfg(test)]
+mod compressed_tests {
+    use sprawl_advisor::memory::Compressed;
+    use sprawl_core::wof::Done;
+
+    fn rec(saved: u64, partial: bool) -> Compressed {
+        Compressed { path: r"C:\Games\Old".into(), alg: "xpress8k".into(), when: 1, saved, size: 1000, partial }
+    }
+
+    /// Run 1 compressed A and found B busy. The retry leaves A out (compressed already) and B
+    /// doesn't get smaller, or is gone: nothing more, no errors, so the record is complete
+    /// with run 1's saving.
+    #[test]
+    fn a_clean_retry_that_saves_nothing_completes_the_record() {
+        let mut list = vec![rec(300, true)];
+        super::note_compressed(&mut list, r"c:\games\old", "xpress8k", 2, 1000, 0, &Done::default(), true);
+        assert_eq!(list, vec![Compressed { path: r"c:\games\old".into(), when: 2, ..rec(300, false) }]);
+        // a retry with B still busy stays partial (nothing new to record)
+        let mut list = vec![rec(300, true)];
+        super::note_compressed(&mut list, r"C:\Games\Old", "xpress8k", 2, 1000, 0, &Done { in_use: 1, ..Done::default() }, true);
+        assert_eq!(list, vec![rec(300, true)]);
+        // nor does a run with problems complete it
+        super::note_compressed(&mut list, r"C:\Games\Old", "xpress8k", 2, 1000, 0, &Done::default(), false);
+        assert_eq!(list, vec![rec(300, true)]);
+        // and a clean run that saved nothing records nothing for a folder never compressed
+        let mut list = Vec::new();
+        super::note_compressed(&mut list, r"C:\Games\Old", "xpress8k", 2, 1000, 0, &Done::default(), true);
+        assert!(list.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod second_try_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_click_never_deletes_these_whole() {
+        let home = PathBuf::from(std::env::var("USERPROFILE").unwrap().to_lowercase());
+        let win = PathBuf::from(std::env::var("SystemRoot").unwrap().to_lowercase());
+        for p in [PathBuf::from(r"c:\pagefile.sys"), PathBuf::from(r"c:\games"), win.join(r"temp"), home.clone(), home.parent().unwrap().to_path_buf(), home.join(r"downloads"), home.join(r"appdata"), home.join(r"appdata\local")] {
+            assert!(second_try_place_refused(&p), "{}", p.display());
+        }
+        for p in [home.join(r"downloads\old installers"), home.join(r"appdata\local\sandfall"), PathBuf::from(r"d:\games\old")] {
+            assert!(!second_try_place_refused(&p), "{}", p.display());
+        }
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::{done_words, final_action, lead_line, Done, Fate};
+
+    /// The banner after compressing: never "deleted", and what was left is said.
+    #[test]
+    fn a_compress_is_never_called_a_delete() {
+        let d = Done { freed: 3 << 30, items: 1, compressed_items: 1, compressed_files: 900, in_use: 2, ..Done::default() };
+        let w = done_words(&d);
+        assert!(!w.contains("deleted for good") && w.contains("nothing was deleted") && w.contains("2 file(s)"), "{w}");
+        let d = Done { already_compressed: 40, ..Done::default() };
+        assert!(done_words(&d).contains("compressed already"));
+        // a delete and a compress together: each said as it is
+        let d = Done { items: 2, deleted_items: 1, compressed_items: 1, compressed_files: 5, ..Done::default() };
+        let w = done_words(&d);
+        assert!(w.starts_with("The caches were deleted for good.") && w.contains("Compressed in place"), "{w}");
+        assert_eq!(done_words(&Done { items: 1, deleted_items: 1, ..Done::default() }), "They were deleted for good.");
+    }
+
+    #[test]
+    fn the_button_names_what_it_does() {
+        assert_eq!(final_action(&[Fate::Gone], 0), "Delete 1 for good");
+        assert_eq!(final_action(&[Fate::Bin, Fate::Gone, Fate::Bin], 0), "Delete 1 for good, recycle 2");
+        assert_eq!(final_action(&[Fate::Tool, Fate::Tool], 1), "Delete 1 privacy item without the Recycle Bin, run 2 clean-ups");
+        assert_eq!(final_action(&[], 2), "Delete 2 privacy items without the Recycle Bin");
+        assert_eq!(final_action(&[Fate::Gone, Fate::Bin], 1), "Delete 1 item and 1 privacy item without the Recycle Bin, recycle 1");
+        assert_eq!(final_action(&[Fate::Link], 0), "Link 1");
+        assert_eq!(final_action(&[], 0), "Clean up now");
+        assert_eq!(final_action(&[Fate::Gone, Fate::Bin, Fate::Tool, Fate::Link], 0), "Delete 1 for good, clean up 3 more", "what can't be undone is always named");
+        assert_eq!(final_action(&[Fate::Bin, Fate::Tool, Fate::Link], 2), "Delete 2 privacy items without the Recycle Bin, clean up 3 more", "privacy sets are named with what is deleted (Astra 1.0.2 S4 #2)");
+        assert_eq!(final_action(&[Fate::Bin, Fate::Tool, Fate::Link, Fate::Compress], 0), "Clean up now", "too many parts for a button");
+        // the first line agrees with the groups (Astra 1.0.2 S4 #3)
+        assert!(!lead_line(&[Fate::Compress], 0).contains("Deleted for good"));
+        assert!(!lead_line(&[Fate::Shrink], 0).contains("Deleted for good"));
+        assert!(lead_line(&[Fate::Tool], 0).contains("usually for good"));
+        assert!(lead_line(&[Fate::Bin, Fate::Bin], 0).starts_with("Sent to the Recycle Bin"), "the bin alone: plainly");
+        // anything else beside the bin (a tool, compression...): the bin group is named, so its
+        // sentence isn't read as the whole review's fate (round 3, S4 #3)
+        for o in [&[Fate::Bin, Fate::Compress][..], &[Fate::Bin, Fate::Tool][..], &[Fate::Bin, Fate::Link][..], &[Fate::Bin, Fate::Shrink][..]] {
+            let l = lead_line(o, 0);
+            assert!(l.starts_with("What is under \"To the Recycle Bin\" goes there") && !l.contains("Sent to the Recycle Bin"), "{o:?}: {l}");
+        }
+        assert!(lead_line(&[], 1).starts_with("The privacy items are deleted without the Recycle Bin"));
+        // mixed: only the counted groups skip the bin; compression deletes nothing (re-review S4 #3)
+        for (o, p) in [(&[Fate::Gone, Fate::Bin, Fate::Compress][..], 0), (&[Fate::Bin, Fate::Link][..], 1)] {
+            let l = lead_line(o, p);
+            assert!(!l.contains("the rest") && l.contains("To the Recycle Bin"), "{l}");
+        }
+        assert!(lead_line(&[Fate::Gone, Fate::Compress], 0).starts_with("What is under \"Deleted for good\""));
+        assert!(lead_line(&[Fate::Link], 0).starts_with("Nothing is deleted"));
+        assert!(!lead_line(&[Fate::Link, Fate::Gone], 0).contains("lose nothing"));
+        assert_eq!(lead_line(&[], 0), "");
+        assert_eq!(final_action(&[Fate::Compress, Fate::Shrink], 0), "Compress 1, shrink 1");
+    }
+}
+
+/// The run's boundaries: the review and the plan, the worker, and what the screen and the
+/// record take from it. Each test works in a folder of its own under the temp folder, and the
+/// worker's effects are a stand-in that deletes nothing.
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+    use sprawl_advisor::finding::Source;
+    use std::sync::mpsc::Sender;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// A folder of this test's own in the temp folder, made empty: the only place it touches.
+    fn fixture(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sprawl-run-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A folder `name` in `dir` holding one file of 1000 bytes.
+    fn folder(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("data.bin"), vec![0u8; 1000]).unwrap();
+        p
+    }
+
+    /// A built-in rule's finding of 1000 bytes at `path`, titled by its name.
+    fn finding(path: &Path, risk: Risk, remedy: Remedy, action: Action) -> Finding {
+        let mut f = Finding {
+            path: path.to_path_buf(),
+            owner: None,
+            bytes: 1000,
+            risk,
+            remedy,
+            command: None,
+            title: path.file_name().unwrap().to_string_lossy().into_owned(),
+            evidence: vec![],
+            confidence: 1.0,
+            source: Source::Rule("test.rule".into()),
+            allow_protected: false,
+            trusted: true,
+            builtin: true,
+            on_path: true,
+            action: None,
+            admin: false,
+            carved: Vec::new(),
+            gain: None,
+            forced_from: None,
+        };
+        f.set_action(action, false);
+        f
+    }
+
+    fn titles(items: &[Item]) -> Vec<&str> {
+        items.iter().map(|it| it.title.as_str()).collect()
+    }
+
+    /// (a) What the review shows as running is what the run takes, unless something changed
+    /// after the review (the risk, the Keep list, the application). What the review holds
+    /// back, the run holds back too. Each refusal is said, in the order of the ticks.
+    #[test]
+    fn the_review_and_the_plan_agree() {
+        let dir = fixture("agree");
+        let delete = |name: &str| finding(&folder(&dir, name), Risk::Green, Remedy::Delete, Action::Remove);
+        let ok = delete("ok");
+        // not from the built-in rules: the check again raises it to amber
+        let mut raised = delete("raised");
+        raised.builtin = false;
+        let kept = delete("kept");
+        // the user's own files with the bin on, on a drive that has none: never deleted instead
+        let net = finding(Path::new(r"\\nohost.invalid\share\net"), Risk::Orange, Remedy::Delete, Action::Remove);
+        let (open, unknown, warn, closed) = (delete("open"), delete("unknown"), delete("warn"), delete("closed"));
+        let ticks = vec![ok, raised, kept.clone(), net.clone(), open, unknown, warn, closed];
+        let t = rescan(&dir).unwrap();
+        let never = sprawl_advisor::safety::Never::default_list();
+        let spare = clean::Spare { keep: vec![kept.path.clone()], ..clean::Spare::default() };
+        // the front end gives a part a gate only when its application must be closed: `warn`
+        // has none, and `closed` has one though its application isn't open now
+        let gate = |f: &Finding| matches!(f.title.as_str(), "open" | "unknown" | "closed").then(|| ("Editor".to_string(), vec!["editor.exe".to_string()]));
+        // the front end says an application Windows can't answer for is open, when it must be closed
+        let app_open = |f: &Finding| match f.title.as_str() {
+            "open" | "unknown" => Some(("Editor".to_string(), Closed::Must)),
+            "warn" => Some(("Editor".to_string(), Closed::Warn)),
+            _ => None,
+        };
+        let mut c = Cleanup::default();
+        c.begin_review();
+        let (shown, review_held) = c.review_split(ticks.iter().cloned().enumerate().collect(), || unreachable!("no command to review"), true);
+        let net_why = held_here(&net, true).unwrap();
+        assert!(net_why.starts_with("a network folder has no Recycle Bin, so it would stay"), "{net_why}");
+        assert_eq!(shown.iter().map(|(i, f)| (*i, f.title.as_str())).collect::<Vec<_>>(), [(0, "ok"), (1, "raised"), (2, "kept"), (4, "open"), (5, "unknown"), (6, "warn"), (7, "closed")]);
+        assert_eq!(review_held.iter().map(|(f, why)| (f.title.as_str(), why.as_str())).collect::<Vec<_>>(), [("net", net_why.as_str())]);
+        // the run, as the front end starts it: every tick, checked again
+        let (picked, mut held) = c.shown_as_runnable(ticks.into_iter().enumerate().collect());
+        assert!(held.is_empty());
+        let plan = c.plan_run(picked.into_iter().map(|(_, f)| f), &mut held, &t, &never, &spare, true, gate, app_open);
+        assert_eq!(titles(plan.items()), ["ok", "warn", "closed"]);
+        assert!(plan.items().iter().all(|it| !it.recycle && matches!(it.state, ItemState::Waiting)));
+        // each row's work: in the same order, and the application to check again just before
+        assert_eq!(plan.work.iter().map(|w| (w.0.clone(), w.2.clone())).collect::<Vec<_>>(),
+            [(dir.join("ok"), None), (dir.join("warn"), None), (dir.join("closed"), Some(("Editor".to_string(), vec!["editor.exe".to_string()])))]);
+        assert_eq!(held, [
+            "raised: its risk or cleanup scope changed. Check again and review the updated item before cleaning it.".to_string(),
+            format!("kept: not cleaned. {}", sprawl_advisor::memory::keep_reason(&kept.path)),
+            format!("net: not cleaned, {net_why}"),
+            "open: not cleaned, Editor is open. Close it, then clean up again.".to_string(),
+            "unknown: not cleaned, Editor is open. Close it, then clean up again.".to_string(),
+        ]);
+        // what the run takes, the review showed as running
+        assert!(plan.items().iter().all(|it| shown.iter().any(|(_, f)| f.path == it.path)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (a) An external command runs only on the receipt its review made: missing or failed, it
+    /// is held before the run (not shown as runnable) and again in the plan. A compression's
+    /// review is kept as it was shown until the review opens again.
+    #[test]
+    fn a_command_runs_only_on_its_review() {
+        let dir = fixture("receipts");
+        let tool = |name: &str| finding(&folder(&dir, name), Risk::Green, Remedy::Command, Action::Tool { command: "npm cache clean --force".into() });
+        let (missing, failed) = (tool("missing"), tool("failed"));
+        let packed = folder(&dir, "packed");
+        let t = rescan(&dir).unwrap();
+        let never = sprawl_advisor::safety::Never::default_list();
+        let mut c = Cleanup::default();
+        c.begin_review();
+        c.reviewed_tools.get_mut().insert((failed.path.clone(), "npm cache clean --force".into()), Err("its scope couldn't be resolved".into()));
+        let ticks = vec![(0, missing.clone()), (1, failed.clone())];
+        let (picked, mut held) = c.shown_as_runnable(ticks.clone());
+        assert!(picked.is_empty());
+        assert_eq!(held, ["missing: not cleaned, the external command wasn't shown as runnable in this review", "failed: not cleaned, the external command wasn't shown as runnable in this review"]);
+        // the plan holds them too, whatever reaches it
+        held.clear();
+        let plan = c.plan_run(ticks.into_iter().map(|(_, f)| f), &mut held, &t, &never, &clean::Spare::default(), false, |_| None, |_| None);
+        assert!(plan.items().is_empty());
+        assert_eq!(held, ["missing: not cleaned, review the external command again", "failed: not cleaned, review the external command again"]);
+        // a compression: the refusal shown stays the one shown while the review is open
+        let command = format!("{}xpress8k {}", sprawl_advisor::remedies::COMPRESS, sprawl_advisor::rules::ps_quote(&format!("{}\\*", packed.display())));
+        let mut f = finding(&packed, Risk::Green, Remedy::Command, Action::Tool { command: command.clone() });
+        f.source = Source::Rule("remedy.compact".into());
+        f.set_action(Action::Tool { command: command.clone() }, false);
+        assert_eq!(compression_command(&f).as_deref(), Some(command.as_str()));
+        c.reviewed_compressions.get_mut().insert((packed.clone(), command.clone()), Err("shown at review".into()));
+        let (shown, review_held) = c.review_split(vec![(0, f.clone())], || unreachable!("no external command"), false);
+        assert!(shown.is_empty());
+        assert_eq!(review_held.iter().map(|(_, why)| why.as_str()).collect::<Vec<_>>(), ["shown at review"]);
+        // opened again: the shown refusal is forgotten and the folder reviewed again. A command
+        // that names another folder is refused by the review itself, wherever TEMP is.
+        c.begin_review();
+        let elsewhere = format!("{}xpress8k {}", sprawl_advisor::remedies::COMPRESS, sprawl_advisor::rules::ps_quote(&format!("{}\\*", dir.join("elsewhere").display())));
+        let mut again = f.clone();
+        again.set_action(Action::Tool { command: elsewhere }, false);
+        let (shown, review_held) = c.review_split(vec![(0, again)], || unreachable!("no external command"), false);
+        assert!(shown.is_empty());
+        assert_eq!(review_held.iter().map(|(_, why)| why.as_str()).collect::<Vec<_>>(), ["not a compression command for this folder"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A compress command for `p`, from a rule that is not the compress rule: the check again
+    /// passes it in any temp folder, so the plan reaches the receipt whatever TEMP is.
+    fn compress_finding(p: &Path) -> (Finding, String) {
+        let command = format!("{}xpress8k {}", sprawl_advisor::remedies::COMPRESS, sprawl_advisor::rules::ps_quote(&format!("{}\\*", p.display())));
+        (finding(p, Risk::Green, Remedy::Command, Action::Tool { command: command.clone() }), command)
+    }
+
+    /// (a) A reviewed external command runs on its receipt: accepted, it is shown as runnable
+    /// and planned with that receipt; made for another item, or kept after the review closed,
+    /// it is held.
+    #[test]
+    fn an_external_commands_receipt_is_taken_only_as_reviewed() {
+        let dir = fixture("tool-receipts");
+        let command = "npm cache clean --force";
+        let tool = |name: &str| finding(&folder(&dir, name), Risk::Green, Remedy::Command, Action::Tool { command: command.into() });
+        let (good, other_item, other_rule, other_made_for) = (tool("good"), tool("item"), tool("rule"), tool("made-for"));
+        let mut rule_changed = other_made_for.clone();
+        rule_changed.source = Source::Rule("another.rule".into());
+        let t = rescan(&dir).unwrap();
+        let never = sprawl_advisor::safety::Never::default_list();
+        let key = |f: &Finding| (f.path.clone(), command.to_string());
+        let mut c = Cleanup::default();
+        c.begin_review();
+        {
+            let receipts = c.reviewed_tools.get_mut();
+            receipts.insert(key(&good), Ok(clean::ReviewedExternal::for_test(&good)));
+            // a receipt made for another folder's finding, and one made for another rule's
+            receipts.insert(key(&other_item), Ok(clean::ReviewedExternal::for_test(&other_made_for)));
+            receipts.insert(key(&other_rule), Ok(clean::ReviewedExternal::for_test(&{ let mut r = other_rule.clone(); r.source = Source::Rule("another.rule".into()); r })));
+        }
+        let ticks: Vec<_> = [&good, &other_item, &other_rule].into_iter().cloned().enumerate().collect();
+        let (picked, held) = c.shown_as_runnable(ticks.clone());
+        assert_eq!(picked.iter().map(|(_, f)| f.title.as_str()).collect::<Vec<_>>(), ["good"]);
+        assert_eq!(held, ["item: not cleaned, the external command wasn't shown as runnable in this review", "rule: not cleaned, the external command wasn't shown as runnable in this review"]);
+        let mut held = Vec::new();
+        let plan = c.plan_run(ticks.iter().cloned().map(|(_, f)| f), &mut held, &t, &never, &clean::Spare::default(), false, |_| None, |_| None);
+        assert_eq!(titles(plan.items()), ["good"]);
+        assert_eq!(plan.work[0].5.as_ref().map(|r| r.description()), Some(clean::ReviewedExternal::for_test(&good).description()));
+        assert_eq!(held, ["item: not cleaned, review the external command again", "rule: not cleaned, review the external command again"]);
+        // the review closed: the receipt is still in hand, and no longer lets the item run
+        c.close_review();
+        let (picked, held) = c.shown_as_runnable(vec![(0, good)]);
+        assert!(picked.is_empty());
+        assert_eq!(held, ["good: not cleaned, the external command wasn't shown as runnable in this review"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (a) A reviewed compression runs on its receipt: accepted, shown and planned with it;
+    /// made for another command or folder, or kept after the review closed, it is held, said
+    /// in the compression's own words.
+    #[test]
+    fn a_compressions_receipt_is_taken_only_as_reviewed() {
+        let dir = fixture("compress-receipts");
+        let (good, good_cmd) = compress_finding(&folder(&dir, "good"));
+        let (cmd_item, cmd_item_cmd) = compress_finding(&folder(&dir, "cmd"));
+        let (path_item, path_item_cmd) = compress_finding(&folder(&dir, "path"));
+        let t = rescan(&dir).unwrap();
+        let never = sprawl_advisor::safety::Never::default_list();
+        let made = |path: &Path, command: &str| Ok(sprawl_advisor::remedies::ReviewedCompression::for_test(path, command));
+        let mut c = Cleanup::default();
+        c.begin_review();
+        c.reviewed_compressions.get_mut().extend([
+            ((good.path.clone(), good_cmd.clone()), made(&good.path, &good_cmd)),
+            // kept under the item, but made for another command, and for another folder
+            ((cmd_item.path.clone(), cmd_item_cmd.clone()), made(&cmd_item.path, &cmd_item_cmd.replace("xpress8k", "lzx"))),
+            ((path_item.path.clone(), path_item_cmd.clone()), made(&good.path, &path_item_cmd)),
+        ]);
+        let (shown, review_held) = c.review_split(vec![(0, good.clone())], || unreachable!("no external command"), false);
+        assert_eq!((shown.len(), review_held.len()), (1, 0));
+        let said = "not compressed, review the directory again";
+        let all = [good.clone(), cmd_item, path_item];
+        let mut held = Vec::new();
+        let plan = c.plan_run(all.iter().cloned(), &mut held, &t, &never, &clean::Spare::default(), false, |_| None, |_| None);
+        assert_eq!(titles(plan.items()), ["good"]);
+        assert!(plan.work[0].6.as_ref().is_some_and(|r| r.matches(&good.path, &good_cmd)));
+        assert_eq!(held, [format!("cmd: {said}"), format!("path: {said}")]);
+        // the review closed: nothing compresses on the receipts it left
+        c.close_review();
+        let mut held = Vec::new();
+        let plan = c.plan_run(std::iter::once(good), &mut held, &t, &never, &clean::Spare::default(), false, |_| None, |_| None);
+        assert!(plan.items().is_empty());
+        assert_eq!(held, [format!("good: {said}")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What each refresh of the Keep list does, in turn: fails, or finds a new Keep.
+    type KeepSteps = std::collections::VecDeque<Result<Option<PathBuf>, String>>;
+
+    /// A stand-in for the worker's effects: it deletes nothing, and notes what it was asked.
+    #[derive(Clone, Default)]
+    struct Fake {
+        privacy_on: bool,
+        /// [`KeepSteps`].
+        keeps: Arc<Mutex<KeepSteps>>,
+        calls: Arc<Mutex<Vec<String>>>,
+        /// What each execution was handed: the item, its action, the receipts, the Keep list.
+        execs: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn name(p: &Path) -> String {
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    }
+
+    impl Fake {
+        fn note(&self, s: String) {
+            self.calls.lock().unwrap().push(s);
+        }
+
+        /// The items it was asked to clean up.
+        fn ran(&self) -> Vec<String> {
+            self.calls.lock().unwrap().iter().filter_map(|c| c.strip_prefix("run ").map(str::to_string)).collect()
+        }
+    }
+
+    impl Effects for Fake {
+        fn privacy_on(&self) -> bool {
+            self.note("privacy".into());
+            self.privacy_on
+        }
+
+        fn still_open(&self, path: &Path, app: &str, _exes: &[String]) -> Option<String> {
+            self.note(format!("open {}", name(path)));
+            (app == "Editor").then(|| format!("{}: left alone, {app} is open", path.display()))
+        }
+
+        fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
+            self.note("keeps".into());
+            match self.keeps.lock().unwrap().pop_front() {
+                Some(Err(why)) => Err(why),
+                Some(Ok(Some(new))) => {
+                    keep.push(new);
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn execute(
+            &self,
+            path: &Path,
+            action: &Action,
+            reviewed: Option<&clean::ReviewedExternal>,
+            compression: Option<&sprawl_advisor::remedies::ReviewedCompression>,
+            spare: &clean::Spare,
+            _bin: Option<&mut Result<sprawl_advisor::recycle::Bin, String>>,
+            stop: &AtomicBool,
+            _progress: &mut dyn FnMut(u64),
+            _batch: &mut sprawl_advisor::remedies::CompressionBatch,
+        ) -> Outcome {
+            let n = name(path);
+            self.note(format!("run {n}"));
+            let command = match action { Action::Tool { command } => command.as_str(), _ => "" };
+            self.execs.lock().unwrap().push(format!(
+                "{n}: {action:?}, external {:?}, compression {:?}, keep {:?}",
+                reviewed.map(clean::ReviewedExternal::description),
+                compression.map(|c| c.matches(path, command)),
+                spare.keep.iter().map(|k| name(k)).collect::<Vec<_>>(),
+            ));
+            match n.as_str() {
+                // a tool whose end couldn't be confirmed: it may still be running
+                "unconfirmed" => Outcome { tool_unconfirmed: true, problems: vec!["the tool's end couldn't be confirmed".into()], ..Outcome::default() },
+                // Stop pressed while this one ran
+                "stopped" => {
+                    stop.store(true, Ordering::Relaxed);
+                    Outcome { freed: 7, stopped: true, ..Outcome::default() }
+                }
+                _ => Outcome { freed: 100, files: 1, ..Outcome::default() },
+            }
+        }
+    }
+
+    fn row(path: &Path, fate: Fate) -> Item {
+        Item { path: path.to_path_buf(), title: name(path), bytes: 1000, state: ItemState::Waiting, rule: None, recycle: false, privacy: false, command: None, prevention: None, learn: false, fate, measuring: false }
+    }
+
+    /// A run of folders `names` in `dir`, by hand: what `plan_run` would make of them, the
+    /// one named "app" with its application to check, the one named "privacy" a privacy set,
+    /// the one named "both" a privacy set with an application to check.
+    fn planned(dir: &Path, names: &[&str]) -> PlannedRun {
+        let mut work = Vec::new();
+        let mut items = Vec::new();
+        for n in names {
+            let p = folder(dir, n);
+            let gate = matches!(*n, "app" | "both").then(|| ("Editor".to_string(), vec!["editor.exe".to_string()]));
+            let privacy = matches!(*n, "privacy" | "both");
+            work.push((p.clone(), Action::Remove, gate, false, privacy, None, None));
+            items.push(Item { privacy, ..row(&p, Fate::Gone) });
+        }
+        PlannedRun { work, items }
+    }
+
+    /// Poll until the worker ends: the labels, in order.
+    fn finish(run: &mut Running) -> Vec<(usize, String)> {
+        let until = Instant::now() + Duration::from_secs(60);
+        let mut labels = Vec::new();
+        loop {
+            let polled = run.poll();
+            labels.extend(polled.labels);
+            if polled.ended {
+                return labels;
+            }
+            assert!(Instant::now() < until, "the worker never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn problems(it: &Item) -> Vec<String> {
+        match &it.state {
+            ItemState::Done(o) => o.problems.clone(),
+            _ => panic!("{} didn't finish", it.title),
+        }
+    }
+
+    /// (b) An item refused just before it runs is skipped, said, and never reaches the
+    /// executor; the batch goes on: its application open, privacy cleaners turned off since the
+    /// review, a Keep list that can't be read, a Keep added since the review.
+    #[test]
+    fn a_refused_item_is_skipped_and_the_batch_goes_on() {
+        let dir = fixture("skip");
+        let fake = Fake::default();
+        let kept_since = dir.join("kept");
+        fake.keeps.lock().unwrap().extend([Ok(None), Err("the Keep list couldn't be read".to_string()), Ok(Some(kept_since.clone())), Ok(None)]);
+        let mut run = Running::start_with(planned(&dir, &["first", "app", "privacy", "unread", "kept", "last"]), vec![], clean::Spare::default(), fake.clone());
+        finish(&mut run);
+        assert_eq!(fake.ran(), ["first", "last"]);
+        let it = run.items();
+        assert!(matches!(&it[0].state, ItemState::Done(o) if o.freed == 100 && succeeded(o)));
+        assert_eq!(problems(&it[1]), [format!("{}: left alone, Editor is open", dir.join("app").display())]);
+        assert_eq!(problems(&it[2]), ["Privacy cleaners are off or their setting couldn't be read."]);
+        assert_eq!(problems(&it[3]), ["the Keep list couldn't be read"]);
+        assert_eq!(problems(&it[4]), [format!("Not cleaned after review. {}.", sprawl_advisor::memory::keep_reason(&kept_since))]);
+        assert!(matches!(&it[5].state, ItemState::Done(o) if o.freed == 100 && succeeded(o)));
+        // the application, the setting and the Keep list are asked in the order of the checks
+        assert_eq!(*fake.calls.lock().unwrap(), ["keeps", "run first", "open app", "privacy", "keeps", "keeps", "keeps", "run last"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (b) A tool whose end couldn't be confirmed may still be running: it isn't measured as
+    /// finished, and nothing after it starts. The batch is broken, not the item skipped.
+    #[test]
+    fn an_unconfirmed_tool_end_breaks_the_batch() {
+        let dir = fixture("unconfirmed");
+        let fake = Fake::default();
+        let mut run = Running::start_with(planned(&dir, &["first", "unconfirmed", "after"]), vec![], clean::Spare::default(), fake.clone());
+        let labels = finish(&mut run);
+        assert_eq!(fake.ran(), ["first", "unconfirmed"]);
+        let it = run.items();
+        assert!(matches!(&it[1].state, ItemState::Done(o) if o.tool_unconfirmed));
+        assert!(matches!(it[2].state, ItemState::Waiting), "nothing after it starts");
+        // the first was read again for the tree; the unconfirmed one wasn't
+        assert_eq!(labels, [(0, "Measuring what's left...".to_string())]);
+        assert!(!it[1].measuring);
+        assert_eq!(run.into_rescans().iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(), [dir.join("first")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (b) Stop: the item in hand finishes and is counted; nothing after it starts, and the
+    /// record says so.
+    #[test]
+    fn stop_ends_the_batch_after_the_item_in_hand() {
+        let dir = fixture("stop");
+        let fake = Fake::default();
+        let mut run = Running::start_with(planned(&dir, &["first", "stopped", "after"]), vec![], clean::Spare::default(), fake.clone());
+        finish(&mut run);
+        assert_eq!(fake.ran(), ["first", "stopped"]);
+        assert!(matches!(&run.items()[1].state, ItemState::Done(o) if o.stopped && o.freed == 7));
+        assert!(matches!(run.items()[2].state, ItemState::Waiting));
+        // the item in hand is counted with the ones before it: 100 and 7
+        let freed = run.tally_with(&mut HashSet::new(), &mut sprawl_advisor::memory::Memory::default(), |_, _, _| (String::new(), Err("not saved in a test".into()))).freed;
+        assert_eq!(freed, 107);
+        let mut recorded = None;
+        let done = run.tally_with(&mut HashSet::new(), &mut sprawl_advisor::memory::Memory::default(), |items, _, stopped| {
+            recorded = Some((items.iter().filter(|it| matches!(it.state, ItemState::Waiting)).count(), stopped));
+            (String::new(), Err("not saved in a test".into()))
+        });
+        assert_eq!(recorded, Some((1, true)));
+        assert!(done.stopped);
+        // the waiting one stays ticked, the ones that started don't
+        let mut c = Cleanup::default();
+        c.tick_more(["first", "stopped", "after"].map(|n| key(&dir.join(n))));
+        c.untick_started(run.items());
+        assert_eq!(c.ticked().iter().collect::<Vec<_>>(), [&key(&dir.join("after"))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (b) What an execution is handed: a tool action with its receipt, a compression with
+    /// its own, a plain removal with neither, and the Keep list as it was read just before.
+    #[test]
+    fn the_executor_is_handed_what_was_planned() {
+        let dir = fixture("handed");
+        let fake = Fake::default();
+        let kept_since = dir.join("kept-since");
+        fake.keeps.lock().unwrap().extend([Ok(None), Ok(Some(kept_since)), Ok(None)]);
+        let command = "npm cache clean --force";
+        let tool = finding(&folder(&dir, "tool"), Risk::Green, Remedy::Command, Action::Tool { command: command.into() });
+        let (packed, packed_cmd) = compress_finding(&folder(&dir, "packed"));
+        let receipt = clean::ReviewedExternal::for_test(&tool);
+        let described = receipt.description();
+        let compression = sprawl_advisor::remedies::ReviewedCompression::for_test(&packed.path, &packed_cmd);
+        let plain = folder(&dir, "plain");
+        let work = vec![
+            (tool.path.clone(), Action::Tool { command: command.into() }, None, false, false, Some(receipt), None),
+            (packed.path.clone(), Action::Tool { command: packed_cmd.clone() }, None, false, false, None, Some(compression)),
+            (plain.clone(), Action::Remove, None, false, false, None, None),
+        ];
+        let items = vec![row(&tool.path, Fate::Tool), row(&packed.path, Fate::Compress), row(&plain, Fate::Gone)];
+        let mut run = Running::start_with(PlannedRun { work, items }, vec![], clean::Spare::default(), fake.clone());
+        finish(&mut run);
+        assert_eq!(*fake.execs.lock().unwrap(), [
+            format!("tool: Tool {{ command: {command:?} }}, external Some({described:?}), compression None, keep []"),
+            format!("packed: Tool {{ command: {packed_cmd:?} }}, external None, compression Some(true), keep [\"kept-since\"]"),
+            "plain: Remove, external None, compression None, keep [\"kept-since\"]".to_string(),
+        ]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (b) An item that is both a privacy set and has an application to check: the privacy
+    /// setting is asked first, and with it off the application is never asked about; with it
+    /// on, the application is the refusal.
+    #[test]
+    fn the_privacy_refusal_comes_before_the_applications() {
+        let dir = fixture("order");
+        let fake = Fake::default();
+        let mut run = Running::start_with(planned(&dir, &["both"]), vec![], clean::Spare::default(), fake.clone());
+        finish(&mut run);
+        assert_eq!(problems(&run.items()[0]), ["Privacy cleaners are off or their setting couldn't be read."]);
+        assert_eq!(*fake.calls.lock().unwrap(), ["privacy"]);
+        let fake = Fake { privacy_on: true, ..Fake::default() };
+        let mut run = Running::start_with(planned(&dir, &["both"]), vec![], clean::Spare::default(), fake.clone());
+        finish(&mut run);
+        assert_eq!(problems(&run.items()[0]), [format!("{}: left alone, Editor is open", dir.join("both").display())]);
+        assert_eq!(*fake.calls.lock().unwrap(), ["privacy", "open both"]);
+        assert!(fake.ran().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (b) Stop's wait starts at the first press and a second press keeps it, and no word of
+    /// finishing is said before the wait is over.
+    #[test]
+    fn the_stop_wait_starts_at_the_first_press() {
+        let (mut run, tx) = by_hand(vec![row(Path::new(r"C:\Fixture\a"), Fate::Gone)], vec![]);
+        assert!(run.stop_at.is_none());
+        tx.send(Msg::Start(0)).unwrap();
+        run.request_stop();
+        let first = run.stop_at.expect("the first press is noted");
+        assert!(run.stop.load(Ordering::Relaxed));
+        std::thread::sleep(Duration::from_millis(20));
+        run.request_stop();
+        assert_eq!(run.stop_at, Some(first), "a second press keeps the first's time");
+        assert!(run.poll().labels.is_empty(), "nothing is said before the wait is over");
+    }
+
+    /// (c) A privacy set held back stays ticked for "Check again", and says why; one that went
+    /// is unticked.
+    #[test]
+    fn a_privacy_set_held_back_stays_ticked() {
+        let dir = PathBuf::from(r"C:\Fixture");
+        let (held, went) = (dir.join("held"), dir.join("went"));
+        let items = vec![Item { privacy: true, ..row(&held, Fate::Gone) }, Item { privacy: true, ..row(&went, Fate::Gone) }];
+        let (mut run, tx) = by_hand(items, vec![]);
+        let refused = Outcome { problems: vec!["Privacy cleaners are off or their setting couldn't be read.".into()], ..Outcome::default() };
+        for m in [Msg::Start(0), Msg::Finished(0, refused, None), Msg::Start(1), Msg::Finished(1, Outcome { files: 2, ..Outcome::default() }, None), Msg::End] {
+            tx.send(m).unwrap();
+        }
+        assert!(run.poll().ended);
+        let mut ticked: HashSet<String> = [key(&held), key(&went)].into();
+        let done = run.tally_with(&mut ticked, &mut sprawl_advisor::memory::Memory::default(), |_, _, _| (String::new(), Err("not saved in a test".into())));
+        assert_eq!(ticked, [key(&held)].into());
+        assert_eq!(done.privacy_items, 1);
+        assert_eq!(done.problems, ["held: Privacy cleaners are off or their setting couldn't be read."]);
+    }
+
+    /// A run made by hand, fed through its channel by the test.
+    fn by_hand(items: Vec<Item>, held: Vec<String>) -> (Running, Sender<Msg>) {
+        let (tx, rx) = channel();
+        (Running { items, rx, stop: Arc::new(AtomicBool::new(false)), rescans: Vec::new(), held, stop_at: None, told_wait: false }, tx)
+    }
+
+    /// (c) The worker's messages, as the screen and the record take them: each row's label in
+    /// the order the messages came, the wait after Stop said once, the final states, the one
+    /// left waiting; what was freed apart from what went to the bin, and the compress recorded.
+    #[test]
+    fn the_screen_and_the_record_follow_the_worker() {
+        let dir = PathBuf::from(r"C:\Fixture");
+        let command = format!("{}xpress8k 'C:\\Fixture\\packed\\*'", sprawl_advisor::remedies::COMPRESS);
+        let items = vec![
+            row(&dir.join("gone"), Fate::Gone),
+            Item { recycle: true, ..row(&dir.join("bin"), Fate::Bin) },
+            Item { command: Some(command), ..row(&dir.join("packed"), Fate::Compress) },
+            row(&dir.join("waiting"), Fate::Gone),
+            Item { privacy: true, rule: Some("privacy.chrome/cookies".into()), ..row(&dir.join("cookies"), Fate::Gone) },
+        ];
+        let (mut run, tx) = by_hand(items, vec!["held: not cleaned, it changed".into()]);
+        let size = crate::format::size;
+        for m in [
+            Msg::Start(0), Msg::Progress(0, 300), Msg::Measuring(0), Msg::Finished(0, Outcome { freed: 600, files: 2, ..Outcome::default() }, Some(None)),
+            Msg::Start(1), Msg::Progress(1, 500), Msg::Measuring(1), Msg::Finished(1, Outcome { recycled: 500, recycled_files: 1, ..Outcome::default() }, None),
+            Msg::Start(4), Msg::Finished(4, Outcome { files: 2, ..Outcome::default() }, None),
+            Msg::Start(2), Msg::Progress(2, 250),
+        ] {
+            tx.send(m).unwrap();
+        }
+        let polled = run.poll();
+        assert!(polled.redraw && !polled.ended);
+        assert_eq!(polled.labels, [
+            (0, format!("Removing... {}", size(300))),
+            (0, "Measuring what's left...".to_string()),
+            (1, format!("To the Recycle Bin... {}", size(500))),
+            (1, "Measuring what's left...".to_string()),
+            (2, format!("Compressing... 25%, {} of {}", size(250), size(1000))),
+        ]);
+        // Stop pressed long enough ago: the item in hand says it is finishing, once
+        run.request_stop();
+        run.stop_at = Instant::now().checked_sub(STOP_WAIT + Duration::from_secs(1));
+        assert_eq!(run.poll().labels, [(2, "Finishing this item: Windows can't stop it part way. Nothing after it starts.".to_string())]);
+        assert!(run.poll().labels.is_empty());
+        let compressed = sprawl_core::wof::Done { compressed: 3, already: 1, before: 1000, after: 600, ..sprawl_core::wof::Done::default() };
+        for m in [Msg::Measuring(2), Msg::Finished(2, Outcome { freed: 400, compress: Some(compressed), ..Outcome::default() }, None), Msg::End] {
+            tx.send(m).unwrap();
+        }
+        let polled = run.poll();
+        assert!(polled.ended && polled.redraw);
+        assert_eq!(polled.labels, [(2, "Measuring what's left...".to_string())]);
+        assert!(run.items().iter().enumerate().all(|(i, it)| matches!(it.state, ItemState::Waiting) == (i == 3)), "only the one never started waits");
+        assert_eq!(run.rescans.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(), [dir.join("gone")]);
+        let mut privacy_ticked: HashSet<String> = [key(&dir.join("cookies"))].into();
+        let mut memory = sprawl_advisor::memory::Memory::default();
+        let done = run.tally_with(&mut privacy_ticked, &mut memory, |items, held, stopped| {
+            assert_eq!((items.len(), held, stopped), (5, &["held: not cleaned, it changed".to_string()][..], true));
+            ("the record".into(), Err("not saved in a test".into()))
+        });
+        assert_eq!((done.summary.as_str(), done.stopped), ("the record", true));
+        assert_eq!(done.problems, ["held: not cleaned, it changed"]);
+        // freed: deleted and compressed; the bin's apart (freed when it is emptied); privacy apart
+        assert_eq!((done.freed, done.items, done.deleted_items, done.compressed_items), (1000, 2, 1, 1));
+        assert_eq!((done.recycled, done.recycled_items), (500, 1));
+        assert_eq!((done.privacy_items, privacy_ticked.len()), (1, 0), "a privacy set that went is unticked");
+        assert_eq!((done.compressed_files, done.already_compressed), (3, 1));
+        // remembered as done: most of it went (to the bin too); not a compress, nor what never started
+        let decided: Vec<&Path> = memory.decisions.iter().filter(|d| d.verdict == sprawl_advisor::memory::Verdict::Done).map(|d| d.path.as_path()).collect();
+        assert_eq!(decided, [dir.join("gone").as_path(), dir.join("bin").as_path()]);
+        // the compress, for Compressed and Uncompress
+        assert_eq!(memory.compressed.len(), 1);
+        let r = &memory.compressed[0];
+        assert_eq!((r.path.as_str(), r.alg.as_str(), r.saved, r.size, r.partial), (r"C:\Fixture\packed", "xpress8k", 400, 1000, false));
+    }
+}

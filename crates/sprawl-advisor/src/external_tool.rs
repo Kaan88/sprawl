@@ -73,6 +73,16 @@ impl ReviewedExternal {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl ReviewedExternal {
+    /// A receipt for `f` as the review would make it, without the review's reading of the
+    /// machine. Only for another crate's tests (feature `test-support`).
+    pub fn for_test(f: &Finding) -> Self {
+        let (Source::Rule(rule), Some((Action::Tool { command }, _))) = (&f.source, action(f)) else { panic!("not a rule's external command") };
+        Self { path: f.path.clone(), rule: rule.clone(), scope: Scope::Fixed(Fixed::new(&command, vec![f.path.clone()])), command }
+    }
+}
+
 pub fn review_external(f: &Finding, policy: &ToolProtection) -> Result<ReviewedExternal, String> {
     let (Source::Rule(id), Some((Action::Tool { command }, _))) = (&f.source, action(f)) else {
         return Err("only a built-in rule can run an external cleanup command".into());
