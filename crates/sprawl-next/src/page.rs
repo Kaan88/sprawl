@@ -915,7 +915,7 @@ impl Page {
         if self.map.waiting() {
             return;
         }
-        p.fill(slot, crate::map_draw::ground(&self.pal));
+        p.fill(slot, crate::map_draw::ground(self.pal.dark));
         let frame = mdshared_ui::live_picture::Frame::new(px, *w, *h);
         mdshared_ui::live_picture::LivePicture::new(mdshared_ui::live_picture::Format::Premultiplied).draw(p, frame, slot);
     }

@@ -120,6 +120,33 @@ pub enum HistorySource {
     Fixture(Option<std::path::PathBuf>),
 }
 
+/// At most three consecutive failures before waiting for an external recovery event.
+#[derive(Default)]
+pub struct Retry {
+    failures: u8,
+    due: Option<Instant>,
+}
+
+impl Retry {
+    pub fn fail(&mut self, now: Instant, delay: Duration) {
+        self.failures = self.failures.saturating_add(1);
+        self.due = (!self.exhausted()).then_some(now + delay);
+    }
+
+    pub fn consume_due(&mut self, now: Instant) -> bool {
+        if self.due.is_some_and(|at| at <= now) {
+            self.due = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn deadline(&self) -> Option<Instant> { self.due }
+    pub fn exhausted(&self) -> bool { self.failures >= 3 }
+    pub fn ready(&self) -> bool { !self.exhausted() && self.due.is_none() }
+    pub fn reset(&mut self) { *self = Self::default(); }
+}
+
 pub struct MapView {
     pub scene: Scene,
     pub galaxy: Galaxy,
@@ -133,6 +160,7 @@ pub struct MapView {
     /// The History panel, while open, and its words.
     pub hist: Option<Hist>,
     pub hist_text: HistText,
+    pub history_deadline: Option<Instant>,
     pub filter: String,
     pub history_source: HistorySource,
     pub history_wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -155,8 +183,11 @@ pub struct MapView {
     pub drawn_once: bool,
     /// The slot's size in DIPs and the scale it was last drawn at.
     pub gpu_size: Option<((u32, u32), f32)>,
-    pub gpu_retry: Option<Instant>,
-    pub layer_retry: Option<Instant>,
+    pub gpu_retry: Retry,
+    pub layer_retry: Retry,
+    pub layer_create_retry: Retry,
+    pub rebuilding_layers: bool,
+    requested_gpu_size: Option<((u32, u32), f32)>,
     // the switches of Options > Map and Options > Show
     pub shown: bool,
     pub by_alloc: bool,
@@ -170,7 +201,6 @@ pub struct MapView {
     // the renderer
     gpu: Option<Gpu>,
     pub gpu_error: Option<String>,
-    resize_fails: u32,
     stalled: Option<Instant>,
     /// The composition layer, and the target generation the swap chain is attached to.
     pub layer: Option<mdshared_ui::host::layers::LayerId>,
@@ -241,6 +271,7 @@ impl MapView {
             hud_pic: None,
             hist: None,
             hist_text: HistText::default(),
+            history_deadline: None,
             filter: String::new(),
             history_source: HistorySource::Profile,
             history_wake: None,
@@ -254,8 +285,11 @@ impl MapView {
             dirty: true,
             drawn_once: false,
             gpu_size: None,
-            gpu_retry: None,
-            layer_retry: None,
+            gpu_retry: Retry::default(),
+            layer_retry: Retry::default(),
+            layer_create_retry: Retry::default(),
+            rebuilding_layers: false,
+            requested_gpu_size: None,
             shown: true,
             by_alloc: false,
             show_labels: true,
@@ -266,7 +300,6 @@ impl MapView {
             free: None,
             gpu: None,
             gpu_error: None,
-            resize_fails: 0,
             stalled: None,
             layer: None,
             attached: None,
@@ -493,6 +526,7 @@ impl MapView {
             self.scan = None;
             self.hist_close();
             self.views.shown = None;
+            self.views.lens_focus = None;
             self.views.out.clear();
             self.galaxy.clear();
             self.invalidate_picks();
@@ -510,6 +544,7 @@ impl MapView {
     pub fn invalidate_picks(&mut self) {
         self.presented = None;
         self.frame_slot = None;
+        self.picture = None;
         self.labels.clear();
         self.cancel_gesture();
         self.hover = None;
@@ -661,7 +696,7 @@ impl MapView {
             w: self.scene.w,
             h: self.scene.h,
         };
-        self.views.frame(kind, f)
+        self.views.frame_paced(kind, f)
     }
 
     /// The scan panel moves on by a frame: true while it shows (fading in, on, or out).
@@ -679,57 +714,61 @@ impl MapView {
 
     // ------------------------------------------------------------------ the renderer
 
-    /// Makes the renderer for a slot of `w` by `h` DIPs at `scale`, or sizes it again; a lost
-    /// device or three failed resizes in a row make it again (as 1.0.16). False when there is
-    /// no renderer (it could not start: `gpu_error` says why).
+    pub fn prepare_gpu(&mut self, px: (u32, u32), scale: f32, now: Instant) {
+        self.gpu_retry.consume_due(now);
+        if self.requested_gpu_size != Some((px, scale)) {
+            self.requested_gpu_size = Some((px, scale));
+            self.gpu_retry.reset();
+            self.picture = None;
+        }
+    }
+
+    /// The budget resets only when the entire frame succeeds.
     fn gpu_ready(&mut self, px: (u32, u32), scale: f32) -> bool {
-        if self.gpu_retry.is_some_and(|at| Instant::now() < at) {
+        if !self.gpu_retry.ready() {
             return false;
         }
-        self.gpu_retry = None;
-        if self.gpu_size != Some((px, scale)) || self.gpu.is_none() {
-            self.drawn_once = false;
-            self.frame_slot = None;
-            match &mut self.gpu {
-                Some(g) => match g.resize_pixels(px, (scale, scale)) {
-                    Ok(()) => {
-                        self.resize_fails = 0;
-                        self.gpu_size = Some((px, scale));
+        if self.gpu_size == Some((px, scale)) && self.gpu.is_some() {
+            return true;
+        }
+        self.drawn_once = false;
+        self.frame_slot = None;
+        if let Some(g) = &mut self.gpu {
+            if let Err(e) = g.resize_pixels(px, (scale, scale)) {
+                let recreate = g.lost() || self.gpu_retry.failures > 0;
+                self.gpu_failed(e, Duration::from_millis(100));
+                if recreate {
+                    self.drop_gpu();
+                }
+                return false;
+            }
+        } else {
+            match Gpu::new_pixels(px, (scale, scale)) {
+                Ok(mut g) => {
+                    g.pixel_for_pixel();
+                    if let Err(e) = g.set_samples(self.aa) {
+                        // The previous targets still work after a failed AA allocation.
+                        eprintln!("antialiasing: {e}");
                     }
-                    Err(e) => {
-                        // the swap chain kept its old size: tried again next frame; after a
-                        // few tries, or with the GPU lost, it is all made again
-                        eprintln!("resize: {e}");
-                        self.resize_fails += 1;
-                        self.gpu_size = None;
-                        if self.resize_fails >= 3 || g.lost() {
-                            self.drop_gpu();
-                            self.resize_fails = 0;
-                        }
-                        self.gpu_retry = Some(Instant::now() + Duration::from_millis(100));
-                        return false;
-                    }
-                },
-                None => match Gpu::new_pixels(px, (scale, scale)) {
-                    Ok(mut g) => {
-                        g.pixel_for_pixel();
-                        if let Err(e) = g.set_samples(self.aa) {
-                            eprintln!("antialiasing: {e}");
-                        }
-                        self.gpu = Some(g);
-                        self.gpu_size = Some((px, scale));
-                        self.gpu_error = None;
-                        self.attached = None;
-                    }
-                    Err(e) => {
-                        eprintln!("GPU treemap unavailable: {e}");
-                        self.gpu_error = Some(e);
-                        self.gpu_retry = Some(Instant::now() + Duration::from_secs(1));
-                    }
-                },
+                    self.gpu = Some(g);
+                    self.attached = None;
+                }
+                Err(e) => {
+                    self.gpu_failed(e, Duration::from_secs(1));
+                    return false;
+                }
             }
         }
-        self.gpu.is_some()
+        self.gpu_size = Some((px, scale));
+        true
+    }
+
+    fn gpu_failed(&mut self, error: String, delay: Duration) {
+        eprintln!("map renderer: {error}");
+        self.frame_slot = None;
+        self.presented = None;
+        self.gpu_error = Some(error);
+        self.gpu_retry.fail(Instant::now(), delay);
     }
 
     fn drop_gpu(&mut self) {
@@ -773,16 +812,27 @@ impl MapView {
     /// target at the next frame.
     pub fn layers_rebuilt(&mut self) {
         self.attached = None;
-        self.layer_retry = None;
+        if !std::mem::take(&mut self.rebuilding_layers) {
+            self.rearm_retries();
+        }
+    }
+
+    pub fn rearm_retries(&mut self) {
+        self.layer_retry.reset();
+        self.layer_create_retry.reset();
+        self.gpu_retry.reset();
+    }
+
+    pub fn layer_failed(&mut self, now: Instant) {
+        self.attached = None;
+        self.layer_retry.fail(now, Duration::from_millis(500));
     }
 
     /// Draws the 3D frame if it moved or was never drawn, into the swap chain (and reads it
     /// back for a picture when `read_back`). `w` by `h` DIPs at `scale` is the slot. Answers
     /// whether a frame was drawn.
     pub fn draw_frame(&mut self, slot: Rect, px: (u32, u32), scale: f32, busy: bool, read_back: bool) -> bool {
-        if read_back || busy || !self.drawn_once || self.presented != Some(slot) {
-            self.picture = None;
-        }
+        self.prepare_gpu(px, scale, Instant::now());
         if self.waiting() || slot.w < 8.0 || slot.h < 8.0 {
             self.presented = None;
             self.frame_slot = None;
@@ -841,21 +891,22 @@ impl MapView {
         let g = self.gpu.as_mut().unwrap();
         g.want_capture = read_back;
         if let Err(e) = g.render_checked(&frame) {
-            eprintln!("render: {e}");
-            self.frame_slot = None;
-            if g.lost() {
+            let lost = g.lost();
+            self.gpu_failed(e, Duration::from_millis(100));
+            if lost {
                 self.drop_gpu();
             }
-            self.gpu_retry = Some(now + Duration::from_millis(100));
             return false;
         }
         if read_back {
-            self.picture = g.captured.take();
-            if self.picture.is_none() {
-                self.gpu_retry = Some(now + Duration::from_millis(100));
+            let Some(capture) = g.captured.take() else {
+                self.gpu_failed("No map picture was captured".into(), Duration::from_millis(100));
                 return false;
-            }
+            };
+            self.picture = Some(capture);
         }
+        self.gpu_retry.reset();
+        self.gpu_error = None;
         self.frames += 1;
         self.drawn_once = true;
         self.presented = Some(slot);
@@ -885,14 +936,9 @@ impl MapView {
     /// (turns the city, the galaxy and the 3D views); `pan`: the middle or right button held
     /// (drags the view). Answers whether anything shown changed.
     pub fn hover_at(&mut self, x: f32, y: f32, rotate: bool, pan: bool) -> bool {
-        let (px, py) = self.last_pointer;
-        self.last_pointer = (x, y);
-        let (dx, dy) = (x - px, y - py);
+        let (dx, dy) = self.track_pointer(x, y, rotate || pan);
         if self.presented.is_none() {
             return false;
-        }
-        if rotate || pan {
-            self.drag_dist += (dx * dx + dy * dy).sqrt();
         }
         if rotate && self.scene.mode == Mode::City {
             self.scene.drag(dx, dy);
@@ -983,6 +1029,15 @@ impl MapView {
         self.tip = None;
         self.tip_text = None;
         self.path_line = self.root_line();
+    }
+
+    pub fn track_pointer(&mut self, x: f32, y: f32, held: bool) -> (f32, f32) {
+        let (px, py) = std::mem::replace(&mut self.last_pointer, (x, y));
+        let (dx, dy) = (x - px, y - py);
+        if held {
+            self.drag_dist += dx.hypot(dy);
+        }
+        (dx, dy)
     }
 
     /// A button went down on the map.
@@ -1257,6 +1312,7 @@ impl MapView {
     }
 
     pub fn hist_close(&mut self) {
+        self.history_deadline = None;
         if self.hist.take().is_some() {
             self.sliding = false;
             self.render();
@@ -1284,7 +1340,9 @@ impl MapView {
     fn hist_fetch(&mut self) {
         let Some(t) = self.tree.clone() else { return };
         let Some(h) = self.hist.as_mut() else { return };
-        h.hist_fetch_with_wake(t, self.filter.clone(), self.history_wake.clone());
+        if h.hist_fetch_with_wake(t, self.filter.clone(), self.history_wake.clone()) {
+            self.history_deadline = Some(Instant::now() + Duration::from_secs(30));
+        }
     }
 
     fn hist_show(&mut self, pos: usize) {
@@ -1303,25 +1361,21 @@ impl MapView {
     /// Each frame: snapshots read meanwhile, and the time-lapse's next step. True while the
     /// panel waits for something or plays (the window keeps drawing).
     pub fn hist_tick(&mut self) -> Option<String> {
-        let got = self.hist.as_mut().map_or_else(Vec::new, Hist::hist_receive);
-        for (i, w) in got {
-            match w {
-                Some(w) => {
-                    let h = self.hist.as_mut()?;
-                    h.hist_cache(i, w);
-                }
-                None => {
-                    let h = self.hist.as_mut()?;
-                    let Some(alive) = h.hist_drop(i) else { continue };
-                    if alive == 0 {
-                        let lost = h.unreadable_count();
-                        self.hist_close();
-                        return Some(history_logic::unreadable_line(lost, true));
-                    }
-                    let pos = h.position();
-                    self.hist_seek(pos);
-                }
-            }
+        self.hist_tick_at(Instant::now())
+    }
+
+    fn hist_tick_at(&mut self, now: Instant) -> Option<String> {
+        if self.history_deadline.is_some_and(|at| at <= now) {
+            self.hist_close();
+            return Some("History timed out reading a snapshot. Open History to retry.".into());
+        }
+        let h = self.hist.as_mut()?;
+        let got = h.hist_receive();
+        if !h.is_reading() {
+            self.history_deadline = None;
+        }
+        if let Err(said) = self.hist_apply_batch(got) {
+            return Some(said);
         }
         let h = self.hist.as_ref()?;
         let pos = h.position();
@@ -1334,6 +1388,32 @@ impl MapView {
             self.hist_seek(next);
         }
         None
+    }
+
+    fn hist_apply_batch(&mut self, got: Vec<history_logic::SnapshotRead>) -> Result<(), String> {
+        for (i, w) in got {
+            match w {
+                Some(w) => {
+                    if let Some(h) = &mut self.hist {
+                        h.hist_cache(i, w);
+                    }
+                }
+                None => {
+                    let Some(h) = &mut self.hist else { break };
+                    let Some(alive) = h.hist_drop(i) else { continue };
+                    if alive == 0 {
+                        let lost = h.unreadable_count();
+                        self.hist_close();
+                        return Err(history_logic::unreadable_line(lost, true));
+                    }
+                    let pos = h.position();
+                    self.hist_seek(pos);
+                    // hist_drop invalidated every remaining index from this worker.
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Play: steps through the scans, from the first when at Now.
@@ -1357,3 +1437,57 @@ impl MapView {
 pub const HUD_W: f32 = 336.0;
 /// The History panel's width (1.0.16's: 440 DIPs).
 pub const HIST_W: f32 = 440.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listing::tests::tree_of;
+
+    #[test]
+    fn old_history_indexes_are_discarded_after_renumbering() {
+        let base = crate::tests::history_fixture();
+        let mut map = MapView::new(Default::default());
+        let tree = Arc::new(tree_of(&[("file.bin", 0, 15, false)]));
+        map.tree_changed(Some(&tree), false);
+        let mut entries = history_logic::earlier_entries(base.path(), &tree, map.taken);
+        let entry = entries.pop().unwrap();
+        let history = Hist::new(vec![entry.clone(), entry.clone(), entry], map.gen);
+        map.hist = Some(history);
+        let old = sprawl_advisor::history::Then { laid: vec![900; 2], ..Default::default() };
+        map.hist_apply_batch(vec![(0, None), (1, Some((old, true)))]).unwrap();
+        let h = map.hist.as_mut().unwrap();
+        assert_eq!(h.len(), 2);
+        h.hist_cache(0, (sprawl_advisor::history::Then { laid: vec![100; 2], ..Default::default() }, true));
+        assert!(!h.hist_seek(1).1, "the old second result now refers to the wrong entry");
+    }
+
+    #[test]
+    fn history_timeout_stops_playback_and_reports_an_error() {
+        let mut map = MapView::new(Default::default());
+        map.hist = Some(Hist::new(Vec::new(), map.gen));
+        let due = Instant::now();
+        map.history_deadline = Some(due);
+        assert!(map.hist_tick_at(due).unwrap().contains("timed out"));
+        assert!(map.hist.is_none() && map.history_deadline.is_none());
+    }
+
+    #[test]
+    fn expired_gpu_retry_is_consumed_while_the_tree_prepares() {
+        let mut map = MapView::new(Default::default());
+        let tree = Arc::new(tree_of(&[]));
+        map.tree_changed(Some(&tree), false);
+        map.prepare_gpu((100, 100), 1.0, Instant::now());
+        let due = Instant::now() - Duration::from_secs(2);
+        map.gpu_retry.fail(due, Duration::from_secs(1));
+        assert!(map.waiting());
+        assert!(!map.draw_frame(Rect::new(0.0, 0.0, 100.0, 100.0), (100, 100), 1.0, false, false));
+        assert_eq!(map.gpu_retry.deadline(), None);
+        for _ in 0..2 {
+            map.gpu_retry.fail(due, Duration::from_secs(1));
+        }
+        assert!(map.gpu_retry.exhausted());
+        assert_eq!(map.gpu_retry.deadline(), None);
+        map.prepare_gpu((110, 100), 1.0, Instant::now());
+        assert!(map.gpu_retry.ready(), "a size change re-arms recovery");
+    }
+}

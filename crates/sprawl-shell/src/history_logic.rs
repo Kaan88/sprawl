@@ -46,7 +46,7 @@ struct Snap {
     unfiltered: bool,
 }
 
-type SnapshotRead = (usize, Option<(history::Then, bool)>);
+pub type SnapshotRead = (usize, Option<(history::Then, bool)>);
 pub type HistSizes = (Option<Rc<Vec<u64>>>, Option<Rc<Vec<u64>>>);
 
 /// How many snapshots' sizes are kept (each is 8 bytes a node: about 25 MB for a full C:).
@@ -164,14 +164,14 @@ impl Hist {
         self.hist_fetch_with_wake(t, filter, None);
     }
 
-    pub fn hist_fetch_with_wake(&mut self, t: std::sync::Arc<Tree>, filter: String, wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+    pub fn hist_fetch_with_wake(&mut self, t: std::sync::Arc<Tree>, filter: String, wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) -> bool {
         let h = self;
         if h.job.is_some() {
-            return;
+            return false;
         }
         let want: Vec<(usize, Entry)> = Self::hist_needs(h, h.pos).into_iter().filter(|i| !h.cache.contains_key(i)).map(|i| (i, h.entries[i].clone())).collect();
         if want.is_empty() {
-            return;
+            return false;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -203,6 +203,11 @@ impl Hist {
             }
         });
         h.job = Some(rx);
+        true
+    }
+
+    pub fn is_reading(&self) -> bool {
+        self.job.is_some()
     }
 
     /// Drain the worker results and release the read slot when the worker disconnects.

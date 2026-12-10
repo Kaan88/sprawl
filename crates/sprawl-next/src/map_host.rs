@@ -21,14 +21,24 @@ use crate::{Msg, Next};
 
 impl Next {
     pub(crate) fn create_map_layer(&mut self, cx: &mut Cx<'_, Msg>) {
+        let m = &mut self.page.map;
+        let now = cx.now();
+        m.layer_create_retry.consume_due(now);
+        if m.layer.is_some() || !m.layer_create_retry.ready() {
+            return;
+        }
         match cx.create_layer() {
             Ok(layer) => {
-                self.page.map.layer = Some(layer);
+                m.layer = Some(layer);
+                m.layer_create_retry.reset();
                 cx.request_redraw_all();
             }
             Err(e) => {
                 eprintln!("map layer: {e}");
-                cx.timer_at("map-layer", cx.now() + Duration::from_secs(1));
+                m.layer_create_retry.fail(now, Duration::from_secs(1));
+                if let Some(at) = m.layer_create_retry.deadline() {
+                    cx.timer_at("map-layer", at);
+                }
             }
         }
     }
@@ -66,6 +76,9 @@ impl Next {
         if let Some(said) = m.hist_tick() {
             self.page.said = Some(said);
         }
+        let now = cx.now();
+        m.gpu_retry.consume_due(now);
+        m.layer_retry.consume_due(now);
         let Some(slot) = slot else {
             m.presented = None;
             return None;
@@ -75,13 +88,14 @@ impl Next {
         let updated = started.elapsed();
         let covered = menu_needs_picture(self.page.menu_bounds(), slot);
         let m = &mut self.page.map;
-        let now = cx.now();
-        let mut layer = !covered && !cx.frosted() && m.layer.is_some()
-            && m.layer_retry.is_none_or(|at| at <= now);
-        if layer && m.layer_retry.take().is_some() && m.layer.is_some_and(|id| cx.layer_target(id).is_err()) {
-            let _ = cx.rebuild_layers();
-            layer = false;
-            m.layer_retry = Some(now + Duration::from_millis(500));
+        let mut layer = !covered && !cx.frosted() && !m.waiting() && m.layer.is_some() && m.layer_retry.ready();
+        if layer && m.layer.is_some_and(|id| cx.layer_target(id).is_err()) {
+            m.rebuilding_layers = true;
+            if let Err(e) = cx.rebuild_layers() {
+                eprintln!("map layers: {e}");
+                m.layer_failed(now);
+                layer = false;
+            }
         }
         let px = device_size(p, slot);
         let read_back = !layer && (busy || m.show == Show::Layer || m.picture.is_none() || !m.drawn_once
@@ -90,8 +104,7 @@ impl Next {
         if let Some(times) = &mut m.times {
             times.push((updated.as_secs_f64() * 1000.0, (started.elapsed() - updated).as_secs_f64() * 1000.0));
         }
-        let active = busy || hud || self.page.header.job.is_some() || (!m.drawn_once && !m.waiting() && m.gpu_retry.is_none());
-        if wake_map(cx.anim(), now, active, m.hist.as_ref().and_then(|h| h.playback_deadline()), m.gpu_retry) {
+        if schedule_map(cx.anim(), now, m, busy, hud || self.page.header.job.is_some()) {
             cx.animating(map_room(&self.page.lay(view.w, view.h)));
         }
         Some((slot, layer))
@@ -101,30 +114,43 @@ impl Next {
     /// slot over the map's ground, or the read-back picture), then everything over it.
     pub(crate) fn map_paint(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, view: &View, map: Option<(Rect, bool)>) {
         self.page.paint_base(p, view, Some(cx.anim()));
-        let m = &mut self.page.map;
-        m.show = Show::Picture;
-        if let Some((slot, try_layer)) = map {
-            if let Some(layer) = m.layer.filter(|_| try_layer && m.frame_slot == Some(slot)) {
-                let ground = crate::map_draw::ground(&self.page.pal);
-                m.show = layer_show(m.attach(cx), || cx.place_layer(p, layer, slot, ground).is_ok());
-                if m.show == Show::Picture {
-                    m.layers_rebuilt();
-                    m.layer_retry = Some(cx.now() + Duration::from_millis(500));
-                    m.draw_frame(slot, device_size(p, slot), cx.scale(), true, true);
+        let now = cx.now();
+        self.paint_map_surface(p, view, map, now, |op, m, p| match op {
+            SurfaceOp::Attach => m.attach(cx),
+            SurfaceOp::Place(slot, ground) => m.layer.is_some_and(|layer| cx.place_layer(p, layer, slot, ground).is_ok()),
+            SurfaceOp::Hide => {
+                if let Some(layer) = m.layer {
+                    let _ = cx.hide_layer(layer);
                 }
+                true
             }
-            if let Some(at) = m.layer_retry.filter(|at| *at > cx.now()) {
-                cx.animating(map_room(&self.page.lay(view.w, view.h)));
-                cx.anim().wake_at(at);
-            }
-        }
-        if self.page.map.show == Show::Picture {
-            if let Some(layer) = self.page.map.layer {
-                let _ = cx.hide_layer(layer);
-            }
-            self.page.paint_map_picture(p, view);
+            SurfaceOp::Capture(slot) => m.draw_frame(slot, device_size(p, slot), cx.scale(), true, true),
+        });
+        let m = &self.page.map;
+        if map.is_some() && wake_map(cx.anim(), now, false, m.layer_retry.deadline(), m.gpu_retry.deadline()) {
+            cx.animating(map_room(&self.page.lay(view.w, view.h)));
         }
         self.page.paint_over(p, view);
+    }
+
+    fn paint_map_surface(&mut self, p: &mut Painter, view: &View, map: Option<(Rect, bool)>, now: Instant, mut output: impl FnMut(SurfaceOp, &mut crate::map::MapView, &mut Painter) -> bool) {
+        let m = &mut self.page.map;
+        m.show = Show::Picture;
+        let mut capture = None;
+        if let Some((slot, true)) = map.filter(|(slot, _)| m.frame_slot == Some(*slot) && m.layer_retry.ready()) {
+            if output(SurfaceOp::Attach, m, p) && output(SurfaceOp::Place(slot, crate::map_draw::ground(self.page.pal.dark)), m, p) {
+                m.show = Show::Layer;
+                m.layer_retry.reset();
+                return;
+            }
+            m.layer_failed(now);
+            capture = Some(slot);
+        }
+        output(SurfaceOp::Hide, m, p);
+        if let Some(slot) = capture {
+            output(SurfaceOp::Capture(slot), m, p);
+        }
+        self.page.paint_map_picture(p, view);
     }
 
     /// The bar's open menu (More views, Colour) takes the events while open; true when it took one.
@@ -306,9 +332,14 @@ impl Next {
                     let rotate = held == Some(Button::Left);
                     let pan = matches!(held, Some(Button::Right | Button::Middle));
                     changed |= m.hover_at(x - slot.x, y - slot.y, rotate, pan);
-                } else if before == Some(MapHover::Map) {
-                    m.leave();
-                    changed = true;
+                } else {
+                    if held.is_some() {
+                        m.track_pointer(x - slot.x, y - slot.y, true);
+                    }
+                    if before == Some(MapHover::Map) {
+                        m.leave();
+                        changed = true;
+                    }
                 }
                 let page_hover = self.page.hover.take().is_some();
                 let body_hover = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body())
@@ -474,8 +505,8 @@ impl Next {
             return;
         }
         let path = sprawl_shell::format::user_dir("Pictures").join(format!("Sprawl treemap {}.png", sprawl_shell::format::stamp()));
-        m.draw_frame(slot, px, scale, true, true);
-        let msg = match m.picture.clone() {
+        let captured = m.draw_frame(slot, px, scale, true, true);
+        let msg = match m.picture.clone().filter(|_| captured) {
             Some((cw, ch, mut px)) => {
                 for q in px.as_chunks_mut::<4>().0 {
                     q.swap(0, 2);
@@ -504,8 +535,18 @@ fn wake_map(anim: &mut mdshared_ui::anim::Animator, now: Instant, active: bool, 
     at.is_some()
 }
 
-fn layer_show(attached: bool, place: impl FnOnce() -> bool) -> Show {
-    if attached && place() { Show::Layer } else { Show::Picture }
+fn schedule_map(anim: &mut mdshared_ui::anim::Animator, now: Instant, map: &crate::map::MapView, changed: bool, hud: bool) -> bool {
+    let moving = if map.views_on() { map.views.moving } else { changed };
+    let active = hud || (map.gpu_retry.ready() && !map.waiting() && (moving || !map.drawn_once));
+    let history = map.hist.as_ref().and_then(|h| h.playback_deadline()).into_iter().chain(map.history_deadline).min();
+    wake_map(anim, now, active, history, map.gpu_retry.deadline())
+}
+
+enum SurfaceOp {
+    Attach,
+    Place(Rect, mdshared_ui::gfx::Rgb),
+    Hide,
+    Capture(Rect),
 }
 
 fn menu_needs_picture(bounds: Option<Rect>, slot: Rect) -> bool {
@@ -712,14 +753,43 @@ mod tests {
     }
 
     #[test]
-    fn a_layer_is_used_only_when_both_operations_succeed() {
-        assert_eq!(layer_show(true, || false), Show::Picture);
-        assert_eq!(layer_show(true, || true), Show::Layer);
-    }
-
-    #[test]
-    fn a_failed_attachment_skips_placement() {
-        assert_eq!(layer_show(false, || panic!("unattached layer must not be placed")), Show::Picture);
+    fn attachment_and_placement_failures_hide_capture_and_paint_until_retries_end() {
+        for attach_ok in [false, true] {
+            let (mut n, slot) = map_window(Mode::Map);
+            n.page.map.frame_slot = Some(slot);
+            let mut now = Instant::now();
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            for attempt in 0..4 {
+                let mut bmp = mdshared_text::Bitmap::new(VIEW.w as u32, VIEW.h as u32);
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                let mut ops = Vec::new();
+                n.page.map.layer_retry.consume_due(now);
+                n.paint_map_surface(&mut p, &VIEW, Some((slot, true)), now, |op, m, _| match op {
+                    SurfaceOp::Attach => { ops.push("attach"); attach_ok }
+                    SurfaceOp::Place(_, ground) => {
+                        assert_eq!(ground, [0, 0, 0]);
+                        ops.push("place");
+                        false
+                    }
+                    SurfaceOp::Hide => { ops.push("hide"); true }
+                    SurfaceOp::Capture(_) => {
+                        ops.push("capture");
+                        let (w, h) = (slot.w.round() as u32, slot.h.round() as u32);
+                        m.picture = Some((w, h, [17, 34, 51, 255].repeat((w * h) as usize)));
+                        true
+                    }
+                });
+                assert_eq!(n.page.map.show, Show::Picture);
+                let i = ((slot.cy() as u32 * bmp.width + slot.cx() as u32) * 4) as usize;
+                assert_eq!(&bmp.pixels[i..i + 4], &[17, 34, 51, 255]);
+                let expected: &[&str] = if attempt == 3 { &["hide"] } else if attach_ok { &["attach", "place", "hide", "capture"] } else { &["attach", "hide", "capture"] };
+                assert_eq!(ops, expected);
+                now += Duration::from_secs(1);
+            }
+            assert!(n.page.map.layer_retry.deadline().is_none());
+            n.page.map.rearm_retries();
+            assert!(n.page.map.layer_retry.ready());
+        }
     }
 
     #[test]
@@ -771,8 +841,10 @@ mod tests {
                 assert_eq!(anim.end_frame(), None);
                 return;
             }
-            wake_map(&mut anim, now, false, history.playback_deadline(), None);
+            m.drawn_once = true;
+            schedule_map(&mut anim, now, m, false, false);
             match anim.end_frame() {
+                Some(at) if m.history_deadline == Some(at) => rx.recv_timeout(Duration::from_secs(2)).expect("snapshot worker must wake before the timeout"),
                 Some(at) => std::thread::sleep(at.saturating_duration_since(Instant::now())),
                 None => rx.recv_timeout(Duration::from_secs(2)).expect("snapshot worker must wake the loop"),
             }
@@ -787,9 +859,80 @@ mod tests {
         let mut anim = mdshared_ui::anim::Animator::new();
         anim.begin_frame(now);
         let active = n.page.map.update_by(slot.w, slot.h, 0.016);
+        n.page.map.drawn_once = true;
         assert!(!active);
-        assert!(!wake_map(&mut anim, now, active, None, None));
+        assert!(!schedule_map(&mut anim, now, &n.page.map, active, false));
         assert_eq!(anim.end_frame(), None);
+    }
+
+    #[test]
+    fn a_resting_pointer_stops_scheduling_frames() {
+        let (mut n, slot) = map_window(Mode::Map);
+        let (x, y) = pointer_on_tile(&n, slot);
+        n.page.map.scene.animate = true;
+        event(&mut n, Event::PointerMove { x, y });
+        n.page.map.drawn_once = true;
+        let mut now = Instant::now();
+        let mut anim = mdshared_ui::anim::Animator::new();
+        for step in 0..240 {
+            anim.begin_frame(now);
+            let changed = n.page.map.update_by(slot.w, slot.h, 0.016);
+            schedule_map(&mut anim, now, &n.page.map, changed, false);
+            match anim.end_frame() {
+                Some(at) => now = at,
+                None => {
+                    assert!(step > 0, "a fresh hover starts a spring");
+                    assert!(n.page.map.tip.is_some());
+                    return;
+                }
+            }
+        }
+        panic!("resting pointer kept the host awake");
+    }
+
+    #[test]
+    fn rings_draws_its_last_sweep_frame_then_stops_scheduling() {
+        let (mut n, slot) = map_window(Mode::Map);
+        n.page.map.scene.animate = true;
+        n.page.map.set_view(Some(sprawl_map::views::Kind::Rings));
+        let mut anim = mdshared_ui::anim::Animator::new();
+        let now = Instant::now();
+        anim.begin_frame(now);
+        let changed = n.page.map.update_by(slot.w, slot.h, 0.016);
+        assert!(schedule_map(&mut anim, now, &n.page.map, changed, false));
+        assert!(anim.end_frame().is_some());
+        n.page.map.drawn_once = true;
+        n.page.map.views.since = sprawl_map::views::time_now() - 0.8;
+        let now = Instant::now();
+        anim.begin_frame(now);
+        let changed = n.page.map.update_by(slot.w, slot.h, 0.016);
+        assert!(changed, "the completed sweep must still be drawn");
+        assert!(!schedule_map(&mut anim, now, &n.page.map, changed, false));
+        assert_eq!(anim.end_frame(), None);
+        assert!(!n.page.map.update_by(slot.w, slot.h, 0.016));
+    }
+
+    #[test]
+    fn lens_focus_is_cleared_when_the_node_numbers_change() {
+        let (mut n, _) = map_window(Mode::Map);
+        n.page.map.set_view(Some(sprawl_map::views::Kind::Lens));
+        n.page.map.views.double(Some(2));
+        n.page.filtered = Some(("*.txt".into(), Arc::new(tree_of(&[("other.txt", 0, 100, false)]))));
+        n.page.tree_changed();
+        assert_eq!(n.page.map.views.lens_focus, None);
+    }
+
+    #[test]
+    fn a_drag_while_picks_are_unavailable_still_consumes_the_release() {
+        let (mut n, slot) = map_window(Mode::Map);
+        let (x, y) = pointer_on_tile(&n, slot);
+        event(&mut n, Event::Press { x, y, button: Button::Left, clicks: 1 });
+        n.page.map.presented = None;
+        event(&mut n, Event::PointerMove { x: x + 24.0, y });
+        event(&mut n, Event::PointerMove { x, y });
+        n.page.map.presented = Some(slot);
+        event(&mut n, Event::Release { x, y, button: Button::Left });
+        assert_eq!(n.page.tab, FILES_TAB);
     }
 
     #[test]
@@ -802,7 +945,8 @@ mod tests {
         for frame in 0..300 {
             anim.begin_frame(now);
             let active = n.page.map.update_by(slot.w, slot.h, 0.016);
-            wake_map(&mut anim, now, active, None, None);
+            n.page.map.drawn_once = true;
+            schedule_map(&mut anim, now, &n.page.map, active, false);
             let due = anim.end_frame();
             if !active {
                 assert!(frame > 0);

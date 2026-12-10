@@ -823,7 +823,7 @@ impl Next {
         // start_scan reads them, each time a scan starts: on the worker, before the walk
         let progress = Progress::new();
         let swapping = proxy.clone();
-        let read = scan_reader(source, sprawl_advisor::exclusions::configured, progress.clone(), move |own| {
+        let read = self.scan_worker(source, progress.clone(), move |own| {
             swapping.send(Msg::Skipping(gen, own));
         });
         std::thread::spawn(move || {
@@ -832,6 +832,11 @@ impl Next {
         self.set_title(cx, Some(&subject));
         self.page.header.job = Some(Job { subject, progress, started: Instant::now() });
         self.page.said = None;
+    }
+
+    fn scan_worker<S: FnOnce(Arc<Progress>) + Send>(&self, source: Source, progress: Arc<Progress>, swap: S) -> impl FnOnce() -> std::io::Result<Tree> + Send + use<S> {
+        let skips: fn() -> Vec<PathBuf> = if self.bench.is_some() { Vec::new } else { sprawl_advisor::exclusions::configured };
+        scan_reader(source, skips, progress, swap)
     }
 
     /// A scan is asked for: its request number. Whatever was asked before and is still being
@@ -1905,6 +1910,12 @@ impl App for Next {
         if event == Event::LayersRebuilt {
             self.page.map.layers_rebuilt();
             cx.request_redraw_all();
+        }
+        if matches!(event, Event::Resize { .. } | Event::Scale(_)) {
+            self.page.map.rearm_retries();
+            if self.map_layer_tried && self.page.map.layer.is_none() {
+                cx.timer_at("map-layer", cx.now());
+            }
         }
         let (w, h) = cx.size();
         let l = self.page.lay(w, h);

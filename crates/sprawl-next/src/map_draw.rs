@@ -65,12 +65,10 @@ impl Skin<'_> {
     }
 }
 
-/// The map's ground: 1.0.16's `#38000000` over the page, which the frame's gaps show. Its
-/// light theme turns a hand-written wash around (`theme::flip`: the black one becomes white),
-/// so over the light page the ground is lighter than the page, not darker.
-pub fn ground(pal: &Palette) -> Rgb {
-    let wash = if pal.dark { rgb(0x000000) } else { rgb(0xFFFFFF) };
-    mix(pal.page, wash, 0x38 as f32 / 255.0)
+/// v1.0.16 clears its premultiplied swap chain to transparent black. WinUI 3 supplies
+/// a black or white backing for the panel, ahead of the MapBorder's themed XAML wash.
+pub fn ground(dark: bool) -> Rgb {
+    if dark { rgb(0x000000) } else { rgb(0xFFFFFF) }
 }
 
 /// The map key's box, at 0xB3 of opaque: 1.0.16's `#B314161E`, which its light theme turns
@@ -209,7 +207,7 @@ impl MapView {
     /// `r` is the map's box, its line included.
     pub fn paint_under(&self, p: &mut Painter, s: &Skin, r: Rect) {
         p.rbox(r, CORNER, s.pal.line);
-        p.rbox(r.inset(1.0), CORNER - 1.0, ground(s.pal));
+        p.rbox(r.inset(1.0), CORNER - 1.0, ground(s.pal.dark));
     }
 
     /// Over the placed slot: the rounded corners and the line again (the slot is square; the
@@ -248,9 +246,11 @@ impl MapView {
         self.paint_hud(p, s, slot);
         self.paint_hist(p, s, slot);
         self.paint_tip(p, s, slot);
-        if let Some(why) = &self.gpu_error {
-            let line = format!("The 3D treemap could not start: {why}");
-            p.text(Face::Ui, 13.0, slot.x + 16.0, slot.cy(), &line, s.pal.muted, slot.w - 32.0);
+        if let Some(why) = self.gpu_error.as_ref().filter(|_| self.picture.is_none()) {
+            let line = format!("The map renderer is unavailable: {why}");
+            let box_ = Rect::new(slot.x + 12.0, slot.cy() - 13.0, slot.w - 24.0, 26.0);
+            p.rbox(box_, 5.0, s.pal.popup);
+            p.text(Face::Ui, 13.0, box_.x + 8.0, box_.cy(), &line, s.pal.text, box_.w - 16.0);
         }
         p.restore(old);
     }
@@ -597,9 +597,9 @@ mod tests {
     }
 
     #[test]
-    fn the_ground_is_a_wash_turned_around_in_light() {
+    fn the_ground_matches_the_winui_panel_backing() {
         let view = crate::page::View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
-        for (dark, wash) in [(true, rgb(0)), (false, rgb(0xFFFFFF))] {
+        for dark in [true, false] {
             let mut page = crate::page::Page::new(dark, false, &Default::default(), false);
             page.tab = crate::page::TREE_TAB;
             page.tree = Some(std::sync::Arc::new(crate::listing::tests::tree_of(&[])));
@@ -607,7 +607,7 @@ mod tests {
             let slot = page.map_slot(&view).unwrap();
             let mut gfx = mdshared_ui::gfx::Gfx::new();
             let mut bmp = Bitmap::new(view.w as u32, view.h as u32);
-            let expected = opaque(mix(page.pal.page, wash, 0x38 as f32 / 255.0));
+            let expected = if dark { [0, 0, 0, 255] } else { [255; 4] };
             for picture in [false, true] {
                 // The base is used before opening a layer. In picture mode a transparent
                 // captured frame must leave exactly the same ground underneath.
@@ -649,7 +649,7 @@ mod tests {
             let skin = Skin { pal: &pal, ink: &ink, high_contrast: false, icon_face: false };
             let mut map = map();
             map.set_paint(Paint::Risk);
-            for background in [ground(&pal), rgb(0x089356)] {
+            for background in [ground(dark), rgb(0x089356)] {
                 let bmp = draw(background, |p| map.paint_over(p, &skin, SLOT));
                 let actual = pixel(&bmp, 44, (SLOT.bottom() - 34.0) as u32);
                 let expected = opaque(mix(background, fill, 0xB3 as f32 / 255.0));
@@ -680,5 +680,19 @@ mod tests {
         assert_eq!(pixel(&bmp, 44, (SLOT.bottom() - 34.0) as u32), opaque(colors.window));
         let text = [colors.window_text[2], colors.window_text[1], colors.window_text[0], 255];
         assert!(bmp.pixels.as_chunks::<4>().0.contains(&text));
+
+        let same = unchanged_swatch(pal.dark);
+        let pal = Palette { popup: same, ..pal };
+        let skin = Skin { pal: &pal, ..skin };
+        map.hist = Some(sprawl_shell::history_logic::Hist::new(Vec::new(), 0));
+        let mut start = 0.0;
+        let bmp = draw(pal.page, |p| {
+            start = ["grew", "shrank", "new"].iter().map(|t| 29.0 + p.measure(Face::Ui, 12.0, t)).sum();
+            map.paint_hist(p, &skin, SLOT);
+        });
+        let (_, link) = map.hist_rects.iter().find(|(part, _)| *part == HistPart::Growth).unwrap();
+        let (x, y) = ((link.x + start + 5.0).floor() as u32, (link.y + 29.0).round() as u32);
+        assert_eq!(pixel(&bmp, x, y + 5), opaque(same));
+        assert!((y.saturating_sub(1)..=y+1).any(|y| pixel(&bmp, x, y) == opaque(pal.text)), "the unchanged swatch needs a contrasting top edge");
     }
 }
