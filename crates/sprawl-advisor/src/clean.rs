@@ -2327,7 +2327,7 @@ fn file_goes(info: &win::Info, to_bin: bool) -> Result<u64, &'static str> {
     }
     if to_bin {
         if recycling_refused(info) {
-            return Err("left alone: a cloud or non-link reparse file cannot be recycled safely");
+            return Err(if info.attrs & DIRECTORY != 0 { "left alone: a cloud or non-link reparse folder cannot be recycled safely" } else { "left alone: a cloud or non-link reparse file cannot be recycled safely" });
         }
         if info.attrs & REPARSE != 0 {
             return Err(LINK_LEFT);
@@ -6971,6 +6971,28 @@ mod tests {
         assert!(prof.join(r"Network\Cookies").exists() && prof.join(r"Network\Cookies-journal").exists());
         assert_eq!((o.files, o.freed), (0, 0), "{:?}", o.problems);
         assert_eq!(o.problems, vec![format!("{}: a cloud or offline file; nothing in this set was deleted", prof.join(r"Network\Cookies-journal").display())]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 3 #6: with the Recycle Bin, a folder with a reparse point that
+    /// isn't a link, as the item itself, is said to be a folder, and a file marked offline a file.
+    #[test]
+    fn to_the_bin_a_special_folder_itself_is_called_a_folder() {
+        let base = crate::fixtures::dir("sprawl-bin-special-word");
+        let special = base.join("special");
+        std::fs::create_dir(&special).unwrap();
+        let tag = win::set_test_reparse(&special).unwrap();
+        let off = base.join("off.bin");
+        std::fs::write(&off, vec![0u8; 3]).unwrap();
+        mark_offline(&off);
+        let mut bin = test_bin(&base, 1 << 30);
+        for (p, word) in [(&special, "folder"), (&off, "file")] {
+            let o = run_with(p, &Action::Remove, &Spare::default(), Some(&mut bin), &AtomicBool::new(false), &mut |_| {});
+            assert!(p.exists(), "{:?}", o.problems);
+            assert_eq!(o.problems, vec![format!("{}: left alone: a cloud or non-link reparse {word} cannot be recycled safely", p.display())]);
+        }
+        drop(tag);
+        drop(bin);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
