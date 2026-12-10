@@ -465,6 +465,9 @@ pub struct Done {
     pub in_use: usize,
     /// Left because they were new since the scan, or kept by the user.
     pub kept_new: u64,
+    /// Left by "leave what is new" because they were newer than its age limit
+    /// ([`sprawl_advisor::clean::Outcome::kept_recent`]).
+    pub kept_recent: u64,
     pub kept_chosen: u64,
     pub kept_protected: u64,
     pub first_kept_path: Option<PathBuf>,
@@ -1039,18 +1042,24 @@ impl Cleanup {
         self.measuring.is_some()
     }
 
-    /// Count again, on a thread, what the run would free for each of `findings` that is an
-    /// estimate; the answers replace the earlier ones as they come.
+    /// [`Cleanup::measure_to`], each counted as deleted for good (the WinUI app's call).
     pub fn measure(&mut self, findings: Vec<Finding>, spare: clean::Spare) {
-        let work: Vec<(PathBuf, Action)> = findings.into_iter().filter(|f| f.estimate()).filter_map(|f| Some((f.path.clone(), clean::action(&f)?.0))).collect();
+        self.measure_to(findings, spare, false);
+    }
+
+    /// Count again, on a thread, what the run would free for each of `findings` that is an
+    /// estimate, where it goes ([`goes_to_bin`], `bin_on` the setting), as the run counts it;
+    /// the answers replace the earlier ones as they come.
+    pub fn measure_to(&mut self, findings: Vec<Finding>, spare: clean::Spare, bin_on: bool) {
+        let work: Vec<(PathBuf, Action, bool)> = findings.into_iter().filter(|f| f.estimate()).filter_map(|f| Some((f.path.clone(), clean::action(&f)?.0, goes_to_bin(&f, bin_on)))).collect();
         let c = self;
         if work.is_empty() {
             return;
         }
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            for (p, a) in work {
-                if let Some(b) = clean::would_free(&p, &a, &spare) {
+            for (p, a, to_bin) in work {
+                if let Some(b) = clean::would_free_to(&p, &a, &spare, to_bin) {
                     if tx.send((key(&p), b)).is_err() {
                         return;
                     }
@@ -1587,6 +1596,7 @@ impl Running {
                 done.recycled += o.recycled;
                 if o.saving_unknown && succeeded(o) { done.unmeasured += 1; }
                 done.kept_new += o.kept_new;
+                done.kept_recent += o.kept_recent;
                 done.kept_chosen += o.kept_chosen;
                 done.kept_protected += o.kept_protected;
                 if done.first_kept_path.is_none() {
@@ -1706,10 +1716,13 @@ impl Done {
     /// What the run left alone and why, for "Left alone: ...": None when it left nothing.
     pub fn left_alone(&self) -> Option<String> {
         let d = self;
-        if d.kept_new + d.kept_chosen + d.kept_protected > 0 {
+        if d.kept_new + d.kept_recent + d.kept_chosen + d.kept_protected > 0 {
             let mut parts = Vec::new();
             if d.kept_new > 0 {
                 parts.push(format!("{} new since the scan", d.kept_new));
+            }
+            if d.kept_recent > 0 {
+                parts.push(format!("{} newer than the age limit", d.kept_recent));
             }
             if d.kept_chosen > 0 {
                 parts.push(format!("{} you chose to keep", d.kept_chosen));
@@ -2156,6 +2169,19 @@ pub fn closes_after(log: Option<&Result<std::path::PathBuf, String>>) -> bool {
 /// the result card, which then offers the text to copy).
 fn log_run(items: &[Item], held: &[String], stopped: bool) -> (String, Result<std::path::PathBuf, String>) {
     let now = std::time::SystemTime::now();
+    let s = log_text(items, held, stopped, now);
+    if crate::settings::read_only() {
+        return (s, Err("screenshot runs save nothing".into()));
+    }
+    let saved = match log_dir() {
+        Some(dir) => log_write(&dir, sprawl_core::local_parts(now), &s).map_err(|e| e.to_string()),
+        None => Err("LOCALAPPDATA isn't set".into()),
+    };
+    (s, saved)
+}
+
+/// [`log_run`]'s text, for a run that ended at `now`.
+fn log_text(items: &[Item], held: &[String], stopped: bool, now: std::time::SystemTime) -> String {
     let mut s = format!("== {} (local time){}\r\n", sprawl_core::local_time(now), if stopped { " (stopped)" } else { "" });
     for it in items {
         match &it.state {
@@ -2198,8 +2224,14 @@ fn log_run(items: &[Item], held: &[String], stopped: bool) -> (String, Result<st
                 if o.kept_new > 0 {
                     s += &format!("\t  left {} items new since the scan\r\n", o.kept_new);
                 }
+                if o.kept_recent > 0 {
+                    s += &format!("\t  left {} items newer than the age limit\r\n", o.kept_recent);
+                }
                 if o.kept_chosen > 0 {
                     s += &format!("\t  left {} items you chose to keep\r\n", o.kept_chosen);
+                }
+                if o.kept_protected > 0 {
+                    s += &format!("\t  left {} items protected (mail stores, disk images and the like)\r\n", o.kept_protected);
                 }
                 if let Some(keep) = &o.first_kept_path {
                     s += &format!("\t  {}.\r\n", sprawl_advisor::memory::keep_reason(keep));
@@ -2220,14 +2252,7 @@ fn log_run(items: &[Item], held: &[String], stopped: bool) -> (String, Result<st
     for h in held {
         s += &format!("held back: {h}\r\n");
     }
-    if crate::settings::read_only() {
-        return (s, Err("screenshot runs save nothing".into()));
-    }
-    let saved = match log_dir() {
-        Some(dir) => log_write(&dir, sprawl_core::local_parts(now), &s).map_err(|e| e.to_string()),
-        None => Err("LOCALAPPDATA isn't set".into()),
-    };
-    (s, saved)
+    s
 }
 
 #[cfg(test)]
@@ -3159,6 +3184,8 @@ mod run_tests {
                     stop.store(true, Ordering::Relaxed);
                     Outcome { freed: 7, stopped: true, ..Outcome::default() }
                 }
+                // left things, for every reason
+                "kept" => Outcome { freed: 10, files: 1, kept_new: 1, kept_recent: 2, kept_chosen: 3, kept_protected: 4, ..Outcome::default() },
                 _ => Outcome { freed: 100, files: 1, ..Outcome::default() },
             }
         }
@@ -3275,6 +3302,29 @@ mod run_tests {
         c.tick_more(["first", "stopped", "after"].map(|n| key(&dir.join(n))));
         c.untick_started(run.items());
         assert_eq!(c.ticked().iter().collect::<Vec<_>>(), [&key(&dir.join("after"))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PR 23 review: what Clear left because it was newer than its age limit is told apart from
+    /// what was new since the scan, on the result card and in the saved record, and every reason
+    /// a run left something is carried by the run's own tally into both.
+    #[test]
+    fn what_clear_left_by_its_age_limit_is_not_called_new_since_the_scan() {
+        let d = Done { kept_recent: 3, ..Done::default() };
+        assert_eq!(d.left_alone().as_deref(), Some("3 newer than the age limit"));
+        let dir = fixture("kept");
+        let mut run = Running::start_with(planned(&dir, &["kept"]), vec![], clean::Spare::default(), Fake::default());
+        finish(&mut run);
+        let mut text = String::new();
+        let done = run.tally_with(&mut HashSet::new(), &mut sprawl_advisor::memory::Memory::default(), |items, held, stopped| {
+            text = log_text(items, held, stopped, std::time::SystemTime::now());
+            (String::new(), Err("not saved in a test".into()))
+        });
+        assert_eq!((done.kept_new, done.kept_recent, done.kept_chosen, done.kept_protected), (1, 2, 3, 4));
+        assert_eq!(done.left_alone().as_deref(), Some("1 new since the scan, 2 newer than the age limit, 3 you chose to keep, 4 protected (mail stores, disk images and the like)"));
+        for line in ["left 1 items new since the scan", "left 2 items newer than the age limit", "left 3 items you chose to keep", "left 4 items protected (mail stores, disk images and the like)"] {
+            assert!(text.contains(&format!("\t  {line}\r\n")), "the saved record: {line}\n{text}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
