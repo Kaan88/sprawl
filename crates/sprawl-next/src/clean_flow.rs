@@ -1,0 +1,589 @@
+//! The clean-up flow both the Advisor and the Cleaners tab use, from Review to the result: the
+//! glue 1.0.16's `cleanup.rs` puts round the shared [`Cleanup`] (its `cleanup_start`,
+//! `cleanup_poll` and `cleanup_finish`, the "AdvClean" and "AdvRun" presses), with the window's
+//! state handed in instead of read from one big state.
+//!
+//! **This is the code that deletes.** It does exactly what 1.0.16 does, in the same order,
+//! through the same shared functions ([`Cleanup::plan_run`], [`Running::start`],
+//! [`Running::tally`]). [`start`] keeps `cleanup_start`'s gates in 1.0.16's order, each one a
+//! [`Refusal`] with 1.0.16's words: busy, the ticks' context changed, rules owed, the privacy
+//! setting off on disk, nothing ticked, the privacy consent, the memory unreadable, the
+//! commands not shown as runnable in this review (receipts), the own-files consent, the
+//! elevated-tool administrator check (it says, and the executor holds the command back), the
+//! Keep list read again from disk; then `plan_run`, which checks no consent itself and runs
+//! `safety::check` again for every item. Nothing runs before [`start`] is called, and only the
+//! review sheet's red button calls it.
+//!
+//! What the window does round it (which tab, the scan, Settings) comes in through [`Active`]
+//! and [`World`]; [`Live`] is the app's, and the tests give their own to test each gate.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use sprawl_advisor::clean::{self, Action, Spare};
+use sprawl_advisor::cleaners::{Class, Closed};
+use sprawl_advisor::memory::Memory;
+use sprawl_advisor::{Finding, Risk, Source};
+use sprawl_core::Tree;
+use sprawl_shell::advisor_report::Report;
+use sprawl_shell::cleanup_logic::{counts_as_space, key, Cleanup, Running, SelectionContext};
+
+/// The report a review and a clean-up are for, and what it was made from: the whole scan (never
+/// a filtered view of it) and when it began, or the Cleaners tab's own read.
+pub struct Active<'a> {
+    pub tree: &'a Arc<Tree>,
+    pub report: &'a Report,
+    /// When the read began: anything newer is left alone.
+    pub began: SystemTime,
+    /// Settings > Cleaning, "Show privacy cleaners", as the page has it now.
+    pub privacy_on: bool,
+}
+
+/// What the flow asks of Windows and of Settings: [`Live`] in the app, a stand-in in the tests.
+pub trait World {
+    /// A picture's run, or a Sprawl that writes nothing.
+    fn read_only(&self) -> bool;
+    /// The privacy cleaners' setting, read from disk now.
+    fn privacy_setting_on(&self) -> bool;
+    /// Why a tool's command would not be run as administrator ([`clean::elevated_risk`]).
+    fn elevated_risk(&self, command: &str) -> Option<String>;
+    /// Settings > Scanning, "Clean-up commands from your own folders", while elevated
+    /// (1.0.16's `admin_allows(&USER_TOOLS)`): Err with the refusal's words.
+    fn admin_allows(&self) -> Result<(), String>;
+    /// The Keep list as it is on disk now ([`sprawl_advisor::memory::refresh_keeps`]).
+    fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String>;
+    /// The programs running now (None: Windows couldn't say).
+    fn procs(&self) -> Option<HashSet<String>>;
+}
+
+/// The app's [`World`].
+pub struct Live;
+
+/// The administrator switch for tool commands from the user's own folders (1.0.16's
+/// `admin::USER_TOOLS`), and what its refusal says.
+pub const USER_TOOLS_KEY: &str = "adminUserTools";
+pub const USER_TOOLS_WHAT: &str = "Clean-up commands from your own folders";
+
+impl World for Live {
+    fn read_only(&self) -> bool {
+        sprawl_shell::settings::read_only()
+    }
+
+    fn privacy_setting_on(&self) -> bool {
+        sprawl_shell::settings::Settings::disk_enabled(sprawl_advisor::privacy::SETTING)
+    }
+
+    fn elevated_risk(&self, command: &str) -> Option<String> {
+        clean::elevated_risk(command)
+    }
+
+    fn admin_allows(&self) -> Result<(), String> {
+        // the switch is read where only an administrator can write it; the executor's own check
+        // follows the same switch (1.0.16's `admin_flags`)
+        let on = sprawl_shell::admin_store::get(USER_TOOLS_KEY);
+        sprawl_advisor::ELEVATED_USER_TOOLS.store(on, std::sync::atomic::Ordering::Relaxed);
+        // not elevated, everything runs; when Windows can't say, the switch decides
+        if !sprawl_core::elevation().unwrap_or(true) || on {
+            Ok(())
+        } else {
+            Err(format!("Not as administrator. You can allow it in Settings > Scanning ({USER_TOOLS_WHAT})."))
+        }
+    }
+
+    fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
+        sprawl_advisor::memory::refresh_keeps(keep)
+    }
+
+    fn procs(&self) -> Option<HashSet<String>> {
+        sprawl_advisor::procs::running()
+    }
+}
+
+/// The ticks' context: the tree and the report they are made on.
+pub fn context(a: Option<&Active>) -> Option<SelectionContext> {
+    let a = a?;
+    Some(SelectionContext::new(a.tree, a.report.findings.clone(), a.report.privacy.clone(), a.report.catalogue.clone()))
+}
+
+/// 1.0.16's `cleanup_context_sync`: the ticks bound to the report on show. True when the
+/// context or the ticks changed since (the consents were then dropped).
+pub fn sync(c: &mut Cleanup, a: Option<&Active>) -> bool {
+    let unchanged = c.bound_to(a.map(|a| a.tree.clone()), a.map(|a| (&a.report.findings[..], &a.report.privacy[..], &a.report.catalogue[..])));
+    if unchanged {
+        return c.sync_confirmation_selection();
+    }
+    let changed = c.bind(context(a));
+    let selection_changed = c.sync_confirmation_selection();
+    changed || selection_changed
+}
+
+/// 1.0.16's `cleanup_accept_context`: an explicit change to a finding by the user keeps the
+/// ticks, but asks for fresh consent.
+pub fn accept(c: &mut Cleanup, a: Option<&Active>) {
+    c.accept_context(context(a));
+}
+
+/// The ticked findings of the report, in list order (index, finding).
+pub fn ticked(c: &Cleanup, a: &Active) -> Vec<(usize, Finding)> {
+    c.ticked_findings(&a.report.findings, &a.report.counted)
+}
+
+/// The ticked privacy parts of the report (never with privacy cleaners off).
+pub fn ticked_privacy(c: &Cleanup, a: &Active) -> Vec<Finding> {
+    if !a.privacy_on {
+        return Vec::new();
+    }
+    c.ticked_privacy(&a.report.privacy)
+}
+
+/// What a clean-up of the report leaves alone: anything new since its read began, what the user
+/// keeps, and anything that is not the item the read saw at its path (1.0.16's `spare`).
+pub fn spare(a: &Active, memory: &Memory) -> Spare {
+    Spare { since: Some(a.began), keep: memory.kept_paths(), seen: Some(clean::seen_in(a.tree.clone())), warned: None, take_new: false, take_root_replaced: None, asked: None }
+}
+
+/// The application of `f`'s cleaner part when it is open (1.0.16's `app_open`).
+pub fn app_open(a: &Active, procs: Option<&Option<HashSet<String>>>, f: &Finding) -> Option<(String, Closed)> {
+    sprawl_shell::cleaners_rows::app_open(a.report, f, procs.and_then(|p| p.as_ref()))
+}
+
+/// For a part that must have its application closed: the application and its programs, to
+/// check again just before the part is cleaned (1.0.16's `part_gate`).
+pub fn part_gate(a: &Active, f: &Finding) -> Option<(String, Vec<String>)> {
+    let Source::Rule(id) = &f.source else { return None };
+    let (d, p) = sprawl_advisor::cleaners::part_of(&a.report.catalogue, id)?;
+    (p.closed == Closed::Must && !d.running.is_empty()).then(|| (d.name.clone(), d.running.clone()))
+}
+
+/// Remember the amber space parts in a clean-up, for "Tick my usual ones" next time (1.0.16's
+/// `remember_usual`). True when the memory changed and is to be saved.
+pub fn remember_usual(a: &Active, memory: &mut Memory, picked: &[Finding]) -> bool {
+    let r = a.report;
+    let mut ids: Vec<String> = picked
+        .iter()
+        .filter(|f| f.risk == Risk::Amber && counts_as_space(f))
+        .filter_map(|f| if let Source::Rule(id) = &f.source { Some(id.clone()) } else { None })
+        .filter(|id| sprawl_advisor::cleaners::part_of(&r.catalogue, id).is_some_and(|(_, p)| p.class == Class::Space))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    let definitions = ids.iter().filter_map(|id| sprawl_advisor::cleaners::selection_fingerprint(&r.catalogue, id).map(|fp| (id.clone(), fp))).collect();
+    if !ids.is_empty() && (ids != memory.usual || definitions != memory.usual_definitions) {
+        memory.usual = ids;
+        memory.usual_definitions = definitions;
+        return true;
+    }
+    false
+}
+
+/// The review opened: count what each pattern or keep-days item would free now, off the UI
+/// thread (1.0.16's `cleanup_measure`).
+pub fn measure(c: &mut Cleanup, a: &Active, memory: &Memory) {
+    if c.is_measuring() {
+        return;
+    }
+    let ticked: Vec<Finding> = ticked(c, a).into_iter().map(|(_, f)| f).filter(|f| !c.measured().contains_key(&key(&f.path))).collect();
+    c.measure(ticked, spare(a, memory));
+}
+
+/// A new report: what each "up to" finding would free now (1.0.16's `cleanup_measure_report`).
+pub fn measure_report(c: &mut Cleanup, a: &Active, memory: &Memory) {
+    c.clear_measured();
+    let all: Vec<Finding> = a.report.findings.iter().zip(&a.report.counted).filter(|(_, k)| **k).map(|(f, _)| f.clone()).collect();
+    c.measure(all, spare(a, memory));
+}
+
+/// What a press on Review (or a row's Clean up just this) did.
+#[derive(Debug, PartialEq)]
+pub enum Opened {
+    /// The review is open.
+    Review,
+    /// Nothing is ticked: nothing happens.
+    Nothing,
+    /// The rules changed since this report was made: no review on it; the report is made again.
+    Owed,
+}
+
+/// What 1.0.16 says when the rules changed since the report (its `owed_before_cleaning`).
+pub const OWED: &str = "Your rules changed since this list was made: checking again before cleaning. Review and clean up when it's done.";
+
+/// 1.0.16's "AdvClean": the review of the ticks, with the running programs read again and the
+/// "up to" items counted.
+pub fn open_review(c: &mut Cleanup, a: &Active, memory: &Memory, procs: &mut Option<Option<HashSet<String>>>, world: &dyn World) -> Opened {
+    if ticked(c, a).is_empty() && ticked_privacy(c, a).is_empty() {
+        return Opened::Nothing;
+    }
+    if memory.check_owed() {
+        return Opened::Owed;
+    }
+    c.review_ticks();
+    // the browsers: as they are now
+    *procs = Some(world.procs());
+    measure(c, a, memory);
+    Opened::Review
+}
+
+/// 1.0.16's "AdvRun": the review of one finding (its row's Clean up just this...).
+pub fn open_one(c: &mut Cleanup, a: &Active, memory: &Memory, finding: usize) -> Opened {
+    if memory.check_owed() {
+        return Opened::Owed;
+    }
+    let Some(k) = a.report.findings.get(finding).map(|f| key(&f.path)) else { return Opened::Nothing };
+    c.review_one(k);
+    measure(c, a, memory);
+    Opened::Review
+}
+
+/// Why a press on the red button cleaned nothing: each of `cleanup_start`'s gates, in 1.0.16's
+/// order, with what 1.0.16 says ([`Refusal::words`]).
+#[derive(Debug, PartialEq)]
+pub enum Refusal {
+    /// A picture's run, a clean-up or another file operation running, a scan: nothing is said.
+    Busy,
+    /// The scan or the report changed since the review.
+    Context,
+    /// The rules changed since the report: it is made again first (the review closes).
+    Owed,
+    /// Privacy parts ticked, but the setting is off on disk (or couldn't be read).
+    PrivacyOff,
+    /// Nothing ticked: nothing is said.
+    Nothing,
+    /// "I understand what each of these removes" not ticked.
+    PrivacyConsent,
+    /// The Advisor's memory couldn't be read: its words.
+    Memory(String),
+    /// "These are my own files and I want them gone" not ticked.
+    OwnConsent,
+    /// The Keep list couldn't be read again.
+    Keeps(String),
+    /// Every item was held back by the checks run again: the reasons.
+    NothingPassed(Vec<String>),
+}
+
+impl Refusal {
+    /// What 1.0.16 says for it; None where it says nothing.
+    pub fn words(&self) -> Option<String> {
+        Some(match self {
+            Refusal::Busy | Refusal::Nothing => return None,
+            Refusal::Context => "The scan or cleanup actions changed. Review the current items and confirm again.".into(),
+            Refusal::Owed => OWED.into(),
+            Refusal::PrivacyOff => "Privacy cleaners are off or their setting couldn't be read. Review the remaining items again.".into(),
+            Refusal::PrivacyConsent => "Tick \"I understand what each of these removes\" first, or untick the privacy items.".into(),
+            Refusal::Memory(e) => format!("Nothing was cleaned. {}", sprawl_shell::advisor_logic::memory_unreadable(e)),
+            Refusal::OwnConsent => "Tick \"These are my own files and I want them gone\" first, or untick your own files.".into(),
+            Refusal::Keeps(e) => format!("Nothing was cleaned: {e}. Try again."),
+            Refusal::NothingPassed(held) if held.is_empty() => "Nothing was cleaned: the items no longer pass the safety checks. Scan again.".into(),
+            Refusal::NothingPassed(held) => format!("Nothing was cleaned. {}", held.join(". ")),
+        })
+    }
+}
+
+/// A clean-up that started.
+#[derive(Debug, Default, PartialEq)]
+pub struct Started {
+    /// What the administrator check said (the run goes on; the executor holds such a command
+    /// back with the reason).
+    pub said: Option<String>,
+    /// The paths the run takes, lower case, for the window's own-change list.
+    pub paths: Vec<String>,
+}
+
+/// What the window holds besides the report, for [`start`].
+pub struct Hold<'a> {
+    pub memory: &'a mut Memory,
+    /// Why the memory couldn't be read, if it couldn't.
+    pub memory_error: Option<&'a str>,
+    /// Settings > Cleaning, "Send my own files to the Recycle Bin".
+    pub recycle_on: bool,
+    /// The programs running, as last read: read again here.
+    pub procs: &'a mut Option<Option<HashSet<String>>>,
+    /// A scan or another file operation is running.
+    pub busy: bool,
+    /// Set when the memory changed (the usual ticks) and is to be saved.
+    pub memory_changed: &'a mut bool,
+}
+
+/// 1.0.16's `cleanup_start`, from the review sheet's red button: each item is checked again
+/// first, and the gates come in 1.0.16's order. On `Ok` the clean-up is running
+/// ([`Cleanup::running`]); on `Err` nothing ran.
+pub fn start(c: &mut Cleanup, a: Option<&Active>, h: Hold, world: &dyn World) -> Result<Started, Refusal> {
+    if world.read_only() || c.running().is_some() || h.busy {
+        return Err(Refusal::Busy);
+    }
+    if sync(c, a) {
+        return Err(Refusal::Context);
+    }
+    // approved rules since the review: the findings may be classed differently now
+    if h.memory.check_owed() {
+        c.close_review();
+        return Err(Refusal::Owed);
+    }
+    // checked against the whole scan, not a filtered view of it
+    let Some(a) = a else { return Err(Refusal::Nothing) };
+    let t = a.tree.clone();
+    let picked = ticked(c, a);
+    let privacy = ticked_privacy(c, a);
+    if !privacy.is_empty() && !world.privacy_setting_on() {
+        c.clear_privacy_selection();
+        return Err(Refusal::PrivacyOff);
+    }
+    if picked.is_empty() && privacy.is_empty() {
+        return Err(Refusal::Nothing);
+    }
+    if !privacy.is_empty() && !c.privacy_ok() {
+        return Err(Refusal::PrivacyConsent);
+    }
+    // the Keep list must be known: not read, nothing is cleaned; and what is on disk now
+    // counts too (another Sprawl window may have kept something since)
+    if let Some(e) = h.memory_error {
+        return Err(Refusal::Memory(e.to_string()));
+    }
+    // A command held back on screen cannot become runnable behind that review, even if
+    // another instance removed a protection. The executor also checks current protections.
+    let (picked, mut held) = c.shown_as_runnable(picked);
+    let needs_ok = picked.iter().any(|(_, f)| f.risk >= Risk::Orange);
+    if needs_ok && !c.own_ok() {
+        return Err(Refusal::OwnConsent);
+    }
+    // a tool command from the user's own folders, as administrator: allowed in Settings, asked
+    // once; refused, the executor holds it back with the reason
+    let mut said = None;
+    let risky = picked.iter().any(|(_, f)| matches!(clean::action(f), Some((Action::Tool { command }, _)) if world.elevated_risk(&command).is_some()));
+    if risky {
+        if let Err(why) = world.admin_allows() {
+            said = Some(why);
+        }
+    }
+    let never = sprawl_advisor::safety::Never::default_list();
+    // what the run leaves: anything new since the scan began, and what the user keeps
+    let mut spare = spare(a, h.memory);
+    if let Err(e) = world.refresh_keeps(&mut spare.keep) {
+        return Err(Refusal::Keeps(e));
+    }
+    *h.procs = Some(world.procs());
+    if remember_usual(a, h.memory, &picked.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>()) {
+        *h.memory_changed = true;
+    }
+    let bin_on = h.recycle_on;
+    let procs = h.procs.clone();
+    // the privacy sets after the rest, checked the same way (their own set checks inside)
+    let plan = c.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, bin_on, |f| part_gate(a, f), |f| app_open(a, procs.as_ref(), f));
+    if plan.items().is_empty() {
+        return Err(Refusal::NothingPassed(held));
+    }
+    let paths = plan.items().iter().map(|it| it.path.to_string_lossy().trim_end_matches('\\').to_lowercase()).collect();
+    let running = Running::start(plan, held, spare);
+    c.started(running);
+    Ok(Started { said, paths })
+}
+
+/// One ticked privacy part as the review shows it (1.0.16's `privacy_review_xaml`).
+pub struct PrivacyRow {
+    pub title: String,
+    pub risk: Risk,
+    /// What it removes, in the part's own words.
+    pub cost: &'static str,
+    /// A registry part: how many values would go.
+    pub values: Option<usize>,
+    /// Its exact files (the executor's own preview), with their sizes.
+    pub files: Vec<(PathBuf, u64)>,
+    /// Rows a database edit would take out.
+    pub rows: u64,
+}
+
+/// What the review shows, worked out as 1.0.16's `cleanup_review_xaml` works it out: the items
+/// that would run grouped by what happens to them (the one that can't be undone first), what
+/// the run will hold back with its reason, the privacy parts, the warnings, the boxes and the
+/// button. The sheet draws exactly this, and what runs is exactly its `picked` and `privacy`.
+pub struct Review {
+    /// What would run, with its place in the list.
+    pub picked: Vec<(usize, Finding)>,
+    pub held: Vec<(Finding, String)>,
+    pub privacy: Vec<Finding>,
+    pub privacy_rows: Vec<PrivacyRow>,
+    /// What `picked` frees, and whether that is "up to".
+    pub bytes: u64,
+    pub up_to: bool,
+    pub title: String,
+    pub lead: String,
+    pub method: String,
+    /// The groups in the review's order: what happens, its heading, and the indices into
+    /// `picked`.
+    pub groups: Vec<(sprawl_shell::cleanup_logic::Fate, String, Vec<usize>)>,
+    /// "The scan is 3 hours old..."
+    pub age: Option<String>,
+    /// "<title>: what is in it now cannot be brought back afterwards."
+    pub gone_warnings: Vec<String>,
+    /// What the user keeps inside a ticked folder: it stays.
+    pub kept: Vec<PathBuf>,
+    /// Applications open that must be closed first, and those whose files in use are skipped.
+    pub must: Vec<String>,
+    pub warn: Vec<String>,
+    /// Browsers open that hold a privacy part.
+    pub privacy_open: Vec<String>,
+    /// The "my own files" box is shown, and its words.
+    pub own: bool,
+    pub own_words: &'static str,
+    /// The button is the red one, its words, and whether it may be pressed.
+    pub danger: bool,
+    pub button: String,
+    pub can_run: bool,
+}
+
+/// What a review row says under its title, and the size it shows at the right (1.0.16's).
+pub fn review_row(c: &Cleanup, f: &Finding, bin_on: bool) -> (String, String) {
+    let what = sprawl_shell::advisor_findings::risk_words_for(f);
+    let ai = if matches!(f.source, Source::Model(_)) { " \u{b7} suggested by the AI" } else { "" };
+    let words = format!("{}{ai}", c.review_row_words(f, what, bin_on));
+    let size = crate::listing::size;
+    let right = match c.review_size(f) {
+        (b, true) => format!("up to {}", size(b)),
+        (b, false) if f.estimate() => format!("{} now", size(b)),
+        (b, false) => size(b),
+    };
+    (words, right)
+}
+
+/// The review of the ticks, as the sheet shows it. `procs`: the programs running, as last read.
+pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Option<&Option<HashSet<String>>>, now: SystemTime) -> Review {
+    use sprawl_shell::cleanup_logic::{
+        final_action, goes_to_bin, kept_inside, lead_line, outcome, own_ok_words, review_is_danger, review_method, review_title, scan_age_words, Fate,
+    };
+    let size = crate::listing::size;
+    let all = ticked(c, a);
+    // what the run will hold back is shown with its reason, and not counted
+    let (picked, held) = c.review_split(all, || memory.kept_paths(), bin_on);
+    let privacy = ticked_privacy(c, a);
+    let bytes: u64 = picked.iter().map(|(_, f)| c.review_size(f).0).sum();
+    let up_to = picked.iter().any(|(_, f)| c.review_size(f).1);
+    let own = picked.iter().any(|(_, f)| f.risk >= Risk::Orange);
+    let outcomes: Vec<Fate> = picked.iter().map(|(_, f)| outcome(f, bin_on)).collect();
+    // grouped by what will happen to each, the one that can't be undone first
+    let mut order: Vec<usize> = (0..picked.len()).collect();
+    order.sort_by_key(|&i| outcome(&picked[i].1, bin_on) as u8);
+    let mut groups: Vec<(Fate, String, Vec<usize>)> = Vec::new();
+    for i in order {
+        let o = outcome(&picked[i].1, bin_on);
+        match groups.last_mut() {
+            Some(g) if g.0 == o => g.2.push(i),
+            _ => groups.push((o, c.review_group_heading(o, &picked, bin_on, &|v| size(v)), vec![i])),
+        }
+    }
+    let gone_warnings = picked
+        .iter()
+        .filter(|(_, f)| sprawl_shell::advisor_findings::gone_for_good(f) && !goes_to_bin(f, bin_on))
+        .map(|(_, f)| format!("{}: what is in it now cannot be brought back afterwards.", f.title))
+        .collect();
+    let kept = kept_inside(memory.kept_paths(), &picked);
+    // an open application: a part that must have it closed stays, the rest skip what it holds
+    let (mut must, mut warn): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for (_, f) in &picked {
+        match app_open(a, procs, f) {
+            Some((app, Closed::Must)) if !must.contains(&app) => must.push(app),
+            Some((app, Closed::Warn)) if !warn.contains(&app) => warn.push(app),
+            _ => {}
+        }
+    }
+    // the privacy parts: each with what it removes and its exact files
+    let sp = spare(a, memory);
+    let mut privacy_rows = Vec::new();
+    let mut privacy_open: Vec<String> = Vec::new();
+    for f in &privacy {
+        let browser = match &f.source {
+            Source::Rule(id) => sprawl_advisor::privacy::part(id),
+            _ => None,
+        };
+        let reg = match &f.source {
+            Source::Rule(id) => sprawl_advisor::regclean::part(id),
+            _ => None,
+        };
+        let preview = clean::action(f).and_then(|(act, _)| clean::preview(&f.path, &act, &sp, 0));
+        if let Some((app, _)) = app_open(a, procs, f) {
+            let short = browser.map_or(app.as_str(), |p| p.browser().short).to_string();
+            if !privacy_open.contains(&short) {
+                privacy_open.push(short);
+            }
+        }
+        privacy_rows.push(PrivacyRow {
+            title: f.title.clone(),
+            risk: f.risk,
+            cost: browser.map_or_else(|| reg.map_or("", |p| p.cost), |p| p.cost),
+            values: reg.map(|p| a.report.registry_counts.get(p.id).copied().unwrap_or(0)),
+            files: preview.as_ref().map(|p| p.biggest.clone()).unwrap_or_default(),
+            rows: preview.as_ref().map_or(0, |p| p.rows),
+        });
+    }
+    Review {
+        title: review_title(&picked, privacy.len(), bytes, up_to, &|v| size(v)),
+        lead: if picked.is_empty() { String::new() } else { lead_line(&outcomes, privacy.len()) },
+        method: if picked.is_empty() { String::new() } else { review_method(&picked, a.began) },
+        age: scan_age_words(a.began, now),
+        own_words: own_ok_words(&picked, bin_on),
+        danger: review_is_danger(&outcomes, privacy.len()),
+        button: final_action(&outcomes, privacy.len()),
+        can_run: c.review_can_run(picked.len(), privacy.len(), own),
+        groups,
+        gone_warnings,
+        kept,
+        must,
+        warn,
+        privacy_open,
+        own,
+        bytes,
+        up_to,
+        privacy_rows,
+        picked,
+        held,
+        privacy,
+    }
+}
+
+/// Stop pressed: nothing after the item in hand starts.
+pub fn stop(c: &mut Cleanup) {
+    if let Some(r) = c.running_mut() {
+        r.request_stop();
+    }
+}
+
+/// A clean-up that ended, for the window: what each item's folder holds now (None: gone), to
+/// bring the scan up to date.
+pub struct Ended {
+    pub rescans: Vec<(PathBuf, Option<Tree>)>,
+}
+
+/// What [`poll`] saw.
+#[derive(Default)]
+pub struct Polled {
+    /// Something on screen changed.
+    pub redraw: bool,
+    /// The run is over and tallied (its result is [`Cleanup::done`]); the memory is to be saved.
+    pub ended: Option<Ended>,
+}
+
+/// Progress from the clean-up's worker and the review's counts (1.0.16's `cleanup_poll`); at
+/// the end the run is tallied (1.0.16's `cleanup_finish`): its record written, what it did
+/// remembered in `memory`, what ran unticked.
+pub fn poll(c: &mut Cleanup, memory: &mut Memory) -> Polled {
+    let mut out = Polled::default();
+    if let Some((any, done)) = c.poll_measured() {
+        out.redraw |= any || done;
+    }
+    let Some(run) = c.running_mut() else { return out };
+    let polled = run.poll();
+    out.redraw |= polled.redraw || !polled.labels.is_empty();
+    if polled.ended {
+        let Some(run) = c.take_running() else { return out };
+        let done = run.tally(c, memory);
+        c.set_done(Some(done));
+        // (only the items that started: a stopped batch's waiting ones stay ticked)
+        c.untick_started(run.items());
+        out.ended = Some(Ended { rescans: run.into_rescans() });
+        out.redraw = true;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

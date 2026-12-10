@@ -45,6 +45,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod clean_flow;
 mod cleaners_draw;
 mod cleaners_page;
 mod clock;

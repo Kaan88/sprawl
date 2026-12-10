@@ -1,0 +1,609 @@
+//! The clean-up flow's tests: each of `start`'s gates (a test per gate that fails when the gate
+//! is skipped), their order, nothing running before the press, receipts only, and a real
+//! clean-up, which only ever runs on a fixture profile in a child process of its own (its
+//! USERPROFILE, APPDATA, LOCALAPPDATA, SystemDrive and scan root all inside the fixture).
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use sprawl_advisor::clean::Action;
+use sprawl_advisor::memory::Memory;
+use sprawl_advisor::{Finding, Remedy, Risk, RulePack, Source};
+use sprawl_core::{Node, ScanMethod, Tree};
+use sprawl_shell::advisor_report::Report;
+use sprawl_shell::cleanup_logic::{key, Cleanup};
+
+use super::*;
+
+/// A stand-in for Windows and Settings: every answer is the test's, and what was asked is noted
+/// in order.
+struct Fake {
+    read_only: bool,
+    privacy: bool,
+    risky: bool,
+    admin: Result<(), String>,
+    keeps: Result<(), String>,
+    asked: RefCell<Vec<&'static str>>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Fake { read_only: false, privacy: true, risky: false, admin: Ok(()), keeps: Ok(()), asked: RefCell::new(Vec::new()) }
+    }
+}
+
+impl World for Fake {
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+    fn privacy_setting_on(&self) -> bool {
+        self.asked.borrow_mut().push("privacy");
+        self.privacy
+    }
+    fn elevated_risk(&self, _command: &str) -> Option<String> {
+        self.risky.then(|| "a program in a folder you can change".to_string())
+    }
+    fn admin_allows(&self) -> Result<(), String> {
+        self.asked.borrow_mut().push("admin");
+        self.admin.clone()
+    }
+    fn refresh_keeps(&self, _keep: &mut Vec<PathBuf>) -> Result<(), String> {
+        self.asked.borrow_mut().push("keeps");
+        self.keeps.clone()
+    }
+    fn procs(&self) -> Option<HashSet<String>> {
+        Some(HashSet::new())
+    }
+}
+
+/// A folder that is not on this PC: a finding there is never in a tree a test makes, so the
+/// checks run again at the press hold it back and nothing is touched.
+fn nowhere() -> PathBuf {
+    PathBuf::from(r"C:\sprawl-flow-test-nowhere\Users\Ada")
+}
+
+fn finding(rel: &str, risk: Risk, action: Action) -> Finding {
+    let mut f = Finding {
+        path: nowhere().join(rel),
+        owner: None,
+        bytes: 3 << 20,
+        risk,
+        remedy: Remedy::Delete,
+        command: None,
+        title: rel.to_string(),
+        evidence: vec![],
+        confidence: 1.0,
+        source: Source::Rule(format!("test.{rel}")),
+        allow_protected: false,
+        trusted: true,
+        builtin: true,
+        on_path: true,
+        action: None,
+        admin: false,
+        carved: Vec::new(),
+        gain: None,
+        forced_from: None,
+    };
+    f.set_action(action, false);
+    f
+}
+
+fn report(findings: Vec<Finding>, privacy: Vec<Finding>) -> Report {
+    let n = findings.len();
+    Report {
+        facts: Arc::new(sprawl_advisor::facts::Facts::default()),
+        tree: 1,
+        nodes: vec![None; n],
+        counted: vec![true; n],
+        held: Vec::new(),
+        kept: Vec::new(),
+        hidden: None,
+        growth: None,
+        owners: Vec::new(),
+        apps: Vec::new(),
+        uninstall: Vec::new(),
+        handoff: Vec::new(),
+        games: Vec::new(),
+        unexplained: Vec::new(),
+        quiet: HashSet::new(),
+        refill_observations: Vec::new(),
+        lens: Arc::new(Vec::new()),
+        refused: Vec::new(),
+        catalogue: sprawl_advisor::cleaners::catalogue_with(&[RulePack::builtin()], false),
+        presence: Vec::new(),
+        list_min: Default::default(),
+        privacy_on: !privacy.is_empty(),
+        privacy_rows: Vec::new(),
+        privacy,
+        privacy_held: Vec::new(),
+        registry_counts: Default::default(),
+        findings,
+    }
+}
+
+fn tree() -> Arc<Tree> {
+    Arc::new(Tree { volumes: Vec::new(), root_path: nowhere(), nodes: vec![Node { is_dir: true, ..Default::default() }], errors: 0, method: ScanMethod::Walk })
+}
+
+/// A privacy part as the engine makes one (cookies of a Chrome profile).
+fn privacy_finding() -> Finding {
+    let path = nowhere().join(r"AppData\Local\Google\Chrome\User Data\Default\Network\Cookies");
+    let mut f = finding("cookies", Risk::Amber, Action::Remove);
+    f.path = path.clone();
+    f.source = Source::Rule("privacy.chrome/cookies".into());
+    f.set_action(Action::Set { part: "privacy.chrome/cookies".into(), files: vec![path] }, false);
+    f
+}
+
+/// What a test holds: the ticks and the window's state.
+struct Bench {
+    c: Cleanup,
+    tree: Arc<Tree>,
+    report: Report,
+    memory: Memory,
+    memory_error: Option<String>,
+    procs: Option<Option<HashSet<String>>>,
+    busy: bool,
+}
+
+impl Bench {
+    fn new(findings: Vec<Finding>, privacy: Vec<Finding>) -> Bench {
+        Bench { c: Cleanup::default(), tree: tree(), report: report(findings, privacy), memory: Memory::fresh(), memory_error: None, procs: None, busy: false }
+    }
+
+    fn active(&self) -> Active<'_> {
+        Active { tree: &self.tree, report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on }
+    }
+
+    /// Everything ticked, the review opened as the sheet does, and drawn once (its receipts).
+    fn review_all(&mut self) {
+        let keys: Vec<String> = self.report.findings.iter().map(|f| key(&f.path)).collect();
+        self.c.tick_many(keys);
+        for f in self.report.privacy.clone() {
+            self.c.toggle_privacy(key(&f.path));
+        }
+        let a = Active { tree: &self.tree, report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on };
+        sync(&mut self.c, Some(&a));
+        let opened = open_review(&mut self.c, &a, &self.memory, &mut self.procs, &Fake::default());
+        assert_eq!(opened, Opened::Review);
+        let _ = review(&self.c, &a, &self.memory, true, self.procs.as_ref(), SystemTime::now());
+    }
+
+    fn press(&mut self, world: &dyn World) -> Result<Started, Refusal> {
+        let a = Active { tree: &self.tree, report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on };
+        let mut changed = false;
+        let h = Hold { memory: &mut self.memory, memory_error: self.memory_error.as_deref(), recycle_on: true, procs: &mut self.procs, busy: self.busy, memory_changed: &mut changed };
+        start(&mut self.c, Some(&a), h, world)
+    }
+}
+
+fn cache() -> Finding {
+    finding("cache", Risk::Green, Action::Clear { days: 0 })
+}
+
+fn mine() -> Finding {
+    finding("mine", Risk::Orange, Action::Remove)
+}
+
+fn compress() -> Finding {
+    finding("compress", Risk::Green, Action::Tool { command: format!("{}xpress16k \"{}\"", sprawl_advisor::remedies::COMPRESS, nowhere().join("compress").display()) })
+}
+
+#[test]
+fn nothing_runs_before_the_press() {
+    let mut b = Bench::new(vec![cache(), mine()], vec![]);
+    b.review_all();
+    assert!(b.c.is_reviewing());
+    // ticks, the review, its consents and drawing it again run nothing
+    b.c.toggle_own_ok();
+    let a = b.active();
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now());
+    assert_eq!(r.picked.len(), 2);
+    assert!(b.c.running().is_none() && b.c.done().is_none());
+}
+
+#[test]
+fn gate_busy_refuses_a_picture_run_and_another_operation() {
+    let mut b = Bench::new(vec![cache()], vec![]);
+    b.review_all();
+    assert_eq!(b.press(&Fake { read_only: true, ..Fake::default() }), Err(Refusal::Busy));
+    b.busy = true;
+    assert_eq!(b.press(&Fake::default()), Err(Refusal::Busy));
+    assert!(b.c.running().is_none());
+}
+
+#[test]
+fn gate_context_refuses_when_the_report_changed_since_the_review() {
+    let mut b = Bench::new(vec![cache()], vec![]);
+    b.review_all();
+    // the same paths, but the report was made again: what was confirmed is not what is shown
+    b.report = report(vec![finding("cache", Risk::Amber, Action::Clear { days: 0 })], vec![]);
+    let r = b.press(&Fake::default());
+    assert_eq!(r, Err(Refusal::Context));
+    assert_eq!(r.unwrap_err().words().unwrap(), "The scan or cleanup actions changed. Review the current items and confirm again.");
+}
+
+#[test]
+fn gate_context_refuses_when_the_ticks_changed_since_the_review() {
+    let mut b = Bench::new(vec![cache(), mine()], vec![]);
+    b.review_all();
+    b.c.toggle(key(&b.report.findings[1].path));
+    assert_eq!(b.press(&Fake::default()), Err(Refusal::Context));
+}
+
+#[test]
+fn gate_owed_refuses_and_closes_the_review_when_the_rules_changed() {
+    let mut b = Bench::new(vec![cache()], vec![]);
+    b.review_all();
+    b.memory.rules_gen = b.memory.rules_seen + 1;
+    assert_eq!(b.press(&Fake::default()), Err(Refusal::Owed));
+    assert!(!b.c.is_reviewing());
+    assert_eq!(Refusal::Owed.words().as_deref(), Some(OWED));
+}
+
+#[test]
+fn gate_privacy_off_on_disk_drops_the_privacy_ticks() {
+    let mut b = Bench::new(vec![cache()], vec![privacy_finding()]);
+    b.review_all();
+    b.c.toggle_privacy_ok();
+    let r = b.press(&Fake { privacy: false, ..Fake::default() });
+    assert_eq!(r, Err(Refusal::PrivacyOff));
+    assert!(b.c.privacy_ticked().is_empty() && !b.c.privacy_ok());
+    assert!(b.c.ticked().contains(&key(&b.report.findings[0].path)), "the space ticks stay");
+}
+
+#[test]
+fn gate_nothing_ticked_says_nothing() {
+    let mut b = Bench::new(vec![cache()], vec![]);
+    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false };
+    sync(&mut b.c, Some(&a));
+    assert_eq!(b.press(&Fake::default()), Err(Refusal::Nothing));
+    assert_eq!(Refusal::Nothing.words(), None);
+}
+
+#[test]
+fn gate_privacy_consent_is_asked_for() {
+    let mut b = Bench::new(vec![], vec![privacy_finding()]);
+    b.review_all();
+    let r = b.press(&Fake::default());
+    assert_eq!(r, Err(Refusal::PrivacyConsent));
+    assert_eq!(r.unwrap_err().words().unwrap(), "Tick \"I understand what each of these removes\" first, or untick the privacy items.");
+}
+
+#[test]
+fn gate_memory_unreadable_cleans_nothing() {
+    let mut b = Bench::new(vec![cache()], vec![]);
+    b.review_all();
+    b.memory_error = Some("bad file".into());
+    let r = b.press(&Fake::default());
+    assert_eq!(r, Err(Refusal::Memory("bad file".into())));
+    assert!(r.unwrap_err().words().unwrap().starts_with("Nothing was cleaned. What the Advisor remembers"));
+}
+
+#[test]
+fn gate_own_consent_is_asked_for_the_users_own_files() {
+    let mut b = Bench::new(vec![cache(), mine()], vec![]);
+    b.review_all();
+    let fake = Fake::default();
+    let r = b.press(&fake);
+    assert_eq!(r, Err(Refusal::OwnConsent));
+    assert_eq!(r.unwrap_err().words().unwrap(), "Tick \"These are my own files and I want them gone\" first, or untick your own files.");
+    assert!(!fake.asked.borrow().contains(&"keeps"), "nothing after the consent was asked");
+}
+
+#[test]
+fn gate_admin_is_asked_for_a_risky_tool_after_the_consents_and_before_the_keep_list() {
+    let mut b = Bench::new(vec![compress(), mine()], vec![]);
+    b.review_all();
+    // the consent missing: the administrator check is not reached
+    let fake = Fake { risky: true, admin: Err("Not as administrator.".into()), keeps: Err("disk gone".into()), ..Fake::default() };
+    assert_eq!(b.press(&fake), Err(Refusal::OwnConsent));
+    assert!(!fake.asked.borrow().contains(&"admin"));
+    // given: the check is asked, then the Keep list, in that order
+    b.c.toggle_own_ok();
+    let fake = Fake { risky: true, admin: Err("Not as administrator.".into()), keeps: Err("disk gone".into()), ..Fake::default() };
+    assert_eq!(b.press(&fake), Err(Refusal::Keeps("disk gone".into())));
+    assert_eq!(*fake.asked.borrow(), ["admin", "keeps"]);
+    // no risky tool: no check
+    let fake = Fake { keeps: Err("disk gone".into()), ..Fake::default() };
+    assert_eq!(b.press(&fake), Err(Refusal::Keeps("disk gone".into())));
+    assert_eq!(*fake.asked.borrow(), ["keeps"]);
+}
+
+#[test]
+fn gate_keep_list_read_again_from_disk() {
+    let mut b = Bench::new(vec![cache()], vec![]);
+    b.review_all();
+    let r = b.press(&Fake { keeps: Err("the file is locked".into()), ..Fake::default() });
+    assert_eq!(r, Err(Refusal::Keeps("the file is locked".into())));
+    assert_eq!(r.unwrap_err().words().unwrap(), "Nothing was cleaned: the file is locked. Try again.");
+}
+
+#[test]
+fn the_checks_run_again_at_the_press_and_hold_back_what_no_longer_passes() {
+    // every gate passes; the item is not in the scan, so plan_run's safety check holds it
+    let mut b = Bench::new(vec![cache()], vec![]);
+    b.review_all();
+    match b.press(&Fake::default()) {
+        Err(Refusal::NothingPassed(held)) => {
+            assert_eq!(held.len(), 1);
+            assert!(held[0].starts_with("cache: not cleaned, "), "{held:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(b.c.running().is_none());
+}
+
+#[test]
+fn gates_come_in_order() {
+    // the memory before the own-files box; the privacy setting before its consent
+    let mut b = Bench::new(vec![mine()], vec![privacy_finding()]);
+    b.review_all();
+    b.memory_error = Some("x".into());
+    assert_eq!(b.press(&Fake { privacy: false, ..Fake::default() }), Err(Refusal::PrivacyOff));
+    let mut b = Bench::new(vec![mine()], vec![privacy_finding()]);
+    b.review_all();
+    b.memory_error = Some("x".into());
+    assert_eq!(b.press(&Fake::default()), Err(Refusal::PrivacyConsent));
+    b.c.toggle_privacy_ok();
+    assert_eq!(b.press(&Fake::default()), Err(Refusal::Memory("x".into())));
+    b.memory_error = None;
+    assert_eq!(b.press(&Fake::default()), Err(Refusal::OwnConsent));
+}
+
+#[test]
+fn an_external_command_runs_only_from_its_receipt() {
+    // a tool's own clean-up, ticked but never shown as runnable in a review: it is held back
+    // (a program that is not there: even a broken gate could start nothing real)
+    let mut tool = finding("tool", Risk::Green, Action::Tool { command: "sprawl-test-no-such-tool.exe --nothing".into() });
+    // this account's own folder (another account's is not tickable), at a name that is not there
+    tool.path = PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join("sprawl-flow-test-nowhere");
+    let mut b = Bench::new(vec![tool], vec![]);
+    let k = key(&b.report.findings[0].path);
+    b.c.tick_many(vec![k]);
+    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false };
+    sync(&mut b.c, Some(&a));
+    // no review opened: no receipt
+    match b.press(&Fake::default()) {
+        Err(Refusal::NothingPassed(held)) => assert!(held.iter().any(|h| h.contains("the external command wasn't shown as runnable in this review")), "{held:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_review_shows_its_groups_the_held_and_the_button_as_1_0_16() {
+    let mut b = Bench::new(vec![cache(), mine()], vec![]);
+    b.review_all();
+    let a = b.active();
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now());
+    // the one that can't be undone first, then the bin
+    let heads: Vec<&str> = r.groups.iter().map(|g| g.1.split(" \u{b7} ").next().unwrap()).collect();
+    assert_eq!(heads, ["Deleted for good", "To the Recycle Bin"]);
+    assert!(r.danger && r.own && !r.can_run, "the own-files box is not ticked yet");
+    assert_eq!(r.button, "Delete 1 for good, recycle 1");
+    assert_eq!(r.own_words, "These are my own files and I want them gone (to the Recycle Bin)");
+    b.c.toggle_own_ok();
+    let a = b.active();
+    assert!(review(&b.c, &a, &b.memory, true, None, SystemTime::now()).can_run);
+}
+
+#[test]
+fn a_review_of_one_row_shows_only_that_row() {
+    let mut b = Bench::new(vec![cache(), mine()], vec![]);
+    let keys: Vec<String> = b.report.findings.iter().map(|f| key(&f.path)).collect();
+    b.c.tick_many(keys);
+    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false };
+    sync(&mut b.c, Some(&a));
+    assert_eq!(open_one(&mut b.c, &a, &b.memory, 0), Opened::Review);
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now());
+    assert_eq!(r.picked.len(), 1);
+    assert_eq!(r.picked[0].1.title, "cache");
+}
+
+// ---- a real clean-up, on a fixture profile only ------------------------------------------
+
+/// Where a fixture is made: `SPRAWL_FIXTURE_BASE` (the session's scratch folder), else the
+/// system's temporary folder. Never under Documents (where every file counts as the user's own).
+fn fixture_base() -> PathBuf {
+    std::env::var_os("SPRAWL_FIXTURE_BASE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+}
+
+fn write(p: &Path, len: u64, age_days: u64) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let f = std::fs::File::create(p).unwrap();
+    f.set_len(len).unwrap();
+    // made, written and opened that long ago: a clean-up that keeps what is recent sees it so
+    use std::os::windows::fs::FileTimesExt;
+    let at = SystemTime::now() - Duration::from_secs(age_days * 86_400);
+    f.set_times(std::fs::FileTimes::new().set_modified(at).set_accessed(at).set_created(at)).unwrap();
+}
+
+/// A folder made, changed and opened `age_days` ago (after its files were written).
+fn age_dir(p: &Path, age_days: u64) {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS to open a folder
+    let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(p).unwrap();
+    let at = SystemTime::now() - Duration::from_secs(age_days * 86_400);
+    f.set_times(std::fs::FileTimes::new().set_modified(at).set_accessed(at).set_created(at)).unwrap();
+}
+
+/// The fixture's profile: old temporary files and a crash dump (what goes), a new temporary file
+/// (kept: newer than a week), and a document (never touched).
+fn build_fixture(fx: &Path) -> PathBuf {
+    let home = fx.join(r"Users\Ada");
+    let local = home.join(r"AppData\Local");
+    write(&local.join(r"Temp\old-a.tmp"), 2 << 20, 30);
+    write(&local.join(r"Temp\setup\old-b.log"), 3 << 20, 30);
+    write(&local.join(r"Temp\new.tmp"), 1 << 20, 0);
+    age_dir(&local.join(r"Temp\setup"), 30);
+    write(&local.join(r"CrashDumps\app.exe.4242.dmp"), 12 << 20, 30);
+    write(&home.join(r"Documents\mine.txt"), 4096, 30);
+    std::fs::create_dir_all(home.join(r"AppData\Roaming")).unwrap();
+    std::fs::create_dir_all(fx.join("tmp")).unwrap();
+    home
+}
+
+/// The parent's side: makes a fixture outside Documents, runs test `child` in a process of its own
+/// with every profile folder pointed inside it, hands what is on disk afterwards to `check`
+/// (with what the child printed), and takes the fixture away.
+fn with_fixture(child: &str, check: impl FnOnce(&Path, &str)) {
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+    let fx = fixture_base().join(format!("sprawl-flow-fixture-{}-{stamp}", std::process::id()));
+    if let Some(docs) = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Documents")) {
+        assert!(!fx.starts_with(&docs), "a fixture is never made under Documents");
+    }
+    let home = build_fixture(&fx);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([child, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+        .env("SPRAWL_FLOW_CHILD", &fx)
+        .env("USERPROFILE", &home)
+        .env("APPDATA", home.join(r"AppData\Roaming"))
+        .env("LOCALAPPDATA", home.join(r"AppData\Local"))
+        .env("SystemDrive", &fx)
+        .env("HOMEDRIVE", &fx)
+        .env("HOMEPATH", r"\Users\Ada")
+        .env("TEMP", fx.join("tmp"))
+        .env("TMP", fx.join("tmp"))
+        .output()
+        .unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let ok = out.status.success() && said.contains("1 passed");
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&home, &said)));
+    let _ = std::fs::remove_dir_all(&fx);
+    assert!(ok, "the child failed:\n{said}");
+    if let Err(e) = checked {
+        std::panic::resume_unwind(e);
+    }
+}
+
+#[test]
+fn a_real_clean_up_runs_on_a_fixture_profile_and_only_there() {
+    with_fixture("clean_flow::tests::child_cleans_its_fixture", |home, said| {
+        let local = home.join(r"AppData\Local");
+        assert!(!local.join(r"Temp\old-a.tmp").exists() && !local.join(r"Temp\setup\old-b.log").exists(), "what was reviewed went:\n{said}");
+        assert!(!local.join(r"CrashDumps\app.exe.4242.dmp").exists());
+        assert!(local.join(r"Temp\new.tmp").exists(), "a temporary file newer than a week stays");
+        assert!(home.join(r"Documents\mine.txt").exists(), "nothing else is touched");
+        let logs = std::fs::read_dir(local.join(r"Sprawl\Cleanup logs")).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(logs, 1, "the run's record is written in the fixture's own LOCALAPPDATA");
+    });
+}
+
+#[test]
+fn stop_ends_the_run_after_the_item_in_hand_on_a_fixture() {
+    with_fixture("clean_flow::tests::child_stops_its_clean_up", |home, said| {
+        assert!(said.contains("child stopped"), "{said}");
+        assert!(home.join(r"Documents\mine.txt").exists());
+    });
+}
+
+/// The fixture read as a scan, the Advisor's report on it, and its two findings ticked
+/// (temporary files, crash dumps), for a child.
+fn child_bench() -> (Bench, SystemTime) {
+    let fx = PathBuf::from(std::env::var_os("SPRAWL_FLOW_CHILD").expect("only as the parent's child"));
+    let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+    assert!(home.starts_with(&fx) && PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).starts_with(&fx) && PathBuf::from(std::env::var_os("APPDATA").unwrap()).starts_with(&fx));
+    let began = SystemTime::now();
+    let tree = Arc::new(sprawl_core::scan_auto(&fx, &sprawl_core::Progress::new()).unwrap());
+    let memory = Memory::load_app().unwrap();
+    let (report, _) = sprawl_shell::advisor_report::analyse(&tree, 7, &memory, false, 0, || false);
+    let want = |rule: &str| report.findings.iter().position(|f| matches!(&f.source, Source::Rule(id) if id == rule)).unwrap_or_else(|| panic!("no {rule} in {:?}", report.findings.iter().map(|f| &f.source).collect::<Vec<_>>()));
+    let (temp, dumps) = (want("win.user-temp"), want("win.crash-dumps"));
+    let mut b = Bench { c: Cleanup::default(), tree, report, memory, memory_error: None, procs: None, busy: false };
+    let keys = vec![key(&b.report.findings[temp].path), key(&b.report.findings[dumps].path)];
+    b.c.tick_many(keys);
+    (b, began)
+}
+
+/// The child of the Stop test: Stop pressed as soon as the run starts. Nothing after the item in
+/// hand starts; what never started stays on disk and stays ticked; the result says it stopped.
+#[test]
+#[ignore = "run by stop_ends_the_run_after_the_item_in_hand_on_a_fixture, in a process of its own"]
+fn child_stops_its_clean_up() {
+    let (mut b, began) = child_bench();
+    let a = Active { tree: &b.tree, report: &b.report, began, privacy_on: false };
+    sync(&mut b.c, Some(&a));
+    assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &Live), Opened::Review);
+    let mut changed = false;
+    let h = Hold { memory: &mut b.memory, memory_error: None, recycle_on: false, procs: &mut b.procs, busy: false, memory_changed: &mut changed };
+    start(&mut b.c, Some(&a), h, &Live).expect("every gate passes");
+    stop(&mut b.c);
+    let items: Vec<(PathBuf, String)> = b.c.running().unwrap().items().iter().map(|it| (it.path.clone(), key(&it.path))).collect();
+    let mut ended = false;
+    let mut waiting: Vec<(PathBuf, String)> = Vec::new();
+    for _ in 0..1500 {
+        // what has not started when the run ends never will
+        if let Some(run) = b.c.running() {
+            waiting = run.items().iter().filter(|it| matches!(it.state, sprawl_shell::cleanup_logic::ItemState::Waiting)).map(|it| (it.path.clone(), key(&it.path))).collect();
+        }
+        if poll(&mut b.c, &mut b.memory).ended.is_some() {
+            ended = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ended);
+    let d = b.c.done().unwrap();
+    assert!(d.stopped, "the result says it was stopped");
+    assert!(d.headline(&crate::listing::size).starts_with("Stopped."), "{}", d.headline(&crate::listing::size));
+    for (path, k) in &waiting {
+        assert!(path.exists(), "{} never started and is still there", path.display());
+        assert!(b.c.ticked().contains(k), "what never started stays ticked");
+    }
+    assert_eq!(items.len(), 2);
+    println!("child stopped ({} of 2 never started)", waiting.len());
+}
+
+/// The child: only ever inside the fixture the parent made. It reads the fixture as a scan, makes
+/// the Advisor's report on it, ticks the two findings, opens the review, consents, presses, and
+/// waits for the result.
+#[test]
+#[ignore = "run by a_real_clean_up_runs_on_a_fixture_profile_and_only_there, in a process of its own"]
+fn child_cleans_its_fixture() {
+    let (mut b, began) = child_bench();
+    let a = Active { tree: &b.tree, report: &b.report, began, privacy_on: false };
+    sync(&mut b.c, Some(&a));
+    assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &Live), Opened::Review);
+    // the counts of the "up to" item come in
+    for _ in 0..200 {
+        if !b.c.is_measuring() {
+            break;
+        }
+        poll(&mut b.c, &mut b.memory);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let shown = review(&b.c, &a, &b.memory, false, b.procs.as_ref(), SystemTime::now());
+    assert!(shown.held.is_empty(), "{:?}", shown.held.iter().map(|h| &h.1).collect::<Vec<_>>());
+    assert!(shown.can_run && !shown.own, "green items: no box to tick");
+    let mut changed = false;
+    let h = Hold { memory: &mut b.memory, memory_error: None, recycle_on: false, procs: &mut b.procs, busy: false, memory_changed: &mut changed };
+    let started = start(&mut b.c, Some(&a), h, &Live).expect("every gate passes");
+    // what runs is exactly what the review showed
+    let running: HashSet<String> = b.c.running().unwrap().items().iter().map(|it| key(&it.path)).collect();
+    let reviewed: HashSet<String> = shown.picked.iter().map(|(_, f)| key(&f.path)).collect();
+    assert_eq!(running, reviewed);
+    assert_eq!(started.paths.len(), 2);
+    let mut ended = None;
+    for _ in 0..1500 {
+        let p = poll(&mut b.c, &mut b.memory);
+        if let Some(e) = p.ended {
+            ended = Some(e);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ended = ended.expect("the run ended");
+    let d = b.c.done().expect("a result");
+    assert!(!d.stopped);
+    assert_eq!(d.freed, (2 << 20) + (3 << 20) + (12 << 20), "the result's numbers: kept new {} chosen {} protected {} {:?}", d.kept_new, d.kept_chosen, d.kept_protected, d.problems);
+    assert_eq!(d.items, 2);
+    assert!(d.problems.is_empty(), "{:?}", d.problems);
+    assert_eq!(d.headline(&crate::listing::size), format!("Freed {} from 2 items.", crate::listing::size((2 << 20) + (3 << 20) + (12 << 20))));
+    assert!(matches!(d.log, Some(Ok(_))), "{:?}", d.log);
+    assert_eq!(ended.rescans.len(), 2, "each item's folder read again");
+    assert!(b.c.ticked().is_empty(), "what ran is unticked");
+    println!("child done");
+}
