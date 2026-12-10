@@ -328,6 +328,10 @@ pub struct AdvisorPage {
     /// "Close anyway": what waits for a link being made to finish (1.0.16's bounded
     /// `wait_for_publish`); a test's recorder in a test.
     pub closing_wait: fn(std::time::Duration),
+    /// "Close anyway" accepted: the flow polled, a run that ended while the question was up
+    /// taken in (tallied, recorded, remembered); true when no run is left. A test's stand-in for
+    /// a run still on its item.
+    pub poll_run: fn(&Shared) -> bool,
     /// The whole scan on screen (never a filtered view), when it began, and whether a scan runs.
     pub whole: Option<Arc<Tree>>,
     pub began: Option<SystemTime>,
@@ -424,6 +428,7 @@ impl AdvisorPage {
             ai: Provider::Off,
             press_sheet: None,
             closing_wait: sprawl_advisor::clean::wait_for_publish,
+            poll_run: poll_run_now,
             whole: None,
             began: None,
             scanning: false,
@@ -1267,15 +1272,24 @@ impl AdvisorPage {
             AWAKE.store(false, Ordering::SeqCst);
             // "Stop and close": the run is recorded as usual, then Sprawl closes, unless its
             // record couldn't be saved (the result then offers the text to copy)
-            if std::mem::take(&mut self.close_after) {
-                if sprawl_shell::cleanup_logic::closes_after(cl.cleanup.done().and_then(|d| d.log.as_ref())) {
-                    b.close = true;
-                } else {
-                    cl.flow.said = Some("Sprawl stayed open: this clean-up's record couldn't be saved. Copy summary keeps what was removed.".into());
-                }
+            if self.close_after {
+                drop(cl);
+                b.close = self.closes_after_stop();
             }
         }
         b
+    }
+
+    /// The run stopped for a close has ended (and was recorded): true when the window closes
+    /// now; when its record couldn't be saved it stays open and says so.
+    fn closes_after_stop(&mut self) -> bool {
+        self.close_after = false;
+        let mut cl = self.cl.borrow_mut();
+        if sprawl_shell::cleanup_logic::closes_after(cl.cleanup.done().and_then(|d| d.log.as_ref())) {
+            return true;
+        }
+        cl.flow.said = Some("Sprawl stayed open: this clean-up's record couldn't be saved. Copy summary keeps what was removed.".into());
+        false
     }
 
     /// The window is asked to close while a clean-up runs (1.0.16's `close_requested`): asked
@@ -1291,6 +1305,11 @@ impl AdvisorPage {
             let (title, text, button) = CLOSE_NOW;
             if !ask(title, text, button) {
                 return true;
+            }
+            // the run may have ended while the question was up: it is then recorded and the
+            // window closes as after Stop and close, not after a blind wait
+            if (self.poll_run)(&self.cl) {
+                return !self.closes_after_stop();
             }
             (self.closing_wait)(std::time::Duration::from_secs(2));
             return false;
@@ -1829,6 +1848,14 @@ impl Body for AdvisorPage {
     }
 }
 
+/// The flow polled now: a run that ended taken in (tallied, its record written, the memory
+/// saved). True when no run is left.
+fn poll_run_now(cl: &Shared) -> bool {
+    let mut cl = cl.borrow_mut();
+    cl.poll_flow();
+    cl.cleanup.running().is_none()
+}
+
 /// How far a running clean-up has gone (its bar and pane draw it), and its result.
 fn run_stamp(cl: &CleanersPage) -> u64 {
     let moving = cl.cleanup.running().map_or(0, |r| r.items().iter().map(|it| match it.state {
@@ -1845,6 +1872,13 @@ pub struct CleanersTab(pub Shared);
 impl Body for CleanersTab {
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
         self.0.borrow_mut().paint(p, pane, f);
+    }
+
+    /// The window closes: the memory saves in flight or queued, the Advisor's (a clean-up's
+    /// record of what it did, an uncompress's) and the Cleaners tab's, are one queue, the shared
+    /// page's: waited for, bounded, and a failure said.
+    fn flush_memory(&mut self, limit: std::time::Duration) -> Result<(), String> {
+        crate::tabs::Body::flush_memory(&mut *self.0.borrow_mut(), limit)
     }
 
     fn event(&mut self, cx: &mut Cx<'_, crate::Msg>, event: &Event, pane: Rect, f: &Frame) -> Took {
@@ -1945,4 +1979,4 @@ impl Body for CleanersTab {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -258,10 +258,11 @@ fn closing_while_a_clean_up_runs_is_asked_about_first() {
     }));
     assert!(pg.cl.borrow().flow.stop_pressed && pg.close_after);
     assert_eq!(pg.cl.borrow().flow.said.as_deref(), Some("Stopping the clean-up after this item, then closing..."));
-    // asked again meanwhile: Close anyway closes once a link being made has had its moment,
-    // Cancel waits on
+    // asked again meanwhile, the run still on its item: Close anyway closes once a link being
+    // made has had its moment, Cancel waits on
     WAITED.with(|w| w.set(0));
     pg.closing_wait = waited;
+    pg.poll_run = |_| false;
     assert!(pg.hold_close(&mut |t, _, b| {
         asked.borrow_mut().push(format!("{t} / {b}"));
         false
@@ -276,6 +277,60 @@ fn closing_while_a_clean_up_runs_is_asked_about_first() {
         ["Close Sprawl? / Stop and close", "Close Sprawl? / Stop and close", "Close Sprawl now? / Close anyway", "Close Sprawl now? / Close anyway"]
     );
     assert_eq!(WAITED.with(Cell::get), 2000, "Close anyway: 1.0.16's bounded wait for a link being made, two seconds");
+}
+
+/// For the window's close test: the Advisor and the Cleaners tab over one page whose memory
+/// writer is slow (each save takes 300 ms), with an uncompress that ended (its record forgotten,
+/// saved) and then a clean-up stopped for a close and recorded (saved again, queued behind the
+/// first). What the writer was asked to write is kept.
+pub(crate) fn closing_with_saves_in_flight() -> (AdvisorPage, CleanersTab, crate::cleaners_page::tests::Saved) {
+    let saved: crate::cleaners_page::tests::Saved = Default::default();
+    let writes = saved.clone();
+    let sink: crate::cleaners_page::Sink = Arc::new(move |mine: &Memory, base: &Memory| {
+        std::thread::sleep(Duration::from_millis(300));
+        writes.lock().unwrap().push((mine.clone(), base.clone()));
+        Ok(())
+    });
+    // a window's policy, with nothing wired to read: its memory is the one handed to it below
+    let mut cl = CleanersPage::with_policy(Policy { persist: true, profile: true }).wired(None, Some(sink), None);
+    let c = Compressed { path: r"C:\sprawl-test-nowhere\compressed".into(), alg: "xpress8k".into(), when: 0, saved: 1 << 20, size: 2 << 20, partial: false };
+    let mut m = Memory::fresh();
+    m.compressed.push(c.clone());
+    cl.take_memory(Some(Ok(m)));
+    let shared = Rc::new(RefCell::new(cl));
+    let mut pg = AdvisorPage::new(shared.clone());
+    pg.visible = true;
+    // the uncompress ends: its record goes from the memory, saved (on a worker, slowly)
+    let (tx, rx) = channel();
+    tx.send((true, String::new())).unwrap();
+    pg.uncompress = Some(Uncompressing { record: c, rx, status: String::new() });
+    shared.borrow_mut().flow.file_op = true;
+    assert!(pg.uncompress_poll());
+    // Stop and close: the clean-up stops, is recorded and remembered (a save queued)
+    start_empty_run(&pg);
+    assert!(pg.hold_close(&mut |_, _, _| true));
+    let (_, close) = until_ended(&mut pg);
+    assert!(close || pg.cl.borrow().flow.said.is_some());
+    (pg, CleanersTab(shared), saved)
+}
+
+#[test]
+fn close_anyway_records_a_run_that_ended_while_it_was_asked() {
+    let mut pg = page(vec![cache()]);
+    start_empty_run(&pg);
+    assert!(pg.hold_close(&mut |_, _, _| true), "Stop and close");
+    // the run ends while "Close Sprawl now?" is up (its worker, empty, ends at once)
+    std::thread::sleep(Duration::from_millis(100));
+    WAITED.with(|w| w.set(0));
+    pg.closing_wait = waited;
+    let stays = pg.hold_close(&mut |_, _, _| true);
+    assert_eq!(WAITED.with(Cell::get), 0, "no blind wait: the run had ended");
+    let cl = pg.cl.borrow();
+    assert!(cl.cleanup.running().is_none(), "the run was taken in");
+    let d = cl.cleanup.done().expect("and recorded, as after Stop and close");
+    // the window closes as Stop and close does: only with the record saved
+    assert_eq!(stays, !matches!(d.log, Some(Ok(_))), "{:?} {:?}", d.log, cl.flow.said);
+    assert!(!pg.close_after);
 }
 
 thread_local! {

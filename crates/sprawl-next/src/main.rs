@@ -3787,6 +3787,20 @@ mod tests {
         assert_eq!(saved[1].1.cleaner_ticks, ["app.discord/cache"]);
     }
 
+    #[test]
+    fn window_close_waits_for_the_advisors_memory_saves_through_the_cleaners_tab() {
+        // an uncompress's save in flight and a stopped clean-up's queued behind it, each slow
+        let (adv, tab, saved) = crate::advisor_page::tests::closing_with_saves_in_flight();
+        let mut n = next();
+        n.page.slots[2] = tabs::Slot::built(adv);
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(tab);
+        assert_eq!(n.close_reports(Ok(()), true, Duration::from_secs(5)), None, "both saves landed");
+        let saved = saved.lock().unwrap();
+        let last = &saved.last().expect("the memory was written before the window went").0;
+        assert!(last.compressed.is_empty(), "the uncompress's change is in what was saved last");
+        assert_eq!(saved.len(), 2, "and the clean-up's, queued behind it, was written too");
+    }
+
     /// A body for the window's tests: a review sheet open, or a clean-up running, as asked.
     struct Busy {
         sheet: bool,
