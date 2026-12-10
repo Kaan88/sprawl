@@ -43,6 +43,7 @@ use crate::tabs::{Body, Done, Frame, Picture, RowTargets, Took, ViewCmd};
 use crate::tree_view::{Focus, TreeView};
 
 /// The most paths a command is given (as Search's).
+#[allow(dead_code)]
 const MOST_PATHS: usize = 100_000;
 
 /// What the workers say when a scan is ready: the window's message (set once by the window).
@@ -61,21 +62,47 @@ fn wake() {
 
 type Arrivals = Arc<Mutex<Vec<(Arc<Tree>, Arc<Scan>)>>>;
 
+/// A job for a worker.
+type Job = Box<dyn FnOnce() + Send>;
+
+/// How the cache's jobs run: each on a thread of its own, or (a test's) queued until the test
+/// runs them, so the order things arrive in is the test's.
+enum Runner {
+    Threads,
+    #[cfg(test)]
+    Queue(Vec<Job>),
+}
+
+/// A scan being made for a tree: the order File View's list is made in, and the flag that
+/// tells its worker to stop between stages.
+struct Pending {
+    tree: Arc<Tree>,
+    sort: (usize, bool),
+    stop: Arc<AtomicBool>,
+}
+
 /// The scans made for the tree on screen, shared by the two views. Each is made on a worker and
 /// tagged with the tree it was made from (`Arc::ptr_eq`): what arrives for a tree that is no
-/// longer wanted is dropped.
+/// longer wanted is dropped, and a worker for such a tree stops at its next stage.
+///
+/// File View's list comes in its own order: the cache keeps that order ([`files_sort`]) as the
+/// view's settings and sorts change, so the first view shown, whichever it is, has the list made
+/// in it; a scan made in another order (the sort changed while it was being made) is ordered
+/// again on a worker, never on the window's thread.
+///
+/// [`files_sort`]: ScanCache::files_sort
 pub struct ScanCache {
     made: Vec<(Arc<Tree>, Arc<Scan>)>,
-    /// The trees being worked on, each with the flag that stops its worker's second step.
-    pending: Vec<(Arc<Tree>, Arc<AtomicBool>)>,
+    pending: Vec<Pending>,
     arrivals: Arrivals,
     /// The order File View keeps its list in, which the worker makes the list in.
     pub files_sort: (usize, bool),
+    runner: Runner,
 }
 
 impl Default for ScanCache {
     fn default() -> ScanCache {
-        ScanCache { made: Vec::new(), pending: Vec::new(), arrivals: Arrivals::default(), files_sort: sprawl_shell::tables_logic::DEFAULT_SORTS.files }
+        ScanCache { made: Vec::new(), pending: Vec::new(), arrivals: Arrivals::default(), files_sort: sprawl_shell::tables_logic::DEFAULT_SORTS.files, runner: Runner::Threads }
     }
 }
 
@@ -84,12 +111,36 @@ impl ScanCache {
         Rc::new(RefCell::new(ScanCache::default()))
     }
 
-    /// Takes what the workers have finished: kept when its tree is still wanted.
+    /// A cache whose jobs wait for [`run_queued`](Self::run_queued) (a test's).
+    #[cfg(test)]
+    pub fn queued() -> Rc<RefCell<ScanCache>> {
+        Rc::new(RefCell::new(ScanCache { runner: Runner::Queue(Vec::new()), ..ScanCache::default() }))
+    }
+
+    /// Runs the jobs queued so far, in the order they were started; how many ran.
+    #[cfg(test)]
+    pub fn run_queued(&mut self) -> usize {
+        match &mut self.runner {
+            Runner::Queue(q) => {
+                let jobs = std::mem::take(q);
+                let n = jobs.len();
+                for job in jobs {
+                    job();
+                }
+                n
+            }
+            Runner::Threads => 0,
+        }
+    }
+
+    /// Takes what the workers have finished: kept when its tree is still wanted in that order.
+    /// A tree's scan in a new order takes the place of the one before.
     fn take_arrivals(&mut self) {
         let arrived = std::mem::take(&mut *self.arrivals.lock().unwrap_or_else(|e| e.into_inner()));
         for (tree, scan) in arrived {
-            let Some(at) = self.pending.iter().position(|(t, _)| Arc::ptr_eq(t, &tree)) else { continue };
+            let Some(at) = self.pending.iter().position(|p| Arc::ptr_eq(&p.tree, &tree) && p.sort == scan.files_sort) else { continue };
             self.pending.remove(at);
+            self.made.retain(|(t, _)| !Arc::ptr_eq(t, &tree));
             if self.made.len() == 2 {
                 self.made.remove(0);
             }
@@ -97,62 +148,117 @@ impl ScanCache {
         }
     }
 
-    /// The scan of `tree` when it is made; else a worker is started for it (once) and the
-    /// answer is `None`: the view draws that it is preparing.
-    fn get(&mut self, tree: &Arc<Tree>) -> Option<Arc<Scan>> {
+    /// The scan of `tree` when it is made, with File View's list in the order `files` when one
+    /// is asked for (File View asks; Tree View takes any). Else a worker is started for it (once)
+    /// and the answer is `None`: the view draws that it is preparing.
+    fn get(&mut self, tree: &Arc<Tree>, files: Option<(usize, bool)>) -> Option<Arc<Scan>> {
         self.take_arrivals();
-        if let Some((_, s)) = self.made.iter().find(|(t, _)| Arc::ptr_eq(t, tree)) {
-            return Some(s.clone());
+        let made = self.made.iter().find(|(t, _)| Arc::ptr_eq(t, tree)).map(|(_, s)| s.clone());
+        let busy = |sort: Option<(usize, bool)>| self.pending.iter().any(|p| Arc::ptr_eq(&p.tree, tree) && sort.is_none_or(|s| s == p.sort));
+        match made {
+            Some(scan) if files.is_none_or(|f| f == scan.files_sort) => Some(scan),
+            // made in another order: ordered again on a worker
+            Some(scan) => {
+                let want = files.unwrap_or(self.files_sort);
+                if !busy(Some(want)) {
+                    self.reorder(tree, &scan, want);
+                }
+                None
+            }
+            None => {
+                // a scan already being made is waited for, and ordered again if need be
+                if !busy(None) {
+                    self.start(tree, files.unwrap_or(self.files_sort));
+                }
+                None
+            }
         }
-        if !self.pending.iter().any(|(t, _)| Arc::ptr_eq(t, tree)) {
-            self.start(tree);
-        }
-        self.made.iter().find(|(t, _)| Arc::ptr_eq(t, tree)).map(|(_, s)| s.clone())
     }
 
-    fn start(&mut self, tree: &Arc<Tree>) {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (t, arrivals, sort, flag) = (tree.clone(), self.arrivals.clone(), self.files_sort, stop.clone());
-        let job = move || {
-            let scan = Arc::new(Scan::from_arc(t.clone(), sort));
-            if flag.load(Ordering::Relaxed) {
-                return;
+    /// Starts `job` for `tree` in the order `sort`; false when no worker could be had.
+    fn launch(&mut self, tree: &Arc<Tree>, sort: (usize, bool), stop: Arc<AtomicBool>, job: Job) -> bool {
+        let started = match &mut self.runner {
+            Runner::Threads => std::thread::Builder::new().name("sprawl-prepare".into()).spawn(job).is_ok(),
+            #[cfg(test)]
+            Runner::Queue(q) => {
+                q.push(job);
+                true
             }
+        };
+        if started {
+            self.pending.push(Pending { tree: tree.clone(), sort, stop });
+        }
+        started
+    }
+
+    fn start(&mut self, tree: &Arc<Tree>, sort: (usize, bool)) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (t, arrivals, flag) = (tree.clone(), self.arrivals.clone(), stop.clone());
+        let job = Box::new(move || {
+            let go_on = || !flag.load(Ordering::Relaxed);
+            let Some(scan) = Scan::from_arc_while(t.clone(), sort, go_on) else { return };
+            let scan = Arc::new(scan);
             arrivals.lock().unwrap_or_else(|e| e.into_inner()).push((t, scan.clone()));
             wake();
             // the name and folder places File View sorts by come after the scan is on screen
-            if !flag.load(Ordering::Relaxed) {
+            if go_on() {
                 scan.make_ranks();
             }
-        };
-        if std::thread::Builder::new().name("sprawl-prepare".into()).spawn(job).is_ok() {
-            self.pending.push((tree.clone(), stop));
-        } else {
+        });
+        if !self.launch(tree, sort, stop, job) {
             // no thread to be had: made here, as it was before the worker
-            let scan = Arc::new(Scan::from_arc(tree.clone(), self.files_sort));
-            self.made.push((tree.clone(), scan));
+            if let Some(scan) = Scan::from_arc_while(tree.clone(), sort, || true) {
+                self.made.push((tree.clone(), Arc::new(scan)));
+            }
         }
     }
 
-    /// The scan of `tree`, waiting for the worker (a picture's run, which has no window to wake).
-    fn wait(&mut self, tree: &Arc<Tree>) -> Arc<Scan> {
+    /// `scan` of `tree` with File View's list in the order `sort`, made on a worker.
+    fn reorder(&mut self, tree: &Arc<Tree>, scan: &Arc<Scan>, sort: (usize, bool)) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (t, from, arrivals, flag) = (tree.clone(), scan.clone(), self.arrivals.clone(), stop.clone());
+        let job = Box::new(move || {
+            let go_on = || !flag.load(Ordering::Relaxed);
+            let Some(scan) = from.reordered(sort, go_on) else { return };
+            let scan = Arc::new(scan);
+            arrivals.lock().unwrap_or_else(|e| e.into_inner()).push((t, scan.clone()));
+            wake();
+            if go_on() {
+                scan.make_ranks();
+            }
+        });
+        if !self.launch(tree, sort, stop, job) {
+            if let Some(again) = scan.reordered(sort, || true) {
+                self.made.retain(|(t, _)| !Arc::ptr_eq(t, tree));
+                self.made.push((tree.clone(), Arc::new(again)));
+            }
+        }
+    }
+
+    /// The scan of `tree` (in File View's order `files` when asked), waiting for the worker (a
+    /// picture's run, which has no window to wake).
+    fn wait(&mut self, tree: &Arc<Tree>, files: Option<(usize, bool)>) -> Arc<Scan> {
         loop {
-            if let Some(s) = self.get(tree) {
+            if let Some(s) = self.get(tree, files) {
                 return s;
+            }
+            #[cfg(test)]
+            if self.run_queued() > 0 {
+                continue;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
     /// The scans are no longer wanted (a new scan replaced the old: the trees they hold go) but
-    /// for `keep`'s; a worker still busy for another is told to stop what it can.
+    /// for `keep`'s; a worker still busy for another is told to stop at its next stage.
     fn forget(&mut self, keep: Option<&Arc<Tree>>) {
         let wanted = |t: &Arc<Tree>| keep.is_some_and(|k| Arc::ptr_eq(t, k));
         self.made.retain(|(t, _)| wanted(t));
-        self.pending.retain(|(t, stop)| {
-            let keep = wanted(t);
+        self.pending.retain(|p| {
+            let keep = wanted(&p.tree);
             if !keep {
-                stop.store(true, Ordering::Relaxed);
+                p.stop.store(true, Ordering::Relaxed);
             }
             keep
         });
@@ -181,6 +287,7 @@ pub trait Listing {
     /// The row a single-item command acts on.
     fn primary(&self) -> Option<usize>;
     /// Every row picked.
+    #[allow(dead_code)]
     fn picked(&self) -> Vec<usize>;
     /// The top-most picked rows with their size.
     fn top(&self) -> Rc<Top>;
@@ -381,10 +488,10 @@ pub fn tree(settings: &Settings, cache: Rc<RefCell<ScanCache>>) -> ViewBody<Tree
 }
 
 pub fn files(settings: &Settings, cache: Rc<RefCell<ScanCache>>) -> ViewBody<FileView> {
-    let view = FileView::new(settings);
+    let mut body = ViewBody::new(FileView::new(settings), cache);
     // the worker makes the list in the order the user left it in
-    cache.borrow_mut().files_sort = view.sort_in_use();
-    ViewBody::new(view, cache)
+    body.sync_sort();
+    body
 }
 
 fn skin(f: &Frame) -> Skin {
@@ -421,14 +528,17 @@ impl<V: Listing> ViewBody<V> {
             self.rev += 1;
             return;
         };
-        let scan = {
-            let mut cache = self.cache.borrow_mut();
-            if let Some(sort) = self.view.files_sort() {
-                cache.files_sort = sort;
-            }
-            cache.get(tree)
-        };
+        self.sync_sort();
+        let scan = self.cache.borrow_mut().get(tree, self.view.files_sort());
         self.take(tree, scan);
+    }
+
+    /// The cache makes File View's list in the order File View keeps now (its settings read, a
+    /// title clicked, Options > Sort by): whichever view is shown first.
+    fn sync_sort(&mut self) {
+        if let Some(sort) = self.view.files_sort() {
+            self.cache.borrow_mut().files_sort = sort;
+        }
     }
 
     /// The scan of `tree` is here (or not yet).
@@ -454,7 +564,7 @@ impl<V: Listing> ViewBody<V> {
     fn ensure_now(&mut self, tree: Option<&Arc<Tree>>) {
         self.ensure(tree);
         if let (Some(tree), None) = (tree, self.view.scan()) {
-            let scan = self.cache.borrow_mut().wait(tree);
+            let scan = self.cache.borrow_mut().wait(tree, self.view.files_sort());
             self.take(tree, Some(scan));
         }
     }
@@ -609,6 +719,7 @@ impl<V: Listing> ViewBody<V> {
     fn finish(&mut self, out: Handled) -> Handled {
         if out.redraw {
             self.rev += 1;
+            self.sync_sort();
         }
         out
     }
@@ -690,6 +801,13 @@ impl<V: Listing> Body for ViewBody<V> {
         self.view.leave();
     }
 
+    fn let_go(&mut self) {
+        self.view.cancel();
+        self.bar.cancel();
+        self.types_bar.cancel();
+        self.rev += 1;
+    }
+
     fn primary_path(&self) -> Option<PathBuf> {
         self.menu_target().0
     }
@@ -710,13 +828,21 @@ impl<V: Listing> Body for ViewBody<V> {
         }
     }
 
-    fn carry(&mut self, node: usize, pane: Rect, f: &Frame) -> bool {
+    fn primary_node(&self) -> Option<usize> {
+        let scan = self.view.scan()?;
+        self.view.primary().filter(|&n| n < scan.tree.nodes.len())
+    }
+
+    fn carry(&mut self, node: usize, pane: Rect, f: &Frame) -> Done {
         self.ensure(f.tree);
-        let done = self.view.carry(pane, node);
-        if done {
-            self.rev += 1;
+        if self.view.scan().is_none() {
+            return Done { preparing: f.tree.is_some(), refused: f.tree.is_none(), ..Done::default() };
         }
-        done
+        if !self.view.carry(pane, node) {
+            return Done { refused: true, ..Done::default() };
+        }
+        self.rev += 1;
+        Done { redraw: true, ..Done::default() }
     }
 
     fn picture(&mut self, s: &Picture, pane: Rect, f: &Frame) -> Result<Option<Took>, String> {
@@ -768,13 +894,19 @@ impl<V: Listing> Body for ViewBody<V> {
 
     fn apply_settings(&mut self, settings: &Settings) {
         self.view.apply_settings(settings);
+        self.sync_sort();
         self.rev += 1;
     }
 
     fn command(&mut self, cmd: ViewCmd, pane: Rect, f: &Frame) -> Done {
         self.ensure(f.tree);
-        if self.view.scan().is_none() && cmd != ViewCmd::Layout {
-            return Done::default();
+        // a sort and the layout are the table's own and need no rows: they are kept, and the
+        // scan follows them when it lands; the rest wait for the rows
+        let needs_rows = !matches!(cmd, ViewCmd::Layout | ViewCmd::Sort(_) | ViewCmd::Reverse);
+        if needs_rows && self.view.scan().is_none() {
+            // being prepared: said so, not dropped (with no scan on screen there is nothing to
+            // act on, as the WinUI front end's commands do nothing without a tree)
+            return Done { preparing: f.tree.is_some(), ..Done::default() };
         }
         let redraw = |save: Option<(&'static str, String)>| Done { redraw: true, save, ..Done::default() };
         let done = match cmd {
@@ -802,12 +934,15 @@ impl<V: Listing> Body for ViewBody<V> {
                 Done { redraw: true, copy: Some((text, "Copied the visible rows to the clipboard".into())), ..Done::default() }
             }
             other => match self.view.tree_command(other, pane) {
-                Some(_) => redraw(None),
+                Some(true) => redraw(None),
+                // nothing to do from here (the root has no parent, no child to go back to)
+                Some(false) => Done::default(),
                 None => Done { refused: true, ..Done::default() },
             },
         };
         if done.redraw {
             self.rev += 1;
+            self.sync_sort();
         }
         done
     }
@@ -836,7 +971,7 @@ mod tests {
 
     #[test]
     fn the_two_views_share_one_scan_made_when_they_are_first_asked_and_again_only_for_a_new_tree() {
-        let cache = ScanCache::shared();
+        let cache = ScanCache::queued();
         let (mut t, mut f) = (super::tree(&Settings::default(), cache.clone()), super::files(&Settings::default(), cache));
         let a = fixture();
         assert!(t.view.scan().is_none() && f.view.scan().is_none(), "nothing is made before a view is used");
@@ -862,7 +997,7 @@ mod tests {
 
     #[test]
     fn the_folding_and_parent_commands_do_what_the_winui_front_end_does() {
-        let mut t = super::tree(&Settings::default(), ScanCache::shared());
+        let mut t = super::tree(&Settings::default(), ScanCache::queued());
         let a = fixture();
         with_frame(Some(&a), |fr| {
             wait_for_scan(&mut t, fr);
@@ -887,8 +1022,8 @@ mod tests {
 
     #[test]
     fn copy_info_lists_the_rows_on_screen_and_a_missing_column_is_refused() {
-        let mut t = super::tree(&Settings::default(), ScanCache::shared());
-        let mut f = super::files(&Settings::default(), ScanCache::shared());
+        let mut t = super::tree(&Settings::default(), ScanCache::queued());
+        let mut f = super::files(&Settings::default(), ScanCache::queued());
         let a = fixture();
         with_frame(Some(&a), |fr| {
             wait_for_scan(&mut t, fr);
@@ -953,7 +1088,7 @@ mod tests {
     #[test]
     fn shift_right_click_opens_explorers_menu_for_the_row_clicked_and_with_several_picked_the_row_menu() {
         let a = fixture();
-        let mut f = super::files(&Settings::default(), ScanCache::shared());
+        let mut f = super::files(&Settings::default(), ScanCache::queued());
         with_frame(Some(&a), |fr| wait_for_scan(&mut f, fr));
         laid_out(&mut f);
         // files biggest first: big.bin 4, v.mp4 6, w.mp4 7, a.txt 2, c.txt 8
@@ -961,23 +1096,27 @@ mod tests {
         let (x, y) = row_at(2);
         let h = send(&mut f, press(x, y, Button::Right, 1), shift(), &a);
         assert_eq!(h.took, Took::WindowsMenu { path: a.path_of(7), on_scan: true, picked: 1 }, "the row clicked, not the first of the picks");
-        // two rows picked, then Shift+right-click on one of them: the row menu, the row clicked as primary, the real count
-        f.view.click(0, false, false);
-        f.view.click(3, true, false);
-        let (x, y) = row_at(3);
+        // three rows picked (a.txt node 2, v.mp4 node 6, big.bin node 4, the keyboard on big.bin),
+        // then Shift+right-click on v.mp4: the row menu, the row clicked as primary (neither
+        // node 2, the first of the picks in node order, nor the keyboard's row), the real count
+        f.view.click(3, false, false);
+        f.view.click(1, true, false);
+        f.view.click(0, true, false);
+        assert_eq!(f.view.primary(), Some(4));
+        let (x, y) = row_at(1);
         let h = send(&mut f, press(x, y, Button::Right, 1), shift(), &a);
         let Took::RowMenu { paths, picked, .. } = h.took else { panic!("{:?}", h.took) };
-        assert_eq!((paths, picked), (vec![a.path_of(2)], 2), "node 2 is not the first of the picks in node order");
-        // the plain right-click opens the row menu on the row too
-        let (x, y) = row_at(1);
+        assert_eq!((paths, picked), (vec![a.path_of(6)], 3), "v.mp4, the row clicked");
+        // the plain right-click opens the row menu on the row too: one not picked, alone
+        let (x, y) = row_at(2);
         let h = send(&mut f, press(x, y, Button::Right, 1), Mods::default(), &a);
-        assert!(matches!(h.took, Took::RowMenu { picked: 1, ref paths, .. } if *paths == [a.path_of(6)]));
+        assert!(matches!(h.took, Took::RowMenu { picked: 1, ref paths, .. } if *paths == [a.path_of(7)]), "{:?}", h.took);
     }
 
     #[test]
     fn the_primary_row_the_picks_and_the_top_most_picks_are_three_sets() {
         let a = fixture();
-        let mut t = super::tree(&Settings::default(), ScanCache::shared());
+        let mut t = super::tree(&Settings::default(), ScanCache::queued());
         with_frame(Some(&a), |fr| {
             wait_for_scan(&mut t, fr);
             t.command(ViewCmd::ExpandAll, PANE, fr);
@@ -1003,7 +1142,7 @@ mod tests {
     fn a_press_on_the_scroll_bar_scrolls_and_picks_no_row() {
         let items: Vec<(String, usize, u64, bool)> = (0..200).map(|i| (format!("f{i}.dat"), 0usize, 10 + i as u64, false)).collect();
         let t = Arc::new(tree_of_names(&items));
-        let mut f = super::files(&Settings::default(), ScanCache::shared());
+        let mut f = super::files(&Settings::default(), ScanCache::queued());
         with_frame(Some(&t), |fr| wait_for_scan(&mut f, fr));
         laid_out(&mut f);
         let g = listing::geo(listing::panes(PANE).0);
@@ -1029,6 +1168,27 @@ mod tests {
         assert!(f.view.picks.selected().is_some());
     }
 
+    #[test]
+    fn a_lost_press_lets_go_of_a_scroll_bar_being_dragged() {
+        let items: Vec<(String, usize, u64, bool)> = (0..200).map(|i| (format!("f{i}.dat"), 0usize, 10 + i as u64, false)).collect();
+        let t = Arc::new(tree_of_names(&items));
+        let mut f = super::files(&Settings::default(), ScanCache::queued());
+        with_frame(Some(&t), |fr| wait_for_scan(&mut f, fr));
+        laid_out(&mut f);
+        let g = listing::geo(listing::panes(PANE).0);
+        let (_, thumb) = f.view.grid().rows(g.rows, 200).thumb(g.rows).unwrap();
+        let (x, y) = (thumb.cx(), thumb.cy());
+        send(&mut f, press(x, y, Button::Left, 1), Mods::default(), &t);
+        assert!(f.bar.active().0, "the thumb is held");
+        // the press is lost (the window's let_go on PressLost, Focus(false) or Scale): no
+        // release comes, and the next move drags nothing
+        Body::let_go(&mut f);
+        assert!(!f.bar.active().0);
+        let at = f.view.grid().scroll;
+        send(&mut f, Event::PointerMove { x, y: y + 60.0 }, Mods::default(), &t);
+        assert_eq!(f.view.grid().scroll, at, "nothing dragged after the press was lost");
+    }
+
     /// Like `tree_of` with names of its own.
     fn tree_of_names(items: &[(String, usize, u64, bool)]) -> Tree {
         let refs: Vec<(&str, usize, u64, bool)> = items.iter().map(|(n, p, s, d)| (n.as_str(), *p, *s, *d)).collect();
@@ -1037,7 +1197,7 @@ mod tests {
 
     #[test]
     fn a_scan_made_for_a_tree_that_is_no_longer_on_screen_is_dropped() {
-        let cache = ScanCache::shared();
+        let cache = ScanCache::queued();
         let mut t = super::tree(&Settings::default(), cache.clone());
         let (a, b) = (fixture(), fixture());
         with_frame(Some(&a), |fr| t.command(ViewCmd::Layout, PANE, fr));
@@ -1047,8 +1207,8 @@ mod tests {
         t.tree_changed(Some(&b));
         with_frame(Some(&b), |fr| wait_for_scan(&mut t, fr));
         assert!(Arc::ptr_eq(&t.view.scan().unwrap().tree, &b));
-        std::thread::sleep(std::time::Duration::from_millis(100));
         let mut c = cache.borrow_mut();
+        c.run_queued();
         c.take_arrivals();
         assert!(c.made.iter().all(|(tree, _)| !Arc::ptr_eq(tree, &a)), "the old tree's scan was not kept");
     }
@@ -1056,7 +1216,7 @@ mod tests {
     #[test]
     fn closing_the_root_and_then_resetting_opens_it_as_the_winui_reset_does() {
         let a = fixture();
-        let mut t = super::tree(&Settings::default(), ScanCache::shared());
+        let mut t = super::tree(&Settings::default(), ScanCache::queued());
         with_frame(Some(&a), |fr| {
             wait_for_scan(&mut t, fr);
             t.view.toggle(ROOT);
@@ -1069,7 +1229,7 @@ mod tests {
     #[test]
     fn a_new_scan_clears_what_was_lit_in_the_old_one() {
         let a = fixture();
-        let mut f = super::files(&Settings::default(), ScanCache::shared());
+        let mut f = super::files(&Settings::default(), ScanCache::queued());
         with_frame(Some(&a), |fr| wait_for_scan(&mut f, fr));
         laid_out(&mut f);
         let (x, y) = row_at(1);
@@ -1084,20 +1244,26 @@ mod tests {
     #[test]
     fn the_stamp_follows_what_changes_the_drawing() {
         let a = fixture();
-        let mut t = super::tree(&Settings::default(), ScanCache::shared());
+        let mut t = super::tree(&Settings::default(), ScanCache::queued());
         with_frame(Some(&a), |fr| wait_for_scan(&mut t, fr));
         laid_out(&mut t);
         let s0 = t.stamp();
-        // a folder opens and another closes with the same number of rows: the old stamp (a row count) saw no change
-        let (x, y) = row_at(1);
-        send(&mut t, press(x, y, Button::Left, 2), Mods::default(), &a);
+        // a folder opens and another closes, the rows as many and the keyboard's row the same
+        // (the root) in both: only what is open differs, which a stamp of the row count and the
+        // selection did not see
+        let key = |name: KeyName| Event::Key(KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat: false });
+        for k in [KeyName::Down, KeyName::Right, KeyName::Up] {
+            send(&mut t, key(k), Mods::default(), &a);
+        }
         let s1 = t.stamp();
-        assert_ne!(s0, s1);
-        let (x, y) = row_at(1);
-        send(&mut t, press(x, y, Button::Left, 2), Mods::default(), &a);
-        let (x, y) = row_at(2);
-        send(&mut t, press(x, y, Button::Left, 2), Mods::default(), &a);
+        let docs_open = (t.view.rows().count(), t.view.selected(), t.view.is_open(1), t.view.is_open(5));
+        for k in [KeyName::Down, KeyName::Left, KeyName::Down, KeyName::Right, KeyName::Up, KeyName::Up] {
+            send(&mut t, key(k), Mods::default(), &a);
+        }
         let s2 = t.stamp();
+        let media_open = (t.view.rows().count(), t.view.selected(), t.view.is_open(1), t.view.is_open(5));
+        assert_eq!((docs_open, media_open), ((6, Some(ROOT), true, false), (6, Some(ROOT), false, true)), "the same rows and keyboard row, another folder open");
+        assert_ne!(s0, s1);
         assert_ne!(s1, s2);
         // the units are read from outside the body
         listing::set_units("uB");
@@ -1110,8 +1276,8 @@ mod tests {
     #[test]
     fn selection_details_follow_the_winui_front_end() {
         let a = fixture();
-        let mut t = super::tree(&Settings::default(), ScanCache::shared());
-        let mut f = super::files(&Settings::default(), ScanCache::shared());
+        let mut t = super::tree(&Settings::default(), ScanCache::queued());
+        let mut f = super::files(&Settings::default(), ScanCache::queued());
         with_frame(Some(&a), |fr| {
             wait_for_scan(&mut t, fr);
             wait_for_scan(&mut f, fr);
@@ -1133,7 +1299,7 @@ mod tests {
         assert!(f.view.picks.marked().is_empty());
         assert_eq!(f.view.picks.selected(), Some(7));
         // the menu key with no keyboard row opens the menu on the first row
-        let mut empty = super::files(&Settings::default(), ScanCache::shared());
+        let mut empty = super::files(&Settings::default(), ScanCache::queued());
         with_frame(Some(&a), |fr| wait_for_scan(&mut empty, fr));
         laid_out(&mut empty);
         let h = send(&mut empty, Event::MenuKey { mods: Mods::default(), repeat: false }, Mods::default(), &a);
@@ -1159,17 +1325,139 @@ mod tests {
     #[test]
     fn carrying_a_row_into_tree_view_makes_it_the_row_a_parent_command_starts_from() {
         let a = fixture();
-        let mut t = super::tree(&Settings::default(), ScanCache::shared());
+        let mut t = super::tree(&Settings::default(), ScanCache::queued());
         with_frame(Some(&a), |fr| {
             wait_for_scan(&mut t, fr);
             // big.bin (4) was the row in File View: Tree View opens its folders and goes to it
-            assert!(t.carry(4, PANE, fr));
+            assert!(t.carry(4, PANE, fr).redraw);
             assert_eq!(t.view.selected(), Some(4));
             assert_eq!(t.view.rows().count(), 7, "root, docs, sub and big.bin are open down to it");
             t.command(ViewCmd::SelectParent, PANE, fr);
             assert_eq!(t.view.selected(), Some(3));
-            assert!(!t.carry(99, PANE, fr));
+            assert!(t.carry(99, PANE, fr).refused);
         });
+    }
+
+    #[test]
+    fn a_worker_for_a_tree_no_longer_wanted_stops_between_its_stages() {
+        let a = fixture();
+        // every stage asks first; the whole run makes what prepare_arc makes
+        let mut asked = 0;
+        let whole = Scan::from_arc_while(a.clone(), (1, true), || {
+            asked += 1;
+            true
+        })
+        .unwrap();
+        let reference = Scan::from_arc(a.clone(), (1, true));
+        assert_eq!((whole.files.as_ref(), &whole.alloc, whole.exts.len(), &whole.colours), (reference.files.as_ref(), &reference.alloc, reference.exts.len(), &reference.colours));
+        assert!(asked >= 5, "asked before each stage: {asked}");
+        // told to stop after the first stages: nothing more is made
+        for stop_at in 1..=asked {
+            let mut n = 0;
+            let made = Scan::from_arc_while(a.clone(), (1, true), || {
+                n += 1;
+                n < stop_at
+            });
+            assert!(made.is_none() && n == stop_at, "stopped at stage {stop_at}, asked {n} times");
+        }
+        // in the cache: a tree replaced before its worker ran makes nothing
+        let cache = ScanCache::queued();
+        let mut t = super::tree(&Settings::default(), cache.clone());
+        with_frame(Some(&a), |fr| t.command(ViewCmd::Layout, PANE, fr));
+        t.tree_changed(None);
+        assert_eq!(cache.borrow_mut().run_queued(), 1);
+        assert!(cache.borrow().arrivals.lock().unwrap().is_empty(), "the old tree's worker stopped before it made its scan");
+    }
+
+    /// Settings with File View's columns sorted by name, A to Z.
+    fn files_by_name() -> Settings {
+        let mut v = crate::file_view::FileView::new(&Settings::default());
+        v.sort_by_column(0);
+        assert_eq!(v.sort_in_use(), (0, false));
+        let mut s = Settings::default();
+        s.set(crate::file_view::COLUMNS_KEY, v.grid.table.to_setting());
+        s
+    }
+
+    #[test]
+    fn file_views_saved_sort_is_the_caches_when_tree_view_is_prepared_first_and_nothing_is_sorted_on_the_window_thread() {
+        let a = fixture();
+        let cache = ScanCache::queued();
+        // the window makes its views before the settings are read, then gives them the settings
+        let (mut t, mut f) = (super::tree(&Settings::default(), cache.clone()), super::files(&Settings::default(), cache.clone()));
+        let saved = files_by_name();
+        Body::apply_settings(&mut t, &saved);
+        Body::apply_settings(&mut f, &saved);
+        assert_eq!(cache.borrow().files_sort, (0, false), "the cache follows the settings read");
+        // Tree View is shown first: its scan is made with File View's list in the saved order
+        with_frame(Some(&a), |fr| {
+            wait_for_scan(&mut t, fr);
+            wait_for_scan(&mut f, fr);
+        });
+        let scan = f.view.scan().unwrap().clone();
+        assert!(Arc::ptr_eq(&scan, t.view.scan().unwrap()), "one scan for both");
+        assert_eq!(scan.files_sort, (0, false));
+        assert_eq!(f.view.files().as_ptr(), scan.files.as_ptr(), "the list is the worker's own: not copied and sorted here");
+        let names: Vec<&str> = f.view.files().iter().map(|&n| a.nodes[n].name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "big.bin", "c.txt", "v.mp4", "w.mp4"]);
+        // a click on Size in File View: the cache makes the next scan in that order
+        f.view.sort_by_column(1);
+        f.finish(Handled { took: Took::Used, redraw: true, cursor: None });
+        assert_eq!(cache.borrow().files_sort, (1, true));
+    }
+
+    #[test]
+    fn a_scan_made_in_another_order_is_ordered_again_on_a_worker() {
+        let a = fixture();
+        let cache = ScanCache::queued();
+        let (mut t, mut f) = (super::tree(&Settings::default(), cache.clone()), super::files(&Settings::default(), cache.clone()));
+        // Tree View's scan is made with the list biggest first...
+        with_frame(Some(&a), |fr| wait_for_scan(&mut t, fr));
+        assert_eq!(t.view.scan().unwrap().files_sort, (1, true));
+        // ...and File View's sort is changed (its settings read again) before it is shown
+        Body::apply_settings(&mut f, &files_by_name());
+        with_frame(Some(&a), |fr| f.command(ViewCmd::Layout, PANE, fr));
+        assert!(f.view.scan().is_none() && f.view.grid().note == listing::PREPARING, "not sorted here: a worker orders it");
+        assert_eq!(cache.borrow_mut().run_queued(), 1, "one job: the order, not the scan again");
+        with_frame(Some(&a), |fr| f.command(ViewCmd::Layout, PANE, fr));
+        let scan = f.view.scan().unwrap().clone();
+        assert_eq!(scan.files_sort, (0, false));
+        assert!(Arc::ptr_eq(&scan.tree, &a) && f.view.files().as_ptr() == scan.files.as_ptr());
+        // a File View showing a list whose order its settings change lets it go for the worker's
+        let mut by_size = Settings::default();
+        let mut v = crate::file_view::FileView::new(&Settings::default());
+        v.sort_by_column(2);
+        by_size.set(crate::file_view::COLUMNS_KEY, v.grid.table.to_setting());
+        Body::apply_settings(&mut f, &by_size);
+        assert!(f.view.scan().is_none(), "let go, not sorted on the window's thread");
+        with_frame(Some(&a), |fr| wait_for_scan(&mut f, fr));
+        assert_eq!(f.view.scan().unwrap().files_sort, (2, true));
+    }
+
+    #[test]
+    fn a_command_before_the_rows_are_prepared_is_said_and_a_sort_is_kept_for_them() {
+        let a = fixture();
+        let cache = ScanCache::queued();
+        let (mut t, mut f) = (super::tree(&Settings::default(), cache.clone()), super::files(&Settings::default(), cache.clone()));
+        with_frame(Some(&a), |fr| {
+            for cmd in [ViewCmd::ExpandAll, ViewCmd::Reset, ViewCmd::SelectParent, ViewCmd::CopyInfo] {
+                let done = t.command(cmd, PANE, fr);
+                assert!(done.preparing && !done.redraw && done.copy.is_none(), "{cmd:?}: {done:?}");
+            }
+            assert!(t.carry(4, PANE, fr).preparing);
+            // a sort needs no rows: kept, and the list is made in it
+            let done = f.command(ViewCmd::Sort("Name"), PANE, fr);
+            assert!(!done.preparing && !done.refused && done.save.is_some());
+            assert_eq!(cache.borrow().files_sort, (0, false));
+        });
+        // with no scan on screen there is nothing to act on, and nothing is said
+        with_frame(None, |fr| assert_eq!(t.command(ViewCmd::ExpandAll, PANE, fr), Done::default()));
+        with_frame(Some(&a), |fr| {
+            wait_for_scan(&mut t, fr);
+            wait_for_scan(&mut f, fr);
+            assert!(t.command(ViewCmd::ExpandAll, PANE, fr).redraw, "runs once the rows are there");
+        });
+        assert_eq!(f.view.scan().unwrap().files_sort, (0, false));
     }
 
     /// Asks the view for its scan until it has one (a worker may be making it); the time the
@@ -1183,7 +1471,11 @@ mod tests {
             if b.view.scan().is_some() {
                 return spent.as_secs_f64() * 1000.0;
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            // a test's cache: its jobs run here, in the order they were started; a window's (the
+            // timing run's): its workers are waited for
+            if b.cache.borrow_mut().run_queued() == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
         panic!("the scan was never made");
     }

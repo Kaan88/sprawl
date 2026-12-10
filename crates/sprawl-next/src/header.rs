@@ -58,6 +58,36 @@ const LINE_GAP: f32 = 5.0;
 /// The words under the picker before anything has been asked, as the WinUI front end's.
 pub const READY: &str = "Ready. Pick a drive or folder and press Scan.";
 
+/// The line under the picker when no scan runs: words, or the filter box's view on screen, whose
+/// size is written when the line is drawn, in the unit Options > Sizes in has then.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Text(String),
+    /// The WinUI front end's "Filter "<pattern>": N files, <size>".
+    Filter { pattern: String, files: u64, bytes: u64 },
+}
+
+impl Status {
+    pub fn text(&self) -> String {
+        match self {
+            Status::Text(t) => t.clone(),
+            Status::Filter { pattern, files, bytes } => format!("Filter \"{pattern}\": {} files, {}", thousands(*files), crate::listing::size(*bytes)),
+        }
+    }
+}
+
+impl From<String> for Status {
+    fn from(t: String) -> Status {
+        Status::Text(t)
+    }
+}
+
+impl From<&str> for Status {
+    fn from(t: &str) -> Status {
+        Status::Text(t.to_string())
+    }
+}
+
 /// A scan that is running: what it reads, its progress, and when it began.
 pub struct Job {
     pub subject: PathBuf,
@@ -114,7 +144,7 @@ pub struct Header {
     /// The scan running, if one is.
     pub job: Option<Job>,
     /// The line under the picker when no scan runs: the last thing that happened.
-    pub status: String,
+    pub status: Status,
     /// A scan has ended (done, stopped or failed): the bar stands full, as the WinUI front
     /// end's does. Before the first, the track is empty.
     pub ended: bool,
@@ -124,6 +154,9 @@ pub struct Header {
     pub selected: Option<PathBuf>,
     /// (total, free) bytes of the volume the facts card names, read when that changed.
     pub space: Option<(u64, u64)>,
+    /// The newest request for `space` ([`ask_space`](Self::ask_space)): an older answer, even
+    /// for the same subject (a scan of the same folder again), is not kept.
+    space_asked: u64,
     /// "Scan as Soon as a Drive Is Picked": a drive chosen while this is on scans at once.
     pub auto_scan: bool,
     /// Where the controls were drawn last, for the hit tests.
@@ -144,6 +177,7 @@ impl Header {
             scanned: None,
             selected: None,
             space: None,
+            space_asked: 0,
             auto_scan,
             picker_at: Rect::default(),
             scan_at: Rect::default(),
@@ -170,10 +204,18 @@ impl Header {
         }
     }
 
-    /// The free space of `subject`'s volume came from a worker: kept when the facts card still
-    /// names `subject` (another scan or drive may have come meanwhile). False when it was not.
-    pub fn set_space(&mut self, subject: &Path, space: Option<(u64, u64)>) -> bool {
-        if self.subject() != Some(subject) {
+    /// The free space of a volume is asked for on a worker: the request's number, which its
+    /// answer brings back to [`set_space`](Self::set_space).
+    pub fn ask_space(&mut self) -> u64 {
+        self.space_asked += 1;
+        self.space_asked
+    }
+
+    /// The free space of `subject`'s volume came from a worker for request `asked`: kept when it
+    /// is the newest request and the facts card still names `subject` (another scan or drive
+    /// may have come meanwhile). False when it was not.
+    pub fn set_space(&mut self, subject: &Path, asked: u64, space: Option<(u64, u64)>) -> bool {
+        if asked != self.space_asked || self.subject() != Some(subject) {
             return false;
         }
         self.space = space;
@@ -191,7 +233,7 @@ impl Header {
         match &self.job {
             // once told to stop, the status line says so ("Stopping...") until it has
             Some(j) if !j.progress.is_cancelled() => format!("Scanning... {} items ({:.1} s)", thousands(j.progress.items()), now.saturating_duration_since(j.started).as_secs_f64()),
-            _ => self.status.clone(),
+            _ => self.status.text(),
         }
     }
 
@@ -500,16 +542,24 @@ mod tests {
     fn free_space_read_on_a_worker_is_kept_only_for_what_the_card_still_names() {
         let mut h = Header::new(false);
         h.selected = Some(PathBuf::from(r"C:\"));
-        assert!(!h.set_space(Path::new(r"D:\"), Some((100, 40))), "asked for a drive picked before");
+        let asked = h.ask_space();
+        assert!(!h.set_space(Path::new(r"D:\"), asked, Some((100, 40))), "asked for a drive picked before");
         assert_eq!(h.space, None);
-        assert!(h.set_space(Path::new(r"C:\"), Some((100, 40))));
+        assert!(h.set_space(Path::new(r"C:\"), asked, Some((100, 40))));
         assert_eq!(h.space, Some((100, 40)));
         // a scan on screen is what the card names now
         let s = Scanned { root: PathBuf::from(r"E:\Work"), method: ScanMethod::Walk, secs: 1.0, bytes: 0, files: 0, folders: 0, errors: 0 };
         h.scanned = Some(s);
-        assert!(!h.set_space(Path::new(r"C:\"), Some((1, 1))));
-        assert!(h.set_space(Path::new(r"E:\Work"), None));
+        let asked = h.ask_space();
+        assert!(!h.set_space(Path::new(r"C:\"), asked, Some((1, 1))));
+        assert!(h.set_space(Path::new(r"E:\Work"), asked, None));
         assert_eq!(h.space, None);
+        // the same folder scanned twice, its two answers coming in reverse order: the newer
+        // stays, the older is dropped though it names the same volume
+        let (first, second) = (h.ask_space(), h.ask_space());
+        assert!(h.set_space(Path::new(r"E:\Work"), second, Some((100, 30))));
+        assert!(!h.set_space(Path::new(r"E:\Work"), first, Some((100, 90))));
+        assert_eq!(h.space, Some((100, 30)));
     }
 
     #[test]

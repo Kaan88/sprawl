@@ -52,8 +52,34 @@ pub const GAP: f32 = 10.0;
 /// Under the last row, so no row's fill reaches into the card's rounded corners.
 const FOOT: f32 = 6.0;
 
+// The window's two view switches, global as the WinUI front end's are. Under test each test's
+// thread has its own, so a test that changes them races no other test.
+#[cfg(not(test))]
 static UNITS: AtomicU8 = AtomicU8::new(0);
+#[cfg(not(test))]
 static TYPES_ON: AtomicBool = AtomicBool::new(true);
+#[cfg(test)]
+thread_local! {
+    static UNITS: AtomicU8 = const { AtomicU8::new(0) };
+    static TYPES_ON: AtomicBool = const { AtomicBool::new(true) };
+}
+
+#[cfg(not(test))]
+fn units_cell<R>(f: impl FnOnce(&AtomicU8) -> R) -> R {
+    f(&UNITS)
+}
+#[cfg(test)]
+fn units_cell<R>(f: impl FnOnce(&AtomicU8) -> R) -> R {
+    UNITS.with(f)
+}
+#[cfg(not(test))]
+fn types_cell<R>(f: impl FnOnce(&AtomicBool) -> R) -> R {
+    f(&TYPES_ON)
+}
+#[cfg(test)]
+fn types_cell<R>(f: impl FnOnce(&AtomicBool) -> R) -> R {
+    TYPES_ON.with(f)
+}
 
 /// Options > Sizes in: the settings' `units` value (`uDyn`, `uB`, `uKB`, `uMB`, `uGB`, `uTB`; any
 /// other is best fit). Read by [`size`], which every size on the views' rows and footers goes
@@ -67,28 +93,28 @@ pub fn set_units(name: &str) {
         "uTB" => 5,
         _ => 0,
     };
-    UNITS.store(n, Ordering::Relaxed);
+    units_cell(|u| u.store(n, Ordering::Relaxed));
 }
 
 /// Which unit sizes are shown in (the settings' `units`, as a number): part of what the drawing
 /// depends on.
 pub fn units() -> u8 {
-    UNITS.load(Ordering::Relaxed)
+    units_cell(|u| u.load(Ordering::Relaxed))
 }
 
 /// Options > Show > File Types: the pane beside the list, or the list over the whole area.
 pub fn set_types_shown(on: bool) {
-    TYPES_ON.store(on, Ordering::Relaxed);
+    types_cell(|t| t.store(on, Ordering::Relaxed));
 }
 
 /// Whether the File Types pane is shown beside the list.
 pub fn types_shown() -> bool {
-    TYPES_ON.load(Ordering::Relaxed)
+    types_cell(|t| t.load(Ordering::Relaxed))
 }
 
 /// `v` bytes in the unit chosen (`State::size_with` of the WinUI front end).
 pub fn size(v: u64) -> String {
-    let power = match UNITS.load(Ordering::Relaxed) {
+    let power = match units() {
         0 => return sprawl_shell::format::size(v),
         1 => return thousands(v),
         n => n as i32 - 1,
@@ -154,9 +180,44 @@ impl Scan {
     /// The window's own tree, shared and not copied (its children keep their order: the views
     /// order the children of a folder themselves when it opens), with every file in the order
     /// `files_sort` says. This is the long job: it runs on a worker ([`crate::views_body`]).
+    #[cfg(test)]
     pub fn from_arc(tree: Arc<Tree>, files_sort: (usize, bool)) -> Scan {
         let p = logic::prepare_arc(tree, logic::Sorts { files: files_sort, ..DEFAULT_SORTS }, look::COLOUR_COUNT);
         Scan { tree: p.tree, alloc: p.alloc, ranks: OnceLock::new(), files: Arc::new(p.files), files_sort, exts: p.exts, colours: p.colours }
+    }
+
+    /// [`from_arc`](Self::from_arc) in its stages (`tables_logic::prepare_arc`'s: the allocated
+    /// sizes, the files biggest first, their order, the file types and their colours), asking
+    /// `go_on` before each: None as soon as it says no (the tree is no longer wanted).
+    pub fn from_arc_while(tree: Arc<Tree>, files_sort: (usize, bool), mut go_on: impl FnMut() -> bool) -> Option<Scan> {
+        go_on().then_some(())?;
+        let alloc: Vec<u64> = tree.nodes.iter().map(|n| n.allocated).collect();
+        go_on().then_some(())?;
+        let mut files = sprawl_core::largest_files(&tree, usize::MAX);
+        go_on().then_some(())?;
+        logic::sort_file_list(&tree, &alloc, &Ranks::default(), files_sort, &mut files);
+        go_on().then_some(())?;
+        let mut exts = logic::ext_rows(&tree, &alloc);
+        let colours = exts.iter().take(look::COLOUR_COUNT).enumerate().map(|(i, e)| (e.ext.clone(), i)).collect();
+        logic::sort_ext_rows(&mut exts, DEFAULT_SORTS.exts);
+        go_on().then_some(())?;
+        Some(Scan { tree, alloc, ranks: OnceLock::new(), files: Arc::new(files), files_sort, exts, colours })
+    }
+
+    /// This scan with its files in the order `files_sort` (a worker's job: the whole list is
+    /// sorted), everything else shared or copied. None when `go_on` says no first.
+    pub fn reordered(&self, files_sort: (usize, bool), mut go_on: impl FnMut() -> bool) -> Option<Scan> {
+        go_on().then_some(())?;
+        let ranks = self.ranks();
+        let mut files = self.files.as_ref().clone();
+        logic::sort_file_list(&self.tree, &self.alloc, &ranks, files_sort, &mut files);
+        go_on().then_some(())?;
+        let exts = self.exts.iter().map(|e| ExtRow { ext: e.ext.clone(), size: e.size, alloc: e.alloc, files: e.files, percent: e.percent }).collect();
+        let kept = OnceLock::new();
+        if let Some(r) = self.ranks.get() {
+            let _ = kept.set(r.clone());
+        }
+        Some(Scan { tree: self.tree.clone(), alloc: self.alloc.clone(), ranks: kept, files: Arc::new(files), files_sort, exts, colours: self.colours.clone() })
     }
 
     /// Makes the name and folder places (seconds on a big scan: the worker does it once the scan
@@ -420,6 +481,7 @@ impl Picks {
 
     /// Every node picked, the root and what is inside another picked folder included
     /// (`picked_nodes` before `topmost`): the marks, or the keyboard's row when none are marked.
+    #[allow(dead_code)]
     pub fn picked(&self, rows: &impl RowNodes) -> Vec<usize> {
         let mut all: Vec<usize> = self.marked.iter().copied().collect();
         if self.marked.is_empty() {
@@ -547,7 +609,7 @@ pub fn geo(card: Rect) -> Geo {
 
 /// The two panes of a view in `area`: the list two thirds wide, the file types the rest.
 pub fn panes(area: Rect) -> (Rect, Rect) {
-    if !TYPES_ON.load(Ordering::Relaxed) {
+    if !types_shown() {
         return (area, Rect::new(area.right(), area.y, 0.0, area.h));
     }
     let room = (area.w - GAP).max(0.0);

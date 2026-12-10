@@ -88,15 +88,20 @@ impl FileView {
         v
     }
 
-    /// The settings file was read: the columns the user left are taken from it.
+    /// The settings file was read: the columns the user left are taken from it. A list on
+    /// screen in another order than theirs is let go (none of it is sorted here, on the
+    /// window's thread): the view's body takes the scan again, ordered on a worker.
     pub fn apply_settings(&mut self, settings: &Settings) {
         if let Some(saved) = settings.get(COLUMNS_KEY) {
             self.grid.table.apply_setting(saved);
+            let before = self.sort;
             self.sort = self.grid.table.sort().map_or(DEFAULT_SORTS.files, |s| (s.column as usize, s.descending));
             if self.sort.0 >= FILES.len() {
                 self.sort = DEFAULT_SORTS.files;
             }
-            self.sort_list();
+            if self.sort != before && self.scan.is_some() {
+                self.set_scan(None);
+            }
         }
     }
 
@@ -213,6 +218,7 @@ impl FileView {
     }
 
     /// Every file picked.
+    #[allow(dead_code)]
     pub fn picked(&self) -> Vec<usize> {
         self.picks.picked(&FileRows(&self.files))
     }
