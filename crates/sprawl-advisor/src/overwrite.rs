@@ -1268,10 +1268,7 @@ mod tests {
     }
 
     pub(super) fn temp(name: &str) -> Temp {
-        let base = std::env::temp_dir().join(format!("sprawl-overwrite-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        Temp(base)
+        Temp(crate::fixtures::dir(&format!("sprawl-overwrite-{name}")))
     }
 
     fn zeros(dir: &Path) -> usize {

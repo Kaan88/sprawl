@@ -923,7 +923,7 @@ mod tests {
 
     #[test]
     fn scans_a_folder_and_answers_from_it() {
-        let dir = std::env::temp_dir().join(format!("sprawl-mcp-scan-{}", std::process::id()));
+        let dir = crate::fixtures::dir("sprawl-mcp-scan");
         std::fs::create_dir_all(dir.join("inner")).unwrap();
         std::fs::write(dir.join("inner").join("a.bin"), vec![0u8; 5000]).unwrap();
         let ix = Index { state: Mutex::new(ScanState { no_history: true, ..Default::default() }), ..Default::default() };
@@ -964,7 +964,7 @@ mod tests {
 
     #[test]
     fn expired_preflight_releases_the_slot_while_the_worker_is_still_blocked() {
-        let dir = std::env::temp_dir().join(format!("sprawl-mcp-preflight-{}", crate::store::nonce()));
+        let dir = crate::fixtures::dir("sprawl-mcp-preflight");
         let first_root = dir.join("first");
         let second_root = dir.join("second");
         std::fs::create_dir_all(&first_root).unwrap();

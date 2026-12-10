@@ -255,6 +255,15 @@ impl ReviewedCompression {
     pub fn matches(&self, path: &Path, command: &str) -> bool { self.path == path && self.command == command }
 }
 
+#[cfg(feature = "test-support")]
+impl ReviewedCompression {
+    /// A receipt for `path` and `command` as the review would make it, without reading the
+    /// folder. Only for another crate's tests (feature `test-support`).
+    pub fn for_test(path: &Path, command: &str) -> Self {
+        Self { path: path.to_path_buf(), command: command.into(), id: (0, 0), origin: Origin::Other }
+    }
+}
+
 pub fn review_compression(path: &Path, command: &str) -> Result<ReviewedCompression, String> {
     review_compression_in(path, command, &CompactPolicy::current())
 }
@@ -1725,8 +1734,7 @@ mod compress_tests {
     /// disposable tree. No real settings are used to opt this fixture in.
     #[test]
     fn compress_runs_and_keeps_the_files() {
-        let dir = std::env::temp_dir().join(format!("sprawl-compress-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-compress");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let text: String = (0..60_000).map(|i| format!("line {i} of a very compressible text file\n")).collect();
         std::fs::write(dir.join("a.txt"), &text).unwrap();
@@ -1767,7 +1775,7 @@ mod compress_tests {
     /// as it is, and a link that appeared after the scan stops the whole run.
     #[test]
     fn compress_checks_the_folder_now() {
-        let base = std::env::temp_dir().join(format!("sprawl-compress-now-{}", crate::store::nonce()));
+        let base = crate::fixtures::dir("sprawl-compress-now");
         let dir = base.join("game");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let text: String = (0..30_000).map(|i| format!("line {i} of a very compressible text file\n")).collect();
@@ -1852,9 +1860,7 @@ mod shrink_tests {
     /// although disk images are on the never-list; from anywhere else they stay tips.
     #[test]
     fn a_disk_tip_becomes_a_shrink_only_from_the_built_in_rules() {
-        let dir = std::env::temp_dir().join(format!("sprawl-shrink-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fixtures::dir("sprawl-shrink");
         let disk = dir.join("ext4.vhdx");
         std::fs::write(&disk, vec![1u8; 3 << 20]).unwrap();
         let tree = sprawl_core::scan(&dir, |_| {}).unwrap();

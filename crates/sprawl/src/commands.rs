@@ -283,7 +283,7 @@ impl State {
                 // don't fit are counted and said there instead.
                 if self.view == View::Advisor && !arg.is_empty() {
                     arg += " --advisor";
-                    let ticked = &self.advisor.cleanup.ticked;
+                    let ticked = self.advisor.cleanup.ticked();
                     let room = ADMIN_ARGS_MAX - TICKS_LEFT_ROOM;
                     let mut carried = 0;
                     for k in ticked.iter().take(500) {
@@ -992,8 +992,7 @@ impl State {
             false,
             |s| {
                 if let Some(r) = &mut s.advisor.cleanup.running {
-                    r.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    r.stop_at.get_or_insert_with(std::time::Instant::now);
+                    r.request_stop();
                 }
                 s.advisor.close_after_cleanup = true;
                 crate::state::text(&s.root, "FootLeft", "Stopping the clean-up after this item, then closing...");
@@ -2099,6 +2098,9 @@ mod tests {
         let base = std::env::temp_dir().join(format!("sprawl-forget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("cache").join("sub")).unwrap();
+        // temp_dir() can be an 8.3 short name (as on a runner) while a scan says every folder
+        // the long way: look the branch up by the same spelling the scan gave it
+        let base = sprawl_core::canonical_root(&base);
         std::fs::write(base.join("cache").join("a.dll"), vec![0u8; 100]).unwrap();
         std::fs::write(base.join("cache").join("sub").join("b.dll"), vec![0u8; 50]).unwrap();
         std::fs::write(base.join("cache").join("sub").join("c.dll"), vec![0u8; 20]).unwrap();
@@ -2124,6 +2126,9 @@ mod tests {
         let base = std::env::temp_dir().join(format!("sprawl-splice-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("cache").join("sub")).unwrap();
+        // temp_dir() can be an 8.3 short name (as on a runner) while a scan says every folder
+        // the long way: look the branch up by the same spelling the scan gave it
+        let base = sprawl_core::canonical_root(&base);
         std::fs::create_dir_all(base.join("other")).unwrap();
         std::fs::write(base.join("cache").join("a.bin"), vec![0u8; 1000]).unwrap();
         std::fs::write(base.join("cache").join("sub").join("b.bin"), vec![0u8; 500]).unwrap();
