@@ -39,11 +39,13 @@ pub struct Cleanup {
     auto: bool,
     /// The review is for this one finding (its row's Clean up...), not for the ticks.
     single: Option<String>,
-    pub running: Option<Running>,
+    /// The clean-up running now: set only by [`Cleanup::started`], read through
+    /// [`Cleanup::running`], ended by [`Cleanup::take_running`].
+    running: Option<Running>,
     /// The last clean-up's result, shown until dismissed.
-    pub done: Option<Done>,
+    done: Option<Done>,
     /// What a pattern or keep-days item would free now, counted when the review opens (by path key).
-    pub measured: std::collections::HashMap<String, u64>,
+    measured: std::collections::HashMap<String, u64>,
     measuring: Option<Receiver<(String, u64)>>,
     /// Ticked privacy parts (Report::privacy), by lower-case path: only ever by the user, one by
     /// one. A set that went is unticked; one held back stays ticked for "Check again".
@@ -202,6 +204,54 @@ impl Cleanup {
     /// Ticked privacy parts, by lower-case path.
     pub fn privacy_ticked(&self) -> &HashSet<String> {
         &self.privacy_ticked
+    }
+
+    /// The clean-up running now, if any.
+    pub fn running(&self) -> Option<&Running> {
+        self.running.as_ref()
+    }
+
+    /// The clean-up running now, to poll it or ask it to stop.
+    pub fn running_mut(&mut self) -> Option<&mut Running> {
+        self.running.as_mut()
+    }
+
+    /// The last clean-up's result, shown until dismissed.
+    pub fn done(&self) -> Option<&Done> {
+        self.done.as_ref()
+    }
+
+    /// The last clean-up's result, to change what it shows (a registry part put back).
+    pub fn done_mut(&mut self) -> Option<&mut Done> {
+        self.done.as_mut()
+    }
+
+    /// What a pattern or keep-days item would free now, by path key.
+    pub fn measured(&self) -> &std::collections::HashMap<String, u64> {
+        &self.measured
+    }
+}
+
+/// The run, its result and the counts, changed: each step as the front end took it.
+impl Cleanup {
+    /// The run is over: it is taken out, for its tally (nothing runs after this).
+    pub fn take_running(&mut self) -> Option<Running> {
+        self.running.take()
+    }
+
+    /// The result to show (a run's tally, or one made by hand), or None when it is dismissed.
+    pub fn set_done(&mut self, done: Option<Done>) {
+        self.done = done;
+    }
+
+    /// What `key`'s item would free now, as counted (a Preview's count).
+    pub fn insert_measured(&mut self, key: String, bytes: u64) {
+        self.measured.insert(key, bytes);
+    }
+
+    /// The counts of what items would free are forgotten (a new report).
+    pub fn clear_measured(&mut self) {
+        self.measured.clear();
     }
 }
 

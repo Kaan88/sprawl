@@ -493,7 +493,7 @@ impl CleanersPage {
     /// A part's size as it really is, and whether all of it was counted.
     pub fn part_true(&self, p: &PartRow) -> (u64, bool) {
         match self.report() {
-            Some(r) => rows::part_true(r, p, &self.cleanup.measured),
+            Some(r) => rows::part_true(r, p, self.cleanup.measured()),
             None => (0, true),
         }
     }
@@ -1647,7 +1647,7 @@ mod tests {
         pg.act(&Hit::AppTick(ff));
         pg.act(&Hit::Review);
         assert_eq!(pg.note.as_deref(), Some(NOT_HERE_REVIEW));
-        assert!(!pg.cleanup.is_reviewing() && pg.cleanup.running.is_none() && pg.cleanup.done.is_none());
+        assert!(!pg.cleanup.is_reviewing() && pg.cleanup.running().is_none() && pg.cleanup.done().is_none());
         pg.act(&Hit::Preview);
         assert_eq!(pg.note.as_deref(), Some(NOT_HERE_PREVIEW));
         // the ticks are still there

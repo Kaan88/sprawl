@@ -130,7 +130,7 @@ impl State {
     /// checked again at Clean up like every other, and the review asks for the "my own files"
     /// box. A new report (Check again, a filter) has it as it was.
     pub(crate) fn second_try_click(&mut self, i: usize) {
-        if self.own_active() || self.advisor.cleanup.running.is_some() {
+        if self.own_active() || self.advisor.cleanup.running().is_some() {
             return;
         }
         let Some(r) = self.advisor.report.as_ref().filter(|r| r.tree == self.tree_gen) else { return };
@@ -182,7 +182,7 @@ impl State {
 
     /// Start cleaning what is ticked: each item is checked again first.
     pub(crate) fn cleanup_start(&mut self) {
-        if crate::settings::read_only() || self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying {
+        if crate::settings::read_only() || self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying {
             return;
         }
         if self.cleanup_context_sync() {
@@ -269,14 +269,14 @@ impl State {
             return;
         }
         let c = &self.advisor.cleanup;
-        let ticked: Vec<Finding> = self.ticked_findings().into_iter().map(|(_, f)| f).filter(|f| !c.measured.contains_key(&key(&f.path))).collect();
+        let ticked: Vec<Finding> = self.ticked_findings().into_iter().map(|(_, f)| f).filter(|f| !c.measured().contains_key(&key(&f.path))).collect();
         self.measure(ticked);
     }
 
     /// A new report: what each "up to" finding would free now, so the headline and the bar
     /// count that, not the scan's whole folder.
     pub(crate) fn cleanup_measure_report(&mut self) {
-        self.advisor.cleanup.measured.clear();
+        self.advisor.cleanup.clear_measured();
         let all: Vec<Finding> = self.advice().map(|r| r.findings.iter().zip(&r.counted).filter(|(_, c)| **c).map(|(f, _)| f.clone()).collect()).unwrap_or_default();
         self.measure(all);
     }
@@ -297,12 +297,12 @@ impl State {
     pub(crate) fn cleanup_poll(&mut self) {
         if let Some((any, done)) = self.advisor.cleanup.poll_measured() {
             // the review as answers come; the headline and the bar once all are in
-            let review = self.advisor.cleanup.is_reviewing() && self.advisor.cleanup.running.is_none();
+            let review = self.advisor.cleanup.is_reviewing() && self.advisor.cleanup.running().is_none();
             if (review && any) || done {
                 self.advisor_redraw();
             }
         }
-        let Some(run) = self.advisor.cleanup.running.as_mut() else { return };
+        let Some(run) = self.advisor.cleanup.running_mut() else { return };
         let polled = run.poll();
         for (i, label) in &polled.labels {
             self.advisor.slot_foot.text(&format!("AdvCS{i}"), label);
@@ -320,16 +320,16 @@ impl State {
             // undo later), memory saved, then Sprawl closes
             self.cleanup_finish();
             self.save_memory();
-            if closes_after(self.advisor.cleanup.done.as_ref().and_then(|d| d.log.as_ref())) {
+            if closes_after(self.advisor.cleanup.done().and_then(|d| d.log.as_ref())) {
                 return self.exit_now();
             }
             crate::state::text(&self.root, "FootLeft", "Sprawl stayed open: this clean-up's record couldn't be saved. Copy summary keeps what was removed.");
             return;
         }
-        let Some(run) = self.advisor.cleanup.running.take() else { return };
+        let Some(run) = self.advisor.cleanup.take_running() else { return };
         let done = run.tally(&mut self.advisor.cleanup, &mut self.advisor.memory);
         self.save_memory();
-        self.advisor.cleanup.done = Some(done);
+        self.advisor.cleanup.set_done(Some(done));
         // what ran no longer counts as ticked, nor is put back by the Cleaners tab on this
         // report; the other ticks stay as they were (a "Clean up just this" runs that one only)
         self.advisor.cl.preview = None;
@@ -349,7 +349,7 @@ impl State {
     pub(crate) fn cleanup_status_xaml(&self) -> String {
         let c = &self.advisor.cleanup;
         let mut x = String::new();
-        if let Some(run) = &c.running {
+        if let Some(run) = c.running() {
             let head = run.headline(&|v| self.size(v));
             x += &format!(
                 r##"<Border Padding="14,12" CornerRadius="{{$rc8}}" Background="{{$accentwash}}" BorderBrush="{{$accentline}}" BorderThickness="1"><StackPanel Spacing="8"><StackPanel Orientation="Horizontal" Spacing="10"><ProgressRing IsActive="True" Width="18" Height="18"/><TextBlock Text="{}" {num} FontSize="{{$fs15}}" FontWeight="SemiBold" VerticalAlignment="Center"/><Button x:Name="AdvCleanStop" Content="Stop"/></StackPanel>"##,
@@ -384,7 +384,7 @@ impl State {
                 );
             }
             x += "</StackPanel></Border>";
-        } else if let Some(d) = &c.done {
+        } else if let Some(d) = c.done() {
             let fine = d.fine();
             let (bg, border, glyph, colour) = if fine { (crate::tokens::refer("goodwash"), crate::tokens::refer("goodline"), "&#xE73E;", crate::tokens::refer("good")) } else { (crate::tokens::refer("warnwash"), crate::tokens::refer("warnline"), "&#xE7BA;", crate::tokens::refer("warn")) };
             let head = d.headline(&|v| self.size(v));
@@ -749,7 +749,7 @@ impl State {
         x += &self.exported_xaml();
         let c = &self.advisor.cleanup;
         x += &self.cleanup_status_xaml();
-        if c.running.is_none() {
+        if c.running().is_none() {
             if c.is_reviewing() {
                 x += &self.cleanup_review_xaml();
             } else if self.advice().is_some_and(|r| !r.privacy.is_empty() || r.findings.iter().zip(&r.counted).any(|(f, k)| !matches!(untickable(f, *k), Some("")))

@@ -1461,7 +1461,7 @@ impl State {
     /// Why a registry backup can't be put back right now, if it can't: a clean-up, another file
     /// operation, a scan or an update is running.
     fn registry_put_back_refusal(&self) -> Option<String> {
-        if self.advisor.cleanup.running.is_some() {
+        if self.advisor.cleanup.running().is_some() {
             return Some("A clean-up is running. Put back can wait until it ends.".into());
         }
         if self.advisor.file_op() {

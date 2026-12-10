@@ -661,7 +661,7 @@ impl State {
             return;
         }
         let (Some(t), Some(r)) = (self.tree.as_ref(), self.advisor.report.as_ref()) else { return self.advisor_start() };
-        if self.full_tree.is_some() || self.advisor.cleanup.running.is_some() {
+        if self.full_tree.is_some() || self.advisor.cleanup.running().is_some() {
             return self.advisor_start();
         }
         // a file is read through its folder (it may have shrunk, not gone), unless that is
@@ -1051,16 +1051,16 @@ impl State {
             "AdvOwnOk" => self.advisor.cleanup.toggle_own_ok(),
             "AdvCleanNow" => return self.cleanup_start(),
             "AdvCleanStop" => {
-                if let Some(r) = &mut self.advisor.cleanup.running {
+                if let Some(r) = self.advisor.cleanup.running_mut() {
                     r.request_stop();
                 }
                 return;
             }
-            "AdvCleanedOk" => self.advisor.cleanup.done = None,
+            "AdvCleanedOk" => self.advisor.cleanup.set_done(None),
             // this run's own log (one file per run: it opens at this run, not at the oldest);
             // a log that is gone or a Notepad that won't start is said, not ignored (Astra R11)
             "AdvCleanLog" => {
-                let log = self.advisor.cleanup.done.as_ref().and_then(|d| d.log.clone()).and_then(Result::ok);
+                let log = self.advisor.cleanup.done().and_then(|d| d.log.clone()).and_then(Result::ok);
                 let said = match log {
                     Some(p) if p.is_file() => match crate::cleanup::open_log(&p) {
                         Ok(()) => None,
@@ -1075,13 +1075,13 @@ impl State {
                 return;
             }
             "AdvCleanCopy" => {
-                let summary = self.advisor.cleanup.done.as_ref().map(|d| d.summary.clone()).unwrap_or_default();
+                let summary = self.advisor.cleanup.done().map(|d| d.summary.clone()).unwrap_or_default();
                 let ok = !summary.is_empty() && crate::win32::copy_text(self.hwnd, &summary);
                 crate::state::text(&self.root, "FootLeft", if ok { "Copied what the clean-up removed." } else { "Couldn't copy the summary." });
                 return;
             }
             "AdvCleanMore" => {
-                self.advisor.cleanup.done = None;
+                self.advisor.cleanup.set_done(None);
                 self.show_ai();
             }
             "AdvSelSafe" => {
@@ -1165,7 +1165,7 @@ impl State {
             "AdvPrivOk" => self.advisor.cleanup.toggle_privacy_ok(),
             // a privacy set held because its browser was open: the review again, browsers read now
             "AdvPvAgain" => {
-                self.advisor.cleanup.done = None;
+                self.advisor.cleanup.set_done(None);
                 self.cleaner_procs(true);
                 if !self.ticked_privacy().is_empty() {
                     self.advisor.cleanup.review_ticks();
@@ -1628,7 +1628,7 @@ impl State {
         // the foot, pinned under the list. While a clean-up is reviewed, runs or has just run it
         // is loaded whole every time: what the user confirms is never a patched view
         let c = &self.advisor.cleanup;
-        let in_place = !(c.is_reviewing() || c.running.is_some() || c.done.is_some());
+        let in_place = !(c.is_reviewing() || c.running().is_some() || c.done().is_some());
         let foot = match find::<Border>(&self.root, "AdvFoot") {
             Ok(b) => {
                 let xaml = self.advisor_foot_xaml();
@@ -1719,7 +1719,7 @@ impl State {
         let count = self.advice().map_or(0, |r| r.findings.len());
         let cl = self.cleaner_counts();
         let m = &self.advisor.memory;
-        let reg_count = self.advisor.cleanup.done.as_ref().map_or(0, |d| d.registry.len());
+        let reg_count = self.advisor.cleanup.done().map_or(0, |d| d.registry.len());
         let counts = [
             ("AdvUndo", self.advice().map_or(0, |r| r.kept.len())),
             ("AdvApprove", m.proposals.len()),
@@ -2027,7 +2027,7 @@ impl State {
         if mine.is_empty() {
             return String::new();
         }
-        let running = self.advisor.cleanup.running.is_some();
+        let running = self.advisor.cleanup.running().is_some();
         let mut x = format!(r##"<Border Padding="12,10" CornerRadius="{{$rc7}}" Background="{{$surface2}}"><StackPanel Spacing="6"><TextBlock Text="What the AI found ({})" FontSize="{{$fs13}}" FontWeight="SemiBold"/>"##, mine.len());
         let mut safe = 0;
         for &i in &mine {
@@ -2070,7 +2070,7 @@ impl State {
         if list.is_empty() {
             return r##"<TextBlock Text="Nothing compressed by Sprawl." Foreground="{$text2}"/>"##.into();
         }
-        let busy = self.advisor.file_op() || self.advisor.cleanup.running.is_some();
+        let busy = self.advisor.file_op() || self.advisor.cleanup.running().is_some();
         let mut x = String::from(r##"<TextBlock Text="Folders Sprawl compressed. An update writes new files uncompressed: when the folder is offered again in Findings, compress it again. Uncompress puts every file back as it was; it needs the space it saved free on the drive." TextWrapping="Wrap" FontSize="{$fs12}" Foreground="{$text3}"/>"##);
         for (i, c) in list.iter().enumerate().rev() {
             let gone = std::fs::symlink_metadata(&c.path).is_err();
@@ -2099,7 +2099,7 @@ impl State {
 
     /// Uncompress the `i`th folder Sprawl compressed, after a question (it needs the space back).
     pub(crate) fn uncompress_ask(&mut self, i: usize) {
-        if self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
+        if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
         let Some(c) = self.advisor.memory.compressed.get(i).cloned() else { return };
         let path = std::path::PathBuf::from(&c.path);
         let pf = |v: &str| std::env::var_os(v).is_some_and(|d| sprawl_advisor::finding::within(&path, std::path::Path::new(&d)));
@@ -2116,7 +2116,7 @@ impl State {
     }
 
     fn uncompress_start(&mut self, record: sprawl_advisor::memory::Compressed, reviewed: sprawl_advisor::remedies::ReviewedUndo) {
-        if self.advisor.file_op() || self.advisor.cleanup.running.is_some() || self.job.is_some() || self.update.applying
+        if self.advisor.file_op() || self.advisor.cleanup.running().is_some() || self.job.is_some() || self.update.applying
             || crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -2154,11 +2154,11 @@ impl State {
     /// Put the `i`th registry part's values back from the backup the clean-up wrote, and say
     /// what was put back.
     pub(crate) fn registry_restore(&mut self, i: usize) {
-        if self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
-        let Some(rec) = self.advisor.cleanup.done.as_ref().and_then(|d| d.registry.get(i)).cloned() else { return };
+        if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
+        let Some(rec) = self.advisor.cleanup.done().and_then(|d| d.registry.get(i)).cloned() else { return };
         match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part)) {
             Ok(n) => {
-                if let Some(d) = &mut self.advisor.cleanup.done {
+                if let Some(d) = self.advisor.cleanup.done_mut() {
                     d.registry.remove(i);
                 }
                 self.refresh_registry_advice();
@@ -3100,7 +3100,7 @@ impl State {
     fn fn_suggest_card(&self, r: &Report) -> String {
         let Some((_, why)) = &self.advisor.fn_suggest else { return String::new() };
         let (ok, left) = self.fn_suggested(r);
-        let running = self.advisor.cleanup.running.is_some();
+        let running = self.advisor.cleanup.running().is_some();
         let bytes: u64 = ok.iter().map(|&i| r.findings[i].bytes).sum();
         let mut x = String::from(r##"<Border Padding="12,10" CornerRadius="{$rc7}" Background="{$aiwash}" BorderBrush="{$ailine}" BorderThickness="1"><StackPanel Spacing="6">"##);
         x += &format!(r##"<TextBlock Text="The AI suggests ticking {} ({})" FontSize="{{$fs13}}" FontWeight="SemiBold" TextWrapping="Wrap"/>"##, ok.len(), self.size(bytes));
@@ -3834,13 +3834,13 @@ impl State {
             None => format!(
                 r##"<CheckBox x:Name="AdvT{i}" MinWidth="0" Padding="0" VerticalAlignment="Center" IsChecked="{}" IsEnabled="{}" AutomationProperties.Name="Clean up {}"/>"##,
                 if self.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
-                if self.advisor.cleanup.running.is_some() { "False" } else { "True" },
+                if self.advisor.cleanup.running().is_some() { "False" } else { "True" },
                 ui::esc(&f.title)
             ),
             // R7c: not ticked for the user, but theirs to tick on a second click
             Some(_) if crate::cleanup::second_try(f, r.counted[i]) => format!(
                 r##"<CheckBox x:Name="AdvU{i}" MinWidth="0" Padding="0" VerticalAlignment="Center" IsChecked="False" Opacity="0.6" IsEnabled="{}" ToolTipService.ToolTip="Not ticked for you. Click twice to tick it anyway" AutomationProperties.Name="Tick {} anyway (click twice)"/>"##,
-                if self.advisor.cleanup.running.is_some() { "False" } else { "True" },
+                if self.advisor.cleanup.running().is_some() { "False" } else { "True" },
                 ui::esc(&f.title)
             ),
             Some("") => String::new(),
@@ -4021,7 +4021,7 @@ impl State {
         }
         x += r##"<StackPanel Orientation="Horizontal" Spacing="6">"##;
         if f.command.is_some() {
-            if crate::cleanup::untickable(f, r.counted[i]).is_none() && self.advisor.cleanup.running.is_none() {
+            if crate::cleanup::untickable(f, r.counted[i]).is_none() && self.advisor.cleanup.running().is_none() {
                 let run = if sprawl_advisor::remedies::compresses(f) { "Compress this..." } else { "Clean up just this..." };
                 x += &format!(r##"<Button x:Name="AdvRun" Content="{run}" Padding="10,3" FontSize="{{$fs12}}" CornerRadius="{{$rc5}}" Background="{{$accentchip}}"/>"##);
             }

@@ -1463,7 +1463,7 @@ impl State {
             check: a.running,
             ai: a.ai_busy(),
             dupes: a.dupes_busy(),
-            cleanup: a.cleanup.running.as_ref().map(|_| cleanup_tab.unwrap_or("TabAdvisor")),
+            cleanup: a.cleanup.running().map(|_| cleanup_tab.unwrap_or("TabAdvisor")),
         }
     }
 
@@ -1471,7 +1471,7 @@ impl State {
     pub(crate) fn busy_poll(&mut self) {
         self.start_frame();
         let mut cleanup_tab = SHOWN.with(|s| s.borrow().cleanup_tab);
-        if self.advisor.cleanup.running.is_none() {
+        if self.advisor.cleanup.running().is_none() {
             cleanup_tab = None;
         } else if cleanup_tab.is_none() {
             // a clean-up starts from the tab that is open
