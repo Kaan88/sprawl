@@ -630,11 +630,14 @@ pub(crate) fn restore_in(path: &Path, root: &str, expect: Option<&str>) -> Resul
     restore_checked(part, checked, removed.as_deref(), root)
 }
 
+/// A Put back, checked: the part, the backup's values, and which of them its clean-up removed.
+type RestorePlan = (&'static RegPart, Vec<Value>, Option<Vec<usize>>);
+
 /// What a Put back of the backup at `path` would write, checked, with nothing opened in the
 /// registry: its part, its values, and which of them its clean-up removed (None: an older
 /// Sprawl's full snapshot, every value counts). A backup whose record never completed is
 /// refused here ([`PENDING_WORDS`]).
-fn restore_plan(path: &Path, expect: Option<&str>) -> Result<(&'static RegPart, Vec<Value>, Option<Vec<usize>>), String> {
+fn restore_plan(path: &Path, expect: Option<&str>) -> Result<RestorePlan, String> {
     let (bytes, record) = verified_backup_bytes(path)?;
     let removed = match record {
         BackupRecord::Removed(went) => Some(went),
