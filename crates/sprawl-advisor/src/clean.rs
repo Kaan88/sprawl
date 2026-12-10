@@ -3350,8 +3350,13 @@ pub(crate) mod win {
     #[cfg(test)]
     impl Drop for TestReparse {
         fn drop(&mut self) {
-            // the folder may be gone (a run deleted it): nothing left to take the tag off
-            let _ = test_reparse(&self.0, 0x0009_00AC, 0);
+            // the folder may be gone (a run deleted it): nothing left to take the tag off; any
+            // other failure leaves a fixture folder with a tag no filter owns, so it is said
+            if let Err(e) = test_reparse(&self.0, 0x0009_00AC, 0) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("the test reparse tag on {} couldn't be taken off: {e}", self.0.display());
+                }
+            }
         }
     }
 
@@ -5057,16 +5062,17 @@ mod tests {
     }
 
     /// Fable on PR 23: the test tag comes off when its guard is dropped, also when the test
-    /// panics while it is on, so the fixture folder isn't left with a tag no filter owns.
+    /// panics while it is on, so the fixture folder isn't left with a tag no filter owns. The tag
+    /// is put on and seen on before the test that panics, so a failure to set it up can't pass.
     #[test]
     fn a_test_reparse_tag_comes_off_when_the_test_panics() {
         let base = crate::fixtures::dir("sprawl-reparse-guard");
         let special = base.join("special");
         std::fs::create_dir(&special).unwrap();
-        let at = special.clone();
+        let tag = win::set_test_reparse(&special).unwrap();
+        assert_ne!(win::open_attrs(&special).unwrap().1.attrs & REPARSE, 0, "the tag is on");
         let r = std::panic::catch_unwind(move || {
-            let _tag = win::set_test_reparse(&at).unwrap();
-            assert_ne!(win::open_attrs(&at).unwrap().1.attrs & REPARSE, 0, "the tag is on");
+            let _tag = tag;
             panic!("a test failing while the tag is on");
         });
         assert!(r.is_err(), "the test inside panicked");
