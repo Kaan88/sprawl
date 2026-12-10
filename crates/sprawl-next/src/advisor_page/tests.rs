@@ -95,7 +95,7 @@ fn drawn(pg: &mut AdvisorPage, w: f32, h: f32, dark: bool) -> Rect {
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
     let (pal, ink) = (crate::look::palette(dark, false), crate::look::ink(dark));
     let view = crate::page::View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scanning: false, filtered: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
     let mut pane = crate::page::lay(w, h, true).pane;
     pane.h = h - 10.0 - pane.y;
     crate::advisor_draw::draw(pg, &mut p, pane, &f);
@@ -676,6 +676,28 @@ fn rules_owed_are_settled_only_by_a_report_made() {
 }
 
 #[test]
+fn the_first_reports_rules_are_those_of_the_memory_it_read() {
+    let cl = CleanersPage::with_policy(Policy::SEALED).wired(None, None, None).unread();
+    let mut pg = AdvisorPage::new(Rc::new(RefCell::new(cl)));
+    pg.picture = true;
+    pg.visible = true;
+    pg.whole = Some(tree());
+    pg.began = Some(SystemTime::now());
+    // on disk, rules changed since they were last checked (the page's own memory is not read yet)
+    pg.load_memory = || {
+        let mut m = Memory::fresh();
+        m.rules_gen = 4;
+        m.rules_seen = 3;
+        Ok(m)
+    };
+    pg.start_analysis();
+    assert!(pg.poll_analysis() && pg.report.is_some());
+    let cl = pg.cl.borrow();
+    assert_eq!(cl.memory.rules_gen, 4, "the memory the worker read is the page's now");
+    assert!(!cl.memory.check_owed(), "made with those rules: nothing is owed, no second check");
+}
+
+#[test]
 fn nothing_changes_the_ticks_while_a_clean_up_runs() {
     let mut pg = page(vec![green("a"), green("b")]);
     pg.act(&Hit::Tick(k(&pg, 0)));
@@ -927,7 +949,7 @@ fn painted(pg: &mut AdvisorPage) {
     let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
     let view = crate::page::View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
     let t = pg.whole.clone();
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: t.as_ref(), focused: true, whole: t.as_ref(), began: pg.began, scanning: false, filtered: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: t.as_ref(), focused: true, whole: t.as_ref(), began: pg.began, scan_id: 0, scanning: false, filtered: false };
     let mut pane = crate::page::lay(1360.0, 860.0, true).pane;
     pane.h = 860.0 - 10.0 - pane.y;
     Body::paint(pg, &mut p, pane, &f);
@@ -1079,7 +1101,7 @@ fn a_report_owed_after_put_back_is_made_when_the_advisor_shows() {
     let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
     let view = crate::page::View { w: 900.0, h: 560.0, active: true, maximized: false, caret_on: false, bar_active: false };
     let whole = pg.whole.clone();
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: whole.as_ref(), focused: true, whole: whole.as_ref(), began: pg.began, scanning: false, filtered: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: whole.as_ref(), focused: true, whole: whole.as_ref(), began: pg.began, scan_id: 0, scanning: false, filtered: false };
     pg.settle_shown(&f);
     assert!(!pg.cl.borrow().flow.remake_advisor);
     assert!(pg.analysing() || pg.checked_at.is_some(), "made again");

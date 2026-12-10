@@ -413,8 +413,8 @@ const EXPORT_WAIT: Duration = Duration::from_secs(10);
 
 /// A clean-up's rescans, made for the scan that began at `ran_on`, go into the scan on screen
 /// (begun at `now`) only when it is that scan.
-fn rescans_for(ran_on: Option<std::time::SystemTime>, now: Option<std::time::SystemTime>) -> bool {
-    ran_on.is_some() && ran_on == now
+fn rescans_for(ran_on: Option<u64>, now: u64) -> bool {
+    now != 0 && ran_on == Some(now)
 }
 
 /// Whether `job` finished within `most` (checked every few milliseconds).
@@ -757,13 +757,21 @@ impl Next {
     /// scan brought up to date with what a clean-up removed, and the window closed when a
     /// clean-up asked to stop for a close has stopped.
     fn background(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.take_background() {
+            self.quit(cx);
+        }
+    }
+
+    /// [`background`](Self::background) up to the close: true when a clean-up asked to stop
+    /// for a close has stopped.
+    fn take_background(&mut self) -> bool {
         let mut rescans = Vec::new();
         let mut close = false;
         for slot in &mut self.page.slots {
             let b = slot.background();
             // what a clean-up changed goes into the scan it ran on only: one that replaced it
             // has its own reading of those folders
-            if rescans_for(b.rescans_scan, self.page.began) {
+            if rescans_for(b.rescans_scan, self.page.scan_id) {
                 rescans.extend(b.rescans);
             }
             close |= b.close;
@@ -771,9 +779,7 @@ impl Next {
         if !rescans.is_empty() {
             self.apply_rescans(&rescans);
         }
-        if close {
-            self.quit(cx);
-        }
+        close
     }
 
     /// After a clean-up: each path it took as it is now (read again, or None when gone) goes
@@ -847,19 +853,27 @@ impl Next {
     /// Starts reading `source`. A scan already reading is stopped first, and this one starts
     /// when it has (the WinUI front end's `pending_scan`).
     fn start_scan(&mut self, cx: &mut Cx<'_, Msg>, source: Source) {
+        if let Some(subject) = self.begin_scan(source) {
+            self.set_title(cx, Some(&subject));
+        }
+    }
+
+    /// [`start_scan`](Self::start_scan) but the window's title: the scan's subject when one
+    /// started.
+    fn begin_scan(&mut self, source: Source) -> Option<PathBuf> {
         // a new scan would replace the tree a clean-up is checking and reading again (1.0.16's
         // `start`)
         if let Some(why) = self.file_op_refusal(advisor_page::WHY_SCAN_BUSY) {
             self.page.said = Some(why.into());
-            return;
+            return None;
         }
         if let Some(job) = &self.page.header.job {
             job.progress.cancel();
             self.pending = Some(source);
             self.page.header.status = "Stopping the previous scan before switching source...".into();
-            return;
+            return None;
         }
-        let Some(proxy) = self.proxy.clone() else { return };
+        let Some(proxy) = self.proxy.clone() else { return None };
         self.scan_gen += 1;
         let gen = self.scan_gen;
         let subject = match &source {
@@ -875,9 +889,9 @@ impl Next {
         std::thread::spawn(move || {
             proxy.send(Msg::Scanned(gen, read()));
         });
-        self.set_title(cx, Some(&subject));
-        self.page.header.job = Some(Job { subject, progress, started: Instant::now() });
+        self.page.header.job = Some(Job { subject: subject.clone(), progress, started: Instant::now() });
         self.page.said = None;
+        Some(subject)
     }
 
     /// A scan is asked for: its request number. Whatever was asked before and is still being
@@ -959,6 +973,7 @@ impl Next {
                 let began = taken.checked_sub(job.started.elapsed()).unwrap_or(taken);
                 self.page.began = Some(if csv { std::fs::metadata(&job.subject).and_then(|m| m.modified()).map_or(began, |t| t.min(began)) } else { began });
                 self.page.tree = Some(Arc::new(tree));
+                self.page.scan_id = gen;
                 self.page.filtered = None;
                 self.filtering = None;
                 // with text in the filter box the views wait for its view of the new scan,
@@ -1321,22 +1336,7 @@ impl Next {
     /// checked by Sprawl; refused for several rows, a network path, a row of a scan still
     /// reading, and as administrator unless allowed (the WinUI front end's `shell_menu`).
     fn windows_menu(&mut self, cx: &mut Cx<'_, Msg>, path: PathBuf, on_scan: bool, picked: usize) {
-        // a delete from that menu in the middle of a clean-up would change the tree it is
-        // checking (1.0.16's `shell_menu`)
-        if let Some(why) = self.file_op_refusal(advisor_page::WHY_MENU_BUSY) {
-            self.page.said = Some(why.into());
-            return;
-        }
-        if on_scan && self.page.header.job.is_some() {
-            self.page.said = Some("A scan is running: the Windows menu for its rows is back when it has finished.".into());
-            return;
-        }
-        if let Some(why) = shellmenu::unavailable(picked) {
-            self.page.said = Some(format!("Windows menu: {why}"));
-            return;
-        }
-        if sprawl_core::local::lexical(&path).is_err() {
-            self.page.said = Some("Windows menu: not for network folders, which Sprawl shows read only. Open the folder in Explorer instead.".into());
+        if !self.windows_menu_may(&path, on_scan, picked) {
             return;
         }
         let Some(owner) = winicon::hwnd(cx.window()) else { return };
@@ -1355,6 +1355,29 @@ impl Next {
             }
             Err(why) => self.page.said = Some(format!("Windows menu: {why}")),
         }
+    }
+
+    /// [`windows_menu`](Self::windows_menu)'s refusals, each said: true when the menu may open.
+    fn windows_menu_may(&mut self, path: &Path, on_scan: bool, picked: usize) -> bool {
+        // a delete from that menu in the middle of a clean-up would change the tree it is
+        // checking (1.0.16's `shell_menu`)
+        if let Some(why) = self.file_op_refusal(advisor_page::WHY_MENU_BUSY) {
+            self.page.said = Some(why.into());
+            return false;
+        }
+        if on_scan && self.page.header.job.is_some() {
+            self.page.said = Some("A scan is running: the Windows menu for its rows is back when it has finished.".into());
+            return false;
+        }
+        if let Some(why) = shellmenu::unavailable(picked) {
+            self.page.said = Some(format!("Windows menu: {why}"));
+            return false;
+        }
+        if sprawl_core::local::lexical(path).is_err() {
+            self.page.said = Some("Windows menu: not for network folders, which Sprawl shows read only. Open the folder in Explorer instead.".into());
+            return false;
+        }
+        true
     }
 
     /// Opens the row menu for Search result `i`, at `(x, y)`: on every picked result when `i`
@@ -1638,9 +1661,9 @@ impl Next {
         let l = self.page.lay(view.w, view.h);
         let page = &mut self.page;
         let tree = page.shown_tree().cloned();
-        let (whole, began, scanning, filtered) = (page.tree.clone(), page.began, page.header.job.is_some(), page.filter_on());
+        let (whole, began, scan_id, scanning, filtered) = (page.tree.clone(), page.began, page.scan_id, page.header.job.is_some(), page.filter_on());
         let body = page.slots.get_mut(tab).and_then(|s| s.body())?;
-        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, scanning, filtered };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, scan_id, scanning, filtered };
         Some(body.command(cmd, l.pane, &f))
     }
 
@@ -1712,9 +1735,9 @@ impl Next {
         let l = self.page.lay(view.w, view.h);
         let page = &mut self.page;
         let tree = page.shown_tree().cloned();
-        let (whole, began, scanning, filtered) = (page.tree.clone(), page.began, page.header.job.is_some(), page.filter_on());
+        let (whole, began, scan_id, scanning, filtered) = (page.tree.clone(), page.began, page.scan_id, page.header.job.is_some(), page.filter_on());
         let Some(body) = page.slots.get_mut(page::TREE_TAB).and_then(|s| s.body()) else { return Done { refused: true, ..Done::default() } };
-        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, scanning, filtered };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, scan_id, scanning, filtered };
         body.carry(node, l.pane, &f)
     }
 
@@ -1788,9 +1811,9 @@ impl Next {
         let focused = view.active && !self.page.strip.is_active() && self.page.focus == Focus::Rows;
         let page = &mut self.page;
         let tree = page.shown_tree().cloned();
-        let (whole, began, scanning, filtered) = (page.tree.clone(), page.began, page.header.job.is_some(), page.filter_on());
+        let (whole, began, scan_id, scanning, filtered) = (page.tree.clone(), page.began, page.scan_id, page.header.job.is_some(), page.filter_on());
         let Some(body) = page.slots.get_mut(page.tab).and_then(|s| s.body()) else { return false };
-        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused, whole: whole.as_ref(), began, scanning, filtered };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused, whole: whole.as_ref(), began, scan_id, scanning, filtered };
         match body.event(cx, event, l.pane, &f) {
             Took::Unused => false,
             Took::Used => {
@@ -2777,7 +2800,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let tree = page.shown_tree().cloned();
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
         let whole = page.tree.clone();
-        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: true, whole: whole.as_ref(), began: page.began, scanning: false, filtered: page.filter_on() };
+        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: true, whole: whole.as_ref(), began: page.began, scan_id: page.scan_id, scanning: false, filtered: page.filter_on() };
         if let Some(body) = page.slots.get_mut(page.tab).and_then(|s| s.body()) {
             view_row_menu = body.picture(&pic, l.pane, &f)?;
         }
@@ -3525,7 +3548,7 @@ mod tests {
         let l = n.page.lay(WINDOW.w, WINDOW.h);
         let tree = n.page.shown_tree().cloned();
         let (pal, ink) = (n.page.pal, n.page.ink);
-        let f = Frame { view: &WINDOW, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: tree.as_ref(), focused: true, whole: None, began: None, scanning: false, filtered: false };
+        let f = Frame { view: &WINDOW, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: tree.as_ref(), focused: true, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
         let pic = Picture { picks: rows.to_vec(), ..Picture::default() };
         body(n, page::FILES_TAB).picture(&pic, l.pane, &f).unwrap();
     }
@@ -3848,29 +3871,53 @@ mod tests {
     fn settings_dont_open_over_a_review_sheet() {
         let mut n = next();
         n.page.tab = 2;
-        assert_eq!(n.settings_refused(), None, "the Advisor with no review open");
         n.page.slots[2] = tabs::Slot::built(Busy { sheet: true, running: false });
-        assert_eq!(n.settings_refused(), Some(settings_host::SETTINGS_OVER_REVIEW));
+        assert!(!n.open_settings_page() && n.settings_open.is_none());
+        assert_eq!(n.page.said.as_deref(), Some(settings_host::SETTINGS_OVER_REVIEW));
+        // the sheet closed: Settings opens
         n.page.slots[2] = tabs::Slot::built(Busy { sheet: false, running: false });
-        assert_eq!(n.settings_refused(), None);
+        assert!(n.open_settings_page() && n.settings_open.is_some());
     }
 
     #[test]
     fn no_scan_and_no_windows_menu_while_a_clean_up_or_an_uncompress_runs() {
         let mut n = next();
-        assert_eq!(n.file_op_refusal(advisor_page::WHY_SCAN_BUSY), None);
+        let folder = std::env::temp_dir();
+        assert!(n.windows_menu_may(&folder, false, 1), "nothing runs: the menu may open");
         // the real pages say a clean-up runs whichever tab shows
         n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(Busy { sheet: false, running: true });
-        assert_eq!(n.file_op_refusal(advisor_page::WHY_SCAN_BUSY), Some("A file operation is running: scan again when it has finished."));
-        assert_eq!(n.file_op_refusal(advisor_page::WHY_MENU_BUSY), Some("A clean-up or file operation is running: the Windows menu is back when it has finished."));
+        // a scan isn't started, nor queued behind one reading
+        assert_eq!(n.begin_scan(Source::Folder(folder.clone())), None);
+        assert!(n.page.header.job.is_none() && n.pending.is_none());
+        assert_eq!(n.page.said.as_deref(), Some("A file operation is running: scan again when it has finished."));
+        assert!(!n.windows_menu_may(&folder, false, 1));
+        assert_eq!(n.page.said.as_deref(), Some("A clean-up or file operation is running: the Windows menu is back when it has finished."));
     }
 
     #[test]
     fn a_clean_ups_rescans_go_only_into_the_scan_it_ran_on() {
-        let t0 = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
-        let t1 = t0 + std::time::Duration::from_secs(5);
-        assert!(rescans_for(Some(t0), Some(t0)));
-        assert!(!rescans_for(Some(t0), Some(t1)), "a scan that replaced it keeps its own reading");
-        assert!(!rescans_for(None, Some(t0)) && !rescans_for(Some(t0), None));
+        // a clean-up that ran on scan 5 took a.bin; what it changed comes in between events
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(cleaners_page::CleanersPage::new()));
+        let mut n = next();
+        n.page.slots[2] = tabs::Slot::built(crate::advisor_page::AdvisorPage::new(shared.clone()));
+        let t = tree_of(&[("a.bin", 0, 10, false), ("b.bin", 0, 20, false)]);
+        let gone = t.root_path.join("a.bin");
+        let began = std::time::SystemTime::now();
+        let ran = |n: &mut Next, scan: u64| {
+            n.page.tree = Some(Arc::new(t.clone()));
+            n.page.began = Some(began);
+            n.page.scan_id = scan;
+            let mut cl = shared.borrow_mut();
+            cl.flow.run_scan = Some(5);
+            cl.flow.rescans = vec![(gone.clone(), None)];
+            drop(cl);
+            assert!(!n.take_background());
+            n.page.tree.as_ref().unwrap().nodes[0].size
+        };
+        assert_eq!(ran(&mut n, 5), 20, "into the scan it ran on");
+        // another scan that began at the same moment (a CSV's file time can make two equal):
+        // it keeps its own reading
+        assert_eq!(ran(&mut n, 6), 30);
+        assert_eq!(ran(&mut n, 0), 30, "nor into no scan");
     }
 }

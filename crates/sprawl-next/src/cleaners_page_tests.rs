@@ -541,7 +541,7 @@ fn drawn_with_focus(pg: &mut CleanersPage, w: f32, h: f32, dark: bool, focused: 
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
     let (pal, ink) = (look::palette(dark, false), look::ink(dark));
     let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused, whole: None, began: None, scanning: false, filtered: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
     // as the window lays it out for this page: no footer, the pane down to 10 px above the edge
     let mut pane = crate::page::lay(w, h, true).pane;
     pane.h = h - 10.0 - pane.y;
@@ -1423,4 +1423,21 @@ fn a_press_on_a_disabled_tick_during_a_run_says_why_in_this_tabs_running_pane() 
     release(&mut pg, why);
     let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
     assert!(geo.side_content >= before + 14.0, "the reason is painted in the running pane: {before} -> {}", geo.side_content);
+}
+
+#[test]
+fn the_first_reads_rules_are_those_of_the_memory_it_read() {
+    // the page's memory not read yet; the read reads it, with rules changed since last checked
+    let (r, _) = reader(|gen| {
+        let mut m = Memory::fresh();
+        m.rules_gen = 4;
+        m.rules_seen = 3;
+        Answer { memory: Some(Ok(m)), procs: Some((Instant::now(), Some(HashSet::new()))), own: Ok(own(gen)) }
+    });
+    let mut pg = CleanersPage::with_policy(Policy { persist: false, profile: true }).wired(Some(r), None, None);
+    pg.inline = true;
+    pg.start_read();
+    assert!(pg.poll() && pg.report().is_some());
+    assert_eq!(pg.memory.rules_gen, 4);
+    assert!(!pg.memory.check_owed(), "made with those rules: nothing is owed, no second read");
 }

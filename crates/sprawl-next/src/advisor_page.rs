@@ -353,6 +353,9 @@ pub struct AdvisorPage {
     /// taken in (tallied, recorded, remembered); true when no run is left. A test's stand-in for
     /// a run still on its item.
     pub poll_run: fn(&Shared) -> bool,
+    /// How a report's worker reads the memory when it hasn't been read yet
+    /// ([`Memory::load_app`]); a test's in a test.
+    pub load_memory: fn() -> Result<Memory, String>,
     /// The whole scan on screen (never a filtered view), when it began, and whether a scan runs.
     pub whole: Option<Arc<Tree>>,
     pub began: Option<SystemTime>,
@@ -427,6 +430,7 @@ impl AdvisorPage {
             press_sheet: None,
             closing_wait: sprawl_advisor::clean::wait_for_publish,
             poll_run: poll_run_now,
+            load_memory: || Memory::load_app().map_err(|e| e.to_string()),
             whole: None,
             began: None,
             scanning: false,
@@ -569,21 +573,25 @@ impl AdvisorPage {
         }
         self.gen += 1;
         let gen = self.gen;
-        let (memory, rules_gen, profile) = {
+        let (memory, profile) = {
             let cl = self.cl.borrow();
-            (cl.memory_loaded().then(|| cl.memory.clone()), cl.memory.rules_gen, cl.policy.profile)
+            (cl.memory_loaded().then(|| cl.memory.clone()), cl.policy.profile)
         };
+        let load = self.load_memory;
         let progress = Progress::new();
         let (tx, rx) = channel();
         let (t2, p2, p3) = (tree.clone(), progress.clone(), progress);
         let job = move || {
             let (loaded, memory) = match memory {
                 Some(m) => (None, m),
-                None => match Memory::load_app() {
+                None => match load() {
                     Ok(m) => (Some(Ok(m.clone())), m),
-                    Err(e) => (Some(Err(e.to_string())), Memory::fresh()),
+                    Err(e) => (Some(Err(e)), Memory::fresh()),
                 },
             };
+            // the rules this report is made with: the memory's it was made from (read here on
+            // the first report, which can be newer than the page's)
+            let rules_gen = memory.rules_gen;
             let measured_at = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let stop = p2.clone();
             // a run that reads none of the user's (a picture's, a timed run's): the scan and the
@@ -1812,7 +1820,7 @@ impl AdvisorPage {
         self.visible = true;
         let (whole, began, scanning, filtered) = frame_scan(f);
         self.scan(whole, began, scanning, filtered);
-        self.cl.borrow_mut().flow.window_scan = f.began;
+        self.cl.borrow_mut().flow.window_scan = f.scan_id;
         let mut changed = self.poll_analysis();
         if std::mem::take(&mut self.cl.borrow_mut().flow.remake_advisor) && !self.picture {
             self.start_analysis();

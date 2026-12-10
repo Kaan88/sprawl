@@ -47,6 +47,9 @@ pub struct Frame<'a> {
     /// what the Advisor looks at and checks a clean-up against.
     pub whole: Option<&'a Arc<Tree>>,
     pub began: Option<std::time::SystemTime>,
+    /// The scan on screen by the window's scan generation (0: none): what a clean-up's
+    /// rescans are tagged with.
+    pub scan_id: u64,
     pub scanning: bool,
     /// A filter is on: its view on screen, or a new scan held for its view (then `tree` is
     /// None). The Advisor gives no advice while it is.
@@ -126,9 +129,9 @@ pub enum Took {
 pub struct Background {
     pub redraw: bool,
     pub rescans: Vec<(PathBuf, Option<Tree>)>,
-    /// When the scan the clean-up ran on began: the rescans go into that scan only, never into
-    /// one that replaced it.
-    pub rescans_scan: Option<std::time::SystemTime>,
+    /// The scan the clean-up ran on (the window's scan generation): the rescans go into that
+    /// scan only, never into one that replaced it.
+    pub rescans_scan: Option<u64>,
     pub close: bool,
 }
 

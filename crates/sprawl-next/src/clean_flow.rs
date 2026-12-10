@@ -961,10 +961,11 @@ pub struct FlowState {
     /// The review just opened: the rest of the click sequence that opened it (a double-click's
     /// second press) is swallowed, until a single click.
     pub swallow: bool,
-    /// When the scan on screen began (from the window, on each draw and event), and the scan the
-    /// running or last clean-up ran on: its rescans go only into that scan.
-    pub window_scan: Option<SystemTime>,
-    pub run_scan: Option<SystemTime>,
+    /// The scan on screen by the window's scan generation (from the window, on each draw and
+    /// event), and the scan the running or last clean-up ran on: its rescans go only into that
+    /// scan (never a time: two scans can share one).
+    pub window_scan: u64,
+    pub run_scan: Option<u64>,
     /// Put back wrote registry values back: each page's report is made again (the Advisor's,
     /// the Cleaners tab's), a read in flight read again.
     pub remake_advisor: bool,
@@ -1027,7 +1028,7 @@ impl FlowState {
 
     /// The run started.
     pub fn started(&mut self) {
-        self.run_scan = self.window_scan;
+        self.run_scan = Some(self.window_scan);
         self.started_at = Some(SystemTime::now());
         self.ended_at = None;
         self.stop_pressed = false;

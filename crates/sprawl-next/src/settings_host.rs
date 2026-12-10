@@ -163,15 +163,23 @@ fn folder(var: &str) -> Option<PathBuf> {
 impl Next {
     /// Options > Settings... and Ctrl+Shift+S: the page opens over the window, on General.
     pub(crate) fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.open_settings_page() {
+            cx.set_title("Settings - Sprawl");
+        }
+        cx.request_redraw_all();
+    }
+
+    /// [`open_settings`](Self::open_settings) but the window's title and redraw: true when the
+    /// page opened.
+    pub(crate) fn open_settings_page(&mut self) -> bool {
         if self.settings_open.is_some() {
-            return;
+            return false;
         }
         // not over a review: a setting saved there (the Recycle Bin) would change what its
         // consents were given for
         if let Some(why) = self.settings_refused() {
             self.page.said = Some(why.into());
-            cx.request_redraw_all();
-            return;
+            return false;
         }
         // whatever popup was open is closed; the tab under keeps all it had
         self.page.strip.close();
@@ -188,8 +196,7 @@ impl Next {
         sp.draft.writer = self.draft_writer();
         self.settings_open = Some(sp);
         self.title_before = Some(std::mem::replace(&mut self.page.title, TITLE.into()));
-        cx.set_title("Settings - Sprawl");
-        cx.request_redraw_all();
+        true
     }
 
     /// Why Settings doesn't open now: a review sheet is open on the tab shown.

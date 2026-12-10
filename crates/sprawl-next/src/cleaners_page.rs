@@ -569,6 +569,13 @@ impl CleanersPage {
         self
     }
 
+    /// The page as one whose memory hasn't been read yet (tests: a first read reads it).
+    #[cfg(test)]
+    pub(crate) fn unread(mut self) -> CleanersPage {
+        self.memory_loaded = false;
+        self
+    }
+
     /// The report on show.
     pub fn report(&self) -> Option<&Report> {
         self.own.as_ref().map(|o| &o.report)
@@ -662,7 +669,12 @@ impl CleanersPage {
             Err(TryRecvError::Disconnected) => Answer { memory: None, procs: None, own: Err(OwnFailed::Unreadable) },
         };
         let stale = r.memory_rev != self.memory_rev;
-        let rules_gen = r.rules_gen;
+        // the rules the read was made with: the memory's it read for itself on the first read
+        // (which can be newer than the page's), else the page's when it began
+        let rules_gen = match (&a.memory, self.memory_loaded) {
+            (Some(Ok(m)), false) => m.rules_gen,
+            _ => r.rules_gen,
+        };
         self.reading = None;
         if !self.memory_loaded {
             match a.memory {
@@ -2484,7 +2496,7 @@ impl Body for CleanersPage {
 
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
         self.scanning = f.scanning;
-        self.flow.window_scan = f.began;
+        self.flow.window_scan = f.scan_id;
         self.shown();
         self.poll();
         self.preview_poll();
@@ -2498,7 +2510,7 @@ impl Body for CleanersPage {
 
     fn event(&mut self, cx: &mut Cx<'_, crate::Msg>, event: &Event, _pane: Rect, f: &Frame) -> Took {
         self.scanning = f.scanning;
-        self.flow.window_scan = f.began;
+        self.flow.window_scan = f.scan_id;
         if self.poll() | self.preview_poll() | self.poll_flow() {
             cx.request_redraw_all();
         }
