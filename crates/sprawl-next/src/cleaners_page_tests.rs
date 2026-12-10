@@ -850,11 +850,12 @@ fn runs_that_may_not_read_the_profile_read_and_write_nothing() {
     assert!(live.reads() && live.saves.sink.is_some() && live.procs_reader.is_some());
 }
 
-/// A folder of this test's own under the worktree's target folder.
+/// A folder of this test's own under the worktree's target folder, made new: one already there
+/// is never used, nor taken away.
 fn scratch(tag: &str) -> PathBuf {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(r"..\..\target\c22r1-tests").join(format!("{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(r"..\..\target\c22r1-tests");
+    let p = crate::clean_flow::tests::fresh_dir(&base, &format!("{tag}-{}-{stamp}", std::process::id()));
     sprawl_core::canonical_root(&p)
 }
 

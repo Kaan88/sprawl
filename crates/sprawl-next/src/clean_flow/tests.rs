@@ -653,6 +653,47 @@ fn a_registry_value_added_after_the_review_is_not_removed() {
     assert!(b.c.running().is_none());
 }
 
+#[test]
+fn a_child_refuses_a_root_that_leads_out_of_its_fixture_and_a_fixture_is_never_reused() {
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+    let base = fresh_dir(&fixture_base(), &format!("sprawl-containment-{}-{stamp}", std::process::id()));
+    let fx = fresh_dir(&base, &format!("{FIXTURE_PREFIX}check"));
+    std::fs::write(fx.join(FIXTURE_MARK), b"sprawl test fixture").unwrap();
+    let home = fx.join(r"Users\Ada");
+    for d in [r"AppData\Local", r"AppData\Roaming"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    let outside = fresh_dir(&base, "outside");
+    let env = |local: PathBuf| {
+        let (home, fx) = (home.clone(), fx.clone());
+        move |v: &str| {
+            Some(match v {
+                "USERPROFILE" => home.clone(),
+                "APPDATA" => home.join(r"AppData\Roaming"),
+                "LOCALAPPDATA" => local.clone(),
+                "TEMP" | "TMP" => home.join(r"AppData\Local\Temp"),
+                "SystemDrive" => fx.clone(),
+                _ => return None,
+            })
+        }
+    };
+    let temp = home.join(r"AppData\Local\Temp");
+    assert_eq!(fixture_checked(&fx, &base, &env(home.join(r"AppData\Local")), &temp), Ok(()));
+    // LOCALAPPDATA written inside the fixture, but a junction to a folder outside it
+    let link = home.join("LinkedLocal");
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&outside).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stdout));
+    let why = fixture_checked(&fx, &base, &env(link.clone()), &temp).unwrap_err();
+    assert!(why.starts_with("LOCALAPPDATA"), "{why}");
+    // a fixture folder that is not directly in the base it was handed
+    assert!(fixture_checked(&fx, &outside, &env(home.join(r"AppData\Local")), &temp).is_err());
+    // a folder already there is never made a fixture of
+    assert!(std::panic::catch_unwind(|| fresh_dir(&base, "outside")).is_err(), "a fixture's folder is new");
+    assert!(outside.is_dir());
+    let _ = std::fs::remove_dir(&link);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 // ---- what names a target is never cut short, at the smallest window ----------------------
 
 /// The Advisor's pane at the smallest window (900 by 560), as the window lays it out.
@@ -777,6 +818,42 @@ pub(crate) fn fixture_base() -> PathBuf {
     std::env::var_os("SPRAWL_FIXTURE_BASE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
 
+/// `p` as Windows resolves it: its deepest folder that is there, through every link and short
+/// name, with the rest after it (a part that climbs, `..`, is refused). Two of these compare by
+/// where they are, not by how they were written.
+pub(crate) fn resolved(p: &Path) -> PathBuf {
+    assert!(!p.components().any(|c| c == std::path::Component::ParentDir), "{} climbs out", p.display());
+    let mut rest = Vec::new();
+    let mut at = p.to_path_buf();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&at) {
+            // written as a drive path again (C:\...), as the rest of Windows writes it
+            let text = real.to_string_lossy();
+            let real = match text.strip_prefix(r"\\?\") {
+                Some(plain) if plain.as_bytes().get(1) == Some(&b':') => PathBuf::from(plain),
+                _ => real,
+            };
+            return rest.iter().rev().fold(real, |acc, c: &std::ffi::OsString| acc.join(c));
+        }
+        match (at.file_name().map(|n| n.to_os_string()), at.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                at = parent.to_path_buf();
+            }
+            _ => panic!("{} has no folder that is there", p.display()),
+        }
+    }
+}
+
+/// Folder `name` in `base`, made new: one already there is never written into nor taken
+/// away (the test stops instead).
+pub(crate) fn fresh_dir(base: &Path, name: &str) -> PathBuf {
+    std::fs::create_dir_all(base).unwrap();
+    let p = base.join(name);
+    std::fs::create_dir(&p).unwrap_or_else(|e| panic!("{} is new ({e})", p.display()));
+    p
+}
+
 pub(crate) fn write(p: &Path, len: u64, age_days: u64) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     let f = std::fs::File::create(p).unwrap();
@@ -817,18 +894,22 @@ pub(crate) fn build_fixture(fx: &Path) -> PathBuf {
 /// (with what the child printed), and takes the fixture away.
 pub(crate) fn with_fixture(child: &str, check: impl FnOnce(&Path, &str)) {
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-    let fx = fixture_base().join(format!("{FIXTURE_PREFIX}{}-{stamp}", std::process::id()));
-    if let Some(docs) = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Documents")) {
+    // the base as Windows resolves it, handed to the child as it is (the child's own TEMP is
+    // the fixture's, so it could not work the base out again)
+    std::fs::create_dir_all(fixture_base()).unwrap();
+    let base = resolved(&fixture_base());
+    let fx = base.join(format!("{FIXTURE_PREFIX}{}-{stamp}", std::process::id()));
+    if let Some(docs) = std::env::var_os("USERPROFILE").map(|h| resolved(&PathBuf::from(h).join("Documents"))) {
         assert!(!fx.starts_with(&docs), "a fixture is never made under Documents");
     }
     // made fresh: a folder already there is never written into, nor taken away after
-    std::fs::create_dir_all(fixture_base()).unwrap();
-    std::fs::create_dir(&fx).expect("a fixture's folder is new");
+    let fx = fresh_dir(&base, &fx.file_name().unwrap().to_string_lossy());
     std::fs::write(fx.join(FIXTURE_MARK), b"sprawl test fixture").unwrap();
     let home = build_fixture(&fx);
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args([child, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
         .env("SPRAWL_FLOW_CHILD", &fx)
+        .env("SPRAWL_FIXTURE_BASE", &base)
         .env("USERPROFILE", &home)
         .env("APPDATA", home.join(r"AppData\Roaming"))
         .env("LOCALAPPDATA", home.join(r"AppData\Local"))
@@ -879,16 +960,37 @@ const FIXTURE_MARK: &str = "sprawl-fixture.txt";
 /// clean-up writes to or under (the profile, its two AppData folders, the temporary folders,
 /// Downloads) inside it.
 pub(crate) fn child_fixture() -> PathBuf {
-    let fx = PathBuf::from(std::env::var_os("SPRAWL_FLOW_CHILD").expect("only as the parent's child"));
-    let name = fx.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    assert!(name.starts_with(FIXTURE_PREFIX) && fx.starts_with(fixture_base()), "{} is not a fixture's folder", fx.display());
-    assert!(fx.join(FIXTURE_MARK).is_file(), "the parent's mark is in {}", fx.display());
-    let var = |v: &str| PathBuf::from(std::env::var_os(v).unwrap_or_else(|| panic!("{v} is set")));
-    for v in ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "SystemDrive"] {
-        assert!(var(v).starts_with(&fx), "{v} is inside the fixture");
+    let given = PathBuf::from(std::env::var_os("SPRAWL_FLOW_CHILD").expect("only as the parent's child"));
+    let base = PathBuf::from(std::env::var_os("SPRAWL_FIXTURE_BASE").expect("the parent hands its fixture base"));
+    if let Err(why) = fixture_checked(&given, &base, &|v| std::env::var_os(v).map(PathBuf::from), &std::env::temp_dir()) {
+        panic!("{why}");
     }
-    assert!(var("USERPROFILE").join("Downloads").starts_with(&fx) && std::env::temp_dir().starts_with(&fx));
-    fx
+    given
+}
+
+/// [`child_fixture`]'s checks, of `given` in `base` with the environment `var` and the
+/// temporary folder `temp`: by where each folder is (through links and short names), never by
+/// how it is written.
+pub(crate) fn fixture_checked(given: &Path, base: &Path, var: &dyn Fn(&str) -> Option<PathBuf>, temp: &Path) -> Result<(), String> {
+    let (fx, base) = (resolved(given), resolved(base));
+    let name = fx.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if !name.starts_with(FIXTURE_PREFIX) || fx.parent() != Some(base.as_path()) {
+        return Err(format!("{} is not a fixture's folder in {}", fx.display(), base.display()));
+    }
+    if !fx.join(FIXTURE_MARK).is_file() {
+        return Err(format!("the parent's mark is not in {}", fx.display()));
+    }
+    for v in ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "SystemDrive"] {
+        let p = var(v).ok_or_else(|| format!("{v} is not set"))?;
+        if !resolved(&p).starts_with(&fx) {
+            return Err(format!("{v} ({}) is not inside the fixture", p.display()));
+        }
+    }
+    let downloads = var("USERPROFILE").unwrap_or_default().join("Downloads");
+    if !resolved(&downloads).starts_with(&fx) || !resolved(temp).starts_with(&fx) {
+        return Err("Downloads or the temporary folder is not inside the fixture".into());
+    }
+    Ok(())
 }
 
 /// The fixture read as a scan, the Advisor's report on it, and its two findings ticked
