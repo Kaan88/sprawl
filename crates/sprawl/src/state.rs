@@ -61,28 +61,9 @@ fn scan_result<T>(result: std::io::Result<T>, cancelled: bool) -> std::io::Resul
     else { result }
 }
 
-/// How a scan was read, as the header and the status line say it.
-fn method_label(m: sprawl_core::ScanMethod) -> &'static str {
-    match m {
-        sprawl_core::ScanMethod::Mft => "read from the MFT",
-        sprawl_core::ScanMethod::Csv => "loaded from CSV",
-        sprawl_core::ScanMethod::Walk => "folder walk",
-    }
-}
-
-/// The header's name for the volume a path is on: "Drive C:", "Share:" for a network path,
-/// "Drives:" for a scan of several folders.
-fn drive_label(path: &std::path::Path) -> String {
-    let s = path.to_string_lossy();
-    let b = s.as_bytes();
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        format!("Drive {}:", (b[0] as char).to_ascii_uppercase())
-    } else if s.starts_with(r"\\") {
-        "Share:".into()
-    } else {
-        "Drives:".into()
-    }
-}
+// How a scan was read, and the header's name for a volume: moved to sprawl-shell, whose
+// commands_logic the new front end reads too.
+pub(crate) use sprawl_shell::commands_logic::{drive_label, method_label};
 
 #[cfg(test)]
 mod scan_again_tests {
@@ -107,15 +88,7 @@ mod scan_again_tests {
 
 #[cfg(test)]
 mod scan_result_tests {
-    use super::{drive_label, scan_result};
-
-    #[test]
-    fn the_header_names_the_drive_a_scan_is_on() {
-        assert_eq!(drive_label(std::path::Path::new(r"c:\Users\x")), "Drive C:");
-        assert_eq!(drive_label(std::path::Path::new(r"D:\")), "Drive D:");
-        assert_eq!(drive_label(std::path::Path::new(r"\\server\share\x")), "Share:");
-        assert_eq!(drive_label(std::path::Path::new(sprawl_core::MULTIPLE)), "Drives:");
-    }
+    use super::scan_result;
 
     #[test]
     fn cancellation_wins_over_a_completed_or_failed_worker() {

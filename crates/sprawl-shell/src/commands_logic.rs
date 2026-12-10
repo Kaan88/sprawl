@@ -55,6 +55,30 @@ pub const SORT_PREFIX: &str = "mSort";
 pub const SORT_REVERSE: &str = "mSortReverse";
 pub const ANTIALIAS: &[&str] = &["aaOff", "aaLow", "aaMedium", "aaHigh"];
 
+/// How a scan was read, as the header and the status line say it. Moved from the WinUI front
+/// end's state.rs, which takes it from here.
+pub fn method_label(m: sprawl_core::ScanMethod) -> &'static str {
+    match m {
+        sprawl_core::ScanMethod::Mft => "read from the MFT",
+        sprawl_core::ScanMethod::Csv => "loaded from CSV",
+        sprawl_core::ScanMethod::Walk => "folder walk",
+    }
+}
+
+/// The header's name for the volume a path is on: "Drive C:", "Share:" for a network path,
+/// "Drives:" for a scan of several folders.
+pub fn drive_label(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        format!("Drive {}:", (b[0] as char).to_ascii_uppercase())
+    } else if s.starts_with(r"\\") {
+        "Share:".into()
+    } else {
+        "Drives:".into()
+    }
+}
+
 /// The displayed root is available for a repeat scan if it came from one location on disk.
 pub fn current_scan(tree: Option<&Tree>) -> Option<PathBuf> {
     tree.filter(|t| t.method != sprawl_core::ScanMethod::Csv && t.nodes[ROOT].name != sprawl_core::MULTIPLE).map(|t| t.path_of(ROOT))
@@ -170,5 +194,16 @@ mod tests {
         assert_eq!(requested_scan("ScanButton", Some(old.clone()), Some(&chosen)), Some(PathBuf::from(&chosen)));
         assert_eq!(requested_scan("mScan", Some(old), Some(&chosen)), Some(PathBuf::from(r"D:\Old scan")));
         assert_eq!(requested_scan("mScan", None, Some(&chosen)), Some(PathBuf::from(&chosen)));
+    }
+
+    #[test]
+    fn the_header_names_the_drive_a_scan_is_on_and_how_the_scan_was_read() {
+        assert_eq!(drive_label(std::path::Path::new(r"c:\Users\x")), "Drive C:");
+        assert_eq!(drive_label(std::path::Path::new(r"D:\")), "Drive D:");
+        assert_eq!(drive_label(std::path::Path::new(r"\\server\share\x")), "Share:");
+        assert_eq!(drive_label(std::path::Path::new(sprawl_core::MULTIPLE)), "Drives:");
+        assert_eq!(method_label(sprawl_core::ScanMethod::Mft), "read from the MFT");
+        assert_eq!(method_label(sprawl_core::ScanMethod::Csv), "loaded from CSV");
+        assert_eq!(method_label(sprawl_core::ScanMethod::Walk), "folder walk");
     }
 }
