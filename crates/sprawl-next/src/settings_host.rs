@@ -285,7 +285,7 @@ impl Next {
     pub(crate) fn late_settings_saved(&mut self, view: &View, attempt: settings_data::SaveAttempt, written: &Settings) -> Option<usize> {
         let sequence = attempt.sequence;
         let keys: Vec<_> = attempt.keys().filter(|&key| {
-            self.settings_applied.get(key).is_none_or(|&applied| applied < sequence)
+            key != "searchDrivesOn" && self.settings_applied.get(key).is_none_or(|&applied| applied < sequence)
         }).collect();
         if let Some(sp) = self.settings_open.as_mut() {
             sp.late_saved(attempt, written);
@@ -305,9 +305,6 @@ impl Next {
         }
         apply_tuning(&saved);
         self.page.apply_saved(&saved, &stored);
-        if stored.contains(&"searchDrivesOn") {
-            self.scope_saving = false;
-        }
         if stored.iter().any(|key| matches!(*key, "searchDrivesOn" | "searchDrivesOff" | "snapshots" | "searchSnapshots")) {
             self.search_settings_changed();
         }

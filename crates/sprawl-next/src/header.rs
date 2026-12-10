@@ -193,14 +193,15 @@ impl Header {
     /// The drives were read: the picker lists them as the WinUI front end's DriveBox does, the
     /// first chosen (or the one chosen before, when it is still there), and with nothing
     /// scanned the facts card names it, with `space` its volume's numbers.
-    pub fn set_drives(&mut self, drives: Vec<Drive>, space: Option<(u64, u64)>) {
+    pub fn set_drives(&mut self, drives: Vec<Drive>, space: Option<(String, (u64, u64))>) {
         let before = self.picked_root();
         let at = before.and_then(|r| drives.iter().position(|d| d.root == r)).unwrap_or(0);
         self.drive = Dropdown::new(drives.iter().enumerate().map(|(i, d)| (i, picker_name(d))).collect::<Vec<_>>(), at);
         self.drives = drives;
         if self.scanned.is_none() {
             self.selected = self.picked_root().map(PathBuf::from);
-            self.space = space;
+            self.ask_space();
+            self.space = space.and_then(|(root, space)| (self.selected.as_deref() == Some(Path::new(&root))).then_some(space));
         }
     }
 
@@ -543,7 +544,7 @@ mod tests {
         let mut h = Header::new(false);
         h.selected = Some(PathBuf::from(r"C:\"));
         let asked = h.ask_space();
-        assert!(!h.set_space(Path::new(r"D:\"), asked, Some((100, 40))), "asked for a drive picked before");
+        assert!(!h.set_space(Path::new(r"D:\"), asked, Some((r"C:\".into(), (100, 40)))), "asked for a drive picked before");
         assert_eq!(h.space, None);
         assert!(h.set_space(Path::new(r"C:\"), asked, Some((100, 40))));
         assert_eq!(h.space, Some((100, 40)));

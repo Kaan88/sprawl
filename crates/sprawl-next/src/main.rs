@@ -199,7 +199,7 @@ pub(crate) enum Msg {
     /// A folder picked in Windows' dialog for the Where chip's "Inside a folder...".
     Folder(Option<PathBuf>),
     /// The drives, and the free space of the first one's volume.
-    Drives(drives::DriveInventory, Option<(u64, u64)>),
+    Drives(drives::DriveInventory, DriveSpace),
     /// "Keep a history of searches" was written into the settings file (by the menu, a Settings
     /// Save, a Save at the close prompt), whenever that was: what the file now says, or why the
     /// menu's write failed.
@@ -243,9 +243,9 @@ fn next_job(rx: &std::sync::mpsc::Receiver<SearchJob>) -> Result<Option<SearchJo
     Ok((!job.cancel.load(Ordering::Relaxed)).then_some(job))
 }
 
-fn discover_search_drives() -> (drives::DriveInventory, Option<(u64, u64)>) {
+fn discover_search_drives() -> (drives::DriveInventory, DriveSpace) {
     let list = drives::inventory();
-    let space = list.drives.first().and_then(|d| drives::disk_space(Path::new(&d.root)));
+    let space = list.drives.first().and_then(|d| drives::disk_space(Path::new(&d.root)).map(|space| (d.root.clone(), space)));
     (list, space)
 }
 
@@ -493,6 +493,8 @@ fn write_batch(save: &mut SaveBatch, report: &dyn Fn(String), batch: &mut Vec<(&
 }
 
 /// Where a flush of the settings writer is answered.
+type DriveSpace = Option<(String, (u64, u64))>;
+
 type Answer = std::sync::mpsc::Sender<Result<(), String>>;
 
 /// The one thread that writes this window's settings, in the order they were asked for. What
@@ -1004,14 +1006,14 @@ impl Next {
         }
     }
 
-    fn open_scope_menu(&mut self, scope: Rect, discover: impl FnOnce() -> (drives::DriveInventory, Option<(u64, u64)>) + Send + 'static) {
+    fn open_scope_menu(&mut self, scope: Rect, discover: impl FnOnce() -> (drives::DriveInventory, DriveSpace) + Send + 'static) {
         self.request_search_drive_inventory(discover);
         self.open_search_places();
         self.page.ui.menu = Some((search_ui::Anchor::Scope, self.page.scope_menu(scope)));
     }
 
-    fn request_search_drive_inventory(&mut self, discover: impl FnOnce() -> (drives::DriveInventory, Option<(u64, u64)>) + Send + 'static) {
-        let Some(post) = self.post.clone().filter(|_| self.saves && !self.drive_request_pending) else { return };
+    fn request_search_drive_inventory(&mut self, discover: impl FnOnce() -> (drives::DriveInventory, DriveSpace) + Send + 'static) {
+        let Some(post) = self.post.clone().filter(|_| !self.drive_request_pending) else { return };
         self.drive_request_pending = true;
         std::thread::spawn(move || {
             let (list, space) = discover();
@@ -1019,7 +1021,7 @@ impl Next {
         });
     }
 
-    fn accept_search_drive_inventory(&mut self, inventory: drives::DriveInventory, space: Option<(u64, u64)>, scope: Rect) {
+    fn accept_search_drive_inventory(&mut self, inventory: drives::DriveInventory, space: DriveSpace, scope: Rect) {
         self.drive_request_pending = false;
         let changed: Vec<_> = self.fixed_inventory.iter().filter(|(root, before)| {
             before.is_none() || inventory.fixed.get(*root) != Some(*before)
@@ -1029,6 +1031,9 @@ impl Next {
             let _ = self.page.more.drop_drive(root);
         }
         self.page.header.set_drives(inventory.drives, space);
+        if let Some(root) = self.page.header.selected.clone().filter(|_| self.page.header.scanned.is_none() && self.page.header.space.is_none()) {
+            self.ask_space(root);
+        }
         if let Some(sp) = self.settings_open.as_mut() {
             sp.set_drives(settings_host::fixed(&self.page));
         }
@@ -1117,7 +1122,10 @@ impl Next {
             return;
         }
         match result {
-            Ok(write) => self.apply_scope_write(write),
+            Ok(write) => {
+                self.scope_saving = false;
+                if !self.apply_scope_write(write) { self.search(); }
+            }
             Err(why) => {
                 if self.scope_saving {
                     self.scope_saving = false;
@@ -1128,10 +1136,12 @@ impl Next {
         }
     }
 
-    fn apply_scope_write(&mut self, write: ScopeWrite) {
+    fn apply_scope_write(&mut self, write: ScopeWrite) -> bool {
         if self.writer.as_ref().is_some_and(|writer| writer.scope_revision.load(Ordering::SeqCst) == write.revision) {
-            self.scope_saving = false;
             self.apply_scope_lists(write.lists.0, write.lists.1);
+            true
+        } else {
+            false
         }
     }
 
@@ -1978,7 +1988,7 @@ impl Next {
                 }
             }
             Msg::SearchScopeLanded(attempt, landed) => self.search_scope_landed(attempt, landed),
-            Msg::SettingsScopeLanded(landed) => self.apply_scope_write(landed),
+            Msg::SettingsScopeLanded(landed) => { self.apply_scope_write(landed); }
             Msg::SavedScanList(request, entries) => self.take_saved_scan_list(request, entries),
             other => return Some(other),
         }
@@ -3497,13 +3507,15 @@ impl App for Next {
                 match result {
                     Ok(place) => {
                         self.page.places.push(Arc::new(place));
-                        self.page.places_changed();
+                        if self.page.ui.reads.dates.is_empty() { self.page.places_changed(); }
                     }
                     Err(why) => self.page.failed.push((label, why)),
                 }
                 // what is typed already is searched in the place that has just come
-                self.read_box();
-                self.search();
+                if self.page.ui.reads.dates.is_empty() {
+                    self.read_box();
+                    self.search();
+                }
             }
             Msg::Hits(hits) => {
                 if !self.page.set_hits(hits, self.gen) {
@@ -4039,7 +4051,8 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
                 list.push(Drive { root, label: "Local Disk".into(), kind: 3 });
             }
         }
-        page.header.set_drives(list, page.header.space);
+        let space = page.header.picked_root().zip(page.header.space);
+        page.header.set_drives(list, space);
     }
     // For the reading picture, the host has dispatched a real query but has yet to
     // consume the worker's answer. Other pictures draw the settled result.
@@ -5085,7 +5098,7 @@ mod tests {
         n.settings_open = Some(sp);
         n.route_settings_outcome(&WINDOW, saved, |_, _| {});
         let generation = n.page.place_gen;
-        assert!(n.search_message(true, old).is_none());
+        assert!(n.search_message(&WINDOW, old, |_, _| {}).is_none());
         assert_eq!(n.page.settings.get("searchDrivesOn"), Some(r"E:\"));
         assert_eq!(n.page.more.on_list(), ["E:"]);
         assert_eq!(n.page.place_gen, generation);
@@ -5155,7 +5168,7 @@ mod tests {
         assert!(n.page.searching && !n.page.live() && rx.try_recv().is_err());
         let reading = messages.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(reading, Msg::ScanPlace(..)));
-        assert!(n.search_message(true, reading).is_none());
+        assert!(n.search_message(&WINDOW, reading, |_, _| {}).is_none());
         assert!(answer(&mut n, &rx));
         let names: Vec<_> = n.page.hits.rows.iter().map(|&r| name_of(&n, r)).collect();
         assert_eq!(names, ["visible.bin", "other.bin"]);
@@ -5299,7 +5312,7 @@ mod tests {
         assert_eq!(Settings::load_from(&file).get("searchDrivesOff"), Some(""));
         // Apply the acknowledged setting without probing the fictitious volume.
         n.saves = false;
-        assert!(n.search_message(true, Msg::SearchScopeLanded(attempt, landed)).is_none());
+        assert!(n.search_message(&WINDOW, Msg::SearchScopeLanded(attempt, landed), |_, _| {}).is_none());
         assert!(n.page.more.drives_on().contains(&root));
         assert!(answer(&mut n, &rx));
         assert!(n.page.live());
@@ -5323,11 +5336,11 @@ mod tests {
         let old = messages.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(old, Msg::SavedScanList(..)));
         n.search_settings_changed();
-        assert!(n.search_message(true, old).is_none());
+        assert!(n.search_message(&WINDOW, old, |_, _| {}).is_none());
         assert!(!n.page.more.is_reading());
         let current = messages.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(current, Msg::SavedScanList(..)));
-        assert!(n.search_message(true, current).is_none());
+        assert!(n.search_message(&WINDOW, current, |_, _| {}).is_none());
         assert!(n.page.more.is_reading());
         collect_place_reads(&mut n);
         assert!(answer(&mut n, &rx));
@@ -5337,7 +5350,7 @@ mod tests {
         n.tree_changed();
         let current = messages.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(current, Msg::ScanPlace(..)));
-        assert!(n.search_message(true, current).is_none());
+        assert!(n.search_message(&WINDOW, current, |_, _| {}).is_none());
         assert!(!n.page.more.has_places());
         assert!(answer(&mut n, &rx));
         assert!(n.page.rows_on_scan(&n.page.hits.rows));
