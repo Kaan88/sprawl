@@ -283,7 +283,7 @@ impl State {
                 // don't fit are counted and said there instead.
                 if self.view == View::Advisor && !arg.is_empty() {
                     arg += " --advisor";
-                    let ticked = &self.advisor.cleanup.ticked;
+                    let ticked = self.advisor.cleanup.ticked();
                     let room = ADMIN_ARGS_MAX - TICKS_LEFT_ROOM;
                     let mut carried = 0;
                     for k in ticked.iter().take(500) {
@@ -992,8 +992,7 @@ impl State {
             false,
             |s| {
                 if let Some(r) = &mut s.advisor.cleanup.running {
-                    r.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    r.stop_at.get_or_insert_with(std::time::Instant::now);
+                    r.request_stop();
                 }
                 s.advisor.close_after_cleanup = true;
                 crate::state::text(&s.root, "FootLeft", "Stopping the clean-up after this item, then closing...");

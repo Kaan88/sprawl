@@ -452,8 +452,7 @@ pub(crate) fn launch() -> windows_core::Result<()> {
         let tab = look::start_tab(look::start_choice(choice), s.settings.get("lastTab"), first.is_some(), restart);
         if restart {
             // ticks only become ticks for findings of the new report; the review still asks
-            s.advisor.cleanup.pending = Some(a.ticks.iter().take(500).map(|p| crate::cleanup::key(p)).collect());
-            s.advisor.cleanup.pending_left = a.ticks_left;
+            s.advisor.cleanup.carry_over(a.ticks.iter().take(500).map(|p| crate::cleanup::key(p)).collect(), a.ticks_left);
             s.command("TabAdvisor");
         } else {
             s.open_on(tab);

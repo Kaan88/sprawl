@@ -63,11 +63,11 @@ impl State {
     pub(crate) fn cleanup_defaults(&mut self) {
         self.cleanup_context_sync();
         let Some(r) = self.advice() else { return };
-        if self.advisor.cleanup.ticked_for == Some(r.tree) {
+        if self.advisor.cleanup.ticked_for() == Some(r.tree) {
             return;
         }
         let gen = r.tree;
-        if let Some(p) = self.advisor.cleanup.pending.as_ref() {
+        if let Some(p) = self.advisor.cleanup.pending() {
             let ticked = still_tickable(&r.findings, &r.counted, p);
             let left = self.advisor.cleanup.adopt_pending(ticked, gen);
             if left > 0 {
@@ -76,8 +76,8 @@ impl State {
             return;
         }
         // ticks the user chose stay, for findings that are still there and can be ticked
-        if !self.advisor.cleanup.auto && self.advisor.cleanup.ticked_for.is_some() {
-            let kept = still_tickable(&r.findings, &r.counted, &self.advisor.cleanup.ticked);
+        if !self.advisor.cleanup.auto() && self.advisor.cleanup.ticked_for().is_some() {
+            let kept = still_tickable(&r.findings, &r.counted, self.advisor.cleanup.ticked());
             self.advisor.cleanup.keep_ticks(kept, gen);
             return;
         }
@@ -179,8 +179,7 @@ impl State {
     pub(crate) fn cleanup_select_enough(&mut self, need: u64) -> Option<u64> {
         let r = self.advice()?;
         let (ticked, bytes) = enough_ticks(&r.findings, &r.counted, &r.quiet, need, goal_may_pick);
-        self.advisor.cleanup.ticked = ticked;
-        self.advisor.cleanup.auto = false;
+        self.advisor.cleanup.select_enough(ticked);
         Some(bytes)
     }
 
@@ -196,7 +195,7 @@ impl State {
         }
         // approved rules since the review: the findings may be classed differently now
         if self.owed_before_cleaning() {
-            self.advisor.cleanup.review = false;
+            self.advisor.cleanup.close_review();
             return;
         }
         // checked against the whole scan, not a filtered view of it
@@ -212,7 +211,7 @@ impl State {
         if picked.is_empty() && privacy.is_empty() {
             return;
         }
-        if !privacy.is_empty() && !self.advisor.cleanup.privacy_ok {
+        if !privacy.is_empty() && !self.advisor.cleanup.privacy_ok() {
             self.adv_say("Tick \"I understand what each of these removes\" first, or untick the privacy items.");
             return;
         }
@@ -226,7 +225,7 @@ impl State {
         // another instance removed a protection. The executor also checks current protections.
         let (picked, mut held) = self.advisor.cleanup.shown_as_runnable(picked);
         let needs_ok = picked.iter().any(|(_, f)| f.risk >= Risk::Orange);
-        if needs_ok && !self.advisor.cleanup.own_ok {
+        if needs_ok && !self.advisor.cleanup.own_ok() {
             self.adv_say("Tick \"These are my own files and I want them gone\" first, or untick your own files.");
             return;
         }
@@ -249,8 +248,8 @@ impl State {
         self.remember_usual(&picked.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>());
         let bin_on = self.recycle_on();
         // the privacy sets after the rest, checked the same way (their own set checks inside)
-        let (work, items) = self.advisor.cleanup.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, bin_on, |f| self.part_gate(f), |f| self.app_open(f));
-        if items.is_empty() {
+        let plan = self.advisor.cleanup.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, bin_on, |f| self.part_gate(f), |f| self.app_open(f));
+        if plan.items().is_empty() {
             if held.is_empty() {
                 self.adv_say("Nothing was cleaned: the items no longer pass the safety checks. Scan again.");
             } else {
@@ -258,14 +257,10 @@ impl State {
             }
             return;
         }
-        let running = Running::start(work, items, held, spare);
+        let running = Running::start(plan, held, spare);
         let at = std::time::Instant::now();
-        self.own_deletes.extend(running.items.iter().map(|it| (it.path.to_string_lossy().trim_end_matches('\\').to_lowercase(), at)));
-        let c = &mut self.advisor.cleanup;
-        c.review = false;
-        c.single = None;
-        c.done = None;
-        c.running = Some(running);
+        self.own_deletes.extend(running.items().iter().map(|it| (it.path.to_string_lossy().trim_end_matches('\\').to_lowercase(), at)));
+        self.advisor.cleanup.started(running);
         self.advisor_redraw();
     }
 
@@ -305,7 +300,7 @@ impl State {
     pub(crate) fn cleanup_poll(&mut self) {
         if let Some((any, done)) = self.advisor.cleanup.poll_measured() {
             // the review as answers come; the headline and the bar once all are in
-            let review = self.advisor.cleanup.review && self.advisor.cleanup.running.is_none();
+            let review = self.advisor.cleanup.is_reviewing() && self.advisor.cleanup.running.is_none();
             if (review && any) || done {
                 self.advisor_redraw();
             }
@@ -335,14 +330,14 @@ impl State {
             return;
         }
         let Some(run) = self.advisor.cleanup.running.take() else { return };
-        let done = run.tally(&mut self.advisor.cleanup.privacy_ticked, &mut self.advisor.memory);
+        let done = run.tally(&mut self.advisor.cleanup, &mut self.advisor.memory);
         self.save_memory();
         self.advisor.cleanup.done = Some(done);
         // what ran no longer counts as ticked, nor is put back by the Cleaners tab on this
         // report; the other ticks stay as they were (a "Clean up just this" runs that one only)
         self.advisor.cl.preview = None;
         // (only the items that started: a stopped batch's waiting ones stay ticked)
-        self.advisor.cleanup.untick_started(&run.items);
+        self.advisor.cleanup.untick_started(run.items());
         // the tree as it is now: each item's folder scanned again, or taken out when gone
         self.apply_rescans(run.into_rescans());
         // the registry parts read again, so their counts and rows match what went
@@ -364,7 +359,7 @@ impl State {
                 ui::esc(&head),
                 num = crate::look::NUM
             );
-            for (i, it) in run.items.iter().enumerate() {
+            for (i, it) in run.items().iter().enumerate() {
                 let (glyph, colour, state) = match &it.state {
                     ItemState::Waiting => ("&#xE823;", crate::tokens::refer("text3"), "Waiting".to_string()),
                     ItemState::Running(_) if it.privacy => ("&#xE895;", crate::tokens::refer("link"), "Removing...".to_string()),
@@ -559,7 +554,7 @@ impl State {
         x += &ways;
         x += &format!(
             "{sizes}{}",
-            if self.advisor.cleanup.auto && !picked.is_empty() {
+            if self.advisor.cleanup.auto() && !picked.is_empty() {
                 ui::note("The safe ones are ticked.", "Change the ticks, then review them: nothing goes before you confirm.")
             } else {
                 ui::note("Review what is ticked:", "nothing goes before you confirm. Sprawl removes it itself and shows what was freed.")
@@ -697,7 +692,7 @@ impl State {
         if own {
             x += &format!(
                 r##"<CheckBox x:Name="AdvOwnOk" IsChecked="{}" Content="{}" FontSize="{{$fs13}}"/>"##,
-                if self.advisor.cleanup.own_ok { "True" } else { "False" },
+                if self.advisor.cleanup.own_ok() { "True" } else { "False" },
                 own_ok_words(&picked, bin_on)
             );
         }
@@ -758,7 +753,7 @@ impl State {
         let c = &self.advisor.cleanup;
         x += &self.cleanup_status_xaml();
         if c.running.is_none() {
-            if c.review {
+            if c.is_reviewing() {
                 x += &self.cleanup_review_xaml();
             } else if self.advice().is_some_and(|r| !r.privacy.is_empty() || r.findings.iter().zip(&r.counted).any(|(f, k)| !matches!(untickable(f, *k), Some("")))
                 || !self.advisor.cleaners_tab_on() && (!r.games.is_empty() || self.advisor.goal_options || r.findings.iter().any(|f| f.remedy == Remedy::Move))) {
@@ -836,7 +831,7 @@ impl State {
                 ui::esc(&close_then(&open))
             );
         }
-        x += &format!(r##"<CheckBox x:Name="AdvPrivOk" IsChecked="{}" Content="{}" FontSize="{{$fs13}}"/></StackPanel></Border>"##, if self.advisor.cleanup.privacy_ok { "True" } else { "False" }, PV_OK);
+        x += &format!(r##"<CheckBox x:Name="AdvPrivOk" IsChecked="{}" Content="{}" FontSize="{{$fs13}}"/></StackPanel></Border>"##, if self.advisor.cleanup.privacy_ok() { "True" } else { "False" }, PV_OK);
         x
     }
 }

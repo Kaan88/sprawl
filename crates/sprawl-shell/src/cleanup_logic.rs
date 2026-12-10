@@ -19,26 +19,26 @@ pub struct Cleanup {
     context: Option<SelectionContext>,
     confirmation_selection: Option<(HashSet<String>, HashSet<String>, Option<String>)>,
     /// Ticked findings, by lower-case path.
-    pub ticked: HashSet<String>,
+    ticked: HashSet<String>,
     /// The compression the user picked for a compress item (B1), by lower-case path.
-    pub algs: std::collections::HashMap<String, String>,
+    algs: std::collections::HashMap<String, String>,
     /// The report generation the default ticks were set for.
-    pub ticked_for: Option<u64>,
+    ticked_for: Option<u64>,
     /// Ticks carried over a restart as administrator, for the first report.
-    pub pending: Option<HashSet<String>>,
+    pending: Option<HashSet<String>>,
     /// How many ticks did not fit on that restart's command line, to say once.
-    pub pending_left: usize,
+    pending_left: usize,
     /// The review panel is open.
-    pub review: bool,
+    review: bool,
     /// External commands shown as runnable in the review, not just ticked.
     reviewed_tools: std::cell::RefCell<std::collections::HashMap<(PathBuf, String), Result<clean::ReviewedExternal, String>>>,
     reviewed_compressions: std::cell::RefCell<std::collections::HashMap<(PathBuf, String), Result<sprawl_advisor::remedies::ReviewedCompression, String>>>,
     /// "These are my own files and I want them gone" is ticked.
-    pub own_ok: bool,
+    own_ok: bool,
     /// The ticks are the ones Sprawl chose.
-    pub auto: bool,
+    auto: bool,
     /// The review is for this one finding (its row's Clean up...), not for the ticks.
-    pub single: Option<String>,
+    single: Option<String>,
     pub running: Option<Running>,
     /// The last clean-up's result, shown until dismissed.
     pub done: Option<Done>,
@@ -47,15 +47,15 @@ pub struct Cleanup {
     measuring: Option<Receiver<(String, u64)>>,
     /// Ticked privacy parts (Report::privacy), by lower-case path: only ever by the user, one by
     /// one. A set that went is unticked; one held back stays ticked for "Check again".
-    pub privacy_ticked: HashSet<String>,
+    privacy_ticked: HashSet<String>,
     /// "I understand what each of these removes" is ticked.
-    pub privacy_ok: bool,
+    privacy_ok: bool,
     /// A row Sprawl doesn't tick that was clicked once (R7c), by lower-case path: the row says
     /// why it isn't ticked, and a second click ticks it.
-    pub armed: Option<String>,
+    armed: Option<String>,
     /// Ticked from the AI's suggestion (R9), by lower-case path: shown in the AI's purple
     /// until the user touches the row.
-    pub ai_ticked: HashSet<String>,
+    ai_ticked: HashSet<String>,
 }
 
 pub struct SelectionContext {
@@ -146,6 +146,198 @@ impl Cleanup {
     }
 }
 
+/// The ticks and the consents, read: the front end draws them, and changes them only through
+/// the named steps below.
+impl Cleanup {
+    /// Ticked findings, by lower-case path.
+    pub fn ticked(&self) -> &HashSet<String> {
+        &self.ticked
+    }
+
+    /// The report generation the ticks were set for.
+    pub fn ticked_for(&self) -> Option<u64> {
+        self.ticked_for
+    }
+
+    /// Ticks carried over a restart as administrator, waiting for the first report.
+    pub fn pending(&self) -> Option<&HashSet<String>> {
+        self.pending.as_ref()
+    }
+
+    /// The review panel is open.
+    pub fn is_reviewing(&self) -> bool {
+        self.review
+    }
+
+    /// "These are my own files and I want them gone" is ticked.
+    pub fn own_ok(&self) -> bool {
+        self.own_ok
+    }
+
+    /// "I understand what each of these removes" is ticked.
+    pub fn privacy_ok(&self) -> bool {
+        self.privacy_ok
+    }
+
+    /// The ticks are the ones Sprawl chose.
+    pub fn auto(&self) -> bool {
+        self.auto
+    }
+
+    /// The finding a one-row review is for, by lower-case path.
+    pub fn single(&self) -> Option<&str> {
+        self.single.as_deref()
+    }
+
+    /// The row a first click armed (R7c), by lower-case path.
+    pub fn armed(&self) -> Option<&str> {
+        self.armed.as_deref()
+    }
+
+    /// Ticked from the AI's suggestion (R9) and not touched since, by lower-case path.
+    pub fn ai_ticked(&self) -> &HashSet<String> {
+        &self.ai_ticked
+    }
+
+    /// Ticked privacy parts, by lower-case path.
+    pub fn privacy_ticked(&self) -> &HashSet<String> {
+        &self.privacy_ticked
+    }
+}
+
+/// The ticks and the consents, changed: each step as the front end took it.
+impl Cleanup {
+    /// The ticks carried over a restart as administrator, for the first report, and how many
+    /// did not fit on its command line, to say once.
+    pub fn carry_over(&mut self, ticks: HashSet<String>, left: usize) {
+        self.pending = Some(ticks);
+        self.pending_left = left;
+    }
+
+    /// The user's pick of compression for the compress item at `k`.
+    pub fn set_alg(&mut self, k: String, alg: String) {
+        self.algs.insert(k, alg);
+    }
+
+    /// Tick or untick "These are my own files and I want them gone".
+    pub fn toggle_own_ok(&mut self) {
+        self.own_ok = !self.own_ok;
+    }
+
+    /// Tick or untick "I understand what each of these removes".
+    pub fn toggle_privacy_ok(&mut self) {
+        self.privacy_ok = !self.privacy_ok;
+    }
+
+    /// Open the review for the one finding at `k` (its row's Clean up...).
+    pub fn review_one(&mut self, k: String) {
+        self.single = Some(k);
+        self.begin_review();
+        self.own_ok = false;
+    }
+
+    /// Open the review for the ticks.
+    pub fn review_ticks(&mut self) {
+        self.single = None;
+        self.begin_review();
+        self.own_ok = false;
+        self.privacy_ok = false;
+    }
+
+    /// Back from the review to the list.
+    pub fn leave_review(&mut self) {
+        self.review = false;
+        self.single = None;
+    }
+
+    /// Close the review, the rest as it is.
+    pub fn close_review(&mut self) {
+        self.review = false;
+    }
+
+    /// Tick all of `keys`, the user's own now.
+    pub fn tick_more(&mut self, keys: impl IntoIterator<Item = String>) {
+        self.ticked.extend(keys);
+        self.single = None;
+        self.own_ok = false;
+        self.auto = false;
+    }
+
+    /// Untick all of `keys`.
+    pub fn untick_many(&mut self, keys: impl IntoIterator<Item = String>) {
+        for k in keys {
+            self.ticked.remove(&k);
+        }
+        self.single = None;
+        self.own_ok = false;
+        self.auto = false;
+    }
+
+    /// Tick `keys` from the AI's suggestion: marked as the AI's until the user touches them.
+    pub fn tick_from_ai(&mut self, keys: impl IntoIterator<Item = String>) {
+        for k in keys {
+            self.ticked.insert(k.clone());
+            self.ai_ticked.insert(k);
+        }
+        self.single = None;
+        self.own_ok = false;
+        self.auto = false;
+    }
+
+    /// Put back the ticks the Cleaners tab remembers (`keys`).
+    pub fn tick_remembered(&mut self, keys: impl IntoIterator<Item = String>) {
+        self.ticked.extend(keys);
+        self.own_ok = false;
+    }
+
+    /// The ticks are `ticked`, what "Tick enough" chose.
+    pub fn select_enough(&mut self, ticked: HashSet<String>) {
+        self.ticked = ticked;
+        self.auto = false;
+    }
+
+    /// The ticks are exactly `keys`, a goal's option: nothing else ticked, the review closed.
+    pub fn tick_goal(&mut self, keys: HashSet<String>) {
+        self.ticked = keys;
+        self.ai_ticked.clear();
+        self.privacy_ticked.clear();
+        self.privacy_ok = false;
+        self.own_ok = false;
+        self.single = None;
+        self.auto = false;
+        self.review = false;
+    }
+
+    /// Nothing ticked, privacy parts included.
+    pub fn untick_all(&mut self) {
+        self.ticked.clear();
+        self.privacy_ticked.clear();
+        self.privacy_ok = false;
+        self.single = None;
+        self.own_ok = false;
+    }
+
+    /// The ticks, the review and the consents all dropped, with the report they were for.
+    pub fn forget_ticks(&mut self) {
+        self.ticked.clear();
+        self.ticked_for = None;
+        self.review = false;
+        self.single = None;
+        self.privacy_ticked.clear();
+        self.privacy_ok = false;
+        self.ai_ticked.clear();
+        self.own_ok = false;
+    }
+
+    /// `running` started: the review closes and the last result goes.
+    pub fn started(&mut self, running: Running) {
+        self.review = false;
+        self.single = None;
+        self.done = None;
+        self.running = Some(running);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn revoking_privacy_keeps_normal_ticks_but_closes_the_review() {
@@ -186,16 +378,16 @@ pub enum ItemState {
 }
 
 pub struct Running {
-    pub items: Vec<Item>,
+    items: Vec<Item>,
     rx: Receiver<Msg>,
-    pub stop: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
 
     /// What each item's folder holds now: None when it is gone.
     rescans: Vec<(PathBuf, Option<Tree>)>,
     /// Ticked items that didn't pass the checks again, and why.
     held: Vec<String>,
     /// When Stop was pressed: past [`STOP_WAIT`] the item in hand says it is finishing.
-    pub stop_at: Option<Instant>,
+    stop_at: Option<Instant>,
     /// That was said.
     told_wait: bool,
 }
@@ -671,7 +863,22 @@ pub type ReviewSplit = (Vec<(usize, Finding)>, Vec<(Finding, String)>);
 /// One item of a run as its worker takes it: the path, what is done to it, the application
 /// that must be closed (with its programs), whether it goes to the Recycle Bin, whether it is
 /// a privacy set, and the external command or the compression exactly as the review showed it.
-pub type Work = (PathBuf, Action, Option<(String, Vec<String>)>, bool, bool, Option<clean::ReviewedExternal>, Option<sprawl_advisor::remedies::ReviewedCompression>);
+type Work = (PathBuf, Action, Option<(String, Vec<String>)>, bool, bool, Option<clean::ReviewedExternal>, Option<sprawl_advisor::remedies::ReviewedCompression>);
+
+/// A run as [`Cleanup::plan_run`] made it: each piece of work with its row, in the order they
+/// run. Only `plan_run` makes one and only [`Running::start`] takes it, so no work or row is
+/// built or paired by hand.
+pub struct PlannedRun {
+    work: Vec<Work>,
+    items: Vec<Item>,
+}
+
+impl PlannedRun {
+    /// The rows, one per piece of work, in the order they run.
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+}
 
 impl Cleanup {
     /// Whether the ticks are bound to this tree and this report (its findings, privacy parts
@@ -971,7 +1178,7 @@ impl Cleanup {
         bin_on: bool,
         part_gate: impl Fn(&Finding) -> Option<(String, Vec<String>)>,
         app_open: impl Fn(&Finding) -> Option<(String, Closed)>,
-    ) -> (Vec<Work>, Vec<Item>) {
+    ) -> PlannedRun {
         let mut work = Vec::new();
         let mut items = Vec::new();
         // the privacy sets after the rest, checked the same way (their own set checks inside)
@@ -1055,7 +1262,7 @@ impl Cleanup {
                 fate: outcome(&f, bin_on),
             });
         }
-        (work, items)
+        PlannedRun { work, items }
     }
 
     /// What ran no longer counts as ticked (only the items that started: a stopped batch's
@@ -1081,9 +1288,10 @@ pub struct Polled {
 }
 
 impl Running {
-    /// Start the run's worker on `work`, in order, one item at a time. `items`: the rows, one
-    /// per piece of work. `held`: the ticked items that didn't pass the checks again.
-    pub fn start(work: Vec<Work>, items: Vec<Item>, held: Vec<String>, mut spare: clean::Spare) -> Running {
+    /// Start the run's worker on `plan`, in order, one item at a time. `held`: the ticked items
+    /// that didn't pass the checks again.
+    pub fn start(plan: PlannedRun, held: Vec<String>, mut spare: clean::Spare) -> Running {
+        let PlannedRun { work, items } = plan;
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
@@ -1173,6 +1381,18 @@ impl Running {
         Running { items, rx, stop, rescans: Vec::new(), held, stop_at: None, told_wait: false }
     }
 
+    /// The rows, one per piece of work, in the order they run.
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    /// Stop pressed: nothing after the item in hand starts. The first press starts the wait
+    /// before the item in hand says it is finishing.
+    pub fn request_stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.stop_at.get_or_insert_with(Instant::now);
+    }
+
     /// The worker's messages so far, taken into the rows, and what the screen must do.
     pub fn poll(&mut self) -> Polled {
         let run = self;
@@ -1225,10 +1445,11 @@ impl Running {
     }
 
     /// The run is over: its record is written, and what it did is counted, and remembered in
-    /// `memory` (which the caller saves). A privacy set that went is unticked in
-    /// `privacy_ticked`; one held back stays ticked for "Check again".
-    pub fn tally(&self, privacy_ticked: &mut HashSet<String>, memory: &mut sprawl_advisor::memory::Memory) -> Done {
+    /// `memory` (which the caller saves). A privacy set that went is unticked in `cleanup`; one
+    /// held back stays ticked for "Check again".
+    pub fn tally(&self, cleanup: &mut Cleanup, memory: &mut sprawl_advisor::memory::Memory) -> Done {
         let run = self;
+        let privacy_ticked = &mut cleanup.privacy_ticked;
         let (summary, log) = log_run(&run.items, &run.held, run.stop.load(Ordering::Relaxed));
         let mut done = Done { problems: run.held.clone(), stopped: run.stop.load(Ordering::Relaxed), summary, log: Some(log), ..Done::default() };
         let learned_at = sprawl_advisor::learning::now();
