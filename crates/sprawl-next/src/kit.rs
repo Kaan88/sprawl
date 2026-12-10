@@ -137,6 +137,18 @@ impl<H: Clone + PartialEq> Kit<'_, '_, H> {
         self.p.paragraph(face, sz, x, y, w.max(1.0), text, c)
     }
 
+    /// Wrapped text that names what is acted on: between words, and inside a word too long for
+    /// the column (a path), so its end is never hidden. The height it took.
+    #[allow(clippy::too_many_arguments)] // drawing call: a place, a text and its look
+    pub fn para_whole(&mut self, face: Face, sz: f32, x: f32, y: f32, w: f32, text: &str, c: Rgb) -> f32 {
+        self.p.paragraph_wrapped(face, sz, x, y, w.max(1.0), text, c, mdshared_ui::gfx::Wrap::Anywhere)
+    }
+
+    /// The height [`para_whole`](Self::para_whole) takes for `text` in `w`.
+    pub fn para_whole_h(&mut self, face: Face, sz: f32, w: f32, text: &str) -> f32 {
+        self.p.paragraph_height_wrapped(face, sz, w.max(1.0), text, mdshared_ui::gfx::Wrap::Anywhere)
+    }
+
     /// The height [`fitted`](Self::fitted) takes for `text` in `w`: `line` when it fits on one
     /// line, else the lines it wraps to (inside a long word too: a path is never cut).
     pub fn fitted_h(&mut self, face: Face, sz: f32, w: f32, line: f32, text: &str) -> f32 {

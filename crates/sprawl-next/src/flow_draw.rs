@@ -447,6 +447,29 @@ fn wraps(f: &sprawl_advisor::Finding) -> bool {
     matches!(sprawl_advisor::clean::action(f), Some((sprawl_advisor::clean::Action::Tool { .. }, _)))
 }
 
+/// The height of a review row's words under its title, in `w`: a tool's command and its scope
+/// whole, wrapped between words and inside a long path too, so a path's end is never hidden;
+/// other rows' words fitted.
+fn row_words_h<H: Clone + PartialEq>(k: &mut Kit<H>, f: &sprawl_advisor::Finding, w: f32, words: &str) -> f32 {
+    if wraps(f) {
+        k.para_whole_h(Face::Ui, 12.0, w, words)
+    } else {
+        k.fitted_h(Face::Ui, 12.0, w, 16.0, words)
+    }
+}
+
+/// What a privacy part says under what it removes: how many values a registry part would
+/// remove; or, held back, that its values (a registry part) or its files couldn't be read.
+pub fn privacy_note(p: &crate::clean_flow::PrivacyRow) -> Option<String> {
+    match p.values {
+        Some(1) => Some("1 value would be removed, after it is copied to a backup.".to_string()),
+        Some(n) => Some(format!("{n} values would be removed, after they are copied to a backup.")),
+        None if p.held && p.registry => Some("Its values couldn't be read now: it will be held back.".to_string()),
+        None if p.held => Some("Its files couldn't be read now: it will be held back.".to_string()),
+        None => None,
+    }
+}
+
 /// Where the sheet was drawn: the view that scrolls (everything between the title and
 /// the buttons), how tall that content is, its scroll bar (track, thumb), and the red button.
 #[derive(Clone, Copy, Debug, Default)]
@@ -612,14 +635,14 @@ fn sheet_line<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, view: Rect, 
             let tw = (w - 12.0 - 22.0 - rw - 26.0).max(40.0);
             // the title and the path under it name what goes: wrapped when long, never cut
             let title_h = k.fitted_h(Face::Ui, 13.0, tw, 18.0, &title);
-            let sub_h = if wraps(f) { k.p.paragraph_height(Face::Ui, 12.0, tw, &words) } else { k.fitted_h(Face::Ui, 12.0, tw, 16.0, &words) };
+            let sub_h = row_words_h(k, f, tw, &words);
             let h = (ROW_H).max(10.0 + title_h + sub_h);
             let cy = y + h / 2.0;
             k.dot(x + 12.0 + 4.5, y + 15.0, risk_colour(&t, f.risk));
             let tx = x + 12.0 + 22.0;
             k.fitted(Face::Ui, 13.0, tx, y + 5.0, tw, 18.0, &title, t.t0);
             if wraps(f) {
-                k.para(Face::Ui, 12.0, tx, y + 5.0 + title_h, tw, &words, t.t3);
+                k.para_whole(Face::Ui, 12.0, tx, y + 5.0 + title_h, tw, &words, t.t3);
             } else {
                 k.fitted(Face::Ui, 12.0, tx, y + 5.0 + title_h, tw, 16.0, &words, t.t3);
             }
@@ -689,10 +712,8 @@ fn below_list<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, x: f32, w: f
             };
             y += th + 1.0;
             inner(k, &mut y, 12.0, 16.0, p.cost, t.warn);
-            match p.values {
-                Some(n) => inner(k, &mut y, 12.0, 16.0, &if n == 1 { "1 value would be removed, after it is copied to a backup.".to_string() } else { format!("{n} values would be removed, after they are copied to a backup.") }, t.t3),
-                None if p.held => inner(k, &mut y, 12.0, 16.0, "Its files couldn't be read now: it will be held back.", t.t3),
-                None => {}
+            if let Some(note) = privacy_note(p) {
+                inner(k, &mut y, 12.0, 16.0, &note, t.t3);
             }
             // its exact files: each path whole, wrapped when long
             for (path, b) in &p.files {
@@ -774,4 +795,58 @@ fn below_list<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, x: f32, w: f
         y += 30.0;
     }
     y - y0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clean_flow::tests::finding;
+    use mdshared_ui::gfx::Gfx;
+    use sprawl_advisor::clean::Action;
+
+    /// A tool's row in the review: its command's scope, a path longer than the row with no
+    /// space in it, wraps inside the path (so its end shows), where a plain paragraph would run
+    /// it off the row on one line.
+    #[test]
+    fn an_external_commands_scope_wraps_inside_a_long_path() {
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(400, 300);
+        let mut p = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.0);
+        let pal = crate::look::palette(true, false);
+        let t = crate::cleaners_draw::tones(&pal, &crate::look::ink(true), false);
+        let mut k: Kit<FlowHit> = Kit { p: &mut p, pal, t, hc: false, hits: Vec::new(), hover: None, held: None };
+        let long = format!(r"C:\Users\Ada\{}\npm-cache\_cacache", "verylongfoldername".repeat(12));
+        let tool = finding("npm", Risk::Green, Action::Tool { command: format!("npm cache clean --force --cache \"{long}\"") });
+        let words = format!("Runs: npm cache clean in {long}");
+        let w = 300.0;
+        let line = k.p.paragraph_height(Face::Ui, 12.0, w, "x");
+        let whole = row_words_h(&mut k, &tool, w, &words);
+        assert!(whole > 3.0 * line, "the path wraps onto lines of its own: {whole} for lines of {line}");
+        assert_eq!(whole, k.p.paragraph_height_wrapped(Face::Ui, 12.0, w, &words, mdshared_ui::gfx::Wrap::Anywhere));
+        // what the words-only wrap would take: the path on one line, its end past the row
+        assert!(k.p.paragraph_height(Face::Ui, 12.0, w, &words) < whole);
+        assert!(k.p.measure(Face::Ui, 12.0, &long) > w);
+    }
+
+    /// A registry part whose values the review couldn't read says its values couldn't be read,
+    /// not files; a browser part's files; one it read says how many values go.
+    #[test]
+    fn a_held_registry_part_speaks_of_values() {
+        use crate::clean_flow::tests::Bench;
+        let mut b = Bench::new(vec![], vec![crate::clean_flow::tests::registry_finding(), crate::clean_flow::tests::privacy_finding()]);
+        // neither read as the review opened: both held back
+        let unread = crate::clean_flow::tests::Fake::default();
+        *unread.values.borrow_mut() = None;
+        *unread.preview.borrow_mut() = None;
+        b.review_all_in(&unread);
+        let a = b.active();
+        let r = crate::clean_flow::review(&b.c, &a, &b.memory, true, None, std::time::SystemTime::now(), &b.shown);
+        let notes: Vec<Option<String>> = r.privacy_rows.iter().map(privacy_note).collect();
+        assert_eq!(notes, [Some("Its values couldn't be read now: it will be held back.".to_string()), Some("Its files couldn't be read now: it will be held back.".to_string())]);
+        let mut b = Bench::new(vec![], vec![crate::clean_flow::tests::registry_finding()]);
+        b.review_all();
+        let a = b.active();
+        let r = crate::clean_flow::review(&b.c, &a, &b.memory, true, None, std::time::SystemTime::now(), &b.shown);
+        assert_eq!(privacy_note(&r.privacy_rows[0]).as_deref(), Some("2 values would be removed, after they are copied to a backup."));
+    }
 }

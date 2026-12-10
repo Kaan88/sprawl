@@ -20,7 +20,7 @@ use super::*;
 
 /// A stand-in for Windows and Settings: every answer is the test's, and what was asked is noted
 /// in order.
-struct Fake {
+pub(crate) struct Fake {
     read_only: bool,
     privacy: bool,
     risky: bool,
@@ -28,9 +28,9 @@ struct Fake {
     keeps: Result<(), String>,
     asked: RefCell<Vec<&'static str>>,
     /// A privacy part's files as the executor's preview reads them now (None: unreadable).
-    preview: RefCell<Option<Vec<(PathBuf, u64)>>>,
+    pub(crate) preview: RefCell<Option<Vec<(PathBuf, u64)>>>,
     /// A registry part's values now (count, fingerprint).
-    values: RefCell<Option<(usize, u64)>>,
+    pub(crate) values: RefCell<Option<(usize, u64)>>,
     /// Kept on disk since (the Keep list read again finds them).
     kept: Vec<PathBuf>,
 }
@@ -165,34 +165,34 @@ pub(crate) fn privacy_finding() -> Finding {
 }
 
 /// What a test holds: the ticks and the window's state.
-struct Bench {
-    c: Cleanup,
+pub(crate) struct Bench {
+    pub(crate) c: Cleanup,
     tree: Arc<Tree>,
     report: Report,
-    memory: Memory,
+    pub(crate) memory: Memory,
     memory_error: Option<String>,
     procs: crate::clean_flow::Seen,
     busy: bool,
     /// The privacy parts as the open review read them.
-    shown: PrivacyShown,
+    pub(crate) shown: PrivacyShown,
 }
 
 impl Bench {
-    fn new(findings: Vec<Finding>, privacy: Vec<Finding>) -> Bench {
+    pub(crate) fn new(findings: Vec<Finding>, privacy: Vec<Finding>) -> Bench {
         Bench { c: Cleanup::default(), tree: tree(), report: report(findings, privacy), memory: Memory::fresh(), memory_error: None, procs: None, busy: false, shown: PrivacyShown::default() }
     }
 
-    fn active(&self) -> Active<'_> {
+    pub(crate) fn active(&self) -> Active<'_> {
         Active { tree: &self.tree, report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on, bin_on: true }
     }
 
     /// Everything ticked, the review opened as the sheet does, and drawn once (its receipts).
-    fn review_all(&mut self) {
+    pub(crate) fn review_all(&mut self) {
         self.review_all_in(&Fake::default());
     }
 
     /// [`review_all`](Self::review_all), the privacy parts read in `world`.
-    fn review_all_in(&mut self, world: &Fake) {
+    pub(crate) fn review_all_in(&mut self, world: &Fake) {
         let keys: Vec<String> = self.report.findings.iter().map(|f| key(&f.path)).collect();
         self.c.tick_many(keys);
         for f in self.report.privacy.clone() {
@@ -648,7 +648,7 @@ fn the_consent_and_the_button_count_the_same_privacy_parts() {
 }
 
 /// A registry part as regclean makes one (the Run box's history).
-fn registry_finding() -> Finding {
+pub(crate) fn registry_finding() -> Finding {
     let id = "registry.explorer/runmru";
     let mut f = finding("runmru", Risk::Amber, Action::Remove);
     f.path = PathBuf::from(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU");

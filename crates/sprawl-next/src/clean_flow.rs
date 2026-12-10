@@ -570,6 +570,8 @@ pub struct PrivacyRow {
     pub rows: u64,
     /// The review holds it back (its files couldn't be read when it opened): it doesn't run.
     pub held: bool,
+    /// A registry part (it removes values, not files).
+    pub registry: bool,
 }
 
 /// What the review shows, worked out as 1.0.16's `cleanup_review_xaml` works it out: the items
@@ -702,6 +704,7 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
             files: part.map(|p| p.files.clone()).unwrap_or_default(),
             rows: part.map_or(0, |p| p.rows),
             held: !runnable(f),
+            registry: reg.is_some(),
         });
     }
     Review {
