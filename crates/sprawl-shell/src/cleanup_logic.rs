@@ -465,8 +465,8 @@ pub struct Done {
     pub in_use: usize,
     /// Left because they were new since the scan, or kept by the user.
     pub kept_new: u64,
-    /// Left by "leave what is new" because, checked again as they were met, they were newer than
-    /// its age limit ([`sprawl_advisor::clean::Outcome::kept_recent`]).
+    /// Left by "leave what is new" because they were newer than its age limit
+    /// ([`sprawl_advisor::clean::Outcome::kept_recent`]).
     pub kept_recent: u64,
     pub kept_chosen: u64,
     pub kept_protected: u64,
@@ -1042,18 +1042,24 @@ impl Cleanup {
         self.measuring.is_some()
     }
 
-    /// Count again, on a thread, what the run would free for each of `findings` that is an
-    /// estimate; the answers replace the earlier ones as they come.
+    /// [`Cleanup::measure_to`], each counted as deleted for good (the WinUI app's call).
     pub fn measure(&mut self, findings: Vec<Finding>, spare: clean::Spare) {
-        let work: Vec<(PathBuf, Action)> = findings.into_iter().filter(|f| f.estimate()).filter_map(|f| Some((f.path.clone(), clean::action(&f)?.0))).collect();
+        self.measure_to(findings, spare, false);
+    }
+
+    /// Count again, on a thread, what the run would free for each of `findings` that is an
+    /// estimate, where it goes ([`goes_to_bin`], `bin_on` the setting), as the run counts it;
+    /// the answers replace the earlier ones as they come.
+    pub fn measure_to(&mut self, findings: Vec<Finding>, spare: clean::Spare, bin_on: bool) {
+        let work: Vec<(PathBuf, Action, bool)> = findings.into_iter().filter(|f| f.estimate()).filter_map(|f| Some((f.path.clone(), clean::action(&f)?.0, goes_to_bin(&f, bin_on)))).collect();
         let c = self;
         if work.is_empty() {
             return;
         }
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            for (p, a) in work {
-                if let Some(b) = clean::would_free(&p, &a, &spare) {
+            for (p, a, to_bin) in work {
+                if let Some(b) = clean::would_free_to(&p, &a, &spare, to_bin) {
                     if tx.send((key(&p), b)).is_err() {
                         return;
                     }
@@ -2224,6 +2230,9 @@ fn log_text(items: &[Item], held: &[String], stopped: bool, now: std::time::Syst
                 if o.kept_chosen > 0 {
                     s += &format!("\t  left {} items you chose to keep\r\n", o.kept_chosen);
                 }
+                if o.kept_protected > 0 {
+                    s += &format!("\t  left {} items protected (mail stores, disk images and the like)\r\n", o.kept_protected);
+                }
                 if let Some(keep) = &o.first_kept_path {
                     s += &format!("\t  {}.\r\n", sprawl_advisor::memory::keep_reason(keep));
                 }
@@ -3175,6 +3184,8 @@ mod run_tests {
                     stop.store(true, Ordering::Relaxed);
                     Outcome { freed: 7, stopped: true, ..Outcome::default() }
                 }
+                // left things, for every reason
+                "kept" => Outcome { freed: 10, files: 1, kept_new: 1, kept_recent: 2, kept_chosen: 3, kept_protected: 4, ..Outcome::default() },
                 _ => Outcome { freed: 100, files: 1, ..Outcome::default() },
             }
         }
@@ -3295,16 +3306,26 @@ mod run_tests {
     }
 
     /// PR 23 review: what Clear left because it was newer than its age limit is told apart from
-    /// what was new since the scan, on the result card and in the saved record.
+    /// what was new since the scan, on the result card and in the saved record, and every reason
+    /// a run left something is carried by the run's own tally into both.
     #[test]
     fn what_clear_left_by_its_age_limit_is_not_called_new_since_the_scan() {
-        let d = Done { kept_new: 1, kept_recent: 2, ..Done::default() };
-        assert_eq!(d.left_alone().as_deref(), Some("1 new since the scan, 2 newer than the age limit"));
         let d = Done { kept_recent: 3, ..Done::default() };
         assert_eq!(d.left_alone().as_deref(), Some("3 newer than the age limit"));
-        let it = Item { state: ItemState::Done(Outcome { freed: 10, files: 1, kept_recent: 2, ..Outcome::default() }), ..row(Path::new(r"C:\cache"), Fate::Gone) };
-        let text = log_text(&[it], &[], false, std::time::SystemTime::now());
-        assert!(text.contains("\t  left 2 items newer than the age limit\r\n") && !text.contains("new since the scan"), "{text}");
+        let dir = fixture("kept");
+        let mut run = Running::start_with(planned(&dir, &["kept"]), vec![], clean::Spare::default(), Fake::default());
+        finish(&mut run);
+        let mut text = String::new();
+        let done = run.tally_with(&mut HashSet::new(), &mut sprawl_advisor::memory::Memory::default(), |items, held, stopped| {
+            text = log_text(items, held, stopped, std::time::SystemTime::now());
+            (String::new(), Err("not saved in a test".into()))
+        });
+        assert_eq!((done.kept_new, done.kept_recent, done.kept_chosen, done.kept_protected), (1, 2, 3, 4));
+        assert_eq!(done.left_alone().as_deref(), Some("1 new since the scan, 2 newer than the age limit, 3 you chose to keep, 4 protected (mail stores, disk images and the like)"));
+        for line in ["left 1 items new since the scan", "left 2 items newer than the age limit", "left 3 items you chose to keep", "left 4 items protected (mail stores, disk images and the like)"] {
+            assert!(text.contains(&format!("\t  {line}\r\n")), "the saved record: {line}\n{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// (b) What an execution is handed: a tool action with its receipt, a compression with
