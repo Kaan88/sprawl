@@ -544,6 +544,11 @@ impl Next {
 
     /// Shows tab `i`.
     fn show_tab(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
+        self.show_tab_at(cx.now(), i);
+    }
+
+    /// [`show_tab`](Self::show_tab) at `now`.
+    fn show_tab_at(&mut self, now: Instant, i: usize) {
         if i < page::TABS.len() && i != self.page.tab {
             // the picks made on the tab go with it (a lost keyboard only lets go of presses)
             if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
@@ -559,7 +564,7 @@ impl Next {
                 let table = self.page.slots.get(i).is_some_and(|s| s.is_built());
                 self.page.focus = if table { Focus::Rows } else { Focus::Field };
             }
-            self.tab_moved = Some(cx.now());
+            self.tab_moved = Some(now);
         }
     }
 
@@ -877,7 +882,7 @@ impl Next {
                     menus::COL_MODIFIED => "Modified",
                     _ => "Folder",
                 };
-                self.sort_view(cx, ViewCmd::Sort(title), title);
+                self.sort_view(&view_of(cx), ViewCmd::Sort(title), title);
             }
             Cmd::Sort(column) => {
                 if self.page.sort_by(column) {
@@ -885,42 +890,31 @@ impl Next {
                     self.save_table();
                 }
             }
-            Cmd::Reverse if !self.page.on_search() => self.sort_view(cx, ViewCmd::Reverse, "Reverse Order"),
+            Cmd::Reverse if !self.page.on_search() => self.sort_view(&view_of(cx), ViewCmd::Reverse, "Reverse Order"),
             Cmd::Reverse => {
                 self.page.sort_reverse();
                 self.search();
                 self.save_table();
             }
             // the Search table has no such column (its tab's refusal, as the WinUI front end's)
-            Cmd::SortTitle(title) if !self.page.on_search() => self.sort_view(cx, ViewCmd::Sort(title), title),
+            Cmd::SortTitle(title) if !self.page.on_search() => self.sort_view(&view_of(cx), ViewCmd::Sort(title), title),
             Cmd::SortTitle(title) => self.page.said = Some(commands_logic::sort_refusal(page::TABS[self.page.tab], title)),
             Cmd::View(ViewCmd::CopyInfo) => {
                 // the rows on screen of the table shown
                 let tab = self.page.tab;
                 if self.page.slots.get(tab).is_some_and(|s| s.is_built()) {
-                    self.view_command(cx, tab, ViewCmd::CopyInfo);
+                    self.view_command(&view_of(cx), tab, ViewCmd::CopyInfo);
                 } else {
                     self.page.said = Some("Copy file and size info: open Tree View or File View first.".into());
                 }
             }
-            // folding and the parent are Tree View's, whichever tab is shown: from File View the
-            // row the user had there is carried over, and the commands that move the picture
-            // show Tree View (`reveal` of the WinUI front end, which shows it)
-            Cmd::View(v) => {
-                let from = self.page.tab;
-                if from != page::TREE_TAB && matches!(v, ViewCmd::SelectParent | ViewCmd::ExpandAll) {
-                    self.carry_row(cx, from);
-                }
-                if from != page::TREE_TAB && matches!(v, ViewCmd::SelectParent | ViewCmd::ReselectChild) {
-                    self.show_tab(cx, page::TREE_TAB);
-                }
-                self.view_command(cx, page::TREE_TAB, v);
-            }
+            // folding and the parent are Tree View's, whichever tab is shown
+            Cmd::View(v) => self.tree_command(&view_of(cx), cx.now(), v),
             Cmd::ShowTypes => {
                 let on = !self.page.settings.bool("oTypes").unwrap_or(true);
                 self.switch("oTypes", on);
                 for tab in [page::TREE_TAB, page::FILES_TAB] {
-                    self.view_command(cx, tab, ViewCmd::Layout);
+                    self.view_command(&view_of(cx), tab, ViewCmd::Layout);
                 }
             }
             Cmd::Units(name) => {
@@ -987,11 +981,11 @@ impl Next {
             // Tree View's: the row menu was opened on it, with the row it was opened on as the
             // keyboard's row
             RowCmd::ExpandAll => {
-                self.view_command(cx, page::TREE_TAB, ViewCmd::ExpandAll);
+                self.view_command(&view_of(cx), page::TREE_TAB, ViewCmd::ExpandAll);
             }
             RowCmd::CopyInfo => {
                 let tab = if target.surface == Surface::Files { page::FILES_TAB } else { page::TREE_TAB };
-                self.view_command(cx, tab, ViewCmd::CopyInfo);
+                self.view_command(&view_of(cx), tab, ViewCmd::CopyInfo);
             }
             RowCmd::Windows => {
                 if let Some(p) = first {
@@ -1311,50 +1305,82 @@ impl Next {
         true
     }
 
-    /// Runs `cmd` on the body of `tab`, which the window's colours and tree are given to.
-    fn body_command(&mut self, cx: &mut Cx<'_, Msg>, tab: usize, cmd: ViewCmd) -> Option<Done> {
-        let (w, h) = cx.size();
-        let l = self.page.lay(w, h);
-        let view = View { w, h, active: cx.focused(), maximized: cx.maximized(), caret_on: false, bar_active: false };
+    /// Runs `cmd` on the body of `tab`, which the window's colours and tree are given to; the
+    /// window is `view` (its size, whether it has the keyboard).
+    fn body_command(&mut self, view: &View, tab: usize, cmd: ViewCmd) -> Option<Done> {
+        let l = self.page.lay(view.w, view.h);
         let page = &mut self.page;
         let tree = page.shown_tree().cloned();
         let body = page.slots.get_mut(tab).and_then(|s| s.body())?;
-        let f = Frame { view: &view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false };
         Some(body.command(cmd, l.pane, &f))
     }
 
     /// A command of the views' rows, and what the body made of it: text for the clipboard, a
-    /// setting to keep.
-    fn view_command(&mut self, cx: &mut Cx<'_, Msg>, tab: usize, cmd: ViewCmd) -> bool {
-        let Some(done) = self.body_command(cx, tab, cmd) else { return false };
-        if let Some((text, said)) = done.copy {
+    /// setting to keep, or a note that the view's rows are still being prepared (the command is
+    /// not run then, and not dropped without a word). None when the tab has no view.
+    fn view_command(&mut self, view: &View, tab: usize, cmd: ViewCmd) -> Option<Done> {
+        let mut done = self.body_command(view, tab, cmd)?;
+        if done.preparing {
+            self.page.said = Some(preparing_note(tab));
+        }
+        if let Some((text, said)) = done.copy.take() {
             self.page.said = Some(if platform::set_clipboard_text(&text) { said } else { "Couldn't put the rows on the clipboard.".into() });
         }
-        if let Some((key, line)) = done.save {
+        if let Some((key, line)) = done.save.take() {
             self.keep(key, line);
         }
-        !done.refused
+        Some(done)
     }
 
-    /// The row the user had on tab `from` becomes the row Tree View is on, so a command of Tree
-    /// View's from another tab acts on it and not on what Tree View had picked out of sight.
-    fn carry_row(&mut self, cx: &mut Cx<'_, Msg>, from: usize) -> bool {
-        let Some(node) = self.page.slots.get_mut(from).and_then(|s| s.body()).and_then(|b| b.targets().primary_node) else { return false };
-        let (w, h) = cx.size();
-        let l = self.page.lay(w, h);
-        let view = View { w, h, active: cx.focused(), maximized: cx.maximized(), caret_on: false, bar_active: false };
+    /// File > Reset tree expansion, Expand All, Select Parent and Reselect Child (and the row
+    /// menu's Expand All) are Tree View's, whichever tab is shown. From File View the row the
+    /// user had there is carried over first ([`carry_row`](Self::carry_row)), so the command acts
+    /// on it and not on a row Tree View had picked out of sight; a carry that fails stops the
+    /// command. Select Parent and Reselect Child then show Tree View, only when they moved
+    /// (`reveal` of the WinUI front end, which shows it): one with nothing to do leaves the tab
+    /// and its picks as they are. Expand All on a file does nothing, as there.
+    fn tree_command(&mut self, view: &View, now: Instant, v: ViewCmd) {
+        let from = self.page.tab;
+        if from != page::TREE_TAB && matches!(v, ViewCmd::SelectParent | ViewCmd::ExpandAll) && self.page.slots.get(from).is_some_and(|s| s.is_built()) {
+            let node = self.page.slots.get_mut(from).and_then(|s| s.body()).and_then(|b| b.primary_node());
+            let Some(node) = node else {
+                // no row on that tab: nothing to act on
+                return;
+            };
+            if v == ViewCmd::ExpandAll && !self.page.shown_tree().is_some_and(|t| t.nodes.get(node).is_some_and(|n| n.is_dir)) {
+                return;
+            }
+            let carried = self.carry_row(view, node);
+            if carried.preparing {
+                self.page.said = Some(preparing_note(page::TREE_TAB));
+            }
+            if !carried.redraw {
+                return;
+            }
+        }
+        let moved = self.view_command(view, page::TREE_TAB, v).is_some_and(|d| d.redraw);
+        if moved && from != page::TREE_TAB && matches!(v, ViewCmd::SelectParent | ViewCmd::ReselectChild) {
+            self.show_tab_at(now, page::TREE_TAB);
+        }
+    }
+
+    /// Node `node` (the row the user had on another tab) becomes the row Tree View is on: what
+    /// Tree View's body made of it ([`tabs::Body::carry`]).
+    fn carry_row(&mut self, view: &View, node: usize) -> Done {
+        let l = self.page.lay(view.w, view.h);
         let page = &mut self.page;
         let tree = page.shown_tree().cloned();
-        let Some(body) = page.slots.get_mut(page::TREE_TAB).and_then(|s| s.body()) else { return false };
-        let f = Frame { view: &view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false };
+        let Some(body) = page.slots.get_mut(page::TREE_TAB).and_then(|s| s.body()) else { return Done { refused: true, ..Done::default() } };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false };
         body.carry(node, l.pane, &f)
     }
 
     /// Options > Sort by on a view's table: a column the table does not show says so, as the
     /// WinUI front end's `sort_refusal` does.
-    fn sort_view(&mut self, cx: &mut Cx<'_, Msg>, cmd: ViewCmd, title: &str) {
+    fn sort_view(&mut self, view: &View, cmd: ViewCmd, title: &str) {
         let tab = self.page.tab;
-        if !self.view_command(cx, tab, cmd) {
+        if self.view_command(view, tab, cmd).is_none_or(|d| d.refused) {
             let name = if self.page.slots.get(tab).is_some_and(|s| s.is_built()) { page::TABS[tab] } else { "" };
             self.page.said = Some(commands_logic::sort_refusal(name, title));
         }
@@ -1415,6 +1441,17 @@ impl Next {
             }
         }
     }
+}
+
+/// The window as the views' commands see it: its size and whether it has the keyboard.
+fn view_of(cx: &Cx<'_, Msg>) -> View {
+    let (w, h) = cx.size();
+    View { w, h, active: cx.focused(), maximized: cx.maximized(), caret_on: false, bar_active: false }
+}
+
+/// What the footer says when a command reaches a view whose rows are still being prepared.
+fn preparing_note(tab: usize) -> String {
+    format!("{} is still preparing its list: try again once it is shown.", page::TABS[tab])
 }
 
 /// Explorer, which opens a folder in a window and a file with its default program.
@@ -2341,6 +2378,8 @@ fn main() {
 mod tests {
     use super::*;
     use crate::listing::tests::tree_of;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     /// The window's state as `main` makes it, with no window: no proxy, so no worker starts.
     fn next() -> Next {
@@ -2619,6 +2658,117 @@ mod tests {
         assert!(DialogTurn::take().is_none(), "the other picker waits for the first to close");
         drop(turn);
         assert!(DialogTurn::take().is_some(), "given back when the dialog closed");
+    }
+
+    /// The window's size as the views' commands see it in these tests.
+    const WINDOW: View = View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
+
+    /// 1 docs/ (2 a.txt, 3 sub/ (4 big.bin)), 5 media/ (6 v.mp4, 7 w.mp4), 8 c.txt.
+    fn fixture() -> Arc<Tree> {
+        Arc::new(tree_of(&[("docs", 0, 0, true), ("a.txt", 1, 10, false), ("sub", 1, 0, true), ("big.bin", 3, 500, false), ("media", 0, 0, true), ("v.mp4", 5, 300, false), ("w.mp4", 5, 100, false), ("c.txt", 0, 5, false)]))
+    }
+
+    /// Tree View and File View over `tree`, each with a cache whose jobs wait for the test (one
+    /// cache for both, or one each), not yet prepared.
+    fn with_views(n: &mut Next, tree: &Arc<Tree>, shared: bool) -> (Rc<RefCell<views_body::ScanCache>>, Rc<RefCell<views_body::ScanCache>>) {
+        let (a, b) = if shared {
+            let c = views_body::ScanCache::queued();
+            (c.clone(), c)
+        } else {
+            (views_body::ScanCache::queued(), views_body::ScanCache::queued())
+        };
+        n.page.slots[page::TREE_TAB] = tabs::Slot::built(views_body::tree(&Settings::default(), a.clone()));
+        n.page.slots[page::FILES_TAB] = tabs::Slot::built(views_body::files(&Settings::default(), b.clone()));
+        n.page.tree = Some(tree.clone());
+        n.page.tree_changed();
+        (a, b)
+    }
+
+    /// The views of `tabs` made ready: their jobs run, their scans taken.
+    fn prepare(n: &mut Next, cache: &Rc<RefCell<views_body::ScanCache>>, tabs: &[usize]) {
+        for &tab in tabs {
+            n.view_command(&WINDOW, tab, ViewCmd::Layout);
+        }
+        cache.borrow_mut().run_queued();
+        for &tab in tabs {
+            n.view_command(&WINDOW, tab, ViewCmd::Layout);
+        }
+    }
+
+    fn body(n: &mut Next, tab: usize) -> &mut dyn tabs::Body {
+        n.page.slots[tab].body().unwrap()
+    }
+
+    /// Picks File View's rows `rows` (a click, then Ctrl+clicks), as a picture's run does.
+    fn pick_files(n: &mut Next, rows: &[usize]) {
+        let l = n.page.lay(WINDOW.w, WINDOW.h);
+        let tree = n.page.shown_tree().cloned();
+        let (pal, ink) = (n.page.pal, n.page.ink);
+        let f = Frame { view: &WINDOW, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: tree.as_ref(), focused: true };
+        let pic = Picture { picks: rows.to_vec(), ..Picture::default() };
+        body(n, page::FILES_TAB).picture(&pic, l.pane, &f).unwrap();
+    }
+
+    #[test]
+    fn a_views_command_before_its_rows_are_prepared_is_said_not_dropped() {
+        let mut n = next();
+        let a = fixture();
+        let (cache, _) = with_views(&mut n, &a, true);
+        n.page.tab = page::TREE_TAB;
+        n.tree_command(&WINDOW, Instant::now(), ViewCmd::ExpandAll);
+        assert_eq!(n.page.said.as_deref(), Some(preparing_note(page::TREE_TAB).as_str()));
+        n.page.said = None;
+        let done = n.view_command(&WINDOW, page::FILES_TAB, ViewCmd::CopyInfo).unwrap();
+        assert!(done.preparing && done.copy.is_none());
+        assert_eq!(n.page.said.as_deref(), Some(preparing_note(page::FILES_TAB).as_str()));
+        // a sort is kept for the rows to come, and nothing is said against it
+        n.page.said = None;
+        n.page.tab = page::FILES_TAB;
+        n.sort_view(&WINDOW, ViewCmd::Sort("Name"), "Name");
+        assert_eq!(n.page.said, None);
+        prepare(&mut n, &cache, &[page::TREE_TAB]);
+        n.page.tab = page::TREE_TAB;
+        n.tree_command(&WINDOW, Instant::now(), ViewCmd::ExpandAll);
+        assert_eq!(n.page.said, None, "run once the rows are there");
+    }
+
+    #[test]
+    fn a_command_carried_from_file_view_moves_tree_view_only_when_it_can_and_matches_the_winui_front_end() {
+        let a = fixture();
+        let now = Instant::now();
+        // files biggest first: big.bin 4, v.mp4 6, w.mp4 7, a.txt 2, c.txt 8
+        // Select Parent from File View: the file's folder in Tree View, which is shown
+        let mut n = next();
+        let (cache, _) = with_views(&mut n, &a, true);
+        prepare(&mut n, &cache, &[page::TREE_TAB, page::FILES_TAB]);
+        n.page.tab = page::FILES_TAB;
+        pick_files(&mut n, &[0]);
+        n.tree_command(&WINDOW, now, ViewCmd::SelectParent);
+        assert_eq!(n.page.tab, page::TREE_TAB);
+        assert_eq!(body(&mut n, page::TREE_TAB).primary_node(), Some(3), "big.bin's folder, sub");
+        // Shift+F6 from File View with nothing to go back to: the tab and its picks stay
+        let mut n = next();
+        let (cache, _) = with_views(&mut n, &a, true);
+        prepare(&mut n, &cache, &[page::TREE_TAB, page::FILES_TAB]);
+        n.page.tab = page::FILES_TAB;
+        pick_files(&mut n, &[0, 1]);
+        n.tree_command(&WINDOW, now, ViewCmd::ReselectChild);
+        assert_eq!(n.page.tab, page::FILES_TAB, "no tab change");
+        assert_eq!(body(&mut n, page::FILES_TAB).targets().picked_count, 2, "the marks kept");
+        // Expand All on a file (the WinUI front end does nothing): Tree View is left as it was
+        n.tree_command(&WINDOW, now, ViewCmd::ExpandAll);
+        assert_eq!(body(&mut n, page::TREE_TAB).primary_node(), Some(ROOT), "not carried to the file, its folders not opened");
+        assert_eq!(n.page.tab, page::FILES_TAB);
+        // a carry Tree View cannot take (its rows not prepared yet): nothing runs on its old row
+        let mut n = next();
+        let (_, files) = with_views(&mut n, &a, false);
+        prepare(&mut n, &files, &[page::FILES_TAB]);
+        n.page.tab = page::FILES_TAB;
+        pick_files(&mut n, &[0]);
+        n.tree_command(&WINDOW, now, ViewCmd::SelectParent);
+        assert_eq!(n.page.tab, page::FILES_TAB);
+        assert_eq!(n.page.said.as_deref(), Some(preparing_note(page::TREE_TAB).as_str()));
+        assert_eq!(body(&mut n, page::TREE_TAB).primary_node(), None, "Tree View was not moved");
     }
 
     /// A folder with `keep\a.bin` (100 bytes) and `skip\b.bin` (5000 bytes).

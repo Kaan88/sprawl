@@ -449,6 +449,7 @@ impl TreeView {
     }
 
     /// Every row picked, nested ones and the root included.
+    #[allow(dead_code)]
     pub fn picked(&self) -> Vec<usize> {
         self.picks.picked(&OutlineRows(&self.outline))
     }

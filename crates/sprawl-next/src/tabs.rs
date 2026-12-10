@@ -63,6 +63,8 @@ pub struct Picture {
 /// The rows a command acts on, as a body keeps them: three different sets, which a command must
 /// not mix up. File > Explore Folder, Command Prompt Here and Copy Path act on `primary`;
 /// a delete would act on `top`.
+// the sets a delete and a several-row command will take (the port's later steps); read by the tests now
+#[allow(dead_code)]
 #[derive(Default, Debug, PartialEq)]
 pub struct RowTargets {
     /// The primary row: the one clicked or the keyboard is on (the WinUI front end's
@@ -126,6 +128,10 @@ pub enum ViewCmd {
 pub struct Done {
     /// The body has no such thing to do (a sort by a column it does not show).
     pub refused: bool,
+    /// The view's rows are still being prepared for the scan on screen: the command was not
+    /// run, and the window says so.
+    pub preparing: bool,
+    /// The command did something (the picture changed); false when there was nothing to do.
     pub redraw: bool,
     /// Text for the clipboard, and what to say about it.
     pub copy: Option<(String, String)>,
@@ -151,15 +157,22 @@ pub trait Body {
     }
 
     /// The rows a command acts on: the primary row, every row picked, and the top-most of those.
+    #[allow(dead_code)]
     fn targets(&self) -> RowTargets {
         RowTargets::default()
     }
 
+    /// The primary row's node number in the tree on screen (what [`targets`](Self::targets)
+    /// names `primary_node`), without the lists of paths `targets` builds.
+    fn primary_node(&self) -> Option<usize> {
+        None
+    }
+
     /// A command from another tab acts on this body's tree with the row the user had there: node
-    /// `node` becomes the row this body is on, its folders opened. False when this body has no
-    /// such thing.
-    fn carry(&mut self, _node: usize, _pane: Rect, _f: &Frame) -> bool {
-        false
+    /// `node` becomes the row this body is on, its folders opened. `redraw` when it did;
+    /// `preparing` when this body's rows are not made yet; `refused` when it has no such thing.
+    fn carry(&mut self, _node: usize, _pane: Rect, _f: &Frame) -> Done {
+        Done { refused: true, ..Done::default() }
     }
 
     /// The tree on screen was replaced (a new scan, a filter on or off): rows, picks and
