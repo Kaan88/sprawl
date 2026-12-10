@@ -919,6 +919,25 @@ pub(crate) mod tests {
         o
     }
 
+    /// A side file written while the set is being checked (a journal during the usage check,
+    /// after the set was read): the whole set is held, nothing marked or deleted.
+    #[test]
+    fn a_journal_written_during_the_checks_holds_the_set() {
+        let (base, places) = fixture("journal-late");
+        let prof = places.local.join(r"Google\Chrome\User Data\Default");
+        let cookies = vec![prof.join(r"Network\Cookies")];
+        let journal = prof.join(r"Network\Cookies-journal");
+        let _ = std::fs::remove_file(&journal);
+        let late = |_: &[PathBuf]| -> Option<Vec<String>> {
+            write(&journal, 10);
+            Some(Vec::new())
+        };
+        let o = run_set("privacy.chrome/cookies", &cookies, &Spare::default(), &places, Some(&none_running()), &late);
+        assert!(o.files == 0 && o.problems.iter().any(|p| p.contains("Cookies-journal is there now and wasn't in the set when it was read: written while the set was being checked") && p.contains("nothing in this set was deleted")), "{:?}", o.problems);
+        assert!(cookies[0].exists() && journal.exists(), "both stay");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Bound to the review that confirmed the run, a set whose files now are not the ones it
     /// showed (a log written since, one gone) is held whole; exactly those, it goes.
     #[test]

@@ -1313,14 +1313,14 @@ fn set_members_with_exclusions(part: &crate::privacy::PrivacyPart, files: &[Path
     Ok(out)
 }
 
-/// Why a set's files now (`members`) are not the ones its review showed (`shown`), or None
-/// when they are exactly those, in any order.
-fn members_differ(members: &[PathBuf], shown: &[PathBuf]) -> Option<String> {
+/// Why a set's files now (`members`) are not the ones `then` names (`shown`: its review, or
+/// the set as first read), or None when they are exactly those, in any order.
+fn members_differ(members: &[PathBuf], shown: &[PathBuf], then: &str) -> Option<String> {
     if let Some(extra) = members.iter().find(|m| !shown.iter().any(|s| same_path(m, s))) {
-        return Some(format!("{} is there now and wasn't in the review", extra.display()));
+        return Some(format!("{} is there now and wasn't in {then}", extra.display()));
     }
     if let Some(gone) = shown.iter().find(|s| !members.iter().any(|m| same_path(m, s))) {
-        return Some(format!("{} was in the review and isn't there now", gone.display()));
+        return Some(format!("{} was in {then} and isn't there now", gone.display()));
     }
     None
 }
@@ -1510,7 +1510,7 @@ pub(crate) fn set(
         Err(e) => return o.problem(&at, format!("{e}; {whole}")),
     };
     if let Some(shown) = reviewed {
-        if let Some(why) = members_differ(&members, shown) {
+        if let Some(why) = members_differ(&members, shown, "the review") {
             return o.problem(&at, format!("{why}; {whole}. Review it again"));
         }
     }
@@ -1561,6 +1561,16 @@ pub(crate) fn set(
             return o.problem(m, format!("changed since the scan; scan again; {whole}"));
         }
         open.push((m.clone(), h, info));
+    }
+    // every member held now: the set read again before anything is marked, so a side file
+    // written meanwhile (a journal during the usage check) holds the whole set
+    match set_members(part, files, places) {
+        Ok(now) => {
+            if let Some(why) = members_differ(&now, &members, "the set when it was read") {
+                return o.problem(&at, format!("{why}: written while the set was being checked; {whole}"));
+            }
+        }
+        Err(e) => return o.problem(&at, format!("{e}; {whole}")),
     }
     // Side files first, databases last (`open` has the databases first): should a mark ever fail
     // to be taken back, or the run stop between two closes, a database left without its journal
