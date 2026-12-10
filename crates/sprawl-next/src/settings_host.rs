@@ -57,7 +57,8 @@ pub fn env_of(page: &Page) -> Env {
         env.mcp = format!("claude mcp add sprawl -- \"{}\" --mcp", exe.display());
     }
     env.ai = sprawl_advisor::config::AiConfig::load();
-    env.has_key = sprawl_advisor::config::has_key(env.ai.provider);
+    // read only: `has_key` would move a key kept under the app's old name
+    env.has_key = sprawl_advisor::config::key_saved(env.ai.provider, &env.ai.base_url);
     env
 }
 

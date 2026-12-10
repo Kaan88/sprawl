@@ -536,6 +536,42 @@ pub fn has_key(p: Provider) -> bool {
     key(p).is_some_and(|k| !k.is_empty())
 }
 
+/// Whether a key is saved that provider `p` would use, for an OpenAI-compatible server the one
+/// at `base_url`: the answer the Settings page's key hint gives (the WinUI front end's
+/// `wizard_key_hint`: `saved_key_for` for that server, else `has_key`). It only reads the
+/// Credential Manager: unlike [`key`] and [`has_key`], a key kept under the app's old name is
+/// not moved to the new one, and nothing is ever written or deleted.
+pub fn key_saved(p: Provider, base_url: &str) -> bool {
+    if crate::read_only() {
+        return false;
+    }
+    key_saved_in(p, base_url, cred::read)
+}
+
+/// [`key_saved`] over a reader of the Credential Manager's entries by name: given no way to
+/// write, it cannot.
+fn key_saved_in(p: Provider, base_url: &str, read: impl Fn(&str) -> Option<String>) -> bool {
+    // `has_key`: the key under the app's name, else (when there is none) under its old name
+    let single = match read(p.credential()) {
+        Some(k) => !k.is_empty(),
+        None => read(p.old_credential()).is_some_and(|k| !k.is_empty()),
+    };
+    if p != Provider::OpenAi {
+        return p.needs_key() && single;
+    }
+    // `saved_key_for`: the server's own key, or the single key when it was not saved for
+    // another server (`key_elsewhere`)
+    let host = crate::llm::agent::host_of(base_url);
+    if host.as_deref().and_then(|h| read(&host_credential(h))).is_some_and(|k| !k.trim().is_empty()) {
+        return true;
+    }
+    let bound = read(&format!("{}/host", p.credential())).filter(|h| !h.is_empty());
+    single && match (bound, host) {
+        (Some(bound), Some(host)) => bound.eq_ignore_ascii_case(&host),
+        _ => true,
+    }
+}
+
 // ------------------------------------------------------------------ detection
 
 /// What the setup wizard can offer without the user typing anything.
@@ -665,6 +701,37 @@ mod tests {
         assert_eq!(cred::read(&target).as_deref(), Some("sk-test-123"));
         assert!(cred::delete(&target));
         assert_eq!(cred::read(&target), None);
+    }
+
+    /// The Settings page's presence check reads, as `has_key` and `saved_key_for` decide, and
+    /// takes no writer at all: a key under the old name is found and left where it is.
+    #[test]
+    fn a_saved_key_is_found_by_reading_only() {
+        use std::collections::HashMap;
+        let store = |pairs: &[(&str, &str)]| -> HashMap<String, String> { pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let check = |s: &HashMap<String, String>, p: Provider, url: &str| key_saved_in(p, url, |name| s.get(name).cloned());
+        let none = store(&[]);
+        for p in Provider::ALL {
+            assert!(!check(&none, p, ""), "{p:?}");
+        }
+        // Anthropic: the key, or the key under the old name, which is not moved
+        assert!(check(&store(&[("Sprawl/anthropic", "sk")]), Provider::Anthropic, ""));
+        let old = store(&[("DiskTree/anthropic", "sk")]);
+        assert!(check(&old, Provider::Anthropic, ""));
+        assert!(old.contains_key("DiskTree/anthropic") && !old.contains_key("Sprawl/anthropic"));
+        // a provider with no key never has one
+        assert!(!check(&store(&[("Sprawl/openai-compatible", "sk")]), Provider::ClaudeCode, ""));
+        // OpenAI-compatible: the server's own key
+        let own = store(&[("Sprawl/openai-compatible@api.example.com", "sk")]);
+        assert!(check(&own, Provider::OpenAi, "https://api.example.com/v1"));
+        assert!(!check(&own, Provider::OpenAi, "https://other.example.com/v1"));
+        // the single key of before: for the server it was saved for, or any when none was said
+        let bound = store(&[("Sprawl/openai-compatible", "sk"), ("Sprawl/openai-compatible/host", "api.example.com")]);
+        assert!(check(&bound, Provider::OpenAi, "https://api.example.com/v1"));
+        assert!(!check(&bound, Provider::OpenAi, "https://other.example.com/v1"), "saved for another server");
+        assert!(check(&store(&[("Sprawl/openai-compatible", "sk")]), Provider::OpenAi, "https://other.example.com/v1"));
+        // an empty key is none
+        assert!(!check(&store(&[("Sprawl/openai-compatible@api.example.com", " ")]), Provider::OpenAi, "https://api.example.com/v1"));
     }
 }
 
