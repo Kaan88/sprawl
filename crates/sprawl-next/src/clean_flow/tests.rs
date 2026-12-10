@@ -657,7 +657,16 @@ fn a_registry_value_added_after_the_review_is_not_removed() {
 fn a_child_refuses_a_root_that_leads_out_of_its_fixture_and_a_fixture_is_never_reused() {
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
     let base = fresh_dir(&fixture_base(), &format!("sprawl-containment-{}-{stamp}", std::process::id()));
+    // taken away when the test ends, also when it fails: the junction first (never followed)
+    struct Away(PathBuf, PathBuf);
+    impl Drop for Away {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir(&self.1);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     let fx = fresh_dir(&base, &format!("{FIXTURE_PREFIX}check"));
+    let _away = Away(base.clone(), fx.join(r"Users\Ada\LinkedLocal"));
     std::fs::write(fx.join(FIXTURE_MARK), b"sprawl test fixture").unwrap();
     let home = fx.join(r"Users\Ada");
     for d in [r"AppData\Local", r"AppData\Roaming"] {
@@ -690,8 +699,6 @@ fn a_child_refuses_a_root_that_leads_out_of_its_fixture_and_a_fixture_is_never_r
     // a folder already there is never made a fixture of
     assert!(std::panic::catch_unwind(|| fresh_dir(&base, "outside")).is_err(), "a fixture's folder is new");
     assert!(outside.is_dir());
-    let _ = std::fs::remove_dir(&link);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 // ---- what names a target is never cut short, at the smallest window ----------------------
