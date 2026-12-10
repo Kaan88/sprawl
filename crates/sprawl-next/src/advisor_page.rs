@@ -409,34 +409,11 @@ pub struct Uncompressing {
     pub status: String,
 }
 
-/// The window's question as Windows' message box: OK or Cancel, with Cancel the default (Enter
-/// and Esc answer Cancel, as 1.0.16's questions answer No), the window's other windows held
-/// while it is open. The box's buttons can't carry the action's words: the text says what OK
-/// does. True when OK was pressed.
+/// The window's question: Windows' task dialog with 1.0.16's labels, the action's word and No,
+/// No the default (Enter starts on it; Esc answers it), modal to the window
+/// ([`crate::question`]). True for the action.
 pub fn ask_dialog(title: &str, text: &str, button: &str) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
-    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (t, c) = (wide(&question_text(text, button)), wide(title));
-    // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; no owner window
-    let answer = unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), question_style()) };
-    answered_yes(answer)
-}
-
-/// The question's style: OK and Cancel, the second (Cancel) the default, a warning, modal to
-/// the window's thread.
-pub fn question_style() -> windows_sys::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MB_TASKMODAL};
-    MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_TASKMODAL | MB_SETFOREGROUND
-}
-
-/// The question's text: 1.0.16's, and what each button does.
-pub fn question_text(text: &str, button: &str) -> String {
-    format!("{text}\n\nOK: {button}.\nCancel (Enter or Esc): nothing is done.")
-}
-
-/// The box's answer is OK (only OK: Cancel, Esc and closing the box are no).
-pub fn answered_yes(id: i32) -> bool {
-    id == windows_sys::Win32::UI::WindowsAndMessaging::IDOK
+    crate::question::ask(title, text, button)
 }
 
 impl AdvisorPage {

@@ -16,6 +16,7 @@ fn main() {
     let (a, b, c) = (n.first().copied().unwrap_or(0), n.get(1).copied().unwrap_or(0), n.get(2).copied().unwrap_or(0));
     let rc = format!(
         r#"1 ICON "{ico}"
+3 24 "{common}"
 1 VERSIONINFO
 FILEVERSION {a},{b},{c},0
 PRODUCTVERSION {a},{b},{c},0
@@ -38,6 +39,7 @@ BEGIN
 END
 "#,
         ico = ico.display().to_string().replace('\\', "\\\\"),
+        common = common_controls_manifest().display().to_string().replace('\\', "\\\\"),
     );
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("sprawl-next.rc");
     fs::write(&out, rc).expect("write sprawl-next.rc");
@@ -52,6 +54,24 @@ END
     } else {
         println!("cargo:warning=rc.exe failed; the program will have no icon");
     }
+}
+
+/// A manifest that asks for Common Controls 6, for the window's questions (`src/question.rs`):
+/// embedded as resource 3, which Windows never applies to the process by itself; a question
+/// activates it for its task dialog only.
+fn common_controls_manifest() -> PathBuf {
+    let p = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("common-controls.manifest");
+    let text = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+</assembly>
+"#;
+    fs::write(&p, text).expect("write common-controls.manifest");
+    p
 }
 
 fn find_rc() -> Option<PathBuf> {

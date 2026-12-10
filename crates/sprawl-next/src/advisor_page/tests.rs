@@ -769,19 +769,6 @@ fn a_timed_or_picture_run_refuses_the_red_button_uncompress_and_forget() {
 }
 
 #[test]
-fn the_question_defaults_to_cancel_and_only_ok_says_yes() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDOK, MB_DEFBUTTON2, MB_OKCANCEL};
-    let style = question_style();
-    assert_eq!(style & MB_DEFBUTTON2, MB_DEFBUTTON2, "Enter answers Cancel");
-    assert_eq!(style & 0xF, MB_OKCANCEL);
-    assert!(answered_yes(IDOK) && !answered_yes(IDCANCEL) && !answered_yes(0));
-    for (_, text, button) in [CLOSE_STOP, CLOSE_NOW] {
-        let t = question_text(text, button);
-        assert!(t.starts_with(text) && t.contains(&format!("OK: {button}.")) && t.contains("Cancel (Enter or Esc): nothing is done."));
-    }
-}
-
-#[test]
 fn a_locked_row_says_why_and_the_offsets_are_brought_back_before_a_hit() {
     let mut pg = page(vec![green("a"), green("b")]);
     let mut r = report(vec![green("a"), green("b")], vec![]);
