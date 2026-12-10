@@ -14,6 +14,7 @@ pub fn read_only() -> bool {
 
 const SCHEMA: &str = "settingsSchema";
 const VERSION: &str = "1";
+pub const SEARCH_HISTORY_AT: &str = "searchHistoryAt";
 type Values = BTreeMap<String, String>;
 
 #[derive(Clone, Default)]
@@ -254,7 +255,15 @@ impl Settings {
     }
 
     fn save_locked(&mut self, path: &Path, mut disk: Values) -> io::Result<()> {
-        if !self.unstamped {
+        // Compare the choice times against the file read under this write's lock.
+        let choice_at = |value: &str| value.parse::<u128>().ok();
+        let submitted = self.pending.get(SEARCH_HISTORY_AT).and_then(Option::as_deref).and_then(choice_at);
+        let stored = disk.get(SEARCH_HISTORY_AT).and_then(|value| choice_at(value));
+        let superseded = submitted.zip(stored).is_some_and(|(submitted, stored)| submitted < stored);
+        let history_key = |key: &str| matches!(key, "searchHistory" | SEARCH_HISTORY_AT);
+        let changes = self.pending.iter().filter(|(key, _)| !(superseded && history_key(key)));
+        let writes_file = changes.clone().next().is_some();
+        if writes_file && !self.unstamped {
             disk.entry(SCHEMA.into()).or_insert_with(|| VERSION.into());
         }
         let mut merged = Vec::new();
@@ -283,21 +292,29 @@ impl Settings {
                 merged.push((key.to_string(), merge_list(base, mine, theirs, sep)));
             }
         }
-        if self.checked {
-            self.check(&disk, &merged)?;
-        }
-        for (key, value) in &merged {
-            self.pending.insert(key.clone(), Some(value.clone()));
-        }
-        for (key, value) in &self.pending {
+        let merged_values = merged.iter().map(|(key, value)| (key, Some(value.as_str())));
+        for (key, value) in changes.map(|(key, value)| (key, value.as_deref())).chain(merged_values) {
             match value {
-                Some(v) if !key.contains(['=', '\r', '\n']) && !v.contains(['\r', '\n']) => { disk.insert(key.clone(), v.clone()); }
+                Some(v) if !key.contains(['=', '\r', '\n']) && !v.contains(['\r', '\n']) => { disk.insert(key.clone(), v.to_owned()); }
                 Some(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "A setting contains a line break")),
                 None => { disk.remove(key); }
             }
         }
-        let text: String = disk.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect();
-        sprawl_advisor::write_local(path, text.as_bytes(), true)?;
+        if writes_file {
+            if self.checked {
+                Self::check(&disk, self.pending.contains_key("scanExclude"))?;
+            }
+            let text: String = disk.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect();
+            sprawl_advisor::write_local(path, text.as_bytes(), true)?;
+        }
+        if superseded {
+            for key in ["searchHistory", SEARCH_HISTORY_AT] {
+                match disk.get(key) {
+                    Some(value) => self.remember(key, value),
+                    None => self.forget(key),
+                }
+            }
+        }
         self.pending.clear();
         self.bases.clear();
         self.search_fixed = None;
@@ -314,24 +331,15 @@ impl Settings {
         self.checked = true;
     }
 
-    /// The checks of [`check_writes`](Self::check_writes) on the file a save would write: `disk`
-    /// as read under the lock, with the lists `merged` and this copy's changes put on it.
-    fn check(&self, disk: &Values, merged: &[(String, String)]) -> io::Result<()> {
-        let mut out = disk.clone();
-        let changes = self.pending.iter().map(|(k, v)| (k, v.as_ref())).chain(merged.iter().map(|(k, v)| (k, Some(v))));
-        for (key, value) in changes {
-            match value {
-                Some(v) => out.insert(key.clone(), v.clone()),
-                None => out.remove(key),
-            };
-        }
-        if self.pending.contains_key("scanExclude") {
-            if let Some(list) = out.get("scanExclude") {
+    /// The checks of [`check_writes`](Self::check_writes) on the file the save would write.
+    fn check(disk: &Values, exclusions_changed: bool) -> io::Result<()> {
+        if exclusions_changed {
+            if let Some(list) = disk.get("scanExclude") {
                 sprawl_advisor::exclusions::parse(list).map_err(|why| io::Error::new(io::ErrorKind::InvalidData, format!("the folders to skip, with any another window added meanwhile, can't be used: {why}")))?;
             }
         }
         // the file as the save writes it: `key=value` and a line break each
-        let size: usize = out.iter().map(|(k, v)| k.len() + v.len() + 3).sum();
+        let size: usize = disk.iter().map(|(k, v)| k.len() + v.len() + 3).sum();
         if size > MAX_FILE {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "the settings would be bigger than the 1 MiB Sprawl reads"));
         }
@@ -376,6 +384,12 @@ impl Settings {
         }
         self.values.insert(key.to_string(), value.clone());
         self.pending.insert(key.to_string(), Some(value));
+    }
+
+    /// Stage a history choice with its submission time. A newer choice on disk wins.
+    pub fn stage_search_history(&mut self, keep: bool, at: u128) {
+        self.stage("searchHistory", if keep { "1" } else { "0" }.into());
+        self.stage(SEARCH_HISTORY_AT, at.to_string());
     }
 
     /// For a retry of a list, merge against the preceding successful intent of this draft.

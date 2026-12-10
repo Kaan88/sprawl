@@ -442,7 +442,7 @@ enum SettingsJob {
     /// answers its asker itself.
     Write(Box<dyn FnOnce() -> Option<String> + Send>),
     /// The menu's own history write and its clear, run together in order.
-    SetHistory(bool, Option<PathBuf>, Option<Poster>),
+    SetHistory(bool, u128, u64, Option<PathBuf>, Option<Poster>),
     SetSearchScope(ScopeEdit, Poster),
 }
 
@@ -473,19 +473,28 @@ impl HistoryWrite {
         Self { keep, cleared, sequence: None }
     }
 
+    fn from_write(written: &Settings, choice: &str, path: Option<&Path>, sequence: u64) -> Self {
+        let keep = sprawl_shell::search_logic::search_keeps_history(written);
+        // A superseded opt-out observes the stored choice without clearing it again.
+        let path = path.filter(|_| written.get(sprawl_shell::settings::SEARCH_HISTORY_AT) == Some(choice));
+        let mut landed = Self::landed(keep, path);
+        landed.sequence = Some(sequence);
+        landed
+    }
+
     fn error(&self) -> Option<String> {
         self.cleared.as_ref().and_then(|result| result.as_ref().err()).cloned()
     }
 }
 
 /// How the settings writer writes a batch of keys.
-type SaveBatch = dyn FnMut(&[(&'static str, String)]) -> Result<(), String>;
+type SaveBatch = dyn FnMut(&[(&'static str, String)], Option<(bool, u128)>) -> Result<Settings, String>;
 
 /// The settings writer's batch written, if anything has gathered: a failure is said and kept for
 /// the next flush.
 fn write_batch(save: &mut SaveBatch, report: &dyn Fn(String), batch: &mut Vec<(&'static str, String)>, failed: &mut Vec<String>) {
     if !batch.is_empty() {
-        if let Err(why) = save(batch) {
+        if let Err(why) = save(batch, None) {
             report(why.clone());
             failed.push(why);
         }
@@ -509,12 +518,12 @@ struct SettingsWriter {
 }
 
 impl SettingsWriter {
-    fn spawn(save: impl FnMut(&[(&'static str, String)]) -> Result<(), String> + Send + 'static, report: impl Fn(String) + Send + 'static) -> SettingsWriter {
+    fn spawn(save: impl FnMut(&[(&'static str, String)], Option<(bool, u128)>) -> Result<Settings, String> + Send + 'static, report: impl Fn(String) + Send + 'static) -> SettingsWriter {
         Self::spawn_with_scope(save, |edit| Settings::edit_search_drive(&edit.root, edit.on, &edit.fixed).map_err(|e| e.to_string()), report)
     }
 
     fn spawn_with_scope(
-        mut save: impl FnMut(&[(&'static str, String)]) -> Result<(), String> + Send + 'static,
+        mut save: impl FnMut(&[(&'static str, String)], Option<(bool, u128)>) -> Result<Settings, String> + Send + 'static,
         save_scope: impl Fn(ScopeEdit) -> Result<(String, String), String> + Send + 'static,
         report: impl Fn(String) + Send + 'static,
     ) -> SettingsWriter {
@@ -538,10 +547,10 @@ impl SettingsWriter {
                                 failed.push(why);
                             }
                         }
-                        SettingsJob::SetHistory(keep, path, post) => {
+                        SettingsJob::SetHistory(keep, at, sequence, path, post) => {
                             write_batch(&mut save, &report, &mut batch, &mut failed);
-                            let value = if keep { "1" } else { "0" };
-                            let landed = save(&[("searchHistory", value.into())]).map(|()| HistoryWrite::landed(keep, path.as_deref()));
+                            let landed = save(&[], Some((keep, at)))
+                                .map(|written| HistoryWrite::from_write(&written, &at.to_string(), path.as_deref(), sequence));
                             let failure = match &landed {
                                 Ok(landed) => landed.error(),
                                 Err(why) => Some(why.clone()),
@@ -590,8 +599,10 @@ impl SettingsWriter {
     }
 
     fn set_history(&self, keep: bool, path: Option<PathBuf>, post: Option<Poster>) {
-        if let Err(std::sync::mpsc::SendError(SettingsJob::SetHistory(_, _, Some(post)))) =
-            self.tx.send(SettingsJob::SetHistory(keep, path, post))
+        let at = settings_data::history_choice_time();
+        let sequence = settings_data::next_save_sequence();
+        if let Err(std::sync::mpsc::SendError(SettingsJob::SetHistory(_, _, _, _, Some(post)))) =
+            self.tx.send(SettingsJob::SetHistory(keep, at, sequence, path, post))
         {
             post.send(Msg::HistoryLanded(Err("Sprawl's settings writer stopped, so the setting wasn't saved.".into())));
         }
@@ -631,15 +642,14 @@ impl SettingsWriter {
         let revision = self.scope_revision.clone();
         let job = move || {
             let (mut staged, attempt) = draft;
-            let history_changed = staged.has_pending_key("searchHistory");
+            let stamp = sprawl_shell::settings::SEARCH_HISTORY_AT;
+            let history_choice = staged.get(stamp).filter(|_| staged.has_pending_key(stamp)).map(str::to_owned);
             let scope_changed = ["searchDrivesOn", "searchDrivesOff", "oSearchDrives"].iter().any(|key| staged.has_pending_key(key));
             let written = attempt.write(&mut staged, save).map(|()| staged).map_err(|e| format!("Couldn't save the settings: {e}"));
             let scope = (written.is_ok() && scope_changed).then(|| revision.fetch_add(1, Ordering::SeqCst) + 1);
             let mut failed = None;
-            if let Some(s) = written.as_ref().ok().filter(|_| history_changed) {
-                let keep = sprawl_shell::search_logic::search_keeps_history(s);
-                let mut landed = HistoryWrite::landed(keep, history_path.as_deref());
-                landed.sequence = Some(attempt.sequence);
+            if let (Ok(s), Some(choice)) = (&written, history_choice) {
+                let landed = HistoryWrite::from_write(s, &choice, history_path.as_deref(), attempt.sequence);
                 failed = landed.error();
                 if let Some(post) = &post {
                     post.send(Msg::HistoryLanded(Ok(landed)));
@@ -677,13 +687,13 @@ impl SettingsWriter {
 /// A file that cannot be read is left alone, and said so. The file's `settingsSchema` is not
 /// stamped from here: this front end does not run the WinUI front end's Search-drive migration,
 /// which a stamp would tell it had been done (`Settings::save_unstamped`).
-fn save_settings_file(batch: &[(&'static str, String)]) -> Result<(), String> {
-    save_settings_with(batch, Settings::load(), Settings::save_unstamped)
+fn save_settings_file(batch: &[(&'static str, String)], history: Option<(bool, u128)>) -> Result<Settings, String> {
+    save_settings_with(batch, history, Settings::load(), Settings::save_unstamped)
 }
 
 /// [`save_settings_file`] with the settings as read (`s`) and the save given (the user's file;
 /// a test's temp file).
-fn save_settings_with(batch: &[(&'static str, String)], mut s: Settings, save: impl FnOnce(&mut Settings) -> std::io::Result<()>) -> Result<(), String> {
+fn save_settings_with(batch: &[(&'static str, String)], history: Option<(bool, u128)>, mut s: Settings, save: impl FnOnce(&mut Settings) -> std::io::Result<()>) -> Result<Settings, String> {
     if let Some(why) = s.unreadable() {
         return Err(format!("Settings couldn't be read ({why}), so this change wasn't saved."));
     }
@@ -692,7 +702,11 @@ fn save_settings_with(batch: &[(&'static str, String)], mut s: Settings, save: i
     for (key, value) in batch {
         s.set(key, value.clone());
     }
-    save(&mut s).map_err(|e| format!("Couldn't save the settings: {e}"))
+    if let Some((keep, at)) = history {
+        s.stage_search_history(keep, at);
+    }
+    save(&mut s).map_err(|e| format!("Couldn't save the settings: {e}"))?;
+    Ok(s)
 }
 
 /// How long a Save waits for the writer before reporting that it is still in flight.
@@ -1738,6 +1752,10 @@ impl Next {
     /// Writes `key` into the settings file, through the window's one writer (made the first time
     /// it is needed). Nothing in a timing run.
     fn write_setting(&mut self, key: &'static str, value: String) {
+        if key == "searchHistory" {
+            self.set_keep_history(value == "1");
+            return;
+        }
         self.settings_applied.insert(key, settings_data::next_save_sequence());
         if !self.saves {
             return;
@@ -4543,7 +4561,7 @@ mod tests {
         let said: Arc<Mutex<Vec<String>>> = Arc::default();
         let (f, w, s) = (file.clone(), writes.clone(), said.clone());
         let writer = SettingsWriter::spawn(
-            move |batch| {
+            move |batch, _| {
                 // a slow disk: what is asked for meanwhile queues up behind this write
                 std::thread::sleep(Duration::from_millis(30));
                 w.lock().unwrap().push(batch.len());
@@ -4551,7 +4569,7 @@ mod tests {
                     return Err("Couldn't save the settings: denied".into());
                 }
                 f.lock().unwrap().extend(batch.iter().cloned());
-                Ok(())
+                Ok(Settings::default())
             },
             move |why| s.lock().unwrap().push(why),
         );
@@ -4590,9 +4608,9 @@ mod tests {
         // a writer that does not answer in time (its save held by the test)
         let (hold, held) = std::sync::mpsc::channel::<()>();
         let writer = SettingsWriter::spawn(
-            move |_| {
+            move |_, _| {
                 let _ = held.recv();
-                Ok(())
+                Ok(Settings::default())
             },
             |_| {},
         );
@@ -4646,11 +4664,11 @@ mod tests {
         let (file, mut gate) = (file.to_path_buf(), gate);
         let scope_file = file.clone();
         SettingsWriter::spawn_with_scope(
-            move |batch| {
+            move |batch, history| {
                 if let Some(g) = gate.take() {
                     let _ = g.recv();
                 }
-                save_settings_with(batch, Settings::load_from(&file), |s| s.save_unstamped_to(&file))
+                save_settings_with(batch, history, Settings::load_from(&file), |s| s.save_unstamped_to(&file))
             },
             move |edit| Settings::edit_search_drive_at(&scope_file, &edit.root, edit.on, &edit.fixed).map_err(|e| e.to_string()),
             |_| {},
@@ -4836,13 +4854,13 @@ mod tests {
         let dir = temp("settings");
         let p = dir.path().join("Sprawl").join("settings.ini");
         let batch = [("nextWindow", "placed".to_string()), (page::TABLE_KEY, "columns".to_string())];
-        save_settings_with(&batch, Settings::default(), |s| s.save_unstamped_to(&p)).unwrap();
+        save_settings_with(&batch, None, Settings::default(), |s| s.save_unstamped_to(&p)).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("nextWindow=placed\r\n") && text.contains("nextSearchColumns=columns\r\n"), "{text}");
         assert!(!text.contains("settingsSchema"), "not stamped: {text}");
         // what the save says went wrong is the footer's line
-        let failed = save_settings_with(&batch, Settings::default(), |_| Err(std::io::Error::other("denied")));
-        assert_eq!(failed, Err("Couldn't save the settings: denied".to_string()));
+        let failed = save_settings_with(&batch, None, Settings::default(), |_| Err(std::io::Error::other("denied")));
+        assert_eq!(failed.err().as_deref(), Some("Couldn't save the settings: denied"));
     }
 
     #[test]
@@ -5902,7 +5920,7 @@ mod tests {
     /// A window that writes its settings into `file` (made with `keepMe=1`), through a writer
     /// whose first write waits for the gate given, and posts to the channel returned.
     fn writing_window(tag: &str, gate: Option<std::sync::mpsc::Receiver<()>>) -> (Next, sprawl_core::local::OwnedDir, PathBuf, std::sync::mpsc::Receiver<Msg>) {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round7/fixtures");
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round8/fixtures");
         std::fs::create_dir_all(&target).unwrap();
         let dir = sprawl_core::local::OwnedDir::create_in(&target, tag).unwrap();
         let file = dir.path().join("Sprawl").join("settings.ini");
@@ -5948,7 +5966,12 @@ mod tests {
         n.saves = true;
         let (posted, inbox) = std::sync::mpsc::channel();
         n.post = Some(Poster::Test(posted));
-        n.writer = Some(SettingsWriter::spawn(|batch| if batch.iter().any(|(k, _)| *k == "bad") { Err("denied".into()) } else { Ok(()) }, |_| {}));
+        n.writer = Some(SettingsWriter::spawn(|batch, history| {
+            if batch.iter().any(|(k, _)| *k == "bad") { return Err("denied".into()); }
+            let mut settings = Settings::default();
+            if let Some((keep, at)) = history { settings.stage_search_history(keep, at); }
+            Ok(settings)
+        }, |_| {}));
         *n.history() = search_query::History { pinned: vec![], recent: vec!["r1".into()] };
         n.write_setting("bad", "1".into());
         n.set_keep_history(false);
@@ -5960,7 +5983,7 @@ mod tests {
         n.saves = true;
         let (posted, inbox) = std::sync::mpsc::channel();
         n.post = Some(Poster::Test(posted));
-        n.writer = Some(SettingsWriter::spawn(|_| Err("disk full".to_string()), |_| {}));
+        n.writer = Some(SettingsWriter::spawn(|_, _| Err("disk full".to_string()), |_| {}));
         *n.history() = search_query::History { pinned: vec![], recent: vec!["r1".into()] };
         n.set_keep_history(false);
         deliver_settings_message(&mut n, &inbox);
@@ -6002,15 +6025,102 @@ mod tests {
         let (written, off_landed) = std::sync::mpsc::channel();
         let (resume, wait) = std::sync::mpsc::channel();
         let ini = file.to_path_buf();
-        a.writer = Some(SettingsWriter::spawn(move |batch| {
-            save_settings_with(batch, Settings::load_from(&ini), |s| s.save_unstamped_to(&ini))?;
+        a.writer = Some(SettingsWriter::spawn(move |batch, history| {
+            let settings = save_settings_with(batch, history, Settings::load_from(&ini), |s| s.save_unstamped_to(&ini))?;
             written.send(()).unwrap();
             wait.recv().unwrap();
-            Ok(())
+            Ok(settings)
         }, |_| {}));
         a.set_keep_history(false);
         off_landed.recv_timeout(Duration::from_secs(5)).expect("A wrote the opt-out");
         resume
+    }
+
+    fn another_history_window(file: &Path) -> (Next, std::sync::mpsc::Receiver<Msg>) {
+        let mut n = next();
+        n.saves = true;
+        n.writer = Some(writer_over(file, None));
+        n.history_store = search_ui::HistoryStore::Disk(file.with_file_name("searches.txt"));
+        let (post, inbox) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(post));
+        (n, inbox)
+    }
+
+    fn turn_history_on_then_off(b: &mut Next, inbox: &std::sync::mpsc::Receiver<Msg>, file: &Path) {
+        for keep in [true, false] {
+            b.saved_pick(search_ui::Saved::Keep(keep));
+            deliver_settings_message(b, inbox);
+            assert_eq!(Settings::load_from(file).bool("searchHistory"), Some(keep));
+        }
+    }
+
+    fn assert_latest_opt_out(a: &Next, b: &mut Next, file: &Path) {
+        type_in(b, "query after the last opt-out");
+        let l = b.page.lay(WINDOW.w, WINDOW.h);
+        b.search_key(KeyName::Enter, Mods::default(), false, &l);
+        let history = search_query::history_load_at(&file.with_file_name("searches.txt"));
+        assert!(history.recent.is_empty(), "a search after the last opt-out was recorded: {:?}", history.recent);
+        assert_eq!(history.pinned, ["pinned one"]);
+        let disk = Settings::load_from(file);
+        assert_eq!(disk.bool("searchHistory"), Some(false));
+        assert!(disk.get(sprawl_shell::settings::SEARCH_HISTORY_AT).unwrap().parse::<u128>().is_ok());
+        assert_eq!(a.page.settings.bool("searchHistory"), Some(false), "A learned the stored value");
+    }
+
+    #[test]
+    fn a_timed_out_history_save_cannot_override_another_windows_later_choice() {
+        let (mut a, _dir, file, a_inbox) = writing_window("history-slow-settings", None);
+        let (mut b, b_inbox) = another_history_window(&file);
+        b.saved_pick(search_ui::Saved::Keep(false));
+        deliver_settings_message(&mut b, &b_inbox);
+        a.page.settings = Settings::load_from(&file);
+
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut a, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("searchHistory", "1");
+        sp.draft.set("oAuto", "0");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+        a.settings_open = Some(sp);
+
+        turn_history_on_then_off(&mut b, &b_inbox, &file);
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut a, &a_inbox);
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_latest_opt_out(&a, &mut b, &file);
+        assert_eq!(Settings::load_from(&file).bool("oAuto"), Some(false), "an unrelated staged key still landed");
+        assert_eq!(a.settings_open.as_ref().unwrap().draft.get("searchHistory"), "0");
+        assert!(!a.settings_open.as_ref().unwrap().draft.dirty());
+    }
+
+    #[test]
+    fn a_delayed_history_menu_choice_cannot_override_another_windows_later_choice() {
+        let (resume, gate) = std::sync::mpsc::channel();
+        let (mut a, _dir, file, a_inbox) = writing_window("history-slow-menu", Some(gate));
+        let (mut b, b_inbox) = another_history_window(&file);
+        b.saved_pick(search_ui::Saved::Keep(false));
+        deliver_settings_message(&mut b, &b_inbox);
+
+        a.saved_pick(search_ui::Saved::Keep(true));
+        turn_history_on_then_off(&mut b, &b_inbox, &file);
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_latest_opt_out(&a, &mut b, &file);
+    }
+
+    #[test]
+    fn a_delayed_history_options_switch_cannot_override_another_windows_later_choice() {
+        let (resume, gate) = std::sync::mpsc::channel();
+        let (mut a, _dir, file, a_inbox) = writing_window("history-slow-options", Some(gate));
+        let (mut b, b_inbox) = another_history_window(&file);
+        b.switch("searchHistory", false);
+        deliver_settings_message(&mut b, &b_inbox);
+
+        a.switch("searchHistory", true);
+        turn_history_on_then_off(&mut b, &b_inbox, &file);
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_latest_opt_out(&a, &mut b, &file);
     }
 
     #[test]
@@ -6235,6 +6345,39 @@ mod tests {
         assert_eq!(Settings::load_from(&file).get("units"), Some("uGB"));
         assert_eq!(n.page.settings.get("units"), Some("uGB"));
         assert_eq!(listing::units(), 4);
+    }
+
+    #[test]
+    fn a_late_theme_save_updates_the_baseline_but_keeps_the_new_preview() {
+        let (mut n, _dir, file, inbox) = writing_window("late-theme-preview", None);
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set(settings_data::MODE_KEY, "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+        sp.draft.set(settings_data::MODE_KEY, "2");
+        n.settings_open = Some(sp);
+        let show_mode = |n: &mut Next, mode| {
+            n.mode = mode;
+            n.page.set_theme(mode == 2, false);
+        };
+        n.route_settings_outcome(&WINDOW, settings_page::Outcome::Mode(2), |n, out| {
+            let settings_page::Outcome::Mode(mode) = out else { panic!("theme preview") };
+            show_mode(n, mode);
+        });
+        assert_eq!((n.mode, n.page.dark), (2, true));
+
+        resume.send(()).unwrap();
+        let done = inbox.recv_timeout(Duration::from_secs(5)).expect("late Save finished");
+        assert!(n.search_message(&WINDOW, done, show_mode).is_none());
+        assert_eq!(Settings::load_from(&file).get(settings_data::MODE_KEY), Some("1"));
+        assert_eq!(n.page.settings.get(settings_data::MODE_KEY), Some("1"));
+        assert_eq!((n.mode, n.page.dark), (2, true), "the Dark preview stayed visible");
+        let draft = &mut n.settings_open.as_mut().unwrap().draft;
+        assert_eq!(draft.index(settings_data::MODE_KEY), 2);
+        assert!(draft.dirty());
+        draft.set(settings_data::MODE_KEY, "1");
+        assert!(!draft.dirty(), "Light is the saved baseline");
     }
 
     #[test]
