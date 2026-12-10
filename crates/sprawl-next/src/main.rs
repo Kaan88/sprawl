@@ -740,7 +740,7 @@ impl Next {
         // goes (the footer goes with it)
         let flushed = self.writer.as_ref().map_or(Ok(()), |w| w.flush(SETTINGS_FLUSH));
         let export_done = self.export.take().is_none_or(|export| finished_within(&export, EXPORT_WAIT));
-        if let Some(note) = close_note(flushed, export_done) {
+        if let Some(note) = self.close_reports(flushed, export_done, SETTINGS_FLUSH) {
             rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title("Sprawl").set_description(note).set_buttons(rfd::MessageButtons::Ok).show();
         }
         cx.exit();
@@ -791,6 +791,13 @@ impl Next {
             self.tree_changed();
             self.facts_follow_view();
         }
+    }
+
+    fn close_reports(&mut self, settings: Result<(), String>, export_done: bool, limit: Duration) -> Option<String> {
+        let memory = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|s| s.body())
+            .and_then(|body| body.flush_memory(limit).err());
+        let lines: Vec<_> = [close_note(settings, export_done), memory].into_iter().flatten().collect();
+        (!lines.is_empty()).then(|| lines.join("\n\n"))
     }
 
     /// Shows tab `i`.
@@ -1752,6 +1759,13 @@ impl Next {
         self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()).and_then(|b| b.ime_rect())
     }
 
+    fn body_caret(&mut self, anim: &mut mdshared_ui::anim::Animator, popup: bool, active: bool) -> Option<(Rect, bool)> {
+        let rect = self.body_box(popup)?;
+        let blink = self.blink;
+        let body = self.page.slots.get_mut(self.page.tab)?.body()?;
+        Some((rect, body.caret(anim, blink, active)))
+    }
+
     /// The tab's page whose timer `name` is (the Cleaners goal box's edge scroll), by tab.
     fn timer_owner(&mut self, name: &str) -> Option<usize> {
         self.page.slots.iter_mut().position(|s| s.body().is_some_and(|b| b.owns_timer(name)))
@@ -1936,9 +1950,9 @@ impl App for Next {
         self.marks.step("place restored");
         // The list of saved scans and every place are read on other threads: the box is on
         // screen and takes typing first, and the results fill in when they are read.
-        let (proxy, folders) = (cx.proxy(), std::mem::take(&mut self.folders));
+        let (proxy, folders, profile) = (cx.proxy(), std::mem::take(&mut self.folders), self.saves);
         std::thread::spawn(move || {
-            for Pending { label, read } in find::pending(&folders, &settings) {
+            for Pending { label, read } in find::pending(&folders, &settings, profile) {
                 if !proxy.send(Msg::Reading(label.clone())) {
                     return;
                 }
@@ -1985,6 +1999,9 @@ impl App for Next {
             cx.timer_at("place", at);
             if matches!(event, Event::Moved { .. }) {
                 return;
+            }
+            if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()) {
+                body.viewport_changed();
             }
         }
         // the Settings page, when open, has every event but the title row's
@@ -2369,11 +2386,10 @@ impl App for Next {
         };
         let focused = typing && active;
         // a box of the tab's page has the keyboard (the Cleaners goal box): its caret blinks
-        let body_box = self.body_box(popup);
-        let caret_on = if body_box.is_some() {
-            let blink = self.blink;
-            let anim = cx.anim();
-            self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()).is_some_and(|b| b.caret(anim, blink, active))
+        let body_caret = self.body_caret(cx.anim(), popup, active);
+        let body_box = body_caret.map(|(r, _)| r);
+        let caret_on = if let Some((_, on)) = body_caret {
+            on
         } else if self.page.focus == Focus::Filter {
             self.page.filter.field_mut().blink_caret(cx.anim(), "filter", self.blink, focused)
         } else {
@@ -2423,6 +2439,9 @@ impl App for Next {
         }
         if let Some(r) = body_box.filter(|_| active) {
             cx.animating(r);
+        }
+        if let Some((name, at)) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()).and_then(|body| body.redraw_timer()) {
+            cx.timer_at(name, at);
         }
         if self.page.header.job.is_some() && self.page.show_header {
             // the bar runs and the count of items read goes up while a scan reads
@@ -2657,7 +2676,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
 fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
     sprawl_advisor::set_read_only(true);
-    let dark = a.dark.unwrap_or_else(platform::system_is_dark);
+    let dark = a.dark.unwrap_or(true);
     let mut gfx = Gfx::new();
     let mut page = Page::with_policy(dark, false, &Settings::default(), gfx.has_system_icon(page::icon::SEARCH), run_policy(a));
     if let Some(section) = &a.settings {
@@ -2836,6 +2855,10 @@ fn run_policy(a: &Args) -> cleaners_page::Policy {
     cleaners_page::Policy::for_run(a.shot.is_some(), a.time || a.seconds.is_some())
 }
 
+fn startup_settings(policy: cleaners_page::Policy, load: impl FnOnce() -> Settings + Send + 'static) -> Option<std::thread::JoinHandle<Settings>> {
+    policy.profile.then(|| std::thread::spawn(load))
+}
+
 fn main() {
     let main = Instant::now();
     clock::born();
@@ -2853,27 +2876,26 @@ fn main() {
         }
         return;
     }
+    let policy = run_policy(&a);
+    if !policy.profile {
+        sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
+        sprawl_advisor::set_read_only(true);
+    }
     // The settings (one small file) are read on another thread while the window is made: the
     // window's place, the table's columns and the menus' ticks need them before the first
     // frame, and the read costs a few milliseconds the window need not wait for.
-    let reading = std::thread::spawn(Settings::load);
+    let reading = startup_settings(policy, Settings::load);
     let mut marks = Marks { main: Some(main), ..Marks::default() };
     marks.step("arguments read");
     let dark = platform::system_is_dark();
     marks.step("theme asked");
-    // what this run may read and write of the user's, settled before the page is made: a
-    // timed run reads none of it and writes nothing, the Advisor's own files included
-    let policy = run_policy(&a);
-    if policy != cleaners_page::Policy::LIVE {
-        sprawl_advisor::set_read_only(true);
-    }
     let mut page = Page::with_policy(dark, false, &Settings::default(), false, policy);
     marks.step("page made");
     if !a.query.is_empty() {
         // searched as soon as a place is read
         page.field.field_mut().set_text(&a.query);
     }
-    let app = Next::new(page, Some(reading), a.folders, a.time, a.seconds, marks);
+    let app = Next::new(page, reading, a.folders, a.time, a.seconds, marks);
     // `dark` is kept by the host through the system's settings changes (the toolkit's W14)
     let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env();
     if let Err(e) = host::run(config, app) {
@@ -3674,7 +3696,9 @@ mod tests {
         n.show_tab_at(Instant::now(), page::CLEANERS_TAB);
         assert_eq!(n.page.focus, Focus::Rows, "the tab's page has the keyboard");
         // the window keeps its caret blinking there, and its input method by its text
-        assert_eq!(n.body_box(false), Some(goal));
+        let mut anim = mdshared_ui::anim::Animator::new();
+        assert_eq!(n.body_caret(&mut anim, false, true), Some((goal, true)));
+        assert_eq!(n.body_caret(&mut anim, false, false), Some((goal, false)));
         let ime = n.body_ime().expect("the input method by the box");
         assert!(goal.x <= ime.x && ime.right() <= goal.right(), "{ime:?} in {goal:?}");
         // its edge-scroll timer is the page's
@@ -3694,7 +3718,10 @@ mod tests {
         pg.right_click_goal(&mut gfx);
         n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
         assert!(n.page.slots[page::CLEANERS_TAB].menu_open());
-        assert!(n.page.slots[page::CLEANERS_TAB].menu_bounds().is_some());
+        let mut bmp = mdshared_text::Bitmap::new(WINDOW.w as u32, WINDOW.h as u32);
+        n.page.paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &WINDOW, None);
+        assert!(n.page.slots[page::CLEANERS_TAB].menu_bounds().is_some(), "the host laid out the drawn menu");
+        assert_eq!(n.body_caret(&mut anim, true, true), None);
         assert_eq!(n.body_ime(), None);
         // another tab: the menu closes
         n.show_tab_at(Instant::now(), page::TREE_TAB);
@@ -3738,6 +3765,26 @@ mod tests {
         assert_eq!(run_policy(&line(&["--seconds", "3"])), cleaners_page::Policy::SEALED);
         assert_eq!(run_policy(&line(&["--time-first-paint"])), cleaners_page::Policy::SEALED);
         assert_eq!(run_policy(&line(&[])), cleaners_page::Policy::LIVE);
+        for a in [line(&["--seconds", "3"]), line(&["--time-first-paint"])] {
+            let policy = run_policy(&a);
+            assert!(startup_settings(policy, || panic!("sealed startup opened settings")).is_none());
+            assert!(find::pending_with(&[], policy.profile, || panic!("sealed startup looked for saved scans")).is_empty());
+        }
+        assert!(startup_settings(cleaners_page::Policy::LIVE, Settings::default).unwrap().join().is_ok());
+    }
+
+    #[test]
+    fn window_close_drains_the_latest_cleaners_memory_and_combines_failures() {
+        let (pg, saved) = cleaners_page::tests::queued_saves_for_close();
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
+        let note = n.close_reports(Err("Couldn't save the settings: denied".into()), true, Duration::from_secs(5)).unwrap();
+        assert!(note.contains("Couldn't save the settings: denied"));
+        assert!(note.contains("Couldn't save what the Advisor remembers: test failure"));
+        let saved = saved.lock().unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[1].0.cleaner_ticks, ["app.discord/cache", "app.firefox/startup"]);
+        assert_eq!(saved[1].1.cleaner_ticks, ["app.discord/cache"]);
     }
 
     /// A body for the window's tests: a review sheet open, or a clean-up running, as asked.

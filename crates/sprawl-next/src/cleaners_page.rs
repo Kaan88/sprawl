@@ -54,7 +54,7 @@ use sprawl_advisor::config::Provider;
 use sprawl_advisor::memory::Memory;
 use sprawl_advisor::{Finding, Risk, Source};
 use sprawl_core::{Progress, Tree};
-use sprawl_shell::advisor_report::{analyse_in, Report};
+use sprawl_shell::advisor_report::{analyse, analyse_fixture, FixtureAnalysis, Report};
 use sprawl_shell::cleaners_logic::{status_parts, OwnFailed, UNCLAIMED_MAX, UNCLAIMED_MIN};
 use sprawl_shell::cleaners_rows::{self as rows, app_tick_takes, box_takes, cleaner_layout, own_failed_drops, ClRow, PartRow, OWN_GEN};
 use sprawl_shell::cleanup_logic::{enough_ticks, key, safe_ticks, still_tickable, untickable, Cleanup, SelectionContext};
@@ -86,6 +86,7 @@ pub const WHY_COUNTING: &str = "Preview is counting what would go now.";
 pub const WHY_OFFLINE: &str = "Sprawl is set to stay offline: change it in Settings > AI and connections.";
 /// The timer of a text selection that scrolls at the edge of the goal box.
 pub const GOAL_TIMER: &str = "cleaners-goal";
+const PROCS_TIMER: &str = "cleaners-processes";
 /// The goal box's caret, on the window's animator.
 pub const GOAL_CARET: &str = "cleaners-goal-caret";
 /// The details' tag for a part whose risk says it regrows (Green: "comes back by itself when
@@ -206,12 +207,18 @@ pub struct Derived {
 
 impl Derived {
     /// Worked out for `tree` and `catalogue`, with `memory`'s proposals; the AI's config and the
-    /// community's status read only when `profile` lets the user's files be read.
-    pub fn of(tree: &Tree, catalogue: &[sprawl_advisor::cleaners::CleanerDef], memory: &Memory, profile: bool) -> Derived {
-        let mut unclaimed = sprawl_advisor::cleaners::unclaimed(tree, catalogue, UNCLAIMED_MIN);
+    /// community's status come from the live profile only.
+    pub fn of(tree: &Tree, catalogue: &[sprawl_advisor::cleaners::CleanerDef], memory: &Memory, fixture: Option<&sprawl_advisor::privacy::Places>) -> Derived {
+        let mut unclaimed = match fixture {
+            Some(places) => {
+                let roots = [&places.local, &places.roaming].map(|p| p.to_string_lossy().into_owned());
+                sprawl_advisor::cleaners::unclaimed_in(tree, catalogue, UNCLAIMED_MIN, &roots)
+            }
+            None => sprawl_advisor::cleaners::unclaimed(tree, catalogue, UNCLAIMED_MIN),
+        };
         unclaimed.truncate(UNCLAIMED_MAX);
         let proposals = memory.cleaner_proposals.iter().map(|p| (p.cleaner.id.clone(), sprawl_advisor::cleaners::match_now(tree, &p.cleaner).ok())).collect();
-        let (ai, community) = if profile { (sprawl_advisor::config::AiConfig::load().provider, sprawl_advisor::community::status()) } else { (Provider::Off, Default::default()) };
+        let (ai, community) = if fixture.is_none() { (sprawl_advisor::config::AiConfig::load().provider, sprawl_advisor::community::status()) } else { (Provider::Off, Default::default()) };
         Derived { unclaimed, proposals, ai, community }
     }
 }
@@ -220,7 +227,7 @@ impl Derived {
 /// Windows couldn't say), and the read.
 pub struct Answer {
     pub memory: Option<Result<Memory, String>>,
-    pub procs: Option<HashSet<String>>,
+    pub procs: Option<ProcessLook>,
     pub own: Result<Own, OwnFailed>,
 }
 
@@ -232,8 +239,6 @@ pub struct Job {
     pub privacy_on: bool,
     pub gen: u64,
     pub progress: Arc<Progress>,
-    /// The user's own files (the AI's config, the community's status) may be read.
-    pub profile: bool,
 }
 
 /// What reads the folders: the real [`read`], a picture's [`fixture_reader`], or a test's.
@@ -243,6 +248,7 @@ pub type Reader = Arc<dyn Fn(Job) -> Answer + Send + Sync>;
 pub type Sink = Arc<dyn Fn(&Memory, &Memory) -> Result<(), String> + Send + Sync>;
 /// What lists the programs running (None: Windows couldn't say).
 pub type Procs = Arc<dyn Fn() -> Option<HashSet<String>> + Send + Sync>;
+type ProcessLook = (Instant, Option<HashSet<String>>);
 
 /// What this run of Sprawl lets the page do: write the Advisor's memory (`persist`), and read
 /// the user's own (`profile`: the memory, the folders the cleaners look at, the AI's config,
@@ -363,6 +369,7 @@ pub struct Geo {
     pub rail: Rect,
     pub rail_content: f32,
     pub rail_bar: Option<(Rect, Rect)>,
+    pub rail_selection: Option<(f32, f32)>,
     pub goal: Rect,
     /// The review sheet's list and how tall its content is (for its wheel).
     pub sheet_list: Rect,
@@ -375,6 +382,10 @@ pub struct Geo {
     pub sel_top: Option<(f32, f32)>,
     /// The line drawn beside or under each part and privacy part (by its key), as drawn.
     pub subs: Vec<(String, String)>,
+    #[cfg(test)]
+    pub bar_message: (String, f32),
+    #[cfg(test)]
+    pub goal_has_keyboard: bool,
 }
 
 pub struct CleanersPage {
@@ -423,8 +434,8 @@ pub struct CleanersPage {
     /// What Preview counted, or is counting.
     pub preview: Option<sprawl_shell::cleaners_logic::PreviewRun>,
     /// The programs running as last looked at, and when (None inside: Windows couldn't say).
-    pub procs: Option<(Instant, Option<HashSet<String>>)>,
-    procs_rx: Option<Receiver<Option<HashSet<String>>>>,
+    pub procs: Option<ProcessLook>,
+    procs_rx: Option<Receiver<ProcessLook>>,
     /// The folder's biggest files of the part whose files are shown, worked out when they were
     /// asked for: its key, the report's generation, how many files, and the biggest twelve.
     pub files_list: Option<FilesList>,
@@ -456,6 +467,7 @@ pub struct CleanersPage {
     pub goal_focused: bool,
     /// What the bar says of a press: why a button does nothing here, or what a goal ticked.
     pub note: Option<String>,
+    note_required: bool,
     /// What the window said last (a command's answer): the footer's line, which this page has
     /// in its bar instead.
     pub window_note: Option<String>,
@@ -536,6 +548,7 @@ impl CleanersPage {
             goal_input: FieldInput::new().timer_name(GOAL_TIMER),
             goal_focused: false,
             note: None,
+            note_required: false,
             window_note: None,
             hover: None,
             armed: Armed::default(),
@@ -580,44 +593,16 @@ impl CleanersPage {
     /// The folders the cleaners look at (built-in and the user's own cleaners), and the large
     /// Windows folders the quick read leaves to a scan of the drive (1.0.16's
     /// `cleaner_roots_all`).
-    ///
-    /// A picture's run reads a fixture whose system drive is a folder (`SystemDrive` names it).
-    /// There the parts that look on any drive (`?:\**\...`) or straight under the drive's root
-    /// (`%SystemDrive%\$Recycle.Bin`) are left out of the folders to read: on a real drive their
-    /// root would be the drive's, which is never read; on a folder it would be the whole fixture.
     pub fn roots_all(&mut self) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let (privacy_on, picture) = (self.privacy_on, self.picture);
-        // the user's own cleaners are in their profile: read only when this run may read it
-        // (a picture's, from its fixture)
-        let own_packs = self.policy.profile || self.fixture.is_some();
+        if !self.policy.profile {
+            return self.roots.clone().unwrap_or_default();
+        }
+        let privacy_on = self.privacy_on;
         self.roots
             .get_or_insert_with(|| {
                 let mut packs = vec![sprawl_advisor::RulePack::builtin()];
-                if own_packs {
-                    packs.extend(sprawl_advisor::memory::load_packs().0);
-                }
-                // with privacy cleaners on, the browsers' profile folders are read too
-                let mut catalogue = sprawl_advisor::cleaners::catalogue_with(&packs, privacy_on);
-                if picture {
-                    for d in &mut catalogue {
-                        for p in &mut d.parts {
-                            p.paths.retain(|path| {
-                                let top = path.strip_prefix(r"%SystemDrive%\").is_some_and(|rest| !rest.contains('\\'));
-                                !path.starts_with("?:") && !top
-                            });
-                        }
-                    }
-                }
-                let (mut read, mut out) = sprawl_advisor::cleaners::quick_roots(&catalogue);
-                if picture {
-                    // the fixture's Windows folder is read whole (a real one's never is): left
-                    // out only when the large folders the quick read leaves are really in it
-                    let heavy: Vec<PathBuf> = sprawl_advisor::cleaners::HEAVY.iter().map(|h| PathBuf::from(sprawl_advisor::rules::expand(h))).filter(|h| h.exists()).collect();
-                    let (keep, back): (Vec<PathBuf>, Vec<PathBuf>) = out.into_iter().partition(|r| heavy.iter().any(|h| h.starts_with(r)));
-                    out = keep;
-                    read.extend(back);
-                }
-                (read, out)
+                packs.extend(sprawl_advisor::memory::load_packs().0);
+                sprawl_advisor::cleaners::quick_roots(&sprawl_advisor::cleaners::catalogue_with(&packs, privacy_on))
             })
             .clone()
     }
@@ -638,8 +623,10 @@ impl CleanersPage {
         // the folders Settings > Scanning says to skip are the user's: read from their settings
         // only by a run that may
         let progress = if self.policy.profile { sprawl_advisor::exclusions::progress() } else { Progress::new() };
-        roots.retain(|p| !progress.excludes(&sprawl_core::canonical_root(p)));
-        let job = Job { roots, memory, privacy_on: self.privacy_on, gen, progress: progress.clone(), profile: self.policy.profile };
+        if self.policy.profile {
+            roots.retain(|p| !progress.excludes(&sprawl_core::canonical_root(p)));
+        }
+        let job = Job { roots, memory, privacy_on: self.privacy_on, gen, progress: progress.clone() };
         let (tx, rx) = channel();
         let done = Arc::new(AtomicBool::new(false));
         let d2 = done.clone();
@@ -690,7 +677,9 @@ impl CleanersPage {
                 None => {}
             }
         }
-        self.procs = Some((Instant::now(), a.procs));
+        if let Some(look) = a.procs {
+            self.install_procs(look);
+        }
         if stale {
             // read with the old choices: its findings would act on them
             self.start_read();
@@ -794,6 +783,7 @@ impl CleanersPage {
                 self.own_failed = Some(why);
                 own_failed_drops(&mut self.cleanup);
                 self.cleanup.bind(None);
+                self.goal_amber = None;
                 self.own = None;
                 self.rows.clear();
             }
@@ -803,17 +793,16 @@ impl CleanersPage {
     /// The rows on show are about to change: a press held over them, a thumb held, the hover
     /// and where things were drawn all go.
     fn forget_rows(&mut self) {
-        self.armed.cancel();
-        self.drag = None;
-        self.hover = None;
-        self.geo = Geo::default();
+        self.viewport_changed();
         self.files_list = None;
+        self.files = None;
     }
 
     /// A read's result on show: its rows, and the ticks for it (1.0.16's `cleanup_defaults`:
     /// the ticks bound to this report first, then the user's own ticks that still apply, then
     /// the remembered ticks when the tab has just opened).
     pub fn take(&mut self, o: Own) {
+        let goal_ticks = self.goal_amber.as_ref().map(|_| self.cleanup.ticked().clone());
         self.forget_rows();
         let r = &o.report;
         let gen = r.tree;
@@ -837,6 +826,9 @@ impl CleanersPage {
         }
         self.own = Some(o);
         self.restore_ticks();
+        if goal_ticks.as_ref().is_some_and(|old| old != self.cleanup.ticked()) {
+            self.goal_amber = None;
+        }
     }
 
     /// The tab opened: its remembered ticks are put back once a report is there.
@@ -904,7 +896,12 @@ impl CleanersPage {
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => Err("the save stopped before it was done".to_string()),
         };
-        let Some((mine, _)) = self.saves.going.take() else { return false };
+        self.finish_save(got);
+        true
+    }
+
+    fn finish_save(&mut self, got: Result<(), String>) {
+        let Some((mine, _)) = self.saves.going.take() else { return };
         match got {
             Ok(()) => {
                 self.memory_base = Some(mine);
@@ -916,7 +913,20 @@ impl CleanersPage {
             self.save_memory();
         }
         self.touch();
-        true
+    }
+
+    fn flush_saves(&mut self, limit: Duration) -> Result<(), String> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let deadline = Instant::now() + limit;
+        while let Some((_, rx)) = &self.saves.going {
+            let got = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(got) => got,
+                Err(RecvTimeoutError::Disconnected) => Err("the save stopped before it was done".into()),
+                Err(RecvTimeoutError::Timeout) => return Err(format!("Saving what the Advisor remembers took longer than {} seconds. The last changes may be unsaved.", limit.as_secs())),
+            };
+            self.finish_save(got);
+        }
+        self.saves.error.as_ref().map_or(Ok(()), |e| Err(format!("Couldn't save what the Advisor remembers: {e}")))
     }
 
     /// The last save of the memory failed: why.
@@ -936,7 +946,8 @@ impl CleanersPage {
         }
         let (tx, rx) = channel();
         let work = move || {
-            let _ = tx.send(look());
+            let started = Instant::now();
+            let _ = tx.send((started, look()));
             crate::views_body::wake();
         };
         if self.inline {
@@ -952,7 +963,7 @@ impl CleanersPage {
         match rx.try_recv() {
             Ok(now) => {
                 self.procs_rx = None;
-                self.procs = Some((Instant::now(), now));
+                self.install_procs(now);
                 self.touch();
                 true
             }
@@ -1140,6 +1151,12 @@ impl CleanersPage {
         now
     }
 
+    fn install_procs(&mut self, look: ProcessLook) {
+        if self.procs.as_ref().is_none_or(|(at, _)| look.0 >= *at) {
+            self.procs = Some(look);
+        }
+    }
+
     // ---- numbers -------------------------------------------------------------------------
 
     /// A part's size as it really is, and whether all of it was counted.
@@ -1162,21 +1179,21 @@ impl CleanersPage {
     }
 
     /// Everything the cleaners can free, and in how many applications (1.0.16's headline).
-    pub fn total(&self) -> (u64, usize) {
-        let Some(r) = self.report() else { return (0, 0) };
-        let total = self.rows.iter().flat_map(|c| c.parts.iter()).filter(|p| !p.info).map(|p| self.part_true(p).0).sum();
+    pub fn total(&self) -> (u64, usize, bool) {
+        let Some(r) = self.report() else { return (0, 0, false) };
+        let bytes = self.rows.iter().map(|c| self.app_bytes(c)).sum();
         let apps = self.rows.iter().filter(|c| c.parts.iter().any(|p| p.bytes(r) > 0)).count();
-        (total, apps)
+        (bytes, apps, self.rows.iter().any(|c| self.app_estimate(c)))
     }
 
-    /// The kinds with something listed: (index in `GROUPS`, applications, bytes).
-    pub fn kinds(&self) -> Vec<(usize, usize, u64)> {
+    /// The kinds with something listed: (index in `GROUPS`, applications, bytes, estimated).
+    pub fn kinds(&self) -> Vec<(usize, usize, u64, bool)> {
         GROUPS
             .iter()
             .enumerate()
             .filter_map(|(g, name)| {
                 let apps: Vec<&ClRow> = self.rows.iter().filter(|c| c.group == *name).collect();
-                (!apps.is_empty()).then(|| (g, apps.len(), apps.iter().map(|c| self.app_bytes(c)).sum()))
+                (!apps.is_empty()).then(|| (g, apps.len(), apps.iter().map(|c| self.app_bytes(c)).sum(), apps.iter().any(|c| self.app_estimate(c))))
             })
             .collect()
     }
@@ -1276,9 +1293,7 @@ impl CleanersPage {
     pub fn part_pieces(&self, c: &ClRow, p: &PartRow) -> Vec<Piece> {
         let risk = self.part_risk(p);
         // a part with a real cost says so while it is ticked (1.0.16's "Ticked: ...")
-        if self.part_state(p) == Some(true) && !p.cost.is_empty() && risk >= Risk::Amber {
-            return vec![Piece::new(format!("Ticked: {}", p.cost), true, Tone::Warn)];
-        }
+        let cost = self.part_state(p) == Some(true) && !p.cost.is_empty() && risk >= Risk::Amber;
         let label = if p.info {
             "Tip".to_string()
         } else {
@@ -1287,7 +1302,11 @@ impl CleanersPage {
                 Class::Space => sprawl_shell::advisor_findings::risk_label(risk).to_string(),
             }
         };
-        let mut out = vec![Piece::new(label, false, Tone::Quiet)];
+        let mut out = if cost {
+            vec![Piece::new(format!("Ticked: {}", p.cost), true, Tone::Warn)]
+        } else {
+            vec![Piece::new(label, false, Tone::Quiet)]
+        };
         if self.part_left_out(c, p) {
             out.push(Piece::new(format!("not in the quick read: size shown after a scan of {}", sprawl_shell::cleaners_logic::sys_drive()), false, Tone::Quiet));
         }
@@ -1433,7 +1452,7 @@ impl CleanersPage {
         }
         let ticked = self.ticked_pieces();
         let note = match (&self.note, &self.window_note) {
-            (Some(n), _) => Some(Piece::new(n.clone(), false, Tone::Note)),
+            (Some(n), _) => Some(Piece::new(n.clone(), self.note_required, Tone::Note)),
             (None, Some(n)) => Some(Piece::new(n.clone(), false, Tone::Said)),
             _ => None,
         };
@@ -1496,14 +1515,23 @@ impl CleanersPage {
                     return text.to_string();
                 }
                 // as written, whatever its case
-                let lower = text.to_lowercase();
-                let needle = fx.to_lowercase();
+                let needle: String = fx.chars().flat_map(char::to_lowercase).collect();
+                let mut lower = String::new();
+                let mut offsets = Vec::new();
+                for (original, ch) in text.char_indices() {
+                    offsets.push((lower.len(), original));
+                    lower.extend(ch.to_lowercase());
+                }
+                offsets.push((lower.len(), text.len()));
+                let original = |folded| offsets.binary_search_by_key(&folded, |&(start, _)| start).ok().map(|i| offsets[i].1);
                 let mut out = String::with_capacity(text.len());
                 let mut at = 0;
-                while let Some(i) = lower[at..].find(&needle) {
-                    out.push_str(&text[at..at + i]);
-                    out.push_str("C:");
-                    at += i + needle.len();
+                for (i, _) in lower.match_indices(&needle) {
+                    if let (Some(start), Some(end)) = (original(i), original(i + needle.len())) {
+                        out.push_str(&text[at..start]);
+                        out.push_str("C:");
+                        at = end;
+                    }
                 }
                 out.push_str(&text[at..]);
                 out
@@ -1592,7 +1620,7 @@ impl CleanersPage {
     /// A press taken (its release on the same thing): what it does. True when the page changed.
     pub fn act(&mut self, hit: &Hit) -> bool {
         self.note = None;
-        self.goal_amber = None;
+        self.note_required = true;
         // while a clean-up runs the plan is fixed: nothing changes the ticks, the remembered
         // choices or the read
         let changes = matches!(hit, Hit::AppTick(_) | Hit::PartTick(_) | Hit::PrivacyTick(_) | Hit::Usual | Hit::TickSafe | Hit::Untick | Hit::GoalTick | Hit::Goal | Hit::Check | Hit::KeepMore | Hit::Review | Hit::Preview);
@@ -1601,6 +1629,11 @@ impl CleanersPage {
             self.touch();
             return true;
         }
+        let goal_ticks = if matches!(hit, Hit::AppTick(_) | Hit::PartTick(_) | Hit::Usual | Hit::TickSafe | Hit::Untick) && self.goal_amber.is_some() {
+            Some(self.cleanup.ticked().clone())
+        } else {
+            None
+        };
         match hit.clone() {
             Hit::Rail(e) => {
                 if self.entry != e {
@@ -1741,6 +1774,9 @@ impl CleanersPage {
             }
             Hit::ListBar | Hit::SideBar | Hit::RailBar => return false,
         }
+        if goal_ticks.as_ref().is_some_and(|old| old != self.cleanup.ticked()) {
+            self.goal_amber = None;
+        }
         self.touch();
         true
     }
@@ -1828,6 +1864,7 @@ impl CleanersPage {
             return;
         };
         let Some(r) = self.own.as_ref().map(|o| &o.report) else { return };
+        self.note_required = false;
         let (ticked, _) = enough_ticks(&r.findings, &r.counted, &r.quiet, need, rows::goal_may_pick);
         self.cleanup.select_enough(ticked);
         let size = crate::listing::size;
@@ -1960,6 +1997,9 @@ impl CleanersPage {
                 (true, None, true)
             }
             Event::Wheel { dy, .. } => {
+                self.armed.cancel();
+                self.hover = None;
+                self.geo.hits.clear();
                 let (x, y) = self.pointer;
                 let step = -dy;
                 if self.geo.side.contains(x, y) {
@@ -1998,6 +2038,16 @@ impl CleanersPage {
     /// method's window goes.
     pub fn goal_ime(&self) -> Option<Rect> {
         (self.goal_focused && !self.goal_input.menu_open() && self.geo.goal.w > 0.0).then(|| self.goal.text_rect(self.geo.goal))
+    }
+
+    fn goal_timer(&mut self, name: &str, fire: impl FnOnce(&mut FramedField, &mut FieldInput, Rect) -> FieldOutcome) -> bool {
+        if name != GOAL_TIMER {
+            return false;
+        }
+        if fire(&mut self.goal, &mut self.goal_input, self.geo.goal) != FieldOutcome::Unused {
+            self.touch();
+        }
+        true
     }
 }
 
@@ -2050,25 +2100,129 @@ fn read(job: Job) -> Answer {
             Err(e) => (Some(Err(e.to_string())), Memory::fresh()),
         },
     };
-    let own = read_folders(job.roots, &memory, job.privacy_on, job.gen, &job.progress, job.profile);
-    Answer { memory: loaded, procs: sprawl_advisor::procs::running(), own }
+    let own = read_folders(job.roots, &memory, job.privacy_on, job.gen, &job.progress, None);
+    let at = Instant::now();
+    Answer { memory: loaded, procs: Some((at, sprawl_advisor::procs::running())), own }
 }
 
 /// A picture's read: only the folders inside its fixture (the folder that stands for the
 /// system drive, where its user's profile is), with a new memory, and nothing running.
-pub fn fixture_reader(fixture: PathBuf) -> Reader {
-    let inside = format!("{}\\", key(&fixture).trim_end_matches('\\'));
-    Arc::new(move |mut job: Job| {
-        job.roots.retain(|r| key(r).starts_with(&inside));
-        let memory = job.memory.take().unwrap_or_else(Memory::fresh);
-        let own = read_folders(job.roots, &memory, job.privacy_on, job.gen, &job.progress, false);
-        Answer { memory: None, procs: Some(HashSet::new()), own }
+fn fixture_reader(fixture: Arc<Fixture>, discover: impl Fn(&Job, &Fixture) -> Vec<PathBuf> + Send + Sync + 'static) -> Reader {
+    Arc::new(move |job: Job| {
+        let analysis = fixture.analysis();
+        let held: Vec<_> = discover(&job, &fixture).iter().filter_map(|r| fixture.pin_root(r)).collect();
+        let roots = held.iter().map(|d| d.path.clone()).collect();
+        let memory = job.memory.unwrap_or_else(Memory::fresh);
+        let own = read_folders(roots, &memory, job.privacy_on, job.gen, &job.progress, Some(&analysis));
+        Answer { memory: None, procs: Some((Instant::now(), Some(HashSet::new()))), own }
     })
+}
+
+struct Fixture {
+    dir: sprawl_core::local::Directory,
+    home: PathBuf,
+    places: sprawl_advisor::privacy::Places,
+}
+
+impl Fixture {
+    fn open(root: &Path, location: impl Fn(&str) -> Option<PathBuf>) -> Result<Fixture, String> {
+        use std::path::Component::Normal;
+        if !root.is_absolute() || !matches!(root.components().next_back(), Some(Normal(_))) {
+            return Err("SystemDrive must name a dedicated fixture folder, below the drive root.".into());
+        }
+        let dir = sprawl_core::local::directory(root).map_err(|e| format!("Fixture folder: {e}"))?;
+        let location = |name| location(name).filter(|p| Self::under(&dir.path, p));
+        let home = location("USERPROFILE").unwrap_or_else(|| dir.path.join(r"Users\Ada"));
+        let places = sprawl_advisor::privacy::Places {
+            local: location("LOCALAPPDATA").unwrap_or_else(|| home.join(r"AppData\Local")),
+            roaming: location("APPDATA").unwrap_or_else(|| home.join(r"AppData\Roaming")),
+        };
+        Ok(Self { dir, home, places })
+    }
+
+    fn under(root: &Path, path: &Path) -> bool {
+        use std::path::Component::Normal;
+        path.strip_prefix(root).is_ok_and(|rel| !rel.as_os_str().is_empty() && rel.components().all(|c| matches!(c, Normal(_))))
+    }
+
+    fn pin_root(&self, path: &Path) -> Option<sprawl_core::local::Directory> {
+        self.resolve_root(path, |p| sprawl_core::local::directory(p).ok())
+    }
+
+    fn resolve_root<T>(&self, path: &Path, probe: impl FnOnce(&Path) -> Option<T>) -> Option<T> {
+        if !Self::under(&self.dir.path, path) {
+            return None;
+        }
+        // Open each component as itself and hold it through the inventory. Links and junctions
+        // cannot redirect either probing the candidate or scanning it.
+        probe(path)
+    }
+
+    fn expand(&self, pattern: &str) -> String {
+        let joined = |part| self.dir.path.join(part);
+        let expanded = sprawl_advisor::rules::expand_with(pattern, |key| {
+            let p = match key.to_ascii_lowercase().as_str() {
+                "systemdrive" => self.dir.path.clone(),
+                "systemroot" | "windir" => joined("Windows"),
+                "userprofile" => self.home.clone(),
+                "localappdata" => self.places.local.clone(),
+                "appdata" => self.places.roaming.clone(),
+                "temp" | "tmp" => self.places.local.join("Temp"),
+                "programdata" => joined("ProgramData"),
+                "programfiles" | "programw6432" => joined("Program Files"),
+                "programfiles(x86)" => joined("Program Files (x86)"),
+                "public" => joined(r"Users\Public"),
+                _ => return None,
+            };
+            Some(p.to_string_lossy().into_owned())
+        });
+        match expanded.strip_prefix("?:") {
+            Some(tail) => format!("{}{tail}", self.dir.path.display()),
+            None => expanded,
+        }
+    }
+
+    fn analysis(&self) -> FixtureAnalysis {
+        let mut pack = sprawl_advisor::RulePack::builtin();
+        for rule in pack.rules.iter_mut().chain(&mut pack.part_rules) {
+            for p in &mut rule.paths {
+                *p = self.expand(p);
+            }
+        }
+        for cleaner in &mut pack.cleaners {
+            for p in cleaner.present.iter_mut().chain(cleaner.parts.iter_mut().flat_map(|p| &mut p.paths)) {
+                *p = self.expand(p);
+            }
+        }
+        FixtureAnalysis { home: self.home.clone(), places: self.places.clone(), packs: vec![pack] }
+    }
+
+    fn roots(&self, privacy: bool) -> Vec<PathBuf> {
+        let FixtureAnalysis { packs, places, .. } = self.analysis();
+        let catalogue = sprawl_advisor::cleaners::catalogue_with(&packs, privacy);
+        let mut roots = vec![places.local, places.roaming, self.home.join(r"AppData\LocalLow")];
+        for pattern in catalogue.iter().flat_map(|d| &d.parts).flat_map(|p| &p.paths) {
+            let expanded = self.expand(pattern);
+            if expanded.contains('%') {
+                continue;
+            }
+            let path: PathBuf = Path::new(&expanded).components()
+                .take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?'])).collect();
+            if let Some(parent) = path.parent().filter(|p| Self::under(&self.dir.path, p) && *p != self.home) {
+                roots.push(parent.to_path_buf());
+            }
+        }
+        roots.sort();
+        roots.dedup();
+        let all = roots.clone();
+        roots.retain(|p| !all.iter().any(|other| p != other && p.starts_with(other)));
+        roots
+    }
 }
 
 /// The folders read and checked: one folder this account can't open is left out and named,
 /// not a failure of the whole read.
-fn read_folders(roots: Vec<PathBuf>, memory: &Memory, privacy_on: bool, gen: u64, progress: &Arc<Progress>, profile: bool) -> Result<Own, OwnFailed> {
+fn read_folders(roots: Vec<PathBuf>, memory: &Memory, privacy_on: bool, gen: u64, progress: &Arc<Progress>, fixture: Option<&FixtureAnalysis>) -> Result<Own, OwnFailed> {
     let began = SystemTime::now();
     if roots.is_empty() {
         return Err(OwnFailed::NoFolders);
@@ -2090,11 +2244,14 @@ fn read_folders(roots: Vec<PathBuf>, memory: &Memory, privacy_on: bool, gen: u64
     }
     let measured_at = began.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let stop = progress.clone();
-    let (report, _) = sprawl_shell::advisor_logic::caught(|| analyse_in(&tree, gen, memory, privacy_on, measured_at, !profile, move || stop.is_cancelled())).ok_or(OwnFailed::Unreadable)?;
+    let (report, _) = sprawl_shell::advisor_logic::caught(|| match fixture {
+        Some(fixture) => analyse_fixture(&tree, gen, memory, privacy_on, measured_at, fixture),
+        None => analyse(&tree, gen, memory, privacy_on, measured_at, move || stop.is_cancelled()),
+    }).ok_or(OwnFailed::Unreadable)?;
     if progress.is_cancelled() {
         return Err(OwnFailed::Unreadable);
     }
-    let derived = Derived::of(&tree, &report.catalogue, memory, profile);
+    let derived = Derived::of(&tree, &report.catalogue, memory, fixture.map(|f| &f.places));
     Ok(Own { tree, report, began, roots: roots.len(), unread, derived })
 }
 
@@ -2181,11 +2338,12 @@ impl CleanersPage {
     /// a goal; `files` and `definition` open those in the details; `review` presses Review;
     /// `details` shows the status's Details.
     pub fn picture_steps(&mut self, steps: &[String]) -> Result<(), String> {
-        let fixture = std::env::var_os("SystemDrive").map(PathBuf::from).filter(|p| p.as_os_str().len() > 2).ok_or("a picture of the Cleaners page reads only a fixture: SystemDrive must name its folder")?;
+        let root = std::env::var_os("SystemDrive").map(PathBuf::from).ok_or("SystemDrive must name the fixture folder.")?;
+        let fixture = Arc::new(Fixture::open(&root, |name| std::env::var_os(name).map(PathBuf::from))?);
         self.picture = true;
         self.visible = true;
-        self.reader = Some(fixture_reader(fixture.clone()));
-        self.fixture = Some(fixture);
+        self.fixture = Some(fixture.dir.path.clone());
+        self.reader = Some(fixture_reader(fixture, |job, fixture| fixture.roots(job.privacy_on)));
         self.procs = Some((Instant::now(), Some(HashSet::new())));
         // a read the first draw started is let go: the picture's own is made here
         if let Some(r) = self.reading.take() {
@@ -2251,6 +2409,9 @@ impl CleanersPage {
                     let n: usize = arg.parse().map_err(|_| format!("{s}: a number"))?;
                     let k = self.report().and_then(|r| r.privacy_rows.iter().flat_map(|row| row.parts().iter().copied()).nth(n).map(|i| key(&r.privacy[i].path))).ok_or_else(|| format!("no privacy part {n}"))?;
                     self.act(&if what == "privacy-tick" { Hit::PrivacyTick(k) } else { Hit::Privacy(k) });
+                    if what == "privacy-sel" {
+                        self.reveal = true;
+                    }
                 }
                 "safe" => {
                     self.act(&Hit::TickSafe);
@@ -2279,6 +2440,10 @@ impl CleanersPage {
 }
 
 impl Body for CleanersPage {
+    fn flush_memory(&mut self, limit: Duration) -> Result<(), String> {
+        self.flush_saves(limit)
+    }
+
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
         self.scanning = f.scanning;
         self.flow.window_scan = f.began;
@@ -2312,7 +2477,7 @@ impl Body for CleanersPage {
         let enter = matches!(event, Event::Key(k) if k.name == Some(KeyName::Enter));
         let escape = matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape));
         let menu = self.goal_input.menu_open();
-        if !self.sheet_open() && (self.goal_focused || on_box || menu) && !(enter && !menu) && !(escape && self.goal_focused && !menu) {
+        if !self.sheet_open() && ((self.goal_focused && f.focused) || on_box || menu) && !(enter && !menu) && !(escape && self.goal_focused && !menu) {
             let goal = self.geo.goal;
             let focused = self.goal_focused && f.focused;
             match self.goal.on_event(cx, &mut self.goal_input, goal, focused, event) {
@@ -2330,11 +2495,14 @@ impl Body for CleanersPage {
                 }
             }
         }
-        if escape && self.goal_focused {
+        if escape && self.goal_focused && f.focused {
             self.goal_focused = false;
             self.touch();
             cx.request_redraw_all();
             return Took::Used;
+        }
+        if enter && !f.focused {
+            return Took::Unused;
         }
         let (changed, cursor, took) = self.handle(event);
         if let Some(c) = cursor {
@@ -2353,8 +2521,7 @@ impl Body for CleanersPage {
     }
 
     fn hide(&mut self) {
-        self.armed.cancel();
-        self.drag = None;
+        self.let_go();
         self.hover = None;
         self.goal_input.close_menu();
         self.touch();
@@ -2363,6 +2530,13 @@ impl Body for CleanersPage {
     fn let_go(&mut self) {
         self.armed.cancel();
         self.drag = None;
+        mdshared_ui::press::let_go_all(&mut [&mut self.goal, &mut self.goal_input]);
+    }
+
+    fn viewport_changed(&mut self) {
+        self.let_go();
+        self.hover = None;
+        self.geo = Geo::default();
     }
 
     fn apply_settings(&mut self, settings: &Settings) {
@@ -2417,18 +2591,24 @@ impl Body for CleanersPage {
     }
 
     fn owns_timer(&self, name: &str) -> bool {
-        name == GOAL_TIMER
+        matches!(name, GOAL_TIMER | PROCS_TIMER)
+    }
+
+    fn redraw_timer(&self) -> Option<(&'static str, Instant)> {
+        if !self.visible || self.procs_reader.is_none() || self.procs_rx.is_some() || self.own.is_none() {
+            return None;
+        }
+        Some((PROCS_TIMER, self.procs.as_ref()?.0 + PROCS_FRESH))
     }
 
     fn timer(&mut self, cx: &mut Cx<'_, crate::Msg>, name: &str) -> bool {
-        if name != GOAL_TIMER {
-            return false;
+        if name == PROCS_TIMER {
+            if self.visible && self.own.is_some() {
+                self.refresh_procs(cx.now());
+            }
+            return true;
         }
-        let goal = self.geo.goal;
-        if self.goal.on_timer(cx, &mut self.goal_input, goal, name) != FieldOutcome::Unused {
-            self.touch();
-        }
-        true
+        self.goal_timer(name, |goal, input, rect| goal.on_timer(cx, input, rect, name))
     }
 
     fn picture(&mut self, s: &Picture, _pane: Rect, _f: &Frame) -> Result<Option<Took>, String> {

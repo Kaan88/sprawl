@@ -451,6 +451,16 @@ pub fn find(tree: &Tree) -> Vec<Finding> {
 }
 
 pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
+    find_with_names(tree, places, profile_names)
+}
+
+/// A fixture's profile names come from its inventory. Reading a browser's settings is
+/// unnecessary for the fixture's findings and could follow a replaced directory.
+pub(crate) fn find_fixture(tree: &Tree, places: &Places) -> Vec<Finding> {
+    find_with_names(tree, places, |_, _| HashMap::new())
+}
+
+fn find_with_names(tree: &Tree, places: &Places, names_for: impl Fn(&Browser, &Places) -> HashMap<String, String>) -> Vec<Finding> {
     let mut out = Vec::new();
     for b in BROWSERS {
         let base = places.profiles(b);
@@ -458,7 +468,7 @@ pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
         if !tree.nodes[n].is_dir || tree.nodes[n].is_reparse_point() {
             continue;
         }
-        let names = profile_names(b, places);
+        let names = names_for(b, places);
         let marker = match b.kind {
             Kind::Chromium => "Preferences",
             Kind::Firefox => "prefs.js",

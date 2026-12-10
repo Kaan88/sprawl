@@ -34,7 +34,7 @@ use crate::cleaners_page::{is_registry_row, joined, CleanersPage, Entry, Geo, Hi
 use crate::cleaners_page::{WHY_BUSY, WHY_COUNTING, WHY_NOTHING_TICKED, WHY_FETCH_OFF, WHY_NOT_READ, WHY_NO_USUAL, WHY_OFFLINE};
 use crate::listing::size;
 use crate::look::Ink;
-use crate::tabs::Frame;
+use crate::tabs::{Body, Frame};
 
 pub const SUMMARY_H: f32 = 94.0;
 pub const RAIL_W: f32 = 300.0;
@@ -134,8 +134,7 @@ fn tag_colour(t: &Tones, tone: &TagTone) -> Rgb {
 }
 
 /// Of `pieces`, those shown in `room` on one line: the last that may be cut go first, never a
-/// warning (`keep`). False when even the warnings alone don't fit (they are then shortened as
-/// one).
+/// warning (`keep`). False when the mandatory pieces need a wider layout.
 pub fn fit_pieces(measure: &mut dyn FnMut(&str) -> f32, pieces: &[Piece], room: f32) -> (Vec<Piece>, bool) {
     let mut shown = pieces.to_vec();
     loop {
@@ -313,21 +312,12 @@ impl D<'_, '_> {
         self.p.paragraph(face, sz, x, y, w.max(1.0), text, c)
     }
 
-    /// `pieces` on one line from `x`, each in its colour, in `room` (as [`fit_pieces`] keeps
-    /// them): the text drawn.
+    /// Pieces measured to fit on one line, each in its colour.
     fn pieces(&mut self, x: f32, cy: f32, pieces: &[Piece], room: f32) -> String {
         let t = self.t;
-        let p = &mut *self.p;
-        let (shown, fits) = fit_pieces(&mut |s| p.measure(Face::Ui, 12.0, s), pieces, room);
-        if !fits {
-            let text = self.p.elide(Face::Ui, 12.0, &joined(&shown), room);
-            let c = shown.first().map_or(t.t3, |p| tone_colour(&t, p.tone));
-            self.p.text(Face::Ui, 12.0, x, cy, &text, c, room);
-            return text;
-        }
         let mut at = x;
         let mut so_far = String::new();
-        for (i, piece) in shown.iter().enumerate() {
+        for (i, piece) in pieces.iter().enumerate() {
             if i > 0 {
                 let sep = if so_far.ends_with('.') { " " } else { " \u{b7} " };
                 at += self.p.text(Face::Ui, 12.0, at, cy, sep, t.t3, room);
@@ -373,6 +363,12 @@ pub fn draw(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     let geo = &pg.geo;
     let mut again = false;
     if reveal {
+        if let Some((top, h)) = geo.rail_selection {
+            if top < pg.rail_scroll || top + h > pg.rail_scroll + geo.rail.h {
+                pg.rail_scroll = (top + h - geo.rail.h).max(0.0);
+                again = true;
+            }
+        }
         // the part shown in the details, in view
         if let Some((top, h)) = geo.sel_top {
             let view_h = geo.list.h;
@@ -418,13 +414,14 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     let summary_h = SUMMARY_H.max(67.0 + legend_h + 11.0);
     let summary = Rect::new(pane.x, pane.y, pane.w, summary_h);
     let bar = Rect::new(pane.x, pane.bottom() - BAR_H, pane.w, BAR_H);
-    let body = Rect::new(pane.x, summary.bottom(), pane.w, (bar.y - summary.bottom()).max(0.0));
+    // while a clean-up runs or its result shows, the bar and the pane are the flow's
+    let flow_busy = pg.cleanup.running().is_some() || pg.cleanup.done().is_some();
+    let bar_top = if flow_busy { bar.y } else { shared_bar(pg, &mut d, bar, &mut geo) };
+    let body = Rect::new(pane.x, summary.bottom(), pane.w, (bar_top - summary.bottom()).max(0.0));
     let rail = Rect::new(body.x, body.y, RAIL_W.min(body.w * 0.3), body.h);
     let side = Rect::new(body.right() - SIDE_W.min(body.w * 0.34), body.y, SIDE_W.min(body.w * 0.34), body.h);
     let list = Rect::new(rail.right(), body.y, (side.x - rail.right()).max(0.0), body.h);
 
-    // while a clean-up runs or its result shows, the bar and the pane are the flow's
-    let flow_busy = pg.cleanup.running().is_some() || pg.cleanup.done().is_some();
     summary_bar(pg, &mut d, summary, &parts);
     d.hline(pane.x + 1.0, summary.bottom() - 1.0, pane.w - 2.0);
     rail_draw(pg, &mut d, rail, &mut geo);
@@ -433,14 +430,16 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     d.vline(side.x, side.y, side.h);
     if !flow_busy {
         side_draw(pg, &mut d, side, &mut geo);
-        shared_bar(pg, &mut d, bar, &mut geo);
     }
     // the goal box, with its own text and caret
     let goal = geo.goal;
     if goal.w > 0.0 {
-        let look = field::Look { focused: pg.goal_focused, high_contrast: d.hc, ..field::Look::default() };
+        let focused = f.focused && pg.goal_focused && !pg.menu_open();
+        #[cfg(test)]
+        { geo.goal_has_keyboard = focused; }
+        let look = field::Look { focused, high_contrast: d.hc, ..field::Look::default() };
         let gpal = Palette { field: f.ink.ground, ..pal };
-        field::draw(d.p, &gpal, goal, &mut pg.goal, look, f.view.caret_on && pg.goal_focused);
+        field::draw(d.p, &gpal, goal, &mut pg.goal, look, f.view.caret_on && focused);
         d.hits.push((goal, Hit::Goal));
     }
     let D { p, hits, hover, held, sel_top, subs, .. } = d;
@@ -498,10 +497,15 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
 
 /// The kinds with something, biggest first, and their sizes as text.
 fn kind_values(pg: &CleanersPage) -> (Vec<(usize, u64)>, Vec<String>) {
-    let mut kinds: Vec<(usize, u64)> = pg.kinds().into_iter().filter(|k| k.2 > 0).map(|k| (k.0, k.2)).collect();
-    kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
-    let values = kinds.iter().map(|k| size(k.1)).collect();
-    (kinds, values)
+    let mut kinds = pg.kinds();
+    kinds.retain(|k| k.2 > 0);
+    kinds.sort_by_key(|k| std::cmp::Reverse(k.2));
+    let values = kinds.iter().map(|k| total_size(k.2, k.3)).collect();
+    (kinds.into_iter().map(|(g, _, b, _)| (g, b)).collect(), values)
+}
+
+fn total_size(bytes: u64, estimated: bool) -> String {
+    format!("{}{}", if estimated { "up to " } else { "" }, size(bytes))
 }
 
 // ---- the summary -------------------------------------------------------------------------
@@ -542,8 +546,8 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart]) {
         }
         return;
     };
-    let (total, apps) = pg.total();
-    let head = if total > 0 { size(total) } else { "Nothing to clean".into() };
+    let (total, apps, estimated) = pg.total();
+    let head = if total > 0 { total_size(total, estimated) } else { "Nothing to clean".into() };
     let w = d.p.text(Face::Semibold, 20.0, x, cy, &head, t.t0, at - x);
     if total > 0 {
         let rest = format!("in {apps} {} caches, logs and crash reports", if apps == 1 { "application's" } else { "applications'" });
@@ -643,12 +647,12 @@ fn rail_draw(pg: &CleanersPage, d: &mut D, rail: Rect, geo: &mut Geo) {
     };
     lab(d, &mut y, "Applications", 2.0);
     let have = pg.report().is_some();
-    let (total, _) = pg.total();
+    let (total, _, estimated) = pg.total();
     let all_n = if have { pg.rows.len().to_string() } else { String::new() };
-    let all_s = if have { size(total) } else { String::new() };
+    let all_s = if have { total_size(total, estimated) } else { String::new() };
     y = rail_row(pg, d, x, y, w, Entry::All, Mark::Icon(glyph::OUTLINE), "All", &all_n, &all_s);
-    for (g, n, b) in pg.kinds() {
-        y = rail_row(pg, d, x, y, w, Entry::Kind(g), Mark::None, GROUPS[g], &n.to_string(), &size(b));
+    for (g, n, b, estimated) in pg.kinds() {
+        y = rail_row(pg, d, x, y, w, Entry::Kind(g), Mark::None, GROUPS[g], &n.to_string(), &total_size(b, estimated));
     }
     // the privacy cleaners: shown only while Settings turns them on
     if pg.privacy_on {
@@ -673,6 +677,9 @@ fn rail_draw(pg: &CleanersPage, d: &mut D, rail: Rect, geo: &mut Geo) {
     // a window too short for the rail scrolls it, with the toolkit's bar
     geo.rail = rail;
     geo.rail_content = y - y0 + 18.0;
+    geo.rail_selection = d.hits[first_hit..].iter().find_map(|(r, hit)| {
+        (*hit == Hit::Rail(pg.entry)).then_some((r.y - rail.y + pg.rail_scroll, r.h))
+    });
     d.clip_hits(first_hit, rail);
     if let Some((track, thumb)) = scroll::scrollbar(Rect::new(rail.right() - 10.0, rail.y, 10.0, rail.h), geo.rail_content, rail.h, pg.rail_scroll) {
         let pal = d.pal;
@@ -685,9 +692,9 @@ fn rail_draw(pg: &CleanersPage, d: &mut D, rail: Rect, geo: &mut Geo) {
 
 // ---- the list ----------------------------------------------------------------------------
 
-fn list_head(d: &mut D, r: Rect, title: &str) -> f32 {
+fn list_head(d: &mut D, r: Rect, title: &str, right: f32) -> f32 {
     let t = d.t;
-    d.p.text(Face::Semibold, 14.0, r.x + 12.0, r.y + HEAD_H / 2.0, title, t.t0, r.w * 0.5);
+    d.p.text(Face::Semibold, 14.0, r.x + 12.0, r.y + HEAD_H / 2.0, title, t.t0, (right - r.x - 12.0).max(0.0));
     d.hline(r.x, r.y + HEAD_H - 1.0, r.w);
     r.y + HEAD_H
 }
@@ -714,7 +721,6 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
         Entry::Proposed => "Cleaners the AI proposes".into(),
         Entry::Unknown => "Unknown applications".into(),
     };
-    let top = list_head(d, list, &title);
     // the head's buttons
     let cy = list.y + HEAD_H / 2.0;
     let mut right = list.right() - 12.0;
@@ -742,6 +748,7 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
         }
         _ => {}
     }
+    let top = list_head(d, list, &title, right);
     let view = Rect::new(list.x, top, list.w, (list.bottom() - top).max(0.0));
     geo.list = view;
     let inner = d.p.clip(view);
@@ -789,13 +796,15 @@ fn apps_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     }
     let w = view.w;
     let x = view.x;
+    let kinds = pg.kinds();
     let mut last = "";
     for ci in shown {
         let c = &pg.rows[ci];
         if c.group != last {
             last = c.group;
-            let b: u64 = pg.rows.iter().filter(|o| o.group == c.group).map(|o| pg.app_bytes(o)).sum();
-            y = kind_head(d, x, y, w, c.group, &size(b));
+            if let Some(&(_, _, b, estimated)) = kinds.iter().find(|k| GROUPS[k.0] == c.group) {
+                y = kind_head(d, x, y, w, c.group, &total_size(b, estimated));
+            }
         }
         // the application's row: its chevron, tick, name, parts and size
         let row = Rect::new(x, y, w, APP_H);
@@ -818,8 +827,9 @@ fn apps_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
         let szw = d.p.measure(Face::Ui, 13.0, &size_text);
         d.p.text_right(Face::Ui, 13.0, sx, cy, &size_text, t.t1);
         let sub = pg.app_sub(c);
-        let size_room = szw.max(90.0);
-        let sub_x = (sx - size_room - 10.0 - 150.0).max(x + 66.0 + 80.0);
+        let size_room = szw.max(56.0);
+        let name_room = d.p.measure(Face::Ui, 13.0, &c.name).clamp(80.0, 140.0);
+        let sub_x = (sx - size_room - 10.0 - 150.0).max(x + 66.0 + name_room + 10.0);
         d.p.text(Face::Ui, 12.0, sub_x, cy, &sub, t.t3, (sx - size_room - 10.0 - sub_x).max(0.0));
         let name_c = if bytes > 0 { t.t0 } else { t.t2 };
         d.p.text(Face::Ui, 13.0, x + 66.0, cy, &c.name, name_c, (sub_x - 10.0 - x - 66.0).max(0.0));
@@ -952,6 +962,9 @@ fn privacy_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
             let row_r = Rect::new(x, y, view.w, lay.h);
             let hit = Hit::Privacy(k.clone());
             let picked = pg.sel == Some(Sel::Privacy(k.clone()));
+            if picked {
+                d.sel_top = Some((y, lay.h));
+            }
             d.row_ground(row_r, picked, &hit);
             d.hits.push((row_r, hit));
             let cy = row_r.y + lay.cy;
@@ -1508,7 +1521,7 @@ pub fn bar_fit(avail: f32, steps_w: f32, steps_short: f32, right_w: f32, lead_w:
     f
 }
 
-fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
+fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) -> f32 {
     let t = d.t;
     let ground = Rect::new(bar.x + 1.0, bar.y, bar.w - 2.0, bar.h - 1.0);
     d.p.fill(ground, t.rowopen);
@@ -1609,5 +1622,30 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
     // what is ticked, in the room left; its warnings are never what is cut to fit
     let room = (right - 8.0 - x).max(0.0);
     d.p.text(Face::Semibold, 15.0, x, cy - 9.0, &title, t.t0, room);
-    d.pieces(x, cy + 10.0, &pieces, room);
+    let (shown, fits) = fit_pieces(&mut |s| d.p.measure(Face::Ui, 12.0, s), &pieces, room);
+    if fits {
+        let _drawn = d.pieces(x, cy + 10.0, &shown, room);
+        #[cfg(test)]
+        { geo.bar_message = (_drawn, 0.0); }
+        return bar.y;
+    }
+    // Give warnings and reasons the full width when the controls take their inline room.
+    let width = (bar.w - 32.0).max(1.0);
+    let wrap = mdshared_ui::gfx::Wrap::Anywhere;
+    let text = joined(&shown);
+    let height = d.p.paragraph_height_wrapped(Face::Ui, 12.0, width, &text, wrap);
+    let extra = height + 12.0;
+    let top = bar.y - extra;
+    d.p.fill(Rect::new(ground.x, top, ground.w, extra + 1.0), t.rowopen);
+    d.hline(bar.x, top, bar.w);
+    let x = bar.x + 16.0;
+    if d.p.measure(Face::Ui, 12.0, &text) <= width {
+        d.pieces(x, top + 6.0 + height / 2.0, &shown, width);
+    } else {
+        let ink = if shown.iter().any(|p| matches!(p.tone, Tone::Warn | Tone::Note)) { t.warn } else { t.t2 };
+        d.p.paragraph_wrapped(Face::Ui, 12.0, x, top + 6.0, width, &text, ink, wrap);
+    }
+    #[cfg(test)]
+    { geo.bar_message = (text, extra); }
+    top
 }

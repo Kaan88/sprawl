@@ -137,7 +137,7 @@ fn page() -> CleanersPage {
     pg
 }
 
-type Saved = Arc<Mutex<Vec<(Memory, Memory)>>>;
+pub(crate) type Saved = Arc<Mutex<Vec<(Memory, Memory)>>>;
 
 /// A memory writer that keeps what it was asked to write (mine, base), or fails.
 fn sink(fail: bool) -> (Sink, Saved) {
@@ -161,6 +161,20 @@ fn saving_page(sink: Sink) -> CleanersPage {
     pg
 }
 
+pub(crate) fn queued_saves_for_close() -> (CleanersPage, Saved) {
+    let saved: Saved = Arc::default();
+    let writes = saved.clone();
+    let mut pg = saving_page(Arc::new(move |mine, base| {
+        writes.lock().unwrap().push((mine.clone(), base.clone()));
+        if mine.cleaner_ticks.len() > 1 { Err("test failure".into()) } else { Ok(()) }
+    }));
+    pg.inline = false;
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    pg.act(&Hit::PartTick("app.firefox/startup".into()));
+    assert!(pg.saves.again);
+    (pg, saved)
+}
+
 type Jobs = Arc<Mutex<Vec<Option<Memory>>>>;
 
 /// A reader that answers with `make(gen)` and keeps the memory each job was given.
@@ -177,7 +191,7 @@ fn reader(make: impl Fn(u64) -> Answer + Send + Sync + 'static) -> (Reader, Jobs
 }
 
 fn ok(gen: u64) -> Answer {
-    Answer { memory: None, procs: Some(HashSet::new()), own: Ok(own(gen)) }
+    Answer { memory: None, procs: Some((Instant::now(), Some(HashSet::new()))), own: Ok(own(gen)) }
 }
 
 /// A reader that answers with this file's report, for the window's tests.
@@ -212,10 +226,10 @@ fn the_rows_and_the_totals_are_the_reports() {
     // the applications with something here, in GROUPS' order, the biggest first in a kind
     let ids: Vec<&str> = pg.rows.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(ids, ["app.chrome", "app.firefox", "app.discord", "app.slack"]);
-    let (total, apps) = pg.total();
+    let (total, apps, _) = pg.total();
     assert_eq!((total, apps), (630 * MB + (2 << 30) + (1 << 30) + 350 * MB, 4));
     // the rail: Browsers and Chat, with their applications and sizes
-    let kinds: Vec<(&str, usize, u64)> = pg.kinds().into_iter().map(|(g, n, b)| (GROUPS[g], n, b)).collect();
+    let kinds: Vec<(&str, usize, u64)> = pg.kinds().into_iter().map(|(g, n, b, _)| (GROUPS[g], n, b)).collect();
     assert_eq!(kinds, [("Browsers", 2, (2 << 30) + 630 * MB), ("Chat", 2, (1 << 30) + 350 * MB)]);
     assert_eq!(pg.count(), Some(4));
     // a kind picked in the rail shows only its applications
@@ -293,7 +307,7 @@ fn the_bar_counts_ticked_parts_and_says_what_they_are() {
     assert_eq!(pg.part_sub(c, p), "Safe to delete \u{b7} comes back by itself");
     // a ticked part that costs something says what, as 1.0.16's "Ticked: ..."
     let (c, p) = part(&pg, "app.chrome/cache");
-    assert_eq!(pg.part_sub(c, p), format!("Ticked: {}", p.cost));
+    assert_eq!(pg.part_sub(c, p), format!("Ticked: {} Google Chrome is open: close it first", p.cost));
 }
 
 #[test]
@@ -518,12 +532,16 @@ fn the_bars_warnings_are_never_what_is_cut_and_notes_yield_to_them() {
 
 /// Draws the page in the window's pane at `w` by `h`: what it laid out.
 fn drawn(pg: &mut CleanersPage, w: f32, h: f32, dark: bool) -> (Rect, Geo) {
+    drawn_with_focus(pg, w, h, dark, true)
+}
+
+fn drawn_with_focus(pg: &mut CleanersPage, w: f32, h: f32, dark: bool, focused: bool) -> (Rect, Geo) {
     let mut gfx = Gfx::new();
     let mut bmp = mdshared_text::Bitmap::new(w as u32, h as u32);
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
     let (pal, ink) = (look::palette(dark, false), look::ink(dark));
     let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scanning: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused, whole: None, began: None, scanning: false };
     // as the window lays it out for this page: no footer, the pane down to 10 px above the edge
     let mut pane = crate::page::lay(w, h, true).pane;
     pane.h = h - 10.0 - pane.y;
@@ -725,19 +743,60 @@ fn a_tick_goes_when_its_finding_changed_and_a_removed_privacy_part_doesnt_come_b
 }
 
 #[test]
-fn keep_more_days_during_a_read_reads_again() {
-    let (rd, jobs) = reader(ok);
+fn retention_is_reloaded_for_shape_and_chromium() {
+    retention_refresh(false);
+}
+
+#[test]
+fn keep_more_days_during_a_read_reaches_the_replacement_action() {
+    retention_refresh(true);
+}
+
+fn retention_refresh(during_read: bool) {
+    let root = scratch(if during_read { "during-read" } else { "retention" });
+    let fixture_root = root.join("drive");
+    let local = fixture_root.join(r"Users\Ada\AppData\Local");
+    let shape = local.join(r"Sample\Cache");
+    let chromium = local.join(r"Electron\Cache");
+    for dir in [&shape, &chromium.join("Cache_Data")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::File::create(dir.join("cache.bin")).unwrap().set_len(2 * MB).unwrap();
+    }
+    std::fs::write(local.join(r"Electron\Cookies"), b"marker").unwrap();
+    let fixture = Arc::new(Fixture::open(&fixture_root, |_| None).unwrap());
+    let rd = fixture_reader(fixture, move |_, _| vec![local.clone()]);
     let mut pg = CleanersPage::new().wired(Some(rd), None, None);
     pg.inline = true;
-    pg.take(own(OWN_GEN + 1));
     pg.start_read();
-    // while it reads, the user keeps more days of Chrome's cache
-    pg.act(&Hit::Part("app.chrome/cache".into()));
-    pg.act(&Hit::KeepMore);
     assert!(pg.poll());
-    let jobs = jobs.lock().unwrap();
-    assert_eq!(jobs.len(), 2, "the read begun before the change is read again");
-    assert_eq!(jobs[1].as_ref().and_then(|m| m.part_days.get("app.chrome/cache")), Some(&1), "with the change");
+    let action = |pg: &CleanersPage, path: &Path| {
+        pg.report().unwrap().findings.iter().find(|f| key(&f.path) == key(path))
+            .map(|f| (f.source.clone(), f.action.clone()))
+    };
+    for (path, rule) in [(&shape, sprawl_advisor::cleaners::SHAPE), (&chromium, sprawl_advisor::chromium::ID)] {
+        assert_eq!(action(&pg, path), Some((Source::Rule(rule.into()), Some(Action::Clear { days: 0 }))));
+    }
+    if during_read {
+        pg.start_read();
+    }
+    for path in [&shape, &chromium] {
+        assert!(pg.act(&Hit::Part(key(path))));
+        assert!(pg.act(&Hit::KeepMore));
+    }
+    if during_read {
+        assert!(pg.poll());
+        assert_eq!(pg.report().unwrap().tree, OWN_GEN + 1, "discarded the stale report");
+    } else {
+        pg.start_read();
+    }
+    assert!(pg.poll(), "installed the replacement");
+    assert_eq!(pg.report().unwrap().tree, if during_read { OWN_GEN + 3 } else { OWN_GEN + 2 });
+    for (path, rule) in [(&shape, sprawl_advisor::cleaners::SHAPE), (&chromium, sprawl_advisor::chromium::ID)] {
+        assert_eq!(action(&pg, path), Some((Source::Rule(rule.into()), Some(Action::Clear { days: 1 }))));
+        assert_eq!(pg.memory.part_days.get(&key(path)), Some(&1));
+    }
+    drop(pg);
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -767,6 +826,8 @@ fn a_memory_that_couldnt_be_read_is_said_and_nothing_is_saved() {
     let first = pg.bar_pieces().into_iter().next().unwrap();
     assert_eq!(first, Piece::new(sprawl_shell::advisor_logic::memory_unreadable("line 3: expected a table"), true, Tone::Warn));
     assert!(first.text.contains("won't write over it"), "saving is off, and said");
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!(geo.bar_message.0.contains(&first.text), "{:?}", geo.bar_message);
     pg.act(&Hit::PartTick("app.discord/cache".into()));
     pg.poll();
     assert!(saved.lock().unwrap().is_empty());
@@ -794,7 +855,7 @@ fn scratch(tag: &str) -> PathBuf {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(r"..\..\target\c22r1-tests").join(format!("{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
-    p
+    sprawl_core::canonical_root(&p)
 }
 
 #[test]
@@ -807,20 +868,29 @@ fn a_pictures_read_reads_only_inside_its_fixture_and_shows_it_as_c() {
         std::fs::create_dir_all(d).unwrap();
         std::fs::write(d.join("a.tmp"), vec![b'x'; 10]).unwrap();
     }
-    let read = fixture_reader(fx.clone());
-    let a = read(Job { roots: vec![inside.clone(), outside.clone()], memory: None, privacy_on: false, gen: OWN_GEN + 1, progress: Progress::new(), profile: false });
+    let local = inside.parent().unwrap();
+    let profile = local.join(r"Google\Chrome\User Data\Default");
+    std::fs::create_dir_all(profile.join("Network")).unwrap();
+    std::fs::write(profile.join("Preferences"), b"{}").unwrap();
+    std::fs::write(profile.join(r"Network\Cookies"), b"fixture cookies").unwrap();
+    let fixture = Arc::new(Fixture::open(&fx, |_| None).unwrap());
+    let read = fixture_reader(fixture.clone(), |job, _| job.roots.clone());
+    let a = read(Job { roots: vec![inside.clone(), outside.clone()], memory: None, privacy_on: false, gen: OWN_GEN + 1, progress: Progress::new() });
     let own = a.own.unwrap();
     assert_eq!(own.roots, 1, "only the folder inside the fixture");
-    assert!(a.memory.is_none() && a.procs == Some(HashSet::new()), "no memory read, nothing running");
+    assert!(a.memory.is_none() && a.procs.is_some_and(|(_, procs)| procs == Some(HashSet::new())), "no memory read, nothing running");
     // nor the machine's programs or its registry lists, privacy cleaners on or not
-    let a = read(Job { roots: vec![inside.clone()], memory: None, privacy_on: true, gen: OWN_GEN + 3, progress: Progress::new(), profile: false });
+    let a = read(Job { roots: vec![local.to_path_buf()], memory: None, privacy_on: true, gen: OWN_GEN + 3, progress: Progress::new() });
     let own = a.own.unwrap();
     assert!(own.report.facts.apps.is_empty(), "no installed programs gathered");
     assert!(own.report.registry_counts.is_empty() && !own.report.privacy.iter().any(|f| f.path.starts_with("HKCU")), "no registry list read");
+    assert!(own.report.privacy.iter().any(|f| f.path == profile.join(r"Network\Cookies")), "{:?}", own.report.privacy_held);
+    assert_eq!(own.report.privacy_rows.len(), 1, "privacy rows use the supplied fixture locations");
+    assert_eq!(own.report.privacy_rows[0].label, "Chrome · Default");
     // a fixture's own folder: a sibling whose name starts the same is outside it
     let twin = root.join("drive2");
     std::fs::create_dir_all(&twin).unwrap();
-    let a = read(Job { roots: vec![twin], memory: None, privacy_on: false, gen: OWN_GEN + 2, progress: Progress::new(), profile: false });
+    let a = read(Job { roots: vec![twin.clone()], memory: None, privacy_on: false, gen: OWN_GEN + 2, progress: Progress::new() });
     assert!(matches!(a.own, Err(OwnFailed::NoFolders)));
     // its paths shown from C:, whatever their case
     let mut pg = CleanersPage::new();
@@ -829,31 +899,52 @@ fn a_pictures_read_reads_only_inside_its_fixture_and_shows_it_as_c() {
     assert_eq!(shown, r"C:\Users\Ada");
     pg.fixture = None;
     assert_eq!(pg.shown_text(r"D:\x"), r"D:\x", "not a picture: as it is");
-    let _ = std::fs::remove_dir_all(&root);
+    for refused in [&root, &twin, &fx, &fx.join(r"..\outside")] {
+        assert_eq!(fixture.resolve_root(refused, |_| panic!("outside path was probed")), None::<()>);
+    }
+    assert_eq!(fixture.resolve_root(&inside, |_| Some(())), Some(()));
+    assert!(Fixture::open(fx.ancestors().last().unwrap_or(&fx), |_| None).is_err());
+    drop((read, fixture));
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
 fn saves_go_one_at_a_time_on_a_worker_merged_with_the_last_saved_and_failures_are_said() {
     let (s, saved) = sink(false);
-    let mut pg = saving_page(s);
+    let caller = std::thread::current().id();
+    let (began, started) = channel();
+    let (finish, gate) = channel();
+    let gate = Mutex::new(Some(gate));
+    let mut pg = saving_page(Arc::new(move |mine, base| {
+        assert_ne!(std::thread::current().id(), caller);
+        if let Some(gate) = gate.lock().unwrap().take() {
+            began.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        s(mine, base)
+    }));
+    pg.inline = false;
     pg.act(&Hit::PartTick("app.discord/cache".into()));
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
     pg.act(&Hit::PartTick("app.firefox/startup".into()));
     pg.act(&Hit::PartTick("web.firefox-cache".into()));
-    assert_eq!(saved.lock().unwrap().len(), 1, "one going; the others wait");
-    pg.poll();
+    assert!(saved.lock().unwrap().is_empty(), "first worker is still blocked");
+    assert!(pg.saves.again);
+    finish.send(()).unwrap();
+    pg.flush_saves(Duration::from_secs(5)).unwrap();
     {
         let saved = saved.lock().unwrap();
         assert_eq!(saved.len(), 2, "the latest goes once the first is done");
         assert_eq!(saved[1].1, saved[0].0, "merged with what the first saved");
         assert_eq!(saved[1].0.cleaner_ticks, ["app.discord/cache", "app.firefox/startup", "web.firefox-cache"]);
     }
-    pg.poll();
     assert_eq!(pg.memory_base.as_ref().map(|m| m.cleaner_ticks.clone()), Some(pg.memory.cleaner_ticks.clone()), "the last saved is the next base");
     // a failure is said in the bar
     let (s, _) = sink(true);
     let mut pg = saving_page(s);
+    pg.inline = false;
     pg.act(&Hit::PartTick("app.discord/cache".into()));
-    pg.poll();
+    assert_eq!(pg.flush_saves(Duration::from_secs(5)).unwrap_err(), "Couldn't save what the Advisor remembers: the disk is full");
     assert_eq!(pg.save_error(), Some("the disk is full"));
     assert!(pg.bar_pieces().iter().any(|p| p.keep && p.text == "Couldn't save what the advisor remembers: the disk is full"));
 }
@@ -907,7 +998,10 @@ fn at_900_by_560_a_parts_line_has_room_and_its_warnings_show_whole() {
     pg.act(&Hit::PartTick("app.chrome/cache".into()));
     let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
     let cost = part(&pg, "app.chrome/cache").1.cost.clone();
-    assert_eq!(sub(&geo, "app.chrome/cache"), Some(format!("Ticked: {cost}")));
+    assert_eq!(sub(&geo, "app.chrome/cache"), Some(joined(&[
+        Piece::new(format!("Ticked: {cost}"), true, Tone::Warn),
+        Piece::new("Google Chrome is open: close it first", true, Tone::Warn),
+    ])));
     // the privacy parts' lines too
     let mut pg = page();
     pg.privacy_on = true;
@@ -985,11 +1079,18 @@ fn the_programs_running_are_looked_at_again_as_the_look_ages() {
     pg.take(own(OWN_GEN + 1));
     let t0 = Instant::now();
     pg.procs = Some((t0, Some(HashSet::new())));
+    pg.visible = true;
+    assert_eq!(pg.redraw_timer(), Some((PROCS_TIMER, t0 + PROCS_FRESH)));
     pg.refresh_procs(t0 + Duration::from_secs(1));
     assert_eq!(*looks.lock().unwrap(), 0, "still fresh");
     pg.refresh_procs(t0 + Duration::from_secs(4));
     assert_eq!(*looks.lock().unwrap(), 1);
+    assert!(pg.redraw_timer().is_none(), "the process worker wakes the tab when it is done");
+    let before_receipt = Instant::now();
     pg.poll();
+    assert!(pg.procs.as_ref().unwrap().0 <= before_receipt, "timestamp came from the worker");
+    pg.leave();
+    assert!(pg.redraw_timer().is_none());
     let f = pg.report().unwrap().findings[3].clone();
     assert_eq!(pg.app_open(&f).map(|(app, _)| app), Some("Discord".to_string()));
 }
@@ -1005,9 +1106,129 @@ fn estimated_sizes_say_up_to_wherever_they_are_shown() {
     assert!(up_to, "Tick the safe ones' size");
     assert!(pg.app_estimate(&pg.rows[row(&pg, "app.firefox")]));
     assert!(!pg.app_estimate(&pg.rows[row(&pg, "app.discord")]));
+    assert!(pg.total().2, "headline and All rail total");
+    assert!(pg.kinds().iter().any(|&(g, _, _, estimated)| GROUPS[g] == "Browsers" && estimated), "group, legend and rail");
     pg.goal.field_mut().set_text("20");
     pg.act(&Hit::GoalTick);
     assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Only up to ")), "{:?}", pg.note);
+}
+
+#[test]
+fn mandatory_bar_text_wraps_and_the_goals_named_warning_tracks_the_ticks() {
+    let mut pg = page();
+    pg.goal.field_mut().set_text("20");
+    pg.act(&Hit::GoalTick);
+    let amber = pg.goal_amber.clone().expect("goal picked an Amber part");
+    let reason = "A long refusal is readable alongside the named Amber warning. ".repeat(5);
+    pg.act(&Hit::Why(reason.clone()));
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!(geo.bar_message.1 > 20.0, "mandatory text has a full-width area");
+    assert!(geo.bar_message.0.contains(&amber) && geo.bar_message.0.contains(&reason));
+    pg.act(&Hit::Rail(Entry::All));
+    assert_eq!(pg.goal_amber.as_deref(), Some(amber.as_str()));
+    pg.act(&Hit::Untick);
+    assert!(pg.goal_amber.is_none());
+}
+
+#[test]
+fn wheel_and_resize_invalidate_a_tick_before_repaint() {
+    let mut pg = page();
+    for id in ["app.chrome", "app.firefox", "app.discord", "app.slack"] {
+        pg.act(&Hit::App(id.into()));
+    }
+    for resize in [false, true] {
+        let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+        let tick = geo.hits.iter().find(|(_, hit)| matches!(hit, Hit::AppTick(_) | Hit::PartTick(_))).unwrap().0;
+        press(&mut pg, tick);
+        if resize {
+            pg.viewport_changed();
+        } else {
+            pg.handle(&Event::Wheel { dx: 0.0, dy: -40.0, precise: true });
+        }
+        release(&mut pg, tick);
+        assert!(pg.ticked_keys().is_empty(), "stale click, resize={resize}");
+        assert!(pg.hit_at(tick.cx(), tick.cy()).is_none(), "stale hit, resize={resize}");
+        pg.list_scroll = 0.0;
+    }
+}
+
+#[test]
+fn a_refresh_collapses_the_folder_file_list() {
+    let mut pg = page();
+    pg.act(&Hit::Part("app.discord/cache".into()));
+    pg.act(&Hit::Files);
+    assert!(pg.files.is_some() && pg.files_list.is_some());
+    pg.take(own(OWN_GEN + 2));
+    assert!(pg.files.is_none() && pg.files_list.is_none());
+    pg.act(&Hit::Files);
+    assert_eq!(pg.files_list.as_ref().map(|list| list.1), Some(OWN_GEN + 2));
+}
+
+#[test]
+fn fixture_path_display_keeps_original_unicode_boundaries() {
+    let mut pg = page();
+    pg.fixture = Some(PathBuf::from(r"D:\Fİxture"));
+    assert_eq!(pg.shown_text("İ D:\\Fİxture\\é"), "İ C:\\é");
+    assert_eq!(pg.shown_text("Önce İ D:\\FİXTURE\\a.txt, sonra d:\\fi\u{307}xture\\b.txt."),
+        r"Önce İ C:\a.txt, sonra C:\b.txt.");
+}
+
+#[test]
+fn the_goal_paint_uses_the_host_keyboard_focus() {
+    let mut pg = page();
+    pg.goal_focused = true;
+    let (_, active) = drawn_with_focus(&mut pg, 900.0, 560.0, true, true);
+    let (_, inactive) = drawn_with_focus(&mut pg, 900.0, 560.0, true, false);
+    assert!(active.goal_has_keyboard);
+    assert!(!inactive.goal_has_keyboard);
+}
+
+#[test]
+fn the_goal_drag_timer_moves_the_selection_and_lost_input_stops_it() {
+    let mut pg = page();
+    pg.goal.field_mut().set_text(&"1234567890".repeat(20));
+    pg.goal.field_mut().key(mdshared_ui::textfield::EditKey::Home, false, false);
+    pg.goal_focused = true;
+    drawn(&mut pg, 900.0, 560.0, true);
+    let mut gfx = Gfx::new();
+    let now = Instant::now();
+    let grab = |pg: &mut CleanersPage, gfx: &mut Gfx| {
+        let r = pg.geo.goal;
+        let area = pg.goal.input_area(r, 1.0);
+        assert_eq!(pg.goal_input.press(pg.goal.field_mut(), gfx, area, (r.x + 10.0, r.cy()), Default::default(), now), FieldOutcome::Focus);
+        assert!(pg.goal_input.pointer_move(pg.goal.field_mut(), gfx, area, (r.right() + 70.0, r.cy()), now).taken());
+        pg.goal_input.deadline().expect("edge-scroll timer armed")
+    };
+    let deadline = grab(&mut pg, &mut gfx);
+    let selected = pg.goal.field().selected_text().len();
+    assert!(pg.goal_timer(GOAL_TIMER, |goal, input, rect| {
+        let area = goal.input_area(rect, 1.0);
+        input.tick(goal.field_mut(), &mut gfx, area, deadline)
+    }));
+    assert!(pg.goal.field().selected_text().len() > selected);
+
+    pg.let_go();
+    assert!(!pg.goal_input.is_dragging() && pg.goal_input.deadline().is_none(), "lost capture ended the drag");
+    grab(&mut pg, &mut gfx);
+    pg.leave();
+    assert!(!pg.goal_input.is_dragging() && pg.goal_input.deadline().is_none(), "leaving the tab ended the drag");
+}
+
+#[test]
+fn a_privacy_selection_and_its_rail_entry_are_in_view_at_900_by_560() {
+    let mut pg = page();
+    let c = cookies();
+    let part = key(&c.path);
+    pg.privacy_on = true;
+    pg.take(own_of(report_of(OWN_GEN + 2, findings(), vec![c])));
+    pg.act(&Hit::Rail(Entry::Browsers));
+    pg.act(&Hit::Privacy(part.clone()));
+    pg.act(&Hit::PrivacyTick(part.clone()));
+    pg.reveal = true;
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!(hit_rect(&geo, &Hit::Rail(Entry::Browsers)).is_some());
+    assert!(hit_rect(&geo, &Hit::PrivacyTick(part)).is_some());
+    assert!(geo.bar_message.0.contains("privacy items are deleted without the Recycle Bin"));
 }
 
 #[test]

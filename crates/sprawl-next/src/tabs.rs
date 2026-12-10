@@ -260,6 +260,17 @@ pub trait Body {
     /// press the body holds is let go of, with no release; its popup stays.
     fn let_go(&mut self) {}
 
+    fn viewport_changed(&mut self) {}
+
+    fn redraw_timer(&self) -> Option<(&'static str, std::time::Instant)> {
+        None
+    }
+
+    /// Finish pending memory writes on window close, within the host's time limit.
+    fn flush_memory(&mut self, _limit: std::time::Duration) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The settings file was read: the columns the user left are taken from it.
     fn apply_settings(&mut self, _settings: &Settings) {}
 

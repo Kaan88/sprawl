@@ -56,16 +56,30 @@ pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
 /// scan of each root, when the user keeps scan history (`snapshots`) and Search may use it
 /// (`searchSnapshots`, three roots unless changed). The same choice the WinUI front end makes
 /// for its Search tab when no scan is on screen.
-pub fn pending(folders: &[PathBuf], settings: &Settings) -> Vec<Pending> {
+pub fn pending(folders: &[PathBuf], settings: &Settings, profile: bool) -> Vec<Pending> {
+    pending_with(folders, profile, || saved_scans(settings))
+}
+
+pub(crate) fn pending_with(folders: &[PathBuf], profile: bool, saved: impl FnOnce() -> Vec<Pending>) -> Vec<Pending> {
     if !folders.is_empty() {
         return folders
             .iter()
             .map(|f| {
                 let folder = f.clone();
-                Pending { label: f.display().to_string(), read: Box::new(move || scan(&folder, &sprawl_advisor::exclusions::configured())) }
+                Pending {
+                    label: f.display().to_string(),
+                    read: Box::new(move || {
+                        let skips = if profile { sprawl_advisor::exclusions::configured() } else { Vec::new() };
+                        scan(&folder, &skips)
+                    }),
+                }
             })
             .collect();
     }
+    if profile { saved() } else { Vec::new() }
+}
+
+fn saved_scans(settings: &Settings) -> Vec<Pending> {
     let count = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::SEARCH_SNAPSHOTS) as usize;
     if settings.bool("snapshots") != Some(true) || count == 0 {
         return Vec::new();

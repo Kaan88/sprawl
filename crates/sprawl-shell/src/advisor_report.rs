@@ -13,7 +13,7 @@ use sprawl_advisor::memory::{self, Memory, Verdict};
 use sprawl_advisor::{Finding, Remedy, RulePack, Source};
 use sprawl_core::Tree;
 
-use crate::advisor_findings::{privacy_rows, PrivRow};
+use crate::advisor_findings::{fixture_privacy_rows, privacy_rows, PrivRow};
 use crate::advisor_logic::{inside_another, lens_code};
 
 pub struct Report {
@@ -81,15 +81,51 @@ impl Report {
 
 /// Everything the advisor works out for one tree. Runs off the UI thread.
 pub fn analyse(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, stop: impl Fn() -> bool + Send + Clone + 'static) -> (Report, Arc<Facts>) {
-    analyse_in(tree, gen, memory, privacy_on, measured_at, false, stop)
+    analyse_in(tree, gen, memory, privacy_on, measured_at, None, stop, &Machine)
 }
 
-/// [`analyse`] for a run that may not read the machine's own (a picture of a fixture profile,
-/// `sealed`): no installed programs are gathered and no registry list is read; what is in
-/// `tree` is analysed as [`analyse`] does.
-pub fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, sealed: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> (Report, Arc<Facts>) {
-    let mut facts = if sealed { Facts::from_apps(Vec::new()) } else { Facts::gather() };
-    facts.attach_usage(tree);
+pub struct FixtureAnalysis {
+    pub home: PathBuf,
+    pub places: sprawl_advisor::privacy::Places,
+    pub packs: Vec<RulePack>,
+}
+
+pub fn analyse_fixture(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, fixture: &FixtureAnalysis) -> (Report, Arc<Facts>) {
+    analyse_in(tree, gen, memory, privacy_on, measured_at, Some(fixture), || false, &Machine)
+}
+
+type RuleInputs = (Vec<RulePack>, Vec<(PathBuf, String)>);
+
+trait LiveSources {
+    fn inputs(&self, tree: &Tree, memory: &Memory) -> (Facts, RuleInputs);
+    fn presence(&self, tree: &Tree, catalogue: &[sprawl_advisor::cleaners::CleanerDef], findings: &[Finding]) -> Vec<sprawl_advisor::cleaners::Presence>;
+    fn registry_counts(&self) -> std::collections::HashMap<String, usize>;
+    fn advise(&self, tree: &Tree, packs: &[RulePack], facts: &Facts, privacy: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> sprawl_advisor::Advice;
+}
+
+struct Machine;
+
+impl LiveSources for Machine {
+    fn inputs(&self, tree: &Tree, memory: &Memory) -> (Facts, RuleInputs) {
+        let mut facts = Facts::gather();
+        facts.attach_usage(tree);
+        (facts, live_packs(memory))
+    }
+
+    fn presence(&self, tree: &Tree, catalogue: &[sprawl_advisor::cleaners::CleanerDef], findings: &[Finding]) -> Vec<sprawl_advisor::cleaners::Presence> {
+        crate::cleaners_logic::presences(tree, catalogue, findings)
+    }
+
+    fn registry_counts(&self) -> std::collections::HashMap<String, usize> {
+        sprawl_advisor::regclean::counts()
+    }
+
+    fn advise(&self, tree: &Tree, packs: &[RulePack], facts: &Facts, privacy: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> sprawl_advisor::Advice {
+        sprawl_advisor::advise_report_until(tree, packs, facts, privacy, stop)
+    }
+}
+
+fn live_packs(memory: &Memory) -> RuleInputs {
     // the built-in rules, then the user's own (approved proposals): never trusted
     let mut packs = vec![RulePack::builtin()];
     let (local, refused) = memory::load_packs();
@@ -99,9 +135,21 @@ pub fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool,
         let mut taken: std::collections::HashSet<String> = packs.iter().flat_map(|p| p.all_rules().map(|r| r.id.to_lowercase()).chain(p.cleaners.iter().map(|c| format!("cleaner:{}", c.id.to_lowercase())))).collect();
         packs.extend(sprawl_advisor::community::load(&mut taken));
     }
+    (packs, refused)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, fixture: Option<&FixtureAnalysis>, stop: impl Fn() -> bool + Send + Clone + 'static, live: &impl LiveSources) -> (Report, Arc<Facts>) {
+    let (facts, (packs, refused)) = match fixture {
+        Some(f) => (Facts::from_apps(Vec::new()), (f.packs.clone(), Vec::new())),
+        None => live.inputs(tree, memory),
+    };
     // privacy parts only with the setting on; off, nothing about them is read
     let active_packs = sprawl_advisor::community::for_analysis(&packs, &memory.community_on);
-    let adv = if sealed { sprawl_advisor::advise_report_sealed(tree, &active_packs, &facts, privacy_on, stop) } else { sprawl_advisor::advise_report_until(tree, &active_packs, &facts, privacy_on, stop) };
+    let adv = match fixture {
+        Some(f) => sprawl_advisor::advise_cleaners_fixture(tree, &active_packs, &facts, &f.home, &f.places, privacy_on),
+        None => live.advise(tree, &active_packs, &facts, privacy_on, stop),
+    };
     let (findings, held) = (adv.findings, adv.held);
     let (mut findings, kept) = memory.filter(findings);
     let refill_observations = memory.learning.refills(&findings, measured_at);
@@ -128,13 +176,20 @@ pub fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool,
     // "keep the last N days" the user chose for a part: only ever more days than its own
     for f in &mut findings {
         if let (Source::Rule(id), Some(sprawl_advisor::clean::Action::Clear { days })) = (&f.source, &f.action) {
-            if let Some(&d) = memory.part_days.get(id).filter(|&&d| d > *days) {
+            let retention = crate::cleaners_rows::part_key(id, &f.path);
+            if let Some(&d) = memory.part_days.get(retention.as_ref()).filter(|&&d| d > *days) {
                 let admin = f.admin;
                 f.set_action(sprawl_advisor::clean::Action::Clear { days: d }, admin);
             }
         }
     }
-    let presence = crate::cleaners_logic::presences(tree, &catalogue, &findings);
+    let presence = match fixture {
+        Some(_) => crate::cleaners_logic::presences_in(tree, &catalogue, &findings, |tree, def, found| {
+            use sprawl_advisor::cleaners::{presence_in_scan, Presence};
+            if presence_in_scan(tree, def, found) { Presence::InScan } else { Presence::Absent }
+        }),
+        None => live.presence(tree, &catalogue, &findings),
+    };
     let mut list_min = std::collections::HashMap::new();
     for f in &findings {
         if let Source::Rule(id) = &f.source {
@@ -173,7 +228,7 @@ pub fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool,
         uninstall: facts.apps.iter().map(|a| a.uninstall()).collect(),
         handoff: facts.apps.iter().map(|a| a.handoff_args()).collect(),
         games: sprawl_advisor::goal::games(tree, &facts),
-        unexplained: sprawl_advisor::llm::report::unexplained(tree, &facts, &findings, &memory.labels).into_iter().map(|n| (tree.path_of(n), tree.nodes[n].size))
+        unexplained: (if fixture.is_some() { Vec::new() } else { sprawl_advisor::llm::report::unexplained(tree, &facts, &findings, &memory.labels) }).into_iter().map(|n| (tree.path_of(n), tree.nodes[n].size))
             .filter(|(p, _)| memory.hides(p).is_none() && !memory.learning.managed_libraries.iter().any(|lib| sprawl_advisor::finding::within(p, lib))).collect(),
         quiet,
         refill_observations,
@@ -184,10 +239,55 @@ pub fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool,
         list_min,
         findings,
         privacy_on,
-        privacy_rows: privacy_rows(&adv.privacy),
+        privacy_rows: match fixture {
+            Some(f) => fixture_privacy_rows(&adv.privacy, &f.places),
+            None => privacy_rows(&adv.privacy),
+        },
         privacy: adv.privacy,
         privacy_held: adv.privacy_held.into_iter().map(|(f, why)| (f, why.to_string())).collect(),
-        registry_counts: if privacy_on && !sealed { sprawl_advisor::regclean::counts() } else { Default::default() },
+        registry_counts: if privacy_on && fixture.is_none() { live.registry_counts() } else { Default::default() },
     };
     (r, facts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sprawl_advisor::cleaners::{CleanerDef, Presence};
+
+    struct NoLiveSources;
+
+    impl LiveSources for NoLiveSources {
+        fn inputs(&self, _: &Tree, _: &Memory) -> (Facts, RuleInputs) {
+            panic!("opened installed applications, usage history or ambient rule packs");
+        }
+        fn presence(&self, _: &Tree, _: &[CleanerDef], _: &[Finding]) -> Vec<Presence> {
+            panic!("probed live application presence");
+        }
+        fn registry_counts(&self) -> std::collections::HashMap<String, usize> {
+            panic!("opened registry counts");
+        }
+        fn advise(&self, _: &Tree, _: &[RulePack], _: &Facts, _: bool, _: impl Fn() -> bool + Send + Clone + 'static) -> sprawl_advisor::Advice {
+            panic!("opened live analysis sources, including the registry's fixed lists");
+        }
+    }
+
+    #[test]
+    fn fixture_analysis_uses_supplied_packs_and_presence_without_any_live_source() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sealed-report").unwrap();
+        let home = dir.path().to_path_buf();
+        let present = home.join("Sample");
+        std::fs::create_dir(&present).unwrap();
+        let pack = RulePack::parse(&format!("[pack]\nname = 'fixture'\n[[cleaner]]\nid = 'fixture.present'\nname = 'Sample'\npresent = ['{}']\n[[cleaner.part]]\nid = 'cache'\ntitle = 'Cache'\nrisk = 'green'\npaths = ['{}\\Cache']\nwhy = 'fixture'\n", present.display(), present.display())).unwrap();
+        let tree = Arc::new(sprawl_core::scan(&home, |_| {}).unwrap());
+        let fixture = FixtureAnalysis {
+            packs: vec![pack],
+            places: sprawl_advisor::privacy::Places { local: home.join("Local"), roaming: home.join("Roaming") },
+            home,
+        };
+        let (report, _) = analyse_in(&tree, 1, &Memory::fresh(), true, 0, Some(&fixture), || false, &NoLiveSources);
+        let i = report.catalogue.iter().position(|d| d.id == "fixture.present").unwrap();
+        assert_eq!(report.presence[i], Presence::InScan);
+        assert!(report.registry_counts.is_empty());
+    }
 }
