@@ -11,8 +11,8 @@ description = "Sprawl on the mdshared-ui toolkit: the port's front end, a previe
 # Move the pin on purpose: read the toolkit's docs/CHANGES.md since the old pin first.
 # Now at the head of its branch feat/frosted-menus (frosted menus, the menu bar's joined mode).
 [dependencies]
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "807b0d4ce0458fa8279b3700fa2b6388909a52bc", features = ["host"] }
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "807b0d4ce0458fa8279b3700fa2b6388909a52bc" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "d380ec9ac863cf1b6df62ccc0277265f97404eec", features = ["host"] }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "d380ec9ac863cf1b6df62ccc0277265f97404eec" }
 # The toolkit's own winit, named only to reach the window's handle for its icon (winicon.rs).
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 # The toolkit's own file dialog crate (the same version and features), named only for File >
