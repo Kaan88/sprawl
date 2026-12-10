@@ -3,13 +3,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::channel;
-use std::sync::Arc;
-use std::time::Instant;
 
 use sprawl_advisor::clean::{self, Action, Outcome};
-use sprawl_advisor::cleaners::Closed;
 use sprawl_advisor::{Finding, Remedy, Risk, Source};
 
 use crate::state::State;
@@ -41,24 +36,13 @@ pub(crate) fn goal_may_pick(f: &Finding) -> bool {
 }
 
 impl State {
-    /// Why the run would leave `f` as it is: [`held_in_app`], or a Recycle Bin it should go to
-    /// that its drive doesn't have (a network drive). Sprawl never deletes for good instead.
-    pub(crate) fn held_here(&self, f: &Finding) -> Option<String> {
-        held_in_app(f).or_else(|| {
-            let why = goes_to_bin(f, self.recycle_on()).then(|| sprawl_advisor::recycle::no_bin(&f.path)).flatten()?;
-            Some(format!("{why}, so it would stay: Sprawl doesn't delete for good what is meant for the bin. Turn \"Send my own files to the Recycle Bin\" off in Settings to delete such files for good"))
-        })
-    }
-
     fn selection_context(&self) -> Option<SelectionContext> {
         let (tree, r) = (self.active_tree()?, self.advice()?);
-        Some(SelectionContext { tree: Arc::downgrade(&tree), findings: r.findings.clone(), privacy: r.privacy.clone(), definitions: r.catalogue.clone() })
+        Some(SelectionContext::new(&tree, r.findings.clone(), r.privacy.clone(), r.catalogue.clone()))
     }
 
     pub(crate) fn cleanup_context_sync(&mut self) -> bool {
-        let unchanged = self.advisor.cleanup.context.as_ref().zip(self.active_tree()).zip(self.advice()).is_some_and(|((old, tree), report)|
-            old.tree.upgrade().is_some_and(|previous| Arc::ptr_eq(&previous, &tree))
-                && old.findings == report.findings && old.privacy == report.privacy && old.definitions == report.catalogue);
+        let unchanged = self.advisor.cleanup.bound_to(self.active_tree(), self.advice().map(|r| (&r.findings[..], &r.privacy[..], &r.catalogue[..])));
         if unchanged { return self.advisor.cleanup.sync_confirmation_selection(); }
         let next = self.selection_context();
         let changed = self.advisor.cleanup.bind(next);
@@ -69,11 +53,8 @@ impl State {
 
     /// An explicit user change to a finding keeps their ticks, but requires fresh consent.
     pub(crate) fn cleanup_accept_context(&mut self) {
-        self.advisor.cleanup.context = self.selection_context();
-        self.advisor.cleanup.own_ok = false;
-        self.advisor.cleanup.privacy_ok = false;
-        self.advisor.cleanup.measured.clear();
-        self.advisor.cleanup.measuring = None;
+        let next = self.selection_context();
+        self.advisor.cleanup.accept_context(next);
         self.advisor.cl.preview = None;
     }
 
@@ -87,13 +68,8 @@ impl State {
         }
         let gen = r.tree;
         if let Some(p) = self.advisor.cleanup.pending.as_ref() {
-            let ticked: HashSet<String> = r.findings.iter().zip(&r.counted).filter(|(f, c)| untickable(f, **c).is_none()).map(|(f, _)| key(&f.path)).filter(|k| p.contains(k)).collect();
-            let c = &mut self.advisor.cleanup;
-            c.ticked = ticked;
-            c.ticked_for = Some(gen);
-            c.auto = false;
-            c.pending = None;
-            let left = std::mem::take(&mut c.pending_left);
+            let ticked = still_tickable(&r.findings, &r.counted, p);
+            let left = self.advisor.cleanup.adopt_pending(ticked, gen);
             if left > 0 {
                 self.adv_say(&format!("{left} of the ticks couldn't be carried over the restart: tick those again."));
             }
@@ -101,100 +77,54 @@ impl State {
         }
         // ticks the user chose stay, for findings that are still there and can be ticked
         if !self.advisor.cleanup.auto && self.advisor.cleanup.ticked_for.is_some() {
-            let old = &self.advisor.cleanup.ticked;
-            let kept: HashSet<String> = r.findings.iter().zip(&r.counted).filter(|(f, c)| untickable(f, **c).is_none()).map(|(f, _)| key(&f.path)).filter(|k| old.contains(k)).collect();
-            let c = &mut self.advisor.cleanup;
-            c.ticked = kept;
-            c.ticked_for = Some(gen);
-            c.review = false;
-            c.single = None;
+            let kept = still_tickable(&r.findings, &r.counted, &self.advisor.cleanup.ticked);
+            self.advisor.cleanup.keep_ticks(kept, gen);
             return;
         }
-        let c = &mut self.advisor.cleanup;
-        c.ticked.clear();
-        c.ticked_for = Some(gen);
-        c.review = false;
-        c.own_ok = false;
-        c.single = None;
-        c.auto = false;
+        self.advisor.cleanup.no_ticks(gen);
     }
 
     /// What "Tick the safe ones" ticks: what comes back by itself, from Sprawl's own rules (not a
     /// guess by shape), inside the user's own profile, 1 MB or more.
     fn safe_ticks(&self) -> HashSet<String> {
         let Some(r) = self.advice() else { return HashSet::new() };
-        r.findings.iter().zip(&r.counted).filter(|(f, c)| safe_tick(f, **c) && !r.quiet.contains(&key(&f.path))).map(|(f, _)| key(&f.path)).collect()
+        safe_ticks(&r.findings, &r.counted, &r.quiet)
     }
 
     /// The ticked findings of the report on screen, in list order (index, finding).
     pub(crate) fn ticked_findings(&self) -> Vec<(usize, Finding)> {
         let Some(r) = self.advice() else { return Vec::new() };
-        r.findings
-            .iter()
-            .enumerate()
-            .filter(|(i, f)| {
-                let k = key(&f.path);
-                let chosen = match &self.advisor.cleanup.single {
-                    Some(one) => *one == k,
-                    None => self.advisor.cleanup.ticked.contains(&k),
-                };
-                chosen && untickable(f, r.counted[*i]).is_none()
-            })
-            .map(|(i, f)| (i, self.with_choices(f)))
-            .collect()
+        self.advisor.cleanup.ticked_findings(&r.findings, &r.counted)
     }
 
     /// `f` as the user set it up: a compress with the algorithm they picked. The clean-up's
     /// checks then run on that command.
     pub(crate) fn with_choices(&self, f: &Finding) -> Finding {
-        self.advisor.cleanup.algs.get(&key(&f.path))
-            .and_then(|alg| sprawl_advisor::remedies::with_compress_alg(f, alg))
-            .unwrap_or_else(|| f.clone())
+        self.advisor.cleanup.with_choices(f)
     }
 
     /// The algorithm a compress item will use: the user's pick, or the one Sprawl chose.
     pub(crate) fn compress_alg_of(&self, f: &Finding) -> Option<String> {
-        let f = self.with_choices(f);
-        match sprawl_advisor::clean::action(&f) {
-            Some((sprawl_advisor::clean::Action::Tool { command }, _)) => sprawl_advisor::remedies::compress_alg(&command).map(str::to_string),
-            _ => None,
-        }
+        self.advisor.cleanup.compress_alg_of(f)
     }
 
     /// The ticked privacy parts of the report on screen. Never for a one-row review.
     pub(crate) fn ticked_privacy(&self) -> Vec<Finding> {
         if !self.privacy_on() { return Vec::new(); }
         let Some(r) = self.advice() else { return Vec::new() };
-        if self.advisor.cleanup.single.is_some() {
-            return Vec::new();
-        }
-        r.privacy.iter().filter(|f| self.advisor.cleanup.privacy_ticked.contains(&key(&f.path))).cloned().collect()
+        self.advisor.cleanup.ticked_privacy(&r.privacy)
     }
 
     /// Tick or untick privacy part `i` (the user's own tick: the only way one is ticked).
     pub(crate) fn privacy_toggle(&mut self, i: usize) {
         if !self.privacy_on() { return; }
         let Some(k) = self.advice().and_then(|r| r.privacy.get(i)).map(|f| key(&f.path)) else { return };
-        let c = &mut self.advisor.cleanup;
-        if !c.privacy_ticked.remove(&k) {
-            c.privacy_ticked.insert(k);
-        }
-        c.privacy_ok = false;
-        c.single = None;
+        self.advisor.cleanup.toggle_privacy(k);
     }
 
     pub(crate) fn cleanup_toggle(&mut self, i: usize) {
         let Some(f) = self.advice().and_then(|r| r.findings.get(i)).map(|f| key(&f.path)) else { return };
-        let c = &mut self.advisor.cleanup;
-        // the user's own now
-        c.ai_ticked.remove(&f);
-        if !c.ticked.remove(&f) {
-            c.ticked.insert(f);
-        }
-        // the ticks are what counts now, and a changed set is confirmed again
-        c.single = None;
-        c.own_ok = false;
-        c.auto = false;
+        self.advisor.cleanup.toggle(f);
     }
 
     /// R7c: a row Sprawl doesn't tick, clicked. The first click says why it isn't ticked; the
@@ -212,20 +142,10 @@ impl State {
             return;
         }
         let k = key(&f.path);
-        if self.advisor.cleanup.armed.as_deref() != Some(k.as_str()) {
-            self.advisor.cleanup.armed = Some(k);
+        if !self.advisor.cleanup.second_click(&k) {
             return;
         }
-        self.advisor.cleanup.armed = None;
-        let mut g = f.clone();
-        g.forced_from = Some(g.remedy);
-        g.remedy = Remedy::Delete;
-        g.risk = g.risk.max(Risk::Orange);
-        g.on_path = true;
-        // Sprawl writes this command itself (the same Remove a left-behind folder gets)
-        g.trusted = true;
-        g.set_action(Action::Remove, false);
-        g.evidence.push("You ticked this yourself: all of it goes to the Recycle Bin".into());
+        let g = forced_delete(f);
         let Some(t) = self.active_tree() else { return };
         let never = sprawl_advisor::safety::Never::default_list();
         match sprawl_advisor::safety::check(&g, &t, &never) {
@@ -233,11 +153,7 @@ impl State {
                 if let Some(r) = self.advisor.report.as_mut() {
                     r.findings[i] = g;
                 }
-                let c = &mut self.advisor.cleanup;
-                c.ticked.insert(k);
-                c.single = None;
-                c.own_ok = false;
-                c.auto = false;
+                self.advisor.cleanup.tick_forced(k);
                 self.cleanup_accept_context();
             }
             Err(why) => {
@@ -249,42 +165,20 @@ impl State {
 
     /// Tick all of `keys` (a cleaner's part), or untick them when they are all ticked already.
     pub(crate) fn cleanup_tick_many(&mut self, keys: Vec<String>) {
-        if keys.is_empty() {
-            return;
-        }
-        let c = &mut self.advisor.cleanup;
-        if keys.iter().all(|k| c.ticked.contains(k)) {
-            for k in &keys {
-                c.ticked.remove(k);
-            }
-        } else {
-            c.ticked.extend(keys);
-        }
-        c.single = None;
-        c.own_ok = false;
-        c.auto = false;
+        self.advisor.cleanup.tick_many(keys);
     }
 
     /// Tick what comes back by itself (on the user's request).
     pub(crate) fn cleanup_select_safe(&mut self) {
         self.cleanup_defaults();
         let safe = self.safe_ticks();
-        let c = &mut self.advisor.cleanup;
-        c.ticked = safe;
-        c.single = None;
-        c.own_ok = false;
-        c.auto = true;
+        self.advisor.cleanup.select_safe(safe);
     }
 
     /// Tick enough for `need` bytes: the plan's choice (green first, then amber).
     pub(crate) fn cleanup_select_enough(&mut self, need: u64) -> Option<u64> {
         let r = self.advice()?;
-        // never what can't be undone (emptying the bin, Windows.old) or git's removals: the user
-        // ticks those by hand (Fable 1.0.4-1.0.5 P2-5)
-        let allowed: Vec<bool> = r.findings.iter().zip(&r.counted).map(|(f, &c)| c && !r.quiet.contains(&key(&f.path)) && goal_may_pick(f)).collect();
-        let plan = sprawl_advisor::plan::plan(&r.findings, &allowed, need);
-        let ticked: HashSet<String> = plan.picked.iter().filter(|&&i| !sprawl_advisor::remedies::compresses(&r.findings[i]) && !sprawl_advisor::remedies::shrinks(&r.findings[i]) && counts_as_space(&r.findings[i]) && untickable(&r.findings[i], r.counted[i]).is_none() && held_in_app(&r.findings[i]).is_none()).map(|&i| key(&r.findings[i].path)).collect();
-        let bytes = r.findings.iter().filter(|f| ticked.contains(&key(&f.path))).map(|f| f.bytes).sum();
+        let (ticked, bytes) = enough_ticks(&r.findings, &r.counted, &r.quiet, need, goal_may_pick);
         self.advisor.cleanup.ticked = ticked;
         self.advisor.cleanup.auto = false;
         Some(bytes)
@@ -330,17 +224,7 @@ impl State {
         }
         // A command held back on screen cannot become runnable behind that review, even if
         // another instance removed a protection. The executor also checks current protections.
-        let (picked, mut held) = {
-            let reviewed = self.advisor.cleanup.reviewed_tools.borrow();
-            let mut held = Vec::new();
-            let picked: Vec<_> = picked.into_iter().filter(|(_, f)| {
-                let Some(command) = external_command(f) else { return true; };
-                if self.advisor.cleanup.review && reviewed.get(&(f.path.clone(), command)).is_some_and(|r| r.as_ref().is_ok_and(|r| r.matches_finding(f))) { return true; }
-                held.push(format!("{}: not cleaned, the external command wasn't shown as runnable in this review", f.title));
-                false
-            }).collect();
-            (picked, held)
-        };
+        let (picked, mut held) = self.advisor.cleanup.shown_as_runnable(picked);
         let needs_ok = picked.iter().any(|(_, f)| f.risk >= Risk::Orange);
         if needs_ok && !self.advisor.cleanup.own_ok {
             self.adv_say("Tick \"These are my own files and I want them gone\" first, or untick your own files.");
@@ -364,89 +248,8 @@ impl State {
         self.cleaner_procs(true);
         self.remember_usual(&picked.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>());
         let bin_on = self.recycle_on();
-        let mut work = Vec::new();
-        let mut items = Vec::new();
         // the privacy sets after the rest, checked the same way (their own set checks inside)
-        for f in picked.into_iter().map(|(_, f)| f).chain(privacy) {
-            if let Some(why) = self.held_here(&f) {
-                held.push(format!("{}: not cleaned, {why}", f.title));
-                continue;
-            }
-            if let Some(keep) = spare.kept_path(&f.path) {
-                held.push(format!("{}: not cleaned. {}", f.title, sprawl_advisor::memory::keep_reason(keep)));
-                continue;
-            }
-            // the same checks as when it was found, against this scan; a registry part has no
-            // path in the tree: its own module reads the fixed keys again and backs them up. A
-            // finding merely *named* registry.* without an executable action never skips this.
-            let registry_action = matches!(f.action, Some(Action::Reg { .. })) && clean::action(&f).is_some();
-            let f = if registry_action {
-                f
-            } else {
-                match sprawl_advisor::safety::check(&f, &t, &never) {
-                    Ok(current) if review_changed(&f, &current) => {
-                        held.push(format!("{}: its risk or cleanup scope changed. Check again and review the updated item before cleaning it.", f.title));
-                        continue;
-                    }
-                    Ok(f) => f,
-                    Err(why) => {
-                        held.push(format!("{}: not cleaned, {why}", f.title));
-                        continue;
-                    }
-                }
-            };
-            let Some((action, _)) = clean::action(&f) else {
-                held.push(format!("{}: not cleaned, its command is not one Sprawl can run", f.title));
-                continue;
-            };
-            let reviewed = if let Some(command) = external_command(&f) {
-                let tools = self.advisor.cleanup.reviewed_tools.borrow();
-                let Some(Ok(receipt)) = tools.get(&(f.path.clone(), command)).filter(|r| r.as_ref().is_ok_and(|r| r.matches_finding(&f))) else {
-                    held.push(format!("{}: not cleaned, review the external command again", f.title));
-                    continue;
-                };
-                Some(receipt.clone())
-            } else { None };
-            let compression = if let Some(command) = compression_command(&f) {
-                let reviewed = self.advisor.cleanup.reviewed_compressions.borrow();
-                let Some(Ok(receipt)) = reviewed.get(&(f.path.clone(), command.clone())).filter(|receipt|
-                    self.advisor.cleanup.review && receipt.as_ref().is_ok_and(|r| r.matches(&f.path, &command))) else {
-                    held.push(format!("{}: not compressed, review the directory again", f.title));
-                    continue;
-                };
-                Some(receipt.clone())
-            } else { None };
-            // its application must be closed: checked now, and again just before it runs
-            let gate = self.part_gate(&f);
-            if let Some((app, Closed::Must)) = self.app_open(&f) {
-                held.push(format!("{}: not cleaned, {app} is open. Close it, then clean up again.", f.title));
-                continue;
-            }
-            let recycle = goes_to_bin(&f, bin_on);
-            work.push((f.path.clone(), action, gate, recycle, f.privacy(), reviewed, compression));
-            items.push(Item {
-                path: f.path.clone(),
-                title: f.title.clone(),
-                bytes: f.bytes,
-                state: ItemState::Waiting,
-                measuring: false,
-                rule: match &f.source {
-                    sprawl_advisor::Source::Rule(r) => Some(r.clone()),
-                    sprawl_advisor::Source::Model(_) => None,
-                },
-                recycle,
-                privacy: f.privacy(),
-                prevention: sprawl_advisor::prevention::for_finding(&f),
-                learn: !f.privacy() && !f.heuristic()
-                    && matches!(f.source, Source::Rule(_)) && !f.links()
-                    && !sprawl_advisor::remedies::compresses(&f) && !sprawl_advisor::remedies::shrinks(&f),
-                command: match clean::action(&f) {
-                    Some((Action::Tool { command }, _)) => Some(command),
-                    _ => None,
-                },
-                fate: outcome(&f, bin_on),
-            });
-        }
+        let (work, items) = self.advisor.cleanup.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, bin_on, |f| self.part_gate(f), |f| self.app_open(f));
         if items.is_empty() {
             if held.is_empty() {
                 self.adv_say("Nothing was cleaned: the items no longer pass the safety checks. Scan again.");
@@ -455,99 +258,14 @@ impl State {
             }
             return;
         }
-        let (tx, rx) = channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
-        std::thread::spawn(move || {
-            // each volume's Recycle Bin, found once; what this run sends counts against its room
-            let mut bins: std::collections::HashMap<String, Result<sprawl_advisor::recycle::Bin, String>> = Default::default();
-            let mut compression_batch = sprawl_advisor::remedies::CompressionBatch::default();
-            for (i, (path, action, gate, recycle, privacy, reviewed, compression)) in work.into_iter().enumerate() {
-                if stop2.load(Ordering::Relaxed) {
-                    break;
-                }
-                let _ = tx.send(Msg::Start(i));
-                if privacy && !crate::settings::Settings::disk_enabled(sprawl_advisor::privacy::SETTING) {
-                    let mut out = Outcome::default();
-                    out.problems.push("Privacy cleaners are off or their setting couldn't be read.".into());
-                    let _ = tx.send(Msg::Finished(i, out, None));
-                    continue;
-                }
-                // an application that must be closed: the process list and the files' users,
-                // just before; an answer Windows can't give counts as open
-                if let Some((app, exes)) = &gate {
-                    if let Some(why) = still_open(&path, app, exes) {
-                        let mut out = Outcome::default();
-                        out.problems.push(why);
-                        let _ = tx.send(Msg::Finished(i, out, None));
-                        continue;
-                    }
-                }
-                let mut last = Instant::now();
-                let bin = recycle.then(|| {
-                    let vol = path.to_string_lossy().chars().take(2).collect::<String>().to_uppercase();
-                    bins.entry(vol).or_insert_with(|| sprawl_advisor::recycle::bin_for(&path))
-                });
-                let tool = matches!(action, Action::Tool { .. });
-                // a compress measures what it saved on each file it compresses: the folder isn't
-                // read twice more for it
-                let compress = sprawl_advisor::remedies::is_compress(&action);
-                let in_place = sprawl_advisor::remedies::in_place(&action);
-                let before = if compress { None }
-                    else if in_place { sprawl_advisor::remedies::on_disk(&path) }
-                    else if tool { complete_size(rescan_after(&path, false, None).as_ref()) } else { None };
-                if let Err(why) = sprawl_advisor::memory::refresh_keeps(&mut spare.keep) {
-                    let mut out = Outcome::default();
-                    out.problems.push(why);
-                    let _ = tx.send(Msg::Finished(i, out, None));
-                    continue;
-                }
-                if let Some(keep) = spare.kept_path(&path) {
-                    let mut out = Outcome::default();
-                    out.problems.push(format!("Not cleaned after review. {}.", sprawl_advisor::memory::keep_reason(keep)));
-                    let _ = tx.send(Msg::Finished(i, out, None));
-                    continue;
-                }
-                let mut progress = |freed| {
-                    if last.elapsed().as_millis() >= 200 {
-                        last = Instant::now();
-                        let _ = tx.send(Msg::Progress(i, freed));
-                    }
-                };
-                let mut out = if let Some(reviewed) = &reviewed {
-                    clean::run_reviewed_external(reviewed, &spare, &stop2)
-                } else if let Some(receipt) = &compression {
-                    clean::run_reviewed_compression(&path, receipt, &spare, &stop2, &mut progress, &mut compression_batch)
-                } else {
-                    clean::run_with(&path, &action, &spare, bin, &stop2, &mut progress)
-                };
-                if out.tool_unconfirmed {
-                    // Do not measure a still-running command as finished or continue the batch.
-                    let _ = tx.send(Msg::Finished(i, out, None));
-                    break;
-                }
-                // what is there now, for the tree
-                let _ = tx.send(Msg::Measuring(i));
-                let now = rescan_after(&path, compress, Some(&stop2));
-                if compress {
-                    // what the files compressed now saved, also when it was stopped part way
-                    out.freed = out.compress.as_ref().map_or(0, |d| d.before.saturating_sub(d.after));
-                } else if tool {
-                    let after = if in_place { sprawl_advisor::remedies::on_disk(&path) }
-                        else { complete_size(now.as_ref()) };
-                    credit_tool(&mut out, before, after);
-                }
-                let _ = tx.send(Msg::Finished(i, out, now));
-            }
-            let _ = tx.send(Msg::End);
-        });
+        let running = Running::start(work, items, held, spare);
         let at = std::time::Instant::now();
-        self.own_deletes.extend(items.iter().map(|it| (it.path.to_string_lossy().trim_end_matches('\\').to_lowercase(), at)));
+        self.own_deletes.extend(running.items.iter().map(|it| (it.path.to_string_lossy().trim_end_matches('\\').to_lowercase(), at)));
         let c = &mut self.advisor.cleanup;
         c.review = false;
         c.single = None;
         c.done = None;
-        c.running = Some(Running { items, rx, stop, rescans: Vec::new(), held, stop_at: None, told_wait: false });
+        c.running = Some(running);
         self.advisor_redraw();
     }
 
@@ -555,7 +273,7 @@ impl State {
     /// clean-up's own tests, off the UI thread.
     pub(crate) fn cleanup_measure(&mut self) {
         // the report's own count is still going, and covers these
-        if self.advisor.cleanup.measuring.is_some() {
+        if self.advisor.cleanup.is_measuring() {
             return;
         }
         let c = &self.advisor.cleanup;
@@ -575,51 +293,17 @@ impl State {
     /// estimate; the answers replace the earlier ones as they come.
     fn measure(&mut self, findings: Vec<Finding>) {
         let spare = self.spare();
-        let work: Vec<(PathBuf, Action)> = findings.into_iter().filter(|f| f.estimate()).filter_map(|f| Some((f.path.clone(), clean::action(&f)?.0))).collect();
-        let c = &mut self.advisor.cleanup;
-        if work.is_empty() {
-            return;
-        }
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            for (p, a) in work {
-                if let Some(b) = clean::would_free(&p, &a, &spare) {
-                    if tx.send((key(&p), b)).is_err() {
-                        return;
-                    }
-                }
-            }
-        });
-        c.measuring = Some(rx);
+        self.advisor.cleanup.measure(findings, spare);
     }
 
     /// The size the review shows for a ticked finding: counted now, or "up to" the scan's.
     pub(crate) fn review_size(&self, f: &Finding) -> (u64, bool) {
-        match self.advisor.cleanup.measured.get(&key(&f.path)) {
-            Some(&b) => (b, false),
-            None => match f.gain {
-                Some(g) => (g, true),
-                None => (f.bytes, f.estimate()),
-            },
-        }
+        self.advisor.cleanup.review_size(f)
     }
 
     /// Progress from the clean-up thread; at the end, the tree is updated in place.
     pub(crate) fn cleanup_poll(&mut self) {
-        if let Some(rx) = &self.advisor.cleanup.measuring {
-            let mut got = Vec::new();
-            let done = loop {
-                match rx.try_recv() {
-                    Ok(m) => got.push(m),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break false,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
-                }
-            };
-            if done {
-                self.advisor.cleanup.measuring = None;
-            }
-            let any = !got.is_empty();
-            self.advisor.cleanup.measured.extend(got);
+        if let Some((any, done)) = self.advisor.cleanup.poll_measured() {
             // the review as answers come; the headline and the bar once all are in
             let review = self.advisor.cleanup.review && self.advisor.cleanup.running.is_none();
             if (review && any) || done {
@@ -627,55 +311,13 @@ impl State {
             }
         }
         let Some(run) = self.advisor.cleanup.running.as_mut() else { return };
-        let mut redraw = false;
-        let mut ended = false;
-        for m in run.rx.try_iter().collect::<Vec<_>>() {
-            match m {
-                Msg::Start(i) => {
-                    if let Some(it) = run.items.get_mut(i) {
-                        it.state = ItemState::Running(0);
-                    }
-                    redraw = true;
-                }
-                Msg::Progress(i, freed) => {
-                    if let Some(it) = run.items.get_mut(i) {
-                        it.state = ItemState::Running(freed);
-                        self.advisor.slot_foot.text(&format!("AdvCS{i}"), &running_label(it, freed));
-                    }
-                }
-                Msg::Measuring(i) => {
-                    if let Some(it) = run.items.get_mut(i) {
-                        it.measuring = true;
-                        let so_far = match it.state { ItemState::Running(f) => f, _ => 0 };
-                        self.advisor.slot_foot.text(&format!("AdvCS{i}"), &running_label(it, so_far));
-                    }
-                }
-                Msg::Finished(i, out, now) => {
-                    if let Some(it) = run.items.get_mut(i) {
-                        if let Some(now) = now {
-                            run.rescans.push((it.path.clone(), now));
-                        }
-                        it.state = ItemState::Done(out);
-                    }
-                    redraw = true;
-                }
-                Msg::End => ended = true,
-            }
+        let polled = run.poll();
+        for (i, label) in &polled.labels {
+            self.advisor.slot_foot.text(&format!("AdvCS{i}"), label);
         }
-        // Stop pressed and the item in hand still not back (a big file being compressed, a
-        // rescan of a large folder, a slow drive): nothing after it starts, and the run ends
-        // when it does
-        if !ended && !run.told_wait && run.stop_at.is_some_and(|t| t.elapsed() >= STOP_WAIT) {
-            run.told_wait = true;
-            for (i, it) in run.items.iter().enumerate() {
-                if matches!(it.state, ItemState::Running(_)) {
-                    self.advisor.slot_foot.text(&format!("AdvCS{i}"), "Finishing this item: Windows can't stop it part way. Nothing after it starts.");
-                }
-            }
-        }
-        if ended {
+        if polled.ended {
             self.cleanup_finish();
-        } else if redraw {
+        } else if polled.redraw {
             self.advisor_redraw();
         }
     }
@@ -693,133 +335,16 @@ impl State {
             return;
         }
         let Some(run) = self.advisor.cleanup.running.take() else { return };
-        let (summary, log) = log_run(&run.items, &run.held, run.stop.load(Ordering::Relaxed));
-        let mut done = Done { problems: run.held.clone(), stopped: run.stop.load(Ordering::Relaxed), summary, log: Some(log), ..Done::default() };
-        let learned_at = sprawl_advisor::learning::now();
-        for it in &run.items {
-            if let (true, Some(rule), ItemState::Done(o)) = (it.learn, &it.rule, &it.state) {
-                if succeeded(o) && o.freed > 0 {
-                    let remaining = run.rescans.iter().find(|(p, _)| p == &it.path).and_then(|(_, t)| match t {
-                        None => Some(0), Some(t) if t.errors == 0 => Some(t.nodes[sprawl_core::ROOT].size), _ => None,
-                    });
-                    if remaining.is_some() { self.advisor.memory.learning.success(&it.path, rule, o.freed, remaining, learned_at); }
-                }
-            }
-        }
-        for it in &run.items {
-            if let ItemState::Done(o) = &it.state {
-                // a privacy set: counted on its own, never in what was freed; one that went is
-                // unticked, one held back stays ticked for "Check again"
-                if it.privacy {
-                    let browser = it.rule.as_deref().and_then(sprawl_advisor::privacy::part).map(|p| p.browser().short);
-                    // a registry part went when its values did; it has its backup to put back
-                    let reg_went = o.registry.as_ref().is_some_and(|r| r.removed > 0) && o.problems.is_empty();
-                    if let Some(reg) = &o.registry {
-                        done.registry.push(reg.clone());
-                    }
-                    // the copy is there whatever else was said about the item
-                    done.edit_backups.extend(o.edit_backup.clone());
-                    if (o.problems.is_empty() && (o.files > 0 || o.edited.is_some())) || reg_went {
-                        if it.rule.as_deref().is_some_and(sprawl_advisor::regclean::is_id) {
-                            done.registry_items += 1;
-                        } else {
-                            done.privacy_items += 1;
-                        }
-                        self.advisor.cleanup.privacy_ticked.remove(&key(&it.path));
-                    } else {
-                        for who in o.problems.iter().filter_map(|p| holder(p, browser)) {
-                            if !done.privacy_open.contains(&who) {
-                                done.privacy_open.push(who);
-                            }
-                        }
-                    }
-                    done.problems.extend(o.problems.iter().map(|p| format!("{}: {p}", it.title)));
-                    // not a failure, but something the user should see: a copy left behind
-                    done.problems.extend(o.notes.iter().map(|n| format!("{}: {n}", it.title)));
-                    continue;
-                }
-                if o.freed > 0 {
-                    done.items += 1;
-                }
-                // what happened to it, for the banner's words: only a delete deletes
-                match it.fate {
-                    Fate::Compress => {
-                        if let Some(c) = &o.compress {
-                            done.compressed_files += c.compressed;
-                            done.already_compressed += c.already;
-                            done.in_use += c.in_use;
-                        }
-                        if o.freed > 0 { done.compressed_items += 1; }
-                    }
-                    Fate::Link if o.freed > 0 => done.linked_items += 1,
-                    Fate::Shrink if o.freed > 0 => done.shrunk_items += 1,
-                    Fate::Gone | Fate::Tool if o.freed > 0 => done.deleted_items += 1,
-                    _ => {}
-                }
-                if o.recycled > 0 {
-                    done.recycled_items += 1;
-                }
-                done.freed += o.freed;
-                done.recycled += o.recycled;
-                if o.saving_unknown && succeeded(o) { done.unmeasured += 1; }
-                done.kept_new += o.kept_new;
-                done.kept_chosen += o.kept_chosen;
-                done.kept_protected += o.kept_protected;
-                if done.first_kept_path.is_none() {
-                    done.first_kept_path.clone_from(&o.first_kept_path);
-                }
-                done.problems.extend(o.problems.iter().take(3).cloned());
-                if o.more_problems > 0 || o.problems.len() > 3 {
-                    done.problems.push(format!("{}: and {} more", it.title, o.more_problems + o.problems.len().saturating_sub(3) as u64));
-                }
-                done.output.extend(o.output.iter().cloned());
-                if succeeded(o) && (o.freed > 0 || o.recycled > 0) {
-                    if let Some(tip) = it.prevention {
-                        if !done.prevention.contains(&tip) { done.prevention.push(tip); }
-                    }
-                }
-                // remembered as done when most of it went, never over the user's own Keep
-                let kept = self.advisor.memory.hides(&it.path).is_some_and(|d| d.verdict == sprawl_advisor::memory::Verdict::Keep);
-                // (a compress is remembered under Compressed instead, complete or not)
-                if it.fate != Fate::Compress && succeeded(o) && o.freed.saturating_add(o.recycled) > 0 && o.freed.saturating_add(o.recycled) >= it.bytes / 2 && !kept {
-                    self.advisor.memory.decide(&it.path, &it.title, sprawl_advisor::memory::Verdict::Done);
-                }
-            }
-        }
-        // what each cleaner part really freed this time, for the AI's numbers next time
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let mut freed: std::collections::BTreeMap<String, u64> = Default::default();
-        for it in &run.items {
-            if let (Some(rule), ItemState::Done(o), false) = (&it.rule, &it.state, it.privacy) {
-                if !succeeded(o) || o.freed == 0 { continue; }
-                *freed.entry(rule.clone()).or_default() += o.freed;
-            }
-        }
-        for (rule, b) in freed {
-            self.advisor.memory.freed.insert(rule, (b, now));
-        }
-        // the folders compressed, for "Compressed" and Uncompress (F1)
-        for it in &run.items {
-            let (Some(c), ItemState::Done(o)) = (&it.command, &it.state) else { continue };
-            let Some(alg) = sprawl_advisor::remedies::compress_alg(c) else { continue };
-            // compressed now (some files or all), or found compressed already by an earlier run:
-            // recorded, so it can be undone
-            let Some(d) = &o.compress else { continue };
-            note_compressed(&mut self.advisor.memory.compressed, &it.path.display().to_string(), alg, now, it.bytes, o.freed, d, succeeded(o));
-        }
+        let done = run.tally(&mut self.advisor.cleanup.privacy_ticked, &mut self.advisor.memory);
         self.save_memory();
         self.advisor.cleanup.done = Some(done);
         // what ran no longer counts as ticked, nor is put back by the Cleaners tab on this
         // report; the other ticks stay as they were (a "Clean up just this" runs that one only)
         self.advisor.cl.preview = None;
         // (only the items that started: a stopped batch's waiting ones stay ticked)
-        let c = &mut self.advisor.cleanup;
-        for it in run.items.iter().filter(|it| !matches!(it.state, ItemState::Waiting)) {
-            c.ticked.remove(&key(&it.path));
-        }
-        c.auto = false;
+        self.advisor.cleanup.untick_started(&run.items);
         // the tree as it is now: each item's folder scanned again, or taken out when gone
-        self.apply_rescans(run.rescans);
+        self.apply_rescans(run.into_rescans());
         // the registry parts read again, so their counts and rows match what went
         self.refresh_registry_advice();
         // the Cleaners tab's own read: read again
@@ -1111,39 +636,13 @@ impl State {
     /// The review before anything goes.
     pub(crate) fn cleanup_review_xaml(&self) -> String {
         let all = self.ticked_findings();
+        let bin_on = self.recycle_on();
         // what the run will hold back is shown with its reason, and not counted
-        let policy = all.iter().any(|(_, f)| external_command(f).is_some())
-            .then(|| clean::ToolProtection::load(&self.advisor.memory.kept_paths()));
-        let mut held = Vec::new();
-        let mut picked = Vec::new();
-        let mut reviewed = self.advisor.cleanup.reviewed_tools.borrow_mut();
-        for (i, f) in all {
-            let compression_error = compression_command(&f).and_then(|command| {
-                // Redraws must not replace the identity that was shown at review.
-                let mut receipts = self.advisor.cleanup.reviewed_compressions.borrow_mut();
-                receipts.entry((f.path.clone(), command.clone()))
-                    .or_insert_with(|| sprawl_advisor::remedies::review_compression(&f.path, &command))
-                    .as_ref().err().cloned()
-            });
-            let tool = external_command(&f);
-            let tool_error = tool.as_ref().zip(policy.as_ref()).and_then(|(command, policy)| {
-                let held_here = self.held_here(&f);
-                reviewed.entry((f.path.clone(), command.clone())).or_insert_with(|| {
-                    if let Some(why) = held_here { return Err(why); }
-                    policy.as_ref().map_err(String::clone).and_then(|policy| clean::review_external(&f, policy))
-                }).as_ref().err().cloned()
-            });
-            if let Some(why) = compression_error.or(tool_error).or_else(|| self.held_here(&f)) {
-                held.push((f, why));
-            } else {
-                picked.push((i, f));
-            }
-        }
+        let (picked, held) = self.advisor.cleanup.review_split(all, || self.advisor.memory.kept_paths(), bin_on);
         let privacy = self.ticked_privacy();
         let bytes: u64 = picked.iter().map(|(_, f)| self.review_size(f).0).sum();
         let up_to = picked.iter().any(|(_, f)| self.review_size(f).1);
         let own = picked.iter().any(|(_, f)| f.risk >= Risk::Orange);
-        let bin_on = self.recycle_on();
         let mut x = format!(
             r##"<Border Padding="14,12" CornerRadius="{{$rc8}}" Background="{{$surface3}}" BorderBrush="{{$accentline}}" BorderThickness="1"><StackPanel Spacing="8"><TextBlock Text="{}" FontSize="{{$fs16}}" FontWeight="SemiBold"/><TextBlock Text="{}" FontSize="{{$fs13}}" FontWeight="SemiBold" Foreground="{{$warn}}" TextWrapping="Wrap"/><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/>"##,
             // all three escaped: the lead line quotes a group's name ("Deleted for good"), and
@@ -1225,19 +724,7 @@ impl State {
                 r##"<Grid ColumnSpacing="10"><Grid.ColumnDefinitions><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>{}<StackPanel Grid.Column="1"><TextBlock Text="{}" ToolTipService.ToolTip="{1}" FontSize="{{$fs13}}" TextTrimming="CharacterEllipsis"/><TextBlock Text="{}{ai}" ToolTipService.ToolTip="{2}" FontSize="{{$fs12}}" Foreground="{{$text3}}" {wrap}/></StackPanel><TextBlock Grid.Column="2" Text="{}" FontSize="{{$fs13}}" VerticalAlignment="Center"/></Grid>"##,
                 crate::advisor::risk_mark(f.risk, 8, ""),
                 ui::esc(&f.title),
-                ui::esc(&match clean::action(f) {
-                    Some((Action::Tool { command }, _)) => match reviewed.get(&(f.path.clone(), command.clone())) {
-                        Some(Ok(receipt)) => format!("{what} · {}", receipt.description()),
-                        _ => format!("{what} · runs: {command}"),
-                    },
-                    Some((Action::Link { keep, copies }, _)) => format!("{} to {}, compared again first", if copies.len() == 1 { "1 copy made a link".to_string() } else { format!("{} copies made links", copies.len()) }, keep.display()),
-                    // not "gone for good": the bin can give it back (its group says so)
-                    _ if goes_to_bin(f, bin_on) => {
-                        let what = if f.forced_from.is_some() { "You ticked it yourself" } else if f.risk == Risk::Orange { "Your own files" } else { what };
-                        format!("{what} · {}", f.path.display())
-                    }
-                    _ => format!("{what} · {}", f.path.display()),
-                }),
+                ui::esc(&self.advisor.cleanup.review_row_words(f, what, bin_on)),
                 match self.review_size(f) {
                     (b, true) => format!("up to {}", self.size(b)),
                     (b, false) if f.estimate() => format!("{} now", self.size(b)),
