@@ -836,6 +836,80 @@ fn the_result_scrolls_so_put_back_is_always_reachable_and_says_what_happened() {
     assert!(r.bottom() <= pg.geo.side.bottom() + 0.5);
 }
 
+thread_local! {
+    static RESTORED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Put back's restore in a test: counted, and said to have written one value (the registry is
+/// never written by a test).
+pub(crate) fn restored_ok(_: &Path, _: Option<&str>) -> Result<usize, String> {
+    RESTORED.with(|r| r.set(r.get() + 1));
+    Ok(1)
+}
+
+pub(crate) fn restored() -> usize {
+    RESTORED.with(Cell::get)
+}
+
+/// What Put back of a part of [`three_parts`] says (said before the press too, so the rows
+/// under the message move only by the part that went).
+pub(crate) const PUT_BACK_SAID: &str = "Put back 1 value in Part 0. Values written since stay.";
+
+/// Three registry parts on a result, each with its Put back (restored by [`restored_ok`]).
+pub(crate) fn three_parts() -> (sprawl_shell::cleanup_logic::Done, Vec<u64>) {
+    let recs: Vec<sprawl_advisor::regclean::Done> = (0..3).map(|i| sprawl_advisor::regclean::Done { part: format!("registry.p{i}"), title: format!("Part {i}"), removed: 1, backup: PathBuf::from(format!("b{i}.reg")) }).collect();
+    let ids = recs.iter().map(clean_flow::reg_id).collect();
+    (sprawl_shell::cleanup_logic::Done { registry: recs, ..Default::default() }, ids)
+}
+
+#[test]
+fn put_back_acts_once_for_a_double_click_though_the_next_part_moves_under_it() {
+    let mut pg = page(vec![]);
+    let (done, ids) = three_parts();
+    pg.cl.borrow_mut().cleanup.set_done(Some(done));
+    pg.cl.borrow_mut().flow.restore_with = Some(restored_ok);
+    // what a Put back says, already said: the message over the parts keeps its height
+    pg.cl.borrow_mut().flow.said = Some(PUT_BACK_SAID.into());
+    RESTORED.with(|r| r.set(0));
+    drawn(&mut pg, 1360.0, 860.0, true);
+    let r = hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(ids[0]))).unwrap();
+    press_at(&mut pg, r, 1);
+    release_at(&mut pg, r);
+    assert_eq!((restored(), pg.cl.borrow().cleanup.done().unwrap().registry.len()), (1, 2), "the first part put back");
+    // what was put back: both tabs' reports are made again (the flags a real restore sets)
+    assert!(pg.cl.borrow().flow.remake_advisor && pg.cl.borrow().flow.remake_cleaners);
+    drawn(&mut pg, 1360.0, 860.0, true);
+    assert_eq!(pg.hit_at(r.cx(), r.cy()), Some(Hit::Flow(FlowHit::RegBack(ids[1]))), "the next part's button is where the pressed one was");
+    // the double-click's second press: nothing more is put back
+    press_at(&mut pg, r, 2);
+    release_at(&mut pg, r);
+    assert_eq!((restored(), pg.cl.borrow().cleanup.done().unwrap().registry.len()), (1, 2));
+    // a click of its own is a press of its own
+    press_at(&mut pg, r, 1);
+    release_at(&mut pg, r);
+    assert_eq!(restored(), 2);
+}
+
+#[test]
+fn forget_acts_once_for_a_double_click_though_the_next_record_moves_under_it() {
+    let mut pg = page(vec![]);
+    let gone = |n: &str| Compressed { path: crate::clean_flow::tests::fixture_base().join(format!("sprawl-never-made-{n}")).display().to_string(), alg: "xpress8k".into(), when: 0, saved: 1, size: 2, partial: false };
+    let (a, b, c) = (gone("a"), gone("b"), gone("c"));
+    // listed newest first: c, b, a
+    pg.cl.borrow_mut().memory.compressed = vec![a.clone(), b.clone(), c.clone()];
+    pg.act(&Hit::Rail(Entry::Remembered));
+    drawn(&mut pg, 1360.0, 860.0, true);
+    let r = hit_rect(&pg, &Hit::Forget(c.path.clone())).unwrap();
+    press_at(&mut pg, r, 1);
+    release_at(&mut pg, r);
+    assert_eq!(pg.cl.borrow().memory.compressed, [a.clone(), b.clone()]);
+    drawn(&mut pg, 1360.0, 860.0, true);
+    assert_eq!(pg.hit_at(r.cx(), r.cy()), Some(Hit::Forget(b.path.clone())), "the next record's Forget is where the pressed one was");
+    press_at(&mut pg, r, 2);
+    release_at(&mut pg, r);
+    assert_eq!(pg.cl.borrow().memory.compressed, [a, b], "the second press of the double-click forgets nothing");
+}
+
 #[test]
 fn a_report_owed_after_put_back_is_made_when_the_advisor_shows() {
     let mut pg = page(vec![cache()]);

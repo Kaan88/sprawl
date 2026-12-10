@@ -1218,6 +1218,8 @@ impl AdvisorPage {
         let Some(i) = cl.memory.compressed.iter().position(|c| c.path == path) else { return };
         cl.memory.compressed.remove(i);
         cl.save_memory_now();
+        // the list moved under the pointer: a double-click's second press forgets nothing more
+        cl.flow.rows_moved = true;
     }
 
     /// An uncompress that ended takes its folder off the list (1.0.16's `uncompress_poll`).
@@ -1402,8 +1404,13 @@ impl AdvisorPage {
                 (changed, cursor, true)
             }
             Event::PointerLeave => (self.hover.take().is_some(), None, false),
-            Event::Press { x, y, button: Button::Left, .. } => {
+            Event::Press { x, y, button: Button::Left, clicks } => {
                 self.pointer = (*x, *y);
+                // the rest of a double-click whose first press put back or forgot a row
+                if self.cl.borrow_mut().flow.row_press(*clicks) {
+                    self.armed.cancel();
+                    return (false, None, true);
+                }
                 let h = self.hit_at(*x, *y);
                 self.goal_focused = h == Some(Hit::Goal) && self.cl.borrow().cleanup.running().is_none();
                 // a scroll bar's thumb, the sheet's included, is dragged

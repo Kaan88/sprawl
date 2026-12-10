@@ -779,11 +779,15 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
             // the record by its backup and part, never by its place: a second press where the
             // button was finds nothing (the record is gone), not the next part
             let Some(rec) = c.done().and_then(|d| d.registry.iter().find(|r| reg_id(r) == id)).cloned() else { return out };
-            flow.said = Some(match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part)) {
+            let restore = flow.restore_with.unwrap_or(sprawl_advisor::regclean::restore);
+            flow.said = Some(match restore(&rec.backup, Some(&rec.part)) {
                 Ok(n) => {
                     if let Some(d) = c.done_mut() {
                         d.registry.retain(|r| reg_id(r) != id);
                     }
+                    // the rows moved under the pointer: the rest of this click sequence acts on
+                    // nothing (a double-click's second press would land on the next part)
+                    flow.rows_moved = true;
                     // both tabs' reports read again, so their registry counts match what is back
                     flow.remake_advisor = true;
                     flow.remake_cleaners = true;
@@ -965,6 +969,12 @@ pub struct FlowState {
     /// The privacy parts as the open review read them: what the sheet shows of them, and all a
     /// press on its red button may run of them.
     pub privacy_shown: PrivacyShown,
+    /// A row action (Put back, the Advisor's Forget) changed the rows under the pointer: the
+    /// rest of its click sequence is swallowed ([`row_press`](Self::row_press)).
+    pub rows_moved: bool,
+    /// Put back's restore: [`sprawl_advisor::regclean::restore`], a test's stand-in in a test
+    /// (a test never writes the registry).
+    pub restore_with: Option<fn(&std::path::Path, Option<&str>) -> Result<usize, String>>,
 }
 
 impl FlowState {
@@ -995,6 +1005,16 @@ impl FlowState {
             return None;
         }
         Some(self.sheet_gen)
+    }
+
+    /// A left press on a page (outside the sheet), `clicks` its click count: true when it is
+    /// swallowed, being the rest of a click sequence whose press changed the rows (one press,
+    /// one row action). A single click ends the sequence.
+    pub fn row_press(&mut self, clicks: u32) -> bool {
+        if clicks < 2 {
+            self.rows_moved = false;
+        }
+        clicks >= 2 && self.rows_moved
     }
 
     /// The red button's release acts only for a press that began on this sheet as drawn.

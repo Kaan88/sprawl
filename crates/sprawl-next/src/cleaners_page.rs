@@ -1958,8 +1958,13 @@ impl CleanersPage {
                 let changed = self.hover.take().is_some();
                 (changed, None, false)
             }
-            Event::Press { x, y, button: Button::Left, .. } => {
+            Event::Press { x, y, button: Button::Left, clicks } => {
                 self.pointer = (*x, *y);
+                // the rest of a double-click whose first press put back a registry part
+                if self.flow.row_press(*clicks) {
+                    self.armed.cancel();
+                    return (false, None, true);
+                }
                 let h = self.hit_at(*x, *y);
                 self.goal_focused = h == Some(Hit::Goal);
                 if let Some(which @ (Hit::ListBar | Hit::SideBar | Hit::RailBar)) = &h {

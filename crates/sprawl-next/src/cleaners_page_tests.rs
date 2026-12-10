@@ -1368,3 +1368,25 @@ fn preview_counts_on_a_fixture_and_deletes_nothing() {
     assert!(pg.preview.is_none() && pg.sel.is_none());
     let _ = std::fs::remove_dir_all(&fx);
 }
+
+#[test]
+fn put_back_on_this_tab_acts_once_for_a_double_click() {
+    let mut pg = writing_page();
+    let (done, ids) = crate::advisor_page::tests::three_parts();
+    pg.cleanup.set_done(Some(done));
+    pg.flow.restore_with = Some(crate::advisor_page::tests::restored_ok);
+    pg.flow.said = Some(crate::advisor_page::tests::PUT_BACK_SAID.into());
+    let before = crate::advisor_page::tests::restored();
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[0]))).unwrap();
+    press(&mut pg, r);
+    release(&mut pg, r);
+    assert_eq!(crate::advisor_page::tests::restored(), before + 1);
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert_eq!(geo.hits.iter().rev().find(|(x, _)| x.contains(r.cx(), r.cy())).map(|(_, h)| h.clone()), Some(Hit::Flow(FlowHit::RegBack(ids[1]))), "the next part's button is where the pressed one was");
+    // the double-click's second press
+    pg.handle(&Event::Press { x: r.cx(), y: r.cy(), button: Button::Left, clicks: 2 });
+    release(&mut pg, r);
+    assert_eq!(crate::advisor_page::tests::restored(), before + 1, "nothing more is put back");
+    assert_eq!(pg.cleanup.done().unwrap().registry.len(), 2);
+}
