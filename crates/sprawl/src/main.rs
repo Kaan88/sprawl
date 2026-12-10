@@ -15,6 +15,7 @@ mod ask;
 mod bridge;
 mod app;
 mod cleanup;
+pub(crate) use sprawl_shell::cleanup_logic;
 mod commands;
 pub(crate) use sprawl_shell::commands_logic;
 mod coverage;
