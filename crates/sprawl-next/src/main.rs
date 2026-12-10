@@ -191,6 +191,8 @@ struct Next {
     pending: Option<Source>,
     /// The filter pattern being made on a thread, if one is.
     filtering: Option<String>,
+    /// The CSV export being written, if one is: one at a time, and waited for at close.
+    export: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Writes one setting into Sprawl's settings file on another thread, through Sprawl's own
@@ -209,7 +211,75 @@ fn save_setting(key: &'static str, value: String, wait: bool) {
     }
 }
 
+/// Writes `tree` in WizTree's CSV format into a new file in `dir`, named as the WinUI front end
+/// names its export ("Sprawl export <stamp>.csv"). An existing file is never opened for writing:
+/// the file is made with `create_new`, and when the name is taken (an export in the same
+/// minute) " (2)", " (3)" and so on are added. The path written, or the one that failed.
+fn export_new(dir: &Path, stamp: &str, tree: &Tree) -> (PathBuf, std::io::Result<()>) {
+    for n in 1..=1000 {
+        let name = if n == 1 { format!("Sprawl export {stamp}.csv") } else { format!("Sprawl export {stamp} ({n}).csv") };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => {
+                let mut w = std::io::BufWriter::new(f);
+                let res = sprawl_core::export_csv(tree, &mut w).and_then(|()| std::io::Write::flush(&mut w));
+                return (path, res);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return (path, Err(e)),
+        }
+    }
+    let path = dir.join(format!("Sprawl export {stamp}.csv"));
+    (path, Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a thousand exports of this minute are there already")))
+}
+
 impl Next {
+    /// The window's state before it opens: `page` as made, the settings being read on
+    /// `settings`, the folders to read, and whether this is a timing run (which writes nothing).
+    fn new(page: Page, settings: Option<std::thread::JoinHandle<Settings>>, folders: Vec<PathBuf>, time: bool, seconds: Option<u64>, marks: Marks) -> Next {
+        Next {
+            page,
+            proxy: None,
+            settings,
+            folders,
+            gen: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            bar: BarPointer::new(),
+            header_down: false,
+            place: Saver::new(),
+            saves: !time,
+            tab_moved: None,
+            blink: None,
+            pointer: (-1.0, -1.0),
+            mods: Mods::default(),
+            time,
+            marks,
+            seconds,
+            under: None,
+            under_asked: false,
+            drives_asked: false,
+            scan_gen: 0,
+            pending: None,
+            filtering: None,
+            export: None,
+        }
+    }
+
+    /// The tree File > Export CSV writes: the scan as the views show it (the filter's view while
+    /// a filter is on), as the WinUI front end exports the tree it shows. None with no scan on
+    /// screen (nothing is done, as there); Err while the filter box's text is still being
+    /// worked out, so what is written is never a view the box no longer asks for.
+    fn export_scope(&self) -> Result<Option<Arc<Tree>>, &'static str> {
+        if self.page.tree.is_none() {
+            return Ok(None);
+        }
+        let shown = self.page.filtered.as_ref().map_or("", |(f, _)| f.as_str());
+        if self.filtering.is_some() || self.page.filter.text().trim() != shown {
+            return Err("Export CSV: the filter is still being worked out; export once its view is on screen.");
+        }
+        Ok(self.page.shown_tree().cloned())
+    }
+
     /// What lights up or takes a press at `(x, y)`.
     fn target(&self, w: f32, h: f32, x: f32, y: f32) -> Option<Hover> {
         if !chrome::NATIVE_FRAME {
@@ -306,6 +376,10 @@ impl Next {
         }
         if let Some(value) = self.place.capture_now(cx.window()).filter(|_| self.saves) {
             save_setting(PLACE_KEY, value, true);
+        }
+        // a CSV export being written is finished, not cut off
+        if let Some(export) = self.export.take() {
+            let _ = export.join();
         }
         cx.exit();
     }
@@ -577,17 +651,23 @@ impl Next {
             }
             Cmd::ExportCsv => {
                 // WizTree's format, so the file loads back here or in WizTree; as the WinUI
-                // front end, nothing with no scan on screen
-                if let (Some(tree), Some(proxy)) = (self.page.tree.clone(), self.proxy.clone()) {
-                    std::thread::spawn(move || {
-                        let path = user_dir("Documents").join(format!("Sprawl export {}.csv", stamp()));
-                        let res = std::fs::File::create(&path).and_then(|f| {
-                            let mut w = std::io::BufWriter::new(f);
-                            sprawl_core::export_csv(&tree, &mut w)?;
-                            std::io::Write::flush(&mut w)
-                        });
-                        proxy.send(Msg::Said(commands_logic::save_result(&path, res)));
-                    });
+                // front end, nothing with no scan on screen. One export at a time, into a file
+                // of its own (never over an earlier one), waited for at close.
+                if self.export.as_ref().is_some_and(|e| !e.is_finished()) {
+                    self.page.said = Some("Export CSV: the last export is still being written.".into());
+                } else {
+                    match self.export_scope() {
+                        Ok(Some(tree)) => {
+                            if let Some(proxy) = self.proxy.clone() {
+                                self.export = Some(std::thread::spawn(move || {
+                                    let (path, res) = export_new(&user_dir("Documents"), &stamp(), &tree);
+                                    proxy.send(Msg::Said(commands_logic::save_result(&path, res)));
+                                }));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(why) => self.page.said = Some(why.into()),
+                    }
                 }
             }
             Cmd::Exit => return self.quit(cx),
@@ -1954,35 +2034,68 @@ fn main() {
         // searched as soon as a place is read
         page.field.field_mut().set_text(&a.query);
     }
-    let app = Next {
-        page,
-        proxy: None,
-        settings: Some(reading),
-        folders: a.folders,
-        gen: 0,
-        cancel: Arc::new(AtomicBool::new(false)),
-        bar: BarPointer::new(),
-        header_down: false,
-        place: Saver::new(),
-        saves: !a.time,
-        tab_moved: None,
-        blink: None,
-        pointer: (-1.0, -1.0),
-        mods: Mods::default(),
-        time: a.time,
-        marks,
-        seconds: a.seconds,
-        under: None,
-        under_asked: false,
-        drives_asked: false,
-        scan_gen: 0,
-        pending: None,
-        filtering: None,
-    };
+    let app = Next::new(page, Some(reading), a.folders, a.time, a.seconds, marks);
     // `dark` is kept by the host through the system's settings changes (the toolkit's W14)
     let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env();
     if let Err(e) = host::run(config, app) {
         eprintln!("sprawl-next: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listing::tests::tree_of;
+
+    /// The window's state as `main` makes it, with no window: no proxy, so no worker starts.
+    fn next() -> Next {
+        Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), true, None, Marks::default())
+    }
+
+    /// A folder of its own in the temp folder, removed when dropped.
+    fn temp(tag: &str) -> sprawl_core::local::OwnedDir {
+        sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), &format!("sprawl-next-{tag}")).unwrap()
+    }
+
+    #[test]
+    fn an_export_never_writes_over_a_file_and_takes_the_next_free_name() {
+        let dir = temp("export");
+        let tree = tree_of(&[("a.bin", 0, 10, false)]);
+        let earlier = dir.path().join("Sprawl export 2026-12-10 10.15.csv");
+        std::fs::write(&earlier, b"an earlier export").unwrap();
+        let (path, res) = export_new(dir.path(), "2026-12-10 10.15", &tree);
+        res.unwrap();
+        assert_eq!(path, dir.path().join("Sprawl export 2026-12-10 10.15 (2).csv"));
+        assert_eq!(std::fs::read(&earlier).unwrap(), b"an earlier export", "the earlier file is untouched");
+        let (third, res) = export_new(dir.path(), "2026-12-10 10.15", &tree);
+        res.unwrap();
+        assert_eq!(third, dir.path().join("Sprawl export 2026-12-10 10.15 (3).csv"));
+        // what was written loads back as the tree it was made from
+        let back = sprawl_core::load_csv(&path, &Progress::new()).unwrap();
+        assert_eq!(back.nodes[ROOT].size, 10);
+        // the first name is the WinUI front end's own
+        let (first, _) = export_new(dir.path(), "2026-12-10 10.16", &tree);
+        assert_eq!(first.file_name().unwrap(), "Sprawl export 2026-12-10 10.16.csv");
+    }
+
+    #[test]
+    fn export_writes_the_tree_the_views_show_and_waits_for_a_filter_being_worked_out() {
+        let mut n = next();
+        assert!(matches!(n.export_scope(), Ok(None)), "nothing with no scan on screen");
+        let whole = Arc::new(tree_of(&[("a.mp4", 0, 10, false), ("b.txt", 0, 20, false)]));
+        n.page.tree = Some(whole.clone());
+        assert!(n.export_scope().unwrap().is_some_and(|t| Arc::ptr_eq(&t, &whole)));
+        // typed in the filter box, not yet applied: refused
+        n.page.filter.field_mut().set_text("*.mp4");
+        assert!(n.export_scope().is_err());
+        n.filtering = Some("*.mp4".into());
+        assert!(n.export_scope().is_err(), "being made");
+        n.filtering = None;
+        let filtered = Arc::new(sprawl_core::filter_tree(&whole, "*.mp4"));
+        n.page.filtered = Some(("*.mp4".into(), filtered.clone()));
+        let scope = n.export_scope().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&scope, &filtered), "the filter's view, as the WinUI front end exports its shown tree");
+        assert_eq!(scope.nodes[ROOT].size, 10);
     }
 }
