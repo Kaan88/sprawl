@@ -396,6 +396,9 @@ pub struct AdvisorPage {
     pub demo_run: Option<RunView>,
     /// The tab the window is asked to open (Application caches opens Cleaners).
     want_tab: Option<usize>,
+    /// A report arrived under a Cleaners run or its result: its ticks are set once that is gone
+    /// (the result's held privacy ticks are the Cleaners read's, for Check again).
+    ticks_owed: bool,
     /// The window's question (title, text, button): true when the button was pressed. A dialog
     /// in the app ([`ask_dialog`]), the test's answer in a test.
     pub question: fn(&str, &str, &str) -> bool,
@@ -462,6 +465,7 @@ impl AdvisorPage {
             close_after: false,
             demo_run: None,
             want_tab: None,
+            ticks_owed: false,
             question: ask_dialog,
             uncompress: None,
         }
@@ -646,26 +650,52 @@ impl AdvisorPage {
             if cl.memory.check_finished(rules_gen) && !world.read_only() {
                 cl.save_memory_now();
             }
-            if let (Some(tree), Some(r), Some(began)) = (self.analysed.as_ref(), self.report.as_ref(), self.began) {
-                let act = Active { tree, report: r, began, privacy_on: false, bin_on: cl.recycle_on };
-                clean_flow::sync(&mut cl.cleanup, Some(&act));
-                // ticks for a new report: the user's own that still apply, else none (Sprawl never
-                // ticks a delete by itself)
-                if cl.cleanup.ticked_for() != Some(r.tree) {
-                    if !cl.cleanup.auto() && cl.cleanup.ticked_for().is_some() {
-                        let kept = still_tickable(&r.findings, &r.counted, cl.cleanup.ticked());
-                        cl.cleanup.keep_ticks(kept, r.tree);
-                    } else {
-                        cl.cleanup.no_ticks(r.tree);
-                    }
-                }
-                if !self.picture {
-                    clean_flow::measure_report(&mut cl.cleanup, &act, &cl.memory);
-                }
-            }
+        }
+        if self.report.is_some() {
+            self.ticks_owed = true;
+            self.bind_report_ticks();
         }
         self.touch();
         true
+    }
+
+    /// A Cleaners run or its result is on show: the ticks are the Cleaners read's (its privacy
+    /// parts held back stay ticked for Check again), so the Advisor's report doesn't bind them.
+    fn cleaners_run(cl: &CleanersPage) -> bool {
+        cl.flow.origin == Some(Origin::Cleaners) && (cl.cleanup.running().is_some() || cl.cleanup.done().is_some())
+    }
+
+    /// The report's ticks, once it is taken in and no Cleaners run or result is on show
+    /// (1.0.16's `cleanup_defaults`): the ticks bound to it, the user's own that still apply
+    /// kept (else none: Sprawl never ticks a delete by itself), the "up to" items counted.
+    fn bind_report_ticks(&mut self) {
+        if !self.ticks_owed {
+            return;
+        }
+        let cl = self.cl.clone();
+        let mut cl = cl.borrow_mut();
+        let cl = &mut *cl;
+        if Self::cleaners_run(cl) {
+            return;
+        }
+        self.ticks_owed = false;
+        // the report as it was made: of the scan it read (1.0.16 binds it as it arrives)
+        let (Some(tree), Some(r), Some(began)) = (self.analysed.as_ref(), self.report.as_ref(), self.began) else { return };
+        let act = Active { tree, report: r, began, privacy_on: false, bin_on: cl.recycle_on };
+        clean_flow::sync(&mut cl.cleanup, Some(&act));
+        // ticks for a new report: the user's own that still apply, else none (Sprawl never
+        // ticks a delete by itself)
+        if cl.cleanup.ticked_for() != Some(r.tree) {
+            if !cl.cleanup.auto() && cl.cleanup.ticked_for().is_some() {
+                let kept = still_tickable(&r.findings, &r.counted, cl.cleanup.ticked());
+                cl.cleanup.keep_ticks(kept, r.tree);
+            } else {
+                cl.cleanup.no_ticks(r.tree);
+            }
+        }
+        if !self.picture {
+            clean_flow::measure_report(&mut cl.cleanup, &act, &cl.memory);
+        }
     }
 
     /// The report is being made.
@@ -1840,10 +1870,12 @@ impl Body for AdvisorPage {
         // the ticks bound to the report on show (1.0.16's `render_advisor` does it each time),
         // but not under a Cleaners run or its result: its ticks (the privacy parts held back,
         // for Check again) are the Cleaners read's
+        // a report that arrived under such a run has its ticks set now that it is gone
+        self.bind_report_ticks();
         {
             let cl = self.cl.clone();
             let mut cl = cl.borrow_mut();
-            let cleaners_run = cl.flow.origin == Some(Origin::Cleaners) && (cl.cleanup.running().is_some() || cl.cleanup.done().is_some());
+            let cleaners_run = Self::cleaners_run(&cl);
             if let Some(a) = self.active_with(cl.recycle_on).filter(|_| !cleaners_run) {
                 clean_flow::sync(&mut cl.cleanup, Some(&a));
             }

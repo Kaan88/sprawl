@@ -1013,6 +1013,43 @@ fn a_cleaners_result_keeps_its_held_privacy_ticks_while_the_advisor_paints() {
     assert_eq!(pg.take_tab(), Some(crate::page::CLEANERS_TAB));
 }
 
+#[test]
+fn an_advisor_report_that_arrives_under_a_cleaners_result_keeps_its_held_privacy_ticks() {
+    let mut pg = page(vec![cache()]);
+    let pf = crate::clean_flow::tests::privacy_finding();
+    {
+        // the Cleaners read: a privacy part ticked, its run ended with it held (its browser open)
+        let mut cl = pg.cl.borrow_mut();
+        let cl = &mut *cl;
+        cl.privacy_on = true;
+        cl.own = Some(crate::cleaners_page::tests::own_with(tree(), report(vec![], vec![pf.clone()])));
+        let o = cl.own.as_ref().unwrap();
+        let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: true, bin_on: true };
+        clean_flow::sync(&mut cl.cleanup, Some(&a));
+        cl.cleanup.toggle_privacy(key(&pf.path));
+        cl.cleanup.set_done(Some(sprawl_shell::cleanup_logic::Done { privacy_open: vec!["Chrome".into()], ..Default::default() }));
+        cl.flow.origin = Some(clean_flow::Origin::Cleaners);
+    }
+    // the Advisor's own report is made again meanwhile (a recheck after the clean-up) and lands
+    let rules = pg.cl.borrow().memory.rules_gen;
+    arrives(&mut pg, (None, Some(report(vec![cache(), green("new")], vec![])), rules, Provider::Off));
+    assert!(pg.poll_analysis());
+    assert!(!pg.cl.borrow().cleanup.privacy_ticked().is_empty(), "the held part stays ticked");
+    // Check again still finds it: the Cleaners tab's review of it opens again
+    pg.act(&Hit::Flow(FlowHit::PrivacyAgain));
+    assert!(pg.cl.borrow().sheet_open());
+    assert_eq!(pg.take_tab(), Some(crate::page::CLEANERS_TAB));
+    // once that run and its result are gone, the report's ticks are set as it would have set them
+    {
+        let mut cl = pg.cl.borrow_mut();
+        cl.cleanup.close_review();
+        cl.cleanup.set_done(None);
+    }
+    painted(&mut pg);
+    assert!(!pg.ticks_owed);
+    assert_eq!(pg.cl.borrow().cleanup.ticked_for(), Some(pg.report.as_ref().unwrap().tree));
+}
+
 /// A file removed when it goes out of scope (also when the test fails).
 struct Gone(PathBuf);
 
