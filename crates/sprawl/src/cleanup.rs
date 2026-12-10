@@ -251,7 +251,7 @@ impl State {
         self.remember_usual(&picked.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>());
         let bin_on = self.recycle_on();
         // the privacy sets after the rest, checked the same way (their own set checks inside)
-        let plan = self.advisor.cleanup.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, bin_on, |f| self.part_gate(f), |f| self.app_open(f));
+        let plan = self.advisor.cleanup.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, &self.advisor.cleanup.selection(bin_on), |f| self.part_gate(f), |f| self.app_open(f));
         if plan.items().is_empty() {
             if held.is_empty() {
                 self.adv_say("Nothing was cleaned: the items no longer pass the safety checks. Scan again.");
@@ -786,6 +786,8 @@ impl State {
             return String::new();
         }
         let spare = self.spare();
+        // each part counted in the reviewed selection, as the run will judge it
+        let sel = self.advisor.cleanup.selection(self.recycle_on());
         let mut x = format!(r##"<Border Padding="10,8" CornerRadius="{{$rc6}}" Background="{{$surface1}}" BorderBrush="{{$warnline}}" BorderThickness="1"><StackPanel Spacing="6"><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/>"##, ui::esc(PV_REVIEW_HEAD));
         if privacy.iter().any(|f| f.registry()) {
             x += &format!(r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/>"##, ui::esc(PV_REG_REVIEW));
@@ -800,7 +802,7 @@ impl State {
                 Source::Rule(id) => sprawl_advisor::regclean::part(id),
                 _ => None,
             };
-            let preview = clean::action(f).and_then(|(a, _)| clean::preview(&f.path, &a, &spare, 0));
+            let preview = sel.job(f).and_then(|j| j.preview(&spare, 0)).map(|(p, _)| p);
             let files: Vec<String> = preview.as_ref().map(|p| p.biggest.iter().map(|(p, b)| format!("{} ({})", p.display(), self.size(*b))).collect()).unwrap_or_default();
             let rows = preview.as_ref().map_or(0, |p| p.rows);
             let n = reg.map_or(0, |p| self.registry_values(p.id));

@@ -1061,12 +1061,11 @@ impl State {
             .findings
             .iter()
             .filter(|&&i| r.counted[i])
-            .map(|&i| match self.advisor.cleanup.counted(&r.findings[i], self.recycle_on()) {
-                Some(m) => m,
-                None => {
-                    all &= !r.findings[i].estimate();
-                    r.findings[i].bytes
-                }
+            .map(|&i| {
+                // the one figure every display shows ([`State::review_size`])
+                let (b, up_to) = self.review_size(&r.findings[i]);
+                all &= !up_to;
+                b
             })
             .sum();
         (bytes, all)
@@ -1074,7 +1073,7 @@ impl State {
 
     /// The findings of the parts the AI may suggest whose size is only an estimate: counted
     /// before a question goes, so the AI gets what a clean-up would really free.
-    fn uncounted_for_ai(&self, r: &Report, plan: &sprawl_shell::cleanup_logic::CountPlan) -> Vec<(String, sprawl_shell::cleanup_logic::CountJob)> {
+    fn uncounted_for_ai(&self, r: &Report, plan: &sprawl_shell::cleanup_logic::Selection) -> Vec<(String, sprawl_shell::cleanup_logic::CountJob)> {
         self.cleaner_layout(r)
             .iter()
             .flat_map(|c| c.parts.iter())
@@ -1093,7 +1092,7 @@ impl State {
         }
         let Some(r) = self.advice() else { return false };
         // counted in the plan the ticks make, and where each would go, as the review counts
-        let plan = self.advisor.cleanup.count_plan(self.recycle_on());
+        let plan = self.advisor.cleanup.selection(self.recycle_on());
         let work = self.uncounted_for_ai(r, &plan);
         if work.is_empty() {
             return false;
@@ -1651,10 +1650,15 @@ impl State {
                     ui::esc(&format!("{} {} would go, {}", crate::format::thousands(files), if files == 1 { "file" } else { "files" }, self.size(bytes)))
                 );
                 x += r##"<TextBlock Text="Counted now by the clean-up's own tests: what is protected, kept by you, or new since the read stays. Nothing was deleted." FontSize="{$fs12}" Foreground="{$text2}" TextWrapping="Wrap"/>"##;
-                let mut now: Vec<String> = self.ticked_findings().into_iter().map(|(_, f)| key(&f.path)).collect();
+                let ticked = self.ticked_findings();
+                let mut now: Vec<String> = ticked.iter().map(|(_, f)| key(&f.path)).collect();
                 now.sort();
-                if now != *keys {
-                    x += r##"<TextBlock Text="The ticks changed since: preview again for these numbers." FontSize="{$fs12}" Foreground="{$warn}" TextWrapping="Wrap"/>"##;
+                // counted in another selection than the one now (the ticks, a setting, the
+                // Recycle Bin setting, a new report): these numbers aren't what a run frees now
+                let sel = self.advisor.cleanup.selection(self.recycle_on());
+                let stale = items.iter().any(|it| it.counted.as_ref().is_some_and(|c| !ticked.iter().any(|(_, f)| key(&f.path) == it.key && c.is_of(&sel, f))));
+                if now != *keys || stale {
+                    x += r##"<TextBlock Text="The ticks or a setting changed since: preview again for these numbers." FontSize="{$fs12}" Foreground="{$warn}" TextWrapping="Wrap"/>"##;
                 }
                 for it in items {
                     let what = match &it.got {
@@ -1692,7 +1696,7 @@ impl State {
             return;
         }
         // counted in the plan the ticks make, each where the run sends it, as the run counts
-        let plan = self.advisor.cleanup.count_plan(self.recycle_on());
+        let plan = self.advisor.cleanup.selection(self.recycle_on());
         let spare = self.spare();
         let work: Vec<(String, String, Option<sprawl_shell::cleanup_logic::CountJob>)> = picked.into_iter().map(|(_, f)| (f.title.clone(), key(&f.path), plan.job(&f))).collect();
         let (tx, rx) = std::sync::mpsc::channel();
