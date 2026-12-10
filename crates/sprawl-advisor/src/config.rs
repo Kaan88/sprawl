@@ -549,15 +549,18 @@ pub fn key_saved(p: Provider, base_url: &str) -> bool {
 }
 
 /// [`key_saved`] over a reader of the Credential Manager's entries by name: given no way to
-/// write, it cannot.
+/// write, it cannot. A provider that uses no key reads nothing at all.
 fn key_saved_in(p: Provider, base_url: &str, read: impl Fn(&str) -> Option<String>) -> bool {
+    if !p.needs_key() {
+        return false;
+    }
     // `has_key`: the key under the app's name, else (when there is none) under its old name
     let single = match read(p.credential()) {
         Some(k) => !k.is_empty(),
         None => read(p.old_credential()).is_some_and(|k| !k.is_empty()),
     };
     if p != Provider::OpenAi {
-        return p.needs_key() && single;
+        return single;
     }
     // `saved_key_for`: the server's own key, or the single key when it was not saved for
     // another server (`key_elsewhere`)
@@ -719,8 +722,11 @@ mod tests {
         let old = store(&[("DiskTree/anthropic", "sk")]);
         assert!(check(&old, Provider::Anthropic, ""));
         assert!(old.contains_key("DiskTree/anthropic") && !old.contains_key("Sprawl/anthropic"));
-        // a provider with no key never has one
+        // a provider with no key never has one, and no entry is read for it
         assert!(!check(&store(&[("Sprawl/openai-compatible", "sk")]), Provider::ClaudeCode, ""));
+        for p in Provider::ALL.into_iter().filter(|p| !p.needs_key()) {
+            assert!(!key_saved_in(p, "", |name| panic!("{p:?} read {name}")), "{p:?}");
+        }
         // OpenAI-compatible: the server's own key
         let own = store(&[("Sprawl/openai-compatible@api.example.com", "sk")]);
         assert!(check(&own, Provider::OpenAi, "https://api.example.com/v1"));
