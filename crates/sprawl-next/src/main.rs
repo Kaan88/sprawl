@@ -164,8 +164,8 @@ pub(crate) enum Msg {
     /// A folder (or a CSV file) was picked in Windows' dialog opened for scan request `ask`
     /// ([`Next::ask_scan`]); None when it was cancelled.
     Picked(u64, Option<Source>),
-    /// A line for the footer from a worker (a CSV export's result).
-    Said(String),
+    /// A worker's status line or refusal (such as a CSV export's result).
+    Said(Result<String, String>),
     /// The free space of the volume `subject` is on, read on a worker for the header's request
     /// number `asked`: (total, free) bytes.
     Space(PathBuf, u64, Option<(u64, u64)>),
@@ -680,7 +680,7 @@ impl Next {
         self.writer.get_or_insert_with(|| {
             SettingsWriter::spawn(save_settings_file, move |why| {
                 if let Some(proxy) = &proxy {
-                    proxy.send(Msg::Said(why));
+                    proxy.send(Msg::Said(Err(why)));
                 }
             })
         })
@@ -816,6 +816,16 @@ impl Next {
     /// came since it was asked.
     fn scan_answer(&self, ask: u64) -> bool {
         ask == self.scan_ask
+    }
+
+    fn scan_here_answer(&mut self, ask: u64, folder: Option<PathBuf>) -> Option<PathBuf> {
+        if !self.scan_answer(ask) {
+            return None;
+        }
+        if folder.is_none() {
+            self.refuse("That folder is gone.");
+        }
+        folder
     }
 
     /// File > Stop Scan, Esc, and Stop: the scan reading is told to stop, and a scan asked for
@@ -1105,7 +1115,9 @@ impl Next {
                             if let Some(proxy) = self.proxy.clone() {
                                 self.export = Some(std::thread::spawn(move || {
                                     let (path, res) = export_new(&user_dir("Documents"), &stamp(), &tree);
-                                    proxy.send(Msg::Said(commands_logic::save_result(&path, res)));
+                                    let failed = res.is_err();
+                                    let line = commands_logic::save_result(&path, res);
+                                    proxy.send(Msg::Said(if failed { Err(line) } else { Ok(line) }));
                                 }));
                             }
                         }
@@ -1585,6 +1597,13 @@ impl Next {
         }
     }
 
+    fn worker_note(&mut self, note: Result<String, String>) {
+        match note {
+            Ok(text) => self.page.said = Some(text),
+            Err(reason) => self.refuse(reason),
+        }
+    }
+
     fn refuse(&mut self, reason: impl Into<String>) {
         let reason = reason.into();
         if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()) {
@@ -1711,7 +1730,13 @@ impl Next {
         true
     }
 
-    fn place_event(&mut self, event: &Event, now: Instant) -> Option<Instant> {
+    fn register_body_timer(&mut self, register: impl FnOnce(&str, Instant)) {
+        if let Some((name, at)) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()).and_then(|body| body.redraw_timer()) {
+            register(name, at);
+        }
+    }
+
+    fn place_event(&mut self, event: &Event, now: Instant, register: impl FnOnce(&str, Instant)) -> bool {
         match event {
             Event::Resize { .. } => {
                 if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()) {
@@ -1719,9 +1744,10 @@ impl Next {
                 }
             }
             Event::Moved { .. } => {}
-            _ => return None,
+            _ => return false,
         }
-        Some(self.place.changed(now))
+        register("place", self.place.changed(now));
+        true
     }
 
     /// Gives the shown tab's built body an event; true when it took it.
@@ -1810,12 +1836,12 @@ impl Next {
 }
 
 /// Opens `path` with Explorer; what the footer says about it.
-fn open_path(path: &Path) -> String {
+fn open_path(path: &Path) -> Result<String, String> {
     let Ok(m) = std::fs::metadata(path) else {
-        return format!("{} isn't there any more. Scan again to update the results.", path.display());
+        return Err(format!("{} isn't there any more. Scan again to update the results.", path.display()));
     };
     let _ = std::process::Command::new(explorer()).arg(path).spawn();
-    format!("{} {}", if m.is_dir() { "Opened" } else { "Opening" }, path.display())
+    Ok(format!("{} {}", if m.is_dir() { "Opened" } else { "Opening" }, path.display()))
 }
 
 /// The folder "Scan here" reads for the row at `p`: the row itself when it is a folder, else its
@@ -1931,11 +1957,8 @@ impl App for Next {
             return;
         }
         // the window's place is saved once it has been still for a moment
-        if let Some(at) = self.place_event(&event, cx.now()) {
-            cx.timer_at("place", at);
-            if matches!(event, Event::Moved { .. }) {
-                return;
-            }
+        if self.place_event(&event, cx.now(), |name, at| cx.timer_at(name, at)) && matches!(event, Event::Moved { .. }) {
+            return;
         }
         // the Settings page, when open, has every event but the title row's
         if self.settings_event(cx, &event) {
@@ -2257,18 +2280,18 @@ impl App for Next {
             Msg::Filtered(pattern, base, tree) => self.filtered(pattern, base, tree),
             Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
             Msg::Picked(..) => return,
-            Msg::Said(text) => self.page.said = Some(text),
+            Msg::Said(text) => self.worker_note(text),
             Msg::Space(subject, asked, space) => {
                 if !self.page.header.set_space(&subject, asked, space) {
                     return;
                 }
             }
-            Msg::ScanHere(ask, _) if !self.scan_answer(ask) => return,
-            Msg::ScanHere(_, Some(folder)) => {
-                self.show_tab(cx, 0);
-                self.start_scan(cx, Source::Folder(folder));
+            Msg::ScanHere(ask, folder) => {
+                if let Some(folder) = self.scan_here_answer(ask, folder) {
+                    self.show_tab(cx, 0);
+                    self.start_scan(cx, Source::Folder(folder));
+                }
             }
-            Msg::ScanHere(_, None) => self.page.said = Some("That folder is gone.".into()),
             Msg::Prepared => {}
         }
         cx.request_redraw_all();
@@ -2373,9 +2396,7 @@ impl App for Next {
         if let Some(r) = body_box.filter(|_| active) {
             cx.animating(r);
         }
-        if let Some((name, at)) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()).and_then(|body| body.redraw_timer()) {
-            cx.timer_at(name, at);
-        }
+        self.register_body_timer(|name, at| cx.timer_at(name, at));
         if self.page.header.job.is_some() && self.page.show_header {
             // the bar runs and the count of items read goes up while a scan reads
             cx.animating(header::cards(l.cards).select);
@@ -3337,7 +3358,7 @@ mod tests {
         assert_eq!(folder_to_scan(keep.clone()), Some(keep.clone()));
         assert_eq!(folder_to_scan(keep.join("keep.bin")), Some(keep.clone()));
         assert_eq!(folder_to_scan(dir.path().join("gone").join("x.bin")), None);
-        assert!(open_path(&dir.path().join("gone")).contains("isn't there any more"));
+        assert!(open_path(&dir.path().join("gone")).unwrap_err().contains("isn't there any more"));
     }
 
     /// The window over a folder of three files, read as a place for Search, and the results of
@@ -3741,11 +3762,15 @@ mod tests {
     fn the_host_dispatches_the_idle_cleaners_refresh_timer() {
         let now = Instant::now();
         let (pg, ran) = cleaners_page::tests::process_timer_page(now);
-        let (timer, deadline) = tabs::Body::redraw_timer(&pg).unwrap();
         let mut n = next();
         n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
         n.page.tab = page::CLEANERS_TAB;
-        assert!(n.dispatch_body_timer(timer, deadline, |_| panic!("process timer took the native field route")));
+        let mut registered = None;
+        n.register_body_timer(|name, at| registered = Some((name.to_owned(), at)));
+        let (timer, deadline) = registered.expect("the host registered the Cleaners timer");
+        assert_eq!(timer, "cleaners-processes");
+        assert!(deadline > now);
+        assert!(n.dispatch_body_timer(&timer, deadline, |_| panic!("process timer took the native field route")));
         ran.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
@@ -3775,7 +3800,11 @@ mod tests {
             let geometry = cleaners_page::tests::draw_for(&mut pg.borrow_mut(), WINDOW.w, WINDOW.h);
             let tick = geometry.hits.iter().find(|(_, h)| *h == Hit::AppTick("app.chrome".into())).unwrap().0;
             if resize {
-                assert!(n.place_event(&Event::Resize { w: 900.0, h: 560.0 }, now).is_some());
+                let mut registered = None;
+                assert!(n.place_event(&Event::Resize { w: 900.0, h: 560.0 }, now, |name, at| registered = Some((name.to_owned(), at))));
+                let (name, at) = registered.expect("resize registered the window-place timer");
+                assert_eq!(name, "place");
+                assert!(at > now);
             } else {
                 n.show_tab_at(now, page::TREE_TAB);
                 n.show_tab_at(now, page::CLEANERS_TAB);
@@ -3786,6 +3815,36 @@ mod tests {
             pg.handle(&Event::Release { x, y, button: Button::Left });
             assert!(pg.ticked_keys().is_empty(), "stale tick, resize={resize}");
         }
+    }
+
+    #[test]
+    fn delayed_worker_errors_take_the_cleaners_warning_slot() {
+        let dir = two_folders();
+        let pg = Rc::new(RefCell::new(cleaners_page::tests::page()));
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(RoutedCleaners(pg.clone()));
+        n.page.tab = page::CLEANERS_TAB;
+        pg.borrow_mut().act(&cleaners_page::Hit::Why("An older Cleaners note.".into()));
+        let gone = open_path(&dir.path().join("gone")).unwrap_err();
+        n.worker_note(Err(gone.clone()));
+        assert!(pg.borrow().bar_pieces().first().is_some_and(|p| p.keep && p.text == gone));
+        n.worker_note(Err("Couldn't save the settings: denied".into()));
+        assert!(pg.borrow().bar_pieces().first().is_some_and(|p| p.keep && p.text == "Couldn't save the settings: denied"));
+    }
+
+    #[test]
+    fn a_delayed_scan_here_refusal_replaces_the_older_cleaners_note() {
+        let pg = Rc::new(RefCell::new(cleaners_page::tests::page()));
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(RoutedCleaners(pg.clone()));
+        n.page.tab = page::CLEANERS_TAB;
+        let stale = n.ask_scan();
+        let current = n.ask_scan();
+        pg.borrow_mut().act(&cleaners_page::Hit::Why("An older Cleaners note.".into()));
+        assert!(n.scan_here_answer(stale, None).is_none());
+        assert!(pg.borrow().bar_pieces().iter().any(|p| p.text == "An older Cleaners note."));
+        assert!(n.scan_here_answer(current, None).is_none());
+        assert!(pg.borrow().bar_pieces().first().is_some_and(|p| p.keep && p.text == "That folder is gone."));
     }
 
     #[test]
