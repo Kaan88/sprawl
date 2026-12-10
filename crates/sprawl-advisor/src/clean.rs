@@ -1304,11 +1304,15 @@ pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_b
     // what the run refuses before it opens the item counts nothing, checked first as the run
     // checks it ([`tree`]): a whole drive, a folder above that is a link, a reparse point,
     // cloud or offline, or leads elsewhere, an odd name, a kept path. Only then is the item
-    // opened: one that can't be is unknown.
+    // opened: one that can't be is unknown. The folders above stay held, as the run holds
+    // them, until Preview is done: none can be renamed or swapped meanwhile.
     let Some(parent) = path.parent() else { return Some(out) };
-    if sprawl_core::local::directory(parent).is_err() || odd_name(path) || spare.keeps(path) {
+    let Ok(_parent) = sprawl_core::local::directory(parent) else { return Some(out) };
+    if odd_name(path) || spare.keeps(path) {
         return Some(out);
     }
+    #[cfg(test)]
+    BEFORE_OPEN.with(|h| if let Some(f) = h.borrow_mut().as_mut() { f(path) });
     let (h, top) = win::open_attrs(path).ok()?;
     // ...and once it is open, a path that no longer leads where it says
     let refused = !win::final_path(&h).is_some_and(|real| same_path(&real, path));
@@ -2537,6 +2541,9 @@ thread_local! {
     /// Run by [`tree`] on this thread with each folder below the root just after it is listed:
     /// a test changes the folder there, as another program could.
     static AFTER_LIST: std::cell::RefCell<Option<FolderHook>> = const { std::cell::RefCell::new(None) };
+    /// Run by [`preview_to`] on this thread with the item just before it opens it, the folders
+    /// above already checked: a test changes them there, as another program could.
+    static BEFORE_OPEN: std::cell::RefCell<Option<FolderHook>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -7156,6 +7163,35 @@ pub(crate) mod tests {
         assert!(seen.is_empty(), "nothing was read: {seen:?}");
         assert_eq!(s, Surprises { all_new: Some(Vec::new()), ..Default::default() });
         win::set_placeholder_mode(before);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 4 #6: Preview holds the folders above the item while it opens it,
+    /// as the run holds them: the folder it is in can't be renamed and swapped for another with
+    /// a different item at the same name in between.
+    #[test]
+    fn preview_holds_the_folders_above_while_it_opens_the_item() {
+        let base = crate::fixtures::dir("sprawl-preview-pin");
+        let held = base.join("held");
+        std::fs::create_dir(&held).unwrap();
+        std::fs::write(held.join("item.bin"), vec![0u8; 5]).unwrap();
+        let swapped: std::rc::Rc<std::cell::RefCell<Option<std::io::Result<()>>>> = Default::default();
+        let (h, moved, got) = (held.clone(), base.join("moved"), swapped.clone());
+        BEFORE_OPEN.with(|b| {
+            *b.borrow_mut() = Some(Box::new(move |_: &Path| {
+                let r = std::fs::rename(&h, &moved);
+                if r.is_ok() {
+                    std::fs::create_dir(&h).unwrap();
+                    std::fs::write(h.join("item.bin"), vec![0u8; 50]).unwrap();
+                }
+                *got.borrow_mut() = Some(r);
+            }))
+        });
+        let p = preview(&held.join("item.bin"), &Action::Remove, &Spare::default(), 0);
+        BEFORE_OPEN.with(|b| *b.borrow_mut() = None);
+        let r = swapped.borrow_mut().take().expect("the hook ran");
+        assert!(r.is_err(), "the folder above was renamed while Preview held it");
+        assert_eq!(p.map(|p| (p.bytes, p.files)), Some((5, 1)), "the item checked is the one counted");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
