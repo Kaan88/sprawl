@@ -191,11 +191,14 @@ pub struct Outcome {
     /// Last reported shrink phase; an in-flight dismount is not safe to retry by path.
     #[doc(hidden)]
     pub shrink_attachment: Option<ShrinkAttachment>,
-    /// Items left because they were created or changed after the scan.
+    /// Items left because they were created or changed after the scan, and items that arrived
+    /// in a folder after it was listed (the folder stays holding them).
     pub kept_new: u64,
-    /// Clear: items left because, checked again as they were met, they were newer than the age
-    /// limit ([`new_by_cut`]): made after it, or, but for a folder, written or changed after it.
-    /// What Clear's first pick by age leaves among the folder's own items isn't counted.
+    /// Clear: items left because they were newer than the age limit. Each of the folder's own
+    /// items that its first pick by age ([`age`]) leaves counts once, whatever is in it; below
+    /// them, each item that, checked again as it was met, was new by the limit
+    /// ([`new_by_cut`]): made after it, or, but for a folder, written or changed after it. What
+    /// the first pick leaves because it couldn't be read, or for an odd name, is a problem.
     pub kept_recent: u64,
     /// Items new or changed since the scan that went anyway ([`Spare::take_new`]); a new
     /// folder counts once, with all inside it.
@@ -1109,17 +1112,23 @@ fn quoted_paths(command: &str) -> Vec<PathBuf> {
     out
 }
 
-/// What [`run`] would free on `path` now, by the same tests and without deleting anything: the
-/// files a pattern names, or the children a keep-days clear would take. Links are not followed
-/// and count nothing; never-list names, kept paths and anything new since the scan count
-/// nothing either. For Remove and a plain Clear the scan's size is the answer (None).
+/// [`would_free_to`] for a delete for good.
 pub fn would_free(path: &Path, action: &Action, spare: &Spare) -> Option<u64> {
+    would_free_to(path, action, spare, false)
+}
+
+/// What [`run`] would free on `path` now, by the same tests and without deleting anything: the
+/// files a pattern names, or the children a keep-days clear would take, counted as the run
+/// counts them where they go (`to_bin`: the Recycle Bin; see [`Preview::bytes`]). Links are not
+/// followed; never-list names, kept paths and anything new since the scan count nothing. For
+/// Remove and a plain Clear the scan's size is the answer (None).
+pub fn would_free_to(path: &Path, action: &Action, spare: &Spare, to_bin: bool) -> Option<u64> {
     match action {
         Action::Clear { days } if *days > 0 => {}
         Action::Match { .. } => {}
         _ => return None,
     }
-    preview(path, action, spare, 0).map(|p| p.bytes)
+    preview_to(path, action, spare, 0, to_bin).map(|p| p.bytes)
 }
 
 /// What a clean-up of `path` would remove now, by the run's own tests, without removing
@@ -1127,15 +1136,32 @@ pub fn would_free(path: &Path, action: &Action, spare: &Spare) -> Option<u64> {
 /// (the tool decides) or when `path` can't be read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Preview {
+    /// What the run would credit, as its [`Outcome`] does: deleted for good, the bytes freed
+    /// ([`Outcome::freed`]: a link frees nothing, nor a file with a name left elsewhere); to the
+    /// Recycle Bin, the bytes sent there ([`Outcome::recycled`]).
     pub bytes: u64,
+    /// The files that would go: deleted for good, a file link among them ([`Outcome::files`]);
+    /// to the Recycle Bin, where a link stays, [`Outcome::recycled_files`].
     pub files: u64,
-    /// (file, bytes), the biggest first.
+    /// Their lengths, every name counted: more than `bytes` where a file keeps its data under
+    /// another name, or a privacy part's database is edited and not removed (`bytes` 0).
+    pub logical: u64,
+    /// (file, its length), the biggest first.
     pub biggest: Vec<(PathBuf, u64)>,
     /// Rows a privacy part would take out of its database now (0 for every other action).
     pub rows: u64,
 }
 
+/// [`preview_to`] for a delete for good.
 pub fn preview(path: &Path, action: &Action, spare: &Spare, keep: usize) -> Option<Preview> {
+    preview_to(path, action, spare, keep, false)
+}
+
+/// [`Preview`] of `action` on `path`, sent to the Recycle Bin when `to_bin`, else deleted for
+/// good. Each file is counted by the walker's own accounting ([`file_goes`]), and a file with
+/// several names is credited, as the walker credits it, once its last name here goes (the
+/// walker reads the count of names again as it opens each).
+pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_bin: bool) -> Option<Preview> {
     // a privacy part's set: every file listed (there are a few), whatever `keep` says
     if let Action::Set { part, files } = action {
         let (Some(p), Some(places)) = (crate::privacy::part(part), crate::privacy::Places::current()) else { return Some(Preview::default()) };
@@ -1170,32 +1196,53 @@ pub fn preview(path: &Path, action: &Action, spare: &Spare, keep: usize) -> Opti
     let mut out = Preview::default();
     // the biggest so far, smallest on top
     let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, PathBuf)>> = std::collections::BinaryHeap::new();
-    let mut take = |k: PathBuf, len: u64, out: &mut Preview| {
-        out.bytes += len;
+    // a file with several names, deleted for good: how many of them were met so far
+    let mut names_met: std::collections::HashMap<(u64, u64), u32> = std::collections::HashMap::new();
+    let mut take = |k: PathBuf, m: &win::Info, out: &mut Preview| {
+        // what stays by its kind where it goes (a link, to the bin) isn't counted
+        let Ok(mut bytes) = file_goes(m, to_bin) else { return };
+        let link = m.attrs & REPARSE != 0 && m.tag & NAME_SURROGATE != 0;
+        if !to_bin && !link && m.links > 1 && m.id_exact {
+            if let Some(v) = m.volume {
+                let met = names_met.entry((v, m.id)).or_insert(0);
+                *met += 1;
+                // its last name: the walker opens it with one name left, and frees its data
+                if *met == m.links {
+                    bytes = m.size;
+                }
+            }
+        }
+        out.bytes += bytes;
+        out.logical += m.size;
         out.files += 1;
         if keep > 0 {
-            heap.push(std::cmp::Reverse((len, k)));
+            heap.push(std::cmp::Reverse((m.size, k)));
             if heap.len() > keep {
                 heap.pop();
             }
         }
     };
     let (_, top) = win::open_attrs(path).ok()?;
-    if top.attrs & REPARSE != 0 || odd_name(path) || never().path_hit(path).is_some() || spare.keeps(path) || new(path, &top) {
+    if odd_name(path) || never().path_hit(path).is_some() || spare.keeps(path) || new(path, &top) {
         return Some(out);
     }
-    if top.attrs & DIRECTORY == 0 {
-        // a file: only Remove takes it
-        if matches!(action, Action::Remove) {
-            take(path.to_path_buf(), top.size, &mut out);
+    let plain_dir = |i: &win::Info| i.attrs & DIRECTORY != 0 && i.attrs & REPARSE == 0;
+    if !plain_dir(&top) {
+        // a file or a link: only Remove takes it (a folder link counts nothing)
+        if matches!(action, Action::Remove) && top.attrs & DIRECTORY == 0 {
+            take(path.to_path_buf(), &top, &mut out);
         }
         drop(take);
         out.biggest = heap.into_sorted_vec().into_iter().map(|std::cmp::Reverse((b, p))| (p, b)).collect();
         return Some(out);
     }
+    // a cloud or offline folder is left, unlisted, as the run leaves it
+    if top.attrs & crate::dupes::NOT_LOCAL != 0 {
+        return Some(out);
+    }
     let mut stack: Vec<PathBuf> = list(path).ok()?.0;
     if let Some(cut) = cut {
-        stack.retain(|k| !is_new(k, cut));
+        stack.retain(|k| age(k, cut) == Age::Old);
     }
     while let Some(k) = stack.pop() {
         let name = k.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1203,13 +1250,15 @@ pub fn preview(path: &Path, action: &Action, spare: &Spare, keep: usize) -> Opti
             continue;
         }
         let Ok((_, m)) = win::open_attrs(&k) else { continue };
-        if m.attrs & REPARSE != 0 || new(&k, &m) || cut_ft.is_some_and(|cut| new_by_cut(&m, cut, &ctx)) {
+        if new(&k, &m) || cut_ft.is_some_and(|cut| new_by_cut(&m, cut, &ctx)) {
             continue;
         }
-        if m.attrs & DIRECTORY != 0 {
-            stack.extend(list(&k).map(|l| l.0).unwrap_or_default());
-        } else if pattern.is_none_or(|p| like(&name, p)) {
-            take(k, m.size, &mut out);
+        if plain_dir(&m) {
+            if m.attrs & crate::dupes::NOT_LOCAL == 0 {
+                stack.extend(list(&k).map(|l| l.0).unwrap_or_default());
+            }
+        } else if m.attrs & DIRECTORY == 0 && pattern.is_none_or(|p| like(&name, p)) {
+            take(k, &m, &mut out);
         }
     }
     drop(take);
@@ -1282,7 +1331,8 @@ pub(crate) fn set_preview(part: &crate::privacy::PrivacyPart, files: &[PathBuf],
         all.push((m.clone(), md.len()));
     }
     all.sort_by(|a, b| b.1.cmp(&a.1));
-    Preview { bytes: all.iter().map(|x| x.1).sum(), files: all.len() as u64, biggest: all, rows: 0 }
+    let bytes = all.iter().map(|x| x.1).sum();
+    Preview { bytes, files: all.len() as u64, logical: bytes, biggest: all, rows: 0 }
 }
 
 /// What an edit of `part`'s one database would take out now, by the run's own tests other than
@@ -1305,7 +1355,7 @@ pub(crate) fn edit_preview(part: &crate::privacy::PrivacyPart, file: &Path, spar
     if rows == 0 {
         return Preview::default();
     }
-    Preview { bytes: 0, files: 1, biggest: vec![(file.to_path_buf(), md.len())], rows }
+    Preview { bytes: 0, files: 1, logical: md.len(), biggest: vec![(file.to_path_buf(), md.len())], rows }
 }
 
 /// A folder between this account's AppData and `p` is a junction or link (or `p` isn't below
@@ -1539,6 +1589,38 @@ struct Frame {
     /// The folder is, or is inside, one taken as new (or not the one scanned): what is in it
     /// isn't counted again.
     in_new: bool,
+    /// For a folder to delete whose listing was read whole: the names it gave, each with the
+    /// id of the item the walk opened there ([`arrived`]).
+    listed: Option<Listed>,
+}
+
+/// A folder's listing: its names, lowercased, each with the id of the item opened there (None
+/// until it is, or when it never was).
+type Listed = std::collections::HashMap<String, Option<u64>>;
+
+/// The listing `kids` of a folder to delete (`remove`) when it was read whole (`whole`).
+fn listed(kids: &[PathBuf], remove: bool, whole: bool) -> Option<Listed> {
+    (remove && whole).then(|| kids.iter().map(|k| (name_key(k), None)).collect())
+}
+
+fn name_key(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// How many items are in folder `p` now that its listing (`listed`) didn't hold: made, moved
+/// in, or put at the name of an item the walk took (another id), after the folder was listed.
+/// The walk never met them, so nothing else counted them; they are why the folder couldn't be
+/// deleted (145). What the listing held and the walk left is counted where it was left; an item
+/// that can't be opened now (a file still being deleted) isn't counted. 0 without a listing.
+fn arrived(p: &Path, listed: Option<&Listed>) -> u64 {
+    let Some(listed) = listed else { return 0 };
+    let Ok((now, _)) = list(p) else { return 0 };
+    let new = |k: &PathBuf| match listed.get(&name_key(k)) {
+        None => true,
+        Some(Some(id)) => win::open_attrs(k).is_ok_and(|(_, i)| i.id != *id),
+        Some(None) => false,
+    };
+    now.iter().filter(|k| new(k)).count() as u64
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1605,12 +1687,11 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
     };
     if !plain_dir {
         if matches!(action, Action::Remove) {
-            match bin.as_deref_mut() {
-                Some(_) if recycling_refused(&info) => {
-                    o.problem(path, "left alone: a cloud or non-link reparse file cannot be recycled safely");
-                }
-                // a file to the bin; a link can't go there, and is never deleted instead
-                Some(b) if info.attrs & REPARSE == 0 => {
+            match (file_goes(&info, bin.is_some()), bin.as_deref_mut()) {
+                // a link can't go to the bin, and is never deleted instead
+                (Err(why), _) => o.problem(path, why),
+                // a file to the bin
+                (Ok(_), Some(b)) => {
                     ctx.before_ours(parent, parent_now(), ft);
                     if let Err(why) = recycle_one(path, &h, info.size, 1, b, o, progress) {
                         o.problem(path, why);
@@ -1619,8 +1700,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                         ctx.changed_by_us(parent, parent_now());
                     }
                 }
-                Some(_) => o.problem(path, LINK_LEFT),
-                None => {
+                (Ok(_), None) => {
                     ctx.before_ours(parent, parent_now(), ft);
                     if delete_one(path, &h, &info, o, progress) {
                         // a delete is done when its handle closes: only then is the folder's time new
@@ -1661,17 +1741,43 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             }
         }
     }
-    let kids = match list(path) {
-        Ok((k, 0)) => k,
+    let (kids, root_whole) = match list(path) {
+        Ok((k, 0)) => (k, true),
         Ok((k, n)) => {
             o.problem(path, unreadable(n));
-            k
+            (k, false)
         }
         Err(e) => return o.problem(path, e),
     };
-    // Clear leaves what is new; that is decided for the root's own children only
+    // Clear leaves what is new; that is decided for the root's own children only, each one
+    // left counted once, by why it stays
     let kids: Vec<PathBuf> = match cut {
-        Some(cut) => kids.into_iter().filter(|k| !is_new(k, cut)).collect(),
+        Some(cut) => kids
+            .into_iter()
+            .filter(|k| match age(k, cut) {
+                Age::Old => true,
+                Age::Recent => {
+                    o.kept_recent += 1;
+                    false
+                }
+                Age::Odd(p) if p == *k => {
+                    o.problem(k, "skipped, its name ends in a dot or space");
+                    false
+                }
+                Age::Odd(p) => {
+                    o.problem(k, format!("left as it is: {} in it has a name ending in a dot or space", p.display()));
+                    false
+                }
+                Age::Unread(p, why) if p == *k => {
+                    o.problem(k, format!("left as it is: its age couldn't be read ({why})"));
+                    false
+                }
+                Age::Unread(p, why) => {
+                    o.problem(k, format!("left as it is: {} in it couldn't be read to tell its age ({why})", p.display()));
+                    false
+                }
+            })
+            .collect(),
         None => kids,
     };
     #[cfg(test)]
@@ -1688,7 +1794,9 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
     // that must stay is never removed
     let recycling = bin.is_some();
     let now_of = |h: &win::Handle| win::info(h).ok().map(|i| i.newest);
-    let mut stack = vec![Frame { h, path: path.to_path_buf(), kids: kids.into_iter(), remove: matches!(action, Action::Remove) && !recycling, in_new: root_new }];
+    let remove = matches!(action, Action::Remove) && !recycling;
+    let listed_root = listed(&kids, remove, root_whole);
+    let mut stack = vec![Frame { h, path: path.to_path_buf(), kids: kids.into_iter(), remove, in_new: root_new, listed: listed_root }];
     while let Some(top) = stack.last_mut() {
         if stop.load(Ordering::Relaxed) {
             o.stopped = true;
@@ -1702,13 +1810,17 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                     None => ctx.before_ours(parent, parent_now(), ft),
                 }
                 let gone = win::delete(&f.h);
+                // not empty: what the walk left in it is noted already; what arrived after it
+                // was listed is counted now, read while the folder is still held
+                if matches!(&gone, Err(e) if e.raw_os_error() == Some(145)) {
+                    o.kept_new += arrived(&f.path, f.listed.as_ref());
+                }
                 let (fpath, _) = (f.path, drop(f.h));
                 match gone {
                     Ok(()) => match stack.last() {
                         Some(t) => ctx.changed_by_us(&t.path, now_of(&t.h)),
                         None => ctx.changed_by_us(parent, parent_now()),
                     },
-                    // what stayed inside is already noted
                     Err(e) if e.raw_os_error() == Some(145) => {}
                     Err(e) => o.problem(&fpath, e),
                 }
@@ -1735,6 +1847,9 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 continue;
             }
         };
+        if let Some(slot) = top.listed.as_mut().and_then(|l| l.get_mut(&name_key(&k))) {
+            *slot = Some(info.id);
+        }
         // Clear: new by the cut since that was decided, it stays ([`new_by_cut`])
         if cut_ft.is_some_and(|cut| new_by_cut(&info, cut, ctx)) {
             o.kept_recent += 1;
@@ -1793,7 +1908,11 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                     if let Some(ft) = ft {
                         ctx.met(&k, info.newest, ft);
                     }
-                    stack.push(Frame { h, path: k, kids: kids.into_iter(), remove: pattern.is_none() && !recycling, in_new })
+                    let remove = pattern.is_none() && !recycling;
+                    let listed = listed(&kids, remove, unread == 0);
+                    #[cfg(test)]
+                    AFTER_LIST.with(|h| if let Some(f) = h.borrow_mut().as_mut() { f(&k) });
+                    stack.push(Frame { h, path: k, kids: kids.into_iter(), remove, in_new, listed })
                 }
                 Err(e) => o.problem(&k, e),
             }
@@ -1815,23 +1934,20 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             }
         } else if pattern.is_none_or(|p| like(&name, p)) {
             ctx.before_ours(&top.path, now_of(&top.h), ft);
-            let gone = match bin.as_deref_mut() {
-                Some(_) if recycling_refused(&info) => {
-                    o.problem(&k, "left alone: a cloud or non-link reparse file cannot be recycled safely");
+            // what stays by its kind, and what goes is counted, as Preview counts it
+            let gone = match (file_goes(&info, recycling), bin.as_deref_mut()) {
+                (Err(why), _) => {
+                    o.problem(&k, why);
                     false
                 }
-                Some(b) if info.attrs & REPARSE == 0 => match recycle_one(&k, &h, info.size, 1, b, o, progress) {
+                (Ok(_), Some(b)) => match recycle_one(&k, &h, info.size, 1, b, o, progress) {
                     Ok(()) => true,
                     Err(why) => {
                         o.problem(&k, why);
                         false
                     }
                 },
-                Some(_) => {
-                    o.problem(&k, LINK_LEFT);
-                    false
-                }
-                None => delete_one(&k, &h, &info, o, progress),
+                (Ok(_), None) => delete_one(&k, &h, &info, o, progress),
             };
             if gone {
                 drop(h);
@@ -1858,7 +1974,7 @@ fn fresh(spare: &Spare, p: &Path, info: &win::Info, ctx: &RunCtx, folder_changed
 }
 
 /// Clear: the item opened as `info` is new by `cut` (a FILETIME), checked again from its own
-/// handle as the walker (or [`whole`]) meets it, after Clear's first pick by age ([`is_new`])
+/// handle as the walker (or [`whole`]) meets it, after Clear's first pick by age ([`age`])
 /// was made. It was made after the cut; or, but for a plain folder, written or changed after
 /// it (a file moved in from elsewhere on the volume keeps its old birth and write times; only
 /// its change time is new), the change time not counted for a file this run already took
@@ -1954,6 +2070,26 @@ fn recycling_refused(info: &win::Info) -> bool {
     info.attrs & crate::dupes::NOT_LOCAL != 0 || info.attrs & REPARSE != 0 && info.tag & NAME_SURROGATE == 0
 }
 
+/// The walker's accounting for an item that isn't a plain folder (a file, a link) once it is
+/// to go, shared with [`preview_to`]: why it stays where it would go (`to_bin`), or the bytes
+/// its going is credited with. To the Recycle Bin, a link stays (the bin can't take one), and
+/// so do a cloud file and a non-link reparse file; anything else goes with its length
+/// ([`Outcome::recycled`]). For good, everything goes: a link frees nothing, nor does a file
+/// with another name left (`links`, as read when it was opened), which keeps its data.
+fn file_goes(info: &win::Info, to_bin: bool) -> Result<u64, &'static str> {
+    if to_bin {
+        if recycling_refused(info) {
+            return Err("left alone: a cloud or non-link reparse file cannot be recycled safely");
+        }
+        if info.attrs & REPARSE != 0 {
+            return Err(LINK_LEFT);
+        }
+        return Ok(info.size);
+    }
+    let link = info.attrs & REPARSE != 0 && info.tag & NAME_SURROGATE != 0;
+    Ok(if link || info.links > 1 { 0 } else { info.size })
+}
+
 /// Delete one opened item (a file, a link, an empty folder) through its handle. True when it
 /// went.
 fn delete_one(p: &Path, h: &win::Handle, info: &win::Info, o: &mut Outcome, progress: &mut dyn FnMut(u64)) -> bool {
@@ -1962,9 +2098,8 @@ fn delete_one(p: &Path, h: &win::Handle, info: &win::Info, o: &mut Outcome, prog
             if info.attrs & DIRECTORY == 0 {
                 o.files += 1;
                 // a link frees nothing; a file with other names keeps its data
-                let link = info.attrs & REPARSE != 0 && info.tag & NAME_SURROGATE != 0;
-                if !link && info.links <= 1 {
-                    o.freed += info.size;
+                if let Ok(freed) = file_goes(info, false) {
+                    o.freed += freed;
                     progress(o.freed);
                 }
             }
@@ -2087,6 +2222,17 @@ impl Drop for Publishing {
         #[cfg(test)]
         PUBLISHING_HERE.with(|n| n.set(n.get() - 1));
     }
+}
+
+/// A test's hook, given a folder's path.
+#[cfg(test)]
+type FolderHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Run by [`tree`] on this thread with each folder below the root just after it is listed:
+    /// a test changes the folder there, as another program could.
+    static AFTER_LIST: std::cell::RefCell<Option<FolderHook>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -2275,26 +2421,44 @@ pub(crate) fn same_path(real: &Path, want: &Path) -> bool {
     norm(real.to_string_lossy().into_owned()) == norm(want.to_string_lossy().into_owned())
 }
 
+/// What Clear's first pick by age found for one of its folder's own items.
+#[derive(Debug, PartialEq)]
+enum Age {
+    /// Old by its times, itself and everything below it: it can go.
+    Old,
+    /// Created or changed after the cut, itself or something below it: it stays.
+    Recent,
+    /// It stays, as it can't be told old: this item (itself or below it) has a name Windows
+    /// would mistake...
+    Odd(PathBuf),
+    /// ...or couldn't be read, and why.
+    Unread(PathBuf, String),
+}
+
 /// Created or changed after `cut`: itself, or anything below it (links not followed). A folder
-/// that can't be read, or a name Windows would mistake, counts as new (so it stays).
-fn is_new(p: &Path, cut: SystemTime) -> bool {
+/// that can't be read, or a name Windows would mistake, can't be told old (so it stays). The
+/// first of these met decides.
+fn age(p: &Path, cut: SystemTime) -> Age {
     let mut stack = vec![p.to_path_buf()];
     while let Some(p) = stack.pop() {
         if odd_name(&p) {
-            return true;
+            return Age::Odd(p);
         }
-        let Ok(m) = std::fs::symlink_metadata(&p) else { return true };
+        let m = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) => return Age::Unread(p, e.to_string()),
+        };
         if m.modified().is_ok_and(|t| t > cut) || m.created().is_ok_and(|t| t > cut) {
-            return true;
+            return Age::Recent;
         }
         if m.is_dir() && attrs(&m) & REPARSE == 0 {
             match std::fs::read_dir(&p) {
                 Ok(rd) => stack.extend(rd.flatten().map(|e| e.path())),
-                Err(_) => return true,
+                Err(e) => return Age::Unread(p, e.to_string()),
             }
         }
     }
-    false
+    Age::Old
 }
 
 fn attrs(m: &std::fs::Metadata) -> u32 {
@@ -4312,14 +4476,18 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn exported_delete_with_the_cut_leaves_what_became_new() {
-        let base = race_fixture("sprawl-ps-clear-cut");
+        // a name outside ANSI: the script must be read as the UTF-8 Sprawl writes
+        let base = race_fixture("sprawl-ps-clear-cut-\u{fc}\u{11f}");
         let old = base.join("cache").join("old");
         made_late(&base);
         appended(&old.join("a.bin"));
         let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let n = std::cell::Cell::new(0);
         let run = |tail: String| {
-            let file = base.join("t.ps1");
-            std::fs::write(&file, format!("{RM_FN}; {tail}")).unwrap();
+            // as "Save as script" writes it: UTF-8 with a byte order mark, CRLF
+            n.set(n.get() + 1);
+            let file = base.join(format!("t{}.ps1", n.get()));
+            crate::export::write_script(&file, &format!("{RM_FN}; {tail}")).unwrap();
             let out = std::process::Command::new(&ps).args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(&file).output().unwrap();
             String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
         };
@@ -4398,6 +4566,129 @@ mod tests {
         assert!(old.join("moved.bin").exists(), "Clear leaves it: {:?}", o.problems);
         assert_eq!((p.bytes, p.files), (o.freed, o.files), "Preview and Clear agree: {:?}", o.problems);
         assert_eq!((p.bytes, p.files, o.kept_recent), (128, 4, 1), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// PR 23 review: Preview counts what permanent Clear and Clear to the bin credit. In the
+    /// cache: a file with a second name outside it (`a.bin`), a file with both its names inside
+    /// (`b.bin`, `deep\b2.bin`), and a symbolic link to a file outside (`top-link`), all old.
+    #[test]
+    fn preview_and_clear_agree_on_links_and_files_with_other_names() {
+        for to_bin in [false, true] {
+            let base = race_fixture(if to_bin { "sprawl-preview-links-bin" } else { "sprawl-preview-links" });
+            let cache = base.join("cache");
+            let old = cache.join("old");
+            std::fs::hard_link(old.join("a.bin"), base.join("elsewhere.bin")).unwrap();
+            std::fs::hard_link(old.join("b.bin"), old.join("deep").join("b2.bin")).unwrap();
+            let link = match std::os::windows::fs::symlink_file(base.join("outside.bin"), cache.join("top-link")) {
+                Ok(()) => true,
+                // only a missing right excuses it (not elevated, no Developer Mode)
+                Err(e) if e.raw_os_error() == Some(1314) => {
+                    eprintln!("NOT TESTED: a file symbolic link can't be made here without the right to ({e})");
+                    false
+                }
+                Err(e) => panic!("the symbolic link couldn't be made: {e}"),
+            };
+            // a new name moves the file's change time and its folder's write time: old again
+            for p in [old.join("a.bin"), old.join("b.bin"), old.join("deep"), old.clone()] {
+                aged(&p, 40);
+            }
+            if link {
+                aged(&cache.join("top-link"), 40);
+            }
+            let action = Action::Clear { days: 7 };
+            let p = preview_to(&cache, &action, &Spare::default(), 0, to_bin).unwrap();
+            assert_eq!(would_free_to(&cache, &action, &Spare::default(), to_bin), Some(p.bytes), "the Advisor's count is Preview's");
+            let mut bin = to_bin.then(|| test_bin(&base, 1 << 30));
+            let o = run_with(&cache, &action, &Spare::default(), bin.as_mut(), &AtomicBool::new(false), &mut |_| {});
+            assert!(base.join("elsewhere.bin").exists() && base.join("outside.bin").exists(), "what is outside stays");
+            if to_bin {
+                assert_eq!((p.bytes, p.files), (o.recycled, o.recycled_files), "to the bin, Preview and Clear agree: {:?}", o.problems);
+                // what goes to the bin goes whole, every name; a link stays
+                assert_eq!((p.bytes, p.files, p.logical), (148, 5, 148), "{:?}", o.problems);
+                assert_eq!(o.problems.len(), usize::from(link), "the link is left: {:?}", o.problems);
+            } else {
+                assert_eq!((p.bytes, p.files), (o.freed, o.files), "for good, Preview and Clear agree: {:?}", o.problems);
+                // a.bin keeps its data outside; b.bin's goes with its last name; the link frees nothing
+                assert_eq!((p.bytes, p.files, p.logical), (28, 5 + u64::from(link), 148), "{:?}", o.problems);
+                assert!(o.problems.is_empty(), "{:?}", o.problems);
+                assert!(!cache.join("top-link").exists() || !link, "the link itself goes");
+            }
+            // the bin holds its folder open
+            drop(bin);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// PR 23 review: what Clear's first pick by age leaves among the folder's own items is
+    /// counted once each, by why: newer than the age limit (a new file; an old folder holding
+    /// one), or a problem for what can't be told old (a folder that can't be read, an odd name).
+    #[test]
+    fn clear_counts_what_its_first_pick_leaves_by_why() {
+        let base = race_fixture("sprawl-clear-first-pick");
+        let cache = base.join("cache");
+        std::fs::write(cache.join("fresh.bin"), b"new").unwrap();
+        std::fs::create_dir(cache.join("young")).unwrap();
+        std::fs::write(cache.join("young").join("x.bin"), b"new").unwrap();
+        std::fs::write(cache.join("young").join("y.bin"), b"new").unwrap();
+        aged(&cache.join("young"), 40);
+        let locked = cache.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("z.bin"), b"old").unwrap();
+        aged(&locked.join("z.bin"), 40);
+        aged(&locked, 40);
+        let deny = std::process::Command::new("icacls").arg(&locked).args(["/deny", "*S-1-1-0:(RD)"]).output().unwrap();
+        assert!(deny.status.success(), "{deny:?}");
+        let c = cache.display().to_string();
+        let odd = PathBuf::from(if c.starts_with(r"\\?\") { c } else { format!(r"\\?\{c}") }).join("odd.");
+        std::fs::write(&odd, b"old").unwrap();
+        aged(&odd, 40);
+        let o = run_with(&cache, &Action::Clear { days: 7 }, &Spare::default(), None, &AtomicBool::new(false), &mut |_| {});
+        let _ = std::process::Command::new("icacls").arg(&locked).arg("/reset").output();
+        assert!(cache.join("fresh.bin").exists() && cache.join("young").join("x.bin").exists() && locked.join("z.bin").exists() && std::fs::symlink_metadata(&odd).is_ok(), "all of them stay: {:?}", o.problems);
+        assert_eq!((o.freed, o.files), (128, 4), "the old ones go: {:?}", o.problems);
+        assert_eq!((o.kept_recent, o.kept_new), (2, 0), "a new file and an old folder holding new ones, once each: {:?}", o.problems);
+        assert_eq!(o.problems.len(), 2, "{:?}", o.problems);
+        assert!(o.problems.iter().any(|p| p.contains("locked") && p.contains("its age couldn't be read")), "{:?}", o.problems);
+        assert!(o.problems.iter().any(|p| p.contains("odd.") && p.contains("dot or space")), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// PR 23 review: an item that arrives in a folder after the walk listed it keeps the folder
+    /// (145) and is counted, once, as new; what the walk left there itself (an old file written
+    /// after the cut) is counted where it was left, and not again.
+    #[test]
+    fn clear_counts_what_arrives_in_a_folder_after_it_was_listed() {
+        let base = race_fixture("sprawl-clear-arrived");
+        let old = base.join("cache").join("old");
+        let at = old.clone();
+        AFTER_LIST.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+                if p == at {
+                    std::fs::write(at.join("arrived.bin"), b"late").unwrap();
+                }
+            }))
+        });
+        let a = old.join("a.bin");
+        AFTER_CUT.with(|h| *h.borrow_mut() = Some(Box::new(move || appended(&a))));
+        let o = run_with(&base.join("cache"), &Action::Clear { days: 7 }, &Spare::default(), None, &AtomicBool::new(false), &mut |_| {});
+        AFTER_LIST.with(|h| *h.borrow_mut() = None);
+        assert!(old.join("arrived.bin").exists() && old.join("a.bin").exists(), "{:?}", o.problems);
+        assert!(!old.join("b.bin").exists() && !old.join("deep").exists(), "the old ones beside them go");
+        assert_eq!((o.kept_recent, o.kept_new), (1, 1), "{:?}", o.problems);
+        assert!(o.problems.is_empty(), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The same for Remove's own folder: what arrives after it was listed stays and is counted.
+    #[test]
+    fn remove_counts_what_arrives_in_its_folder_after_it_was_listed() {
+        let (base, o) = race("sprawl-remove-arrived", &Action::Remove, false, |base| std::fs::write(base.join(r"cache\arrived.bin"), b"late").unwrap());
+        let cache = base.join("cache");
+        assert!(cache.join("arrived.bin").exists(), "{:?}", o.problems);
+        assert!(!cache.join("old").exists() && !cache.join("top.bin").exists(), "the rest goes");
+        assert_eq!((o.freed, o.files, o.kept_new), (128, 4, 1), "{:?}", o.problems);
+        assert!(o.problems.is_empty(), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 
