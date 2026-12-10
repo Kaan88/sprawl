@@ -147,8 +147,9 @@ pub(crate) enum Msg {
     Picked(u64, Option<Source>),
     /// A line for the footer from a worker (a CSV export's result).
     Said(String),
-    /// The free space of the volume `subject` is on, read on a worker: (total, free) bytes.
-    Space(PathBuf, Option<(u64, u64)>),
+    /// The free space of the volume `subject` is on, read on a worker for the header's request
+    /// number `asked`: (total, free) bytes.
+    Space(PathBuf, u64, Option<(u64, u64)>),
     /// "Scan here", scan request `ask`: the folder of the row it was asked on, worked out on a
     /// worker; None when it is gone.
     ScanHere(u64, Option<PathBuf>),
@@ -1627,11 +1628,12 @@ impl Next {
 
     /// The free space of `subject`'s volume, asked on a worker (the disk may be asleep or a
     /// share slow to answer); the facts card shows it if it still names `subject` then.
-    fn ask_space(&self, subject: PathBuf) {
+    fn ask_space(&mut self, subject: PathBuf) {
+        let asked = self.page.header.ask_space();
         let Some(proxy) = self.proxy.clone() else { return };
         std::thread::spawn(move || {
             let space = drives::disk_space(&subject);
-            proxy.send(Msg::Space(subject, space));
+            proxy.send(Msg::Space(subject, asked, space));
         });
     }
 }
@@ -2062,8 +2064,8 @@ impl App for Next {
             Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
             Msg::Picked(..) => return,
             Msg::Said(text) => self.page.said = Some(text),
-            Msg::Space(subject, space) => {
-                if !self.page.header.set_space(&subject, space) {
+            Msg::Space(subject, asked, space) => {
+                if !self.page.header.set_space(&subject, asked, space) {
                     return;
                 }
             }

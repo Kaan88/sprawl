@@ -154,6 +154,9 @@ pub struct Header {
     pub selected: Option<PathBuf>,
     /// (total, free) bytes of the volume the facts card names, read when that changed.
     pub space: Option<(u64, u64)>,
+    /// The newest request for `space` ([`ask_space`](Self::ask_space)): an older answer, even
+    /// for the same subject (a scan of the same folder again), is not kept.
+    space_asked: u64,
     /// "Scan as Soon as a Drive Is Picked": a drive chosen while this is on scans at once.
     pub auto_scan: bool,
     /// Where the controls were drawn last, for the hit tests.
@@ -174,6 +177,7 @@ impl Header {
             scanned: None,
             selected: None,
             space: None,
+            space_asked: 0,
             auto_scan,
             picker_at: Rect::default(),
             scan_at: Rect::default(),
@@ -200,10 +204,18 @@ impl Header {
         }
     }
 
-    /// The free space of `subject`'s volume came from a worker: kept when the facts card still
-    /// names `subject` (another scan or drive may have come meanwhile). False when it was not.
-    pub fn set_space(&mut self, subject: &Path, space: Option<(u64, u64)>) -> bool {
-        if self.subject() != Some(subject) {
+    /// The free space of a volume is asked for on a worker: the request's number, which its
+    /// answer brings back to [`set_space`](Self::set_space).
+    pub fn ask_space(&mut self) -> u64 {
+        self.space_asked += 1;
+        self.space_asked
+    }
+
+    /// The free space of `subject`'s volume came from a worker for request `asked`: kept when it
+    /// is the newest request and the facts card still names `subject` (another scan or drive
+    /// may have come meanwhile). False when it was not.
+    pub fn set_space(&mut self, subject: &Path, asked: u64, space: Option<(u64, u64)>) -> bool {
+        if asked != self.space_asked || self.subject() != Some(subject) {
             return false;
         }
         self.space = space;
@@ -530,16 +542,24 @@ mod tests {
     fn free_space_read_on_a_worker_is_kept_only_for_what_the_card_still_names() {
         let mut h = Header::new(false);
         h.selected = Some(PathBuf::from(r"C:\"));
-        assert!(!h.set_space(Path::new(r"D:\"), Some((100, 40))), "asked for a drive picked before");
+        let asked = h.ask_space();
+        assert!(!h.set_space(Path::new(r"D:\"), asked, Some((100, 40))), "asked for a drive picked before");
         assert_eq!(h.space, None);
-        assert!(h.set_space(Path::new(r"C:\"), Some((100, 40))));
+        assert!(h.set_space(Path::new(r"C:\"), asked, Some((100, 40))));
         assert_eq!(h.space, Some((100, 40)));
         // a scan on screen is what the card names now
         let s = Scanned { root: PathBuf::from(r"E:\Work"), method: ScanMethod::Walk, secs: 1.0, bytes: 0, files: 0, folders: 0, errors: 0 };
         h.scanned = Some(s);
-        assert!(!h.set_space(Path::new(r"C:\"), Some((1, 1))));
-        assert!(h.set_space(Path::new(r"E:\Work"), None));
+        let asked = h.ask_space();
+        assert!(!h.set_space(Path::new(r"C:\"), asked, Some((1, 1))));
+        assert!(h.set_space(Path::new(r"E:\Work"), asked, None));
         assert_eq!(h.space, None);
+        // the same folder scanned twice, its two answers coming in reverse order: the newer
+        // stays, the older is dropped though it names the same volume
+        let (first, second) = (h.ask_space(), h.ask_space());
+        assert!(h.set_space(Path::new(r"E:\Work"), second, Some((100, 30))));
+        assert!(!h.set_space(Path::new(r"E:\Work"), first, Some((100, 90))));
+        assert_eq!(h.space, Some((100, 30)));
     }
 
     #[test]
