@@ -368,6 +368,7 @@ mod tests {
         // and the run's own folder holds no settings file, nor was any other made
         assert!(!ini.exists());
         assert_eq!(std::fs::read_dir(&root).unwrap().filter_map(Result::ok).count(), 2, "the picture and the empty Sprawl folder");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
