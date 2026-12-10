@@ -432,14 +432,16 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
                 y = note(k, y, NOT_HERE_UNSEEN);
                 continue;
             }
-            // only the rows in view are drawn (each is a row high): the rest are counted past
-            for row in &s.rows {
-                if y + ROW_H < view.y || y > view.bottom() {
-                    y += ROW_H;
-                    continue;
-                }
-                y = row_draw(pg, k, view, y, *row, s.group);
+            // only the rows in view are drawn (each is a row high); the rest are counted past
+            // without being looked at
+            let (first, end) = rows_in_view(s.rows.len(), y, view);
+            let mut at = y + first as f32 * ROW_H;
+            for row in &s.rows[first..end] {
+                #[cfg(test)]
+                ROWS_SEEN.with(|n| n.set(n.get() + 1));
+                at = row_draw(pg, k, view, at, *row, s.group);
             }
+            y += s.rows.len() as f32 * ROW_H;
         }
         // the caches are the Cleaners tab's: a heading that opens it
         if pg.entry == Entry::All {
@@ -605,6 +607,29 @@ fn row_tag(f: &sprawl_advisor::Finding, bin_on: bool, tickable: bool) -> &'stati
 thread_local! {
     /// How many rows were drawn (the tests count them).
     pub static ROWS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many rows the list looked at to draw them.
+    pub static ROWS_SEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Of `n` rows a row high from `top`, those any part of which is in `view`: [first, end).
+fn rows_in_view(n: usize, top: f32, view: Rect) -> (usize, usize) {
+    let first = ((view.y - top) / ROW_H - 1.0).ceil().max(0.0) as usize;
+    let end = (((view.bottom() - top) / ROW_H).floor() + 1.0).max(0.0) as usize;
+    (first.min(n), end.clamp(first.min(n), n))
+}
+
+/// The bar's figures for the ticks: how many, what they free (and whether "up to"), and what
+/// of it goes for good. With nothing ticked the findings aren't looked at (`ticked` isn't
+/// called).
+fn pick_sums(c: &sprawl_shell::cleanup_logic::Cleanup, bin_on: bool, ticked: impl FnOnce() -> Vec<(usize, sprawl_advisor::Finding)>) -> (usize, u64, bool, u64) {
+    if c.ticked().is_empty() {
+        return (0, 0, false, 0);
+    }
+    let picked = ticked();
+    let bytes: u64 = picked.iter().map(|(_, f)| c.review_size(f).0).sum();
+    let up_to = picked.iter().any(|(_, f)| c.review_size(f).1);
+    let gone: u64 = picked.iter().filter(|(_, f)| !goes_to_bin(f, bin_on)).map(|(_, f)| c.review_size(f).0).sum();
+    (picked.len(), bytes, up_to, gone)
 }
 
 fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row, group: Group) -> f32 {
@@ -865,13 +890,7 @@ fn pick_bar(pg: &AdvisorPage, k: &mut K, bar: Rect, geo: &mut Geo, said: Option<
     let have = pg.report.is_some();
     let cl = pg.cl.borrow();
     let (picked, bytes, up_to, gone) = match pg.active() {
-        Some(a) => {
-            let picked = crate::clean_flow::ticked(&cl.cleanup, &a);
-            let bytes: u64 = picked.iter().map(|(_, f)| cl.cleanup.review_size(f).0).sum();
-            let up_to = picked.iter().any(|(_, f)| cl.cleanup.review_size(f).1);
-            let gone: u64 = picked.iter().filter(|(_, f)| !goes_to_bin(f, cl.recycle_on)).map(|(_, f)| cl.cleanup.review_size(f).0).sum();
-            (picked.len(), bytes, up_to, gone)
-        }
+        Some(a) => pick_sums(&cl.cleanup, cl.recycle_on, || crate::clean_flow::ticked(&cl.cleanup, &a)),
         None => (0, 0, false, 0),
     };
     drop(cl);
@@ -944,4 +963,31 @@ fn pick_bar(pg: &AdvisorPage, k: &mut K, bar: Rect, geo: &mut Geo, said: Option<
     let sub_c = if said.is_some() || pg.note.is_some() { t.warn } else if pg.window_note.is_some() { t.t2 } else { t.t3 };
     k.p.text(Face::Ui, 12.0, x, cy + 10.0, &sub, sub_c, room);
     let _ = mix;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With nothing ticked the bar's figures are none, and the findings aren't looked at.
+    #[test]
+    fn the_bar_looks_at_no_finding_when_nothing_is_ticked() {
+        let c = sprawl_shell::cleanup_logic::Cleanup::default();
+        assert_eq!(pick_sums(&c, true, || panic!("looked at the findings with nothing ticked")), (0, 0, false, 0));
+    }
+
+    /// The rows in view of a list, by arithmetic: every row any part of which shows, and no other.
+    #[test]
+    fn the_rows_in_view_are_those_that_show() {
+        let view = Rect::new(0.0, 100.0, 300.0, 200.0);
+        // a row shows when any of it is in view (as the list drew them one by one before)
+        let shows = |i: usize, top: f32| !(top + i as f32 * ROW_H + ROW_H < view.y || top + i as f32 * ROW_H > view.bottom());
+        for top in [-5000.0, -37.5, 0.0, 99.0, 100.0, 141.0, 300.0, 301.0, 9000.0] {
+            for n in [0, 1, 3, 500] {
+                let (first, end) = rows_in_view(n, top, view);
+                let want: Vec<usize> = (0..n).filter(|&i| shows(i, top)).collect();
+                assert_eq!((first..end).collect::<Vec<_>>(), want, "top {top}, {n} rows");
+            }
+        }
+    }
 }

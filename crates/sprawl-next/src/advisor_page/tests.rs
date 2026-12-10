@@ -1199,11 +1199,13 @@ fn a_draw_works_out_the_groups_figures_only_when_the_ticks_or_sizes_changed() {
     pg.cl.borrow_mut().cleanup.insert_measured(k(&pg, 1), 7);
     drawn(&mut pg, 900.0, 560.0, true);
     assert_eq!(pg.memo_made(), made + 2);
-    // only the rows in view are drawn
+    // only the rows in view are drawn, and only they are looked at
     crate::advisor_draw::ROWS_DRAWN.with(|n| n.set(0));
+    crate::advisor_draw::ROWS_SEEN.with(|n| n.set(0));
     drawn(&mut pg, 900.0, 560.0, true);
     let rows = crate::advisor_draw::ROWS_DRAWN.with(std::cell::Cell::get);
     assert!(rows > 0 && rows < 30, "{rows} of 200 rows drawn");
+    assert_eq!(crate::advisor_draw::ROWS_SEEN.with(std::cell::Cell::get), rows, "the rows out of view are counted past, not looked at");
 }
 
 #[test]

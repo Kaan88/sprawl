@@ -1741,3 +1741,22 @@ fn the_first_reads_rules_are_those_of_the_memory_it_read() {
     assert_eq!(pg.memory.rules_gen, 4);
     assert!(!pg.memory.check_owed(), "made with those rules: nothing is owed, no second read");
 }
+
+#[test]
+fn the_first_read_keeps_its_own_rules_when_the_advisor_installs_the_memory_first() {
+    let read = || {
+        let mut m = Memory::fresh();
+        m.rules_gen = 4;
+        m.rules_seen = 3;
+        m
+    };
+    let (r, _) = reader(move |gen| Answer { memory: Some(Ok(read())), procs: Some((Instant::now(), Some(HashSet::new()))), own: Ok(own(gen)) });
+    let mut pg = CleanersPage::with_policy(Policy::SEALED).wired(Some(r), None, None).unread();
+    pg.inline = true;
+    pg.start_read();
+    // the Advisor's own read of the memory lands first, before this read is taken in
+    pg.take_memory(Some(Ok(read())));
+    assert!(pg.memory.check_owed());
+    assert!(pg.poll() && pg.report().is_some());
+    assert!(!pg.memory.check_owed(), "made with the rules of the memory it read: what was owed is settled");
+}

@@ -340,6 +340,9 @@ struct Reading {
     memory_rev: u64,
     /// The rules' count when the read began: its report, made, settles what was owed.
     rules_gen: u64,
+    /// The memory wasn't read when the read began: the worker read it for itself, and its
+    /// report is made with that memory's rules.
+    own_memory: bool,
 }
 
 /// The memory's saves: one at a time, on a worker; asked again while one is going, the latest
@@ -706,7 +709,7 @@ impl CleanersPage {
             keep_awake(done, progress.clone());
             std::thread::spawn(work);
         }
-        self.reading = Some(Reading { progress, rx, memory_rev: self.memory_rev, rules_gen: self.memory.rules_gen });
+        self.reading = Some(Reading { progress, rx, memory_rev: self.memory_rev, rules_gen: self.memory.rules_gen, own_memory: !self.memory_loaded });
         self.invalidate_hits();
         self.touch();
     }
@@ -729,9 +732,10 @@ impl CleanersPage {
         };
         let stale = r.memory_rev != self.memory_rev;
         // the rules the read was made with: the memory's it read for itself on the first read
-        // (which can be newer than the page's), else the page's when it began
-        let rules_gen = match (&a.memory, self.memory_loaded) {
-            (Some(Ok(m)), false) => m.rules_gen,
+        // (which can be newer than the page's), else the page's when it began; also when the
+        // Advisor installed a memory meanwhile (the read was still made with its own)
+        let rules_gen = match (&a.memory, r.own_memory) {
+            (Some(Ok(m)), true) => m.rules_gen,
             _ => r.rules_gen,
         };
         self.reading = None;
