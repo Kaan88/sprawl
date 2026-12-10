@@ -522,3 +522,112 @@ impl<V: Listing> Body for ViewBody<V> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listing::tests::tree_of;
+    use crate::look;
+    use crate::page::View;
+
+    const PANE: Rect = Rect { x: 20.0, y: 100.0, w: 1200.0, h: 500.0 };
+
+    /// 1 docs/ (2 a.txt, 3 sub/ (4 big.bin)), 5 media/ (6 v.mp4, 7 w.mp4), 8 c.txt.
+    fn fixture() -> Arc<Tree> {
+        Arc::new(tree_of(&[("docs", 0, 0, true), ("a.txt", 1, 10, false), ("sub", 1, 0, true), ("big.bin", 3, 500, false), ("media", 0, 0, true), ("v.mp4", 5, 300, false), ("w.mp4", 5, 100, false), ("c.txt", 0, 5, false)]))
+    }
+
+    /// Runs `f` with a frame over `tree`.
+    fn with_frame<R>(tree: Option<&Arc<Tree>>, f: impl FnOnce(&Frame) -> R) -> R {
+        let (pal, ink) = (look::palette(true, false), look::ink(true));
+        let view = View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
+        f(&Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree, focused: true })
+    }
+
+    #[test]
+    fn the_two_views_share_one_scan_made_when_they_are_first_asked_and_again_only_for_a_new_tree() {
+        let cache = ScanCache::shared();
+        let (mut t, mut f) = (super::tree(&Settings::default(), cache.clone()), super::files(&Settings::default(), cache));
+        let a = fixture();
+        assert!(t.view.scan().is_none() && f.view.scan().is_none(), "nothing is made before a view is used");
+        with_frame(Some(&a), |fr| {
+            t.command(ViewCmd::Layout, PANE, fr);
+            f.command(ViewCmd::Layout, PANE, fr);
+        });
+        let (x, y) = (t.view.scan().unwrap(), f.view.scan().unwrap());
+        assert!(Arc::ptr_eq(x, y) && Arc::ptr_eq(&x.tree, &a), "one scan, over the window's own tree");
+        let before = Arc::as_ptr(x);
+        with_frame(Some(&a), |fr| t.command(ViewCmd::Layout, PANE, fr));
+        assert_eq!(Arc::as_ptr(t.view.scan().unwrap()), before, "the same tree is not scanned again");
+        // a filter or a new scan: the views let the old one go and take the new at their next use
+        let b = fixture();
+        t.tree_changed(Some(&b));
+        assert!(t.view.scan().is_none());
+        with_frame(Some(&b), |fr| t.command(ViewCmd::Layout, PANE, fr));
+        assert!(Arc::ptr_eq(&t.view.scan().unwrap().tree, &b));
+        t.tree_changed(None);
+        with_frame(None, |fr| t.command(ViewCmd::Layout, PANE, fr));
+        assert!(t.view.scan().is_none());
+    }
+
+    #[test]
+    fn the_folding_and_parent_commands_do_what_the_winui_front_end_does() {
+        let mut t = super::tree(&Settings::default(), ScanCache::shared());
+        let a = fixture();
+        with_frame(Some(&a), |fr| {
+            t.command(ViewCmd::ExpandAll, PANE, fr);
+            assert_eq!(t.view.rows().count(), 9, "the root's every folder open: all 8 items and the root");
+            t.command(ViewCmd::Reset, PANE, fr);
+            assert_eq!(t.view.rows().count(), 4, "only the root open: it and its three children");
+            // Select Parent from a file inside docs/sub goes up one folder and Reselect Child comes back
+            t.command(ViewCmd::ExpandAll, PANE, fr);
+            let at = t.view.rows().position(|(n, _)| n == 4).unwrap();
+            t.view.click(at, false, false);
+            t.command(ViewCmd::SelectParent, PANE, fr);
+            assert_eq!(t.view.selected(), Some(3));
+            t.command(ViewCmd::SelectParent, PANE, fr);
+            assert_eq!(t.view.selected(), Some(1));
+            t.command(ViewCmd::ReselectChild, PANE, fr);
+            assert_eq!(t.view.selected(), Some(3));
+            t.command(ViewCmd::ReselectChild, PANE, fr);
+            assert_eq!(t.view.selected(), Some(4));
+        });
+    }
+
+    #[test]
+    fn copy_info_lists_the_rows_on_screen_and_a_missing_column_is_refused() {
+        let mut t = super::tree(&Settings::default(), ScanCache::shared());
+        let mut f = super::files(&Settings::default(), ScanCache::shared());
+        let a = fixture();
+        with_frame(Some(&a), |fr| {
+            let done = t.command(ViewCmd::CopyInfo, PANE, fr);
+            let (text, said) = done.copy.unwrap();
+            assert!(text.starts_with("Name\tSize\tAllocated\tItems\tFiles\r\n") && said.contains("visible rows"));
+            assert_eq!(text.lines().count(), 1 + 4, "the header, the root and its three children");
+            let (text, _) = f.command(ViewCmd::CopyInfo, PANE, fr).copy.unwrap();
+            assert_eq!(text.lines().count(), 1 + 5, "the header and the five files");
+            assert!(t.command(ViewCmd::Sort("Modified"), PANE, fr).refused, "Tree View has no Modified column");
+            assert!(!t.command(ViewCmd::Sort("Allocated"), PANE, fr).refused);
+            assert!(t.command(ViewCmd::Sort("Items"), PANE, fr).refused, "the Items column is hidden until the chooser brings it back");
+            assert!(f.command(ViewCmd::Sort("Items"), PANE, fr).refused, "File View has no Items column");
+            let done = f.command(ViewCmd::Sort("Name"), PANE, fr);
+            assert!(!done.refused && done.save.is_some_and(|(k, _)| k == crate::file_view::COLUMNS_KEY), "a sort is kept with the columns");
+        });
+    }
+
+    #[test]
+    fn sizes_follow_the_unit_chosen_and_the_types_pane_can_be_hidden() {
+        listing::set_units("uKB");
+        assert_eq!(listing::size(2048), "2.0 KiB");
+        listing::set_units("uB");
+        assert_eq!(listing::size(2048), "2,048");
+        listing::set_units("uDyn");
+        assert_eq!(listing::size(2048), sprawl_shell::format::size(2048));
+        let area = Rect::new(0.0, 0.0, 1000.0, 400.0);
+        listing::set_types_shown(false);
+        let (left, right) = listing::panes(area);
+        listing::set_types_shown(true);
+        assert_eq!((left, right.w), (area, 0.0), "the list takes the whole area");
+        assert!(listing::panes(area).1.w > 0.0);
+    }
+}
