@@ -26,18 +26,30 @@ impl PrivRow {
 /// The Privacy group's rows: `privacy` by browser and profile, each profile by the name the
 /// browser gives it, then the registry lists together.
 pub fn privacy_rows(privacy: &[Finding]) -> Vec<PrivRow> {
+    use sprawl_advisor::privacy::{profile_names, Places};
+    privacy_rows_in(privacy, Places::current().as_ref(), profile_names)
+}
+
+pub fn fixture_privacy_rows(findings: &[Finding], places: &sprawl_advisor::privacy::Places) -> Vec<PrivRow> {
+    privacy_rows_in(findings, Some(places), |_, _| Default::default())
+}
+
+fn privacy_rows_in(
+    privacy: &[Finding],
+    places: Option<&sprawl_advisor::privacy::Places>,
+    profile_names: impl Fn(&sprawl_advisor::privacy::Browser, &sprawl_advisor::privacy::Places) -> std::collections::HashMap<String, String>,
+) -> Vec<PrivRow> {
     use sprawl_advisor::privacy;
-    let places = privacy::Places::current();
     let mut names: std::collections::HashMap<&str, std::collections::HashMap<String, String>> = Default::default();
     let mut rows: Vec<PrivRow> = Vec::new();
     for (i, f) in privacy.iter().enumerate() {
         let Source::Rule(id) = &f.source else { continue };
         if let Some(part) = privacy::part(id) {
-            let Some(places) = places.as_ref() else { continue };
+            let Some(places) = places else { continue };
             let Some(m) = privacy::member(part, &f.path, places) else { continue };
             let b = part.browser();
             let folder = m.profile.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let shown = names.entry(b.cleaner).or_insert_with(|| privacy::profile_names(b, places)).get(&folder.to_lowercase()).cloned().unwrap_or_else(|| folder.clone());
+            let shown = names.entry(b.cleaner).or_insert_with(|| profile_names(b, places)).get(&folder.to_lowercase()).cloned().unwrap_or_else(|| folder.clone());
             let label = format!("{} · {shown}", b.short);
             let tip = if shown.eq_ignore_ascii_case(&folder) { String::new() } else { format!("Profile folder: {folder}") };
             let key = format!("{}:{}", b.cleaner, folder.to_lowercase());

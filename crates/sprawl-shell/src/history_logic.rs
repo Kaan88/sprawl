@@ -46,7 +46,7 @@ struct Snap {
     unfiltered: bool,
 }
 
-type SnapshotRead = (usize, Option<(history::Then, bool)>);
+pub type SnapshotRead = (usize, Option<(history::Then, bool)>);
 pub type HistSizes = (Option<Rc<Vec<u64>>>, Option<Rc<Vec<u64>>>);
 
 /// How many snapshots' sizes are kept (each is 8 bytes a node: about 25 MB for a full C:).
@@ -127,6 +127,16 @@ impl Hist {
         self.unreadable
     }
 
+    /// How many earlier scans the slider holds: its last position, Now, is this number.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// No earlier scan is left on the slider.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Whether playback is currently running.
     pub fn is_playing(&self) -> bool {
         self.playing
@@ -151,13 +161,17 @@ impl Hist {
 
     /// Start reading missing snapshots if there is no read in progress.
     pub fn hist_fetch(&mut self, t: std::sync::Arc<Tree>, filter: String) {
+        self.hist_fetch_with_wake(t, filter, None);
+    }
+
+    pub fn hist_fetch_with_wake(&mut self, t: std::sync::Arc<Tree>, filter: String, wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) -> bool {
         let h = self;
         if h.job.is_some() {
-            return;
+            return false;
         }
         let want: Vec<(usize, Entry)> = Self::hist_needs(h, h.pos).into_iter().filter(|i| !h.cache.contains_key(i)).map(|i| (i, h.entries[i].clone())).collect();
         if want.is_empty() {
-            return;
+            return false;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -178,9 +192,22 @@ impl Hist {
                 if tx.send((i, w)).is_err() {
                     return;
                 }
+                if let Some(wake) = &wake {
+                    wake();
+                }
+            }
+            // The receiver can now observe Disconnected and queue more missing snapshots.
+            drop(tx);
+            if let Some(wake) = wake {
+                wake();
             }
         });
         h.job = Some(rx);
+        true
+    }
+
+    pub fn is_reading(&self) -> bool {
+        self.job.is_some()
     }
 
     /// Drain the worker results and release the read slot when the worker disconnects.
@@ -303,6 +330,11 @@ impl Hist {
         h.next = Instant::now() + STEP;
         let playing = h.playing;
         (playing, restart)
+    }
+
+    /// Waiting snapshots wake the frontend when the worker sends their results.
+    pub fn playback_deadline(&self) -> Option<Instant> {
+        (self.playing && self.shown == Some(self.pos)).then_some(self.next)
     }
 
     /// Advance playback only after the current position is shown and its deadline has passed.

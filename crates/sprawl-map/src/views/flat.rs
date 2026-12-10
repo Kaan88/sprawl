@@ -6,7 +6,7 @@ use std::f32::consts::TAU;
 use super::{hash01, mix, rgba, scale, Ctx, Out, Shape};
 
 /// One ring per level around the root; the centre goes back up.
-pub(crate) fn rings(c: &Ctx, o: &mut Out) {
+pub fn rings(c: &Ctx, o: &mut Out) {
     let centre = [c.w * 0.5, c.h * 0.5];
     let outer = (c.w.min(c.h) * 0.5 - 14.0).max(40.0);
     let core = outer * 0.17;
@@ -66,7 +66,7 @@ pub(crate) fn rings(c: &Ctx, o: &mut Out) {
 }
 
 /// The folder tree as a flame graph: root at the bottom, children stacked above.
-pub(crate) fn flame(c: &Ctx, o: &mut Out) {
+pub fn flame(c: &Ctx, o: &mut Out) {
     let bar = 24.0;
     let (x0, w) = (10.0, c.w - 20.0);
     let base_y = c.h - 12.0 - bar;
@@ -85,7 +85,7 @@ pub(crate) fn flame(c: &Ctx, o: &mut Out) {
         let y = base_y - depth as f32 * bar;
         let base = c.col(n);
         // warm flicker on top of the type colour: a nod to the name
-        let flick = 1.0 + 0.04 * ((c.time * 3.0 + n as f32 * 0.37).sin());
+        let flick = 1.0 + 0.04 * ((c.ambient_time() * 3.0 + n as f32 * 0.37).sin());
         let col = scale(base, (0.9 + 0.06 * (depth % 2) as f32) * c.lit(n) * flick);
         let h = (bar - 2.0) * appear;
         o.rect_v(x + 0.5, y + (bar - 2.0 - h), (bw - 1.0).max(0.6), h, rgba(scale(col, 1.18), 0.98), rgba(scale(col, 0.82), 0.98));
@@ -109,7 +109,7 @@ pub(crate) fn flame(c: &Ctx, o: &mut Out) {
 }
 
 /// The root as a grid of equal squares; the ones the Advisor can win back glow.
-pub(crate) fn waffle(c: &Ctx, o: &mut Out, only_reclaim: bool) {
+pub fn waffle(c: &Ctx, o: &mut Out, only_reclaim: bool) {
     let total = (c.size)(c.root).max(1);
     let kids = c.kids(c.root);
     // as many squares as fit at about 22 DIPs, between 100 and 600
@@ -138,7 +138,7 @@ pub(crate) fn waffle(c: &Ctx, o: &mut Out, only_reclaim: bool) {
     }
     let ox = 18.0;
     let oy = (c.h - rows as f32 * cell) * 0.5;
-    let pulse = 0.5 + 0.5 * (c.time * 2.4).sin();
+    let mut pulse = None;
     let mut i = 0usize;
     let fill = c.intro(0.9);
     for (k, n, _) in &shares {
@@ -151,6 +151,7 @@ pub(crate) fn waffle(c: &Ctx, o: &mut Out, only_reclaim: bool) {
             // squares fill in row by row as the view opens
             if (i as f32) < fill * count as f32 {
                 let win = j < lit;
+                let pulse = if win { *pulse.get_or_insert_with(|| 0.5 + 0.5 * (c.ambient_time() * 2.4).sin()) } else { 0.0 };
                 let base = c.col(*k);
                 let (col, a) = if only_reclaim && !win {
                     (scale(base, 0.35), 0.35)
@@ -192,7 +193,7 @@ pub(crate) fn waffle(c: &Ctx, o: &mut Out, only_reclaim: bool) {
 }
 
 /// The biggest files as books on shelves, grouped by top folder, widest first in each.
-pub(crate) fn library(c: &Ctx, o: &mut Out) {
+pub fn library(c: &Ctx, o: &mut Out) {
     let shelf_h = 118.0f32.min((c.h - 24.0) / 2.0).max(40.0);
     let shelves = ((c.h - 16.0) / (shelf_h + 16.0)).floor().max(1.0) as usize;
     let (left, right) = (16.0, c.w - 16.0);

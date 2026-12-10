@@ -58,6 +58,9 @@ pub struct Picture {
     pub ext: Option<String>,
     pub columns_menu: bool,
     pub row_menu: Option<usize>,
+    /// The Cleaners page's steps (`--cleaners <step>`, repeatable; see
+    /// `CleanersPage::picture_steps`).
+    pub cleaners: Vec<String>,
 }
 
 /// The rows a command acts on, as a body keeps them: three different sets, which a command must
@@ -152,6 +155,11 @@ pub trait Body {
 
     /// The tab was left for another (not: the window lost the keyboard): [`hide`](Self::hide),
     /// and the picks made go.
+    /// Clears pointer hover when another part of the page takes the pointer.
+    fn pointer_leave(&mut self) -> bool {
+        false
+    }
+
     fn leave(&mut self) {
         self.hide();
     }
@@ -195,6 +203,23 @@ pub trait Body {
         None
     }
 
+    /// The count in the tab's pill (the Cleaners tab's applications). None: no pill.
+    fn count(&self) -> Option<u64> {
+        None
+    }
+
+    /// The page has a bar of its own at the bottom and the window draws no footer under it.
+    fn hides_footer(&self) -> bool {
+        false
+    }
+
+    /// What the window said (a command's answer), for a page that hides the footer to show.
+    fn show_said(&mut self, _said: Option<&str>) {}
+
+    fn show_refusal(&mut self, reason: &str) {
+        self.show_said(Some(reason));
+    }
+
     /// A popup of the body's own (the columns' menu) is open: it takes every event first, and
     /// the window counts it among its popups.
     fn menu_open(&self) -> bool {
@@ -212,6 +237,8 @@ pub trait Body {
     /// Draws the popup, over everything else, in a window `w` by `h`.
     fn paint_menu(&mut self, _p: &mut Painter, _w: f32, _h: f32, _f: &Frame) {}
 
+    fn place_menu(&mut self, _p: &mut Painter, _window: Rect) {}
+
     /// The tab was left, or the window lost the keyboard: presses held are let go and the
     /// popup closes.
     fn hide(&mut self) {}
@@ -219,6 +246,21 @@ pub trait Body {
     /// A press the window lost (the keyboard gone, the press lost, the scale changed): every
     /// press the body holds is let go of, with no release; its popup stays.
     fn let_go(&mut self) {}
+
+    fn viewport_changed(&mut self) {}
+
+    fn redraw_timer(&self) -> Option<(&'static str, std::time::Instant)> {
+        None
+    }
+
+    fn wake_timer(&mut self, _name: &str, _now: std::time::Instant) -> bool {
+        false
+    }
+
+    /// Finish pending memory writes on window close, within the host's time limit.
+    fn flush_memory(&mut self, _limit: std::time::Duration) -> Result<(), String> {
+        Ok(())
+    }
 
     /// The settings file was read: the columns the user left are taken from it.
     fn apply_settings(&mut self, _settings: &Settings) {}
@@ -240,6 +282,46 @@ pub trait Body {
     /// no scan or no such row.
     fn primary_path(&self) -> Option<PathBuf> {
         None
+    }
+
+    /// The body shows a table of the scan's files and folders, which the file commands (Copy
+    /// file and size info, Select Parent, Expand All) act on.
+    fn has_table(&self) -> bool {
+        false
+    }
+
+    /// What the body's workers sent back is taken (a read done while its tab was away), before
+    /// the window reads the body's count. True when something changed.
+    fn settle(&mut self) -> bool {
+        false
+    }
+
+    /// A text box of the body's has the keyboard: its frame (the window keeps its caret
+    /// blinking there). None when none has.
+    fn typing(&self) -> Option<Rect> {
+        None
+    }
+
+    /// The caret of the body's box that has the keyboard, blinking on the window's animator:
+    /// whether it is shown now.
+    fn caret(&mut self, _anim: &mut mdshared_ui::anim::Animator, _blink: Option<std::time::Duration>, _focused: bool) -> bool {
+        false
+    }
+
+    /// Where the input method's window goes: by the body's box that has the keyboard, none
+    /// while its edit menu is open.
+    fn ime_rect(&self) -> Option<Rect> {
+        None
+    }
+
+    /// Whether timer `name` is the body's (a text box's edge scroll).
+    fn owns_timer(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// A timer of the body's fired. True when it was the body's.
+    fn timer(&mut self, _cx: &mut Cx<'_, crate::Msg>, _name: &str) -> bool {
+        false
     }
 }
 
@@ -301,9 +383,42 @@ impl Slot {
         matches!(self, Slot::Built(_))
     }
 
+    /// The slot's [`Body::has_table`]: the file commands act on its rows.
+    pub fn has_table(&self) -> bool {
+        matches!(self, Slot::Built(b) if b.has_table())
+    }
+
+    /// The slot's [`Body::settle`].
+    pub fn settle(&mut self) -> bool {
+        match self {
+            Slot::Built(b) => b.settle(),
+            _ => false,
+        }
+    }
+
     pub fn footer(&self) -> Option<(String, String)> {
         match self {
             Slot::Built(b) => b.footer(),
+            _ => None,
+        }
+    }
+
+    /// The slot's [`Body::hides_footer`].
+    pub fn hides_footer(&self) -> bool {
+        matches!(self, Slot::Built(b) if b.hides_footer())
+    }
+
+    /// The slot's [`Body::show_said`].
+    pub fn show_said(&mut self, said: Option<&str>) {
+        if let Slot::Built(b) = self {
+            b.show_said(said);
+        }
+    }
+
+    /// The slot's [`Body::count`].
+    pub fn count(&self) -> Option<u64> {
+        match self {
+            Slot::Built(b) => b.count(),
             _ => None,
         }
     }
@@ -342,11 +457,12 @@ impl Slot {
     }
 }
 
-/// The slots in the tab row's order (`page::TABS`): Tree View and File View built, Advisor and
-/// Cleaners as placeholders until their pages come, Search as it is.
-pub fn slots(settings: &Settings) -> Vec<Slot> {
-    let cache = crate::views_body::ScanCache::shared();
-    vec![Slot::built(crate::views_body::tree(settings, cache.clone())), Slot::built(crate::views_body::files(settings, cache)), Slot::Placeholder, Slot::Placeholder, Slot::Search]
+/// The tab bodies in `page::TABS` order. Tree View and File View share the map's scan cache,
+/// and the Cleaners body follows this run's policy for profile reads and writes.
+pub fn slots_with(settings: &Settings, policy: crate::cleaners_page::Policy, cache: std::rc::Rc<std::cell::RefCell<crate::views_body::ScanCache>>) -> Vec<Slot> {
+    let mut cleaners = crate::cleaners_page::CleanersPage::with_policy(policy);
+    cleaners.settings(settings);
+    vec![Slot::built(crate::views_body::tree(settings, cache.clone())), Slot::built(crate::views_body::files(settings, cache)), Slot::Placeholder, Slot::built(cleaners), Slot::Search]
 }
 
 #[cfg(test)]
@@ -363,12 +479,12 @@ mod tests {
 
     #[test]
     fn only_the_search_slot_is_the_search_page_and_a_built_body_is_reached() {
-        let mut s = slots(&Settings::default());
+        let mut s = slots_with(&Settings::default(), crate::cleaners_page::Policy::SEALED, crate::views_body::ScanCache::shared());
         assert_eq!(s.len(), crate::page::TABS.len());
         assert_eq!(s.iter().position(Slot::is_search), Some(crate::page::SEARCH_TAB));
-        assert!(s[0].body().is_some() && s[1].body().is_some() && s[2].body().is_none());
+        assert!(s[0].body().is_some() && s[1].body().is_some() && s[2].body().is_none() && s[3].body().is_some());
         s[2] = Slot::built(Blank);
-        assert!(s[2].body().is_some() && s[3].body().is_none());
-        assert_eq!((s[2].stamp(), s[3].stamp()), (7, 0));
+        assert!(s[2].body().is_some());
+        assert_eq!((s[2].stamp(), s[4].stamp()), (7, 0));
     }
 }

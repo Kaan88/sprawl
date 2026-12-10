@@ -90,12 +90,21 @@ pub(crate) fn profile_key(db: &Path) -> String {
 /// `%LOCALAPPDATA%\Sprawl\backups\privacy`: where a database is copied before Sprawl edits it.
 /// Nothing else of Sprawl's lives here; the copy is kept for the user to put back by hand.
 pub fn backup_root() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Sprawl").join("backups").join("privacy"))
+    Some(backup_root_in(Path::new(&std::env::var_os("LOCALAPPDATA")?)))
+}
+
+pub(super) fn backup_root_in(local: &Path) -> PathBuf {
+    local.join("Sprawl").join("backups").join("privacy")
 }
 
 /// What "isn't one Sprawl knows how to edit" says, with the browser's name.
 fn unknown(browser: &str) -> String {
     format!("this version of {browser} isn't one Sprawl knows how to edit")
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static REFUSE_ROW_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// How many rows `kind` would take out of `db` now, read-only: None when the database can't be
@@ -107,6 +116,8 @@ fn unknown(browser: &str) -> String {
 /// checkpointed its log, so the file itself is what the edit will see; after a crash the log may
 /// hold rows this count doesn't, which is why the review says "at least".
 pub(crate) fn rows(kind: Edit, db: &Path) -> Option<u64> {
+    #[cfg(test)]
+    assert!(!REFUSE_ROW_READS.get(), "fixture analysis tried to open a browser database");
     let conn = open_read(db).ok()?;
     conn.execute_batch("PRAGMA query_only = 1").ok()?;
     let schema = Schema::check(&conn, kind, "").ok()?;

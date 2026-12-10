@@ -241,7 +241,7 @@ impl Next {
             Outcome::None | Outcome::Unused => return,
             Outcome::Redraw => {}
             Outcome::Closed => return self.close_settings(cx),
-            Outcome::Quit => return self.quit(cx),
+            Outcome::Quit => return self.quit_window(cx),
             Outcome::Saved(_) => unreachable!("handled by route_settings_outcome"),
             Outcome::Mode(i) => self.set_mode(cx, i),
             Outcome::Open(act) => {

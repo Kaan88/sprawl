@@ -63,6 +63,8 @@ pub const SEARCH_TAB: usize = 4;
 /// Tree View's and File View's tabs.
 pub const TREE_TAB: usize = 0;
 pub const FILES_TAB: usize = 1;
+/// The Cleaners tab, in `TABS`.
+pub const CLEANERS_TAB: usize = 3;
 /// A result row's height, logical px.
 pub const ROW_H: f32 = 28.0;
 /// The height of the controls in the search row.
@@ -185,7 +187,8 @@ pub struct Lay {
     /// The room for the count line, between the saved searches' button and the buttons.
     pub count: Rect,
     pub use_filter: Rect,
-    pub map: Rect,
+    /// The Search page's Map button.
+    pub map_button: Rect,
     pub delete: Rect,
     pub chips: Rect,
     /// The "Search in" button, at the chips' right end.
@@ -195,10 +198,27 @@ pub struct Lay {
     pub rows: Rect,
     pub note: Rect,
     pub foot: Rect,
+    /// The map's bar under the pane (no height when the tab has no map), and the map's box under
+    /// it, its line included (no height when Options > Show > Map is off).
+    pub map_bar: Rect,
+    pub map: Rect,
 }
 
-/// Where everything is for a window `w` by `h`, with the header cards shown or not.
-pub fn lay(w: f32, h: f32, show_header: bool) -> Lay {
+/// What of the map a tab shows under its pane.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MapRoom {
+    /// No map (the Advisor, Cleaners and Search; Tree View and File View before any scan).
+    None,
+    /// The map's bar alone (Options > Show > Map off).
+    Bar,
+    /// The bar and the map.
+    Map,
+}
+
+/// Where everything is for a window `w` by `h`, with the header cards shown or not and the map
+/// as `room` says: the pane and the map share the room under the tabs as 1.0.16's rows do
+/// (1.5 to 1.25), with the map's bar between them.
+pub fn lay(w: f32, h: f32, show_header: bool, room: MapRoom) -> Lay {
     let title = Rect::new(0.0, 0.0, w, chrome::TITLE_H);
     let menu = Rect::new(0.0, title.bottom(), w, menu_strip::HEIGHT);
     let cards = Rect::new(0.0, menu.bottom(), w, if show_header { header::ROW_H } else { 0.0 });
@@ -206,14 +226,26 @@ pub fn lay(w: f32, h: f32, show_header: bool) -> Lay {
     let filter = Rect::new((w - 20.0 - FILTER_W).max(0.0), tabs.cy() - field::HEIGHT / 2.0, FILTER_W, field::HEIGHT);
     let foot = Rect::new(0.0, h - 30.0, w, 30.0);
     let top = tabs.bottom() + 2.0;
-    let pane = Rect::new(20.0, top, (w - 40.0).max(0.0), (foot.y - 4.0 - top).max(0.0));
+    let all = (foot.y - 4.0 - top).max(0.0);
+    let (pane_h, map_h) = match room {
+        MapRoom::None => (all, 0.0),
+        MapRoom::Bar => ((all - crate::map::BAR_H).max(0.0), 0.0),
+        MapRoom::Map => {
+            let rest = (all + 2.0 - crate::map::BAR_H).max(0.0);
+            let pane_h = (rest * 1.5 / (1.5 + crate::map::SHARE)).round();
+            (pane_h, rest - pane_h)
+        }
+    };
+    let pane = Rect::new(20.0, top, (w - 40.0).max(0.0), pane_h);
+    let map_bar = if room == MapRoom::None { Rect::new(20.0, pane.bottom(), (w - 40.0).max(0.0), 0.0) } else { Rect::new(20.0, pane.bottom(), (w - 40.0).max(0.0), crate::map::BAR_H) };
+    let map = Rect::new(20.0, map_bar.bottom(), (w - 40.0).max(0.0), map_h);
     // the WinUI front end's Search row: the box takes what the buttons leave, then "?" and the
     // saved searches, the count line, and Use as filter, Map and Delete at the right end
     let x = pane.x + 9.0;
     let top_y = pane.y + 11.0;
     let delete = Rect::new(pane.right() - 9.0 - 80.0, top_y, 80.0, CTL_H);
-    let map = Rect::new(delete.x - 8.0 - 70.0, top_y, 70.0, CTL_H);
-    let use_filter = Rect::new(map.x - 8.0 - 100.0, top_y, 100.0, CTL_H);
+    let map_button = Rect::new(delete.x - 8.0 - 70.0, top_y, 70.0, CTL_H);
+    let use_filter = Rect::new(map_button.x - 8.0 - 100.0, top_y, 100.0, CTL_H);
     let count_w = 190.0;
     let recent = Rect::new(use_filter.x - 8.0 - count_w - CTL_H, top_y, CTL_H, CTL_H);
     let help = Rect::new(recent.x - 8.0 - CTL_H, top_y, CTL_H, CTL_H);
@@ -225,7 +257,7 @@ pub fn lay(w: f32, h: f32, show_header: bool) -> Lay {
     let header = Rect::new(pane.x + 1.0, hint.bottom() + 8.0, (pane.w - 2.0).max(0.0), table::HEADER_H);
     let note = Rect::new(pane.x + 1.0, pane.bottom() - 33.0, (pane.w - 2.0).max(0.0), 32.0);
     let rows = Rect::new(header.x, header.bottom(), header.w, (note.y - header.bottom()).max(0.0));
-    Lay { title, menu, cards, tabs, filter, pane, field, help, recent, count, use_filter, map, delete, chips, scope, hint, header, rows, note, foot }
+    Lay { title, menu, cards, tabs, filter, pane, field, help, recent, count, use_filter, map_button, delete, chips, scope, hint, header, rows, note, foot, map_bar, map }
 }
 
 /// The chips' widths, each at most as wide as it wants, to fit `room` with the 6 px between them and
@@ -388,6 +420,8 @@ pub struct Page {
     pub held: bool,
     /// The window's title: "[the scan's root]  -  Sprawl", or Sprawl alone.
     pub title: String,
+    /// The map under the pane (its bar, the 3D frame and what is drawn over it).
+    pub map: crate::map::MapView,
     /// The page's draw revision: counts the changes [`under_stamp`](Self::under_stamp) does not
     /// read itself (which results are ticked, a box's caret, selection and input method, a
     /// switch or unit changed), bumped by [`touch`](Self::touch).
@@ -397,8 +431,17 @@ pub struct Page {
 impl Page {
     /// The page as it opens. `settings` gives the menus' ticks and the table's saved columns;
     /// `icon_face` says whether Windows' icon font can be drawn (the caller may set the field
-    /// later, once it has a painter's fonts to ask).
+    /// later, once it has a painter's fonts to ask). A test's: it reads and writes none of the
+    /// user's ([`Policy::SEALED`](crate::cleaners_page::Policy)).
+    #[cfg(test)]
     pub fn new(dark: bool, high_contrast: bool, settings: &Settings, icon_face: bool) -> Page {
+        Page::with_policy(dark, high_contrast, settings, icon_face, crate::cleaners_page::Policy::SEALED)
+    }
+
+    /// The page as it opens for a run with `policy`: what it lets the Cleaners page read and
+    /// write (a window opened to be used is [`Policy::LIVE`](crate::cleaners_page::Policy);
+    /// [`Page::new`] reads and writes none of the user's).
+    pub fn with_policy(dark: bool, high_contrast: bool, settings: &Settings, icon_face: bool, policy: crate::cleaners_page::Policy) -> Page {
         // The box keeps its icon's room and draws no icon of its own (an empty path): the
         // search icon is drawn over that room, from the icon font or the toolkit's drawing.
         let mut field = FramedField::new().with_icon("").with_placeholder("Search files and folders").with_undo();
@@ -418,12 +461,17 @@ impl Page {
         let logo = mdshared_text::image::decode(include_bytes!("../../../assets/sprawl-256.png"), mdshared_text::image::Limits::new(256, 256 * 256)).ok();
         let ticks = Ticks::from(settings);
         let mut strip = MenuStrip::new(vec![menus::file(), menus::options(settings, ticks), menus::help(settings)]).with_menu_look(menu_look()).joined(true);
+        // the views' tables and the map share the scans prepared for the tree on screen
+        let cache = crate::views_body::ScanCache::shared();
+        let mut map = crate::map::MapView::new(cache.clone());
+        map.apply_settings(settings);
         strip.set_high_contrast(high_contrast);
+        let (pal, ink) = look::page_colors(dark, high_contrast);
         Page {
             dark,
             high_contrast,
-            pal: look::palette(dark, high_contrast),
-            ink: look::ink(dark),
+            pal,
+            ink,
             icon_face,
             strip,
             tab: SEARCH_TAB,
@@ -454,13 +502,14 @@ impl Page {
             show_header: ticks.header,
             filter: FramedField::new().with_placeholder(FILTER_HINT).with_undo(),
             filter_input: FieldInput::new().menu_look(menu_look()),
-            slots: tabs::slots(settings),
+            slots: tabs::slots_with(settings, policy, cache),
             counts: [None; 5],
             row_menu: None,
             tree: None,
             filtered: None,
             held: false,
             title: TITLE.into(),
+            map,
             rev: 0,
         }
     }
@@ -482,6 +531,7 @@ impl Page {
         self.settings = settings.clone();
         crate::listing::set_units(settings.get("units").unwrap_or("uDyn"));
         crate::listing::set_types_shown(ticks.types);
+        self.map.apply_settings(settings);
         for slot in &mut self.slots {
             if let Some(body) = slot.body() {
                 body.apply_settings(settings);
@@ -525,6 +575,13 @@ impl Page {
                 }
             }
         }
+        // the Cleaners page's own: privacy cleaners shown (its folders are read again), the
+        // usual ticks put back, the Recycle Bin for the user's own files
+        if has(sprawl_advisor::privacy::SETTING) || has(crate::cleaners_page::USUAL_TICKS_KEY) || has("recycleOwn") {
+            if let Some(body) = self.slots.get_mut(CLEANERS_TAB).and_then(|s| s.body()) {
+                body.apply_settings(settings);
+            }
+        }
         self.strip.set_menu(1, menus::options(settings, ticks));
         self.strip.set_menu(2, menus::help(settings));
         self.touch();
@@ -546,6 +603,14 @@ impl Page {
         self.touch();
     }
 
+    /// Options > Show > Map or one of Options > Map's settings changed (`key`, its new
+    /// value): kept in the page's copy, which the Options menu ticks from.
+    pub fn set_map_switch(&mut self, key: &str, value: &str) {
+        self.settings.remember(key, value);
+        self.options_menu();
+        self.touch();
+    }
+
     /// Options > Sizes in: the unit is kept (`uDyn`, `uB`, `uKB`, `uMB`, `uGB`, `uTB`) and ticked.
     pub fn set_units(&mut self, name: &'static str) {
         crate::listing::set_units(name);
@@ -561,7 +626,29 @@ impl Page {
 
     /// Where everything is now, for a window `w` by `h`.
     pub fn lay(&self, w: f32, h: f32) -> Lay {
-        lay(w, h, self.show_header)
+        let mut l = lay(w, h, self.show_header, self.map_room());
+        // Cleaners has a bar of its own and takes the room otherwise reserved for the footer.
+        if self.slots.get(self.tab).is_some_and(|s| s.hides_footer()) {
+            l.pane.h = (h - 10.0 - l.pane.y).max(0.0);
+            l.foot = Rect::new(0.0, h, w, 0.0);
+        }
+        l
+    }
+
+    /// What of the map the tab shows (1.0.16's `map_room`): none on the Advisor and Cleaners,
+    /// nor on Search (whose own Map button is not in the port yet), nor on Tree View and File
+    /// View before anything is scanned or scanning (1.0.16's welcome page is there); the bar
+    /// alone while Options > Show > Map is off.
+    pub fn map_room(&self) -> MapRoom {
+        let views = self.tab == TREE_TAB || self.tab == FILES_TAB;
+        if !views || (self.tree.is_none() && self.header.job.is_none()) {
+            return MapRoom::None;
+        }
+        if self.map.shown {
+            MapRoom::Map
+        } else {
+            MapRoom::Bar
+        }
     }
 
     /// The tree on screen was replaced (a new scan, a filter on or off): every built body is told,
@@ -570,6 +657,8 @@ impl Page {
     pub fn tree_changed(&mut self) {
         self.row_menu = None;
         let shown = self.shown_tree().cloned();
+        self.map.tree_changed(shown.as_ref(), self.header.job.is_some());
+        self.map.filter = self.filtered.as_ref().map(|(filter, _)| filter.clone()).unwrap_or_default();
         for slot in &mut self.slots {
             if let Some(body) = slot.body() {
                 body.tree_changed(shown.as_ref());
@@ -590,8 +679,7 @@ impl Page {
     pub fn set_theme(&mut self, dark: bool, high_contrast: bool) {
         self.dark = dark;
         self.high_contrast = high_contrast;
-        self.pal = look::palette(dark, high_contrast);
-        self.ink = look::ink(dark);
+        (self.pal, self.ink) = look::page_colors(dark, high_contrast);
         self.strip.set_high_contrast(high_contrast);
     }
 
@@ -1068,17 +1156,59 @@ impl Page {
         }
     }
 
+    /// Measure popups before the map decides whether to supply pixels for their blur.
+    pub fn place_menus(&mut self, p: &mut Painter, v: &View) {
+        let window = Rect::new(0.0, 0.0, v.w, v.h);
+        let l = self.lay(v.w, v.h);
+        if let Some(menu) = self.strip.cascade_mut() {
+            menu.place_in(p, Rect::new(0.0, l.menu.y, v.w, (v.h - l.menu.y).max(0.0)));
+        }
+        for input in [&mut self.input, &mut self.filter_input] {
+            if let Some(menu) = input.menu_mut() {
+                menu.place_in(p, window);
+            }
+            if let Some(menu) = input.edit_menu_mut() {
+                menu.place_in(p, window);
+            }
+        }
+        if let Some((_, menu)) = &mut self.map.menu {
+            menu.place_in(p, window);
+        }
+        if let Some((_, menu)) = &mut self.ui.menu {
+            menu.place_in(p, window);
+        }
+        if let Some(menu) = self.header.drive.menu_mut() {
+            menu.place_in(p, window);
+        }
+        if let Some(menu) = &mut self.col_menu {
+            menu.place_in(p, window);
+        }
+        if let Some(m) = &mut self.row_menu {
+            m.menu.place_in(p, window);
+        }
+        if let Some(body) = self.slots.get_mut(self.tab).and_then(|s| s.body()) {
+            body.place_menu(p, window);
+        }
+    }
+
     /// Everything the open menus draw, as they were placed last: the bar's menu with its
     /// submenus and its title's tab, the columns' menu, the row menu, the drive picker's list,
     /// the two boxes' edit menus. `None` with no menu open.
     pub fn menu_bounds(&self) -> Option<Rect> {
-        let strip = self.strip.cascade().map(|c| join(c.presence_bounds(), self.strip.open().map_or(Rect::default(), |i| self.strip.tab_rect(i))));
-        let columns = self.col_menu.as_ref().map(|m| m.drawn_bounds());
-        let rows = self.row_menu.as_ref().map(|m| m.menu.drawn_bounds());
+        let footprint = |rect: Rect, bounds: Rect| if rect.w > 0.0 && rect.h > 0.0 { bounds } else { Rect::default() };
+        let strip = self.strip.cascade().map(|c| {
+            let root = c.menu(0).map_or(Rect::default(), |m| m.rect());
+            footprint(root, join(c.presence_bounds(), self.strip.open().map_or(Rect::default(), |i| self.strip.tab_rect(i))))
+        });
+        let columns = self.col_menu.as_ref().map(|m| footprint(m.rect(), m.drawn_bounds()));
+        let rows = self.row_menu.as_ref().map(|m| footprint(m.menu.rect(), m.menu.drawn_bounds()));
         let body = self.slots.get(self.tab).and_then(|s| s.menu_bounds());
-        let drives = self.header.drive.menu().map(|m| m.drawn_bounds());
-        let search = self.ui.menu.as_ref().map(|(_, m)| m.drawn_bounds());
-        [strip, columns, rows, body, drives, search, self.input.menu_bounds(), self.filter_input.menu_bounds()].into_iter().flatten().reduce(join)
+        let drives = self.header.drive.menu().map(|m| footprint(m.rect(), m.drawn_bounds()));
+        let map = self.map.menu.as_ref().map(|(_, c)| footprint(c.menu(0).map_or(Rect::default(), |m| m.rect()), c.presence_bounds()));
+        let search = self.ui.menu.as_ref().map(|(_, m)| footprint(m.rect(), m.drawn_bounds()));
+        let field = |input: &FieldInput| input.menu_open().then(|| input.edit_menu_bounds().unwrap_or_default());
+        [strip, columns, rows, body, drives, map, search, field(&self.input), field(&self.filter_input)]
+            .into_iter().flatten().reduce(|a, b| if a.w <= 0.0 || b.w <= 0.0 { Rect::default() } else { join(a, b) })
     }
 
     /// The page under the open menus is about to be drawn with something changed: each menu
@@ -1110,6 +1240,9 @@ impl Page {
             body.under_changed();
         }
         if let Some(menu) = self.header.drive.menu_mut() {
+            menu.under_changed();
+        }
+        if let Some((_, menu)) = &mut self.map.menu {
             menu.under_changed();
         }
     }
@@ -1152,6 +1285,8 @@ impl Page {
         hd.job.as_ref().map(|j| Instant::now().saturating_duration_since(j.started).as_millis() / 33).hash(&mut h);
         (&self.title, self.filter.text(), self.focus == Focus::Filter, self.filter.clear_held(), self.counts).hash(&mut h);
         (self.tree.as_ref().map(Arc::as_ptr), self.filtered.as_ref().map(|(f, _)| f.clone()), self.held, self.slots.get(self.tab).map(Slot::stamp)).hash(&mut h);
+        // the map: a new frame of it, what the pointer is on, its panels
+        self.map.stamp().hash(&mut h);
         h.finish()
     }
 
@@ -1177,8 +1312,38 @@ impl Page {
 
     /// Draws the whole window. Everything is painted every time; the painter's clip cuts it to
     /// the frame's damage. With an animator the tab row's line slides to a newly picked tab;
-    /// without one (a picture) it is drawn at rest.
+    /// without one (a picture) it is drawn at rest. The map's 3D frame is the last one read back
+    /// ([`paint_map_picture`](Self::paint_map_picture)); the window places its composition
+    /// layer there instead, between [`paint_base`](Self::paint_base) and
+    /// [`paint_over`](Self::paint_over).
     pub fn paint(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>) {
+        self.paint_base(p, v, anim);
+        self.paint_map_picture(p, v);
+        self.paint_over(p, v);
+    }
+
+    /// The map's slot: its box less its line, None when no map is shown.
+    pub fn map_slot(&self, v: &View) -> Option<Rect> {
+        let l = self.lay(v.w, v.h);
+        (l.map.h > 2.0 && l.map.w > 2.0).then(|| l.map.inset(1.0))
+    }
+
+    /// The map's last frame read back from the graphics card, drawn into the slot over the map's
+    /// ground (its gaps show the ground, as they show the window through the layer).
+    pub fn paint_map_picture(&mut self, p: &mut Painter, v: &View) {
+        let Some(slot) = self.map_slot(v) else { return };
+        let Some((w, h, px)) = &self.map.picture else { return };
+        if self.map.waiting() {
+            return;
+        }
+        p.fill(slot, crate::map_draw::ground(self.pal.dark));
+        let frame = mdshared_ui::live_picture::Frame::new(px, *w, *h);
+        mdshared_ui::live_picture::LivePicture::new(mdshared_ui::live_picture::Format::Premultiplied).draw(p, frame, slot);
+    }
+
+    /// Everything under the map's 3D frame: the window up to the pane's body, the map's bar and
+    /// the map's line and ground.
+    pub fn paint_base(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>) {
         let (pal, ink) = (self.pal, self.ink);
         let l = self.lay(v.w, v.h);
         let window = Rect::new(0.0, 0.0, v.w, v.h);
@@ -1199,6 +1364,13 @@ impl Page {
         }
 
         // the tab row, its count pills, and the filter box at its right end
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.is_built() {
+                // what a body's workers sent while its tab was away is taken first
+                slot.settle();
+                self.counts[i] = slot.count();
+            }
+        }
         let tabs: Vec<Segment> = TABS
             .iter()
             .enumerate()
@@ -1240,14 +1412,42 @@ impl Page {
             self.paint_search(p, v, &l);
         } else {
             let shown = self.shown_tree().cloned();
-            let focused = v.active && !self.strip.is_active() && self.focus == Focus::Rows;
+            let focused = v.active && self.focus == Focus::Rows && !self.strip.is_active()
+                && self.col_menu.is_none() && self.row_menu.is_none() && !self.header.drive.is_open();
             let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused };
             if let Some(slot) = self.slots.get_mut(self.tab) {
+                // with no footer, what the window said shows in the page's own bar
+                if slot.hides_footer() {
+                    slot.show_said(self.said.as_deref());
+                }
                 slot.paint(p, l.pane, &f, TABS[self.tab]);
             }
         }
 
+        // the map's bar and the map's line and ground
+        let skin = crate::map_draw::Skin { pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face };
+        if l.map_bar.h > 0.0 {
+            self.map.paint_bar(p, &skin, l.map_bar, l.map.h > 0.0);
+        }
+        if l.map.h > 0.0 {
+            self.map.paint_under(p, &skin, l.map);
+        }
+    }
+
+    /// Everything over the map's 3D frame: what the map draws over it (the names, the panels,
+    /// the tooltip, its rounded corners), the footer and the popups.
+    pub fn paint_over(&mut self, p: &mut Painter, v: &View) {
+        let (pal, ink) = (self.pal, self.ink);
+        let l = self.lay(v.w, v.h);
+        let window = Rect::new(0.0, 0.0, v.w, v.h);
+        if let Some(slot) = self.map_slot(v) {
+            let skin = crate::map_draw::Skin { pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face };
+            self.map.paint_over(p, &skin, slot);
+            self.map.paint_corners(p, &skin, l.map, pal.page);
+        }
+
         // the footer: what was said or picked at the left, what is on screen at the right
+        let hides_footer = self.slots.get(self.tab).is_some_and(|s| s.hides_footer());
         let body_foot = self.slots.get(self.tab).and_then(|s| s.footer());
         let right = if let Some((_, r)) = &body_foot {
             r.clone()
@@ -1259,6 +1459,7 @@ impl Page {
         } else {
             String::new()
         };
+        let right = if hides_footer { String::new() } else { right };
         let right_w = p.text_right(Face::Ui, 12.0, l.foot.right() - 24.0, l.foot.cy(), &right, pal.faint);
         let left = match &self.said {
             Some(said) => said.clone(),
@@ -1266,7 +1467,9 @@ impl Page {
             None if self.on_search() && !self.picks.is_empty() => format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), crate::listing::size(self.picked_bytes())),
             None => FOOT_TIP.to_string(),
         };
-        p.text(Face::Ui, 12.0, 24.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 72.0 - right_w).max(0.0));
+        if !hides_footer {
+            p.text(Face::Ui, 12.0, 24.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 72.0 - right_w).max(0.0));
+        }
 
         // the popups, over everything else: the boxes' edit menus, the picker's list, the
         // columns' menu, the row menu, the bar's
@@ -1297,6 +1500,7 @@ impl Page {
         // The bar's menu is placed and kept from the bar's top down: it hangs flush under its
         // title and is joined to it as a tab (the strip's joined mode), and one too tall for
         // the room scrolls and never opens upwards over its own title.
+        self.map.paint_menu(p, &mpal, window);
         menu_strip::draw_menus(p, &mpal, &mut self.strip, Rect::new(0.0, l.menu.y, v.w, (v.h - l.menu.y).max(0.0)));
     }
 
@@ -1334,7 +1538,7 @@ impl Page {
         let look = blook(self, Hover::UseFilter, false, false);
         button::draw(p, &pal, l.use_filter, "Use as filter", Kind::Secondary, look);
         let off = blook(self, Hover::MapBtn, true, false);
-        self.icon_word(p, l.map, icon::MAP, glyph::TREEMAP, "Map", off);
+        self.icon_word(p, l.map_button, icon::MAP, glyph::TREEMAP, "Map", off);
         let off = blook(self, Hover::DeleteBtn, true, false);
         self.icon_word(p, l.delete, icon::DELETE, glyph::DELETE, "Delete", off);
 
@@ -1524,11 +1728,12 @@ mod tests {
     fn the_layout_keeps_every_part_inside_the_window_at_the_first_and_the_least_size() {
         for (w, h) in [SIZE, MIN_SIZE] {
             for shown in [true, false] {
-                let l = lay(w, h, shown);
-                for r in [l.title, l.menu, l.tabs, l.filter, l.pane, l.field, l.help, l.recent, l.count, l.use_filter, l.map, l.delete, l.chips, l.scope, l.hint, l.header, l.rows, l.note, l.foot] {
+                let l = lay(w, h, shown, MapRoom::None);
+                for r in [l.title, l.menu, l.tabs, l.filter, l.pane, l.field, l.help, l.recent, l.count, l.use_filter, l.map_button, l.delete, l.chips, l.scope, l.hint, l.header, l.rows, l.note, l.foot] {
                     assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= w + 0.01 && r.bottom() <= h + 0.01 && r.w > 0.0 && r.h > 0.0, "{r:?} in {w}x{h}");
                 }
                 assert_eq!(l.cards.h > 0.0, shown);
+                assert_eq!((l.map_bar.h, l.map.h), (0.0, 0.0), "Search reserves no map viewport");
                 assert!(l.filter.y >= l.tabs.y && l.filter.bottom() <= l.tabs.bottom() && l.pane.y >= l.tabs.bottom(), "the filter box sits in the tab row");
                 assert!(l.recent.right() < l.use_filter.x, "the search row's two ends do not meet at {w}");
                 assert!(l.rows.h >= 4.0 * ROW_H, "room for results at {h}");
@@ -1633,7 +1838,7 @@ mod tests {
         page.paint(&mut p, &v, None);
         assert!(page.menu_bounds().is_none());
         page.strip.open_menu(0);
-        let l = lay(v.w, v.h, true);
+        let l = page.lay(v.w, v.h);
         page.col_menu = Some(Menu::new(page.table.column_menu("Reset columns", |c| c), l.header.cx(), l.header.bottom(), false).with_look(menu_look()));
         let taken = |page: &Page| (page.strip.cascade().and_then(|c| c.menu(0)).map(|m| m.glass_taken()), page.col_menu.as_ref().map(|m| m.glass_taken()));
         page.paint(&mut p, &v, None);
@@ -1713,7 +1918,7 @@ mod tests {
         assert_eq!(page.picks.len(), 1);
         differs(&page, &v, "the tick on another row");
         // a column's title being moved along the header
-        let l = lay(v.w, v.h, page.show_header);
+        let l = page.lay(v.w, v.h);
         page.table.layout(l.rows.w - 12.0);
         let title = page.table.cell(l.header, page.table.index_of(COL_SIZE).unwrap());
         assert!(page.table.press_movable(l.header, title.cx(), title.cy()).is_some());
