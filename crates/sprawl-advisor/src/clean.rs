@@ -1232,7 +1232,7 @@ pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_b
             }
         }
     };
-    // the path as the run spells it, which is never one it refuses to read
+    // the path as the run spells it; a spelling the run refuses counts nothing
     let Ok(lexical) = sprawl_core::local::lexical(path) else { return Some(out) };
     let path = lexical.as_path();
     let (h, top) = win::open_attrs(path).ok()?;
