@@ -49,6 +49,10 @@ impl Revision {
         // identical lengths and write times.
         Self::File { id: sprawl_core::local::full_identity(file).ok(), len: md.len(), written_at: md.last_write_time() }
     }
+
+    fn confirms_same_file(self, previous: Self) -> bool {
+        matches!(self, Self::File { id: Some(_), .. }) && self == previous
+    }
 }
 
 /// A port window's history choice, captured before it enters the writer queue.
@@ -66,7 +70,13 @@ impl HistoryChoice {
 
     pub fn capture(keep: bool, at: u128, file: Option<&Path>) -> Self {
         let revision = if keep {
-            file.and_then(|file| read_settings(file, true).ok()).map_or(Revision::Unknown, |(_, revision)| revision)
+            file.map_or(Revision::Unknown, |path| match open_revision_folder(path)
+                .and_then(|folder| sprawl_core::local::entry_metadata(&folder, "settings.ini"))
+            {
+                Ok(md) => Revision::File { id: md.id, len: md.len, written_at: md.written_at },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Revision::Missing,
+                Err(_) => Revision::Unknown,
+            })
         } else {
             Revision::Unknown
         };
@@ -100,12 +110,23 @@ fn path() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Sprawl").join("settings.ini"))
 }
 
+/// Query the settings file by name through its parent so the released WinUI writer can
+/// replace it. Windows' legacy atomic replace can fail even with a share-delete file handle.
+fn open_revision_folder(path: &Path) -> io::Result<std::fs::File> {
+    use sprawl_core::local::{self, READ_DATA, SHARE_DELETE, SHARE_READ, SHARE_WRITE};
+    local::directory(settings_root(path)?)?.open_dir_itself("Sprawl", READ_DATA, SHARE_READ | SHARE_WRITE | SHARE_DELETE)
+}
+
+fn settings_root(path: &Path) -> io::Result<&Path> {
+    path.parent().and_then(Path::parent).ok_or_else(|| io::Error::other("No settings folder"))
+}
+
 fn read(path: &Path) -> io::Result<Values> {
     read_settings(path, false).map(|(values, _)| values)
 }
 
 fn read_settings(path: &Path, track_revision: bool) -> io::Result<(Values, Revision)> {
-    let root = path.parent().and_then(Path::parent).ok_or_else(|| io::Error::other("No settings folder"))?;
+    let root = settings_root(path)?;
     let read = sprawl_core::local::read_checked_with(root, &["Sprawl"], "settings.ini", MAX_FILE as u64, |file| {
         if track_revision { Revision::of(file) } else { Revision::Unknown }
     })?;
@@ -246,7 +267,7 @@ impl Settings {
         let superseded = enabling.is_some_and(|choice| {
             let stored = disk.get(SEARCH_HISTORY_AT).and_then(|value| value.parse::<u128>().ok());
             let disk_off = disk.get("searchHistory").is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
-            let replaced = revision == Revision::Unknown || revision != choice.revision;
+            let replaced = !revision.confirms_same_file(choice.revision);
             stored.is_some_and(|stored| stored >= choice.at) || (disk_off && replaced)
         });
         let history_key = |key: &str| matches!(key, "searchHistory" | SEARCH_HISTORY_AT);
@@ -431,6 +452,49 @@ fn unreadable_settings_work_offline() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn revision_fixture() -> (sprawl_core::local::OwnedDir, PathBuf) {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round10");
+        std::fs::create_dir_all(&target).unwrap();
+        let dir = sprawl_core::local::OwnedDir::create_in(&target, "settings-revision").unwrap();
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"searchHistory=0\r\n", false).unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn history_revision_needs_no_payload_access() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use sprawl_core::local::{SHARE_DELETE, SHARE_WRITE};
+        let (_dir, file) = revision_fixture();
+        // The open writer shares neither reads of the payload nor parseable contents.
+        let mut writer = std::fs::OpenOptions::new().write(true).share_mode(SHARE_WRITE | SHARE_DELETE).open(&file).unwrap();
+        std::io::Write::write_all(&mut writer, b"this is not an ini file").unwrap();
+        writer.sync_all().unwrap();
+        assert!(std::fs::read(&file).is_err(), "the fixture denies payload access");
+        let choice = HistoryChoice::capture(true, 1, Some(&file));
+        assert!(matches!(choice.revision, Revision::File { id: Some(_), .. }), "file revision from metadata alone");
+    }
+
+    #[test]
+    fn history_revision_handle_allows_the_settings_writer_to_replace_the_file() {
+        let (_dir, file) = revision_fixture();
+        let before = HistoryChoice::capture(true, 1, Some(&file)).revision;
+        let folder = open_revision_folder(&file).unwrap();
+        // The capture handle stays open through the same atomic replacement WinUI uses.
+        std::thread::scope(|threads| {
+            threads.spawn(|| sprawl_advisor::write_local(&file, b"searchHistory=1\r\n", true)).join().unwrap().unwrap();
+        });
+        let after = sprawl_core::local::entry_metadata(&folder, "settings.ini").unwrap().id.unwrap();
+        assert!(matches!(before, Revision::File { id: Some(id), .. } if id != after));
+        assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(true));
+    }
+
+    #[test]
+    fn equal_history_metadata_without_a_file_id_cannot_confirm_an_unchanged_file() {
+        let revision = Revision::File { id: None, len: 42, written_at: 100 };
+        assert!(!revision.confirms_same_file(revision));
+    }
 
     #[test]
     fn migration_requires_an_explicit_legacy_choice() {
