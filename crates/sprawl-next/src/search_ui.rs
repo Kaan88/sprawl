@@ -23,8 +23,8 @@ pub enum Saved {
     Pin(String),
     Unpin(String),
     Clear,
-    /// "Keep a history of searches".
-    Keep,
+    /// The value selected by clicking the history tick as shown when the menu opened.
+    Keep(bool),
 }
 
 /// Read the stored preference beside a disk history.
@@ -253,7 +253,7 @@ pub fn saved_menu(h: &History, query: &str, keep_on: bool, at: Rect, look: mdsha
         items.push(Item::new(Pop::Saved(Saved::Pin(q.clone())), "Pin this search").enabled(!q.is_empty()).sep());
     }
     items.push(Item::new(Pop::Saved(Saved::Clear), "Clear recent searches").enabled(!h.recent.is_empty()));
-    items.push(Item::new(Pop::Saved(Saved::Keep), "Keep a history of searches").checked(keep_on));
+    items.push(Item::new(Pop::Saved(Saved::Keep(!keep_on)), "Keep a history of searches").checked(keep_on));
     Menu::new(items, at.right(), at.bottom() + 2.0, true).with_look(look)
 }
 

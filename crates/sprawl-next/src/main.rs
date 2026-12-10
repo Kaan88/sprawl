@@ -1430,18 +1430,13 @@ impl Next {
     }
 
     /// Schedule any unfinished opt-out once the window has presented its first visible frame.
-    fn first_visible_frame(&mut self, visible: bool) -> bool {
-        if !visible || self.drives_asked || self.time {
-            return false;
-        }
-        self.drives_asked = true;
+    fn recover_history_on_startup(&mut self) {
         if self.saves && !sprawl_shell::search_logic::search_keeps_history(&self.page.settings) {
             if let (Some(path), Some(post)) = (self.history_store.disk_path(), self.post.clone()) {
                 let path = path.to_path_buf();
                 self.settings_writer().recover_history(path, post);
             }
         }
-        true
     }
 
     fn settings_save_failed(&mut self, why: String) {
@@ -1467,7 +1462,7 @@ impl Next {
                 self.history_change(|h| h.unpin(&q));
             }
             Saved::Clear => self.clear_recent(),
-            Saved::Keep => self.set_keep_history(!self.history_store.keeps_history(&self.page.settings)),
+            Saved::Keep(keep) => self.set_keep_history(keep),
         }
     }
 
@@ -1720,6 +1715,7 @@ impl Next {
     /// Writes `key` into the settings file, through the window's one writer (made the first time
     /// it is needed). Nothing in a timing run.
     fn write_setting(&mut self, key: &'static str, value: String) {
+        self.settings_applied.insert(key, settings_data::next_save_sequence());
         if !self.saves {
             return;
         }
@@ -2199,6 +2195,11 @@ impl Next {
         self.write_setting(key, if on { "1" } else { "0" }.into());
     }
 
+    fn choose_units(&mut self, name: &'static str) {
+        self.page.set_units(name);
+        self.write_setting("units", name.into());
+    }
+
     /// Runs a command of the menu bar (or its shortcut).
     fn run(&mut self, cx: &mut Cx<'_, Msg>, cmd: Cmd) {
         self.page.said = None;
@@ -2299,10 +2300,7 @@ impl Next {
                     self.view_command(&view_of(cx), tab, ViewCmd::Layout);
                 }
             }
-            Cmd::Units(name) => {
-                self.page.set_units(name);
-                self.write_setting("units", name.into());
-            }
+            Cmd::Units(name) => self.choose_units(name),
             Cmd::Tab(i) => self.show_tab(cx, i),
         }
         cx.request_redraw_all();
@@ -3669,10 +3667,31 @@ impl App for Next {
     }
 
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
+        Next::presented(self, FramePresentation::from(report), |next, at| next.finish_first_paint(cx, at));
+    }
+}
+
+/// The fields of the host's report the application uses, without a window or its context.
+struct FramePresentation {
+    ok: bool,
+    on_screen: bool,
+    at: Instant,
+}
+
+impl From<&Presented> for FramePresentation {
+    fn from(report: &Presented) -> Self {
+        Self { ok: report.ok, on_screen: report.on_screen, at: report.at }
+    }
+}
+
+impl Next {
+    fn presented(&mut self, report: FramePresentation, finish_timing: impl FnOnce(&mut Self, Instant)) {
         if !report.ok {
             return;
         }
-        if self.first_visible_frame(report.on_screen) {
+        if report.on_screen && !self.drives_asked && !self.time {
+            self.drives_asked = true;
+            self.recover_history_on_startup();
             // The drive picker's list, read once the first frame is up: asking every drive
             // for its label can wake a sleeping disk, and the window need not wait for it.
             self.request_search_drive_inventory(discover_search_drives);
@@ -3685,11 +3704,15 @@ impl App for Next {
             self.marks.presented_hidden.get_or_insert(report.at);
             return;
         }
+        finish_timing(self, report.at);
+    }
+
+    fn finish_first_paint(&mut self, cx: &mut Cx<'_, Msg>, presented_at: Instant) {
         // The first frame the system took for a window that is shown: it holds the search box,
         // as every frame does. Timed from the process's creation as Windows recorded it.
         let m = &self.marks;
         let at = |t: Option<Instant>| t.map_or_else(|| "?".to_string(), |t| format!("{:.1}", clock::ms(t)));
-        println!("first paint: {:.1} ms", clock::ms(report.at));
+        println!("first paint: {:.1} ms", clock::ms(presented_at));
         println!(
             "  from the process's creation{}: main entered {} ms, window made {} ms, first frame drawn {} ms, presented to the hidden window {} ms, shown and presented {:.1} ms",
             if clock::known() { "" } else { " (NOT KNOWN: counted from main instead)" },
@@ -3697,7 +3720,7 @@ impl App for Next {
             at(m.window),
             at(m.drawn),
             at(m.presented_hidden),
-            clock::ms(report.at),
+            clock::ms(presented_at),
         );
         let steps: Vec<String> = m.steps.iter().map(|(what, t)| format!("{what} {:.1}", clock::ms(*t))).collect();
         println!("  steps: {}", steps.join(", "));
@@ -3705,9 +3728,7 @@ impl App for Next {
         self.time = false;
         cx.exit();
     }
-}
 
-impl Next {
     /// A popup is open over the page (the bar's menus, the columns' menu, the row menu, a body's
     /// menu, the drive picker's list, a Search menu): the boxes do not have the keyboard meanwhile.
     fn popup_open(&self) -> bool {
@@ -5749,7 +5770,7 @@ mod tests {
     /// A window that writes its settings into `file` (made with `keepMe=1`), through a writer
     /// whose first write waits for the gate given, and posts to the channel returned.
     fn writing_window(tag: &str, gate: Option<std::sync::mpsc::Receiver<()>>) -> (Next, sprawl_core::local::OwnedDir, PathBuf, std::sync::mpsc::Receiver<Msg>) {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round6/fixtures");
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round7/fixtures");
         std::fs::create_dir_all(&target).unwrap();
         let dir = sprawl_core::local::OwnedDir::create_in(&target, tag).unwrap();
         let file = dir.path().join("Sprawl").join("settings.ini");
@@ -5774,14 +5795,14 @@ mod tests {
         // a run that writes no settings: at once
         let mut n = next();
         *n.history() = search_query::History { pinned: vec!["pinned one".into()], recent: vec!["r1".into(), "r2".into()] };
-        n.saved_pick(search_ui::Saved::Keep);
+        n.saved_pick(search_ui::Saved::Keep(false));
         assert_eq!((n.history().recent.len(), n.history().pinned.clone()), (0, vec!["pinned one".to_string()]));
         assert_eq!(n.page.settings.get("searchHistory"), Some("0"));
         // the menu, in a window whose disk is slow: nothing changes until the write has landed,
         // however long it takes, and then the window takes it
         let (open, gate) = std::sync::mpsc::channel();
         let (mut n, _dir, file, inbox) = writing_window("history-menu", Some(gate));
-        n.saved_pick(search_ui::Saved::Keep);
+        n.saved_pick(search_ui::Saved::Keep(false));
         assert_eq!(n.history().recent.len(), 2, "not before the write landed");
         assert_ne!(n.page.settings.get("searchHistory"), Some("0"));
         assert!(inbox.recv_timeout(Duration::from_millis(100)).is_err(), "still being written");
@@ -5893,8 +5914,36 @@ mod tests {
         a.page.settings.remember("searchHistory", "0");
         a.fire_search(Instant::now(), Hover::Recent, &l);
         let (_, menu) = a.page.ui.menu.as_ref().unwrap();
-        let keep = menu.items.iter().find(|item| matches!(item.id, search_ui::Pop::Saved(search_ui::Saved::Keep))).unwrap();
+        let keep = menu.items.iter().find(|item| matches!(item.id, search_ui::Pop::Saved(search_ui::Saved::Keep(_)))).unwrap();
         assert!(keep.checked, "opening the menu read B's stored preference");
+    }
+
+    #[test]
+    fn an_open_history_menu_keeps_the_value_the_user_chose() {
+        for keep_on in [false, true] {
+            let (mut a, _dir, file, inbox) = writing_window("menu-history-value", None);
+            let mut ini = Settings::load_from(&file);
+            ini.set_bool("searchHistory", keep_on);
+            ini.save_unstamped_to(&file).unwrap();
+            let l = a.page.lay(WINDOW.w, WINDOW.h);
+            a.fire_search(Instant::now(), Hover::Recent, &l);
+            let (_, menu) = a.page.ui.menu.as_ref().unwrap();
+            let item = menu.items.iter().find(|item| matches!(item.id, search_ui::Pop::Saved(search_ui::Saved::Keep(_)))).unwrap();
+            assert_eq!(item.checked, keep_on);
+            let search_ui::Pop::Saved(action) = item.id.clone() else { panic!("history item") };
+
+            let mut b = next();
+            b.saves = true;
+            b.writer = Some(writer_over(&file, None));
+            b.history_store = search_ui::HistoryStore::Disk(file.with_file_name("searches.txt"));
+            b.set_keep_history(!keep_on);
+            assert_eq!(b.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+            assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(!keep_on));
+
+            a.saved_pick(action);
+            deliver_settings_message(&mut a, &inbox);
+            assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(!keep_on));
+        }
     }
 
     #[test]
@@ -5919,7 +5968,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_recovery_waits_for_earlier_writes_and_reports_io_errors() {
+    fn presented_recovers_history_once_after_a_successful_visible_frame() {
         let (resume, gate) = std::sync::mpsc::channel();
         let (mut n, _dir, file, inbox) = writing_window("startup-recovery", Some(gate));
         let path = file.with_file_name("searches.txt");
@@ -5929,11 +5978,20 @@ mod tests {
         n.page.settings = Settings::load_from(&file);
         n.time = false;
 
-        assert!(!n.first_visible_frame(false));
+        let present = |n: &mut Next, ok, on_screen| {
+            n.presented(FramePresentation { ok, on_screen, at: Instant::now() }, |_, _| {
+                panic!("startup recovery is independent of first-paint timing");
+            });
+        };
+        present(&mut n, false, true);
+        present(&mut n, true, false);
+        assert!(!n.drives_asked);
+        assert_eq!(n.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
         assert_eq!(search_query::history_load_at(&path).recent, ["r1", "r2"]);
         n.writer.as_ref().unwrap().set("oAuto", "0".into());
-        assert!(n.first_visible_frame(true));
-        assert!(!n.first_visible_frame(true));
+        present(&mut n, true, true);
+        assert!(n.drives_asked);
+        present(&mut n, true, true);
         assert_eq!(search_query::history_load_at(&path).recent, ["r1", "r2"], "the first frame did not wait for the writer");
         resume.send(()).unwrap();
         assert_eq!(n.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
@@ -5942,12 +6000,13 @@ mod tests {
         assert_eq!(history.pinned, ["pinned one"]);
         deliver_settings_message(&mut n, &inbox);
         assert!(n.page.said.is_none());
+        assert!(inbox.try_recv().is_err(), "later frames do not enqueue another recovery");
 
         let blocked = path.with_file_name("blocked-history");
         std::fs::create_dir(&blocked).unwrap();
         n.history_store = search_ui::HistoryStore::Disk(blocked);
         n.drives_asked = false;
-        assert!(n.first_visible_frame(true));
+        present(&mut n, true, true);
         deliver_settings_message(&mut n, &inbox);
         assert!(n.page.said.as_deref().is_some_and(|why| why.contains("recent searches")));
     }
@@ -5995,18 +6054,76 @@ mod tests {
         });
     }
 
+    // Other tests read the global formatter while painting. Run these writer checks alone.
+    fn run_formatter_test_in_child(test: &str) -> bool {
+        const CHILD: &str = "SPRAWL_FORMAT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(CHILD, "1")
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+        true
+    }
+
+    #[test]
+    fn a_late_save_cannot_undo_an_options_units_choice() {
+        if run_formatter_test_in_child("tests::a_late_save_cannot_undo_an_options_units_choice") {
+            return;
+        }
+        let (mut n, _dir, file, inbox) = writing_window("late-save-options-units", None);
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("units", "2");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+
+        n.choose_units("uGB");
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut n, &inbox);
+        assert_eq!(n.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+        assert_eq!(Settings::load_from(&file).get("units"), Some("uGB"));
+        assert_eq!(n.page.settings.get("units"), Some("uGB"));
+        assert_eq!(listing::units(), 4);
+    }
+
+    #[test]
+    fn a_late_save_of_an_unrelated_key_keeps_the_open_theme_preview() {
+        let (mut n, _dir, file, inbox) = writing_window("late-save-theme", None);
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("oAuto", "0");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+        sp.draft.set(settings_data::MODE_KEY, "2");
+        n.settings_open = Some(sp);
+        let show_mode = |n: &mut Next, mode| {
+            n.mode = mode;
+            n.page.set_theme(mode == 2, false);
+        };
+        n.route_settings_outcome(&WINDOW, settings_page::Outcome::Mode(2), |n, out| {
+            let settings_page::Outcome::Mode(mode) = out else { panic!("theme preview") };
+            show_mode(n, mode);
+        });
+
+        resume.send(()).unwrap();
+        let done = inbox.recv_timeout(Duration::from_secs(5)).expect("late Save finished");
+        assert!(n.search_message(&WINDOW, done, show_mode).is_none());
+        assert_eq!(n.page.settings.bool("oAuto"), Some(false), "the saved key still applies");
+        assert_eq!(n.mode, 2);
+        assert!(n.page.dark);
+        let sp = n.settings_open.as_ref().unwrap();
+        assert_eq!(sp.draft.index(settings_data::MODE_KEY), 2);
+        assert!(sp.draft.dirty());
+    }
+
     #[test]
     fn a_late_save_updates_window_units_and_a_newer_save_wins() {
-        // Other tests read the global formatter while painting, so exercise it in a test process of its own.
-        const CHILD: &str = "SPRAWL_ROUND6_FORMAT_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::a_late_save_updates_window_units_and_a_newer_save_wins"])
-                .env(CHILD, "1")
-                .output().unwrap();
-            let stdout = String::from_utf8_lossy(&result.stdout);
-            assert!(result.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+        if run_formatter_test_in_child("tests::a_late_save_updates_window_units_and_a_newer_save_wins") {
             return;
         }
         let (mut n, _dir, file, inbox) = writing_window("late-window-units", None);
@@ -6081,7 +6198,7 @@ mod tests {
         b.search_key(KeyName::Enter, Mods::default(), false, &l);
         assert_eq!(search_query::history_load_at(&path).recent.first().unwrap(), "from the other window");
 
-        a.saved_pick(search_ui::Saved::Keep);
+        a.saved_pick(search_ui::Saved::Keep(false));
         let landed = inbox.recv_timeout(Duration::from_secs(5)).expect("history write completed");
         assert!(search_query::history_load_at(&path).recent.is_empty(), "the writer cleared disk before UI delivery");
         assert!(a.search_message(&WINDOW, landed, |_, _| {}).is_none());
@@ -6100,7 +6217,7 @@ mod tests {
         let mut sp = settings_over(&mut n, &file);
         assert!(sprawl_shell::search_logic::search_keeps_history(&sp.draft.settings));
 
-        n.saved_pick(search_ui::Saved::Keep);
+        n.saved_pick(search_ui::Saved::Keep(false));
         deliver_settings_message(&mut n, &inbox);
         sp.draft.set("oHeader", "0");
         let out = sp.save();
@@ -6126,7 +6243,7 @@ mod tests {
             } else {
                 file.with_file_name("searches.txt")
             };
-            n.saved_pick(search_ui::Saved::Keep);
+            n.saved_pick(search_ui::Saved::Keep(false));
             assert_ne!(Settings::load_from(&file).get("searchHistory"), Some("0"));
             n.route_settings_outcome(&WINDOW, settings_page::Outcome::Quit, |n, effect| {
                 assert_eq!(effect, settings_page::Outcome::Quit);
