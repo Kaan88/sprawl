@@ -496,7 +496,7 @@ fn remove_bound(part: &RegPart, root: &str, dir: &Path, expect: Option<u64>) -> 
     drop(subs);
     // only now, and never the backup this run wrote
     if let Some(b) = &backup {
-        prune(dir, Some(b), now());
+        prune(dir, Some(b));
     }
     (done, problems)
 }
@@ -1406,10 +1406,17 @@ fn backup_matches(b: &Backup, part: &RegPart, values: &[Value]) -> bool {
 /// the future still counts by its stamp and can go). Only files in Sprawl's own list are counted
 /// or removed, so a planted file of the same shape is left alone; an entry whose file is gone is
 /// dropped from the list. A list that can't be read holds everything as it is. Under the lists'
-/// lock ([`locked`]); a record in [`RECORDS`] whose backup is gone is dropped too.
-fn prune(dir: &Path, keep: Option<&Path>, now: u64) {
+/// lock ([`locked`]); a record in [`RECORDS`] whose backup is gone is dropped too. The clock is
+/// read once the lock is held: read before, another clean-up's backup listed meanwhile would be
+/// stamped after it, counted as one from the future, and could go.
+fn prune(dir: &Path, keep: Option<&Path>) {
+    prune_with(dir, keep, now);
+}
+
+/// [`prune`] with the clock `clock` (a test's fixed time).
+fn prune_with(dir: &Path, keep: Option<&Path>, clock: impl FnOnce() -> u64) {
     let _ = locked(dir, || {
-        prune_held(dir, keep, now);
+        prune_held(dir, keep, clock());
         Ok(())
     });
 }
@@ -1987,7 +1994,7 @@ mod tests {
                         let values = vec![(part.key.to_string(), format!("v{t}-{i}"), SZ, utf16("x"))];
                         let path = write_backup(part, &values, &dir).map_err(|e| format!("backup {t}-{i}: {e}"))?;
                         note_removed(&dir, &path, &[0]).map_err(|e| format!("record {t}-{i}: {e}"))?;
-                        prune(&dir, Some(&path), now());
+                        prune(&dir, Some(&path));
                         made.push(path);
                     }
                     Ok::<_, String>(made)
@@ -2248,7 +2255,7 @@ mod tests {
         // a folder of the backup shape that can't be removed, and is not in the list
         let folder = dir.0.join(format!("{PREFIX}0000000000-bb.json"));
         std::fs::create_dir(&folder).unwrap();
-        prune(&dir.0, Some(&new), 20_000);
+        prune_with(&dir.0, Some(&new), || 20_000);
         assert!(new.exists(), "the backup just written stays");
         assert!(folder.exists(), "a file outside the list is never removed");
         // ten are kept in all, the new one among them: three of the twelve go
@@ -2281,7 +2288,7 @@ mod tests {
         let mut m = read_manifest(&dir.0).unwrap();
         m.files.push(ManifestFile { name: format!("{PREFIX}{:010}-99.json", 5), sha256: "00".into(), part: "registry.explorer/runmru".into(), values: 0, removed: None, pending: false });
         save_manifest(&dir.0, &m).unwrap();
-        prune(&dir.0, Some(&real), now());
+        prune(&dir.0, Some(&real));
         assert!(real.exists(), "the real backup survives");
         assert_eq!(shaped_count(&dir.0), 11, "the real one and the ten planted ones");
         let m = read_manifest(&dir.0).unwrap();
@@ -2307,7 +2314,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.0.join(MANIFEST)).unwrap(), garbage, "the list is untouched");
         assert_eq!(shaped_count(&dir.0), 0, "the backup that couldn't be listed was removed");
         // prune leaves it alone too, rather than rewriting an empty list
-        prune(&dir.0, None, now());
+        prune(&dir.0, None);
         assert_eq!(std::fs::read(dir.0.join(MANIFEST)).unwrap(), garbage);
     }
 
