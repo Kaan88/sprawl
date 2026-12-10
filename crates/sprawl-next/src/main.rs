@@ -244,13 +244,14 @@ struct Next {
 /// A request to the settings writer.
 enum SettingsJob {
     Set(&'static str, String),
-    /// Answer on this once everything asked for before is written.
-    Flush(std::sync::mpsc::Sender<()>),
+    /// Answer on this once everything asked for before is written: whether it all was (the
+    /// last failure since the flush before, when one was not).
+    Flush(std::sync::mpsc::Sender<Result<(), String>>),
 }
 
 /// The one thread that writes this window's settings, in the order they were asked for. What
 /// has queued up while it wrote is written together, a key's newest value winning, through
-/// `save`; what `save` says went wrong goes to `report` (the footer).
+/// `save`; what `save` says went wrong goes to `report` (the footer), and to the next flush.
 struct SettingsWriter {
     tx: std::sync::mpsc::Sender<SettingsJob>,
 }
@@ -259,8 +260,9 @@ impl SettingsWriter {
     fn spawn(mut save: impl FnMut(&[(&'static str, String)]) -> Result<(), String> + Send + 'static, report: impl Fn(String) + Send + 'static) -> SettingsWriter {
         let (tx, rx) = std::sync::mpsc::channel::<SettingsJob>();
         std::thread::spawn(move || {
+            let mut failed: Option<String> = None;
             while let Ok(first) = rx.recv() {
-                let (mut batch, mut done): (Vec<(&'static str, String)>, Vec<std::sync::mpsc::Sender<()>>) = (Vec::new(), Vec::new());
+                let (mut batch, mut done): (Vec<(&'static str, String)>, Vec<std::sync::mpsc::Sender<Result<(), String>>>) = (Vec::new(), Vec::new());
                 for job in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
                     match job {
                         SettingsJob::Set(key, value) => match batch.iter_mut().find(|(k, _)| *k == key) {
@@ -272,11 +274,15 @@ impl SettingsWriter {
                 }
                 if !batch.is_empty() {
                     if let Err(why) = save(&batch) {
-                        report(why);
+                        report(why.clone());
+                        failed = Some(why);
                     }
                 }
-                for answer in done {
-                    let _ = answer.send(());
+                if !done.is_empty() {
+                    let answer = failed.take().map_or(Ok(()), Err);
+                    for to in done {
+                        let _ = to.send(answer.clone());
+                    }
                 }
             }
         });
@@ -288,10 +294,17 @@ impl SettingsWriter {
         let _ = self.tx.send(SettingsJob::Set(key, value));
     }
 
-    /// Waits until everything asked for before is written, at most `most`; false if it was not.
-    fn flush(&self, most: Duration) -> bool {
+    /// Waits until everything asked for before is written, at most `most`. Err says what was
+    /// not: a save that failed since the last flush, a writer that did not answer in time.
+    fn flush(&self, most: Duration) -> Result<(), String> {
         let (answer, done) = std::sync::mpsc::channel();
-        self.tx.send(SettingsJob::Flush(answer)).is_ok() && done.recv_timeout(most).is_ok()
+        let unsaved = || "Sprawl's settings writer stopped, so the last setting changes weren't saved.".to_string();
+        self.tx.send(SettingsJob::Flush(answer)).map_err(|_| unsaved())?;
+        match done.recv_timeout(most) {
+            Ok(answer) => answer,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!("Saving the settings took longer than {} seconds, so the last changes may not have been saved.", most.as_secs())),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(unsaved()),
+        }
     }
 }
 
@@ -301,18 +314,50 @@ impl SettingsWriter {
 /// stamped from here: this front end does not run the WinUI front end's Search-drive migration,
 /// which a stamp would tell it had been done (`Settings::save_unstamped`).
 fn save_settings_file(batch: &[(&'static str, String)]) -> Result<(), String> {
-    let mut s = Settings::load();
+    save_settings_with(batch, Settings::load(), Settings::save_unstamped)
+}
+
+/// [`save_settings_file`] with the settings as read (`s`) and the save given (the user's file;
+/// a test's temp file).
+fn save_settings_with(batch: &[(&'static str, String)], mut s: Settings, save: impl FnOnce(&mut Settings) -> std::io::Result<()>) -> Result<(), String> {
     if let Some(why) = s.unreadable() {
         return Err(format!("Settings couldn't be read ({why}), so this change wasn't saved."));
     }
     for (key, value) in batch {
         s.set(key, value.clone());
     }
-    s.save_unstamped().map_err(|e| format!("Couldn't save the settings: {e}"))
+    save(&mut s).map_err(|e| format!("Couldn't save the settings: {e}"))
 }
 
 /// How long closing waits for the settings to be written (the file's lock waits up to 3 s).
 const SETTINGS_FLUSH: Duration = Duration::from_secs(5);
+/// How long closing waits for a CSV export still being written.
+const EXPORT_WAIT: Duration = Duration::from_secs(10);
+
+/// Whether `job` finished within `most` (checked every few milliseconds).
+fn finished_within(job: &std::thread::JoinHandle<()>, most: Duration) -> bool {
+    let until = Instant::now() + most;
+    while !job.is_finished() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// What closing has to tell before the window goes: the settings not saved (`flushed`), a CSV
+/// export cut off (`export_done` false). None when all is well.
+fn close_note(flushed: Result<(), String>, export_done: bool) -> Option<String> {
+    let mut lines = Vec::new();
+    if let Err(why) = flushed {
+        lines.push(why);
+    }
+    if !export_done {
+        lines.push("A CSV export was still being written and was cut off: the file in Documents may be incomplete.".to_string());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n\n"))
+}
 
 /// Writes `tree` in WizTree's CSV format into a new file in `dir`, named as the WinUI front end
 /// names its export ("Sprawl export <stamp>.csv"). An existing file is never opened for writing:
@@ -563,13 +608,13 @@ impl Next {
         if let Some(value) = self.place.capture_now(cx.window()).filter(|_| self.saves) {
             self.write_setting(PLACE_KEY, value);
         }
-        // every setting asked for is written before the window goes
-        if let Some(w) = &self.writer {
-            w.flush(SETTINGS_FLUSH);
-        }
-        // a CSV export being written is finished, not cut off
-        if let Some(export) = self.export.take() {
-            let _ = export.join();
+        // every setting asked for is written before the window goes, and a CSV export being
+        // written is finished, each waited for a while; what was not is said before the window
+        // goes (the footer goes with it)
+        let flushed = self.writer.as_ref().map_or(Ok(()), |w| w.flush(SETTINGS_FLUSH));
+        let export_done = self.export.take().is_none_or(|export| finished_within(&export, EXPORT_WAIT));
+        if let Some(note) = close_note(flushed, export_done) {
+            rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title("Sprawl").set_description(note).set_buttons(rfd::MessageButtons::Ok).show();
         }
         cx.exit();
     }
@@ -2644,15 +2689,21 @@ mod tests {
             writer.set(page::TABLE_KEY, format!("columns {v}"));
         }
         writer.set("units", "uGB".into());
-        assert!(writer.flush(Duration::from_secs(5)), "flushed at close");
+        assert_eq!(writer.flush(Duration::from_secs(5)), Ok(()), "flushed at close");
         let file_now = file.lock().unwrap().clone();
         assert_eq!(file_now.get("nextWindow").map(String::as_str), Some("place 19"), "the newest value wins");
         assert_eq!(file_now.get(page::TABLE_KEY).map(String::as_str), Some("columns 19"));
         assert_eq!(file_now.get("units").map(String::as_str), Some("uGB"));
         assert!(writes.lock().unwrap().len() < 41, "what queued up was written together: {:?}", writes.lock().unwrap());
+        // a save failing at close: the flush says so (and the footer was told), and the window's
+        // close says it before the window goes
         writer.set("bad", "1".into());
-        assert!(writer.flush(Duration::from_secs(5)));
+        let flushed = writer.flush(Duration::from_secs(5));
+        assert_eq!(flushed, Err("Couldn't save the settings: denied".to_string()));
         assert_eq!(*said.lock().unwrap(), ["Couldn't save the settings: denied"], "an error is said, not dropped");
+        assert_eq!(close_note(flushed, true).as_deref(), Some("Couldn't save the settings: denied"));
+        // told once: the next flush with nothing failing since is clean
+        assert_eq!(writer.flush(Duration::from_secs(5)), Ok(()));
         // a timing run writes nothing, and makes no writer
         let mut n = next();
         n.write_setting("units", "uGB".into());
@@ -2661,6 +2712,48 @@ mod tests {
         n.keep("nextTreeColumns", "a line".into());
         assert_eq!(n.page.settings.get("nextTreeColumns"), Some("a line"));
         assert!(!n.page.settings.has_pending());
+    }
+
+    #[test]
+    fn closing_waits_a_while_for_the_settings_and_an_export_and_says_what_it_did_not_get() {
+        // a writer that does not answer in time (its save held by the test)
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let writer = SettingsWriter::spawn(
+            move |_| {
+                let _ = held.recv();
+                Ok(())
+            },
+            |_| {},
+        );
+        writer.set("units", "uGB".into());
+        let flushed = writer.flush(Duration::from_millis(50));
+        assert!(flushed.as_ref().is_err_and(|why| why.contains("took longer")), "{flushed:?}");
+        hold.send(()).unwrap();
+        // an export still being written when the wait is over
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let export = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        assert!(!finished_within(&export, Duration::from_millis(30)));
+        let note = close_note(flushed, false).unwrap();
+        assert!(note.contains("took longer") && note.contains("CSV export"), "{note}");
+        release.send(()).unwrap();
+        assert!(finished_within(&export, Duration::from_secs(5)));
+        assert_eq!(close_note(Ok(()), true), None, "nothing to say");
+    }
+
+    #[test]
+    fn the_settings_save_writes_its_keys_unstamped_through_save_unstamped_on_a_temp_file() {
+        let dir = temp("settings");
+        let p = dir.path().join("Sprawl").join("settings.ini");
+        let batch = [("nextWindow", "placed".to_string()), (page::TABLE_KEY, "columns".to_string())];
+        save_settings_with(&batch, Settings::default(), |s| s.save_unstamped_to(&p)).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("nextWindow=placed\r\n") && text.contains("nextSearchColumns=columns\r\n"), "{text}");
+        assert!(!text.contains("settingsSchema"), "not stamped: {text}");
+        // what the save says went wrong is the footer's line
+        let failed = save_settings_with(&batch, Settings::default(), |_| Err(std::io::Error::other("denied")));
+        assert_eq!(failed, Err("Couldn't save the settings: denied".to_string()));
     }
 
     #[test]

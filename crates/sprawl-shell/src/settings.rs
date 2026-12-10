@@ -151,8 +151,18 @@ impl Settings {
     /// front end that does not run [`migrate_search`](Self::migrate_search) (the mdshared-ui
     /// port), whose stamp would tell the WinUI front end the migration had been done.
     pub fn save_unstamped(&mut self) -> io::Result<()> {
+        self.save_unstamped_controlled(path, read_only())
+    }
+
+    /// [`save_unstamped`](Self::save_unstamped) to the file at `path`
+    /// (`<root>/Sprawl/settings.ini`), for tests that must never touch the user's own file.
+    pub fn save_unstamped_to(&mut self, path: &Path) -> io::Result<()> {
+        self.save_unstamped_controlled(|| Some(path.to_path_buf()), read_only())
+    }
+
+    fn save_unstamped_controlled(&mut self, locate: impl FnOnce() -> Option<PathBuf>, sandbox: bool) -> io::Result<()> {
         self.unstamped = true;
-        let saved = self.save();
+        let saved = self.save_at_controlled(locate, sandbox);
         self.unstamped = false;
         saved
     }
@@ -341,6 +351,31 @@ mod tests {
         again.set("units", "uGB");
         again.unstamped = true;
         again.save_at(&p).unwrap();
+        assert_eq!(read(&p).unwrap()[SCHEMA], VERSION);
+    }
+
+    /// `save_unstamped` itself (its flag set and cleared round the save), on a temp location.
+    #[test]
+    fn save_unstamped_writes_its_keys_without_a_stamp_and_stamps_again_after() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-settings").unwrap();
+        let p = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&p, b"oSearchDrives=1\r\n", false).unwrap();
+        let mut next = Settings::load_at(Some(&p));
+        next.set("nextWindow", "placed");
+        next.save_unstamped_controlled(|| Some(p.clone()), false).unwrap();
+        let disk = read(&p).unwrap();
+        assert!(!disk.contains_key(SCHEMA), "no stamp");
+        assert_eq!((disk["nextWindow"].as_str(), disk["oSearchDrives"].as_str()), ("placed", "1"));
+        assert!(!next.unstamped, "the flag is cleared after");
+        next.set("units", "uGB");
+        next.save_unstamped_to(&p).unwrap();
+        assert!(!read(&p).unwrap().contains_key(SCHEMA));
+        // a picture's run writes nothing
+        next.set("units", "uMB");
+        assert!(next.save_unstamped_controlled(|| Some(p.clone()), true).is_err());
+        assert_eq!(read(&p).unwrap()["units"], "uGB");
+        // the same copy's plain save stamps
+        next.save_at(&p).unwrap();
         assert_eq!(read(&p).unwrap()[SCHEMA], VERSION);
     }
 
