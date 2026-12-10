@@ -83,6 +83,17 @@ pub const COL_FOLDER: u32 = 4;
 /// Allocated, which came after the others (ids are kept in the saved columns' line).
 pub const COL_ALLOC: u32 = 5;
 
+pub fn sort_title(column: u32) -> Option<&'static str> {
+    Some(match column {
+        COL_NAME => "Name",
+        COL_SIZE => "Size",
+        COL_ALLOC => "Allocated",
+        COL_MODIFIED => "Modified",
+        COL_FOLDER => "Folder",
+        _ => return None,
+    })
+}
+
 /// The switches the menus tick that this build can change, as they stand now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ticks {

@@ -2082,21 +2082,7 @@ impl Next {
                 let on = !self.page.header.auto_scan;
                 self.switch("oAuto", on);
             }
-            Cmd::Sort(column) if !self.page.on_search() => {
-                let title = match column {
-                    menus::COL_NAME => "Name",
-                    menus::COL_SIZE => "Size",
-                    menus::COL_MODIFIED => "Modified",
-                    _ => "Folder",
-                };
-                self.sort_view(&view_of(cx), ViewCmd::Sort(title), title);
-            }
-            Cmd::Sort(column) => {
-                if self.page.sort_by(column) {
-                    self.search();
-                    self.save_table();
-                }
-            }
+            Cmd::Sort(column) => self.sort_column(&view_of(cx), column),
             Cmd::Reverse if !self.page.on_search() => self.sort_view(&view_of(cx), ViewCmd::Reverse, "Reverse Order"),
             Cmd::Reverse => {
                 self.page.sort_reverse();
@@ -2907,6 +2893,17 @@ trait PageDrawHost {
 impl PageDrawHost for Cx<'_, Msg> {
     fn animation(&mut self) -> Option<&mut mdshared_ui::anim::Animator> {
         Some(self.anim())
+    fn sort_column(&mut self, view: &View, column: u32) {
+        if self.page.on_search() {
+            if self.page.sort_by(column) {
+                self.search();
+                self.save_table();
+            }
+        } else if let Some(title) = menus::sort_title(column) {
+            self.sort_view(view, ViewCmd::Sort(title), title);
+        }
+    }
+
     }
 
     fn ime_focus(&mut self, rect: Option<Rect>) {
