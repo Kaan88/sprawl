@@ -693,16 +693,29 @@ pub(crate) mod tests {
     #[test]
     fn sealed_privacy_leaves_editable_parts_out_without_opening_databases() {
         let (base, places) = fixture("no-row-reads");
+        let editable = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release\formhistory.sqlite");
+        std::fs::remove_file(&editable).unwrap();
+        {
+            let db = rusqlite::Connection::open(&editable).unwrap();
+            db.execute_batch("PRAGMA user_version = 4;
+                CREATE TABLE moz_formhistory (id INTEGER PRIMARY KEY, fieldname TEXT NOT NULL, value TEXT NOT NULL);
+                INSERT INTO moz_formhistory (fieldname, value) VALUES ('fixture', 'search');").unwrap();
+        }
+        let before = std::fs::read(&editable).unwrap();
+        assert_eq!(edit::rows(Edit::FirefoxForms, &editable), Some(1));
         let tree = sprawl_core::scan(&base, |_| {}).unwrap();
-        // The fixture has editable Firefox databases and ordinary file-set parts.
-        let simulated = find_with(&tree, &places, |_, _| HashMap::new(), |_, _| Some(2));
-        assert!(simulated.iter().any(|f| matches!(f.action, Some(Action::Edit { .. }))));
         edit::REFUSE_ROW_READS.set(true);
-        let sealed = find_fixture(&tree, &places);
+        let report = std::panic::catch_unwind(|| crate::advise_cleaners_fixture(
+            &tree, &[], &crate::facts::Facts::default(), &base, &places, true,
+        ));
         edit::REFUSE_ROW_READS.set(false);
-        assert!(sealed.iter().any(|f| matches!(f.action, Some(Action::Set { .. }))));
-        assert!(sealed.iter().all(|f| !matches!(f.action, Some(Action::Edit { .. }))));
+        let unchanged = std::fs::read(&editable).unwrap() == before;
         std::fs::remove_dir_all(base).unwrap();
+        let report = report.unwrap();
+        assert!(unchanged);
+        assert!(report.privacy.iter().any(|f| matches!(f.action, Some(Action::Set { .. }))));
+        assert!(report.privacy.iter().chain(report.privacy_held.iter().map(|(f, _)| f))
+            .all(|f| !matches!(f.action, Some(Action::Edit { .. }))));
     }
 
     #[test]
