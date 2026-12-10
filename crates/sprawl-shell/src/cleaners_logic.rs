@@ -16,6 +16,9 @@ pub struct PrevItem {
     pub key: String,
     /// None: a program's own command decides what goes.
     pub got: Option<sprawl_advisor::clean::Preview>,
+    /// The count kept for the review's figures, with what it was counted in
+    /// ([`crate::cleanup_logic::CountJob`]).
+    pub counted: Option<crate::cleanup_logic::Counted>,
 }
 
 pub enum PreviewRun {

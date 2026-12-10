@@ -42,13 +42,10 @@ pub struct Cleanup {
     pub running: Option<Running>,
     /// The last clean-up's result, shown until dismissed.
     pub done: Option<Done>,
-    /// What a pattern or keep-days item would free now, counted when the review opens (by path key).
-    pub measured: std::collections::HashMap<String, u64>,
-    /// For each of [`Cleanup::measured`]: whether another item of the plan was beside it when
-    /// it was counted ([`clean::plan_crowded`]). A count made otherwise than the ticks are now
-    /// is no longer shown as counted.
-    measured_crowded: std::collections::HashMap<String, bool>,
-    measuring: Option<Receiver<(String, u64, bool)>>,
+    /// What an item would free now, counted by the run's own tests (by path key), with what it
+    /// was counted in: shown as counted only while that is as it is now ([`Cleanup::counted`]).
+    measured: std::collections::HashMap<String, Counted>,
+    measuring: Option<Receiver<(String, Counted)>>,
     /// Ticked privacy parts (Report::privacy), by lower-case path: only ever by the user, one by
     /// one. A set that went is unticked; one held back stays ticked for "Check again".
     privacy_ticked: HashSet<String>,
@@ -144,7 +141,6 @@ impl Cleanup {
         self.armed = None;
         self.ai_ticked.clear();
         self.measured.clear();
-        self.measured_crowded.clear();
         self.measuring = None;
         self.context = next;
         true
@@ -868,6 +864,64 @@ pub fn forced_delete(f: &Finding) -> Finding {
 /// held back, each with its reason.
 pub type ReviewSplit = (Vec<(usize, Finding)>, Vec<(Finding, String)>);
 
+/// A count of what the run would free for one finding, with what it was counted in: the plan's
+/// items that bear on it ([`clean::plan_context`]) and where it goes. Made only through a
+/// [`CountPlan`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Counted {
+    pub bytes: u64,
+    context: Vec<PathBuf>,
+    to_bin: bool,
+}
+
+impl Counted {
+    /// Where the item goes, as counted: to the Recycle Bin, or deleted for good.
+    pub fn to_bin(&self) -> bool {
+        self.to_bin
+    }
+
+    /// This count, of `bytes`.
+    pub fn with(self, bytes: u64) -> Counted {
+        Counted { bytes, ..self }
+    }
+}
+
+/// What a count is made in ([`Cleanup::count_plan`]).
+#[derive(Clone, Debug)]
+pub struct CountPlan {
+    roots: Arc<Vec<PathBuf>>,
+    bin_on: bool,
+}
+
+impl CountPlan {
+    /// The count of `f` to make in this plan, on any thread; None when Sprawl doesn't run it.
+    pub fn job(&self, f: &Finding) -> Option<CountJob> {
+        let (action, _) = clean::action(f)?;
+        let counted = Counted { bytes: 0, context: clean::plan_context(&self.roots, &f.path), to_bin: goes_to_bin(f, self.bin_on) };
+        Some(CountJob { path: f.path.clone(), action, counted, roots: self.roots.clone() })
+    }
+}
+
+/// One count to make ([`CountPlan::job`]).
+pub struct CountJob {
+    pub path: PathBuf,
+    action: Action,
+    counted: Counted,
+    roots: Arc<Vec<PathBuf>>,
+}
+
+impl CountJob {
+    /// What the run would take, by its own tests, with what `spare` leaves, in the plan and
+    /// sent where the run sends it ([`clean::preview_to`], `keep` its biggest files), and the
+    /// count to keep; None where Sprawl can't count it (a program's own command).
+    pub fn preview(&self, spare: &clean::Spare, keep: usize) -> Option<(clean::Preview, Counted)> {
+        let spare = clean::Spare { plan_roots: Some(self.roots.clone()), ..spare.clone() };
+        let p = clean::preview_to(&self.path, &self.action, &spare, keep, self.counted.to_bin)?;
+        let c = self.counted.clone().with(p.bytes);
+        Some((p, c))
+    }
+}
+
 /// One item of a run as its worker takes it: the path, what is done to it, the application
 /// that must be closed (with its programs), whether it goes to the Recycle Bin, whether it is
 /// a privacy set, and the external command or the compression exactly as the review showed it.
@@ -906,7 +960,6 @@ impl Cleanup {
         self.own_ok = false;
         self.privacy_ok = false;
         self.measured.clear();
-        self.measured_crowded.clear();
         self.measuring = None;
     }
 
@@ -1051,39 +1104,68 @@ impl Cleanup {
         self.measuring.is_some()
     }
 
-    /// [`Cleanup::measure_to`], each counted as deleted for good (the WinUI app's call).
-    pub fn measure(&mut self, findings: Vec<Finding>, spare: clean::Spare) {
-        self.measure_to(findings, spare, false);
+    /// What the counts the review shows are made in now: the plan the ticks make, and where
+    /// each item goes (`bin_on`, the Recycle Bin setting). Every count of what an item would
+    /// free is made through one, whoever asks for it (the review, Preview, the AI's question).
+    pub fn count_plan(&self, bin_on: bool) -> CountPlan {
+        CountPlan { roots: Arc::new(self.plan_keys()), bin_on }
     }
 
-    /// Count again, on a thread, what the run would free for each of `findings` that is an
-    /// estimate, where it goes ([`goes_to_bin`], `bin_on` the setting), as the run counts it;
-    /// the answers replace the earlier ones as they come.
+    /// Keep `c`, the count of the finding at `k`.
+    pub fn note_counted(&mut self, k: String, c: Counted) {
+        self.measured.insert(k, c);
+    }
+
+    /// Forget every count (a new report).
+    pub fn clear_counts(&mut self) {
+        self.measured.clear();
+    }
+
+    /// What `f` would free, as counted in the plan the ticks make now and where it goes now
+    /// (`bin_on`); None when it wasn't counted so.
+    pub fn counted(&self, f: &Finding, bin_on: bool) -> Option<u64> {
+        let c = self.measured.get(&key(&f.path))?;
+        (c.context == clean::plan_context(&self.plan_keys(), &f.path) && c.to_bin == goes_to_bin(f, bin_on)).then_some(c.bytes)
+    }
+
+    /// `f` was counted in the plan the ticks make now ([`Cleanup::counted`]).
+    pub fn measured_now(&self, f: &Finding, bin_on: bool) -> bool {
+        self.counted(f, bin_on).is_some()
+    }
+
+    /// A count of what `f` frees may differ from the scan's figure: it is an estimate ("up to"),
+    /// or a whole delete beside another item of the plan, which the run holds whole where the
+    /// scan can't tell it for sure ([`clean::plan_crowded`]). Shown "up to" until counted.
+    pub fn needs_count(&self, f: &Finding) -> bool {
+        f.estimate() || (matches!(f.action, Some(Action::Remove) | Some(Action::Clear { days: 0 })) && clean::plan_crowded(&self.plan_keys(), &f.path))
+    }
+
+    /// Count again, on a thread, what the run would free for each of `findings` whose figure
+    /// may differ from the scan's ([`Cleanup::needs_count`]), in the plan the ticks make now
+    /// and where each goes (`bin_on`, the setting), as the run counts it; the answers replace
+    /// the earlier ones as they come.
     pub fn measure_to(&mut self, findings: Vec<Finding>, spare: clean::Spare, bin_on: bool) {
-        let work: Vec<(PathBuf, Action, bool)> = findings.into_iter().filter(|f| f.estimate()).filter_map(|f| Some((f.path.clone(), clean::action(&f)?.0, goes_to_bin(&f, bin_on)))).collect();
-        let c = self;
+        // counted in the plan the ticks make now, as the run will judge it ([`Cleanup::plan_run`])
+        let plan = self.count_plan(bin_on);
+        let work: Vec<CountJob> = findings.iter().filter(|f| self.needs_count(f)).filter_map(|f| plan.job(f)).collect();
         if work.is_empty() {
             return;
         }
-        // counted in the plan the ticks make now, as the run will judge it ([`Cleanup::plan_run`])
-        let roots = std::sync::Arc::new(c.plan_keys());
-        let mut spare = spare;
-        spare.plan_roots = Some(roots.clone());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            for (p, a, to_bin) in work {
-                if let Some(b) = clean::would_free_to(&p, &a, &spare, to_bin) {
-                    if tx.send((key(&p), b, clean::plan_crowded(&roots, &p))).is_err() {
+            for job in work {
+                if let Some((_, counted)) = job.preview(&spare, 0) {
+                    if tx.send((key(&job.path), counted)).is_err() {
                         return;
                     }
                 }
             }
         });
-        c.measuring = Some(rx);
+        self.measuring = Some(rx);
     }
 
-    /// The answers of [`Cleanup::measure`] so far, taken in: None when no count is going, else
-    /// whether any came, and whether the count is over.
+    /// The answers of [`Cleanup::measure_to`] so far, taken in: None when no count is going,
+    /// else whether any came, and whether the count is over.
     pub fn poll_measured(&mut self) -> Option<(bool, bool)> {
         let rx = self.measuring.as_ref()?;
         let mut got = Vec::new();
@@ -1098,9 +1180,8 @@ impl Cleanup {
             self.measuring = None;
         }
         let any = !got.is_empty();
-        for (k, b, crowded) in got {
-            self.measured.insert(k.clone(), b);
-            self.measured_crowded.insert(k, crowded);
+        for (k, c) in got {
+            self.measured.insert(k, c);
         }
         Some((any, done))
     }
@@ -1115,21 +1196,14 @@ impl Cleanup {
         }
     }
 
-    /// `f` was counted ([`Cleanup::measure_to`]) in a plan that judges it as the ticks would now:
-    /// with, or without, another of the plan's items beside it.
-    pub fn measured_now(&self, f: &Finding) -> bool {
-        let k = key(&f.path);
-        self.measured.contains_key(&k)
-            && self.measured_crowded.get(&k).is_none_or(|&c| c == clean::plan_crowded(&self.plan_keys(), &f.path))
-    }
-
-    /// The size the review shows for a ticked finding: counted now, or "up to" the scan's.
-    pub fn review_size(&self, f: &Finding) -> (u64, bool) {
-        match self.measured.get(&key(&f.path)).filter(|_| self.measured_now(f)) {
-            Some(&b) => (b, false),
+    /// The size the review shows for a ticked finding: counted now ([`Cleanup::counted`]), or
+    /// the scan's, "up to" where a count may differ ([`Cleanup::needs_count`]).
+    pub fn review_size(&self, f: &Finding, bin_on: bool) -> (u64, bool) {
+        match self.counted(f, bin_on) {
+            Some(b) => (b, false),
             None => match f.gain {
                 Some(g) => (g, true),
-                None => (f.bytes, f.estimate()),
+                None => (f.bytes, self.needs_count(f)),
             },
         }
     }
@@ -1883,7 +1957,7 @@ impl Cleanup {
     /// A review group's heading: what happens to its items, how many, and their size.
     pub fn review_group_heading(&self, o: Fate, picked: &[(usize, Finding)], bin_on: bool, size: &dyn Fn(u64) -> String) -> String {
         let of: Vec<&Finding> = picked.iter().map(|(_, f)| f).filter(|f| outcome(f, bin_on) == o).collect();
-        let total: u64 = of.iter().map(|f| self.review_size(f).0).sum();
+        let total: u64 = of.iter().map(|f| self.review_size(f, bin_on).0).sum();
         let n = if of.len() == 1 { "1 item".to_string() } else { format!("{} items", of.len()) };
         let total = if o == Fate::Link || total == 0 { String::new() } else { format!(" · {}", size(total)) };
         format!("{} · {n}{total}", o.heading())
@@ -3579,7 +3653,7 @@ mod run_tests {
         let seen: clean::Seen = Arc::new(|_: &Path| clean::SeenAt::Unknown);
         let spare = clean::Spare { since: Some(since), seen: Some(seen), ..Default::default() };
         let measure = |c: &mut Cleanup, findings: Vec<Finding>| {
-            c.measure(findings, spare.clone());
+            c.measure_to(findings, spare.clone(), false);
             let until = Instant::now() + Duration::from_secs(60);
             while !matches!(c.poll_measured(), Some((_, true)) | None) {
                 assert!(Instant::now() < until, "the count never ended");
@@ -3590,12 +3664,79 @@ mod run_tests {
         c.toggle(key(&a));
         c.toggle(key(&b));
         measure(&mut c, vec![fa.clone(), fb.clone()]);
-        assert_eq!((c.review_size(&fa), c.review_size(&fb)), ((0, false), (0, false)), "side by side, neither goes");
+        assert_eq!((c.review_size(&fa, false), c.review_size(&fb, false)), ((0, false), (0, false)), "side by side, neither goes");
         c.toggle(key(&b));
-        assert!(!c.measured_now(&fa));
-        assert_eq!(c.review_size(&fa), (1000, true), "counted beside b: shown \"up to\" now");
+        assert!(!c.measured_now(&fa, false));
+        assert_eq!(c.review_size(&fa, false), (1000, true), "counted beside b: shown \"up to\" now");
         measure(&mut c, vec![fa.clone()]);
-        assert_eq!(c.review_size(&fa), (1000, false), "alone, its file goes");
+        assert_eq!(c.review_size(&fa, false), (1000, false), "alone, its file goes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra on PR 27, round 5 #3: whole deletes side by side that the scan has no id for (as
+    /// on FAT) are shown "up to" until counted, and counted they are what the run takes:
+    /// nothing. Every count is made through the plan and kept with it and with where the item
+    /// goes; a count made for another destination isn't shown as counted.
+    #[test]
+    fn whole_deletes_side_by_side_count_what_the_run_takes() {
+        let dir = fixture("plan-whole");
+        let mk = |n: &str| {
+            let p = dir.join(n);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("data.bin"), b"12345").unwrap();
+            let mut f = finding(&p, Risk::Green, Remedy::Delete, Action::Remove);
+            f.bytes = 5;
+            (p, f)
+        };
+        let ((a, fa), (b, fb)) = (mk("a"), mk("b"));
+        assert!(!fa.estimate());
+        // one of the user's own, alone in its folder, its file with another name outside it:
+        // deleted for good it frees nothing, sent to the bin its bytes go there
+        let solo = dir.join("solo").join("c");
+        std::fs::create_dir_all(&solo).unwrap();
+        std::fs::write(solo.join("data.bin"), b"12345").unwrap();
+        std::fs::hard_link(solo.join("data.bin"), dir.join("other-name.bin")).unwrap();
+        let mut own = finding(&solo, Risk::Orange, Remedy::Delete, Action::Remove);
+        own.bytes = 5;
+        std::thread::sleep(Duration::from_millis(50));
+        let since = std::time::SystemTime::now();
+        std::thread::sleep(Duration::from_millis(50));
+        let seen: clean::Seen = Arc::new(|_: &Path| clean::SeenAt::Unknown);
+        let spare = clean::Spare { since: Some(since), seen: Some(seen), ..Default::default() };
+        let mut c = Cleanup::default();
+        c.toggle(key(&a));
+        assert_eq!(c.review_size(&fa, false), (5, false), "alone in the plan: the scan's figure");
+        c.toggle(key(&b));
+        assert_eq!((c.review_size(&fa, false), c.review_size(&fb, false)), ((5, true), (5, true)), "side by side: \"up to\" until counted");
+        c.measure_to(vec![fa.clone(), fb.clone()], spare.clone(), false);
+        let until = Instant::now() + Duration::from_secs(60);
+        while !matches!(c.poll_measured(), Some((_, true)) | None) {
+            assert!(Instant::now() < until, "the count never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((c.review_size(&fa, false), c.review_size(&fb, false)), ((0, false), (0, false)));
+        // Preview (the Cleaners tab's, the AI's count) is made the same way and says the same
+        let plan = c.count_plan(false);
+        for f in [&fa, &fb] {
+            let (p, counted) = plan.job(f).unwrap().preview(&spare, 5).unwrap();
+            assert_eq!((p.files, p.bytes, counted.bytes), (0, 0, 0), "{}", f.path.display());
+        }
+        // ...and the run, judged in the same plan, takes nothing
+        let in_plan = clean::Spare { plan_roots: Some(Arc::new(vec![a.clone(), b.clone()])), ..spare.clone() };
+        for p in [&a, &b] {
+            let o = clean::run_with(p, &Action::Remove, &in_plan, None, &AtomicBool::new(false), &mut |_| {});
+            assert_eq!((o.files, o.freed), (0, 0), "{:?}", o.problems);
+            assert!(p.join("data.bin").exists());
+        }
+        // counted where the run sends it, and kept with that: a count made for deleting isn't
+        // one for the bin
+        let (_, to_bin) = c.count_plan(true).job(&own).unwrap().preview(&spare, 0).unwrap();
+        let (_, gone) = c.count_plan(false).job(&own).unwrap().preview(&spare, 0).unwrap();
+        assert_eq!((to_bin.bytes, gone.bytes), (5, 0));
+        c.note_counted(key(&solo), gone);
+        assert_eq!(c.counted(&own, false), Some(0));
+        assert_eq!(c.counted(&own, true), None, "to the bin now: not counted so");
+        assert_eq!(c.review_size(&own, true), (5, false), "the scan's figure, not the count for deleting");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

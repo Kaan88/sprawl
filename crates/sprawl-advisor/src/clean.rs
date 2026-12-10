@@ -714,6 +714,19 @@ pub fn plan_crowded(roots: &[PathBuf], p: &Path) -> bool {
     })
 }
 
+/// The plan's items `roots` that bear on what a clean-up of `p` takes ([`plan_crowded`] for
+/// `p` and for everything inside it): those in the folder `p` is in, and those inside `p`;
+/// lower-case, sorted, `p` itself not counted. A count of `p` made in one plan holds in
+/// another with the same.
+pub fn plan_context(roots: &[PathBuf], p: &Path) -> Vec<PathBuf> {
+    let me = lower(p);
+    let folder = me.parent();
+    let mut out: Vec<PathBuf> = roots.iter().map(|r| lower(r)).filter(|r| *r != me && (r.parent() == folder || r.starts_with(&me))).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// [`Spare::warned`] from the paths a Delete's warning named.
 pub fn warned_set(paths: impl IntoIterator<Item = PathBuf>) -> std::sync::Arc<Vec<PathBuf>> {
     std::sync::Arc::new(paths.into_iter().collect())

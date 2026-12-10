@@ -271,29 +271,31 @@ impl State {
         if self.advisor.cleanup.is_measuring() {
             return;
         }
-        let c = &self.advisor.cleanup;
-        let ticked: Vec<Finding> = self.ticked_findings().into_iter().map(|(_, f)| f).filter(|f| !c.measured_now(f)).collect();
+        let (c, bin_on) = (&self.advisor.cleanup, self.recycle_on());
+        let ticked: Vec<Finding> = self.ticked_findings().into_iter().map(|(_, f)| f).filter(|f| !c.measured_now(f, bin_on)).collect();
         self.measure(ticked);
     }
 
     /// A new report: what each "up to" finding would free now, so the headline and the bar
     /// count that, not the scan's whole folder.
     pub(crate) fn cleanup_measure_report(&mut self) {
-        self.advisor.cleanup.measured.clear();
+        self.advisor.cleanup.clear_counts();
         let all: Vec<Finding> = self.advice().map(|r| r.findings.iter().zip(&r.counted).filter(|(_, c)| **c).map(|(f, _)| f.clone()).collect()).unwrap_or_default();
         self.measure(all);
     }
 
-    /// Count again, on a thread, what the run would free for each of `findings` that is an
-    /// estimate; the answers replace the earlier ones as they come.
+    /// Count again, on a thread, what the run would free for each of `findings` whose figure
+    /// may differ from the scan's, where the run sends it; the answers replace the earlier ones
+    /// as they come.
     fn measure(&mut self, findings: Vec<Finding>) {
         let spare = self.spare();
-        self.advisor.cleanup.measure(findings, spare);
+        let bin_on = self.recycle_on();
+        self.advisor.cleanup.measure_to(findings, spare, bin_on);
     }
 
     /// The size the review shows for a ticked finding: counted now, or "up to" the scan's.
     pub(crate) fn review_size(&self, f: &Finding) -> (u64, bool) {
-        self.advisor.cleanup.review_size(f)
+        self.advisor.cleanup.review_size(f, self.recycle_on())
     }
 
     /// Progress from the clean-up thread; at the end, the tree is updated in place.
