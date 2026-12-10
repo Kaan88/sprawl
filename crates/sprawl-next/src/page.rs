@@ -66,8 +66,12 @@ pub const FILES_TAB: usize = 1;
 pub const ROW_H: f32 = 28.0;
 /// The height of the controls in the search row.
 const CTL_H: f32 = field::HEIGHT;
+/// The tip under the box while nothing is wrong, for what this build does.
+const HINT_HERE: &str = "Enter goes to the results: Enter there opens, Esc comes back here.   ? lists everything the box understands.";
 /// The room a chip's arrow takes at its right end.
 const CHIP_ARROW: f32 = 18.0;
+/// The widest a chip is (its text is cut to fit).
+pub const CHIP_MAX: f32 = 300.0;
 /// The help list's line height and a suggestion's.
 pub const HELP_ROW: f32 = 25.0;
 const SUGGEST_ROW: f32 = 24.0;
@@ -223,6 +227,35 @@ pub fn lay(w: f32, h: f32, show_header: bool) -> Lay {
     Lay { title, menu, cards, tabs, filter, pane, field, help, recent, count, use_filter, map, delete, chips, scope, hint, header, rows, note, foot }
 }
 
+/// The chips' widths, each at most as wide as it wants, to fit `room` with the 6 px between them and
+/// `extra` more chips' share (the Filter chip, kept 120 px): the lit ones, which have text of
+/// their own, give way first, to no less than 90 px.
+pub fn fit_chips(wanted: &[(f32, bool)], room: f32, extra: usize) -> Vec<f32> {
+    let gaps = 6.0 * (wanted.len() + extra).saturating_sub(1) as f32 + 126.0 * extra as f32 - if extra > 0 { 6.0 } else { 0.0 };
+    let total: f32 = wanted.iter().map(|w| w.0).sum::<f32>() + gaps;
+    let mut out: Vec<f32> = wanted.iter().map(|w| w.0).collect();
+    let mut over = total - room;
+    if over <= 0.0 {
+        return out;
+    }
+    for lit_first in [true, false] {
+        for (w, (_, lit)) in out.iter_mut().zip(wanted) {
+            if *lit == lit_first && over > 0.0 {
+                let give = (*w - 90.0).max(0.0).min(over);
+                *w -= give;
+                over -= give;
+            }
+        }
+    }
+    out
+}
+
+/// The help list, made once.
+pub fn help_list() -> &'static [(Vec<&'static str>, &'static str)] {
+    static LIST: std::sync::OnceLock<Vec<(Vec<&'static str>, &'static str)>> = std::sync::OnceLock::new();
+    LIST.get_or_init(search_query::help)
+}
+
 /// A folder's path to fit `room`: whole when it does, else its drive and the last folders that
 /// fit after "\...\" (`C:\...\port-search\target`), as the WinUI front end's Folder column.
 fn short_folder(p: &mut Painter, folder: &str, room: f32) -> String {
@@ -304,6 +337,9 @@ pub struct Page {
     pub focus: Focus,
     /// The row the keyboard is on.
     pub cursor: Option<usize>,
+    /// The result the last left press was on, and the answer it was of: a second press is a
+    /// double press only on the same one.
+    pub last_press: Option<((u32, u32), u64)>,
     /// The rows ticked, as (place, item).
     pub picks: HashSet<(u32, u32)>,
     pub hover: Option<Hover>,
@@ -392,6 +428,7 @@ impl Page {
             searching: false,
             focus: Focus::Field,
             cursor: None,
+            last_press: None,
             picks: HashSet::new(),
             hover: None,
             armed: Armed::new(),
@@ -596,6 +633,7 @@ impl Page {
             self.row_menu = None;
         }
         self.hits = hits;
+        self.last_press = None;
         self.searching = false;
         self.scroll = 0.0;
         self.cursor = None;
@@ -653,17 +691,48 @@ impl Page {
 
     /// The full paths a command acts on: the ticked rows in the order on screen, or with none
     /// ticked the keyboard's row. At most `most` of them.
+    /// Each path once (two places may hold the same file), and none while the rows on screen are
+    /// not the answer to what the box holds now.
     pub fn target_paths(&self, most: usize) -> Vec<std::path::PathBuf> {
-        let path = |&(k, id): &(u32, u32)| self.places.get(k as usize).map(|p| p.ix.path_of(id));
-        if self.picks.is_empty() {
-            return self.cursor.and_then(|c| self.hits.rows.get(c)).and_then(path).into_iter().collect();
+        if !self.actionable() {
+            return Vec::new();
         }
-        self.hits.rows.iter().filter(|r| self.picks.contains(r)).filter_map(path).take(most).collect()
+        let path = |&row: &(u32, u32)| self.hits.item(row).map(|(p, id)| p.ix.path_of(id));
+        let rows: Vec<&(u32, u32)> = if self.picks.is_empty() {
+            self.cursor.and_then(|c| self.hits.rows.get(c)).into_iter().collect()
+        } else {
+            self.hits.rows.iter().filter(|r| self.picks.contains(r)).collect()
+        };
+        let mut seen = HashSet::new();
+        rows.into_iter().filter_map(path).filter(|p| seen.insert(p.to_string_lossy().to_lowercase())).take(most).collect()
+    }
+
+    /// The scan's extensions for what `ext:` suggests (the first 60, biggest first).
+    pub fn suggest_exts(&self) -> Vec<String> {
+        self.places.iter().find(|p| p.scan).map(|p| p.exts.clone()).unwrap_or_default()
+    }
+
+    /// The help list's rows, scrolled as it is.
+    pub fn help_rows(&self, area: Rect) -> Rows {
+        let mut r = Rows::new(HELP_ROW, area.h, self.ui.help_rows);
+        r.scroll = r.clamp_scroll(self.ui.help_scroll);
+        r
+    }
+
+    /// The rows on screen answer what the box holds now and no search is running: only then do
+    /// Open, the menus and the commands act on them (the rows stay shown while a newer search runs).
+    pub fn actionable(&self) -> bool {
+        !self.searching && self.hits.query == self.ui.reads.plain
+    }
+
+    /// Whether the rows `rows` come from the scan on screen (not a folder read at start or a saved scan).
+    pub fn rows_on_scan(&self, rows: &[(u32, u32)]) -> bool {
+        !rows.is_empty() && rows.iter().all(|&(k, _)| self.hits.places.get(k as usize).is_some_and(|p| p.scan))
     }
 
     /// The bytes of the ticked files (a ticked folder's total is not added to its files').
     fn picked_bytes(&self) -> u64 {
-        self.picks.iter().filter_map(|&(k, id)| self.places.get(k as usize).map(|p| if p.ix.is_dir(id) { 0 } else { p.ix.size(id) })).sum()
+        self.picks.iter().filter_map(|&row| self.hits.item(row).map(|(p, id)| if p.ix.is_dir(id) { 0 } else { p.ix.size(id) })).sum()
     }
 
     /// The line beside the search buttons: what was found, or why nothing can be. The words are
@@ -681,20 +750,25 @@ impl Page {
         if let Some(e) = &self.hits.error {
             return (e.clone(), true);
         }
+        if self.searching {
+            return ("Searching...".into(), false);
+        }
         if self.places.is_empty() {
             return (if self.reading.is_empty() { "Nothing to search yet".into() } else { "Reading...".into() }, false);
         }
         let plural = |n: u64| if n == 1 { "" } else { "s" };
         let (f, d) = (self.hits.files, self.hits.folders);
         let mut text = match (f, d) {
-            (0, 0) if self.searching => "Searching...".to_string(),
             (0, 0) if !self.reading.is_empty() => "Nothing yet; still reading".to_string(),
             (0, 0) => "Nothing found".to_string(),
             (f, 0) => format!("{} file{}, {}", thousands(f), plural(f), crate::listing::size(self.hits.bytes)),
             (0, d) => format!("{} folder{}", thousands(d), plural(d)),
             (f, d) => format!("{} file{} ({}), {} folder{}", thousands(f), plural(f), crate::listing::size(self.hits.bytes), thousands(d), plural(d)),
         };
-        text += &sprawl_shell::search_places::capped_note(self.hits.rows.len(), self.hits.total() as usize);
+        if let Some((shown, all)) = self.hits.capped {
+            // the scan's matches are all listed; the cap is on the places read at start and the saved scans
+            text += &format!("; showing the first {} of {} in the other places", thousands(shown), thousands(all));
+        }
         if self.filtered.is_some() && self.places.iter().any(|p| p.scan) {
             text += "; the scan's part is the filtered view";
         }
@@ -738,10 +812,10 @@ impl Page {
     fn paint_help(&mut self, p: &mut Painter, l: &Lay, v: &View) {
         let (pal, ink) = (self.pal, self.ink);
         p.fill(l.rows, ink.card);
-        let help = search_query::help();
+        let help = help_list();
         let intro = self.field.text().trim().is_empty();
         // the introduction is one line when it fits, else two (the sentences apart)
-        const FIRST: &str = "to find it in this scan (and on the drives chosen in Search in).";
+        const FIRST: &str = "to find it in this scan (and the places this preview reads: Search in lists them).";
         const SECOND: &str = "The filters under the box write their words into it. Or start from an example:";
         let lead = p.measure(Face::Semibold, 13.0, "Type a name") + 4.0;
         let one_line = lead + p.measure(Face::Ui, 13.0, &format!("{FIRST} {SECOND}")) + 40.0 <= l.rows.w;
@@ -793,16 +867,18 @@ impl Page {
 
     /// The suggestions under the box while a keyword is typed, over everything under them.
     fn paint_suggestions(&mut self, p: &mut Painter, l: &Lay) {
+        let room_rows = (((l.foot.y - l.field.bottom() - 16.0) / SUGGEST_ROW).floor() as usize).max(1);
         self.ui.suggest_rows.clear();
         let (pal, ink) = (self.pal, self.ink);
         let Some(s) = self.ui.suggest.as_ref().filter(|_| self.focus == Focus::Field && !self.ui.menu_open()) else { return };
         if s.items.is_empty() {
             return;
         }
-        let r = Rect::new(l.field.x, l.field.bottom() + 2.0, l.field.w.min(360.0), SUGGEST_ROW * s.items.len() as f32 + 8.0);
+        let shown = s.items.len().min(room_rows);
+        let r = Rect::new(l.field.x, l.field.bottom() + 2.0, l.field.w.min(360.0), SUGGEST_ROW * shown as f32 + 8.0);
         p.shadow_with(r, 6.0, pal.dark, 0.5);
         p.frame(r, 6.0, pal.popup, pal.popup_line);
-        for (i, (shown, _)) in s.items.iter().enumerate() {
+        for (i, (shown, _)) in s.items.iter().take(shown).enumerate() {
             let row = Rect::new(r.x + 4.0, r.y + 4.0 + SUGGEST_ROW * i as f32, r.w - 8.0, SUGGEST_ROW);
             if self.ui.highlight == Some(i) || self.hover == Some(Hover::Suggest(i)) {
                 p.rbox(row, 4.0, pal.hover);
@@ -1063,7 +1139,13 @@ impl Page {
             r.clone()
         } else if self.on_search() && !self.places.is_empty() {
             let searched: u64 = self.places.iter().map(|pl| pl.items()).sum();
-            let shown = if (self.hits.rows.len() as u64) < self.hits.total() { format!("{} found, the first {} shown", thousands(self.hits.total()), thousands(self.hits.rows.len() as u64)) } else { format!("{} found", thousands(self.hits.total())) };
+            let shown = if self.searching {
+                "Searching...".to_string()
+            } else if self.hits.capped.is_some() {
+                format!("{} found, the first {} shown", thousands(self.hits.total()), thousands(self.hits.rows.len() as u64))
+            } else {
+                format!("{} found", thousands(self.hits.total()))
+            };
             format!("{shown}  |  {} items searched", thousands(searched))
         } else if let Some(t) = self.shown_tree().filter(|_| !self.on_search()) {
             let n = &t.nodes[ROOT];
@@ -1156,16 +1238,24 @@ impl Page {
         let lit = search_query::lit(self.field.text());
         self.ui.chips.clear();
         let mut x = l.chips.x;
-        for (k, (c, on)) in CHIPS.iter().zip(lit.iter()).enumerate() {
-            let (label, mut model) = match on {
-                Some(v) => (format!("{}: {v}", c.title()), true),
-                None => (c.title().to_string(), false),
-            };
-            if label.is_empty() {
-                model = false;
-            }
-            let chip_model = if model { Chip::new(label).removable() } else { Chip::new(label) };
-            let w = chip_model.width(p) + if model { 0.0 } else { CHIP_ARROW };
+        let room = (l.scope.x - 8.0 - l.chips.x).max(0.0);
+        let models: Vec<(Chip, bool, f32)> = CHIPS
+            .iter()
+            .zip(lit.iter())
+            .map(|(c, on)| {
+                let (label, model) = match on {
+                    Some(v) if !v.is_empty() => (format!("{}: {v}", c.title()), true),
+                    _ => (c.title().to_string(), false),
+                };
+                let chip_model = if model { Chip::new(label).removable() } else { Chip::new(label) };
+                // a chip's text is at most 280 px, as in the WinUI front end
+                let w = (chip_model.width(p) + if model { 0.0 } else { CHIP_ARROW }).min(CHIP_MAX);
+                (chip_model, model, w)
+            })
+            .collect();
+        let widths = fit_chips(&models.iter().map(|m| (m.2, m.1)).collect::<Vec<_>>(), room, usize::from(!self.filter.text().trim().is_empty()));
+        for (k, ((chip_model, model, _), w)) in models.into_iter().zip(widths).enumerate() {
+            let on = &lit[k];
             let r = Rect::new(x, l.chips.y, w, chip::HEIGHT);
             let hovered = self.hover == Some(Hover::Chip(k));
             let open = self.ui.open_chip() == Some(k);
@@ -1180,7 +1270,7 @@ impl Page {
         let pattern = self.filter.text().trim().to_string();
         if !pattern.is_empty() {
             let chip_model = Chip::new(format!("Filter: {pattern}")).removable();
-            let w = chip_model.width(p).min((l.scope.x - x - 8.0).max(60.0));
+            let w = chip_model.width(p).min(CHIP_MAX).min((l.scope.x - 8.0 - x).max(0.0));
             let r = Rect::new(x, l.chips.y, w, chip::HEIGHT);
             self.chip_pill(p, r, &chip_model, true, self.hover == Some(Hover::FilterChip), false);
             self.ui.filter_chip = Some(r);
@@ -1192,7 +1282,11 @@ impl Page {
         let word = format!("Search in: {scope}");
         p.text(Face::Ui, 12.0, l.scope.x + 10.0, l.scope.cy(), &word, pal.muted, (l.scope.w - 34.0).max(0.0));
         p.icon(glyph::DOWN, 10.0, l.scope.right() - 14.0, l.scope.cy(), pal.muted);
-        let (hint, bad_hint) = sprawl_shell::search_logic::search_hint(&self.ui.reads);
+        let (mut hint, bad_hint) = sprawl_shell::search_logic::search_hint(&self.ui.reads);
+        // the shared tip promises Ctrl+Enter (show in the tree), which this build has not got yet
+        if hint.starts_with("Enter goes to the results") {
+            hint = HINT_HERE.to_string();
+        }
         p.text(Face::Ui, 12.0, l.hint.x, l.hint.cy(), &hint, if bad_hint { pal.warn } else { pal.faint }, l.hint.w);
 
         // the results: the header, the rows, the bar
@@ -1219,11 +1313,16 @@ impl Page {
         let rows_focused = self.focus == Focus::Rows && v.active && !self.strip.is_active();
         let col = |id: u32| self.table.index_of(id).filter(|&k| self.table.is_shown(k));
         let (c_name, c_size, c_modified, c_folder) = (col(COL_NAME), col(COL_SIZE), col(COL_MODIFIED), col(COL_FOLDER));
-        let hl_query = sprawl_core::query::Query::parse(&self.ui.reads.plain);
+        // the box's words parsed once for as long as they stay the same
+        if self.ui.parsed.as_ref().is_none_or(|(t, _)| *t != self.ui.reads.plain) {
+            self.ui.parsed = Some((self.ui.reads.plain.clone(), sprawl_core::query::Query::parse(&self.ui.reads.plain)));
+        }
+        let parsed = self.ui.parsed.take();
+        let hl_query = parsed.as_ref().map(|(_, q)| q);
         for i in rows.visible() {
             let r = rows.rect(l.rows, i);
             let (k, id) = self.hits.rows[i];
-            let Some(place) = self.places.get(k as usize) else { continue };
+            let Some((place, _)) = self.hits.item((k, id)) else { continue };
             let ix = &place.ix;
             let picked = self.picks.contains(&(k, id));
             if i % 2 == 1 {
@@ -1251,7 +1350,7 @@ impl Page {
                 let dot = if dir { None } else { name.rfind('.').filter(|&d| d > 0 && d + 1 < name.len()) };
                 // the name in pieces: the first plain word of the box in bold and the link's
                 // colour, the extension a step dimmer (when the whole name fits)
-                let hl = hl_query.highlight(&name).filter(|&(a, b)| a < b && name.is_char_boundary(a) && name.is_char_boundary(b));
+                let hl = hl_query.and_then(|q| q.highlight(&name)).filter(|&(a, b)| a < b && name.is_char_boundary(a) && name.is_char_boundary(b));
                 let dot = dot.filter(|_| p.measure(Face::Ui, 13.0, &name) <= room);
                 let mut cuts = vec![0, name.len()];
                 cuts.extend(dot);
@@ -1287,6 +1386,7 @@ impl Page {
                 table::draw_cell_text(p, cell, Align::Left, &folder, quiet);
             }
         }
+        self.ui.parsed = parsed;
         let helping = self.help_shown();
         if helping {
             self.paint_help(p, l, v);
@@ -1531,7 +1631,7 @@ mod tests {
         let mut page = page();
         page.places.push(Arc::new(crate::find::scan(dir.path(), &[]).unwrap()));
         page.field.field_mut().set_text("a.bin");
-        assert!(page.set_hits(Hits { gen: 1, rows: Vec::new(), files: 1, folders: 0, bytes: 2048, error: None }, 1));
+        assert!(page.set_hits(Hits { gen: 1, files: 1, bytes: 2048, ..Hits::default() }, 1));
         crate::listing::set_units("uB");
         assert_eq!(page.count_line().0, "1 file, 2,048");
         page.set_units("uKB");

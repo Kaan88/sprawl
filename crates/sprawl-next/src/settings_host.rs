@@ -224,7 +224,14 @@ impl Next {
             Outcome::None | Outcome::Unused => return,
             Outcome::Redraw => {}
             Outcome::Closed => return self.close_settings(cx),
-            Outcome::Quit => return self.quit(cx),
+            Outcome::Quit => {
+                // a Save made at the close prompt is applied too, before the window goes
+                let keys = self.settings_open.as_mut().map(|sp| std::mem::take(&mut sp.saved_on_close)).unwrap_or_default();
+                if !keys.is_empty() {
+                    self.take_saved(&crate::view_of(cx), &keys);
+                }
+                return self.quit(cx);
+            }
             Outcome::Saved(keys) => {
                 if let Some(mode) = self.take_saved(&crate::view_of(cx), &keys) {
                     self.set_mode(cx, mode);
@@ -261,6 +268,9 @@ impl Next {
         }
         apply_tuning(&saved);
         self.page.apply_saved(&saved, &stored);
+        // recent searches switched off in Settings go, as when the menu switches them off (the pinned stay):
+        // here, once the Save has been written
+        self.history_setting_saved(&saved, &stored);
         if stored.contains(&"oTypes") {
             for tab in [crate::page::TREE_TAB, crate::page::FILES_TAB] {
                 self.view_command(view, tab, crate::tabs::ViewCmd::Layout);

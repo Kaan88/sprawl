@@ -30,6 +30,8 @@ pub struct Place {
     pub errors: u64,
     /// It is the scan on screen (the header's), searched as "this scan": a new scan replaces it.
     pub scan: bool,
+    /// The scan's own extensions, biggest first (at most 60), for what `ext:` suggests.
+    pub exts: Vec<String>,
 }
 
 impl Place {
@@ -51,12 +53,31 @@ pub struct Pending {
 pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
     let progress = sprawl_core::Progress::with_exclusions(skips);
     let tree = sprawl_core::scan_auto(folder, &progress).map_err(|e| e.to_string())?;
-    Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: false })
+    Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: false, exts: Vec::new() })
 }
 
 /// The scan on screen as a place, read from its tree (the names, sizes and times a search needs).
 pub fn of_scan(tree: &sprawl_core::Tree) -> Place {
-    Place { ix: Arc::new(CompactIndex::build(tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true }
+    let ix = Arc::new(CompactIndex::build(tree));
+    let exts = extensions(&ix);
+    Place { ix, root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true, exts }
+}
+
+/// The 60 extensions that hold the most bytes of `ix`, biggest first, lower case.
+fn extensions(ix: &CompactIndex) -> Vec<String> {
+    let mut by: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for id in 1..ix.len() as u32 {
+        if ix.is_dir(id) {
+            continue;
+        }
+        let name = ix.name(id);
+        if let Some(d) = name.rfind('.').filter(|&d| d > 0 && d + 1 < name.len()) {
+            *by.entry(name[d + 1..].to_lowercase()).or_default() += ix.size(id);
+        }
+    }
+    let mut all: Vec<(String, u64)> = by.into_iter().collect();
+    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    all.into_iter().take(60).map(|(e, _)| e).collect()
 }
 
 /// The places to read at start: each folder given, or with none given the newest full saved
@@ -92,7 +113,7 @@ pub fn pending(folders: &[PathBuf], settings: &Settings) -> Vec<Pending> {
             label: format!("{} (saved {})", e.root.display(), sprawl_shell::format::fmt_time(e.taken)),
             read: Box::new(move || {
                 let tree = sprawl_advisor::history::load(&e).map_err(|x| x.to_string())?;
-                Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: e.root.clone(), saved: Some(e.taken), errors: tree.errors, scan: false })
+                Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: e.root.clone(), saved: Some(e.taken), errors: tree.errors, scan: false, exts: Vec::new() })
             }),
         })
         .collect()
@@ -103,12 +124,22 @@ pub fn pending(folders: &[PathBuf], settings: &Settings) -> Vec<Pending> {
 pub struct Hits {
     /// Which search it answers: the newest one asked for wins, older answers are dropped.
     pub gen: u64,
-    /// (place, item) in the sort order, at most the Search tab's cap (`searchMaxHits`).
+    /// The words searched (the box's, without the `dc:` and `da:` words): the rows are the answer
+    /// to these, and act only while the box still holds them.
+    pub query: String,
+    /// The places it was searched in, as they were: `rows` index into these, and a scan or a
+    /// filter that changes the page's places meanwhile changes nothing about what these rows are.
+    pub places: Vec<Arc<Place>>,
+    /// (place, item) in the sort order: the scan's matches all, the other places' at most the
+    /// Search tab's cap (`searchMaxHits`).
     pub rows: Vec<(u32, u32)>,
     /// How many matched in all, files and folders, and the files' bytes.
     pub files: u64,
     pub folders: u64,
     pub bytes: u64,
+    /// When the cap kept fewer of the other places' matches than there are: how many it kept and
+    /// how many there are.
+    pub capped: Option<(u64, u64)>,
     /// The first word the box could not understand, in the query's own words.
     pub error: Option<String>,
 }
@@ -116,6 +147,11 @@ pub struct Hits {
 impl Hits {
     pub fn total(&self) -> u64 {
         self.files + self.folders
+    }
+
+    /// The place and item of row `i` of the answer.
+    pub fn item(&self, row: (u32, u32)) -> Option<(&Place, u32)> {
+        self.places.get(row.0 as usize).map(|p| (&**p, row.1))
     }
 }
 
@@ -140,45 +176,14 @@ fn key(ix: &CompactIndex, id: u32, by: SortBy, desc: bool) -> Key {
     }
 }
 
-/// Searches every place for `text` and orders the matches. `None` when `cancel` was set on
-/// the way (a newer search has started).
-pub fn search(places: &[Arc<Place>], text: &str, (by, desc): (SortBy, bool), gen: u64, cancel: &AtomicBool) -> Option<Hits> {
-    let q = Query::parse(text);
-    let mut hits = Hits { gen, ..Hits::default() };
-    if q.is_empty() {
-        return Some(hits);
-    }
-    if let Some(e) = q.errors().first() {
-        hits.error = Some(e.clone());
-        return Some(hits);
-    }
-    let mut lists: Vec<Vec<u32>> = Vec::with_capacity(places.len());
-    for p in places {
-        let mut ids = p.ix.search(&q, cancel)?;
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
-        }
-        for &id in &ids {
-            if p.ix.is_dir(id) {
-                hits.folders += 1;
-            } else {
-                hits.files += 1;
-                hits.bytes += p.ix.size(id);
-            }
-        }
-        p.ix.sort(&mut ids, by, desc);
-        lists.push(ids);
-    }
-    let cap = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::SEARCH_MAX_HITS) as usize;
-    if lists.len() == 1 {
-        hits.rows = lists[0].iter().take(cap).map(|&id| (0, id)).collect();
-        return Some(hits);
-    }
-    // several places: the first `cap` of the sorted lists, merged in the same order
+/// The first `cap` rows of `lists` (each sorted already) merged in the same order, `None` when
+/// `cancel` was set on the way.
+fn merge(places: &[Arc<Place>], lists: &[Vec<(u32, u32)>], (by, desc): (SortBy, bool), cap: usize, cancel: &AtomicBool) -> Option<Vec<(u32, u32)>> {
+    let key_of = |row: (u32, u32)| key(&places[row.0 as usize].ix, row.1, by, desc);
     let mut pos = vec![0usize; lists.len()];
-    let head = |k: usize, at: usize| lists[k].get(at).map(|&id| key(&places[k].ix, id, by, desc));
-    let mut heads: Vec<Option<Key>> = (0..lists.len()).map(|k| head(k, 0)).collect();
-    while hits.rows.len() < cap {
+    let mut heads: Vec<Option<Key>> = lists.iter().map(|l| l.first().map(|&r| key_of(r))).collect();
+    let mut rows: Vec<(u32, u32)> = Vec::new();
+    while rows.len() < cap {
         let mut best: Option<usize> = None;
         for k in 0..lists.len() {
             let Some(h) = &heads[k] else { continue };
@@ -197,13 +202,80 @@ pub fn search(places: &[Arc<Place>], text: &str, (by, desc): (SortBy, bool), gen
             }
         }
         let Some(k) = best else { break };
-        hits.rows.push((k as u32, lists[k][pos[k]]));
+        rows.push(lists[k][pos[k]]);
         pos[k] += 1;
-        heads[k] = head(k, pos[k]);
-        if hits.rows.len().is_multiple_of(4096) && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        heads[k] = lists[k].get(pos[k]).map(|&r| key_of(r));
+        if rows.len().is_multiple_of(4096) && cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
     }
+    Some(rows)
+}
+
+/// The scan on screen's root, in the lower case the overlap rules compare.
+fn scan_root(places: &[Arc<Place>]) -> Option<String> {
+    places.iter().find(|p| p.scan).map(|p| sprawl_shell::search_places::norm(&p.root))
+}
+
+/// Searches every place for `text` and orders the matches, with the rules the WinUI front end
+/// has for places that overlap the scan on screen (`sprawl-shell/search_places.rs`): a saved scan
+/// of the scan's folder, or of a folder round it or inside it, is left out whole, and what a
+/// place read at start holds of the scan's folder is left out too, since the scan (or its
+/// filtered view) already says what is there. The scan's matches are all listed; the other
+/// places' are capped. `None` when `cancel` was set on the way (a newer search has started).
+pub fn search(places: &[Arc<Place>], text: &str, sort: (SortBy, bool), gen: u64, cancel: &AtomicBool) -> Option<Hits> {
+    let q = Query::parse(text);
+    let mut hits = Hits { gen, query: text.to_string(), places: places.to_vec(), ..Hits::default() };
+    if q.is_empty() {
+        return Some(hits);
+    }
+    if let Some(e) = q.errors().first() {
+        hits.error = Some(e.clone());
+        return Some(hits);
+    }
+    let cur = scan_root(places);
+    let (by, desc) = sort;
+    let mut scan_rows: Vec<(u32, u32)> = Vec::new();
+    let mut other_lists: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut others_total = 0u64;
+    for (k, p) in places.iter().enumerate() {
+        let k = k as u32;
+        if let Some(c) = cur.as_deref().filter(|_| !p.scan) {
+            let r = sprawl_shell::search_places::norm(&p.root);
+            if p.saved.is_some() && (sprawl_shell::search_places::within(c, &r) || sprawl_shell::search_places::within(&r, c)) {
+                continue;
+            }
+        }
+        let mut ids = p.ix.search(&q, cancel)?;
+        if let Some(r) = cur.as_deref().filter(|_| !p.scan).and_then(|c| sprawl_shell::search_places::covered(&p.ix, c)) {
+            ids.retain(|id| !r.contains(id));
+        }
+        for (n, &id) in ids.iter().enumerate() {
+            if n.is_multiple_of(4096) && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            if p.ix.is_dir(id) {
+                hits.folders += 1;
+            } else {
+                hits.files += 1;
+                hits.bytes += p.ix.size(id);
+            }
+        }
+        p.ix.sort(&mut ids, by, desc);
+        let rows: Vec<(u32, u32)> = ids.into_iter().map(|id| (k, id)).collect();
+        if p.scan {
+            scan_rows = rows;
+        } else {
+            others_total += rows.len() as u64;
+            other_lists.push(rows);
+        }
+    }
+    let cap = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::SEARCH_MAX_HITS) as usize;
+    let others = merge(places, &other_lists, sort, cap, cancel)?;
+    if (others.len() as u64) < others_total {
+        hits.capped = Some((others.len() as u64, others_total));
+    }
+    hits.rows = if scan_rows.is_empty() { others } else { merge(places, &[scan_rows, others], sort, usize::MAX, cancel)? };
     Some(hits)
 }
 

@@ -188,6 +188,9 @@ pub struct SettingsPage {
     reveal: Option<&'static str>,
     /// The window is closing and the draft has changes: the bar asks what to do with them.
     closing: bool,
+    /// The keys a Save made while the window was closing wrote: the window applies what they
+    /// change before it goes (the recent searches of a history switched off).
+    pub saved_on_close: Vec<&'static str>,
     /// Where the input method's window goes, as last drawn: by the box that has the keyboard.
     ime: Option<Rect>,
     /// A press went to a form and its release has not come: the form holds it (a slider's
@@ -255,6 +258,7 @@ impl SettingsPage {
             edits: 0,
             reveal: None,
             closing: false,
+            saved_on_close: Vec::new(),
             ime: None,
             held: false,
         }
@@ -1075,7 +1079,10 @@ impl SettingsPage {
             Hit::CloseSave => {
                 self.closing = false;
                 match self.save() {
-                    Outcome::Saved(_) => Outcome::Quit,
+                    Outcome::Saved(keys) => {
+                        self.saved_on_close = keys;
+                        Outcome::Quit
+                    }
                     // not saved: the bar says why, and the window stays
                     other => other,
                 }

@@ -286,9 +286,28 @@ fn date_label(value: &str) -> String {
 /// One change to the text: replace `range` with `with`.
 type Edit = (Range<usize>, String);
 
-/// `text` with `edits` (not overlapping) made, and where `at` (an offset in the old text) is now.
-fn apply(text: &str, mut edits: Vec<Edit>, at: usize) -> (String, usize) {
-    edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+/// Edits that overlap or touch are one edit: two words of a chip next to each other each take
+/// their own space, and the cuts overlap (`img ext:jpg ext:png`). The replacements keep their order.
+fn merge(mut edits: Vec<Edit>) -> Vec<Edit> {
+    edits.sort_by_key(|e| (e.0.start, e.0.end));
+    let mut out: Vec<Edit> = Vec::new();
+    for (r, w) in edits {
+        match out.last_mut() {
+            Some((last, with)) if r.start <= last.end => {
+                last.end = last.end.max(r.end);
+                with.push_str(&w);
+            }
+            _ => out.push((r, w)),
+        }
+    }
+    out
+}
+
+/// `text` with `edits` made (those that overlap are merged first), and where `at` (an offset in
+/// the old text) is now.
+fn apply(text: &str, edits: Vec<Edit>, at: usize) -> (String, usize) {
+    let mut edits = merge(edits);
+    edits.reverse();
     let mut s = text.to_string();
     let mut at = at;
     for (r, w) in edits {
@@ -969,5 +988,32 @@ mod tests {
         h.unpin("q10");
         assert!(h.pinned.is_empty());
         assert_eq!(History::parse("junk\nrecent\t\npin\tx\npin\tx\n"), History { pinned: vec!["x".into()], recent: vec![] });
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    /// Two words of one chip next to each other each cut their own space, and the cuts overlap:
+    /// applied one after the other the second ran past the shortened text and panicked.
+    #[test]
+    fn adjacent_words_of_one_chip_come_out_together_at_the_start_the_middle_and_the_end() {
+        assert_eq!(remove("img ext:jpg ext:png", Chip::Type), "img");
+        assert_eq!(remove("ext:jpg ext:png img", Chip::Type), "img");
+        assert_eq!(remove("a ext:jpg ext:png b", Chip::Type), "a b");
+        assert_eq!(remove("ext:jpg ext:png", Chip::Type), "");
+        assert_eq!(remove("a size:>1gb size:<5gb", Chip::Size), "a");
+        let (t, _) = put("img ext:jpg ext:png", Chip::Type, "ext:gif");
+        assert_eq!(t, "img ext:gif");
+        let (t, _) = put("depth:<=1 depth:<=2 a", Chip::More, "depth:<=3");
+        assert_eq!(t, "a depth:<=3");
+    }
+
+    #[test]
+    fn edits_that_overlap_or_touch_merge_and_keep_the_caret_in_place() {
+        assert_eq!(merge(vec![(4..12, String::new()), (11..19, String::new())]), vec![(4..19, String::new())]);
+        let (s, at) = apply("abcdefgh", vec![(1..3, String::new()), (2..5, String::new())], 7);
+        assert_eq!((s.as_str(), at), ("afgh", 3));
     }
 }

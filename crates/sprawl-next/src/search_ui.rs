@@ -27,6 +27,13 @@ pub enum Saved {
     Keep,
 }
 
+/// Where the saved and recent searches are written: the disk in a window that keeps them, a
+/// memory log (each state written) in a run that writes nothing.
+pub enum HistoryStore {
+    Disk,
+    Memory(Vec<History>),
+}
+
 /// What a row of an open menu of the page does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pop {
@@ -48,6 +55,8 @@ pub enum Anchor {
 /// The wording of a command this build does not do, as the Settings page says it.
 pub const NOT_HERE_DELETE: &str = "Not available here: Delete from the results comes in a later step of the port.";
 pub const NOT_HERE_DATES: &str = "Not available here: dc: and da: read each match's own time from the disk, which this build does not do yet";
+/// What the greyed rows of a result's menu are waiting for.
+pub const NOT_HERE_ROWS: &str = "Not available here: Delete, Delete Permanently, Overwrite, Show in the Tree and Show on Treemap come in later steps of the port.";
 pub const NOT_HERE_MAP: &str = "Not available here: the map is not ported yet.";
 
 /// The controls' state.
@@ -67,6 +76,8 @@ pub struct SearchUi {
     pub highlight: Option<usize>,
     /// Where the chips were drawn last, in order of [`CHIPS`].
     pub chips: Vec<Rect>,
+    /// The box's words parsed, for the highlight of each name: made once per text.
+    pub parsed: Option<(String, sprawl_core::query::Query)>,
     /// Where the Filter chip was drawn last, while the filter box holds a pattern.
     pub filter_chip: Option<Rect>,
     /// How far the help list is scrolled, and how many lines it had when drawn last.
