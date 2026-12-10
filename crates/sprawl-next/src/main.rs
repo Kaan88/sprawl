@@ -14,6 +14,10 @@
 //!             [--by-pointer] [--columns-menu] [--hide <column>] [--scan <folder>]
 //!             [--filter <text>] [--no-header] [--drive-list] [--row-menu <row>]
 //!             [--pick <row>] [--focus filter]
+//!             [--help-list] [--suggest] [--chip-menu <n>] [--saved-menu] [--scope-menu]
+//!             [--recent <a|b>] [--pinned <a|b>]   (Search: the help list, the suggestions,
+//!                                              a chip's menu, the saved searches' menu, the
+//!                                              "Search in" menu, and the history they show)
 //!             [--settings <section> [--group <n>] [--find <text>]]
 //!                                              draws the window into a picture, with no window
 //! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run,
@@ -52,6 +56,7 @@ mod look;
 mod menus;
 mod page;
 mod rowmenu;
+mod search_ui;
 mod tabs;
 mod tree_view;
 mod views_body;
@@ -97,6 +102,7 @@ use sprawl_shell::shellmenu::{self, Shown};
 use sprawl_shell::tables_logic::{filter_step, FilterStep};
 
 use find::{Hits, Pending, Place};
+use sprawl_shell::search_query;
 use header::{Job, Scanned};
 use menus::Cmd;
 use page::{caption, Focus, Hover, Page, View};
@@ -148,6 +154,11 @@ pub(crate) enum Msg {
     Place(String, Result<Place, String>),
     /// A search's answer.
     Hits(Hits),
+    /// The view on screen read as a place for Search (its names, sizes and times): the reading
+    /// numbered `.0`.
+    ScanPlace(u64, Place),
+    /// A folder picked in Windows' dialog for the Where chip's "Inside a folder...".
+    Folder(Option<PathBuf>),
     /// The drives, and the free space of the first one's volume.
     Drives(Vec<Drive>, Option<(u64, u64)>),
     /// Scan number `gen` reports on this progress from now on: one made with the folders it
@@ -250,6 +261,9 @@ struct Next {
     mode: usize,
     /// The newest scan started, and the one asked for while another was stopping.
     scan_gen: u64,
+    /// The newest reading of the scan on screen as a place for Search: an older one that comes
+    /// late is dropped.
+    place_seq: u64,
     pending: Option<Source>,
     /// The newest scan request ([`ask_scan`](Self::ask_scan)): an answer worked out on a worker
     /// for an older one (a folder looked up, a dialog) starts nothing.
@@ -537,6 +551,7 @@ impl Next {
             title_before: None,
             mode: 0,
             scan_gen: 0,
+            place_seq: 0,
             pending: None,
             scan_ask: 0,
             filtering: None,
@@ -579,31 +594,51 @@ impl Next {
         if let Some(i) = segments::selector_at(&self.page.tab_rects, x, y) {
             return Some(Hover::Tab(i));
         }
-        if self.page.filter.clear_rect(l.filter).is_some_and(|r| r.contains(x, y)) {
-            return Some(Hover::FilterClear);
-        }
         if !self.page.on_search() {
-            return None;
+            return self.page.filter.clear_rect(l.filter).is_some_and(|r| r.contains(x, y)).then_some(Hover::FilterClear);
+        }
+        let ui = &self.page.ui;
+        // the suggestions float over the rest
+        if let Some(i) = ui.suggest_rows.iter().position(|r| r.contains(x, y)) {
+            return Some(Hover::Suggest(i));
         }
         if self.page.field.clear_rect(l.field).is_some_and(|r| r.contains(x, y)) {
             return Some(Hover::Clear);
         }
+        for (rect, hover) in [(l.help, Hover::Help), (l.recent, Hover::Recent), (l.use_filter, Hover::UseFilter), (l.map, Hover::MapBtn), (l.delete, Hover::DeleteBtn), (l.scope, Hover::Scope)] {
+            if rect.contains(x, y) {
+                return Some(hover);
+            }
+        }
+        if let Some(k) = ui.chips.iter().position(|r| r.contains(x, y)) {
+            return Some(Hover::Chip(k));
+        }
+        if ui.filter_chip.is_some_and(|r| r.contains(x, y)) {
+            return Some(Hover::FilterChip);
+        }
         if let Some(hit) = self.page.table.hit(l.header, x, y) {
             return Some(Hover::Header(hit));
+        }
+        if self.page.help_shown() {
+            return ui.examples.iter().position(|(r, _)| r.contains(x, y)).map(Hover::Example);
         }
         self.page.rows(l.rows).row_at(l.rows, x, y).map(Hover::Row)
     }
 
     /// Starts the search for what the box holds now, on another thread, and cancels the one
-    /// before. With nothing to search or an empty box the rows empty at once.
+    /// before. With nothing to search, an empty box or a query that cannot be used the rows
+    /// empty at once. The `dc:` and `da:` words are the WinUI front end's own reads of each
+    /// match's time on the disk, which this build does not do: they say so and search nothing.
     fn search(&mut self) {
         self.gen += 1;
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
-        let text = self.page.field.text().to_string();
+        let text = self.page.ui.reads.plain.clone();
         let Some(proxy) = self.proxy.clone() else { return };
-        if self.page.places.is_empty() || text.trim().is_empty() {
-            self.page.set_hits(Hits { gen: self.gen, ..Hits::default() }, self.gen);
+        let dated = !self.page.ui.reads.dates.is_empty();
+        if self.page.places.is_empty() || text.trim().is_empty() || self.page.ui.reads.error.is_some() || dated {
+            let error = dated.then(|| search_ui::NOT_HERE_DATES.to_string());
+            self.page.set_hits(Hits { gen: self.gen, error, ..Hits::default() }, self.gen);
             return;
         }
         self.page.searching = true;
@@ -613,6 +648,260 @@ impl Next {
                 proxy.send(Msg::Hits(hits));
             }
         });
+    }
+
+    /// The box's text changed (typed, or written by a chip, an example or a saved search): the
+    /// reads its words ask for are taken again, the suggestions for the word at the caret made,
+    /// and the search run.
+    fn box_changed(&mut self) {
+        self.page.said = None;
+        self.read_box();
+        let text = self.page.field.text().to_string();
+        let ui = &mut self.page.ui;
+        let caret = self.page.field.field().caret().0;
+        let suggest = search_query::suggest(&text, caret, &[]);
+        if suggest != ui.suggest {
+            ui.suggest = suggest;
+            ui.highlight = None;
+        }
+        self.page.touch();
+        self.search();
+    }
+
+    /// The box's words are read for the dates they ask for and for what cannot be used.
+    fn read_box(&mut self) {
+        let text = self.page.field.text().to_string();
+        let ui = &mut self.page.ui;
+        ui.reads = sprawl_shell::search_reads::reads_for(&text, std::time::SystemTime::now(), self.page.tree.as_deref(), &ui.reads);
+    }
+
+    /// Puts `text` in the box with the caret at byte `at`, gives it the keyboard and searches.
+    fn set_box(&mut self, text: &str, at: usize) {
+        let field = self.page.field.field_mut();
+        field.set_text(text);
+        let behind = text.get(at.min(text.len())..).map_or(0, |t| t.chars().count());
+        for _ in 0..behind {
+            field.key(mdshared_ui::textfield::EditKey::Left, false, false);
+        }
+        self.page.focus = Focus::Field;
+        self.box_changed();
+    }
+
+    /// Option `i` of chip `k` was chosen: its word goes into the box in place of the chip's.
+    fn chip_pick(&mut self, k: usize, i: usize) {
+        let text = self.page.field.text().to_string();
+        let today = search_query::today();
+        match search_ui::apply_pick(&text, k, i, &today) {
+            Some((t, at)) => self.set_box(&t, at),
+            None if search_ui::asks_folder(k, i, &today) => {
+                let Some(proxy) = self.proxy.clone() else { return };
+                let Some(turn) = DialogTurn::take() else { return };
+                std::thread::spawn(move || {
+                    let dir = platform::pick_folder(None);
+                    drop(turn);
+                    proxy.send(Msg::Folder(dir));
+                });
+            }
+            None => {}
+        }
+    }
+
+    /// A row of the saved and recent searches' menu.
+    fn saved_pick(&mut self, act: search_ui::Saved) {
+        use search_ui::Saved;
+        let keep_on = sprawl_shell::search_logic::search_keeps_history(&self.page.settings);
+        match act {
+            Saved::Use(q) => {
+                let at = q.len();
+                self.set_box(&q, at);
+            }
+            Saved::Pin(q) => {
+                self.page.ui.history.get_or_insert_with(search_query::history_load).pin(&q);
+                self.keep_history();
+            }
+            Saved::Unpin(q) => {
+                self.page.ui.history.get_or_insert_with(search_query::history_load).unpin(&q);
+                self.keep_history();
+            }
+            Saved::Clear => {
+                sprawl_shell::search_logic::clear_recent_searches(&mut self.page.ui.history);
+            }
+            Saved::Keep => {
+                self.write_setting("searchHistory", if keep_on { "0" } else { "1" }.into());
+                self.page.settings.remember("searchHistory", if keep_on { "0" } else { "1" });
+                if keep_on {
+                    sprawl_shell::search_logic::clear_recent_searches(&mut self.page.ui.history);
+                }
+            }
+        }
+    }
+
+    /// The history as it is now is written.
+    fn keep_history(&mut self) {
+        if let Some(h) = &self.page.ui.history {
+            search_query::history_save(h);
+        }
+    }
+
+    /// Enter in the box (or Down to the results): the search is used, so it goes first among
+    /// the recent ones, unless the history is off or a word is not understood.
+    fn note_search(&mut self) {
+        let keep_on = sprawl_shell::search_logic::search_keeps_history(&self.page.settings);
+        let q = self.page.field.text().to_string();
+        sprawl_shell::search_logic::search_note(keep_on, &self.page.ui.reads, &q, &mut self.page.ui.history);
+    }
+
+    /// "Use as filter": the box's one pattern becomes the filter and Tree View's neighbour, File
+    /// View, shows it; or the line says why it cannot.
+    fn use_as_filter(&mut self, now: Instant) {
+        match sprawl_shell::search_logic::filter_word(self.page.field.text()) {
+            Err(why) => self.page.said = Some(why),
+            Ok(word) => {
+                self.page.filter.field_mut().set_text(&word);
+                self.apply_filter(false);
+                self.show_tab_at(now, page::FILES_TAB);
+            }
+        }
+    }
+
+    /// The Filter chip's cross: the filter is taken off.
+    fn take_filter_off(&mut self) {
+        self.page.filter.field_mut().set_text("");
+        self.apply_filter(false);
+    }
+
+    /// A button of the Search row or a chip was pressed and let go on itself.
+    fn fire_search(&mut self, now: Instant, hover: Hover, l: &page::Lay) {
+        self.page.ui.close_menu();
+        let text = self.page.field.text().to_string();
+        match hover {
+            Hover::Chip(k) => {
+                let lit = search_query::lit(&text)[k].is_some();
+                if lit {
+                    if let Some((t, at)) = search_ui::take_off(&text, k) {
+                        self.set_box(&t, at);
+                    }
+                } else if let Some(at) = self.page.ui.chips.get(k).copied() {
+                    self.page.ui.menu = search_ui::chip_menu(k, &search_query::today(), at, page::menu_look()).map(|m| (search_ui::Anchor::Chip(k), m));
+                }
+            }
+            Hover::FilterChip => self.take_filter_off(),
+            Hover::Help => {
+                self.page.ui.help = !self.page.ui.help;
+                self.page.ui.help_scroll = 0.0;
+            }
+            Hover::Recent => {
+                let keep_on = sprawl_shell::search_logic::search_keeps_history(&self.page.settings);
+                let h = self.page.ui.history.get_or_insert_with(search_query::history_load).clone();
+                self.page.ui.menu = Some((search_ui::Anchor::Saved, search_ui::saved_menu(&h, &text, keep_on, l.recent, page::menu_look())));
+            }
+            Hover::UseFilter => self.use_as_filter(now),
+            Hover::MapBtn => self.page.said = Some(search_ui::NOT_HERE_MAP.into()),
+            Hover::DeleteBtn => self.page.said = Some(search_ui::NOT_HERE_DELETE.into()),
+            Hover::Scope => {
+                let reading = self.page.reading.clone();
+                self.page.ui.menu = Some((search_ui::Anchor::Scope, search_ui::scope_menu(&self.page.places, &reading, l.scope, page::menu_look())));
+            }
+            Hover::Example(i) => {
+                if let Some(&(_, e)) = self.page.ui.examples.get(i) {
+                    let (t, at) = search_query::append(&text, e);
+                    self.page.ui.help = false;
+                    self.set_box(&t, at);
+                }
+            }
+            Hover::Suggest(i) => self.take_suggestion(i),
+            _ => {}
+        }
+        self.page.touch();
+    }
+
+    /// Suggestion `i` replaces the word it was made for.
+    fn take_suggestion(&mut self, i: usize) {
+        let text = self.page.field.text().to_string();
+        let Some(s) = self.page.ui.suggest.take() else { return };
+        self.page.ui.highlight = None;
+        if let Some((t, at)) = search_query::take(&text, &s, i) {
+            self.set_box(&t, at);
+        }
+    }
+
+    /// Gives the open Search menu (a chip's options, the saved searches, "Search in") an event;
+    /// true when it took it. While it is open it is a popup: the pointer and the keys are its.
+    fn search_popup_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if !self.page.on_search() {
+            return false;
+        }
+        let Some((_, menu)) = &mut self.page.ui.menu else { return false };
+        let mut chosen = None;
+        match event {
+            Event::PointerMove { x, y } => {
+                self.pointer = (*x, *y);
+                let _ = menu.route_pointer(*x, *y);
+                cx.set_cursor(Cursor::Default);
+            }
+            Event::Press { x, y, button: Button::Left, .. } => match menu.click(*x, *y) {
+                submenu::Outcome::Chosen(c) => chosen = Some(c),
+                submenu::Outcome::Outside | submenu::Outcome::Close => {
+                    self.page.ui.close_menu();
+                    cx.forget_click();
+                }
+                _ => {}
+            },
+            Event::Press { .. } => {
+                self.page.ui.close_menu();
+            }
+            Event::Release { .. } | Event::Text(_) | Event::MenuKey { .. } => {}
+            Event::Wheel { dy, .. } => {
+                let _ = menu.route_wheel(self.pointer.0, self.pointer.1, *dy);
+            }
+            Event::Key(k) => match k.name {
+                Some(KeyName::Escape) => {
+                    self.page.ui.close_menu();
+                }
+                Some(KeyName::Up) => menu.step(false),
+                Some(KeyName::Down) => menu.step(true),
+                Some(KeyName::Enter | KeyName::Space) if !k.repeat => chosen = menu.chosen(),
+                _ => {}
+            },
+            _ => return false,
+        }
+        if let Some(c) = chosen {
+            self.page.ui.close_menu();
+            match c {
+                search_ui::Pop::Chip(k, i) => self.chip_pick(k, i),
+                search_ui::Pop::Saved(act) => self.saved_pick(act),
+                search_ui::Pop::Nothing => {}
+            }
+        }
+        self.page.touch();
+        cx.request_redraw_all();
+        true
+    }
+
+    /// A key in the search box while suggestions may show: Up, Down, Enter, Tab and Esc may be
+    /// theirs (`search_query::box_key`, as the WinUI front end's). True when the list took it.
+    fn suggest_key(&mut self, name: KeyName) -> bool {
+        use search_query::BoxKey;
+        let code = match name {
+            KeyName::Enter => 13,
+            KeyName::Down => 40,
+            KeyName::Up => 38,
+            KeyName::Tab => 9,
+            KeyName::Escape => 27,
+            _ => return false,
+        };
+        let open = self.page.ui.suggest.as_ref().map_or(0, |s| s.items.len());
+        match search_query::box_key(code, open, self.page.ui.highlight) {
+            BoxKey::Highlight(h) => self.page.ui.highlight = h,
+            BoxKey::Take(i) => self.take_suggestion(i),
+            BoxKey::Close => {
+                self.page.ui.suggest = None;
+                self.page.ui.highlight = None;
+            }
+            BoxKey::Results | BoxKey::Pass => return false,
+        }
+        self.page.touch();
+        true
     }
 
     /// Lets go of every held press without acting: the window lost the keyboard in the middle
@@ -733,6 +1022,7 @@ impl Next {
             self.page.tab = i;
             self.page.col_menu = None;
             self.page.row_menu = None;
+            self.page.ui.close_menu();
             self.page.hover = None;
             // the boxes' edit menus close too: one left open would take the keys over the new tab
             self.page.input.close_menu();
@@ -897,6 +1187,39 @@ impl Next {
     /// The views' tree was replaced: every built body is told.
     fn tree_changed(&mut self) {
         self.page.tree_changed();
+        self.read_scan_place();
+    }
+
+    /// The reading numbered `seq` of the view on screen came: it is searched as "this scan",
+    /// in place of the last, unless a newer reading was asked for meanwhile.
+    fn take_scan_place(&mut self, seq: u64, place: Place) {
+        if seq != self.place_seq {
+            return;
+        }
+        self.page.places.retain(|p| !p.scan);
+        self.page.places.insert(0, Arc::new(place));
+        self.read_box();
+        self.search();
+    }
+
+    /// The view on screen (the scan, or the filter's view of it) is read as "this scan" for
+    /// Search, on another thread, as the WinUI front end searches the filtered view while a
+    /// filter is on. While a new scan waits for the filter's view of it nothing of the scan is
+    /// searched.
+    fn read_scan_place(&mut self) {
+        self.place_seq += 1;
+        let Some(tree) = self.page.shown_tree().cloned() else {
+            if self.page.places.iter().any(|p| p.scan) {
+                self.page.places.retain(|p| !p.scan);
+                self.read_box();
+                self.search();
+            }
+            return;
+        };
+        let (Some(proxy), seq) = (self.proxy.clone(), self.place_seq) else { return };
+        std::thread::spawn(move || {
+            proxy.send(Msg::ScanPlace(seq, find::of_scan(&tree)));
+        });
     }
 
     /// The filter box's text is applied to the scan on screen, on another thread: the views
@@ -1172,6 +1495,17 @@ impl Next {
             drop(turn);
             proxy.send(Msg::Picked(ask, picked));
         });
+    }
+
+    /// Enter, or a double press, on the results: the picked results (or the keyboard's row) are
+    /// opened, as the row menu's Open does.
+    fn open_search_rows(&mut self, cx: &mut Cx<'_, Msg>) {
+        let paths = self.page.target_paths(100_000);
+        if paths.is_empty() {
+            return;
+        }
+        let target = Target { surface: Surface::Search, picked: paths.len(), paths, on_scan: false };
+        self.run_row(cx, RowCmd::Open, target);
     }
 
     /// Runs a row of the row menu on what it was opened for.
@@ -1857,7 +2191,7 @@ impl App for Next {
             return;
         }
         // the popups first: the menus of columns and rows, the picker's list, then the bar
-        if self.columns_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
+        if self.columns_event(cx, &event) || self.search_popup_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
             return;
         }
         // the menu bar's shortcuts, which work with its menus closed, before the boxes and the
@@ -1871,7 +2205,7 @@ impl App for Next {
         }
         // the filter box, on every tab: it answers its own presses, keys, menu and input method
         let filter_focused = self.page.focus == Focus::Filter;
-        let out = self.page.filter.on_event(cx, &mut self.page.filter_input, l.filter, filter_focused, &event);
+        let out = if self.page.on_search() { FieldOutcome::Unused } else { self.page.filter.on_event(cx, &mut self.page.filter_input, l.filter, filter_focused, &event) };
         if out != FieldOutcome::Unused {
             // its caret, selection, input method or menu may have changed
             self.page.touch();
@@ -1892,6 +2226,17 @@ impl App for Next {
             _ => return,
         }
         if self.page.on_search() {
+            // the suggestions under the box may take Up, Down, Enter, Tab and Esc first
+            if let Event::Key(k) = &event {
+                if self.page.focus == Focus::Field && !k.repeat {
+                    if let Some(name) = k.name.clone() {
+                        if self.suggest_key(name) {
+                            cx.request_redraw_all();
+                            return;
+                        }
+                    }
+                }
+            }
             // the search box: it answers its own presses, keys, menu and input method
             let focused = self.page.focus == Focus::Field;
             let out = self.page.field.on_event(cx, &mut self.page.input, l.field, focused, &event);
@@ -1906,8 +2251,7 @@ impl App for Next {
                     return;
                 }
                 FieldOutcome::Edited => {
-                    self.page.said = None;
-                    self.search();
+                    self.box_changed();
                     cx.request_redraw_all();
                     return;
                 }
@@ -1949,7 +2293,7 @@ impl App for Next {
                     return;
                 }
                 let t = self.target(w, h, x, y);
-                let in_text = (self.page.on_search() && self.page.field.text_rect(l.field).contains(x, y)) || self.page.filter.text_rect(l.filter).contains(x, y);
+                let in_text = if self.page.on_search() { self.page.field.text_rect(l.field).contains(x, y) } else { self.page.filter.text_rect(l.filter).contains(x, y) };
                 cx.set_cursor(match t {
                     Some(Hover::Header(HeaderHit::Edge(_))) => Cursor::ResizeEw,
                     None | Some(Hover::Row(_)) if in_text => Cursor::Text,
@@ -1967,9 +2311,18 @@ impl App for Next {
             }
             Event::Press { x, y, button: Button::Left, clicks } => {
                 let t = self.target(w, h, x, y);
+                // a press anywhere but on the suggestions puts them away
+                if self.page.ui.suggest.is_some() && !matches!(t, Some(Hover::Suggest(_))) {
+                    self.page.ui.suggest = None;
+                    self.page.ui.highlight = None;
+                    self.page.touch();
+                }
                 match t {
                     Some(Hover::Caption(_) | Hover::Tab(_) | Hover::Scan | Hover::Rescan) => {
                         self.page.armed.press(t.unwrap_or(Hover::Clear));
+                    }
+                    Some(h @ (Hover::Chip(_) | Hover::FilterChip | Hover::Help | Hover::Recent | Hover::UseFilter | Hover::MapBtn | Hover::DeleteBtn | Hover::Scope | Hover::Example(_) | Hover::Suggest(_))) => {
+                        self.page.armed.press(h);
                     }
                     Some(Hover::Drive) => {
                         let out = self.page.header.drive.press(self.page.header.picker_at, x, y);
@@ -1984,10 +2337,27 @@ impl App for Next {
                     }
                     Some(Hover::Row(i)) => {
                         self.page.focus = Focus::Rows;
-                        self.page.cursor = Some(i);
                         let row = self.page.rows(l.rows).rect(l.rows, i);
+                        let double = clicks == 2;
+                        let from = self.page.cursor;
                         if self.page.table.column_at(row, x) == Some(0) {
+                            self.page.cursor = Some(i);
                             self.page.toggle_pick(i);
+                        } else if self.mods.shift && !double {
+                            // Shift picks the run from the keyboard's row to this one
+                            self.page.pick_run(from.unwrap_or(i), i);
+                            self.page.cursor = Some(i);
+                        } else if self.mods.ctrl && !double {
+                            // Ctrl adds the row or takes it away
+                            self.page.cursor = Some(i);
+                            self.page.toggle_pick(i);
+                        } else {
+                            // a plain press is that row alone; twice opens it
+                            self.page.clear_picks();
+                            self.page.cursor = Some(i);
+                            if double {
+                                self.open_search_rows(cx);
+                            }
                         }
                     }
                     Some(Hover::Clear | Hover::FilterClear) => {}
@@ -2061,12 +2431,20 @@ impl App for Next {
                     Hover::Scan if self.page.header.job.is_some() => self.stop_scan(),
                     Hover::Scan => self.scan_command(cx, "ScanButton"),
                     Hover::Rescan => self.scan_command(cx, "ScanAgain"),
+                    h @ (Hover::Chip(_) | Hover::FilterChip | Hover::Help | Hover::Recent | Hover::UseFilter | Hover::MapBtn | Hover::DeleteBtn | Hover::Scope | Hover::Example(_) | Hover::Suggest(_)) => self.fire_search(cx.now(), h, &l),
                     _ => {}
                 }
                 cx.request_redraw_all();
             }
             Event::Wheel { dy, .. } => {
-                if self.page.on_search() && l.rows.contains(self.pointer.0, self.pointer.1) {
+                if self.page.on_search() && self.page.help_shown() && l.rows.contains(self.pointer.0, self.pointer.1) {
+                    let rows = mdshared_ui::rows::Rows::new(page::HELP_ROW, l.rows.h, self.page.ui.help_rows);
+                    let to = rows.clamp_scroll(self.page.ui.help_scroll - dy);
+                    if to != self.page.ui.help_scroll {
+                        self.page.ui.help_scroll = to;
+                        cx.request_redraw_all();
+                    }
+                } else if self.page.on_search() && l.rows.contains(self.pointer.0, self.pointer.1) {
                     let rows = self.page.rows(l.rows);
                     let to = rows.clamp_scroll(rows.scroll - dy);
                     if to != self.page.scroll {
@@ -2100,6 +2478,18 @@ impl App for Next {
                 }
                 let rows = !self.page.hits.rows.is_empty();
                 match (self.page.focus, name) {
+                    // Esc closes the help list first
+                    (Focus::Field, KeyName::Escape) if self.page.ui.help => self.page.ui.help = false,
+                    // Enter uses the search: it goes first among the recent ones, and the results have the keyboard
+                    (Focus::Field, KeyName::Enter) if !k.repeat => {
+                        self.note_search();
+                        if rows {
+                            self.page.focus = Focus::Rows;
+                            if self.page.cursor.is_none() {
+                                self.page.nav(l.rows, Nav::Home);
+                            }
+                        }
+                    }
                     (Focus::Rows, KeyName::F(10)) if k.mods.shift => return self.menu_key(cx, &l),
                     (Focus::Field, KeyName::Down | KeyName::Tab) if rows => {
                         self.page.focus = Focus::Rows;
@@ -2115,6 +2505,12 @@ impl App for Next {
                     (Focus::Rows, KeyName::PageDown) => self.page.nav(l.rows, Nav::PageDown),
                     (Focus::Rows, KeyName::Home) => self.page.nav(l.rows, Nav::Home),
                     (Focus::Rows, KeyName::End) => self.page.nav(l.rows, Nav::End),
+                    // Enter on the results opens them; Ctrl+Enter (show in the tree) is not here yet
+                    (Focus::Rows, KeyName::Enter) if !k.repeat && k.mods.ctrl => self.page.said = Some("Not available here: showing a result in Tree View.".into()),
+                    (Focus::Rows, KeyName::Enter) if !k.repeat => {
+                        self.note_search();
+                        self.open_search_rows(cx);
+                    }
                     (Focus::Rows, KeyName::Space) if !k.repeat => {
                         if let Some(c) = self.page.cursor {
                             self.page.toggle_pick(c);
@@ -2154,6 +2550,7 @@ impl App for Next {
                     Err(why) => self.page.failed.push((label, why)),
                 }
                 // what is typed already is searched in the place that has just come
+                self.read_box();
                 self.search();
             }
             Msg::Hits(hits) => {
@@ -2161,6 +2558,13 @@ impl App for Next {
                     return;
                 }
             }
+            Msg::ScanPlace(seq, place) => self.take_scan_place(seq, place),
+            Msg::Folder(Some(dir)) => {
+                let text = self.page.field.text().to_string();
+                let (t, at) = search_ui::apply_folder(&text, &dir.display().to_string());
+                self.set_box(&t, at);
+            }
+            Msg::Folder(None) => {}
             Msg::Drives(list, space) => {
                 self.page.header.set_drives(list, space);
                 if let Some(sp) = self.settings_open.as_mut() {
@@ -2416,6 +2820,16 @@ struct Args {
     drive_list: bool,
     row_menu: Option<usize>,
     focus_filter: bool,
+    /// Pictures of Search: the help list open, the suggestions under the box, the history's
+    /// recent and pinned searches, a chip's menu (its number in the row), the saved searches' menu
+    /// and the "Search in" menu open.
+    help: bool,
+    suggest: bool,
+    recent: Vec<String>,
+    pinned: Vec<String>,
+    chip_menu: Option<usize>,
+    saved_menu: bool,
+    scope_menu: bool,
     /// Pictures of Tree View and File View (`--tab 0` and `--tab 1`, over `--scan`): the scanned
     /// folder shown as another path, the levels of the tree opened, the rows picked (a click and
     /// Ctrl+clicks, then a Shift+click run; on Search, the results ticked), the titles clicked,
@@ -2478,6 +2892,13 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--drive-list") => a.drive_list = true,
             Some("--row-menu") => a.row_menu = text().parse().ok(),
             Some("--focus") => a.focus_filter = text() == "filter",
+            Some("--help-list") => a.help = true,
+            Some("--suggest") => a.suggest = true,
+            Some("--recent") => a.recent.extend(text().split('|').map(str::to_string)),
+            Some("--pinned") => a.pinned.extend(text().split('|').map(str::to_string)),
+            Some("--chip-menu") => a.chip_menu = text().parse().ok(),
+            Some("--saved-menu") => a.saved_menu = true,
+            Some("--scope-menu") => a.scope_menu = true,
             Some("--show") => a.show.push(text()),
             Some("--as") => a.shown_as = Some(PathBuf::from(text())),
             Some("--expand") => a.expand = text().parse().unwrap_or(0),
@@ -2492,6 +2913,21 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
         }
     }
     Ok(a)
+}
+
+/// The box's words searched now, for a picture: the reads taken and the answer, as
+/// [`Next::box_changed`] and [`Next::search`] make them.
+fn picture_search(page: &mut Page) {
+    let text = page.field.text().to_string();
+    page.ui.reads = sprawl_shell::search_reads::reads_for(&text, std::time::SystemTime::now(), page.tree.as_deref(), &page.ui.reads);
+    let reads = &page.ui.reads;
+    let dated = !reads.dates.is_empty();
+    let hits = if page.places.is_empty() || reads.plain.trim().is_empty() || reads.error.is_some() || dated {
+        Hits { gen: 1, error: dated.then(|| search_ui::NOT_HERE_DATES.to_string()), ..Hits::default() }
+    } else {
+        find::search(&page.places, &reads.plain, page.sort(), 1, &AtomicBool::new(false)).unwrap_or_default()
+    };
+    page.set_hits(Hits { gen: 1, ..hits }, 1);
 }
 
 /// `--screenshot`: the window drawn into a bitmap and written as a PNG, with no window.
@@ -2524,14 +2960,6 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     }
     if !a.query.is_empty() {
         page.field.field_mut().set_text(&a.query);
-        if let Some(hits) = find::search(&page.places, &a.query, page.sort(), 1, &AtomicBool::new(false)) {
-            page.set_hits(hits, 1);
-        }
-    }
-    if page.on_search() {
-        for &i in &a.picks {
-            page.toggle_pick(i);
-        }
     }
     if let Some(folder) = &a.scan {
         let started = Instant::now();
@@ -2560,11 +2988,33 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
             }
             page.filtered = Some((a.filter.trim().to_string(), Arc::new(filtered)));
         }
+        // the scan is a place of Search, as the window makes it when a scan ends
         page.tree = Some(tree);
         page.tree_changed();
+        page.places.retain(|p| !p.scan);
+        if let Some(shown) = page.shown_tree() {
+            page.places.insert(0, Arc::new(find::of_scan(shown)));
+        }
     }
     if !a.filter.is_empty() {
         page.filter.field_mut().set_text(&a.filter);
+    }
+    // the box's words searched, as typing them would (the answer is waited for)
+    if !a.query.is_empty() {
+        picture_search(&mut page);
+    }
+    if page.on_search() {
+        for &i in &a.picks {
+            page.toggle_pick(i);
+        }
+        if a.help {
+            page.ui.help = true;
+        }
+        if !a.recent.is_empty() {
+            page.ui.history = Some(search_query::History { recent: a.recent.clone(), pinned: a.pinned.clone() });
+        }
+        let caret = page.field.field().caret().0;
+        page.ui.suggest = search_query::suggest(page.field.text(), caret, &[]).filter(|_| a.suggest);
     }
     if a.focus_filter {
         page.focus = Focus::Filter;
@@ -2616,6 +3066,19 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let mut menu = Menu::new(page.table.column_menu("Reset columns", |c| c), at.cx(), l.header.bottom(), false).with_look(page::menu_look());
         menu.step(true);
         page.col_menu = Some(menu);
+    }
+    if page.on_search() {
+        if let Some(k) = a.chip_menu {
+            let at = page.ui.chips.get(k).copied().ok_or_else(|| format!("no chip {k}"))?;
+            page.ui.menu = search_ui::chip_menu(k, &search_query::today(), at, page::menu_look()).map(|m| (search_ui::Anchor::Chip(k), m));
+        }
+        if a.saved_menu {
+            let h = page.ui.history.clone().unwrap_or_default();
+            page.ui.menu = Some((search_ui::Anchor::Saved, search_ui::saved_menu(&h, page.field.text(), true, l.recent, page::menu_look())));
+        }
+        if a.scope_menu {
+            page.ui.menu = Some((search_ui::Anchor::Scope, search_ui::scope_menu(&page.places, &page.reading, l.scope, page::menu_look())));
+        }
     }
     if a.drive_list {
         let field = page.header.picker_at;
@@ -2698,6 +3161,7 @@ fn main() {
     if !a.query.is_empty() {
         // searched as soon as a place is read
         page.field.field_mut().set_text(&a.query);
+        page.ui.reads = sprawl_shell::search_reads::reads_for(&a.query, std::time::SystemTime::now(), None, &Default::default());
     }
     let app = Next::new(page, Some(reading), a.folders, a.time, a.seconds, marks);
     // `dark` is kept by the host through the system's settings changes (the toolkit's W14)
@@ -3037,6 +3501,10 @@ mod tests {
         assert!(Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), false, None, Marks::default()).saves);
         // a picture: drawn and never a window
         assert_eq!(line(&["--screenshot", "out.png", "--dark"]).unwrap().shot, Some(PathBuf::from("out.png")));
+        // the pictures of Search's controls
+        let search = line(&["--screenshot", "s.png", "--query", "a ext:", "--suggest", "--help-list", "--chip-menu", "2", "--saved-menu", "--scope-menu", "--recent", "x|y", "--pinned", "z"]).unwrap();
+        assert!(search.suggest && search.help && search.saved_menu && search.scope_menu);
+        assert_eq!((search.chip_menu, search.recent, search.pinned), (Some(2), vec!["x".to_string(), "y".to_string()], vec!["z".to_string()]));
         for bad in [&["--screenshot"][..], &["--screenshot", "--dark"], &["--seconds"], &["--seconds", "soon"], &["D:\\a", "--screenshot"]] {
             assert!(line(bad).is_err(), "{bad:?}");
         }
@@ -3229,6 +3697,184 @@ mod tests {
         assert!(n.page.set_hits(hits, 1));
         assert_eq!(n.page.hits.rows.len(), 3);
         (n, dir)
+    }
+
+    /// The window over a folder read as a place, the way the Search tests below want it.
+    fn with_place(tag: &str) -> (Next, sprawl_core::local::OwnedDir) {
+        let dir = temp(tag);
+        std::fs::create_dir_all(dir.path().join("photos")).unwrap();
+        for (name, n) in [("report-1.txt", 300), ("report-2.txt", 800), ("photos\\img.jpg", 5000)] {
+            std::fs::write(dir.path().join(name.replace('\\', "/")), vec![b'x'; n]).unwrap();
+        }
+        let mut n = next();
+        n.page.places.push(Arc::new(find::scan(dir.path(), &[]).unwrap()));
+        n.page.ui.history = Some(search_query::History::default());
+        (n, dir)
+    }
+
+    /// A box of the Search page typed into, as `box_changed` does for a key.
+    fn type_in(n: &mut Next, text: &str) {
+        n.page.field.field_mut().set_text(text);
+        n.box_changed();
+    }
+
+    #[test]
+    fn a_chips_option_writes_its_words_into_the_box_and_the_chip_lights_from_them() {
+        let (mut n, _dir) = with_place("chips");
+        type_in(&mut n, "report");
+        // Size is the third chip; its fifth option is "over 1 GB"
+        n.chip_pick(2, 4);
+        assert_eq!(n.page.field.text(), "report size:>1gb");
+        assert_eq!(search_query::lit(n.page.field.text())[2].as_deref(), Some("over 1 GB"));
+        assert_eq!(n.page.ui.reads.plain, "report size:>1gb", "the reads are of the new words");
+        assert_eq!(n.page.focus, Focus::Field);
+        // a lit chip's press takes its words out
+        let l = n.page.lay(page::SIZE.0, page::SIZE.1);
+        n.page.ui.chips = vec![Rect::new(0.0, 0.0, 10.0, 10.0); 6];
+        n.fire_search(Instant::now(), Hover::Chip(2), &l);
+        assert_eq!(n.page.field.text().trim(), "report");
+        // an unlit chip's press opens its menu, hanging from the chip
+        n.fire_search(Instant::now(), Hover::Chip(0), &l);
+        assert!(matches!(n.page.ui.menu, Some((search_ui::Anchor::Chip(0), _))));
+        // a prompt leaves the caret after its keyword, for the value
+        n.chip_pick(1, 7);
+        assert!(n.page.field.text().ends_with("ext:"), "{:?}", n.page.field.text());
+        assert_eq!(n.page.field.field().caret().0, n.page.field.text().len());
+    }
+
+    #[test]
+    fn the_buttons_of_the_row_do_what_the_winui_front_end_does_and_the_deletes_say_not_here() {
+        let (mut n, _dir) = with_place("buttons");
+        let l = n.page.lay(page::SIZE.0, page::SIZE.1);
+        // "?" toggles the help list
+        n.fire_search(Instant::now(), Hover::Help, &l);
+        assert!(n.page.ui.help && n.page.help_shown());
+        n.fire_search(Instant::now(), Hover::Help, &l);
+        assert!(!n.page.ui.help);
+        // Delete and Map are shown and say so; nothing else happens
+        for (hover, word) in [(Hover::DeleteBtn, "Delete"), (Hover::MapBtn, "map")] {
+            n.page.said = None;
+            n.fire_search(Instant::now(), hover, &l);
+            let said = n.page.said.clone().unwrap_or_default();
+            assert!(said.starts_with("Not available here") && said.contains(word), "{said}");
+        }
+        // Use as filter: one pattern goes to the filter box and File View comes up; a search that
+        // is more than a pattern says why not
+        type_in(&mut n, "report 2024");
+        n.fire_search(Instant::now(), Hover::UseFilter, &l);
+        assert!(n.page.said.as_deref().is_some_and(|s| s.contains("one pattern")), "{:?}", n.page.said);
+        assert!(n.page.filter.text().is_empty() && n.page.on_search());
+        type_in(&mut n, "*.iso");
+        n.fire_search(Instant::now(), Hover::UseFilter, &l);
+        assert_eq!(n.page.filter.text(), "*.iso");
+        assert_eq!(n.page.tab, page::FILES_TAB);
+        // the saved searches' menu opens with what the history holds
+        n.show_tab_at(Instant::now(), page::SEARCH_TAB);
+        n.page.ui.history = Some(search_query::History { recent: vec!["old query".into()], pinned: vec![] });
+        n.fire_search(Instant::now(), Hover::Recent, &l);
+        let Some((search_ui::Anchor::Saved, menu)) = &n.page.ui.menu else { panic!("the saved searches' menu") };
+        assert!(menu.items.iter().any(|i| i.label == "old query"));
+        // leaving the tab closes it
+        n.show_tab_at(Instant::now(), page::FILES_TAB);
+        assert!(n.page.ui.menu.is_none());
+    }
+
+    #[test]
+    fn the_box_reads_its_dates_and_a_word_not_understood_and_the_help_gives_its_examples_to_the_box() {
+        let (mut n, _dir) = with_place("reads");
+        type_in(&mut n, "report dm:2026-13");
+        let (hint, bad) = sprawl_shell::search_logic::search_hint(&n.page.ui.reads);
+        assert!(bad && hint.contains("can't be understood"), "{hint}");
+        assert_eq!(n.page.count_line(), ("Nothing searched: a word can't be understood (see below the box)".into(), true));
+        // dc: and da: are the front end's reads of the disk: said, not searched
+        type_in(&mut n, "report dc:2026");
+        assert!(!n.page.ui.reads.dates.is_empty());
+        assert_eq!(n.page.ui.reads.plain.trim(), "report");
+        // an example from the help is added to what is typed, and the help closes
+        type_in(&mut n, "report");
+        n.page.ui.help = true;
+        n.page.ui.examples = vec![(Rect::new(0.0, 0.0, 10.0, 10.0), "ext:jpg;png")];
+        n.fire_search(Instant::now(), Hover::Example(0), &n.page.lay(page::SIZE.0, page::SIZE.1));
+        assert_eq!(n.page.field.text(), "report ext:jpg;png");
+        assert!(!n.page.ui.help);
+    }
+
+    #[test]
+    fn the_scan_on_screen_is_a_place_of_search_that_follows_the_filter_and_a_late_reading_is_dropped() {
+        let (mut n, _dir) = with_place("scan-place");
+        let scan = Arc::new(tree_of(&[("a.bin", 0, 10, false)]));
+        n.page.tree = Some(scan.clone());
+        n.page.places.insert(0, Arc::new(find::of_scan(&scan)));
+        assert!(n.page.places[0].scan && !n.page.places[1].scan);
+        // a new scan waiting for the filter's view of it: none of the scan is searched meanwhile,
+        // and the folder read at start still is
+        n.page.held = true;
+        n.tree_changed();
+        assert_eq!(n.page.places.iter().filter(|p| p.scan).count(), 0);
+        assert_eq!(n.page.places.len(), 1);
+        // a reading that comes after a newer one was asked for changes nothing; the newest is taken
+        n.page.held = false;
+        let (old, newest) = (n.place_seq, n.place_seq + 1);
+        n.place_seq = newest;
+        n.take_scan_place(old, find::of_scan(&scan));
+        assert_eq!(n.page.places.iter().filter(|p| p.scan).count(), 0);
+        n.take_scan_place(newest, find::of_scan(&scan));
+        assert!(n.page.places[0].scan && n.page.places.len() == 2);
+        n.take_scan_place(newest, find::of_scan(&scan));
+        assert_eq!(n.page.places.len(), 2, "a new reading replaces the last, never adds");
+    }
+
+    #[test]
+    fn suggestions_come_while_a_keyword_is_typed_and_tab_takes_one() {
+        let (mut n, _dir) = with_place("suggest");
+        type_in(&mut n, "report ext:");
+        let shown = n.page.ui.suggest.as_ref().map(|s| s.items.len()).unwrap_or(0);
+        assert!(shown > 0, "ext: offers the families");
+        assert!(n.suggest_key(KeyName::Up) && n.page.ui.highlight.is_some(), "Up goes into the list; Down with none lit is the results'");
+        assert!(n.suggest_key(KeyName::Tab));
+        assert!(n.page.ui.suggest.is_none() || n.page.field.text() != "report ext:", "{:?}", n.page.field.text());
+        assert!(n.page.field.text().starts_with("report ext:") && n.page.field.text().len() > "report ext:".len());
+        // Esc closes a list that is showing; with none the box keeps the key
+        type_in(&mut n, "x ext:");
+        assert!(n.suggest_key(KeyName::Escape) && n.page.ui.suggest.is_none());
+        assert!(!n.suggest_key(KeyName::Escape));
+        // Enter with nothing highlighted is the box's: it goes to the results
+        type_in(&mut n, "x ext:");
+        assert!(!n.suggest_key(KeyName::Enter));
+    }
+
+    #[test]
+    fn the_controls_are_found_where_they_were_drawn() {
+        let (mut n, _dir) = with_place("targets");
+        type_in(&mut n, "report");
+        let (w, h) = page::SIZE;
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(w as u32, h as u32);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let v = View { w, h, active: true, maximized: false, caret_on: true, bar_active: false };
+        n.page.paint(&mut p, &v, None);
+        let l = n.page.lay(w, h);
+        assert_eq!(n.page.ui.chips.len(), 6);
+        for (k, r) in n.page.ui.chips.clone().into_iter().enumerate() {
+            assert_eq!(n.target(w, h, r.cx(), r.cy()), Some(Hover::Chip(k)));
+        }
+        for (r, hover) in [(l.help, Hover::Help), (l.recent, Hover::Recent), (l.use_filter, Hover::UseFilter), (l.map, Hover::MapBtn), (l.delete, Hover::DeleteBtn), (l.scope, Hover::Scope)] {
+            assert_eq!(n.target(w, h, r.cx(), r.cy()), Some(hover));
+        }
+        // the filter chip shows while the filter box holds a pattern, and the box itself is not on this tab
+        assert!(n.page.ui.filter_chip.is_none());
+        n.page.filter.field_mut().set_text("*.log");
+        n.page.paint(&mut p, &v, None);
+        let r = n.page.ui.filter_chip.expect("the Filter chip");
+        assert_eq!(n.target(w, h, r.cx(), r.cy()), Some(Hover::FilterChip));
+        assert_ne!(n.target(w, h, l.filter.cx(), l.filter.cy()), Some(Hover::FilterClear));
+        n.take_filter_off();
+        assert!(n.page.filter.text().is_empty());
+        // the help list's examples are targets while the box is empty
+        type_in(&mut n, "");
+        n.page.paint(&mut p, &v, None);
+        let (r, _) = n.page.ui.examples[0];
+        assert_eq!(n.target(w, h, r.cx(), r.cy()), Some(Hover::Example(0)));
     }
 
     #[test]

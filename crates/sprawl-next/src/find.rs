@@ -28,6 +28,8 @@ pub struct Place {
     pub saved: Option<SystemTime>,
     /// Folders the read could not open.
     pub errors: u64,
+    /// It is the scan on screen (the header's), searched as "this scan": a new scan replaces it.
+    pub scan: bool,
 }
 
 impl Place {
@@ -49,7 +51,12 @@ pub struct Pending {
 pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
     let progress = sprawl_core::Progress::with_exclusions(skips);
     let tree = sprawl_core::scan_auto(folder, &progress).map_err(|e| e.to_string())?;
-    Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors })
+    Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: false })
+}
+
+/// The scan on screen as a place, read from its tree (the names, sizes and times a search needs).
+pub fn of_scan(tree: &sprawl_core::Tree) -> Place {
+    Place { ix: Arc::new(CompactIndex::build(tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true }
 }
 
 /// The places to read at start: each folder given, or with none given the newest full saved
@@ -85,7 +92,7 @@ pub fn pending(folders: &[PathBuf], settings: &Settings) -> Vec<Pending> {
             label: format!("{} (saved {})", e.root.display(), sprawl_shell::format::fmt_time(e.taken)),
             read: Box::new(move || {
                 let tree = sprawl_advisor::history::load(&e).map_err(|x| x.to_string())?;
-                Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: e.root.clone(), saved: Some(e.taken), errors: tree.errors })
+                Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: e.root.clone(), saved: Some(e.taken), errors: tree.errors, scan: false })
             }),
         })
         .collect()
