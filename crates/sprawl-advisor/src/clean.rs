@@ -363,6 +363,9 @@ pub const ALL_NEW_CAP: usize = 10_000;
 /// counted. Stops early, with what it found so far, when `stop` is set.
 pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBool) -> Surprises {
     let mut s = Surprises { all_new: Some(Vec::new()), ..Default::default() };
+    // cloud placeholders seen as they are, as the Delete will see them ([`run_ctx`]); where
+    // Windows won't show them, nothing is read: the Delete then touches nothing either
+    let Ok(_shown) = win::expose_placeholders() else { return s };
     let mut stack: Vec<(PathBuf, bool, bool)> = paths.iter().rev().map(|p| (p.clone(), false, true)).collect();
     while let Some((p, in_new, root)) = stack.pop() {
         if stop.load(Ordering::Relaxed) {
@@ -7084,6 +7087,34 @@ pub(crate) mod tests {
         let spare = in_plan(&ab);
         let o = run_ctx(&ab.0, &Action::Remove, &spare, None, &AtomicBool::new(false), &mut ctx, &mut |_| {});
         assert!(!ab.0.exists(), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 4 #3: the check before a hand-picked Delete reads with cloud
+    /// placeholders shown as they are, as the Delete does, and puts the thread's own mode back
+    /// after; where Windows won't show them, it reads nothing.
+    #[test]
+    fn the_delete_check_sees_cloud_placeholders_as_they_are() {
+        let Some(before) = win::placeholder_mode() else { return };
+        let base = crate::fixtures::dir("sprawl-surprises-placeholders");
+        std::fs::create_dir_all(base.join("item").join("sub")).unwrap();
+        std::fs::write(base.join("item").join("sub").join("a.bin"), vec![0u8; 3]).unwrap();
+        let paths = [base.join("item")];
+        assert!(win::set_placeholder_mode(1).is_some_and(|m| m >= 0));
+        win::MODES_SEEN.with(|m| *m.borrow_mut() = Some(Vec::new()));
+        let s = surprises(&paths, &Spare::default(), 5, &AtomicBool::new(false));
+        let seen = win::MODES_SEEN.with(|m| m.borrow_mut().take()).unwrap();
+        assert_eq!(s.new_count, 0);
+        assert!(seen.len() >= 4 && seen.iter().all(|m| *m == Some(2)), "every item read with placeholders shown: {seen:?}");
+        assert_eq!(win::placeholder_mode(), Some(1), "the thread's own mode is put back");
+        win::EXPOSE_FAILS.with(|f| f.set(true));
+        win::MODES_SEEN.with(|m| *m.borrow_mut() = Some(Vec::new()));
+        let s = surprises(&paths, &Spare::default(), 5, &AtomicBool::new(false));
+        win::EXPOSE_FAILS.with(|f| f.set(false));
+        let seen = win::MODES_SEEN.with(|m| m.borrow_mut().take()).unwrap();
+        assert!(seen.is_empty(), "nothing was read: {seen:?}");
+        assert_eq!(s, Surprises { all_new: Some(Vec::new()), ..Default::default() });
+        win::set_placeholder_mode(before);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
