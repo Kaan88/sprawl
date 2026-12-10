@@ -3202,8 +3202,8 @@ impl Next {
 
     fn sort_column(&mut self, view: &View, column: u32) {
         if self.page.on_search() {
+            self.page.said = None;
             if self.page.sort_by(column) {
-                self.page.said = None;
                 self.search();
                 self.save_table();
             }
@@ -5579,9 +5579,12 @@ mod tests {
         }
         let mut n = next();
         n.page.tab = page::SEARCH_TAB;
+        assert!(n.dispatch_options(&WINDOW, Cmd::Sort(menus::COL_SIZE)));
+        let sorted_gen = n.gen;
         assert!(n.dispatch_options(&WINDOW, Cmd::SortTitle("Items")));
         assert!(n.page.said.is_some());
-        assert!(n.dispatch_options(&WINDOW, Cmd::Sort(menus::COL_NAME)));
+        assert!(n.dispatch_options(&WINDOW, Cmd::Sort(menus::COL_SIZE)));
+        assert_eq!(n.gen, sorted_gen, "choosing the active sort does not requery");
         assert!(n.page.said.is_none());
         n.page.tab = page::TREE_TAB;
         n.page.slots[page::TREE_TAB] = tabs::Slot::built(SortBody);
