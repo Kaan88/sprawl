@@ -113,6 +113,21 @@ pub enum WriteError {
     Waiting(String),
 }
 
+/// Time of a submitted history choice, comparable across windows.
+pub(crate) fn history_choice_time() -> u128 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // Use the wall clock across windows, and distinguish choices within one clock tick
+    // in this process.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let now = u64::try_from(now).unwrap_or(u64::MAX);
+    let advance = |last: u64| now.max(last.saturating_add(1));
+    let last = LAST.try_update(Relaxed, Relaxed, |last| Some(advance(last))).unwrap();
+    advance(last).into()
+}
+
 /// Options and the Settings draft share the window's order of writes.
 pub(crate) fn next_save_sequence() -> u64 {
     static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -379,6 +394,10 @@ impl Draft {
         // file over the size read) is not written: the save fails and the draft is kept
         staged.check_writes();
         for p in &changed {
+            if p.key == "searchHistory" {
+                staged.stage_search_history(self.get(p.key) == "1", history_choice_time());
+                continue;
+            }
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
             let v = self.get(p.key).to_string();
             wizard_logic::stage_pref(&mut staged, p.key, &v, choices, |s| match p.kind {
