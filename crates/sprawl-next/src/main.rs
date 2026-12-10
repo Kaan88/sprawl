@@ -704,11 +704,21 @@ impl Next {
     }
 
     /// Closes the window, the place it has now saved first. A scan still reading is stopped.
-    fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn quit_window(&mut self, cx: &mut Cx<'_, Msg>) {
+        let place = self.saves.then(|| self.place.capture_now(cx.window())).flatten();
+        self.quit(place, SETTINGS_FLUSH, |note| {
+            if let Some(note) = note {
+                rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title("Sprawl").set_description(note).set_buttons(rfd::MessageButtons::Ok).show();
+            }
+            cx.exit();
+        });
+    }
+
+    fn quit(&mut self, place: Option<String>, memory_limit: Duration, finish: impl FnOnce(Option<String>)) {
         if let Some(job) = &self.page.header.job {
             job.progress.cancel();
         }
-        if let Some(value) = self.place.capture_now(cx.window()).filter(|_| self.saves) {
+        if let Some(value) = place {
             self.write_setting(PLACE_KEY, value);
         }
         // every setting asked for is written before the window goes, and a CSV export being
@@ -716,17 +726,10 @@ impl Next {
         // goes (the footer goes with it)
         let flushed = self.writer.as_ref().map_or(Ok(()), |w| w.flush(SETTINGS_FLUSH));
         let export_done = self.export.take().is_none_or(|export| finished_within(&export, EXPORT_WAIT));
-        if let Some(note) = self.close_reports(flushed, export_done, SETTINGS_FLUSH) {
-            rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title("Sprawl").set_description(note).set_buttons(rfd::MessageButtons::Ok).show();
-        }
-        cx.exit();
-    }
-
-    fn close_reports(&mut self, settings: Result<(), String>, export_done: bool, limit: Duration) -> Option<String> {
         let memory = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|s| s.body())
-            .and_then(|body| body.flush_memory(limit).err());
-        let lines: Vec<_> = [close_note(settings, export_done), memory].into_iter().flatten().collect();
-        (!lines.is_empty()).then(|| lines.join("\n\n"))
+            .and_then(|body| body.flush_memory(memory_limit).err());
+        let lines: Vec<_> = [close_note(flushed, export_done), memory].into_iter().flatten().collect();
+        finish((!lines.is_empty()).then(|| lines.join("\n\n")));
     }
 
     /// Shows tab `i`.
@@ -1072,7 +1075,7 @@ impl Next {
                 // as the WinUI front end: every picked result, up to ten windows
                 let paths = self.command_paths(MAX_OPEN);
                 if paths.is_empty() {
-                    self.page.said = Some(format!("Explore Folder: pick {} first.", self.row_word()));
+                    self.refuse(format!("Explore Folder: pick {} first.", self.row_word()));
                 }
                 for p in paths {
                     platform::reveal_in_file_manager(&p);
@@ -1080,12 +1083,12 @@ impl Next {
             }
             Cmd::CommandPrompt => match self.command_paths(1).pop() {
                 Some(p) => command_prompt(p),
-                None => self.page.said = Some(format!("Command Prompt Here: pick {} first.", self.row_word())),
+                None => self.refuse(format!("Command Prompt Here: pick {} first.", self.row_word())),
             },
             Cmd::CopyPath => {
                 let paths = self.command_paths(100_000);
                 if paths.is_empty() {
-                    self.page.said = Some(format!("Copy Path: pick {} first.", self.row_word()));
+                    self.refuse(format!("Copy Path: pick {} first.", self.row_word()));
                 } else {
                     self.page.said = Some(copy_paths(&paths));
                 }
@@ -1095,7 +1098,7 @@ impl Next {
                 // front end, nothing with no scan on screen. One export at a time, into a file
                 // of its own (never over an earlier one), waited for at close.
                 if self.export.as_ref().is_some_and(|e| !e.is_finished()) {
-                    self.page.said = Some("Export CSV: the last export is still being written.".into());
+                    self.refuse("Export CSV: the last export is still being written.");
                 } else {
                     match self.export_scope() {
                         Ok(Some(tree)) => {
@@ -1107,11 +1110,11 @@ impl Next {
                             }
                         }
                         Ok(None) => {}
-                        Err(why) => self.page.said = Some(why.into()),
+                        Err(why) => self.refuse(why),
                     }
                 }
             }
-            Cmd::Exit => return self.quit(cx),
+            Cmd::Exit => return self.quit_window(cx),
             Cmd::ShowHeader => {
                 let on = !self.page.show_header;
                 self.switch("oHeader", on);
@@ -1578,8 +1581,16 @@ impl Next {
         if self.page.slots.get(tab).is_some_and(|s| s.has_table()) {
             self.view_command(view, tab, ViewCmd::CopyInfo);
         } else {
-            self.page.said = Some(COPY_INFO_REFUSAL.into());
+            self.refuse(COPY_INFO_REFUSAL);
         }
+    }
+
+    fn refuse(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()) {
+            body.show_refusal(&reason);
+        }
+        self.page.said = Some(reason);
     }
 
     /// File > Reset tree expansion, Expand All, Select Parent and Reselect Child (and the row
@@ -1633,7 +1644,7 @@ impl Next {
         let tab = self.page.tab;
         if self.view_command(view, tab, cmd).is_none_or(|d| d.refused) {
             let name = if self.page.slots.get(tab).is_some_and(|s| s.is_built()) { page::TABS[tab] } else { "" };
-            self.page.said = Some(commands_logic::sort_refusal(name, title));
+            self.refuse(commands_logic::sort_refusal(name, title));
         }
     }
 
@@ -1683,12 +1694,34 @@ impl Next {
 
     /// A timer of a tab's page: given to the page whose it is. True when one took it.
     fn body_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
-        let Some(tab) = self.timer_owner(name) else { return false };
-        if let Some(body) = self.page.slots.get_mut(tab).and_then(|s| s.body()) {
-            body.timer(cx, name);
+        if !self.dispatch_body_timer(name, cx.now(), |body| { body.timer(cx, name); }) {
+            return false;
         }
         cx.request_redraw_all();
         true
+    }
+
+    fn dispatch_body_timer(&mut self, name: &str, now: Instant, native: impl FnOnce(&mut dyn tabs::Body)) -> bool {
+        let Some(tab) = self.timer_owner(name) else { return false };
+        if let Some(body) = self.page.slots.get_mut(tab).and_then(|s| s.body()) {
+            if !body.wake_timer(name, now) {
+                native(body);
+            }
+        }
+        true
+    }
+
+    fn place_event(&mut self, event: &Event, now: Instant) -> Option<Instant> {
+        match event {
+            Event::Resize { .. } => {
+                if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()) {
+                    body.viewport_changed();
+                }
+            }
+            Event::Moved { .. } => {}
+            _ => return None,
+        }
+        Some(self.place.changed(now))
     }
 
     /// Gives the shown tab's built body an event; true when it took it.
@@ -1898,14 +1931,10 @@ impl App for Next {
             return;
         }
         // the window's place is saved once it has been still for a moment
-        if matches!(event, Event::Moved { .. } | Event::Resize { .. }) {
-            let at = self.place.changed(cx.now());
+        if let Some(at) = self.place_event(&event, cx.now()) {
             cx.timer_at("place", at);
             if matches!(event, Event::Moved { .. }) {
                 return;
-            }
-            if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()) {
-                body.viewport_changed();
             }
         }
         // the Settings page, when open, has every event but the title row's
@@ -3617,9 +3646,11 @@ mod tests {
         pg.right_click_goal(&mut gfx);
         n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
         assert!(n.page.slots[page::CLEANERS_TAB].menu_open());
+        assert!(n.page.slots[page::CLEANERS_TAB].menu_bounds().is_none(), "the open menu has no placement yet");
         let mut bmp = mdshared_text::Bitmap::new(WINDOW.w as u32, WINDOW.h as u32);
         n.page.paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &WINDOW, None);
-        assert!(n.page.slots[page::CLEANERS_TAB].menu_bounds().is_some(), "the host laid out the drawn menu");
+        let bounds = n.page.slots[page::CLEANERS_TAB].menu_bounds().expect("the host painted and placed the menu");
+        assert!(bounds.w > 40.0 && bounds.h > 40.0 && bounds.y < goal.y && bounds.right() <= WINDOW.w, "{bounds:?}");
         assert_eq!(n.body_caret(&mut anim, true, true), None);
         assert_eq!(n.body_ime(), None);
         // another tab: the menu closes
@@ -3677,12 +3708,105 @@ mod tests {
         let (pg, saved) = cleaners_page::tests::queued_saves_for_close();
         let mut n = next();
         n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
-        let note = n.close_reports(Err("Couldn't save the settings: denied".into()), true, Duration::from_secs(5)).unwrap();
-        assert!(note.contains("Couldn't save the settings: denied"));
-        assert!(note.contains("Couldn't save what the Advisor remembers: test failure"));
-        let saved = saved.lock().unwrap();
-        assert_eq!(saved.len(), 2);
-        assert_eq!(saved[1].0.cleaner_ticks, ["app.discord/cache", "app.firefox/startup"]);
-        assert_eq!(saved[1].1.cleaner_ticks, ["app.discord/cache"]);
+        let writer = SettingsWriter::spawn(|_| Err("Couldn't save the settings: denied".into()), |_| {});
+        writer.set(PLACE_KEY, "test".into());
+        n.writer = Some(writer);
+        let mut finished = false;
+        n.quit(None, Duration::from_secs(5), |note| {
+            let note = note.unwrap();
+            assert!(note.contains("Couldn't save the settings: denied"));
+            assert!(note.contains("Couldn't save what the Advisor remembers: test failure"));
+            let saved = saved.lock().unwrap();
+            assert_eq!(saved.len(), 2);
+            assert_eq!(saved[1].0.cleaner_ticks, ["app.discord/cache", "app.firefox/startup"]);
+            assert_eq!(saved[1].1.cleaner_ticks, ["app.discord/cache"]);
+            finished = true;
+        });
+        assert!(finished);
+    }
+
+    #[test]
+    fn window_close_reports_expiry_of_the_memory_deadline() {
+        let (pg, release) = cleaners_page::tests::blocked_save_for_close();
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
+        n.quit(None, Duration::ZERO, |note| {
+            assert!(note.unwrap().contains("The last changes may be unsaved."));
+        });
+        release.send(()).unwrap();
+        n.quit(None, Duration::from_secs(5), |note| assert!(note.is_none()));
+    }
+
+    #[test]
+    fn the_host_dispatches_the_idle_cleaners_refresh_timer() {
+        let now = Instant::now();
+        let (pg, ran) = cleaners_page::tests::process_timer_page(now);
+        let (timer, deadline) = tabs::Body::redraw_timer(&pg).unwrap();
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
+        n.page.tab = page::CLEANERS_TAB;
+        assert!(n.dispatch_body_timer(timer, deadline, |_| panic!("process timer took the native field route")));
+        ran.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    // Shares the real Cleaners page with assertions while delivering the host's body calls.
+    struct RoutedCleaners(Rc<RefCell<cleaners_page::CleanersPage>>);
+
+    impl tabs::Body for RoutedCleaners {
+        fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
+            tabs::Body::paint(&mut *self.0.borrow_mut(), p, pane, f);
+        }
+        fn hides_footer(&self) -> bool { true }
+        fn leave(&mut self) { tabs::Body::leave(&mut *self.0.borrow_mut()); }
+        fn viewport_changed(&mut self) { tabs::Body::viewport_changed(&mut *self.0.borrow_mut()); }
+        fn show_said(&mut self, said: Option<&str>) { tabs::Body::show_said(&mut *self.0.borrow_mut(), said); }
+        fn show_refusal(&mut self, reason: &str) { tabs::Body::show_refusal(&mut *self.0.borrow_mut(), reason); }
+    }
+
+    #[test]
+    fn the_host_resize_and_tab_return_refuse_a_fresh_click_before_repaint() {
+        for resize in [true, false] {
+            use cleaners_page::Hit;
+            let pg = Rc::new(RefCell::new(cleaners_page::tests::page()));
+            let mut n = next();
+            n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(RoutedCleaners(pg.clone()));
+            let now = Instant::now();
+            n.show_tab_at(now, page::CLEANERS_TAB);
+            let geometry = cleaners_page::tests::draw_for(&mut pg.borrow_mut(), WINDOW.w, WINDOW.h);
+            let tick = geometry.hits.iter().find(|(_, h)| *h == Hit::AppTick("app.chrome".into())).unwrap().0;
+            if resize {
+                assert!(n.place_event(&Event::Resize { w: 900.0, h: 560.0 }, now).is_some());
+            } else {
+                n.show_tab_at(now, page::TREE_TAB);
+                n.show_tab_at(now, page::CLEANERS_TAB);
+            }
+            let mut pg = pg.borrow_mut();
+            let (x, y) = (tick.cx(), tick.cy());
+            pg.handle(&Event::Press { x, y, button: Button::Left, clicks: 1 });
+            pg.handle(&Event::Release { x, y, button: Button::Left });
+            assert!(pg.ticked_keys().is_empty(), "stale tick, resize={resize}");
+        }
+    }
+
+    #[test]
+    fn the_newest_window_refusal_is_mandatory_in_the_cleaners_bar() {
+        use cleaners_page::Hit;
+        let pg = Rc::new(RefCell::new(cleaners_page::tests::page()));
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(RoutedCleaners(pg.clone()));
+        n.page.tab = page::CLEANERS_TAB;
+        pg.borrow_mut().act(&Hit::PartTick("app.chrome/cache".into()));
+        pg.borrow_mut().act(&Hit::Why("An older Cleaners note.".into()));
+        n.copy_info(&WINDOW);
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(900, 560);
+        let view = View { w: 900.0, h: 560.0, ..WINDOW };
+        n.page.paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &view, None);
+        let pg = pg.borrow();
+        let pieces = pg.bar_pieces();
+        assert!(pieces[0].keep && pieces[0].text == COPY_INFO_REFUSAL);
+        assert!(pg.geo.bar_message.0.starts_with(COPY_INFO_REFUSAL));
+        assert!(pg.geo.bar_message.0.contains("takes time to get back"));
+        assert!(!pg.geo.bar_message.0.contains("older Cleaners"));
     }
 }

@@ -14,7 +14,11 @@ use std::sync::Mutex;
 
 /// This account's own folder (another account's would not be tickable).
 fn home() -> PathBuf {
-    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Users\Test"))
+    PathBuf::from(r"X:\SprawlFixture\Account")
+}
+
+fn places() -> sprawl_advisor::privacy::Places {
+    sprawl_advisor::privacy::Places { local: home().join(r"AppData\Local"), roaming: home().join(r"AppData\Roaming") }
 }
 
 fn finding_at(rule: &str, path: PathBuf, bytes: u64, risk: Risk) -> Finding {
@@ -58,7 +62,7 @@ const SLACK: &str = r"AppData\Roaming\Slack\Cache";
 /// Chrome's cache (amber), Discord's, and Slack's two: its cache, which the safety checks
 /// raised to orange, and its logs, in another account's folder (they can't be ticked).
 fn findings() -> Vec<Finding> {
-    let other = home().parent().map(|p| p.join("Someone Else")).unwrap_or_else(|| PathBuf::from(r"C:\Users\Someone Else"));
+    let other = PathBuf::from(r"X:\Users\Someone Else");
     let mut logs = finding_at("app.slack/logs", other.join(r"AppData\Roaming\Slack\logs"), 50 * MB, Risk::Green);
     logs.set_action(Action::Tool { command: "Remove-Item x".into() }, false);
     vec![
@@ -73,7 +77,7 @@ fn findings() -> Vec<Finding> {
 
 /// Chrome's cookies, as a privacy part of this account's browser.
 fn cookies() -> Finding {
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home().join(r"AppData\Local"));
+    let local = places().local;
     let id = sprawl_advisor::cleaners::part_rule_id("privacy.chrome", "cookies");
     let mut f = finding_at(&id, local.join(r"Google\Chrome\User Data\Default\Network\Cookies"), 2 * MB, Risk::Amber);
     f.title = "Cookies".into();
@@ -85,7 +89,7 @@ fn report_of(gen: u64, findings: Vec<Finding>, privacy: Vec<Finding>) -> Report 
     let found: HashSet<&str> = findings.iter().filter_map(|f| if let Source::Rule(id) = &f.source { Some(id.as_str()) } else { None }).collect();
     let presence = catalogue.iter().map(|d| if d.parts.iter().any(|p| found.contains(p.rule.as_str())) { Presence::InScan } else { Presence::Absent }).collect();
     let n = findings.len();
-    let privacy_rows = sprawl_shell::advisor_findings::privacy_rows(&privacy);
+    let privacy_rows = sprawl_shell::advisor_findings::fixture_privacy_rows(&privacy, &places());
     Report {
         facts: Arc::new(sprawl_advisor::facts::Facts::default()),
         tree: gen,
@@ -130,7 +134,7 @@ fn own(gen: u64) -> Own {
 }
 
 /// A page with a read taken, whose memory was read; it writes nothing (no sink).
-fn page() -> CleanersPage {
+pub(crate) fn page() -> CleanersPage {
     let mut pg = CleanersPage::new();
     pg.inline = true;
     pg.take(own(OWN_GEN + 1));
@@ -173,6 +177,30 @@ pub(crate) fn queued_saves_for_close() -> (CleanersPage, Saved) {
     pg.act(&Hit::PartTick("app.firefox/startup".into()));
     assert!(pg.saves.again);
     (pg, saved)
+}
+
+pub(crate) fn blocked_save_for_close() -> (CleanersPage, std::sync::mpsc::Sender<()>) {
+    let (release, blocked) = channel();
+    let blocked = Mutex::new(blocked);
+    let mut pg = saving_page(Arc::new(move |_, _| {
+        blocked.lock().unwrap().recv_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())
+    }));
+    pg.inline = false;
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    assert!(pg.saves.going.is_some());
+    (pg, release)
+}
+
+pub(crate) fn process_timer_page(now: Instant) -> (CleanersPage, Receiver<()>) {
+    let (sent, ran) = channel();
+    let mut pg = page().wired(None, None, Some(Arc::new(move || {
+        sent.send(()).unwrap();
+        Some(HashSet::new())
+    })));
+    pg.inline = false;
+    pg.visible = true;
+    pg.procs = Some((now, Some(HashSet::new())));
+    (pg, ran)
 }
 
 type Jobs = Arc<Mutex<Vec<Option<Memory>>>>;
@@ -763,18 +791,51 @@ fn a_read_that_came_back_while_the_tab_was_away_is_checked_for_age() {
 fn a_memory_that_couldnt_be_read_is_said_and_nothing_is_saved() {
     let (rd, _) = reader(|gen| Answer { memory: Some(Err("line 3: expected a table".into())), procs: None, own: Ok(own(gen)) });
     let (s, saved) = sink(false);
-    let mut pg = CleanersPage::with_policy(Policy::LIVE).wired(Some(rd), Some(s), None);
+    let mut pg = CleanersPage::new().wired(Some(rd), Some(s), None);
+    pg.memory_loaded = false;
     pg.inline = true;
     pg.start_read();
     pg.poll();
     let first = pg.bar_pieces().into_iter().next().unwrap();
-    assert_eq!(first, Piece::new(sprawl_shell::advisor_logic::memory_unreadable("line 3: expected a table"), true, Tone::Warn));
-    assert!(first.text.contains("won't write over it"), "saving is off, and said");
+    assert_eq!(first, Piece::new(MEMORY_READ_SUMMARY, true, Tone::Warn));
+    assert_eq!(pg.status().1[0], ("Advisor memory", "line 3: expected a table".into()));
     let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
     assert!(geo.bar_message.0.contains(&first.text), "{:?}", geo.bar_message);
     pg.act(&Hit::PartTick("app.discord/cache".into()));
     pg.poll();
     assert!(saved.lock().unwrap().is_empty());
+}
+
+#[test]
+fn synthetic_privacy_rows_use_fixture_paths_and_the_fixture_profile_name() {
+    let mut cookies = cookies();
+    assert_eq!(cookies.path, places().local.join(r"Google\Chrome\User Data\Default\Network\Cookies"));
+    cookies.path = places().local.join(r"Google\Chrome\User Data\Profile 23\Network\Cookies");
+    let report = report_of(OWN_GEN + 1, Vec::new(), vec![cookies]);
+    assert_eq!(report.privacy_rows.len(), 1);
+    assert_eq!(report.privacy_rows[0].label, "Chrome · Profile 23");
+}
+
+#[test]
+fn the_long_memory_error_leaves_the_list_reachable_and_details_scrollable() {
+    let mut pg = page();
+    let error = format!("line 37: {}\nexpected a table", "long-parser-token".repeat(300));
+    pg.memory_error = Some(error.clone());
+    let (pane, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!(geo.bar_message.0.contains(MEMORY_READ_SUMMARY) && geo.bar_message.1 < 65.0);
+    assert!(geo.list.y >= pane.y && geo.list.bottom() < pane.bottom() && geo.list.h >= 70.0, "{:?}", geo.list);
+    let app = Hit::AppTick("app.chrome".into());
+    assert!(hit_rect(&geo, &app).is_some(), "the list is still reachable");
+    let hit = hit_rect(&geo, &Hit::StatusDetails).unwrap();
+    press(&mut pg, hit);
+    release(&mut pg, hit);
+    let (_, details) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!(details.side_bar.is_some() && details.side_content > details.side.h);
+    assert_eq!(pg.status().1[0], ("Advisor memory", error));
+
+    pg.own = None;
+    let (_, no_report) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!(hit_rect(&no_report, &Hit::StatusDetails).is_some(), "details remain available after a failed read");
 }
 
 #[test]
@@ -831,6 +892,9 @@ fn a_pictures_read_reads_only_inside_its_fixture_and_shows_it_as_c() {
     assert!(own.report.privacy.iter().any(|f| f.path == profile.join(r"Network\Cookies")), "{:?}", own.report.privacy_held);
     assert_eq!(own.report.privacy_rows.len(), 1, "privacy rows use the supplied fixture locations");
     assert_eq!(own.report.privacy_rows[0].label, "Chrome · Default");
+    let chrome = own.report.catalogue.iter().position(|d| d.id == "privacy.chrome").unwrap();
+    assert_eq!(own.report.catalogue[chrome].present, [local.join(r"Google\Chrome\User Data").display().to_string()]);
+    assert_eq!(own.report.presence[chrome], Presence::InScan);
     // a fixture's own folder: a sibling whose name starts the same is outside it
     let twin = root.join("drive2");
     std::fs::create_dir_all(&twin).unwrap();
@@ -1055,6 +1119,37 @@ fn estimated_sizes_say_up_to_wherever_they_are_shown() {
     pg.goal.field_mut().set_text("20");
     pg.act(&Hit::GoalTick);
     assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Only up to ")), "{:?}", pg.note);
+}
+
+#[test]
+fn the_headline_rail_legend_and_group_draw_the_estimate_qualifier() {
+    let mut f = findings();
+    f[1].set_action(Action::Clear { days: 7 }, false);
+    let mut pg = page();
+    pg.take(own_of(report_of(OWN_GEN + 2, f, Vec::new())));
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    let missing: Vec<_> = ["headline", "rail all", "rail kind", "legend", "group"].into_iter().filter(|surface| {
+        !geo.rendered_sizes.iter().any(|(where_, label)| where_ == surface && label.starts_with("up to "))
+    }).collect();
+    assert!(missing.is_empty(), "missing estimates at {missing:?}: {:?}", geo.rendered_sizes);
+}
+
+#[test]
+fn a_thumb_drag_refuses_a_fresh_click_before_repaint() {
+    let mut pg = page();
+    for id in ["app.chrome", "app.firefox", "app.discord", "app.slack"] {
+        pg.act(&Hit::App(id.into()));
+    }
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    let tick = hit_rect(&geo, &Hit::AppTick("app.chrome".into())).unwrap();
+    let (track, thumb) = geo.list_bar.unwrap();
+    press(&mut pg, thumb);
+    pg.handle(&Event::PointerMove { x: track.cx(), y: track.bottom() - 1.0 });
+    release(&mut pg, track);
+    assert!(pg.list_scroll > 0.0);
+    press(&mut pg, tick);
+    release(&mut pg, tick);
+    assert!(pg.ticked_keys().is_empty());
 }
 
 #[test]

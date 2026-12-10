@@ -77,6 +77,7 @@ pub const WHY_BUSY: &str = "The folders the cleaners look at are being read now.
 pub const WHY_NO_USUAL: &str = "None of your usual ones is here to tick, or they are all ticked already.";
 pub const WHY_FETCH_OFF: &str = "Community cleaners are turned off: turn them on in Settings > AI and connections.";
 pub const WHY_OFFLINE: &str = "Sprawl is set to stay offline: change it in Settings > AI and connections.";
+const MEMORY_READ_SUMMARY: &str = "Couldn't read Advisor memory. Saving is off. See Details.";
 /// The timer of a text selection that scrolls at the edge of the goal box.
 pub const GOAL_TIMER: &str = "cleaners-goal";
 const PROCS_TIMER: &str = "cleaners-processes";
@@ -359,6 +360,8 @@ pub struct Geo {
     pub bar_message: (String, f32),
     #[cfg(test)]
     pub goal_has_keyboard: bool,
+    #[cfg(test)]
+    pub rendered_sizes: Vec<(&'static str, String)>,
 }
 
 pub struct CleanersPage {
@@ -432,6 +435,7 @@ pub struct CleanersPage {
     /// What the bar says of a press: why a button does nothing here, or what a goal ticked.
     pub note: Option<String>,
     note_required: bool,
+    note_first: bool,
     /// What the window said last (a command's answer): the footer's line, which this page has
     /// in its bar instead.
     pub window_note: Option<String>,
@@ -509,6 +513,7 @@ impl CleanersPage {
             goal_focused: false,
             note: None,
             note_required: false,
+            note_first: false,
             window_note: None,
             hover: None,
             armed: Armed::default(),
@@ -575,6 +580,8 @@ impl CleanersPage {
             return;
         }
         let Some(reader) = self.reader.clone() else { return };
+        #[cfg(test)]
+        assert!(!self.policy.profile, "a Cleaners test tried live root or exclusion discovery");
         self.own_failed = None;
         let mut roots = self.roots_all().0;
         self.own_count += 1;
@@ -1146,8 +1153,8 @@ impl CleanersPage {
     /// tick and the promise.
     pub fn bar_pieces(&self) -> Vec<Piece> {
         let mut out = Vec::new();
-        if let Some(e) = &self.memory_error {
-            out.push(Piece::new(sprawl_shell::advisor_logic::memory_unreadable(e), true, Tone::Warn));
+        if self.memory_error.is_some() {
+            out.push(Piece::new(MEMORY_READ_SUMMARY, true, Tone::Warn));
         }
         if let Some(e) = self.save_error() {
             out.push(Piece::new(format!("Couldn't save what the advisor remembers: {e}"), true, Tone::Warn));
@@ -1161,7 +1168,11 @@ impl CleanersPage {
         match note {
             Some(note) => {
                 out.extend(ticked.into_iter().filter(|p| p.keep));
-                out.push(note);
+                if self.note_first {
+                    out.insert(0, note);
+                } else {
+                    out.push(note);
+                }
             }
             None if !ticked.is_empty() => out.extend(ticked),
             None => {
@@ -1198,11 +1209,16 @@ impl CleanersPage {
 
     /// The status line under the total, and what its Details hold.
     pub fn status(&self) -> (String, Vec<(&'static str, String)>) {
-        let Some(o) = self.own.as_ref() else { return (String::new(), Vec::new()) };
-        let when = minutes_ago(o.began);
-        let out = self.roots.as_ref().map(|r| r.1.clone()).unwrap_or_default();
-        let drive = sprawl_shell::cleaners_logic::sys_drive();
-        status_parts(&when, o.roots, false, &o.unread, &out, &drive)
+        let (line, mut details) = self.own.as_ref().map_or_else(|| (String::new(), Vec::new()), |o| {
+            let when = minutes_ago(o.began);
+            let out = self.roots.as_ref().map(|r| r.1.as_slice()).unwrap_or_default();
+            let drive = sprawl_shell::cleaners_logic::sys_drive();
+            status_parts(&when, o.roots, false, &o.unread, out, &drive)
+        });
+        if let Some(error) = &self.memory_error {
+            details.insert(0, ("Advisor memory", error.clone()));
+        }
+        (line, details)
     }
 
     /// A text with paths in it as a picture shows it: the fixture's folder that stands for the
@@ -1323,6 +1339,7 @@ impl CleanersPage {
     pub fn act(&mut self, hit: &Hit) -> bool {
         self.note = None;
         self.note_required = true;
+        self.note_first = false;
         let goal_ticks = if matches!(hit, Hit::AppTick(_) | Hit::PartTick(_) | Hit::Usual | Hit::TickSafe | Hit::Untick) && self.goal_amber.is_some() {
             Some(self.cleanup.ticked().clone())
         } else {
@@ -1600,6 +1617,13 @@ impl CleanersPage {
         self.geo.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone())
     }
 
+    fn invalidate_hits(&mut self) {
+        self.armed.cancel();
+        self.hover = None;
+        self.geo.hits.clear();
+        self.geo.goal = Rect::default();
+    }
+
     /// An event: what it did.
     pub fn handle(&mut self, event: &Event) -> (bool, Option<Cursor>, bool) {
         match event {
@@ -1613,10 +1637,14 @@ impl CleanersPage {
                     };
                     if let Some((track, thumb)) = bar {
                         let off = mdshared_ui::scroll::offset_for_thumb(track, thumb.h, y - grab, content, view);
-                        match which {
-                            Hit::ListBar => self.list_scroll = off,
-                            Hit::RailBar => self.rail_scroll = off,
-                            _ => self.side_scroll = off,
+                        let scroll = match which {
+                            Hit::ListBar => &mut self.list_scroll,
+                            Hit::RailBar => &mut self.rail_scroll,
+                            _ => &mut self.side_scroll,
+                        };
+                        if *scroll != off {
+                            *scroll = off;
+                            self.invalidate_hits();
                         }
                         self.touch();
                         return (true, None, true);
@@ -1675,9 +1703,7 @@ impl CleanersPage {
                 (true, None, true)
             }
             Event::Wheel { dy, .. } => {
-                self.armed.cancel();
-                self.hover = None;
-                self.geo.hits.clear();
+                self.invalidate_hits();
                 let (x, y) = self.pointer;
                 let step = -dy;
                 if self.geo.side.contains(x, y) {
@@ -1877,7 +1903,10 @@ impl Fixture {
 
     fn roots(&self, privacy: bool) -> Vec<PathBuf> {
         let FixtureAnalysis { packs, places, .. } = self.analysis();
-        let catalogue = sprawl_advisor::cleaners::catalogue_with(&packs, privacy);
+        let mut catalogue = sprawl_advisor::cleaners::catalogue(&packs);
+        if privacy {
+            catalogue.extend(sprawl_advisor::privacy::catalogue_for(&places));
+        }
         let mut roots = vec![places.local, places.roaming, self.home.join(r"AppData\LocalLow")];
         for pattern in catalogue.iter().flat_map(|d| &d.parts).flat_map(|p| &p.paths) {
             let expanded = self.expand(pattern);
@@ -2180,6 +2209,7 @@ impl Body for CleanersPage {
 
     fn leave(&mut self) {
         self.hide();
+        self.geo = Geo::default();
         self.visible = false;
         self.goal_focused = false;
     }
@@ -2221,9 +2251,21 @@ impl Body for CleanersPage {
 
     fn show_said(&mut self, said: Option<&str>) {
         if self.window_note.as_deref() != said {
+            if self.note_first {
+                self.note = None;
+                self.note_first = false;
+            }
             self.window_note = said.map(str::to_string);
             self.touch();
         }
+    }
+
+    fn show_refusal(&mut self, reason: &str) {
+        self.window_note = Some(reason.into());
+        self.note = Some(reason.into());
+        self.note_required = true;
+        self.note_first = true;
+        self.touch();
     }
 
     fn count(&self) -> Option<u64> {
@@ -2235,7 +2277,7 @@ impl Body for CleanersPage {
     }
 
     fn menu_bounds(&self) -> Option<Rect> {
-        self.goal_input.menu_bounds()
+        self.goal_input.edit_menu_bounds()
     }
 
     fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
@@ -2265,13 +2307,17 @@ impl Body for CleanersPage {
         Some((PROCS_TIMER, self.procs.as_ref()?.0 + PROCS_FRESH))
     }
 
-    fn timer(&mut self, cx: &mut Cx<'_, crate::Msg>, name: &str) -> bool {
-        if name == PROCS_TIMER {
-            if self.visible && self.own.is_some() {
-                self.refresh_procs(cx.now());
-            }
-            return true;
+    fn wake_timer(&mut self, name: &str, now: Instant) -> bool {
+        if name != PROCS_TIMER {
+            return false;
         }
+        if self.visible && self.own.is_some() {
+            self.refresh_procs(now);
+        }
+        true
+    }
+
+    fn timer(&mut self, cx: &mut Cx<'_, crate::Msg>, name: &str) -> bool {
         self.goal_timer(name, |goal, input, rect| goal.on_timer(cx, input, rect, name))
     }
 
