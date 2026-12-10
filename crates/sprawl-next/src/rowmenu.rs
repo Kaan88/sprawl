@@ -42,6 +42,8 @@ pub enum RowCmd {
     ExpandAll,
     /// Copy Name and Size: the rows on screen of the table, with their sizes, on the clipboard.
     CopyInfo,
+    /// Show on Treemap: the map's root becomes the row's folder.
+    MapHere,
 }
 
 /// Which list the menu was opened on: the rows it has differ, as in the WinUI front end.
@@ -127,8 +129,8 @@ fn rows(target: &Target, windows_allowed: bool) -> Vec<Row> {
     }
     out.push(row(RowCmd::CommandPrompt, "Command Prompt Here", '\u{E756}', glyph::KEYBOARD, true));
     out.push(row(RowCmd::CopyPath, "Copy Path", '\u{E8C8}', glyph::COPY, true));
-    // the map: Part 3 step 4
-    out.push(Row { sep: true, ..row(RowCmd::Off, "Show on Treemap", '\u{E80A}', glyph::TREEMAP, false) });
+    // a result of Search is no node of the map's tree
+    out.push(Row { sep: true, ..row(if search { RowCmd::Off } else { RowCmd::MapHere }, "Show on Treemap", '\u{E80A}', glyph::TREEMAP, !search) });
     // folds the tree: only Tree View has folds (a list of files, or of results, has none)
     out.push(row(RowCmd::ExpandAll, "Expand All", '\u{E8A9}', glyph::OUTLINE, target.surface == Surface::Tree));
     // copies the rows on screen of Tree View or File View; Search's results are not those

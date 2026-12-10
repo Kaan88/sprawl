@@ -38,9 +38,9 @@ fn spline(p: &[f32], t: f32) -> f32 {
 
 /// A scan's date as MM-DD, with the time when another scan in the list has the same date.
 fn when_in(c: &Ctx, t: std::time::SystemTime) -> String {
-    let full = crate::format::fmt_time(t);
+    let full = sprawl_shell::format::fmt_time(t);
     let day = full.get(5..10).unwrap_or("");
-    let twins = c.history.iter().filter(|h| crate::format::fmt_time(h.0).get(5..10) == Some(day)).count();
+    let twins = c.history.iter().filter(|h| sprawl_shell::format::fmt_time(h.0).get(5..10) == Some(day)).count();
     if twins > 1 {
         full.get(5..16).unwrap_or(day).to_string()
     } else {
@@ -48,7 +48,7 @@ fn when_in(c: &Ctx, t: std::time::SystemTime) -> String {
     }
 }
 
-pub(crate) fn tideline(c: &Ctx, o: &mut Out) {
+pub fn tideline(c: &Ctx, o: &mut Out) {
     if no_history(c, o) {
         return;
     }
@@ -90,7 +90,7 @@ pub(crate) fn tideline(c: &Ctx, o: &mut Out) {
         }
     }
     // the playhead sweeping through time
-    let ph = left + (right - left) * ((c.time * 0.08).fract());
+    let ph = left + (right - left) * ((c.ambient_time() * 0.08).fract());
     o.rect(ph - 1.0, top - 6.0, 2.0, bottom - top + 12.0, [1.0, 1.0, 1.0, 0.5]);
     for (i, (t, _)) in c.history.iter().enumerate() {
         let x = left + (right - left) * i as f32 / (steps - 1).max(1) as f32;
@@ -99,7 +99,7 @@ pub(crate) fn tideline(c: &Ctx, o: &mut Out) {
     o.label(right - 40.0, bottom + 6.0, 60.0, "Now".into(), true);
 }
 
-pub(crate) fn tree_rings(c: &Ctx, o: &mut Out) {
+pub fn tree_rings(c: &Ctx, o: &mut Out) {
     if no_history(c, o) {
         return;
     }
@@ -110,7 +110,7 @@ pub(crate) fn tree_rings(c: &Ctx, o: &mut Out) {
     let max_r = (slot * 0.45).min(c.h * 0.42);
     let peak = kids.iter().enumerate().map(|(i, _)| cols.iter().map(|col| col[i]).fold(0.0, f32::max)).fold(1.0, f32::max);
     // the rings grow back every few seconds, oldest first
-    let cycle = (c.time % 9.0) / 6.0;
+    let cycle = (c.ambient_time() % 9.0) / 6.0;
     for (i, &k) in kids.iter().enumerate() {
         let centre = [10.0 + slot * (i as f32 + 0.5), c.h * 0.46];
         let seed = hash01(k as u64);
@@ -146,7 +146,7 @@ pub(crate) fn tree_rings(c: &Ctx, o: &mut Out) {
     }
 }
 
-pub(crate) fn isobars(c: &Ctx, o: &mut Out) {
+pub fn isobars(c: &Ctx, o: &mut Out) {
     if no_history(c, o) {
         return;
     }
@@ -155,7 +155,7 @@ pub(crate) fn isobars(c: &Ctx, o: &mut Out) {
     let rects = sprawl_core::squarify(&kids.iter().map(|&k| (c.size)(k) as f64).collect::<Vec<_>>(), rect);
     // which step plays: the change from one scan to the next, two seconds each
     let steps = c.history.len();
-    let step = ((c.time / 2.5) as usize) % steps;
+    let step = ((c.ambient_time() / 2.5) as usize) % steps;
     let before = &c.history[step].1;
     let after = |k: usize| if step + 1 < steps { c.history[step + 1].1.get(k).copied().unwrap_or(0) } else { (c.size)(k) };
     let label_to = if step + 1 < steps { when_in(c, c.history[step + 1].0) } else { "now".into() };

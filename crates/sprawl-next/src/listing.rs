@@ -823,7 +823,7 @@ impl Grid {
 
     /// The menu's drawn bounds, for the host's frost.
     pub fn menu_bounds(&self) -> Option<Rect> {
-        self.col_menu.as_ref().map(|m| m.drawn_bounds())
+        self.col_menu.as_ref().map(|m| if m.rect().w > 0.0 && m.rect().h > 0.0 { m.drawn_bounds() } else { Rect::default() })
     }
 
     /// The page under the menu changed: it takes a new blurred copy at its next draw.

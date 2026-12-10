@@ -125,6 +125,10 @@ fn in_app_data(tree: &Tree, n: usize) -> bool {
 /// contents.
 pub fn find(tree: &Tree, facts: &crate::facts::Facts, seen: &HashSet<String>, min_bytes: u64) -> Vec<Finding> {
     let never = crate::safety::Never::default_list();
+    find_in(tree, facts, seen, min_bytes, &never)
+}
+
+pub(crate) fn find_in(tree: &Tree, facts: &crate::facts::Facts, seen: &HashSet<String>, min_bytes: u64, never: &crate::safety::Never) -> Vec<Finding> {
     let mut out = Vec::new();
     let mut stack = vec![ROOT];
     while let Some(n) = stack.pop() {

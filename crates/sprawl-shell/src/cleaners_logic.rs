@@ -104,8 +104,12 @@ pub fn sys_drive() -> String {
 
 /// The cleaners and where each one's application is, for a report (off the UI thread).
 pub fn presences(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], findings: &[Finding]) -> Vec<Presence> {
+    presences_in(tree, catalogue, findings, sprawl_advisor::cleaners::presence)
+}
+
+pub(crate) fn presences_in(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], findings: &[Finding], presence: impl Fn(&sprawl_core::Tree, &CleanerDef, bool) -> Presence) -> Vec<Presence> {
     let found: HashSet<&str> = findings.iter().filter_map(|f| if let Source::Rule(id) = &f.source { Some(id.as_str()) } else { None }).collect();
-    catalogue.iter().map(|d| sprawl_advisor::cleaners::presence(tree, d, d.parts.iter().any(|p| found.contains(p.rule.as_str())))).collect()
+    catalogue.iter().map(|d| presence(tree, d, d.parts.iter().any(|p| found.contains(p.rule.as_str())))).collect()
 }
 
 /// The question the Unknown applications card's button asks: every folder in one go.

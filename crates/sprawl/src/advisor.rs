@@ -17,7 +17,7 @@ use sprawl_advisor::hidden::HiddenSpace;
 use sprawl_advisor::llm::agent::{AiRun, ChatEvent};
 use sprawl_advisor::memory::{self, Memory, Verdict};
 use sprawl_advisor::rules::RM_FN;
-use sprawl_advisor::{Finding, Remedy, Risk, RulePack, Source};
+use sprawl_advisor::{Finding, Remedy, Risk, Source};
 use sprawl_core::Tree;
 use windows_core::Interface;
 
@@ -29,71 +29,10 @@ use crate::{ui, win32};
 use sprawl_shell::advisor_logic::{ago, drop_named, drop_unexplained, inside_another, lens_code, run_file, Ai, InUse, Only, Section, Sort, CHIPS, CL_EXAMPLES, EXAMPLES};
 pub(crate) use sprawl_shell::advisor_logic::{caught, memory_unreadable, risk_hex, GOAL_EXAMPLE};
 use sprawl_shell::advisor_findings::{privacy_rows, remedy_label};
-pub(crate) use sprawl_shell::advisor_findings::{gone_for_good, risk_label, risk_words_for, PrivRow};
+pub(crate) use sprawl_shell::advisor_findings::{gone_for_good, risk_label, risk_words_for};
+pub(crate) use sprawl_shell::advisor_report::{analyse, Report};
 
 
-pub(crate) struct Report {
-    pub(crate) facts: Arc<Facts>,
-    /// `State::tree_gen` of the tree this was made from; stale once that changes.
-    pub(crate) tree: u64,
-    pub(crate) findings: Vec<Finding>,
-    /// The node of each finding.
-    pub(crate) nodes: Vec<Option<usize>>,
-    /// Not inside another finding, so its bytes count toward the total.
-    pub(crate) counted: Vec<bool>,
-    pub(crate) held: Vec<(Finding, String)>,
-    /// Hidden by the user's decisions ("Keep it", "Not now").
-    pub(crate) kept: Vec<(Finding, Verdict)>,
-    pub(crate) hidden: Option<HiddenSpace>,
-    /// How this folder grew, from History's snapshots (arrives after the report).
-    pub(crate) growth: Option<sprawl_advisor::growth::Growth>,
-    /// Owning app of every node (index into `apps`).
-    pub(crate) owners: Vec<Option<u32>>,
-    pub(crate) apps: Vec<String>,
-    /// How each app is uninstalled, when Sprawl can take the user there.
-    pub(crate) uninstall: Vec<Option<sprawl_advisor::facts::Uninstall>>,
-    /// What each app's hand-off to the user's own uninstaller says.
-    pub(crate) handoff: Vec<Vec<String>>,
-    pub(crate) games: Vec<sprawl_advisor::goal::Game>,
-    unexplained: Vec<(PathBuf, u64)>,
-    pub(crate) quiet: std::collections::HashSet<String>,
-    pub(crate) refill_observations: Vec<sprawl_advisor::learning::Cleaned>,
-    /// Risk code of every node inside a finding: 0 none, 1 green, 2 amber, 3 orange.
-    pub(crate) lens: Arc<Vec<u8>>,
-    /// Rule files of the user's own that didn't pass the checks, and why.
-    pub(crate) refused: Vec<(PathBuf, String)>,
-    /// The cleaners, and where each one's application is.
-    pub(crate) catalogue: Vec<sprawl_advisor::cleaners::CleanerDef>,
-    pub(crate) presence: Vec<sprawl_advisor::cleaners::Presence>,
-    /// By rule id: the smallest finding the Findings list shows (smaller ones are in Cleaners only).
-    pub(crate) list_min: std::collections::HashMap<String, u64>,
-    /// Settings > Cleaning, "Show privacy cleaners", as it was for this report.
-    pub(crate) privacy_on: bool,
-    /// Privacy parts (cookies, history), checked: a list of their own, so no sum, tick, plan,
-    /// script or suggestion made from `findings` ever takes one. Empty with the setting off.
-    pub(crate) privacy: Vec<Finding>,
-    pub(crate) privacy_held: Vec<(Finding, String)>,
-    /// The Privacy group's rows: one per browser profile.
-    pub(crate) privacy_rows: Vec<PrivRow>,
-    /// How many values each registry part would remove, read once when the report was made
-    /// (never on a render).
-    pub(crate) registry_counts: std::collections::HashMap<String, usize>,
-}
-
-
-impl Report {
-    /// Finding `i` is shown in the Findings list (not only in Cleaners).
-    pub(crate) fn in_findings_list(&self, i: usize) -> bool {
-        let f = &self.findings[i];
-        if self.quiet.contains(&crate::cleanup::key(&f.path)) { return false; }
-        match &f.source {
-            // community cleaners show in Cleaners only
-            Source::Rule(id) if sprawl_advisor::community::is_community(id) => false,
-            Source::Rule(id) => self.list_min.get(id).is_none_or(|m| f.bytes >= *m),
-            Source::Model(_) => true,
-        }
-    }
-}
 
 enum Msg {
     Report(Box<Report>),
@@ -455,28 +394,7 @@ pub(crate) fn tip_mark(size: u32, attrs: &str) -> String {
 /// Lens tile colours by risk code (linear-ish, like the palette). The colour-blind safe risks
 /// (blue, orange, vermillion) replace the first three.
 pub(crate) fn lens_colour(code: u8) -> [f32; 3] {
-    if crate::tokens::current().risks == crate::tokens::Risks::Safe {
-        match code {
-            1 => return [0.20, 0.58, 0.88],
-            2 => return [0.90, 0.62, 0.0],
-            3 => return [0.84, 0.37, 0.0],
-            _ => {}
-        }
-    }
-    match code {
-        1 => [0.20, 0.72, 0.42],
-        2 => [0.95, 0.62, 0.16],
-        3 => [0.98, 0.36, 0.18],
-        // growth, from a little to the most
-        10 => [0.42, 0.36, 0.20],
-        11 => [0.70, 0.52, 0.16],
-        12 => [0.95, 0.62, 0.14],
-        13 => [1.00, 0.40, 0.22],
-        14 => [1.00, 0.22, 0.48],
-        // a search match
-        crate::search::LENS_MATCH => [0.30, 0.80, 1.00],
-        _ => [0.85, 0.20, 0.22],
-    }
+    sprawl_map::paint::lens_colour_with(code, crate::tokens::current().risks == crate::tokens::Risks::Safe)
 }
 
 
@@ -570,111 +488,6 @@ mod recheck_tests {
     }
 }
 
-/// Everything the advisor works out for one tree. Runs off the UI thread.
-pub(crate) fn analyse(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, stop: impl Fn() -> bool + Send + Clone + 'static) -> (Report, Arc<Facts>) {
-    let mut facts = Facts::gather();
-    facts.attach_usage(tree);
-    // the built-in rules, then the user's own (approved proposals): never trusted
-    let mut packs = vec![RulePack::builtin()];
-    let (local, refused) = memory::load_packs();
-    packs.extend(local);
-    // community cleaners (winapp2.ini, BleachBit), converted when they were fetched
-    if !memory.community_off {
-        let mut taken: std::collections::HashSet<String> = packs.iter().flat_map(|p| p.all_rules().map(|r| r.id.to_lowercase()).chain(p.cleaners.iter().map(|c| format!("cleaner:{}", c.id.to_lowercase())))).collect();
-        packs.extend(sprawl_advisor::community::load(&mut taken));
-    }
-    // privacy parts only with the setting on; off, nothing about them is read
-    let active_packs = sprawl_advisor::community::for_analysis(&packs, &memory.community_on);
-    let adv = sprawl_advisor::advise_report_until(tree, &active_packs, &facts, privacy_on, stop);
-    let (findings, held) = (adv.findings, adv.held);
-    let (mut findings, kept) = memory.filter(findings);
-    let refill_observations = memory.learning.refills(&findings, measured_at);
-    let mut learned = memory.learning.clone();
-    learned.mark_refills(&refill_observations);
-    learned.apply(&mut findings);
-    let quiet = findings.iter().filter(|f| learned.quiet_reason(f).is_some()).map(|f| crate::cleanup::key(&f.path)).collect();
-    let catalogue = sprawl_advisor::cleaners::catalogue_with(&packs, privacy_on);
-    // a community cleaner does nothing until the user turns it on, for the definition seen then
-    let on: std::collections::HashSet<&str> = catalogue
-        .iter()
-        .filter(|d| sprawl_advisor::community::is_community(&d.id) && memory.community_on.get(&d.id).is_some_and(|f| *f == sprawl_advisor::community::fingerprint(&d.text)))
-        .map(|d| d.id.as_str())
-        .collect();
-    for f in &mut findings {
-        if let Source::Rule(id) = &f.source {
-            if sprawl_advisor::community::is_community(id) && !on.contains(id.split('/').next().unwrap_or("")) {
-                f.remedy = Remedy::Info;
-                f.action = None;
-                f.command = None;
-            }
-        }
-    }
-    // "keep the last N days" the user chose for a part: only ever more days than its own
-    for f in &mut findings {
-        if let (Source::Rule(id), Some(sprawl_advisor::clean::Action::Clear { days })) = (&f.source, &f.action) {
-            if let Some(&d) = memory.part_days.get(id).filter(|&&d| d > *days) {
-                let admin = f.admin;
-                f.set_action(sprawl_advisor::clean::Action::Clear { days: d }, admin);
-            }
-        }
-    }
-    let presence = crate::cleaners::presences(tree, &catalogue, &findings);
-    let mut list_min = std::collections::HashMap::new();
-    for f in &findings {
-        if let Source::Rule(id) = &f.source {
-            if !list_min.contains_key(id) {
-                if let Some(m) = sprawl_advisor::cleaners::list_min(&packs, id) {
-                    list_min.insert(id.clone(), m);
-                }
-            }
-        }
-    }
-    let nodes: Vec<Option<usize>> = findings.iter().map(|f| sprawl_advisor::find_path(tree, &f.path)).collect();
-    let mut lens = vec![0u8; tree.nodes.len()];
-    // inside another finding: shown, but its bytes are already in that one's
-    let counted: Vec<bool> = findings.iter().map(|f| !inside_another(&findings, f)).collect();
-    for (f, n) in findings.iter().zip(&nodes) {
-        let Some(n) = *n else { continue };
-        let code = lens_code(f);
-        let mut stack = vec![n];
-        while let Some(k) = stack.pop() {
-            lens[k] = lens[k].max(code);
-            stack.extend_from_slice(&tree.nodes[k].children);
-        }
-    }
-    let facts = Arc::new(facts);
-    let r = Report {
-        facts: facts.clone(),
-        tree: gen,
-        nodes,
-        counted,
-        held: held.into_iter().map(|(f, why)| (f, why.to_string())).collect(),
-        kept,
-        hidden: None,
-        growth: None,
-        owners: facts.owner_map(tree),
-        apps: facts.apps.iter().map(|a| a.name.clone()).collect(),
-        uninstall: facts.apps.iter().map(|a| a.uninstall()).collect(),
-        handoff: facts.apps.iter().map(|a| a.handoff_args()).collect(),
-        games: sprawl_advisor::goal::games(tree, &facts),
-        unexplained: sprawl_advisor::llm::report::unexplained(tree, &facts, &findings, &memory.labels).into_iter().map(|n| (tree.path_of(n), tree.nodes[n].size))
-            .filter(|(p, _)| memory.hides(p).is_none() && !memory.learning.managed_libraries.iter().any(|lib| sprawl_advisor::finding::within(p, lib))).collect(),
-        quiet,
-        refill_observations,
-        lens: Arc::new(lens),
-        refused,
-        catalogue,
-        presence,
-        list_min,
-        findings,
-        privacy_on,
-        privacy_rows: privacy_rows(&adv.privacy),
-        privacy: adv.privacy,
-        privacy_held: adv.privacy_held.into_iter().map(|(f, why)| (f, why.to_string())).collect(),
-        registry_counts: if privacy_on { sprawl_advisor::regclean::counts() } else { Default::default() },
-    };
-    (r, facts)
-}
 
 impl State {
     /// The report for the tree on screen, if it is current.
@@ -2643,14 +2456,7 @@ impl State {
     }
 
     fn goal_bytes(&self) -> Option<u64> {
-        let t = self.advisor.goal_text.trim().trim_end_matches(['G', 'g', 'B', 'b', ' ']).replace(' ', "");
-        // "1,000" is a thousand; "2,5" is two and a half
-        let t = match t.split_once(',') {
-            Some((_, after)) if t.contains('.') || (after.len() == 3 && !after.contains(',')) => t.replace(',', ""),
-            _ => t.replace(',', "."),
-        };
-        let gb: f64 = t.parse().ok()?;
-        (gb > 0.0 && gb < 1e6).then(|| (gb * (1u64 << 30) as f64) as u64)
+        sprawl_shell::cleaners_rows::goal_bytes(&self.advisor.goal_text)
     }
 
     /// Put `v` in the goal box (screenshot runs).

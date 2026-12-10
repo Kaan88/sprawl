@@ -156,13 +156,16 @@ fn extensions(ix: &CompactIndex, wanted: &dyn Fn() -> bool) -> Option<Vec<String
 
 /// The folders given on the command line, each to read. (Saved scans and other drives are
 /// Search in's places, read as 1.0.16 reads them: see `Next::places_open`.)
-pub fn pending(folders: &[PathBuf]) -> Vec<Pending> {
+pub fn pending(folders: &[PathBuf], profile: bool) -> Vec<Pending> {
     folders
         .iter()
         .map(|f| {
             let folder = f.clone();
             Pending { label: f.display().to_string(), read: Box::new(move || {
-                stamped_folder(&folder, sprawl_shell::drives::volume_stamp, || scan(&folder, &sprawl_advisor::exclusions::configured()))
+                stamped_folder(&folder, sprawl_shell::drives::volume_stamp, || {
+                    let skips = if profile { sprawl_advisor::exclusions::configured() } else { Vec::new() };
+                    scan(&folder, &skips)
+                })
             }) }
         })
         .collect()

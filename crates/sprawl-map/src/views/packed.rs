@@ -14,7 +14,7 @@ fn top_kids(c: &Ctx, most: usize) -> Vec<usize> {
 }
 
 /// Folders as soap bubbles: area is size; they drift to the middle and push each other apart.
-pub(crate) fn suds(c: &Ctx, o: &mut Out, state: &mut HashMap<usize, [f32; 4]>) {
+pub fn suds(c: &Ctx, o: &mut Out, state: &mut HashMap<usize, [f32; 4]>) {
     let kids = top_kids(c, 42);
     let total: f32 = kids.iter().map(|&k| (c.size)(k) as f32).sum::<f32>().max(1.0);
     let area = c.w * c.h * 0.36;
@@ -66,7 +66,7 @@ pub(crate) fn suds(c: &Ctx, o: &mut Out, state: &mut HashMap<usize, [f32; 4]>) {
             b[1] = (b[1] + b[3]).clamp(r.min(c.h * 0.5), (c.h - r).max(c.h * 0.5));
         }
     }
-    let wobble = |k: usize| 1.0 + 0.012 * (c.time * 1.7 + hash01(k as u64) * 6.0).sin();
+    let wobble = |k: usize| 1.0 + 0.012 * (c.ambient_time() * 1.7 + hash01(k as u64) * 6.0).sin();
     for &k in kids.iter().rev() {
         let b = state[&k];
         let r = radius(k) * wobble(k);
@@ -88,7 +88,7 @@ pub(crate) fn suds(c: &Ctx, o: &mut Out, state: &mut HashMap<usize, [f32; 4]>) {
                 }
                 let ym = (y0.max(level) + y1) * 0.5;
                 let half = (r * r - (ym - p[1]).powi(2)).max(0.0).sqrt();
-                let wave = 1.5 * (c.time * 2.0 + p[0] * 0.05).sin();
+                let wave = 1.5 * (c.ambient_time() * 2.0 + p[0] * 0.05).sin();
                 o.rect(p[0] - half, y0.max(level + wave), half * 2.0, y1 - y0.max(level + wave), [0.30, 0.78, 0.50, 0.55]);
             }
         }
@@ -164,7 +164,7 @@ fn power_cells(seeds: &[(usize, [f32; 2], f32)], rect: [f32; 4]) -> Vec<Vec<[f32
 
 /// A Voronoi treemap: each child of the root a pane whose area follows its size, relaxing every
 /// frame (weights adjust, seeds move to their pane's middle).
-pub(crate) fn glass(c: &Ctx, o: &mut Out, seeds: &mut Vec<(usize, [f32; 2], f32)>, made_for: &mut Option<GlassFor>) {
+pub fn glass(c: &Ctx, o: &mut Out, seeds: &mut Vec<(usize, [f32; 2], f32)>, made_for: &mut Option<GlassFor>) {
     let kids = top_kids(c, 60);
     let rect = [10.0, 10.0, c.w - 20.0, c.h - 20.0];
     // the folder, the scan and the panel's size the panes are laid out for; a new one starts over
@@ -179,11 +179,16 @@ pub(crate) fn glass(c: &Ctx, o: &mut Out, seeds: &mut Vec<(usize, [f32; 2], f32)
     }
     // the panes settle in a few seconds, then stay still
     let step = made_for.as_ref().map_or(0, |m| m.step);
-    let cells = if step < SETTLE { relax(seeds, &|k| (c.size)(k) as f32, rect, step) } else { power_cells(seeds, rect) };
+    let cells = if step < SETTLE {
+        c.moving();
+        relax(seeds, &|k| (c.size)(k) as f32, rect, step)
+    } else {
+        power_cells(seeds, rect)
+    };
     if let Some(m) = made_for.as_mut() {
         m.step = m.step.saturating_add(1);
     }
-    let shimmer = |k: usize| 1.0 + 0.05 * (c.time * 0.9 + hash01(k as u64) * 9.0).sin();
+    let shimmer = |k: usize| 1.0 + 0.05 * (c.ambient_time() * 0.9 + hash01(k as u64) * 9.0).sin();
     for (i, cell) in cells.iter().enumerate() {
         if cell.len() < 3 {
             continue;
@@ -215,7 +220,7 @@ pub(crate) fn glass(c: &Ctx, o: &mut Out, seeds: &mut Vec<(usize, [f32; 2], f32)
 
 /// What the glass's panes are laid out for, and how many frames they have relaxed.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct GlassFor {
+pub struct GlassFor {
     root: usize,
     gen: u64,
     size: (u32, u32),
@@ -263,7 +268,7 @@ fn relax(seeds: &mut [(usize, [f32; 2], f32)], size: &dyn Fn(usize) -> f32, rect
 use sprawl_core::kinds::family;
 
 /// Every file type as a bar around a ring, grouped by family; length is the square root of bytes.
-pub(crate) fn spectrum(c: &Ctx, o: &mut Out) {
+pub fn spectrum(c: &Ctx, o: &mut Out) {
     let stats = memo("exts", c, || {
         let mut by: HashMap<String, (u64, u64)> = HashMap::new();
         let mut stack = vec![c.root];
@@ -308,7 +313,7 @@ pub(crate) fn spectrum(c: &Ctx, o: &mut Out) {
         let a = i as f32 * step + step * 0.5;
         let len = (*bytes as f32 / max).sqrt() * reach * grow;
         // the bars bounce like a music visualiser; the cap marks the true length
-        let bounce = 0.82 + 0.18 * (c.time * (2.0 + hash01(i as u64) * 3.0) + i as f32).sin().abs();
+        let bounce = 0.82 + 0.18 * (c.ambient_time() * (2.0 + hash01(i as u64) * 3.0) + i as f32).sin().abs();
         let dir = [a.sin(), -a.cos()];
         let at = |r: f32| [centre[0] + dir[0] * r * ex, centre[1] + dir[1] * r];
         let col = (c.ext_colour)(ext);

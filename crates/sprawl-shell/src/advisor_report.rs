@@ -1,0 +1,348 @@
+//! The Advisor's report on one tree: what can be won back, with the facts, the cleaners and the
+//! privacy parts, and the analysis that makes it off the UI thread. Moved from the WinUI crate's
+//! `advisor.rs` so that both front ends make the same report (the port's Cleaners page reads its
+//! cleaners' folders and analyses them with it); the bodies are unchanged but for visibility
+//! and imports. Nothing here deletes.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use sprawl_advisor::facts::Facts;
+use sprawl_advisor::hidden::HiddenSpace;
+use sprawl_advisor::memory::{self, Memory, Verdict};
+use sprawl_advisor::{Finding, Remedy, RulePack, Source};
+use sprawl_core::Tree;
+
+use crate::advisor_findings::{fixture_privacy_rows, privacy_rows, PrivRow};
+use crate::advisor_logic::{inside_another, lens_code};
+
+pub struct Report {
+    pub facts: Arc<Facts>,
+    /// `State::tree_gen` of the tree this was made from; stale once that changes.
+    pub tree: u64,
+    pub findings: Vec<Finding>,
+    /// The node of each finding.
+    pub nodes: Vec<Option<usize>>,
+    /// Not inside another finding, so its bytes count toward the total.
+    pub counted: Vec<bool>,
+    pub held: Vec<(Finding, String)>,
+    /// Hidden by the user's decisions ("Keep it", "Not now").
+    pub kept: Vec<(Finding, Verdict)>,
+    pub hidden: Option<HiddenSpace>,
+    /// How this folder grew, from History's snapshots (arrives after the report).
+    pub growth: Option<sprawl_advisor::growth::Growth>,
+    /// Owning app of every node (index into `apps`).
+    pub owners: Vec<Option<u32>>,
+    pub apps: Vec<String>,
+    /// How each app is uninstalled, when Sprawl can take the user there.
+    pub uninstall: Vec<Option<sprawl_advisor::facts::Uninstall>>,
+    /// What each app's hand-off to the user's own uninstaller says.
+    pub handoff: Vec<Vec<String>>,
+    pub games: Vec<sprawl_advisor::goal::Game>,
+    pub unexplained: Vec<(PathBuf, u64)>,
+    pub quiet: std::collections::HashSet<String>,
+    pub refill_observations: Vec<sprawl_advisor::learning::Cleaned>,
+    /// Risk code of every node inside a finding: 0 none, 1 green, 2 amber, 3 orange.
+    pub lens: Arc<Vec<u8>>,
+    /// Rule files of the user's own that didn't pass the checks, and why.
+    pub refused: Vec<(PathBuf, String)>,
+    /// The cleaners, and where each one's application is.
+    pub catalogue: Vec<sprawl_advisor::cleaners::CleanerDef>,
+    pub presence: Vec<sprawl_advisor::cleaners::Presence>,
+    /// By rule id: the smallest finding the Findings list shows (smaller ones are in Cleaners only).
+    pub list_min: std::collections::HashMap<String, u64>,
+    /// Settings > Cleaning, "Show privacy cleaners", as it was for this report.
+    pub privacy_on: bool,
+    /// Privacy parts (cookies, history), checked: a list of their own, so no sum, tick, plan,
+    /// script or suggestion made from `findings` ever takes one. Empty with the setting off.
+    pub privacy: Vec<Finding>,
+    pub privacy_held: Vec<(Finding, String)>,
+    /// The Privacy group's rows: one per browser profile.
+    pub privacy_rows: Vec<PrivRow>,
+    /// How many values each registry part would remove, read once when the report was made
+    /// (never on a render).
+    pub registry_counts: std::collections::HashMap<String, usize>,
+}
+
+
+impl Report {
+    /// Finding `i` is shown in the Findings list (not only in Cleaners).
+    pub fn in_findings_list(&self, i: usize) -> bool {
+        let f = &self.findings[i];
+        if self.quiet.contains(&crate::cleanup_logic::key(&f.path)) { return false; }
+        match &f.source {
+            // community cleaners show in Cleaners only
+            Source::Rule(id) if sprawl_advisor::community::is_community(id) => false,
+            Source::Rule(id) => self.list_min.get(id).is_none_or(|m| f.bytes >= *m),
+            Source::Model(_) => true,
+        }
+    }
+}
+
+/// Everything the advisor works out for one tree. Runs off the UI thread.
+pub fn analyse(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, stop: impl Fn() -> bool + Send + Clone + 'static) -> (Report, Arc<Facts>) {
+    analyse_in(tree, gen, memory, privacy_on, measured_at, None, stop, &Machine)
+}
+
+pub struct FixtureAnalysis {
+    pub drive: PathBuf,
+    pub home: PathBuf,
+    pub places: sprawl_advisor::privacy::Places,
+    pub packs: Vec<RulePack>,
+    /// Whether owner tools are eligible in this fixture's selection UI.
+    pub owner_tools: bool,
+}
+
+pub fn analyse_fixture(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, fixture: &FixtureAnalysis) -> (Report, Arc<Facts>) {
+    analyse_in(tree, gen, memory, privacy_on, measured_at, Some(fixture), || false, &Machine)
+}
+
+type RuleInputs = (Vec<RulePack>, Vec<(PathBuf, String)>);
+
+trait LiveSources {
+    fn inputs(&self, tree: &Tree, memory: &Memory) -> (Facts, RuleInputs);
+    fn presence(&self, tree: &Tree, catalogue: &[sprawl_advisor::cleaners::CleanerDef], findings: &[Finding]) -> Vec<sprawl_advisor::cleaners::Presence>;
+    fn registry_counts(&self) -> std::collections::HashMap<String, usize>;
+    fn advise(&self, tree: &Tree, packs: &[RulePack], facts: &Facts, privacy: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> sprawl_advisor::Advice;
+}
+
+struct Machine;
+
+impl LiveSources for Machine {
+    fn inputs(&self, tree: &Tree, memory: &Memory) -> (Facts, RuleInputs) {
+        let mut facts = Facts::gather();
+        facts.attach_usage(tree);
+        (facts, live_packs(memory))
+    }
+
+    fn presence(&self, tree: &Tree, catalogue: &[sprawl_advisor::cleaners::CleanerDef], findings: &[Finding]) -> Vec<sprawl_advisor::cleaners::Presence> {
+        crate::cleaners_logic::presences(tree, catalogue, findings)
+    }
+
+    fn registry_counts(&self) -> std::collections::HashMap<String, usize> {
+        sprawl_advisor::regclean::counts()
+    }
+
+    fn advise(&self, tree: &Tree, packs: &[RulePack], facts: &Facts, privacy: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> sprawl_advisor::Advice {
+        sprawl_advisor::advise_report_until(tree, packs, facts, privacy, stop)
+    }
+}
+
+fn live_packs(memory: &Memory) -> RuleInputs {
+    // the built-in rules, then the user's own (approved proposals): never trusted
+    let mut packs = vec![RulePack::builtin()];
+    let (local, refused) = memory::load_packs();
+    packs.extend(local);
+    // community cleaners (winapp2.ini, BleachBit), converted when they were fetched
+    if !memory.community_off {
+        let mut taken: std::collections::HashSet<String> = packs.iter().flat_map(|p| p.all_rules().map(|r| r.id.to_lowercase()).chain(p.cleaners.iter().map(|c| format!("cleaner:{}", c.id.to_lowercase())))).collect();
+        packs.extend(sprawl_advisor::community::load(&mut taken));
+    }
+    (packs, refused)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, fixture: Option<&FixtureAnalysis>, stop: impl Fn() -> bool + Send + Clone + 'static, live: &impl LiveSources) -> (Report, Arc<Facts>) {
+    let (facts, (packs, refused)) = match fixture {
+        Some(f) => (Facts::from_apps(Vec::new()), (f.packs.clone(), Vec::new())),
+        None => live.inputs(tree, memory),
+    };
+    // privacy parts only with the setting on; off, nothing about them is read
+    let active_packs = sprawl_advisor::community::for_analysis(&packs, &memory.community_on);
+    let adv = match fixture {
+        Some(f) => sprawl_advisor::advise_cleaners_fixture(tree, &active_packs, &facts, &f.drive, &f.home, &f.places, privacy_on),
+        None => live.advise(tree, &active_packs, &facts, privacy_on, stop),
+    };
+    let (findings, held) = (adv.findings, adv.held);
+    let (mut findings, kept) = memory.filter(findings);
+    let refill_observations = memory.learning.refills(&findings, measured_at);
+    let mut learned = memory.learning.clone();
+    learned.mark_refills(&refill_observations);
+    learned.apply(&mut findings);
+    let quiet = findings.iter().filter(|f| learned.quiet_reason(f).is_some()).map(|f| crate::cleanup_logic::key(&f.path)).collect();
+    let catalogue = if let Some(fixture) = fixture {
+        let mut catalogue = sprawl_advisor::cleaners::catalogue(&packs);
+        if privacy_on {
+            catalogue.extend(sprawl_advisor::privacy::catalogue_for(&fixture.places));
+        }
+        catalogue
+    } else {
+        sprawl_advisor::cleaners::catalogue_with(&packs, privacy_on)
+    };
+    // a community cleaner does nothing until the user turns it on, for the definition seen then
+    let on: std::collections::HashSet<&str> = catalogue
+        .iter()
+        .filter(|d| sprawl_advisor::community::is_community(&d.id) && memory.community_on.get(&d.id).is_some_and(|f| *f == sprawl_advisor::community::fingerprint(&d.text)))
+        .map(|d| d.id.as_str())
+        .collect();
+    for f in &mut findings {
+        if let Source::Rule(id) = &f.source {
+            if sprawl_advisor::community::is_community(id) && !on.contains(id.split('/').next().unwrap_or("")) {
+                f.remedy = Remedy::Info;
+                f.action = None;
+                f.command = None;
+            }
+        }
+    }
+    // "keep the last N days" the user chose for a part: only ever more days than its own
+    for f in &mut findings {
+        if let (Source::Rule(id), Some(sprawl_advisor::clean::Action::Clear { days })) = (&f.source, &f.action) {
+            let retention = crate::cleaners_rows::part_key(id, &f.path);
+            if let Some(&d) = memory.part_days.get(retention.as_ref()).filter(|&&d| d > *days) {
+                let admin = f.admin;
+                f.set_action(sprawl_advisor::clean::Action::Clear { days: d }, admin);
+            }
+        }
+    }
+    let presence = match fixture {
+        Some(_) => crate::cleaners_logic::presences_in(tree, &catalogue, &findings, |tree, def, found| {
+            use sprawl_advisor::cleaners::{fixture_presence, Presence};
+            if fixture_presence(tree, def, found) { Presence::InScan } else { Presence::Absent }
+        }),
+        None => live.presence(tree, &catalogue, &findings),
+    };
+    let mut list_min = std::collections::HashMap::new();
+    for f in &findings {
+        if let Source::Rule(id) = &f.source {
+            if !list_min.contains_key(id) {
+                if let Some(m) = sprawl_advisor::cleaners::list_min(&packs, id) {
+                    list_min.insert(id.clone(), m);
+                }
+            }
+        }
+    }
+    let nodes: Vec<Option<usize>> = findings.iter().map(|f| sprawl_advisor::find_path(tree, &f.path)).collect();
+    let mut lens = vec![0u8; tree.nodes.len()];
+    // inside another finding: shown, but its bytes are already in that one's
+    let counted: Vec<bool> = findings.iter().map(|f| !inside_another(&findings, f)).collect();
+    for (f, n) in findings.iter().zip(&nodes) {
+        let Some(n) = *n else { continue };
+        let code = lens_code(f);
+        let mut stack = vec![n];
+        while let Some(k) = stack.pop() {
+            lens[k] = lens[k].max(code);
+            stack.extend_from_slice(&tree.nodes[k].children);
+        }
+    }
+    let facts = Arc::new(facts);
+    let r = Report {
+        facts: facts.clone(),
+        tree: gen,
+        nodes,
+        counted,
+        held: held.into_iter().map(|(f, why)| (f, why.to_string())).collect(),
+        kept,
+        hidden: None,
+        growth: None,
+        owners: facts.owner_map(tree),
+        apps: facts.apps.iter().map(|a| a.name.clone()).collect(),
+        uninstall: facts.apps.iter().map(|a| a.uninstall()).collect(),
+        handoff: facts.apps.iter().map(|a| a.handoff_args()).collect(),
+        games: sprawl_advisor::goal::games(tree, &facts),
+        unexplained: (if fixture.is_some() { Vec::new() } else { sprawl_advisor::llm::report::unexplained(tree, &facts, &findings, &memory.labels) }).into_iter().map(|n| (tree.path_of(n), tree.nodes[n].size))
+            .filter(|(p, _)| memory.hides(p).is_none() && !memory.learning.managed_libraries.iter().any(|lib| sprawl_advisor::finding::within(p, lib))).collect(),
+        quiet,
+        refill_observations,
+        lens: Arc::new(lens),
+        refused,
+        catalogue,
+        presence,
+        list_min,
+        findings,
+        privacy_on,
+        privacy_rows: match fixture {
+            Some(f) => fixture_privacy_rows(&adv.privacy, &f.places),
+            None => privacy_rows(&adv.privacy),
+        },
+        privacy: adv.privacy,
+        privacy_held: adv.privacy_held.into_iter().map(|(f, why)| (f, why.to_string())).collect(),
+        registry_counts: if privacy_on && fixture.is_none() { live.registry_counts() } else { Default::default() },
+    };
+    (r, facts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sprawl_advisor::cleaners::{CleanerDef, Presence};
+
+    struct NoLiveSources;
+
+    impl LiveSources for NoLiveSources {
+        fn inputs(&self, _: &Tree, _: &Memory) -> (Facts, RuleInputs) {
+            panic!("opened installed applications, usage history or ambient rule packs");
+        }
+        fn presence(&self, _: &Tree, _: &[CleanerDef], _: &[Finding]) -> Vec<Presence> {
+            panic!("probed live application presence");
+        }
+        fn registry_counts(&self) -> std::collections::HashMap<String, usize> {
+            panic!("opened registry counts");
+        }
+        fn advise(&self, _: &Tree, _: &[RulePack], _: &Facts, _: bool, _: impl Fn() -> bool + Send + Clone + 'static) -> sprawl_advisor::Advice {
+            panic!("opened live analysis sources, including the registry's fixed lists");
+        }
+    }
+
+    #[test]
+    fn fixture_system_folders_hold_generic_cache_rules() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sealed-system").unwrap();
+        let drive = dir.path();
+        let home = drive.join(r"Users\Ada");
+        let protected = [drive.join(r"Windows\Cache"), drive.join(r"Program Files\Cache"),
+            drive.join(r"ProgramData\Microsoft\Cache"), drive.join(r"System Volume Information\Cache")];
+        let ordinary = drive.join(r"Sample\Cache");
+        for cache in protected.iter().chain(std::iter::once(&ordinary)) {
+            std::fs::create_dir_all(cache).unwrap();
+            std::fs::File::create(cache.join("data")).unwrap().set_len(1 << 20).unwrap();
+        }
+        let paths = protected.iter().chain(std::iter::once(&ordinary))
+            .map(|path| format!("'{}'", path.display())).collect::<Vec<_>>().join(", ");
+        let pack = RulePack::parse(&format!("[pack]\nname = 'fixture'\n[[cleaner]]\nid = 'fixture.system'\nname = 'Sample'\n[[cleaner.part]]\nid = 'cache'\ntitle = 'Cache'\nrisk = 'green'\npaths = [{paths}]\nwhy = 'fixture'\n")).unwrap();
+        let tree = Arc::new(sprawl_core::scan(drive, |_| {}).unwrap());
+        let fixture = FixtureAnalysis {
+            drive: dir.path().to_path_buf(),
+            packs: vec![pack],
+            owner_tools: false,
+            places: sprawl_advisor::privacy::Places { local: home.join("Local"), roaming: home.join("Roaming") },
+            home,
+        };
+        let (report, _) = analyse_in(&tree, 1, &Memory::fresh(), false, 0, Some(&fixture), || false, &NoLiveSources);
+        assert!(report.findings.iter().any(|f| f.path == ordinary));
+        for path in protected {
+            assert!(report.held.iter().any(|(f, _)| f.path == path), "generic cache under {} should be held", path.display());
+        }
+    }
+
+    #[test]
+    fn fixture_analysis_uses_supplied_packs_and_presence_without_any_live_source() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sealed-report").unwrap();
+        let home = dir.path().to_path_buf();
+        // A literal percent-delimited segment must stay part of a fixture path, even if
+        // the process also defines a variable by that name.
+        let present = home.join("Sample %APPDATA%");
+        let local = home.join("Local %APPDATA%");
+        let catalogue_cache = present.join("Cache");
+        let shape_cache = local.join(r"Uncatalogued\Cache");
+        let protected_cache = local.join(r"1Password\Cache");
+        for cache in [&catalogue_cache, &shape_cache, &protected_cache] {
+            std::fs::create_dir_all(cache).unwrap();
+            std::fs::File::create(cache.join("data")).unwrap().set_len(1 << 20).unwrap();
+        }
+        let pack = RulePack::parse(&format!("[pack]\nname = 'fixture'\n[[cleaner]]\nid = 'fixture.present'\nname = 'Sample'\npresent = ['{}']\n[[cleaner.part]]\nid = 'cache'\ntitle = 'Cache'\nrisk = 'green'\npaths = ['{}\\Cache', '{}']\nwhy = 'fixture'\n", present.display(), present.display(), protected_cache.display())).unwrap();
+        let tree = Arc::new(sprawl_core::scan(&home, |_| {}).unwrap());
+        let fixture = FixtureAnalysis {
+            drive: dir.path().to_path_buf(),
+            packs: vec![pack],
+            owner_tools: false,
+            places: sprawl_advisor::privacy::Places { local, roaming: home.join("Roaming") },
+            home,
+        };
+        let (report, _) = analyse_in(&tree, 1, &Memory::fresh(), true, 0, Some(&fixture), || false, &NoLiveSources);
+        let i = report.catalogue.iter().position(|d| d.id == "fixture.present").unwrap();
+        assert_eq!(report.presence[i], Presence::InScan);
+        assert!(report.registry_counts.is_empty());
+        assert!(report.findings.iter().any(|f| f.path == catalogue_cache), "literal rule path");
+        assert!(report.findings.iter().any(|f| f.path == shape_cache), "literal shape root");
+        assert!(report.held.iter().any(|(f, _)| f.path == protected_cache), "protected in supplied LocalAppData");
+    }
+}

@@ -146,6 +146,7 @@ pub struct SaveAttempt {
     pub sequence: u64,
     values: Vec<(&'static str, String)>,
     retries: Vec<&'static str>,
+    history: Option<HistoryChoice>,
 }
 
 impl SaveAttempt {
@@ -193,6 +194,8 @@ pub struct Draft {
     sequence: u64,
     saved_at: HashMap<&'static str, u64>,
     outstanding: HashMap<&'static str, u64>,
+    /// The user's history edit, kept until the writer applies or refuses this choice.
+    history_edit: Option<HistoryChoice>,
 }
 
 /// The light or dark choice kept under `theme`.
@@ -323,7 +326,7 @@ impl Draft {
     /// [`snapshot`] of the store, which has nothing staged.
     pub fn new(settings: Settings, env: Env, store: Store) -> Draft {
         let values = Self::read(&settings, &env);
-        Draft { settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new() }
+        Draft { settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None }
     }
 
     fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
@@ -355,14 +358,31 @@ impl Draft {
     }
 
     pub fn set(&mut self, key: &'static str, value: impl Into<String>) {
-        self.values.insert(key, value.into());
+        let value = value.into();
+        if key == "searchHistory" && self.get(key) != value {
+            self.edit_history(value == "1");
+        }
+        self.values.insert(key, value);
+    }
+
+    fn edit_history(&mut self, keep: bool) {
+        let at = history_choice_time();
+        self.history_edit = Some(match &self.store {
+            Store::Real => HistoryChoice::for_profile(keep, at),
+            Store::File(file) => HistoryChoice::capture(keep, at, Some(file)),
+            Store::Never => HistoryChoice::capture(keep, at, None),
+        });
     }
 
     /// The settings that differ from when the draft was made, in the settings' order.
     pub fn changed(&self) -> Vec<&'static Pref> {
-        PREFS.iter().filter(|p| p.key != "aiWebLookup" && self.values.get(p.key).is_some_and(|value| {
-            self.outstanding.contains_key(p.key) || self.orig.get(p.key) != Some(value)
-        })).collect()
+        PREFS.iter().filter(|p| match p.key {
+            "aiWebLookup" => false,
+            "searchHistory" => self.history_edit.is_some(),
+            key => self.values.get(key).is_some_and(|value| {
+                self.outstanding.contains_key(key) || self.orig.get(key) != Some(value)
+            }),
+        }).collect()
     }
 
     /// Whether anything differs.
@@ -373,6 +393,7 @@ impl Draft {
     /// Cancel: the draft is what it was.
     pub fn cancel(&mut self) {
         self.values = self.orig.clone();
+        self.history_edit = None;
     }
 
     /// The first changed setting that cannot be saved, with where it is.
@@ -408,18 +429,10 @@ impl Draft {
         // a file the readers would refuse (a merged list of folders to skip over their limit, a
         // file over the size read) is not written: the save fails and the draft is kept
         staged.check_writes();
-        for p in &changed {
-            if p.key == "searchHistory" {
-                let keep = self.get(p.key) == "1";
-                let at = history_choice_time();
-                let choice = match &self.store {
-                    Store::Real => HistoryChoice::for_profile(keep, at),
-                    Store::File(file) => HistoryChoice::capture(keep, at, Some(file)),
-                    Store::Never => HistoryChoice::capture(keep, at, None),
-                };
-                staged.stage_search_history(choice);
-                continue;
-            }
+        if let Some(choice) = self.history_edit {
+            staged.stage_search_history(choice);
+        }
+        for p in changed.iter().filter(|p| p.key != "searchHistory") {
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
             let v = self.get(p.key).to_string();
             if p.key == "searchDrivesOn" {
@@ -450,6 +463,7 @@ impl Draft {
             sequence: self.sequence,
             values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).collect(),
             retries: changed.iter().filter(|p| self.outstanding.contains_key(p.key)).map(|p| p.key).collect(),
+            history: self.history_edit,
         };
         let written = match (&self.store, self.writer.as_mut()) {
             (Store::Never, _) => return Err("This run does not save settings.".into()),
@@ -459,7 +473,7 @@ impl Draft {
                 Ok(written) => written,
                 Err(WriteError::Failed(why)) => return Err(why),
                 Err(WriteError::Waiting(why)) => {
-                    self.outstanding.extend(changed.iter().map(|p| (p.key, self.sequence)));
+                    self.outstanding.extend(changed.iter().filter(|p| p.key != "searchHistory").map(|p| (p.key, self.sequence)));
                     return Err(why);
                 }
             },
@@ -476,6 +490,7 @@ impl Draft {
         for p in &changed {
             self.outstanding.remove(p.key);
         }
+        self.history_edit = None;
         Ok(changed.into_iter().map(|p| p.key).collect())
     }
 
@@ -519,6 +534,9 @@ impl Draft {
             return None;
         }
         self.save_finished(&attempt);
+        if attempt.history == self.history_edit {
+            self.history_edit = None;
+        }
         let mut saved = Self::read(written, &self.env);
         let mut applied = false;
         for (key, submitted) in attempt.values {
@@ -531,7 +549,7 @@ impl Draft {
                     None => self.settings.forget(stored),
                 }
             }
-            let edited = self.get(key) != submitted;
+            let edited = if key == "searchHistory" { self.history_edit.is_some() } else { self.get(key) != submitted };
             match saved.remove(key) {
                 Some(value) => {
                     if !edited {
@@ -560,7 +578,12 @@ impl Draft {
         let plan = wizard_logic::reset_plan("section", &keys, is_admin);
         let elevated = self.env.elevated;
         let prefs = PREFS.iter().map(|p| (p.key, p));
+        let kept_history = self.on("searchHistory");
         wizard_logic::reset_draft(&mut self.values, plan.keys, elevated, prefs, is_admin, |p| p.default_value());
+        let keep = self.on("searchHistory");
+        if keep != kept_history {
+            self.edit_history(keep);
+        }
     }
 
     /// The choice picked for Theme page option `o` (not `mode`), as the settings keep it.

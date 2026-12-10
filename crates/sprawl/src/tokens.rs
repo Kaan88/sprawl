@@ -1373,6 +1373,8 @@ pub(crate) fn reset() {
 /// The look in use. Set at start, and again when the Theme page saves; until then, Sprawl's own.
 pub(crate) fn set(look: &Look) {
     reset();
+    // the map's views read the risks' colours without a window (sprawl-map)
+    sprawl_map::paint::set_safe_risks(look.risks == Risks::Safe);
     LOOK.with(|c| *c.borrow_mut() = Some(look.clone()));
 }
 

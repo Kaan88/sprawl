@@ -72,6 +72,16 @@ pub enum Cmd {
     AutoScan,
     /// Ctrl+1, 2, 3 and 5: a tab (no menu row has these, as in the WinUI front end).
     Tab(usize),
+    /// Options, Show, Map (F9), and Options, Map's switches: the setting's key (`oTreemap`,
+    /// `oTilt`, `oNames`, `oAlloc`, `oCushion`, `oFree`, `oMirror`).
+    MapSwitch(&'static str),
+    /// Options, Map, 3D Antialiasing: the setting's value (`aaOff` ... `aaHigh`).
+    Antialias(&'static str),
+    /// File, Zoom in Treemap (F10) and Zoom out Treemap (F11).
+    ZoomIn,
+    ZoomOut,
+    /// File, Save Treemap Image as .png file (Ctrl+S): the map's next frame, in Pictures.
+    SaveMap,
 }
 
 /// The results table's column ids, shared with the page.
@@ -139,10 +149,9 @@ fn file_nodes() -> Vec<Node<Cmd>> {
         on(Cmd::View(ViewCmd::ExpandAll), "Expand All", "Shift+F4"),
         on(Cmd::View(ViewCmd::SelectParent), "Select Parent", "F6"),
         on(Cmd::View(ViewCmd::ReselectChild), "Reselect Child", "Shift+F6"),
-        // the map: Part 3 step 4
-        off("Zoom in Treemap", "F10"),
-        off("Zoom out Treemap", "F11"),
-        off("Save Treemap Image as .png file", "Ctrl+S"),
+        on(Cmd::ZoomIn, "Zoom in Treemap", "F10"),
+        on(Cmd::ZoomOut, "Zoom out Treemap", "F11"),
+        on(Cmd::SaveMap, "Save Treemap Image as .png file", "Ctrl+S"),
         on(Cmd::SearchNames, "Search Names...", "Ctrl+F"),
         on(Cmd::Filter, "Filter...", "Ctrl+Shift+F"),
         on(Cmd::Explore, "Explore Folder", "Ctrl+E").sep(),
@@ -167,7 +176,9 @@ pub fn options(s: &Settings, t: Ticks) -> TopMenu<Cmd> {
 
 fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
     let tick = |text: &str, hint: &str, key: &str, default: bool| off(text, hint).checked(s.bool(key).unwrap_or(default));
-    let dot = |text: &str, key: &str, value: &str, default: &str| off(text, "").checked(s.get(key).unwrap_or(default) == value);
+    // the map's switches, which this build has
+    let map = |text: &str, hint: &str, key: &'static str, default: bool| on(Cmd::MapSwitch(key), text, hint).checked(s.bool(key).unwrap_or(default));
+    let aa = |text: &str, value: &'static str| on(Cmd::Antialias(value), text, "").checked(s.get("aa").unwrap_or("aaMedium") == value);
     let unit = |text: &str, name: &'static str| on(Cmd::Units(name), text, "").checked(s.get("units").unwrap_or("uDyn") == name);
     let opens = |text: &str| Item::new(Cmd::Off, text).checked(false);
     let sort = |text: &str, id: u32| Item::new(Cmd::Sort(id), text);
@@ -178,23 +189,22 @@ fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
             vec![
                 Node::new(on(Cmd::ShowHeader, "Header", "Ctrl+H").checked(t.header)),
                 Node::new(on(Cmd::ShowTypes, "File Types", "F8").checked(t.types)),
-                // the map: Part 3 step 4
-                Node::new(tick("Map", "F9", "oTreemap", true)),
+                Node::new(map("Map", "F9", "oTreemap", true)),
             ],
         ),
         Node::submenu(opens("Sizes in"), nodes(vec![unit("Best fit", "uDyn"), unit("Bytes", "uB"), unit("KB", "uKB"), unit("MB", "uMB"), unit("GB", "uGB"), unit("TB", "uTB")])),
-        // every row here sets the map up: Part 3 step 4
         Node::submenu(
             opens("Map"),
             vec![
-                Node::new(tick("3D", "Ctrl+Shift+T", "oTilt", true)),
-                Node::new(tick("Folder and File Names", "Ctrl+Shift+N", "oNames", true)),
-                Node::new(tick("Allocated Size", "", "oAlloc", false)),
-                Node::new(tick("Cushion Shading", "", "oCushion", true)),
-                Node::new(tick("Free Space", "", "oFree", false)),
-                Node::new(tick("Mirror Floor", "", "oMirror", true)),
+                Node::new(map("3D", "Ctrl+Shift+T", "oTilt", true)),
+                Node::new(map("Folder and File Names", "Ctrl+Shift+N", "oNames", true)),
+                Node::new(map("Allocated Size", "", "oAlloc", false)),
+                Node::new(map("Cushion Shading", "", "oCushion", true)),
+                Node::new(map("Free Space", "", "oFree", false)),
+                Node::new(map("Mirror Floor", "", "oMirror", true)),
+                // the live change pulses watch the folder for changes: not in the port yet
                 Node::new(tick("Live Change Pulses", "", "oPulses", true)),
-                Node::submenu(opens("3D Antialiasing"), nodes(vec![dot("Off", "aa", "aaOff", "aaMedium"), dot("Low (2x)", "aa", "aaLow", "aaMedium"), dot("Medium (4x)", "aa", "aaMedium", "aaMedium"), dot("High (8x)", "aa", "aaHigh", "aaMedium")])),
+                Node::submenu(opens("3D Antialiasing"), nodes(vec![aa("Off", "aaOff"), aa("Low (2x)", "aaLow"), aa("Medium (4x)", "aaMedium"), aa("High (8x)", "aaHigh")])),
             ],
         ),
         Node::submenu(
@@ -264,6 +274,12 @@ pub fn shortcut(key: &KeyName, m: Mods) -> Option<Cmd> {
         KeyName::Char('e') if ctrl_shift => Cmd::ExportCsv,
         KeyName::Char('s') if ctrl_shift => Cmd::Settings,
         KeyName::Char('h') if ctrl => Cmd::ShowHeader,
+        KeyName::F(9) if plain => Cmd::MapSwitch("oTreemap"),
+        KeyName::Char('t') if ctrl_shift => Cmd::MapSwitch("oTilt"),
+        KeyName::Char('n') if ctrl_shift => Cmd::MapSwitch("oNames"),
+        KeyName::F(10) if plain => Cmd::ZoomIn,
+        KeyName::F(11) if plain => Cmd::ZoomOut,
+        KeyName::Char('s') if ctrl => Cmd::SaveMap,
         KeyName::Char('1') if ctrl => Cmd::Tab(0),
         KeyName::Char('2') if ctrl => Cmd::Tab(1),
         KeyName::Char('3') if ctrl => Cmd::Tab(2),
@@ -326,7 +342,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 18, "Ctrl+Shift+S, F5, F3, Ctrl+O, N, F, Shift+F, E, P, Shift+P, Shift+E, H, F4, Shift+F4, F6, Shift+F6, F8 and Ctrl+Shift+C");
+        assert_eq!(checked, 24, "Ctrl+Shift+S, F5, F3, Ctrl+O, N, F, Shift+F, E, P, Shift+P, Shift+E, H, F4, Shift+F4, F6, Shift+F6, F8 and Ctrl+Shift+C; the map's F9, Ctrl+Shift+T, Ctrl+Shift+N, F10, F11 and Ctrl+S");
         assert_eq!(shortcut(&KeyName::Char('5'), Mods { ctrl: true, ..Mods::default() }), Some(Cmd::Tab(3)), "Ctrl+5 is Cleaners, as in the WinUI front end");
         assert_eq!(shortcut(&KeyName::Char('4'), Mods { ctrl: true, ..Mods::default() }), None, "Ctrl+4 was the hidden About tab's");
     }

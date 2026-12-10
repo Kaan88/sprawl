@@ -155,8 +155,7 @@ pub struct Memory {
     pub labels: Vec<Label>,
     #[serde(default)]
     pub proposals: Vec<Proposal>,
-    /// "Keep the last N days" the user chose per cleaner part (by rule id). Only ever raises the
-    /// definition's own value.
+    /// "Keep the last N days" per cleaner part (rule id, or path key for detected caches).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub part_days: std::collections::BTreeMap<String, u32>,
     /// The amber cleaner parts the user ticked in their last clean-up, offered as "Tick my
@@ -708,6 +707,18 @@ impl Memory {
             out
         }
         let lower = |s: &str| s.to_lowercase();
+        fn merge_map<T: Clone + PartialEq>(base: &std::collections::BTreeMap<String, T>, mine: &std::collections::BTreeMap<String, T>, theirs: &std::collections::BTreeMap<String, T>) -> std::collections::BTreeMap<String, T> {
+            let mut out = theirs.clone();
+            for (key, value) in mine {
+                if base.get(key) != Some(value) {
+                    out.insert(key.clone(), value.clone());
+                }
+            }
+            for key in base.keys().filter(|key| !mine.contains_key(*key)) {
+                out.remove(key);
+            }
+            out
+        }
         let mut out = mine.clone();
         out.decisions = merge3(&base.decisions, &mine.decisions, &theirs.decisions, |d| lower(&d.path.to_string_lossy()));
         for d in theirs.decisions.iter().filter(|d| d.verdict == Verdict::Keep) {
@@ -725,8 +736,16 @@ impl Memory {
         macro_rules! unchanged {
             ($($field:ident),* $(,)?) => { $(if mine.$field == base.$field { out.$field = theirs.$field.clone(); })* };
         }
-        unchanged!(learning, part_days, usual, usual_definitions, cleaner_ticks, cleaner_tick_definitions,
-            declined_parts, freed, community_off, community_on);
+        unchanged!(learning, usual, usual_definitions, declined_parts, freed, community_off, community_on);
+        out.part_days = merge_map(&base.part_days, &mine.part_days, &theirs.part_days);
+        let prior: std::collections::HashSet<_> = base.cleaner_ticks.iter().collect();
+        let local: std::collections::HashSet<_> = mine.cleaner_ticks.iter().collect();
+        let disk: std::collections::HashSet<_> = theirs.cleaner_ticks.iter().collect();
+        out.cleaner_ticks = mine.cleaner_ticks.iter().filter(|key| !prior.contains(key) || disk.contains(key))
+            .chain(theirs.cleaner_ticks.iter().filter(|key| !prior.contains(key) && !local.contains(key)))
+            .cloned().collect();
+        out.cleaner_tick_definitions = merge_map(&base.cleaner_tick_definitions, &mine.cleaner_tick_definitions, &theirs.cleaner_tick_definitions);
+        out.cleaner_tick_definitions.retain(|key, _| out.cleaner_ticks.contains(key));
         out.rules_seen = mine.rules_seen.max(theirs.rules_seen);
         out.rules_gen = mine.rules_gen.max(theirs.rules_gen);
         out
@@ -2027,5 +2046,27 @@ mod tests {
         assert!(m.hides(Path::new(r"C:\Cache")).is_none());
         m.decide(Path::new(r"C:\Cache"), "Cache", Verdict::Keep);
         assert!(m.hides(Path::new(r"C:\Cache")).is_some(), "Keep still hides it");
+    }
+    #[test]
+    fn two_windows_merge_independent_retention_changes_and_tick_membership() {
+        let mut base = Memory::fresh();
+        base.part_days = [("reset".into(), 7), ("their-part".into(), 2)].into();
+        base.cleaner_ticks = vec!["mine-to-remove".into(), "theirs-to-remove".into()];
+        base.cleaner_tick_definitions = [("mine-to-remove".into(), "1".into()), ("theirs-to-remove".into(), "2".into())].into();
+        let mut mine = base.clone();
+        mine.part_days.remove("reset");
+        mine.part_days.insert("my-part".into(), 14);
+        mine.cleaner_ticks = vec!["theirs-to-remove".into(), "my-tick".into()];
+        mine.cleaner_tick_definitions.remove("mine-to-remove");
+        mine.cleaner_tick_definitions.insert("my-tick".into(), "3".into());
+        let mut theirs = base.clone();
+        theirs.part_days.insert("their-part".into(), 30);
+        theirs.cleaner_ticks = vec!["mine-to-remove".into(), "their-tick".into()];
+        theirs.cleaner_tick_definitions.remove("theirs-to-remove");
+        theirs.cleaner_tick_definitions.insert("their-tick".into(), "4".into());
+        let merged = Memory::merged(&base, &mine, &theirs);
+        assert_eq!(merged.part_days, [("my-part".into(), 14), ("their-part".into(), 30)].into());
+        assert_eq!(merged.cleaner_ticks, ["my-tick", "their-tick"]);
+        assert_eq!(merged.cleaner_tick_definitions, [("my-tick".into(), "3".into()), ("their-tick".into(), "4".into())].into());
     }
 }

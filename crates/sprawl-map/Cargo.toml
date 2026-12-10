@@ -1,0 +1,27 @@
+[package]
+name = "sprawl-map"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Sprawl's map with no window: the Direct3D renderer, the treemap, city and galaxy scenes, the other 17 views, the colours and the scan panel's model. Shared by the WinUI front end and the port."
+
+[dependencies]
+sprawl-core = { path = "../sprawl-core" }
+sprawl-advisor = { path = "../sprawl-advisor" }
+sprawl-shell = { path = "../sprawl-shell" }
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Threading",
+]
