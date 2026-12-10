@@ -1,7 +1,8 @@
 //! The window's questions (Stop and close, Close anyway, Uncompress) as Windows' task dialog,
 //! with 1.0.16's labels on its buttons (`crates/sprawl/src/ask.rs`: the action's own word, and
 //! No) and No the default: Enter starts on No, Esc and the close box answer No. The dialog is
-//! modal to the window that asks.
+//! modal to the window that asks: the host hands its handle in (never whichever window is
+//! active at the time).
 //!
 //! The task dialog is in Common Controls 6 only, which this program's own manifest doesn't ask
 //! for (asking would change how Windows draws every common control in the process). So the
@@ -85,12 +86,8 @@ extern "system" {
     fn DeactivateActCtx(flags: u32, cookie: usize) -> i32;
     fn ReleaseActCtx(ctx: *mut c_void);
     fn LoadLibraryW(name: Pcwstr) -> *mut c_void;
+    fn FreeLibrary(module: *mut c_void) -> i32;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn GetActiveWindow() -> *mut c_void;
 }
 
 type TaskDialogIndirect = unsafe extern "system" fn(*const Config, *mut i32, *mut i32, *mut i32) -> i32;
@@ -114,17 +111,35 @@ pub fn answered_yes(id: i32) -> bool {
     id == YES_ID
 }
 
-/// Asks `title` / `text` with the action `button`: true for the action. The task dialog, else
-/// the message box (see the module's words).
-pub fn ask(title: &str, text: &str, button: &str) -> bool {
-    match task_dialog(title, text, button) {
+/// Asks `title` / `text` with the action `button`, modal to the window `owner` (its handle, from
+/// the host): true for the action. The task dialog, else the message box (see the module's
+/// words).
+pub fn ask(owner: Option<isize>, title: &str, text: &str, button: &str) -> bool {
+    match task_dialog(owner, title, text, button) {
         Some(id) => answered_yes(id),
-        None => message_box(title, text, button),
+        None => message_box(owner, title, text, button),
     }
 }
 
+/// The window a question is modal to: the one the host handed in, or none.
+fn parent(owner: Option<isize>) -> *mut c_void {
+    owner.map_or(std::ptr::null_mut(), |h| h as *mut c_void)
+}
+
+/// `with` a module `load` found, and the module let go after on every path (`free`, once, only
+/// when it was found); None when it wasn't.
+fn with_library<R>(load: impl FnOnce() -> *mut c_void, free: impl FnOnce(*mut c_void), with: impl FnOnce(*mut c_void) -> Option<R>) -> Option<R> {
+    let module = load();
+    if module.is_null() {
+        return None;
+    }
+    let r = with(module);
+    free(module);
+    r
+}
+
 /// The task dialog's answer, or None when it couldn't be shown.
-fn task_dialog(title: &str, text: &str, action: &str) -> Option<i32> {
+fn task_dialog(owner: Option<isize>, title: &str, text: &str, action: &str) -> Option<i32> {
     let exe = wide(&std::env::current_exe().ok()?.to_string_lossy());
     let ctx = ActCtx {
         size: std::mem::size_of::<ActCtx>() as u32,
@@ -150,11 +165,11 @@ fn task_dialog(title: &str, text: &str, action: &str) -> Option<i32> {
             ReleaseActCtx(handle);
             return None;
         }
-        let answer = (|| {
-            let comctl = LoadLibraryW(wide("comctl32.dll").as_ptr());
-            if comctl.is_null() {
-                return None;
-            }
+        let name = wide("comctl32.dll");
+        let free = |m: *mut c_void| {
+            FreeLibrary(m);
+        };
+        let answer = with_library(|| LoadLibraryW(name.as_ptr()), free, |comctl| {
             let f = GetProcAddress(comctl, c"TaskDialogIndirect".as_ptr().cast());
             if f.is_null() {
                 return None;
@@ -165,7 +180,7 @@ fn task_dialog(title: &str, text: &str, action: &str) -> Option<i32> {
             let (t, c, app) = (wide(title), wide(text), wide("Sprawl"));
             let config = Config {
                 size: std::mem::size_of::<Config>() as u32,
-                parent: GetActiveWindow(),
+                parent: parent(owner),
                 instance: std::ptr::null_mut(),
                 flags: FLAGS,
                 common_buttons: 0,
@@ -192,7 +207,7 @@ fn task_dialog(title: &str, text: &str, action: &str) -> Option<i32> {
             let mut pressed = 0i32;
             let hr = f(&config, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut());
             (hr >= 0).then_some(pressed)
-        })();
+        });
         DeactivateActCtx(0, cookie);
         ReleaseActCtx(handle);
         answer
@@ -200,13 +215,14 @@ fn task_dialog(title: &str, text: &str, action: &str) -> Option<i32> {
 }
 
 /// The message box, when the task dialog can't be shown: OK and Cancel, Cancel the default,
-/// modal to the window's thread. Its buttons can't carry the action's word: the text says what
-/// OK does, and only what is true of Enter (it starts on Cancel).
-fn message_box(title: &str, text: &str, button: &str) -> bool {
+/// owned by `owner` and modal to the window's thread. Its buttons can't carry the action's
+/// word: the text says what OK does, and only what is true of Enter (it starts on Cancel).
+fn message_box(owner: Option<isize>, title: &str, text: &str, button: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDOK};
     let (t, c) = (wide(&message_box_text(text, button)), wide(title));
-    // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; no owner window
-    let answer = unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), message_box_style()) };
+    // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; the owner is the
+    // host's live window, or none
+    let answer = unsafe { MessageBoxW(parent(owner), t.as_ptr(), c.as_ptr(), message_box_style()) };
     answer == IDOK
 }
 
@@ -240,6 +256,31 @@ mod tests {
         // the layout commctrl.h gives the structs (packed): what TaskDialogIndirect reads
         assert_eq!(std::mem::size_of::<Config>(), 160);
         assert_eq!(std::mem::size_of::<Button>(), 12);
+    }
+
+    /// The dialog is modal to the window the host handed in, never to whichever is active.
+    #[test]
+    fn a_question_is_modal_to_the_window_handed_in() {
+        assert_eq!(parent(Some(0x1234)) as isize, 0x1234);
+        assert!(parent(None).is_null());
+    }
+
+    /// comctl32 is let go after the question, on every path: shown, or its function not found;
+    /// a module that didn't load is never let go.
+    #[test]
+    fn the_library_is_let_go_on_every_path() {
+        let freed = std::cell::Cell::new(0);
+        let module = 0x10 as *mut c_void;
+        let free = |m: *mut c_void| {
+            assert_eq!(m, module);
+            freed.set(freed.get() + 1);
+        };
+        assert_eq!(with_library(|| module, free, |_| Some(7)), Some(7));
+        assert_eq!(freed.get(), 1, "after the dialog");
+        assert_eq!(with_library(|| module, free, |_| None::<i32>), None);
+        assert_eq!(freed.get(), 2, "when its function isn't there");
+        assert_eq!(with_library(std::ptr::null_mut, free, |_| -> Option<i32> { panic!("used a module that didn't load") }), None);
+        assert_eq!(freed.get(), 2, "not loaded: nothing let go");
     }
 
     #[test]

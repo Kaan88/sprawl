@@ -401,7 +401,9 @@ pub struct AdvisorPage {
     ticks_owed: bool,
     /// The window's question (title, text, button): true when the button was pressed. A dialog
     /// in the app ([`ask_dialog`]), the test's answer in a test.
-    pub question: fn(&str, &str, &str) -> bool,
+    pub question: fn(Option<isize>, &str, &str, &str) -> bool,
+    /// The window's handle, from the host on each event: a question is modal to it.
+    pub owner: Option<isize>,
     /// An uncompress running (1.0.16's F1 Undo): the exact record, its answer, what it says
     /// meanwhile.
     pub uncompress: Option<Uncompressing>,
@@ -418,8 +420,8 @@ pub struct Uncompressing {
 /// The window's question: Windows' task dialog with 1.0.16's labels, the action's word and No,
 /// No the default (Enter starts on it; Esc answers it), modal to the window
 /// ([`crate::question`]). True for the action.
-pub fn ask_dialog(title: &str, text: &str, button: &str) -> bool {
-    crate::question::ask(title, text, button)
+pub fn ask_dialog(owner: Option<isize>, title: &str, text: &str, button: &str) -> bool {
+    crate::question::ask(owner, title, text, button)
 }
 
 impl AdvisorPage {
@@ -467,6 +469,7 @@ impl AdvisorPage {
             want_tab: None,
             ticks_owed: false,
             question: ask_dialog,
+            owner: None,
             uncompress: None,
         }
     }
@@ -1319,7 +1322,7 @@ impl AdvisorPage {
             }
         };
         let text = format!("Every file in {} goes back to plain storage. That takes about {} more on the drive, and some minutes. Close the program first.", c.path, crate::listing::size(c.saved));
-        if !(self.question)("Uncompress this folder?", &text, "Uncompress") {
+        if !(self.question)(self.owner, "Uncompress this folder?", &text, "Uncompress") {
             return;
         }
         self.uncompress_start(c, reviewed);
@@ -1887,6 +1890,8 @@ impl Body for AdvisorPage {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, crate::Msg>, event: &Event, _pane: Rect, f: &Frame) -> Took {
+        // the window a question this event asks is modal to
+        self.owner = crate::winicon::hwnd(cx.window());
         if self.settle_shown(f) {
             cx.request_redraw_all();
         }

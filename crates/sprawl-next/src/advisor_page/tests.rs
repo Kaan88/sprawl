@@ -382,6 +382,16 @@ fn cancel(_: &str, _: &str, _: &str) -> bool {
     false
 }
 
+thread_local! {
+    static ASKED_OF: Cell<Option<isize>> = const { Cell::new(None) };
+}
+
+/// The page's question in a test: counted, the window it was modal to noted, answered No.
+fn cancel_q(owner: Option<isize>, _: &str, _: &str, _: &str) -> bool {
+    ASKED_OF.with(|a| a.set(owner));
+    cancel("", "", "")
+}
+
 /// A folder of the session's fixtures (never under Documents), made fresh (one already there is
 /// never used, nor taken away), and the record of its compress.
 fn compressed_folder(name: &str) -> (std::path::PathBuf, Compressed) {
@@ -398,11 +408,14 @@ fn compressed_folder(name: &str) -> (std::path::PathBuf, Compressed) {
 fn uncompress_asks_first_and_cancel_runs_nothing() {
     let (dir, c) = compressed_folder("cancel");
     let mut pg = page(vec![]);
-    pg.question = cancel;
+    pg.question = cancel_q;
+    // the window the host handed in on its last event
+    pg.owner = Some(0x5150);
     pg.cl.borrow_mut().memory.compressed.push(c.clone());
     QUESTIONS.with(|q| q.set(0));
     pg.act(&Hit::Uncompress(c.path.clone()));
     assert_eq!(QUESTIONS.with(Cell::get), 1, "the question is asked");
+    assert_eq!(ASKED_OF.with(Cell::get), Some(0x5150), "modal to the window, not whichever is active");
     assert!(pg.uncompress.is_none() && !pg.cl.borrow().flow.file_op, "Cancel: nothing runs");
     assert_eq!(pg.cl.borrow().memory.compressed, std::slice::from_ref(&c));
     // Forget is only for a folder that is gone
@@ -415,7 +428,7 @@ fn uncompress_asks_first_and_cancel_runs_nothing() {
 fn uncompress_is_not_asked_while_a_clean_up_runs() {
     let (dir, c) = compressed_folder("busy");
     let mut pg = page(vec![]);
-    pg.question = cancel;
+    pg.question = cancel_q;
     pg.cl.borrow_mut().memory.compressed.push(c.clone());
     start_empty_run(&pg);
     QUESTIONS.with(|q| q.set(0));
@@ -806,7 +819,7 @@ fn a_timed_or_picture_run_refuses_the_red_button_uncompress_and_forget() {
     // Uncompress isn't asked, Forget forgets nothing
     let (dir, c) = compressed_folder("sealed");
     let gone = Compressed { path: crate::clean_flow::tests::fixture_base().join("sprawl-never-made-folder").display().to_string(), ..c.clone() };
-    pg.question = cancel;
+    pg.question = cancel_q;
     pg.cl.borrow_mut().memory.compressed = vec![c.clone(), gone.clone()];
     QUESTIONS.with(|q| q.set(0));
     pg.act(&Hit::Uncompress(c.path.clone()));

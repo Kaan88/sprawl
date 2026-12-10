@@ -722,7 +722,9 @@ impl Next {
     fn quit_window(&mut self, cx: &mut Cx<'_, Msg>) {
         // a clean-up running is asked about first, as the WinUI front end asks: stopped after
         // the item in hand, the window closes when it has (see `background`)
-        let mut ask = advisor_page::ask_dialog;
+        // the question is modal to this window
+        let owner = winicon::hwnd(cx.window());
+        let mut ask = |title: &str, text: &str, button: &str| advisor_page::ask_dialog(owner, title, text, button);
         if self.page.slots.iter_mut().any(|s| s.hold_close(&mut ask)) {
             cx.request_redraw_all();
             return;
