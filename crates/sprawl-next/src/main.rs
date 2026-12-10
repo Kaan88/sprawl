@@ -346,6 +346,17 @@ fn filter_note(pattern: &str, tree: &Tree) -> String {
     format!("Filter \"{pattern}\": {} files, {}", thousands(tree.nodes[ROOT].files), crate::listing::size(tree.nodes[ROOT].size))
 }
 
+impl Next {
+    /// The window's shortcut `event` is, unless a box's edit menu is open: the menu is a popup,
+    /// and the keys are its own while it is (the boxes get the event next, in `event`).
+    fn shortcut(&self, event: &Event) -> Option<(Cmd, bool)> {
+        if self.page.input.menu_open() || self.page.filter_input.menu_open() {
+            return None;
+        }
+        window_shortcut(event)
+    }
+}
+
 /// The menu bar's command for a key that is one of its shortcuts, and whether the key is the
 /// system repeating it. Each is the window's before a box's: the boxes' own editing keys are
 /// Ctrl+A, C, X, V, Z and Y, and the only shortcut among those as a box reads them (it does
@@ -558,6 +569,9 @@ impl Next {
             self.page.col_menu = None;
             self.page.row_menu = None;
             self.page.hover = None;
+            // the boxes' edit menus close too: one left open would take the keys over the new tab
+            self.page.input.close_menu();
+            self.page.filter_input.close_menu();
             // a tab with a table of its own has the keyboard on it at once; Search's box takes
             // it back, and the filter box keeps it while it is being typed in
             if self.page.focus != Focus::Filter {
@@ -1615,8 +1629,9 @@ impl App for Next {
             return;
         }
         // the menu bar's shortcuts, which work with its menus closed, before the boxes and the
-        // tab's page: a box would take Ctrl+Shift+C as its own Copy
-        if let Some((cmd, repeat)) = window_shortcut(&event) {
+        // tab's page (a box would take Ctrl+Shift+C as its own Copy), but after a box's open
+        // edit menu, which is a popup and takes the keys first
+        if let Some((cmd, repeat)) = self.shortcut(&event) {
             if !repeat {
                 self.run(cx, cmd);
             }
@@ -2492,6 +2507,32 @@ mod tests {
         assert_eq!(window_shortcut(&key(KeyName::Char('f'), true, true)), Some((Cmd::Filter, false)));
         assert_eq!(window_shortcut(&key(KeyName::Escape, false, false)), None, "Esc is the page's");
         assert_eq!(window_shortcut(&Event::Text("c".into())), None);
+    }
+
+    #[test]
+    fn a_boxs_open_edit_menu_takes_the_keys_before_the_windows_shortcuts_and_closes_with_the_tab() {
+        let mut n = next();
+        let ctrl_shift_c = key(KeyName::Char('c'), true, true);
+        // with the box focused and no menu open, the window's (what `event` asks first)
+        n.page.focus = Focus::Field;
+        assert_eq!(n.shortcut(&ctrl_shift_c), Some((Cmd::View(ViewCmd::CopyInfo), false)));
+        // a right-click on each box opens its edit menu: the keys are the menu's
+        let mut gfx = Gfx::new();
+        let l = n.page.lay(WINDOW.w, WINDOW.h);
+        for filter in [false, true] {
+            let p = &mut n.page;
+            let (field, input, r) = if filter { (&mut p.filter, &mut p.filter_input, l.filter) } else { (&mut p.field, &mut p.input, l.field) };
+            let area = field.input_area(r, 1.0);
+            let opened = input.secondary_press(field.field_mut(), &mut gfx, area, (r.cx(), r.cy()), Instant::now());
+            assert!(input.menu_open(), "{opened:?}");
+            assert_eq!(n.shortcut(&ctrl_shift_c), None, "the edit menu takes it first");
+            assert_eq!(n.shortcut(&key(KeyName::F(5), false, false)), None);
+            // another tab: the menu closes, and the shortcuts are the window's again
+            n.show_tab_at(Instant::now(), page::TREE_TAB);
+            assert!(!n.page.input.menu_open() && !n.page.filter_input.menu_open());
+            assert_eq!(n.shortcut(&ctrl_shift_c), Some((Cmd::View(ViewCmd::CopyInfo), false)));
+            n.show_tab_at(Instant::now(), page::SEARCH_TAB);
+        }
     }
 
     #[test]
