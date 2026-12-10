@@ -29,7 +29,7 @@ use mdshared_ui::theme::Palette;
 use sprawl_core::{Progress, ScanMethod, Tree, MULTIPLE, ROOT};
 use sprawl_shell::commands_logic::{drive_label, method_label};
 use sprawl_shell::drives::{picker_name, Drive};
-use sprawl_shell::format::{size, thousands};
+use sprawl_shell::format::thousands;
 
 use crate::look::Ink;
 use crate::page::{icon, Hover};
@@ -88,8 +88,14 @@ impl Scanned {
     }
 
     /// The facts line's parts, as the WinUI front end's `ScanInfo` says them (it puts them in
-    /// one line with " · " between; the mockup spaces them with a faint dot).
+    /// one line with " · " between; the mockup spaces them with a faint dot), the size in the
+    /// unit Options > Sizes in chose, as there.
     pub fn parts(&self) -> Vec<String> {
+        self.parts_with(crate::listing::size)
+    }
+
+    /// [`parts`](Self::parts) with sizes written by `size`.
+    pub fn parts_with(&self, size: impl Fn(u64) -> String) -> Vec<String> {
         // a CSV wasn't read from the disk: it has no scan time to show
         let when = if self.secs > 0.0 && self.method != ScanMethod::Csv {
             format!("read in {:.2} s ({})", self.secs, method_label(self.method))
@@ -183,8 +189,9 @@ impl Header {
     /// end's poll says it), else the last thing that happened.
     pub fn status_line(&self, now: Instant) -> String {
         match &self.job {
-            Some(j) => format!("Scanning... {} items ({:.1} s)", thousands(j.progress.items()), now.saturating_duration_since(j.started).as_secs_f64()),
-            None => self.status.clone(),
+            // once told to stop, the status line says so ("Stopping...") until it has
+            Some(j) if !j.progress.is_cancelled() => format!("Scanning... {} items ({:.1} s)", thousands(j.progress.items()), now.saturating_duration_since(j.started).as_secs_f64()),
+            _ => self.status.clone(),
         }
     }
 
@@ -328,8 +335,7 @@ impl Header {
         match self.space {
             Some((total, free)) => {
                 let used = total.saturating_sub(free);
-                let pct = |v: u64| if total == 0 { 0.0 } else { v as f64 * 100.0 / total as f64 };
-                let parts = [size(total), format!("{} used ({:.1}%)", size(used), pct(used)), format!("{} free ({:.1}%)", size(free), pct(free))];
+                let parts = drive_parts(total, free, crate::listing::size);
                 let w = dotted(p, x, cy(2.0), &parts, pal.muted, pal.faint, room);
                 let bar_x = x + w + SPREAD;
                 if content.right() - bar_x > 24.0 {
@@ -344,6 +350,14 @@ impl Header {
             }
         }
     }
+}
+
+/// The drive line's parts, as the WinUI front end's `DriveText` says them: the volume's size,
+/// what is used and what is free, sizes written by `size` (the unit Options > Sizes in chose).
+pub fn drive_parts(total: u64, free: u64, size: impl Fn(u64) -> String) -> [String; 3] {
+    let used = total.saturating_sub(free);
+    let pct = |v: u64| if total == 0 { 0.0 } else { v as f64 * 100.0 / total as f64 };
+    [size(total), format!("{} used ({:.1}%)", size(used), pct(used)), format!("{} free ({:.1}%)", size(free), pct(free))]
 }
 
 /// What the cards are drawn with: the colours, what the pointer is on and holds, and the time.
@@ -466,6 +480,20 @@ mod tests {
         h.job = Some(Job { subject: PathBuf::from(r"X:\"), progress: Progress::new(), started: Instant::now() });
         assert!(!h.rescan_shown(), "not while a scan reads");
         assert!(h.status_line(Instant::now()).starts_with("Scanning... 0 items ("));
+    }
+
+    #[test]
+    fn the_cards_write_sizes_in_the_unit_chosen_and_stop_is_said_while_a_scan_stops() {
+        let unit = |v: u64| format!("{v} U");
+        let s = Scanned { root: PathBuf::from(r"X:\"), method: ScanMethod::Walk, secs: 1.0, bytes: 4096, files: 1, folders: 0, errors: 0 };
+        assert_eq!(s.parts_with(unit)[0], "4096 U");
+        assert_eq!(drive_parts(1000, 250, unit), ["1000 U".to_string(), "750 U used (75.0%)".into(), "250 U free (25.0%)".into()]);
+        let mut h = Header::new(false);
+        h.job = Some(Job { subject: PathBuf::from(r"X:\"), progress: Progress::new(), started: Instant::now() });
+        h.status = "Stopping...".into();
+        assert!(h.status_line(Instant::now()).starts_with("Scanning..."));
+        h.job.as_ref().unwrap().progress.cancel();
+        assert_eq!(h.status_line(Instant::now()), "Stopping...", "not masked by the count");
     }
 
     #[test]

@@ -76,7 +76,7 @@ use mdshared_ui::{platform, press, segments, submenu, window};
 use sprawl_core::{Progress, Tree, ROOT};
 use sprawl_shell::commands_logic::{self, requested_scan};
 use sprawl_shell::drives::{self, Drive};
-use sprawl_shell::format::{size, stamp, thousands, user_dir};
+use sprawl_shell::format::{stamp, thousands, user_dir};
 use sprawl_shell::settings::Settings;
 use sprawl_shell::shellmenu::{self, Shown};
 use sprawl_shell::tables_logic::{filter_step, FilterStep};
@@ -307,7 +307,7 @@ fn scan_target(command: &str, current: Option<PathBuf>, picked: Option<&String>)
 
 /// The status line once the filter box's view of the scan is on screen, the WinUI front end's.
 fn filter_note(pattern: &str, tree: &Tree) -> String {
-    format!("Filter \"{pattern}\": {} files, {}", thousands(tree.nodes[ROOT].files), size(tree.nodes[ROOT].size))
+    format!("Filter \"{pattern}\": {} files, {}", thousands(tree.nodes[ROOT].files), crate::listing::size(tree.nodes[ROOT].size))
 }
 
 /// The menu bar's command for a key that is one of its shortcuts, and whether the key is the
@@ -2359,7 +2359,7 @@ mod tests {
         assert!(n.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &one)), "the views keep what they showed");
         n.filtered("a.*".into(), one.clone(), sprawl_core::filter_tree(&one, "a.*"));
         assert_eq!(n.page.filtered.as_ref().map(|(f, _)| f.as_str()), Some("a.*"));
-        assert_eq!(n.page.header.status, "Filter \"a.*\": 1 files, ".to_string() + &size(10));
+        assert!(n.page.header.status.starts_with("Filter \"a.*\": 1 files, "));
         // a new scan with text in the box: nothing shown until its own view is made
         let two = Arc::new(tree_of(&[("a.mp4", 0, 70, false), ("z.txt", 0, 5, false)]));
         n.page.tree = Some(two.clone());

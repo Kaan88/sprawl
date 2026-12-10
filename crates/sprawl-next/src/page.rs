@@ -783,7 +783,7 @@ impl Page {
             format!("{shown}  |  {} items searched", thousands(searched))
         } else if let Some(t) = self.shown_tree().filter(|_| !self.on_search()) {
             let n = &t.nodes[ROOT];
-            format!("{} items  |  {}", thousands(n.items()), size(n.size))
+            format!("{} items  |  {}", thousands(n.items()), crate::listing::size(n.size))
         } else {
             String::new()
         };
@@ -791,7 +791,7 @@ impl Page {
         let left = match &self.said {
             Some(said) => said.clone(),
             None if body_foot.as_ref().is_some_and(|(l, _)| !l.is_empty()) => body_foot.map(|(l, _)| l).unwrap_or_default(),
-            None if self.on_search() && !self.picks.is_empty() => format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), size(self.picked_bytes())),
+            None if self.on_search() && !self.picks.is_empty() => format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), crate::listing::size(self.picked_bytes())),
             None => FOOT_TIP.to_string(),
         };
         p.text(Face::Ui, 12.0, 24.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 72.0 - right_w).max(0.0));
