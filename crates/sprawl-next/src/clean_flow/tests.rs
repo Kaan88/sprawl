@@ -621,6 +621,32 @@ fn a_privacy_item_the_review_held_back_is_not_run_when_it_can_be_read_at_the_pre
     assert!(r.privacy.len() == 1 && !r.privacy_rows[0].held);
 }
 
+/// The privacy consent counts what the Run button counts: a privacy part the review held back
+/// asks for no consent (its box changes nothing of what runs), and doesn't stop the rest; one it
+/// shows as runnable does, on the button and at the press alike.
+#[test]
+fn the_consent_and_the_button_count_the_same_privacy_parts() {
+    privacy_off_on_disk();
+    let mut b = Bench::new(vec![cache()], vec![privacy_finding()]);
+    // its files couldn't be read as the review opened: held back
+    b.review_all_in(&Fake { preview: RefCell::new(None), ..Fake::default() });
+    let a = b.active();
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
+    assert!(r.privacy.is_empty() && r.can_run, "the button: the cache runs, nothing asks for the privacy consent");
+    match b.press(&Fake::default()) {
+        Err(Refusal::NothingPassed(held)) => assert!(held.iter().any(|h| h.starts_with("cookies: not cleaned, the review showed it held back")), "{held:?}"),
+        other => panic!("the press is refused for nothing the button didn't ask: {other:?}"),
+    }
+    // shown as runnable: the button and the press both ask for it
+    let mut b = Bench::new(vec![cache()], vec![privacy_finding()]);
+    b.review_all();
+    let a = b.active();
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
+    assert!(r.privacy.len() == 1 && !r.can_run);
+    assert_eq!(b.press(&Fake::default()), Err(Refusal::PrivacyConsent));
+    assert!(b.c.running().is_none());
+}
+
 /// A registry part as regclean makes one (the Run box's history).
 fn registry_finding() -> Finding {
     let id = "registry.explorer/runmru";

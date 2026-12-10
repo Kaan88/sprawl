@@ -169,6 +169,14 @@ impl ShownPart {
     }
 }
 
+impl PrivacyShown {
+    /// Privacy part `f` is one the review showed as runnable: what its consent box and its Run
+    /// button count, and all the red button may run of the privacy parts.
+    pub fn runnable(&self, f: &Finding) -> bool {
+        self.parts.get(&key(&f.path)).is_some_and(ShownPart::runnable)
+    }
+}
+
 /// The ticked privacy parts as the review opening now shows them ([`PrivacyShown`]).
 pub fn privacy_shown(c: &Cleanup, a: &Active, memory: &Memory, world: &dyn World) -> PrivacyShown {
     let sp = spare(a, memory);
@@ -485,7 +493,9 @@ pub fn prepare(c: &mut Cleanup, a: Option<&Active>, h: Hold, shown: &PrivacyShow
     if picked.is_empty() && privacy.is_empty() {
         return Err(Refusal::Nothing);
     }
-    if !privacy.is_empty() && !c.privacy_ok() {
+    // the consent covers what the Run button counts: the privacy parts the review showed as
+    // runnable (one it held back is held at the press with its reason, consent or not)
+    if privacy.iter().any(|f| shown.runnable(f)) && !c.privacy_ok() {
         return Err(Refusal::PrivacyConsent);
     }
     // the Keep list must be known: not read, nothing is cleaned; and what is on disk now
@@ -631,7 +641,7 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
     let (picked, held) = c.review_split(all, || memory.kept_paths(), bin_on);
     // a privacy part runs only as the review showed it when it opened; one it holds back says so
     let ticked_privacy = ticked_privacy(c, a);
-    let runnable = |f: &Finding| shown.parts.get(&key(&f.path)).is_some_and(ShownPart::runnable);
+    let runnable = |f: &Finding| shown.runnable(f);
     let privacy: Vec<Finding> = ticked_privacy.iter().filter(|f| runnable(f)).cloned().collect();
     let bytes: u64 = picked.iter().map(|(_, f)| c.review_size(f).0).sum();
     let up_to = picked.iter().any(|(_, f)| c.review_size(f).1);
