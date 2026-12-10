@@ -1641,7 +1641,7 @@ impl State {
                 if self.hist.is_none() {
                     self.hist_toggle();
                 }
-                if self.hist.as_ref().is_some_and(|h| !h.playing) {
+                if self.hist.as_ref().is_some_and(|h| !h.is_playing()) {
                     self.hist_play();
                 }
                 return;

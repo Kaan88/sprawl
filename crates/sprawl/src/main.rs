@@ -22,6 +22,7 @@ mod dialogs;
 mod galaxy;
 mod gpu;
 mod history;
+pub(crate) use sprawl_shell::history_logic;
 mod hud;
 mod paint;
 mod scene;
@@ -45,6 +46,7 @@ mod themepage;
 mod win32;
 mod welcome;
 mod wizard;
+pub(crate) use sprawl_shell::wizard_logic;
 mod prefs;
 mod update;
 mod cleaners;
@@ -556,7 +558,7 @@ pub(crate) fn bind(root: &FrameworkElement) -> windows_core::Result<SwapChainPan
     keep(find::<RangeBase>(root, "HistSlider")?.ValueChanged(|_, e| {
         let Some(v) = e.as_ref().and_then(|e| e.NewValue().ok()) else { return };
         with(|st| {
-            if st.hist.as_ref().is_some_and(|h| h.pos != v.round() as usize) {
+            if st.hist.as_ref().is_some_and(|h| h.position() != v.round() as usize) {
                 st.hist_seek(v.round().max(0.0) as usize);
             }
         });

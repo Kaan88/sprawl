@@ -5,3 +5,5 @@ pub mod search_query;
 pub mod search_logic;
 pub mod search_places;
 pub mod search_reads;
+pub mod history_logic;
+pub mod wizard_logic;
