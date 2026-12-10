@@ -1440,7 +1440,13 @@ impl Page {
             icon_button::draw(p, &pal, l.recent, glyph::RECENT, look);
         }
         let (count, bad) = self.count_line();
-        p.text(Face::Ui, 13.0, l.count.x, l.count.cy(), &count, if bad { pal.warn } else { pal.muted }, l.count.w);
+        // The full date-read status has its own line under the table.
+        let count = match count.as_str() {
+            search_reads::DATED_WAIT_NOTE => "Waiting for file operation...",
+            search_reads::READING_NOTE => "Reading dates...",
+            count => count,
+        };
+        p.text(Face::Ui, 13.0, l.count.x, l.count.cy(), count, if bad { pal.warn } else { pal.muted }, l.count.w);
         let look = blook(self, Hover::UseFilter, false, false);
         button::draw(p, &pal, l.use_filter, "Use as filter", Kind::Secondary, look);
         let off = blook(self, Hover::MapBtn, true, false);

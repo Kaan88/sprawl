@@ -15,7 +15,7 @@
 //!             [--filter <text>] [--no-header] [--drive-list] [--row-menu <row>]
 //!             [--pick <row>] [--focus filter]
 //!             [--help-list] [--suggest] [--chip-menu <n>] [--saved-menu] [--scope-menu]
-//!             [--scope-drives <roots>]
+//!             [--scope-drives <roots>] [--reading-dates]
 //!             [--recent <a|b>] [--pinned <a|b>]   (Search: the help list, the suggestions,
 //!                                              a chip's menu, the saved searches' menu, the
 //!                                              "Search in" menu, and the history they show)
@@ -797,7 +797,7 @@ impl Next {
         let text = self.page.ui.reads.plain.clone();
         let dates = self.page.ui.reads.dates;
         let place_gen = self.page.place_gen;
-        if self.scan_pending && !self.page.field.text().trim().is_empty() {
+        if (self.scan_pending || self.scope_saving) && !self.page.field.text().trim().is_empty() {
             return;
         }
         if self.page.places.is_empty() || text.trim().is_empty() || self.page.ui.reads.error.is_some() {
@@ -866,6 +866,7 @@ impl Next {
         let (on, off) = (join(on), join(off));
         if let Some(post) = self.post.clone().filter(|_| self.saves) {
             self.scope_saving = true;
+            self.invalidate_search();
             self.settings_writer().set_many_now(vec![("searchDrivesOn", on.clone()), ("searchDrivesOff", off.clone())], move |r| {
                 post.send(Msg::SearchScopeLanded(r.map(|()| (on, off))));
             });
@@ -882,7 +883,10 @@ impl Next {
                 self.page.settings.remember("searchDrivesOff", off);
                 self.search_settings_changed();
             }
-            Err(why) => self.page.said = Some(format!("Couldn't save Search scope: {why}")),
+            Err(why) => {
+                self.search();
+                self.page.said = Some(format!("Couldn't save Search scope: {why}"));
+            }
         }
     }
 
@@ -3473,6 +3477,7 @@ struct Args {
     saved_menu: bool,
     scope_menu: bool,
     scope_drives: String,
+    reading_dates: bool,
     /// Pictures of Tree View and File View (`--tab 0` and `--tab 1`, over `--scan`): the scanned
     /// folder shown as another path, the levels of the tree opened, the rows picked (a click and
     /// Ctrl+clicks, then a Shift+click run; on Search, the results ticked), the titles clicked,
@@ -3543,6 +3548,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--saved-menu") => a.saved_menu = true,
             Some("--scope-menu") => a.scope_menu = true,
             Some("--scope-drives") => a.scope_drives = text(),
+            Some("--reading-dates") => a.reading_dates = true,
             Some("--show") => a.show.push(text()),
             Some("--as") => a.shown_as = Some(PathBuf::from(text())),
             Some("--expand") => a.expand = text().parse().unwrap_or(0),
@@ -3657,8 +3663,20 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         }
         page.header.set_drives(list, page.header.space);
     }
-    // the box's words searched, as typing them would (the answer is waited for)
-    if !a.query.is_empty() {
+    // For the reading picture, the host has dispatched a real query but has yet to
+    // consume the worker's answer. Other pictures draw the settled result.
+    if a.reading_dates {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = Next::new(page, None, Vec::new(), true, None, Marks::default());
+        app.search_tx = Some(tx);
+        app.box_changed();
+        if !app.page.date_reading {
+            return Err("--reading-dates needs a live scan and a valid dc: or da: query".into());
+        }
+        page = app.page;
+        app.search_tx.take();
+        std::thread::spawn(move || search_worker(rx, |_| {}));
+    } else if !a.query.is_empty() {
         picture_search(&mut page);
     }
     if page.on_search() {
@@ -4662,6 +4680,43 @@ mod tests {
         assert!(answer(&mut n, &rx));
         assert_eq!(n.page.hits.rows.len(), 1);
         assert_eq!(name_of(&n, n.page.hits.rows[0]), "live.bin");
+    }
+
+    #[test]
+    fn changing_search_scope_blocks_commands_until_the_settings_write_lands() {
+        let (mut n, rx) = dispatching();
+        n.time = false;
+        n.saves = true;
+        let live = folder_of("scope-save-rows", &[("live.bin", 10)]);
+        let folder = temp("scope-save-settings");
+        let file = folder.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"units=uMB\r\n", false).unwrap();
+        let (release, gate) = std::sync::mpsc::channel();
+        let (post, messages) = std::sync::mpsc::channel();
+        n.writer = Some(writer_over(&file, Some(gate)));
+        n.post = Some(Poster::Test(post));
+        let root = r"Q:\".to_string();
+        n.page.header.set_drives(vec![Drive { root: root.clone(), label: "Fixture".into(), kind: 3 }], None);
+        n.page.places.push(Arc::new(scan_place_of(live.path())));
+        n.set_box("ext:bin", 7);
+        assert!(answer(&mut n, &rx));
+        n.toggle_search_drive(root.clone());
+        assert!(!n.page.live() && n.open_targets().is_none());
+        n.search();
+        assert!(rx.try_recv().is_err(), "scope is still being saved");
+        release.send(()).unwrap();
+        let Msg::SearchScopeLanded(landed) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected the settings result")
+        };
+        assert!(landed.is_ok(), "{landed:?}");
+        assert_eq!(Settings::load_from(&file).get("searchDrivesOn"), Some(root.as_str()));
+        assert_eq!(Settings::load_from(&file).get("searchDrivesOff"), Some(""));
+        // Apply the acknowledged setting without probing the fictitious volume.
+        n.saves = false;
+        n.search_scope_landed(landed);
+        assert!(n.page.more.drives_on().contains(&root));
+        assert!(answer(&mut n, &rx));
+        assert!(n.page.live());
     }
 
     #[test]
