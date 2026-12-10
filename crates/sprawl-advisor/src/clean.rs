@@ -1827,6 +1827,14 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                     o.problem(k, format!("left as it is: {} in it couldn't be read to tell its age ({why})", p.display()));
                     false
                 }
+                Age::Cloud(p) if p == *k => {
+                    o.problem(k, "left alone: a cloud or offline folder");
+                    false
+                }
+                Age::Cloud(p) => {
+                    o.problem(k, format!("left as it is: it holds a cloud or offline folder ({}), so its age can't be told", p.display()));
+                    false
+                }
             })
             .collect(),
         None => kids,
@@ -2305,8 +2313,12 @@ thread_local! {
 thread_local! {
     /// Run by [`list`] on this thread with each folder it lists: how many of its entries to
     /// add as unread, for a listing that fails part-way (Windows gives no way to make one).
-    static UNREAD_IN: std::cell::RefCell<Option<Box<dyn FnMut(&Path) -> usize>>> = const { std::cell::RefCell::new(None) };
+    static UNREAD_IN: std::cell::RefCell<Option<UnreadHook>> = const { std::cell::RefCell::new(None) };
 }
+
+/// A test's hook, given a folder's path: how many unread entries to add to its listing.
+#[cfg(test)]
+type UnreadHook = Box<dyn FnMut(&Path) -> usize>;
 
 #[cfg(test)]
 thread_local! {
@@ -2504,14 +2516,16 @@ enum Age {
     /// It stays, as it can't be told old: this item (itself or below it) has a name Windows
     /// would mistake...
     Odd(PathBuf),
-    /// ...or couldn't be read, and why.
+    /// ...or couldn't be read, and why...
     Unread(PathBuf, String),
+    /// ...or is a cloud or offline folder, which isn't listed (listing it can download it).
+    Cloud(PathBuf),
 }
 
 /// Created or changed after `cut`: itself, or anything below it (links not followed). A folder
-/// that can't be read, or only in part, or a name Windows would mistake, can't be told old (so
-/// it stays). The first of these met decides. A cloud or offline folder is told by its own
-/// times and not listed (listing it can download it): the walker leaves it, with its reason.
+/// that can't be read, or only in part, a cloud or offline folder (not listed: listing it can
+/// download it), or a name Windows would mistake, can't be told old (so it stays, and so does
+/// all of the item it is in). The first of these met decides.
 fn age(p: &Path, cut: SystemTime) -> Age {
     let mut stack = vec![p.to_path_buf()];
     while let Some(p) = stack.pop() {
@@ -2525,7 +2539,10 @@ fn age(p: &Path, cut: SystemTime) -> Age {
         if m.modified().is_ok_and(|t| t > cut) || m.created().is_ok_and(|t| t > cut) {
             return Age::Recent;
         }
-        if m.is_dir() && attrs(&m) & (REPARSE | crate::dupes::NOT_LOCAL) == 0 {
+        if m.is_dir() && attrs(&m) & crate::dupes::NOT_LOCAL != 0 {
+            return Age::Cloud(p);
+        }
+        if m.is_dir() && attrs(&m) & REPARSE == 0 {
             match list(&p) {
                 Ok((kids, 0)) => stack.extend(kids),
                 Ok((_, n)) => return Age::Unread(p, format!("{n} of its entries couldn't be read")),
@@ -4824,34 +4841,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// PR 23 round 4: Clear's first pick doesn't list a cloud or offline folder (listing it can
-    /// download it) to tell the age of the folder it is in: the walker leaves it, with its
-    /// reason, and what is old beside it goes. Preview agrees.
+    /// PR 23 round 4: Clear's first pick never lists a cloud or offline folder (listing it can
+    /// download it), so it can't tell the age of the item it is in: that root child stays whole,
+    /// old neighbours included, said as a problem and not as kept by age; one that is itself a
+    /// root child stays with its reason. Preview agrees. All of it is old by every time.
     #[test]
-    fn clear_doesnt_list_a_cloud_folder_to_tell_an_age() {
+    fn clear_keeps_whole_what_holds_a_cloud_folder_it_doesnt_list() {
         use std::os::windows::fs::OpenOptionsExt;
         let base = race_fixture("sprawl-clear-age-cloud");
         let cache = base.join("cache");
         let old = cache.join("old");
-        let cloud = old.join("cloud");
-        std::fs::create_dir(&cloud).unwrap();
-        std::fs::write(cloud.join("fresh.bin"), b"new").unwrap();
-        // FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS; a folder, offline
-        let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(&cloud).unwrap();
-        win::set_attributes(&f, DIRECTORY | 0x1000).unwrap();
-        drop(f);
-        assert_ne!(win::open_attrs(&cloud).unwrap().1.attrs & crate::dupes::NOT_LOCAL, 0, "the folder is marked offline");
-        aged(&cloud, 40);
+        let (inner, top) = (old.join("cloud"), cache.join("cloud2"));
+        for c in [&inner, &top] {
+            std::fs::create_dir(c).unwrap();
+            std::fs::write(c.join("in.bin"), b"old").unwrap();
+            aged(&c.join("in.bin"), 40);
+            // FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS; a folder, offline
+            let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(c).unwrap();
+            win::set_attributes(&f, DIRECTORY | 0x1000).unwrap();
+            drop(f);
+            assert_ne!(win::open_attrs(c).unwrap().1.attrs & crate::dupes::NOT_LOCAL, 0, "the folder is marked offline");
+            aged(c, 40);
+        }
         aged(&old, 40);
+        // every folder listed, by Preview and the run
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<PathBuf>::new()));
+        let log = seen.clone();
+        UNREAD_IN.with(|h| *h.borrow_mut() = Some(Box::new(move |p: &Path| { log.borrow_mut().push(p.to_path_buf()); 0 })));
         let action = Action::Clear { days: 7 };
         let p = preview(&cache, &action, &Spare::default(), 0).unwrap();
         let o = run_with(&cache, &action, &Spare::default(), None, &AtomicBool::new(false), &mut |_| {});
-        assert!(cloud.join("fresh.bin").exists(), "{:?}", o.problems);
-        assert!(!old.join("a.bin").exists() && !old.join("b.bin").exists() && !old.join("deep").exists(), "what is old beside it goes: {:?}", o.problems);
-        assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (128, 4, 0, 0), "{:?}", o.problems);
+        UNREAD_IN.with(|h| *h.borrow_mut() = None);
+        assert!(!seen.borrow().iter().any(|p| p.ends_with("cloud") || p.ends_with("cloud2")), "a cloud folder is never listed: {:?}", seen.borrow());
+        assert!(seen.borrow().iter().any(|p| p.ends_with("old")), "the folder holding it is: {:?}", seen.borrow());
+        assert!(inner.join("in.bin").exists() && top.join("in.bin").exists(), "{:?}", o.problems);
+        assert!(old.join("a.bin").exists() && old.join("b.bin").exists() && old.join("deep").join("c.bin").exists(), "what is old beside it stays: {:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (5, 1, 0, 0), "only top.bin goes: {:?}", o.problems);
         assert_eq!((p.bytes, p.files), (o.freed, o.files), "Preview agrees");
-        assert_eq!(o.problems.len(), 1, "{:?}", o.problems);
-        assert!(o.problems[0].contains("cloud") && o.problems[0].contains("a cloud or offline folder"), "{:?}", o.problems);
+        assert_eq!(o.problems.len(), 2, "{:?}", o.problems);
+        assert!(o.problems.iter().any(|p| p.contains(r"cache\old:") && p.contains("it holds a cloud or offline folder") && p.contains("so its age can't be told")), "{:?}", o.problems);
+        assert!(o.problems.iter().any(|p| p.contains("cloud2:") && p.contains("left alone: a cloud or offline folder")), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 
