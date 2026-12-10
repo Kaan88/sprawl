@@ -414,6 +414,8 @@ pub enum Refusal {
     Keeps(String),
     /// Every item was held back by the checks run again: the reasons.
     NothingPassed(Vec<String>),
+    /// A privacy part would have run bound to nothing its review showed: its path.
+    Unbound(String),
 }
 
 impl Refusal {
@@ -430,6 +432,7 @@ impl Refusal {
             Refusal::Keeps(e) => format!("Nothing was cleaned: {e}. Try again."),
             Refusal::NothingPassed(held) if held.is_empty() => "Nothing was cleaned: the items no longer pass the safety checks. Scan again.".into(),
             Refusal::NothingPassed(held) => format!("Nothing was cleaned. {}", held.join(". ")),
+            Refusal::Unbound(at) => format!("Nothing was cleaned: {at} would have run without what its review showed. Review it again."),
         })
     }
 }
@@ -464,7 +467,9 @@ pub struct Hold<'a> {
 /// ([`Cleanup::running`]); on `Err` nothing ran.
 pub fn start(c: &mut Cleanup, a: Option<&Active>, h: Hold, shown: &PrivacyShown, world: &dyn World) -> Result<Started, Refusal> {
     let p = prepare(c, a, h, shown, world)?;
-    c.started(Running::start(p.plan, p.held, p.spare));
+    // only a run whose every privacy part is bound to what its review showed starts
+    let running = Running::start_bound(p.plan, p.held, p.spare).map_err(|at| Refusal::Unbound(at.display().to_string()))?;
+    c.started(running);
     Ok(p.started)
 }
 

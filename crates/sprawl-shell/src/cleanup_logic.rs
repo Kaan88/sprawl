@@ -954,6 +954,12 @@ pub type ReviewSplit = (Vec<(usize, Finding)>, Vec<(Finding, String)>);
 /// as in 1.0.16).
 type Work = (PathBuf, Action, Option<(String, Vec<String>)>, bool, bool, Option<clean::ReviewedExternal>, Option<sprawl_advisor::remedies::ReviewedCompression>, Option<clean::Shown>);
 
+/// A privacy part's work: flagged so, or one that edits, deletes a browser's set or removes
+/// registry values, whatever its flag says.
+fn privacy_work(w: &Work) -> bool {
+    w.4 || matches!(w.1, Action::Set { .. } | Action::Edit { .. } | Action::Reg { .. })
+}
+
 /// A run as [`Cleanup::plan_run`] made it: each piece of work with its row, in the order they
 /// run. Only `plan_run` makes one and only [`Running::start`] takes it, so no work or row is
 /// built or paired by hand.
@@ -975,10 +981,16 @@ impl PlannedRun {
     /// clean-up calls it; 1.0.16's front end never does, and runs as it always has.
     pub fn bind_privacy(&mut self, shown: &std::collections::HashMap<String, clean::Shown>) {
         for w in &mut self.work {
-            if w.4 {
+            if privacy_work(w) {
                 w.7 = Some(shown.get(&key(&w.0)).cloned().unwrap_or(clean::Shown::Missing));
             }
         }
+    }
+
+    /// The first privacy part of the run bound to nothing its review showed (by its flag or by
+    /// what it does: a browser set, a database edit, a registry part), if any.
+    pub fn unbound(&self) -> Option<&Path> {
+        self.work.iter().find(|w| privacy_work(w) && w.7.is_none()).map(|w| w.0.as_path())
     }
 
     /// What each piece of work is bound to, in the order they run ([`bind_privacy`](Self::bind_privacy)).
@@ -1469,6 +1481,20 @@ impl Running {
     /// that didn't pass the checks again.
     pub fn start(plan: PlannedRun, held: Vec<String>, spare: clean::Spare) -> Running {
         Running::start_with(plan, held, spare, Live)
+    }
+
+    /// The port's start: only a run whose every privacy part is bound to what its review showed
+    /// ([`PlannedRun::bind_privacy`]). One that isn't: nothing starts, and its path comes back.
+    /// (1.0.16's front end runs unbound, through [`start`](Self::start).)
+    pub fn start_bound(plan: PlannedRun, held: Vec<String>, spare: clean::Spare) -> Result<Running, PathBuf> {
+        Running::start_bound_with(plan, held, spare, Live)
+    }
+
+    fn start_bound_with(plan: PlannedRun, held: Vec<String>, spare: clean::Spare, fx: impl Effects) -> Result<Running, PathBuf> {
+        if let Some(p) = plan.unbound() {
+            return Err(p.to_path_buf());
+        }
+        Ok(Running::start_with(plan, held, spare, fx))
     }
 
     /// [`Running::start`] with the worker's effects given.
@@ -3365,6 +3391,30 @@ mod run_tests {
         let mut run = Running::start_with(plan, vec![], clean::Spare::default(), fake.clone());
         finish(&mut run);
         assert_eq!(*fake.shown.lock().unwrap(), [("first".to_string(), None), ("privacy".to_string(), Some(files))], "both: its application open, never run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A work item that edits, deletes a set or removes registry values is bound by what it does,
+    /// whatever its privacy flag says; the port's start refuses a run with a privacy part bound
+    /// to nothing, and nothing runs.
+    #[test]
+    fn a_privacy_action_is_bound_by_what_it_does_and_never_starts_unbound() {
+        let dir = fixture("unbound");
+        let p = folder(&dir, "reg");
+        let mk = || PlannedRun { work: vec![(p.clone(), Action::Reg { part: "registry.explorer/runmru".into() }, None, false, false, None, None, None)], items: vec![row(&p, Fate::Gone)] };
+        // bound by its action, flag or not
+        let mut plan = mk();
+        plan.bind_privacy(&Default::default());
+        assert_eq!(plan.shown(), [Some(&clean::Shown::Missing)]);
+        assert!(plan.unbound().is_none());
+        // never bound: the port's start refuses it, nothing runs
+        let fake = Fake::default();
+        match Running::start_bound_with(mk(), vec![], clean::Spare::default(), fake.clone()) {
+            Err(at) => assert_eq!(at, p),
+            Ok(_) => panic!("an unbound registry part started"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(fake.ran().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
