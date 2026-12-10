@@ -241,6 +241,15 @@ fn scan_target(command: &str, current: Option<PathBuf>, picked: Option<&String>)
     requested_scan(command, current, picked)
 }
 
+/// The menu bar's command for a key that is one of its shortcuts, and whether the key is the
+/// system repeating it. Each is the window's before a box's: the boxes' own editing keys are
+/// Ctrl+A, C, X, V, Z and Y, and the only shortcut among those as a box reads them (it does
+/// not look at Shift for Copy) is Ctrl+Shift+C, Copy file and size info.
+fn window_shortcut(event: &Event) -> Option<(Cmd, bool)> {
+    let Event::Key(k) = event else { return None };
+    menus::shortcut(k.name.as_ref()?, k.mods).map(|cmd| (cmd, k.repeat))
+}
+
 /// What reading `source` takes: the progress it reports on, made with `skips` (the folders not
 /// read) as the WinUI front end makes it (`Progress::with_exclusions`), and the read itself, for
 /// a worker to run.
@@ -1324,6 +1333,14 @@ impl App for Next {
         if self.columns_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
             return;
         }
+        // the menu bar's shortcuts, which work with its menus closed, before the boxes and the
+        // tab's page: a box would take Ctrl+Shift+C as its own Copy
+        if let Some((cmd, repeat)) = window_shortcut(&event) {
+            if !repeat {
+                self.run(cx, cmd);
+            }
+            return;
+        }
         // the filter box, on every tab: it answers its own presses, keys, menu and input method
         let filter_focused = self.page.focus == Focus::Filter;
         match self.page.filter.on_event(cx, &mut self.page.filter_input, l.filter, filter_focused, &event) {
@@ -1532,13 +1549,6 @@ impl App for Next {
                 if name == KeyName::Escape && self.page.header.job.is_some() && !k.repeat {
                     self.stop_scan();
                     cx.request_redraw_all();
-                    return;
-                }
-                // the menu bar's shortcuts, which work with its menus closed
-                if let Some(cmd) = menus::shortcut(&name, k.mods) {
-                    if !k.repeat {
-                        self.run(cx, cmd);
-                    }
                     return;
                 }
                 if self.page.focus == Focus::Filter {
@@ -2167,6 +2177,26 @@ mod tests {
         assert!(n.command_paths(MAX_OPEN).is_empty(), "a tab with no page");
         n.page.tab = page::SEARCH_TAB;
         assert!(n.command_paths(MAX_OPEN).is_empty(), "Search's own: no result picked");
+    }
+
+    fn key(name: KeyName, ctrl: bool, shift: bool) -> Event {
+        Event::Key(mdshared_ui::host::KeyPress { name: Some(name), mods: Mods { ctrl, shift, ..Mods::default() }, text: None, repeat: false })
+    }
+
+    #[test]
+    fn ctrl_shift_c_is_the_windows_even_with_a_box_focused_and_a_boxs_own_keys_stay_its_own() {
+        // a box would take it: the toolkit's field reads Ctrl+Shift+C as its own Copy
+        let mut field = mdshared_ui::textfield::TextField::new();
+        assert_eq!(field.handle_key(&KeyName::Char('c'), Mods { ctrl: true, shift: true, ..Mods::default() }, None, false), Some(false));
+        // so the window looks first
+        assert_eq!(window_shortcut(&key(KeyName::Char('c'), true, true)), Some((Cmd::View(ViewCmd::CopyInfo), false)));
+        for (c, shift) in [('a', false), ('c', false), ('x', false), ('v', false), ('z', false), ('z', true), ('y', false)] {
+            assert_eq!(window_shortcut(&key(KeyName::Char(c), true, shift)), None, "Ctrl+{}{c} is the box's", if shift { "Shift+" } else { "" });
+        }
+        assert_eq!(window_shortcut(&key(KeyName::F(5), false, false)), Some((Cmd::ScanAgain, false)));
+        assert_eq!(window_shortcut(&key(KeyName::Char('f'), true, true)), Some((Cmd::Filter, false)));
+        assert_eq!(window_shortcut(&key(KeyName::Escape, false, false)), None, "Esc is the page's");
+        assert_eq!(window_shortcut(&Event::Text("c".into())), None);
     }
 
     /// A folder with `keep\a.bin` (100 bytes) and `skip\b.bin` (5000 bytes).
