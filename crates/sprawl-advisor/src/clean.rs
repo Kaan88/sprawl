@@ -2151,8 +2151,10 @@ fn recycling_refused(info: &win::Info) -> bool {
 /// to go, shared with [`preview_to`]: why it stays where it would go (`to_bin`), or the bytes
 /// its going is credited with. To the Recycle Bin, a link stays (the bin can't take one), and
 /// so do a cloud file and a non-link reparse file; anything else goes with its length
-/// ([`Outcome::recycled`]). For good, everything goes: a link frees nothing, nor does a file
-/// with another name left (`links`, as read when it was opened), which keeps its data.
+/// ([`Outcome::recycled`]). For good, a cloud or offline file stays (deleting it deletes it in
+/// the cloud and on every device it syncs to, for next to no space here); anything else goes:
+/// a link frees nothing, nor does a file with another name left (`links`, as read when it was
+/// opened), which keeps its data.
 fn file_goes(info: &win::Info, to_bin: bool) -> Result<u64, &'static str> {
     if to_bin {
         if recycling_refused(info) {
@@ -2162,6 +2164,9 @@ fn file_goes(info: &win::Info, to_bin: bool) -> Result<u64, &'static str> {
             return Err(LINK_LEFT);
         }
         return Ok(info.size);
+    }
+    if info.attrs & DIRECTORY == 0 && info.attrs & crate::dupes::NOT_LOCAL != 0 {
+        return Err("left alone: a cloud or offline file");
     }
     let link = info.attrs & REPARSE != 0 && info.tag & NAME_SURROGATE != 0;
     Ok(if link || info.links > 1 { 0 } else { info.size })
@@ -5132,6 +5137,53 @@ mod tests {
         assert_eq!((o.freed, o.files, p.bytes, p.files), (0, 0, 0, 0), "{:?}", o.problems);
         assert_eq!(o.problems, vec![format!("{}: left alone: a cloud or offline folder", top.display())]);
         drop(tags);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Fable and Astra on PR 27: a cloud or offline file (here marked offline, as a placeholder
+    /// is) stays when deleting for good, as it does with the Recycle Bin: deleting an online-only
+    /// file deletes it in the cloud and on every device it syncs to, for next to no space here.
+    /// Met in the folder cleaned (Remove, Clear of everything, Match), or as the item itself.
+    /// Preview agrees: it counts nothing for one, and the run frees nothing by it.
+    #[test]
+    fn deleting_for_good_leaves_a_cloud_or_offline_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = crate::fixtures::dir("sprawl-remove-cloud-file");
+        let placeholder = |p: &Path| {
+            std::fs::write(p, vec![0u8; 13]).unwrap();
+            // FILE_WRITE_ATTRIBUTES; FILE_FLAG_OPEN_REPARSE_POINT; FILE_ATTRIBUTE_OFFLINE
+            let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0020_0000).open(p).unwrap();
+            win::set_attributes(&f, 0x1000).unwrap();
+            drop(f);
+            let info = win::open_attrs(p).unwrap().1;
+            assert!(info.attrs & DIRECTORY == 0 && info.attrs & crate::dupes::NOT_LOCAL != 0, "a file marked offline: {:#x}", info.attrs);
+        };
+        let actions = [("remove", Action::Remove), ("clear", Action::Clear { days: 0 }), ("match", Action::Match { pattern: "*.bin".into() })];
+        for (name, action) in actions {
+            let cache = base.join(name);
+            std::fs::create_dir_all(cache.join("sub")).unwrap();
+            let (top, deep) = (cache.join("ph.bin"), cache.join("sub").join("ph.bin"));
+            placeholder(&top);
+            placeholder(&deep);
+            std::fs::write(cache.join("x.bin"), vec![0u8; 11]).unwrap();
+            let p = preview(&cache, &action, &Spare::default(), 0).unwrap();
+            let o = run(&cache, &action, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+            assert!(top.exists() && deep.exists(), "{name}: the offline files stay: {:?}", o.problems);
+            assert!(!cache.join("x.bin").exists(), "{name}: {:?}", o.problems);
+            assert_eq!((o.freed, o.files, o.kept_new, o.recycled), (11, 1, 0, 0), "{name}: {:?}", o.problems);
+            assert_eq!((p.bytes, p.logical, p.files), (o.freed, 11, o.files), "{name}: Preview agrees");
+            assert_eq!(o.problems.len(), 2, "{name}: {:?}", o.problems);
+            for c in [&top, &deep] {
+                assert!(o.problems.contains(&format!("{}: left alone: a cloud or offline file", c.display())), "{name}: {:?}", o.problems);
+            }
+        }
+        // the offline file itself, deleted for good
+        let top = base.join("remove").join("ph.bin");
+        let p = preview(&top, &Action::Remove, &Spare::default(), 0).unwrap();
+        let o = run(&top, &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        assert!(top.exists(), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, p.bytes, p.logical, p.files), (0, 0, 0, 0, 0), "{:?}", o.problems);
+        assert_eq!(o.problems, vec![format!("{}: left alone: a cloud or offline file", top.display())]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
