@@ -283,7 +283,7 @@ pub fn unclaimed(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], min: u64) -
     unclaimed_in(tree, catalogue, min, &roots)
 }
 
-fn unclaimed_in(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], min: u64, roots: &[String]) -> Vec<(std::path::PathBuf, u64)> {
+pub fn unclaimed_in(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], min: u64, roots: &[String]) -> Vec<(std::path::PathBuf, u64)> {
     // Windows' own and Sprawl's, and folders of installed programs rather than their data
     const SKIP: &[&str] = &["microsoft", "packages", "programs", "temp", "sprawl", "comms", "connecteddevicesplatform", "d3dscache", "crashdumps", "publishers", "virtualstore"];
     let claims: Vec<String> = catalogue
@@ -531,12 +531,14 @@ fn is_profile(p: &std::path::Path) -> bool {
 
 /// Whether `def`'s application is in the scan, elsewhere on this PC, or not here. `found`: the
 /// cleaner has findings in this scan.
+pub fn presence_in_scan(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool) -> bool {
+    found || (!def.present.is_empty() && !crate::rules::matching_nodes(tree,
+        &def.present.iter().map(|p| crate::rules::Pattern::new(p)).collect::<Vec<_>>()).is_empty())
+}
+
+/// Check scan evidence, then look for built-in applications elsewhere on this PC.
 pub fn presence(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool) -> Presence {
-    if found {
-        return Presence::InScan;
-    }
-    let pats: Vec<crate::rules::Pattern> = def.present.iter().map(|p| crate::rules::Pattern::new(p)).collect();
-    if !pats.is_empty() && !crate::rules::matching_nodes(tree, &pats).is_empty() {
+    if presence_in_scan(tree, def, found) {
         return Presence::InScan;
     }
     // Imported and proposed text can describe scan evidence, never initiate filesystem
@@ -587,12 +589,16 @@ pub(crate) fn grouped(pack: &RulePack, rule: &str) -> bool {
 /// AppData that no rule or cleaner knows: "Other apps (found by shape)". Amber, never ticked by
 /// Sprawl, named after the application's folder. `seen`: lower-case paths already found.
 pub fn by_shape(tree: &sprawl_core::Tree, seen: &std::collections::HashSet<String>) -> Vec<crate::Finding> {
+    by_shape_in(tree, seen, &["%LOCALAPPDATA%".to_string(), "%APPDATA%".to_string()])
+}
+
+pub(crate) fn by_shape_in(tree: &sprawl_core::Tree, seen: &std::collections::HashSet<String>, roots: &[String]) -> Vec<crate::Finding> {
     use crate::finding::{Action, Finding, Source};
     let names = ["Cache", "Code Cache", "GPUCache"];
     // a folder here that isn't an application's
     let skip = ["temp", "microsoft", "packages", "crashdumps", "programs", "google", "mozilla", "bravesoftware", "nvidia", "amd", "d3dscache", "npm-cache", "pip", "yarn", "pnpm"];
     let mut pats = Vec::new();
-    for base in ["%LOCALAPPDATA%", "%APPDATA%"] {
+    for base in roots {
         if crate::rules::expand(base).contains('%') {
             continue;
         }

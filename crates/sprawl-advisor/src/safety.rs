@@ -64,6 +64,7 @@ impl fmt::Display for Rejection {
 
 /// Paths that must never be deleted or moved.
 pub struct Never {
+    inventory_only: bool,
     excluded: Vec<std::path::PathBuf>,
     patterns: Vec<(String, Pattern)>,
     user_data: Vec<Pattern>,
@@ -444,12 +445,24 @@ impl Never {
         Self::from_locations(std::env::var("USERPROFILE").ok().as_deref(), personal_places())
     }
 
+    pub(crate) fn fixture(home: &std::path::Path) -> Never {
+        let mut never = Self::with_locations(home.to_str(), Ok(Vec::new()), Vec::new());
+        // The fixture itself can live under Documents. Only the fixture profile's own
+        // personal folders affect the reported risk.
+        never.user_data = USER_DATA.iter().filter_map(|p| p.strip_prefix(r"?:\Users\*\"))
+            .map(|tail| Pattern::new(&format!(r"{}\{tail}", home.display())))
+            .collect();
+        never.inventory_only = true;
+        never.incomplete = false;
+        never
+    }
+
     /// A never-list made without reading anything (no known folders, no settings): the fixed
     /// patterns only, and incomplete, so nothing destructive may rely on it. For answering a
     /// restricted MCP client from the scan on screen.
     pub fn inert() -> Never {
         let patterns = NEVER.iter().map(|p| (p.to_string(), Pattern::new(p))).collect();
-        Never { excluded: Vec::new(), patterns, user_data: Vec::new(), user_roots: Vec::new(), incomplete: true }
+        Never { excluded: Vec::new(), patterns, user_data: Vec::new(), user_roots: Vec::new(), incomplete: true, inventory_only: false }
     }
 
     fn from_locations(home: Option<&str>, places: Result<Vec<String>, ()>) -> Never {
@@ -463,7 +476,7 @@ impl Never {
         user_paths.extend(places.unwrap_or_default().into_iter().map(|p| format!(r"{}\**", p.trim_end_matches('\\'))));
         let user_roots = user_paths.iter().map(|p| crate::rules::expand(p).trim_end_matches(r"\**").to_string())
             .filter(|p| !p.contains(['*', '?', '%']) && drive_forms(p).is_some()).collect();
-        Never { excluded, patterns, user_data: user_paths.iter().map(|p| Pattern::new(p)).collect(), user_roots, incomplete }
+        Never { excluded, patterns, user_data: user_paths.iter().map(|p| Pattern::new(p)).collect(), user_roots, incomplete, inventory_only: false }
     }
 
     fn projected(list: &[&str], home: Option<&str>) -> Vec<String> {
@@ -975,7 +988,7 @@ pub(crate) fn check_in(f: &Finding, tree: &Tree, never: &Never, carve_outs: &[Ca
         return Err(Rejection::Privacy("a privacy part is only ever a set of its own files, or one of its databases edited in place".into()));
     }
     let n = find_path(tree, &f.path).ok_or(Rejection::NotInTree)?;
-    if std::fs::symlink_metadata(&f.path).is_err() {
+    if !never.inventory_only && std::fs::symlink_metadata(&f.path).is_err() {
         return Err(Rejection::Missing);
     }
     let actual = tree.nodes[n].size;
@@ -1117,7 +1130,7 @@ pub(crate) fn check_in(f: &Finding, tree: &Tree, never: &Never, carve_outs: &[Ca
     }
     // Inside another account's profile: never green, and never ticked or planned for the user
     // (see `Finding::other_account`)
-    other_account_floor(&mut out, f.other_account());
+    other_account_floor(&mut out, crate::finding::other_account(&f.path, home));
     // A build output found by its project's marker file is regenerable wherever it lives
     // (projects usually sit in Documents or source); anything else in the user's folders is theirs.
     let build_output = f.builtin && matches!(&f.source, crate::finding::Source::Rule(id) if crate::projects::is_build_output(id));
@@ -1156,7 +1169,7 @@ fn check_link(f: &Finding, tree: &Tree, never: &Never, keep: &std::path::Path, c
         if nodes.contains(&n) {
             return refuse(format!("{} is named twice", file.display()));
         }
-        if std::fs::symlink_metadata(file).is_err() {
+        if !never.inventory_only && std::fs::symlink_metadata(file).is_err() {
             return Err(Rejection::Missing);
         }
         if n == sprawl_core::ROOT {
@@ -1227,7 +1240,7 @@ fn check_set(f: &Finding, tree: &Tree, never: &Never, part_id: &str, files: &[st
         if nodes.contains(&n) {
             return refuse(format!("{} is named twice", file.display()));
         }
-        if std::fs::symlink_metadata(file).is_err() {
+        if !never.inventory_only && std::fs::symlink_metadata(file).is_err() {
             return Err(Rejection::Missing);
         }
         nodes.push(n);
@@ -1308,7 +1321,7 @@ fn check_edit(f: &Finding, tree: &Tree, never: &Never, part_id: &str, file: &std
         return refuse(format!("{} is not the database this part edits", file.display()));
     }
     let n = find_path(tree, file).ok_or(Rejection::NotInTree)?;
-    if std::fs::symlink_metadata(file).is_err() {
+    if !never.inventory_only && std::fs::symlink_metadata(file).is_err() {
         return Err(Rejection::Missing);
     }
     if n == sprawl_core::ROOT {

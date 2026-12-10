@@ -273,6 +273,10 @@ impl RulePack {
 
 /// `%NAME%` replaced by the environment variable (left as it is when unset).
 pub fn expand(s: &str) -> String {
+    expand_with(s, |name| std::env::var(name).ok())
+}
+
+pub fn expand_with(s: &str, mut value: impl FnMut(&str) -> Option<String>) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(a) = rest.find('%') {
@@ -281,8 +285,8 @@ pub fn expand(s: &str) -> String {
         match after.find('%') {
             Some(b) => {
                 let name = &after[..b];
-                match std::env::var(name) {
-                    Ok(v) if !name.is_empty() => out.push_str(&v),
+                match value(name) {
+                    Some(v) if !name.is_empty() => out.push_str(&v),
                     _ => {
                         out.push('%');
                         out.push_str(name);

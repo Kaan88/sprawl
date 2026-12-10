@@ -875,7 +875,8 @@ impl Page {
             self.paint_search(p, v, &l);
         } else {
             let shown = self.shown_tree().cloned();
-            let focused = v.active && !self.strip.is_active() && self.focus == Focus::Rows;
+            let focused = v.active && self.focus == Focus::Rows && !self.strip.is_active()
+                && self.col_menu.is_none() && self.row_menu.is_none() && !self.header.drive.is_open();
             let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused };
             if let Some(slot) = self.slots.get_mut(self.tab) {
                 // with no footer, what the window said shows in the page's own bar

@@ -140,7 +140,7 @@ pub fn cleaner_layout(r: &Report) -> Vec<ClRow> {
         .map(|&i| {
             let f = &r.findings[i];
             PartRow {
-                key: key(&f.path),
+                key: part_key(SHAPE, &f.path).into_owned(),
                 title: f.title.clone(),
                 risk: f.risk,
                 class: Class::Space,
@@ -165,7 +165,7 @@ pub fn cleaner_layout(r: &Report) -> Vec<ClRow> {
         .map(|&i| {
             let f = &r.findings[i];
             PartRow {
-                key: key(&f.path),
+                key: part_key(sprawl_advisor::chromium::ID, &f.path).into_owned(),
                 title: f.title.clone(),
                 risk: f.risk,
                 class: Class::Space,
@@ -207,8 +207,16 @@ pub fn part_true(r: &Report, p: &PartRow, measured: &HashMap<String, u64>) -> (u
     (bytes, all)
 }
 
-/// The part's "keep the last N days": the user's choice (`chosen`, the memory's `part_days`),
-/// never below the definition's.
+/// Catalogue parts share a rule id. A discovered cache has a part of its own per path.
+pub(crate) fn part_key<'a>(rule: &'a str, path: &std::path::Path) -> std::borrow::Cow<'a, str> {
+    if rule == SHAPE || rule == sprawl_advisor::chromium::ID {
+        key(path).into()
+    } else {
+        rule.into()
+    }
+}
+
+/// The user's retention choice for this part, bounded below by the definition's own value.
 pub fn part_days(p: &PartRow, chosen: &BTreeMap<String, u32>) -> u32 {
     let def = p.keep_days.unwrap_or(0);
     chosen.get(&p.key).copied().unwrap_or(def).max(def)
