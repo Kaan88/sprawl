@@ -664,6 +664,10 @@ pub fn forced_delete(f: &Finding) -> Finding {
     g
 }
 
+/// What a review shows: the findings that would run (with their place in the list), and those
+/// held back, each with its reason.
+pub type ReviewSplit = (Vec<(usize, Finding)>, Vec<(Finding, String)>);
+
 /// One item of a run as its worker takes it: the path, what is done to it, the application
 /// that must be closed (with its programs), whether it goes to the Recycle Bin, whether it is
 /// a privacy set, and the external command or the compression exactly as the review showed it.
@@ -884,7 +888,7 @@ impl Cleanup {
     /// with its reason (shown, and not counted). An external command or a compression is
     /// reviewed here once, and that review is what [`Cleanup::plan_run`] later asks for.
     /// `kept_paths`: what the user keeps, read only when a command needs it.
-    pub fn review_split(&self, all: Vec<(usize, Finding)>, kept_paths: impl FnOnce() -> Vec<PathBuf>, bin_on: bool) -> (Vec<(usize, Finding)>, Vec<(Finding, String)>) {
+    pub fn review_split(&self, all: Vec<(usize, Finding)>, kept_paths: impl FnOnce() -> Vec<PathBuf>, bin_on: bool) -> ReviewSplit {
         // what the run will hold back is shown with its reason, and not counted
         let policy = all.iter().any(|(_, f)| external_command(f).is_some())
             .then(|| clean::ToolProtection::load(&kept_paths()));
