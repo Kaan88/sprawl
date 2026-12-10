@@ -31,6 +31,47 @@ pub struct Settings {
     unstamped: bool,
     /// A save of this copy checks the file it would write ([`check_writes`](Self::check_writes)).
     checked: bool,
+    history_choice: Option<HistoryChoice>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Revision {
+    Unknown,
+    Missing,
+    File { id: Option<(u64, u128)>, len: u64, written_at: u64 },
+}
+
+impl Revision {
+    fn of(file: &std::fs::File) -> Self {
+        use std::os::windows::fs::MetadataExt;
+        let Ok(md) = file.metadata() else { return Self::Unknown };
+        // Where available, the file ID also distinguishes atomic replacements with
+        // identical lengths and write times.
+        Self::File { id: sprawl_core::local::full_identity(file).ok(), len: md.len(), written_at: md.last_write_time() }
+    }
+}
+
+/// A port window's history choice, captured before it enters the writer queue.
+#[derive(Clone, Copy)]
+pub struct HistoryChoice {
+    pub keep: bool,
+    at: u128,
+    revision: Revision,
+}
+
+impl HistoryChoice {
+    pub fn for_profile(keep: bool, at: u128) -> Self {
+        Self::capture(keep, at, path().as_deref())
+    }
+
+    pub fn capture(keep: bool, at: u128, file: Option<&Path>) -> Self {
+        let revision = if keep {
+            file.and_then(|file| read_settings(file, true).ok()).map_or(Revision::Unknown, |(_, revision)| revision)
+        } else {
+            Revision::Unknown
+        };
+        Self { keep, at, revision }
+    }
 }
 
 /// The most the settings file may hold: what [`read`] (and the scan exclusions' reader) accepts.
@@ -60,9 +101,15 @@ fn path() -> Option<PathBuf> {
 }
 
 fn read(path: &Path) -> io::Result<Values> {
+    read_settings(path, false).map(|(values, _)| values)
+}
+
+fn read_settings(path: &Path, track_revision: bool) -> io::Result<(Values, Revision)> {
     let root = path.parent().and_then(Path::parent).ok_or_else(|| io::Error::other("No settings folder"))?;
-    let bytes = sprawl_core::local::read_checked(root, &["Sprawl"], "settings.ini", MAX_FILE as u64)?;
-    let Some(bytes) = bytes else { return Ok(Values::new()) };
+    let read = sprawl_core::local::read_checked_with(root, &["Sprawl"], "settings.ini", MAX_FILE as u64, |file| {
+        if track_revision { Revision::of(file) } else { Revision::Unknown }
+    })?;
+    let Some((bytes, revision)) = read else { return Ok((Values::new(), Revision::Missing)) };
     let text = String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut values = Values::new();
     for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
@@ -73,7 +120,7 @@ fn read(path: &Path) -> io::Result<Values> {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "The settings file has a malformed line"));
         }
     }
-    Ok(values)
+    Ok((values, revision))
 }
 
 /// A machine-wide mutex for one profile file, including separate Sprawl instances. It isn't
@@ -192,12 +239,16 @@ impl Settings {
     fn save_at(&mut self, path: &Path) -> io::Result<()> {
         if self.pending.is_empty() { return Ok(()); }
         let _locked = SettingsLock::take(path)?;
-        let mut disk = read(path)?;
-        // Compare the choice times against the file read under this write's lock.
-        let choice_at = |value: &str| value.parse::<u128>().ok();
-        let submitted = self.pending.get(SEARCH_HISTORY_AT).and_then(Option::as_deref).and_then(choice_at);
-        let stored = disk.get(SEARCH_HISTORY_AT).and_then(|value| choice_at(value));
-        let superseded = submitted.zip(stored).is_some_and(|(submitted, stored)| submitted < stored);
+        let enabling = self.history_choice.filter(|choice| choice.keep);
+        let (mut disk, revision) = read_settings(path, enabling.is_some())?;
+        // An opt-out always lands. A delayed opt-in must also respect the unstamped
+        // opt-out an older Sprawl can write by replacing the file.
+        let superseded = enabling.is_some_and(|choice| {
+            let stored = disk.get(SEARCH_HISTORY_AT).and_then(|value| value.parse::<u128>().ok());
+            let disk_off = disk.get("searchHistory").is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+            let replaced = revision == Revision::Unknown || revision != choice.revision;
+            stored.is_some_and(|stored| stored >= choice.at) || (disk_off && replaced)
+        });
         let history_key = |key: &str| matches!(key, "searchHistory" | SEARCH_HISTORY_AT);
         let changes = self.pending.iter().filter(|(key, _)| !(superseded && history_key(key)));
         let writes_file = changes.clone().next().is_some();
@@ -238,6 +289,7 @@ impl Settings {
         }
         self.pending.clear();
         self.bases.clear();
+        self.history_choice = None;
         self.values.extend(merged);
         Ok(())
     }
@@ -306,10 +358,11 @@ impl Settings {
         self.pending.insert(key.to_string(), Some(value));
     }
 
-    /// Stage a history choice with its submission time. A newer choice on disk wins.
-    pub fn stage_search_history(&mut self, keep: bool, at: u128) {
-        self.stage("searchHistory", if keep { "1" } else { "0" }.into());
-        self.stage(SEARCH_HISTORY_AT, at.to_string());
+    /// Stage a history choice captured at submission.
+    pub fn stage_search_history(&mut self, choice: HistoryChoice) {
+        self.stage("searchHistory", if choice.keep { "1" } else { "0" }.into());
+        self.stage(SEARCH_HISTORY_AT, choice.at.to_string());
+        self.history_choice = Some(choice);
     }
 
     /// For a retry of a list, merge against the preceding successful intent of this draft.

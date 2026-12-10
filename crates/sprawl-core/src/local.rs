@@ -729,6 +729,11 @@ impl Drop for OwnedDir {
 /// handle as itself (a link anywhere is an error, never followed) and held while it is read.
 /// None only when a name on the way, or the file, is genuinely not there. At most `max` bytes.
 pub fn read_checked(trusted: &Path, below: &[&str], name: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
+    read_checked_with(trusted, below, name, max, |_| ()).map(|read| read.map(|(bytes, ())| bytes))
+}
+
+/// Read a checked file and inspect its open handle before releasing it.
+pub fn read_checked_with<T>(trusted: &Path, below: &[&str], name: &str, max: u64, inspect: impl FnOnce(&File) -> T) -> io::Result<Option<(Vec<u8>, T)>> {
     use std::io::Read;
     let mut held = directory(trusted)?;
     for part in below {
@@ -747,7 +752,8 @@ pub fn read_checked(trusted: &Path, below: &[&str], name: &str, max: u64) -> io:
     let mut bytes = Vec::new();
     (&mut file).take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max { return Err(io::Error::other("The file is bigger than expected")); }
-    Ok(Some(bytes))
+    let inspected = inspect(&file);
+    Ok(Some((bytes, inspected)))
 }
 
 pub struct LocalFile {

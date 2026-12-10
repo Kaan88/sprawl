@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sprawl_advisor::config::{AiConfig, Provider};
 use sprawl_shell::prefs::{self, Kind, Pref, Sec, PREFS};
-use sprawl_shell::settings::Settings;
+use sprawl_shell::settings::{HistoryChoice, Settings};
 use sprawl_shell::theme_options::{self, Opt, OPTS, THEME_GROUPS};
 use sprawl_shell::wizard_logic::{self, PrefChoices, SettingGroup, SettingsHit};
 
@@ -395,7 +395,14 @@ impl Draft {
         staged.check_writes();
         for p in &changed {
             if p.key == "searchHistory" {
-                staged.stage_search_history(self.get(p.key) == "1", history_choice_time());
+                let keep = self.get(p.key) == "1";
+                let at = history_choice_time();
+                let choice = match &self.store {
+                    Store::Real => HistoryChoice::for_profile(keep, at),
+                    Store::File(file) => HistoryChoice::capture(keep, at, Some(file)),
+                    Store::Never => HistoryChoice::capture(keep, at, None),
+                };
+                staged.stage_search_history(choice);
                 continue;
             }
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
