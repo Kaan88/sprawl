@@ -653,6 +653,122 @@ fn a_registry_value_added_after_the_review_is_not_removed() {
     assert!(b.c.running().is_none());
 }
 
+// ---- what names a target is never cut short, at the smallest window ----------------------
+
+/// The Advisor's pane at the smallest window (900 by 560), as the window lays it out.
+fn small_pane() -> mdshared_ui::gfx::Rect {
+    let mut pane = crate::page::lay(900.0, 560.0, true).pane;
+    pane.h = 560.0 - 10.0 - pane.y;
+    pane
+}
+
+/// `draw` with a kit on a 900 by 560 bitmap (dark).
+fn on_small<T>(draw: impl FnOnce(&mut crate::kit::Kit<crate::flow_draw::FlowHit>) -> T) -> T {
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut bmp = mdshared_text::Bitmap::new(900, 560);
+    let mut p = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.0);
+    let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
+    let t = crate::cleaners_draw::tones(&pal, &ink, false);
+    let mut k = crate::kit::Kit { p: &mut p, pal, t, hc: false, hits: Vec::new(), hover: None, held: None };
+    draw(&mut k)
+}
+
+/// The review of `findings` and `privacy` (each privacy part's file at `file`) as the sheet
+/// draws it at the smallest window, with `said` under it.
+fn small_sheet(findings: Vec<Finding>, privacy: Vec<Finding>, file: &str, said: Option<&str>) -> crate::flow_draw::SheetGeo {
+    let mut b = Bench::new(findings, privacy);
+    b.review_all_in(&Fake { preview: RefCell::new(Some(vec![(PathBuf::from(file), 4096)])), ..Fake::default() });
+    let a = b.active();
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
+    on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", said, &|s: &str| s.to_string()))
+}
+
+/// A name with no space in it, far wider than the sheet: a path, say.
+fn long_name(tag: &str) -> String {
+    format!("{tag}-{}", "AppData-Local-Packages-Microsoft.WindowsStore_8wekyb3d8bbwe-LocalCache-".repeat(6))
+}
+
+#[test]
+fn what_names_an_item_on_the_review_wraps_and_is_never_cut_at_900_by_560() {
+    let file = r"C:\Users\Ada\Cookies";
+    let base = small_sheet(vec![cache()], vec![privacy_finding()], file, None).content;
+    // a row's long title, and the long path under it
+    let mut titled = cache();
+    titled.title = long_name("title");
+    let grown = small_sheet(vec![titled], vec![privacy_finding()], file, None).content;
+    assert!(grown >= base + 14.0, "the title takes more lines: {base} -> {grown}");
+    let mut pathed = cache();
+    pathed.path = nowhere().join(long_name("path"));
+    let grown = small_sheet(vec![pathed], vec![privacy_finding()], file, None).content;
+    assert!(grown >= base + 14.0, "the path takes more lines: {base} -> {grown}");
+    // a held item's long title
+    let mut held = compress();
+    held.title = long_name("held");
+    let with_held = small_sheet(vec![cache(), compress()], vec![privacy_finding()], file, None).content;
+    let held_grown = small_sheet(vec![cache(), held], vec![privacy_finding()], file, None).content;
+    assert!(held_grown >= with_held + 14.0, "{with_held} -> {held_grown}");
+    // a privacy part's long title, and its long exact file
+    let mut pf = privacy_finding();
+    pf.title = long_name("privacy");
+    let privacy_titled = small_sheet(vec![cache()], vec![pf], file, None).content;
+    assert!(privacy_titled >= base + 14.0, "{base} -> {privacy_titled}");
+    let long_file = format!(r"C:\Users\Ada\{}\Cookies", long_name("file"));
+    let filed = small_sheet(vec![cache()], vec![privacy_finding()], &long_file, None).content;
+    assert!(filed >= base + 14.0, "{base} -> {filed}");
+}
+
+#[test]
+fn a_kept_folder_on_the_review_wraps_and_is_never_cut_at_900_by_560() {
+    let kept = |name: &str| {
+        let mut b = Bench::new(vec![cache()], vec![]);
+        b.memory.decisions.push(sprawl_advisor::memory::Decision { path: nowhere().join("cache").join(name), title: "kept".into(), verdict: sprawl_advisor::memory::Verdict::Keep, when: 0, exact: false });
+        b.review_all();
+        let a = b.active();
+        let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
+        assert_eq!(r.kept.len(), 1);
+        on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", None, &|s: &str| s.to_string())).content
+    };
+    let (short, long) = (kept("mine"), kept(&long_name("kept")));
+    assert!(long >= short + 14.0, "{short} -> {long}");
+}
+
+#[test]
+fn a_long_refusal_scrolls_with_the_review_and_leaves_its_room_at_900_by_560() {
+    let file = r"C:\Users\Ada\Cookies";
+    let quiet = small_sheet(vec![cache()], vec![], file, None);
+    let held: Vec<String> = (0..30).map(|i| format!("item {i}: not cleaned, it changed since the review")).collect();
+    let refusal = Refusal::NothingPassed(held).words().unwrap();
+    let said = small_sheet(vec![cache()], vec![], file, Some(&refusal));
+    assert_eq!(said.view.h, quiet.view.h, "the buttons' footer keeps its height: the review keeps its room");
+    assert!(said.content > quiet.content + 3.0 * 14.0, "the message is in what scrolls");
+    // a one-line message stays by the button
+    let short = small_sheet(vec![cache()], vec![], file, Some("Tick the box first."));
+    assert!(short.view.h < quiet.view.h && short.content == quiet.content);
+}
+
+#[test]
+fn a_refusal_brings_the_sheet_to_its_end() {
+    use crate::flow_draw::FlowHit;
+    let mut b = Bench::new(vec![cache()], vec![]);
+    b.review_all();
+    b.memory_error = Some("x".into());
+    let mut flow = FlowState::default();
+    act_on(&mut b, &mut flow, FlowHit::Run, &Fake::default());
+    assert!(flow.said.is_some() && flow.sheet_scroll >= 1.0e6, "the page's draw brings it back to the end");
+}
+
+#[test]
+fn a_registry_parts_title_on_the_result_wraps_and_is_never_cut() {
+    let content = |title: &str| {
+        let d = sprawl_shell::cleanup_logic::Done { registry: vec![sprawl_advisor::regclean::Done { part: "registry.p".into(), title: title.into(), removed: 2, backup: PathBuf::from("b.reg") }], ..Default::default() };
+        let mut pane = small_pane();
+        pane.w = 396.0;
+        on_small(|k| crate::flow_draw::done_pane(k, pane, &d, &[], None, None, None, 0.0))
+    };
+    let (short, long) = (content("Run box history"), content(&long_name("part")));
+    assert!(long >= short + 14.0, "{short} -> {long}");
+}
+
 // ---- a real clean-up, on a fixture profile only ------------------------------------------
 
 /// Where a fixture is made: `SPRAWL_FIXTURE_BASE` (the session's scratch folder), else the

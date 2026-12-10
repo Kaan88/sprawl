@@ -137,6 +137,29 @@ impl<H: Clone + PartialEq> Kit<'_, '_, H> {
         self.p.paragraph(face, sz, x, y, w.max(1.0), text, c)
     }
 
+    /// The height [`fitted`](Self::fitted) takes for `text` in `w`: `line` when it fits on one
+    /// line, else the lines it wraps to (inside a long word too: a path is never cut).
+    pub fn fitted_h(&mut self, face: Face, sz: f32, w: f32, line: f32, text: &str) -> f32 {
+        if self.p.measure(face, sz, text) <= w {
+            line
+        } else {
+            self.p.paragraph_height_wrapped(face, sz, w.max(1.0), text, mdshared_ui::gfx::Wrap::Anywhere).max(line)
+        }
+    }
+
+    /// Text that names what is acted on, from `top` in `w`: on one line `line` high, centred
+    /// as a one-line text is, when it fits; else wrapped, inside a long word too, never cut
+    /// short. Its height ([`fitted_h`](Self::fitted_h)).
+    #[allow(clippy::too_many_arguments)] // drawing call: a place, a text and its look
+    pub fn fitted(&mut self, face: Face, sz: f32, x: f32, top: f32, w: f32, line: f32, text: &str, c: Rgb) -> f32 {
+        if self.p.measure(face, sz, text) <= w {
+            self.p.text(face, sz, x, top + line / 2.0, text, c, w);
+            line
+        } else {
+            self.p.paragraph_wrapped(face, sz, x, top, w.max(1.0), text, c, mdshared_ui::gfx::Wrap::Anywhere).max(line)
+        }
+    }
+
     /// A wash: a tinted, rounded ground behind a note (the mockup's `.wash`).
     pub fn wash(&mut self, r: Rect, c: Rgb, amount: f32) {
         let ground = mdshared_ui::gfx::mix(self.pal.pane, c, amount);

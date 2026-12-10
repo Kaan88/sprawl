@@ -743,6 +743,9 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
                 Err(why) => {
                     out.again = why == Refusal::Owed;
                     flow.said = why.words();
+                    // the sheet at its end: what was said is by the button (a long message at
+                    // the end of what scrolls), with the boxes it may name
+                    flow.sheet_scroll = 1.0e6;
                 }
             }
             out.save_memory = *h.memory_changed;

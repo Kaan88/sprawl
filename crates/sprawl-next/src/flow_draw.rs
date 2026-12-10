@@ -369,8 +369,9 @@ fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect
             let n = if r.removed == 1 { "1 value".to_string() } else { format!("{} values", r.removed) };
             let nw = k.p.measure(Face::Ui, 12.0, &n);
             k.p.text_right(Face::Ui, 12.0, right, cy, &n, t.t2);
-            k.p.text(Face::Ui, 12.0, x, cy, &r.title, t.t1, (right - nw - 10.0 - x).max(0.0));
-            y += 34.0;
+            // the part's title names what Put back writes: wrapped, never cut
+            let th = k.fitted(Face::Ui, 12.0, x, y + 6.0, (right - nw - 10.0 - x).max(0.0), 18.0, &r.title, t.t1);
+            y += (th + 16.0).max(34.0);
         }
         y += 4.0;
     }
@@ -478,7 +479,13 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
     steps(k, card.right() - 22.0 - sw, y + 12.0, 1, true);
     k.p.text(Face::Semibold, 17.0, x, y + 12.0, &r.title, t.t0, (w - sw - 16.0).max(0.0));
     let top = y + 24.0 + 10.0;
-    // the buttons, and what the last press said over them, stay; the rest scrolls between
+    // the buttons, and what the last press said over them, stay; the rest scrolls between. A
+    // longer message (a refusal naming every item held back) goes at the end of what scrolls,
+    // so it never takes the room the review needs
+    let (said, long_said) = match said {
+        Some(s) if k.p.measure(Face::Ui, 12.0, s) > w => (None, Some(s)),
+        s => (s, None),
+    };
     let said_h = said.map_or(0.0, |s| k.p.paragraph_height(Face::Ui, 12.0, w, s) + 6.0);
     let foot_h = 58.0 + said_h;
     let view = Rect::new(card.x + 1.0, top, card.w - 2.0, (card.bottom() - foot_h - top).max(0.0));
@@ -537,6 +544,9 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
     }
     // the privacy parts, the warnings and the boxes, under the list
     y += below_list(k, x, w, r, c, true, y);
+    if let Some(text) = long_said {
+        y += k.para(Face::Ui, 12.0, x, y + 4.0, w, text, t.warn) + 8.0;
+    }
     let content = y - y0 + 10.0;
     k.p.restore(clip);
     k.clip_hits(first, inner);
@@ -587,18 +597,21 @@ fn sheet_line<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, view: Rect, 
             let f = &r.picked[*i].1;
             let (words, right) = crate::clean_flow::review_row(c, f, bin_on);
             let words = shown(&words);
+            let title = shown(&f.title);
             let rw = k.p.measure(Face::Ui, 13.0, &right);
             let tw = (w - 12.0 - 22.0 - rw - 26.0).max(40.0);
-            let sub_h = if wraps(f) { k.p.paragraph_height(Face::Ui, 12.0, tw, &words) } else { 16.0 };
-            let h = (ROW_H).max(10.0 + 18.0 + sub_h);
+            // the title and the path under it name what goes: wrapped when long, never cut
+            let title_h = k.fitted_h(Face::Ui, 13.0, tw, 18.0, &title);
+            let sub_h = if wraps(f) { k.p.paragraph_height(Face::Ui, 12.0, tw, &words) } else { k.fitted_h(Face::Ui, 12.0, tw, 16.0, &words) };
+            let h = (ROW_H).max(10.0 + title_h + sub_h);
             let cy = y + h / 2.0;
             k.dot(x + 12.0 + 4.5, y + 15.0, risk_colour(&t, f.risk));
             let tx = x + 12.0 + 22.0;
-            k.p.text(Face::Ui, 13.0, tx, y + 14.0, &shown(&f.title), t.t0, tw);
+            k.fitted(Face::Ui, 13.0, tx, y + 5.0, tw, 18.0, &title, t.t0);
             if wraps(f) {
-                k.para(Face::Ui, 12.0, tx, y + 23.0, tw, &words, t.t3);
+                k.para(Face::Ui, 12.0, tx, y + 5.0 + title_h, tw, &words, t.t3);
             } else {
-                k.p.text(Face::Ui, 12.0, tx, y + 31.0, &words, t.t3, tw);
+                k.fitted(Face::Ui, 12.0, tx, y + 5.0 + title_h, tw, 16.0, &words, t.t3);
             }
             k.p.text_right(Face::Ui, 13.0, x + w - 14.0, cy, &right, t.t0);
             k.hline(x, y + h - 1.0, w);
@@ -615,19 +628,21 @@ fn sheet_line<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, view: Rect, 
             let rw = k.p.measure(Face::Ui, 13.0, "not run");
             let tw = (w - 12.0 - 22.0 - rw - 26.0).max(40.0);
             let why = shown(&format!("Held back: {why}"));
+            let title = shown(&f.title);
+            let title_h = k.fitted_h(Face::Ui, 13.0, tw, 18.0, &title);
             let sub_h = k.p.paragraph_height(Face::Ui, 12.0, tw, &why);
-            let h = ROW_H.max(10.0 + 18.0 + sub_h);
+            let h = ROW_H.max(10.0 + title_h + sub_h);
             k.p.icon(glyph::WARN, 11.0, x + 12.0 + 5.0, y + 15.0, t.warn);
             let tx = x + 12.0 + 22.0;
-            k.p.text(Face::Ui, 13.0, tx, y + 14.0, &shown(&f.title), t.t3, tw);
-            k.para(Face::Ui, 12.0, tx, y + 23.0, tw, &why, t.warn);
+            k.fitted(Face::Ui, 13.0, tx, y + 5.0, tw, 18.0, &title, t.t3);
+            k.para(Face::Ui, 12.0, tx, y + 5.0 + title_h, tw, &why, t.warn);
             k.p.text_right(Face::Ui, 13.0, x + w - 14.0, y + h / 2.0, "not run", t.t3);
             k.hline(x, y + h - 1.0, w);
             y + h
         }
         Line::Kept(path) => {
-            k.p.text(Face::Ui, 12.0, x + 22.0, y + 12.0, &shown(path), t.t3, w - 34.0);
-            y + 24.0
+            let h = k.fitted(Face::Ui, 12.0, x + 22.0, y + 4.0, w - 34.0, 16.0, &shown(path), t.t3);
+            y + (h + 8.0).max(24.0)
         }
     }
 }
@@ -656,22 +671,24 @@ fn below_list<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, x: f32, w: f
             inner(k, &mut y, 12.0, 0.0, PV_REG_REVIEW, t.t2);
         }
         for p in &r.privacy_rows {
-            if draw {
+            let th = if draw {
                 k.dot(x + 10.0 + 4.5, y + 9.0, risk_colour(&t, p.risk));
-                k.p.text(Face::Ui, 13.0, x + 26.0, y + 9.0, &p.title, t.t0, w - 36.0);
-            }
-            y += 19.0;
+                k.fitted(Face::Ui, 13.0, x + 26.0, y, w - 36.0, 18.0, &p.title, t.t0)
+            } else {
+                k.fitted_h(Face::Ui, 13.0, w - 36.0, 18.0, &p.title)
+            };
+            y += th + 1.0;
             inner(k, &mut y, 12.0, 16.0, p.cost, t.warn);
             match p.values {
                 Some(n) => inner(k, &mut y, 12.0, 16.0, &if n == 1 { "1 value would be removed, after it is copied to a backup.".to_string() } else { format!("{n} values would be removed, after they are copied to a backup.") }, t.t3),
                 None if p.held => inner(k, &mut y, 12.0, 16.0, "Its files couldn't be read now: it will be held back.", t.t3),
                 None => {}
             }
+            // its exact files: each path whole, wrapped when long
             for (path, b) in &p.files {
-                if draw {
-                    k.p.text(Face::Ui, 12.0, x + 26.0, y + 8.0, &format!("{} ({})", path.display(), size(*b)), t.t3, w - 36.0);
-                }
-                y += 17.0;
+                let line = format!("{} ({})", path.display(), size(*b));
+                let fh = if draw { k.fitted(Face::Ui, 12.0, x + 26.0, y, w - 36.0, 16.0, &line, t.t3) } else { k.fitted_h(Face::Ui, 12.0, w - 36.0, 16.0, &line) };
+                y += fh + 1.0;
             }
             if p.rows > 0 {
                 inner(k, &mut y, 12.0, 16.0, &format!("At least {} row{} would go, in one transaction. The file may not get smaller.", p.rows, if p.rows == 1 { "" } else { "s" }), t.t3);
