@@ -1594,9 +1594,34 @@ struct Frame {
     listed: Option<Listed>,
 }
 
-/// A folder's listing: its names, lowercased, each with the id of the item opened there (None
-/// until it is, or when it never was).
-type Listed = std::collections::HashMap<String, Option<u64>>;
+impl Frame {
+    /// The walk took `k`, one of this folder's items: it isn't among what the walk left.
+    fn took(&mut self, k: &Path) {
+        if let Some(Some(o)) = self.listed.as_mut().and_then(|l| l.get_mut(&name_key(k))) {
+            o.left = false;
+        }
+    }
+}
+
+/// A folder's listing: its names, lowercased, each with the item opened there (None until it
+/// is, or when it never was).
+type Listed = std::collections::HashMap<String, Option<Opened>>;
+
+/// The item the walk opened at one of a listed folder's names.
+#[derive(Clone, Copy, Debug)]
+struct Opened {
+    id: u64,
+    /// `id` is the item's whole file id (not half of a 128-bit one).
+    exact: bool,
+    /// The walk left it (it is counted where it was left), rather than took it.
+    left: bool,
+}
+
+impl Opened {
+    fn of(info: &win::Info) -> Opened {
+        Opened { id: info.id, exact: info.id_exact, left: true }
+    }
+}
 
 /// The listing `kids` of a folder to delete (`remove`) when it was read whole (`whole`).
 fn listed(kids: &[PathBuf], remove: bool, whole: bool) -> Option<Listed> {
@@ -1610,17 +1635,43 @@ fn name_key(p: &Path) -> String {
 /// How many items are in folder `p` now that its listing (`listed`) didn't hold: made, moved
 /// in, or put at the name of an item the walk took (another id), after the folder was listed.
 /// The walk never met them, so nothing else counted them; they are why the folder couldn't be
-/// deleted (145). What the listing held and the walk left is counted where it was left; an item
-/// that can't be opened now (a file still being deleted) isn't counted. 0 without a listing.
-fn arrived(p: &Path, listed: Option<&Listed>) -> u64 {
+/// deleted (145). What the listing held and the walk left is counted where it was left, at its
+/// name or, renamed, at another (its whole file id is one the walk left); an item at a name the
+/// walk opened that can't be opened now (a file still being deleted) isn't counted. A listing
+/// that can't be read again, or only in part, is said (what wasn't read isn't counted). Stop
+/// ends it: nothing more is opened. 0 without a listing.
+fn arrived(p: &Path, listed: Option<&Listed>, stop: &AtomicBool, o: &mut Outcome) -> u64 {
     let Some(listed) = listed else { return 0 };
-    let Ok((now, _)) = list(p) else { return 0 };
-    let new = |k: &PathBuf| match listed.get(&name_key(k)) {
-        None => true,
-        Some(Some(id)) => win::open_attrs(k).is_ok_and(|(_, i)| i.id != *id),
-        Some(None) => false,
+    if stop.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let now = match list(p) {
+        Ok((now, 0)) => now,
+        Ok((now, n)) => {
+            o.problem(p, unreadable(n));
+            now
+        }
+        Err(e) => {
+            o.problem(p, format!("not empty, and what is in it now couldn't be read to count it ({e}); left as it is"));
+            return 0;
+        }
     };
-    now.iter().filter(|k| new(k)).count() as u64
+    let left: std::collections::HashSet<u64> = listed.values().flatten().filter(|s| s.left && s.exact).map(|s| s.id).collect();
+    // the item at `k` now: its id, and whether it is one the walk left
+    let now_at = |k: &PathBuf| win::open_attrs(k).ok().map(|(_, i)| (i.id, i.id_exact && left.contains(&i.id)));
+    let mut n = 0;
+    for k in &now {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let new = match listed.get(&name_key(k)) {
+            None => now_at(k).is_none_or(|(_, was_left)| !was_left),
+            Some(Some(s)) => now_at(k).is_some_and(|(id, was_left)| id != s.id && !was_left),
+            Some(None) => false,
+        };
+        n += u64::from(new);
+    }
+    n
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1813,12 +1864,16 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 // not empty: what the walk left in it is noted already; what arrived after it
                 // was listed is counted now, read while the folder is still held
                 if matches!(&gone, Err(e) if e.raw_os_error() == Some(145)) {
-                    o.kept_new += arrived(&f.path, f.listed.as_ref());
+                    let n = arrived(&f.path, f.listed.as_ref(), stop, o);
+                    o.kept_new += n;
                 }
                 let (fpath, _) = (f.path, drop(f.h));
                 match gone {
-                    Ok(()) => match stack.last() {
-                        Some(t) => ctx.changed_by_us(&t.path, now_of(&t.h)),
+                    Ok(()) => match stack.last_mut() {
+                        Some(t) => {
+                            t.took(&fpath);
+                            ctx.changed_by_us(&t.path, now_of(&t.h))
+                        }
                         None => ctx.changed_by_us(parent, parent_now()),
                     },
                     Err(e) if e.raw_os_error() == Some(145) => {}
@@ -1848,7 +1903,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             }
         };
         if let Some(slot) = top.listed.as_mut().and_then(|l| l.get_mut(&name_key(&k))) {
-            *slot = Some(info.id);
+            *slot = Some(Opened::of(&info));
         }
         // Clear: new by the cut since that was decided, it stays ([`new_by_cut`])
         if cut_ft.is_some_and(|cut| new_by_cut(&info, cut, ctx)) {
@@ -1929,6 +1984,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                     delete_one(&k, &h, &info, o, progress)
                 } {
                     drop(h);
+                    top.took(&k);
                     ctx.changed_by_us(&top.path, now_of(&top.h));
                 }
             }
@@ -1951,6 +2007,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             };
             if gone {
                 drop(h);
+                top.took(&k);
                 ctx.took_a_name(&info);
                 ctx.changed_by_us(&top.path, now_of(&top.h));
             }
@@ -2105,7 +2162,12 @@ fn delete_one(p: &Path, h: &win::Handle, info: &win::Info, o: &mut Outcome, prog
             }
             true
         }
-        Err(e) if e.raw_os_error() == Some(145) => false,
+        // not empty: a folder with a reparse point that isn't a link (it is deleted as one
+        // item, what is in it never walked)
+        Err(e) if e.raw_os_error() == Some(145) => {
+            o.problem(p, "left as it is: a special folder (not a link) that isn't empty");
+            false
+        }
         Err(e) => {
             o.problem(p, e);
             false
@@ -2184,6 +2246,10 @@ fn list(p: &Path) -> std::io::Result<(Vec<PathBuf>, usize)> {
             Err(_) => unread += 1,
         }
     }
+    #[cfg(test)]
+    {
+        unread += UNREAD_IN.with(|h| h.borrow_mut().as_mut().map_or(0, |f| f(p)));
+    }
     Ok((got, unread))
 }
 
@@ -2233,6 +2299,13 @@ thread_local! {
     /// Run by [`tree`] on this thread with each folder below the root just after it is listed:
     /// a test changes the folder there, as another program could.
     static AFTER_LIST: std::cell::RefCell<Option<FolderHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run by [`list`] on this thread with each folder it lists: how many of its entries to
+    /// add as unread, for a listing that fails part-way (Windows gives no way to make one).
+    static UNREAD_IN: std::cell::RefCell<Option<Box<dyn FnMut(&Path) -> usize>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -2436,8 +2509,9 @@ enum Age {
 }
 
 /// Created or changed after `cut`: itself, or anything below it (links not followed). A folder
-/// that can't be read, or a name Windows would mistake, can't be told old (so it stays). The
-/// first of these met decides.
+/// that can't be read, or only in part, or a name Windows would mistake, can't be told old (so
+/// it stays). The first of these met decides. A cloud or offline folder is told by its own
+/// times and not listed (listing it can download it): the walker leaves it, with its reason.
 fn age(p: &Path, cut: SystemTime) -> Age {
     let mut stack = vec![p.to_path_buf()];
     while let Some(p) = stack.pop() {
@@ -2451,9 +2525,10 @@ fn age(p: &Path, cut: SystemTime) -> Age {
         if m.modified().is_ok_and(|t| t > cut) || m.created().is_ok_and(|t| t > cut) {
             return Age::Recent;
         }
-        if m.is_dir() && attrs(&m) & REPARSE == 0 {
-            match std::fs::read_dir(&p) {
-                Ok(rd) => stack.extend(rd.flatten().map(|e| e.path())),
+        if m.is_dir() && attrs(&m) & (REPARSE | crate::dupes::NOT_LOCAL) == 0 {
+            match list(&p) {
+                Ok((kids, 0)) => stack.extend(kids),
+                Ok((_, n)) => return Age::Unread(p, format!("{n} of its entries couldn't be read")),
                 Err(e) => return Age::Unread(p, e.to_string()),
             }
         }
@@ -3222,6 +3297,41 @@ pub(crate) mod win {
         let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000 | 0x0020_0000).open(p)?;
         let basic = Basic { created: t, accessed: t, written: t, changed: t, attrs: 0 };
         if unsafe { SetFileInformationByHandle(borrowed(&f).0, 0, (&basic as *const Basic).cast(), std::mem::size_of::<Basic>() as u32) } != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// Tests: a reparse point that isn't a link (no name-surrogate bit) on the folder at `p`,
+    /// which may hold items (the directory bit, as a cloud folder's tag has). No filter owns the
+    /// tag; [`clear_test_reparse`] takes it off again.
+    #[cfg(test)]
+    pub(crate) fn set_test_reparse(p: &Path) -> std::io::Result<()> {
+        test_reparse(p, 0x0009_00A4, 4)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_reparse(p: &Path) -> std::io::Result<()> {
+        test_reparse(p, 0x0009_00AC, 0)
+    }
+
+    /// FSCTL_SET_REPARSE_POINT or FSCTL_DELETE_REPARSE_POINT with a REPARSE_GUID_DATA_BUFFER:
+    /// a third party's tag, a fixed GUID, `data` bytes of data.
+    #[cfg(test)]
+    fn test_reparse(p: &Path, code: u32, data: u16) -> std::io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const TAG: u32 = 0x1000_1234;
+        // GENERIC_WRITE; FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT
+        let f = std::fs::OpenOptions::new().access_mode(0x4000_0000).custom_flags(0x0200_0000 | 0x0020_0000).open(p)?;
+        let mut b = [0u8; 28];
+        b[..4].copy_from_slice(&TAG.to_le_bytes());
+        b[4..6].copy_from_slice(&data.to_le_bytes());
+        b[8..24].copy_from_slice(&[0x5a; 16]);
+        let len = 24 + u32::from(data);
+        let mut got = 0u32;
+        // SAFETY: `b` holds `len` bytes; nothing is written back.
+        if unsafe { DeviceIoControl(borrowed(&f).0, code, b.as_ptr().cast(), len, std::ptr::null_mut(), 0, &mut got, std::ptr::null_mut()) } != 0 {
             Ok(())
         } else {
             Err(std::io::Error::last_os_error())
@@ -4689,6 +4799,209 @@ mod tests {
         assert!(!cache.join("old").exists() && !cache.join("top.bin").exists(), "the rest goes");
         assert_eq!((o.freed, o.files, o.kept_new), (128, 4, 1), "{:?}", o.problems);
         assert!(o.problems.is_empty(), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// PR 23 round 4: one of Clear's own folders whose listing fails part-way (through the test
+    /// seam: Windows gives no way to make one) can't be told old by its first pick: it stays
+    /// whole, said as a problem and not as kept by age, and Preview leaves it too.
+    #[test]
+    fn clear_keeps_a_folder_its_first_pick_could_read_only_in_part() {
+        let base = race_fixture("sprawl-clear-age-part");
+        let cache = base.join("cache");
+        let old = cache.join("old");
+        let at = old.clone();
+        UNREAD_IN.with(|h| *h.borrow_mut() = Some(Box::new(move |p: &Path| usize::from(p == at))));
+        let action = Action::Clear { days: 7 };
+        let p = preview(&cache, &action, &Spare::default(), 0).unwrap();
+        let o = run_with(&cache, &action, &Spare::default(), None, &AtomicBool::new(false), &mut |_| {});
+        UNREAD_IN.with(|h| *h.borrow_mut() = None);
+        assert!(old.join("a.bin").exists() && old.join("b.bin").exists() && old.join("deep").join("c.bin").exists(), "it stays whole: {:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (5, 1, 0, 0), "{:?}", o.problems);
+        assert_eq!((p.bytes, p.files), (o.freed, o.files), "Preview agrees");
+        assert_eq!(o.problems.len(), 1, "{:?}", o.problems);
+        assert!(o.problems[0].contains("old") && o.problems[0].contains("its age couldn't be read (1 of its entries couldn't be read)"), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// PR 23 round 4: Clear's first pick doesn't list a cloud or offline folder (listing it can
+    /// download it) to tell the age of the folder it is in: the walker leaves it, with its
+    /// reason, and what is old beside it goes. Preview agrees.
+    #[test]
+    fn clear_doesnt_list_a_cloud_folder_to_tell_an_age() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = race_fixture("sprawl-clear-age-cloud");
+        let cache = base.join("cache");
+        let old = cache.join("old");
+        let cloud = old.join("cloud");
+        std::fs::create_dir(&cloud).unwrap();
+        std::fs::write(cloud.join("fresh.bin"), b"new").unwrap();
+        // FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS; a folder, offline
+        let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(&cloud).unwrap();
+        win::set_attributes(&f, DIRECTORY | 0x1000).unwrap();
+        drop(f);
+        assert_ne!(win::open_attrs(&cloud).unwrap().1.attrs & crate::dupes::NOT_LOCAL, 0, "the folder is marked offline");
+        aged(&cloud, 40);
+        aged(&old, 40);
+        let action = Action::Clear { days: 7 };
+        let p = preview(&cache, &action, &Spare::default(), 0).unwrap();
+        let o = run_with(&cache, &action, &Spare::default(), None, &AtomicBool::new(false), &mut |_| {});
+        assert!(cloud.join("fresh.bin").exists(), "{:?}", o.problems);
+        assert!(!old.join("a.bin").exists() && !old.join("b.bin").exists() && !old.join("deep").exists(), "what is old beside it goes: {:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (128, 4, 0, 0), "{:?}", o.problems);
+        assert_eq!((p.bytes, p.files), (o.freed, o.files), "Preview agrees");
+        assert_eq!(o.problems.len(), 1, "{:?}", o.problems);
+        assert!(o.problems[0].contains("cloud") && o.problems[0].contains("a cloud or offline folder"), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// PR 23 round 4: the recount of a folder left not empty (145) opens nothing once Stop is
+    /// pressed.
+    #[test]
+    fn arrived_reads_nothing_once_stop_is_pressed() {
+        let base = crate::fixtures::dir("sprawl-arrived-stop");
+        std::fs::write(base.join("a.bin"), b"a").unwrap();
+        let was = listed(&[base.join("a.bin")], true, true);
+        std::fs::write(base.join("late.bin"), b"late").unwrap();
+        let mut o = Outcome::default();
+        assert_eq!(arrived(&base, was.as_ref(), &AtomicBool::new(false), &mut o), 1, "what arrived is counted");
+        assert_eq!(arrived(&base, was.as_ref(), &AtomicBool::new(true), &mut o), 0, "Stop pressed: nothing is read");
+        assert!(o.problems.is_empty(), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// PR 23 round 4: a file the walk left (written after the cut), renamed in its folder before
+    /// the folder is deleted, keeps it (145) and is counted once, where it was left: neither at a
+    /// name the listing didn't hold, nor at the name of a file the walk took.
+    #[test]
+    fn clear_counts_a_kept_file_renamed_in_its_folder_once() {
+        for to in ["renamed.bin", "b.bin"] {
+            let base = race_fixture(&format!("sprawl-clear-kept-renamed-{}", &to[..1]));
+            let old = base.join("cache").join("old");
+            let (deep, from, onto) = (old.join("deep"), old.join("a.bin"), old.join(to));
+            AFTER_LIST.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+                    // the walk met a.bin (left it) and b.bin (took it) before it lists deep
+                    if p == deep {
+                        assert!(from.exists() && !old.join("b.bin").exists(), "the walk is past a.bin and b.bin");
+                        std::fs::rename(&from, &onto).unwrap();
+                    }
+                }))
+            });
+            let a = base.join(r"cache\old\a.bin");
+            AFTER_CUT.with(|h| *h.borrow_mut() = Some(Box::new(move || appended(&a))));
+            let o = run_with(&base.join("cache"), &Action::Clear { days: 7 }, &Spare::default(), None, &AtomicBool::new(false), &mut |_| {});
+            AFTER_LIST.with(|h| *h.borrow_mut() = None);
+            let old = base.join("cache").join("old");
+            assert_eq!(std::fs::metadata(old.join(to)).map(|m| m.len()).ok(), Some(101), "{to}: it stays: {:?}", o.problems);
+            assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (28, 3, 1, 0), "{to}: once, as kept by age: {:?}", o.problems);
+            assert!(o.problems.is_empty(), "{to}: {:?}", o.problems);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// PR 23 round 4: what the walk took isn't among what it left: another name of a file it
+    /// took (`b.bin`, with a name outside the cache), moved into the folder after the walk took
+    /// that one, arrived, and is counted.
+    #[test]
+    fn clear_counts_another_name_of_a_file_it_took_that_arrives() {
+        let base = race_fixture("sprawl-clear-took-name-arrives");
+        let old = base.join("cache").join("old");
+        let elsewhere = base.join("elsewhere.bin");
+        std::fs::hard_link(old.join("b.bin"), &elsewhere).unwrap();
+        // a new name moves the file's change time and its folder's write time: old again
+        aged(&old.join("b.bin"), 40);
+        aged(&old, 40);
+        let (deep, onto) = (old.join("deep"), old.join("moved.bin"));
+        AFTER_LIST.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+                if p == deep {
+                    assert!(!p.parent().unwrap().join("b.bin").exists(), "the walk took b.bin");
+                    std::fs::rename(&elsewhere, &onto).unwrap();
+                }
+            }))
+        });
+        let o = run_with(&base.join("cache"), &Action::Clear { days: 7 }, &Spare::default(), None, &AtomicBool::new(false), &mut |_| {});
+        AFTER_LIST.with(|h| *h.borrow_mut() = None);
+        assert!(old.join("moved.bin").exists() && !old.join("a.bin").exists(), "{:?}", o.problems);
+        // b.bin's data stayed with its other name: it freed nothing
+        assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (108, 4, 0, 1), "{:?}", o.problems);
+        assert!(o.problems.is_empty(), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// PR 23 round 4: a folder left not empty (145) by what arrived after it was listed, which
+    /// then can't be listed again to count that, says so.
+    #[test]
+    fn clear_says_when_a_folder_it_left_cant_be_listed_again() {
+        let base = race_fixture("sprawl-clear-arrived-unlisted");
+        let old = base.join("cache").join("old");
+        let at = old.clone();
+        AFTER_LIST.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+                if p == at {
+                    std::fs::write(at.join("arrived.bin"), b"late").unwrap();
+                    let deny = std::process::Command::new("icacls").arg(&at).args(["/deny", "*S-1-1-0:(RD)"]).output().unwrap();
+                    assert!(deny.status.success(), "{deny:?}");
+                }
+            }))
+        });
+        let o = run_with(&base.join("cache"), &Action::Clear { days: 7 }, &Spare::default(), None, &AtomicBool::new(false), &mut |_| {});
+        AFTER_LIST.with(|h| *h.borrow_mut() = None);
+        let _ = std::process::Command::new("icacls").arg(&old).arg("/reset").output();
+        assert!(old.join("arrived.bin").exists() && !old.join("a.bin").exists(), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_new), (128, 4, 0), "{:?}", o.problems);
+        assert_eq!(o.problems.len(), 1, "{:?}", o.problems);
+        assert!(o.problems[0].contains("old") && o.problems[0].contains("couldn't be read to count it"), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// PR 23 round 4: the same when it can be listed again only in part (through the test seam):
+    /// that is said, and what was read is counted.
+    #[test]
+    fn clear_says_when_a_folder_it_left_is_listed_again_only_in_part() {
+        let base = race_fixture("sprawl-clear-arrived-part");
+        let old = base.join("cache").join("old");
+        let at = old.clone();
+        AFTER_LIST.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |p: &Path| {
+                if p == at {
+                    std::fs::write(at.join("arrived.bin"), b"late").unwrap();
+                    // from now on: the next listing of it is the recount's
+                    let again = at.clone();
+                    UNREAD_IN.with(|h| *h.borrow_mut() = Some(Box::new(move |p: &Path| usize::from(p == again))));
+                }
+            }))
+        });
+        let o = run_with(&base.join("cache"), &Action::Clear { days: 7 }, &Spare::default(), None, &AtomicBool::new(false), &mut |_| {});
+        AFTER_LIST.with(|h| *h.borrow_mut() = None);
+        UNREAD_IN.with(|h| *h.borrow_mut() = None);
+        assert!(old.join("arrived.bin").exists() && !old.join("a.bin").exists(), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_new), (128, 4, 1), "{:?}", o.problems);
+        assert_eq!(o.problems.len(), 1, "{:?}", o.problems);
+        assert!(o.problems[0].contains("old") && o.problems[0].contains("1 item in it couldn't be read"), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// PR 23 round 4: a folder with a reparse point that isn't a link is deleted as one item,
+    /// never walked; when it isn't empty (145) it stays, and that is said.
+    #[test]
+    fn remove_says_when_a_special_folder_it_meets_isnt_empty() {
+        let base = crate::fixtures::dir("sprawl-remove-special");
+        let cache = base.join("cache");
+        let special = cache.join("special");
+        std::fs::create_dir_all(&special).unwrap();
+        std::fs::write(special.join("inside.bin"), b"inside").unwrap();
+        std::fs::write(cache.join("x.bin"), vec![0u8; 11]).unwrap();
+        win::set_test_reparse(&special).unwrap();
+        let info = win::open_attrs(&special).unwrap().1;
+        assert!(info.attrs & REPARSE != 0 && info.tag & NAME_SURROGATE == 0 && info.attrs & crate::dupes::NOT_LOCAL == 0, "a special folder, not a link: {:#x} {:#x}", info.attrs, info.tag);
+        let o = run(&cache, &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        win::clear_test_reparse(&special).unwrap();
+        assert!(special.join("inside.bin").exists() && !cache.join("x.bin").exists(), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_new), (11, 1, 0), "{:?}", o.problems);
+        assert_eq!(o.problems.len(), 1, "{:?}", o.problems);
+        assert!(o.problems[0].contains("special") && o.problems[0].contains("isn't empty"), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 
