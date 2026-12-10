@@ -802,8 +802,7 @@ mod tests {
     /// and the catalogue finds them by rule id.
     #[test]
     fn a_cleaner_finds_its_parts() {
-        let dir = std::env::temp_dir().join(format!("sprawl-cl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-cl");
         std::fs::create_dir_all(dir.join("App").join("Cache")).unwrap();
         std::fs::create_dir_all(dir.join("App").join("logs")).unwrap();
         std::fs::write(dir.join("App").join("Cache").join("a.bin"), vec![1u8; 2 << 20]).unwrap();
@@ -877,8 +876,7 @@ mod tests {
 
     #[test]
     fn unclaimed_folders_are_found() {
-        let dir = std::env::temp_dir().join(format!("sprawl-uncl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-uncl");
         for d in ["Known", "Unknown", "Microsoft", "Tiny"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }

@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn unavailable_exclusion_never_disables_other_scopes() {
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = std::env::temp_dir().join(format!("sprawl-exclusion-policy-{}", std::process::id()));
+        let dir = crate::fixtures::dir("sprawl-exclusion-policy");
         std::fs::create_dir_all(dir.join("skip")).unwrap();
         std::fs::write(dir.join("skip/private"), b"secret").unwrap();
         std::fs::write(dir.join("public"), b"ok").unwrap();

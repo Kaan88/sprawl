@@ -3585,8 +3585,7 @@ mod tests {
 
     #[test]
     fn linking_preserves_a_concurrent_replacement_and_external_alias() {
-        let root = std::env::temp_dir().join(format!("sprawl-link-race-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::fixtures::dir("sprawl-link-race");
         let keep = root.join("keep.bin");
         let copy = root.join("copy.bin");
         let alias = root.join("external.bin");
@@ -3744,8 +3743,7 @@ mod tests {
 
     #[test]
     fn removes_without_following_links() {
-        let base = std::env::temp_dir().join(format!("sprawl-clean-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-clean");
         let target = base.join("keep");
         let cache = base.join("cache");
         std::fs::create_dir_all(target.join("inner")).unwrap();
@@ -3795,8 +3793,7 @@ mod tests {
 
     #[test]
     fn a_path_that_leads_elsewhere_is_left_alone() {
-        let base = std::env::temp_dir().join(format!("sprawl-swap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-swap");
         let target = base.join("target");
         std::fs::create_dir_all(target.join("cache")).unwrap();
         std::fs::write(target.join("cache").join("victim.txt"), b"keep me").unwrap();
@@ -3898,8 +3895,7 @@ mod tests {
 
     #[test]
     fn what_is_new_since_the_scan_stays() {
-        let base = std::env::temp_dir().join(format!("sprawl-new-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-new");
         let cache = base.join("cache");
         std::fs::create_dir_all(cache.join("old_dir")).unwrap();
         std::fs::write(cache.join("old.bin"), vec![0u8; 100]).unwrap();
@@ -3939,8 +3935,7 @@ mod tests {
 
     #[test]
     fn what_the_user_keeps_stays_at_any_depth() {
-        let base = std::env::temp_dir().join(format!("sprawl-keep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-keep");
         let temp = base.join("Temp");
         std::fs::create_dir_all(temp.join("MyTool").join("deep")).unwrap();
         std::fs::create_dir_all(temp.join("junk")).unwrap();
@@ -4014,8 +4009,7 @@ mod tests {
 
     #[test]
     fn what_would_go_is_counted_by_the_run_s_own_tests() {
-        let base = std::env::temp_dir().join(format!("sprawl-would-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-would");
         let logs = base.join("logs");
         std::fs::create_dir_all(logs.join("sub")).unwrap();
         std::fs::write(logs.join("a.log"), vec![0u8; 100]).unwrap();
@@ -4042,8 +4036,7 @@ mod tests {
 
     #[test]
     fn deep_folders_dont_overflow() {
-        let base = std::env::temp_dir().join(format!("sprawl-deep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-deep");
         let mut p = base.clone();
         for _ in 0..1200 {
             p.push("d");
@@ -4113,8 +4106,7 @@ mod tests {
     /// protected by name: kept even when the warned set names it.
     #[test]
     fn named_items_in_app_data_stay_even_when_warned() {
-        let base = std::env::temp_dir().join(format!("sprawl-named-appdata-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-named-appdata");
         if !never().in_app_data(&base.to_string_lossy()) {
             eprintln!("skipped: %TEMP% is not inside AppData here, and this test needs a folder in it");
             return;
@@ -4134,8 +4126,7 @@ mod tests {
     /// kept, the mail store carved out of it; the run leaves it and removes the link as a link.
     #[test]
     fn what_is_protected_inside_is_carved_out_and_left() {
-        let base = std::env::temp_dir().join(format!("sprawl-carve-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-carve");
         let (temp, outside) = (base.join("Temp"), base.join("outside"));
         std::fs::create_dir_all(temp.join("old")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -4180,8 +4171,7 @@ mod tests {
     /// Preview counts what the run would take, by the run's tests, and deletes nothing.
     #[test]
     fn preview_lists_what_would_go_and_removes_nothing() {
-        let base = std::env::temp_dir().join(format!("sprawl-preview-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-preview");
         std::fs::create_dir_all(base.join("sub")).unwrap();
         let old = |p: &std::path::Path, n: usize| {
             std::fs::write(p, vec![0u8; n]).unwrap();
@@ -4270,8 +4260,7 @@ mod tests {
 
     #[test]
     fn a_mail_profile_inside_is_found_and_left() {
-        let base = std::env::temp_dir().join(format!("sprawl-tbird-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-tbird");
         let prof = base.join("old").join("Thunderbird").join("Profiles").join("x.default");
         std::fs::create_dir_all(&prof).unwrap();
         std::fs::write(prof.join("Inbox"), b"mail").unwrap();
@@ -4316,8 +4305,7 @@ mod tests {
 
     #[test]
     fn a_whole_folder_move_spares_what_the_item_check_spares_and_obeys_stop() {
-        let base = std::env::temp_dir().join(format!("sprawl-bin-moved-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-bin-moved");
         let cache = base.join("Cache");
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(cache.join("old.bin"), vec![0u8; 40]).unwrap();
@@ -4649,8 +4637,7 @@ mod tests {
 
     #[test]
     fn own_files_go_to_the_bin_whole_or_one_by_one() {
-        let base = std::env::temp_dir().join(format!("sprawl-bin-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-bin");
         let proj = base.join("Old project");
         std::fs::create_dir_all(proj.join("src")).unwrap();
         std::fs::write(proj.join("src").join("main.rs"), vec![1u8; 300]).unwrap();
@@ -5004,7 +4991,7 @@ mod tests {
     /// it (then it is warned about by name, and goes).
     #[test]
     fn new_protected_names_stay_unless_listed() {
-        let temp = std::env::temp_dir().join(format!("sprawl-newnamed-{}", std::process::id()));
+        let temp = crate::fixtures::dir("sprawl-newnamed");
         assert!(never().in_app_data(&temp.to_string_lossy()), "this test needs %TEMP% inside AppData: {}", temp.display());
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(&temp).unwrap();

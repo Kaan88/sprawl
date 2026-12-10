@@ -407,9 +407,11 @@ mod update_tests {
     use std::os::windows::fs::OpenOptionsExt;
 
     fn fixture(tag: &str) -> PathBuf {
+        // temp_dir() can be an 8.3 short name (as on a runner) while the staged update is
+        // opened by its held, long-spelled path: say it the long way here too
         let dir = std::env::temp_dir().join(format!("sprawl-update-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(dir.join(STAGE)).unwrap();
-        dir
+        sprawl_core::canonical_root(&dir)
     }
 
     #[test]

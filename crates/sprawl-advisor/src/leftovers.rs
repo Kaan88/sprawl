@@ -396,8 +396,7 @@ mod tests {
 
     #[test]
     fn only_what_gone_applications_left_is_offered() {
-        let base = std::env::temp_dir().join(format!("sprawl-leftovers-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-leftovers");
         let roaming = base.join("Roaming");
         let big = |p: &std::path::Path, old: bool| {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();

@@ -444,7 +444,9 @@ mod tests {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
             let p = std::env::temp_dir().join(format!("sprawl-rename-{name}-{}-{nanos}", std::process::id()));
             std::fs::create_dir_all(&p).unwrap();
-            Temp(p)
+            // temp_dir() can be an 8.3 short name (as on a runner), while the hold before a
+            // rename says every folder the long way: rename by the long spelling
+            Temp(sprawl_core::canonical_root(&p))
         }
     }
     impl Drop for Temp {

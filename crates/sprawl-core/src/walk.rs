@@ -742,7 +742,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sprawl-walk-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        // temp_dir() can be an 8.3 short name (as on a runner) while a scan says every folder
+        // the long way: the test's own paths must say it the same way
+        crate::canonical_root(&dir)
     }
 
     #[test]

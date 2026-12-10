@@ -2833,11 +2833,13 @@ mod run_tests {
     use std::time::Duration;
 
     /// A folder of this test's own in the temp folder, made empty: the only place it touches.
+    /// temp_dir() can be an 8.3 short name (as on a runner, `C:\Users\RUNNER~1\...`) while a
+    /// rescan says every folder the long way, so the test's own paths say it the long way too.
     fn fixture(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("sprawl-run-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        sprawl_core::canonical_root(&dir)
     }
 
     /// A folder `name` in `dir` holding one file of 1000 bytes.

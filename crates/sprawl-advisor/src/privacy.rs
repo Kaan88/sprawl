@@ -595,8 +595,7 @@ pub(crate) mod tests {
     /// A fake AppData with Chrome (two profiles and a guest), Edge with no history, Firefox
     /// (a profile named in profiles.ini, and one without prefs.js), each with what must stay.
     pub(crate) fn fixture(tag: &str) -> (PathBuf, Places) {
-        let base = std::env::temp_dir().join(format!("sprawl-privacy-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir(&format!("sprawl-privacy-{tag}"));
         let places = Places { local: base.join("Local"), roaming: base.join("Roaming") };
         let chrome = places.local.join(r"Google\Chrome\User Data");
         std::fs::create_dir_all(&chrome).unwrap();
