@@ -1636,7 +1636,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
     // Explorer can put back; 1.0 recycled every file alone, flushing a record for each and
     // leaving the emptied folders behind.
     if let (Some(b), Action::Remove) = (bin.as_deref_mut(), action) {
-        if let Some(w) = whole(path, spare, stop, ctx, root_new) {
+        if let Some(w) = whole(path, spare, stop, ctx, root_new, None) {
             if stop.load(Ordering::Relaxed) {
                 o.stopped = true;
                 return;
@@ -1762,7 +1762,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             }
             if pattern.is_none() {
                 if let Some(b) = bin.as_deref_mut() {
-                    if let Some(w) = whole(&k, spare, stop, ctx, in_new) {
+                    if let Some(w) = whole(&k, spare, stop, ctx, in_new, cut_ft) {
                         if stop.load(Ordering::Relaxed) {
                             o.stopped = true;
                             return;
@@ -1877,9 +1877,11 @@ impl Whole {
 /// nothing kept, on the never-list or oddly named, no link, junction, cloud or offline item
 /// (those go one item at a time, or stay), and all of it can be read. `p` itself must be a
 /// plain local folder; whether it is new is the caller's (`in_new`: it is, or is inside one
-/// that is). None as soon as Stop is pressed. Moving the folder is a rename: links inside are
-/// moved as links, never followed, and the bin can undo it.
-fn whole(p: &Path, spare: &Spare, stop: &AtomicBool, ctx: &RunCtx, in_new: bool) -> Option<Whole> {
+/// that is). For Clear, `cut` (a FILETIME): nothing in it was made after it, nor, but for a
+/// plain folder, written after it (what is new stays in place). None as soon as Stop is
+/// pressed. Moving the folder is a rename: links inside are moved as links, never followed,
+/// and the bin can undo it.
+fn whole(p: &Path, spare: &Spare, stop: &AtomicBool, ctx: &RunCtx, in_new: bool, cut: Option<i64>) -> Option<Whole> {
     let plain = |info: &win::Info| info.attrs & (REPARSE | crate::dupes::NOT_LOCAL) == 0;
     let own = win::open_attrs(p).ok()?.1;
     if !plain(&own) || own.attrs & DIRECTORY == 0 {
@@ -1894,6 +1896,10 @@ fn whole(p: &Path, spare: &Spare, stop: &AtomicBool, ctx: &RunCtx, in_new: bool)
         }
         let (_h, info) = win::open_attrs(&k).ok()?;
         if !plain(&info) {
+            return None;
+        }
+        // Clear: something in it is new by the cut, so it goes one item at a time (and stays)
+        if cut.is_some_and(|cut| info.created > cut || info.attrs & DIRECTORY == 0 && info.written > cut) {
             return None;
         }
         // nothing in `p` was changed by this run yet: its folders' own times say it
@@ -4071,6 +4077,11 @@ mod tests {
     /// the run has picked by the cut, `cache\old\late.bin` (7) and the empty folder
     /// `cache\old\later` are made, as another program could.
     fn clear_race(name: &str, action: &Action) -> (PathBuf, Outcome) {
+        clear_race_with(name, action, false)
+    }
+
+    /// [`clear_race`], with the fixture's own Recycle Bin (`base\bin`) when `with_bin`.
+    fn clear_race_with(name: &str, action: &Action, with_bin: bool) -> (PathBuf, Outcome) {
         let base = crate::fixtures::dir(name);
         let cache = base.join("cache");
         let old = cache.join("old");
@@ -4088,9 +4099,23 @@ mod tests {
                 std::fs::create_dir(late.join("later")).unwrap();
             }))
         });
-        let o = run(&cache, action, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        let mut bin = with_bin.then(|| test_bin(&base, 1 << 30));
+        let o = run_with(&cache, action, &Spare::default(), bin.as_mut(), &AtomicBool::new(false), &mut |_| {});
         assert!(AFTER_CUT.with(|h| h.borrow().is_none()), "the run reached the point after the cut");
         (base, o)
+    }
+
+    #[test]
+    fn clear_to_the_bin_doesnt_move_whole_a_folder_holding_what_is_new() {
+        let (base, o) = clear_race_with("sprawl-clear-bin-late", &Action::Clear { days: 7 }, true);
+        let cache = base.join("cache");
+        let old = cache.join("old");
+        assert!(old.join("late.bin").exists() && old.join("later").is_dir(), "what is new stays in place: {:?}", o.problems);
+        let binned: Vec<String> = in_bin(&base).iter().map(|(p, _, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert!(!binned.iter().any(|n| n == "old"), "the folder isn't moved whole: {binned:?}");
+        assert!(!old.join("a.bin").exists() && !old.join("b.bin").exists() && !cache.join("top.bin").exists(), "the old files go to the bin one by one: {binned:?}");
+        assert_eq!((o.recycled, o.recycled_files, o.kept_new), (125, 3, 2), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -4186,8 +4211,8 @@ mod tests {
         assert!(!prof.exists(), "{:?}", o.problems);
         // and to the Recycle Bin as one move: `whole` doesn't hold it back
         make();
-        assert!(whole(&prof, &Spare::default(), &AtomicBool::new(false), &RunCtx::default(), false).is_none());
-        assert_eq!(whole(&prof, &warned, &AtomicBool::new(false), &RunCtx::default(), false).map(|w| (w.bytes, w.files)), Some((100, 4)));
+        assert!(whole(&prof, &Spare::default(), &AtomicBool::new(false), &RunCtx::default(), false, None).is_none());
+        assert_eq!(whole(&prof, &warned, &AtomicBool::new(false), &RunCtx::default(), false, None).map(|w| (w.bytes, w.files)), Some((100, 4)));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4204,7 +4229,7 @@ mod tests {
         std::fs::write(base.join("Default").join("Network").join("Cookies"), b"x").unwrap();
         std::fs::write(base.join("a.txt"), b"x").unwrap();
         let warned = Spare { warned: Some(warned_set([base.clone()])), ..Default::default() };
-        assert!(whole(&base, &warned, &AtomicBool::new(false), &RunCtx::default(), false).is_none());
+        assert!(whole(&base, &warned, &AtomicBool::new(false), &RunCtx::default(), false, None).is_none());
         let o = run(&base, &Action::Remove, &warned, &AtomicBool::new(false), &mut |_| {});
         assert_eq!(o.kept_protected, 1, "{:?}", o.problems);
         assert!(base.join("Default").join("Network").join("Cookies").exists() && !base.join("a.txt").exists());
@@ -4947,7 +4972,7 @@ mod tests {
             assert_eq!((s.new_count, s.kept_count), (0, 0), "{s:?}");
             if bin {
                 // the Recycle Bin path: only a check of what stays, nothing is sent to the bin
-                assert_eq!(whole(&base, &spare, &AtomicBool::new(false), &RunCtx::default(), false).map(|w| w.took.took_new), Some(0), "nothing in it must stay");
+                assert_eq!(whole(&base, &spare, &AtomicBool::new(false), &RunCtx::default(), false, None).map(|w| w.took.took_new), Some(0), "nothing in it must stay");
             } else {
                 let o = run(&base, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
                 assert_eq!((o.kept_new, o.kept_chosen, o.kept_protected), (0, 0, 0), "{:?}", o.problems);
