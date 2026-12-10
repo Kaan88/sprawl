@@ -157,7 +157,15 @@ fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, mea
     learned.mark_refills(&refill_observations);
     learned.apply(&mut findings);
     let quiet = findings.iter().filter(|f| learned.quiet_reason(f).is_some()).map(|f| crate::cleanup_logic::key(&f.path)).collect();
-    let catalogue = sprawl_advisor::cleaners::catalogue_with(&packs, privacy_on);
+    let catalogue = if let Some(fixture) = fixture {
+        let mut catalogue = sprawl_advisor::cleaners::catalogue(&packs);
+        if privacy_on {
+            catalogue.extend(sprawl_advisor::privacy::catalogue_for(&fixture.places));
+        }
+        catalogue
+    } else {
+        sprawl_advisor::cleaners::catalogue_with(&packs, privacy_on)
+    };
     // a community cleaner does nothing until the user turns it on, for the definition seen then
     let on: std::collections::HashSet<&str> = catalogue
         .iter()
@@ -185,8 +193,8 @@ fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, mea
     }
     let presence = match fixture {
         Some(_) => crate::cleaners_logic::presences_in(tree, &catalogue, &findings, |tree, def, found| {
-            use sprawl_advisor::cleaners::{presence_in_scan, Presence};
-            if presence_in_scan(tree, def, found) { Presence::InScan } else { Presence::Absent }
+            use sprawl_advisor::cleaners::{fixture_presence, Presence};
+            if fixture_presence(tree, def, found) { Presence::InScan } else { Presence::Absent }
         }),
         None => live.presence(tree, &catalogue, &findings),
     };
@@ -276,7 +284,9 @@ mod tests {
     fn fixture_analysis_uses_supplied_packs_and_presence_without_any_live_source() {
         let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sealed-report").unwrap();
         let home = dir.path().to_path_buf();
-        let present = home.join("Sample");
+        // A literal percent-delimited segment must stay part of a fixture path, even if
+        // the process also defines a variable by that name.
+        let present = home.join("Sample %APPDATA%");
         std::fs::create_dir(&present).unwrap();
         let pack = RulePack::parse(&format!("[pack]\nname = 'fixture'\n[[cleaner]]\nid = 'fixture.present'\nname = 'Sample'\npresent = ['{}']\n[[cleaner.part]]\nid = 'cache'\ntitle = 'Cache'\nrisk = 'green'\npaths = ['{}\\Cache']\nwhy = 'fixture'\n", present.display(), present.display())).unwrap();
         let tree = Arc::new(sprawl_core::scan(&home, |_| {}).unwrap());

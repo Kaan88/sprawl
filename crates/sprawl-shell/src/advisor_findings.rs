@@ -30,7 +30,7 @@ pub fn privacy_rows(privacy: &[Finding]) -> Vec<PrivRow> {
     privacy_rows_in(privacy, Places::current().as_ref(), profile_names)
 }
 
-pub(crate) fn fixture_privacy_rows(findings: &[Finding], places: &sprawl_advisor::privacy::Places) -> Vec<PrivRow> {
+pub fn fixture_privacy_rows(findings: &[Finding], places: &sprawl_advisor::privacy::Places) -> Vec<PrivRow> {
     privacy_rows_in(findings, Some(places), |_, _| Default::default())
 }
 

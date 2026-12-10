@@ -530,14 +530,19 @@ fn is_profile(p: &std::path::Path) -> bool {
 }
 
 /// The scan contains an application path or a finding belonging to the cleaner.
-pub fn presence_in_scan(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool) -> bool {
+fn presence_in_scan(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool, pattern: fn(&str) -> crate::rules::Pattern) -> bool {
     found || (!def.present.is_empty() && !crate::rules::matching_nodes(tree,
-        &def.present.iter().map(|p| crate::rules::Pattern::new(p)).collect::<Vec<_>>()).is_empty())
+        &def.present.iter().map(|p| pattern(p)).collect::<Vec<_>>()).is_empty())
+}
+
+/// In a fixture, match paths as supplied without expanding variables from the process.
+pub fn fixture_presence(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool) -> bool {
+    presence_in_scan(tree, def, found, crate::rules::Pattern::expanded)
 }
 
 /// Check scan evidence, then look for built-in applications elsewhere on this PC.
 pub fn presence(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool) -> Presence {
-    if presence_in_scan(tree, def, found) {
+    if presence_in_scan(tree, def, found, crate::rules::Pattern::new) {
         return Presence::InScan;
     }
     // Imported and proposed text can describe scan evidence, never initiate filesystem

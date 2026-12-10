@@ -341,7 +341,11 @@ pub(crate) struct Pattern {
 
 impl Pattern {
     pub(crate) fn new(p: &str) -> Pattern {
-        Pattern { segs: segments(&expand(p)) }
+        Self::expanded(&expand(p))
+    }
+
+    pub(crate) fn expanded(p: &str) -> Pattern {
+        Pattern { segs: segments(p) }
     }
 
     fn close(&self, mut s: Vec<usize>) -> Vec<usize> {

@@ -331,12 +331,24 @@ pub fn parts_of(cleaner: &str) -> impl Iterator<Item = &'static PrivacyPart> + '
 /// The privacy cleaners as the Cleaners section lists them (one per browser, its parts class
 /// privacy, closed = must). For `cleaners::catalogue_with` when the setting is on.
 pub fn catalogue() -> Vec<CleanerDef> {
+    catalogue_with_locations(None)
+}
+
+/// Privacy definitions with paths rooted in the supplied profile.
+pub fn catalogue_for(places: &Places) -> Vec<CleanerDef> {
+    catalogue_with_locations(Some(places))
+}
+
+fn catalogue_with_locations(places: Option<&Places>) -> Vec<CleanerDef> {
     BROWSERS
         .iter()
         .map(|b| {
-            let base = match b.kind {
-                Kind::Chromium => format!(r"%LOCALAPPDATA%\{}", b.profiles),
-                Kind::Firefox => format!(r"%APPDATA%\{}", b.profiles),
+            let base = match places {
+                Some(places) => places.profiles(b).display().to_string(),
+                None => match b.kind {
+                    Kind::Chromium => format!(r"%LOCALAPPDATA%\{}", b.profiles),
+                    Kind::Firefox => format!(r"%APPDATA%\{}", b.profiles),
+                },
             };
             let parts: Vec<PartDef> = parts_of(b.cleaner)
                 .map(|p| PartDef {
@@ -451,16 +463,21 @@ pub fn find(tree: &Tree) -> Vec<Finding> {
 }
 
 pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
-    find_with_names(tree, places, profile_names)
+    find_with(tree, places, profile_names, edit::rows)
 }
 
 /// A fixture's profile names come from its inventory. Reading a browser's settings is
 /// unnecessary for the fixture's findings and could follow a replaced directory.
 pub(crate) fn find_fixture(tree: &Tree, places: &Places) -> Vec<Finding> {
-    find_with_names(tree, places, |_, _| HashMap::new())
+    find_with(tree, places, |_, _| HashMap::new(), |_, _| None)
 }
 
-fn find_with_names(tree: &Tree, places: &Places, names_for: impl Fn(&Browser, &Places) -> HashMap<String, String>) -> Vec<Finding> {
+fn find_with(
+    tree: &Tree,
+    places: &Places,
+    names_for: impl Fn(&Browser, &Places) -> HashMap<String, String>,
+    count_rows: impl Fn(Edit, &Path) -> Option<u64>,
+) -> Vec<Finding> {
     let mut out = Vec::new();
     for b in BROWSERS {
         let base = places.profiles(b);
@@ -537,17 +554,17 @@ fn find_with_names(tree: &Tree, places: &Places, names_for: impl Fn(&Browser, &P
                     // as space. A database Sprawl can't read, or has nothing to take out of, is
                     // not offered.
                     Some(kind) => {
-                        let Some(rows) = edit::rows(kind, &files[0]) else { continue 'part };
+                        let Some(rows) = count_rows(kind, &files[0]) else { continue 'part };
                         if rows == 0 {
                             continue 'part;
                         }
-                        let backups = backup_root().map_or_else(|| "Sprawl's data folder".to_string(), |r| r.join(part.backup_name()).join(edit::profile_key(&files[0])).display().to_string());
+                        let backups = edit::backup_root_in(&places.local).join(part.backup_name()).join(edit::profile_key(&files[0]));
                         let evidence = vec![
                             part.cost.to_string(),
                             part.why.to_string(),
                             where_it_is,
                             format!("At least {rows} row{} would go, in {}", if rows == 1 { "" } else { "s" }, files[0].display()),
-                            format!("A checked copy is kept in {backups} before it is edited; the last {KEEP_BACKUPS} copies are kept; ones older than 30 days go at the next edit."),
+                            format!("A checked copy is kept in {} before it is edited; the last {KEEP_BACKUPS} copies are kept; ones older than 30 days go at the next edit.", backups.display()),
                             closed,
                             DELETED_NOTE.to_string(),
                         ];
@@ -671,6 +688,38 @@ pub(crate) mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sealed_privacy_leaves_editable_parts_out_without_opening_databases() {
+        let (base, places) = fixture("no-row-reads");
+        let tree = sprawl_core::scan(&base, |_| {}).unwrap();
+        // The fixture has editable Firefox databases and ordinary file-set parts.
+        let simulated = find_with(&tree, &places, |_, _| HashMap::new(), |_, _| Some(2));
+        assert!(simulated.iter().any(|f| matches!(f.action, Some(Action::Edit { .. }))));
+        edit::REFUSE_ROW_READS.set(true);
+        let sealed = find_fixture(&tree, &places);
+        edit::REFUSE_ROW_READS.set(false);
+        assert!(sealed.iter().any(|f| matches!(f.action, Some(Action::Set { .. }))));
+        assert!(sealed.iter().all(|f| !matches!(f.action, Some(Action::Edit { .. }))));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn privacy_catalogue_and_backup_evidence_use_the_supplied_places() {
+        let (base, places) = fixture("privacy-metadata");
+        let defs = catalogue_for(&places);
+        for (def, browser) in defs.iter().zip(BROWSERS) {
+            let expected = places.profiles(browser);
+            assert_eq!(def.present, [expected.display().to_string()]);
+            assert!(def.parts.iter().flat_map(|p| &p.paths).all(|p| p.starts_with(expected.to_string_lossy().as_ref())));
+        }
+        let tree = sprawl_core::scan(&base, |_| {}).unwrap();
+        let findings = find_with(&tree, &places, |_, _| HashMap::new(), |_, _| Some(2));
+        let found = findings.iter().find(|f| matches!(f.action, Some(Action::Edit { .. }))).unwrap();
+        let expected = places.local.join(r"Sprawl\backups\privacy");
+        assert!(found.evidence.iter().any(|e| e.starts_with("A checked copy is kept in ") && e.contains(expected.to_str().unwrap())), "{:?}", found.evidence);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// Only a part's own files, in a profile of this account, by the exact layout.
