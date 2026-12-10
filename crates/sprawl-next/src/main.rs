@@ -4642,6 +4642,9 @@ mod tests {
         type_in(&mut n, "txt");
         assert!(answer(&mut n, &rx));
         assert_eq!(n.page.search_footer(), format!("3 found  |  {} items searched", live.items()));
+        // the scan alone, and nothing matches
+        n.page.places = vec![live.clone()];
+        n.page.places_changed();
         type_in(&mut n, "nothing-like-this");
         assert!(answer(&mut n, &rx));
         let none = n.page.none_text();
