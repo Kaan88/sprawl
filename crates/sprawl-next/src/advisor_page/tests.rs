@@ -1050,25 +1050,25 @@ fn an_advisor_report_that_arrives_under_a_cleaners_result_keeps_its_held_privacy
     assert_eq!(pg.cl.borrow().cleanup.ticked_for(), Some(pg.report.as_ref().unwrap().tree));
 }
 
-/// A file removed when it goes out of scope (also when the test fails).
-struct Gone(PathBuf);
-
-impl Drop for Gone {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+#[test]
+fn a_sealed_runs_advice_opens_nothing_of_the_users_or_the_machines() {
+    // in a process of its own, whose profile and APPDATA are a fixture made fresh for it (and
+    // taken away after): the rules folder it writes into is its own
+    with_fixture("advisor_page::tests::child_seals_its_advice", |_, said| {
+        assert!(said.contains("child sealed its advice"), "{said}");
+    });
 }
 
 #[test]
-fn a_sealed_runs_advice_opens_nothing_of_the_users_or_the_machines() {
+#[ignore = "run by a_sealed_runs_advice_opens_nothing_of_the_users_or_the_machines, in a process of its own"]
+fn child_seals_its_advice() {
+    let fx = crate::clean_flow::tests::child_fixture();
     // a rule pack of the user's that can't be parsed, where an analysis that opened the user's
-    // packs would find it and list it as refused (the tests' own APPDATA, never the profile's)
+    // packs would find it and list it as refused: in the fixture's own rules folder, made new
     let dir = sprawl_advisor::memory::rules_dir().expect("a rules folder");
-    let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join("AppData");
-    assert!(!dir.starts_with(&profile), "the tests' APPDATA is not the user's: {}", dir.display());
-    std::fs::create_dir_all(&dir).unwrap();
-    let bad = Gone(dir.join(format!("sprawl-test-{}-unparsable.toml", std::process::id())));
-    std::fs::write(&bad.0, "this is [[[ not a rule pack").unwrap();
+    assert!(dir.starts_with(&fx), "the child's APPDATA is its fixture's: {}", dir.display());
+    let dir = crate::clean_flow::tests::fresh_dir(dir.parent().unwrap(), "rules");
+    std::fs::write(dir.join("unparsable.toml"), "this is [[[ not a rule pack").unwrap();
     // a picture's or a timed run's page, its report made as the first paint makes it
     let mut pg = page_with(vec![], Policy::SEALED);
     pg.report = None;
@@ -1077,6 +1077,7 @@ fn a_sealed_runs_advice_opens_nothing_of_the_users_or_the_machines() {
     let r = pg.report.as_ref().expect("a report");
     assert!(r.refused.is_empty(), "no rule pack of the user's was opened: {:?}", r.refused);
     assert!(r.apps.is_empty() && r.registry_counts.is_empty(), "no installed program, no registry list");
+    println!("child sealed its advice");
 }
 
 /// A timed run's page (sealed, not a picture): the report it takes in is not measured on the
