@@ -901,6 +901,12 @@ pub(crate) fn restored_ok(_: &Path, _: Option<&str>) -> Result<sprawl_advisor::r
     Ok(sprawl_advisor::regclean::Restored { written: 1, ..Default::default() })
 }
 
+/// Put back's restore in a test that wrote nothing (everything held or written over since).
+fn restored_none(_: &Path, _: Option<&str>) -> Result<sprawl_advisor::regclean::Restored, String> {
+    RESTORED.with(|r| r.set(r.get() + 1));
+    Ok(sprawl_advisor::regclean::Restored { list_held: 3, lists_changed: vec![r"Software\X\RunMRU".into()], ..Default::default() })
+}
+
 pub(crate) fn restored() -> usize {
     RESTORED.with(Cell::get)
 }
@@ -942,6 +948,23 @@ fn put_back_acts_once_for_a_double_click_though_the_next_part_moves_under_it() {
     press_at(&mut pg, r, 1);
     release_at(&mut pg, r);
     assert_eq!(restored(), 2);
+}
+
+/// A Put back that wrote nothing keeps the part's row and its Put back, and says why; the
+/// reports aren't made again (nothing changed).
+#[test]
+fn a_put_back_that_wrote_nothing_keeps_its_row() {
+    let mut pg = page(vec![]);
+    let (done, ids) = three_parts();
+    pg.cl.borrow_mut().cleanup.set_done(Some(done));
+    pg.cl.borrow_mut().flow.restore_with = Some(restored_none);
+    RESTORED.with(|r| r.set(0));
+    pg.act(&Hit::Flow(FlowHit::RegBack(ids[0])));
+    assert_eq!(restored(), 1);
+    let cl = pg.cl.borrow();
+    assert_eq!(cl.cleanup.done().unwrap().registry.len(), 3, "the part keeps its row");
+    assert!(!cl.flow.rows_moved && !cl.flow.remake_advisor && !cl.flow.remake_cleaners);
+    assert!(cl.flow.said.as_deref().is_some_and(|s| s.starts_with("Put back 0 values in Part 0.") && s.contains("nothing was put back in it")), "{:?}", cl.flow.said);
 }
 
 #[test]

@@ -588,6 +588,12 @@ pub struct Restored {
 }
 
 impl Restored {
+    /// It wrote nothing (all held, written over since, or already back): the part's Put back
+    /// stays offered.
+    pub fn wrote_nothing(&self) -> bool {
+        self.written == 0
+    }
+
     /// What Put back says, for the part titled `title`.
     pub fn words(&self, title: &str) -> String {
         let n = self.written;

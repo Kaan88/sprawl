@@ -2136,6 +2136,8 @@ impl State {
         if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
         let Some(rec) = self.advisor.cleanup.done().and_then(|d| d.registry.get(i)).cloned() else { return };
         match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part)) {
+            // nothing written: the part keeps its row and its Put back
+            Ok(r) if r.wrote_nothing() => self.adv_say(&r.words(&rec.title)),
             Ok(r) => {
                 if let Some(d) = self.advisor.cleanup.done_mut() {
                     d.registry.remove(i);

@@ -814,6 +814,9 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
             let Some(rec) = c.done().and_then(|d| d.registry.iter().find(|r| reg_id(r) == id)).cloned() else { return out };
             let restore = flow.restore_with.unwrap_or(sprawl_advisor::regclean::restore);
             flow.said = Some(match restore(&rec.backup, Some(&rec.part)) {
+                // nothing written: the part keeps its row and its Put back, and nothing was
+                // changed for the reports to read again
+                Ok(r) if r.wrote_nothing() => r.words(&rec.title),
                 Ok(r) => {
                     if let Some(d) = c.done_mut() {
                         d.registry.retain(|r| reg_id(r) != id);
