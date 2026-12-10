@@ -5364,8 +5364,9 @@ mod tests {
         assert!(n.dispatch_search_message(&WINDOW, Msg::Drives(old_inventory, fixture_inventory(&[(drive, 1)]), None), |e| effects.push(e)).is_none());
         let publish = |n: &mut Next, serial, drive: &str, name, effects: &mut Vec<_>| {
             n.scan_gen += 1;
-            n.page.header.job = Some(Job { subject: PathBuf::from(drive), progress: Progress::new(), started: Instant::now() });
-            let tree = fixture_tree(drive, name);
+            let folder = format!("{drive}Live");
+            n.page.header.job = Some(Job { subject: PathBuf::from(&folder), progress: Progress::new(), started: Instant::now() });
+            let tree = fixture_tree(&folder, name);
             let stamp = drives::VolumeStamp { root: drive.into(), identity: Some((serial, "fixture".into())) };
             spawn_scan_read(post.clone(), n.scan_gen, move || Ok(tree), move || Some(stamp.clone()));
             let scanned = messages.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -5380,13 +5381,20 @@ mod tests {
             let indexed = messages.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(matches!(indexed, Msg::ScanPlace(..)));
             assert!(n.dispatch_search_message(&WINDOW, indexed, |_| {}).is_none());
+            let place = n.page.places.iter().find(|p| p.scan).unwrap();
+            assert_eq!(place.volume.as_ref(), n.scan_volume.as_ref(), "the published index inherits the worker stamp");
         };
         publish(&mut n, 1, drive, "disk-a.bin", &mut effects);
         index(&mut n);
+        let mut startup = find::of_scan(Arc::new(fixture_tree(r"D:\Startup", "old-startup.bin")));
+        startup.scan = false;
+        startup.volume = n.scan_volume.clone();
+        assert!(n.dispatch_search_message(&WINDOW, Msg::Place("startup fixture".into(), Ok(startup)), |_| {}).is_none());
         n.set_box("ext:bin", 7);
         assert!(answer(&mut n, &answers));
-        assert_eq!(name_of(&n, n.page.hits.rows[0]), "disk-a.bin");
-        n.search_row_menu(0, 20.0, 20.0, false);
+        assert_eq!(n.page.hits.rows.len(), 2);
+        let old_row = n.page.hits.rows.iter().position(|&row| name_of(&n, row) == "disk-a.bin").unwrap();
+        n.search_row_menu(old_row, 20.0, 20.0, false);
         let old = n.page.row_menu.as_ref().unwrap().target.clone();
         effects.clear();
         publish(&mut n, 2, drive, "disk-b.bin", &mut effects);
@@ -5394,6 +5402,7 @@ mod tests {
         assert!(!n.page.live());
         assert!(matches!(n.resolve_row(RowCmd::Open, old), RowRun::Nothing));
         assert_eq!(n.scan_volume.as_ref().and_then(|s| s.identity.as_ref()).map(|id| id.0), Some(2));
+        assert!(!n.page.places.iter().any(|p| !p.scan && p.volume.is_some()), "the startup index belongs to disk A");
         index(&mut n);
         assert!(answer(&mut n, &answers));
         assert_eq!(name_of(&n, n.page.hits.rows[0]), "disk-b.bin");
