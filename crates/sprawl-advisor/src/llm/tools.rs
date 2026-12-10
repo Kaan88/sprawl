@@ -877,9 +877,7 @@ mod tests {
     /// A reading limit that runs out before the list does is said, never silently dropped.
     #[test]
     fn a_reading_limit_that_runs_out_is_said() {
-        let dir = std::env::temp_dir().join(format!("sprawl-tools-access-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fixtures::dir("sprawl-tools-access");
         for i in 0..5 {
             std::fs::write(dir.join(format!("f{i}.bin")), vec![0u8; 100]).unwrap();
         }
@@ -900,9 +898,7 @@ mod tests {
     /// refused rather than answered from this PC's disk.
     #[test]
     fn a_scan_only_or_csv_view_reads_no_times() {
-        let dir = std::env::temp_dir().join(format!("sprawl-tools-times-off-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fixtures::dir("sprawl-tools-times-off");
         std::fs::write(dir.join("note.txt"), b"x").unwrap();
         let tree = sprawl_core::scan(&dir, |_| {}).unwrap();
         let facts = Facts::from_apps(Vec::new());

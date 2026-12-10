@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn search_uses_the_search_tabs_language() {
-        let dir = std::env::temp_dir().join(format!("sprawl-more-search-{}", std::process::id()));
+        let dir = crate::fixtures::dir("sprawl-more-search");
         std::fs::create_dir_all(dir.join("a")).unwrap();
         std::fs::write(dir.join("a").join("big.iso"), vec![0u8; 20_000]).unwrap();
         std::fs::write(dir.join("small.iso"), vec![0u8; 100]).unwrap();

@@ -1531,8 +1531,7 @@ mod tests {
     /// above the root too, as the clean-up's `path_hit` finds it on the disk.
     #[test]
     fn hits_inside_reads_the_names_above_the_scan_root() {
-        let base = std::env::temp_dir().join(format!("sprawl-deep-root-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-deep-root");
         if !Never::default_list().in_app_data(&base.to_string_lossy()) {
             eprintln!("skipped: %TEMP% is not inside AppData here, and this test needs a folder in it");
             return;
@@ -1724,8 +1723,7 @@ mod tests {
     #[test]
     fn a_cache_carve_out_is_for_its_own_built_in_part_only() {
         use crate::finding::{Action, Source};
-        let base = std::env::temp_dir().join(format!("sprawl-carveout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-carveout");
         let ud = base.join("Browser").join("User Data");
         let write = |p: std::path::PathBuf, n: usize| {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();

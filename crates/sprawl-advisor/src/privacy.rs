@@ -595,8 +595,7 @@ pub(crate) mod tests {
     /// A fake AppData with Chrome (two profiles and a guest), Edge with no history, Firefox
     /// (a profile named in profiles.ini, and one without prefs.js), each with what must stay.
     pub(crate) fn fixture(tag: &str) -> (PathBuf, Places) {
-        let base = std::env::temp_dir().join(format!("sprawl-privacy-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir(&format!("sprawl-privacy-{tag}"));
         let places = Places { local: base.join("Local"), roaming: base.join("Roaming") };
         let chrome = places.local.join(r"Google\Chrome\User Data");
         std::fs::create_dir_all(&chrome).unwrap();
@@ -1073,9 +1072,6 @@ pub(crate) mod tests {
     fn packs_imports_and_models_cannot_make_privacy_parts_or_carve_outs() {
         std::env::set_var("SystemDrive", "C:");
         std::env::set_var("SystemRoot", r"C:\Windows");
-        std::env::set_var("LOCALAPPDATA", r"C:\Users\sam\AppData\Local");
-        std::env::set_var("APPDATA", r"C:\Users\sam\AppData\Roaming");
-        std::env::set_var("USERPROFILE", r"C:\Users\sam");
         std::env::set_var("ProgramData", r"C:\ProgramData");
         let never = crate::safety::Never::default_list();
         let cleaner = |class: &str, path: &str, risk: &str| {

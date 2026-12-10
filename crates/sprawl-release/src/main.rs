@@ -434,6 +434,21 @@ mod tests {
 
     #[test]
     fn hub_txt_is_written_by_the_real_script() {
+        // the runner (and a PowerShell-launched build) hands this process a PSModulePath that
+        // belongs to another PowerShell, and then Windows PowerShell 5.1 can't find its own
+        // modules (Get-FileHash). Left without the variable, each PowerShell falls back to its
+        // own module folders; what was here is put back when the test ends.
+        struct ModulePath(Option<String>);
+        impl Drop for ModulePath {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("PSModulePath", v),
+                    None => std::env::remove_var("PSModulePath"),
+                }
+            }
+        }
+        let module_path = ModulePath(std::env::var("PSModulePath").ok());
+        std::env::remove_var("PSModulePath");
         let shells: Vec<&str> = POWERSHELLS.into_iter().filter(|s| have_shell(s)).collect();
         if shells.is_empty() {
             eprintln!("no PowerShell found; skipped");

@@ -2109,8 +2109,15 @@ mod tests {
             assert!(primary.contains(&format!(r#"KeySpline="{}""#, spline_text(safe(press_feel(press).spline)))), "{press:?}");
             // the washes fade on CSS's ease whatever the press is, as the mockup's do
             assert!(primary.contains(r#"TargetName="Wash" Storyboard.TargetProperty="Opacity"><SplineDoubleKeyFrame"#) && primary.contains(r#"KeySpline="0.25,0.1,0.25,1""#), "{press:?}");
-            // only Press in's overshoot needs transitions between the states
-            assert_eq!(primary.contains("<VisualTransition "), press == Press::PressIn, "{press:?}");
+            // only Press in's overshoot needs transitions between the states. Windows'
+            // "animation effects" off asks the app for None motion, and then a template keeps
+            // to the washes and has none; the template says so only when the system plays
+            // along, and the overshoot itself is asked of the transitions with the motion
+            // stated, which no setting can turn off
+            assert_eq!(primary.contains("<VisualTransition "), press == Press::PressIn && crate::win32::animations_on(), "{press:?}");
+            let feel = press_feel(press);
+            let stated = transitions_with(crate::tokens::Motion::Subtle, &feel, &[("Normal", Pose { white: 0.0, black: 0.0, lift: 0.0, scale: 1.0 }), ("PointerOver", feel.over), ("Pressed", feel.down)]);
+            assert_eq!(stated.contains("<VisualTransition "), press == Press::PressIn, "{press:?}");
             // the shadow grows under the pointer and goes while pressed for Lift only (shade.rs
             // reads this), on the press's own time
             assert_eq!(shadow_motion(), (press == Press::LiftSink, state_ms(motion(), press_feel(press).ms)), "{press:?}");
