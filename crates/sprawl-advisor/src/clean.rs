@@ -11,7 +11,9 @@
 //!   it in the cloud and on every device it syncs to, for next to no space here. A file with
 //!   a reparse point that isn't a link and none of those bits (a cloud file wholly on this PC,
 //!   a compressed one) is not told from a local file: deleted for good it goes as one, and the
-//!   Recycle Bin leaves it;
+//!   Recycle Bin leaves it. All of this is read with cloud placeholders shown as they are on
+//!   the thread doing the clean-up or its Preview, whatever Windows would show the program by
+//!   default ([`win::expose_placeholders`]); where Windows won't show them, nothing is touched;
 //! - a name ending in a dot or space is skipped (Windows would act on its namesake);
 //! - read-only files go too; a folder's read-only bit is cleared only once it is empty;
 //! - `clear` and `match` do nothing when their folder is no longer a plain folder;
@@ -763,6 +765,20 @@ pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut
         o.problem(path, format!("left alone: {e}"));
         return o;
     }
+    // what is read from here on sees a cloud placeholder as it is (a reparse point, cloud or
+    // offline), however Windows would show it to this program by default; the thread's own
+    // mode is put back when the run ends. If it can't be, nothing is touched. A tool's command
+    // runs in its own process and reads nothing here.
+    let _shown = match action {
+        Action::Tool { .. } => None,
+        _ => match win::expose_placeholders() {
+            Ok(shown) => Some(shown),
+            Err(why) => {
+                o.problem(path, format!("left alone: {why}"));
+                return o;
+            }
+        },
+    };
     match action {
         // Sprawl's own compression: each file checked now and compressed through its held
         // folder; `progress` gets the bytes gone through, not freed
@@ -1172,6 +1188,12 @@ pub fn preview(path: &Path, action: &Action, spare: &Spare, keep: usize) -> Opti
 /// several names is credited, as the walker credits it, once its last name here goes (the
 /// walker reads the count of names again as it opens each).
 pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_bin: bool) -> Option<Preview> {
+    if matches!(action, Action::Tool { .. } | Action::Link { .. } | Action::Reg { .. }) {
+        return None;
+    }
+    // placeholders seen as they are, as the run sees them; where the run would leave
+    // everything, nothing is counted
+    let Ok(_shown) = win::expose_placeholders() else { return Some(Preview::default()) };
     // a privacy part's set: every file listed (there are a few), whatever `keep` says
     if let Action::Set { part, files } = action {
         let (Some(p), Some(places)) = (crate::privacy::part(part), crate::privacy::Places::current()) else { return Some(Preview::default()) };
@@ -2307,6 +2329,8 @@ fn recycle_one(p: &Path, h: &win::Handle, bytes: u64, files: u64, bin: &mut Resu
 
 /// The entries of folder `p`, and how many of them couldn't be read.
 fn list(p: &Path) -> std::io::Result<(Vec<PathBuf>, usize)> {
+    #[cfg(test)]
+    win::note_mode();
     let (mut got, mut unread) = (Vec::new(), 0);
     for e in std::fs::read_dir(p)? {
         match e {
@@ -2727,6 +2751,113 @@ pub(crate) mod win {
         fn FindClose(find: isize) -> i32;
         pub(super) fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
         fn LocalFree(p: *mut c_void) -> *mut c_void;
+        fn GetModuleHandleW(name: *const u16) -> H;
+        fn GetProcAddress(module: H, name: *const u8) -> *mut c_void;
+    }
+
+    /// PHCM_EXPOSE_PLACEHOLDERS: a cloud placeholder shows its reparse point, its sparse bit and
+    /// its offline bit, in listings and in what a handle reads.
+    const EXPOSE_PLACEHOLDERS: i8 = 2;
+
+    /// ntdll's `RtlSetThreadPlaceholderCompatibilityMode` and `RtlQueryThreadPlaceholderCompatibilityMode`
+    /// (Windows 10 1709 and later), found at run time: a Windows without them has no cloud
+    /// files filter, and so nothing to disguise.
+    fn placeholder_calls() -> Option<PlaceholderCalls> {
+        static CALLS: std::sync::OnceLock<Option<PlaceholderCalls>> = std::sync::OnceLock::new();
+        *CALLS.get_or_init(find_placeholder_calls)
+    }
+
+    type PlaceholderCalls = (unsafe extern "system" fn(i8) -> i8, Option<unsafe extern "system" fn() -> i8>);
+
+    fn find_placeholder_calls() -> Option<PlaceholderCalls> {
+        let ntdll: Vec<u16> = "ntdll.dll".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: ntdll is loaded in every process and never unloaded; the names are
+        // NUL-terminated, and each address found is the documented function of that name.
+        unsafe {
+            let m = GetModuleHandleW(ntdll.as_ptr());
+            if m.is_null() {
+                return None;
+            }
+            let set = GetProcAddress(m, c"RtlSetThreadPlaceholderCompatibilityMode".as_ptr().cast());
+            if set.is_null() {
+                return None;
+            }
+            let query = GetProcAddress(m, c"RtlQueryThreadPlaceholderCompatibilityMode".as_ptr().cast());
+            Some((
+                std::mem::transmute::<*mut c_void, unsafe extern "system" fn(i8) -> i8>(set),
+                (!query.is_null()).then(|| std::mem::transmute::<*mut c_void, unsafe extern "system" fn() -> i8>(query)),
+            ))
+        }
+    }
+
+    /// This thread's placeholder mode now (PHCM_*), None where Windows has no such call.
+    #[cfg(test)]
+    pub(crate) fn placeholder_mode() -> Option<i8> {
+        placeholder_calls().and_then(|(_, q)| q).map(|q| unsafe { q() })
+    }
+
+    /// Tests: this thread's placeholder mode set to `mode`; the mode it had.
+    #[cfg(test)]
+    pub(crate) fn set_placeholder_mode(mode: i8) -> Option<i8> {
+        placeholder_calls().map(|(s, _)| unsafe { s(mode) })
+    }
+
+    /// Cloud placeholders shown as they are on this thread while this is held: the mode the
+    /// thread had is put back when it is dropped.
+    #[must_use = "placeholders are shown only while this is held"]
+    pub(crate) struct Exposed(Option<i8>);
+
+    impl Drop for Exposed {
+        fn drop(&mut self) {
+            if let (Some(before), Some((set, _))) = (self.0, placeholder_calls()) {
+                // SAFETY: the documented call, on this thread's own mode
+                unsafe { set(before) };
+            }
+        }
+    }
+
+    /// Show cloud placeholders as they are on this thread, whatever mode Windows gave the process
+    /// or the thread: by default, Windows may disguise them for some programs, so that a
+    /// synced file or folder shows no reparse point, sparse bit or offline bit and looks plain.
+    /// Err when Windows has the call but refuses it, or the thread's mode is not then "shown":
+    /// the clean-up then can't tell a cloud item from a local one, and leaves everything.
+    pub(crate) fn expose_placeholders() -> Result<Exposed, String> {
+        let refused = |why: String| format!("Windows wouldn't show cloud files as they are on this thread ({why})");
+        #[cfg(test)]
+        if EXPOSE_FAILS.with(|f| f.get()) {
+            return Err(refused("a test's refusal".into()));
+        }
+        let Some((set, query)) = placeholder_calls() else { return Ok(Exposed(None)) };
+        // SAFETY: the documented call, on this thread's own mode
+        let before = unsafe { set(EXPOSE_PLACEHOLDERS) };
+        if before < 0 {
+            return Err(refused(format!("error {before}")));
+        }
+        let shown = Exposed(Some(before));
+        // SAFETY: the documented call, reading this thread's own mode
+        match query.map(|q| unsafe { q() }) {
+            Some(EXPOSE_PLACEHOLDERS) | None => Ok(shown),
+            Some(now) => Err(refused(format!("its mode is {now}"))),
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// A test makes [`expose_placeholders`] fail on this thread.
+        pub(crate) static EXPOSE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// When Some, the thread's placeholder mode each time an item is read on this thread
+        /// ([`info`], [`super::list`]).
+        pub(crate) static MODES_SEEN: std::cell::RefCell<Option<Vec<Option<i8>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Tests: note the thread's placeholder mode as an item is read ([`MODES_SEEN`]).
+    #[cfg(test)]
+    pub(crate) fn note_mode() {
+        MODES_SEEN.with(|m| {
+            if let Some(v) = m.borrow_mut().as_mut() {
+                v.push(placeholder_mode());
+            }
+        });
     }
 
     #[link(name = "advapi32")]
@@ -3221,6 +3352,8 @@ pub(crate) mod win {
     }
 
     pub(crate) fn info(h: &Handle) -> std::io::Result<Info> {
+        #[cfg(test)]
+        note_mode();
         let mut b = ByHandle::default();
         if unsafe { GetFileInformationByHandle(h.0, &mut b) } == 0 {
             return Err(std::io::Error::last_os_error());
@@ -6533,5 +6666,51 @@ mod tests {
         assert!(!shrink_record_done(&o(None), true), "an earlier run's record is not this run's to clear");
         assert!(!shrink_record_done(&Outcome { timed_out: true, ..o(None) }, false));
         assert!(!shrink_record_done(&Outcome { tool_unconfirmed: true, ..o(None) }, false));
+    }
+
+    /// Astra on PR 27, round 3 #1: the clean-up and Preview see cloud placeholders as they are
+    /// (their reparse point, their cloud and offline bits), whatever mode Windows gave the
+    /// program or the thread: the thread's mode is "shown" before the first item is read, and
+    /// the mode it had is put back after. If Windows won't show them, nothing is read, nothing
+    /// goes and Preview counts nothing.
+    #[test]
+    fn the_clean_up_sees_cloud_placeholders_as_they_are() {
+        // a Windows without the call (before 10 1709) has no cloud files filter
+        let Some(before) = win::placeholder_mode() else { return };
+        let base = crate::fixtures::dir("sprawl-placeholders");
+        let fill = |d: &Path| {
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+            std::fs::write(d.join("sub").join("a.bin"), vec![0u8; 7]).unwrap();
+        };
+        let (shown, refused) = (base.join("shown"), base.join("refused"));
+        fill(&shown);
+        fill(&refused);
+        // this thread as Windows may set a program by default: placeholders disguised
+        assert!(win::set_placeholder_mode(1).is_some_and(|m| m >= 0));
+        assert_eq!(win::placeholder_mode(), Some(1));
+        win::MODES_SEEN.with(|m| *m.borrow_mut() = Some(Vec::new()));
+        let p = preview(&shown, &Action::Remove, &Spare::default(), 0).unwrap();
+        let w = would_free(&shown, &Action::Clear { days: 1 }, &Spare::default());
+        let o = run(&shown, &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        let seen = win::MODES_SEEN.with(|m| m.borrow_mut().take()).unwrap();
+        assert!(!shown.exists(), "{:?}", o.problems);
+        assert_eq!((p.bytes, p.files, w), (o.freed, o.files, Some(0)), "{:?}", o.problems);
+        assert!(seen.len() >= 6 && seen.iter().all(|m| *m == Some(2)), "every item read with placeholders shown: {seen:?}");
+        assert_eq!(win::placeholder_mode(), Some(1), "the thread's own mode is put back");
+        // Windows won't show them: nothing is read, nothing goes, nothing is counted
+        win::EXPOSE_FAILS.with(|f| f.set(true));
+        win::MODES_SEEN.with(|m| *m.borrow_mut() = Some(Vec::new()));
+        let p = preview(&refused, &Action::Remove, &Spare::default(), 0);
+        let w = would_free(&refused, &Action::Match { pattern: "*.bin".into() }, &Spare::default());
+        let o = run(&refused, &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        win::EXPOSE_FAILS.with(|f| f.set(false));
+        let seen = win::MODES_SEEN.with(|m| m.borrow_mut().take()).unwrap();
+        assert!(refused.join("sub").join("a.bin").exists());
+        assert_eq!((p, w, o.freed, o.files), (Some(Preview::default()), Some(0), 0, 0));
+        assert_eq!(o.problems, vec![format!("{}: left alone: Windows wouldn't show cloud files as they are on this thread (a test's refusal)", refused.display())]);
+        assert!(seen.is_empty(), "nothing was read: {seen:?}");
+        assert_eq!(win::placeholder_mode(), Some(1));
+        win::set_placeholder_mode(before);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
