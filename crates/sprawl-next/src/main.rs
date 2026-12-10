@@ -135,6 +135,9 @@ pub(crate) enum Msg {
     Hits(Hits),
     /// The drives, and the free space of the first one's volume.
     Drives(Vec<Drive>, Option<(u64, u64)>),
+    /// Scan number `gen` reports on this progress from now on: one made with the folders it
+    /// skips, read on its worker.
+    Skipping(u64, Arc<Progress>),
     /// Scan number `gen` ended: its tree, or why there is none.
     Scanned(u64, std::io::Result<Tree>),
     /// The filter box's view of the scan: its pattern, the tree it was made from, the result.
@@ -366,17 +369,35 @@ fn window_shortcut(event: &Event) -> Option<(Cmd, bool)> {
     menus::shortcut(k.name.as_ref()?, k.mods).map(|cmd| (cmd, k.repeat))
 }
 
-/// What reading `source` takes: the progress it reports on, made with `skips` (the folders not
-/// read) as the WinUI front end makes it (`Progress::with_exclusions`), and the read itself, for
-/// a worker to run.
-fn scan_reader(source: Source, skips: &[PathBuf]) -> (Arc<Progress>, impl FnOnce() -> std::io::Result<Tree> + Send) {
-    let progress = Progress::with_exclusions(skips);
-    let reading = progress.clone();
-    let read = move || match &source {
-        Source::Folder(p) => sprawl_core::scan_auto(p, &reading),
-        Source::Csv(p) => sprawl_core::load_csv(p, &reading),
-    };
-    (progress, read)
+/// The read of `source`, for a worker to run. The folders not to read come from `skips` (Settings
+/// > Scanning's list, which reads the settings file and asks for the mapped drives: on the
+/// worker, before the walk, never on the window's thread). `shown` is the progress the window
+/// shows and stops: with no folders to skip the read reports on it; with some it reports on
+/// one of its own made with them, as the WinUI front end makes it (`Progress::with_exclusions`),
+/// which is handed to `swap` before the walk. A Stop on `shown` while the list was read stops
+/// the read before the walk, and one that comes as the new progress is handed over stops that.
+fn scan_reader(source: Source, skips: impl FnOnce() -> Vec<PathBuf> + Send, shown: Arc<Progress>, swap: impl FnOnce(Arc<Progress>) + Send) -> impl FnOnce() -> std::io::Result<Tree> + Send {
+    move || {
+        let skips = skips();
+        let stopped = || std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped");
+        if shown.is_cancelled() {
+            return Err(stopped());
+        }
+        let progress = if skips.is_empty() {
+            shown
+        } else {
+            let own = Progress::with_exclusions(&skips);
+            swap(own.clone());
+            if shown.is_cancelled() {
+                own.cancel();
+            }
+            own
+        };
+        match &source {
+            Source::Folder(p) => sprawl_core::scan_auto(p, &progress),
+            Source::Csv(p) => sprawl_core::load_csv(p, &progress),
+        }
+    }
 }
 
 impl Next {
@@ -612,8 +633,12 @@ impl Next {
             Source::Folder(p) | Source::Csv(p) => p.clone(),
         };
         // the folders Settings > Scanning says to skip, read as the WinUI front end's
-        // start_scan reads them, each time a scan starts
-        let (progress, read) = scan_reader(source, &sprawl_advisor::exclusions::configured());
+        // start_scan reads them, each time a scan starts: on the worker, before the walk
+        let progress = Progress::new();
+        let swapping = proxy.clone();
+        let read = scan_reader(source, sprawl_advisor::exclusions::configured, progress.clone(), move |own| {
+            swapping.send(Msg::Skipping(gen, own));
+        });
         std::thread::spawn(move || {
             proxy.send(Msg::Scanned(gen, read()));
         });
@@ -643,6 +668,20 @@ impl Next {
         if let Some(job) = &self.page.header.job {
             job.progress.cancel();
             self.page.header.status = "Stopping...".into();
+        }
+    }
+
+    /// Scan `gen` reports on `own` from now on (its folders to skip were read): the header
+    /// follows it and Stop reaches it. A Stop pressed meanwhile is passed on.
+    fn skipping(&mut self, gen: u64, own: Arc<Progress>) {
+        if gen != self.scan_gen {
+            return;
+        }
+        if let Some(job) = &mut self.page.header.job {
+            if job.progress.is_cancelled() {
+                own.cancel();
+            }
+            job.progress = own;
         }
     }
 
@@ -1921,6 +1960,7 @@ impl App for Next {
                 }
             }
             Msg::Drives(list, space) => self.page.header.set_drives(list, space),
+            Msg::Skipping(gen, own) => self.skipping(gen, own),
             Msg::Scanned(gen, result) => self.scanned(cx, gen, result),
             Msg::Filtered(pattern, base, tree) => self.filtered(pattern, base, tree),
             Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
@@ -2827,14 +2867,40 @@ mod tests {
         let dir = two_folders();
         // the list as Settings > Scanning keeps it, parsed by the WinUI front end's own code
         let skips = sprawl_advisor::exclusions::parse(&dir.path().join("skip").display().to_string()).unwrap();
-        let (progress, read) = scan_reader(Source::Folder(dir.path().to_path_buf()), &skips);
-        assert!(progress.excludes(&dir.path().join("skip").join("skip.bin")));
+        // the list is read on the worker (the closure), and the read reports on a progress made
+        // with it, handed over before the walk
+        let shown = Progress::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let list = skips.clone();
+        let read = scan_reader(Source::Folder(dir.path().to_path_buf()), move || list, shown.clone(), move |own| tx.send(own).unwrap());
         let tree = read().unwrap();
+        let own = rx.try_recv().expect("handed over");
+        assert!(own.excludes(&dir.path().join("skip").join("skip.bin")) && !Arc::ptr_eq(&own, &shown));
         assert!(!tree.nodes.iter().any(|n| n.name == "skip.bin"), "nothing under the skipped folder");
         assert_eq!(tree.nodes[ROOT].size, 100);
-        // with no list, both are read
-        let (_, read) = scan_reader(Source::Folder(dir.path().to_path_buf()), &[]);
+        // with no list, both are read, on the progress shown
+        let read = scan_reader(Source::Folder(dir.path().to_path_buf()), Vec::new, shown.clone(), |_| panic!("nothing to hand over"));
         assert_eq!(read().unwrap().nodes[ROOT].size, 5100);
+        assert!(shown.items() > 0);
+        // Stop pressed while the list was being read: no walk
+        let stopped = Progress::new();
+        let s = stopped.clone();
+        let read = scan_reader(Source::Folder(dir.path().to_path_buf()), move || {
+            s.cancel();
+            Vec::new()
+        }, stopped, |_| {});
+        assert_eq!(read().unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        // Stop pressed as the new progress was handed over: the window passes it on
+        let mut n = next();
+        n.scan_gen = 3;
+        let shown = Progress::new();
+        n.page.header.job = Some(Job { subject: dir.path().to_path_buf(), progress: shown.clone(), started: Instant::now() });
+        shown.cancel();
+        let own = Progress::new();
+        n.skipping(2, own.clone());
+        assert!(Arc::ptr_eq(&n.page.header.job.as_ref().unwrap().progress, &shown), "an older scan's is ignored");
+        n.skipping(3, own.clone());
+        assert!(own.is_cancelled() && Arc::ptr_eq(&n.page.header.job.as_ref().unwrap().progress, &own));
         // a folder given at start, for Search
         let place = find::scan(dir.path(), &skips).unwrap();
         assert!(place.ix.len() > 1 && (0..place.ix.len() as u32).all(|id| place.ix.name(id) != "skip.bin"));
