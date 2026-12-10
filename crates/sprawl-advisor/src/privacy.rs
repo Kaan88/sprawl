@@ -908,8 +908,41 @@ pub(crate) mod tests {
     /// given process list and the given Restart Manager answer.
     fn run_set(id: &str, files: &[PathBuf], spare: &Spare, places: &Places, now: Option<&HashSet<String>>, in_use: &dyn Fn(&[PathBuf]) -> Option<Vec<String>>) -> Outcome {
         let mut o = Outcome::default();
-        crate::clean::set(part(id).unwrap(), files, spare, &AtomicBool::new(false), places, now, in_use, &mut o, &mut |_| {});
+        crate::clean::set(part(id).unwrap(), files, None, spare, &AtomicBool::new(false), places, now, in_use, &mut o, &mut |_| {});
         o
+    }
+
+    /// [`run_set`] bound to the files a review showed.
+    fn run_set_shown(id: &str, files: &[PathBuf], shown: &[PathBuf], places: &Places) -> Outcome {
+        let mut o = Outcome::default();
+        crate::clean::set(part(id).unwrap(), files, Some(shown), &Spare::default(), &AtomicBool::new(false), places, Some(&none_running()), &nobody, &mut o, &mut |_| {});
+        o
+    }
+
+    /// Bound to the review that confirmed the run, a set whose files now are not the ones it
+    /// showed (a log written since, one gone) is held whole; exactly those, it goes.
+    #[test]
+    fn a_set_runs_only_on_the_files_its_review_showed() {
+        let (base, places) = fixture("shown");
+        let prof = places.local.join(r"Google\Chrome\User Data\Default");
+        let cookies = vec![prof.join(r"Network\Cookies")];
+        let shown = vec![prof.join(r"Network\Cookies"), prof.join(r"Network\Cookies-journal")];
+        // a write-ahead log written since the review
+        write(&prof.join(r"Network\Cookies-wal"), 15);
+        let o = run_set_shown("privacy.chrome/cookies", &cookies, &shown, &places);
+        assert!(o.files == 0 && o.problems.iter().any(|p| p.contains("Cookies-wal is there now and wasn't in the review") && p.contains("nothing in this set was deleted")), "{:?}", o.problems);
+        for k in [r"Network\Cookies", r"Network\Cookies-journal", r"Network\Cookies-wal"] {
+            assert!(prof.join(k).exists(), "{k} stays");
+        }
+        // one the review showed is gone now: the same
+        let more = vec![prof.join(r"Network\Cookies"), prof.join(r"Network\Cookies-journal"), prof.join(r"Network\Cookies-wal"), prof.join(r"Network\Cookies-shm")];
+        let o = run_set_shown("privacy.chrome/cookies", &cookies, &more, &places);
+        assert!(o.files == 0 && o.problems.iter().any(|p| p.contains("Cookies-shm was in the review and isn't there now")), "{:?}", o.problems);
+        // exactly what it showed, in any order: it goes
+        let all: Vec<PathBuf> = more[..3].iter().rev().cloned().collect();
+        let o = run_set_shown("privacy.chrome/cookies", &cookies, &all, &places);
+        assert!(o.problems.is_empty() && o.files == 3, "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The set goes whole: the database and its side files, nothing else of the profile.

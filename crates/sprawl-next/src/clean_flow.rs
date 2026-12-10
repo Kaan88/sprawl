@@ -67,9 +67,6 @@ pub trait World {
     fn privacy_preview(&self, f: &Finding, spare: &Spare) -> Option<(Vec<(PathBuf, u64)>, u64)>;
     /// A registry part's values now: how many, and their fingerprint (None: couldn't be read).
     fn registry_values(&self, part: &str) -> Option<(usize, u64)>;
-    /// Binds the registry removals of the run about to start to the values its review showed
-    /// ([`sprawl_advisor::regclean::bind_reviewed`]).
-    fn bind_registry(&self, reviewed: HashMap<String, u64>);
 }
 
 /// The app's [`World`]. `sealed`: this run of Sprawl may write nothing of the user's (a
@@ -144,10 +141,6 @@ impl World for Live {
         }
         sprawl_advisor::regclean::fingerprint(part)
     }
-
-    fn bind_registry(&self, reviewed: HashMap<String, u64>) {
-        sprawl_advisor::regclean::bind_reviewed(reviewed);
-    }
 }
 
 /// What the review showed of each ticked privacy part when it opened (1.0.16's
@@ -200,18 +193,28 @@ pub fn privacy_shown(c: &Cleanup, a: &Active, memory: &Memory, world: &dyn World
 /// Of the ticked privacy parts, those that run: only what the review showed as runnable (an
 /// item it said would be held back stays held, even if it can be read now: a fresh review shows
 /// it), and a registry part only while its values are the ones it showed. The rest, with why,
-/// and the registry fingerprints the run is bound to.
-fn privacy_to_run(privacy: Vec<Finding>, shown: &PrivacyShown, world: &dyn World) -> (Vec<Finding>, Vec<String>, HashMap<String, u64>) {
+/// and what each part that runs is bound to on its work item, by its path key: a browser set to
+/// the files the review showed, a database edit to its rows, a registry part to its values.
+fn privacy_to_run(privacy: Vec<Finding>, shown: &PrivacyShown, world: &dyn World) -> (Vec<Finding>, Vec<String>, HashMap<String, clean::Shown>) {
     let (mut run, mut held, mut bound) = (Vec::new(), Vec::new(), HashMap::new());
     for f in privacy {
         let Some(part) = shown.parts.get(&key(&f.path)).filter(|p| p.runnable()) else {
             held.push(format!("{}: not cleaned, the review showed it held back. Review it again to include it", f.title));
             continue;
         };
+        match &f.action {
+            Some(Action::Set { .. }) => {
+                bound.insert(key(&f.path), clean::Shown::Files(part.files.iter().map(|(p, _)| p.clone()).collect()));
+            }
+            Some(Action::Edit { .. }) => {
+                bound.insert(key(&f.path), clean::Shown::Rows(part.rows));
+            }
+            _ => {}
+        }
         if let (Some((n, fp)), Source::Rule(id)) = (part.values, &f.source) {
             match world.registry_values(id) {
                 Some((_, now)) if now == fp => {
-                    bound.insert(id.clone(), fp);
+                    bound.insert(key(&f.path), clean::Shown::Values(fp));
                 }
                 Some((m, _)) => {
                     held.push(format!("{}: not cleaned, its values changed since the review ({m} now, {n} reviewed). Review it again", f.title));
@@ -452,6 +455,13 @@ pub struct Hold<'a> {
 /// first, and the gates come in 1.0.16's order. On `Ok` the clean-up is running
 /// ([`Cleanup::running`]); on `Err` nothing ran.
 pub fn start(c: &mut Cleanup, a: Option<&Active>, h: Hold, shown: &PrivacyShown, world: &dyn World) -> Result<Started, Refusal> {
+    let p = prepare(c, a, h, shown, world)?;
+    c.started(Running::start(p.plan, p.held, p.spare));
+    Ok(p.started)
+}
+
+/// [`start`] up to the run: every gate in its order and the plan, nothing started.
+pub fn prepare(c: &mut Cleanup, a: Option<&Active>, h: Hold, shown: &PrivacyShown, world: &dyn World) -> Result<Prepared, Refusal> {
     if world.read_only() || c.running().is_some() || h.busy {
         return Err(Refusal::Busy);
     }
@@ -513,20 +523,27 @@ pub fn start(c: &mut Cleanup, a: Option<&Active>, h: Hold, shown: &PrivacyShown,
     let procs = h.procs.clone().map(|(_, p)| p);
     // of the privacy parts, only what the review showed as runnable, a registry part only with
     // the values it showed
-    let (privacy, privacy_held, registry) = privacy_to_run(privacy, shown, world);
+    let (privacy, privacy_held, bound) = privacy_to_run(privacy, shown, world);
     held.extend(privacy_held);
-    // the registry removals bound to what was reviewed, before anything can run: a value added
-    // since stays (a part the plan then holds back is bound for nothing)
-    world.bind_registry(registry);
     // the privacy sets after the rest, checked the same way (their own set checks inside)
-    let plan = c.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, bin_on, |f| part_gate(a, f), |f| app_open(a, procs.as_ref(), f));
+    let mut plan = c.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, bin_on, |f| part_gate(a, f), |f| app_open(a, procs.as_ref(), f));
     if plan.items().is_empty() {
         return Err(Refusal::NothingPassed(held));
     }
+    // each privacy part bound, on its own work item, to what the review showed of it: the
+    // worker holds it whole when what it opens differs (a part not bound runs nothing)
+    plan.bind_privacy(&bound);
     let paths = plan.items().iter().map(|it| it.path.to_string_lossy().trim_end_matches('\\').to_lowercase()).collect();
-    let running = Running::start(plan, held, spare);
-    c.started(running);
-    Ok(Started { said, paths })
+    Ok(Prepared { plan, held, spare, started: Started { said, paths } })
+}
+
+/// A run [`prepare`] made, not started: the plan (each privacy part bound to what its review
+/// showed), what it holds back, what it leaves, and what [`start`] hands back.
+pub struct Prepared {
+    pub plan: sprawl_shell::cleanup_logic::PlannedRun,
+    pub held: Vec<String>,
+    pub spare: Spare,
+    pub started: Started,
 }
 
 /// One ticked privacy part as the review shows it (1.0.16's `privacy_review_xaml`).
@@ -784,7 +801,7 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
             let Some(rec) = c.done().and_then(|d| d.registry.iter().find(|r| reg_id(r) == id)).cloned() else { return out };
             let restore = flow.restore_with.unwrap_or(sprawl_advisor::regclean::restore);
             flow.said = Some(match restore(&rec.backup, Some(&rec.part)) {
-                Ok(n) => {
+                Ok(r) => {
                     if let Some(d) = c.done_mut() {
                         d.registry.retain(|r| reg_id(r) != id);
                     }
@@ -794,7 +811,9 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
                     // both tabs' reports read again, so their registry counts match what is back
                     flow.remake_advisor = true;
                     flow.remake_cleaners = true;
-                    format!("Put back {n} {} in {}. Values written since stay.", if n == 1 { "value" } else { "values" }, rec.title)
+                    // only what the clean-up removed, never over a value written since: what stayed
+                    // is said
+                    r.words(&rec.title)
                 }
                 Err(e) => format!("The backup couldn't be put back: {e}"),
             });
@@ -991,8 +1010,8 @@ pub struct FlowState {
     pub restore_with: Option<Restore>,
 }
 
-/// Put back's restore: a backup and the part it must name, and how many values it wrote.
-pub type Restore = fn(&std::path::Path, Option<&str>) -> Result<usize, String>;
+/// Put back's restore: a backup and the part it must name, and what it wrote and left.
+pub type Restore = fn(&std::path::Path, Option<&str>) -> Result<sprawl_advisor::regclean::Restored, String>;
 
 impl FlowState {
     /// The review opened for `origin`'s report of the tree rooted at `root`, its privacy parts

@@ -1491,8 +1491,8 @@ impl State {
         };
         let path = dir.join(name);
         match sprawl_advisor::regclean::restore(&path, Some(part)) {
-            Ok(v) => {
-                self.prefs.note = Some(format!("Put back {v} {} of {title}. Values written since stay.", if v == 1 { "value" } else { "values" }));
+            Ok(r) => {
+                self.prefs.note = Some(r.words(&title));
                 self.prefs.registry_backups = None;
                 self.refresh_registry_advice();
             }

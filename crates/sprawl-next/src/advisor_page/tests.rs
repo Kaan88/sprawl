@@ -851,9 +851,9 @@ thread_local! {
 
 /// Put back's restore in a test: counted, and said to have written one value (the registry is
 /// never written by a test).
-pub(crate) fn restored_ok(_: &Path, _: Option<&str>) -> Result<usize, String> {
+pub(crate) fn restored_ok(_: &Path, _: Option<&str>) -> Result<sprawl_advisor::regclean::Restored, String> {
     RESTORED.with(|r| r.set(r.get() + 1));
-    Ok(1)
+    Ok(sprawl_advisor::regclean::Restored { written: 1, ..Default::default() })
 }
 
 pub(crate) fn restored() -> usize {

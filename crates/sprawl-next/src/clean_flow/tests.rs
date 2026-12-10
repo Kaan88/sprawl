@@ -31,8 +31,6 @@ struct Fake {
     preview: RefCell<Option<Vec<(PathBuf, u64)>>>,
     /// A registry part's values now (count, fingerprint).
     values: RefCell<Option<(usize, u64)>>,
-    /// What the run's registry removals were bound to.
-    bound: RefCell<Option<std::collections::HashMap<String, u64>>>,
     /// Kept on disk since (the Keep list read again finds them).
     kept: Vec<PathBuf>,
 }
@@ -48,7 +46,6 @@ impl Default for Fake {
             asked: RefCell::new(Vec::new()),
             preview: RefCell::new(Some(vec![(nowhere().join("Cookies"), 4096)])),
             values: RefCell::new(Some((2, 0xA11CE))),
-            bound: RefCell::new(None),
             kept: Vec::new(),
         }
     }
@@ -85,9 +82,6 @@ impl World for Fake {
     }
     fn registry_values(&self, _part: &str) -> Option<(usize, u64)> {
         *self.values.borrow()
-    }
-    fn bind_registry(&self, reviewed: std::collections::HashMap<String, u64>) {
-        *self.bound.borrow_mut() = Some(reviewed);
     }
 }
 
@@ -217,6 +211,14 @@ impl Bench {
         let mut changed = false;
         let h = Hold { memory: &mut self.memory, memory_error: self.memory_error.as_deref(), recycle_on: true, procs: &mut self.procs, busy: self.busy, memory_changed: &mut changed };
         start(&mut self.c, Some(&a), h, &self.shown, world)
+    }
+
+    /// A press planned, every gate passed or not, nothing started.
+    fn plan(&mut self, world: &dyn World) -> Result<Prepared, Refusal> {
+        let a = Active { tree: &self.tree, report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on, bin_on: true };
+        let mut changed = false;
+        let h = Hold { memory: &mut self.memory, memory_error: self.memory_error.as_deref(), recycle_on: true, procs: &mut self.procs, busy: self.busy, memory_changed: &mut changed };
+        prepare(&mut self.c, Some(&a), h, &self.shown, world)
     }
 }
 
@@ -639,20 +641,50 @@ fn a_registry_value_added_after_the_review_is_not_removed() {
     let a = b.active();
     let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
     assert_eq!(r.privacy_rows[0].values, Some(2), "the count the review read (the report's is 0)");
-    // a third value since: the part is held, its removal bound to nothing, no run started
+    // a third value since: the part is held, nothing planned, no run started
     // (kept on disk too: were this gate broken, the plan would hold it, and still nothing starts)
     let at_run = Fake { values: RefCell::new(Some((3, 0xB))), kept: vec![registry_finding().path], ..Fake::default() };
     match b.press(&at_run) {
         Err(Refusal::NothingPassed(held)) => assert!(held.iter().any(|h| h == "Windows Explorer: Run box history: not cleaned, its values changed since the review (3 now, 2 reviewed). Review it again"), "{held:?}"),
         other => panic!("{other:?}"),
     }
-    assert!(at_run.bound.borrow().as_ref().is_some_and(|m| m.is_empty()) && b.c.running().is_none());
-    // the same values: it passes, its removal bound to exactly them before anything can run
-    // (kept since, so the plan holds it back and nothing starts here)
-    let same = Fake { values: RefCell::new(Some((2, 0xA))), kept: vec![registry_finding().path], ..Fake::default() };
-    assert!(matches!(b.press(&same), Err(Refusal::NothingPassed(_))));
-    assert_eq!(same.bound.borrow().as_ref().and_then(|m| m.get("registry.explorer/runmru")), Some(&0xA));
     assert!(b.c.running().is_none());
+    // the same values: it is planned, its own work item bound to exactly them (planned only:
+    // nothing starts here)
+    let same = Fake { values: RefCell::new(Some((2, 0xA))), ..Fake::default() };
+    let p = b.plan(&same).unwrap_or_else(|r| panic!("{r:?}"));
+    assert_eq!(p.plan.items().len(), 1);
+    assert_eq!(p.plan.shown(), [Some(&sprawl_advisor::clean::Shown::Values(0xA))]);
+    assert!(b.c.running().is_none());
+}
+
+/// Each privacy part that runs is bound to what its review showed: a browser set to the files
+/// it listed, side files included; a database edit to its rows; a registry part to its values.
+/// A part held back is bound to nothing (the plan then binds it to "missing", which runs
+/// nothing).
+#[test]
+fn a_privacy_part_runs_bound_to_what_its_review_showed() {
+    let set = privacy_finding();
+    let mut edit = finding("history", Risk::Amber, Action::Remove);
+    edit.path = nowhere().join(r"AppData\Roaming\Mozilla\Firefox\Profiles\p\places.sqlite");
+    edit.source = Source::Rule("privacy.firefox/history".into());
+    edit.set_action(Action::Edit { part: "privacy.firefox/history".into(), file: edit.path.clone(), rows: 9 }, false);
+    let reg = registry_finding();
+    let files = vec![(set.path.clone(), 4096), (PathBuf::from(format!("{}-journal", set.path.display())), 512)];
+    let mut shown = PrivacyShown::default();
+    shown.parts.insert(key(&set.path), ShownPart { files: files.clone(), rows: 0, values: None });
+    shown.parts.insert(key(&edit.path), ShownPart { files: vec![(edit.path.clone(), 1 << 20)], rows: 7, values: None });
+    shown.parts.insert(key(&reg.path), ShownPart { values: Some((2, 0xA11CE)), ..ShownPart::default() });
+    let (run, held, bound) = privacy_to_run(vec![set.clone(), edit.clone(), reg.clone()], &shown, &Fake::default());
+    assert!(held.is_empty() && run.len() == 3, "{held:?}");
+    use sprawl_advisor::clean::Shown;
+    assert_eq!(bound.get(&key(&set.path)), Some(&Shown::Files(files.into_iter().map(|(p, _)| p).collect())));
+    assert_eq!(bound.get(&key(&edit.path)), Some(&Shown::Rows(7)), "the rows the review counted, not the report's");
+    assert_eq!(bound.get(&key(&reg.path)), Some(&Shown::Values(0xA11CE)));
+    // one the review showed held back: not run, bound to nothing
+    shown.parts.insert(key(&set.path), ShownPart::default());
+    let (run, held, bound) = privacy_to_run(vec![set.clone()], &shown, &Fake::default());
+    assert!(run.is_empty() && held.len() == 1 && bound.is_empty());
 }
 
 #[test]

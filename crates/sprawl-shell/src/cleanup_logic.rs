@@ -949,8 +949,10 @@ pub type ReviewSplit = (Vec<(usize, Finding)>, Vec<(Finding, String)>);
 
 /// One item of a run as its worker takes it: the path, what is done to it, the application
 /// that must be closed (with its programs), whether it goes to the Recycle Bin, whether it is
-/// a privacy set, and the external command or the compression exactly as the review showed it.
-type Work = (PathBuf, Action, Option<(String, Vec<String>)>, bool, bool, Option<clean::ReviewedExternal>, Option<sprawl_advisor::remedies::ReviewedCompression>);
+/// a privacy set, the external command or the compression exactly as the review showed it, and
+/// for a privacy part what its review showed of it ([`PlannedRun::bind_privacy`]; None: unbound,
+/// as in 1.0.16).
+type Work = (PathBuf, Action, Option<(String, Vec<String>)>, bool, bool, Option<clean::ReviewedExternal>, Option<sprawl_advisor::remedies::ReviewedCompression>, Option<clean::Shown>);
 
 /// A run as [`Cleanup::plan_run`] made it: each piece of work with its row, in the order they
 /// run. Only `plan_run` makes one and only [`Running::start`] takes it, so no work or row is
@@ -964,6 +966,24 @@ impl PlannedRun {
     /// The rows, one per piece of work, in the order they run.
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+
+    /// Binds every privacy part of the run to what the review that confirmed it showed of it
+    /// (`shown`, by the part's path key): its worker holds the part whole when what it finds
+    /// differs, and a privacy part `shown` doesn't hold runs nothing ([`clean::Shown::Missing`]).
+    /// The binding travels with each piece of work: nothing of it outlives this run. The port's
+    /// clean-up calls it; 1.0.16's front end never does, and runs as it always has.
+    pub fn bind_privacy(&mut self, shown: &std::collections::HashMap<String, clean::Shown>) {
+        for w in &mut self.work {
+            if w.4 {
+                w.7 = Some(shown.get(&key(&w.0)).cloned().unwrap_or(clean::Shown::Missing));
+            }
+        }
+    }
+
+    /// What each piece of work is bound to, in the order they run ([`bind_privacy`](Self::bind_privacy)).
+    pub fn shown(&self) -> Vec<Option<&clean::Shown>> {
+        self.work.iter().map(|w| w.7.as_ref()).collect()
     }
 }
 
@@ -1329,7 +1349,7 @@ impl Cleanup {
                 continue;
             }
             let recycle = goes_to_bin(&f, bin_on);
-            work.push((f.path.clone(), action, gate, recycle, f.privacy(), reviewed, compression));
+            work.push((f.path.clone(), action, gate, recycle, f.privacy(), reviewed, compression, None));
             items.push(Item {
                 path: f.path.clone(),
                 title: f.title.clone(),
@@ -1396,6 +1416,7 @@ trait Effects: Send + 'static {
         action: &Action,
         reviewed: Option<&clean::ReviewedExternal>,
         compression: Option<&sprawl_advisor::remedies::ReviewedCompression>,
+        shown: Option<&clean::Shown>,
         spare: &clean::Spare,
         bin: Option<&mut Result<sprawl_advisor::recycle::Bin, String>>,
         stop: &AtomicBool,
@@ -1426,6 +1447,7 @@ impl Effects for Live {
         action: &Action,
         reviewed: Option<&clean::ReviewedExternal>,
         compression: Option<&sprawl_advisor::remedies::ReviewedCompression>,
+        shown: Option<&clean::Shown>,
         spare: &clean::Spare,
         bin: Option<&mut Result<sprawl_advisor::recycle::Bin, String>>,
         stop: &AtomicBool,
@@ -1437,7 +1459,7 @@ impl Effects for Live {
         } else if let Some(receipt) = compression {
             clean::run_reviewed_compression(path, receipt, spare, stop, progress, batch)
         } else {
-            clean::run_with(path, action, spare, bin, stop, progress)
+            clean::run_shown(path, action, spare, bin, stop, shown, progress)
         }
     }
 }
@@ -1459,7 +1481,7 @@ impl Running {
             // each volume's Recycle Bin, found once; what this run sends counts against its room
             let mut bins: std::collections::HashMap<String, Result<sprawl_advisor::recycle::Bin, String>> = Default::default();
             let mut compression_batch = sprawl_advisor::remedies::CompressionBatch::default();
-            for (i, (path, action, gate, recycle, privacy, reviewed, compression)) in work.into_iter().enumerate() {
+            for (i, (path, action, gate, recycle, privacy, reviewed, compression, shown)) in work.into_iter().enumerate() {
                 if stop2.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1511,7 +1533,7 @@ impl Running {
                         let _ = tx.send(Msg::Progress(i, freed));
                     }
                 };
-                let mut out = fx.execute(&path, &action, reviewed.as_ref(), compression.as_ref(), &spare, bin, &stop2, &mut progress, &mut compression_batch);
+                let mut out = fx.execute(&path, &action, reviewed.as_ref(), compression.as_ref(), shown.as_ref(), &spare, bin, &stop2, &mut progress, &mut compression_batch);
                 if out.tool_unconfirmed {
                     // Do not measure a still-running command as finished or continue the batch.
                     let _ = tx.send(Msg::Finished(i, out, None));
@@ -3181,6 +3203,8 @@ mod run_tests {
         calls: Arc<Mutex<Vec<String>>>,
         /// What each execution was handed: the item, its action, the receipts, the Keep list.
         execs: Arc<Mutex<Vec<String>>>,
+        /// And what its review showed of it.
+        shown: Arc<Mutex<Vec<(String, Option<clean::Shown>)>>>,
     }
 
     fn name(p: &Path) -> String {
@@ -3227,6 +3251,7 @@ mod run_tests {
             action: &Action,
             reviewed: Option<&clean::ReviewedExternal>,
             compression: Option<&sprawl_advisor::remedies::ReviewedCompression>,
+            shown: Option<&clean::Shown>,
             spare: &clean::Spare,
             _bin: Option<&mut Result<sprawl_advisor::recycle::Bin, String>>,
             stop: &AtomicBool,
@@ -3242,6 +3267,7 @@ mod run_tests {
                 compression.map(|c| c.matches(path, command)),
                 spare.keep.iter().map(|k| name(k)).collect::<Vec<_>>(),
             ));
+            self.shown.lock().unwrap().push((n.clone(), shown.cloned()));
             match n.as_str() {
                 // a tool whose end couldn't be confirmed: it may still be running
                 "unconfirmed" => Outcome { tool_unconfirmed: true, problems: vec!["the tool's end couldn't be confirmed".into()], ..Outcome::default() },
@@ -3269,7 +3295,7 @@ mod run_tests {
             let p = folder(dir, n);
             let gate = matches!(*n, "app" | "both").then(|| ("Editor".to_string(), vec!["editor.exe".to_string()]));
             let privacy = matches!(*n, "privacy" | "both");
-            work.push((p.clone(), Action::Remove, gate, false, privacy, None, None));
+            work.push((p.clone(), Action::Remove, gate, false, privacy, None, None, None));
             items.push(Item { privacy, ..row(&p, Fate::Gone) });
         }
         PlannedRun { work, items }
@@ -3318,6 +3344,24 @@ mod run_tests {
         assert!(matches!(&it[5].state, ItemState::Done(o) if o.freed == 100 && succeeded(o)));
         // the application, the setting and the Keep list are asked in the order of the checks
         assert_eq!(*fake.calls.lock().unwrap(), ["keeps", "run first", "open app", "privacy", "keeps", "keeps", "keeps", "run last"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A privacy part's work carries what its review showed of it to the worker, which hands it
+    /// to the executor; a privacy part the review didn't hold is bound to nothing it can run
+    /// ("missing"); the rest run unbound, as an unbound run (1.0.16's) runs every part.
+    #[test]
+    fn what_a_review_showed_of_a_privacy_part_travels_with_its_work() {
+        let dir = fixture("shown");
+        let fake = Fake { privacy_on: true, ..Fake::default() };
+        let mut plan = planned(&dir, &["first", "privacy", "both"]);
+        assert!(plan.shown().iter().all(Option::is_none), "unbound, as 1.0.16's");
+        let files = clean::Shown::Files(vec![dir.join("privacy").join("Cookies")]);
+        plan.bind_privacy(&[(key(&dir.join("privacy")), files.clone())].into_iter().collect());
+        assert_eq!(plan.shown(), [None, Some(&files), Some(&clean::Shown::Missing)]);
+        let mut run = Running::start_with(plan, vec![], clean::Spare::default(), fake.clone());
+        finish(&mut run);
+        assert_eq!(*fake.shown.lock().unwrap(), [("first".to_string(), None), ("privacy".to_string(), Some(files))], "both: its application open, never run");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3385,9 +3429,9 @@ mod run_tests {
         let compression = sprawl_advisor::remedies::ReviewedCompression::for_test(&packed.path, &packed_cmd);
         let plain = folder(&dir, "plain");
         let work = vec![
-            (tool.path.clone(), Action::Tool { command: command.into() }, None, false, false, Some(receipt), None),
-            (packed.path.clone(), Action::Tool { command: packed_cmd.clone() }, None, false, false, None, Some(compression)),
-            (plain.clone(), Action::Remove, None, false, false, None, None),
+            (tool.path.clone(), Action::Tool { command: command.into() }, None, false, false, Some(receipt), None, None),
+            (packed.path.clone(), Action::Tool { command: packed_cmd.clone() }, None, false, false, None, Some(compression), None),
+            (plain.clone(), Action::Remove, None, false, false, None, None, None),
         ];
         let items = vec![row(&tool.path, Fate::Tool), row(&packed.path, Fate::Compress), row(&plain, Fate::Gone)];
         let mut run = Running::start_with(PlannedRun { work, items }, vec![], clean::Spare::default(), fake.clone());

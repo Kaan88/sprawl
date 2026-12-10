@@ -27,8 +27,20 @@
 //!   list catches accidents and corruption, not another program running as the same user.
 //! - **Put back, into those keys only.** [`restore`] writes the removed values back with the
 //!   same type and bytes, and refuses a backup that names any other key (or a subkey of one the
-//!   part doesn't keep), or that is not in Sprawl's list with the hash it recorded. It adds or
-//!   overwrites the values it holds; values written since it was made stay.
+//!   part doesn't keep), or that is not in Sprawl's list with the hash it recorded. It writes
+//!   only the values the clean-up removed (noted in Sprawl's list after the deletes; a backup
+//!   without that note counts all of its values), and only where the name is free now: a value
+//!   written since with other data stays and is reported ([`Restored`]). In a key whose list
+//!   order (`MRUList`, `MRUListEx`) was written since, that order and the entries it names stay
+//!   as they are, and Put back says so.
+//! - **The deletes trust no second look.** A value is read again, then deleted by its name in
+//!   a second call: Windows has no compare-and-delete for registry values, so a write to that
+//!   name between the two calls would be deleted. The window is microseconds, and Explorer
+//!   writes these keys only when the user runs, types or opens something. Accepted risk: the
+//!   alternative is never removing anything.
+//! - **Bound to a review, per run.** The port's clean-up carries the fingerprint its review
+//!   showed on the registry work item ([`remove_reviewed`]): a part whose values differ now
+//!   is held whole. [`remove`] (1.0.16's front end) is not bound.
 //! - **Off unless the user turns privacy cleaners on**, never ticked for the user, never in a
 //!   space total, at least amber, and plain words that promise nothing (as [`crate::privacy`]).
 //! - **No disk space.** The parts remove no files: they are measured by how many values they
@@ -304,7 +316,7 @@ pub(crate) fn backups_in(dir: &Path) -> Vec<BackupInfo> {
 }
 
 /// How many values `id` would remove now, and a fingerprint of exactly those values (their keys,
-/// names, types and bytes): what a review shows and binds a clean-up to ([`bind_reviewed`]).
+/// names, types and bytes): what a review shows and binds a clean-up to ([`remove_reviewed`]).
 /// None when the part is unknown or its key couldn't be read.
 pub fn fingerprint(id: &str) -> Option<(usize, u64)> {
     let values = read_all(part(id)?, "").ok()?;
@@ -329,41 +341,33 @@ fn values_fingerprint(values: &[Value]) -> u64 {
     u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
 }
 
-/// What a clean-up of this process may remove, once a caller binds it: each part's values as
-/// its review showed them (by [`fingerprint`]). None until [`bind_reviewed`] is called: then
-/// [`remove`] works as it always has (the WinUI front end never binds). Bound, a part is
-/// removed only while its values are exactly the ones reviewed; a part not in the map, or one
-/// whose values changed since (one added, one changed, one gone), is held with nothing removed.
-static REVIEWED: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
-
-/// Binds every later [`remove`] of this process to `reviewed` (part id, the fingerprint its
-/// review showed): the port's clean-up flow calls it before each run.
-pub fn bind_reviewed(reviewed: std::collections::HashMap<String, u64>) {
-    let mut g = REVIEWED.lock().unwrap_or_else(|e| e.into_inner());
-    *g = Some(reviewed);
-}
-
-/// What [`remove`] of `id` is bound to: None unbound; Some(None) bound with no review of `id`.
-fn reviewed_for(id: &str) -> Option<Option<u64>> {
-    let g = REVIEWED.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_ref().map(|m| m.get(id).copied())
-}
-
-/// Bound to a review (`expect` Some), the values read now must be exactly the ones reviewed.
-fn reviewed_ok(expect: Option<Option<u64>>, values: &[Value]) -> Result<(), String> {
+/// Bound to a review (`expect` Some: the fingerprint it showed), the values read now must be
+/// exactly the ones reviewed. Unbound (1.0.16's front end), anything read goes.
+fn reviewed_ok(expect: Option<u64>, values: &[Value]) -> Result<(), String> {
     match expect {
         None => Ok(()),
-        Some(Some(fp)) if fp == values_fingerprint(values) => Ok(()),
-        Some(Some(_)) => Err(format!("nothing was removed: its values changed since the review ({} now). Review it again", values.len())),
-        Some(None) => Err("nothing was removed: it wasn't in the review that confirmed this clean-up".into()),
+        Some(fp) if fp == values_fingerprint(values) => Ok(()),
+        Some(_) => Err(format!("nothing was removed: its values changed since the review ({} now). Review it again", values.len())),
     }
 }
 
 /// Remove `id`'s values now: read them all, write the backup and check it, then delete each
-/// value that is still exactly what was backed up. Nothing is deleted when any of that fails,
-/// nor, once a review is bound ([`bind_reviewed`]), when the values read are not the reviewed
-/// ones. Returns what went (None when nothing did) and the problems, in plain words.
+/// value that is still exactly what was backed up, and note which went (Put back writes only
+/// those). Nothing is deleted when any of that fails. Not bound to a review: 1.0.16's front end
+/// (the port's clean-up uses [`remove_reviewed`]). Returns what went (None when nothing did) and
+/// the problems, in plain words.
 pub fn remove(id: &str) -> (Option<Done>, Vec<String>) {
+    remove_checked(id, None)
+}
+
+/// [`remove`], bound to the review that confirmed it: only while `id`'s values are exactly the
+/// ones whose fingerprint ([`fingerprint`]) the review showed; otherwise nothing is removed. The
+/// fingerprint travels with the run's work item, so nothing of one run binds another.
+pub fn remove_reviewed(id: &str, reviewed: u64) -> (Option<Done>, Vec<String>) {
+    remove_checked(id, Some(reviewed))
+}
+
+fn remove_checked(id: &str, expect: Option<u64>) -> (Option<Done>, Vec<String>) {
     if let Err(e) = crate::require_write() { return (None, vec![e.to_string()]); }
     let Some(p) = part(id) else {
         return (None, vec!["not a registry part Sprawl knows".into()]);
@@ -371,7 +375,7 @@ pub fn remove(id: &str) -> (Option<Done>, Vec<String>) {
     let Some(dir) = backup_dir() else {
         return (None, vec!["nothing was removed: Sprawl's data folder couldn't be found".into()]);
     };
-    remove_bound(p, "", &dir, reviewed_for(id))
+    remove_bound(p, "", &dir, expect)
 }
 
 #[cfg(test)]
@@ -379,8 +383,8 @@ pub(crate) fn remove_in(part: &RegPart, root: &str, dir: &Path) -> (Option<Done>
     remove_bound(part, root, dir, None)
 }
 
-/// [`remove`] of `part` under `root`, with backups in `dir`; `expect` what it is bound to.
-fn remove_bound(part: &RegPart, root: &str, dir: &Path, expect: Option<Option<u64>>) -> (Option<Done>, Vec<String>) {
+/// [`remove`] of `part` under `root`, with backups in `dir`; `expect` the review it is bound to.
+fn remove_bound(part: &RegPart, root: &str, dir: &Path, expect: Option<u64>) -> (Option<Done>, Vec<String>) {
     // one walk to the part's key and its subkeys, every segment opened relative to the last and
     // checked, and every handle kept: the read, the backup, the re-read and the deletes all go
     // through these handles, so a key swapped for a link in between cannot redirect them
@@ -389,83 +393,178 @@ fn remove_bound(part: &RegPart, root: &str, dir: &Path, expect: Option<Option<u6
         Ok(None) => return (None, Vec::new()),
         Err(e) => return (None, vec![format!("nothing was removed: {e}")]),
     };
+    let mut keys: Vec<(String, &dyn KeyIo)> = Vec::new();
+    if let Some(h) = chain.last() {
+        keys.push((part.key.to_string(), h));
+    }
+    for (k, h) in &subs {
+        keys.push((k.clone(), h));
+    }
+    let (done, problems, backup) = remove_values(part, &values, dir, expect, &keys);
+    drop(keys);
+    drop(chain);
+    drop(subs);
+    // only now, and never the backup this run wrote
+    if let Some(b) = &backup {
+        prune(dir, Some(b), now());
+    }
+    (done, problems)
+}
+
+/// One open key, as a removal and a Put back use it: the registry's own through its handle, or
+/// a test's in memory (no test writes the registry for these).
+trait KeyIo {
+    /// The value `name`: its type and bytes, or None when it isn't there.
+    fn get(&self, name: &str) -> Result<Option<(u32, Vec<u8>)>, String>;
+    /// Delete `name`: false when it wasn't there.
+    fn delete(&self, name: &str) -> Result<bool, String>;
+    /// Write `name` with this type and these bytes.
+    fn set(&self, name: &str, kind: u32, data: &[u8]) -> Result<(), String>;
+}
+
+impl KeyIo for Handle {
+    fn get(&self, name: &str) -> Result<Option<(u32, Vec<u8>)>, String> {
+        read_one(self, name)
+    }
+
+    fn delete(&self, name: &str) -> Result<bool, String> {
+        delete_value(self, name)
+    }
+
+    fn set(&self, name: &str, kind: u32, data: &[u8]) -> Result<(), String> {
+        let n = wide(name);
+        // SAFETY: the handle is open for writing values; the name is NUL-terminated UTF-16 and
+        // the data a slice that outlives the call
+        let r = unsafe { RegSetValueExW(self.0, n.as_ptr(), 0, kind, data.as_ptr(), data.len() as u32) };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(format!("Windows couldn't write \"{}\" ({r})", safe(name)))
+        }
+    }
+}
+
+/// The open key `key` among `keys` (the registry compares key names without case).
+fn key_io<'a>(keys: &[(String, &'a dyn KeyIo)], key: &str) -> Option<&'a dyn KeyIo> {
+    keys.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, h)| *h)
+}
+
+/// [`remove_bound`] past the registry read: `values` as read through `keys`. The binding is
+/// checked, the backup written and read back, each value deleted only while it is still exactly
+/// what was backed up, and which went is noted with the backup. What went, the problems, and
+/// the backup written (to keep it from the prune).
+fn remove_values(part: &RegPart, values: &[Value], dir: &Path, expect: Option<u64>, keys: &[(String, &dyn KeyIo)]) -> (Option<Done>, Vec<String>, Option<PathBuf>) {
     // bound to a review: only the values it showed, read now through these handles (only what
     // this read holds is ever deleted, so a value added after it stays too)
-    if let Err(why) = reviewed_ok(expect, &values) {
-        return (None, vec![why]);
+    if let Err(why) = reviewed_ok(expect, values) {
+        return (None, vec![why], None);
     }
     if values.is_empty() {
-        return (None, Vec::new());
+        return (None, Vec::new(), None);
     }
-    let backup = match write_backup(part, &values, dir) {
+    let backup = match write_backup(part, values, dir) {
         Ok(p) => p,
-        Err(e) => return (None, vec![format!("nothing was removed: the backup couldn't be written ({e})")]),
+        Err(e) => return (None, vec![format!("nothing was removed: the backup couldn't be written ({e})")], None),
     };
     // the file must read back exactly as written before a value goes: if it can't, Put back
     // could not be trusted, so nothing is removed
     match read_backup(&backup) {
-        Ok(b) if backup_matches(&b, part, &values) => {}
-        Ok(_) => return (None, vec![format!("nothing was removed: the backup at {} didn't read back as written", backup.display())]),
-        Err(e) => return (None, vec![format!("nothing was removed: the backup at {} couldn't be read back ({e})", backup.display())]),
+        Ok(b) if backup_matches(&b, part, values) => {}
+        Ok(_) => return (None, vec![format!("nothing was removed: the backup at {} didn't read back as written", backup.display())], None),
+        Err(e) => return (None, vec![format!("nothing was removed: the backup at {} couldn't be read back ({e})", backup.display())], None),
     }
     let mut problems = Vec::new();
-    let mut removed = 0;
-    let Some(parent) = chain.last() else { return (None, vec!["the key is gone; nothing was removed, and the backup is kept".into()]) };
-    let mut groups: std::collections::BTreeMap<&str, Vec<&Value>> = Default::default();
-    for v in &values {
-        groups.entry(v.0.as_str()).or_default().push(v);
-    }
-    for (key, items) in &groups {
-        let h: Option<&Handle> = if key.eq_ignore_ascii_case(part.key) {
-            Some(parent)
-        } else {
-            subs.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, h)| h)
-        };
-        let Some(h) = h else {
-            problems.push(format!("{} is not one of the part's keys; left as it is", safe(key)));
+    let mut went: Vec<usize> = Vec::new();
+    let mut strange: Vec<&str> = Vec::new();
+    for (i, (key, name, kind, data)) in values.iter().enumerate() {
+        let Some(h) = key_io(keys, key) else {
+            if !strange.contains(&key.as_str()) {
+                strange.push(key);
+                problems.push(format!("{} is not one of the part's keys; left as it is", safe(key)));
+            }
             continue;
         };
-        for (_, name, kind, data) in items {
-            match read_one(h, name) {
-                Ok(Some((k, d))) if k == *kind && d == *data => match delete_value(h, name) {
-                    Ok(true) => removed += 1,
-                    Ok(false) => {}
-                    Err(e) => problems.push(format!("{}: {}", safe(key), e)),
-                },
-                Ok(None) => problems.push(format!("{}: {} is gone; left as it is", safe(key), safe(name))),
-                // changed since it was read: it is not the value that was backed up, so it stays
-                Ok(Some(_)) => problems.push(format!("{}: {} changed since it was read; left as it is", safe(key), safe(name))),
+        match h.get(name) {
+            Ok(Some((k, d))) if k == *kind && d == *data => match h.delete(name) {
+                Ok(true) => went.push(i),
+                Ok(false) => {}
                 Err(e) => problems.push(format!("{}: {}", safe(key), e)),
-            }
+            },
+            Ok(None) => problems.push(format!("{}: {} is gone; left as it is", safe(key), safe(name))),
+            // changed since it was read: it is not the value that was backed up, so it stays
+            Ok(Some(_)) => problems.push(format!("{}: {} changed since it was read; left as it is", safe(key), safe(name))),
+            Err(e) => problems.push(format!("{}: {}", safe(key), e)),
         }
     }
-    if removed == 0 {
+    if went.is_empty() {
         problems.push("no value could be removed; the backup is kept".into());
     }
-    let done = (removed > 0).then(|| Done {
+    // which values went: Put back writes only those
+    if let Err(e) = note_removed(dir, &backup, &went) {
+        problems.push(format!("which values went couldn't be noted with the backup ({e}); Put back checks each value against what is there now"));
+    }
+    let done = (!went.is_empty()).then(|| Done {
         part: part.id.into(),
         title: part.title.into(),
-        removed,
+        removed: went.len(),
         backup: backup.clone(),
     });
-    drop(chain);
-    drop(subs);
-    // only now, and never the backup this run wrote
-    prune(dir, Some(&backup), now());
-    (done, problems)
+    (done, problems, Some(backup))
 }
 
-/// Put the values of a backup back, with the same type and bytes, into the fixed keys only.
+/// What a Put back did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Restored {
+    /// Values written back.
+    pub written: usize,
+    /// Already there with the same type and bytes: nothing to write.
+    pub already: usize,
+    /// Written since the clean-up with other data: left as they are (key and name).
+    pub conflicts: Vec<String>,
+    /// Keys whose list order (`MRUList`, `MRUListEx`) was written since the clean-up: that order
+    /// and the entries it names were left as they are.
+    pub lists_changed: Vec<String>,
+    /// How many of the backup's values that held.
+    pub list_held: usize,
+    /// In the backup, but not removed by the clean-up (changed or gone before it got to them):
+    /// not written.
+    pub not_removed: usize,
+}
+
+impl Restored {
+    /// What Put back says, for the part titled `title`.
+    pub fn words(&self, title: &str) -> String {
+        let n = self.written;
+        let mut s = format!("Put back {n} {} in {title}. Values written since stay.", if n == 1 { "value" } else { "values" });
+        if !self.conflicts.is_empty() {
+            let k = self.conflicts.len();
+            let shown: Vec<&str> = self.conflicts.iter().take(5).map(String::as_str).collect();
+            let more = if k > 5 { format!(" and {} more", k - 5) } else { String::new() };
+            s += &format!(" {k} {} written since the clean-up {} left as {} ({}{more}).", if k == 1 { "value" } else { "values" }, if k == 1 { "was" } else { "were" }, if k == 1 { "it is" } else { "they are" }, shown.join(", "));
+        }
+        if !self.lists_changed.is_empty() {
+            s += &format!(" The list's order changed since the clean-up, so that order and the entries it names were left as they are ({}).", self.lists_changed.iter().map(|k| k.rsplit('\\').next().unwrap_or(k)).collect::<Vec<_>>().join(", "));
+        }
+        if self.not_removed > 0 {
+            let k = self.not_removed;
+            s += &format!(" {k} {} the clean-up didn't remove {} not written.", if k == 1 { "value" } else { "values" }, if k == 1 { "was" } else { "were" });
+        }
+        s
+    }
+}
+
+/// Put the values a clean-up removed back from its backup, with the same type and bytes, into
+/// the fixed keys only, never over a value written since ([`Restored`] says what stayed).
 /// `expect`: the part the caller offered to put back (the done row's), which the backup must
 /// name too. Refuses a backup that isn't in Sprawl's own list with the hash it recorded, that
 /// names a key outside the list, or that holds a type Sprawl doesn't write.
-pub fn restore(path: &Path, expect: Option<&str>) -> Result<usize, String> {
+pub fn restore(path: &Path, expect: Option<&str>) -> Result<Restored, String> {
     crate::require_write().map_err(|e| e.to_string())?;
     restore_in(path, "", expect)
 }
 
-pub(crate) fn restore_in(path: &Path, root: &str, expect: Option<&str>) -> Result<usize, String> {
-    let bytes = verified_backup_bytes(path)?;
+pub(crate) fn restore_in(path: &Path, root: &str, expect: Option<&str>) -> Result<Restored, String> {
+    let (bytes, removed) = verified_backup_bytes(path)?;
     let backup: Backup = serde_json::from_slice(&bytes).map_err(|e| format!("{} is not a backup file Sprawl can read ({e})", path.display()))?;
     let part = part(&backup.part).ok_or_else(|| format!("\"{}\" is not a registry part Sprawl knows", safe(&backup.part)))?;
     if expect.is_some_and(|e| e != backup.part) {
@@ -478,7 +577,7 @@ pub(crate) fn restore_in(path: &Path, root: &str, expect: Option<&str>) -> Resul
         return Err("this backup names too many values".into());
     }
     // check every key and every value before writing anything
-    let mut checked: Vec<(String, String, u32, Vec<u8>)> = Vec::new();
+    let mut checked: Vec<Value> = Vec::new();
     for v in &backup.values {
         if !key_allowed(part, &v.key) {
             return Err(format!("\"{}\" is not one of the fixed keys for {}, so nothing was put back", safe(&v.key), part.title));
@@ -504,7 +603,7 @@ pub(crate) fn restore_in(path: &Path, root: &str, expect: Option<&str>) -> Resul
     }
     let mut created = 0usize;
     let part_chain = ensure_chain(&full_segments(root, part.key), KEY_EDIT, &mut created).map_err(|e| format!("{e}; nothing was put back"))?;
-    let mut opened: std::collections::HashMap<String, Handle> = Default::default();
+    let mut opened: Vec<(String, Handle)> = Vec::new();
     {
         let Some(last) = part_chain.last() else { return Err("the part's key couldn't be opened; nothing was put back".into()) };
         for key in &keys {
@@ -526,26 +625,107 @@ pub(crate) fn restore_in(path: &Path, root: &str, expect: Option<&str>) -> Resul
                 }
                 Err(e) => return Err(format!("{e}; nothing more was put back")),
             };
-            opened.insert(key.clone(), h);
+            opened.push((key.clone(), h));
         }
     }
     // the part's own handle, from the chain walked once above
-    if let Some(h) = part_chain.into_iter().last() {
-        opened.insert(part.key.to_string(), h);
+    let chain_last = part_chain.last();
+    let mut io: Vec<(String, &dyn KeyIo)> = Vec::new();
+    if let Some(h) = chain_last {
+        io.push((part.key.to_string(), h));
     }
-    let mut written = 0;
-    for (key, value_name, kind, data) in &checked {
-        let Some(h) = opened.get(key) else {
-            return Err(format!("{}: its key wasn't open; {} value(s) were put back before it", safe(key), written));
-        };
-        let name = wide(value_name);
-        let r = unsafe { RegSetValueExW(h.0, name.as_ptr(), 0, *kind, data.as_ptr(), data.len() as u32) };
-        if r != 0 {
-            return Err(format!("{}: Windows couldn't write \"{}\" ({}); {} value(s) were put back before it", safe(key), safe(value_name), r, written));
+    for (k, h) in &opened {
+        io.push((k.clone(), h));
+    }
+    put_back(&checked, removed.as_deref(), &io)
+}
+
+/// The value names that order a list (Explorer's MRU lists).
+const INDEX_NAMES: [&str; 2] = ["MRUList", "MRUListEx"];
+
+/// The entries list order `name` (of type `kind`, data `data`) names, or None when its data
+/// can't be read as one: `MRUList` is a string of letters, each one a value's name;
+/// `MRUListEx` is a run of 32-bit numbers, each one a value's name, ended by `0xFFFFFFFF`.
+fn index_names(name: &str, kind: u32, data: &[u8]) -> Option<Vec<String>> {
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_BINARY: u32 = 3;
+    if name.eq_ignore_ascii_case("MRUList") {
+        if !(kind == REG_SZ || kind == REG_EXPAND_SZ) || data.len() % 2 != 0 {
+            return None;
         }
-        written += 1;
+        let units: Vec<u16> = data.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+        Some(String::from_utf16(&units).ok()?.chars().map(|c| c.to_string()).collect())
+    } else {
+        if kind != REG_BINARY || data.len() % 4 != 0 {
+            return None;
+        }
+        Some(data.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).take_while(|&n| n != u32::MAX).map(|n| n.to_string()).collect())
     }
-    Ok(written)
+}
+
+/// [`restore_in`] past the checks and the keys' opening: `checked`, the backup's values in its
+/// order, written through `keys`. `removed`: which of them the clean-up removed (their places
+/// in the backup), None when that wasn't noted (all count). Each value the clean-up removed is
+/// written only where its name is free now; one written since with the same type and bytes is
+/// already back; one with other data stays and is reported. In a key whose list order
+/// (`MRUList`, `MRUListEx`) is there now and is not the one the clean-up removed, that order
+/// and every entry it names stay as they are (all of the key's when the order can't be read).
+fn put_back(checked: &[Value], removed: Option<&[usize]>, keys: &[(String, &dyn KeyIo)]) -> Result<Restored, String> {
+    let went = |i: usize| removed.is_none_or(|r| r.contains(&i));
+    let mut done = Restored::default();
+    let mut order: Vec<&str> = Vec::new();
+    for (key, ..) in checked {
+        if !order.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+            order.push(key);
+        }
+    }
+    for key in order {
+        let Some(h) = key_io(keys, key) else {
+            return Err(format!("{}: its key wasn't open; {} value(s) were put back before it", safe(key), done.written));
+        };
+        let in_key: Vec<(usize, &Value)> = checked.iter().enumerate().filter(|(_, v)| v.0.eq_ignore_ascii_case(key)).collect();
+        // the list's order as it is now: written since the clean-up, it and what it names stay
+        let mut held: Vec<String> = Vec::new();
+        let mut hold_all = false;
+        let mut changed = false;
+        for index in INDEX_NAMES {
+            let now = h.get(index).map_err(|e| format!("{}: {e}; {} value(s) were put back before it", safe(key), done.written))?;
+            let Some((kind, data)) = now else { continue };
+            let ours = in_key.iter().any(|(i, v)| went(*i) && v.1.eq_ignore_ascii_case(index) && v.2 == kind && v.3 == data);
+            if ours {
+                continue;
+            }
+            changed = true;
+            held.push(index.to_string());
+            match index_names(index, kind, &data) {
+                Some(names) => held.extend(names),
+                None => hold_all = true,
+            }
+        }
+        if changed {
+            done.lists_changed.push(key.to_string());
+        }
+        for (i, (_, name, kind, data)) in in_key {
+            if !went(i) {
+                done.not_removed += 1;
+                continue;
+            }
+            if changed && (hold_all || held.iter().any(|n| n.eq_ignore_ascii_case(name))) {
+                done.list_held += 1;
+                continue;
+            }
+            match h.get(name).map_err(|e| format!("{}: {e}; {} value(s) were put back before it", safe(key), done.written))? {
+                None => {
+                    h.set(name, *kind, data).map_err(|e| format!("{}: {e}; {} value(s) were put back before it", safe(key), done.written))?;
+                    done.written += 1;
+                }
+                Some((k, d)) if k == *kind && d == *data => done.already += 1,
+                Some(_) => done.conflicts.push(format!(r"{}\{}", key.rsplit('\\').next().unwrap_or(key), safe(name))),
+            }
+        }
+    }
+    Ok(done)
 }
 
 /// A value read from the registry: its key relative to HKCU, its name, its type and bytes.
@@ -863,6 +1043,11 @@ struct ManifestFile {
     sha256: String,
     part: String,
     values: usize,
+    /// Which of the backup's values the clean-up removed (their places in it), noted after the
+    /// deletes. Absent (a backup from before this note, or one whose note couldn't be written):
+    /// Put back counts all of them, and still writes none over a value that is there now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removed: Option<Vec<usize>>,
 }
 
 fn write_backup(part: &RegPart, values: &[Value], dir: &Path) -> Result<PathBuf, String> {
@@ -891,8 +1076,8 @@ fn write_backup(part: &RegPart, values: &[Value], dir: &Path) -> Result<PathBuf,
 }
 
 /// Read a backup's bytes, only when its name is in Sprawl's list and its SHA-256 is the one
-/// recorded there.
-fn verified_backup_bytes(path: &Path) -> Result<Vec<u8>, String> {
+/// recorded there; with which of its values the clean-up removed, when that was noted.
+fn verified_backup_bytes(path: &Path) -> Result<(Vec<u8>, Option<Vec<usize>>), String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() || meta.len() > MAX_BACKUP {
         return Err(format!("{} is not a backup file Sprawl wrote", path.display()));
@@ -907,7 +1092,7 @@ fn verified_backup_bytes(path: &Path) -> Result<Vec<u8>, String> {
     if hash_hex(&bytes) != entry.sha256 {
         return Err("this backup changed since Sprawl wrote it, so nothing was put back".into());
     }
-    Ok(bytes)
+    Ok((bytes, entry.removed.clone()))
 }
 
 fn read_backup(path: &Path) -> Result<Backup, String> {
@@ -953,7 +1138,17 @@ fn remember_backup(dir: &Path, path: &Path, bytes: &[u8], part: &str, values: us
     let mut m = read_manifest(dir)?;
     m.version = 1;
     m.files.retain(|e| e.name != name);
-    m.files.push(ManifestFile { name, sha256: hash_hex(bytes), part: part.into(), values });
+    m.files.push(ManifestFile { name, sha256: hash_hex(bytes), part: part.into(), values, removed: None });
+    save_manifest(dir, &m)
+}
+
+/// Note in Sprawl's list which values of the backup at `path` the clean-up removed (their
+/// places in it): Put back writes only those.
+fn note_removed(dir: &Path, path: &Path, went: &[usize]) -> Result<(), String> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return Err("the backup's name isn't text".into()) };
+    let mut m = read_manifest(dir)?;
+    let Some(entry) = m.files.iter_mut().find(|e| e.name == name) else { return Err("the backup isn't in Sprawl's list".into()) };
+    entry.removed = Some(went.to_vec());
     save_manifest(dir, &m)
 }
 
@@ -1146,18 +1341,190 @@ mod tests {
         let fp = values_fingerprint(&reviewed);
         // the same values, read in another order: the same fingerprint
         assert_eq!(values_fingerprint(&[v("b", b"2"), v("a", b"1")]), fp);
-        assert!(reviewed_ok(Some(Some(fp)), &reviewed).is_ok());
+        assert!(reviewed_ok(Some(fp), &reviewed).is_ok());
         // a value added after the review: nothing is removed
         let added = vec![v("a", b"1"), v("b", b"2"), v("c", b"3")];
-        let why = reviewed_ok(Some(Some(fp)), &added).unwrap_err();
+        let why = reviewed_ok(Some(fp), &added).unwrap_err();
         assert!(why.starts_with("nothing was removed: its values changed since the review (3 now)"), "{why}");
         // one changed, one gone: the same
-        assert!(reviewed_ok(Some(Some(fp)), &[v("a", b"1"), v("b", b"9")]).is_err());
-        assert!(reviewed_ok(Some(Some(fp)), &[v("a", b"1")]).is_err());
-        // bound, but this part wasn't reviewed: nothing
-        assert!(reviewed_ok(Some(None), &reviewed).is_err());
+        assert!(reviewed_ok(Some(fp), &[v("a", b"1"), v("b", b"9")]).is_err());
+        assert!(reviewed_ok(Some(fp), &[v("a", b"1")]).is_err());
         // unbound (the WinUI front end): as before
         assert!(reviewed_ok(None, &added).is_ok());
+    }
+
+    /// A key in memory: what a removal and a Put back see and do, with no registry.
+    #[derive(Default)]
+    struct MemKey(std::cell::RefCell<Vec<(String, u32, Vec<u8>)>>);
+
+    impl MemKey {
+        fn with(values: &[(&str, u32, &[u8])]) -> MemKey {
+            MemKey(std::cell::RefCell::new(values.iter().map(|(n, k, d)| (n.to_string(), *k, d.to_vec())).collect()))
+        }
+
+        fn value(&self, name: &str) -> Option<(u32, Vec<u8>)> {
+            self.0.borrow().iter().find(|(n, ..)| n.eq_ignore_ascii_case(name)).map(|(_, k, d)| (*k, d.clone()))
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut n: Vec<String> = self.0.borrow().iter().map(|(n, ..)| n.clone()).collect();
+            n.sort();
+            n
+        }
+    }
+
+    impl KeyIo for MemKey {
+        fn get(&self, name: &str) -> Result<Option<(u32, Vec<u8>)>, String> {
+            Ok(self.value(name))
+        }
+
+        fn delete(&self, name: &str) -> Result<bool, String> {
+            let mut v = self.0.borrow_mut();
+            let before = v.len();
+            v.retain(|(n, ..)| !n.eq_ignore_ascii_case(name));
+            Ok(v.len() < before)
+        }
+
+        fn set(&self, name: &str, kind: u32, data: &[u8]) -> Result<(), String> {
+            let mut v = self.0.borrow_mut();
+            v.retain(|(n, ..)| !n.eq_ignore_ascii_case(name));
+            v.push((name.to_string(), kind, data.to_vec()));
+            Ok(())
+        }
+    }
+
+    /// A key's values as a removal reads them (`read_all_held`'s shape).
+    fn read_mem(part: &RegPart, key: &MemKey) -> Vec<Value> {
+        key.0.borrow().iter().map(|(n, k, d)| (part.key.to_string(), n.clone(), *k, d.clone())).collect()
+    }
+
+    /// The backup a removal wrote, as Put back reads it: its values in order, and which went.
+    fn backup_of(dir: &Path, backup: &Path) -> (Vec<Value>, Option<Vec<usize>>) {
+        let b = read_backup(backup).unwrap();
+        let values = b.values.iter().map(|v| (v.key.clone(), v.name.clone(), v.kind, unhex(&v.data).unwrap())).collect();
+        let entry = read_manifest(dir).unwrap().files.into_iter().find(|e| dir.join(&e.name) == backup).unwrap();
+        (values, entry.removed)
+    }
+
+    /// `remove_bound` past the registry read, through a key in memory: bound to a review, a part
+    /// whose values changed since is held whole; unbound (1.0.16's), it goes as before. The
+    /// binding is the call's own: nothing of one removal binds the next.
+    #[test]
+    fn a_removal_bound_on_its_work_item_takes_only_what_its_review_showed() {
+        let dir = test_dir();
+        let part = part("registry.explorer/runmru").unwrap();
+        let key = MemKey::with(&[("a", SZ, &utf16("notepad")), ("MRUList", SZ, &utf16("a"))]);
+        let fp = values_fingerprint(&read_mem(part, &key));
+        // a command typed since the review: held, nothing removed, no backup written
+        key.set("b", SZ, &utf16("calc")).unwrap();
+        let keys: Vec<(String, &dyn KeyIo)> = vec![(part.key.to_string(), &key)];
+        let (done, problems, backup) = remove_values(part, &read_mem(part, &key), &dir.0, Some(fp), &keys);
+        assert!(done.is_none() && backup.is_none(), "{problems:?}");
+        assert!(problems[0].starts_with("nothing was removed: its values changed since the review (3 now)"), "{problems:?}");
+        assert_eq!(key.names(), ["MRUList", "a", "b"]);
+        // unbound, the next removal (1.0.16's) takes what it reads: the earlier binding is gone
+        let (done, problems, _) = remove_values(part, &read_mem(part, &key), &dir.0, None, &keys);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(done.unwrap().removed, 3);
+        assert!(key.names().is_empty());
+        // bound to exactly what is there: it goes
+        let key = MemKey::with(&[("a", SZ, &utf16("notepad"))]);
+        let keys: Vec<(String, &dyn KeyIo)> = vec![(part.key.to_string(), &key)];
+        let fp = values_fingerprint(&read_mem(part, &key));
+        let (done, problems, _) = remove_values(part, &read_mem(part, &key), &dir.0, Some(fp), &keys);
+        assert!(problems.is_empty() && done.is_some_and(|d| d.removed == 1), "{problems:?}");
+    }
+
+    /// Put back into a key the user filled again since the clean-up (a command typed in the Run
+    /// box): the new command, its letter and the list's order stay as they are, and Put back
+    /// says so; the old entries the new order doesn't name come back. Nothing is written over a
+    /// value with other data, and a value already back is left alone.
+    #[test]
+    fn put_back_never_writes_over_a_list_filled_again() {
+        let dir = test_dir();
+        let part = part("registry.explorer/runmru").unwrap();
+        let key = MemKey::with(&[("a", SZ, &utf16("notepad")), ("b", SZ, &utf16("calc")), ("MRUList", SZ, &utf16("ba"))]);
+        let keys: Vec<(String, &dyn KeyIo)> = vec![(part.key.to_string(), &key)];
+        let (done, problems, backup) = remove_values(part, &read_mem(part, &key), &dir.0, None, &keys);
+        assert!(problems.is_empty() && done.is_some_and(|d| d.removed == 3), "{problems:?}");
+        let (values, removed) = backup_of(&dir.0, &backup.unwrap());
+        assert_eq!(removed.as_deref(), Some(&[0, 1, 2][..]), "which values went is noted with the backup");
+        // a new command typed since: Explorer writes `a` and an order that names it
+        key.set("a", SZ, &utf16("cmd")).unwrap();
+        key.set("MRUList", SZ, &utf16("a")).unwrap();
+        let r = put_back(&values, removed.as_deref(), &keys).unwrap();
+        assert_eq!(key.value("a"), Some((SZ, utf16("cmd"))), "the new command stays");
+        assert_eq!(key.value("MRUList"), Some((SZ, utf16("a"))), "its order stays");
+        assert_eq!(key.value("b"), Some((SZ, utf16("calc"))), "an old entry the new order doesn't name is back");
+        assert_eq!((r.written, r.list_held, r.lists_changed.len(), r.conflicts.len()), (1, 2, 1, 0), "{r:?}");
+        let words = r.words(part.title);
+        assert!(words.starts_with("Put back 1 value in Run box history. Values written since stay.") && words.contains("order changed since the clean-up"), "{words}");
+        // a list without an order: a value written since with other data stays and is named,
+        // one already back is left, a free name is written
+        let typed = super::part("registry.explorer/typedpaths").unwrap();
+        let key = MemKey::with(&[("url1", SZ, &utf16(r"C:\a")), ("url2", SZ, &utf16(r"C:\b")), ("url3", SZ, &utf16(r"C:\c"))]);
+        let keys: Vec<(String, &dyn KeyIo)> = vec![(typed.key.to_string(), &key)];
+        let (_, _, backup) = remove_values(typed, &read_mem(typed, &key), &dir.0, None, &keys);
+        let (values, removed) = backup_of(&dir.0, &backup.unwrap());
+        key.set("url1", SZ, &utf16(r"D:\new")).unwrap();
+        key.set("url3", SZ, &utf16(r"C:\c")).unwrap();
+        let r = put_back(&values, removed.as_deref(), &keys).unwrap();
+        assert_eq!(key.value("url1"), Some((SZ, utf16(r"D:\new"))), "never written over");
+        assert_eq!(key.value("url2"), Some((SZ, utf16(r"C:\b"))));
+        assert_eq!((r.written, r.already, r.conflicts.clone()), (1, 1, vec![r"TypedPaths\url1".to_string()]), "{r:?}");
+        assert!(r.words(typed.title).contains("1 value written since the clean-up was left as it is (TypedPaths\\url1)"), "{}", r.words(typed.title));
+    }
+
+    /// A clean-up that removed only some values (one changed under it): Put back writes only
+    /// those it removed, whatever is at the others' names now.
+    #[test]
+    fn put_back_after_a_partial_removal_writes_only_what_went() {
+        let dir = test_dir();
+        let part = part("registry.explorer/typedpaths").unwrap();
+        let key = MemKey::with(&[("url1", SZ, &utf16(r"C:\a")), ("url2", SZ, &utf16(r"C:\b")), ("url3", SZ, &utf16(r"C:\c"))]);
+        let keys: Vec<(String, &dyn KeyIo)> = vec![(part.key.to_string(), &key)];
+        // url2 changes between the read and its delete: it stays, as the removal says
+        let mut values = read_mem(part, &key);
+        key.set("url2", SZ, &utf16(r"C:\changed")).unwrap();
+        values.sort();
+        let (done, problems, backup) = remove_values(part, &values, &dir.0, None, &keys);
+        assert_eq!(done.unwrap().removed, 2);
+        assert!(problems.iter().any(|p| p.contains("url2 changed since it was read")), "{problems:?}");
+        let (values, removed) = backup_of(&dir.0, &backup.unwrap());
+        let at = |n: &str| values.iter().position(|v| v.1 == n).unwrap();
+        assert!(removed.as_ref().is_some_and(|r| r.len() == 2 && !r.contains(&at("url2"))));
+        // the user removes url2 since: its old bytes, which the clean-up never removed, are not
+        // written back
+        key.delete("url2").unwrap();
+        let r = put_back(&values, removed.as_deref(), &keys).unwrap();
+        assert_eq!(key.names(), ["url1", "url3"]);
+        assert_eq!((r.written, r.not_removed), (2, 1), "{r:?}");
+        assert!(r.words(part.title).contains("1 value the clean-up didn't remove was not written"));
+        // a backup whose note is missing (an older Sprawl's): every value counts, still never
+        // over one that is there
+        key.set("url1", SZ, &utf16(r"E:\x")).unwrap();
+        let r = put_back(&values, None, &keys).unwrap();
+        assert_eq!(key.value("url1"), Some((SZ, utf16(r"E:\x"))));
+        assert_eq!(key.value("url2"), Some((SZ, utf16(r"C:\b"))));
+        assert_eq!((r.written, r.already, r.conflicts.len()), (1, 1, 1), "{r:?}");
+    }
+
+    /// The orders Explorer's lists use: a string of letters, or numbers ended by 0xFFFFFFFF;
+    /// anything else can't be read (Put back then holds every entry of that key).
+    #[test]
+    fn a_lists_order_names_its_entries() {
+        assert_eq!(index_names("MRUList", SZ, &utf16("cba")), Some(vec!["c".into(), "b".into(), "a".into()]));
+        assert_eq!(index_names("MRUListEx", BINARY, &[2, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]), Some(vec!["2".into(), "0".into()]));
+        assert_eq!(index_names("MRUListEx", BINARY, &[1, 2, 3]), None);
+        assert_eq!(index_names("MRUList", DWORD, &[1, 0, 0, 0]), None);
+        // an order that can't be read holds the whole key
+        let run = part("registry.explorer/runmru").unwrap();
+        let key = MemKey::with(&[("MRUList", DWORD, &[1, 0, 0, 0])]);
+        let keys: Vec<(String, &dyn KeyIo)> = vec![(run.key.to_string(), &key)];
+        let values = vec![(run.key.to_string(), "z".to_string(), SZ, utf16("x"))];
+        let r = put_back(&values, None, &keys).unwrap();
+        assert_eq!((r.written, r.list_held), (0, 1));
+        assert!(key.value("z").is_none());
     }
 
     /// A key under HKCU\Software\SprawlTest-<random> for one test, removed when it goes out of
@@ -1406,7 +1773,7 @@ mod tests {
         }
         // a listed backup whose file someone deleted
         let mut m = read_manifest(&dir.0).unwrap();
-        m.files.push(ManifestFile { name: format!("{PREFIX}{:010}-99.json", 5), sha256: "00".into(), part: "registry.explorer/runmru".into(), values: 0 });
+        m.files.push(ManifestFile { name: format!("{PREFIX}{:010}-99.json", 5), sha256: "00".into(), part: "registry.explorer/runmru".into(), values: 0, removed: None });
         save_manifest(&dir.0, &m).unwrap();
         prune(&dir.0, Some(&real), now());
         assert!(real.exists(), "the real backup survives");
@@ -1488,7 +1855,7 @@ mod tests {
         let path = dir.0.read_dir().unwrap().map(|e| e.unwrap().path()).find(|p| backup_stamp(&p.file_name().unwrap().to_string_lossy()).is_some()).unwrap();
         // another part's backup is refused
         assert!(restore_in(&path, &root, Some("registry.explorer/runmru")).unwrap_err().contains("not registry.explorer/runmru"));
-        assert_eq!(restore_in(&path, &root, Some(part.id)).unwrap(), 7);
+        assert_eq!(restore_in(&path, &root, Some(part.id)).unwrap().written, 7);
         let after = values_of(&root, part.key);
         for name in ["MRUListEx", "0", "flag", "old"] {
             assert_eq!(one(&after, name), one(&before, name), "{name}");
@@ -1887,7 +2254,7 @@ mod tests {
         let mut m = read_manifest(dir).unwrap();
         m.version = 1;
         m.files.retain(|e| e.name != name);
-        m.files.push(ManifestFile { name: name.into(), sha256: hash_hex(bytes), part: part.into(), values });
+        m.files.push(ManifestFile { name: name.into(), sha256: hash_hex(bytes), part: part.into(), values, removed: None });
         save_manifest(dir, &m).unwrap();
     }
 

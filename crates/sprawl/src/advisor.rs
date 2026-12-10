@@ -2157,12 +2157,12 @@ impl State {
         if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
         let Some(rec) = self.advisor.cleanup.done().and_then(|d| d.registry.get(i)).cloned() else { return };
         match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part)) {
-            Ok(n) => {
+            Ok(r) => {
                 if let Some(d) = self.advisor.cleanup.done_mut() {
                     d.registry.remove(i);
                 }
                 self.refresh_registry_advice();
-                self.adv_say(&format!("Put back {n} {} in {}. Values written since stay.", if n == 1 { "value" } else { "values" }, rec.title));
+                self.adv_say(&r.words(&rec.title));
             }
             Err(e) => self.adv_say(&format!("The backup couldn't be put back: {e}")),
         }
