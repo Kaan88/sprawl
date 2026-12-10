@@ -136,6 +136,15 @@ pub(crate) enum Msg {
     Prepared,
 }
 
+/// What a secondary press on a Search result opens ([`Next::search_menu`]).
+#[derive(Debug, PartialEq)]
+enum SearchMenu {
+    /// Explorer's own menu for the result's path, with the count of results picked.
+    Windows(PathBuf, usize),
+    /// The row menu, on these results.
+    Rows(Target),
+}
+
 /// What a scan reads.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Source {
@@ -993,16 +1002,33 @@ impl Next {
     /// is one of them, else on `i` alone, which the keyboard's row moves to and the other picks
     /// are let go (the WinUI front end's `menu_pick`).
     fn search_row_menu(&mut self, i: usize, x: f32, y: f32, by_key: bool) {
-        let Some(&row) = self.page.hits.rows.get(i) else { return };
+        if let Some(SearchMenu::Rows(target)) = self.search_menu(i, false, by_key) {
+            self.open_row_menu(target, x, y, by_key);
+        }
+    }
+
+    /// A secondary press (or the menu key) on Search result `i`: the picks are made as the
+    /// WinUI front end's `row_menu` makes them (`menu_keeps_picks`: a row among the picks keeps
+    /// them, another is picked alone, and the keyboard goes to it), then counted. Shift+right-click
+    /// with at most one result picked is Explorer's own menu for the row; else the row menu, where
+    /// the Windows menu is off for several. None when there is no such result.
+    fn search_menu(&mut self, i: usize, shift: bool, by_key: bool) -> Option<SearchMenu> {
+        let &row = self.page.hits.rows.get(i)?;
         if !self.page.picks.contains(&row) {
-            self.page.picks.clear();
+            self.page.clear_picks();
         }
         self.page.cursor = Some(i);
         self.page.focus = Focus::Rows;
+        // the picks, or with none the keyboard's row (`search_delete::count`)
+        let picked = self.page.picks.len().max(1);
+        if shift && !by_key && picked <= 1 {
+            let (k, id) = row;
+            let path = self.page.places.get(k as usize)?.ix.path_of(id);
+            return Some(SearchMenu::Windows(path, picked));
+        }
         let paths = self.page.target_paths(100_000);
         // a result comes from a saved scan or a folder read at start, never the scan on screen
-        let picked = paths.len();
-        self.open_row_menu(Target { surface: Surface::Search, paths, picked, on_scan: false }, x, y, by_key);
+        Some(SearchMenu::Rows(Target { surface: Surface::Search, picked: paths.len(), paths, on_scan: false }))
     }
 
     /// Opens the row menu on `target` at `(x, y)`.
@@ -1651,11 +1677,10 @@ impl App for Next {
             Event::Press { x, y, button: Button::Right, .. } => match self.target(w, h, x, y) {
                 Some(Hover::Header(_)) => self.open_columns(cx, x, y),
                 Some(Hover::Row(i)) if self.mods.shift => {
-                    if let Some(&(k, id)) = self.page.hits.rows.get(i) {
-                        if let Some(p) = self.page.places.get(k as usize).map(|p| p.ix.path_of(id)) {
-                            self.page.cursor = Some(i);
-                            self.windows_menu(cx, p, false, 1);
-                        }
+                    match self.search_menu(i, true, false) {
+                        Some(SearchMenu::Windows(path, picked)) => self.windows_menu(cx, path, false, picked),
+                        Some(SearchMenu::Rows(target)) => self.open_row_menu(target, x, y, false),
+                        None => {}
                     }
                     cx.request_redraw_all();
                 }
@@ -2487,6 +2512,48 @@ mod tests {
         assert_eq!(folder_to_scan(keep.join("keep.bin")), Some(keep.clone()));
         assert_eq!(folder_to_scan(dir.path().join("gone").join("x.bin")), None);
         assert!(open_path(&dir.path().join("gone")).contains("isn't there any more"));
+    }
+
+    /// The window over a folder of three files, read as a place for Search, and the results of
+    /// a search for them (biggest first: c.bin, b.bin, a.bin).
+    fn searched() -> (Next, sprawl_core::local::OwnedDir) {
+        let dir = temp("search-picks");
+        for (name, n) in [("a.bin", 10), ("b.bin", 20), ("c.bin", 30)] {
+            std::fs::write(dir.path().join(name), vec![b'x'; n]).unwrap();
+        }
+        let mut n = next();
+        n.page.places.push(Arc::new(find::scan(dir.path(), &[]).unwrap()));
+        let hits = find::search(&n.page.places, ".bin", n.page.sort(), 1, &AtomicBool::new(false)).unwrap();
+        assert!(n.page.set_hits(hits, 1));
+        assert_eq!(n.page.hits.rows.len(), 3);
+        (n, dir)
+    }
+
+    #[test]
+    fn search_shift_right_click_takes_the_menus_picks_and_counts_them_as_the_winui_front_end() {
+        let (mut n, dir) = searched();
+        let path = |n: &Next, i: usize| {
+            let (k, id) = n.page.hits.rows[i];
+            n.page.places[k as usize].ix.path_of(id)
+        };
+        assert_eq!(path(&n, 0), dir.path().join("c.bin"));
+        // two results picked, Shift+right-click on the second of them (not the first pick): the
+        // row menu on both, where the Windows menu is off for several
+        n.page.toggle_pick(1);
+        n.page.toggle_pick(2);
+        let Some(SearchMenu::Rows(t)) = n.search_menu(2, true, false) else { panic!("the row menu") };
+        assert_eq!((t.picked, t.paths), (2, vec![path(&n, 1), path(&n, 2)]));
+        assert_eq!(n.page.cursor, Some(2));
+        // on a result that is not picked: it alone, and Explorer's menu for it with a count of one
+        assert_eq!(n.search_menu(0, true, false), Some(SearchMenu::Windows(path(&n, 0), 1)));
+        assert!(n.page.picks.is_empty() && n.page.cursor == Some(0));
+        // one result picked, Shift+right-click on it: Explorer's menu
+        n.page.toggle_pick(1);
+        assert_eq!(n.search_menu(1, true, false), Some(SearchMenu::Windows(path(&n, 1), 1)));
+        // the menu key never opens Explorer's menu, nor does a plain right-click
+        assert!(matches!(n.search_menu(1, true, true), Some(SearchMenu::Rows(_))));
+        assert!(matches!(n.search_menu(1, false, false), Some(SearchMenu::Rows(ref t)) if t.picked == 1));
+        assert_eq!(n.search_menu(9, true, false), None);
     }
 
     /// A folder with `keep\a.bin` (100 bytes) and `skip\b.bin` (5000 bytes).

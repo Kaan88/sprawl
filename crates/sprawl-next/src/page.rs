@@ -509,6 +509,11 @@ impl Page {
         true
     }
 
+    /// Every tick taken off.
+    pub fn clear_picks(&mut self) {
+        self.picks.clear();
+    }
+
     /// Ticks row `i`, or takes its tick off.
     pub fn toggle_pick(&mut self, i: usize) {
         if let Some(&row) = self.hits.rows.get(i) {
