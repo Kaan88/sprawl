@@ -303,9 +303,66 @@ pub(crate) fn backups_in(dir: &Path) -> Vec<BackupInfo> {
     out
 }
 
+/// How many values `id` would remove now, and a fingerprint of exactly those values (their keys,
+/// names, types and bytes): what a review shows and binds a clean-up to ([`bind_reviewed`]).
+/// None when the part is unknown or its key couldn't be read.
+pub fn fingerprint(id: &str) -> Option<(usize, u64)> {
+    let values = read_all(part(id)?, "").ok()?;
+    Some((values.len(), values_fingerprint(&values)))
+}
+
+/// The fingerprint of a set of values, whatever order they were read in.
+fn values_fingerprint(values: &[Value]) -> u64 {
+    let mut sorted: Vec<&Value> = values.iter().collect();
+    sorted.sort();
+    let mut h = sha2::Sha256::new();
+    for (key, name, kind, data) in sorted {
+        for field in [key.as_bytes(), name.as_bytes()] {
+            h.update((field.len() as u64).to_le_bytes());
+            h.update(field);
+        }
+        h.update(kind.to_le_bytes());
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(data);
+    }
+    let d = h.finalize();
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+}
+
+/// What a clean-up of this process may remove, once a caller binds it: each part's values as
+/// its review showed them (by [`fingerprint`]). None until [`bind_reviewed`] is called: then
+/// [`remove`] works as it always has (the WinUI front end never binds). Bound, a part is
+/// removed only while its values are exactly the ones reviewed; a part not in the map, or one
+/// whose values changed since (one added, one changed, one gone), is held with nothing removed.
+static REVIEWED: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+
+/// Binds every later [`remove`] of this process to `reviewed` (part id, the fingerprint its
+/// review showed): the port's clean-up flow calls it before each run.
+pub fn bind_reviewed(reviewed: std::collections::HashMap<String, u64>) {
+    let mut g = REVIEWED.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(reviewed);
+}
+
+/// What [`remove`] of `id` is bound to: None unbound; Some(None) bound with no review of `id`.
+fn reviewed_for(id: &str) -> Option<Option<u64>> {
+    let g = REVIEWED.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().map(|m| m.get(id).copied())
+}
+
+/// Bound to a review (`expect` Some), the values read now must be exactly the ones reviewed.
+fn reviewed_ok(expect: Option<Option<u64>>, values: &[Value]) -> Result<(), String> {
+    match expect {
+        None => Ok(()),
+        Some(Some(fp)) if fp == values_fingerprint(values) => Ok(()),
+        Some(Some(_)) => Err(format!("nothing was removed: its values changed since the review ({} now). Review it again", values.len())),
+        Some(None) => Err("nothing was removed: it wasn't in the review that confirmed this clean-up".into()),
+    }
+}
+
 /// Remove `id`'s values now: read them all, write the backup and check it, then delete each
-/// value that is still exactly what was backed up. Nothing is deleted when any of that fails.
-/// Returns what went (None when nothing did) and the problems, in plain words.
+/// value that is still exactly what was backed up. Nothing is deleted when any of that fails,
+/// nor, once a review is bound ([`bind_reviewed`]), when the values read are not the reviewed
+/// ones. Returns what went (None when nothing did) and the problems, in plain words.
 pub fn remove(id: &str) -> (Option<Done>, Vec<String>) {
     if let Err(e) = crate::require_write() { return (None, vec![e.to_string()]); }
     let Some(p) = part(id) else {
@@ -314,10 +371,16 @@ pub fn remove(id: &str) -> (Option<Done>, Vec<String>) {
     let Some(dir) = backup_dir() else {
         return (None, vec!["nothing was removed: Sprawl's data folder couldn't be found".into()]);
     };
-    remove_in(p, "", &dir)
+    remove_bound(p, "", &dir, reviewed_for(id))
 }
 
+#[cfg(test)]
 pub(crate) fn remove_in(part: &RegPart, root: &str, dir: &Path) -> (Option<Done>, Vec<String>) {
+    remove_bound(part, root, dir, None)
+}
+
+/// [`remove`] of `part` under `root`, with backups in `dir`; `expect` what it is bound to.
+fn remove_bound(part: &RegPart, root: &str, dir: &Path, expect: Option<Option<u64>>) -> (Option<Done>, Vec<String>) {
     // one walk to the part's key and its subkeys, every segment opened relative to the last and
     // checked, and every handle kept: the read, the backup, the re-read and the deletes all go
     // through these handles, so a key swapped for a link in between cannot redirect them
@@ -326,6 +389,11 @@ pub(crate) fn remove_in(part: &RegPart, root: &str, dir: &Path) -> (Option<Done>
         Ok(None) => return (None, Vec::new()),
         Err(e) => return (None, vec![format!("nothing was removed: {e}")]),
     };
+    // bound to a review: only the values it showed, read now through these handles (only what
+    // this read holds is ever deleted, so a value added after it stays too)
+    if let Err(why) = reviewed_ok(expect, &values) {
+        return (None, vec![why]);
+    }
     if values.is_empty() {
         return (None, Vec::new());
     }
@@ -1069,6 +1137,28 @@ extern "system" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No registry is read or written here: the values are made in memory.
+    #[test]
+    fn a_bound_removal_takes_only_the_values_its_review_showed() {
+        let v = |name: &str, data: &[u8]| (r"Software\X".to_string(), name.to_string(), 3u32, data.to_vec());
+        let reviewed = vec![v("a", b"1"), v("b", b"2")];
+        let fp = values_fingerprint(&reviewed);
+        // the same values, read in another order: the same fingerprint
+        assert_eq!(values_fingerprint(&[v("b", b"2"), v("a", b"1")]), fp);
+        assert!(reviewed_ok(Some(Some(fp)), &reviewed).is_ok());
+        // a value added after the review: nothing is removed
+        let added = vec![v("a", b"1"), v("b", b"2"), v("c", b"3")];
+        let why = reviewed_ok(Some(Some(fp)), &added).unwrap_err();
+        assert!(why.starts_with("nothing was removed: its values changed since the review (3 now)"), "{why}");
+        // one changed, one gone: the same
+        assert!(reviewed_ok(Some(Some(fp)), &[v("a", b"1"), v("b", b"9")]).is_err());
+        assert!(reviewed_ok(Some(Some(fp)), &[v("a", b"1")]).is_err());
+        // bound, but this part wasn't reviewed: nothing
+        assert!(reviewed_ok(Some(None), &reviewed).is_err());
+        // unbound (the WinUI front end): as before
+        assert!(reviewed_ok(None, &added).is_ok());
+    }
 
     /// A key under HKCU\Software\SprawlTest-<random> for one test, removed when it goes out of
     /// scope, also when the test fails part way.
