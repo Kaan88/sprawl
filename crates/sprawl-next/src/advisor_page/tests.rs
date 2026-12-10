@@ -335,13 +335,18 @@ fn closing_waits_for_a_running_uncompress() {
     let (tx, rx) = channel();
     pg.uncompress = Some(Uncompressing { record: c, rx, status: String::new() });
     shared.borrow_mut().flow.file_op = true;
-    // the close: nothing asked, the window stays while the worker runs
-    QUESTIONS.with(|q| q.set(0));
-    assert!(pg.hold_close(&mut cancel), "the window stays while it runs");
-    assert_eq!(QUESTIONS.with(Cell::get), 0);
+    // the first close is asked (round 5 #8); No, the default, keeps the window as it was
+    let mut asked: Vec<String> = Vec::new();
+    assert!(pg.hold_close(&mut |title, text, _| { asked.push(format!("{title} {text}")); false }), "the window stays while it runs");
+    assert!(asked.len() == 1 && asked[0].contains("Close when it has finished?"), "{asked:?}");
+    assert_eq!(pg.note, None, "No: nothing changed");
+    assert!(!pg.background_poll().close);
+    // asked again, yes: the window closes when it has ended
+    assert!(pg.hold_close(&mut |_, _, button| button == CLOSE_AFTER_UNCOMPRESS.2));
     assert_eq!(pg.note.as_deref(), Some(CLOSING_AFTER_UNCOMPRESS));
     assert!(!pg.background_poll().close, "not before it has ended");
-    // closed again meanwhile: asked; No keeps waiting
+    // closed again meanwhile: asked "Close anyway"; No keeps waiting
+    QUESTIONS.with(|q| q.set(0));
     assert!(pg.hold_close(&mut cancel));
     assert_eq!(QUESTIONS.with(Cell::get), 1);
     // it ends: taken in, its save queued, and the window closes
@@ -352,6 +357,34 @@ fn closing_waits_for_a_running_uncompress() {
     let mut tab = CleanersTab(shared);
     assert_eq!(Body::flush_memory(&mut tab, Duration::from_secs(5)), Ok(()));
     assert!(saved.lock().unwrap().last().is_some_and(|(mine, _)| mine.compressed.is_empty()), "the close waited for the save without it");
+}
+
+/// Round 5 #7: an uncompress the close was waiting for fails: what went wrong is shown and the
+/// window stays open with it; the next close closes. One that failed just before a close, not
+/// yet seen, holds that close the same way.
+#[test]
+fn an_uncompress_that_fails_while_the_close_waits_is_shown_first() {
+    let c = Compressed { path: r"C:\sprawl-test-nowhere\compressed".into(), alg: "xpress8k".into(), when: 0, saved: 1 << 20, size: 2 << 20, partial: false };
+    let shared = Rc::new(RefCell::new(CleanersPage::new()));
+    let mut pg = AdvisorPage::new(shared.clone());
+    let (tx, rx) = channel();
+    pg.uncompress = Some(Uncompressing { record: c.clone(), rx, status: String::new() });
+    shared.borrow_mut().flow.file_op = true;
+    assert!(pg.hold_close(&mut |_, _, _| true), "waits for it");
+    tx.send((false, "the drive is full".into())).unwrap();
+    assert!(!pg.background_poll().close, "the window stays open with the failure");
+    let note = pg.note.clone().unwrap_or_default();
+    assert!(note.starts_with("Uncompress didn't finish: the drive is full") && note.ends_with(STAYED_OPEN_AFTER_UNCOMPRESS), "{note}");
+    assert!(!pg.background_poll().close, "and doesn't close by itself later");
+    assert!(!pg.hold_close(&mut cancel), "the next close closes");
+    // failed just before the close, its answer not yet taken in: the close shows it and stays
+    let (tx, rx) = channel();
+    tx.send((false, "it stopped".into())).unwrap();
+    pg.uncompress = Some(Uncompressing { record: c, rx, status: String::new() });
+    pg.note = None;
+    assert!(pg.hold_close(&mut cancel), "shown first");
+    assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Uncompress didn't finish: it stopped")), "{:?}", pg.note);
+    assert!(!pg.hold_close(&mut cancel));
 }
 
 /// An uncompress that ended just before the window closes, its answer not yet taken in: the

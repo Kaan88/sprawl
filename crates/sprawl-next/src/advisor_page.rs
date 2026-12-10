@@ -327,6 +327,15 @@ pub const CLOSE_STOP: (&str, &str, &str) = (
     "A clean-up is still running.\n\nSprawl stops it after the item it is on, then closes. What is already deleted stays deleted; the rest is left as it was.",
     "Stop and close",
 );
+/// Asked when the window is first closed while an Uncompress runs: No (the default) keeps the
+/// window open and does nothing else.
+pub const CLOSE_AFTER_UNCOMPRESS: (&str, &str, &str) = (
+    "Close Sprawl?",
+    "An uncompress is still running.\n\nClose when it has finished? Sprawl stays open until then, and closes by itself.",
+    "Close when it has finished",
+);
+/// Said when an Uncompress the close was waiting for failed: the window stays open with it.
+pub const STAYED_OPEN_AFTER_UNCOMPRESS: &str = "Sprawl stayed open so you can read this. Close it again to close.";
 /// Asked when the window is closed again while it waits for an Uncompress.
 pub const CLOSE_UNCOMPRESS: (&str, &str, &str) = (
     "Close Sprawl now?",
@@ -1384,13 +1393,18 @@ impl AdvisorPage {
     /// An uncompress that ended takes its folder off the list (1.0.16's `uncompress_poll`).
     /// True when it ended.
     pub fn uncompress_poll(&mut self) -> bool {
-        let Some(u) = &self.uncompress else { return false };
+        self.uncompress_take().is_some()
+    }
+
+    /// [`uncompress_poll`](Self::uncompress_poll): Some when it ended, with whether it finished.
+    fn uncompress_take(&mut self) -> Option<bool> {
+        let u = self.uncompress.as_ref()?;
         let (ok, msg) = match u.rx.try_recv() {
             Ok(v) => v,
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => (false, "it stopped without an answer".into()),
         };
-        let Some(u) = self.uncompress.take() else { return false };
+        let u = self.uncompress.take()?;
         let mut cl = self.cl.borrow_mut();
         cl.flow.file_op = false;
         if ok {
@@ -1402,7 +1416,16 @@ impl AdvisorPage {
         }
         drop(cl);
         self.touch();
-        true
+        Some(ok)
+    }
+
+    /// An Uncompress a close was waiting for ended without finishing: the close is called off,
+    /// and the window stays open with what went wrong (seen before Sprawl closes).
+    fn stay_open_after_failed_uncompress(&mut self) {
+        self.close_after_uncompress = false;
+        let why = self.note.take().unwrap_or_default();
+        self.note = Some(format!("{why} {STAYED_OPEN_AFTER_UNCOMPRESS}").trim_start().to_string());
+        self.touch();
     }
 
     /// The picked finding's path ("Show in Explorer").
@@ -1423,12 +1446,17 @@ impl AdvisorPage {
     /// screen only), and what the window must do. Called on the window's wakes.
     pub fn background_poll(&mut self) -> Background {
         let mut b = Background { redraw: self.poll_analysis(), ..Background::default() };
-        b.redraw |= self.uncompress_poll();
+        let ended = self.uncompress_take();
+        b.redraw |= ended.is_some();
         // the close waited for the uncompress: it has ended and is taken in (its save queued,
-        // which the window's close waits for)
+        // which the window's close waits for). One that failed is shown, and the window stays.
         if self.close_after_uncompress && self.uncompress.is_none() {
-            self.close_after_uncompress = false;
-            b.close = true;
+            if ended == Some(false) {
+                self.stay_open_after_failed_uncompress();
+            } else {
+                self.close_after_uncompress = false;
+                b.close = true;
+            }
         }
         let mut cl = self.cl.borrow_mut();
         b.redraw |= cl.poll_flow();
@@ -1468,17 +1496,25 @@ impl AdvisorPage {
     /// An uncompress that finished but wasn't taken in yet is taken in first: its folder goes off
     /// Remembered and that save is queued, for the close to wait for with the rest.
     pub fn hold_close(&mut self, ask: &mut dyn FnMut(&str, &str, &str) -> bool) -> bool {
-        self.uncompress_poll();
-        // an uncompress running: the window closes when it has ended (asked again meanwhile,
-        // it may close at once, the record left in Remembered)
+        // one that failed just now, not yet seen: shown, and the window stays open for it
+        if self.uncompress_take() == Some(false) {
+            self.stay_open_after_failed_uncompress();
+            return true;
+        }
+        // an uncompress running: asked first ("Close when it has finished?", No the default,
+        // which keeps the window as it was); yes, the window closes when it has ended. Asked
+        // again meanwhile, it may close at once, the record left in Remembered.
         if self.uncompress.is_some() {
             if self.close_after_uncompress {
                 let (title, text, button) = CLOSE_UNCOMPRESS;
                 return !ask(title, text, button);
             }
-            self.close_after_uncompress = true;
-            self.note = Some(CLOSING_AFTER_UNCOMPRESS.into());
-            self.touch();
+            let (title, text, button) = CLOSE_AFTER_UNCOMPRESS;
+            if ask(title, text, button) {
+                self.close_after_uncompress = true;
+                self.note = Some(CLOSING_AFTER_UNCOMPRESS.into());
+                self.touch();
+            }
             return true;
         }
         if self.cl.borrow().cleanup.running().is_none() {
