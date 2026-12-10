@@ -61,6 +61,8 @@ pub const SEARCH_TAB: usize = 4;
 /// Tree View's and File View's tabs.
 pub const TREE_TAB: usize = 0;
 pub const FILES_TAB: usize = 1;
+/// The Cleaners tab, in `TABS`.
+pub const CLEANERS_TAB: usize = 3;
 /// A result row's height, logical px.
 pub const ROW_H: f32 = 28.0;
 /// The height of the controls in the search row.
@@ -423,6 +425,13 @@ impl Page {
                 if let Some(body) = slot.body() {
                     body.apply_settings(settings);
                 }
+            }
+        }
+        // the Cleaners page's own: privacy cleaners shown (its folders are read again), the
+        // usual ticks put back, the Recycle Bin for the user's own files
+        if has(sprawl_advisor::privacy::SETTING) || has(crate::cleaners_page::USUAL_TICKS_KEY) || has("recycleOwn") {
+            if let Some(body) = self.slots.get_mut(CLEANERS_TAB).and_then(|s| s.body()) {
+                body.apply_settings(settings);
             }
         }
         self.strip.set_menu(1, menus::options(settings, ticks));

@@ -1186,14 +1186,18 @@ pub struct BarFit {
     pub safe_size: bool,
 }
 
-/// The least room the count of what is ticked keeps.
-const TITLE_ROOM: f32 = 170.0;
+/// The least room the count of what is ticked keeps, and the most it asks for its line.
+pub const TITLE_ROOM: f32 = 170.0;
+pub const TITLE_MOST: f32 = 360.0;
 
-pub fn bar_fit(avail: f32, steps_w: f32, steps_short: f32, right_w: f32, lead_w: f32, size_w: f32) -> BarFit {
+/// `title_w`: what the count and its line under it take (kept between [`TITLE_ROOM`] and
+/// [`TITLE_MOST`]).
+pub fn bar_fit(avail: f32, steps_w: f32, steps_short: f32, right_w: f32, lead_w: f32, size_w: f32, title_w: f32) -> BarFit {
+    let title = title_w.clamp(TITLE_ROOM, TITLE_MOST);
     let fits = |f: &BarFit| {
         let steps = if !f.steps { 0.0 } else if f.step_names { steps_w } else { steps_short };
         let right = right_w + if f.lead { lead_w } else { 0.0 } + if f.safe_size { size_w } else { 0.0 };
-        steps + TITLE_ROOM + right <= avail
+        steps + title + right <= avail
     };
     let mut f = BarFit { step_names: true, steps: true, lead: true, safe_size: true };
     for step in 0..4 {
@@ -1238,7 +1242,16 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
         + if none { 0.0 } else { bw(d, "Untick all", Kind::Subtle) + 8.0 }
         + bw(d, &safe_short, Kind::Secondary) + 8.0;
     let size_w = bw(d, &safe_long, Kind::Secondary) - bw(d, &safe_short, Kind::Secondary);
-    let fit = bar_fit(bar.w - 32.0, steps_w, steps_short, right_w, lead_w, size_w);
+    let title = bar_title(picked, privacy, up_to, &size(bytes));
+    let sub = match &pg.note {
+        Some(n) => n.clone(),
+        None if !none => pg.ticked_fates(),
+        None => NOTHING_TICKED.to_string(),
+    };
+    // the line asks for its first sentence's room
+    let first = sub.split_inclusive(". ").next().unwrap_or("").trim_end().to_string();
+    let title_w = d.p.measure(Face::Semibold, 15.0, &title).max(d.p.measure(Face::Ui, 12.0, &first)) + 8.0;
+    let fit = bar_fit(bar.w - 32.0, steps_w, steps_short, right_w, lead_w, size_w, title_w);
     let mut x = bar.x + 16.0;
     // the three steps: Pick now
     if fit.steps {
@@ -1295,15 +1308,9 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
     d.button_left_of(&mut right, cy, 30.0, &safe_label, None, Kind::Secondary, Hit::TickSafe, !have);
     // what is ticked, in the room left
     let room = (right - 8.0 - x).max(0.0);
-    let title = bar_title(picked, privacy, up_to, &size(bytes));
     d.p.text(Face::Semibold, 15.0, x, cy - 9.0, &title, t.t0, room);
-    let sub = match &pg.note {
-        Some(n) => n.clone(),
-        None if !none => pg.ticked_fates(),
-        // with too little room the way to tick goes, and the promise stays
-        None if d.p.measure(Face::Ui, 12.0, NOTHING_TICKED) > room => NOTHING_TICKED.split_once(". ").map_or(NOTHING_TICKED, |(_, b)| b).to_string(),
-        None => NOTHING_TICKED.to_string(),
-    };
+    // with too little room the way to tick goes, and the promise stays
+    let sub = if sub == NOTHING_TICKED && d.p.measure(Face::Ui, 12.0, NOTHING_TICKED) > room { NOTHING_TICKED.split_once(". ").map_or(NOTHING_TICKED, |(_, b)| b).to_string() } else { sub };
     let sub = whole_sentences(d.p, &sub, room);
     let sub_c = if pg.note.is_some() { t.warn } else { t.t3 };
     d.p.text(Face::Ui, 12.0, x, cy + 10.0, &sub, sub_c, room);

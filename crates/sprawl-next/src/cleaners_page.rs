@@ -1585,17 +1585,20 @@ mod tests {
     #[test]
     fn the_bar_gives_way_in_order_and_keeps_the_count_its_room() {
         // all of it
-        assert_eq!(crate::cleaners_draw::bar_fit(1328.0, 250.0, 150.0, 540.0, 110.0, 50.0), crate::cleaners_draw::BarFit { step_names: true, steps: true, lead: true, safe_size: true });
+        assert_eq!(crate::cleaners_draw::bar_fit(1328.0, 250.0, 150.0, 540.0, 110.0, 50.0, 100.0), crate::cleaners_draw::BarFit { step_names: true, steps: true, lead: true, safe_size: true });
         // the steps' names first, then the goal's lead-in, the size, the steps (the count keeps
         // 170 px: 150 + 170 + 540 + 110 + 50 = 1020)
         let fit = |avail| {
-            let f = crate::cleaners_draw::bar_fit(avail, 250.0, 150.0, 540.0, 110.0, 50.0);
+            let f = crate::cleaners_draw::bar_fit(avail, 250.0, 150.0, 540.0, 110.0, 50.0, 100.0);
             (f.step_names, f.lead, f.safe_size, f.steps)
         };
         assert_eq!(fit(1030.0), (false, true, true, true));
         assert_eq!(fit(1000.0), (false, false, true, true));
         assert_eq!(fit(900.0), (false, false, false, true));
         assert_eq!(fit(800.0), (false, false, false, false));
+        // a long line under the count asks for more room (up to 360 px), and the steps' names go
+        let f = crate::cleaners_draw::bar_fit(1300.0, 250.0, 150.0, 540.0, 110.0, 50.0, 400.0);
+        assert!(!f.step_names && f.lead && f.safe_size && f.steps);
     }
 
     /// Draws the page in the window's pane at `w` by `h`: what it laid out.
