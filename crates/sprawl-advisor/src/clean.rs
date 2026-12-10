@@ -193,6 +193,10 @@ pub struct Outcome {
     pub shrink_attachment: Option<ShrinkAttachment>,
     /// Items left because they were created or changed after the scan.
     pub kept_new: u64,
+    /// Clear: items left because, checked again as they were met, they were newer than the age
+    /// limit ([`new_by_cut`]): made after it, or, but for a folder, written or changed after it.
+    /// What Clear's first pick by age leaves among the folder's own items isn't counted.
+    pub kept_recent: u64,
     /// Items new or changed since the scan that went anyway ([`Spare::take_new`]); a new
     /// folder counts once, with all inside it.
     pub took_new: u64,
@@ -1160,6 +1164,9 @@ pub fn preview(path: &Path, action: &Action, spare: &Spare, keep: usize) -> Opti
     // what is new is decided by the run's own test (its times, its id, the folder it is in),
     // each item read through a handle that only reads its attributes (Astra 1.0.2 round 4)
     let new = |k: &Path, i: &win::Info| spare.is_new(k, i);
+    // ...and, for Clear, what is newer than the age limit by the run's own check, as it meets
+    // each item ([`new_by_cut`]; no name was taken yet, so a fresh context)
+    let (cut_ft, ctx) = (cut.map(filetime), RunCtx::default());
     let mut out = Preview::default();
     // the biggest so far, smallest on top
     let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, PathBuf)>> = std::collections::BinaryHeap::new();
@@ -1196,7 +1203,7 @@ pub fn preview(path: &Path, action: &Action, spare: &Spare, keep: usize) -> Opti
             continue;
         }
         let Ok((_, m)) = win::open_attrs(&k) else { continue };
-        if m.attrs & REPARSE != 0 || new(&k, &m) {
+        if m.attrs & REPARSE != 0 || new(&k, &m) || cut_ft.is_some_and(|cut| new_by_cut(&m, cut, &ctx)) {
             continue;
         }
         if m.attrs & DIRECTORY != 0 {
@@ -1730,7 +1737,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
         };
         // Clear: new by the cut since that was decided, it stays ([`new_by_cut`])
         if cut_ft.is_some_and(|cut| new_by_cut(&info, cut, ctx)) {
-            o.kept_new += 1;
+            o.kept_recent += 1;
             continue;
         }
         let changed = fresh(spare, &k, &info, ctx, &|| ft.is_some_and(|ft| ctx.changed(&top.path, now_of(&top.h).unwrap_or(i64::MAX), ft)));
@@ -2630,6 +2637,17 @@ pub(crate) mod win {
         // SAFETY: only `flags` is written; the other buffers are null and of length 0.
         let ok = unsafe { GetVolumeInformationByHandleW(h.0, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0) };
         (ok != 0).then_some(flags & FILE_NAMED_STREAMS != 0)
+    }
+
+    /// Tests: whether the volume holding the open item can hold junctions and links
+    /// (FILE_SUPPORTS_REPARSE_POINTS); None when that can't be read.
+    #[cfg(test)]
+    pub(crate) fn volume_has_reparse_points(h: &Handle) -> Option<bool> {
+        const FILE_SUPPORTS_REPARSE_POINTS: u32 = 0x0000_0080;
+        let mut flags = 0u32;
+        // SAFETY: only `flags` is written; the other buffers are null and of length 0.
+        let ok = unsafe { GetVolumeInformationByHandleW(h.0, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut flags, std::ptr::null_mut(), 0) };
+        (ok != 0).then_some(flags & FILE_SUPPORTS_REPARSE_POINTS != 0)
     }
 
     /// The space the open file takes on the disk, in bytes (its allocated length; a sparse or
@@ -4110,16 +4128,31 @@ mod tests {
 
     /// [`clear_race`], with the fixture's own Recycle Bin (`base\bin`) when `with_bin`.
     fn clear_race_with(name: &str, action: &Action, with_bin: bool) -> (PathBuf, Outcome) {
-        race(name, action, with_bin, |base| {
-            let old = base.join("cache").join("old");
-            std::fs::write(old.join("late.bin"), vec![0u8; 7]).unwrap();
-            std::fs::create_dir(old.join("later")).unwrap();
-        })
+        race(name, action, with_bin, made_late)
+    }
+
+    /// `cache\old\late.bin` (7 bytes) and the empty folder `cache\old\later`, made now.
+    fn made_late(base: &Path) {
+        let old = base.join("cache").join("old");
+        std::fs::write(old.join("late.bin"), vec![0u8; 7]).unwrap();
+        std::fs::create_dir(old.join("later")).unwrap();
     }
 
     /// [`clear_race_with`]'s folders, with `late` (given the fixture's folder) run once the run
     /// has picked by the cut.
     fn race(name: &str, action: &Action, with_bin: bool, late: impl FnOnce(&Path) + 'static) -> (PathBuf, Outcome) {
+        let base = race_fixture(name);
+        let cache = base.join("cache");
+        let at = base.clone();
+        AFTER_CUT.with(|h| *h.borrow_mut() = Some(Box::new(move || late(&at))));
+        let mut bin = with_bin.then(|| test_bin(&base, 1 << 30));
+        let o = run_with(&cache, action, &Spare::default(), bin.as_mut(), &AtomicBool::new(false), &mut |_| {});
+        assert!(AFTER_CUT.with(|h| h.borrow().is_none()), "the run reached the point after the cut");
+        (base, o)
+    }
+
+    /// [`race`]'s folders, all 40 days old by every time, and nothing run.
+    fn race_fixture(name: &str) -> PathBuf {
         let base = crate::fixtures::dir(name);
         let cache = base.join("cache");
         let old = cache.join("old");
@@ -4133,12 +4166,7 @@ mod tests {
         for p in [cache.join("top.bin"), old.join("a.bin"), old.join("b.bin"), deep.join("c.bin"), deep.clone(), old.clone(), base.join("outside.bin")] {
             aged(&p, 40);
         }
-        let at = base.clone();
-        AFTER_CUT.with(|h| *h.borrow_mut() = Some(Box::new(move || late(&at))));
-        let mut bin = with_bin.then(|| test_bin(&base, 1 << 30));
-        let o = run_with(&cache, action, &Spare::default(), bin.as_mut(), &AtomicBool::new(false), &mut |_| {});
-        assert!(AFTER_CUT.with(|h| h.borrow().is_none()), "the run reached the point after the cut");
-        (base, o)
+        base
     }
 
     /// One byte added to the end of `p`.
@@ -4153,7 +4181,7 @@ mod tests {
         let old = base.join("cache").join("old");
         assert_eq!(std::fs::metadata(old.join("a.bin")).map(|m| m.len()).ok(), Some(101), "written after the cut, it stays: {:?}", o.problems);
         assert!(!old.join("b.bin").exists() && !old.join("deep").exists(), "what is old beside it goes");
-        assert_eq!((o.freed, o.files, o.kept_new), (28, 3, 1), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (28, 3, 1, 0), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4164,7 +4192,7 @@ mod tests {
         assert_eq!(std::fs::metadata(old.join("a.bin")).map(|m| m.len()).ok(), Some(101), "it stays in place: {:?}", o.problems);
         let binned: Vec<String> = in_bin(&base).iter().map(|(p, _, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert!(!binned.iter().any(|n| n == "old"), "its folder isn't moved whole: {binned:?}");
-        assert_eq!((o.recycled, o.recycled_files, o.kept_new), (28, 3, 1), "{binned:?} {:?}", o.problems);
+        assert_eq!((o.recycled, o.recycled_files, o.kept_recent, o.kept_new), (28, 3, 1, 0), "{binned:?} {:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4174,24 +4202,35 @@ mod tests {
         let deep = base.join("cache").join("old").join("deep");
         assert!(deep.join("new.bin").exists(), "it stays: {:?}", o.problems);
         assert!(!deep.join("c.bin").exists() && !deep.parent().unwrap().join("a.bin").exists(), "the old files around it go");
-        assert_eq!((o.freed, o.files, o.kept_new), (128, 4, 1), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (128, 4, 1, 0), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn clear_leaves_a_junction_made_after_the_cut() {
-        let made = std::rc::Rc::new(std::cell::Cell::new(false));
+        let made = std::rc::Rc::new(std::cell::RefCell::new(None));
         let m = made.clone();
         let (base, o) = race("sprawl-clear-junction", &Action::Clear { days: 7 }, false, move |base| {
             std::fs::create_dir_all(base.join("target")).unwrap();
             std::fs::write(base.join("target").join("precious.txt"), b"keep").unwrap();
-            let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(base.join(r"cache\old\j")).arg(base.join("target")).output().is_ok_and(|o| o.status.success());
-            m.set(ok);
+            *m.borrow_mut() = Some(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(base.join(r"cache\old\j")).arg(base.join("target")).output());
         });
-        if made.get() {
-            assert!(std::fs::symlink_metadata(base.join(r"cache\old\j")).is_ok(), "the junction stays: {:?}", o.problems);
-            assert!(base.join("target").join("precious.txt").exists());
-            assert_eq!((o.freed, o.files, o.kept_new), (128, 4, 1), "{:?}", o.problems);
+        let made = made.borrow_mut().take().expect("the hook ran");
+        match made {
+            Ok(out) if out.status.success() => {
+                assert!(std::fs::symlink_metadata(base.join(r"cache\old\j")).is_ok_and(|m| std::os::windows::fs::MetadataExt::file_attributes(&m) & REPARSE != 0), "the junction stays: {:?}", o.problems);
+                assert!(base.join("target").join("precious.txt").exists());
+                assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (128, 4, 1, 0), "{:?}", o.problems);
+            }
+            other => {
+                // only a volume that can't hold one excuses it; anything else is a failure
+                let (h, _) = win::open_attrs(&base).unwrap();
+                if win::volume_has_reparse_points(&h) == Some(false) {
+                    eprintln!("NOT TESTED: the volume holding {} can't hold a junction", base.display());
+                } else {
+                    panic!("mklink /J failed on a volume that can hold junctions: {other:?}");
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -4201,7 +4240,7 @@ mod tests {
         let (base, o) = race("sprawl-clear-moved", &Action::Clear { days: 7 }, false, |base| std::fs::rename(base.join("outside.bin"), base.join(r"cache\old\moved.bin")).unwrap());
         let old = base.join("cache").join("old");
         assert!(old.join("moved.bin").exists(), "moved in after the cut, with its old dates, it stays: {:?}", o.problems);
-        assert_eq!((o.freed, o.files, o.kept_new), (128, 4, 1), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (128, 4, 1, 0), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4214,7 +4253,7 @@ mod tests {
         let binned: Vec<String> = in_bin(&base).iter().map(|(p, _, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert!(!binned.iter().any(|n| n == "old"), "the folder isn't moved whole: {binned:?}");
         assert!(!old.join("a.bin").exists() && !old.join("b.bin").exists() && !cache.join("top.bin").exists(), "the old files go to the bin one by one: {binned:?}");
-        assert_eq!((o.recycled, o.recycled_files, o.kept_new), (128, 4, 2), "{:?}", o.problems);
+        assert_eq!((o.recycled, o.recycled_files, o.kept_recent, o.kept_new), (128, 4, 2, 0), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4224,7 +4263,7 @@ mod tests {
         let old = base.join("cache").join("old");
         assert!(old.join("late.bin").exists(), "a file made after the cut stays: {:?}", o.problems);
         assert!(old.join("later").is_dir(), "so does a folder made after it");
-        assert_eq!(o.kept_new, 2, "{:?}", o.problems);
+        assert_eq!((o.kept_recent, o.kept_new), (2, 0), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4244,7 +4283,75 @@ mod tests {
     fn remove_still_takes_what_is_made_after_the_point_of_clear_s_cut() {
         let (base, o) = clear_race("sprawl-remove-late", &Action::Remove);
         assert!(!base.join("cache").exists(), "Remove takes it all: {:?}", o.problems);
-        assert_eq!((o.freed, o.files, o.kept_new), (135, 5, 0), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_recent, o.kept_new), (135, 5, 0, 0), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// PR 23 review: [`whole`] given the cut refuses a folder in which something became new by
+    /// it (a file made, an old file written), and only the cut does: asked directly, so a
+    /// failed move to the bin can't hide a missing check.
+    #[test]
+    fn whole_with_the_cut_refuses_a_folder_holding_what_became_new() {
+        let cut = filetime(SystemTime::now() - Duration::from_secs(7 * 86_400));
+        let stop = AtomicBool::new(false);
+        let cases: [(&str, fn(&Path)); 2] = [("sprawl-whole-late", made_late), ("sprawl-whole-append", |base| appended(&base.join(r"cache\old\a.bin")))];
+        for (name, late) in cases {
+            let base = race_fixture(name);
+            let old = base.join("cache").join("old");
+            let whole_by = |cut| whole(&old, &Spare::default(), &stop, &RunCtx::default(), false, cut).map(|w| (w.bytes, w.files));
+            assert_eq!(whole_by(Some(cut)), Some((123, 3)), "{name}: old by every time, it can go whole");
+            late(&base);
+            assert_eq!(whole_by(Some(cut)), None, "{name}: something in it is new by the cut");
+            assert!(whole_by(None).is_some(), "{name}: only the cut refuses it");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// PR 23 review: the write-time arm of [`new_by_cut`] on its own. For a file this run took
+    /// another name of, the change time doesn't count (taking the name moved it) and the write
+    /// time still does; a plain folder counts its birth only, a junction its write time too.
+    #[test]
+    fn new_by_cut_counts_the_write_time_of_a_file_whose_other_name_was_taken() {
+        let cut = 1_000;
+        let info = |created, written, newest, attrs| win::Info { attrs, tag: 0, size: 1, links: 2, created, newest, written, id: 7, volume: Some(9), id_exact: true };
+        let mut tracked = RunCtx::default();
+        tracked.took_a_name(&info(500, 500, 500, 0));
+        assert!(tracked.had_a_name_taken(&info(500, 500, 500, 0)));
+        let fresh = RunCtx::default();
+        // old by birth and write, changed after the cut
+        assert!(!new_by_cut(&info(500, 500, 2_000, 0), cut, &tracked), "its own name taken: the change doesn't count");
+        assert!(new_by_cut(&info(500, 500, 2_000, 0), cut, &fresh), "otherwise it does (moved in)");
+        // written after the cut
+        assert!(new_by_cut(&info(500, 2_000, 2_000, 0), cut, &tracked), "the write time counts, tracked or not");
+        assert!(new_by_cut(&info(500, 2_000, 2_000, 0), cut, &fresh));
+        // made after the cut
+        assert!(new_by_cut(&info(2_000, 500, 500, 0), cut, &tracked));
+        // a plain folder: birth only; a junction (a folder and a reparse point): write too
+        assert!(!new_by_cut(&info(500, 2_000, 2_000, DIRECTORY), cut, &fresh));
+        assert!(new_by_cut(&info(2_000, 500, 500, DIRECTORY), cut, &fresh));
+        assert!(new_by_cut(&info(500, 2_000, 2_000, DIRECTORY | REPARSE), cut, &fresh));
+        assert!(!new_by_cut(&info(500, 500, 500, 0), cut, &fresh), "old by every time");
+    }
+
+    /// PR 23 review: a file moved in before the scan keeps its old birth and write times; only
+    /// its change time is within the age limit. Preview leaves it as Clear does, and they agree
+    /// on the files and bytes.
+    #[test]
+    fn preview_and_clear_agree_on_a_file_moved_in_before_the_scan() {
+        let base = race_fixture("sprawl-clear-preview-moved");
+        let cache = base.join("cache");
+        let old = cache.join("old");
+        std::fs::rename(base.join("outside.bin"), old.join("moved.bin")).unwrap();
+        // the folder it went into is old again: the first pick by age walks into it
+        aged(&old, 40);
+        std::thread::sleep(Duration::from_millis(50));
+        let spare = Spare { since: Some(SystemTime::now()), ..Default::default() };
+        let action = Action::Clear { days: 7 };
+        let p = preview(&cache, &action, &spare, 0).unwrap();
+        let o = run_with(&cache, &action, &spare, None, &AtomicBool::new(false), &mut |_| {});
+        assert!(old.join("moved.bin").exists(), "Clear leaves it: {:?}", o.problems);
+        assert_eq!((p.bytes, p.files), (o.freed, o.files), "Preview and Clear agree: {:?}", o.problems);
+        assert_eq!((p.bytes, p.files, o.kept_recent), (128, 4, 1), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 

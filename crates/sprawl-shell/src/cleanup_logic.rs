@@ -465,6 +465,9 @@ pub struct Done {
     pub in_use: usize,
     /// Left because they were new since the scan, or kept by the user.
     pub kept_new: u64,
+    /// Left by "leave what is new" because, checked again as they were met, they were newer than
+    /// its age limit ([`sprawl_advisor::clean::Outcome::kept_recent`]).
+    pub kept_recent: u64,
     pub kept_chosen: u64,
     pub kept_protected: u64,
     pub first_kept_path: Option<PathBuf>,
@@ -1587,6 +1590,7 @@ impl Running {
                 done.recycled += o.recycled;
                 if o.saving_unknown && succeeded(o) { done.unmeasured += 1; }
                 done.kept_new += o.kept_new;
+                done.kept_recent += o.kept_recent;
                 done.kept_chosen += o.kept_chosen;
                 done.kept_protected += o.kept_protected;
                 if done.first_kept_path.is_none() {
@@ -1706,10 +1710,13 @@ impl Done {
     /// What the run left alone and why, for "Left alone: ...": None when it left nothing.
     pub fn left_alone(&self) -> Option<String> {
         let d = self;
-        if d.kept_new + d.kept_chosen + d.kept_protected > 0 {
+        if d.kept_new + d.kept_recent + d.kept_chosen + d.kept_protected > 0 {
             let mut parts = Vec::new();
             if d.kept_new > 0 {
                 parts.push(format!("{} new since the scan", d.kept_new));
+            }
+            if d.kept_recent > 0 {
+                parts.push(format!("{} newer than the age limit", d.kept_recent));
             }
             if d.kept_chosen > 0 {
                 parts.push(format!("{} you chose to keep", d.kept_chosen));
@@ -2156,6 +2163,19 @@ pub fn closes_after(log: Option<&Result<std::path::PathBuf, String>>) -> bool {
 /// the result card, which then offers the text to copy).
 fn log_run(items: &[Item], held: &[String], stopped: bool) -> (String, Result<std::path::PathBuf, String>) {
     let now = std::time::SystemTime::now();
+    let s = log_text(items, held, stopped, now);
+    if crate::settings::read_only() {
+        return (s, Err("screenshot runs save nothing".into()));
+    }
+    let saved = match log_dir() {
+        Some(dir) => log_write(&dir, sprawl_core::local_parts(now), &s).map_err(|e| e.to_string()),
+        None => Err("LOCALAPPDATA isn't set".into()),
+    };
+    (s, saved)
+}
+
+/// [`log_run`]'s text, for a run that ended at `now`.
+fn log_text(items: &[Item], held: &[String], stopped: bool, now: std::time::SystemTime) -> String {
     let mut s = format!("== {} (local time){}\r\n", sprawl_core::local_time(now), if stopped { " (stopped)" } else { "" });
     for it in items {
         match &it.state {
@@ -2198,6 +2218,9 @@ fn log_run(items: &[Item], held: &[String], stopped: bool) -> (String, Result<st
                 if o.kept_new > 0 {
                     s += &format!("\t  left {} items new since the scan\r\n", o.kept_new);
                 }
+                if o.kept_recent > 0 {
+                    s += &format!("\t  left {} items newer than the age limit\r\n", o.kept_recent);
+                }
                 if o.kept_chosen > 0 {
                     s += &format!("\t  left {} items you chose to keep\r\n", o.kept_chosen);
                 }
@@ -2220,14 +2243,7 @@ fn log_run(items: &[Item], held: &[String], stopped: bool) -> (String, Result<st
     for h in held {
         s += &format!("held back: {h}\r\n");
     }
-    if crate::settings::read_only() {
-        return (s, Err("screenshot runs save nothing".into()));
-    }
-    let saved = match log_dir() {
-        Some(dir) => log_write(&dir, sprawl_core::local_parts(now), &s).map_err(|e| e.to_string()),
-        None => Err("LOCALAPPDATA isn't set".into()),
-    };
-    (s, saved)
+    s
 }
 
 #[cfg(test)]
@@ -3276,6 +3292,19 @@ mod run_tests {
         c.untick_started(run.items());
         assert_eq!(c.ticked().iter().collect::<Vec<_>>(), [&key(&dir.join("after"))]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PR 23 review: what Clear left because it was newer than its age limit is told apart from
+    /// what was new since the scan, on the result card and in the saved record.
+    #[test]
+    fn what_clear_left_by_its_age_limit_is_not_called_new_since_the_scan() {
+        let d = Done { kept_new: 1, kept_recent: 2, ..Done::default() };
+        assert_eq!(d.left_alone().as_deref(), Some("1 new since the scan, 2 newer than the age limit"));
+        let d = Done { kept_recent: 3, ..Done::default() };
+        assert_eq!(d.left_alone().as_deref(), Some("3 newer than the age limit"));
+        let it = Item { state: ItemState::Done(Outcome { freed: 10, files: 1, kept_recent: 2, ..Outcome::default() }), ..row(Path::new(r"C:\cache"), Fate::Gone) };
+        let text = log_text(&[it], &[], false, std::time::SystemTime::now());
+        assert!(text.contains("\t  left 2 items newer than the age limit\r\n") && !text.contains("new since the scan"), "{text}");
     }
 
     /// (b) What an execution is handed: a tool action with its receipt, a compression with
