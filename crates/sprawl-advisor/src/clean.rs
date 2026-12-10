@@ -4166,7 +4166,7 @@ fn finish_tool(command: &str, o: &mut Outcome, limit: Duration, end: tool_job::E
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::rules::ps_quote;
     use crate::{Remedy, Risk, Source};
@@ -6812,7 +6812,7 @@ mod tests {
     }
 
     /// Tests: the file or folder at `p` marked offline, as a cloud placeholder is.
-    fn mark_offline(p: &Path) {
+    pub(crate) fn mark_offline(p: &Path) {
         use std::os::windows::fs::OpenOptionsExt;
         let folder = p.is_dir();
         // FILE_WRITE_ATTRIBUTES; FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT
