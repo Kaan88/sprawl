@@ -365,6 +365,9 @@ pub struct Surprises {
     /// Every new and named item counted, to tell later which ones the question had. None past
     /// [`ALL_NEW_CAP`] of them.
     pub all_new: Option<Vec<PathBuf>>,
+    /// Items the check couldn't open, and folders it couldn't list whole: what it didn't see.
+    /// The Delete leaves them, and everything in them, as they are (see the app's Take).
+    pub unseen: Vec<PathBuf>,
 }
 
 /// See [`Surprises::all_new`].
@@ -374,11 +377,13 @@ pub const ALL_NEW_CAP: usize = 10_000;
 /// the scan, kept or not the item scanned (a new folder counts as one item; Keeps and
 /// name-protected items inside it are still looked for). What stays whatever the answer
 /// (protected places and names not warned about, odd names, links, unreadable items) is not
-/// counted. Stops early, with what it found so far, when `stop` is set.
+/// counted. An item it couldn't open, or a folder it couldn't list whole, is in
+/// [`Surprises::unseen`]: the Delete then leaves it as it is.
 ///
 /// Err, with why, when it couldn't look: Windows wouldn't show cloud placeholders as they are
-/// on this thread, so nothing was read. Nothing it says is known then, and the Delete must not
-/// go ahead: a yes takes new items it wasn't told about ([`Spare::asked`]).
+/// on this thread, so nothing was read; it was stopped; or it couldn't see more than
+/// [`ALL_NEW_CAP`] items. Nothing it says is known then, and the Delete must not go ahead: a
+/// yes takes new items it wasn't told about ([`Spare::asked`]).
 pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBool) -> Result<Surprises, String> {
     let mut s = Surprises { all_new: Some(Vec::new()), ..Default::default() };
     // cloud placeholders seen as they are, as the Delete will see them ([`run_ctx`])
@@ -386,7 +391,7 @@ pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBo
     let mut stack: Vec<(PathBuf, bool, bool)> = paths.iter().rev().map(|p| (p.clone(), false, true)).collect();
     while let Some((p, in_new, root)) = stack.pop() {
         if stop.load(Ordering::Relaxed) {
-            break;
+            return Err("the check was stopped".into());
         }
         if odd_name(&p) || spare.protects(&p) {
             continue;
@@ -398,7 +403,18 @@ pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBo
             if !s.keeps.iter().any(|e| e == k) { s.keeps.push(k.to_path_buf()); }
             continue;
         }
-        let Ok((_h, info)) = win::open_attrs(&p) else { continue };
+        // what it can't see, the Delete leaves
+        let unseen = |s: &mut Surprises, p: &Path| -> Result<(), String> {
+            s.unseen.push(p.to_path_buf());
+            match s.unseen.len() > ALL_NEW_CAP {
+                true => Err(format!("more than {ALL_NEW_CAP} items in there couldn't be read")),
+                false => Ok(()),
+            }
+        };
+        let Ok((_h, info)) = win::open_attrs(&p) else {
+            unseen(&mut s, &p)?;
+            continue;
+        };
         let mut now_new = in_new;
         let note = |s: &mut Surprises, p: &Path| match &mut s.all_new {
             Some(all) if all.len() < ALL_NEW_CAP => all.push(p.to_path_buf()),
@@ -423,12 +439,23 @@ pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBo
             now_new = true;
         }
         if info.attrs & DIRECTORY != 0 && info.attrs & (REPARSE | crate::dupes::NOT_LOCAL) == 0 {
-            if let Ok((kids, _)) = list(&p) {
-                stack.extend(kids.into_iter().rev().map(|k| (k, now_new, false)));
+            match list_for_check(&p) {
+                Ok((kids, 0)) => stack.extend(kids.into_iter().rev().map(|k| (k, now_new, false))),
+                // some names unknown: the folder is left whole
+                _ => unseen(&mut s, &p)?,
             }
         }
     }
     Ok(s)
+}
+
+/// [`list`], for [`surprises`] (a test can make it fail there: [`CHECK_CANT_LIST`]).
+fn list_for_check(p: &Path) -> std::io::Result<(Vec<PathBuf>, usize)> {
+    #[cfg(test)]
+    if CHECK_CANT_LIST.with(|c| c.borrow().iter().any(|x| x == p)) {
+        return Err(std::io::Error::other("a test's refusal"));
+    }
+    list(p)
 }
 
 /// What a Delete of several items learns as it goes, kept from one item to the next.
@@ -2616,6 +2643,8 @@ thread_local! {
     /// Run by [`list`] on this thread with each folder it lists: how many of its entries to
     /// add as unread, for a listing that fails part-way (Windows gives no way to make one).
     static UNREAD_IN: std::cell::RefCell<Option<UnreadHook>> = const { std::cell::RefCell::new(None) };
+    /// Folders [`surprises`] can't list on this thread (the walk still can).
+    static CHECK_CANT_LIST: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A test's hook, given a folder's path: how many unread entries to add to its listing.
@@ -7229,6 +7258,36 @@ pub(crate) mod tests {
         assert!(s.is_err(), "a refusal, not an empty finding: {s:?}");
         win::set_placeholder_mode(before);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 6 #1: what the check before a hand-picked Delete couldn't see (a
+    /// folder it couldn't list, here one the run can) is told, and the Delete leaves it and
+    /// everything in it: a new file in there the question couldn't list stays. A stopped check
+    /// says it didn't look.
+    #[test]
+    fn what_the_delete_check_could_not_see_stays() {
+        let base = cargo_like("unseen-check");
+        let mut spare = scanned_now(&base);
+        let hidden = base.join("debug").join("deps");
+        std::fs::write(hidden.join("new.rlib"), b"new").unwrap();
+        CHECK_CANT_LIST.with(|c| c.borrow_mut().push(hidden.clone()));
+        let found = surprises(std::slice::from_ref(&base), &spare, 5, &AtomicBool::new(false));
+        CHECK_CANT_LIST.with(|c| c.borrow_mut().clear());
+        let found = found.unwrap();
+        assert_eq!(found.new_count, 0, "it didn't see the new file");
+        // as a yes builds the Delete (the app's take_of and keeps_after)
+        spare.take_new = true;
+        spare.asked = found.all_new.clone().map(|a| std::sync::Arc::new(Asked::new(a, found.kept_all.clone())));
+        spare.keep.extend(found.unseen.iter().cloned());
+        let o = run(&base, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+        assert!(hidden.join("new.rlib").exists(), "the new file the question couldn't list stays: {:?}", o.problems);
+        assert!(!base.join("debug").join("incremental").exists(), "the rest went: {:?}", o.problems);
+        assert_eq!(found.unseen, [hidden]);
+        assert!(surprises(std::slice::from_ref(&base), &scanned_now(&base), 5, &AtomicBool::new(true)).is_err(), "a stopped check didn't look");
+        // an item it can't open is unseen too
+        let gone = base.join("not-there");
+        assert_eq!(surprises(std::slice::from_ref(&gone), &scanned_now(&base), 5, &AtomicBool::new(false)).unwrap().unseen, [gone]);
+        let _ = std::fs::remove_dir_all(base.parent().unwrap());
     }
 
     /// Astra on PR 27, round 5 #1: a check before a hand-picked Delete that Windows wouldn't

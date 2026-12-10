@@ -1281,7 +1281,11 @@ impl State {
                 before += outcome.freed + outcome.recycled;
                 notes.extend(outcome.problems.iter().cloned());
                 if let Some(keep) = &outcome.first_kept_path {
-                    notes.push(spared_path_note(keep, &kept_seen));
+                    if take.unseen.contains(keep) {
+                        notes.push(format!("{} couldn't be read when Sprawl checked before asking, so it was left as it is.", keep.display()));
+                    } else {
+                        notes.push(spared_path_note(keep, &kept_seen));
+                    }
                 }
                 took_new += outcome.took_new;
                 unasked += outcome.unasked;
@@ -1437,7 +1441,8 @@ pub(crate) struct DeleteBasis {
 /// items listed (`kept`), the picked items that aren't the ones scanned (`replaced`), and the
 /// name-protected items the check found besides those the warning named (`warn_more`).
 /// `asked`: every new item the check counted, to tell later which went without being in the
-/// question (None: too many to keep). Nothing for every other Delete.
+/// question (None: too many to keep). `unseen`: what the check couldn't open or list whole,
+/// which the Delete leaves as it is ([`keeps_after`]). Nothing for every other Delete.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Take {
     pub new: bool,
@@ -1445,6 +1450,7 @@ pub(crate) struct Take {
     pub replaced: Vec<sprawl_advisor::clean::Replaced>,
     pub warn_more: Vec<PathBuf>,
     pub asked: Option<Vec<PathBuf>>,
+    pub unseen: Vec<PathBuf>,
 }
 
 /// What a hand-picked Delete's question is made of, kept while its check runs.
@@ -1476,7 +1482,7 @@ pub(crate) struct DeleteCheck {
 /// What a yes to the question built from `found` takes. The one place a [`Take`] that takes
 /// anything is made.
 fn take_of(found: &sprawl_advisor::clean::Surprises) -> Take {
-    Take { new: true, kept: found.kept_all.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone() }
+    Take { new: true, kept: found.kept_all.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone(), unseen: found.unseen.clone() }
 }
 
 /// What follows a hand-picked Delete's check.
@@ -1516,14 +1522,18 @@ fn found_more(before: &sprawl_advisor::clean::Surprises, now: &sprawl_advisor::c
         || more(&set(&before.kept_all), &now.kept_all)
         || now.replaced.iter().any(|r| !before.replaced.contains(r))
         || more(&set(&before.warn_more), &now.warn_more)
+        || more(&set(&before.unseen), &now.unseen)
 }
 
 /// The Keep list for a Delete that took `take`: every entry that covers, or lies inside, an
 /// item the question listed as kept is dropped (ASCII letters folded, as NTFS does); the rest
-/// keep.
+/// keep. What the check couldn't see keeps too: a yes takes new items, and the question
+/// couldn't list any in there.
 pub(crate) fn keeps_after(kept: &[PathBuf], take: &Take) -> Vec<PathBuf> {
     use sprawl_advisor::clean::within_ascii;
-    kept.iter().filter(|k| !take.kept.iter().any(|p| within_ascii(p, k) || within_ascii(k, p))).cloned().collect()
+    let mut out: Vec<PathBuf> = kept.iter().filter(|k| !take.kept.iter().any(|p| within_ascii(p, k) || within_ascii(k, p))).cloned().collect();
+    out.extend(take.unseen.iter().cloned());
+    out
 }
 
 /// New items a hand-picked Delete took that its question didn't list: how many, the first ten,
@@ -1639,6 +1649,11 @@ pub(crate) fn surprise_warning(s: &sprawl_advisor::clean::Surprises) -> String {
     if s.kept_count > 0 {
         let (is, they) = if s.kept_count == 1 { ("is", "It'll") } else { ("are", "They'll") };
         out.push_str(&format!("{} in here {is} on your Keep list, which Sprawl normally leaves alone. {they} be deleted too:\n{}\n", items(s.kept_count), few(&s.kept, s.kept_count)));
+    }
+    if !s.unseen.is_empty() {
+        let n = s.unseen.len() as u64;
+        let (they, it) = if n == 1 { ("it", "It") } else { ("them", "They") };
+        out.push_str(&format!("{} in here couldn't be read, so Sprawl can't say what is in {they}. {it} will be left as {}:\n{}\n", items(n), if n == 1 { "it is" } else { "they are" }, few(&s.unseen, n)));
     }
     if s.named_count > 0 {
         let (were, they) = if s.named_count == 1 { ("was", "It'll") } else { ("were", "They'll") };
@@ -2248,6 +2263,22 @@ mod tests {
         let code = &code[..code.find("#[cfg(test)]").unwrap()];
         assert_eq!(code.matches("Take { new: true").count(), 1);
         assert_eq!(code.matches("take_of(").count(), 3, "defined, and used on a yes and on a quiet re-check");
+    }
+
+    /// Astra on PR 27, round 6 #1: what the check couldn't see goes into the yes, which keeps
+    /// it (and all in it) as the Keep list would; a re-check that can't see more asks again.
+    #[test]
+    fn what_the_check_could_not_see_is_kept() {
+        use sprawl_advisor::clean::Surprises;
+        let dark = PathBuf::from(r"C:\t\dark");
+        let found = Surprises { all_new: Some(vec![]), unseen: vec![dark.clone()], ..Default::default() };
+        let take = take_of(&found);
+        assert_eq!(take.unseen, [dark.clone()]);
+        assert!(keeps_after(&[PathBuf::from(r"D:\k")], &take).contains(&dark));
+        let before = Surprises { all_new: Some(vec![]), ..Default::default() };
+        assert!(found_more(&before, &found), "more it couldn't see: asked again");
+        assert!(!found_more(&found, &found.clone()));
+        assert!(surprise_warning(&found).contains("couldn't be read"), "the question says so");
     }
 
     /// Astra on PR 27, round 5 #1: a check that couldn't look stops the Delete, the first one
