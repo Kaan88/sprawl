@@ -250,8 +250,11 @@ enum SettingsJob {
     Set(&'static str, String),
     /// Answer on this once everything asked for before is written: whether it all was (the
     /// last failure since the flush before, when one was not).
-    Flush(std::sync::mpsc::Sender<Result<(), String>>),
+    Flush(Answer),
 }
+
+/// Where a flush of the settings writer is answered.
+type Answer = std::sync::mpsc::Sender<Result<(), String>>;
 
 /// The one thread that writes this window's settings, in the order they were asked for. What
 /// has queued up while it wrote is written together, a key's newest value winning, through
@@ -266,7 +269,7 @@ impl SettingsWriter {
         std::thread::spawn(move || {
             let mut failed: Option<String> = None;
             while let Ok(first) = rx.recv() {
-                let (mut batch, mut done): (Vec<(&'static str, String)>, Vec<std::sync::mpsc::Sender<Result<(), String>>>) = (Vec::new(), Vec::new());
+                let (mut batch, mut done): (Vec<(&'static str, String)>, Vec<Answer>) = (Vec::new(), Vec::new());
                 for job in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
                     match job {
                         SettingsJob::Set(key, value) => match batch.iter_mut().find(|(k, _)| *k == key) {
@@ -419,8 +422,8 @@ fn window_shortcut(event: &Event) -> Option<(Cmd, bool)> {
     menus::shortcut(k.name.as_ref()?, k.mods).map(|cmd| (cmd, k.repeat))
 }
 
-/// The read of `source`, for a worker to run. The folders not to read come from `skips` (Settings
-/// > Scanning's list, which reads the settings file and asks for the mapped drives: on the
+/// The read of `source`, for a worker to run. The folders not to read come from `skips` (the
+/// list Settings, Scanning keeps, which reads the settings file and asks for the mapped drives: on the
 /// worker, before the walk, never on the window's thread). `shown` is the progress the window
 /// shows and stops: with no folders to skip the read reports on it; with some it reports on
 /// one of its own made with them, as the WinUI front end makes it (`Progress::with_exclusions`),
