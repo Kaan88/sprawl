@@ -1230,8 +1230,8 @@ pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_b
     }
     let plain_dir = |i: &win::Info| i.attrs & DIRECTORY != 0 && i.attrs & REPARSE == 0;
     if !plain_dir(&top) {
-        // a file or a link: only Remove takes it (a folder link counts nothing, and a cloud or
-        // offline one, which the run leaves, nothing either)
+        // a file or a link: only Remove takes it (a folder link counts nothing, and any other
+        // folder with a reparse point, which the run leaves, nothing either)
         if matches!(action, Action::Remove) && top.attrs & DIRECTORY == 0 {
             take(path.to_path_buf(), &top, &mut out);
         }
@@ -1261,7 +1261,7 @@ pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_b
                 stack.extend(list(&k).map(|l| l.0).unwrap_or_default());
             }
         // a folder with a reparse point counts nothing: the run removes a link as itself, frees
-        // nothing by it, and leaves a cloud or offline one
+        // nothing by it, and leaves every other one, and a link that is cloud or offline
         } else if m.attrs & DIRECTORY == 0 && pattern.is_none_or(|p| like(&name, p)) {
             take(k, &m, &mut out);
         }
@@ -1744,7 +1744,8 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
     if !plain_dir {
         if matches!(action, Action::Remove) {
             match (file_goes(&info, bin.is_some()), bin.as_deref_mut()) {
-                // a link can't go to the bin, and is never deleted instead
+                // a link can't go to the bin, and is never deleted instead; what is cloud or
+                // offline, and a folder with a reparse point that isn't a link, stay either way
                 (Err(why), _) => o.problem(path, why),
                 // a file to the bin
                 (Ok(_), Some(b)) => {
@@ -1755,10 +1756,6 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                         ctx.took_a_name(&info);
                         ctx.changed_by_us(parent, parent_now());
                     }
-                }
-                // a reparse folder that is cloud or offline stays, as it does met in a folder
-                (Ok(_), None) if info.attrs & DIRECTORY != 0 && info.attrs & crate::dupes::NOT_LOCAL != 0 => {
-                    o.problem(path, "left alone: a cloud or offline folder");
                 }
                 (Ok(_), None) => {
                     ctx.before_ours(parent, parent_now(), ft);
@@ -1990,15 +1987,16 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             }
         } else if info.attrs & REPARSE != 0 && info.attrs & DIRECTORY != 0 {
             // a junction or folder link: Match leaves it; a delete removes the link itself, and
-            // with the Recycle Bin it stays (a link can't go to the bin). A cloud or offline one
-            // stays either way: deleting it for good could take what it holds away with it
+            // with the Recycle Bin it stays (a link can't go to the bin). A link that is cloud or
+            // offline, and any folder with a reparse point that isn't a link, stay either way:
+            // deleting one for good could take what it holds away with it ([`file_goes`])
             if pattern.is_none() {
-                if recycling && recycling_refused(&info) {
-                    o.problem(&k, "left alone: a non-link reparse folder cannot be recycled safely");
-                } else if recycling {
-                    o.problem(&k, LINK_LEFT);
-                } else if info.attrs & crate::dupes::NOT_LOCAL != 0 {
-                    o.problem(&k, "left alone: a cloud or offline folder");
+                let offline_link = info.tag & NAME_SURROGATE != 0 && info.attrs & crate::dupes::NOT_LOCAL != 0;
+                if recycling && !offline_link {
+                    o.problem(&k, if recycling_refused(&info) { "left alone: a non-link reparse folder cannot be recycled safely" } else { LINK_LEFT });
+                // (to the bin, only an offline link gets here, and file_goes leaves it)
+                } else if let Err(why) = file_goes(&info, recycling) {
+                    o.problem(&k, why);
                 } else if {
                     ctx.before_ours(&top.path, now_of(&top.h), ft);
                     delete_one(&k, &h, &info, o, progress)
@@ -2147,15 +2145,30 @@ fn recycling_refused(info: &win::Info) -> bool {
     info.attrs & crate::dupes::NOT_LOCAL != 0 || info.attrs & REPARSE != 0 && info.tag & NAME_SURROGATE == 0
 }
 
-/// The walker's accounting for an item that isn't a plain folder (a file, a link) once it is
-/// to go, shared with [`preview_to`]: why it stays where it would go (`to_bin`), or the bytes
-/// its going is credited with. To the Recycle Bin, a link stays (the bin can't take one), and
-/// so do a cloud file and a non-link reparse file; anything else goes with its length
-/// ([`Outcome::recycled`]). For good, a cloud or offline file stays (deleting it deletes it in
-/// the cloud and on every device it syncs to, for next to no space here); anything else goes:
-/// a link frees nothing, nor does a file with another name left (`links`, as read when it was
-/// opened), which keeps its data.
+/// Why a link that is cloud or offline stays, wherever it would go.
+const OFFLINE_LINK: &str = "left alone: an offline link";
+
+/// Why a folder with a reparse point that isn't a link, and has no cloud or offline bit,
+/// stays when deleting for good.
+const SPECIAL_FOLDER: &str = "left alone: a special folder that isn't a link (a cloud folder can be one)";
+
+/// The walker's accounting for an item that isn't a plain folder (a file, a link, a folder
+/// with a reparse point) once it is to go, shared with [`preview_to`]: why it stays where it
+/// would go (`to_bin`), or the bytes its going is credited with. A link that is cloud or
+/// offline stays either way. To the Recycle Bin, a link stays (the bin can't take one), and so
+/// do a cloud file and a non-link reparse item; anything else goes with its length
+/// ([`Outcome::recycled`]). For good, a cloud or offline item stays, and so does every folder
+/// with a reparse point that isn't a link (a cloud folder's tag can come without any cloud or
+/// offline bit): deleting one deletes it in the cloud and on every device it syncs to, for
+/// next to no space here. Anything else goes: a link (removed as itself) frees nothing, nor
+/// does a file with another name left (`links`, as read when it was opened), which keeps its
+/// data.
 fn file_goes(info: &win::Info, to_bin: bool) -> Result<u64, &'static str> {
+    let link = info.attrs & REPARSE != 0 && info.tag & NAME_SURROGATE != 0;
+    let not_local = info.attrs & crate::dupes::NOT_LOCAL != 0;
+    if link && not_local {
+        return Err(OFFLINE_LINK);
+    }
     if to_bin {
         if recycling_refused(info) {
             return Err("left alone: a cloud or non-link reparse file cannot be recycled safely");
@@ -2165,10 +2178,13 @@ fn file_goes(info: &win::Info, to_bin: bool) -> Result<u64, &'static str> {
         }
         return Ok(info.size);
     }
-    if info.attrs & DIRECTORY == 0 && info.attrs & crate::dupes::NOT_LOCAL != 0 {
-        return Err("left alone: a cloud or offline file");
+    let folder = info.attrs & DIRECTORY != 0;
+    if not_local {
+        return Err(if folder { "left alone: a cloud or offline folder" } else { "left alone: a cloud or offline file" });
     }
-    let link = info.attrs & REPARSE != 0 && info.tag & NAME_SURROGATE != 0;
+    if folder && info.attrs & REPARSE != 0 && !link {
+        return Err(SPECIAL_FOLDER);
+    }
     Ok(if link || info.links > 1 { 0 } else { info.size })
 }
 
@@ -2187,8 +2203,8 @@ fn delete_one(p: &Path, h: &win::Handle, info: &win::Info, o: &mut Outcome, prog
             }
             true
         }
-        // not empty: a folder with a reparse point that isn't a link (it is deleted as one
-        // item, what is in it never walked)
+        // not empty: a folder with a reparse point that isn't a link (those stay before they
+        // get here, [`file_goes`]; a link is never one), said should one get here all the same
         Err(e) if e.raw_os_error() == Some(145) => {
             o.problem(p, "left as it is: a special folder (not a link) that isn't empty");
             false
@@ -5044,25 +5060,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// PR 23 round 4: a folder with a reparse point that isn't a link is deleted as one item,
-    /// never walked; when it isn't empty (145) it stays, and that is said.
+    /// PR 23 round 4 deleted a folder with a reparse point that isn't a link as one item (145
+    /// when it wasn't empty). Fable and Astra on PR 27: a cloud folder's tag can come without any
+    /// cloud or offline bit, so every such folder now stays when deleting for good, as it does
+    /// with the Recycle Bin, empty or not, never walked: met in the folder cleaned (Remove, Clear
+    /// of everything), deeper in it, or as the item itself; said as left alone. Preview agrees:
+    /// it counts nothing for one, and the run frees nothing by it.
     #[test]
-    fn remove_says_when_a_special_folder_it_meets_isnt_empty() {
+    fn deleting_for_good_leaves_a_special_folder_that_isnt_a_link() {
         let base = crate::fixtures::dir("sprawl-remove-special");
-        let cache = base.join("cache");
-        let special = cache.join("special");
-        std::fs::create_dir_all(&special).unwrap();
-        std::fs::write(special.join("inside.bin"), b"inside").unwrap();
-        std::fs::write(cache.join("x.bin"), vec![0u8; 11]).unwrap();
-        let tag = win::set_test_reparse(&special).unwrap();
-        let info = win::open_attrs(&special).unwrap().1;
-        assert!(info.attrs & REPARSE != 0 && info.tag & NAME_SURROGATE == 0 && info.attrs & crate::dupes::NOT_LOCAL == 0, "a special folder, not a link: {:#x} {:#x}", info.attrs, info.tag);
-        let o = run(&cache, &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
-        drop(tag);
-        assert!(special.join("inside.bin").exists() && !cache.join("x.bin").exists(), "{:?}", o.problems);
-        assert_eq!((o.freed, o.files, o.kept_new), (11, 1, 0), "{:?}", o.problems);
-        assert_eq!(o.problems.len(), 1, "{:?}", o.problems);
-        assert!(o.problems[0].contains("special") && o.problems[0].contains("isn't empty"), "{:?}", o.problems);
+        let special = |p: &Path, full: bool| {
+            std::fs::create_dir_all(p).unwrap();
+            if full {
+                std::fs::write(p.join("inside.bin"), b"inside").unwrap();
+            }
+            let tag = win::set_test_reparse(p).unwrap();
+            let info = win::open_attrs(p).unwrap().1;
+            assert!(
+                info.attrs & (DIRECTORY | REPARSE) == DIRECTORY | REPARSE && info.tag & NAME_SURROGATE == 0 && info.attrs & crate::dupes::NOT_LOCAL == 0,
+                "a special folder, not a link, with no cloud or offline bit: {:#x} {:#x}",
+                info.attrs,
+                info.tag
+            );
+            tag
+        };
+        let mut tags = Vec::new();
+        for (name, action) in [("remove", Action::Remove), ("clear", Action::Clear { days: 0 })] {
+            let cache = base.join(name);
+            let (empty, full, deep) = (cache.join("empty"), cache.join("full"), cache.join("sub").join("special"));
+            tags.push(special(&empty, false));
+            tags.push(special(&full, true));
+            tags.push(special(&deep, false));
+            std::fs::write(cache.join("x.bin"), vec![0u8; 11]).unwrap();
+            let p = preview(&cache, &action, &Spare::default(), 0).unwrap();
+            let o = run(&cache, &action, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+            assert!(empty.exists() && full.join("inside.bin").exists() && deep.exists(), "{name}: the special folders stay: {:?}", o.problems);
+            assert!(!cache.join("x.bin").exists(), "{name}: {:?}", o.problems);
+            assert_eq!((o.freed, o.files, o.kept_new, o.recycled), (11, 1, 0, 0), "{name}: {:?}", o.problems);
+            assert_eq!((p.bytes, p.files), (o.freed, o.files), "{name}: Preview agrees");
+            assert_eq!(o.problems.len(), 3, "{name}: {:?}", o.problems);
+            for c in [&empty, &full, &deep] {
+                assert!(o.problems.contains(&format!("{}: {SPECIAL_FOLDER}", c.display())), "{name}: {:?}", o.problems);
+            }
+        }
+        // the special folder itself, deleted for good, empty or not
+        for top in [base.join("remove").join("empty"), base.join("remove").join("full")] {
+            let p = preview(&top, &Action::Remove, &Spare::default(), 0).unwrap();
+            let o = run(&top, &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+            assert!(top.exists(), "{:?}", o.problems);
+            assert_eq!((o.freed, o.files, p.bytes, p.files), (0, 0, 0, 0), "{:?}", o.problems);
+            assert_eq!(o.problems, vec![format!("{}: {SPECIAL_FOLDER}", top.display())]);
+        }
+        drop(tags);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Fable and Astra on PR 27: a folder link that is cloud or offline stays when deleting for
+    /// good, said as a link, met in the folder cleaned (Remove, Clear of everything) or as the
+    /// item itself; what it points to is untouched. A link that isn't is still removed as
+    /// itself. Preview counts nothing for either.
+    #[test]
+    fn deleting_for_good_leaves_an_offline_link() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = crate::fixtures::dir("sprawl-remove-offline-link");
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("precious.txt"), b"keep me").unwrap();
+        let junction = |p: &Path| {
+            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(p).arg(&target).output();
+            assert!(made.as_ref().is_ok_and(|o| o.status.success()), "this test needs mklink /J to work: {made:?}");
+        };
+        let offline_junction = |p: &Path| {
+            junction(p);
+            // FILE_WRITE_ATTRIBUTES; FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT
+            let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000 | 0x0020_0000).open(p).unwrap();
+            win::set_attributes(&f, DIRECTORY | 0x1000).unwrap();
+            drop(f);
+            let info = win::open_attrs(p).unwrap().1;
+            assert!(
+                info.attrs & (DIRECTORY | REPARSE) == DIRECTORY | REPARSE && info.tag & NAME_SURROGATE != 0 && info.attrs & crate::dupes::NOT_LOCAL != 0,
+                "a folder link marked offline: {:#x} {:#x}",
+                info.attrs,
+                info.tag
+            );
+        };
+        for (name, action) in [("remove", Action::Remove), ("clear", Action::Clear { days: 0 })] {
+            let cache = base.join(name);
+            std::fs::create_dir_all(cache.join("sub")).unwrap();
+            let (top, deep, plain) = (cache.join("offline"), cache.join("sub").join("offline"), cache.join("plain"));
+            offline_junction(&top);
+            offline_junction(&deep);
+            junction(&plain);
+            std::fs::write(cache.join("x.bin"), vec![0u8; 11]).unwrap();
+            let p = preview(&cache, &action, &Spare::default(), 0).unwrap();
+            let o = run(&cache, &action, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+            assert!(top.exists() && deep.exists(), "{name}: the offline links stay: {:?}", o.problems);
+            assert!(std::fs::symlink_metadata(&plain).is_err(), "{name}: a link that isn't offline goes as itself: {:?}", o.problems);
+            assert!(target.join("precious.txt").exists(), "{name}: what they point to is untouched");
+            assert!(!cache.join("x.bin").exists(), "{name}: {:?}", o.problems);
+            assert_eq!((o.freed, o.files, o.kept_new, o.recycled), (11, 1, 0, 0), "{name}: {:?}", o.problems);
+            assert_eq!((p.bytes, p.files), (o.freed, o.files), "{name}: Preview agrees");
+            assert_eq!(o.problems.len(), 2, "{name}: {:?}", o.problems);
+            for c in [&top, &deep] {
+                assert!(o.problems.contains(&format!("{}: left alone: an offline link", c.display())), "{name}: {:?}", o.problems);
+            }
+        }
+        // the offline link itself, deleted for good
+        let top = base.join("remove").join("offline");
+        let p = preview(&top, &Action::Remove, &Spare::default(), 0).unwrap();
+        let o = run(&top, &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        assert!(top.exists() && target.join("precious.txt").exists(), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, p.bytes, p.files), (0, 0, 0, 0), "{:?}", o.problems);
+        assert_eq!(o.problems, vec![format!("{}: left alone: an offline link", top.display())]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
