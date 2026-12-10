@@ -1778,7 +1778,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
         Ok(x) => x,
         Err(e) => return o.problem(path, e),
     };
-    let mut root_new = false;
+    let (mut root_new, mut root_took) = (false, false);
     if spare.replaced(path, &info) {
         if !spare.take_root_replaced.is_some_and(|(id, volume)| id == info.id && volume == info.volume) {
             // as anything new, for a Delete that leaves what is new; one told only about
@@ -1795,7 +1795,8 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             o.kept_new += 1;
             return;
         }
-        o.took(path, spare);
+        // counted as taken once it, or something in it, is gone
+        root_took = true;
         root_new = true;
     }
     // the path must still lead where it did: no folder above it swapped for a link
@@ -1825,6 +1826,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                     if let Err(why) = recycle_one(path, &h, info.size, 1, b, o, progress) {
                         o.problem(path, why);
                     } else {
+                        if root_took { o.took(path, spare); }
                         ctx.took_a_name(&info);
                         ctx.changed_by_us(parent, parent_now());
                     }
@@ -1832,6 +1834,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 (Ok(_), None) => {
                     ctx.before_ours(parent, parent_now(), ft);
                     if delete_one(path, &h, &info, o, progress) {
+                        if root_took { o.took(path, spare); }
                         // a delete is done when its handle closes: only then is the folder's time new
                         drop(h);
                         ctx.took_a_name(&info);
@@ -1860,6 +1863,7 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             ctx.before_ours(parent, parent_now(), ft);
             match recycle_one(path, &h, w.bytes, w.files, b, o, progress) {
                 Ok(()) => {
+                    if root_took { o.took(path, spare); }
                     w.count(o);
                     ctx.changed_by_us(parent, parent_now());
                     return;
@@ -1946,6 +1950,9 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
     let remove = matches!(action, Action::Remove) && !recycling;
     let listed_root = listed(&kids, remove, root_whole);
     let mut stack = vec![Frame { h, path: path.to_path_buf(), kids: kids.into_iter(), remove, in_new: root_new, listed: listed_root, crowd: root_crowd }];
+    // the folder taken as new whose count waits for something in it, or itself, to go (its
+    // place on the stack, its path)
+    let mut owed: Option<(usize, PathBuf)> = root_took.then(|| (0, path.to_path_buf()));
     while let Some(top) = stack.last_mut() {
         if stop.load(Ordering::Relaxed) {
             o.stopped = true;
@@ -1953,6 +1960,8 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
         }
         let Some(k) = top.kids.next() else {
             let f = stack.pop().unwrap();
+            // a folder taken as new that is left now: counted only if it, or something in it, went
+            let owed_here = owed.take_if(|(at, _)| *at == stack.len());
             if f.remove {
                 match stack.last() {
                     Some(t) => ctx.before_ours(&t.path, now_of(&t.h), ft),
@@ -1966,6 +1975,12 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                     o.kept_new += n;
                 }
                 let (fpath, _) = (f.path, drop(f.h));
+                if gone.is_ok() {
+                    if let Some((_, p)) = owed_here {
+                        o.took(&p, spare);
+                    }
+                    settle(&mut owed, o, spare);
+                }
                 match gone {
                     Ok(()) => match stack.last_mut() {
                         Some(t) => {
@@ -2017,15 +2032,14 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             o.kept_protected += 1;
             continue;
         }
-        if changed && !top.in_new {
-            if !spare.take_new {
-                // Match only removes the files it names: what it wouldn't touch isn't counted
-                if pattern.is_none_or(|p| info.attrs & DIRECTORY == 0 && like(&name, p)) {
-                    o.kept_new += 1;
-                }
-                continue;
+        // taken as new: counted once it, or something in it, is gone
+        let took_here = changed && !top.in_new;
+        if took_here && !spare.take_new {
+            // Match only removes the files it names: what it wouldn't touch isn't counted
+            if pattern.is_none_or(|p| info.attrs & DIRECTORY == 0 && like(&name, p)) {
+                o.kept_new += 1;
             }
-            o.took(&k, spare);
+            continue;
         }
         let in_new = top.in_new || changed;
         if info.attrs & DIRECTORY != 0 && info.attrs & REPARSE == 0 {
@@ -2043,6 +2057,8 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                         ctx.before_ours(&top.path, now_of(&top.h), ft);
                         match recycle_one(&k, &h, w.bytes, w.files, b, o, progress) {
                             Ok(()) => {
+                                settle(&mut owed, o, spare);
+                                if took_here { o.took(&k, spare); }
                                 w.count(o);
                                 ctx.changed_by_us(&top.path, now_of(&top.h));
                                 continue;
@@ -2069,6 +2085,9 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                     let crowd = crowd(&kids, spare, pattern);
                     #[cfg(test)]
                     AFTER_LIST.with(|h| if let Some(f) = h.borrow_mut().as_mut() { f(&k) });
+                    if took_here {
+                        owed = Some((stack.len(), k.clone()));
+                    }
                     stack.push(Frame { h, path: k, kids: kids.into_iter(), remove, in_new, listed, crowd })
                 }
                 Err(e) => o.problem(&k, e),
@@ -2089,6 +2108,8 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                     ctx.before_ours(&top.path, now_of(&top.h), ft);
                     delete_one(&k, &h, &info, o, progress)
                 } {
+                    settle(&mut owed, o, spare);
+                    if took_here { o.took(&k, spare); }
                     drop(h);
                     top.took(&k);
                     ctx.changed_by_us(&top.path, now_of(&top.h));
@@ -2112,12 +2133,21 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 (Ok(_), None) => delete_one(&k, &h, &info, o, progress),
             };
             if gone {
+                settle(&mut owed, o, spare);
+                if took_here { o.took(&k, spare); }
                 drop(h);
                 top.took(&k);
                 ctx.took_a_name(&info);
                 ctx.changed_by_us(&top.path, now_of(&top.h));
             }
         }
+    }
+}
+
+/// Something went inside the folder taken as new that `owed` holds: it is counted as taken now.
+fn settle(owed: &mut Option<(usize, PathBuf)>, o: &mut Outcome, spare: &Spare) {
+    if let Some((_, p)) = owed.take() {
+        o.took(&p, spare);
     }
 }
 
@@ -6865,6 +6895,34 @@ mod tests {
         let o = run(&aged, &clear, &spare, &AtomicBool::new(false), &mut |_| {});
         assert!(!aged.join("old.bin").exists() && aged.join("recent.bin").exists(), "{:?}", o.problems);
         assert_eq!((o.freed, o.files, o.kept_new, o.kept_recent, p.bytes, p.files), (13, 1, 0, 1, 13, 1), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 3 #3: an item new since the scan, in a Delete that takes what is
+    /// new, is counted as taken only once it, or something in it, is gone: a new cloud or
+    /// offline file or folder that stays, and a new folder from which nothing went, are not.
+    #[test]
+    fn a_new_item_is_counted_as_taken_only_once_it_is_gone() {
+        let base = crate::fixtures::dir("sprawl-took-gone");
+        std::fs::write(base.join("old.txt"), b"x").unwrap();
+        let mut spare = scanned_now(&base);
+        spare.take_new = true;
+        std::fs::write(base.join("new.bin"), vec![0u8; 5]).unwrap();
+        std::fs::write(base.join("off.bin"), vec![0u8; 7]).unwrap();
+        mark_offline(&base.join("off.bin"));
+        std::fs::create_dir(base.join("cloud")).unwrap();
+        mark_offline(&base.join("cloud"));
+        std::fs::create_dir(base.join("held")).unwrap();
+        std::fs::write(base.join("held").join("off.bin"), vec![0u8; 11]).unwrap();
+        mark_offline(&base.join("held").join("off.bin"));
+        std::fs::create_dir(base.join("went")).unwrap();
+        std::fs::write(base.join("went").join("x.bin"), vec![0u8; 13]).unwrap();
+        let o = run(&base, &Action::Clear { days: 0 }, &spare, &AtomicBool::new(false), &mut |_| {});
+        assert!(!base.join("new.bin").exists() && !base.join("went").exists() && !base.join("old.txt").exists(), "{:?}", o.problems);
+        assert!(base.join("off.bin").exists() && base.join("cloud").exists() && base.join("held").join("off.bin").exists(), "{:?}", o.problems);
+        let mut took = o.took_paths.clone();
+        took.sort();
+        assert_eq!((o.took_new, took), (2, vec![base.join("new.bin"), base.join("went")]), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
