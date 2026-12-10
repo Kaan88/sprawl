@@ -2583,8 +2583,12 @@ impl State {
         let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
         let volume = text.chars().next().filter(|c| c.is_ascii_alphabetic() && text.get(1..2) == Some(":"));
         let mut findings = r.findings.clone();
+        // the review's own figure for each: its size, and whether that is only an upper bound
+        let mut up_to = Vec::with_capacity(findings.len());
         for f in &mut findings {
-            if f.gain.is_none() { f.bytes = self.review_size(f).0; }
+            let (bytes, upper) = self.review_size(f);
+            if f.gain.is_none() { f.bytes = bytes; }
+            up_to.push(upper);
         }
         let kept = self.advisor.memory.kept_paths();
         let games: Vec<_> = r.games.iter().filter(|g| !sprawl_advisor::finding::other_account(&g.path, std::env::var_os("USERPROFILE").as_deref().map(std::path::Path::new))
@@ -2596,7 +2600,7 @@ impl State {
             && !r.quiet.contains(&crate::cleanup::key(&f.path))
             && crate::cleanup::untickable(f, true).is_none() && crate::cleanup::held_in_app(f).is_none()).collect();
         let drives = volume.map(|v| sprawl_advisor::goal::destinations(v, &sprawl_advisor::hidden::fixed_drives())).unwrap_or_default();
-        sprawl_advisor::goal::options(&findings, &counted, &games, &drives, volume, need)
+        sprawl_advisor::goal::options(&findings, &counted, &up_to, &games, &drives, volume, need)
     }
 
     fn goal_options_xaml(&self, r: &Report) -> String {
