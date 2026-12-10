@@ -525,10 +525,8 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart]) {
         Some(WHY_SEALED)
     } else if reading.is_some() {
         Some(WHY_BUSY)
-    } else if let Some(why) = pg.frozen() {
-        Some(why)
     } else {
-        None
+        pg.frozen()
     };
     d.button_left_of(&mut at, cy, 28.0, "Check again", Some(glyph::RELOAD), Kind::Secondary, Hit::Check, why);
     let Some(_) = pg.report() else {

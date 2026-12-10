@@ -873,7 +873,7 @@ impl Next {
             self.page.header.status = "Stopping the previous scan before switching source...".into();
             return None;
         }
-        let Some(proxy) = self.proxy.clone() else { return None };
+        let proxy = self.proxy.clone()?;
         self.scan_gen += 1;
         let gen = self.scan_gen;
         let subject = match &source {

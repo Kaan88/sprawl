@@ -988,8 +988,11 @@ pub struct FlowState {
     pub rows_moved: bool,
     /// Put back's restore: [`sprawl_advisor::regclean::restore`], a test's stand-in in a test
     /// (a test never writes the registry).
-    pub restore_with: Option<fn(&std::path::Path, Option<&str>) -> Result<usize, String>>,
+    pub restore_with: Option<Restore>,
 }
+
+/// Put back's restore: a backup and the part it must name, and how many values it wrote.
+pub type Restore = fn(&std::path::Path, Option<&str>) -> Result<usize, String>;
 
 impl FlowState {
     /// The review opened for `origin`'s report of the tree rooted at `root`, its privacy parts
