@@ -58,6 +58,36 @@ const LINE_GAP: f32 = 5.0;
 /// The words under the picker before anything has been asked, as the WinUI front end's.
 pub const READY: &str = "Ready. Pick a drive or folder and press Scan.";
 
+/// The line under the picker when no scan runs: words, or the filter box's view on screen, whose
+/// size is written when the line is drawn, in the unit Options > Sizes in has then.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Text(String),
+    /// The WinUI front end's "Filter "<pattern>": N files, <size>".
+    Filter { pattern: String, files: u64, bytes: u64 },
+}
+
+impl Status {
+    pub fn text(&self) -> String {
+        match self {
+            Status::Text(t) => t.clone(),
+            Status::Filter { pattern, files, bytes } => format!("Filter \"{pattern}\": {} files, {}", thousands(*files), crate::listing::size(*bytes)),
+        }
+    }
+}
+
+impl From<String> for Status {
+    fn from(t: String) -> Status {
+        Status::Text(t)
+    }
+}
+
+impl From<&str> for Status {
+    fn from(t: &str) -> Status {
+        Status::Text(t.to_string())
+    }
+}
+
 /// A scan that is running: what it reads, its progress, and when it began.
 pub struct Job {
     pub subject: PathBuf,
@@ -114,7 +144,7 @@ pub struct Header {
     /// The scan running, if one is.
     pub job: Option<Job>,
     /// The line under the picker when no scan runs: the last thing that happened.
-    pub status: String,
+    pub status: Status,
     /// A scan has ended (done, stopped or failed): the bar stands full, as the WinUI front
     /// end's does. Before the first, the track is empty.
     pub ended: bool,
@@ -191,7 +221,7 @@ impl Header {
         match &self.job {
             // once told to stop, the status line says so ("Stopping...") until it has
             Some(j) if !j.progress.is_cancelled() => format!("Scanning... {} items ({:.1} s)", thousands(j.progress.items()), now.saturating_duration_since(j.started).as_secs_f64()),
-            _ => self.status.clone(),
+            _ => self.status.text(),
         }
     }
 

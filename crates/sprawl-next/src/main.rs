@@ -76,7 +76,7 @@ use mdshared_ui::{platform, press, segments, submenu, window};
 use sprawl_core::{Progress, Tree, ROOT};
 use sprawl_shell::commands_logic::{self, requested_scan};
 use sprawl_shell::drives::{self, Drive};
-use sprawl_shell::format::{stamp, thousands, user_dir};
+use sprawl_shell::format::{stamp, user_dir};
 use sprawl_shell::settings::Settings;
 use sprawl_shell::shellmenu::{self, Shown};
 use sprawl_shell::tables_logic::{filter_step, FilterStep};
@@ -235,6 +235,9 @@ struct Next {
     scan_ask: u64,
     /// The filter pattern being made on a thread, if one is.
     filtering: Option<String>,
+    /// The status line of the last scan that came on screen ("Scan complete in ..."), said again
+    /// when its whole is shown again after a filter.
+    scan_line: Option<String>,
     /// The CSV export being written, if one is: one at a time, and waited for at close.
     export: Option<std::thread::JoinHandle<()>>,
     /// The thread that writes the settings, once one was written.
@@ -389,9 +392,10 @@ fn scan_target(command: &str, current: Option<PathBuf>, picked: Option<&String>)
     requested_scan(command, current, picked)
 }
 
-/// The status line once the filter box's view of the scan is on screen, the WinUI front end's.
-fn filter_note(pattern: &str, tree: &Tree) -> String {
-    format!("Filter \"{pattern}\": {} files, {}", thousands(tree.nodes[ROOT].files), crate::listing::size(tree.nodes[ROOT].size))
+/// The status line once the filter box's view of the scan is on screen, the WinUI front end's
+/// (its size written when it is drawn, so it follows Options > Sizes in).
+fn filter_note(pattern: &str, tree: &Tree) -> header::Status {
+    header::Status::Filter { pattern: pattern.to_string(), files: tree.nodes[ROOT].files, bytes: tree.nodes[ROOT].size }
 }
 
 impl Next {
@@ -474,6 +478,7 @@ impl Next {
             pending: None,
             scan_ask: 0,
             filtering: None,
+            scan_line: None,
             export: None,
             writer: None,
         }
@@ -751,7 +756,10 @@ impl Next {
             Ok(tree) => {
                 let csv = tree.method == sprawl_core::ScanMethod::Csv;
                 let root = if csv { tree.root_path.clone() } else { job.subject.clone() };
-                hd.status = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method));
+                let line = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method));
+                hd.status = line.clone().into();
+                self.scan_line = Some(line);
+                let hd = &mut self.page.header;
                 hd.scanned = Some(Scanned::of(&tree, root.clone(), secs));
                 // a CSV names any path it likes: a network one is not asked for its free space
                 let remote = root.to_string_lossy().starts_with(r"\\");
@@ -780,11 +788,11 @@ impl Next {
                 match previous {
                     Some(root) => {
                         msg += &format!(" Showing previous scan: {}.", root.display());
-                        self.page.header.status = msg;
+                        self.page.header.status = msg.into();
                         self.set_title(cx, Some(&root));
                     }
                     None => {
-                        self.page.header.status = msg;
+                        self.page.header.status = msg.into();
                         self.set_title(cx, None);
                     }
                 }
@@ -805,17 +813,22 @@ impl Next {
         let shown = self.page.filtered.as_ref().map(|(f, _)| f.as_str());
         match filter_step(&pattern, shown, self.filtering.as_deref(), again) {
             FilterStep::Nothing if pattern.is_empty() => {
-                self.filtering = None;
-                // a new scan held for a filter the box no longer asks for: shown whole
+                // a filter being made or a new scan held for one the box no longer asks for:
+                // the whole scan is shown, and the status line says so again
+                let was_filtering = self.filtering.take().is_some();
                 if std::mem::take(&mut self.page.held) {
                     self.tree_changed();
+                    self.facts_follow_view();
+                    self.scan_status();
+                } else if was_filtering {
+                    self.scan_status();
                 }
             }
             FilterStep::Nothing => {
                 // the box asks again for the view on screen (typed on and back while another
                 // was made): the status line says what is shown
-                if let Some((f, t)) = self.page.filtered.as_ref().filter(|(f, _)| *f == pattern && self.filtering.is_none()) {
-                    self.page.header.status = filter_note(f, t);
+                if let Some(note) = self.page.filtered.as_ref().filter(|(f, _)| *f == pattern && self.filtering.is_none()).map(|(f, t)| filter_note(f, t)) {
+                    self.view_status(note);
                 }
             }
             FilterStep::Unfilter => {
@@ -823,10 +836,12 @@ impl Next {
                 self.page.filtered = None;
                 self.page.held = false;
                 self.tree_changed();
+                self.facts_follow_view();
+                self.scan_status();
             }
             FilterStep::Filter => {
                 let Some(base) = self.page.tree.clone() else { return };
-                self.page.header.status = format!("Filtering by \"{pattern}\"...");
+                self.view_status(format!("Filtering by \"{pattern}\"...").into());
                 self.filtering = Some(pattern.clone());
                 if let Some(proxy) = self.proxy.clone() {
                     std::thread::spawn(move || {
@@ -853,10 +868,37 @@ impl Next {
             // typed on while it was made: an older view is not put up
             return self.apply_filter(false);
         }
-        self.page.header.status = filter_note(&pattern, &tree);
+        self.view_status(filter_note(&pattern, &tree));
         self.page.filtered = Some((pattern, Arc::new(tree)));
         self.page.held = false;
         self.tree_changed();
+        self.facts_follow_view();
+    }
+
+    /// The status line says `status` of the view on screen, unless a scan is reading or being
+    /// stopped: its own line ("Scanning...", "Stopping...") stays, and its end sets the next.
+    fn view_status(&mut self, status: header::Status) {
+        if self.page.header.job.is_none() {
+            self.page.header.status = status;
+        }
+    }
+
+    /// The whole scan is on screen again (no filter): the status line is the scan's own again.
+    fn scan_status(&mut self) {
+        if let Some(line) = self.scan_line.clone() {
+            self.view_status(line.into());
+        }
+    }
+
+    /// The facts card's figures are the view's on screen, as the WinUI front end's header reads
+    /// the tree it shows: the filter's view while a filter shows, else the whole scan. (Its name,
+    /// time and method stay the scan's.)
+    fn facts_follow_view(&mut self) {
+        let Some(t) = self.page.shown_tree().cloned() else { return };
+        if let Some(s) = &mut self.page.header.scanned {
+            let n = &t.nodes[ROOT];
+            (s.bytes, s.files, s.folders, s.errors) = (n.size, n.files, n.folders, t.errors);
+        }
     }
 
     /// The scan Scan (or F5, or "scan this again") asks for: `command` as the WinUI front end
@@ -2346,7 +2388,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let root_text = folder.display().to_string();
         let letter = root_text.get(..3).filter(|r| r.ends_with(":\\")).unwrap_or(r"X:\").to_string();
         hd.set_drives(vec![Drive { root: letter, label: "Local Disk".into(), kind: 3 }], None);
-        hd.status = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method));
+        hd.status = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method)).into();
         hd.scanned = Some(Scanned::of(&tree, folder.clone(), secs));
         hd.space = drives::disk_space(a.scan.as_deref().unwrap_or(folder));
         hd.ended = true;
@@ -2355,6 +2397,10 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         if !a.filter.is_empty() {
             let filtered = sprawl_core::filter_tree(&tree, a.filter.trim());
             page.header.status = filter_note(a.filter.trim(), &filtered);
+            if let Some(s) = &mut page.header.scanned {
+                let n = &filtered.nodes[ROOT];
+                (s.bytes, s.files, s.folders, s.errors) = (n.size, n.files, n.folders, filtered.errors);
+            }
             page.filtered = Some((a.filter.trim().to_string(), Arc::new(filtered)));
         }
         page.tree = Some(tree);
@@ -2628,7 +2674,7 @@ mod tests {
         n.page.filter.field_mut().set_text("*.mp4");
         n.apply_filter(false);
         assert_eq!(n.filtering.as_deref(), Some("*.mp4"));
-        assert!(n.page.header.status.starts_with("Filtering by"));
+        assert!(n.page.header.status.text().starts_with("Filtering by"));
         // typed on while it was made (the box's wait not over yet): the older view is not put
         // up, the new one is asked for
         n.page.filter.field_mut().set_text("a.*");
@@ -2638,7 +2684,7 @@ mod tests {
         assert!(n.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &one)), "the views keep what they showed");
         n.filtered("a.*".into(), one.clone(), sprawl_core::filter_tree(&one, "a.*"));
         assert_eq!(n.page.filtered.as_ref().map(|(f, _)| f.as_str()), Some("a.*"));
-        assert!(n.page.header.status.starts_with("Filter \"a.*\": 1 files, "));
+        assert!(n.page.header.status.text().starts_with("Filter \"a.*\": 1 files, "));
         // a new scan with text in the box: nothing shown until its own view is made
         let two = Arc::new(tree_of(&[("a.mp4", 0, 70, false), ("z.txt", 0, 5, false)]));
         n.page.tree = Some(two.clone());
@@ -2647,7 +2693,7 @@ mod tests {
         n.page.tree_changed();
         n.apply_filter(true);
         assert!(n.page.shown_tree().is_none(), "the whole new scan is not shown under the box");
-        assert!(n.page.header.status.starts_with("Filtering by"));
+        assert!(n.page.header.status.text().starts_with("Filtering by"));
         // a result made from the old scan is made again for the new one
         n.filtering = Some("a.*".into());
         n.filtered("a.*".into(), one.clone(), sprawl_core::filter_tree(&one, "a.*"));
@@ -2660,6 +2706,50 @@ mod tests {
         n.page.filter.field_mut().set_text("");
         n.apply_filter(false);
         assert!(!n.page.held && n.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &two)));
+    }
+
+    #[test]
+    fn the_status_line_and_the_facts_follow_the_view_on_screen_and_a_stop_comes_first() {
+        let mut n = next();
+        let whole = Arc::new(tree_of(&[("a.mp4", 0, 10, false), ("b.txt", 0, 20, false), ("c.mp4", 0, 40, false)]));
+        n.page.tree = Some(whole.clone());
+        n.scan_line = Some("Scan complete in 0.10 seconds (Folder walk)".into());
+        n.page.header.status = "Scan complete in 0.10 seconds (Folder walk)".into();
+        n.page.header.scanned = Some(Scanned::of(&whole, PathBuf::from(r"C:\fixture"), 0.1));
+        let status = |n: &Next| n.page.header.status_line(Instant::now());
+        let facts = |n: &Next| n.page.header.scanned.as_ref().map(|s| (s.bytes, s.files));
+        // a filter on: its note, and the facts card's figures are the filter's view's
+        n.page.filter.field_mut().set_text("*.mp4");
+        n.apply_filter(false);
+        n.filtered("*.mp4".into(), whole.clone(), sprawl_core::filter_tree(&whole, "*.mp4"));
+        assert!(status(&n).starts_with("Filter \"*.mp4\": 2 files, "));
+        assert_eq!(facts(&n), Some((50, 2)));
+        // the filter cleared: the scan's own line and figures again
+        n.page.filter.field_mut().set_text("");
+        n.apply_filter(false);
+        assert_eq!(status(&n), "Scan complete in 0.10 seconds (Folder walk)");
+        assert_eq!(facts(&n), Some((70, 3)));
+        // cleared while it was still being made: "Filtering by" does not stay
+        n.page.filter.field_mut().set_text("b.*");
+        n.apply_filter(false);
+        assert!(status(&n).starts_with("Filtering by"));
+        n.page.filter.field_mut().set_text("");
+        n.apply_filter(false);
+        assert_eq!(status(&n), "Scan complete in 0.10 seconds (Folder walk)");
+        // a scan being stopped: a filter that lands meanwhile leaves "Stopping..."
+        n.page.filter.field_mut().set_text("*.mp4");
+        n.apply_filter(false);
+        n.page.header.job = Some(Job { subject: PathBuf::from(r"C:\other"), progress: Progress::new(), started: Instant::now() });
+        n.stop_scan();
+        n.filtered("*.mp4".into(), whole.clone(), sprawl_core::filter_tree(&whole, "*.mp4"));
+        assert_eq!(status(&n), "Stopping...");
+        // the note's size follows Sizes in, as it is drawn
+        n.page.header.job = None;
+        n.page.header.status = filter_note("*.mp4", &sprawl_core::filter_tree(&whole, "*.mp4"));
+        let before = status(&n);
+        n.page.set_units("uB");
+        assert_ne!(status(&n), before);
+        assert!(status(&n).ends_with("2 files, 50"), "{}", status(&n));
     }
 
     #[test]
