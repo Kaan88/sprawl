@@ -18,53 +18,8 @@ use crate::tokens::{self, Bars, Controls, Finish, Look, SmallText, Tabs};
 use sprawl_advisor::Risk;
 use crate::ui;
 
-/// One option on the page: its key in a copied theme, its label, and its choices as (name in a
-/// copied theme, words on the page), in the order the dropdown lists them. `mode` (light or dark) is not in
-/// [`Look`]: it is the Theme setting that was there before this page.
-pub(crate) struct Opt {
-    pub key: &'static str,
-    pub label: &'static str,
-    pub group: usize,
-    pub choices: &'static [(&'static str, &'static str)],
-}
-
-pub(crate) const GROUPS: [&str; 5] = ["Colour", "Shape", "Feel", "Text and space", "Custom accent"];
-const CUSTOM_ACCENT_GROUP: usize = 4;
-/// The dropdowns sit in two columns, as the mockup's grid does.
-const COLUMNS: usize = 2;
-
-/// Only options that exist are here; each group fits at most four rows of two controls.
-pub(crate) const OPTS: [Opt; 21] = [
-    Opt { key: "mode", label: "Light or dark", group: 0, choices: &[("like", "Like Windows"), ("light", "Light"), ("dark", "Dark")] },
-    Opt { key: "accent", label: "Accent", group: 0, choices: &[("windows", "Windows accent"), ("azure", "Azure"), ("iris", "Iris"), ("violet", "Violet"), ("sunset", "Sunset"), ("custom", "Custom colour")] },
-    Opt { key: "strength", label: "Accent strength", group: 0, choices: &[("aswindows", "As Windows gives it"), ("stronger", "Stronger")] },
-    Opt { key: "surfaces", label: "Surfaces", group: 0, choices: &[("ink", "Ink"), ("graphite", "Graphite"), ("tinted", "Tinted"), ("black", "Black"), ("slate", "Slate"), ("warmgrey", "Warm grey")] },
-    Opt { key: "backdrop", label: "Backdrop", group: 0, choices: &[("solid", "Solid"), ("mica", "Mica"), ("acrylic", "Acrylic")] },
-    Opt { key: "contrast", label: "Contrast", group: 0, choices: &[("normal", "Normal"), ("strong", "Strong")] },
-    Opt { key: "risks", label: "Risk colours", group: 0, choices: &[("standard", "Standard"), ("safe", "Colour-blind safe")] },
-    Opt { key: "folders", label: "Folder icons", group: 0, choices: &[("classic", "Classic yellow"), ("accent", "Accent"), ("grey", "Grey")] },
-    Opt { key: "corners", label: "Corners", group: 1, choices: &[("four8", "4 / 8"), ("six10", "6 / 10"), ("eight14", "8 / 14"), ("pills", "Pills"), ("square", "Square")] },
-    Opt { key: "chips", label: "Chips", group: 1, choices: &[("pills", "Pills"), ("soft", "Soft pills"), ("rect", "Rectangles")] },
-    Opt { key: "tabs", label: "Tabs", group: 1, choices: &[("underline", "Underline"), ("pills", "Pills")] },
-    Opt { key: "controls", label: "Controls", group: 1, choices: &[("outlined", "Outlined"), ("soft", "Soft filled"), ("stock", "Windows stock")] },
-    Opt { key: "ticks", label: "Tick boxes", group: 1, choices: &[("square", "Square"), ("round", "Round")] },
-    Opt { key: "bars", label: "Bars", group: 1, choices: &[("solid", "Solid"), ("gradient", "Gradient"), ("thin", "Thin line")] },
-    Opt { key: "selection", label: "Selection", group: 1, choices: &[("fill", "Fill"), ("bar", "Accent bar"), ("both", "Both")] },
-    Opt { key: "press", label: "Press feedback", group: 2, choices: &[("liftsink", "Lift and sink"), ("pressin", "Press-in"), ("fade", "Clear fade"), ("faint", "Faint")] },
-    Opt { key: "motion", label: "Motion", group: 2, choices: &[("subtle", "Subtle"), ("lively", "Lively"), ("none", "None")] },
-    Opt { key: "finish", label: "Finish", group: 2, choices: &[("soft", "Soft depth"), ("flat", "Flat")] },
-    Opt { key: "smalltext", label: "Small text", group: 3, choices: &[("leadwords", "13 px, lead words"), ("plain", "13 px"), ("grey12", "12 px, grey")] },
-    Opt { key: "text", label: "Text size", group: 3, choices: &[("aswritten", "100%"), ("110", "110%"), ("125", "125%")] },
-    Opt { key: "density", label: "Table density", group: 3, choices: &[("compact", "Compact"), ("comfortable", "Comfortable"), ("roomy", "Roomy")] },
-];
-
-pub(crate) const PRESETS: [&str; 5] = ["Sprawl", "Windows", "Midnight", "Paper", "Custom"];
-/// The index of Custom in [`PRESETS`].
-const CUSTOM: usize = 4;
-
-fn opt(key: &str) -> Option<&'static Opt> {
-    OPTS.iter().find(|o| o.key == key)
-}
+pub(crate) use sprawl_shell::theme_options::{Opt, GROUPS, OPTS, PRESETS};
+use sprawl_shell::theme_options::{opt, preset_over, COLUMNS, CUSTOM, CUSTOM_ACCENT_GROUP};
 
 // ------------------------------------------------------------------ the options as values
 
@@ -102,38 +57,10 @@ pub(crate) fn with_pick(look: &Look, mode: usize, key: &str, i: usize) -> (Look,
 }
 
 /// The values of preset `i`, and the light/dark choice it sets (None: leaves it as it is).
-/// Custom (the last) has none: it is the user's own.
+/// Custom (the last) has none: it is the user's own. What each sets is `theme_options::preset_over`.
 pub(crate) fn preset(i: usize) -> Option<(Look, Option<usize>)> {
-    use tokens::{Accent, Backdrop, Chips, Controls, Corners, Finish, Motion, Press, Selection, Strength, Surfaces};
-    // Midnight and Paper keep the corners, small text and chips they had before the default
-    // look moved (4 / 8, lead words, pills), so they stay the presets they were.
-    let was = |look: Look| Look { corners: Corners::Four8, small_text: SmallText::LeadWords, chips: Chips::Pills, ..look };
-    Some(match i {
-        0 => (Look::default(), Some(0)),
-        // Windows: Mica, rectangles, WinUI's own fields, flat, a fade, the fill and the bar
-        1 => (
-            Look {
-                surfaces: Surfaces::Graphite,
-                motion: Motion::None,
-                small_text: SmallText::Plain,
-                backdrop: Backdrop::Mica,
-                chips: Chips::Rect,
-                controls: Controls::Stock,
-                selection: Selection::Both,
-                press: Press::Fade,
-                finish: Finish::Flat,
-                corners: Corners::Four8,
-                ..Look::default()
-            },
-            None,
-        ),
-        // Midnight: a black page and a bolder iris
-        // (the black page and the iris were never the default, so they and Soft depth are set here)
-        2 => (was(Look { surfaces: Surfaces::Black, accent: Accent::Iris, strength: Strength::Stronger, finish: Finish::Soft, ..Look::default() }), Some(2)),
-        // Paper: flat and still
-        3 => (was(Look { surfaces: Surfaces::Graphite, motion: Motion::None, finish: Finish::Flat, press: Press::Faint, ..Look::default() }), Some(1)),
-        _ => return None,
-    })
+    let (over, mode) = preset_over(i)?;
+    Some((overlaid(&Look::default(), over), mode))
 }
 
 /// Which preset the picks are: the first one they match, else Custom. Sprawl's own look is
@@ -778,6 +705,57 @@ mod tests {
                 }
                 assert_eq!(x.contains("<LinearGradientBrush"), bars == "gradient", "{bars}");
             }
+        }
+    }
+
+    /// `preset` is built from the options' names (`theme_options::preset_over`); it gives what the
+    /// values written out as a `Look` gave before they moved there.
+    #[test]
+    fn presets_from_names_equal_the_looks_written_out() {
+        fn written_out(i: usize) -> Option<(Look, Option<usize>)> {
+            use tokens::{Accent, Backdrop, Chips, Controls, Corners, Finish, Motion, Press, Selection, Strength, Surfaces};
+            // Midnight and Paper keep the corners, small text and chips they had before the default
+            // look moved (4 / 8, lead words, pills), so they stay the presets they were.
+            let was = |look: Look| Look { corners: Corners::Four8, small_text: SmallText::LeadWords, chips: Chips::Pills, ..look };
+            Some(match i {
+                0 => (Look::default(), Some(0)),
+                // Windows: Mica, rectangles, WinUI's own fields, flat, a fade, the fill and the bar
+                1 => (
+                    Look {
+                        surfaces: Surfaces::Graphite,
+                        motion: Motion::None,
+                        small_text: SmallText::Plain,
+                        backdrop: Backdrop::Mica,
+                        chips: Chips::Rect,
+                        controls: Controls::Stock,
+                        selection: Selection::Both,
+                        press: Press::Fade,
+                        finish: Finish::Flat,
+                        corners: Corners::Four8,
+                        ..Look::default()
+                    },
+                    None,
+                ),
+                // Midnight: a black page and a bolder iris
+                // (the black page and the iris were never the default, so they and Soft depth are set here)
+                2 => (was(Look { surfaces: Surfaces::Black, accent: Accent::Iris, strength: Strength::Stronger, finish: Finish::Soft, ..Look::default() }), Some(2)),
+                // Paper: flat and still
+                3 => (was(Look { surfaces: Surfaces::Graphite, motion: Motion::None, finish: Finish::Flat, press: Press::Faint, ..Look::default() }), Some(1)),
+                _ => return None,
+            })
+        }
+        for i in 0..PRESETS.len() {
+            assert_eq!(preset(i), written_out(i), "preset {i}");
+        }
+    }
+
+    /// The new Settings page takes a missing `look.<option>` to be the option's first choice
+    /// (`theme_options::index_of`): that is Sprawl's own look.
+    #[test]
+    fn the_defaults_the_new_page_knows_are_sprawls_own() {
+        for o in OPTS.iter().filter(|o| o.key != "mode") {
+            assert_eq!(name_of(&Look::default(), o.key).as_deref(), sprawl_shell::theme_options::default_name(o.key), "{}", o.key);
+            assert!(o.choices.iter().any(|c| Some(c.0) == sprawl_shell::theme_options::default_name(o.key)), "{}", o.key);
         }
     }
 }

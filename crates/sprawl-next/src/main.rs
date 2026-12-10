@@ -14,6 +14,7 @@
 //!             [--by-pointer] [--columns-menu] [--hide <column>] [--scan <folder>]
 //!             [--filter <text>] [--no-header] [--drive-list] [--row-menu <row>]
 //!             [--pick <row>] [--focus filter]
+//!             [--settings <section> [--group <n>] [--find <text>]]
 //!                                              draws the window into a picture, with no window
 //! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run)
 //! ```
@@ -31,8 +32,9 @@
 //! What it writes: settings of its own in Sprawl's settings file (the window's place
 //! `nextWindow`, the results table's columns `nextSearchColumns`) and the two switches it
 //! shares with the WinUI front end (`oHeader`, `oAuto`), through Sprawl's own settings code,
-//! which keeps every other line; and a CSV export when asked. A `--screenshot` or
-//! `--time-first-paint` run writes nothing.
+//! which keeps every other line; a CSV export when asked; and, on its Save, the Settings page's
+//! keys, through the page's draft's store. A `--screenshot` or `--time-first-paint` run writes
+//! nothing (pictures of Settings use the store that never writes).
 //!
 //! Deliberately not here: anything that deletes, renames, moves or shrinks a file, updates,
 //! elevation (those menu rows are greyed), the map, and the other tabs' pages.
@@ -51,6 +53,17 @@ mod rowmenu;
 mod tabs;
 mod tree_view;
 mod views_body;
+// The Settings page's model and forms have items only its tests and the hosting's later
+// steps use.
+#[allow(dead_code)]
+mod settings_data;
+mod settings_host;
+#[allow(dead_code)]
+mod settings_page;
+#[allow(dead_code)]
+mod settings_rows;
+#[allow(dead_code)]
+mod settings_theme;
 mod winicon;
 
 use std::path::{Path, PathBuf};
@@ -186,6 +199,11 @@ struct Next {
     under_asked: bool,
     /// The drives have been asked for (once the first frame is on screen).
     drives_asked: bool,
+    /// The Settings page while it is open (built when opened, dropped when left), the title the
+    /// window had, and the light or dark pick in force (an index of `THEME_CHOICES`).
+    settings_open: Option<Box<settings_page::SettingsPage>>,
+    title_before: Option<String>,
+    mode: usize,
     /// The newest scan started, and the one asked for while another was stopping.
     scan_gen: u64,
     pending: Option<Source>,
@@ -284,6 +302,8 @@ impl Next {
     }
 
     fn theme(&mut self, cx: &mut Cx<'_, Msg>, dark: bool) {
+        // a Light or Dark pick holds against the system's changes
+        let dark = if self.mode == 0 { dark } else { self.mode == 2 };
         let hc = cx.high_contrast();
         if dark != self.page.dark || hc != self.page.high_contrast {
             self.page.set_theme(dark, hc);
@@ -539,6 +559,7 @@ impl Next {
                 });
             }
             Cmd::StopScan => self.stop_scan(),
+            Cmd::Settings => self.open_settings(cx),
             Cmd::NewInstance => {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe).spawn();
@@ -1154,6 +1175,10 @@ impl App for Next {
         let settings = self.settings.take().and_then(|reading| reading.join().ok()).unwrap_or_default();
         sprawl_shell::format::DECIMAL.store(settings.bool("decimal") == Some(true), Ordering::Relaxed);
         self.page.apply_settings(&settings);
+        self.mode = settings_host::saved_mode(&settings);
+        if self.mode != 0 {
+            self.theme(cx, settings_host::dark_in(self.mode, self.page.dark));
+        }
         self.marks.step("settings taken");
         if let Some(saved) = settings.get(PLACE_KEY) {
             cx.restore_place(saved);
@@ -1211,6 +1236,10 @@ impl App for Next {
             if matches!(event, Event::Moved { .. }) {
                 return;
             }
+        }
+        // the Settings page, when open, has every event but the title row's
+        if self.settings_event(cx, &event) {
+            return;
         }
         // the popups first: the menus of columns and rows, the picker's list, then the bar
         if self.columns_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
@@ -1507,7 +1536,12 @@ impl App for Next {
                     return;
                 }
             }
-            Msg::Drives(list, space) => self.page.header.set_drives(list, space),
+            Msg::Drives(list, space) => {
+                self.page.header.set_drives(list, space);
+                if let Some(sp) = self.settings_open.as_mut() {
+                    sp.draft.env.drives = settings_host::fixed(&self.page);
+                }
+            }
             Msg::Scanned(gen, result) => self.scanned(cx, gen, result),
             Msg::Filtered(pattern, base, tree) => self.filtered(pattern, base, tree),
             Msg::Picked(Some(source)) => self.start_scan(cx, source),
@@ -1526,6 +1560,7 @@ impl App for Next {
                 }
                 return;
             }
+            _ if self.settings_timer(cx, name) => return,
             "filter" => {
                 self.apply_filter(false);
                 cx.request_redraw_all();
@@ -1561,6 +1596,15 @@ impl App for Next {
             self.page.field.field_mut().blink_caret(cx.anim(), "search", self.blink, focused)
         };
         let view = View { w, h, active, maximized: cx.maximized(), caret_on, bar_active: self.bar.active().0 };
+        if let Some(sp) = self.settings_open.as_mut() {
+            // the Settings page fills the window under the title row
+            let view = View { caret_on: active, bar_active: false, ..view };
+            settings_host::paint(&self.page, sp, p, &view);
+            cx.set_ime_focus(None);
+            self.snap_button(cx, w);
+            self.marks.drawn.get_or_insert_with(Instant::now);
+            return;
+        }
         let sliding = self.tab_moved.is_some_and(|at| cx.now().saturating_duration_since(at) < TAB_SLIDE);
         // The menus are frosted: each keeps a blurred copy of the page under it, taken when it
         // opens. When this frame draws the page under an open menu with anything changed, the
@@ -1613,15 +1657,7 @@ impl App for Next {
         let ime = typing && !menu_open;
         let text_rect = if self.page.focus == Focus::Filter { self.page.filter.text_rect(l.filter) } else { self.page.field.text_rect(l.field) };
         cx.set_ime_focus(ime.then_some(text_rect));
-        if !chrome::NATIVE_FRAME {
-            // Windows 11's snap layouts over the maximize button, clear of the resize band
-            let mut max = caption(w, WinButton::Max);
-            if !cx.maximized() {
-                max.y += window::EDGE;
-                max.h -= window::EDGE;
-            }
-            cx.set_maximize_button(Some(max));
-        }
+        self.snap_button(cx, w);
         self.marks.drawn.get_or_insert_with(Instant::now);
     }
 
@@ -1672,6 +1708,18 @@ impl App for Next {
 }
 
 impl Next {
+    /// Windows 11's snap layouts over the maximize button, clear of the resize band.
+    fn snap_button(&self, cx: &mut Cx<'_, Msg>, w: f32) {
+        if !chrome::NATIVE_FRAME {
+            let mut max = caption(w, WinButton::Max);
+            if !cx.maximized() {
+                max.y += window::EDGE;
+                max.h -= window::EDGE;
+            }
+            cx.set_maximize_button(Some(max));
+        }
+    }
+
     /// The Menu key or Shift+F10 on the results: the keyboard's row's menu under the row, or
     /// with no row the columns' menu.
     fn menu_key(&mut self, cx: &mut Cx<'_, Msg>, l: &page::Lay) {
@@ -1737,6 +1785,11 @@ struct Args {
     sorts: Vec<usize>,
     show: Vec<String>,
     ext: Option<String>,
+    /// Pictures only: the Settings page's section, the group picked in its rail, and a Find
+    /// text (`--settings <section> [--group <n>] [--find <text>]`).
+    settings: Option<String>,
+    group: usize,
+    find: String,
 }
 
 fn args() -> Args {
@@ -1782,6 +1835,9 @@ fn args() -> Args {
             Some("--pick-run") => a.run = text().split_once('-').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
             Some("--sort") => a.sorts.extend(text().parse::<usize>().ok()),
             Some("--select-type") => a.ext = Some(text()),
+            Some("--settings") => a.settings = Some(text()),
+            Some("--group") => a.group = text().parse().unwrap_or(0),
+            Some("--find") => a.find = text(),
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
@@ -1797,6 +1853,9 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     let dark = a.dark.unwrap_or_else(platform::system_is_dark);
     let mut gfx = Gfx::new();
     let mut page = Page::new(dark, false, &Settings::default(), gfx.has_system_icon(page::icon::SEARCH));
+    if let Some(section) = &a.settings {
+        return settings_picture(a, section, &mut page, &mut gfx, out);
+    }
     if let Some(tab) = a.tab {
         page.tab = tab;
     }
@@ -1929,6 +1988,31 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
 }
 
+/// `--screenshot` with `--settings`: the window with the Settings page open, as Options >
+/// Settings... shows it. Its store is the one that never writes, and its drives and lists are
+/// [`settings_data::Env::demo`]'s: nothing of the user's is read or written.
+fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &mut Gfx, out: &std::path::Path) -> Result<(), String> {
+    use settings_data::Env;
+    let id = if section.eq_ignore_ascii_case("treemap") { "map" } else { section };
+    let sec = sprawl_shell::prefs::Sec::by_id(id).ok_or_else(|| format!("no section {section}"))?;
+    let at = sprawl_shell::prefs::Sec::ALL.iter().position(|s| *s == sec).unwrap_or(0);
+    let mut sp = settings_host::build(Settings::default(), Env::demo(), settings_host::store_for(false), at, page, page.dark);
+    sp.group = a.group;
+    if !a.find.is_empty() {
+        sp.find_text(&a.find);
+    }
+    page.title = settings_host::TITLE.into();
+    let (w, h) = a.size;
+    let view = View { w, h, active: true, maximized: false, caret_on: true, bar_active: false };
+    let mut bmp = mdshared_text::Bitmap::new((w * a.scale).round() as u32, (h * a.scale).round() as u32);
+    let mut p = Painter::new(&mut bmp, gfx, a.scale);
+    // drawn once so every part knows its place, then the picture
+    for _ in 0..2 {
+        settings_host::paint(page, &mut sp, &mut p, &view);
+    }
+    bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
+}
+
 fn main() {
     let main = Instant::now();
     clock::born();
@@ -1975,6 +2059,9 @@ fn main() {
         under: None,
         under_asked: false,
         drives_asked: false,
+        settings_open: None,
+        title_before: None,
+        mode: 0,
         scan_gen: 0,
         pending: None,
         filtering: None,

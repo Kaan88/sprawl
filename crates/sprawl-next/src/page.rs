@@ -670,6 +670,26 @@ impl Page {
         h.finish()
     }
 
+    /// The title row: the logo, the title, the caption buttons. (The Settings page, which fills
+    /// the window under this row, draws it too.)
+    pub fn paint_title(&self, p: &mut Painter, v: &View) {
+        let pal = self.pal;
+        let title = self.lay(v.w, v.h).title;
+        p.fill(title, pal.title);
+        let logo = Rect::new(14.0, (title.h - 18.0) / 2.0, 18.0, 18.0);
+        if let Some(img) = &self.logo {
+            p.image(&img.rgba, img.width, img.height, logo, 0.0, 1.0);
+        }
+        let title_ink = if v.active { pal.muted } else { pal.faint };
+        p.text(Face::Ui, 12.0, logo.right() + 10.0, title.cy(), &self.title, title_ink, (v.w - 220.0).max(0.0));
+        if !chrome::NATIVE_FRAME {
+            for b in [WinButton::Min, WinButton::Max, WinButton::Close] {
+                let t = Hover::Caption(b);
+                chrome::draw_win_button(p, &pal, b, caption(v.w, b), v.maximized, self.hover == Some(t), self.armed.shows_pressed(&t, self.hover.as_ref()));
+            }
+        }
+    }
+
     /// Draws the whole window. Everything is painted every time; the painter's clip cuts it to
     /// the frame's damage. With an animator the tab row's line slides to a newly picked tab;
     /// without one (a picture) it is drawn at rest.
@@ -679,20 +699,7 @@ impl Page {
         let window = Rect::new(0.0, 0.0, v.w, v.h);
         p.fill(window, pal.page);
 
-        // the title row: the logo, the title, the caption buttons
-        p.fill(l.title, pal.title);
-        let logo = Rect::new(14.0, (l.title.h - 18.0) / 2.0, 18.0, 18.0);
-        if let Some(img) = &self.logo {
-            p.image(&img.rgba, img.width, img.height, logo, 0.0, 1.0);
-        }
-        let title_ink = if v.active { pal.muted } else { pal.faint };
-        p.text(Face::Ui, 12.0, logo.right() + 10.0, l.title.cy(), &self.title, title_ink, (v.w - 220.0).max(0.0));
-        if !chrome::NATIVE_FRAME {
-            for b in [WinButton::Min, WinButton::Max, WinButton::Close] {
-                let t = Hover::Caption(b);
-                chrome::draw_win_button(p, &pal, b, caption(v.w, b), v.maximized, self.hover == Some(t), self.armed.shows_pressed(&t, self.hover.as_ref()));
-            }
-        }
+        self.paint_title(p, v);
 
         // the menu bar's titles (its open menu is drawn last)
         self.strip.layout(p, l.menu);

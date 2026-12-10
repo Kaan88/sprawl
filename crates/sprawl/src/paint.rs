@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const COUNT: usize = 20;
 
 /// The colour scheme names, in the order of the Colours list.
-pub const PALETTES: [&str; 5] = ["Classic", "Neon", "Pastel", "Ocean", "Sunset"];
+pub use sprawl_shell::prefs::PALETTES;
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 

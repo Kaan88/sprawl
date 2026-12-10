@@ -51,6 +51,8 @@ pub enum Cmd {
     /// File, Export to .CSV file... (Ctrl+Shift+E): the scan on screen, in WizTree's format.
     ExportCsv,
     Exit,
+    /// Options, Settings... (Ctrl+Shift+S): the Settings page over the window.
+    Settings,
     /// Options, Show, Header (Ctrl+H): the three cards on or off.
     ShowHeader,
     /// Options, Sort by: the results table's column with this id.
@@ -157,8 +159,7 @@ fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
     let opens = |text: &str| Item::new(Cmd::Off, text).checked(false);
     let sort = |text: &str, id: u32| Item::new(Cmd::Sort(id), text);
     vec![
-        // the Settings page: Part 4
-        Node::new(off("Settings...", "Ctrl+Shift+S").checked(false)),
+        Node::new(on(Cmd::Settings, "Settings...", "Ctrl+Shift+S").checked(false)),
         Node::submenu(
             opens("Show").sep(),
             vec![
@@ -250,6 +251,7 @@ pub fn shortcut(key: &KeyName, m: Mods) -> Option<Cmd> {
         KeyName::Char('p') if ctrl => Cmd::CommandPrompt,
         KeyName::Char('p') if ctrl_shift => Cmd::CopyPath,
         KeyName::Char('e') if ctrl_shift => Cmd::ExportCsv,
+        KeyName::Char('s') if ctrl_shift => Cmd::Settings,
         KeyName::Char('h') if ctrl => Cmd::ShowHeader,
         KeyName::Char('1') if ctrl => Cmd::Tab(0),
         KeyName::Char('2') if ctrl => Cmd::Tab(1),
@@ -313,7 +315,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 17, "F5, F3, Ctrl+O, N, F, Shift+F, E, P, Shift+P, Shift+E, H, F4, Shift+F4, F6, Shift+F6, F8 and Ctrl+Shift+C");
+        assert_eq!(checked, 18, "Ctrl+Shift+S, F5, F3, Ctrl+O, N, F, Shift+F, E, P, Shift+P, Shift+E, H, F4, Shift+F4, F6, Shift+F6, F8 and Ctrl+Shift+C");
         assert_eq!(shortcut(&KeyName::Char('5'), Mods { ctrl: true, ..Mods::default() }), Some(Cmd::Tab(3)), "Ctrl+5 is Cleaners, as in the WinUI front end");
         assert_eq!(shortcut(&KeyName::Char('4'), Mods { ctrl: true, ..Mods::default() }), None, "Ctrl+4 was the hidden About tab's");
     }

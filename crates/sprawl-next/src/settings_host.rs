@@ -1,0 +1,315 @@
+//! The Settings page as a full page of the window, as WinUI's Settings is in 1.0.16: the title
+//! row stays, and the page fills the rest (no menu bar, header or tabs). Opened from Options >
+//! Settings... or Ctrl+Shift+S; Back and Cancel return to the tab that was shown, which was
+//! never touched.
+//!
+//! The page is built when it is opened and dropped when it is left: nothing here runs, and no
+//! Settings page exists, before then. What the page asks of the window comes back as an
+//! [`Outcome`], which [`Next::settings_outcome`] answers:
+//!
+//! - `Saved`: the page's saved settings become the window's (its menus' ticks, the units, the
+//!   header and the rest `Page::apply_settings` reads) and the light or dark is applied.
+//! - `Mode`: the light or dark is shown at once; Cancel puts back the saved one.
+//! - `Copy`: the clipboard.
+//! - `Open`: Roaming or Local data in Explorer (a folder only is opened; nothing deletes).
+//!
+//! The store is chosen here: [`store_for`] gives the user's own file only to the real window;
+//! a picture or a timing run gets the store that never writes, and tests give their own file.
+
+use std::path::PathBuf;
+
+use mdshared_ui::chrome;
+use mdshared_ui::gfx::{Painter, Rect};
+use mdshared_ui::host::{Button, Cx, Event};
+use sprawl_shell::settings::Settings;
+
+use crate::page::{caption, Hover, Page, View};
+use crate::settings_data::{Env, Store};
+use crate::settings_page::{Outcome, SettingsPage, SCROLL};
+use crate::settings_rows::Act;
+use crate::{explorer, Msg, Next};
+use mdshared_ui::chrome::WinButton;
+
+/// The window's title while Settings is open.
+pub const TITLE: &str = "Settings  -  Sprawl";
+
+/// Where the page's Save writes: the user's own settings file only in a real window (one that
+/// may write settings at all); never in a picture or a timing run.
+pub fn store_for(saves: bool) -> Store {
+    if saves { Store::Real } else { Store::Never }
+}
+
+/// The page, built over `settings` for the window's look. `sec` is the section it opens on.
+pub fn build(settings: Settings, env: Env, store: Store, sec: usize, page: &Page, system_dark: bool) -> Box<SettingsPage> {
+    let mut sp = SettingsPage::new(settings, env, store, sec);
+    sp.icon_face = page.icon_face;
+    sp.system_dark = system_dark;
+    sp.high_contrast = page.high_contrast;
+    Box::new(sp)
+}
+
+/// What the page shows of the system, from what the window already has: the fixed drives it
+/// read on its thread after the first frame. `real` fills the rest from the machine (a window);
+/// a picture uses [`Env::demo`] instead and never asks.
+pub fn env_of(page: &Page) -> Env {
+    let mut env = Env { drives: fixed(page), elevated: sprawl_core::is_elevated(), ..Env::default() };
+    if let Ok(exe) = std::env::current_exe() {
+        env.mcp = format!("claude mcp add sprawl -- \"{}\" --mcp", exe.display());
+    }
+    env.ai = sprawl_advisor::config::AiConfig::load();
+    env.has_key = sprawl_advisor::config::has_key(env.ai.provider);
+    env
+}
+
+/// The fixed drives (type 3) of the picker's list, as the page lists them: root and label.
+pub fn fixed(page: &Page) -> Vec<(String, String)> {
+    page.header.drives.iter().filter(|d| d.kind == 3).map(|d| (d.root.clone(), d.label.clone())).collect()
+}
+
+/// The page drawn in the window under its title row.
+pub fn paint(page: &Page, sp: &mut SettingsPage, p: &mut Painter, v: &View) {
+    p.fill(Rect::new(0.0, 0.0, v.w, v.h), sp.palette().page);
+    page.paint_title(p, v);
+    sp.draw(p, Rect::new(0.0, chrome::TITLE_H, v.w, v.h - chrome::TITLE_H), v.caret_on);
+}
+
+/// The index of `THEME_CHOICES` saved in `s` (0, Like Windows, when none).
+pub fn saved_mode(s: &Settings) -> usize {
+    s.get("theme").and_then(|v| v.parse::<usize>().ok()).filter(|m| *m <= 2).unwrap_or(0)
+}
+
+/// Whether the window is dark in `mode` when the system is `system`.
+pub fn dark_in(mode: usize, system: bool) -> bool {
+    match mode {
+        1 => false,
+        2 => true,
+        _ => system,
+    }
+}
+
+/// The caption button at `(x, y)` of a window `w` wide.
+fn caption_at(w: f32, x: f32, y: f32) -> Option<WinButton> {
+    if chrome::NATIVE_FRAME {
+        return None;
+    }
+    [WinButton::Close, WinButton::Max, WinButton::Min].into_iter().find(|b| caption(w, *b).contains(x, y))
+}
+
+fn folder(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var).map(|a| PathBuf::from(a).join("Sprawl")).filter(|p| p.is_dir())
+}
+
+impl Next {
+    /// Options > Settings... and Ctrl+Shift+S: the page opens over the window, on General.
+    pub(crate) fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.settings_open.is_some() {
+            return;
+        }
+        // whatever popup was open is closed; the tab under keeps all it had
+        self.page.strip.close();
+        self.page.col_menu = None;
+        self.page.row_menu = None;
+        self.page.hover = None;
+        self.page.header.drive.close();
+        if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
+            body.hide();
+        }
+        let env = env_of(&self.page);
+        let sp = build(self.page.settings.clone(), env, store_for(self.saves), 0, &self.page, platform_dark());
+        self.settings_open = Some(sp);
+        self.title_before = Some(std::mem::replace(&mut self.page.title, TITLE.into()));
+        cx.set_title("Settings - Sprawl");
+        cx.request_redraw_all();
+    }
+
+    /// Back or Cancel: the page is dropped, the saved light or dark and the title come back.
+    fn close_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.settings_open = None;
+        cx.cancel_timer(SCROLL);
+        if let Some(t) = self.title_before.take() {
+            self.page.title = t;
+        }
+        let root = self.page.tree.as_ref().map(|t| t.root_path.clone());
+        self.set_title(cx, root.as_deref());
+        self.set_mode(cx, saved_mode(&self.page.settings));
+        cx.request_redraw_all();
+    }
+
+    /// The light or dark of `THEME_CHOICES` index `mode` shown on the window.
+    pub(crate) fn set_mode(&mut self, cx: &mut Cx<'_, Msg>, mode: usize) {
+        self.mode = mode;
+        let dark = dark_in(mode, platform_dark());
+        self.theme(cx, dark);
+        if let Some(sp) = self.settings_open.as_mut() {
+            sp.system_dark = platform_dark();
+        }
+    }
+
+    /// What the page asked of the window.
+    pub(crate) fn settings_outcome(&mut self, cx: &mut Cx<'_, Msg>, out: Outcome) {
+        match out {
+            Outcome::None | Outcome::Unused => return,
+            Outcome::Redraw => {}
+            Outcome::Closed => return self.close_settings(cx),
+            Outcome::Saved(_) => {
+                if let Some(sp) = self.settings_open.as_ref() {
+                    let saved = sp.draft.settings.clone();
+                    sprawl_shell::format::DECIMAL.store(saved.bool("decimal") == Some(true), std::sync::atomic::Ordering::Relaxed);
+                    self.page.apply_settings(&saved);
+                    self.set_mode(cx, saved_mode(&saved));
+                }
+            }
+            Outcome::Mode(i) => self.set_mode(cx, i),
+            Outcome::Copy(text) => {
+                let said = if mdshared_ui::platform::set_clipboard_text(&text) { "Copied to the clipboard." } else { "Couldn't put that on the clipboard." };
+                if let Some(sp) = self.settings_open.as_mut() {
+                    sp.say(said, false);
+                }
+            }
+            Outcome::Open(act) => {
+                let var = if act == Act::OpenLocal { "LOCALAPPDATA" } else { "APPDATA" };
+                let said = match folder(var) {
+                    Some(dir) => {
+                        let _ = std::process::Command::new(explorer()).arg(&dir).spawn();
+                        None
+                    }
+                    None => Some("That folder does not exist yet."),
+                };
+                if let (Some(text), Some(sp)) = (said, self.settings_open.as_mut()) {
+                    sp.say(text, false);
+                }
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// While the page is open it has every event but the title row's: the caption buttons and
+    /// the drag. True when the event was answered.
+    pub(crate) fn settings_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.settings_open.is_none() {
+            return false;
+        }
+        let (w, _) = cx.size();
+        match event {
+            Event::PointerMove { x, y } if *y < chrome::TITLE_H => {
+                let over = caption_at(w, *x, *y).map(Hover::Caption);
+                if over != self.page.hover {
+                    self.page.hover = over;
+                    cx.request_redraw_all();
+                }
+                return true;
+            }
+            Event::PointerMove { .. } | Event::PointerLeave if self.page.hover.take().is_some() => cx.request_redraw_all(),
+            Event::Press { x, y, button: Button::Left, clicks } if *y < chrome::TITLE_H => {
+                match caption_at(w, *x, *y) {
+                    Some(b) => {
+                        self.page.armed.press(Hover::Caption(b));
+                    }
+                    None if *clicks == 2 => cx.title_double_click(),
+                    None => cx.drag_window(),
+                }
+                cx.request_redraw_all();
+                return true;
+            }
+            Event::Release { x, y, button: Button::Left } if self.page.armed.held().is_some() => {
+                let over = caption_at(w, *x, *y).map(Hover::Caption);
+                match self.page.armed.release(over.as_ref()) {
+                    Some(Hover::Caption(WinButton::Close)) => self.quit(cx),
+                    Some(Hover::Caption(WinButton::Max)) => cx.toggle_maximize(),
+                    Some(Hover::Caption(WinButton::Min)) => cx.minimize(),
+                    _ => {}
+                }
+                cx.request_redraw_all();
+                return true;
+            }
+            _ => {}
+        }
+        let input = matches!(event, Event::PointerMove { .. } | Event::PointerLeave | Event::Press { .. } | Event::Release { .. } | Event::Wheel { .. } | Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::MenuKey { .. });
+        if !input {
+            return false;
+        }
+        let Some(sp) = self.settings_open.as_mut() else { return false };
+        let out = sp.event(cx, event);
+        self.settings_outcome(cx, out);
+        cx.request_redraw_all();
+        true
+    }
+
+    /// A timer of the page's (its text selection scrolling at an edge).
+    pub(crate) fn settings_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        let Some(sp) = self.settings_open.as_mut().filter(|_| name == SCROLL) else { return false };
+        let out = sp.timer(cx, name);
+        self.settings_outcome(cx, out);
+        true
+    }
+}
+
+fn platform_dark() -> bool {
+    mdshared_ui::platform::system_is_dark()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings_data::tests::scratch;
+    use crate::settings_page::Outcome;
+    use crate::Args;
+    use mdshared_ui::gfx::Gfx;
+
+    #[test]
+    fn only_a_real_window_that_may_write_gets_the_users_file() {
+        assert_eq!(store_for(true), Store::Real);
+        assert_eq!(store_for(false), Store::Never, "a picture or a timing run");
+    }
+
+    #[test]
+    fn a_picture_run_of_settings_writes_nothing() {
+        let (root, ini) = scratch("host-picture");
+        let png = root.join("settings.png");
+        let mut gfx = Gfx::new();
+        let mut page = Page::new(true, false, &Settings::default(), false);
+        let a = Args { scale: 1.0, size: crate::page::SIZE, settings: Some("cleaning".into()), ..Args::default() };
+        crate::settings_picture(&a, "cleaning", &mut page, &mut gfx, &png).unwrap();
+        assert!(png.is_file());
+        // the picture's page has the store that never writes: Save says so, the draft is kept
+        let mut sp = build(Settings::default(), Env::demo(), store_for(false), 0, &page, true);
+        assert_eq!(sp.draft.store, Store::Never);
+        sp.draft.set("units", "uMB");
+        assert_eq!(sp.save(), Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(_, bad)| bad), "Save is refused with a reason");
+        assert!(sp.draft.dirty());
+        // and the run's own folder holds no settings file, nor was any other made
+        assert!(!ini.exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().filter_map(Result::ok).count(), 2, "the picture and the empty Sprawl folder");
+    }
+
+    #[test]
+    fn a_page_over_a_file_saves_to_that_file_and_the_window_takes_the_keys() {
+        let (root, ini) = scratch("host-file");
+        std::fs::write(&ini, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
+        let page = Page::new(true, false, &Settings::default(), false);
+        let mut sp = build(Settings::load_from(&ini), Env::demo(), Store::File(ini.clone()), 0, &page, true);
+        sp.draft.set("units", "uMB");
+        let Outcome::Saved(keys) = sp.save() else { panic!("saved") };
+        assert!(keys.contains(&"units"));
+        let text = std::fs::read_to_string(&ini).unwrap();
+        assert!(text.contains("keepMe=1") && text.contains("units="));
+        // what the window then reads: its page applies the saved settings
+        let mut page = page;
+        page.apply_settings(&sp.draft.settings);
+        assert_eq!(page.settings.get("units"), sp.draft.settings.get("units"));
+        let _ = root;
+    }
+
+    #[test]
+    fn the_pick_of_light_or_dark_is_read_from_the_settings() {
+        let mut s = Settings::default();
+        assert_eq!(saved_mode(&s), 0);
+        s.set("theme", "2");
+        assert_eq!(saved_mode(&s), 2);
+        s.set("theme", "9");
+        assert_eq!(saved_mode(&s), 0);
+        assert!(dark_in(0, true) && !dark_in(0, false) && !dark_in(1, true) && dark_in(2, false));
+    }
+}

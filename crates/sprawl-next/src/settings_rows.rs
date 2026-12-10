@@ -1,0 +1,565 @@
+//! The rows of each Settings section, built from the shared descriptions (`sprawl_shell::prefs`)
+//! and the draft ([`crate::settings_data`]) as the toolkit's `settings::Form` takes them: every
+//! group a heading and a card, every setting a row with its control at the right.
+//!
+//! A row's `id` is its place in [`Built::slots`] plus one; the slot says what the row is and what
+//! a change or a press of it means. Marks (a dropdown, a slider, a note, a disabled row, a button
+//! in the row) are put on the form by id after it is made, and again when it is remade.
+
+use mdshared_ui::settings::{Form, FieldSuffix, Row, RowControls, Style, Value};
+use sprawl_advisor::config::Provider;
+use sprawl_shell::prefs::{self, Kind, Pref, Sec};
+use sprawl_shell::search_logic::{hidden_from, hidden_to};
+use sprawl_shell::wizard_logic;
+
+use crate::settings_data::{is_admin, not_wired, Draft};
+
+/// What a button in a row does. `NotWired` ones are shown, as the mockup has them, and do
+/// nothing yet: the page says which function of the WinUI front end each one is waiting for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// Copies the line that adds Sprawl to the user's own Claude Code.
+    CopyMcp,
+    /// Opens the folder holding the settings (Roaming), or the scan history and logs (Local).
+    OpenRoaming,
+    OpenLocal,
+    /// Nothing yet; the text is the WinUI function that does it.
+    NotWired(&'static str),
+}
+
+/// What a row stands for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Slot {
+    /// A setting of the draft, by key.
+    Pref(&'static str),
+    /// A fixed drive Search may read (its root, `D:\`).
+    Drive(String),
+    /// A column of the results table, by its place in `COL_KEYS`.
+    Column(usize),
+    /// An entry of a list kept in the draft (`programFolders`), with its Remove button.
+    Item(&'static str, usize),
+    /// A button.
+    Act(Act),
+    /// An option of the Theme page, by its key: fixed, as the looks it picks are not drawn yet.
+    Look(&'static str),
+    /// A line of text or a heading's helper: nothing to change.
+    Plain,
+}
+
+/// A mark put on a row by id.
+#[derive(Clone, Debug)]
+enum Mark {
+    Dropdown,
+    Slider,
+    Note,
+    Child,
+    Controls(RowControls),
+    Suffix(FieldSuffix),
+    Describe(String),
+}
+
+/// A section's form, and what its rows stand for.
+pub struct Built {
+    pub form: Form,
+    pub slots: Vec<Slot>,
+    /// The headings, in order: the groups the rail lists under the section.
+    pub headings: Vec<String>,
+    /// The id of the first row after each heading, to bring it into view.
+    pub first: Vec<u32>,
+    /// Which heading, when only one group is in the form.
+    pub only: Option<usize>,
+    marks: Vec<(u32, Mark)>,
+    group_help: Vec<(String, String)>,
+}
+
+/// The ids a row of `key` has, as they were built: for Find to put the keyboard on it.
+impl Built {
+    pub fn id_of(&self, key: &str) -> Option<u32> {
+        self.slots.iter().position(|s| matches!(s, Slot::Pref(k) if *k == key)).map(|i| i as u32 + 1)
+    }
+
+    /// The row of Theme option `key`.
+    pub fn look_id(&self, key: &str) -> Option<u32> {
+        self.slots.iter().position(|s| matches!(s, Slot::Look(k) if *k == key)).map(|i| i as u32 + 1)
+    }
+
+    pub fn slot(&self, id: u32) -> Option<&Slot> {
+        self.slots.get(id as usize - 1)
+    }
+}
+
+/// One line: the first sentence of a longer help text.
+fn first_sentence(s: &str) -> String {
+    let first = s.split_once(". ").map_or(s, |(a, _)| a);
+    first.split_once("; ").map_or(first, |(a, _)| a).trim_end_matches('.').to_string()
+}
+
+/// The words under a switch or a choice, where the WinUI front end shows some (and the mockup).
+fn help_of(p: &Pref) -> String {
+    match p.key {
+        "privacyCleaners" => "Cookies, history and Explorer's recent lists. Never ticked for you.".into(),
+        "scanExclude" => "Full paths separated by semicolons".into(),
+        "startTab" | "oAlwaysAdmin" | "alertDailyScan" | "offline" | "searchHistory" | "snapshot_cap_mb" => first_sentence(p.help),
+        _ => String::new(),
+    }
+}
+
+/// The step of a number's stepper: a hundredth of its default, to the nearest power of ten.
+fn step_of(k: &sprawl_advisor::tuning::Knob) -> i32 {
+    let mut step = 1i32;
+    while (step as u64) * 100 <= k.default {
+        step *= 10;
+    }
+    step
+}
+
+struct Rows<'a> {
+    d: &'a Draft,
+    rows: Vec<Row>,
+    slots: Vec<Slot>,
+    marks: Vec<(u32, Mark)>,
+    headings: Vec<String>,
+    first: Vec<u32>,
+    group_help: Vec<(String, String)>,
+    /// A heading was just pushed: the next row is the group's first.
+    fresh: bool,
+}
+
+impl<'a> Rows<'a> {
+    fn header(&mut self, text: &str) {
+        self.rows.push(Row::header(text));
+        self.headings.push(text.to_string());
+        self.fresh = true;
+    }
+
+    /// Adds a row for `slot`, whose id the closure is given; returns the id.
+    fn add(&mut self, slot: Slot, make: impl FnOnce(u32) -> Row) -> u32 {
+        let id = self.slots.len() as u32 + 1;
+        self.slots.push(slot);
+        self.rows.push(make(id));
+        if std::mem::take(&mut self.fresh) {
+            self.first.push(id);
+        }
+        id
+    }
+
+    fn mark(&mut self, id: u32, m: Mark) {
+        self.marks.push((id, m));
+    }
+
+    fn describe(&mut self, heading: &str, text: &str) {
+        self.group_help.push((heading.to_string(), text.to_string()));
+    }
+
+    /// A line of plain information: one row for each sentence, as a note is one line.
+    fn note(&mut self, text: &str) {
+        for sentence in text.split_inclusive(". ") {
+            let id = self.add(Slot::Plain, |id| Row::toggle(id, sentence.trim(), false));
+            self.mark(id, Mark::Note);
+        }
+    }
+
+    /// A button row: the label, a button at the right, perhaps a line under the label.
+    fn action(&mut self, act: Act, label: &str, button: &str, help: &str) -> u32 {
+        let id = self.add(Slot::Act(act), |id| Row::action(id, label, button));
+        if !help.is_empty() {
+            self.mark(id, Mark::Describe(help.to_string()));
+        }
+        id
+    }
+
+    /// The words of a setting's row: its name, without what its group already says.
+    fn label_of(p: &Pref) -> String {
+        let label = p.label.trim_end_matches(" (as administrator)");
+        match label.split_once(": ") {
+            Some(("Duplicates", rest)) => {
+                let mut c = rest.chars();
+                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+            }
+            _ => label.to_string(),
+        }
+    }
+
+    /// The row of a setting of the draft by its kind.
+    fn pref(&mut self, p: &'static Pref) {
+        let v = self.d.get(p.key).to_string();
+        let help = help_of(p);
+        let label = Self::label_of(p);
+        let label = label.as_str();
+        let id = match &p.kind {
+            Kind::Switch(_) => self.add(Slot::Pref(p.key), |id| Row::toggle(id, label, v == "1").help(help)),
+            Kind::Number(k, unit) => {
+                let (lo, hi) = (k.floor as i32, k.max.min(i32::MAX as u64) as i32);
+                let value = v.parse().unwrap_or(k.default as i32);
+                self.add(Slot::Pref(p.key), |id| Row::number(id, label, value, lo, hi).step(step_of(k)).unit(*unit).help(help))
+            }
+            Kind::Choice(items, _) => {
+                let id = self.add(Slot::Pref(p.key), |id| Row::choice(id, label, items, v.parse().unwrap_or(0)).help(help));
+                self.mark(id, Mark::Dropdown);
+                id
+            }
+            Kind::Text(ph) => self.add(Slot::Pref(p.key), |id| Row::text(id, label, v.clone()).placeholder(*ph).help(help)),
+            Kind::Range(max, start) => {
+                let value = v.parse().unwrap_or(*start as i32);
+                let id = self.add(Slot::Pref(p.key), |id| Row::number(id, label, value, 0, *max as i32).unit("%").step(5));
+                self.mark(id, Mark::Slider);
+                id
+            }
+            Kind::Custom => return,
+        };
+        if matches!(p.key, "adminShellMenu" | "adminHandOff" | "adminClaudeCode" | "adminUserTools" | "adminMcpDisk") {
+            self.mark(id, Mark::Child);
+        }
+        if p.key == "uninstaller" {
+            // Browse picks the file with the system's dialog, which a picture and a test do not
+            // open; the page tells the host to (Outcome::Browse) when the button is pressed.
+            self.mark(id, Mark::Suffix(FieldSuffix::new().button("Browse\u{2026}")));
+        }
+    }
+
+    /// The rows of a setting built by its own code.
+    fn custom(&mut self, p: &'static Pref) {
+        let env = &self.d.env;
+        match p.key {
+            "programFolders" => {
+                let paths = sprawl_advisor::program_folders::parse(self.d.get("programFolders")).unwrap_or_default();
+                // TODO(wizard.rs `PfB_progAdd`): Add folder opens the system's folder dialog and
+                // checks the pick with `wizard_logic::checked_program_folder`.
+                let help = if paths.is_empty() { "Nothing added yet. Program Files is always checked." } else { "Program Files is always checked." };
+                self.action(Act::NotWired("PfB_progAdd: the folder dialog and checked_program_folder"), p.label, "Add folder\u{2026}", help);
+                for (i, path) in paths.iter().enumerate() {
+                    let text = path.display().to_string();
+                    let id = self.add(Slot::Item("programFolders", i), |id| Row::action(id, text, "Remove"));
+                    self.mark(id, Mark::Controls(RowControls::new().button("Remove")));
+                }
+            }
+            "searchDrivesOn" => {
+                let on: Vec<String> = self.d.get("searchDrivesOn").split(',').map(|s| s.trim().to_lowercase()).collect();
+                if env.drives.is_empty() {
+                    self.note("No fixed drive found.");
+                }
+                for (root, name) in env.drives.clone() {
+                    let drive = root.trim_end_matches('\\').to_string();
+                    let label = if name.is_empty() { format!("Also read drive {drive}") } else { format!("Also read drive {drive} ({name})") };
+                    let value = on.contains(&root.to_lowercase());
+                    self.add(Slot::Drive(root), |id| Row::toggle(id, label, value));
+                }
+            }
+            "searchColumns" => {
+                let hidden = hidden_from(self.d.get("searchColumns"));
+                for (i, title) in ["Size", "Allocated", "Modified", "Folder"].iter().enumerate() {
+                    let at = i + 1;
+                    self.add(Slot::Column(at), |id| Row::toggle(id, format!("Show the {title} column"), hidden & (1 << at) == 0));
+                }
+            }
+            "recentSearches" => {
+                // TODO(wizard.rs `PfB_recentClear`): clears the recent searches of the Search tab.
+                let said = if env.recent == 1 { "1 kept".to_string() } else { format!("{} kept", env.recent) };
+                self.action(Act::NotWired("PfB_recentClear: clear the recent searches"), p.label, "Clear recent searches now", &said);
+            }
+            "neverTouch" => {
+                // Add and Remove act at once on the Advisor's memory, so they are left for the
+                // step that wires the Advisor in (`PfB_keepAdd`, `PfB_unkeep<i>`, memory::keep_path).
+                if env.kept.is_empty() {
+                    self.note("Nothing yet. Keep on a finding adds it here.");
+                }
+                for (i, path) in env.kept.clone().into_iter().enumerate() {
+                    let id = self.add(Slot::Act(Act::NotWired("PfB_unkeep: memory.unkeep_path")), |id| Row::action(id, path, "Remove"));
+                    let _ = i;
+                    self.mark(id, Mark::Controls(RowControls::new().button("Remove")));
+                }
+                let id = self.add(Slot::Act(Act::NotWired("PfB_keepAdd: memory::keep_path of the typed path")), |id| Row::text(id, "Keep another path", "").placeholder("A folder or file to keep"));
+                self.mark(id, Mark::Suffix(FieldSuffix::new().button("Add")));
+            }
+            "registryBackups" => {
+                for (i, line) in env.backups.clone().into_iter().enumerate() {
+                    let id = self.add(Slot::Act(Act::NotWired("PfB_regBack: registry_put_back")), |id| Row::action(id, line, "Put back"));
+                    let _ = i;
+                    self.mark(id, Mark::Controls(RowControls::new().button("Put back")));
+                }
+                if env.backups.is_empty() {
+                    self.note("No backups yet. They are made when you clean a registry list in Cleaners.");
+                }
+                self.action(Act::NotWired("PfB_browserBackups: open the browser backup folder"), "Browser database backups", "Open browser backup folder", "");
+            }
+            "historyDisk" => {
+                let said = env.history.clone().unwrap_or_else(|| "Counting\u{2026}".into());
+                // TODO(wizard.rs `PfB_histClear`, HistoryDiskUpdate): Clear deletes every saved
+                // snapshot and asks twice; it goes through the safety gate when it is built.
+                self.action(Act::NotWired("PfB_histClear: sprawl_advisor::history clear, with its second press"), p.label, "Clear\u{2026}", &said);
+            }
+            "ai" => {
+                let ai = &env.ai;
+                let f = wizard_logic::provider_fields(ai.provider);
+                let labels: Vec<&str> = Provider::ALL.iter().map(|p| p.label()).collect();
+                let at = Provider::ALL.iter().position(|p| *p == ai.provider).unwrap_or(0);
+                let id = self.add(Slot::Act(Act::NotWired("WizProvider")), |id| Row::choice(id, "Provider", &labels, at));
+                self.mark(id, Mark::Dropdown);
+                if f.url {
+                    self.add(Slot::Act(Act::NotWired("WizUrl")), |id| Row::text(id, "Server address", ai.base_url.clone()).placeholder("https://api.openai.com/v1"));
+                }
+                if f.key {
+                    let hint = wizard_logic::key_hint(false, env.has_key);
+                    self.add(Slot::Act(Act::NotWired("WizKey")), |id| Row::text(id, "API key", "").placeholder(hint).secret());
+                }
+                if f.model {
+                    self.add(Slot::Act(Act::NotWired("WizModel")), |id| Row::text(id, "Model", ai.model.clone()).placeholder("Model name"));
+                }
+            }
+            "aiLog" => {
+                self.action(Act::NotWired("PfB_logOpen: open the request log"), p.label, "Open", &env.log);
+                self.action(Act::NotWired("PfB_logClear: clear the request log"), "Clear the request log", "Clear", "");
+                self.action(Act::NotWired("PfB_aiForget: forget the folder labels the AI gave"), "What the AI said about folders", "Forget what the AI said", &env.labels);
+            }
+            "mcp" => {
+                self.action(Act::CopyMcp, p.label, "Copy", &env.mcp);
+            }
+            "dataFolder" => {
+                self.header("Your data");
+                self.action(Act::OpenRoaming, "Settings, rules and what the Advisor remembers", "Open Roaming data", "%APPDATA%\\Sprawl");
+                self.action(Act::OpenLocal, "Scan history, logs and caches", "Open Local data", "%LOCALAPPDATA%\\Sprawl");
+                self.header("Recovery");
+                // TODO(wizard.rs `PfB_resetAll`): the reset itself is `Draft::reset` over every
+                // setting (`reset_plan`), but it also resets the Theme page's picks, the AI
+                // provider and the administrator switches, which this page does not hold yet.
+                self.action(Act::NotWired("PfB_resetAll: reset every preference, the Theme page, the AI provider and the administrator switches"), "Put every preference back to its default", "Restore preference defaults\u{2026}", "");
+                self.describe("Recovery", "Keeps scan history, the keep list and what the Advisor remembers.");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every group of section `sec` as rows: a heading, then the rows of its settings.
+pub fn build(d: &Draft, sec: Sec, only: Option<usize>) -> Built {
+    let mut r = Rows { d, rows: Vec::new(), slots: Vec::new(), marks: Vec::new(), headings: Vec::new(), first: Vec::new(), group_help: Vec::new(), fresh: false };
+    // the mockup lists the Treemap's Tile details before its Motion and 3D
+    let mut groups: Vec<&(&str, &[&str])> = sec.groups().iter().collect();
+    if sec == Sec::Map {
+        groups.swap(1, 2);
+    }
+    for (name, keys) in groups.into_iter() {
+        if *name != "Data and recovery" {
+            r.header(name);
+        }
+        for key in *keys {
+            let Some(p) = prefs::get(key) else { continue };
+            match *key {
+                // the five permissions sit under the switch they depend on, after the warning
+                "adminShellMenu" => {
+                    r.note("While Sprawl runs as administrator, also allow the five below. Each lets something else act with administrator rights.");
+                    r.pref(p);
+                }
+                "aiWebLookup" => {
+                    r.pref(p);
+                    r.note("AI is optional. The provider receives file and folder paths and may read small text files. It cannot approve a cleanup.");
+                }
+                _ if matches!(p.kind, Kind::Custom) => r.custom(p),
+                _ => r.pref(p),
+            }
+        }
+        match *name {
+            "Keep list" => r.describe(name, "Add and Remove take effect at once, without Save."),
+            "Privacy and backups" => r.describe(name, "Put back takes effect at once, without Save."),
+            "Logs and integrations" => r.describe(name, "Clear and Forget take effect at once, without Save."),
+            _ => {}
+        }
+    }
+    finish(r, only, true, sec != Sec::Ai)
+}
+
+/// The Theme page's group `g` (an index of `THEME_GROUPS`, 1 to 4) as a form of its own: its
+/// options as labelled dropdowns. Light or dark is the draft's `theme`; the others show the look
+/// the settings hold and are fixed (see `settings_theme`).
+pub fn build_theme(d: &Draft, g: usize) -> Built {
+    use sprawl_shell::theme_options::{opt, THEME_GROUPS};
+    let mut r = Rows { d, rows: Vec::new(), slots: Vec::new(), marks: Vec::new(), headings: Vec::new(), first: Vec::new(), group_help: Vec::new(), fresh: false };
+    let (name, keys) = THEME_GROUPS[g];
+    r.header(name);
+    for key in keys {
+        let Some(o) = opt(key) else { continue };
+        let labels: Vec<&str> = o.choices.iter().map(|c| c.1).collect();
+        let (slot, at) = if o.key == "mode" { (Slot::Pref(MODE), d.index(MODE)) } else { (Slot::Look(o.key), d.look(o)) };
+        let id = r.add(slot, |id| Row::choice(id, o.label, &labels, at));
+        r.mark(id, Mark::Dropdown);
+    }
+    let mut b = finish(r, None, false, true);
+    b.refresh(d, true);
+    b
+}
+
+use crate::settings_data::MODE_KEY as MODE;
+
+/// Makes the form: all of the rows, or only the group `only` (an index of the headings).
+fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
+    let Rows { rows, slots, marks, headings, first, group_help, .. } = r;
+    let rows = match only {
+        Some(g) if g < headings.len() => {
+            let at = |h: usize| rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::Header(_))).nth(h).map(|(i, _)| i);
+            let (from, to) = (at(g).unwrap_or(0), at(g + 1).unwrap_or(rows.len()));
+            rows[from..to].to_vec()
+        }
+        _ => rows,
+    };
+    let mut form = Form::new("", rows).inline(4000.0);
+    let mut style = Style::CLASSIC;
+    if two {
+        form = form.with_two_columns();
+    }
+    // one column is as dense as two: 38 px rows, and 40 with a line under the name, so that a
+    // small window shows a group whole
+    style.row_pad_y = Some(5.0);
+    style.row_pad_y_help = Some(3.0);
+    // the dropdowns of a page are one width, as the mockup draws them (the AI provider's long
+    // names are not cut: that page leaves them as long as they are)
+    if even {
+        style.dropdown_width = Some(212.0);
+    }
+    form = form.style(style);
+    let mut b = Built { form, slots, headings, first, only, marks, group_help };
+    b.apply();
+    b.unfocus();
+    b
+}
+
+impl Built {
+    /// A form opens with the keyboard on its first control, which would show a text field as
+    /// being typed in. The page opens with it nowhere: the first control is disabled for a
+    /// moment (the keyboard leaves a row that stops being a control) and enabled again.
+    fn unfocus(&mut self) {
+        if let Some(id) = self.form.rows().iter().find_map(|r| r.id()) {
+            self.form.set_disabled(id, Some("-".into()));
+            self.form.set_disabled(id, None);
+        }
+    }
+
+    /// Puts the marks on the form.
+    fn apply(&mut self) {
+        let f = &mut self.form;
+        for (id, m) in &self.marks {
+            match m {
+                Mark::Dropdown => {
+                    f.show_as_dropdown(*id);
+                }
+                Mark::Slider => {
+                    f.show_as_slider(*id);
+                }
+                Mark::Note => {
+                    f.show_as_note(*id);
+                }
+                Mark::Child => {
+                    f.show_as_child(*id);
+                }
+                Mark::Controls(c) => {
+                    f.show_with_controls(*id, c.clone());
+                }
+                Mark::Suffix(s) => {
+                    f.show_with_suffix(*id, s.clone());
+                }
+                Mark::Describe(t) => {
+                    f.describe_action(*id, t.clone());
+                }
+            }
+        }
+        for (h, t) in &self.group_help {
+            f.describe_group(h, t.clone());
+        }
+    }
+
+    /// Brings every row to what the draft holds, and each row's disabled mark to what the draft
+    /// and the page allow (Work offline, Keep scan history, the settings not wired yet).
+    pub fn refresh(&mut self, d: &Draft, values: bool) {
+        let offline = d.on("offline");
+        for (i, slot) in self.slots.clone().iter().enumerate() {
+            let id = i as u32 + 1;
+            if let Slot::Look(_) = slot {
+                self.form.set_disabled(id, Some("Not drawn by the toolkit yet".into()));
+                continue;
+            }
+            let Slot::Pref(key) = slot else {
+                if let Slot::Act(Act::NotWired(why)) = slot {
+                    // the AI rows: shown as the draft of a provider that is saved by the AI step
+                    if why.starts_with("Wiz") {
+                        self.form.set_disabled(id, Some("Not wired in this preview yet".into()));
+                    }
+                }
+                continue;
+            };
+            let Some(p) = prefs::get(key) else { continue };
+            let v = d.get(key);
+            let value = match &p.kind {
+                Kind::Switch(_) => Some(Value::Bool(v == "1")),
+                Kind::Choice(..) => Some(Value::Choice(v.parse().unwrap_or(0))),
+                Kind::Number(..) | Kind::Range(..) => v.parse().ok().map(Value::Number),
+                Kind::Text(_) => Some(Value::Text(v.to_string())),
+                Kind::Custom => None,
+            };
+            if let (true, Some(value)) = (values, value) {
+                self.form.set_value(id, value);
+            }
+            let reason = if is_admin(key) && !d.env.elevated {
+                Some("Needs Sprawl running as administrator")
+            } else if not_wired(key) {
+                Some("Not wired in this preview yet")
+            } else if offline && matches!(*key, "oUpdates" | "communityFetch" | "aiWebLookup") {
+                Some("Work offline is on")
+            } else if *key == "alertDailyScan" && !(d.on("alertGrowth") && d.on("snapshots")) {
+                Some("Needs growth alerts and scan history")
+            } else {
+                None
+            };
+            self.form.set_disabled(id, reason.map(String::from));
+        }
+        if !values {
+            return;
+        }
+        // the drives and the columns follow the lists the draft keeps
+        let on: Vec<String> = d.get("searchDrivesOn").split(',').map(|s| s.trim().to_lowercase()).collect();
+        let hidden = hidden_from(d.get("searchColumns"));
+        for (i, slot) in self.slots.iter().enumerate() {
+            match slot {
+                Slot::Drive(root) => {
+                    self.form.set_value(i as u32 + 1, Value::Bool(on.contains(&root.to_lowercase())));
+                }
+                Slot::Column(at) => {
+                    self.form.set_value(i as u32 + 1, Value::Bool(hidden & (1 << at) == 0));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The new `searchColumns` or `searchDrivesOn` value after `slot` was switched to `on`.
+pub fn list_after(d: &Draft, slot: &Slot, on: bool) -> Option<(&'static str, String)> {
+    match slot {
+        Slot::Drive(root) => {
+            let changes = [(root, on)];
+            Some(("searchDrivesOn", wizard_logic::search_drives_draft(Some(&d.get("searchDrivesOn").to_string()), changes)))
+        }
+        Slot::Column(at) => {
+            let mut hidden = hidden_from(d.get("searchColumns"));
+            if on {
+                hidden &= !(1 << at);
+            } else {
+                hidden |= 1 << at;
+            }
+            Some(("searchColumns", hidden_to(hidden)))
+        }
+        _ => None,
+    }
+}
+
+/// How many settings section `sec` has: the ones the groups list, or the Theme page's options.
+pub fn count(sec: Sec) -> usize {
+    if sec == Sec::Theme {
+        sprawl_shell::theme_options::OPTS.len()
+    } else {
+        sec.groups().iter().map(|g| g.1.len()).sum()
+    }
+}
+
+/// The keys a Reset of section `sec` stages the defaults of.
+pub fn reset_keys(sec: Sec) -> Vec<&'static str> {
+    sec.groups().iter().flat_map(|g| g.1.iter().copied()).collect()
+}
