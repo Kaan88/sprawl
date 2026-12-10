@@ -399,7 +399,7 @@ impl MapView {
         p.frame(r, 10.0, pal.popup, s.line2());
         let x = r.x + 17.0;
         let mut y = r.y + 13.0;
-        let link_color = if s.high_contrast { pal.accent } else { s.ink.link };
+        let link_color = if s.high_contrast { s.ink.contrast_link.unwrap_or(pal.text) } else { s.ink.link };
         // the title and the close button
         s.icon(p, icon::HISTORY, glyph::CLOCK, 14.0, Rect::new(x, y, 16.0, 24.0), link_color);
         p.text(Face::Semibold, 13.0, x + 24.0, y + 12.0, "History", pal.text, 200.0);
@@ -417,22 +417,30 @@ impl MapView {
         // Play and the slider, a tick for each scan
         let play = Rect::new(x, y, 36.0, 26.0);
         let lit = self.hover == Some(MapHover::Hist(HistPart::Play));
-        p.frame(play, 4.0, if lit { mix(s.item(), pal.text, 0.06) } else { s.item() }, pal.line);
+        let (surface, foreground) = match (s.high_contrast, lit) {
+            (true, true) => (pal.text, pal.popup),
+            (true, false) => (pal.popup, pal.text),
+            (false, true) => (mix(s.item(), pal.text, 0.06), pal.text),
+            (false, false) => (s.item(), pal.text),
+        };
+        p.frame(play, 4.0, surface, pal.line);
         let playing = self.hist.as_ref().is_some_and(|h| h.is_playing());
-        s.icon(p, if playing { icon::PAUSE } else { icon::PLAY }, if playing { glyph::PAUSE } else { glyph::PLAY }, 13.0, play, pal.text);
+        s.icon(p, if playing { icon::PAUSE } else { icon::PLAY }, if playing { glyph::PAUSE } else { glyph::PLAY }, 13.0, play, foreground);
         self.hist_rects.push((HistPart::Play, play));
         let track = Rect::new(play.right() + 10.0, y, inner - play.w - 10.0, play.h);
         let (first, last) = history_track_centers(track);
         let thumb_x = first + (last - first) * pos as f32 / n.max(1) as f32;
         let cy = track.cy();
         let rail = Rect::new(track.x, cy - 2.0, track.w, 4.0);
-        // The ordinary rail uses the neutral from the WinUI captures. Contrast themes
-        // supply both the control outline and the selected colour.
-        let neutral = if pal.dark { rgb(0x9C9FA5) } else { rgb(0x868889) };
-        p.rbox(rail, 2.0, if s.high_contrast { pal.line } else { neutral });
-        if s.high_contrast {
-            p.rbox(Rect::new(rail.x, rail.y, thumb_x - rail.x, rail.h), 2.0, pal.accent);
-        }
+        // WinUI maps AccentFillColorDefaultBrush to Sprawl's accent and uses a separate
+        // neutral brush for the unfilled track.
+        let (fill, unfilled) = match (s.high_contrast, pal.dark) {
+            (true, _) => (pal.accent, pal.line),
+            (false, true) => (rgb(0x97C8CE), rgb(0x9C9FA5)),
+            (false, false) => (rgb(0x376372), rgb(0x868889)),
+        };
+        p.rbox(rail, 2.0, unfilled);
+        p.rbox(Rect::new(rail.x, rail.y, thumb_x - rail.x, rail.h), 2.0, fill);
         for k in 0..=n {
             let tx = first + (last - first) * k as f32 / n.max(1) as f32;
             for dy in [-10.0, 7.0] {
@@ -442,7 +450,7 @@ impl MapView {
         let thumb = Rect::new(thumb_x - 10.0, cy - 10.0, 20.0, 20.0);
         p.rbox(thumb, 10.0, mix(pal.popup, pal.text, 0.18));
         let dot = if self.sliding { 4.0 } else if self.hover == Some(MapHover::Hist(HistPart::Slider)) { 6.0 } else { 5.0 };
-        p.rbox(thumb.inset(10.0 - dot), dot, if s.high_contrast { pal.accent } else { s.ink.link });
+        p.rbox(thumb.inset(10.0 - dot), dot, fill);
         self.hist_rects.push((HistPart::Slider, track));
         y += play.h + 4.0;
         if self.hist_text.grew.is_empty() {
@@ -667,45 +675,96 @@ mod tests {
         assert_ne!(pixel(&bmp, x, cy), opaque(pal.popup));
     }
 
+    fn history_part(map: &MapView, part: HistPart) -> Rect {
+        map.hist_rects.iter().find(|(p, _)| *p == part).unwrap().1
+    }
+
     #[test]
-    fn history_slider_and_growth_link_use_the_theme_colours() {
+    fn history_slider_paints_the_fill_thumb_and_unfilled_rail() {
         let base = crate::tests::history_fixture();
         let tree = crate::listing::tests::tree_of(&[]);
         let mut entries = sprawl_shell::history_logic::earlier_entries(base.path(), &tree, std::time::SystemTime::now());
         entries.push(entries[0].clone());
-        let ink = crate::look::ink(true);
-        let colors = mdshared_ui::tokens::SystemColors {
-            window: ink.link, window_text: rgb(0x0B1020),
-            highlight: rgb(0x551300), highlight_text: rgb(0xFFFFFF),
-            hot_light: rgb(0x35004E), gray_text: rgb(0x323C52),
-            button_face: ink.link, button_text: rgb(0x0B1020),
-        };
-        let contrast = mdshared_ui::tokens::Tokens::from_system_colors(&colors).palette;
-        assert_eq!(contrast.popup, ink.link);
-        for (pal, high_contrast, fill) in [
-            (contrast, true, colors.highlight),
-            (crate::look::palette(true, false), false, rgb(0x9C9FA5)),
-            (crate::look::palette(false, false), false, rgb(0x868889)),
+        let contrast = mdshared_ui::tokens::Tokens::high_contrast_with(None, true).palette;
+        for (pal, high_contrast, fill, unfilled) in [
+            (crate::look::palette(true, false), false, rgb(0x97C8CE), rgb(0x9C9FA5)),
+            (crate::look::palette(false, false), false, rgb(0x376372), rgb(0x868889)),
+            (contrast, true, contrast.accent, contrast.line),
         ] {
-            let ink = crate::look::ink(if high_contrast { true } else { pal.dark });
+            let ink = crate::look::ink(pal.dark);
             let skin = Skin { pal: &pal, ink: &ink, high_contrast, icon_face: false };
             let mut map = map();
             let mut history = sprawl_shell::history_logic::Hist::new(entries.clone(), 0);
             history.hist_seek(1);
             map.hist = Some(history);
+            let bmp = draw(pal.page, |p| map.paint_hist(p, &skin, SLOT));
+            let track = history_part(&map, HistPart::Slider);
+            let cy = track.cy() as u32;
+            assert_eq!(pixel(&bmp, track.x as u32 + 30, cy), opaque(fill), "filled rail");
+            assert_eq!(pixel(&bmp, track.cx() as u32, cy), opaque(fill), "thumb dot");
+            assert_eq!(pixel(&bmp, track.right() as u32 - 30, cy), opaque(unfilled), "unfilled rail");
+        }
+    }
+
+    fn contrast_fixture() -> mdshared_ui::tokens::SystemColors {
+        let window = rgb(0x8FB4FF);
+        mdshared_ui::tokens::SystemColors {
+            window, window_text: rgb(0x0B1020),
+            highlight: window, highlight_text: rgb(0x0B1020),
+            hot_light: rgb(0x35004E), gray_text: rgb(0x323C52),
+            button_face: window, button_text: rgb(0x0B1020),
+        }
+    }
+
+    #[test]
+    fn history_play_and_pause_use_legible_contrast_pairs() {
+        let (pal, ink) = crate::look::contrast_colors(true, Some(&contrast_fixture()));
+        let skin = Skin { pal: &pal, ink: &ink, high_contrast: true, icon_face: false };
+        let mut map = map();
+        map.hist = Some(sprawl_shell::history_logic::Hist::new(Vec::new(), 0));
+        for playing in [false, true] {
+            if playing {
+                map.hist.as_mut().unwrap().hist_play();
+            }
+            for hot in [false, true] {
+                map.hover = hot.then_some(MapHover::Hist(HistPart::Play));
+                let bmp = draw(pal.page, |p| map.paint_hist(p, &skin, SLOT));
+                let r = history_part(&map, HistPart::Play);
+                let surface = if hot { pal.text } else { pal.popup };
+                assert_eq!(pixel(&bmp, r.x as u32 + 5, r.cy() as u32), opaque(surface), "button surface");
+                let glyph = (r.cy() as u32 - 6..r.cy() as u32 + 6)
+                    .flat_map(|y| (r.cx() as u32 - 6..r.cx() as u32 + 6).map(move |x| (x, y)))
+                    .map(|(x, y)| pixel(&bmp, x, y));
+                assert!(glyph.into_iter().any(|[r, g, b, _]| mdshared_ui::cover::contrast([r, g, b], surface) >= 4.5),
+                    "the {} glyph must be legible (hovered: {hot})", if playing { "Pause" } else { "Play" });
+            }
+        }
+    }
+
+    #[test]
+    fn history_growth_link_uses_hotlight_or_window_text() {
+        let colors = contrast_fixture();
+        let invalid_link = mdshared_ui::tokens::SystemColors { hot_light: colors.window, ..colors };
+        for (colors, expected) in [
+            (Some(&colors), Some(colors.hot_light)),
+            (Some(&invalid_link), None),
+            (None, None),
+        ] {
+            let (pal, ink) = crate::look::contrast_colors(true, colors);
+            if colors.is_some() {
+                assert_eq!(pal.popup, pal.accent, "the selection colour disappears on the panel");
+            }
+            let expected = expected.unwrap_or(pal.text);
+            let skin = Skin { pal: &pal, ink: &ink, high_contrast: true, icon_face: false };
+            let mut map = map();
+            map.hist = Some(sprawl_shell::history_logic::Hist::new(Vec::new(), 0));
             map.hover = Some(MapHover::Hist(HistPart::Growth));
             let bmp = draw(pal.page, |p| map.paint_hist(p, &skin, SLOT));
-            let rect = |part| map.hist_rects.iter().find(|(p, _)| *p == part).unwrap().1;
-            let track = rect(HistPart::Slider);
-            let link = rect(HistPart::Growth);
-            assert_eq!(pixel(&bmp, track.x as u32 + 30, track.cy() as u32), opaque(fill), "filled rail");
-            if high_contrast {
-                assert_eq!(pixel(&bmp, track.cx() as u32, track.cy() as u32), opaque(colors.highlight), "thumb dot");
-                assert_eq!(pixel(&bmp, link.x as u32 + 8, (link.cy() + 7.0) as u32), opaque(colors.highlight), "link underline");
-                let glyphs = (link.y as u32..(link.cy() + 6.0) as u32)
-                    .flat_map(|y| (link.x as u32..link.right() as u32).map(move |x| (x, y)));
-                assert!(glyphs.into_iter().any(|(x, y)| pixel(&bmp, x, y) != opaque(colors.window)), "link text is visible");
-            }
+            let link = history_part(&map, HistPart::Growth);
+            assert_eq!(pixel(&bmp, link.x as u32 + 8, (link.cy() + 7.0) as u32), opaque(expected), "link underline");
+            let glyphs = (link.y as u32..(link.cy() + 6.0) as u32)
+                .flat_map(|y| (link.x as u32..link.right() as u32).map(move |x| (x, y)));
+            assert!(glyphs.into_iter().any(|(x, y)| pixel(&bmp, x, y) != opaque(pal.popup)), "link text is visible");
         }
     }
 

@@ -359,11 +359,12 @@ impl Page {
         let mut map = crate::map::MapView::new(cache.clone());
         map.apply_settings(settings);
         strip.set_high_contrast(high_contrast);
+        let (pal, ink) = look::page_colors(dark, high_contrast);
         Page {
             dark,
             high_contrast,
-            pal: look::palette(dark, high_contrast),
-            ink: look::ink(dark),
+            pal,
+            ink,
             icon_face,
             strip,
             tab: SEARCH_TAB,
@@ -555,8 +556,7 @@ impl Page {
     pub fn set_theme(&mut self, dark: bool, high_contrast: bool) {
         self.dark = dark;
         self.high_contrast = high_contrast;
-        self.pal = look::palette(dark, high_contrast);
-        self.ink = look::ink(dark);
+        (self.pal, self.ink) = look::page_colors(dark, high_contrast);
         self.strip.set_high_contrast(high_contrast);
     }
 
