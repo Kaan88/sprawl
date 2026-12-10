@@ -90,11 +90,8 @@ pub fn prepare(page: &mut Page, s: &MapShot, view: &View, scale: f32, folder: Op
     // three seconds of frames at 60 a second, the pointer put down a third of the way in
     let steps = 180;
     for i in 0..steps {
-        let selected = None;
-        page.map.sync(tree.as_ref(), page.header.job.as_ref(), selected, None);
-        if s.scanning && i == steps / 2 {
-            // the reading is taken over by the end of the scan only after the picture
-        }
+        // nothing is selected in a picture; a reading scan is taken over only after it
+        page.map.sync(tree.as_ref(), page.header.job.as_ref(), None, None);
         page.map.hud_step(page.header.job.as_ref(), 1.0 / 60.0);
         if let Some(said) = page.map.hist_tick() {
             return Err(said);

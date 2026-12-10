@@ -1213,11 +1213,11 @@ impl MapView {
         for (i, w) in got {
             match w {
                 Some(w) => {
-                    let Some(h) = self.hist.as_mut() else { return None };
+                    let h = self.hist.as_mut()?;
                     h.hist_cache(i, w);
                 }
                 None => {
-                    let Some(h) = self.hist.as_mut() else { return None };
+                    let h = self.hist.as_mut()?;
                     let Some(alive) = h.hist_drop(i) else { continue };
                     if alive == 0 {
                         let lost = h.unreadable_count();
