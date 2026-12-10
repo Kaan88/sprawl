@@ -62,12 +62,9 @@ pub fn of_scan(tree: &sprawl_core::Tree) -> Place {
 }
 
 /// [`of_scan`], given up (None) as soon as `wanted` says the reading is no longer wanted (a
-/// newer one was asked for): asked after the index is built and while the extensions are counted.
+/// newer one was asked for), including during index construction and extension counting.
 pub fn of_scan_until(tree: &sprawl_core::Tree, wanted: impl Fn() -> bool) -> Option<Place> {
-    let ix = Arc::new(CompactIndex::build(tree));
-    if !wanted() {
-        return None;
-    }
+    let ix = Arc::new(CompactIndex::build_until(tree, &wanted)?);
     let exts = extensions(&ix, &wanted)?;
     Some(Place { ix, root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true, exts })
 }
@@ -263,7 +260,7 @@ fn scan_root(places: &[Arc<Place>]) -> Option<String> {
 /// the other places' are capped. `None` when `cancel` said a newer search has begun.
 pub fn search(places: &[Arc<Place>], text: &str, sort: (SortBy, bool), gen: u64, cancel: &dyn Stop) -> Option<Hits> {
     let q = Query::parse(text);
-    let mut hits = Hits { gen, query: text.to_string(), places: places.to_vec(), ..Hits::default() };
+    let mut hits = Hits { gen, query: text.to_string(), ..Hits::default() };
     if q.is_empty() {
         return Some(hits);
     }
@@ -276,22 +273,35 @@ pub fn search(places: &[Arc<Place>], text: &str, sort: (SortBy, bool), gen: u64,
     let mut scan_rows: Vec<(u32, u32)> = Vec::new();
     let mut other_lists: Vec<Vec<(u32, u32)>> = Vec::new();
     let mut others_total = 0u64;
-    for (k, p) in places.iter().enumerate() {
-        let k = k as u32;
+    for p in places {
         if let Some(c) = cur.as_deref().filter(|_| !p.scan) {
             let r = sprawl_shell::search_places::norm(&p.root);
             if sprawl_shell::search_places::within(&r, c) || (p.saved.is_some() && sprawl_shell::search_places::within(c, &r)) {
                 continue;
             }
         }
+        let k = hits.places.len() as u32;
+        hits.places.push(p.clone());
         let mut ids = p.ix.search(&q, cancel.flag())?;
         let mut searched = p.items();
         if cancel.stop("overlap") {
             return None;
         }
-        if let Some(r) = cur.as_deref().filter(|_| !p.scan).and_then(|c| sprawl_shell::search_places::covered(&p.ix, c)) {
-            ids.retain(|id| !r.contains(id));
-            searched = searched.saturating_sub(r.len() as u64);
+        if let Some(c) = cur.as_deref().filter(|_| !p.scan) {
+            if let Some(r) = sprawl_shell::search_places::covered_until(&p.ix, c, || !cancel.stop("overlap walk"))? {
+                let mut kept = 0;
+                for n in 0..ids.len() {
+                    if n.is_multiple_of(4096) && cancel.stop("overlap filter") {
+                        return None;
+                    }
+                    if !r.contains(&ids[n]) {
+                        ids[kept] = ids[n];
+                        kept += 1;
+                    }
+                }
+                ids.truncate(kept);
+                searched = searched.saturating_sub(r.len() as u64);
+            }
         }
         hits.searched += searched;
         for (n, &id) in ids.iter().enumerate() {
@@ -312,7 +322,13 @@ pub fn search(places: &[Arc<Place>], text: &str, sort: (SortBy, bool), gen: u64,
         if cancel.stop("rows") {
             return None;
         }
-        let rows: Vec<(u32, u32)> = ids.into_iter().map(|id| (k, id)).collect();
+        let mut rows = Vec::with_capacity(ids.len());
+        for (n, id) in ids.into_iter().enumerate() {
+            if n != 0 && n.is_multiple_of(4096) && cancel.stop("row conversion") {
+                return None;
+            }
+            rows.push((k, id));
+        }
         if p.scan {
             scan_rows = rows;
         } else {
@@ -321,7 +337,7 @@ pub fn search(places: &[Arc<Place>], text: &str, sort: (SortBy, bool), gen: u64,
         }
     }
     let cap = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::SEARCH_MAX_HITS) as usize;
-    let others = merge(places, &other_lists, sort, cap, cancel)?;
+    let others = merge(&hits.places, &other_lists, sort, cap, cancel)?;
     if (others.len() as u64) < others_total {
         hits.capped = Some((others.len() as u64, others_total));
     }
@@ -329,7 +345,7 @@ pub fn search(places: &[Arc<Place>], text: &str, sort: (SortBy, bool), gen: u64,
     hits.rows = match (scan_rows.is_empty(), others.is_empty()) {
         (true, _) => others,
         (false, true) => scan_rows,
-        (false, false) => merge(places, &[scan_rows, others], sort, usize::MAX, cancel)?,
+        (false, false) => merge(&hits.places, &[scan_rows, others], sort, usize::MAX, cancel)?,
     };
     Some(hits)
 }
@@ -446,15 +462,61 @@ mod tests {
         let names: Vec<String> = (0..9000).map(|i| format!("f{i:05}.e{}", i % 7)).collect();
         let parts: Vec<(&str, usize, u64, bool)> = names.iter().map(|n| (n.as_str(), 0, 3, false)).collect();
         let tree = crate::listing::tests::tree_of(&parts);
-        assert!(of_scan_until(&tree, || false).is_none(), "not wanted after the index is built");
-        // wanted when the index is built, then a newer reading is asked for while counting
+        assert!(of_scan_until(&tree, || false).is_none(), "not wanted before construction");
         let asked = std::cell::Cell::new(0);
+        CompactIndex::build_until(&tree, || {
+            asked.set(asked.get() + 1);
+            true
+        }).unwrap();
+        let indexing = asked.replace(0);
         let wanted = || {
             asked.set(asked.get() + 1);
-            asked.get() < 3
+            asked.get() <= indexing + 1
         };
         assert!(of_scan_until(&tree, wanted).is_none());
         assert_eq!(of_scan_until(&tree, || true).map(|p| p.exts.len()), Some(7));
+    }
+
+    #[test]
+    fn the_worker_can_stop_during_overlap_walk_filtering_and_row_conversion() {
+        let names: Vec<String> = (0..9_000).map(|i| format!("f{i:05}.bin")).collect();
+        let mut parts = vec![("covered", 0, 0, true)];
+        parts.extend(names.iter().map(|n| (n.as_str(), 1, 1, false)));
+        parts.extend(names.iter().map(|n| (n.as_str(), 0, 1, false)));
+        let mut tree = crate::listing::tests::tree_of(&parts);
+        tree.root_path = PathBuf::from(r"X:\");
+        let startup = Arc::new(Place { scan: false, ..of_scan(&tree) });
+        tree.root_path = PathBuf::from(r"X:\covered");
+        let live = Arc::new(of_scan(&tree));
+        let places = [startup, live];
+
+        for step in ["overlap walk", "overlap filter", "row conversion"] {
+            let stop = Steps::new(Some(step));
+            assert!(search(&places, "file:", (SortBy::Size, true), 1, &stop).is_none(), "cancelled during {step}");
+        }
+        let all = search(&places, "file:", (SortBy::Size, true), 1, &Steps::new(None)).unwrap();
+        assert!(all.files > 9_000);
+    }
+
+    #[test]
+    fn an_obsolete_scan_read_stops_while_building_the_index() {
+        let names: Vec<String> = (0..9_000).map(|i| format!("f{i:05}.bin")).collect();
+        let parts: Vec<_> = names.iter().map(|n| (n.as_str(), 0, 1, false)).collect();
+        let tree = crate::listing::tests::tree_of(&parts);
+        let polls = std::cell::Cell::new(0);
+        let wanted = || {
+            polls.set(polls.get() + 1);
+            polls.get() != 2
+        };
+        assert!(of_scan_until(&tree, wanted).is_none(), "poll the newer reading during construction");
+        assert_eq!(polls.get(), 2);
+        polls.set(0);
+        assert!(of_scan_until(&tree, || {
+            polls.set(polls.get() + 1);
+            true
+        }).is_some());
+        // The wide child list, the main traversal and the extension count all poll.
+        assert!(polls.get() >= 8, "{} polls", polls.get());
     }
 
     #[test]

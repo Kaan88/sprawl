@@ -721,6 +721,18 @@ impl Page {
         }
     }
 
+    /// Count the command's rows before resolving paths.
+    pub fn target_row_count(&self) -> usize {
+        if !self.live() {
+            return 0;
+        }
+        if self.picks.is_empty() {
+            usize::from(self.cursor.is_some_and(|i| i < self.hits.rows.len()))
+        } else {
+            self.picks.len()
+        }
+    }
+
     /// The rows a command acts on: the ticked rows in the order on screen, or with none ticked
     /// the keyboard's row; none unless the rows are [`live`](Self::live).
     pub fn target_rows(&self) -> Vec<(u32, u32)> {
@@ -865,8 +877,8 @@ impl Page {
     /// What the no-match panel says: the shared wording, over the places searched.
     pub fn none_text(&self) -> String {
         let q = self.field.text().trim();
-        let has_scan = self.places.iter().any(|p| p.scan);
-        let drives: Vec<String> = self.places.iter().filter(|p| !p.scan).map(|p| p.root.display().to_string()).collect();
+        let has_scan = self.hits.places.iter().any(|p| p.scan);
+        let drives: Vec<String> = self.hits.places.iter().filter(|p| !p.scan).map(|p| p.root.display().to_string()).collect();
         let filter = self.filtered.as_ref().map(|(f, _)| f.as_str());
         // this preview reads no other drive, so it offers none to add
         sprawl_shell::search_reads::none_message_with(q, has_scan, &drives, &self.ui.reads, filter, false)
@@ -948,11 +960,11 @@ impl Page {
     }
 
     /// The suggestions under the box while a keyword is typed, over everything under them.
-    fn paint_suggestions(&mut self, p: &mut Painter, l: &Lay) {
+    fn paint_suggestions(&mut self, p: &mut Painter, l: &Lay, active: bool) {
         let room_rows = suggest_room(l);
         self.ui.suggest_rows.clear();
         let (pal, ink) = (self.pal, self.ink);
-        let Some(s) = self.ui.suggest.as_ref().filter(|_| self.focus == Focus::Field && !self.ui.menu_open()) else { return };
+        let Some(s) = self.ui.suggest.as_ref().filter(|_| active && self.focus == Focus::Field && !self.ui.menu_open()) else { return };
         if s.items.is_empty() {
             return;
         }
@@ -1488,7 +1500,7 @@ impl Page {
         if let Some((track, thumb)) = rows.thumb(l.rows).filter(|_| !helping) {
             scroll::draw_scrollbar(p, &pal, track, thumb, v.bar_active);
         }
-        self.paint_suggestions(p, l);
+        self.paint_suggestions(p, l, v.active);
 
         // where the results come from
         p.fill(Rect::new(l.note.x, l.note.y, l.note.w, px), pal.line);
