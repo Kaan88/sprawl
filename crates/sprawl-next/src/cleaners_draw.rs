@@ -24,7 +24,7 @@ use sprawl_advisor::config::{AiConfig, Provider};
 use sprawl_advisor::{Risk, Source};
 use sprawl_shell::advisor_findings::risk_label;
 use sprawl_shell::cleaners_logic::{OwnFailed, PV_HELD, PV_NONE, PV_SUB};
-use sprawl_shell::cleanup_logic::{bar_sizes, bar_title, key};
+use sprawl_shell::cleanup_logic::{bar_title, key};
 
 use crate::cleaners_page::{is_registry_row, CleanersPage, Entry, Geo, Hit, Sel};
 use crate::listing::size;
@@ -112,6 +112,8 @@ fn risk_colour(t: &Tones, r: Risk) -> Rgb {
 /// What a draw needs besides the page: the painter, the colours and the hits made so far.
 struct D<'a, 'p> {
     p: &'a mut Painter<'p>,
+    /// The rail's row height: 29, closer when the rail is short for its rows.
+    rail_row: f32,
     pal: Palette,
     t: Tones,
     hc: bool,
@@ -145,6 +147,7 @@ impl D<'_, '_> {
     }
 
     /// A button laid from the right edge leftwards: its rectangle; `right` moves past it.
+    #[allow(clippy::too_many_arguments)] // drawing call: a place, a label and its look
     fn button_left_of(&mut self, right: &mut f32, cy: f32, h: f32, label: &str, icon: Option<&'static str>, kind: Kind, hit: Hit, disabled: bool) -> Rect {
         let w = self.button_w(label, icon, kind);
         let r = Rect::new(*right - w, cy - h / 2.0, w, h);
@@ -154,12 +157,25 @@ impl D<'_, '_> {
     }
 
     /// A button laid from the left edge rightwards; `left` moves past it.
+    #[allow(clippy::too_many_arguments)] // drawing call: a place, a label and its look
     fn button_right_of(&mut self, left: &mut f32, cy: f32, h: f32, label: &str, icon: Option<&'static str>, kind: Kind, hit: Hit, disabled: bool) -> Rect {
         let w = self.button_w(label, icon, kind);
         let r = Rect::new(*left, cy - h / 2.0, w, h);
         self.button(r, label, icon, kind, hit, disabled);
         *left = r.right() + 6.0;
         r
+    }
+
+    /// The hits made since `from` cut to `view`: a row scrolled out of sight takes no press.
+    fn clip_hits(&mut self, from: usize, view: Rect) {
+        let tail: Vec<(Rect, Hit)> = self.hits.drain(from..).collect();
+        for (r, h) in tail {
+            let (x0, y0) = (r.x.max(view.x), r.y.max(view.y));
+            let (x1, y1) = (r.right().min(view.right()), r.bottom().min(view.bottom()));
+            if x1 > x0 && y1 > y0 {
+                self.hits.push((Rect::new(x0, y0, x1 - x0, y1 - y0), h));
+            }
+        }
     }
 
     fn hline(&mut self, x: f32, y: f32, w: f32) {
@@ -212,6 +228,7 @@ impl D<'_, '_> {
     }
 
     /// Wrapped text: the height it took.
+    #[allow(clippy::too_many_arguments)] // drawing call: a place, a label and its look
     fn para(&mut self, face: Face, sz: f32, x: f32, y: f32, w: f32, text: &str, c: Rgb) -> f32 {
         self.p.paragraph(face, sz, x, y, w.max(1.0), text, c)
     }
@@ -219,9 +236,18 @@ impl D<'_, '_> {
 
 /// Lays the page out in `pane` and paints it.
 pub fn draw(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
+    if std::mem::take(&mut pg.reveal) {
+        // the part shown in the details, in view: the list's rows have fixed heights
+        let view_h = (pane.h - SUMMARY_H - BAR_H - HEAD_H).max(0.0);
+        if let Some(top) = sel_offset(pg) {
+            if top < pg.list_scroll || top + PART_H > pg.list_scroll + view_h {
+                pg.list_scroll = (top + PART_H + 2.0 * APP_H - view_h).max(0.0);
+            }
+        }
+    }
     let pal = *f.pal;
     let t = tones(&pal, f.ink, f.high_contrast);
-    let mut d = D { p, pal, t, hc: f.high_contrast, hits: Vec::new(), hover: pg.hover.clone(), held: pg.held().cloned() };
+    let mut d = D { p, pal, t, rail_row: RAIL_ROW, hc: f.high_contrast, hits: Vec::new(), hover: pg.hover.clone(), held: pg.held().cloned() };
     let mut geo = Geo::default();
 
     let summary = Rect::new(pane.x, pane.y, pane.w, SUMMARY_H);
@@ -233,7 +259,7 @@ pub fn draw(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
 
     summary_bar(pg, &mut d, summary);
     d.hline(pane.x + 1.0, summary.bottom() - 1.0, pane.w - 2.0);
-    rail_draw(pg, &mut d, rail);
+    rail_draw(pg, &mut d, rail, &mut geo);
     d.vline(rail.right() - 1.0, rail.y, rail.h);
     list_draw(pg, &mut d, list, &mut geo);
     d.vline(side.x, side.y, side.h);
@@ -249,6 +275,31 @@ pub fn draw(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     }
     geo.hits = d.hits;
     pg.geo = geo;
+}
+
+/// Where the part shown in the details is in the list's content, laid out as `apps_list` lays
+/// it out.
+fn sel_offset(pg: &CleanersPage) -> Option<f32> {
+    let Some(Sel::Part(k)) = &pg.sel else { return None };
+    let mut y = 0.0;
+    let mut last = "";
+    for ci in pg.shown_rows() {
+        let c = &pg.rows[ci];
+        if c.group != last {
+            last = c.group;
+            y += KIND_H;
+        }
+        y += APP_H;
+        if pg.open.contains(&c.id) {
+            for p in &c.parts {
+                if p.key == *k {
+                    return Some(y);
+                }
+                y += PART_H;
+            }
+        }
+    }
+    None
 }
 
 // ---- the summary -------------------------------------------------------------------------
@@ -289,7 +340,7 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect) {
     // the status line and its Details, right-aligned before Check again
     let (line, details) = pg.status();
     let link = "Details";
-    let lw = if details.len() > 1 { d.p.measure(Face::Ui, 12.0, link) } else { 0.0 };
+    let lw = if details.is_empty() { 0.0 } else { d.p.measure(Face::Ui, 12.0, link) };
     let room = (at - 8.0 - lw - 10.0 - (x + w + 380.0)).max(60.0);
     let shown = d.p.elide(Face::Ui, 12.0, &line, room);
     let sw = d.p.measure(Face::Ui, 12.0, &shown);
@@ -322,8 +373,9 @@ enum Mark {
     Text(&'static str),
 }
 
+#[allow(clippy::too_many_arguments)] // drawing call: a place, a label and its look
 fn rail_row(pg: &CleanersPage, d: &mut D, x: f32, y: f32, w: f32, e: Entry, mark: Mark, label: &str, count: &str, sz: &str) -> f32 {
-    let r = Rect::new(x, y, w, RAIL_ROW);
+    let r = Rect::new(x, y, w, d.rail_row);
     let hit = Hit::Rail(e);
     let t = d.t;
     if pg.entry == e {
@@ -352,23 +404,30 @@ fn rail_row(pg: &CleanersPage, d: &mut D, x: f32, y: f32, w: f32, e: Entry, mark
         }
     }
     lx += 9.0;
-    let sw = 58.0f32.max(d.p.measure(Face::Ui, 12.0, sz));
+    let sw = 50.0f32.max(d.p.measure(Face::Ui, 12.0, sz));
     let sx = r.right() - 10.0;
     d.p.text_right(Face::Ui, 12.0, sx, cy, sz, t.t2);
     let cw = d.p.measure(Face::Ui, 12.0, count);
-    let cx = sx - sw - 9.0;
+    let cx = sx - sw - 8.0;
     d.p.text_right(Face::Ui, 12.0, cx, cy, count, t.t3);
     let face = if pg.entry == e { Face::Semibold } else { Face::Ui };
-    d.p.text(face, 13.0, lx, cy, label, t.t1, (cx - cw - 9.0 - lx).max(0.0));
+    d.p.text(face, 13.0, lx, cy, label, t.t1, (cx - cw - 6.0 - lx).max(0.0));
     d.hits.push((r, hit));
     r.bottom() + 2.0
 }
 
-fn rail_draw(pg: &CleanersPage, d: &mut D, rail: Rect) {
+fn rail_draw(pg: &CleanersPage, d: &mut D, rail: Rect, geo: &mut Geo) {
     let x = rail.x + 8.0;
     let w = rail.w - 16.0;
     let old = d.p.clip(rail);
-    let mut y = rail.y + 10.0;
+    // the rows close up when the rail is short for them, as the mockup's do (to 22 px)
+    let rows = 1 + pg.kinds().len() + if pg.privacy_on { 2 } else { 0 } + 4;
+    let labels = if pg.privacy_on { 3.0 } else { 2.0 };
+    let fixed = 10.0 + 20.0 + (labels - 1.0) * 28.0 + rows as f32 * 2.0 + 8.0;
+    d.rail_row = ((rail.h - fixed) / rows as f32).clamp(22.0, RAIL_ROW).floor();
+    let y0 = rail.y + 10.0 - pg.rail_scroll;
+    let mut y = y0;
+    let first_hit = d.hits.len();
     let lab = |d: &mut D, y: &mut f32, text: &str, top: f32| {
         *y += top;
         d.lab(x + 10.0, *y + 7.0, text, w - 20.0);
@@ -402,7 +461,17 @@ fn rail_draw(pg: &CleanersPage, d: &mut D, rail: Rect) {
     let unknown = pg.unclaimed();
     let ub: u64 = unknown.iter().map(|u| u.1).sum();
     let (un, us) = if have { (unknown.len().to_string(), if ub > 0 { size(ub) } else { String::new() }) } else { (String::new(), String::new()) };
-    rail_row(pg, d, x, y, w, Entry::Unknown, Mark::Text("?"), "Unknown applications", &un, &us);
+    y = rail_row(pg, d, x, y, w, Entry::Unknown, Mark::Text("?"), "Unknown applications", &un, &us);
+    // a window too short for the rail scrolls it, with the toolkit's bar
+    geo.rail = rail;
+    geo.rail_content = y - y0 + 18.0;
+    d.clip_hits(first_hit, rail);
+    if let Some((track, thumb)) = scroll::scrollbar(Rect::new(rail.right() - 10.0, rail.y, 10.0, rail.h), geo.rail_content, rail.h, pg.rail_scroll) {
+        let pal = d.pal;
+        scroll::draw_scrollbar(d.p, &pal, track, thumb, d.hover == Some(Hit::RailBar));
+        geo.rail_bar = Some((track, thumb));
+        d.hits.push((track, Hit::RailBar));
+    }
     d.p.restore(old);
 }
 
@@ -458,6 +527,7 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
     geo.list = view;
     let inner = d.p.clip(view);
     let y0 = view.y - pg.list_scroll;
+    let first_hit = d.hits.len();
     let end = match pg.entry {
         Entry::All | Entry::Kind(_) => apps_list(pg, d, view, y0),
         Entry::Browsers | Entry::Explorer => privacy_list(pg, d, view, y0),
@@ -467,6 +537,7 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
         Entry::Unknown => unknown_list(pg, d, view, y0),
     };
     d.p.restore(inner);
+    d.clip_hits(first_hit, view);
     geo.list_content = end - y0;
     // a list longer than its room scrolls, with the toolkit's bar
     if let Some((track, thumb)) = scroll::scrollbar(Rect::new(view.right() - 10.0, view.y, 10.0, view.h), geo.list_content, view.h, pg.list_scroll) {
@@ -791,7 +862,7 @@ fn unknown_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     }
     for (path, bytes) in &list {
         let r = Rect::new(view.x, y, view.w, PART_H);
-        d.p.text(Face::Mono, 12.0, r.x + 12.0, r.cy(), &path.display().to_string(), t.t2, r.w - 130.0);
+        d.p.text(Face::Mono, 12.0, r.x + 12.0, r.cy(), &pg.shown_text(&path.display().to_string()), t.t2, r.w - 130.0);
         d.p.text_right(Face::Ui, 13.0, r.right() - 12.0, r.cy(), &size(*bytes), t.t1);
         d.hline(r.x, r.bottom() - 1.0, r.w);
         y = r.bottom();
@@ -829,6 +900,7 @@ fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo, _icon_face
     let view = Rect::new(side.x + 1.0, side.y + HEAD_H, side.w - 1.0, (side.h - HEAD_H).max(0.0));
     geo.side = view;
     let inner = d.p.clip(view);
+    let first_hit = d.hits.len();
     let x = view.x + 14.0;
     let w = view.w - 28.0;
     let y0 = view.y + 12.0 - pg.side_scroll;
@@ -842,6 +914,7 @@ fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo, _icon_face
         None => placeholder(d, view, y0),
     };
     d.p.restore(inner);
+    d.clip_hits(first_hit, view);
     geo.side_content = end - y0 + 24.0;
     if let Some((track, thumb)) = scroll::scrollbar(Rect::new(view.right() - 10.0, view.y, 10.0, view.h), geo.side_content, view.h, pg.side_scroll) {
         scroll::draw_scrollbar(d.p, &pal, track, thumb, d.hover == Some(Hit::SideBar));
@@ -868,10 +941,13 @@ fn details_lab(d: &mut D, x: f32, y: f32, text: &str) -> f32 {
 }
 
 /// One fact: its name in the left column, its text wrapped in the right; the y under it.
+#[allow(clippy::too_many_arguments)] // drawing call: a place, a label and its look
 fn fact(d: &mut D, x: f32, y: f32, w: f32, name: &str, text: &str, face: Face, c: Rgb) -> f32 {
     let t3 = d.t.t3;
     d.p.text(Face::Ui, 12.5, x, y + 9.0, name, t3, 92.0);
-    let h = d.p.paragraph_wrapped(face, if face == Face::Mono { 12.0 } else { 12.5 }, x + 104.0, y, (w - 104.0).max(1.0), text, c, mdshared_ui::gfx::Wrap::Anywhere);
+    // a path breaks after a backslash, as the mockup's <wbr> lets it, else anywhere
+    let text = if face == Face::Mono { text.replace('\\', "\\\u{200B}") } else { text.to_string() };
+    let h = d.p.paragraph_wrapped(face, if face == Face::Mono { 12.0 } else { 12.5 }, x + 104.0, y, (w - 104.0).max(1.0), &text, c, mdshared_ui::gfx::Wrap::Anywhere);
     y + h.max(18.0) + 7.0
 }
 
@@ -931,7 +1007,7 @@ fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sp
     } else if p.findings.is_empty() {
         y = fact(d, x, y, w, "Where", "Nothing of it here now.", Face::Ui, t.t1);
     } else {
-        let first = r.findings[p.findings[0]].path.display().to_string();
+        let first = pg.shown_text(&r.findings[p.findings[0]].path.display().to_string());
         y = fact(d, x, y, w, "Where", &first, Face::Mono, t.t1);
         let more = p.findings.len() - 1;
         if more > 0 {
@@ -1077,7 +1153,7 @@ fn privacy_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, i: 
     y = details_lab(d, x, y, "If it goes");
     y += d.para(Face::Ui, 12.5, x, y, w, if cost.is_empty() { "Its definition doesn't say." } else { cost }, t.t1);
     y = details_lab(d, x, y, "Facts");
-    y = fact(d, x, y, w, "Where", &f.path.display().to_string(), Face::Mono, t.t1);
+    y = fact(d, x, y, w, "Where", &pg.shown_text(&f.path.display().to_string()), Face::Mono, t.t1);
     let in_use = match &open {
         Some((app, _)) => (format!("{app} is open, or that can't be told: close it first."), t.warn),
         None => ("Not open.".to_string(), t.good),
@@ -1092,12 +1168,50 @@ fn status_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32) -> f
     y = title_line(d, x, y, w, "What was read for this list", "");
     for (label, text) in rows {
         y = details_lab(d, x, y, label);
-        y += d.para(Face::Ui, 12.5, x, y, w, &text, t.t1);
+        y += d.para(Face::Ui, 12.5, x, y, w, &pg.shown_text(&text), t.t1);
     }
     y
 }
 
 // ---- the shared bar ----------------------------------------------------------------------
+
+/// What of the shared bar is drawn in a window of this width: the steps' names, the steps at
+/// all, the goal's lead-in, and the size on Tick the safe ones go first, in that order, so the
+/// count of what is ticked keeps its room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarFit {
+    pub step_names: bool,
+    pub steps: bool,
+    pub lead: bool,
+    pub safe_size: bool,
+}
+
+/// The least room the count of what is ticked keeps.
+const TITLE_ROOM: f32 = 170.0;
+
+pub fn bar_fit(avail: f32, steps_w: f32, steps_short: f32, right_w: f32, lead_w: f32, size_w: f32) -> BarFit {
+    let fits = |f: &BarFit| {
+        let steps = if !f.steps { 0.0 } else if f.step_names { steps_w } else { steps_short };
+        let right = right_w + if f.lead { lead_w } else { 0.0 } + if f.safe_size { size_w } else { 0.0 };
+        steps + TITLE_ROOM + right <= avail
+    };
+    let mut f = BarFit { step_names: true, steps: true, lead: true, safe_size: true };
+    for step in 0..4 {
+        if fits(&f) {
+            break;
+        }
+        match step {
+            0 => f.step_names = false,
+            1 => f.lead = false,
+            2 => f.safe_size = false,
+            _ => f.steps = false,
+        }
+    }
+    if !fits(&f) {
+        f.steps = false;
+    }
+    f
+}
 
 fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
     let t = d.t;
@@ -1105,57 +1219,79 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
     d.p.fill(ground, t.rowopen);
     d.hline(bar.x, bar.y, bar.w);
     let cy = bar.cy();
-    let mut x = bar.x + 16.0;
-    // the three steps: Pick now
-    for (i, name) in ["Pick", "Review", "Clean"].iter().enumerate() {
-        let now = i == 0;
-        let circle = Rect::new(x, cy - 10.0, 20.0, 20.0);
-        if now {
-            let accent = d.pal.accent;
-            let on = d.pal.on_accent;
-            d.p.rbox(circle, 10.0, accent);
-            d.p.text_center(Face::Semibold, 11.0, circle, "1", on);
-        } else {
-            d.p.outline(circle, 10.0, t.t3);
-            d.p.text_center(Face::Semibold, 11.0, circle, &(i + 1).to_string(), t.t3);
-        }
-        x = circle.right() + 7.0;
-        let tw = d.p.text(if now { Face::Semibold } else { Face::Ui }, 12.5, x, cy, name, if now { t.t0 } else { t.t3 }, 80.0);
-        x += tw + 7.0;
-        if i < 2 {
-            d.p.fill(Rect::new(x, cy - 0.5, 16.0, 1.0), mix(ground_of(&t), t.t3, 0.6));
-            x += 16.0 + 7.0;
-        }
-    }
-    d.vline(x + 4.0, bar.y + 14.0, bar.h - 28.0);
-    x += 14.0;
-    // from the right: Review, Preview, the goal, Untick all, Tick the safe ones
-    let mut right = bar.right() - 16.0;
-    let (picked, privacy, bytes, up_to, on_disk) = pg.ticked_sum();
+    let (picked, privacy, bytes, up_to, _) = pg.ticked_sum();
     let none = picked == 0 && privacy == 0;
     let have = pg.report().is_some();
-    d.button_left_of(&mut right, cy, 34.0, "Review selection...", None, Kind::Primary, Hit::Review, none);
+    let (_, safe_bytes) = pg.safe();
+    // what each piece takes, to know what fits
+    let names = ["Pick", "Review", "Clean"];
+    let name_w: Vec<f32> = names.iter().enumerate().map(|(i, n)| d.p.measure(if i == 0 { Face::Semibold } else { Face::Ui }, 12.5, n)).collect();
+    let steps_w = 3.0 * 27.0 + name_w.iter().map(|w| w + 7.0).sum::<f32>() + 2.0 * 23.0 + 14.0;
+    let steps_short = 3.0 * 27.0 + name_w[0] + 7.0 + 2.0 * 23.0 + 14.0;
+    let bw = |d: &mut D, l: &str, k: Kind| d.button_w(l, None, k);
+    let safe_short = "Tick the safe ones".to_string();
+    let safe_long = if safe_bytes > 0 { format!("{safe_short} \u{b7} {}", size(safe_bytes)) } else { safe_short.clone() };
+    let lead = "or tick enough for";
+    let gb_w = d.p.measure(Face::Ui, 12.0, "GB");
+    let lead_w = d.p.measure(Face::Ui, 12.0, lead) + 10.0;
+    let right_w = bw(d, "Review selection...", Kind::Primary) + 20.0 + bw(d, "Preview", Kind::Secondary) + 8.0 + bw(d, "Tick", Kind::Secondary) + 8.0 + gb_w + 8.0 + 64.0 + 8.0 + 20.0
+        + if none { 0.0 } else { bw(d, "Untick all", Kind::Subtle) + 8.0 }
+        + bw(d, &safe_short, Kind::Secondary) + 8.0;
+    let size_w = bw(d, &safe_long, Kind::Secondary) - bw(d, &safe_short, Kind::Secondary);
+    let fit = bar_fit(bar.w - 32.0, steps_w, steps_short, right_w, lead_w, size_w);
+    let mut x = bar.x + 16.0;
+    // the three steps: Pick now
+    if fit.steps {
+        for (i, name) in names.iter().enumerate() {
+            let now = i == 0;
+            let circle = Rect::new(x, cy - 10.0, 20.0, 20.0);
+            if now {
+                let accent = d.pal.accent;
+                let on = d.pal.on_accent;
+                d.p.rbox(circle, 10.0, accent);
+                d.p.text_center(Face::Semibold, 11.0, circle, "1", on);
+            } else {
+                d.p.outline(circle, 10.0, t.t3);
+                d.p.text_center(Face::Semibold, 11.0, circle, &(i + 1).to_string(), t.t3);
+            }
+            x = circle.right() + 7.0;
+            if now || fit.step_names {
+                let tw = d.p.text(if now { Face::Semibold } else { Face::Ui }, 12.5, x, cy, name, if now { t.t0 } else { t.t3 }, 80.0);
+                x += tw + 7.0;
+            }
+            if i < 2 {
+                d.p.fill(Rect::new(x, cy - 0.5, 16.0, 1.0), mix(ground_of(&t), t.t3, 0.6));
+                x += 16.0 + 7.0;
+            }
+        }
+        d.vline(x + 4.0, bar.y + 14.0, bar.h - 28.0);
+        x += 14.0;
+    }
+    // from the right: Review, Preview, the goal, Untick all, Tick the safe ones. The clean-up
+    // flow is the Advisor's step: Review and Preview are in their places, and a press on them
+    // says they are not available here
+    let mut right = bar.right() - 16.0;
+    d.button_left_of(&mut right, cy, 34.0, "Review selection...", None, Kind::Primary, Hit::Review, true);
     d.vline(right - 2.0, bar.y + 16.0, bar.h - 32.0);
     right -= 12.0;
-    d.button_left_of(&mut right, cy, 30.0, "Preview", None, Kind::Secondary, Hit::Preview, picked == 0);
+    d.button_left_of(&mut right, cy, 30.0, "Preview", None, Kind::Secondary, Hit::Preview, true);
     d.button_left_of(&mut right, cy, 30.0, "Tick", None, Kind::Secondary, Hit::GoalTick, !have);
-    let gb = d.p.measure(Face::Ui, 12.0, "GB");
-    d.p.text(Face::Ui, 12.0, right - gb, cy, "GB", t.t2, gb + 1.0);
-    right -= gb + 8.0;
-    let goal = Rect::new(right - 54.0, cy - 15.0, 54.0, 30.0);
+    d.p.text(Face::Ui, 12.0, right - gb_w, cy, "GB", t.t2, gb_w + 1.0);
+    right -= gb_w + 8.0;
+    let goal = Rect::new(right - 64.0, cy - 15.0, 64.0, 30.0);
     geo.goal = goal;
     right = goal.x - 8.0;
-    let lead = "or tick enough for";
-    let lw = d.p.measure(Face::Ui, 12.0, lead);
-    d.p.text(Face::Ui, 12.0, right - lw, cy, lead, t.t2, lw + 1.0);
-    right -= lw + 10.0;
+    if fit.lead {
+        let lw = lead_w - 10.0;
+        d.p.text(Face::Ui, 12.0, right - lw, cy, lead, t.t2, lw + 1.0);
+        right -= lead_w;
+    }
     d.vline(right, bar.y + 16.0, bar.h - 32.0);
     right -= 10.0;
     if !none {
         d.button_left_of(&mut right, cy, 30.0, "Untick all", None, Kind::Subtle, Hit::Untick, false);
     }
-    let (_, safe_bytes) = pg.safe();
-    let safe_label = if safe_bytes > 0 { format!("Tick the safe ones · {}", size(safe_bytes)) } else { "Tick the safe ones".to_string() };
+    let safe_label = if fit.safe_size { safe_long } else { safe_short };
     d.button_left_of(&mut right, cy, 30.0, &safe_label, None, Kind::Secondary, Hit::TickSafe, !have);
     // what is ticked, in the room left
     let room = (right - 8.0 - x).max(0.0);
@@ -1163,12 +1299,34 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
     d.p.text(Face::Semibold, 15.0, x, cy - 9.0, &title, t.t0, room);
     let sub = match &pg.note {
         Some(n) => n.clone(),
-        None if picked > 0 => bar_sizes(on_disk, bytes, up_to, &|v| size(v)),
-        None if privacy > 0 => "Review what is ticked: nothing goes before you confirm.".to_string(),
-        None => "Tick what should go. Nothing is removed before you review it and confirm.".to_string(),
+        None if !none => pg.ticked_fates(),
+        // with too little room the way to tick goes, and the promise stays
+        None if d.p.measure(Face::Ui, 12.0, NOTHING_TICKED) > room => NOTHING_TICKED.split_once(". ").map_or(NOTHING_TICKED, |(_, b)| b).to_string(),
+        None => NOTHING_TICKED.to_string(),
     };
+    let sub = whole_sentences(d.p, &sub, room);
     let sub_c = if pg.note.is_some() { t.warn } else { t.t3 };
     d.p.text(Face::Ui, 12.0, x, cy + 10.0, &sub, sub_c, room);
+}
+
+/// The bar's line with nothing ticked (the mockup's).
+const NOTHING_TICKED: &str = "Tick what should go. Nothing is removed before you review it and confirm.";
+
+/// As many whole sentences of `text` as fit in `room` on one line, the last ones left out
+/// first, so a line in a short room says less rather than stops in a word; the first sentence
+/// alone is shortened when even it does not fit.
+pub fn whole_sentences(p: &mut Painter, text: &str, room: f32) -> String {
+    if p.measure(Face::Ui, 12.0, text) <= room {
+        return text.to_string();
+    }
+    let parts: Vec<&str> = text.split_inclusive(". ").collect();
+    for n in (1..parts.len()).rev() {
+        let head = parts[..n].concat();
+        if p.measure(Face::Ui, 12.0, head.trim_end()) <= room {
+            return head.trim_end().to_string();
+        }
+    }
+    p.elide(Face::Ui, 12.0, text, room)
 }
 
 fn ground_of(t: &Tones) -> Rgb {

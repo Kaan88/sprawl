@@ -293,7 +293,7 @@ pub fn goal_bytes(text: &str) -> Option<u64> {
         _ => t.replace(',', "."),
     };
     let gb: f64 = t.parse().ok()?;
-    (gb > 0.0 && gb < 1e6).then(|| (gb * (1u64 << 30) as f64) as u64)
+    (gb > 0.0 && gb < 1e6).then_some((gb * (1u64 << 30) as f64) as u64)
 }
 
 /// What an application's own tick takes: its parts that free space and are safe or amber.

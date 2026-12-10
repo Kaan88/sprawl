@@ -54,11 +54,11 @@ pub const USUAL_TICKS_KEY: &str = "clUsualTicks";
 /// How long the tab's own read stays good: an older one is read again when the tab opens.
 const FRESH_SECS: u64 = 300;
 /// What the bar says for a button whose step is not built yet (the Settings page's wording).
-pub const NOT_HERE_REVIEW: &str = "Not available here: this preview does not clean up. Review, the clean-up and its result come with the Advisor's step.";
-pub const NOT_HERE_PREVIEW: &str = "Not available here: this preview does not count what a clean-up would remove.";
+pub const NOT_HERE_REVIEW: &str = "Not available here: the review and the clean-up come later.";
+pub const NOT_HERE_PREVIEW: &str = "Not available here: Preview's count comes later.";
 pub const NOT_HERE_AI: &str = "Not available here: this preview does not ask the AI.";
 pub const NOT_HERE_SETTING: &str = "Not available here: change it in Sprawl's Settings.";
-pub const NOT_HERE_FETCH: &str = "Not available here: this preview does not fetch community cleaners.";
+pub const NOT_HERE_FETCH: &str = "Not available here: this preview does not fetch them.";
 /// The timer of a text selection that scrolls at the edge of the goal box.
 pub const GOAL_TIMER: &str = "cleaners-goal";
 pub const NOT_HERE_APPROVE: &str = "Not available here: this preview does not change your rules.";
@@ -121,9 +121,10 @@ pub enum Hit {
     LeftOut,
     Approve,
     AskUnknown,
-    /// The list's scroll bar, and the details pane's.
+    /// The list's scroll bar, the details pane's and the rail's.
     ListBar,
     SideBar,
+    RailBar,
 }
 
 /// The cleaners' folders as read by the tab itself, and the report made from them.
@@ -162,7 +163,7 @@ fn keep_awake(done: Arc<std::sync::atomic::AtomicBool>, progress: Arc<Progress>)
 }
 
 /// What the last draw laid out, for the events after it.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct Geo {
     pub hits: Vec<(Rect, Hit)>,
     pub list: Rect,
@@ -171,6 +172,9 @@ pub struct Geo {
     pub side: Rect,
     pub side_content: f32,
     pub side_bar: Option<(Rect, Rect)>,
+    pub rail: Rect,
+    pub rail_content: f32,
+    pub rail_bar: Option<(Rect, Rect)>,
     pub goal: Rect,
 }
 
@@ -179,8 +183,12 @@ pub struct CleanersPage {
     pub privacy_on: bool,
     /// Settings > Cleaning, "Open Cleaners with my usual ticks".
     pub usual_ticks: bool,
+    /// Settings > Cleaning, "Send my own files to the Recycle Bin instead of deleting them".
+    pub recycle_on: bool,
     /// A picture's run: nothing is written, the read is made on the caller's thread.
     pub picture: bool,
+    /// A picture of the read as it goes: its answer is not taken.
+    frozen: bool,
     pub memory: Memory,
     memory_base: Option<Memory>,
     memory_loaded: bool,
@@ -210,6 +218,9 @@ pub struct CleanersPage {
     pub left_shown: bool,
     pub list_scroll: f32,
     pub side_scroll: f32,
+    pub rail_scroll: f32,
+    /// The next draw scrolls the list to the part shown in the details (a picture's pick).
+    pub reveal: bool,
     pub goal: FramedField,
     goal_input: FieldInput,
     pub goal_focused: bool,
@@ -237,7 +248,9 @@ impl CleanersPage {
         CleanersPage {
             privacy_on: false,
             usual_ticks: true,
+            recycle_on: true,
             picture: false,
+            frozen: false,
             memory: Memory::fresh(),
             memory_base: None,
             memory_loaded: false,
@@ -260,6 +273,8 @@ impl CleanersPage {
             left_shown: false,
             list_scroll: 0.0,
             side_scroll: 0.0,
+            rail_scroll: 0.0,
+            reveal: false,
             goal: FramedField::new().with_placeholder(sprawl_shell::advisor_logic::GOAL_EXAMPLE),
             goal_input: FieldInput::new().timer_name(GOAL_TIMER),
             goal_focused: false,
@@ -366,6 +381,9 @@ impl CleanersPage {
     /// The read, when it is done: its report shown, the ticks set for it. True when something
     /// changed.
     pub fn poll(&mut self) -> bool {
+        if self.frozen {
+            return false;
+        }
         let Some(r) = &self.reading else { return false };
         let (memory, procs, got) = match r.rx.try_recv() {
             Ok(a) => a,
@@ -636,6 +654,26 @@ impl CleanersPage {
         status_parts(&when, o.roots, false, &o.unread, &out, &drive)
     }
 
+    /// A text with paths in it as a picture shows it: the fixture's folder that stands for the
+    /// system drive (`SystemDrive` naming a folder) is written as `C:`, so no path of the
+    /// machine the picture was made on is in it. Elsewhere the text as it is.
+    pub fn shown_text(&self, text: &str) -> String {
+        match std::env::var("SystemDrive") {
+            Ok(sys) if self.picture && sys.len() > 2 => text.replace(&sys, "C:"),
+            _ => text.to_string(),
+        }
+    }
+
+    /// What a clean-up of the ticks would do to them, in the review's own first line (1.0.16's
+    /// `lead_line`): deleted for good, to the Recycle Bin, changed in place.
+    pub fn ticked_fates(&self) -> String {
+        let Some(r) = self.report() else { return String::new() };
+        let picked = self.cleanup.ticked_findings(&r.findings, &r.counted);
+        let privacy = if self.privacy_on { self.cleanup.ticked_privacy(&r.privacy).len() } else { 0 };
+        let outcomes: Vec<sprawl_shell::cleanup_logic::Fate> = picked.iter().map(|(_, f)| sprawl_shell::cleanup_logic::outcome(f, self.recycle_on)).collect();
+        sprawl_shell::cleanup_logic::lead_line(&outcomes, privacy)
+    }
+
     /// The ticked findings, the ticked privacy parts, what they free, whether that is "up to",
     /// and what they take on disk now.
     pub fn ticked_sum(&self) -> (usize, usize, u64, bool, u64) {
@@ -772,7 +810,7 @@ impl CleanersPage {
                 }
                 return false;
             }
-            Hit::ListBar | Hit::SideBar => return false,
+            Hit::ListBar | Hit::SideBar | Hit::RailBar => return false,
         }
         self.touch();
         true
@@ -900,11 +938,16 @@ impl CleanersPage {
                 if let Some((which, grab)) = self.drag.clone() {
                     let (bar, content, view) = match which {
                         Hit::ListBar => (self.geo.list_bar, self.geo.list_content, self.geo.list.h),
+                        Hit::RailBar => (self.geo.rail_bar, self.geo.rail_content, self.geo.rail.h),
                         _ => (self.geo.side_bar, self.geo.side_content, self.geo.side.h),
                     };
                     if let Some((track, thumb)) = bar {
                         let off = mdshared_ui::scroll::offset_for_thumb(track, thumb.h, y - grab, content, view);
-                        if which == Hit::ListBar { self.list_scroll = off } else { self.side_scroll = off }
+                        match which {
+                            Hit::ListBar => self.list_scroll = off,
+                            Hit::RailBar => self.rail_scroll = off,
+                            _ => self.side_scroll = off,
+                        }
                         self.touch();
                         return (true, None, true);
                     }
@@ -926,8 +969,12 @@ impl CleanersPage {
                 self.pointer = (*x, *y);
                 let h = self.hit_at(*x, *y);
                 self.goal_focused = h == Some(Hit::Goal);
-                if let Some(which @ (Hit::ListBar | Hit::SideBar)) = &h {
-                    let bar = if *which == Hit::ListBar { self.geo.list_bar } else { self.geo.side_bar };
+                if let Some(which @ (Hit::ListBar | Hit::SideBar | Hit::RailBar)) = &h {
+                    let bar = match which {
+                        Hit::ListBar => self.geo.list_bar,
+                        Hit::RailBar => self.geo.rail_bar,
+                        _ => self.geo.side_bar,
+                    };
                     if let Some((_, thumb)) = bar {
                         let grab = if thumb.contains(*x, *y) { *y - thumb.y } else { thumb.h / 2.0 };
                         self.drag = Some((which.clone(), grab));
@@ -958,6 +1005,9 @@ impl CleanersPage {
                 if self.geo.side.contains(x, y) {
                     let most = (self.geo.side_content - self.geo.side.h).max(0.0);
                     self.side_scroll = (self.side_scroll + step).clamp(0.0, most);
+                } else if self.geo.rail.contains(x, y) {
+                    let most = (self.geo.rail_content - self.geo.rail.h).max(0.0);
+                    self.rail_scroll = (self.rail_scroll + step).clamp(0.0, most);
                 } else {
                     let most = (self.geo.list_content - self.geo.list.h).max(0.0);
                     self.list_scroll = (self.list_scroll + step).clamp(0.0, most);
@@ -1057,6 +1107,7 @@ impl CleanersPage {
     pub fn settings(&mut self, settings: &Settings) {
         let privacy = settings.bool(sprawl_advisor::privacy::SETTING) == Some(true);
         self.usual_ticks = settings.bool(USUAL_TICKS_KEY) != Some(false);
+        self.recycle_on = settings.bool("recycleOwn") != Some(false);
         if privacy != self.privacy_on {
             self.privacy_on = privacy;
             self.cleanup.clear_privacy_selection();
@@ -1111,11 +1162,14 @@ impl CleanersPage {
             self.privacy_on = true;
         }
         if steps.iter().any(|s| s == "reading") {
-            // the real read, on a worker, drawn while it goes
+            // the real read, on a worker, drawn while it goes: its folders worked out as a
+            // picture's are, and its answer never taken
+            self.roots_all();
             self.picture = false;
             self.start_read();
             self.picture = true;
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            self.frozen = true;
+            std::thread::sleep(std::time::Duration::from_millis(150));
             return Ok(());
         }
         self.start_read();
@@ -1159,6 +1213,7 @@ impl CleanersPage {
                 "sel" => {
                     let (ci, pi) = find_part(self, arg)?;
                     self.act(&Hit::Part(ci, pi));
+                    self.reveal = true;
                 }
                 "privacy-tick" | "privacy-sel" => {
                     let n: usize = arg.parse().map_err(|_| format!("{s}: a number"))?;
@@ -1280,5 +1335,347 @@ impl Body for CleanersPage {
             self.picture_steps(&s.cleaners)?;
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::look;
+    use crate::page::View;
+    use mdshared_ui::gfx::Gfx;
+    use sprawl_advisor::clean::Action;
+    use sprawl_advisor::{Remedy, RulePack};
+    use sprawl_core::{Node, ScanMethod};
+
+    /// This account's own folder (another account's would not be tickable).
+    fn home() -> PathBuf {
+        std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Users\Test"))
+    }
+
+    fn finding(rule: &str, rel: &str, bytes: u64, risk: Risk) -> Finding {
+        let path = home().join(rel);
+        let mut f = Finding {
+            path: path.clone(),
+            owner: None,
+            bytes,
+            risk,
+            remedy: Remedy::Delete,
+            command: None,
+            title: rel.to_string(),
+            evidence: vec![],
+            confidence: 1.0,
+            source: Source::Rule(rule.into()),
+            allow_protected: false,
+            trusted: true,
+            builtin: true,
+            on_path: true,
+            action: None,
+            admin: false,
+            carved: Vec::new(),
+            gain: None,
+            forced_from: None,
+        };
+        f.set_action(Action::Clear { days: 0 }, false);
+        f
+    }
+
+    /// A report as the read makes one, over the built-in cleaners: Firefox's two parts, Chrome's
+    /// cache (amber) and Discord's.
+    fn report(gen: u64) -> Report {
+        let catalogue = sprawl_advisor::cleaners::catalogue_with(&[RulePack::builtin()], false);
+        let findings = vec![
+            finding("web.firefox-cache", r"AppData\Local\Mozilla\Firefox\Profiles\a.default\cache2", 600 << 20, Risk::Green),
+            finding("app.firefox/startup", r"AppData\Local\Mozilla\Firefox\Profiles\a.default\startupCache", 30 << 20, Risk::Green),
+            finding("app.chrome/cache", r"AppData\Local\Google\Chrome\User Data\Default\Cache", 2 << 30, Risk::Amber),
+            finding("app.discord/cache", r"AppData\Roaming\discord\Cache", 1 << 30, Risk::Green),
+        ];
+        let found: HashSet<&str> = findings.iter().filter_map(|f| if let Source::Rule(id) = &f.source { Some(id.as_str()) } else { None }).collect();
+        let presence = catalogue.iter().map(|d| if d.parts.iter().any(|p| found.contains(p.rule.as_str())) { Presence::InScan } else { Presence::Absent }).collect();
+        let n = findings.len();
+        Report {
+            facts: Arc::new(sprawl_advisor::facts::Facts::default()),
+            tree: gen,
+            nodes: vec![None; n],
+            counted: vec![true; n],
+            held: Vec::new(),
+            kept: Vec::new(),
+            hidden: None,
+            growth: None,
+            owners: Vec::new(),
+            apps: Vec::new(),
+            uninstall: Vec::new(),
+            handoff: Vec::new(),
+            games: Vec::new(),
+            unexplained: Vec::new(),
+            quiet: HashSet::new(),
+            refill_observations: Vec::new(),
+            lens: Arc::new(Vec::new()),
+            refused: Vec::new(),
+            catalogue,
+            presence,
+            list_min: Default::default(),
+            privacy_on: false,
+            privacy: Vec::new(),
+            privacy_held: Vec::new(),
+            privacy_rows: Vec::new(),
+            registry_counts: Default::default(),
+            findings,
+        }
+    }
+
+    fn own(gen: u64) -> Own {
+        let tree = Tree { volumes: Vec::new(), root_path: home(), nodes: vec![Node { is_dir: true, ..Default::default() }], errors: 0, method: ScanMethod::Walk };
+        Own { tree: Arc::new(tree), report: report(gen), began: SystemTime::now(), roots: 3, unread: Vec::new() }
+    }
+
+    /// A page with a read taken, whose memory was read (and is never written: a picture's).
+    fn page() -> CleanersPage {
+        let mut pg = CleanersPage::new();
+        pg.picture = true;
+        pg.memory_loaded = true;
+        pg.take(own(OWN_GEN + 1));
+        pg
+    }
+
+    fn row(pg: &CleanersPage, id: &str) -> usize {
+        pg.rows.iter().position(|c| c.id == id).unwrap()
+    }
+
+    fn part(pg: &CleanersPage, key: &str) -> (usize, usize) {
+        pg.rows.iter().enumerate().find_map(|(ci, c)| c.parts.iter().position(|p| p.key == key).map(|pi| (ci, pi))).unwrap()
+    }
+
+    #[test]
+    fn the_rows_and_the_totals_are_the_reports() {
+        let pg = page();
+        // the applications with something here, in GROUPS' order, the biggest first in a kind
+        let ids: Vec<&str> = pg.rows.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["app.chrome", "app.firefox", "app.discord"]);
+        let (total, apps) = pg.total();
+        assert_eq!((total, apps), ((600 << 20) + (30 << 20) + (2 << 30) + (1 << 30), 3));
+        // the rail: Browsers and Chat, with their applications and sizes
+        let kinds: Vec<(&str, usize, u64)> = pg.kinds().into_iter().map(|(g, n, b)| (GROUPS[g], n, b)).collect();
+        assert_eq!(kinds, [("Browsers", 2, (2 << 30) + (630 << 20)), ("Chat", 1, 1 << 30)]);
+        assert_eq!(pg.count(), Some(3));
+        // a kind picked in the rail shows only its applications
+        let mut pg = pg;
+        pg.act(&Hit::Rail(Entry::Kind(GROUPS.iter().position(|g| *g == "Chat").unwrap())));
+        assert_eq!(pg.shown_rows(), vec![row(&pg, "app.discord")]);
+    }
+
+    #[test]
+    fn an_applications_tick_takes_its_parts_and_a_partly_ticked_one_is_unticked_first() {
+        let mut pg = page();
+        let ff = row(&pg, "app.firefox");
+        assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Unchecked));
+        pg.act(&Hit::AppTick(ff));
+        assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Checked));
+        assert_eq!(pg.app_sub(&pg.rows[ff]), "2 parts · 2 ticked");
+        pg.act(&Hit::AppTick(ff));
+        assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Unchecked));
+        // one part ticked: mixed, and the application's press unticks it (1.0.16's AdvClA)
+        let (ci, pi) = part(&pg, "app.firefox/startup");
+        pg.act(&Hit::PartTick(ci, pi));
+        assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Mixed));
+        assert_eq!(pg.part_state(&pg.rows[ci].parts[pi]), Some(true));
+        pg.act(&Hit::AppTick(ff));
+        assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Unchecked));
+        // the bar's count follows the ticks
+        pg.act(&Hit::AppTick(ff));
+        let (picked, privacy, bytes, up_to, _) = pg.ticked_sum();
+        assert_eq!((picked, privacy, bytes, up_to), (2, 0, 630 << 20, false));
+    }
+
+    #[test]
+    fn ticks_are_remembered_and_put_back_when_the_tab_opens_unless_settings_say_not() {
+        let mut pg = page();
+        let (ci, pi) = part(&pg, "app.discord/cache");
+        pg.act(&Hit::PartTick(ci, pi));
+        assert_eq!(pg.memory.cleaner_ticks, vec!["app.discord/cache".to_string()]);
+        assert!(pg.memory.cleaner_tick_definitions.contains_key("app.discord/cache"));
+        // the next time the tab opens, with this memory
+        let mut next = CleanersPage::new();
+        next.picture = true;
+        next.memory = pg.memory.clone();
+        next.memory_loaded = true;
+        next.take(own(OWN_GEN + 2));
+        let c = &next.rows[row(&next, "app.discord")];
+        assert_eq!(next.part_state(&c.parts[0]), Some(true), "put back");
+        assert_eq!(next.ticked_sum().0, 1);
+        // Settings > Cleaning, "Open Cleaners with my usual ticks" off: none put back
+        let mut off = CleanersPage::new();
+        off.picture = true;
+        off.memory = pg.memory.clone();
+        off.memory_loaded = true;
+        let mut s = Settings::default();
+        s.set_bool(USUAL_TICKS_KEY, false);
+        off.settings(&s);
+        off.take(own(OWN_GEN + 3));
+        assert_eq!(off.ticked_sum().0, 0);
+    }
+
+    #[test]
+    fn tick_the_safe_ones_untick_all_and_a_goal_tick_as_1_0_16_does() {
+        let mut pg = page();
+        let (safe, bytes) = pg.safe();
+        // what comes back by itself: the green parts, never Chrome's amber cache
+        assert_eq!(safe.len(), 3);
+        assert_eq!(bytes, (630 << 20) + (1 << 30));
+        pg.act(&Hit::TickSafe);
+        assert_eq!(pg.ticked_sum().0, 3);
+        pg.act(&Hit::Untick);
+        assert_eq!(pg.ticked_sum().0, 0);
+        pg.goal.field_mut().set_text("1");
+        pg.act(&Hit::GoalTick);
+        assert!(pg.ticked_sum().2 >= 1 << 30, "enough for 1 GB");
+        assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Ticked ")), "{:?}", pg.note);
+        pg.goal.field_mut().set_text("lots");
+        pg.act(&Hit::GoalTick);
+        assert_eq!(pg.note.as_deref(), Some("Type how many GB you need, like 20."));
+    }
+
+    #[test]
+    fn review_and_preview_say_they_are_not_available_and_nothing_is_cleaned() {
+        let mut pg = page();
+        let ff = row(&pg, "app.firefox");
+        pg.act(&Hit::AppTick(ff));
+        pg.act(&Hit::Review);
+        assert_eq!(pg.note.as_deref(), Some(NOT_HERE_REVIEW));
+        assert!(!pg.cleanup.is_reviewing() && pg.cleanup.running.is_none() && pg.cleanup.done.is_none());
+        pg.act(&Hit::Preview);
+        assert_eq!(pg.note.as_deref(), Some(NOT_HERE_PREVIEW));
+        // the ticks are still there
+        assert_eq!(pg.ticked_sum().0, 2);
+        // another press says what it does instead
+        pg.act(&Hit::Rail(Entry::All));
+        assert_eq!(pg.note, None);
+    }
+
+    #[test]
+    fn a_part_picked_shows_in_the_details_and_a_second_press_closes_them() {
+        let mut pg = page();
+        let (ci, pi) = part(&pg, "app.chrome/cache");
+        pg.act(&Hit::Part(ci, pi));
+        assert_eq!(pg.sel, Some(Sel::Part("app.chrome/cache".into())));
+        assert_eq!(pg.sel_row().map(|(c, p)| (c.name.as_str(), p.title.as_str())), Some(("Google Chrome", "Cache")));
+        pg.act(&Hit::Part(ci, pi));
+        assert_eq!(pg.sel, None);
+        // Keep more days: the next choice up, remembered (Chrome's cache keeps none of its own)
+        pg.act(&Hit::Part(ci, pi));
+        pg.act(&Hit::KeepMore);
+        assert_eq!(pg.memory.part_days.get("app.chrome/cache"), Some(&1));
+    }
+
+    #[test]
+    fn turning_privacy_cleaners_off_leaves_their_entries_and_ticks() {
+        let mut pg = page();
+        let mut s = Settings::default();
+        s.set_bool(sprawl_advisor::privacy::SETTING, true);
+        pg.settings(&s);
+        assert!(pg.privacy_on && pg.own.is_none(), "their profiles are read: the read starts again");
+        pg.take(own(OWN_GEN + 5));
+        pg.act(&Hit::Rail(Entry::Browsers));
+        s.set_bool(sprawl_advisor::privacy::SETTING, false);
+        pg.settings(&s);
+        assert_eq!(pg.entry, Entry::All);
+        assert!(pg.cleanup.privacy_ticked().is_empty());
+    }
+
+    #[test]
+    fn the_bar_gives_way_in_order_and_keeps_the_count_its_room() {
+        // all of it
+        assert_eq!(crate::cleaners_draw::bar_fit(1328.0, 250.0, 150.0, 540.0, 110.0, 50.0), crate::cleaners_draw::BarFit { step_names: true, steps: true, lead: true, safe_size: true });
+        // the steps' names first, then the goal's lead-in, the size, the steps (the count keeps
+        // 170 px: 150 + 170 + 540 + 110 + 50 = 1020)
+        let fit = |avail| {
+            let f = crate::cleaners_draw::bar_fit(avail, 250.0, 150.0, 540.0, 110.0, 50.0);
+            (f.step_names, f.lead, f.safe_size, f.steps)
+        };
+        assert_eq!(fit(1030.0), (false, true, true, true));
+        assert_eq!(fit(1000.0), (false, false, true, true));
+        assert_eq!(fit(900.0), (false, false, false, true));
+        assert_eq!(fit(800.0), (false, false, false, false));
+    }
+
+    /// Draws the page in the window's pane at `w` by `h`: what it laid out.
+    fn drawn(pg: &mut CleanersPage, w: f32, h: f32, dark: bool) -> (Rect, Geo) {
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(w as u32, h as u32);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let (pal, ink) = (look::palette(dark, false), look::ink(dark));
+        let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
+        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true };
+        let pane = crate::page::lay(w, h, true).pane;
+        crate::cleaners_draw::draw(pg, &mut p, pane, &f);
+        (pane, pg.geo.clone())
+    }
+
+    #[test]
+    fn everything_drawn_is_inside_the_pane_and_the_three_columns_split_it() {
+        for (w, h) in [(1360.0, 860.0), (900.0, 560.0)] {
+            for dark in [true, false] {
+                let mut pg = page();
+                let ff = row(&pg, "app.firefox");
+                pg.act(&Hit::App(ff));
+                let (ci, pi) = part(&pg, "web.firefox-cache");
+                pg.act(&Hit::Part(ci, pi));
+                let (pane, geo) = drawn(&mut pg, w, h, dark);
+                for (r, hit) in &geo.hits {
+                    assert!(r.x >= pane.x - 0.5 && r.right() <= pane.right() + 0.5 && r.y >= pane.y - 0.5 && r.bottom() <= pane.bottom() + 0.5, "{hit:?} at {r:?} outside {pane:?} ({w}x{h})");
+                    // a row's hit is inside its own column: scrolled out of sight, it takes no press
+                    if matches!(hit, Hit::App(_) | Hit::Part(..) | Hit::AppTick(_) | Hit::PartTick(..)) {
+                        assert!(r.y >= geo.list.y - 0.5 && r.bottom() <= geo.list.bottom() + 0.5, "{hit:?} at {r:?} outside the list {:?}", geo.list);
+                    }
+                }
+                // the rail, the list and the details side by side, the list the widest at 1360
+                assert!(geo.list.x >= pane.x + 200.0 && geo.side.x > geo.list.right() - 1.0, "{geo:?}");
+                if w > 1000.0 {
+                    assert_eq!(geo.side.w + 1.0, crate::cleaners_draw::SIDE_W);
+                    assert!(geo.list.w > 600.0);
+                }
+                // every rail entry is there, or (a short window) the rail scrolls to it
+                let entries = [Entry::All, Entry::BuiltIn, Entry::Community, Entry::Proposed, Entry::Unknown];
+                if geo.rail_bar.is_none() {
+                    for e in entries {
+                        assert!(geo.hits.iter().any(|(_, h)| *h == Hit::Rail(e)), "{e:?}");
+                    }
+                } else {
+                    assert!(h < 700.0 && geo.rail_content > geo.rail.h && geo.hits.iter().any(|(_, h)| *h == Hit::Rail(Entry::All)));
+                }
+                for b in [Hit::TickSafe, Hit::GoalTick, Hit::Preview, Hit::Review, Hit::Goal] {
+                    assert!(geo.hits.iter().any(|(_, h)| *h == b), "{b:?} at {w}x{h}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_and_release_on_a_tick_ticks_it() {
+        let mut pg = page();
+        let _ = drawn(&mut pg, 1360.0, 860.0, true);
+        let ff = row(&pg, "app.firefox");
+        let r = pg.geo.hits.iter().find(|(_, h)| *h == Hit::AppTick(ff)).map(|(r, _)| *r).unwrap();
+        let (x, y) = (r.cx(), r.cy());
+        pg.handle(&Event::Press { x, y, button: Button::Left, clicks: 1 });
+        pg.handle(&Event::Release { x, y, button: Button::Left });
+        assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Checked));
+        // the wheel over the list scrolls it, within its content
+        let _ = drawn(&mut pg, 1360.0, 560.0, true);
+        let l = pg.geo.list;
+        pg.handle(&Event::PointerMove { x: l.cx(), y: l.cy() });
+        pg.handle(&Event::Wheel { dx: 0.0, dy: -400.0, precise: true });
+        assert!(pg.list_scroll >= 0.0 && pg.list_scroll <= (pg.geo.list_content - l.h).max(0.0));
+    }
+
+    #[test]
+    fn a_picture_shows_the_fixtures_drive_as_c() {
+        let mut pg = CleanersPage::new();
+        let sys = std::env::var("SystemDrive").unwrap_or_default();
+        assert_eq!(pg.shown_text(&format!(r"{sys}\x")), format!(r"{sys}\x"), "not a picture: as it is");
+        pg.picture = true;
+        if sys.len() <= 2 {
+            assert_eq!(pg.shown_text(r"C:\x"), r"C:\x", "a real drive stays");
+        }
     }
 }
