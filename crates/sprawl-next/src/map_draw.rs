@@ -65,9 +65,24 @@ impl Skin<'_> {
     }
 }
 
-/// The map's ground: 1.0.16's `#38000000` over the page, which the frame's gaps show.
+/// The map's ground: 1.0.16's `#38000000` over the page, which the frame's gaps show. Its
+/// light theme turns a hand-written wash around (`theme::flip`: the black one becomes white),
+/// so over the light page the ground is lighter than the page, not darker.
 pub fn ground(pal: &Palette) -> Rgb {
-    mix(pal.page, rgb(0x000000), 0x38 as f32 / 255.0)
+    let wash = if pal.dark { rgb(0x000000) } else { rgb(0xFFFFFF) };
+    mix(pal.page, wash, 0x38 as f32 / 255.0)
+}
+
+/// The map key's box, at 0xB3 of opaque: 1.0.16's `#B314161E`, which its light theme turns
+/// around (`theme::flip`) to a light grey, so the key's dark text reads on the light page.
+fn key_ground(dark: bool) -> Rgb {
+    if dark { rgb(0x14161E) } else { rgb(0xE1E3EB) }
+}
+
+/// The History key's "unchanged" swatch: 1.0.16's `#3A3F4C`, a muted grey its light theme turns
+/// around (`theme::flip`, the lightness inverted) to `#B3B8C5`.
+fn unchanged_swatch(dark: bool) -> Rgb {
+    if dark { rgb(0x3A3F4C) } else { rgb(0xB3B8C5) }
 }
 
 /// The bar's items in order, and what each says.
@@ -299,23 +314,21 @@ impl MapView {
         }
         let h = 26.0;
         let r = Rect::new(slot.x + 12.0, slot.bottom() - 12.0 - h, w.min(slot.w - 24.0), h);
-        // 1.0.16's #B314161E, the same in light and dark
-        p.rbox_a(r, 6.0, rgb(0x14161E), 0xB3 as f32 / 255.0);
+        p.rbox_a(r, 6.0, key_ground(s.pal.dark), 0xB3 as f32 / 255.0);
         let mut x = r.x + 10.0;
-        let text1 = rgb(0xE6EAF2);
+        // 1.0.16's {$text1} and {$text2}, which the palette's text and muted are in both themes
         for part in parts {
             match part {
                 Part::Swatch(c, t) => {
                     p.rbox(Rect::new(x, r.cy() - 5.0, 10.0, 10.0), 2.0, c);
                     x += 15.0;
-                    x += p.text(Face::Ui, 12.0, x, r.cy(), &t, text1, r.right() - 10.0 - x) + 12.0;
+                    x += p.text(Face::Ui, 12.0, x, r.cy(), &t, s.pal.text, r.right() - 10.0 - x) + 12.0;
                 }
                 Part::Note(t) => {
-                    x += p.text(Face::Ui, 12.0, x, r.cy(), &t, rgb(0xB9C2D6), r.right() - 10.0 - x) + 12.0;
+                    x += p.text(Face::Ui, 12.0, x, r.cy(), &t, s.pal.muted, r.right() - 10.0 - x) + 12.0;
                 }
             }
         }
-        let _ = s;
     }
 
     /// The scan panel at the top right while a scan runs, fading in and out (1.0.16's Hud).
@@ -435,7 +448,7 @@ impl MapView {
         y += 18.0 + 4.0 + 4.0;
         // grew, shrank, new, unchanged
         let mut lx = x;
-        for (c, t) in [(rgb(0xFF5A45), "grew"), (rgb(0x4A8CFF), "shrank"), (rgb(0x2AD9FF), "new"), (rgb(0x3A3F4C), "unchanged")] {
+        for (c, t) in [(rgb(0xFF5A45), "grew"), (rgb(0x4A8CFF), "shrank"), (rgb(0x2AD9FF), "new"), (unchanged_swatch(pal.dark), "unchanged")] {
             p.rbox(Rect::new(lx, y + 3.0, 10.0, 10.0), 2.0, c);
             lx += 15.0;
             lx += p.text(Face::Ui, 12.0, lx, y + 8.0, t, pal.muted, 200.0) + 14.0;
@@ -522,7 +535,7 @@ fn spaced(s: &str) -> String {
 /// A premultiplied BGRA picture as straight RGBA, for the painter's smooth scaling.
 fn straight_rgba(bgra: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         let a = px[3];
         let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8 };
         out.extend_from_slice(&[un(px[2]), un(px[1]), un(px[0]), a]);
@@ -541,4 +554,44 @@ fn measure_paragraph(p: &mut Painter, size: f32, w: f32, text: &str) -> f32 {
 fn listing_size(m: &MapView, n: usize) -> String {
     let t = m.tree().unwrap();
     crate::listing::size(t.nodes[n].size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1.0.16's `#38000000` ground is a black wash over the dark page and, turned around by its
+    /// light theme, a white one over the light page: the ground is darker than the dark page and
+    /// lighter than the light one, by the same 0x38 of 255.
+    #[test]
+    fn the_ground_is_a_wash_turned_around_in_light() {
+        let sum = |c: Rgb| c.iter().map(|&v| v as u32).sum::<u32>();
+        let dark = crate::look::palette(true, false);
+        assert!(sum(ground(&dark)) < sum(dark.page), "{:?} over {:?}", ground(&dark), dark.page);
+        let light = crate::look::palette(false, false);
+        assert!(sum(ground(&light)) > sum(light.page), "{:?} over {:?}", ground(&light), light.page);
+        assert_eq!(ground(&light), mix(light.page, rgb(0xFFFFFF), 0x38 as f32 / 255.0));
+    }
+
+    /// The History key's "unchanged" swatch is 1.0.16's: dark grey on the dark page, the light
+    /// grey its light theme turns it into on the light one.
+    #[test]
+    fn the_unchanged_swatch_is_turned_around_in_light() {
+        assert_eq!(unchanged_swatch(true), rgb(0x3A3F4C));
+        assert_eq!(unchanged_swatch(false), rgb(0xB3B8C5));
+    }
+
+    /// The map key's box is 1.0.16's `#14161E` in dark and its light theme's `#E1E3EB` in
+    /// light, each under the palette's text, which must read on it.
+    #[test]
+    fn the_keys_box_is_turned_around_in_light_under_text_that_reads() {
+        let lum = |c: Rgb| c.iter().map(|&v| v as u32).sum::<u32>();
+        assert_eq!(key_ground(true), rgb(0x14161E));
+        assert_eq!(key_ground(false), rgb(0xE1E3EB));
+        for dark in [true, false] {
+            let pal = crate::look::palette(dark, false);
+            let (box_, text) = (lum(key_ground(dark)), lum(pal.text));
+            assert!(box_.abs_diff(text) > 300, "dark {dark}: the key's text {:?} on {:?}", pal.text, key_ground(dark));
+        }
+    }
 }
