@@ -54,7 +54,7 @@ pub fn wake_with(f: impl Fn() + Send + Sync + 'static) {
     let _ = WAKE.set(Box::new(f));
 }
 
-fn wake() {
+pub(crate) fn wake() {
     if let Some(f) = WAKE.get() {
         f();
     }

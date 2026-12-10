@@ -805,6 +805,11 @@ impl Page {
         }
 
         // the tab row, its count pills, and the filter box at its right end
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.is_built() {
+                self.counts[i] = slot.count();
+            }
+        }
         let tabs: Vec<Segment> = TABS
             .iter()
             .enumerate()

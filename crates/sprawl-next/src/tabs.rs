@@ -58,6 +58,9 @@ pub struct Picture {
     pub ext: Option<String>,
     pub columns_menu: bool,
     pub row_menu: Option<usize>,
+    /// The Cleaners page's steps (`--cleaners <step>`, repeatable; see
+    /// `CleanersPage::picture_steps`).
+    pub cleaners: Vec<String>,
 }
 
 /// The rows a command acts on, as a body keeps them: three different sets, which a command must
@@ -195,6 +198,11 @@ pub trait Body {
         None
     }
 
+    /// The count in the tab's pill (the Cleaners tab's applications). None: no pill.
+    fn count(&self) -> Option<u64> {
+        None
+    }
+
     /// A popup of the body's own (the columns' menu) is open: it takes every event first, and
     /// the window counts it among its popups.
     fn menu_open(&self) -> bool {
@@ -308,6 +316,14 @@ impl Slot {
         }
     }
 
+    /// The slot's [`Body::count`].
+    pub fn count(&self) -> Option<u64> {
+        match self {
+            Slot::Built(b) => b.count(),
+            _ => None,
+        }
+    }
+
     pub fn menu_open(&self) -> bool {
         matches!(self, Slot::Built(b) if b.menu_open())
     }
@@ -342,11 +358,13 @@ impl Slot {
     }
 }
 
-/// The slots in the tab row's order (`page::TABS`): Tree View and File View built, Advisor and
-/// Cleaners as placeholders until their pages come, Search as it is.
+/// The slots in the tab row's order (`page::TABS`): Tree View, File View and Cleaners built,
+/// Advisor as a placeholder until its page comes, Search as it is.
 pub fn slots(settings: &Settings) -> Vec<Slot> {
     let cache = crate::views_body::ScanCache::shared();
-    vec![Slot::built(crate::views_body::tree(settings, cache.clone())), Slot::built(crate::views_body::files(settings, cache)), Slot::Placeholder, Slot::Placeholder, Slot::Search]
+    let mut cleaners = crate::cleaners_page::CleanersPage::new();
+    cleaners.settings(settings);
+    vec![Slot::built(crate::views_body::tree(settings, cache.clone())), Slot::built(crate::views_body::files(settings, cache)), Slot::Placeholder, Slot::built(cleaners), Slot::Search]
 }
 
 #[cfg(test)]
@@ -366,9 +384,9 @@ mod tests {
         let mut s = slots(&Settings::default());
         assert_eq!(s.len(), crate::page::TABS.len());
         assert_eq!(s.iter().position(Slot::is_search), Some(crate::page::SEARCH_TAB));
-        assert!(s[0].body().is_some() && s[1].body().is_some() && s[2].body().is_none());
+        assert!(s[0].body().is_some() && s[1].body().is_some() && s[2].body().is_none() && s[3].body().is_some());
         s[2] = Slot::built(Blank);
-        assert!(s[2].body().is_some() && s[3].body().is_none());
-        assert_eq!((s[2].stamp(), s[3].stamp()), (7, 0));
+        assert!(s[2].body().is_some());
+        assert_eq!((s[2].stamp(), s[4].stamp()), (7, 0));
     }
 }

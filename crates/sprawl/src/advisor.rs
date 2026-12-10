@@ -2477,14 +2477,7 @@ impl State {
     }
 
     fn goal_bytes(&self) -> Option<u64> {
-        let t = self.advisor.goal_text.trim().trim_end_matches(['G', 'g', 'B', 'b', ' ']).replace(' ', "");
-        // "1,000" is a thousand; "2,5" is two and a half
-        let t = match t.split_once(',') {
-            Some((_, after)) if t.contains('.') || (after.len() == 3 && !after.contains(',')) => t.replace(',', ""),
-            _ => t.replace(',', "."),
-        };
-        let gb: f64 = t.parse().ok()?;
-        (gb > 0.0 && gb < 1e6).then(|| (gb * (1u64 << 30) as f64) as u64)
+        sprawl_shell::cleaners_rows::goal_bytes(&self.advisor.goal_text)
     }
 
     /// Put `v` in the goal box (screenshot runs).

@@ -278,6 +278,24 @@ pub fn ticks_to_remember(r: &Report, rows: &[ClRow], ticked: &HashSet<String>, m
     (now != memory.cleaner_ticks || definitions != memory.cleaner_tick_definitions).then_some((now, definitions))
 }
 
+/// Whether "Tick enough for N GB" may pick `f`: not what can't be undone, nor git's removals.
+pub fn goal_may_pick(f: &Finding) -> bool {
+    !crate::advisor_findings::gone_for_good(f) && !matches!(&f.source, Source::Rule(id) if id == sprawl_advisor::devgit::WORKTREE || id == sprawl_advisor::devgit::CLONE)
+}
+
+/// The goal box's text as bytes: "20", "20 GB", "2,5" (two and a half), "1,000" (a thousand).
+/// None for anything else, nothing, or a goal of a million GB or more.
+pub fn goal_bytes(text: &str) -> Option<u64> {
+    let t = text.trim().trim_end_matches(['G', 'g', 'B', 'b', ' ']).replace(' ', "");
+    // "1,000" is a thousand; "2,5" is two and a half
+    let t = match t.split_once(',') {
+        Some((_, after)) if t.contains('.') || (after.len() == 3 && !after.contains(',')) => t.replace(',', ""),
+        _ => t.replace(',', "."),
+    };
+    let gb: f64 = t.parse().ok()?;
+    (gb > 0.0 && gb < 1e6).then(|| (gb * (1u64 << 30) as f64) as u64)
+}
+
 /// What an application's own tick takes: its parts that free space and are safe or amber.
 /// Privacy parts and the user's own files are ticked one by one.
 pub fn app_tick_takes(p: &PartRow) -> bool {

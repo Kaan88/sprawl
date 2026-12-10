@@ -43,6 +43,8 @@
 
 #![windows_subsystem = "windows"]
 
+mod cleaners_draw;
+mod cleaners_page;
 mod clock;
 mod file_view;
 mod find;
@@ -2432,6 +2434,8 @@ struct Args {
     settings: Option<String>,
     group: usize,
     find: String,
+    /// Pictures only: the Cleaners page's steps (`--cleaners <step>`, repeatable).
+    cleaners: Vec<String>,
 }
 
 /// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
@@ -2488,6 +2492,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--settings") => a.settings = Some(text()),
             Some("--group") => a.group = text().parse().unwrap_or(0),
             Some("--find") => a.find = text(),
+            Some("--cleaners") => a.cleaners.push(text()),
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
@@ -2595,7 +2600,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     // a tab with a view in it: set up as the flags ask, over its own layout (drawn above)
     let mut view_row_menu = None;
     if !page.on_search() && page.slots.get(page.tab).is_some_and(|s| s.is_built()) {
-        let pic = Picture { expand: a.expand, picks: a.picks.clone(), run: a.run, sorts: a.sorts.clone(), show: a.show.clone(), hide: a.hide.clone(), ext: a.ext.clone(), columns_menu: a.columns_menu, row_menu: a.row_menu };
+        let pic = Picture { expand: a.expand, picks: a.picks.clone(), run: a.run, sorts: a.sorts.clone(), show: a.show.clone(), hide: a.hide.clone(), ext: a.ext.clone(), columns_menu: a.columns_menu, row_menu: a.row_menu, cleaners: a.cleaners.clone() };
         let tree = page.shown_tree().cloned();
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
         let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: true };

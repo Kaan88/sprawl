@@ -30,10 +30,7 @@ fn compress_label(o: &Outcome) -> (&'static str, String, String) {
     }
 }
 
-/// Whether "Tick enough for N GB" may pick `f`: not what can't be undone, nor git's removals.
-pub(crate) fn goal_may_pick(f: &Finding) -> bool {
-    !crate::advisor::gone_for_good(f) && !matches!(&f.source, Source::Rule(id) if id == sprawl_advisor::devgit::WORKTREE || id == sprawl_advisor::devgit::CLONE)
-}
+pub(crate) use sprawl_shell::cleaners_rows::goal_may_pick;
 
 impl State {
     fn selection_context(&self) -> Option<SelectionContext> {
