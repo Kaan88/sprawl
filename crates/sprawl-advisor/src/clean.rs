@@ -7207,4 +7207,29 @@ pub(crate) mod tests {
         assert_eq!(p.map(|p| (p.bytes, p.files)), Some((5, 1)), "the item checked is the one counted");
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// Astra on PR 27, round 4 #8: a thread whose placeholder mode is 0 (the application's
+    /// default) gets 0 back after the clean-up and Preview, as one in mode 1 gets 1.
+    #[test]
+    fn the_clean_up_puts_back_a_thread_mode_of_0() {
+        let Some(before) = win::placeholder_mode() else { return };
+        let base = crate::fixtures::dir("sprawl-placeholders-0");
+        std::fs::create_dir_all(base.join("item").join("sub")).unwrap();
+        std::fs::write(base.join("item").join("sub").join("a.bin"), vec![0u8; 7]).unwrap();
+        assert!(win::set_placeholder_mode(0).is_some_and(|m| m >= 0));
+        assert_eq!(win::placeholder_mode(), Some(0));
+        win::MODES_SEEN.with(|m| *m.borrow_mut() = Some(Vec::new()));
+        let p = preview(&base.join("item"), &Action::Remove, &Spare::default(), 0).unwrap();
+        assert_eq!(win::placeholder_mode(), Some(0), "Preview puts 0 back");
+        let o = run(&base.join("item"), &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        assert_eq!(win::placeholder_mode(), Some(0), "the run puts 0 back");
+        let _ = surprises(std::slice::from_ref(&base), &Spare::default(), 5, &AtomicBool::new(false));
+        assert_eq!(win::placeholder_mode(), Some(0), "the Delete's check puts 0 back");
+        let seen = win::MODES_SEEN.with(|m| m.borrow_mut().take()).unwrap();
+        assert!(!base.join("item").exists(), "{:?}", o.problems);
+        assert_eq!((p.bytes, p.files), (o.freed, o.files));
+        assert!(!seen.is_empty() && seen.iter().all(|m| *m == Some(2)), "{seen:?}");
+        win::set_placeholder_mode(before);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
