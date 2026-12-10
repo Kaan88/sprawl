@@ -490,7 +490,9 @@ impl Page {
         self.scroll = 0.0;
         self.cursor = None;
         self.picks.clear();
-        if self.hits.rows.is_empty() {
+        // the results' rows had the keyboard and are gone: it goes back to the search box. Only
+        // then: another tab's rows, or the filter box, keep it
+        if self.hits.rows.is_empty() && self.on_search() && self.focus == Focus::Rows {
             self.focus = Focus::Field;
         }
         true
@@ -1068,6 +1070,28 @@ mod tests {
         differs(&page, &v, "a scan on screen");
         page.header.status = "Scan stopped.".into();
         differs(&page, &v, "the status line");
+    }
+
+    #[test]
+    fn an_empty_answer_gives_the_keyboard_back_to_the_box_only_from_searchs_own_rows() {
+        let mut page = page();
+        let mut gen = 0;
+        let mut empty = |page: &mut Page| {
+            gen += 1;
+            assert!(page.set_hits(Hits { gen, ..Hits::default() }, gen));
+        };
+        page.focus = Focus::Rows;
+        empty(&mut page);
+        assert_eq!(page.focus, Focus::Field, "Search's rows had it");
+        page.focus = Focus::Filter;
+        empty(&mut page);
+        assert_eq!(page.focus, Focus::Filter, "the filter box keeps it");
+        for tab in [TREE_TAB, FILES_TAB] {
+            page.tab = tab;
+            page.focus = Focus::Rows;
+            empty(&mut page);
+            assert_eq!(page.focus, Focus::Rows, "{}'s rows keep it", TABS[tab]);
+        }
     }
 
     #[test]
