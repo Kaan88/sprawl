@@ -1336,7 +1336,12 @@ impl Next {
     fn open_paths(&self, paths: Vec<PathBuf>) {
         let Some(proxy) = self.proxy.clone() else { return };
         std::thread::spawn(move || {
-            if let Some(said) = paths.iter().map(|p| open_path(p)).last() {
+            // each is opened; the footer says the last one's line
+            let mut said = None;
+            for p in &paths {
+                said = Some(open_path(p));
+            }
+            if let Some(said) = said {
                 proxy.send(Msg::Said(said));
             }
         });
@@ -2321,7 +2326,7 @@ mod tests {
         n.page.slots[page::TREE_TAB] = tabs::Slot::built(OnRow(Some(row.clone())));
         n.page.slots[page::FILES_TAB] = tabs::Slot::built(OnRow(None));
         n.page.tab = page::TREE_TAB;
-        assert_eq!(n.command_paths(MAX_OPEN), [row.clone()]);
+        assert_eq!(n.command_paths(MAX_OPEN), std::slice::from_ref(&row));
         assert_eq!(n.command_paths(1), [row]);
         n.page.tab = page::FILES_TAB;
         assert!(n.command_paths(MAX_OPEN).is_empty(), "no row, nothing");
