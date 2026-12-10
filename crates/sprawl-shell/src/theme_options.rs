@@ -85,10 +85,25 @@ pub fn default_name(key: &str) -> Option<&'static str> {
 }
 
 /// The choice of `o` that `name` (as kept in the settings' `look.<option>`) is; a missing or
-/// unknown name is Sprawl's own.
+/// unknown name is Sprawl's own. A custom accent is kept as its colour, `#rrggbb`, and is the
+/// Custom colour choice; the word `custom` itself names no colour and is Sprawl's own (as the
+/// WinUI front end's `Accent::from_name` reads them).
 pub fn index_of(o: &Opt, name: Option<&str>) -> usize {
     let own = || default_name(o.key).and_then(|d| o.choices.iter().position(|c| c.0 == d)).unwrap_or(0);
+    if o.key == "accent" {
+        if name.is_some_and(is_colour) {
+            return o.choices.iter().position(|c| c.0 == "custom").unwrap_or_else(own);
+        }
+        if name == Some("custom") {
+            return own();
+        }
+    }
     name.and_then(|n| o.choices.iter().position(|c| c.0 == n)).unwrap_or_else(own)
+}
+
+/// `#` and six hex digits: a custom accent as the settings keep it.
+fn is_colour(name: &str) -> bool {
+    name.strip_prefix('#').is_some_and(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Which preset the picks are: the first one they match, else Custom. `pick` gives the choice

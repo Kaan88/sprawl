@@ -749,6 +749,35 @@ mod tests {
         }
     }
 
+    /// The new Settings page reads a kept look as this front end does: each option's choice
+    /// (a custom accent's `#rrggbb` too, and words that name nothing) and the preset they make.
+    #[test]
+    fn the_new_page_reads_a_kept_look_as_this_front_end_does() {
+        use sprawl_shell::theme_options::{index_of, preset_of};
+        let kept: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("accent", "#12ab9f")],
+            &[("accent", "#12AB9F"), ("surfaces", "slate")],
+            &[("accent", "custom"), ("corners", "wobbly")],
+            &[("accent", "#12ab9"), ("accent", "iris")],
+            &[("accent", "iris"), ("surfaces", "black"), ("strength", "stronger"), ("finish", "soft"), ("corners", "four8"), ("smalltext", "leadwords"), ("chips", "pills")],
+        ];
+        for pairs in kept {
+            let mut s = Settings::default();
+            for (k, v) in pairs {
+                s.set(&format!("look.{k}"), v);
+            }
+            let look = read(&s);
+            let pick = |k: &str| opt(k).map_or(0, |o| index_of(o, s.get(&format!("look.{k}"))));
+            for o in OPTS.iter().filter(|o| o.key != "mode") {
+                assert_eq!(pick(o.key), index(&look, 0, o.key), "{} in {pairs:?}", o.key);
+            }
+            for mode in 0..3 {
+                assert_eq!(preset_of(pick, mode), which(&look, mode), "{pairs:?} in mode {mode}");
+            }
+        }
+    }
+
     /// The new Settings page takes a missing `look.<option>` to be the option's first choice
     /// (`theme_options::index_of`): that is Sprawl's own look.
     #[test]
