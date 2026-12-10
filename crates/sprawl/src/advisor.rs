@@ -228,6 +228,8 @@ pub(crate) struct Advisor {
     /// Findings the user added to the plan themselves (lower-case paths): any risk but red.
     /// The ticks, the review and the clean-up running inside the Advisor.
     pub(crate) cleanup: crate::cleanup::Cleanup,
+    /// The Keep list a clean-up's worker would load: what counts are made with and held to.
+    pub(crate) worker_keeps: crate::cleanup::WorkerKeeps,
     /// What the Cleaners section has open.
     pub(crate) cl: crate::cleaners::ClState,
     /// The AI's suggestion of findings to tick (R9): their paths (lower case) and why. Kept by
@@ -2583,12 +2585,11 @@ impl State {
         let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
         let volume = text.chars().next().filter(|c| c.is_ascii_alphabetic() && text.get(1..2) == Some(":"));
         let mut findings = r.findings.clone();
-        // the review's own figure for each: its size, and whether that is only an upper bound
-        let mut up_to = Vec::with_capacity(findings.len());
+        // the review's own figure for each: its size; whether an option's sum is only an upper
+        // bound is asked of that option's own picks together (`plan_exact`)
         for f in &mut findings {
-            let (bytes, upper) = self.review_size(f);
+            let (bytes, _) = self.review_size(f);
             if f.gain.is_none() { f.bytes = bytes; }
-            up_to.push(upper);
         }
         let kept = self.advisor.memory.kept_paths();
         let games: Vec<_> = r.games.iter().filter(|g| !sprawl_advisor::finding::other_account(&g.path, std::env::var_os("USERPROFILE").as_deref().map(std::path::Path::new))
@@ -2600,6 +2601,8 @@ impl State {
             && !r.quiet.contains(&crate::cleanup::key(&f.path))
             && crate::cleanup::untickable(f, true).is_none() && crate::cleanup::held_in_app(f).is_none()).collect();
         let drives = volume.map(|v| sprawl_advisor::goal::destinations(v, &sprawl_advisor::hidden::fixed_drives())).unwrap_or_default();
+        let bin_on = self.recycle_on();
+        let up_to = |picked: &[usize]| !self.advisor.cleanup.plan_exact(&picked.iter().map(|&i| &r.findings[i]).collect::<Vec<_>>(), bin_on);
         sprawl_advisor::goal::options(&findings, &counted, &up_to, &games, &drives, volume, need)
     }
 

@@ -42,9 +42,15 @@ impl State {
     }
 
     pub(crate) fn cleanup_context_sync(&mut self) -> bool {
+        let bin_on = self.recycle_on();
+        self.cleanup_context_sync_with(bin_on)
+    }
+
+    /// [`State::cleanup_context_sync`] with the Recycle Bin setting `bin_on` as read once for
+    /// a Clean: the consent is checked with the very value the plan is made with.
+    fn cleanup_context_sync_with(&mut self, bin_on: bool) -> bool {
         let unchanged = self.advisor.cleanup.bound_to(self.active_tree(), self.advice().map(|r| (&r.findings[..], &r.privacy[..], &r.catalogue[..])));
         // consent is for this destination too: a changed Recycle Bin setting asks again
-        let bin_on = self.recycle_on();
         if unchanged { return self.advisor.cleanup.sync_confirmation_selection(bin_on); }
         let next = self.selection_context();
         let changed = self.advisor.cleanup.bind(next);
@@ -193,7 +199,9 @@ impl State {
         if crate::settings::read_only() || self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying {
             return;
         }
-        if self.cleanup_context_sync() {
+        // the Recycle Bin setting, read once: the consent and the plan both go by this value
+        let bin_on = self.recycle_on();
+        if self.cleanup_context_sync_with(bin_on) {
             self.adv_say("The scan or cleanup actions changed. Review the current items and confirm again.");
             self.render_advisor();
             return;
@@ -251,7 +259,6 @@ impl State {
         }
         self.cleaner_procs(true);
         self.remember_usual(&picked.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>());
-        let bin_on = self.recycle_on();
         // the privacy sets after the rest, checked the same way (their own set checks inside)
         let plan = self.advisor.cleanup.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, &self.advisor.cleanup.selection(bin_on), |f| self.part_gate(f), |f| self.app_open(f));
         if plan.items().is_empty() {
@@ -277,8 +284,13 @@ impl State {
             self.advisor.cleanup.owe_recount();
             return;
         }
-        let (c, bin_on) = (&self.advisor.cleanup, self.recycle_on());
-        let ticked: Vec<Finding> = self.ticked_findings().into_iter().map(|(_, f)| f).filter(|f| !c.measured_now(f, bin_on)).collect();
+        let bin_on = self.recycle_on();
+        let plan: Vec<Finding> = self.ticked_findings().into_iter().map(|(_, f)| f).collect();
+        // the room for every drive the plan sends to the bin, read before any cached count is
+        // looked up: one made with another room isn't current
+        self.advisor.cleanup.read_plan_rooms(&plan, bin_on);
+        let c = &self.advisor.cleanup;
+        let ticked: Vec<Finding> = plan.into_iter().filter(|f| !c.measured_now(f, bin_on)).collect();
         self.measure(ticked);
     }
 
@@ -294,9 +306,22 @@ impl State {
     /// may differ from the scan's, where the run sends it; the answers replace the earlier ones
     /// as they come.
     fn measure(&mut self, findings: Vec<Finding>) {
-        let spare = self.spare();
+        let mut spare = self.spare();
+        // counted with the Keep list the run's worker would load (another window's too); not
+        // readable, nothing is counted and no figure is exact
+        match self.worker_keeps() {
+            Ok(keep) => spare.keep = keep,
+            Err(_) => return self.advisor.cleanup.keeps_unreadable(),
+        }
         let bin_on = self.recycle_on();
         self.advisor.cleanup.measure_to(findings, spare, bin_on);
+    }
+
+    /// The Keep list a clean-up's worker would load now ([`WorkerKeeps`]): the saved file is
+    /// read again only when it or this window's list changed.
+    fn worker_keeps(&mut self) -> Result<Vec<std::path::PathBuf>, String> {
+        let own = self.advisor.memory.kept_paths();
+        self.advisor.worker_keeps.now(own, sprawl_advisor::memory::saved_stamp(), sprawl_advisor::memory::refresh_keeps)
     }
 
     /// The size the review shows for a ticked finding: counted now, or "up to" the scan's.
@@ -313,9 +338,13 @@ impl State {
                 self.advisor_redraw();
             }
         }
-        // a Keep added since a count leaves more than it counted: not exact any more
-        let keeps = self.advisor.memory.kept_paths();
-        self.advisor.cleanup.set_keeps(&keeps);
+        // a Keep added since a count (here or in another window) leaves more than it counted:
+        // not exact any more. Held to the list the worker would load (a look at the saved
+        // file's time and size each poll; the file is read only when they change)
+        match self.worker_keeps() {
+            Ok(keeps) => self.advisor.cleanup.set_keeps(&keeps),
+            Err(_) => self.advisor.cleanup.keeps_unreadable(),
+        }
         // a count asked for while the last one went, of the selection as it is now
         if self.advisor.cleanup.recount_due() {
             self.cleanup_measure();

@@ -250,6 +250,14 @@ fn file() -> Option<PathBuf> {
     dir().map(|d| d.join("memory.toml"))
 }
 
+/// The saved memory's last-write time and size, as cheap a look as there is: what tells that
+/// another window saved a Keep since [`refresh_keeps`] last read the file. None when it can't be
+/// read (no file yet, or no place for one).
+pub fn saved_stamp() -> Option<(SystemTime, u64)> {
+    let md = std::fs::metadata(file()?).ok()?;
+    Some((md.modified().ok()?, md.len()))
+}
+
 /// Resolve a new Keep to the checked long name of an existing plain local item.
 pub fn keep_path(path: &Path) -> std::io::Result<PathBuf> {
     checked_keep_path(path, false, |p| sprawl_core::local::storage(p).map(|held| held.path))

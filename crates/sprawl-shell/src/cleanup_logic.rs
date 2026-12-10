@@ -55,8 +55,14 @@ pub struct Cleanup {
     /// The Recycle Bin's room on each drive, as last read for the reviewed plan
     /// ([`Cleanup::read_bin_rooms`]).
     bin_rooms: Arc<std::collections::HashMap<String, u64>>,
+    /// The plan's items sent to the Recycle Bin, by drive, when its room was last read for the
+    /// whole plan ([`Cleanup::read_plan_rooms`]).
+    bin_plan: Option<BinPlan>,
     /// The Keep list the counts were made with ([`Cleanup::set_keeps`]).
     keeps: Vec<PathBuf>,
+    /// The Keep list the worker would load couldn't be read ([`Cleanup::keeps_unreadable`]):
+    /// no count is exact.
+    keeps_unknown: bool,
     /// Ticked privacy parts (Report::privacy), by lower-case path: only ever by the user, one by
     /// one. A set that went is unticked; one held back stays ticked for "Check again".
     privacy_ticked: HashSet<String>,
@@ -72,6 +78,16 @@ pub struct Cleanup {
 
 /// What the consent boxes were ticked for ([`Cleanup::sync_confirmation_selection`]).
 type Consented = (HashSet<String>, HashSet<String>, Option<String>, bool);
+
+/// The plan the Recycle Bin's room was last read for ([`Cleanup::read_plan_rooms`]): its items
+/// (sorted keys), the Recycle Bin setting, and the keys of the items it sends to the bin on each
+/// drive.
+#[derive(Clone, Debug)]
+struct BinPlan {
+    plan: Vec<PathBuf>,
+    bin_on: bool,
+    drives: std::collections::HashMap<String, Vec<String>>,
+}
 
 pub struct SelectionContext {
     tree: std::sync::Weak<Tree>,
@@ -1007,6 +1023,32 @@ impl CountJob {
     }
 }
 
+/// The Keep list a run's worker would load now ([`sprawl_advisor::memory::refresh_keeps`]: the
+/// app's own list with what is saved, another window's Keeps included, each entry resolved as
+/// the worker resolves it). The counts are made with it, and [`Cleanup::set_keeps`] is given it:
+/// a count is exact only against the list the worker would use. The saved file is read again
+/// only when the app's own list, or the file's time or size, changed since the last read.
+#[derive(Default)]
+pub struct WorkerKeeps {
+    basis: Option<(Vec<PathBuf>, Option<(std::time::SystemTime, u64)>)>,
+    list: Option<Result<Vec<PathBuf>, String>>,
+}
+
+impl WorkerKeeps {
+    /// The list for `own` (the app's Keep list) and `saved` (the saved file's time and size,
+    /// [`sprawl_advisor::memory::saved_stamp`]); `refresh` reads the saved list into it, as
+    /// the worker does. Err: it couldn't be read, and no count is exact.
+    pub fn now(&mut self, own: Vec<PathBuf>, saved: Option<(std::time::SystemTime, u64)>, refresh: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), String>) -> Result<Vec<PathBuf>, String> {
+        let basis = (own, saved);
+        if self.basis.as_ref() != Some(&basis) || self.list.is_none() {
+            let mut list = basis.0.clone();
+            self.list = Some(refresh(&mut list).map(|()| list));
+            self.basis = Some(basis);
+        }
+        self.list.clone().unwrap_or_else(|| Err("the Keep list wasn't read".into()))
+    }
+}
+
 /// One item of a run as its worker takes it: the path, what is done to it, the application
 /// that must be closed (with its programs), whether it goes to the Recycle Bin, whether it is
 /// a privacy set, and the external command or the compression exactly as the review showed it.
@@ -1077,19 +1119,23 @@ impl Cleanup {
         self.auto = false;
     }
 
-    /// The ticked findings of a report, in list order (index, finding).
+    /// The ticked findings of a report, in list order (index, finding). Which of them another
+    /// covers is decided by the ticked items only ([`crate::advisor_logic::covered_by_ticked`]),
+    /// not by the report-wide `counted`: a ticked row inside an unticked one (a parent the
+    /// report gained after the tick) still runs. `counted` is kept for the front ends' calls.
     pub fn ticked_findings(&self, findings: &[Finding], counted: &[bool]) -> Vec<(usize, Finding)> {
+        let _ = counted;
         findings
             .iter()
             .enumerate()
-            .filter(|(i, f)| {
+            .filter(|(_, f)| {
                 let k = key(&f.path);
                 let chosen = match &self.single {
                     Some(one) => *one == k,
                     None => self.ticked.contains(&k),
                 };
                 // one a ticked item covers doesn't run (nor count) on its own
-                chosen && untickable(f, counted[*i]).is_none() && (self.single.is_some() || !crate::advisor_logic::covered_by_ticked(findings, f, &self.ticked))
+                chosen && untickable(f, true).is_none() && (self.single.is_some() || !crate::advisor_logic::covered_by_ticked(findings, f, &self.ticked))
             })
             .map(|(i, f)| (i, self.with_choices(f)))
             .collect()
@@ -1265,6 +1311,9 @@ impl Cleanup {
     /// What `f` would free, as counted in the selection as it is now (`bin_on`, the setting);
     /// None when it wasn't counted so.
     pub fn counted(&self, f: &Finding, bin_on: bool) -> Option<u64> {
+        if self.keeps_unknown {
+            return None;
+        }
         let c = self.measured.get(&key(&f.path))?;
         (c.stamp == self.selection(bin_on).stamp(f)).then_some(c.bytes)
     }
@@ -1274,12 +1323,48 @@ impl Cleanup {
         self.counted(f, bin_on).is_some()
     }
 
-    /// What is counted as sent to the Recycle Bin on `drive` doesn't fit the room the bin has,
-    /// as last read for the reviewed plan (not read: it doesn't): the run holds what doesn't fit.
-    fn bin_overflows(&self, drive: &str) -> bool {
-        let plan: HashSet<String> = self.plan_keys().iter().map(|p| key(p)).collect();
-        let sum = self.measured.iter().filter(|(k, c)| c.stamp.to_bin && c.stamp.gen == self.gen && c.drive == drive && plan.contains(*k)).fold(0u64, |s, (_, c)| s.saturating_add(c.bytes));
-        sum > self.bin_rooms.get(drive).copied().unwrap_or(0)
+    /// Whether the count `c` of the item at `k`, sent to the Recycle Bin, may not fit: the bin's
+    /// room on its drive, as last read for the whole plan as it is now ([`Cleanup::read_plan_rooms`]),
+    /// must hold every item the plan sends there, each counted from the current selection with
+    /// that room, and `c` too when it isn't one of them. Anything not known (the room not read
+    /// for this plan or this setting, an item on the drive not counted so) may not fit: the run
+    /// holds what doesn't fit, so the figure is "up to".
+    fn bin_overflows(&self, k: &str, c: &Counted, bin_on: bool) -> bool {
+        let Some(bp) = &self.bin_plan else { return true };
+        let mut plan = self.plan_keys();
+        plan.sort();
+        if bp.plan != plan || bp.bin_on != bin_on {
+            return true;
+        }
+        let room = self.bin_rooms.get(&c.drive).copied();
+        let mut sum = 0u64;
+        let mine = bp.drives.get(&c.drive).map_or(&[][..], Vec::as_slice);
+        for item in mine {
+            match self.measured.get(item) {
+                Some(m) if m.stamp.to_bin && m.stamp.gen == self.gen && m.stamp.room == room && m.drive == c.drive => sum = sum.saturating_add(m.bytes),
+                _ => return true,
+            }
+        }
+        if !mine.iter().any(|m| m == k) {
+            sum = sum.saturating_add(c.bytes);
+        }
+        room.is_none_or(|r| sum > r)
+    }
+
+    /// Read the Recycle Bin's room again for every drive the plan as it is now sends items to
+    /// (`plan`: its findings; `bin_on`, the setting), and note which items those are: a figure
+    /// sent there is exact only when all of them are counted with that room
+    /// ([`Cleanup::review_size`]). Called before any count is looked up, so a cached count made
+    /// with another room isn't taken as current.
+    pub fn read_plan_rooms(&mut self, plan: &[Finding], bin_on: bool) {
+        self.read_bin_rooms(plan, bin_on);
+        let mut drives: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for f in plan.iter().filter(|f| goes_to_bin(f, bin_on)) {
+            drives.entry(drive_of(&f.path)).or_default().push(key(&f.path));
+        }
+        let mut keys = self.plan_keys();
+        keys.sort();
+        self.bin_plan = Some(BinPlan { plan: keys, bin_on, drives });
     }
 
     /// Read again the Recycle Bin's room on each drive that `findings` sent there (`bin_on`)
@@ -1296,21 +1381,33 @@ impl Cleanup {
         }
     }
 
-    /// The Keep list as it is now: one other than the counts were made with makes them no
-    /// longer exact (a Keep added after a count leaves more than it counted).
+    /// The Keep list as the run's worker would load it now ([`WorkerKeeps`]): one other than
+    /// the counts were made with makes them no longer exact (a Keep added after a count, in this
+    /// window or another, leaves more than it counted).
     pub fn set_keeps(&mut self, keeps: &[PathBuf]) {
-        if self.keeps != keeps {
+        if self.keeps != keeps || self.keeps_unknown {
             self.keeps = keeps.to_vec();
+            self.keeps_unknown = false;
+            self.gen += 1;
+        }
+    }
+
+    /// The Keep list the worker would load couldn't be read: no count is exact until it can be.
+    pub fn keeps_unreadable(&mut self) {
+        if !self.keeps_unknown {
+            self.keeps_unknown = true;
             self.gen += 1;
         }
     }
 
     /// A count of what `f` frees may differ from the scan's figure, so it is shown "up to"
-    /// until counted: an estimate, or a whole delete (an id proves which folder it is, not
-    /// what in it will go: anything new or changed inside stays).
+    /// until counted: an estimate, a whole delete (an id proves which folder it is, not
+    /// what in it will go: anything new or changed inside stays), or a duplicate link run (each
+    /// copy is compared again first, and one that differs or changed stays). A link run has no
+    /// count ([`clean::preview_to`]): it stays "up to".
     pub fn needs_count(&self, f: &Finding, bin_on: bool) -> bool {
         let _ = bin_on;
-        f.estimate() || matches!(f.action, Some(Action::Remove) | Some(Action::Clear { days: 0 }))
+        f.estimate() || matches!(f.action, Some(Action::Remove) | Some(Action::Clear { days: 0 }) | Some(Action::Link { .. }))
     }
 
     /// Count again, on a thread, what the run would free for each of `findings` whose figure
@@ -1378,14 +1475,46 @@ impl Cleanup {
     pub fn review_size(&self, f: &Finding, bin_on: bool) -> (u64, bool) {
         match self.counted(f, bin_on) {
             Some(b) => {
-                let c = &self.measured[&key(&f.path)];
-                (b, c.stamp.to_bin && (c.stamp.room.is_none_or(|r| b > r) || self.bin_overflows(&c.drive)))
+                let k = key(&f.path);
+                let c = &self.measured[&k];
+                (b, c.stamp.to_bin && (c.stamp.room.is_none_or(|r| b > r) || self.bin_overflows(&k, c, bin_on)))
             }
             None => match f.gain {
                 Some(g) => (g, true),
                 None => (f.bytes, self.needs_count(f, bin_on)),
             },
         }
+    }
+
+    /// Whether every figure of `plan`, findings proposed together (a goal's option), is exact in
+    /// that plan's own selection, as [`Cleanup::review_size`] judges one in the selection ticked
+    /// now: each counted in a selection with these findings as its plan (a count holds where
+    /// the plan's items bearing on it are the same, [`clean::plan_context`]), or needing no
+    /// count; and what goes to the Recycle Bin on each drive fitting the room last read. False:
+    /// the plan's sum is only "up to".
+    pub fn plan_exact(&self, plan: &[&Finding], bin_on: bool) -> bool {
+        if self.keeps_unknown {
+            return false;
+        }
+        let roots: Vec<PathBuf> = plan.iter().map(|f| PathBuf::from(key(&f.path))).collect();
+        let sel = Selection { gen: self.gen, roots: Arc::new(roots), bin_on, rooms: self.bin_rooms.clone() };
+        let mut to_bin: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+        for f in plan {
+            match self.measured.get(&key(&f.path)).filter(|c| c.is_of(&sel, f)) {
+                Some(c) if c.stamp.to_bin => {
+                    let Some(room) = c.stamp.room else { return false };
+                    let sum = to_bin.entry(c.drive.as_str()).or_default();
+                    *sum = sum.saturating_add(c.bytes);
+                    if *sum > room {
+                        return false;
+                    }
+                }
+                Some(_) => {}
+                None if f.gain.is_some() || self.needs_count(f, bin_on) || goes_to_bin(f, bin_on) => return false,
+                None => {}
+            }
+        }
+        true
     }
 
     /// The review's two lists: what would run (`picked`), and what the run will hold back,
@@ -1480,6 +1609,13 @@ impl Cleanup {
         let bin_on = sel.bin_on;
         let mut work = Vec::new();
         let mut items = Vec::new();
+        // consent is for one destination: a plan made with another Recycle Bin setting than the
+        // one the consent boxes were ticked for (or none recorded) runs nothing. The front end
+        // reads the setting once per Clean and passes that to both.
+        if self.confirmation_selection.as_ref().map(|c| c.3) != Some(bin_on) {
+            held.push("the Recycle Bin setting isn't the one the review was confirmed for: review the items and confirm again".into());
+            return PlannedRun { work, items, roots: sel.roots.to_vec() };
+        }
         // the privacy sets after the rest, checked the same way (their own set checks inside)
         for f in ticked {
             if let Some(why) = held_here(&f, bin_on) {
@@ -3166,6 +3302,12 @@ mod run_tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    /// The consent boxes ticked for what is ticked now, with the Recycle Bin setting `bin_on`
+    /// (as `sync_confirmation_selection` records it, without clearing the review's receipts).
+    fn consent_to(c: &mut Cleanup, bin_on: bool) {
+        c.confirmation_selection = Some((c.ticked.clone(), c.privacy_ticked.clone(), c.single.clone(), bin_on));
+    }
+
     /// A folder of this test's own in the temp folder, made empty: the only place it touches.
     /// temp_dir() can be an 8.3 short name (as on a runner, `C:\Users\RUNNER~1\...`) while a
     /// rescan says every folder the long way, so the test's own paths say it the long way too.
@@ -3257,6 +3399,7 @@ mod run_tests {
         let mut all: Vec<PathBuf> = ticks.iter().map(|f| PathBuf::from(key(&f.path))).collect();
         let (picked, mut held) = c.shown_as_runnable(ticks.into_iter().enumerate().collect());
         assert!(held.is_empty());
+        consent_to(&mut c, true);
         let plan = c.plan_run(picked.into_iter().map(|(_, f)| f), &mut held, &t, &never, &spare, &c.selection(true), gate, app_open);
         assert_eq!(titles(plan.items()), ["ok", "warn", "closed"]);
         // each item is judged in the plan as the review had it: every tick, those held back too
@@ -3300,6 +3443,7 @@ mod run_tests {
         assert_eq!(held, ["missing: not cleaned, the external command wasn't shown as runnable in this review", "failed: not cleaned, the external command wasn't shown as runnable in this review"]);
         // the plan holds them too, whatever reaches it
         held.clear();
+        consent_to(&mut c, false);
         let plan = c.plan_run(ticks.into_iter().map(|(_, f)| f), &mut held, &t, &never, &clean::Spare::default(), &c.selection(false), |_| None, |_| None);
         assert!(plan.items().is_empty());
         if sprawl_core::is_elevated() {
@@ -3365,6 +3509,7 @@ mod run_tests {
         assert_eq!(picked.iter().map(|(_, f)| f.title.as_str()).collect::<Vec<_>>(), ["good"]);
         assert_eq!(held, ["item: not cleaned, the external command wasn't shown as runnable in this review", "rule: not cleaned, the external command wasn't shown as runnable in this review"]);
         let mut held = Vec::new();
+        consent_to(&mut c, false);
         let plan = c.plan_run(ticks.iter().cloned().map(|(_, f)| f), &mut held, &t, &never, &clean::Spare::default(), &c.selection(false), |_| None, |_| None);
         if sprawl_core::is_elevated() {
             // elevated (a CI runner is), the administrator check refuses npm before any receipt is read
@@ -3408,6 +3553,7 @@ mod run_tests {
         let said = "not compressed, review the directory again";
         let all = [good.clone(), cmd_item, path_item];
         let mut held = Vec::new();
+        consent_to(&mut c, false);
         let plan = c.plan_run(all.iter().cloned(), &mut held, &t, &never, &clean::Spare::default(), &c.selection(false), |_| None, |_| None);
         assert_eq!(titles(plan.items()), ["good"]);
         assert!(plan.work[0].6.as_ref().is_some_and(|r| r.matches(&good.path, &good_cmd)));
@@ -3415,6 +3561,7 @@ mod run_tests {
         // the review closed: nothing compresses on the receipts it left
         c.close_review();
         let mut held = Vec::new();
+        consent_to(&mut c, false);
         let plan = c.plan_run(std::iter::once(good), &mut held, &t, &never, &clean::Spare::default(), &c.selection(false), |_| None, |_| None);
         assert!(plan.items().is_empty());
         assert_eq!(held, [format!("good: {said}")]);
@@ -4106,13 +4253,14 @@ mod run_tests {
         c.toggle(key(&b1));
         c.toggle(key(&b2));
         TEST_ROOMS.lock().unwrap().push((dir.clone(), 10));
+        c.read_plan_rooms(&[f1.clone(), f2.clone()], true);
         count(&mut c, &f1, true);
         count(&mut c, &f2, true);
         assert_eq!((c.review_size(&f1, true), c.review_size(&f2, true)), ((5, false), (5, false)), "10 bytes fit 10");
         // the room read again for the plan, smaller now: the counts made with the old room
         // aren't exact, without counting again
         TEST_ROOMS.lock().unwrap().iter_mut().filter(|r| r.0 == dir).for_each(|r| r.1 = 7);
-        c.read_bin_rooms(&[f1.clone(), f2.clone()], true);
+        c.read_plan_rooms(&[f1.clone(), f2.clone()], true);
         assert_eq!((c.review_size(&f1, true), c.review_size(&f2, true)), ((5, true), (5, true)), "the room changed");
         TEST_ROOMS.lock().unwrap().iter_mut().filter(|r| r.0 == dir).for_each(|r| r.1 = 9);
         count(&mut c, &f1, true);
@@ -4133,6 +4281,153 @@ mod run_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Count `fs` in `c`'s selection as it is now, and wait for the counts.
+    fn count_all(c: &mut Cleanup, fs: &[Finding], bin_on: bool, keep: Vec<PathBuf>) {
+        c.measure_to(fs.to_vec(), clean::Spare { keep, ..Default::default() }, bin_on);
+        let until = Instant::now() + Duration::from_secs(60);
+        while !matches!(c.poll_measured(), Some((_, true)) | None) {
+            assert!(Instant::now() < until, "the count never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Astra on PR 27, round 8 #3 (and Fable low #2): a to-bin figure is exact only when the
+    /// whole plan's use of the bin's room is counted. One item counted and another on the same
+    /// drive not yet: "up to", though the first alone fits; both counted and fitting: exact.
+    /// The room read for another plan, or before the plan changed: "up to".
+    #[test]
+    fn a_to_bin_figure_is_exact_only_with_the_whole_plan_counted() {
+        let dir = fixture("bin-plan");
+        let five = |n: &str| {
+            let p = dir.join(n);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("data.bin"), b"12345").unwrap();
+            let mut f = finding(&p, Risk::Orange, Remedy::Delete, Action::Remove);
+            f.bytes = 5;
+            (p, f)
+        };
+        let (b1, f1) = five("one");
+        let (b2, f2) = five("two");
+        TEST_ROOMS.lock().unwrap().push((dir.clone(), 7));
+        let mut c = Cleanup::default();
+        c.toggle(key(&b1));
+        c.toggle(key(&b2));
+        c.read_plan_rooms(&[f1.clone(), f2.clone()], true);
+        count_all(&mut c, std::slice::from_ref(&f1), true, Vec::new());
+        assert!(c.review_size(&f1, true).1, "5 bytes fit 7, but the other item there isn't counted: \"up to\"");
+        count_all(&mut c, std::slice::from_ref(&f2), true, Vec::new());
+        assert_eq!((c.review_size(&f1, true), c.review_size(&f2, true)), ((5, true), (5, true)), "10 bytes don't fit 7");
+        // a bigger bin, read again for the whole plan: the counts made with the old room aren't
+        // current, and once counted again both fit
+        TEST_ROOMS.lock().unwrap().iter_mut().filter(|r| r.0 == dir).for_each(|r| r.1 = 20);
+        c.read_plan_rooms(&[f1.clone(), f2.clone()], true);
+        assert!(!c.measured_now(&f1, true), "counted with another room");
+        count_all(&mut c, &[f1.clone(), f2.clone()], true, Vec::new());
+        assert_eq!((c.review_size(&f1, true), c.review_size(&f2, true)), ((5, false), (5, false)), "both counted, 10 fit 20");
+        // a third item ticked after the room was read: not known to fit
+        let (b3, _) = five("three");
+        c.toggle(key(&b3));
+        assert!(c.review_size(&f1, true).1, "the plan changed since the room was read");
+        TEST_ROOMS.lock().unwrap().retain(|r| r.0 != dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra and Fable on PR 27, round 8 #6: a duplicate link run is "up to" (each copy is
+    /// compared again first); a goal's option is judged in its own selection (two siblings
+    /// each counted alone aren't exact together); and a count is exact only against the Keep
+    /// list the worker would load (another window's Keep makes it "up to").
+    #[test]
+    fn links_goals_and_other_windows_keeps_stay_up_to() {
+        let dir = fixture("up-to-r8");
+        // a link run: never counted, always "up to"
+        let keeper = folder(&dir, "a").join("keep.bin");
+        let copy = folder(&dir, "b").join("copy.bin");
+        std::fs::write(&keeper, b"12345").unwrap();
+        std::fs::write(&copy, b"12345").unwrap();
+        let mut dup = finding(&copy, Risk::Orange, Remedy::Command, Action::Remove);
+        dup.set_action(Action::Link { keep: keeper.clone(), copies: vec![copy.clone()] }, false);
+        dup.bytes = 5;
+        let mut c = Cleanup::default();
+        c.toggle(key(&copy));
+        assert_eq!(c.review_size(&dup, false), (5, true), "a link run: \"up to\"");
+        count_all(&mut c, std::slice::from_ref(&dup), false, Vec::new());
+        assert_eq!(c.review_size(&dup, false), (5, true), "it has no count: still \"up to\"");
+        // three siblings ticked and counted together: exact in that selection, not in an
+        // option that picks two of them (each beside one sibling fewer)
+        let sib = folder(&dir, "sib");
+        let (s1, s2, s3) = (folder(&sib, "x"), folder(&sib, "y"), folder(&sib, "z"));
+        for s in [&s1, &s2, &s3] {
+            std::fs::write(s.join("data.bin"), b"12345").unwrap();
+        }
+        let g = |p: &PathBuf| finding(p, Risk::Green, Remedy::Delete, Action::Remove);
+        let (g1, g2, g3) = (g(&s1), g(&s2), g(&s3));
+        let mut c = Cleanup::default();
+        for s in [&s1, &s2, &s3] {
+            c.toggle(key(s));
+        }
+        count_all(&mut c, &[g1.clone(), g2.clone(), g3.clone()], false, Vec::new());
+        assert!(!c.review_size(&g1, false).1 && !c.review_size(&g2, false).1, "exact as ticked now");
+        assert!(c.plan_exact(&[&g1, &g2, &g3], false), "the option that is the selection: exact");
+        assert!(!c.plan_exact(&[&g1, &g2], false), "two of them, as an option picks them: \"up to\"");
+        // each counted alone: exact alone, not together
+        let mut c = Cleanup::default();
+        c.toggle(key(&s1));
+        count_all(&mut c, std::slice::from_ref(&g1), false, Vec::new());
+        c.toggle(key(&s1));
+        c.toggle(key(&s2));
+        count_all(&mut c, std::slice::from_ref(&g2), false, Vec::new());
+        assert!(c.plan_exact(&[&g1], false) && c.plan_exact(&[&g2], false), "each alone: exact");
+        assert!(!c.plan_exact(&[&g1, &g2], false), "together, each beside the other: \"up to\"");
+        // the worker's Keep list: another window's Keep since the count makes it "up to"
+        let mut wk = WorkerKeeps::default();
+        let t0 = std::time::SystemTime::UNIX_EPOCH;
+        let saved = std::cell::RefCell::new(Vec::<PathBuf>::new());
+        let read = |l: &mut Vec<PathBuf>| { l.extend(saved.borrow().iter().cloned()); Ok(()) };
+        let keeps = wk.now(Vec::new(), Some((t0, 1)), read).unwrap();
+        count_all(&mut c, std::slice::from_ref(&g2), false, keeps.clone());
+        c.set_keeps(&keeps);
+        assert_eq!(c.review_size(&g2, false).1, false, "counted with the worker's list");
+        saved.borrow_mut().push(s2.join("data.bin"));
+        let read = |l: &mut Vec<PathBuf>| { l.extend(saved.borrow().iter().cloned()); Ok(()) };
+        let keeps = wk.now(Vec::new(), Some((t0 + Duration::from_secs(1), 2)), read).unwrap();
+        assert_eq!(keeps, [s2.join("data.bin")], "the saved file changed: read again");
+        c.set_keeps(&keeps);
+        assert!(c.review_size(&g2, false).1, "another window's Keep since the count: \"up to\"");
+        // the same file: not read again; unreadable: no count is exact
+        assert_eq!(wk.now(Vec::new(), Some((t0 + Duration::from_secs(1), 2)), |_| Err("not read".into())), Ok(keeps.clone()));
+        count_all(&mut c, std::slice::from_ref(&g2), false, keeps);
+        assert!(!c.review_size(&g2, false).1);
+        c.keeps_unreadable();
+        assert!(c.review_size(&g2, false).1, "the worker's list unknown: \"up to\"");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fable on PR 27, round 8 #8 (low #3): the Recycle Bin setting a plan is made with must be
+    /// the one the consent boxes were ticked for: otherwise nothing is planned.
+    #[test]
+    fn a_plan_with_another_bin_setting_than_the_consent_runs_nothing() {
+        let dir = fixture("bin-consent");
+        let own = folder(&dir, "own");
+        std::fs::write(own.join("data.bin"), b"12345").unwrap();
+        let f = finding(&own, Risk::Orange, Remedy::Delete, Action::Remove);
+        let tree = sprawl_core::scan(&dir, |_| {}).unwrap();
+        let never = sprawl_advisor::safety::Never::default_list();
+        let mut c = Cleanup::default();
+        c.toggle(key(&own));
+        c.sync_confirmation_selection(true);
+        let plan = |c: &Cleanup, bin_on: bool| {
+            let mut held = Vec::new();
+            let p = c.plan_run(std::iter::once(f.clone()), &mut held, &tree, &never, &clean::Spare::default(), &c.selection(bin_on), |_| None, |_| None);
+            (p.items().len(), held)
+        };
+        let (n, held) = plan(&c, false);
+        assert_eq!(n, 0, "consent to the Recycle Bin, a plan to delete for good: nothing");
+        assert!(held.iter().any(|h| h.contains("Recycle Bin setting")), "{held:?}");
+        let (n, held) = plan(&c, true);
+        assert!(held.iter().all(|h| !h.contains("Recycle Bin setting")), "the same setting: planned as usual ({n} items, {held:?})");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Astra and Fable on PR 27, round 7 #5: only a ticked item covers, and by every path the
     /// covered one needs: an unticked parent added later takes no tick, and a duplicate group
     /// whose kept copy is inside a ticked folder doesn't run (its keeper would go from under it).
@@ -4150,6 +4445,9 @@ mod run_tests {
         counted.push(true);
         c.findings_changed(&findings, &mut counted);
         assert!(c.ticked().contains(&key(&inner)), "an unticked parent takes no tick");
+        // round 8 #4: and the child still runs: the report-wide count doesn't decide it
+        assert!(!counted[0], "the report counts it inside the parent");
+        assert!(c.ticked_findings(&findings, &counted).iter().any(|(_, f)| f.path == inner), "ticked, and nothing ticked covers it: it runs");
         // a duplicate group: copies elsewhere, the kept copy inside a ticked folder
         let ticked_dir = folder(&dir, "ticked");
         let keeper = ticked_dir.join("keep.bin");
