@@ -135,9 +135,9 @@ fn a_tick_and_a_groups_tick_are_the_shared_ticks() {
     pg.act(&Hit::Tick(k(&pg, 1)));
     assert_eq!(state(&pg), Some(TickState::Mixed));
     // partly ticked: the group's box unticks first
-    pg.act(&Hit::GroupTick(Group::Safe, both.clone()));
+    pg.act(&Hit::GroupTick(Group::Safe, Rc::new(both.clone())));
     assert_eq!(state(&pg), Some(TickState::Unchecked));
-    pg.act(&Hit::GroupTick(Group::Safe, both));
+    pg.act(&Hit::GroupTick(Group::Safe, Rc::new(both)));
     assert_eq!(state(&pg), Some(TickState::Checked));
     assert_eq!(pg.cl.borrow().cleanup.ticked().len(), 2, "the Cleaners tab's ticks are these");
 }
@@ -625,7 +625,7 @@ fn a_report_made_between_a_press_and_its_release_cant_redirect_it() {
 fn a_groups_tick_ticks_only_the_members_it_showed() {
     let mut pg = page(vec![green("a"), green("b"), green("c")]);
     let seen = vec![k(&pg, 0), "c:\\gone".to_string()];
-    pg.act(&Hit::GroupTick(Group::Safe, seen));
+    pg.act(&Hit::GroupTick(Group::Safe, Rc::new(seen)));
     assert_eq!(ticked(&pg), [k(&pg, 0)].into_iter().collect(), "not b or c, which came after it was drawn");
 }
 
@@ -682,7 +682,7 @@ fn nothing_changes_the_ticks_while_a_clean_up_runs() {
     start_empty_run(&pg);
     let before = ticked(&pg);
     let both = vec![k(&pg, 0), k(&pg, 1)];
-    for h in [Hit::Tick(k(&pg, 1)), Hit::GroupTick(Group::Safe, both), Hit::TickSafe, Hit::Untick, Hit::GoalTick, Hit::Review, Hit::Check] {
+    for h in [Hit::Tick(k(&pg, 1)), Hit::GroupTick(Group::Safe, Rc::new(both)), Hit::TickSafe, Hit::Untick, Hit::GoalTick, Hit::Review, Hit::Check] {
         pg.act(&h);
         assert_eq!(ticked(&pg), before, "{h:?}");
         assert_eq!(pg.note.as_deref(), Some(WHY_RUNNING), "{h:?} says why");
@@ -1050,6 +1050,37 @@ fn the_ticks_stay_while_an_uncompress_runs_and_say_why() {
     let mut cl = pg.cl.borrow_mut();
     cl.act(&crate::cleaners_page::Hit::Usual);
     assert_eq!(cl.note.as_deref(), Some(WHY_FILE_OP));
+}
+
+#[test]
+fn a_draw_works_out_the_groups_figures_only_when_the_ticks_or_sizes_changed() {
+    let many: Vec<Finding> = (0..200).map(|i| green(&format!("cache{i}"))).collect();
+    let mut pg = page(many);
+    drawn(&mut pg, 900.0, 560.0, true);
+    let made = pg.memo_made();
+    assert!(made >= 1);
+    for _ in 0..3 {
+        drawn(&mut pg, 900.0, 560.0, true);
+    }
+    assert_eq!(pg.memo_made(), made, "drawn again with nothing changed: nothing worked out again");
+    // a tick: worked out once more, and the group's box says so
+    pg.act(&Hit::Tick(k(&pg, 0)));
+    drawn(&mut pg, 900.0, 560.0, true);
+    drawn(&mut pg, 900.0, 560.0, true);
+    assert_eq!(pg.memo_made(), made + 1);
+    let safe = pg.sections().iter().find(|s| s.group == Group::Safe).unwrap();
+    assert_eq!(pg.group_state(safe), Some(TickState::Mixed));
+    // the members a group's tick carries are the report's, not made again for each draw
+    assert!(Rc::ptr_eq(&pg.group_members(safe), &pg.group_members(safe)) && pg.group_members(safe).len() == 200);
+    // a size measured: the same
+    pg.cl.borrow_mut().cleanup.insert_measured(k(&pg, 1), 7);
+    drawn(&mut pg, 900.0, 560.0, true);
+    assert_eq!(pg.memo_made(), made + 2);
+    // only the rows in view are drawn
+    crate::advisor_draw::ROWS_DRAWN.with(|n| n.set(0));
+    drawn(&mut pg, 900.0, 560.0, true);
+    let rows = crate::advisor_draw::ROWS_DRAWN.with(std::cell::Cell::get);
+    assert!(rows > 0 && rows < 30, "{rows} of 200 rows drawn");
 }
 
 #[test]

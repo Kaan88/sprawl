@@ -432,7 +432,12 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
                 y = note(k, y, NOT_HERE_UNSEEN);
                 continue;
             }
+            // only the rows in view are drawn (each is a row high): the rest are counted past
             for row in &s.rows {
+                if y + ROW_H < view.y || y > view.bottom() {
+                    y += ROW_H;
+                    continue;
+                }
                 y = row_draw(pg, k, view, y, *row, s.group);
             }
         }
@@ -591,7 +596,15 @@ fn row_tag(f: &sprawl_advisor::Finding, bin_on: bool, tickable: bool) -> &'stati
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many rows were drawn (the tests count them).
+    pub static ROWS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row, group: Group) -> f32 {
+    #[cfg(test)]
+    ROWS_DRAWN.with(|n| n.set(n.get() + 1));
     let t = k.t;
     let Some(r) = pg.report.as_ref() else { return y };
     let rr = Rect::new(view.x, y, view.w, ROW_H);
@@ -858,7 +871,7 @@ fn pick_bar(pg: &AdvisorPage, k: &mut K, bar: Rect, geo: &mut Geo, said: Option<
     };
     drop(cl);
     let none = picked == 0;
-    let (_, safe_bytes) = pg.safe();
+    let safe_bytes = pg.safe_bytes();
     let names_w = flow_draw::steps_w(k, 0, true);
     let short_w = flow_draw::steps_w(k, 0, false);
     let review = match picked {

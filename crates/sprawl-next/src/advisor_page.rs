@@ -181,7 +181,7 @@ pub enum Hit {
     Tick(String),
     /// A group's tick, with the members (by key) it showed when it was drawn: only those are
     /// ticked, never one that came in a newer report.
-    GroupTick(Group, Vec<String>),
+    GroupTick(Group, Rc<Vec<String>>),
     Fold(Group),
     /// A control that can't be used now: a press says why, and does nothing else.
     Why(String),
@@ -256,12 +256,31 @@ struct Analysing {
 
 /// What the page shows of a report that costs the whole report to work out, worked out once
 /// when it is installed (never on a draw): the caches the Cleaners tab ticks, every group with
-/// its rows in order, and how many applications those caches are in.
+/// its rows in order and its tickable members, and how many applications those caches are in;
+/// and what also depends on the ticks and the measured sizes ([`Memo`]).
 #[derive(Default)]
 pub struct Cached {
     pub caches: HashSet<usize>,
     pub sections: Vec<Section>,
     pub cache_apps: usize,
+    /// Each group's members that can be ticked, by key.
+    pub members: std::collections::HashMap<Group, Rc<Vec<String>>>,
+    memo: RefCell<Memo>,
+}
+
+/// What a draw reads of the report that also depends on the ticks and the measured sizes: each
+/// group's tick and total, the summary's totals, and what "Tick the safe ones" ticks. Worked
+/// out again only when one of those changed (`key`), never on every draw.
+#[derive(Default)]
+struct Memo {
+    key: Option<(u64, u64)>,
+    states: std::collections::HashMap<Group, Option<TickState>>,
+    bytes: std::collections::HashMap<Group, u64>,
+    totals: Totals,
+    safe: (HashSet<String>, u64),
+    /// How many times it was worked out (the tests count them).
+    #[cfg_attr(not(test), allow(dead_code))]
+    made: u64,
 }
 
 /// Why a press did nothing while a clean-up runs (the ticks, the goal, Check again).
@@ -749,7 +768,14 @@ impl AdvisorPage {
             s.rows = held.into_iter().map(Row::Held).collect();
         }
         let cache_apps = sprawl_shell::cleaners_rows::cleaner_layout(r).iter().filter(|c| c.parts.iter().flat_map(|p| p.findings.iter()).any(|i| caches.contains(i))).count();
-        Cached { caches, sections: by, cache_apps }
+        let members = by
+            .iter()
+            .map(|s| {
+                let keys = s.rows.iter().filter_map(|row| if let Row::Finding(i) = row { Some(*i) } else { None }).filter(|&i| Self::tickable_in(r, i, &caches)).map(|i| key(&r.findings[i].path)).collect();
+                (s.group, Rc::new(keys))
+            })
+            .collect();
+        Cached { caches, sections: by, cache_apps, members, memo: RefCell::default() }
     }
 
     /// Every group with its rows (worked out with the report).
@@ -774,9 +800,13 @@ impl AdvisorPage {
 
     /// Finding `i` of the report on show can be ticked here (an index out of the report: no).
     pub fn tickable(&self, i: usize) -> bool {
-        let Some(r) = self.report.as_ref() else { return false };
+        self.report.as_ref().is_some_and(|r| Self::tickable_in(r, i, &self.cached.caches))
+    }
+
+    /// Finding `i` of report `r` can be ticked here, `caches` the Cleaners tab's.
+    fn tickable_in(r: &Report, i: usize, caches: &HashSet<usize>) -> bool {
         let (Some(f), Some(&counted)) = (r.findings.get(i), r.counted.get(i)) else { return false };
-        Self::place(r, i, &self.cached.caches).is_some_and(Group::tickable) && untickable(f, counted).is_none() && !needs_admin(f)
+        Self::place(r, i, caches).is_some_and(Group::tickable) && untickable(f, counted).is_none() && !needs_admin(f)
     }
 
     /// Why finding `i` has a lock in a group whose rows are ticked: its own reason (1.0.16's
@@ -823,14 +853,58 @@ impl AdvisorPage {
         self.cl.borrow().cleanup.ticked().contains(&key(&f.path))
     }
 
-    /// A group's tickable members, by key, as they are now.
-    pub fn group_members(&self, s: &Section) -> Vec<String> {
-        let Some(r) = self.report.as_ref() else { return Vec::new() };
-        s.rows.iter().filter_map(|row| if let Row::Finding(i) = row { Some(*i) } else { None }).filter(|&i| self.tickable(i)).map(|i| key(&r.findings[i].path)).collect()
+    /// A group's tickable members, by key (worked out with the report).
+    pub fn group_members(&self, s: &Section) -> Rc<Vec<String>> {
+        if self.report.is_none() {
+            return Rc::default();
+        }
+        self.cached.members.get(&s.group).cloned().unwrap_or_default()
+    }
+
+    /// What a draw reads of the report besides its rows, worked out again only when the ticks or
+    /// the measured sizes changed since ([`Memo`]).
+    fn memo(&self) -> std::cell::Ref<'_, Memo> {
+        let key = self.memo_key();
+        if self.cached.memo.borrow().key != Some(key) {
+            let made = self.cached.memo.borrow().made + 1;
+            let mut m = Memo { key: Some(key), made, ..Memo::default() };
+            for s in self.sections() {
+                m.states.insert(s.group, self.group_state_now(s));
+                m.bytes.insert(s.group, self.group_bytes_now(s));
+            }
+            m.totals = self.totals_now(&m.bytes);
+            m.safe = self.safe_now();
+            *self.cached.memo.borrow_mut() = m;
+        }
+        self.cached.memo.borrow()
+    }
+
+    /// The ticks and the measured sizes, each as one number (the same sets give the same).
+    fn memo_key(&self) -> (u64, u64) {
+        use std::hash::{Hash, Hasher};
+        let one = |v: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            v(&mut h);
+            h.finish()
+        };
+        let cl = self.cl.borrow();
+        let ticks = cl.cleanup.ticked().iter().fold(cl.cleanup.ticked().len() as u64, |acc, k| acc ^ one(&|h| k.hash(h)));
+        let measured = cl.cleanup.measured().iter().fold(cl.cleanup.measured().len() as u64, |acc, (k, v)| acc ^ one(&|h| (k, v).hash(h)));
+        (ticks, measured)
+    }
+
+    /// How many times the draw's figures were worked out (the tests count them).
+    #[cfg(test)]
+    pub fn memo_made(&self) -> u64 {
+        self.cached.memo.borrow().made
     }
 
     /// A group's tick: all its tickable rows ticked, some, or none.
     pub fn group_state(&self, s: &Section) -> Option<TickState> {
+        self.memo().states.get(&s.group).copied().unwrap_or_else(|| self.group_state_now(s))
+    }
+
+    fn group_state_now(&self, s: &Section) -> Option<TickState> {
         let rows = self.group_members(s);
         if !s.group.tickable() || rows.is_empty() {
             return None;
@@ -858,6 +932,10 @@ impl AdvisorPage {
 
     /// A group's total: what its counted rows free.
     pub fn group_bytes(&self, s: &Section) -> u64 {
+        self.memo().bytes.get(&s.group).copied().unwrap_or_else(|| self.group_bytes_now(s))
+    }
+
+    fn group_bytes_now(&self, s: &Section) -> u64 {
         let Some(r) = self.report.as_ref() else { return 0 };
         s.rows
             .iter()
@@ -872,10 +950,14 @@ impl AdvisorPage {
     /// The summary's numbers: what can be cleaned (safe, slow, own), by risk; what needs
     /// administrator; and what is counted elsewhere (application caches, build outputs).
     pub fn totals(&self) -> Totals {
+        self.memo().totals
+    }
+
+    fn totals_now(&self, bytes: &std::collections::HashMap<Group, u64>) -> Totals {
         let mut t = Totals::default();
         let Some(r) = self.report.as_ref() else { return t };
         for s in self.sections() {
-            let b = self.group_bytes(s);
+            let b = bytes.get(&s.group).copied().unwrap_or(0);
             let n = s.rows.len();
             match s.group {
                 Group::Safe => t.safe = (n, b),
@@ -1007,6 +1089,16 @@ impl AdvisorPage {
     /// in the user's own profile, 1 MB or more), and what that frees. Never an application
     /// cache: those are the Cleaners tab's.
     pub fn safe(&self) -> (HashSet<String>, u64) {
+        self.memo().safe.clone()
+    }
+
+    /// What "Tick the safe ones" frees (the bar's figure).
+    pub fn safe_bytes(&self) -> u64 {
+        self.memo().safe.1
+    }
+
+    /// What "Tick the safe ones" ticks and frees, now.
+    fn safe_now(&self) -> (HashSet<String>, u64) {
         let Some(r) = self.report.as_ref() else { return (HashSet::new(), 0) };
         let caches: HashSet<String> = self.cached.caches.iter().filter_map(|&i| r.findings.get(i)).map(|f| key(&f.path)).collect();
         let safe: HashSet<String> = safe_ticks(&r.findings, &r.counted, &r.quiet).into_iter().filter(|k| !caches.contains(k)).collect();
