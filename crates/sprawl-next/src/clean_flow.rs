@@ -818,7 +818,8 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
             // button was finds nothing (the record is gone), not the next part
             let Some(rec) = c.done().and_then(|d| d.registry.iter().find(|r| reg_id(r) == id)).cloned() else { return out };
             let restore = flow.restore_with.unwrap_or(sprawl_advisor::regclean::restore);
-            flow.said = Some(match restore(&rec.backup, Some(&rec.part)) {
+            // bound to the record this row shows: a record that grew since writes nothing
+            flow.said = Some(match restore(&rec.backup, Some(&rec.part), &rec.record) {
                 // nothing written: the part keeps its row and its Put back, and nothing was
                 // changed for the reports to read again
                 Ok(r) if r.wrote_nothing() => r.words(&rec.title),
@@ -1031,8 +1032,9 @@ pub struct FlowState {
     pub restore_with: Option<Restore>,
 }
 
-/// Put back's restore: a backup and the part it must name, and what it wrote and left.
-pub type Restore = fn(&std::path::Path, Option<&str>) -> Result<sprawl_advisor::regclean::Restored, String>;
+/// Put back's restore: a backup, the part it must name and the record the row showed, and
+/// what it wrote and left.
+pub type Restore = fn(&std::path::Path, Option<&str>, &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String>;
 
 impl FlowState {
     /// The review opened for `origin`'s report of the tree rooted at `root`, its privacy parts

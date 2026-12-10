@@ -917,7 +917,7 @@ fn the_sheet_scrolls_as_one_and_nothing_takes_a_press_outside_it() {
 #[test]
 fn the_result_scrolls_so_put_back_is_always_reachable_and_says_what_happened() {
     let mut pg = page(vec![]);
-    let recs: Vec<sprawl_advisor::regclean::Done> = (0..30).map(|i| sprawl_advisor::regclean::Done { part: format!("registry.p{i}"), title: format!("Part {i}"), removed: 1, backup: PathBuf::from(format!("b{i}.reg")) }).collect();
+    let recs: Vec<sprawl_advisor::regclean::Done> = (0..30).map(|i| sprawl_advisor::regclean::Done { part: format!("registry.p{i}"), title: format!("Part {i}"), removed: 1, backup: PathBuf::from(format!("b{i}.reg")), record: sprawl_advisor::regclean::BackupRecord::Removed(vec![0]) }).collect();
     let last = clean_flow::reg_id(recs.last().unwrap());
     pg.cl.borrow_mut().cleanup.set_done(Some(sprawl_shell::cleanup_logic::Done { registry: recs, ..Default::default() }));
     pg.cl.borrow_mut().flow.said = Some("The clean-up's summary is on the clipboard.".into());
@@ -936,13 +936,13 @@ thread_local! {
 
 /// Put back's restore in a test: counted, and said to have written one value (the registry is
 /// never written by a test).
-pub(crate) fn restored_ok(_: &Path, _: Option<&str>) -> Result<sprawl_advisor::regclean::Restored, String> {
+pub(crate) fn restored_ok(_: &Path, _: Option<&str>, _: &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String> {
     RESTORED.with(|r| r.set(r.get() + 1));
     Ok(sprawl_advisor::regclean::Restored { written: 1, ..Default::default() })
 }
 
 /// Put back's restore in a test that wrote nothing (everything held or written over since).
-fn restored_none(_: &Path, _: Option<&str>) -> Result<sprawl_advisor::regclean::Restored, String> {
+fn restored_none(_: &Path, _: Option<&str>, _: &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String> {
     RESTORED.with(|r| r.set(r.get() + 1));
     Ok(sprawl_advisor::regclean::Restored { list_held: 3, lists_changed: vec![r"Software\X\RunMRU".into()], ..Default::default() })
 }
@@ -957,7 +957,7 @@ pub(crate) const PUT_BACK_SAID: &str = "Put back 1 value in Part 0. Values writt
 
 /// Three registry parts on a result, each with its Put back (restored by [`restored_ok`]).
 pub(crate) fn three_parts() -> (sprawl_shell::cleanup_logic::Done, Vec<u64>) {
-    let recs: Vec<sprawl_advisor::regclean::Done> = (0..3).map(|i| sprawl_advisor::regclean::Done { part: format!("registry.p{i}"), title: format!("Part {i}"), removed: 1, backup: PathBuf::from(format!("b{i}.reg")) }).collect();
+    let recs: Vec<sprawl_advisor::regclean::Done> = (0..3).map(|i| sprawl_advisor::regclean::Done { part: format!("registry.p{i}"), title: format!("Part {i}"), removed: 1, backup: PathBuf::from(format!("b{i}.reg")), record: sprawl_advisor::regclean::BackupRecord::Removed(vec![0]) }).collect();
     let ids = recs.iter().map(clean_flow::reg_id).collect();
     (sprawl_shell::cleanup_logic::Done { registry: recs, ..Default::default() }, ids)
 }

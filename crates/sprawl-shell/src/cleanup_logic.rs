@@ -1677,7 +1677,8 @@ impl Running {
                     let browser = it.rule.as_deref().and_then(sprawl_advisor::privacy::part).map(|p| p.browser().short);
                     // a registry part went when its values did; it has its backup to put back
                     let reg_went = o.registry.as_ref().is_some_and(|r| r.removed > 0) && o.problems.is_empty();
-                    if let Some(reg) = &o.registry {
+                    // Put back is offered only for a part whose record of what went was written
+                    if let Some(reg) = o.registry.as_ref().filter(|r| r.put_back_offered()) {
                         done.registry.push(reg.clone());
                     }
                     // the copy is there whatever else was said about the item
@@ -3551,6 +3552,26 @@ mod run_tests {
         assert_eq!(ticked, [key(&held)].into());
         assert_eq!(done.privacy_items, 1);
         assert_eq!(done.problems, ["held: Privacy cleaners are off or their setting couldn't be read."]);
+    }
+
+    /// Round 5 #9: a registry part whose record of what went failed is not offered Put back on
+    /// the result (the restore would refuse it anyway); one whose record was written is.
+    #[test]
+    fn put_back_is_not_offered_for_a_part_whose_record_failed() {
+        use sprawl_advisor::regclean::{BackupRecord, Done as RegDone};
+        let dir = PathBuf::from(r"C:\Fixture");
+        let rule = Some("registry.explorer/runmru".to_string());
+        let items = vec![Item { privacy: true, rule: rule.clone(), ..row(&dir.join("failed"), Fate::Gone) }, Item { privacy: true, rule, ..row(&dir.join("noted"), Fate::Gone) }];
+        let (mut run, tx) = by_hand(items, vec![]);
+        let reg = |name: &str, record: BackupRecord| RegDone { part: "registry.explorer/runmru".into(), title: "Run box history".into(), removed: 2, backup: dir.join(name), record };
+        let failed = Outcome { registry: Some(reg("failed.json", BackupRecord::Pending)), problems: vec!["which values went couldn't be noted with the backup (full), so Put back won't use it".into()], ..Outcome::default() };
+        let noted = Outcome { registry: Some(reg("noted.json", BackupRecord::Removed(vec![0, 1]))), ..Outcome::default() };
+        for m in [Msg::Start(0), Msg::Finished(0, failed, None), Msg::Start(1), Msg::Finished(1, noted, None), Msg::End] {
+            tx.send(m).unwrap();
+        }
+        assert!(run.poll().ended);
+        let done = run.tally_with(&mut HashSet::new(), &mut sprawl_advisor::memory::Memory::default(), |_, _, _| (String::new(), Err("not saved in a test".into())));
+        assert_eq!(done.registry.iter().map(|r| r.backup.clone()).collect::<Vec<_>>(), [dir.join("noted.json")]);
     }
 
     /// A run made by hand, fed through its channel by the test.

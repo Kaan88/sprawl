@@ -2135,7 +2135,8 @@ impl State {
     pub(crate) fn registry_restore(&mut self, i: usize) {
         if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
         let Some(rec) = self.advisor.cleanup.done().and_then(|d| d.registry.get(i)).cloned() else { return };
-        match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part)) {
+        // bound to the record the row shows: one that grew since writes nothing
+        match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part), &rec.record) {
             // nothing written: the part keeps its row and its Put back
             Ok(r) if r.wrote_nothing() => self.adv_say(&r.words(&rec.title)),
             Ok(r) => {

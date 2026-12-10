@@ -468,7 +468,7 @@ fn put_back_waits_for_other_work_and_says_why_it_failed() {
     let mut b = Bench::new(vec![], vec![]);
     let mut flow = FlowState::default();
     // a result with a registry part whose backup is not there
-    let rec = sprawl_advisor::regclean::Done { part: "registry.test".into(), title: "Test part".into(), removed: 2, backup: nowhere().join("backup.reg") };
+    let rec = sprawl_advisor::regclean::Done { part: "registry.test".into(), title: "Test part".into(), removed: 2, backup: nowhere().join("backup.reg"), record: sprawl_advisor::regclean::BackupRecord::Removed(vec![0, 1]) };
     let id = reg_id(&rec);
     b.c.set_done(Some(sprawl_shell::cleanup_logic::Done { registry: vec![rec], ..Default::default() }));
     // another file operation or a scan running: nothing is put back, nothing said
@@ -495,7 +495,7 @@ fn put_back_is_bound_to_its_backup_and_part_not_its_place() {
     use crate::flow_draw::FlowHit;
     let mut b = Bench::new(vec![], vec![]);
     let mut flow = FlowState::default();
-    let rec = |n: &str| sprawl_advisor::regclean::Done { part: format!("registry.{n}"), title: n.into(), removed: 1, backup: nowhere().join(format!("{n}.reg")) };
+    let rec = |n: &str| sprawl_advisor::regclean::Done { part: format!("registry.{n}"), title: n.into(), removed: 1, backup: nowhere().join(format!("{n}.reg")), record: sprawl_advisor::regclean::BackupRecord::Removed(vec![0]) };
     let (first, second) = (rec("first"), rec("second"));
     let id = reg_id(&second);
     assert_ne!(reg_id(&first), id);
@@ -509,6 +509,30 @@ fn put_back_is_bound_to_its_backup_and_part_not_its_place() {
     flow.said = None;
     assert_eq!(act_on(&mut b, &mut flow, FlowHit::RegBack(reg_id(&first)), &Fake::default()), Acted::default());
     assert_eq!(flow.said, None, "no other part is put back in its place");
+}
+
+thread_local! {
+    static SHOWN: std::cell::RefCell<Option<sprawl_advisor::regclean::BackupRecord>> = const { std::cell::RefCell::new(None) };
+}
+
+fn restored_seeing(_: &std::path::Path, _: Option<&str>, shown: &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String> {
+    SHOWN.with(|s| *s.borrow_mut() = Some(shown.clone()));
+    Ok(sprawl_advisor::regclean::Restored { written: 1, ..Default::default() })
+}
+
+/// Round 5 #1: the result row's Put back passes the record the row shows, not only the file's
+/// name, so a record that grew since is refused by the restore.
+#[test]
+fn put_back_passes_the_record_its_row_shows() {
+    use crate::flow_draw::FlowHit;
+    let mut b = Bench::new(vec![], vec![]);
+    let mut flow = FlowState { restore_with: Some(restored_seeing), ..FlowState::default() };
+    let shown = sprawl_advisor::regclean::BackupRecord::Removed(vec![0, 2]);
+    let rec = sprawl_advisor::regclean::Done { part: "registry.test".into(), title: "Test part".into(), removed: 2, backup: nowhere().join("backup.reg"), record: shown.clone() };
+    let id = reg_id(&rec);
+    b.c.set_done(Some(sprawl_shell::cleanup_logic::Done { registry: vec![rec], ..Default::default() }));
+    act_on(&mut b, &mut flow, FlowHit::RegBack(id), &Fake::default());
+    assert_eq!(SHOWN.with(|s| s.borrow().clone()), Some(shown));
 }
 
 #[test]
@@ -868,7 +892,7 @@ fn a_refusal_brings_the_sheet_to_its_end() {
 #[test]
 fn a_registry_parts_title_on_the_result_wraps_and_is_never_cut() {
     let content = |title: &str| {
-        let d = sprawl_shell::cleanup_logic::Done { registry: vec![sprawl_advisor::regclean::Done { part: "registry.p".into(), title: title.into(), removed: 2, backup: PathBuf::from("b.reg") }], ..Default::default() };
+        let d = sprawl_shell::cleanup_logic::Done { registry: vec![sprawl_advisor::regclean::Done { part: "registry.p".into(), title: title.into(), removed: 2, backup: PathBuf::from("b.reg"), record: sprawl_advisor::regclean::BackupRecord::Removed(vec![0, 1]) }], ..Default::default() };
         let mut pane = small_pane();
         pane.w = 396.0;
         on_small(|k| crate::flow_draw::done_pane(k, pane, &d, &[], None, None, None, 0.0))
