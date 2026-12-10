@@ -358,24 +358,7 @@ impl State {
         let c = &self.advisor.cleanup;
         let mut x = String::new();
         if let Some(run) = &c.running {
-            // a compress reports what it has gone through, not what it freed
-            let freed: u64 = run.items.iter().filter(|it| !it.recycle && !it.privacy).map(|it| match &it.state {
-                ItemState::Running(_) if it.fate == Fate::Compress => 0,
-                ItemState::Running(f) => *f,
-                ItemState::Done(o) => o.freed,
-                ItemState::Waiting => 0,
-            }).sum();
-            let only_compress = run.items.iter().all(|it| it.fate == Fate::Compress);
-            // a compress's saving is measured when it ends: meanwhile, how far through it is
-            let through: u64 = run.items.iter().map(|it| match &it.state {
-                ItemState::Running(f) => (*f).min(it.bytes),
-                ItemState::Done(_) => it.bytes,
-                ItemState::Waiting => 0,
-            }).sum();
-            let total: u64 = run.items.iter().map(|it| it.bytes).sum();
-            let head = if only_compress && freed == 0 { format!("Compressing... {} of {} gone through", self.size(through), self.size(total)) }
-                else if only_compress { format!("Compressing... {} of {} gone through, {} saved so far", self.size(through), self.size(total), self.size(freed)) }
-                else { format!("Cleaning up... {} freed so far", self.size(freed)) };
+            let head = run.headline(&|v| self.size(v));
             x += &format!(
                 r##"<Border Padding="14,12" CornerRadius="{{$rc8}}" Background="{{$accentwash}}" BorderBrush="{{$accentline}}" BorderThickness="1"><StackPanel Spacing="8"><StackPanel Orientation="Horizontal" Spacing="10"><ProgressRing IsActive="True" Width="18" Height="18"/><TextBlock Text="{}" {num} FontSize="{{$fs15}}" FontWeight="SemiBold" VerticalAlignment="Center"/><Button x:Name="AdvCleanStop" Content="Stop"/></StackPanel>"##,
                 ui::esc(&head),
@@ -410,34 +393,9 @@ impl State {
             }
             x += "</StackPanel></Border>";
         } else if let Some(d) = &c.done {
-            let fine = d.problems.is_empty() && !d.stopped && d.freed + d.recycled + (d.privacy_items + d.registry_items) as u64 + d.unmeasured as u64 > 0;
+            let fine = d.fine();
             let (bg, border, glyph, colour) = if fine { (crate::tokens::refer("goodwash"), crate::tokens::refer("goodline"), "&#xE73E;", crate::tokens::refer("good")) } else { (crate::tokens::refer("warnwash"), crate::tokens::refer("warnline"), "&#xE7BA;", crate::tokens::refer("warn")) };
-            let items = if d.items == 1 { "1 item".to_string() } else { format!("{} items", d.items) };
-            let head = match (d.stopped, d.items) {
-                (true, 0) if d.recycled == 0 && d.privacy_items + d.registry_items == 0 => "Stopped. Nothing was freed.".to_string(),
-                (false, 0) if d.recycled == 0 && d.privacy_items + d.registry_items == 0 => "Nothing was freed.".to_string(),
-                (true, 0) => "Stopped.".to_string(),
-                (false, 0) => String::new(),
-                (true, _) => format!("Stopped. Freed {} from {items}.", self.size(d.freed)),
-                (false, _) => format!("Freed {} from {items}.", self.size(d.freed)),
-            };
-            let binned = if d.recycled_items == 1 { "1 item".to_string() } else { format!("{} items", d.recycled_items) };
-            let head = match d.recycled {
-                0 => head,
-                r => format!("{head} {} ({binned}) sent to the Recycle Bin.", self.size(r)).trim().to_string(),
-            };
-            let head = match d.unmeasured {
-                0 => head,
-                n => {
-                    let head = if head == "Nothing was freed." { String::new() } else { head };
-                    let what = if n == 1 { "1 tool finished; what it saved couldn't be measured.".to_string() } else { format!("{n} tools finished; what they saved couldn't be measured.") };
-                    format!("{head} {what}").trim().to_string()
-                }
-            };
-            let head = match d.privacy_items + d.registry_items {
-                0 => head,
-                n => format!("{head} {} removed.", privacy_count(n)).trim().to_string(),
-            };
+            let head = d.headline(&|v| self.size(v));
             // what happened to them, in plain words
             let gone = done_words(d);
             let gone = gone.as_str();
@@ -484,18 +442,8 @@ impl State {
                     x += &format!(r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" TextWrapping="Wrap" Margin="10,0,0,0"/>"##, ui::esc(p));
                 }
             }
-            if d.kept_new + d.kept_chosen + d.kept_protected > 0 {
-                let mut parts = Vec::new();
-                if d.kept_new > 0 {
-                    parts.push(format!("{} new since the scan", d.kept_new));
-                }
-                if d.kept_chosen > 0 {
-                    parts.push(format!("{} you chose to keep", d.kept_chosen));
-                }
-                if d.kept_protected > 0 {
-                    parts.push(format!("{} protected (mail stores, disk images and the like)", d.kept_protected));
-                }
-                x += &format!(r##"<TextBlock Text="Left alone: {}." FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/>"##, ui::esc(&parts.join(", ")));
+            if let Some(left) = d.left_alone() {
+                x += &format!(r##"<TextBlock Text="Left alone: {}." FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/>"##, ui::esc(&left));
             }
             if let Some(keep) = &d.first_kept_path {
                 x += &format!(r##"<TextBlock Text="{}." FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/>"##, ui::esc(&sprawl_advisor::memory::keep_reason(keep)));
@@ -529,7 +477,7 @@ impl State {
         let bytes: u64 = picked.iter().map(|(_, f)| self.review_size(f).0).sum();
         let up_to = picked.iter().any(|(_, f)| self.review_size(f).1);
         let num = crate::look::NUM;
-        let admin_waiting = self.advice().is_some_and(|r| r.findings.iter().zip(&r.counted).any(|(f, c)| untickable(f, *c).is_none() && needs_admin(f)));
+        let admin_waiting = self.advice().is_some_and(|r| admin_waiting(&r.findings, &r.counted));
         // Nothing ticked: one line with the ways to tick. Review, Preview, Untick all and the
         // script have nothing to work on yet, so they wait until something is ticked.
         if picked.is_empty() && privacy == 0 && !admin_waiting {
@@ -549,8 +497,8 @@ impl State {
             String::new()
         } else {
             format!(
-                r##"<TextBlock {num} FontSize="{{$fs12}}" Foreground="{{$text2}}" Text="On disk now {}  ·  after {}{}  ·  frees {}{}"/>"##,
-                self.size(on_disk), if up_to { "at least " } else { "about " }, self.size(on_disk.saturating_sub(bytes)), if up_to { "up to " } else { "about " }, self.size(bytes)
+                r##"<TextBlock {num} FontSize="{{$fs12}}" Foreground="{{$text2}}" Text="{}"/>"##,
+                bar_sizes(on_disk, bytes, up_to, &|v| self.size(v))
             )
         };
         // B6 and Fable's 1.0.11 note: one row (the count, Review, Preview) that always fits the
@@ -572,12 +520,7 @@ impl State {
             r##"<Border Padding="12,8" CornerRadius="{{$rc8}}" Background="{{$surface3}}" BorderBrush="{{$line2}}" BorderThickness="1"><StackPanel Spacing="8">
 <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" {num} FontSize="{{$fs15}}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,6,0"/>{first}{prev}{admin_row}</StackPanel>{fold}</Grid>
 "##,
-            match (picked.is_empty(), privacy) {
-                (true, 0) => "Nothing ticked".to_string(),
-                (true, n) => format!("{} ticked", privacy_count(n)),
-                (false, 0) => format!("{} ticked · {}{}", picked.len(), if up_to { "up to " } else { "" }, self.size(bytes)),
-                (false, n) => format!("{} ticked · {}{}, and {}", picked.len(), if up_to { "up to " } else { "" }, self.size(bytes), privacy_count(n)),
-            },
+            bar_title(picked.len(), privacy, up_to, &self.size(bytes)),
             // nothing ticked (only a restart waits): the way to tick, not a Review with nothing in it
             first = if none {
                 r##"<Button x:Name="AdvSelSafe" Content="Tick the safe ones" VerticalAlignment="Center"/>"##.to_string()
@@ -648,49 +591,10 @@ impl State {
             // all three escaped: the lead line quotes a group's name ("Deleted for good"), and
             // a quote left in would end the attribute, fail the whole review, and leave the bar
             // on screen as if Review did nothing
-            ui::esc(&{
-                // the privacy items: by number, never in the space
-                // a shrink's win is known only after it ran (F3)
-                let unknown = picked.iter().any(|(_, f)| sprawl_advisor::remedies::shrinks(f));
-                let space = match picked.len() {
-                    0 => String::new(),
-                    n => format!(
-                        "{}, {}",
-                        if n == 1 { "1 item".to_string() } else { format!("{n} items") },
-                        if unknown && bytes == 0 {
-                            "the space known only after".to_string()
-                        } else if unknown {
-                            format!("{} and more", self.size(bytes))
-                        } else if up_to {
-                            format!("up to {}", self.size(bytes))
-                        } else {
-                            format!("about {}", self.size(bytes))
-                        }
-                    ),
-                };
-                match (space.is_empty(), privacy.len()) {
-                    // everything ticked is held back
-                    (true, 0) => "Nothing ticked can run now".to_string(),
-                    (_, 0) => format!("Clean up {space}?"),
-                    (true, n) => format!("Clean up {}?", privacy_count(n)),
-                    (false, n) => format!("Clean up {space}, and {}?", privacy_count(n)),
-                }
-            }),
+            ui::esc(&review_title(&picked, privacy.len(), bytes, up_to, &|v| self.size(v))),
             // the same outcome list as the groups and the button
             ui::esc(&lead_line(&picked.iter().map(|(_, f)| outcome(f, bin_on)).collect::<Vec<_>>(), privacy.len())),
-            ui::esc(&{
-                let tools = picked.iter().filter(|(_, f)| external_command(f).is_some()).count();
-                let in_place = picked.iter().filter(|(_, f)| sprawl_advisor::remedies::compresses(f) || sprawl_advisor::remedies::shrinks(f)).count();
-                let own = format!(
-                    "Sprawl removes them itself. Links inside are never followed: deleted for good, a link is removed as a link; with the Recycle Bin it stays where it is (what it points to stays either way). Files a program has locked are skipped, and anything created or changed since the scan began ({}) is left alone, as is anything you chose to keep.",
-                    sprawl_core::local_time(self.active_began())
-                );
-                let tool = "Sprawl checks the program's cleanup scope again before launching it. An unknown scope or one that reaches a kept path or skipped folder is held back. Inside an allowed scope the program decides what goes, including files new since the scan.";
-                let mut text = Vec::new();
-                if tools + in_place < picked.len() { text.push(own.as_str()); }
-                if tools > 0 { text.push(tool); }
-                text.join(" ")
-            })
+            ui::esc(&review_method(&picked, self.active_began()))
         );
         // only privacy items: no space lines, no space list
         if picked.is_empty() {
@@ -706,13 +610,9 @@ impl State {
             let o = outcome(f, bin_on);
             if group != Some(o) {
                 group = Some(o);
-                let of: Vec<&Finding> = picked.iter().map(|(_, f)| f).filter(|f| outcome(f, bin_on) == o).collect();
-                let size: u64 = of.iter().map(|f| self.review_size(f).0).sum();
-                let n = if of.len() == 1 { "1 item".to_string() } else { format!("{} items", of.len()) };
-                let total = if o == Fate::Link || size == 0 { String::new() } else { format!(" · {}", self.size(size)) };
                 x += &format!(
                     r##"<TextBlock Text="{}" FontSize="{{$fs12}}" FontWeight="SemiBold" Foreground="{}" Margin="0,4,0,0"/>"##,
-                    ui::esc(&format!("{} · {n}{total}", o.heading())),
+                    ui::esc(&self.advisor.cleanup.review_group_heading(o, &picked, bin_on, &|v| self.size(v))),
                     if o == Fate::Gone { crate::tokens::refer("warn") } else { crate::tokens::refer("text1") }
                 );
             }
@@ -757,16 +657,7 @@ impl State {
             x += &format!(r##"<TextBlock Text="{}: what is in it now cannot be brought back afterwards." FontSize="{{$fs12}}" Foreground="{{$warn}}" TextWrapping="Wrap"/>"##, ui::esc(&f.title));
         }
         // what the user keeps inside a ticked folder stays: say which
-        let kept: Vec<PathBuf> = self
-            .advisor
-            .memory
-            .kept_paths()
-            .into_iter()
-            .filter(|k| {
-                let k = PathBuf::from(key(k));
-                picked.iter().any(|(_, f)| !matches!(clean::action(f), Some((Action::Tool { .. }, _))) && k.starts_with(PathBuf::from(key(&f.path))))
-            })
-            .collect();
+        let kept: Vec<PathBuf> = kept_inside(self.advisor.memory.kept_paths(), &picked);
         if !kept.is_empty() {
             x += r##"<StackPanel Spacing="2"><TextBlock Text="Kept, because you chose to keep them:" FontSize="{$fs12}" Foreground="{$text2}"/>"##;
             for k in kept.iter().take(6) {
@@ -804,28 +695,17 @@ impl State {
             x += r##"<Button x:Name="AdvClCheck" Content="Check again"/></StackPanel>"##;
         }
         if own {
-            // all of the user's own go to the bin: they can be brought back from there
-            // copies made links lose nothing, but behave as one file from then on (F4)
-            let mine = || picked.iter().filter(|(_, f)| f.risk >= Risk::Orange);
-            let all_links = mine().all(|(_, f)| f.links());
-            let all_binned = mine().all(|(_, f)| goes_to_bin(f, bin_on) || f.links());
             x += &format!(
                 r##"<CheckBox x:Name="AdvOwnOk" IsChecked="{}" Content="{}" FontSize="{{$fs13}}"/>"##,
                 if self.advisor.cleanup.own_ok { "True" } else { "False" },
-                if all_links {
-                    "These are my own files: make the copies links (then a change to one changes all)"
-                } else if all_binned {
-                    "These are my own files and I want them gone (to the Recycle Bin)"
-                } else {
-                    "These are my own files, I want them gone, and I know they can't be brought back"
-                }
+                own_ok_words(&picked, bin_on)
             );
         }
         let outcomes: Vec<Fate> = picked.iter().map(|(_, f)| outcome(f, bin_on)).collect();
         // red when anything is deleted for good (privacy sets skip the Recycle Bin too), the
         // accent when everything can be brought back or is a cleaner's own clean-up
-        let style = if outcomes.contains(&Fate::Gone) || !privacy.is_empty() { "SprawlDanger" } else { "SprawlPrimary" };
-        x += &format!(r##"<StackPanel Orientation="Horizontal" Spacing="8"><Button x:Name="AdvCleanNow" Content="{}" Style="{{StaticResource {style}}}" IsEnabled="{}"/>"##, ui::esc(&final_action(&outcomes, privacy.len())), if (picked.is_empty() && privacy.is_empty()) || (own && !self.advisor.cleanup.own_ok) || (!privacy.is_empty() && !self.advisor.cleanup.privacy_ok) { "False" } else { "True" });
+        let style = if review_is_danger(&outcomes, privacy.len()) { "SprawlDanger" } else { "SprawlPrimary" };
+        x += &format!(r##"<StackPanel Orientation="Horizontal" Spacing="8"><Button x:Name="AdvCleanNow" Content="{}" Style="{{StaticResource {style}}}" IsEnabled="{}"/>"##, ui::esc(&final_action(&outcomes, privacy.len())), if self.advisor.cleanup.review_can_run(picked.len(), privacy.len(), own) { "True" } else { "False" });
         x += r##"<Button x:Name="AdvReviewBack" Content="Back"/></StackPanel>"##;
         x += "</StackPanel></Border>";
         x

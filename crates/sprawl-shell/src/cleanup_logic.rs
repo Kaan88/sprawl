@@ -1348,6 +1348,212 @@ impl Running {
     }
 }
 
+impl Running {
+    /// The running panel's first line. `size`: a size in the user's units.
+    pub fn headline(&self, size: &dyn Fn(u64) -> String) -> String {
+        let run = self;
+        // a compress reports what it has gone through, not what it freed
+        let freed: u64 = run.items.iter().filter(|it| !it.recycle && !it.privacy).map(|it| match &it.state {
+            ItemState::Running(_) if it.fate == Fate::Compress => 0,
+            ItemState::Running(f) => *f,
+            ItemState::Done(o) => o.freed,
+            ItemState::Waiting => 0,
+        }).sum();
+        let only_compress = run.items.iter().all(|it| it.fate == Fate::Compress);
+        // a compress's saving is measured when it ends: meanwhile, how far through it is
+        let through: u64 = run.items.iter().map(|it| match &it.state {
+            ItemState::Running(f) => (*f).min(it.bytes),
+            ItemState::Done(_) => it.bytes,
+            ItemState::Waiting => 0,
+        }).sum();
+        let total: u64 = run.items.iter().map(|it| it.bytes).sum();
+        if only_compress && freed == 0 { format!("Compressing... {} of {} gone through", size(through), size(total)) }
+            else if only_compress { format!("Compressing... {} of {} gone through, {} saved so far", size(through), size(total), size(freed)) }
+            else { format!("Cleaning up... {} freed so far", size(freed)) }
+    }
+}
+
+impl Done {
+    /// The run did something and left nothing to warn of.
+    pub fn fine(&self) -> bool {
+        let d = self;
+        d.problems.is_empty() && !d.stopped && d.freed + d.recycled + (d.privacy_items + d.registry_items) as u64 + d.unmeasured as u64 > 0
+    }
+
+    /// The result card's first line. `size`: a size in the user's units.
+    pub fn headline(&self, size: &dyn Fn(u64) -> String) -> String {
+        let d = self;
+        let items = if d.items == 1 { "1 item".to_string() } else { format!("{} items", d.items) };
+        let head = match (d.stopped, d.items) {
+            (true, 0) if d.recycled == 0 && d.privacy_items + d.registry_items == 0 => "Stopped. Nothing was freed.".to_string(),
+            (false, 0) if d.recycled == 0 && d.privacy_items + d.registry_items == 0 => "Nothing was freed.".to_string(),
+            (true, 0) => "Stopped.".to_string(),
+            (false, 0) => String::new(),
+            (true, _) => format!("Stopped. Freed {} from {items}.", size(d.freed)),
+            (false, _) => format!("Freed {} from {items}.", size(d.freed)),
+        };
+        let binned = if d.recycled_items == 1 { "1 item".to_string() } else { format!("{} items", d.recycled_items) };
+        let head = match d.recycled {
+            0 => head,
+            r => format!("{head} {} ({binned}) sent to the Recycle Bin.", size(r)).trim().to_string(),
+        };
+        let head = match d.unmeasured {
+            0 => head,
+            n => {
+                let head = if head == "Nothing was freed." { String::new() } else { head };
+                let what = if n == 1 { "1 tool finished; what it saved couldn't be measured.".to_string() } else { format!("{n} tools finished; what they saved couldn't be measured.") };
+                format!("{head} {what}").trim().to_string()
+            }
+        };
+        match d.privacy_items + d.registry_items {
+            0 => head,
+            n => format!("{head} {} removed.", privacy_count(n)).trim().to_string(),
+        }
+    }
+
+    /// What the run left alone and why, for "Left alone: ...": None when it left nothing.
+    pub fn left_alone(&self) -> Option<String> {
+        let d = self;
+        if d.kept_new + d.kept_chosen + d.kept_protected > 0 {
+            let mut parts = Vec::new();
+            if d.kept_new > 0 {
+                parts.push(format!("{} new since the scan", d.kept_new));
+            }
+            if d.kept_chosen > 0 {
+                parts.push(format!("{} you chose to keep", d.kept_chosen));
+            }
+            if d.kept_protected > 0 {
+                parts.push(format!("{} protected (mail stores, disk images and the like)", d.kept_protected));
+            }
+            return Some(parts.join(", "));
+        }
+        None
+    }
+}
+
+/// Whether a finding that can be ticked waits for a restart as administrator.
+pub fn admin_waiting(findings: &[Finding], counted: &[bool]) -> bool {
+    findings.iter().zip(counted).any(|(f, c)| untickable(f, *c).is_none() && needs_admin(f))
+}
+
+/// The selection bar's count: how many are ticked and what they free. `bytes`: that size, as
+/// text.
+pub fn bar_title(picked: usize, privacy: usize, up_to: bool, bytes: &str) -> String {
+    match (picked == 0, privacy) {
+        (true, 0) => "Nothing ticked".to_string(),
+        (true, n) => format!("{} ticked", privacy_count(n)),
+        (false, 0) => format!("{} ticked · {}{}", picked, if up_to { "up to " } else { "" }, bytes),
+        (false, n) => format!("{} ticked · {}{}, and {}", picked, if up_to { "up to " } else { "" }, bytes, privacy_count(n)),
+    }
+}
+
+/// B2: what the ticked items take on disk now, and about what is left after.
+pub fn bar_sizes(on_disk: u64, bytes: u64, up_to: bool, size: &dyn Fn(u64) -> String) -> String {
+    format!(
+        "On disk now {}  ·  after {}{}  ·  frees {}{}",
+        size(on_disk), if up_to { "at least " } else { "about " }, size(on_disk.saturating_sub(bytes)), if up_to { "up to " } else { "about " }, size(bytes)
+    )
+}
+
+/// The review's title: what would be cleaned up, and about how much. `bytes`, `up_to`: what
+/// `picked` frees ([`Cleanup::review_size`]); `privacy`: the ticked privacy items.
+pub fn review_title(picked: &[(usize, Finding)], privacy: usize, bytes: u64, up_to: bool, size: &dyn Fn(u64) -> String) -> String {
+    // the privacy items: by number, never in the space
+    // a shrink's win is known only after it ran (F3)
+    let unknown = picked.iter().any(|(_, f)| sprawl_advisor::remedies::shrinks(f));
+    let space = match picked.len() {
+        0 => String::new(),
+        n => format!(
+            "{}, {}",
+            if n == 1 { "1 item".to_string() } else { format!("{n} items") },
+            if unknown && bytes == 0 {
+                "the space known only after".to_string()
+            } else if unknown {
+                format!("{} and more", size(bytes))
+            } else if up_to {
+                format!("up to {}", size(bytes))
+            } else {
+                format!("about {}", size(bytes))
+            }
+        ),
+    };
+    match (space.is_empty(), privacy) {
+        // everything ticked is held back
+        (true, 0) => "Nothing ticked can run now".to_string(),
+        (_, 0) => format!("Clean up {space}?"),
+        (true, n) => format!("Clean up {}?", privacy_count(n)),
+        (false, n) => format!("Clean up {space}, and {}?", privacy_count(n)),
+    }
+}
+
+/// The review's third line: how the run goes about it, for what Sprawl removes itself and for
+/// what a program's own clean-up removes. `began`: when the scan began.
+pub fn review_method(picked: &[(usize, Finding)], began: std::time::SystemTime) -> String {
+    let tools = picked.iter().filter(|(_, f)| external_command(f).is_some()).count();
+    let in_place = picked.iter().filter(|(_, f)| sprawl_advisor::remedies::compresses(f) || sprawl_advisor::remedies::shrinks(f)).count();
+    let own = format!(
+        "Sprawl removes them itself. Links inside are never followed: deleted for good, a link is removed as a link; with the Recycle Bin it stays where it is (what it points to stays either way). Files a program has locked are skipped, and anything created or changed since the scan began ({}) is left alone, as is anything you chose to keep.",
+        sprawl_core::local_time(began)
+    );
+    let tool = "Sprawl checks the program's cleanup scope again before launching it. An unknown scope or one that reaches a kept path or skipped folder is held back. Inside an allowed scope the program decides what goes, including files new since the scan.";
+    let mut text = Vec::new();
+    if tools + in_place < picked.len() { text.push(own.as_str()); }
+    if tools > 0 { text.push(tool); }
+    text.join(" ")
+}
+
+/// Of what the user keeps (`kept`), what is inside a ticked folder that Sprawl removes itself:
+/// it stays, and the review says which.
+pub fn kept_inside(kept: Vec<PathBuf>, picked: &[(usize, Finding)]) -> Vec<PathBuf> {
+    kept
+        .into_iter()
+        .filter(|k| {
+            let k = PathBuf::from(key(k));
+            picked.iter().any(|(_, f)| !matches!(clean::action(f), Some((Action::Tool { .. }, _))) && k.starts_with(PathBuf::from(key(&f.path))))
+        })
+        .collect()
+}
+
+/// The words of the review's "my own files" box, by what happens to the user's own files.
+pub fn own_ok_words(picked: &[(usize, Finding)], bin_on: bool) -> &'static str {
+    // all of the user's own go to the bin: they can be brought back from there
+    // copies made links lose nothing, but behave as one file from then on (F4)
+    let mine = || picked.iter().filter(|(_, f)| f.risk >= Risk::Orange);
+    let all_links = mine().all(|(_, f)| f.links());
+    let all_binned = mine().all(|(_, f)| goes_to_bin(f, bin_on) || f.links());
+    if all_links {
+        "These are my own files: make the copies links (then a change to one changes all)"
+    } else if all_binned {
+        "These are my own files and I want them gone (to the Recycle Bin)"
+    } else {
+        "These are my own files, I want them gone, and I know they can't be brought back"
+    }
+}
+
+/// Whether the review's button is the red one: anything is deleted for good (privacy sets skip
+/// the Recycle Bin too). Otherwise everything can be brought back or is a cleaner's own
+/// clean-up.
+pub fn review_is_danger(outcomes: &[Fate], privacy: usize) -> bool {
+    outcomes.contains(&Fate::Gone) || privacy != 0
+}
+
+impl Cleanup {
+    /// A review group's heading: what happens to its items, how many, and their size.
+    pub fn review_group_heading(&self, o: Fate, picked: &[(usize, Finding)], bin_on: bool, size: &dyn Fn(u64) -> String) -> String {
+        let of: Vec<&Finding> = picked.iter().map(|(_, f)| f).filter(|f| outcome(f, bin_on) == o).collect();
+        let total: u64 = of.iter().map(|f| self.review_size(f).0).sum();
+        let n = if of.len() == 1 { "1 item".to_string() } else { format!("{} items", of.len()) };
+        let total = if o == Fate::Link || total == 0 { String::new() } else { format!(" · {}", size(total)) };
+        format!("{} · {n}{total}", o.heading())
+    }
+
+    /// Whether the review's button may be pressed: something would run, and each box the
+    /// review shows is ticked (`own`: it shows the "my own files" box).
+    pub fn review_can_run(&self, picked: usize, privacy: usize, own: bool) -> bool {
+        !((picked == 0 && privacy == 0) || (own && !self.own_ok) || (privacy != 0 && !self.privacy_ok))
+    }
+}
+
 pub fn external_command(f: &Finding) -> Option<String> {
     let (action, _) = clean::action(f)?;
     if !clean::is_external_cleanup(&action) { return None; }

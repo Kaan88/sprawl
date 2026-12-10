@@ -11,3 +11,4 @@ pub mod commands_logic;
 pub mod tables_logic;
 pub mod tables_rows_logic;
 pub mod cleanup_logic;
+pub mod wiping_logic;

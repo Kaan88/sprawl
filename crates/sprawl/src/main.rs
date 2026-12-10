@@ -34,6 +34,7 @@ mod tables;
 pub(crate) use sprawl_shell::tables_logic;
 pub(crate) use sprawl_shell::tables_rows_logic;
 mod wiping;
+pub(crate) use sprawl_shell::wiping_logic;
 mod views;
 pub(crate) use sprawl_shell::watch;
 mod treemap;
