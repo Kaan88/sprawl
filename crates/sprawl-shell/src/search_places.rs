@@ -715,6 +715,15 @@ pub fn saved_scans_with(entries: Vec<sprawl_advisor::history::Entry>, cur: Optio
         }
         newest.push(e);
     }
+    // A covering snapshot owns a nested root when it is at least as recent. Do this
+    // before the cap so an older nested snapshot cannot crowd out an independent root.
+    let roots: Vec<_> = newest.iter().map(|entry| (norm(&entry.root), entry.taken)).collect();
+    let mut at = 0;
+    newest.retain(|_| {
+        let (root, taken) = &roots[at];
+        at += 1;
+        !roots.iter().any(|(other, other_taken)| other != root && other_taken >= taken && within(root, other))
+    });
     newest.truncate(count);
     newest
 }

@@ -55,13 +55,18 @@ impl VolumeStamp {
     }
 }
 
-/// Identity of the fixed drive letter used by a live reading.
-pub fn volume_stamp(path: &Path) -> Option<VolumeStamp> {
+/// The normalized drive-letter root, even if the drive is currently unavailable.
+pub fn drive_root(path: &Path) -> Option<String> {
     use std::path::{Component, Prefix};
     let path = std::path::absolute(path).ok()?;
     let Component::Prefix(prefix) = path.components().next()? else { return None };
     let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else { return None };
-    let root = format!("{}:\\", char::from(letter.to_ascii_uppercase()));
+    Some(format!("{}:\\", char::from(letter.to_ascii_uppercase())))
+}
+
+/// Identity of the fixed drive letter used by a live reading.
+pub fn volume_stamp(path: &Path) -> Option<VolumeStamp> {
+    let root = drive_root(path)?;
     let name = wide(&root);
     if unsafe { GetDriveTypeW(name.as_ptr()) } != 3 { return None; }
     let mut serial = 0;

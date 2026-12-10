@@ -155,6 +155,7 @@ enum SearchEffect {
     Title(String),
     MeasureSpace(PathBuf, u64),
     DiscoverDrives,
+    ConfirmScanVolume(u64, String),
     StartScan(Source),
     Mode(usize),
 }
@@ -227,6 +228,7 @@ pub(crate) enum Msg {
     Skipping(u64, Arc<Progress>),
     /// Scan number `gen` ended: its tree, or why there is none.
     Scanned(u64, ScanAnswer),
+    ScanVolumeConfirmed(u64, Instant, Option<drives::VolumeStamp>),
     /// The filter box's view of the scan: its pattern, the tree it was made from, the result.
     Filtered(String, Arc<Tree>, Tree),
     /// A folder (or a CSV file) was picked in Windows' dialog opened for scan request `ask`
@@ -405,9 +407,12 @@ struct Next {
     /// The drives have been asked for (once the first frame is on screen).
     drives_asked: bool,
     drive_request_pending: bool,
-    fixed_inventory: Option<drives::FixedVolumes>,
+    fixed_inventory: drives::FixedVolumes,
+    /// Only a complete inventory makes an unlisted letter unavailable at this time.
     inventory_at: Option<Instant>,
-    removed_drives: std::collections::BTreeSet<String>,
+    /// A completed scan can update its own letter without establishing anything about the rest.
+    volume_observations: std::collections::BTreeMap<String, Instant>,
+    awaiting_scan_volume: Option<ScanAnswer>,
     scan_volume: Option<drives::VolumeStamp>,
     #[cfg(test)]
     saved_fixture: Option<PathBuf>,
@@ -827,17 +832,18 @@ fn window_shortcut(event: &Event) -> Option<(Cmd, bool)> {
 /// one of its own made with them, as the WinUI front end makes it (`Progress::with_exclusions`),
 /// which is handed to `swap` before the walk. A Stop on `shown` while the list was read stops
 /// the read before the walk, and one that comes as the new progress is handed over stops that.
-fn spawn_scan_read(post: Poster, gen: u64, read: impl FnOnce() -> std::io::Result<Tree> + Send + 'static, stamp: impl FnMut() -> Option<drives::VolumeStamp> + Send + 'static) {
-    std::thread::spawn(move || post.send(Msg::Scanned(gen, scan_with_volume(read, stamp))));
+fn spawn_scan_read(post: Poster, gen: u64, folder: Option<PathBuf>, read: impl FnOnce() -> std::io::Result<Tree> + Send + 'static, stamp: impl FnMut() -> Option<drives::VolumeStamp> + Send + 'static) {
+    std::thread::spawn(move || post.send(Msg::Scanned(gen, scan_with_volume(folder.as_deref(), read, stamp))));
 }
 
-fn scan_with_volume(read: impl FnOnce() -> std::io::Result<Tree>, mut stamp: impl FnMut() -> Option<drives::VolumeStamp>) -> ScanAnswer {
+fn scan_with_volume(folder: Option<&Path>, read: impl FnOnce() -> std::io::Result<Tree>, mut stamp: impl FnMut() -> Option<drives::VolumeStamp>) -> ScanAnswer {
     let before = stamp();
     let result = read();
     let observed = Instant::now();
     let after = stamp();
-    if before == after { return ScanAnswer { volume: after, observed, result }; }
-    let volume = after.or_else(|| before.map(|old| drives::VolumeStamp { root: old.root, identity: None }));
+    let unchanged = before == after;
+    let volume = after.or_else(|| folder.and_then(drives::drive_root).map(|root| drives::VolumeStamp { root, identity: None }));
+    if unchanged { return ScanAnswer { volume, observed, result }; }
     ScanAnswer { volume, observed, result: Err(std::io::Error::other("The drive changed during the scan")) }
 }
 
@@ -915,9 +921,10 @@ impl Next {
             under_asked: false,
             drives_asked: false,
             drive_request_pending: false,
-            fixed_inventory: None,
+            fixed_inventory: Default::default(),
             inventory_at: None,
-            removed_drives: Default::default(),
+            volume_observations: Default::default(),
+            awaiting_scan_volume: None,
             scan_volume: None,
             #[cfg(test)]
             saved_fixture: None,
@@ -1053,16 +1060,20 @@ impl Next {
     /// Build a fresh place snapshot after a shared read or a scope change. Published rows keep
     /// their old Arc snapshot until the worker answers for this new generation.
     fn sync_search_places(&mut self) {
-        let root = search_places::current_root(self.page.tree.as_deref());
-        if self.saved_live_root != root {
-            self.saved_live_root = root;
-            self.refresh_saved_scans();
-        }
+        self.track_saved_live_root();
         self.page.places.retain(|p| p.slot.is_none());
         self.page.places.extend(self.page.more.slots().iter().enumerate().filter_map(|(k, p)| {
             p.as_ref().map(|p| Arc::new(Place::of_slot(k, p)))
         }));
         self.page.touch();
+    }
+
+    fn track_saved_live_root(&mut self) {
+        let root = search_places::current_root(self.page.tree.as_deref());
+        if self.saved_live_root != root {
+            self.saved_live_root = root;
+            self.refresh_saved_scans();
+        }
     }
 
     fn refresh_saved_scans(&mut self) {
@@ -1096,18 +1107,17 @@ impl Next {
 
     fn accept_search_drive_inventory(&mut self, observed: Instant, inventory: drives::DriveInventory, space: DriveSpace, scope: Rect, effect: &mut impl FnMut(SearchEffect)) {
         self.drive_request_pending = false;
-        if self.inventory_at.is_some_and(|at| observed < at) {
+        if self.inventory_at.into_iter().chain(self.volume_observations.values().copied()).any(|at| observed < at) {
             effect(SearchEffect::DiscoverDrives);
             return;
         }
         self.inventory_at = Some(observed);
-        let changed: Vec<_> = self.fixed_inventory.iter().flatten().filter(|(root, before)| {
+        let changed: Vec<_> = self.fixed_inventory.iter().filter(|(root, before)| {
             before.is_none() || inventory.fixed.get(*root) != Some(*before)
         }).map(|(root, _)| root.clone()).collect();
-        self.removed_drives.retain(|root| !inventory.fixed.contains_key(root));
-        self.removed_drives.extend(changed.iter().filter(|root| !inventory.fixed.contains_key(*root)).cloned());
-        self.fixed_inventory = Some(inventory.fixed);
-        let fixed = self.fixed_inventory.as_ref().unwrap();
+        self.fixed_inventory = inventory.fixed;
+        self.volume_observations.clear();
+        let fixed = &self.fixed_inventory;
         let old_count = self.page.places.len();
         self.page.places.retain(|p| p.volume.as_ref().is_none_or(|volume| volume.matches(fixed)));
         let places_removed = old_count != self.page.places.len();
@@ -1164,8 +1174,8 @@ impl Next {
         self.page.more.initialize_scope(|| self.page.settings.search_drive_lists(&fixed));
         // Pictures and timed runs use only their explicit fixtures.
         let Some(post) = self.post.clone().filter(|_| self.saves) else { return };
-        let cur = search_places::current_root(self.page.shown_tree().map(Arc::as_ref));
-        for root in self.page.more.drives_to_read(&fixed, cur.as_deref()) {
+        self.track_saved_live_root();
+        for root in self.page.more.drives_to_read(&fixed, self.saved_live_root.as_deref()) {
             self.start_search_drive(root);
         }
         let count = self.saved_scan_limit();
@@ -1185,15 +1195,17 @@ impl Next {
     }
 
     fn take_saved_scan_list(&mut self, request: u64, entries: Vec<sprawl_advisor::history::Entry>) {
+        self.track_saved_live_root();
         if request == self.saved_scan_request {
-            let cur = search_places::current_root(self.page.shown_tree().map(Arc::as_ref));
             let count = self.saved_scan_limit();
             let startup: Vec<_> = self.page.places.iter().filter(|p| !p.scan && p.slot.is_none() && p.saved.is_none())
                 .map(|p| search_places::norm(&p.root)).collect();
-            let newest = search_places::saved_scans_with(entries, cur.as_deref(), self.page.more.drives_on(), count, |root| {
+            let newest = search_places::saved_scans_with(entries, self.saved_live_root.as_deref(), self.page.more.drives_on(), count, |root| {
                 !startup.iter().any(|start| search_places::within(root, start) || search_places::within(start, root))
             });
             self.page.more.read_saved(newest);
+        } else if self.page.on_search() {
+            self.open_search_places();
         }
     }
 
@@ -1981,7 +1993,7 @@ impl Next {
         let read = scan_reader(source, sprawl_advisor::exclusions::configured, progress.clone(), move |own| {
             swapping.send(Msg::Skipping(gen, own));
         });
-        spawn_scan_read(Poster::Host(proxy), gen, read, move || volume_path.as_deref().and_then(drives::volume_stamp));
+        spawn_scan_read(Poster::Host(proxy), gen, volume_path.clone(), read, move || volume_path.as_deref().and_then(drives::volume_stamp));
         cx.set_title(&self.title_for(Some(&subject)));
         self.page.header.job = Some(Job { subject, progress, started: Instant::now() });
         self.page.said = None;
@@ -2029,7 +2041,19 @@ impl Next {
     /// screen stays and the status line says why there is no new one.
     fn scanned(&mut self, gen: u64, answer: ScanAnswer, effect: &mut impl FnMut(SearchEffect)) {
         if gen != self.scan_gen { return; }
-        let Some(job) = self.page.header.job.take() else { return };
+        let Some(job) = self.page.header.job.as_ref() else { return };
+        if answer.result.is_ok() && self.pending.is_none() && !job.progress.is_cancelled() {
+            let unconfirmed = answer.volume.as_ref().filter(|stamp| {
+                stamp.identity.is_some() && self.scan_observation_is_stale(stamp, answer.observed)
+            });
+            if let Some(stamp) = unconfirmed {
+                effect(SearchEffect::ConfirmScanVolume(gen, stamp.root.clone()));
+                self.awaiting_scan_volume = Some(answer);
+                return;
+            }
+        }
+        self.awaiting_scan_volume = None;
+        let job = self.page.header.job.take().unwrap();
         self.page.header.ended = true;
         let secs = job.started.elapsed().as_secs_f64();
         let ScanAnswer { volume, observed, result } = answer;
@@ -2045,7 +2069,7 @@ impl Next {
         } else { result };
         match result {
             Ok(tree) => {
-                self.scan_volume = volume;
+                self.scan_volume = volume.filter(|stamp| stamp.identity.is_some());
                 let csv = tree.method == sprawl_core::ScanMethod::Csv;
                 let root = if csv { tree.root_path.clone() } else { job.subject.clone() };
                 let line = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method));
@@ -2106,17 +2130,29 @@ impl Next {
         self.scan_line = None;
     }
 
-    fn observe_scan_volume(&mut self, stamp: &drives::VolumeStamp, observed: Instant, effect: &mut impl FnMut(SearchEffect)) -> bool {
-        if self.fixed_inventory.as_ref().is_some_and(|known| stamp.matches(known)) {
-            self.inventory_at = self.inventory_at.max(Some(observed));
-            return true;
+    fn scan_observation_is_stale(&self, stamp: &drives::VolumeStamp, observed: Instant) -> bool {
+        !stamp.matches(&self.fixed_inventory) && (self.inventory_at.is_some_and(|time| observed < time) ||
+            self.volume_observations.get(&stamp.root).is_some_and(|&time| observed < time))
+    }
+
+    fn confirm_scan_volume(&mut self, gen: u64, observed: Instant, stamp: Option<drives::VolumeStamp>, effect: &mut impl FnMut(SearchEffect)) {
+        if gen != self.scan_gen { return; }
+        let Some(mut answer) = self.awaiting_scan_volume.take() else { return };
+        if answer.volume != stamp {
+            let Some(old) = answer.volume.take() else { return };
+            answer.volume = stamp.or(Some(drives::VolumeStamp { root: old.root, identity: None }));
+            answer.result = Err(std::io::Error::other("The drive changed during the scan"));
         }
-        let previously_seen = self.removed_drives.contains(&stamp.root) ||
-            self.fixed_inventory.as_ref().is_some_and(|known| known.contains_key(&stamp.root));
-        if previously_seen && self.inventory_at.is_some_and(|at| observed < at) { return false; }
-        self.inventory_at = self.inventory_at.max(Some(observed));
-        self.removed_drives.remove(&stamp.root);
-        self.fixed_inventory.get_or_insert_with(Default::default).insert(stamp.root.clone(), stamp.identity.clone());
+        answer.observed = observed;
+        self.scanned(gen, answer, effect);
+    }
+
+    fn observe_scan_volume(&mut self, stamp: &drives::VolumeStamp, observed: Instant, effect: &mut impl FnMut(SearchEffect)) -> bool {
+        if self.scan_observation_is_stale(stamp, observed) { return false; }
+        let known = stamp.matches(&self.fixed_inventory);
+        self.volume_observations.entry(stamp.root.clone()).and_modify(|time| *time = (*time).max(observed)).or_insert(observed);
+        if known { return true; }
+        self.fixed_inventory.insert(stamp.root.clone(), stamp.identity.clone());
         let _ = self.page.more.drop_drive(&stamp.root);
         let before = self.page.places.len();
         self.page.places.retain(|p| p.volume.as_ref().is_none_or(|old| old.root != stamp.root || (stamp.identity.is_some() && old == stamp)));
@@ -2128,7 +2164,7 @@ impl Next {
             self.other_search_places_changed();
         }
         effect(SearchEffect::DiscoverDrives);
-        stamp.identity.is_some()
+        true
     }
 
     fn tree_changed(&mut self) {
@@ -2147,7 +2183,9 @@ impl Next {
                     self.page.reading.remove(at);
                 }
                 match result {
-                    Ok(place) if self.fixed_inventory.as_ref().zip(place.volume.as_ref()).is_some_and(|(fixed, stamp)| !stamp.matches(fixed)) => {
+                    Ok(place) if place.volume.as_ref().is_some_and(|stamp| {
+                        (self.inventory_at.is_some() || self.fixed_inventory.contains_key(&stamp.root)) && !stamp.matches(&self.fixed_inventory)
+                    }) => {
                         self.page.failed.push((label, "The drive changed while reading this folder.".into()));
                     }
                     Ok(place) => {
@@ -2179,6 +2217,7 @@ impl Next {
             Msg::Drives(observed, list, space) => self.accept_search_drive_inventory(observed, list, space, self.page.lay(view.w, view.h).scope, &mut effect),
             Msg::Skipping(gen, own) => self.skipping(gen, own),
             Msg::Scanned(gen, answer) => self.scanned(gen, answer, &mut effect),
+            Msg::ScanVolumeConfirmed(gen, observed, stamp) => self.confirm_scan_volume(gen, observed, stamp, &mut effect),
             Msg::Filtered(pattern, base, tree) => self.filtered(pattern, base, tree),
             Msg::Said(text) => self.page.said = Some(text),
             Msg::Space(subject, asked, space) => { self.page.header.set_space(&subject, asked, space); }
@@ -2250,6 +2289,8 @@ impl Next {
             self.page.places.retain(|p| !p.scan);
             self.scan_pending = self.page.held;
             if self.scan_pending {
+                self.sync_search_places();
+                if self.page.on_search() { self.open_search_places(); }
                 return;
             }
             self.sync_search_places();
@@ -3146,6 +3187,7 @@ impl Next {
             Cmd::Sort(column) => self.sort_column(view, column),
             Cmd::Reverse if !self.page.on_search() => self.sort_view(view, ViewCmd::Reverse, "Reverse Order"),
             Cmd::Reverse => {
+                self.page.said = None;
                 self.page.sort_reverse();
                 self.search();
                 self.save_table();
@@ -3161,6 +3203,7 @@ impl Next {
     fn sort_column(&mut self, view: &View, column: u32) {
         if self.page.on_search() {
             if self.page.sort_by(column) {
+                self.page.said = None;
                 self.search();
                 self.save_table();
             }
@@ -3171,9 +3214,12 @@ impl Next {
 
     fn sort_view(&mut self, view: &View, cmd: ViewCmd, title: &str) {
         let tab = self.page.tab;
-        if self.view_command(view, tab, cmd).is_none_or(|d| d.refused) {
+        let done = self.view_command(view, tab, cmd);
+        if done.as_ref().is_none_or(|d| d.refused) {
             let name = if self.page.slots.get(tab).is_some_and(|s| s.is_built()) { page::TABS[tab] } else { "" };
             self.page.said = Some(commands_logic::sort_refusal(name, title));
+        } else if done.is_some_and(|d| !d.preparing) {
+            self.page.said = None;
         }
     }
 
@@ -3737,6 +3783,15 @@ impl App for Next {
                 SearchEffect::Title(title) => cx.set_title(&title),
                 SearchEffect::MeasureSpace(root, asked) => self.fetch_space(root, asked),
                 SearchEffect::DiscoverDrives => self.request_search_drive_inventory(discover_search_drives),
+                SearchEffect::ConfirmScanVolume(gen, root) => {
+                    if let Some(post) = self.post.clone() {
+                        std::thread::spawn(move || {
+                            let observed = Instant::now();
+                            let stamp = drives::volume_stamp(Path::new(&root));
+                            post.send(Msg::ScanVolumeConfirmed(gen, observed, stamp));
+                        });
+                    }
+                }
                 SearchEffect::StartScan(source) => self.start_scan(cx, source),
                 SearchEffect::Mode(mode) => self.set_mode(cx, mode),
             }
@@ -5370,11 +5425,16 @@ mod tests {
             n.page.header.job = Some(Job { subject: PathBuf::from(&folder), progress: Progress::new(), started: Instant::now() });
             let tree = fixture_tree(&folder, name);
             let stamp = drives::VolumeStamp { root: drive.into(), identity: Some((serial, "fixture".into())) };
-            spawn_scan_read(post.clone(), n.scan_gen, move || Ok(tree), move || Some(stamp.clone()));
+            spawn_scan_read(post.clone(), n.scan_gen, Some(PathBuf::from(folder)), move || Ok(tree), move || Some(stamp.clone()));
             let scanned = messages.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(matches!(scanned, Msg::Scanned(..)));
-            if serial == 3 {
-                let newer = Msg::Drives(Instant::now(), fixture_inventory(&[(r"D:\", 2)]), None);
+            let newer = match serial {
+                3 => Some((r"D:\", 2)),
+                5 => Some((r"F:\", 4)),
+                _ => None,
+            };
+            if let Some(known) = newer {
+                let newer = Msg::Drives(Instant::now(), fixture_inventory(&[known]), None);
                 assert!(n.dispatch_search_message(&WINDOW, newer, |_| {}).is_none());
             }
             assert!(n.dispatch_search_message(&WINDOW, scanned, |e| effects.push(e)).is_none());
@@ -5411,10 +5471,124 @@ mod tests {
         let older_reply = Msg::Drives(old_inventory, fixture_inventory(&[(drive, 1)]), None);
         assert!(n.dispatch_search_message(&WINDOW, older_reply, |_| {}).is_none());
         assert!(n.page.live(), "an older inventory cannot take disk B away");
+        effects.clear();
         publish(&mut n, 3, r"E:\", "new-drive.bin", &mut effects);
+        assert!(effects.iter().any(|e| matches!(e, SearchEffect::ConfirmScanVolume(_, root) if root == r"E:\")));
+        assert!(n.awaiting_scan_volume.is_some());
+        assert!(messages.try_recv().is_err(), "the unconfirmed scan has not started indexing");
+        assert_eq!(name_of(&n, n.page.hits.rows[0]), "disk-b.bin");
+        let confirmed = drives::VolumeStamp { root: r"E:\".into(), identity: Some((3, "fixture".into())) };
+        let reply = Msg::ScanVolumeConfirmed(n.scan_gen, Instant::now(), Some(confirmed));
+        assert!(n.dispatch_search_message(&WINDOW, reply, |_| {}).is_none());
         index(&mut n);
         assert!(answer(&mut n, &answers));
         assert_eq!(name_of(&n, n.page.hits.rows[0]), "new-drive.bin");
+        effects.clear();
+        publish(&mut n, 4, r"F:\", "attached-after-inventory.bin", &mut effects);
+        assert!(!effects.iter().any(|e| matches!(e, SearchEffect::ConfirmScanVolume(..))));
+        index(&mut n);
+        assert!(answer(&mut n, &answers));
+        assert_eq!(name_of(&n, n.page.hits.rows[0]), "attached-after-inventory.bin");
+        publish(&mut n, 5, r"G:\", "unconfirmed.bin", &mut effects);
+        assert!(n.awaiting_scan_volume.is_some());
+        let different = drives::VolumeStamp { root: r"G:\".into(), identity: Some((6, "fixture".into())) };
+        let reply = Msg::ScanVolumeConfirmed(n.scan_gen, Instant::now(), Some(different));
+        assert!(n.dispatch_search_message(&WINDOW, reply, |_| {}).is_none());
+        assert!(n.awaiting_scan_volume.is_none());
+        assert_eq!(n.page.tree.as_ref().unwrap().root_path, Path::new(r"F:\Live"));
+        assert!(messages.try_recv().is_err(), "a different identity cannot publish the old index");
+    }
+
+    #[test]
+    fn a_rescan_retires_the_rows_of_a_missing_or_now_removable_drive() {
+        for removable in [false, true] {
+            let (mut n, answers) = dispatching();
+            let (send, messages) = std::sync::mpsc::channel();
+            n.post = Some(Poster::Test(send.clone()));
+            let folder = PathBuf::from(r"D:\Live");
+            let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: Some((1, "fixture".into())) };
+            let prepare = |n: &mut Next| {
+                n.scan_gen += 1;
+                n.page.header.job = Some(Job { subject: folder.clone(), progress: Progress::new(), started: Instant::now() });
+                n.scan_gen
+            };
+            let gen = prepare(&mut n);
+            spawn_scan_read(Poster::Test(send.clone()), gen, Some(folder.clone()),
+                || Ok(fixture_tree(r"D:\Live", "old.bin")), move || Some(stamp.clone()));
+            for _ in 0..2 {
+                let message = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(n.dispatch_search_message(&WINDOW, message, |_| {}).is_none());
+            }
+            n.set_box("ext:bin", 7);
+            assert!(answer(&mut n, &answers));
+            let old = n.page.search_target(n.page.hits.rows.clone());
+            let gen = prepare(&mut n);
+            spawn_scan_read(Poster::Test(send), gen, Some(folder.clone()), move || {
+                if removable { Ok(fixture_tree(r"D:\Live", "removable.bin")) }
+                else { Err(std::io::Error::other("fixture drive unplugged")) }
+            }, || None);
+            let failed = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(n.dispatch_search_message(&WINDOW, failed, |_| {}).is_none());
+            assert!(matches!(n.resolve_row(RowCmd::Open, old), RowRun::Nothing));
+            if removable {
+                assert!(!n.page.live(), "the old fixed-volume rows are inert while the new index is built");
+                let indexed = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(n.dispatch_search_message(&WINDOW, indexed, |_| {}).is_none());
+                assert!(answer(&mut n, &answers));
+                assert_eq!(name_of(&n, n.page.hits.rows[0]), "removable.bin");
+            } else {
+                assert!(n.page.tree.is_none(), "a failed read cannot keep the unplugged tree");
+            }
+        }
+    }
+
+    #[test]
+    fn observing_a_single_drive_does_not_disqualify_another_startup_drive() {
+        let (mut n, _answers) = dispatching();
+        let (send, messages) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(send.clone()));
+        let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: Some((1, "fixture".into())) };
+        let folder = PathBuf::from(r"D:\Live");
+        n.scan_gen += 1;
+        n.page.header.job = Some(Job { subject: folder.clone(), progress: Progress::new(), started: Instant::now() });
+        spawn_scan_read(Poster::Test(send), n.scan_gen, Some(folder), || Ok(fixture_tree(r"D:\Live", "live.bin")),
+            move || Some(stamp.clone()));
+        for _ in 0..2 {
+            let message = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(n.dispatch_search_message(&WINDOW, message, |_| {}).is_none());
+        }
+        let mut startup = find::of_scan(Arc::new(fixture_tree(r"C:\Startup", "startup.bin")));
+        startup.scan = false;
+        startup.volume = Some(drives::VolumeStamp { root: r"C:\".into(), identity: Some((2, "fixture".into())) });
+        assert!(n.dispatch_search_message(&WINDOW, Msg::Place("startup fixture".into(), Ok(startup)), |_| {}).is_none());
+        assert!(n.page.places.iter().any(|p| p.root == Path::new(r"C:\Startup")));
+        assert!(n.dispatch_search_message(&WINDOW, Msg::Drives(Instant::now(), fixture_inventory(&[(r"D:\", 1)]), None),
+            |_| {}).is_none());
+        assert!(!n.page.places.iter().any(|p| p.root == Path::new(r"C:\Startup")),
+            "a full inventory can establish absence");
+    }
+
+    #[test]
+    fn options_sort_clears_a_previous_refusal_on_success() {
+        struct SortBody;
+        impl tabs::Body for SortBody {
+            fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
+            fn command(&mut self, cmd: ViewCmd, _: Rect, _: &Frame) -> Done {
+                Done { refused: !matches!(cmd, ViewCmd::Sort("Name")), ..Done::default() }
+            }
+        }
+        let mut n = next();
+        n.page.tab = page::SEARCH_TAB;
+        assert!(n.dispatch_options(&WINDOW, Cmd::SortTitle("Items")));
+        assert!(n.page.said.is_some());
+        assert!(n.dispatch_options(&WINDOW, Cmd::Sort(menus::COL_NAME)));
+        assert!(n.page.said.is_none());
+        n.page.tab = page::TREE_TAB;
+        n.page.slots[page::TREE_TAB] = tabs::Slot::built(SortBody);
+        assert!(n.dispatch_options(&WINDOW, Cmd::SortTitle("Items")));
+        assert!(n.page.said.is_some());
+        assert!(n.dispatch_options(&WINDOW, Cmd::Sort(menus::COL_NAME)));
+        assert!(n.page.said.is_none());
     }
 
     #[test]
@@ -5801,6 +5975,44 @@ mod tests {
             p.saved.map(|_| p.ix.name(id))
         }).collect();
         assert_eq!(saved, ["archive.bin"]);
+    }
+
+    #[test]
+    fn the_saved_cap_leaves_room_for_the_uncovered_archive() {
+        let history = saved_fixture_set(&[(r"D:\Work", "work.bin", 3), (r"D:\Work\Client", "client.bin", 2), (r"E:\Archive", "archive.bin", 1)]);
+        let (mut n, answers) = dispatching();
+        let (post, messages) = std::sync::mpsc::channel();
+        n.saves = true;
+        n.saved_fixture = Some(history.path().into());
+        n.page.settings.remember("snapshots", "1");
+        n.page.settings.remember("searchSnapshots", "2");
+        n.post = Some(Poster::Test(post));
+        n.set_box("ext:bin", 7);
+        n.open_search_places();
+        collect_saved_list(&mut n, &messages);
+        assert!(answer(&mut n, &answers));
+        let names: Vec<_> = n.page.hits.rows.iter().map(|&row| name_of(&n, row)).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"work.bin".to_owned()));
+        assert!(names.contains(&"archive.bin".to_owned()));
+    }
+
+    #[test]
+    fn the_saved_loader_reserves_the_live_root_while_filtering() {
+        let history = saved_fixture_set(&[(r"D:\Live", "covered.bin", 2), (r"E:\Archive", "archive.bin", 1)]);
+        let (mut n, _) = dispatching();
+        let (post, messages) = std::sync::mpsc::channel();
+        n.saves = true;
+        n.saved_fixture = Some(history.path().into());
+        n.page.settings.remember("snapshots", "1");
+        n.page.settings.remember("searchSnapshots", "1");
+        n.post = Some(Poster::Test(post));
+        n.page.tree = Some(Arc::new(fixture_tree(r"D:\Live", "live.bin")));
+        n.page.held = true;
+        assert!(n.page.shown_tree().is_none());
+        n.open_search_places();
+        collect_saved_list(&mut n, &messages);
+        assert_eq!(n.page.more.slots().iter().flatten().next().unwrap().ix.root_path(), Path::new(r"E:\Archive"));
     }
 
     #[test]
