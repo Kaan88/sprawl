@@ -578,8 +578,10 @@ fn check_again_after_a_held_privacy_set_opens_its_review_again() {
     b.c.toggle_privacy_ok();
     assert!(b.c.privacy_ok());
     b.c.set_done(Some(sprawl_shell::cleanup_logic::Done { privacy_open: vec!["Chrome".into()], ..Default::default() }));
-    act_on(&mut b, &mut flow, FlowHit::PrivacyAgain, &Fake::default());
+    let fake = Fake::default();
+    act_on(&mut b, &mut flow, FlowHit::PrivacyAgain, &fake);
     assert!(b.c.done().is_none() && b.c.is_reviewing(), "the result closed and the review open again");
+    assert!(fake.asked.borrow().contains(&"tools"), "opened as Review opens it: the administrator switch loaded first");
     assert!(b.procs.is_some(), "the browsers read again");
     assert!(!b.c.privacy_ok(), "asked again");
     assert!(b.c.running().is_none());

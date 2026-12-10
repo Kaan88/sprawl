@@ -806,11 +806,21 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
             flow.said = None;
             *h.procs = Some((Instant::now(), world.procs()));
             if let Some(a) = a {
+                // the review opened as Review opens it (the protected setting loaded first, the
+                // programs read, the "up to" items counted; rules owed make the report again)
                 if !ticked_privacy(c, a).is_empty() {
-                    c.review_ticks();
-                    let origin = flow.origin.unwrap_or(Origin::Cleaners);
-                    let shown = privacy_shown(c, a, h.memory, world);
-                    flow.opened(origin, &a.tree.root_path, shown);
+                    match open_review(c, a, h.memory, h.procs, world) {
+                        Opened::Review => {
+                            let origin = flow.origin.unwrap_or(Origin::Cleaners);
+                            let shown = privacy_shown(c, a, h.memory, world);
+                            flow.opened(origin, &a.tree.root_path, shown);
+                        }
+                        Opened::Owed => {
+                            out.again = true;
+                            flow.said = Some(OWED.into());
+                        }
+                        Opened::Nothing => {}
+                    }
                 }
             }
         }
