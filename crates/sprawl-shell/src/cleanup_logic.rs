@@ -46,6 +46,8 @@ pub struct Cleanup {
     /// was counted in: shown as counted only while that is as it is now ([`Cleanup::counted`]).
     measured: std::collections::HashMap<String, Counted>,
     measuring: Option<Receiver<(String, Counted)>>,
+    /// A count was asked for while another was going ([`Cleanup::owe_recount`]).
+    recount_owed: bool,
     /// Ticked privacy parts (Report::privacy), by lower-case path: only ever by the user, one by
     /// one. A set that went is unticked; one held back stays ticked for "Check again".
     privacy_ticked: HashSet<String>,
@@ -1119,6 +1121,23 @@ impl Cleanup {
     /// A count of what the ticked "up to" findings would free is still going.
     pub fn is_measuring(&self) -> bool {
         self.measuring.is_some()
+    }
+
+    /// The review's figures were asked for while a count was going, which may be of another
+    /// selection: one more count is owed, of the selection as it is when that one ends
+    /// ([`Cleanup::recount_due`]).
+    pub fn owe_recount(&mut self) {
+        self.recount_owed = true;
+    }
+
+    /// A count is owed ([`Cleanup::owe_recount`]) and none is going: true once, and it is
+    /// owed no more.
+    pub fn recount_due(&mut self) -> bool {
+        let due = self.recount_owed && self.measuring.is_none();
+        if due {
+            self.recount_owed = false;
+        }
+        due
     }
 
     /// What the counts the review shows are made in now: the plan the ticks make, and where
@@ -3781,6 +3800,30 @@ mod run_tests {
         let plan = c.count_plan(true);
         let counts: Vec<(u64, u64)> = picked.iter().map(|(_, f)| plan.job(f).unwrap().preview(&clean::Spare::default(), 0).map(|(p, _)| (p.files, p.bytes)).unwrap()).collect();
         assert_eq!(counts, [(2, 2000)], "each file once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra on PR 27, round 5 #6: a count asked for while another is going isn't lost: one
+    /// more is owed, and due once that one ends, of the selection as it is then.
+    #[test]
+    fn a_recount_asked_for_mid_count_is_made_after_it() {
+        let dir = fixture("recount");
+        let a = folder(&dir, "a");
+        let fa = finding(&a, Risk::Green, Remedy::Delete, Action::Match { pattern: "*.bin".into() });
+        let mut c = Cleanup::default();
+        c.toggle(key(&a));
+        c.measure_to(vec![fa.clone()], clean::Spare::default(), false);
+        assert!(c.is_measuring());
+        // the review asks while it goes (the WinUI app's `cleanup_measure`)
+        c.owe_recount();
+        assert!(!c.recount_due(), "not while a count is going");
+        let until = Instant::now() + Duration::from_secs(60);
+        while !matches!(c.poll_measured(), Some((_, true)) | None) {
+            assert!(Instant::now() < until, "the count never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(c.recount_due(), "due once it ended");
+        assert!(!c.recount_due(), "and only once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

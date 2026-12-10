@@ -270,8 +270,9 @@ impl State {
     /// The review opened: count what each pattern or keep-days item would free now, by the
     /// clean-up's own tests, off the UI thread.
     pub(crate) fn cleanup_measure(&mut self) {
-        // the report's own count is still going, and covers these
+        // a count is still going, maybe of another selection: one more is made once it ends
         if self.advisor.cleanup.is_measuring() {
+            self.advisor.cleanup.owe_recount();
             return;
         }
         let (c, bin_on) = (&self.advisor.cleanup, self.recycle_on());
@@ -309,6 +310,10 @@ impl State {
             if (review && any) || done {
                 self.advisor_redraw();
             }
+        }
+        // a count asked for while the last one went, of the selection as it is now
+        if self.advisor.cleanup.recount_due() {
+            self.cleanup_measure();
         }
         let Some(run) = self.advisor.cleanup.running.as_mut() else { return };
         let polled = run.poll();
