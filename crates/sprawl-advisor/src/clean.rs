@@ -1224,8 +1224,19 @@ pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_b
             }
         }
     };
-    let (_, top) = win::open_attrs(path).ok()?;
-    if odd_name(path) || never().path_hit(path).is_some() || spare.keeps(path) || new(path, &top) {
+    // the path as the run spells it, which is never one it refuses to read
+    let Ok(lexical) = sprawl_core::local::lexical(path) else { return Some(out) };
+    let path = lexical.as_path();
+    let (h, top) = win::open_attrs(path).ok()?;
+    // what the run refuses before it looks inside counts nothing: a whole drive, a folder above
+    // that is a link, a reparse point, cloud or offline, or leads elsewhere, and a path that no
+    // longer leads where it says ([`tree`])
+    let refused = match path.parent() {
+        None => true,
+        Some(parent) => sprawl_core::local::directory(parent).is_err() || !win::final_path(&h).is_some_and(|real| same_path(&real, path)),
+    };
+    drop(h);
+    if refused || odd_name(path) || never().path_hit(path).is_some() || spare.keeps(path) || new(path, &top) {
         return Some(out);
     }
     let plain_dir = |i: &win::Info| i.attrs & DIRECTORY != 0 && i.attrs & REPARSE == 0;
@@ -4993,6 +5004,45 @@ mod tests {
         assert!(o.problems.contains(&format!("{}: left as it is: it holds a special folder that isn't a link ({}), so its age can't be told", old.display(), inner.display())), "{:?}", o.problems);
         assert!(o.problems.contains(&format!("{}: {SPECIAL_FOLDER}", top.display())), "{:?}", o.problems);
         drop(tags);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Fable and Astra on PR 27: an item picked by itself beneath a folder the run won't go
+    /// through (one marked offline, a junction) is refused by the run's check of the folders
+    /// above it, and Preview, which counted it, now counts nothing for it too; beneath plain
+    /// folders both count it. Remove of a file, and Clear of a folder.
+    #[test]
+    fn preview_of_an_item_below_a_guarded_folder_counts_what_the_run_frees() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = crate::fixtures::dir("sprawl-preview-guarded");
+        let (offline, target, plain) = (base.join("offline"), base.join("target"), base.join("plain"));
+        for d in [&offline, &target, &plain] {
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+            std::fs::write(d.join("f.bin"), vec![0u8; 13]).unwrap();
+            std::fs::write(d.join("sub").join("s.bin"), vec![0u8; 7]).unwrap();
+        }
+        // FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS; a folder, offline
+        let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(&offline).unwrap();
+        win::set_attributes(&f, DIRECTORY | 0x1000).unwrap();
+        drop(f);
+        assert_ne!(win::open_attrs(&offline).unwrap().1.attrs & crate::dupes::NOT_LOCAL, 0, "the folder is marked offline");
+        let link = base.join("link");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output();
+        assert!(made.as_ref().is_ok_and(|o| o.status.success()), "this test needs mklink /J to work: {made:?}");
+        for (above, guarded) in [(&offline, true), (&link, true), (&plain, false)] {
+            for (item, action, size) in [(above.join("f.bin"), Action::Remove, 13), (above.join("sub"), Action::Clear { days: 0 }, 7)] {
+                let p = preview(&item, &action, &Spare::default(), 0).unwrap();
+                let o = run(&item, &action, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+                assert_eq!((p.bytes, p.files), (o.freed, o.files), "{}: Preview counts what the run frees: {:?}", item.display(), o.problems);
+                if guarded {
+                    assert_eq!((o.freed, o.files), (0, 0), "{}: {:?}", item.display(), o.problems);
+                    assert!(o.problems.len() == 1 && o.problems[0].contains("junction or reparse point"), "{}: {:?}", item.display(), o.problems);
+                } else {
+                    assert_eq!((o.freed, o.files), (size, 1), "{}: {:?}", item.display(), o.problems);
+                }
+            }
+        }
+        assert!(offline.join("f.bin").exists() && target.join("f.bin").exists() && target.join("sub").join("s.bin").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
