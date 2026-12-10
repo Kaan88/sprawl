@@ -123,6 +123,11 @@ pub(crate) enum Msg {
     Picked(Option<Source>),
     /// A line for the footer from a worker (a CSV export's result).
     Said(String),
+    /// The free space of the volume `subject` is on, read on a worker: (total, free) bytes.
+    Space(PathBuf, Option<(u64, u64)>),
+    /// "Scan here": the folder of the row it was asked on, worked out on a worker; None when
+    /// it is gone.
+    ScanHere(Option<PathBuf>),
 }
 
 /// What a scan reads.
@@ -594,7 +599,10 @@ impl Next {
                 hd.scanned = Some(Scanned::of(&tree, root.clone(), secs));
                 // a CSV names any path it likes: a network one is not asked for its free space
                 let remote = root.to_string_lossy().starts_with(r"\\");
-                hd.space = if csv && remote { None } else { drives::disk_space(&root) };
+                hd.space = None;
+                if !(csv && remote) {
+                    self.ask_space(root.clone());
+                }
                 if tree.method == sprawl_core::ScanMethod::Walk && !sprawl_core::is_elevated() {
                     self.page.said = Some(ADMIN_TIP.into());
                 }
@@ -882,9 +890,7 @@ impl Next {
                     if target.paths.len() > MAX_OPEN {
                         self.page.said = Some(commands_logic::open_limit_note(target.paths.len(), MAX_OPEN));
                     } else {
-                        for p in &target.paths {
-                            self.open_path(p);
-                        }
+                        self.open_paths(target.paths.clone());
                     }
                 } else if let Some(p) = first {
                     let _ = std::process::Command::new(explorer()).arg(p).spawn();
@@ -896,14 +902,11 @@ impl Next {
                 }
             }
             RowCmd::ScanHere => {
-                if let Some(p) = first {
-                    let folder = if p.is_dir() { p } else { p.parent().map(Path::to_path_buf).unwrap_or(p) };
-                    if folder.exists() {
-                        self.show_tab(cx, 0);
-                        self.start_scan(cx, Source::Folder(folder));
-                    } else {
-                        self.page.said = Some("That folder is gone.".into());
-                    }
+                // the disk is asked on a worker; the scan starts when it answers
+                if let (Some(p), Some(proxy)) = (first, self.proxy.clone()) {
+                    std::thread::spawn(move || {
+                        proxy.send(Msg::ScanHere(folder_to_scan(p)));
+                    });
                 }
             }
             RowCmd::CommandPrompt => {
@@ -1081,8 +1084,11 @@ impl Next {
                 self.scan_command(cx, "ScanSelectedDrive");
             } else if self.page.header.scanned.is_none() {
                 let root = self.page.header.picked_root().map(PathBuf::from);
-                self.page.header.space = root.as_deref().and_then(drives::disk_space);
-                self.page.header.selected = root;
+                self.page.header.space = None;
+                self.page.header.selected = root.clone();
+                if let Some(root) = root {
+                    self.ask_space(root);
+                }
             }
         }
     }
@@ -1314,26 +1320,55 @@ fn explorer() -> PathBuf {
 }
 
 impl Next {
-    /// Open on a result: Explorer opens it (the WinUI front end's `search_open`); one that is
-    /// gone is said so.
-    fn open_path(&mut self, path: &Path) {
-        let Ok(m) = std::fs::metadata(path) else {
-            self.page.said = Some(format!("{} isn't there any more. Scan again to update the results.", path.display()));
-            return;
-        };
-        let _ = std::process::Command::new(explorer()).arg(path).spawn();
-        self.page.said = Some(format!("{} {}", if m.is_dir() { "Opened" } else { "Opening" }, path.display()));
+    /// Open on results: Explorer opens each (the WinUI front end's `search_open`); one that is
+    /// gone is said so. On a worker, since a path may be on a sleeping disk or a share.
+    fn open_paths(&self, paths: Vec<PathBuf>) {
+        let Some(proxy) = self.proxy.clone() else { return };
+        std::thread::spawn(move || {
+            if let Some(said) = paths.iter().map(|p| open_path(p)).last() {
+                proxy.send(Msg::Said(said));
+            }
+        });
+    }
+
+    /// The free space of `subject`'s volume, asked on a worker (the disk may be asleep or a
+    /// share slow to answer); the facts card shows it if it still names `subject` then.
+    fn ask_space(&self, subject: PathBuf) {
+        let Some(proxy) = self.proxy.clone() else { return };
+        std::thread::spawn(move || {
+            let space = drives::disk_space(&subject);
+            proxy.send(Msg::Space(subject, space));
+        });
     }
 }
 
-/// A command prompt in `p`'s folder (a file's own folder), in a console of its own.
+/// Opens `path` with Explorer; what the footer says about it.
+fn open_path(path: &Path) -> String {
+    let Ok(m) = std::fs::metadata(path) else {
+        return format!("{} isn't there any more. Scan again to update the results.", path.display());
+    };
+    let _ = std::process::Command::new(explorer()).arg(path).spawn();
+    format!("{} {}", if m.is_dir() { "Opened" } else { "Opening" }, path.display())
+}
+
+/// The folder "Scan here" reads for the row at `p`: the row itself when it is a folder, else its
+/// own folder. None when that is gone.
+fn folder_to_scan(p: PathBuf) -> Option<PathBuf> {
+    let folder = if p.is_dir() { p } else { p.parent().map(Path::to_path_buf).unwrap_or(p) };
+    folder.exists().then_some(folder)
+}
+
+/// A command prompt in `p`'s folder (a file's own folder), in a console of its own. On a
+/// worker: whether `p` is a folder is asked of the disk.
 fn command_prompt(mut p: PathBuf) {
-    if !p.is_dir() {
-        p.pop();
-    }
-    use std::os::windows::process::CommandExt;
-    // CREATE_NEW_CONSOLE: this program has none to share
-    let _ = std::process::Command::new("cmd.exe").arg("/K").current_dir(p).creation_flags(0x10).spawn();
+    std::thread::spawn(move || {
+        if !p.is_dir() {
+            p.pop();
+        }
+        use std::os::windows::process::CommandExt;
+        // CREATE_NEW_CONSOLE: this program has none to share
+        let _ = std::process::Command::new("cmd.exe").arg("/K").current_dir(p).creation_flags(0x10).spawn();
+    });
 }
 
 /// `paths` on the clipboard, one a line; what the footer says about it.
@@ -1727,6 +1762,16 @@ impl App for Next {
             Msg::Picked(Some(source)) => self.start_scan(cx, source),
             Msg::Picked(None) => return,
             Msg::Said(text) => self.page.said = Some(text),
+            Msg::Space(subject, space) => {
+                if !self.page.header.set_space(&subject, space) {
+                    return;
+                }
+            }
+            Msg::ScanHere(Some(folder)) => {
+                self.show_tab(cx, 0);
+                self.start_scan(cx, Source::Folder(folder));
+            }
+            Msg::ScanHere(None) => self.page.said = Some("That folder is gone.".into()),
         }
         cx.request_redraw_all();
     }
@@ -2377,6 +2422,16 @@ mod tests {
         let mut n = next();
         n.write_setting("units", "uGB".into());
         assert!(n.writer.is_none());
+    }
+
+    #[test]
+    fn scan_here_reads_a_rows_folder_or_a_files_own_and_nothing_that_is_gone() {
+        let dir = two_folders();
+        let keep = dir.path().join("keep");
+        assert_eq!(folder_to_scan(keep.clone()), Some(keep.clone()));
+        assert_eq!(folder_to_scan(keep.join("keep.bin")), Some(keep.clone()));
+        assert_eq!(folder_to_scan(dir.path().join("gone").join("x.bin")), None);
+        assert!(open_path(&dir.path().join("gone")).contains("isn't there any more"));
     }
 
     /// A folder with `keep\a.bin` (100 bytes) and `skip\b.bin` (5000 bytes).

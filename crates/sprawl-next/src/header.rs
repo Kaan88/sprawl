@@ -164,6 +164,16 @@ impl Header {
         }
     }
 
+    /// The free space of `subject`'s volume came from a worker: kept when the facts card still
+    /// names `subject` (another scan or drive may have come meanwhile). False when it was not.
+    pub fn set_space(&mut self, subject: &Path, space: Option<(u64, u64)>) -> bool {
+        if self.subject() != Some(subject) {
+            return false;
+        }
+        self.space = space;
+        true
+    }
+
     /// What the facts card names: the scan on screen, or the drive picked.
     pub fn subject(&self) -> Option<&Path> {
         self.scanned.as_ref().map(|s| s.root.as_path()).or(self.selected.as_deref())
@@ -456,6 +466,22 @@ mod tests {
         h.job = Some(Job { subject: PathBuf::from(r"X:\"), progress: Progress::new(), started: Instant::now() });
         assert!(!h.rescan_shown(), "not while a scan reads");
         assert!(h.status_line(Instant::now()).starts_with("Scanning... 0 items ("));
+    }
+
+    #[test]
+    fn free_space_read_on_a_worker_is_kept_only_for_what_the_card_still_names() {
+        let mut h = Header::new(false);
+        h.selected = Some(PathBuf::from(r"C:\"));
+        assert!(!h.set_space(Path::new(r"D:\"), Some((100, 40))), "asked for a drive picked before");
+        assert_eq!(h.space, None);
+        assert!(h.set_space(Path::new(r"C:\"), Some((100, 40))));
+        assert_eq!(h.space, Some((100, 40)));
+        // a scan on screen is what the card names now
+        let s = Scanned { root: PathBuf::from(r"E:\Work"), method: ScanMethod::Walk, secs: 1.0, bytes: 0, files: 0, folders: 0, errors: 0 };
+        h.scanned = Some(s);
+        assert!(!h.set_space(Path::new(r"C:\"), Some((1, 1))));
+        assert!(h.set_space(Path::new(r"E:\Work"), None));
+        assert_eq!(h.space, None);
     }
 
     #[test]
