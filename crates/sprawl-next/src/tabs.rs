@@ -152,6 +152,11 @@ pub trait Body {
 
     /// The tab was left for another (not: the window lost the keyboard): [`hide`](Self::hide),
     /// and the picks made go.
+    /// Clears pointer hover when another part of the page takes the pointer.
+    fn pointer_leave(&mut self) -> bool {
+        false
+    }
+
     fn leave(&mut self) {
         self.hide();
     }
@@ -211,6 +216,8 @@ pub trait Body {
 
     /// Draws the popup, over everything else, in a window `w` by `h`.
     fn paint_menu(&mut self, _p: &mut Painter, _w: f32, _h: f32, _f: &Frame) {}
+
+    fn place_menu(&mut self, _p: &mut Painter, _window: Rect) {}
 
     /// The tab was left, or the window lost the keyboard: presses held are let go and the
     /// popup closes.

@@ -176,6 +176,7 @@ pub(crate) enum Msg {
     /// A worker finished the scan the views show (nothing to carry: the views take it from
     /// their cache when they are drawn).
     Prepared,
+    HistoryReady,
 }
 
 /// What a secondary press on a Search result opens ([`Next::search_menu`]).
@@ -643,9 +644,16 @@ impl Next {
         let p = &mut self.page;
         press::let_go_all(&mut [&mut p.field, &mut p.input, &mut p.filter, &mut p.filter_input, &mut p.header.drive, &mut self.bar, &mut p.armed]);
         p.table.cancel();
+        p.map.cancel_gesture();
         self.header_down = false;
         if let Some(body) = p.slots.get_mut(p.tab).and_then(|s| s.body()) {
             body.let_go();
+        }
+    }
+
+    fn record_pointer(&mut self, event: &Event) {
+        if let Event::PointerMove { x, y } = *event {
+            self.pointer = (x, y);
         }
     }
 
@@ -737,11 +745,23 @@ impl Next {
         self.show_tab_at(cx.now(), i);
     }
 
+    fn configure_benchmark(&mut self, folder: PathBuf, out: PathBuf) {
+        self.saves = false;
+        self.page.map.history_source = map::HistorySource::Fixture(None);
+        self.bench = Some(Box::new(map_bench::Bench::new(folder, out)));
+    }
+
+    fn apply_startup_settings(&mut self, settings: &Settings, now: Instant) -> Option<PathBuf> {
+        self.page.apply_settings(settings);
+        self.bench_begin(now)
+    }
+
     /// A `--map-times` run's start, at `now`: Tree View shown (the map lies under its panes, and
     /// the window opens on Search) and the map's frames timed. The folder to scan, when it is one.
     fn bench_begin(&mut self, now: Instant) -> Option<PathBuf> {
         let folder = self.bench.as_ref()?.folder();
         self.show_tab_at(now, page::TREE_TAB);
+        self.page.map.shown = true;
         self.page.map.times = Some(Vec::new());
         Some(folder)
     }
@@ -1055,9 +1075,18 @@ impl Next {
         self.write_setting(key, if on { "1" } else { "0" }.into());
     }
 
+    fn refuses_bench_command(&self, cmd: Cmd) -> bool {
+        self.bench.is_some() && matches!(cmd, Cmd::ExportCsv | Cmd::SaveMap | Cmd::NewInstance | Cmd::SelectFolder | Cmd::OpenCsv | Cmd::Explore | Cmd::CommandPrompt)
+    }
+
     /// Runs a command of the menu bar (or its shortcut).
     fn run(&mut self, cx: &mut Cx<'_, Msg>, cmd: Cmd) {
         self.page.said = None;
+        if self.refuses_bench_command(cmd) {
+            self.page.said = Some("That command is unavailable during --map-times.".into());
+            cx.request_redraw_all();
+            return;
+        }
         match cmd {
             Cmd::Off => {}
             Cmd::ScanAgain => self.scan_command(cx, "mScan"),
@@ -1201,6 +1230,10 @@ impl Next {
     /// Runs a row of the row menu on what it was opened for.
     fn run_row(&mut self, cx: &mut Cx<'_, Msg>, cmd: RowCmd, target: Target) {
         self.page.said = None;
+        if self.bench.is_some() && matches!(cmd, RowCmd::Open | RowCmd::Explore | RowCmd::Windows | RowCmd::CommandPrompt) {
+            self.page.said = Some("That command is unavailable during --map-times.".into());
+            return;
+        }
         let first = target.paths.first().cloned();
         match cmd {
             RowCmd::Off => {}
@@ -1265,6 +1298,11 @@ impl Next {
     /// checked by Sprawl; refused for several rows, a network path, a row of a scan still
     /// reading, and as administrator unless allowed (the WinUI front end's `shell_menu`).
     fn windows_menu(&mut self, cx: &mut Cx<'_, Msg>, path: PathBuf, on_scan: bool, picked: usize) {
+        if self.bench.is_some() {
+            self.page.said = Some("That command is unavailable during --map-times.".into());
+            cx.request_redraw_all();
+            return;
+        }
         if on_scan && self.page.header.job.is_some() {
             self.page.said = Some("A scan is running: the Windows menu for its rows is back when it has finished.".into());
             return;
@@ -1800,6 +1838,8 @@ impl App for Next {
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         self.marks.window = Some(Instant::now());
         self.proxy = Some(cx.proxy());
+        let proxy = cx.proxy();
+        self.page.map.history_wake = Some(Arc::new(move || { proxy.send(Msg::HistoryReady); }));
         // the views' scans are made on workers, which wake the window when one is ready
         let proxy = cx.proxy();
         views_body::wake_with(move || {
@@ -1819,7 +1859,7 @@ impl App for Next {
         // header is shown, and the window where it was left
         let settings = self.settings.take().and_then(|reading| reading.join().ok()).unwrap_or_default();
         sprawl_shell::format::DECIMAL.store(settings.bool("decimal") == Some(true), Ordering::Relaxed);
-        self.page.apply_settings(&settings);
+        let bench_folder = self.apply_startup_settings(&settings, cx.now());
         self.mode = settings_host::saved_mode(&settings);
         settings_host::apply_tuning(&settings);
         if self.mode != 0 {
@@ -1834,17 +1874,19 @@ impl App for Next {
         // The list of saved scans and every place are read on other threads: the box is on
         // screen and takes typing first, and the results fill in when they are read.
         let (proxy, folders) = (cx.proxy(), std::mem::take(&mut self.folders));
-        std::thread::spawn(move || {
-            for Pending { label, read } in find::pending(&folders, &settings) {
-                if !proxy.send(Msg::Reading(label.clone())) {
-                    return;
+        if self.bench.is_none() {
+            std::thread::spawn(move || {
+                for Pending { label, read } in find::pending(&folders, &settings) {
+                    if !proxy.send(Msg::Reading(label.clone())) {
+                        return;
+                    }
+                    let proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        proxy.send(Msg::Place(label, read()));
+                    });
                 }
-                let proxy = proxy.clone();
-                std::thread::spawn(move || {
-                    proxy.send(Msg::Place(label, read()));
-                });
-            }
-        });
+            });
+        }
         let proxy = cx.proxy();
         platform::watch_system_dark(move || {
             proxy.send(Msg::Theme);
@@ -1852,13 +1894,18 @@ impl App for Next {
         if let Some(s) = self.seconds {
             cx.timer_at("close", cx.now() + Duration::from_secs(s));
         }
-        if let Some(folder) = self.bench_begin(cx.now()) {
+        if let Some(folder) = bench_folder {
             cx.timer_at("bench-deadline", cx.now() + map_bench::DEADLINE);
             self.start_scan(cx, Source::Folder(folder));
         }
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        self.record_pointer(&event);
+        if event == Event::LayersRebuilt {
+            self.page.map.layers_rebuilt();
+            cx.request_redraw_all();
+        }
         let (w, h) = cx.size();
         let l = self.page.lay(w, h);
         if let Event::Modifiers(m) = &event {
@@ -1868,6 +1915,9 @@ impl App for Next {
         if press::is_lost(&event) {
             self.let_go(cx);
             self.settings_lost(cx, &event);
+            if matches!(event, Event::Scale(_)) {
+                self.page.map.invalidate_picks();
+            }
             if event == Event::Focus(false) {
                 // Alt+Tab took the keyboard: the release of Alt never comes, and menus close
                 self.page.strip.close();
@@ -1879,9 +1929,6 @@ impl App for Next {
                     body.hide();
                 }
             }
-            // a press held on the map is let go of
-            self.page.map.held = None;
-            self.page.map.sliding = false;
             return;
         }
         // the window's place is saved once it has been still for a moment
@@ -1909,10 +1956,6 @@ impl App for Next {
             }
             return;
         }
-        // the map's room: its bar, the map, the History panel
-        if self.map_event(cx, &event) {
-            return;
-        }
         // the filter box, on every tab: it answers its own presses, keys, menu and input method
         let filter_focused = self.page.focus == Focus::Filter;
         let out = self.page.filter.on_event(cx, &mut self.page.filter_input, l.filter, filter_focused, &event);
@@ -1934,6 +1977,10 @@ impl App for Next {
                 return;
             }
             _ => return,
+        }
+        // The filter's open menu can cover the map and has already received the event.
+        if self.map_event_to_host(cx, &event) {
+            return;
         }
         if self.page.on_search() {
             // the search box: it answers its own presses, keys, menu and input method
@@ -1984,7 +2031,6 @@ impl App for Next {
         }
         match event {
             Event::PointerMove { x, y } => {
-                self.pointer = (x, y);
                 if self.header_down {
                     // an edge being dragged, or a title on its way to another place
                     if self.page.table.drag_to(l.header, x, y) {
@@ -2228,7 +2274,7 @@ impl App for Next {
                 self.start_scan(cx, Source::Folder(folder));
             }
             Msg::ScanHere(_, None) => self.page.said = Some("That folder is gone.".into()),
-            Msg::Prepared => {}
+            Msg::Prepared | Msg::HistoryReady => {}
         }
         cx.request_redraw_all();
     }
@@ -2237,6 +2283,7 @@ impl App for Next {
         match name {
             "close" => return self.close_window(cx),
             "bench" | "bench-deadline" => return self.bench_timer(cx, name),
+            "map-layer" => return self.create_map_layer(cx),
             "place" => {
                 if let Some(value) = self.place.capture(cx.now(), cx.window()).filter(|_| self.saves) {
                     self.write_setting(PLACE_KEY, value);
@@ -2297,7 +2344,8 @@ impl App for Next {
         }
         // the map moved on and its 3D frame drawn, before the menus' copy is looked at: a new
         // frame of it under an open menu is a change of what is under the menu
-        let map = self.map_frame(cx, &view);
+        self.page.place_menus(p, &view);
+        let map = self.map_frame(cx, p, &view);
         let sliding = self.tab_moved.is_some_and(|at| cx.now().saturating_duration_since(at) < TAB_SLIDE);
         // The menus are frosted: each keeps a blurred copy of the page under it, taken when it
         // opens. When this frame draws the page under an open menu with anything changed, the
@@ -2365,15 +2413,9 @@ impl App for Next {
             // The map's composition layer: its devices take some milliseconds, made once the
             // first frame is up. Without one the map is drawn from frames read back.
             self.map_layer_tried = true;
-            match cx.create_layer() {
-                Ok(layer) => {
-                    self.page.map.layer = Some(layer);
-                    cx.request_redraw_all();
-                }
-                Err(e) => eprintln!("map layer: {e}"),
-            }
+            self.create_map_layer(cx);
         }
-        if report.on_screen && !self.drives_asked && !self.time {
+        if report.on_screen && !self.drives_asked && !self.time && self.bench.is_none() {
             // The drive picker's list, read once the first frame is up: asking every drive
             // for its label can wake a sleeping disk, and the window need not wait for it.
             self.drives_asked = true;
@@ -2501,6 +2543,7 @@ struct Args {
     /// Pictures of the map (`--map <view>`, `--paint <colour>`, `--hover <x>,<y>`, `--history
     /// <n>`, `--map-menu more|paint`, `--scanning`), on Tree View or File View over `--scan`.
     map: map_shot::MapShot,
+    history_root: Option<PathBuf>,
     /// `--map-times <folder> <out-dir>`: the map's measuring run in the window.
     map_times: Option<(PathBuf, PathBuf)>,
 }
@@ -2563,6 +2606,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--paint") => a.map.paint = Some(text()),
             Some("--hover") => a.map.hover = text().split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
             Some("--history") => a.map.history = text().parse().ok(),
+            Some("--history-root") => a.history_root = Some(PathBuf::from(it.next().ok_or("--history-root needs a snapshot directory")?)),
             Some("--map-menu") => a.map.menu = Some(text()),
             Some("--scanning") => a.map.scanning = true,
             Some("--map-times") => {
@@ -2581,10 +2625,11 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
 /// thread. Nothing of the user's is read or written: no settings, no saved scans, no drives
 /// (the picker lists the scanned folder's own drive, named plainly).
 fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
-    sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
+    seal_diagnostic_profile();
     let dark = a.dark.unwrap_or_else(platform::system_is_dark);
     let mut gfx = Gfx::new();
     let mut page = Page::new(dark, false, &Settings::default(), gfx.has_system_icon(page::icon::SEARCH));
+    page.map.history_source = map::HistorySource::Fixture(a.history_root.clone());
     if let Some(section) = &a.settings {
         return settings_picture(a, section, &mut page, &mut gfx, out);
     }
@@ -2756,6 +2801,15 @@ fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &mut Gfx, out
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
 }
 
+fn seal_diagnostic_profile() {
+    sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
+    sprawl_advisor::set_read_only(true);
+}
+
+fn read_startup_preferences(benchmark: bool) -> Option<std::thread::JoinHandle<Settings>> {
+    (!benchmark).then(|| std::thread::spawn(Settings::load))
+}
+
 fn main() {
     let main = Instant::now();
     clock::born();
@@ -2776,7 +2830,11 @@ fn main() {
     // The settings (one small file) are read on another thread while the window is made: the
     // window's place, the table's columns and the menus' ticks need them before the first
     // frame, and the read costs a few milliseconds the window need not wait for.
-    let reading = std::thread::spawn(Settings::load);
+    let benchmark = a.map_times.is_some();
+    if benchmark {
+        seal_diagnostic_profile();
+    }
+    let reading = read_startup_preferences(benchmark);
     let mut marks = Marks { main: Some(main), ..Marks::default() };
     marks.step("arguments read");
     let dark = platform::system_is_dark();
@@ -2787,11 +2845,9 @@ fn main() {
         // searched as soon as a place is read
         page.field.field_mut().set_text(&a.query);
     }
-    let mut app = Next::new(page, Some(reading), a.folders, a.time, a.seconds, marks);
+    let mut app = Next::new(page, reading, a.folders, a.time, a.seconds, marks);
     if let Some((folder, out)) = a.map_times {
-        // a measuring run writes no settings
-        app.saves = false;
-        app.bench = Some(Box::new(map_bench::Bench::new(folder, out)));
+        app.configure_benchmark(folder, out);
     }
     // `dark` is kept by the host through the system's settings changes (the toolkit's W14)
     // the map's 3D frame is shown by a composition layer in its slot (toolkit's J1 layers)

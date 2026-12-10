@@ -85,6 +85,9 @@ pub fn prepare(page: &mut Page, s: &MapShot, view: &View, scale: f32, folder: Op
         if let Some(said) = page.map.hist_toggle(off) {
             return Err(said);
         }
+        if page.map.hist.is_none() {
+            return Err("--history needs snapshots for this scan in --history-root".into());
+        }
         page.map.hist_seek(pos);
     }
     // three seconds of frames at 60 a second, the pointer put down a third of the way in
@@ -104,12 +107,18 @@ pub fn prepare(page: &mut Page, s: &MapShot, view: &View, scale: f32, folder: Op
             page.map.hover_at(x, y, false, false);
         }
         page.map.update_by(slot.w, slot.h, 1.0 / 60.0);
+        // The screenshot advances its own layout before sending synthetic hover coordinates.
+        page.map.presented = Some(slot);
         std::thread::sleep(Duration::from_millis(16));
     }
     if page.map.waiting() {
         return Err("the map has no scan to show".into());
     }
-    if !page.map.draw_frame(slot.w, slot.h, scale, true, true) {
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut bmp = mdshared_text::Bitmap::new(1, 1);
+    let painter = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, scale);
+    let px = crate::map_host::device_size(&painter, slot);
+    if !page.map.draw_frame(slot, px, scale, true, true) || page.map.picture.is_none() {
         return Err(page.map.gpu_error.clone().unwrap_or_else(|| "the map's frame could not be drawn".into()));
     }
     if let Some(menu) = &s.menu {

@@ -793,6 +793,20 @@ impl<V: Listing> Body for ViewBody<V> {
         self.view.draw_menu(p, &skin(f), w, h);
     }
 
+    fn place_menu(&mut self, p: &mut Painter, window: Rect) {
+        if let Some(menu) = &mut self.view.grid_mut().col_menu {
+            menu.place_in(p, window);
+        }
+    }
+
+    fn pointer_leave(&mut self) -> bool {
+        let changed = self.view.pointer_leave();
+        if changed {
+            self.rev += 1;
+        }
+        changed
+    }
+
     fn hide(&mut self) {
         self.view.cancel();
         self.view.grid_mut().col_menu = None;

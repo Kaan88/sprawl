@@ -179,14 +179,14 @@ impl Next {
                 let x = slot.x + slot.w * (0.05 + 0.9 * f);
                 let y = slot.y + slot.h * (0.45 + 0.1 * (b.count as f32 * 0.05).sin());
                 self.pointer = (x, y);
-                self.map_event(cx, &Event::PointerMove { x, y });
+                self.map_event_to_host(cx, &Event::PointerMove { x, y });
                 cx.request_redraw(room);
                 if b.count == 150 {
                     capture(cx, &b.out.join("window-hover.png"));
                 }
                 if b.count >= 300 {
                     b.summary("hovering (the pointer moved over the map every frame)");
-                    self.map_event(cx, &Event::PointerLeave);
+                    self.map_event_to_host(cx, &Event::PointerLeave);
                     b.enter(Phase::Rescan);
                     b.rescan_ended = None;
                     let folder = b.folder();

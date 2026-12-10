@@ -24,7 +24,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::submenu::{Cascade, Node};
@@ -80,6 +80,7 @@ pub enum HistPart {
 pub enum MapHover {
     Bar(BarItem),
     Hist(HistPart),
+    HistoryPanel,
     /// The map itself.
     Map,
 }
@@ -112,6 +113,13 @@ pub struct HistText {
 
 /// The map's state: its scene, galaxy and views, the scan it shows, the renderer and the
 /// pointer.
+#[derive(Default)]
+pub enum HistorySource {
+    #[default]
+    Profile,
+    Fixture(Option<std::path::PathBuf>),
+}
+
 pub struct MapView {
     pub scene: Scene,
     pub galaxy: Galaxy,
@@ -125,6 +133,9 @@ pub struct MapView {
     /// The History panel, while open, and its words.
     pub hist: Option<Hist>,
     pub hist_text: HistText,
+    pub filter: String,
+    pub history_source: HistorySource,
+    pub history_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The tree the map was laid out for, with its generation (bumped for each new tree).
     tree: Option<Arc<Tree>>,
     pub gen: u64,
@@ -143,7 +154,9 @@ pub struct MapView {
     /// The renderer has drawn since the map last changed.
     pub drawn_once: bool,
     /// The slot's size in DIPs and the scale it was last drawn at.
-    pub dims: (f32, f32, f32),
+    pub gpu_size: Option<((u32, u32), f32)>,
+    pub gpu_retry: Option<Instant>,
+    pub layer_retry: Option<Instant>,
     // the switches of Options > Map and Options > Show
     pub shown: bool,
     pub by_alloc: bool,
@@ -181,12 +194,18 @@ pub struct MapView {
     pub drag_dist: f32,
     /// A button held over the map: rotating (left) or panning (middle or right).
     pub held: Option<mdshared_ui::host::Button>,
+    pub double_click: bool,
+    /// The slot of the last successful draw, invalidated before geometry changes.
+    pub presented: Option<Rect>,
+    /// A previously presented swap-chain frame can remain visible while DXGI is busy.
+    pub frame_slot: Option<Rect>,
     /// The bar's menu while open (More views or Colour).
     pub menu: Option<(BarItem, Cascade<MapCmd>)>,
     /// The bar's items where they were drawn last.
     pub bar_rects: Vec<(BarItem, Rect)>,
     /// The History panel's parts where they were drawn last.
     pub hist_rects: Vec<(HistPart, Rect)>,
+    pub hist_panel: Option<Rect>,
     /// The History slider's track, while dragged.
     pub sliding: bool,
     last: Instant,
@@ -222,6 +241,9 @@ impl MapView {
             hud_pic: None,
             hist: None,
             hist_text: HistText::default(),
+            filter: String::new(),
+            history_source: HistorySource::Profile,
+            history_wake: None,
             tree: None,
             gen: 0,
             taken: SystemTime::now(),
@@ -231,7 +253,9 @@ impl MapView {
             selected: None,
             dirty: true,
             drawn_once: false,
-            dims: (0.0, 0.0, 1.0),
+            gpu_size: None,
+            gpu_retry: None,
+            layer_retry: None,
             shown: true,
             by_alloc: false,
             show_labels: true,
@@ -247,7 +271,7 @@ impl MapView {
             layer: None,
             attached: None,
             picture: None,
-            show: Show::Layer,
+            show: Show::Picture,
             labels: Vec::new(),
             hover: None,
             armed: mdshared_ui::press::Armed::new(),
@@ -257,9 +281,13 @@ impl MapView {
             last_pointer: (0.0, 0.0),
             drag_dist: 0.0,
             held: None,
+            double_click: false,
+            presented: None,
+            frame_slot: None,
             menu: None,
             bar_rects: Vec::new(),
             hist_rects: Vec::new(),
+            hist_panel: None,
             sliding: false,
             last: Instant::now(),
             last_live: Instant::now(),
@@ -409,35 +437,8 @@ impl MapView {
             }
             (None, _) => {}
         }
-        let same = match (tree, &self.tree) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
-            let live = if job.is_none() { self.live.take() } else { None };
-            match (tree, live.filter(|l| !l.index.is_empty())) {
-                // Let the live boxes open up into the real folders.
-                (Some(t), Some(live)) => {
-                    let real: HashMap<&str, usize> = t.nodes[ROOT].children.iter().map(|&c| (t.nodes[c].name.as_str(), c)).collect();
-                    let lt = &live.tree;
-                    self.scene.rekey(&|old| if old == ROOT { Some(ROOT) } else { real.get(lt.nodes[old].name.as_str()).copied() });
-                    self.scene.start_wave();
-                    self.taken = SystemTime::now();
-                }
-                _ => self.scene.clear(),
-            }
-            self.tree = tree.cloned();
-            self.gen += 1;
-            self.root = ROOT;
-            self.scan = None;
-            self.hist_close();
-            self.views.shown = None;
-            self.views.hover = None;
-            self.galaxy.hover = None;
-            self.tip = None;
-            self.render();
-        } else if job.is_none() && self.live.is_some() {
+        self.tree_changed(tree, job.is_some());
+        if job.is_none() && self.live.is_some() {
             // a scan stopped with the old tree kept: the live picture goes
             self.live = None;
             self.scene.clear();
@@ -464,6 +465,55 @@ impl MapView {
         if self.path_line.is_empty() || self.hover != Some(MapHover::Map) {
             self.path_line = self.root_line();
         }
+    }
+
+    pub fn tree_changed(&mut self, tree: Option<&Arc<Tree>>, scanning: bool) {
+        let same = match (tree, &self.tree) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            let live = if scanning { None } else { self.live.take() };
+            match (tree, live.filter(|l| !l.index.is_empty())) {
+                // Let the live boxes open up into the real folders.
+                (Some(t), Some(live)) => {
+                    let real: HashMap<&str, usize> = t.nodes[ROOT].children.iter().map(|&c| (t.nodes[c].name.as_str(), c)).collect();
+                    let lt = &live.tree;
+                    self.scene.rekey(&|old| if old == ROOT { Some(ROOT) } else { real.get(lt.nodes[old].name.as_str()).copied() });
+                    self.scene.start_wave();
+                    self.taken = SystemTime::now();
+                }
+                _ => self.scene.clear(),
+            }
+            self.tree = tree.cloned();
+            self.gen += 1;
+            self.root = ROOT;
+            self.selected = None;
+            self.scan = None;
+            self.hist_close();
+            self.views.shown = None;
+            self.views.out.clear();
+            self.galaxy.clear();
+            self.invalidate_picks();
+            self.render();
+        }
+    }
+
+    pub fn cancel_gesture(&mut self) {
+        self.armed.cancel();
+        self.held = None;
+        self.double_click = false;
+        self.sliding = false;
+    }
+
+    pub fn invalidate_picks(&mut self) {
+        self.presented = None;
+        self.frame_slot = None;
+        self.labels.clear();
+        self.cancel_gesture();
+        self.hover = None;
+        self.leave();
     }
 
     /// The bar's line at rest: the root's path.
@@ -534,6 +584,7 @@ impl MapView {
     /// [`update`](Self::update) by `dt` seconds (a picture's run plays the motion out by steps).
     pub fn update_by(&mut self, w: f32, h: f32, dt: f32) -> bool {
         if (w, h) != (self.scene.w, self.scene.h) {
+            self.invalidate_picks();
             self.scene.w = w;
             self.scene.h = h;
             self.dirty = true;
@@ -585,7 +636,8 @@ impl MapView {
         let Some(kind) = self.views.kind else { return false };
         self.views_cache();
         if matches!(kind, Kind::Tideline | Kind::TreeRings | Kind::Isobars | Kind::Rose) {
-            self.views.load_history(self.gen, self.tree.clone(), self.taken);
+            let base = self.history_base();
+            self.views.load_current_history(self.gen, self.tree.clone(), self.taken, base, self.history_wake.clone());
         }
         let Some(t) = self.tree.clone() else { return false };
         let by_alloc = self.by_alloc && self.scan.as_ref().is_some_and(|s| s.alloc.len() == t.nodes.len());
@@ -630,41 +682,51 @@ impl MapView {
     /// Makes the renderer for a slot of `w` by `h` DIPs at `scale`, or sizes it again; a lost
     /// device or three failed resizes in a row make it again (as 1.0.16). False when there is
     /// no renderer (it could not start: `gpu_error` says why).
-    fn gpu_ready(&mut self, w: f32, h: f32, scale: f32) -> bool {
-        if (w, h, scale) != self.dims || self.gpu.is_none() {
-            self.dims = (w, h, scale);
-            self.dirty = true;
+    fn gpu_ready(&mut self, px: (u32, u32), scale: f32) -> bool {
+        if self.gpu_retry.is_some_and(|at| Instant::now() < at) {
+            return false;
+        }
+        self.gpu_retry = None;
+        if self.gpu_size != Some((px, scale)) || self.gpu.is_none() {
             self.drawn_once = false;
+            self.frame_slot = None;
             match &mut self.gpu {
-                Some(g) => match g.resize(w, h, (scale, scale)) {
-                    Ok(()) => self.resize_fails = 0,
+                Some(g) => match g.resize_pixels(px, (scale, scale)) {
+                    Ok(()) => {
+                        self.resize_fails = 0;
+                        self.gpu_size = Some((px, scale));
+                    }
                     Err(e) => {
                         // the swap chain kept its old size: tried again next frame; after a
                         // few tries, or with the GPU lost, it is all made again
                         eprintln!("resize: {e}");
                         self.resize_fails += 1;
-                        self.dims = (0.0, 0.0, 1.0);
+                        self.gpu_size = None;
                         if self.resize_fails >= 3 || g.lost() {
                             self.drop_gpu();
                             self.resize_fails = 0;
                         }
+                        self.gpu_retry = Some(Instant::now() + Duration::from_millis(100));
+                        return false;
                     }
                 },
-                None if self.gpu_error.is_none() => match Gpu::new(w, h, (scale, scale)) {
+                None => match Gpu::new_pixels(px, (scale, scale)) {
                     Ok(mut g) => {
                         g.pixel_for_pixel();
                         if let Err(e) = g.set_samples(self.aa) {
                             eprintln!("antialiasing: {e}");
                         }
                         self.gpu = Some(g);
+                        self.gpu_size = Some((px, scale));
+                        self.gpu_error = None;
                         self.attached = None;
                     }
                     Err(e) => {
                         eprintln!("GPU treemap unavailable: {e}");
                         self.gpu_error = Some(e);
+                        self.gpu_retry = Some(Instant::now() + Duration::from_secs(1));
                     }
                 },
-                None => {}
             }
         }
         self.gpu.is_some()
@@ -673,7 +735,10 @@ impl MapView {
     fn drop_gpu(&mut self) {
         self.gpu = None;
         self.attached = None;
-        self.dims = (0.0, 0.0, 1.0);
+        self.gpu_size = None;
+        self.drawn_once = false;
+        self.presented = None;
+        self.frame_slot = None;
     }
 
     /// Hands the swap chain to the composition layer's visual when it is not on the layer's
@@ -708,22 +773,32 @@ impl MapView {
     /// target at the next frame.
     pub fn layers_rebuilt(&mut self) {
         self.attached = None;
-        self.drawn_once = false;
+        self.layer_retry = None;
     }
 
     /// Draws the 3D frame if it moved or was never drawn, into the swap chain (and reads it
     /// back for a picture when `read_back`). `w` by `h` DIPs at `scale` is the slot. Answers
     /// whether a frame was drawn.
-    pub fn draw_frame(&mut self, w: f32, h: f32, scale: f32, busy: bool, read_back: bool) -> bool {
-        if self.waiting() || w < 8.0 || h < 8.0 {
+    pub fn draw_frame(&mut self, slot: Rect, px: (u32, u32), scale: f32, busy: bool, read_back: bool) -> bool {
+        if read_back || busy || !self.drawn_once || self.presented != Some(slot) {
+            self.picture = None;
+        }
+        if self.waiting() || slot.w < 8.0 || slot.h < 8.0 {
+            self.presented = None;
+            self.frame_slot = None;
             return false;
         }
-        if !self.gpu_ready(w, h, scale) {
+        if !self.gpu_ready(px, scale) {
+            self.presented = None;
             return false;
         }
         if !(busy || !self.drawn_once || read_back) {
+            self.presented = Some(slot);
+            self.frame_slot = Some(slot);
             return false;
         }
+        self.presented = None;
+        self.drawn_once = false;
         let now = Instant::now();
         let g = self.gpu.as_ref().unwrap();
         // The swap chain's waitable object says a frame is free. A frame slot that never comes
@@ -765,29 +840,34 @@ impl MapView {
         };
         let g = self.gpu.as_mut().unwrap();
         g.want_capture = read_back;
-        let mut lost = false;
-        match g.render(&frame) {
-            Err(e) => {
-                eprintln!("render: {e}");
-                lost = g.lost();
+        if let Err(e) = g.render_checked(&frame) {
+            eprintln!("render: {e}");
+            self.frame_slot = None;
+            if g.lost() {
+                self.drop_gpu();
             }
-            Ok(()) if read_back => self.picture = g.captured.take(),
-            Ok(()) => {}
+            self.gpu_retry = Some(now + Duration::from_millis(100));
+            return false;
+        }
+        if read_back {
+            self.picture = g.captured.take();
+            if self.picture.is_none() {
+                self.gpu_retry = Some(now + Duration::from_millis(100));
+                return false;
+            }
         }
         self.frames += 1;
-        self.drawn_once = !lost;
-        if lost {
-            // made again on the next frame, at the slot's size then
-            self.drop_gpu();
-        }
-        !lost
+        self.drawn_once = true;
+        self.presented = Some(slot);
+        self.frame_slot = Some(slot);
+        true
     }
 
     // ------------------------------------------------------------------ the pointer
 
     /// The node at `(x, y)` of the slot (DIPs), never one the tree does not have.
     pub fn node_at(&self, x: f32, y: f32) -> Option<usize> {
-        if self.live.is_some() {
+        if self.live.is_some() || self.presented.is_none() {
             return None;
         }
         let len = self.tree.as_ref().map_or(0, |t| t.nodes.len());
@@ -796,7 +876,7 @@ impl MapView {
         } else if self.galaxy_on() {
             self.galaxy.pick(x, y)
         } else {
-            self.scene.hit(x, y).filter(|&n| n != FREE)
+            self.scene.hit_displayed(x, y).filter(|&n| n != FREE)
         };
         n.filter(|&n| n < len)
     }
@@ -808,7 +888,10 @@ impl MapView {
         let (px, py) = self.last_pointer;
         self.last_pointer = (x, y);
         let (dx, dy) = (x - px, y - py);
-        if pan {
+        if self.presented.is_none() {
+            return false;
+        }
+        if rotate || pan {
             self.drag_dist += (dx * dx + dy * dy).sqrt();
         }
         if rotate && self.scene.mode == Mode::City {
@@ -853,7 +936,7 @@ impl MapView {
             if pan {
                 self.galaxy.pan(x, y, dx, dy);
             }
-            let n = self.galaxy.pick(x, y);
+            let n = self.galaxy.pick(x, y).filter(|&n| self.tree.as_ref().is_some_and(|t| n < t.nodes.len()));
             self.galaxy.hover = n;
             if let Some(t) = &self.tree {
                 self.path_line = match n {
@@ -868,7 +951,7 @@ impl MapView {
             self.tip_text = None;
             return true;
         }
-        let n = self.scene.pointer(x, y);
+        let n = self.scene.pointer_displayed(x, y);
         self.tip_text = None;
         if self.live.is_some() {
             self.tip = None;
@@ -881,8 +964,11 @@ impl MapView {
             self.tip_text = Some((self.path_line.clone(), x, y));
             return true;
         }
+        let n = n.filter(|&n| self.tree.as_ref().is_some_and(|t| n < t.nodes.len()));
         if let (Some(t), Some(n)) = (&self.tree, n) {
             self.path_line = format!("{}   ({})", t.path_of(n).display(), listing::size(t.nodes[n].size));
+        } else {
+            self.path_line = self.root_line();
         }
         self.tip = n.map(|n| (n, x, y));
         // the tiles lift under the pointer: the scene moves
@@ -945,7 +1031,7 @@ impl MapView {
         match to.filter(|&f| f != self.root) {
             Some(f) => {
                 self.root = f;
-                self.path_line = self.root_line();
+                self.invalidate_picks();
                 self.render();
                 true
             }
@@ -958,7 +1044,7 @@ impl MapView {
         let Some(t) = self.tree.clone() else { return false };
         let to = sprawl_shell::commands_logic::map_folder(&t, self.selected.unwrap_or(ROOT));
         self.root = to;
-        self.path_line = self.root_line();
+        self.invalidate_picks();
         self.render();
         true
     }
@@ -976,7 +1062,7 @@ impl MapView {
             return false;
         }
         self.root = sprawl_shell::commands_logic::map_folder(&t, n);
-        self.path_line = self.root_line();
+        self.invalidate_picks();
         self.scene.reset_view();
         self.galaxy.reset_view();
         self.render();
@@ -1020,6 +1106,7 @@ impl MapView {
         self.galaxy.reset_view();
         // Tiles change shape (folders become buildings), so start the layout afresh.
         self.scene.clear();
+        self.invalidate_picks();
         self.render();
     }
 
@@ -1033,7 +1120,7 @@ impl MapView {
             // the history plays on the treemap
             self.hist_close();
         }
-        self.tip = None;
+        self.invalidate_picks();
         self.render();
     }
 
@@ -1151,7 +1238,7 @@ impl MapView {
         let Some(t) = self.tree.clone() else {
             return Some("Scan something first: the history shows how it changed between scans.".into());
         };
-        let base = sprawl_advisor::history::base_dir()?;
+        let base = self.history_base()?;
         let entries = history_logic::earlier_entries(&base, &t, self.taken);
         if entries.is_empty() {
             return Some(history_logic::no_earlier_scans(snapshots_off).into());
@@ -1160,6 +1247,13 @@ impl MapView {
         self.hist = Some(Hist::new(entries, self.gen));
         self.hist_seek(n);
         None
+    }
+
+    pub fn history_base(&self) -> Option<std::path::PathBuf> {
+        match &self.history_source {
+            HistorySource::Profile => sprawl_advisor::history::base_dir(),
+            HistorySource::Fixture(dir) => dir.clone(),
+        }
     }
 
     pub fn hist_close(&mut self) {
@@ -1190,7 +1284,7 @@ impl MapView {
     fn hist_fetch(&mut self) {
         let Some(t) = self.tree.clone() else { return };
         let Some(h) = self.hist.as_mut() else { return };
-        h.hist_fetch(t, String::new());
+        h.hist_fetch_with_wake(t, self.filter.clone(), self.history_wake.clone());
     }
 
     fn hist_show(&mut self, pos: usize) {

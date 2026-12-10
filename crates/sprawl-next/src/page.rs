@@ -533,6 +533,8 @@ impl Page {
             self.row_menu = None;
         }
         let shown = self.shown_tree().cloned();
+        self.map.tree_changed(shown.as_ref(), self.header.job.is_some());
+        self.map.filter = self.filtered.as_ref().map(|(filter, _)| filter.clone()).unwrap_or_default();
         for slot in &mut self.slots {
             if let Some(body) = slot.body() {
                 body.tree_changed(shown.as_ref());
@@ -742,17 +744,55 @@ impl Page {
         }
     }
 
+    /// Measure popups before the map decides whether to supply pixels for their blur.
+    pub fn place_menus(&mut self, p: &mut Painter, v: &View) {
+        let window = Rect::new(0.0, 0.0, v.w, v.h);
+        let l = self.lay(v.w, v.h);
+        if let Some(menu) = self.strip.cascade_mut() {
+            menu.place_in(p, Rect::new(0.0, l.menu.y, v.w, (v.h - l.menu.y).max(0.0)));
+        }
+        for input in [&mut self.input, &mut self.filter_input] {
+            if let Some(menu) = input.menu_mut() {
+                menu.place_in(p, window);
+            }
+            if let Some(menu) = input.edit_menu_mut() {
+                menu.place_in(p, window);
+            }
+        }
+        if let Some((_, menu)) = &mut self.map.menu {
+            menu.place_in(p, window);
+        }
+        if let Some(menu) = self.header.drive.menu_mut() {
+            menu.place_in(p, window);
+        }
+        if let Some(menu) = &mut self.col_menu {
+            menu.place_in(p, window);
+        }
+        if let Some(m) = &mut self.row_menu {
+            m.menu.place_in(p, window);
+        }
+        if let Some(body) = self.slots.get_mut(self.tab).and_then(|s| s.body()) {
+            body.place_menu(p, window);
+        }
+    }
+
     /// Everything the open menus draw, as they were placed last: the bar's menu with its
     /// submenus and its title's tab, the columns' menu, the row menu, the drive picker's list,
     /// the two boxes' edit menus. `None` with no menu open.
     pub fn menu_bounds(&self) -> Option<Rect> {
-        let strip = self.strip.cascade().map(|c| join(c.presence_bounds(), self.strip.open().map_or(Rect::default(), |i| self.strip.tab_rect(i))));
-        let columns = self.col_menu.as_ref().map(|m| m.drawn_bounds());
-        let rows = self.row_menu.as_ref().map(|m| m.menu.drawn_bounds());
+        let footprint = |rect: Rect, bounds: Rect| if rect.w > 0.0 && rect.h > 0.0 { bounds } else { Rect::default() };
+        let strip = self.strip.cascade().map(|c| {
+            let root = c.menu(0).map_or(Rect::default(), |m| m.rect());
+            footprint(root, join(c.presence_bounds(), self.strip.open().map_or(Rect::default(), |i| self.strip.tab_rect(i))))
+        });
+        let columns = self.col_menu.as_ref().map(|m| footprint(m.rect(), m.drawn_bounds()));
+        let rows = self.row_menu.as_ref().map(|m| footprint(m.menu.rect(), m.menu.drawn_bounds()));
         let body = self.slots.get(self.tab).and_then(|s| s.menu_bounds());
-        let drives = self.header.drive.menu().map(|m| m.drawn_bounds());
-        let map = self.map.menu.as_ref().map(|(_, c)| c.presence_bounds());
-        [strip, columns, rows, body, drives, map, self.input.menu_bounds(), self.filter_input.menu_bounds()].into_iter().flatten().reduce(join)
+        let drives = self.header.drive.menu().map(|m| footprint(m.rect(), m.drawn_bounds()));
+        let map = self.map.menu.as_ref().map(|(_, c)| footprint(c.menu(0).map_or(Rect::default(), |m| m.rect()), c.presence_bounds()));
+        let field = |input: &FieldInput| input.menu_open().then(|| input.edit_menu_bounds().unwrap_or_default());
+        [strip, columns, rows, body, drives, map, field(&self.input), field(&self.filter_input)]
+            .into_iter().flatten().reduce(|a, b| if a.w <= 0.0 || b.w <= 0.0 { Rect::default() } else { join(a, b) })
     }
 
     /// The page under the open menus is about to be drawn with something changed: each menu
@@ -875,6 +915,7 @@ impl Page {
         if self.map.waiting() {
             return;
         }
+        p.fill(slot, crate::map_draw::ground(&self.pal));
         let frame = mdshared_ui::live_picture::Frame::new(px, *w, *h);
         mdshared_ui::live_picture::LivePicture::new(mdshared_ui::live_picture::Format::Premultiplied).draw(p, frame, slot);
     }

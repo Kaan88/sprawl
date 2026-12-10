@@ -5,7 +5,7 @@
 //! `reveal`), a double-click or the wheel goes into a folder, a right-click opens the views' row
 //! menu for the tile.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::gfx::{Painter, Rect};
@@ -20,6 +20,19 @@ use crate::rowmenu::{Surface, Target};
 use crate::{Msg, Next};
 
 impl Next {
+    pub(crate) fn create_map_layer(&mut self, cx: &mut Cx<'_, Msg>) {
+        match cx.create_layer() {
+            Ok(layer) => {
+                self.page.map.layer = Some(layer);
+                cx.request_redraw_all();
+            }
+            Err(e) => {
+                eprintln!("map layer: {e}");
+                cx.timer_at("map-layer", cx.now() + Duration::from_secs(1));
+            }
+        }
+    }
+
     /// The node the views have picked (the shown tab's primary row, else Tree View's), lit on
     /// the map.
     fn map_selected(&mut self) -> Option<usize> {
@@ -39,7 +52,7 @@ impl Next {
 
     /// Before a frame is drawn: the map in step with the page, moved on, its 3D frame drawn.
     /// Answers the slot and how the frame reaches the window, None when no map is shown.
-    pub(crate) fn map_frame(&mut self, cx: &mut Cx<'_, Msg>, view: &View) -> Option<(Rect, Show)> {
+    pub(crate) fn map_frame(&mut self, cx: &mut Cx<'_, Msg>, p: &Painter, view: &View) -> Option<(Rect, bool)> {
         let started = Instant::now();
         let slot = self.page.map_slot(view);
         let selected = self.map_selected();
@@ -54,62 +67,62 @@ impl Next {
             self.page.said = Some(said);
         }
         let Some(slot) = slot else {
-            if let Some(layer) = self.page.map.layer {
-                let _ = cx.hide_layer(layer);
-            }
+            m.presented = None;
             return None;
         };
         let m = &mut self.page.map;
         let busy = m.update(slot.w, slot.h);
         let updated = started.elapsed();
-        // a frosted menu over the map needs the map's pixels for its blurred copy: the frame is
-        // read back while one lies over it (and when there is no layer at all)
-        let covered = self.page.menu_bounds().is_some_and(|b| b.x < slot.right() && slot.x < b.right() && b.y < slot.bottom() && slot.y < b.bottom());
+        let covered = menu_needs_picture(self.page.menu_bounds(), slot);
         let m = &mut self.page.map;
-        let show = if covered || m.layer.is_none() { Show::Picture } else { Show::Layer };
-        let switched = show != m.show;
-        m.show = show;
-        let read_back = show == Show::Picture && (busy || switched || m.picture.is_none() || !m.drawn_once);
-        m.draw_frame(slot.w, slot.h, cx.scale(), busy, read_back);
-        if show == Show::Layer {
-            m.attach(cx);
+        let now = cx.now();
+        let mut layer = !covered && !cx.frosted() && m.layer.is_some()
+            && m.layer_retry.is_none_or(|at| at <= now);
+        if layer && m.layer_retry.take().is_some() && m.layer.is_some_and(|id| cx.layer_target(id).is_err()) {
+            let _ = cx.rebuild_layers();
+            layer = false;
+            m.layer_retry = Some(now + Duration::from_millis(500));
         }
+        let px = device_size(p, slot);
+        let read_back = !layer && (busy || m.show == Show::Layer || m.picture.is_none() || !m.drawn_once
+            || m.gpu_size != Some((px, cx.scale())) || m.presented != Some(slot));
+        m.draw_frame(slot, px, cx.scale(), busy, read_back);
         if let Some(times) = &mut m.times {
             times.push((updated.as_secs_f64() * 1000.0, (started.elapsed() - updated).as_secs_f64() * 1000.0));
         }
-        let playing = m.hist.as_ref().is_some_and(|h| h.is_playing()) || m.hist.is_some() && m.hist_text.info.starts_with("Reading");
-        if busy || hud || playing || self.page.header.job.is_some() || !m.drawn_once {
-            let l = self.page.lay(view.w, view.h);
-            cx.animating(Rect::new(l.map_bar.x, l.map_bar.y, l.map_bar.w, l.map_bar.h + l.map.h));
+        let active = busy || hud || self.page.header.job.is_some() || (!m.drawn_once && !m.waiting() && m.gpu_retry.is_none());
+        if wake_map(cx.anim(), now, active, m.hist.as_ref().and_then(|h| h.playback_deadline()), m.gpu_retry) {
+            cx.animating(map_room(&self.page.lay(view.w, view.h)));
         }
-        Some((slot, show))
+        Some((slot, layer))
     }
 
     /// Draws the frame: the page under the map, the map's 3D frame (the layer placed in the
     /// slot over the map's ground, or the read-back picture), then everything over it.
-    pub(crate) fn map_paint(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, view: &View, map: Option<(Rect, Show)>) {
+    pub(crate) fn map_paint(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, view: &View, map: Option<(Rect, bool)>) {
         self.page.paint_base(p, view, Some(cx.anim()));
-        let layer = self.page.map.layer;
-        match map {
-            Some((slot, Show::Layer)) if !self.page.map.waiting() && self.page.map.gpu_error.is_none() => {
+        let m = &mut self.page.map;
+        m.show = Show::Picture;
+        if let Some((slot, try_layer)) = map {
+            if let Some(layer) = m.layer.filter(|_| try_layer && m.frame_slot == Some(slot)) {
                 let ground = crate::map_draw::ground(&self.page.pal);
-                if let Some(layer) = layer {
-                    if let Err(e) = cx.place_layer(p, layer, slot, ground) {
-                        eprintln!("map layer: {e}");
-                    }
+                m.show = layer_show(m.attach(cx), || cx.place_layer(p, layer, slot, ground).is_ok());
+                if m.show == Show::Picture {
+                    m.layers_rebuilt();
+                    m.layer_retry = Some(cx.now() + Duration::from_millis(500));
+                    m.draw_frame(slot, device_size(p, slot), cx.scale(), true, true);
                 }
             }
-            Some((_, Show::Picture)) => {
-                if let Some(layer) = layer {
-                    let _ = cx.hide_layer(layer);
-                }
-                self.page.paint_map_picture(p, view);
+            if let Some(at) = m.layer_retry.filter(|at| *at > cx.now()) {
+                cx.animating(map_room(&self.page.lay(view.w, view.h)));
+                cx.anim().wake_at(at);
             }
-            _ => {
-                if let Some(layer) = layer {
-                    let _ = cx.hide_layer(layer);
-                }
+        }
+        if self.page.map.show == Show::Picture {
+            if let Some(layer) = self.page.map.layer {
+                let _ = cx.hide_layer(layer);
             }
+            self.page.paint_map_picture(p, view);
         }
         self.page.paint_over(p, view);
     }
@@ -194,7 +207,7 @@ impl Next {
     }
 
     /// A bar item or a History part was clicked.
-    fn map_fire(&mut self, cx: &mut Cx<'_, Msg>, hit: MapHover) {
+    fn map_fire(&mut self, now: Instant, hit: MapHover) {
         let m = &mut self.page.map;
         match hit {
             MapHover::Bar(BarItem::Treemap) => m.set_mode(Mode::Map),
@@ -222,10 +235,10 @@ impl Next {
             MapHover::Hist(HistPart::Play) => return m.hist_play(),
             MapHover::Hist(HistPart::Growth) => {
                 // the Advisor's Growth: its tab (the Advisor's page comes with the port's Part 4)
-                self.show_tab(cx, 2);
+                self.show_tab_at(now, 2);
                 return;
             }
-            MapHover::Hist(HistPart::Slider) | MapHover::Map => return,
+            MapHover::Hist(HistPart::Slider) | MapHover::HistoryPanel | MapHover::Map => return,
         }
         let (key, v) = self.page.map.view_setting();
         self.keep(key, v.into());
@@ -244,36 +257,52 @@ impl Next {
         }
     }
 
+    pub(crate) fn map_event_to_host(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let (taken, redraw) = self.map_event(&crate::view_of(cx), cx.now(), event);
+        match redraw {
+            Redraw::All => cx.request_redraw_all(),
+            Redraw::Room(r) => cx.request_redraw(r),
+            Redraw::Nothing => {}
+        }
+        if taken && matches!(event, Event::PointerMove { .. }) {
+            cx.set_cursor(Cursor::Default);
+        }
+        taken
+    }
+
     /// The pointer over the map's room (the bar, the map, the History panel): true when the
     /// event was the map's.
-    pub(crate) fn map_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let (w, h) = cx.size();
-        let l = self.page.lay(w, h);
+    pub(crate) fn map_event(&mut self, view: &View, now: Instant, event: &Event) -> (bool, Redraw) {
+        let mut redraw = Redraw::Nothing;
+        if self.page.filter_input.menu_open() || self.page.input.menu_open() {
+            return (false, redraw);
+        }
+        let l = self.page.lay(view.w, view.h);
         if l.map_bar.h <= 0.0 {
-            return false;
+            return (false, redraw);
         }
         let slot = l.map.inset(1.0);
         let m = &mut self.page.map;
-        match *event {
+        let taken = match *event {
             Event::PointerMove { x, y } => {
                 if m.sliding {
                     self.map_slide(x);
-                    cx.request_redraw_all();
-                    return true;
+                    redraw = Redraw::All;
+                    return (true, redraw);
                 }
                 let hit = m.hit(x, y, slot);
                 let held = m.held;
                 if hit.is_none() && held.is_none() {
                     if m.hover.take().is_some() || m.tip.take().is_some() {
                         m.leave();
-                        cx.request_redraw_all();
+                        redraw = Redraw::All;
                     }
-                    return false;
+                    return (false, redraw);
                 }
                 let before = m.hover;
                 m.hover = if held.is_some() { Some(MapHover::Map) } else { hit };
                 let mut changed = before != m.hover;
-                if m.hover == Some(MapHover::Map) {
+                if m.hover == Some(MapHover::Map) && m.presented == Some(slot) {
                     let rotate = held == Some(Button::Left);
                     let pan = matches!(held, Some(Button::Right | Button::Middle));
                     changed |= m.hover_at(x - slot.x, y - slot.y, rotate, pan);
@@ -281,36 +310,37 @@ impl Next {
                     m.leave();
                     changed = true;
                 }
-                cx.set_cursor(Cursor::Default);
                 let page_hover = self.page.hover.take().is_some();
-                let room = Rect::new(l.map_bar.x, l.map_bar.y, l.map_bar.w, l.map_bar.h + l.map.h);
-                match hover_redraw(changed, page_hover, room) {
-                    Redraw::All => cx.request_redraw_all(),
-                    Redraw::Room(r) => cx.request_redraw(r),
-                    Redraw::Nothing => {}
-                }
+                let body_hover = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body())
+                    .is_some_and(|body| body.pointer_leave());
+                let room = map_room(&l);
+                redraw = hover_redraw(changed, page_hover || body_hover, room);
                 true
             }
             Event::PointerLeave => {
                 if m.hover.take().is_some() {
                     m.leave();
-                    cx.request_redraw_all();
+                    redraw = Redraw::All;
                 }
                 false
             }
             Event::Press { x, y, button, clicks } => {
-                let Some(hit) = m.hit(x, y, slot) else { return false };
+                if m.held.is_some() || m.sliding {
+                    return (true, redraw);
+                }
+                let Some(hit) = m.hit(x, y, slot) else { return (false, redraw) };
                 match hit {
-                    MapHover::Map => {
+                    MapHover::Map if m.presented == Some(slot) => {
+                        let double_click = button == Button::Left && clicks == 2;
+                        if double_click {
+                            m.zoom_at(x - slot.x, y - slot.y);
+                        }
                         m.press_at(x - slot.x, y - slot.y);
                         m.held = Some(button);
-                        if button == Button::Left && clicks == 2 {
-                            m.zoom_at(x - slot.x, y - slot.y);
-                            let (key, v) = m.view_setting();
-                            let _ = (key, v);
-                        }
+                        m.double_click = double_click;
                         m.tip = None;
                     }
+                    MapHover::Map | MapHover::HistoryPanel => {}
                     MapHover::Hist(HistPart::Slider) if button == Button::Left => {
                         m.sliding = true;
                         self.map_slide(x);
@@ -320,23 +350,27 @@ impl Next {
                     }
                     _ => {}
                 }
-                cx.request_redraw_all();
+                redraw = Redraw::All;
                 true
             }
-            Event::Release { x, y, .. } => {
-                if m.sliding {
+            Event::Release { x, y, button } => {
+                if m.sliding && button == Button::Left {
                     m.sliding = false;
-                    cx.request_redraw_all();
-                    return true;
+                    redraw = Redraw::All;
+                    return (true, redraw);
                 }
-                if let Some(held) = m.held.take() {
-                    let over = m.node_at(x - slot.x, y - slot.y);
-                    let still = m.drag_dist <= 6.0;
-                    match held {
+                if m.held == Some(button) {
+                    m.held = None;
+                    let double_click = std::mem::take(&mut m.double_click);
+                    let over = (m.presented == Some(slot) && m.hit(x, y, slot) == Some(MapHover::Map))
+                        .then(|| m.node_at(x - slot.x, y - slot.y)).flatten();
+                    let (px, py) = m.last_pointer;
+                    let still = !double_click && m.drag_dist + (x - slot.x - px).hypot(y - slot.y - py) <= 6.0;
+                    match button {
                         // a click (not a drag) picks the node in Tree View
                         Button::Left if still && slot.contains(x, y) => {
                             if let Some(n) = over {
-                                self.map_reveal(cx, n);
+                                self.map_reveal(view, now, n);
                             }
                         }
                         // a right click that barely moved opens the row menu for the tile
@@ -347,47 +381,47 @@ impl Next {
                         }
                         _ => {}
                     }
-                    cx.request_redraw_all();
-                    return true;
+                    redraw = Redraw::All;
+                    return (true, redraw);
                 }
                 let over = m.hit(x, y, slot);
+                if button != Button::Left {
+                    return (false, redraw);
+                }
                 if let Some(fired) = m.armed.release(over.as_ref()) {
-                    self.map_fire(cx, fired);
-                    cx.request_redraw_all();
-                    return true;
+                    self.map_fire(now, fired);
+                    redraw = Redraw::All;
+                    return (true, redraw);
                 }
                 false
             }
             Event::Wheel { dy, .. } => {
                 let (px, py) = self.pointer;
-                if !slot.contains(px, py) {
-                    return false;
+                match m.hit(px, py, slot) {
+                    None => return (false, redraw),
+                    Some(MapHover::Map) if m.presented == Some(slot) => {}
+                    Some(_) => return (true, redraw),
                 }
                 let delta = (dy * 120.0 / 40.0).round() as i32;
                 if delta != 0 && m.wheel_at(px - slot.x, py - slot.y, delta) {
-                    cx.request_redraw_all();
+                    redraw = Redraw::All;
                 }
                 true
             }
-            Event::LayersRebuilt => {
-                m.layers_rebuilt();
-                cx.request_redraw_all();
-                false
-            }
             _ => false,
-        }
+        };
+        (taken, redraw)
     }
 
     /// A click on node `n` of the map: the node becomes Tree View's row, its folders opened, and
     /// Tree View is shown (1.0.16's `reveal`).
-    fn map_reveal(&mut self, cx: &mut Cx<'_, Msg>, n: usize) {
-        let view = crate::view_of(cx);
-        let done = self.carry_row(&view, n);
+    fn map_reveal(&mut self, view: &View, now: Instant, n: usize) {
+        let done = self.carry_row(view, n);
         if done.preparing {
             self.page.said = Some(format!("{} is still preparing its list: try again once it is shown.", page::TABS[page::TREE_TAB]));
         }
         if self.page.tab != page::TREE_TAB {
-            self.show_tab_at(cx.now(), page::TREE_TAB);
+            self.show_tab_at(now, page::TREE_TAB);
         }
         self.page.focus = crate::page::Focus::Rows;
     }
@@ -434,12 +468,13 @@ impl Next {
             return;
         }
         let m = &mut self.page.map;
-        let (w, h, scale) = m.dims;
-        if m.tree().is_none() || w < 8.0 {
+        let Some(slot) = m.presented else { return };
+        let Some((px, scale)) = m.gpu_size else { return };
+        if m.tree().is_none() {
             return;
         }
         let path = sprawl_shell::format::user_dir("Pictures").join(format!("Sprawl treemap {}.png", sprawl_shell::format::stamp()));
-        m.draw_frame(w, h, scale, true, true);
+        m.draw_frame(slot, px, scale, true, true);
         let msg = match m.picture.clone() {
             Some((cw, ch, mut px)) => {
                 for q in px.as_chunks_mut::<4>().0 {
@@ -455,6 +490,37 @@ impl Next {
         };
         self.page.said = Some(msg);
     }
+}
+
+fn map_room(l: &page::Lay) -> Rect {
+    Rect::new(l.map_bar.x, l.map_bar.y, l.map_bar.w, l.map_bar.h + l.map.h)
+}
+
+fn wake_map(anim: &mut mdshared_ui::anim::Animator, now: Instant, active: bool, history: Option<Instant>, gpu_retry: Option<Instant>) -> bool {
+    let at = active.then(|| now + Duration::from_millis(16)).into_iter().chain(history).chain(gpu_retry).min();
+    if let Some(at) = at {
+        anim.wake_at(at);
+    }
+    at.is_some()
+}
+
+fn layer_show(attached: bool, place: impl FnOnce() -> bool) -> Show {
+    if attached && place() { Show::Layer } else { Show::Picture }
+}
+
+fn menu_needs_picture(bounds: Option<Rect>, slot: Rect) -> bool {
+    bounds.is_some_and(|b| {
+        if b.w <= 0.0 || b.h <= 0.0 {
+            return true;
+        }
+        let b = b.inset(-page::GLASS_REACH);
+        b.x < slot.right() && slot.x < b.right() && b.y < slot.bottom() && slot.y < b.bottom()
+    })
+}
+
+pub(crate) fn device_size(p: &Painter, slot: Rect) -> (u32, u32) {
+    let (x0, y0, x1, y1) = p.dev_rect(slot);
+    ((x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32)
 }
 
 /// What a pointer move over the map's room asks to be drawn again.

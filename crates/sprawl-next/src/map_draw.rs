@@ -314,7 +314,12 @@ impl MapView {
         }
         let h = 26.0;
         let r = Rect::new(slot.x + 12.0, slot.bottom() - 12.0 - h, w.min(slot.w - 24.0), h);
-        p.rbox_a(r, 6.0, key_ground(s.pal.dark), 0xB3 as f32 / 255.0);
+        let (background, alpha, note) = if s.high_contrast {
+            (s.pal.page, 1.0, s.pal.text)
+        } else {
+            (key_ground(s.pal.dark), 0xB3 as f32 / 255.0, s.pal.muted)
+        };
+        p.rbox_a(r, 6.0, background, alpha);
         let mut x = r.x + 10.0;
         // 1.0.16's {$text1} and {$text2}, which the palette's text and muted are in both themes
         for part in parts {
@@ -325,7 +330,7 @@ impl MapView {
                     x += p.text(Face::Ui, 12.0, x, r.cy(), &t, s.pal.text, r.right() - 10.0 - x) + 12.0;
                 }
                 Part::Note(t) => {
-                    x += p.text(Face::Ui, 12.0, x, r.cy(), &t, s.pal.muted, r.right() - 10.0 - x) + 12.0;
+                    x += p.text(Face::Ui, 12.0, x, r.cy(), &t, note, r.right() - 10.0 - x) + 12.0;
                 }
             }
         }
@@ -380,6 +385,7 @@ impl MapView {
     /// The History panel at the bottom left (1.0.16's HistPanel).
     fn paint_hist(&mut self, p: &mut Painter, s: &Skin, slot: Rect) {
         self.hist_rects.clear();
+        self.hist_panel = None;
         let Some((pos, n)) = self.hist_slider() else { return };
         let pal = s.pal;
         let w = HIST_W.min(slot.w - 28.0);
@@ -388,6 +394,7 @@ impl MapView {
         let grew_h = if self.hist_text.grew.is_empty() { 16.0 } else { measure_paragraph(p, 12.0, inner, &self.hist_text.grew) };
         let h = 12.0 + 24.0 + 4.0 + 26.0 + 4.0 + info_h + 4.0 + 4.0 + 32.0 + 4.0 + grew_h + 4.0 + 18.0 + 4.0 + 4.0 + 16.0 + 12.0;
         let r = Rect::new(slot.x + 14.0, slot.bottom() - 14.0 - h, w, h);
+        self.hist_panel = Some(r);
         p.soft_shadow(r, 10.0, &Shade::POPUP, 1.0);
         p.frame(r, 10.0, pal.popup, s.line2());
         let x = r.x + 16.0;
@@ -449,7 +456,11 @@ impl MapView {
         // grew, shrank, new, unchanged
         let mut lx = x;
         for (c, t) in [(rgb(0xFF5A45), "grew"), (rgb(0x4A8CFF), "shrank"), (rgb(0x2AD9FF), "new"), (unchanged_swatch(pal.dark), "unchanged")] {
-            p.rbox(Rect::new(lx, y + 3.0, 10.0, 10.0), 2.0, c);
+            let swatch = Rect::new(lx, y + 3.0, 10.0, 10.0);
+            p.rbox(swatch, 2.0, c);
+            if s.high_contrast && mdshared_ui::cover::contrast(c, pal.popup) < 3.0 {
+                p.outline(swatch, 2.0, pal.text);
+            }
             lx += 15.0;
             lx += p.text(Face::Ui, 12.0, lx, y + 8.0, t, pal.muted, 200.0) + 14.0;
         }
@@ -512,8 +523,9 @@ impl MapView {
         if let Some((item, _)) = self.bar_rects.iter().find(|(_, r)| r.contains(x, y)) {
             return Some(MapHover::Bar(*item));
         }
-        if let Some((part, _)) = self.hist_rects.iter().find(|(_, r)| r.contains(x, y)) {
-            return Some(MapHover::Hist(*part));
+        if self.hist.is_some() && map.contains(x, y) && self.hist_panel.is_some_and(|r| r.contains(x, y)) {
+            return Some(self.hist_rects.iter().find(|(_, r)| r.contains(x, y))
+                .map_or(MapHover::HistoryPanel, |(part, _)| MapHover::Hist(*part)));
         }
         map.contains(x, y).then_some(MapHover::Map)
     }
