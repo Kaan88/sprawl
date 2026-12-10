@@ -61,6 +61,8 @@ pub const SEARCH_TAB: usize = 4;
 /// Tree View's and File View's tabs.
 pub const TREE_TAB: usize = 0;
 pub const FILES_TAB: usize = 1;
+/// The Cleaners tab, in `TABS`.
+pub const CLEANERS_TAB: usize = 3;
 /// A result row's height, logical px.
 pub const ROW_H: f32 = 28.0;
 /// The height of the controls in the search row.
@@ -301,8 +303,17 @@ pub struct Page {
 impl Page {
     /// The page as it opens. `settings` gives the menus' ticks and the table's saved columns;
     /// `icon_face` says whether Windows' icon font can be drawn (the caller may set the field
-    /// later, once it has a painter's fonts to ask).
+    /// later, once it has a painter's fonts to ask). A test's: it reads and writes none of the
+    /// user's ([`Policy::SEALED`](crate::cleaners_page::Policy)).
+    #[cfg(test)]
     pub fn new(dark: bool, high_contrast: bool, settings: &Settings, icon_face: bool) -> Page {
+        Page::with_policy(dark, high_contrast, settings, icon_face, crate::cleaners_page::Policy::SEALED)
+    }
+
+    /// The page as it opens for a run with `policy`: what it lets the Cleaners page read and
+    /// write (a window opened to be used is [`Policy::LIVE`](crate::cleaners_page::Policy);
+    /// [`Page::new`] reads and writes none of the user's).
+    pub fn with_policy(dark: bool, high_contrast: bool, settings: &Settings, icon_face: bool, policy: crate::cleaners_page::Policy) -> Page {
         // The box keeps its icon's room and draws no icon of its own (an empty path): the
         // search icon is drawn over that room, from the icon font or the toolkit's drawing.
         let mut field = FramedField::new().with_icon("").with_placeholder("Search files and folders").with_undo();
@@ -354,7 +365,7 @@ impl Page {
             show_header: ticks.header,
             filter: FramedField::new().with_placeholder(FILTER_HINT).with_undo(),
             filter_input: FieldInput::new().menu_look(menu_look()),
-            slots: tabs::slots(settings),
+            slots: tabs::slots(settings, policy),
             counts: [None; 5],
             row_menu: None,
             tree: None,
@@ -425,6 +436,13 @@ impl Page {
                 }
             }
         }
+        // the Cleaners page's own: privacy cleaners shown (its folders are read again), the
+        // usual ticks put back, the Recycle Bin for the user's own files
+        if has(sprawl_advisor::privacy::SETTING) || has(crate::cleaners_page::USUAL_TICKS_KEY) || has("recycleOwn") {
+            if let Some(body) = self.slots.get_mut(CLEANERS_TAB).and_then(|s| s.body()) {
+                body.apply_settings(settings);
+            }
+        }
         self.strip.set_menu(1, menus::options(settings, ticks));
         self.strip.set_menu(2, menus::help(settings));
         self.touch();
@@ -461,7 +479,14 @@ impl Page {
 
     /// Where everything is now, for a window `w` by `h`.
     pub fn lay(&self, w: f32, h: f32) -> Lay {
-        lay(w, h, self.show_header)
+        let mut l = lay(w, h, self.show_header);
+        // a page with a bar of its own at the bottom (Cleaners) has no footer: its pane runs
+        // down to 10 px above the window's edge, as the mockup's does
+        if self.slots.get(self.tab).is_some_and(|s| s.hides_footer()) {
+            l.pane.h = (h - 10.0 - l.pane.y).max(0.0);
+            l.foot = Rect::new(0.0, h, w, 0.0);
+        }
+        l
     }
 
     /// The tree on screen was replaced (a new scan, a filter on or off): every built body is told,
@@ -805,6 +830,13 @@ impl Page {
         }
 
         // the tab row, its count pills, and the filter box at its right end
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.is_built() {
+                // what a body's workers sent while its tab was away is taken first
+                slot.settle();
+                self.counts[i] = slot.count();
+            }
+        }
         let tabs: Vec<Segment> = TABS
             .iter()
             .enumerate()
@@ -843,14 +875,20 @@ impl Page {
             self.paint_search(p, v, &l);
         } else {
             let shown = self.shown_tree().cloned();
-            let focused = v.active && !self.strip.is_active() && self.focus == Focus::Rows;
+            let focused = v.active && self.focus == Focus::Rows && !self.strip.is_active()
+                && self.col_menu.is_none() && self.row_menu.is_none() && !self.header.drive.is_open();
             let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused };
             if let Some(slot) = self.slots.get_mut(self.tab) {
+                // with no footer, what the window said shows in the page's own bar
+                if slot.hides_footer() {
+                    slot.show_said(self.said.as_deref());
+                }
                 slot.paint(p, l.pane, &f, TABS[self.tab]);
             }
         }
 
         // the footer: what was said or picked at the left, what is on screen at the right
+        let hides_footer = self.slots.get(self.tab).is_some_and(|s| s.hides_footer());
         let body_foot = self.slots.get(self.tab).and_then(|s| s.footer());
         let right = if let Some((_, r)) = &body_foot {
             r.clone()
@@ -864,6 +902,7 @@ impl Page {
         } else {
             String::new()
         };
+        let right = if hides_footer { String::new() } else { right };
         let right_w = p.text_right(Face::Ui, 12.0, l.foot.right() - 24.0, l.foot.cy(), &right, pal.faint);
         let left = match &self.said {
             Some(said) => said.clone(),
@@ -871,7 +910,9 @@ impl Page {
             None if self.on_search() && !self.picks.is_empty() => format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), crate::listing::size(self.picked_bytes())),
             None => FOOT_TIP.to_string(),
         };
-        p.text(Face::Ui, 12.0, 24.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 72.0 - right_w).max(0.0));
+        if !hides_footer {
+            p.text(Face::Ui, 12.0, 24.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 72.0 - right_w).max(0.0));
+        }
 
         // the popups, over everything else: the boxes' edit menus, the picker's list, the
         // columns' menu, the row menu, the bar's

@@ -54,7 +54,7 @@ pub fn wake_with(f: impl Fn() + Send + Sync + 'static) {
     let _ = WAKE.set(Box::new(f));
 }
 
-fn wake() {
+pub(crate) fn wake() {
     if let Some(f) = WAKE.get() {
         f();
     }
@@ -810,6 +810,10 @@ impl<V: Listing> Body for ViewBody<V> {
 
     fn primary_path(&self) -> Option<PathBuf> {
         self.menu_target().0
+    }
+
+    fn has_table(&self) -> bool {
+        true
     }
 
     fn targets(&self) -> RowTargets {

@@ -1,8 +1,9 @@
 //! Sprawl on the mdshared-ui toolkit: the port's front end (docs/plans/plan-port-mdshared.md).
 //! The window is built round the pages: the title row, the menu bar with every command of the
 //! WinUI front end, the three header cards with the drive picker and Scan, the tab row with the
-//! filter box, the footer and the row menu. Of the pages, Search is built; the other tabs are
-//! slots (`tabs.rs`) that show a placeholder until their pages come. It opens on Search.
+//! filter box, the footer and the row menu. Of the pages, Search, Tree View, File View and
+//! Cleaners are built; the Advisor's slot (`tabs.rs`) shows a placeholder until its page comes.
+//! It opens on Search.
 //!
 //! ```text
 //! sprawl-next [<folder>...] [--query <text>]   the window; each folder is read and searched,
@@ -15,6 +16,7 @@
 //!             [--filter <text>] [--no-header] [--drive-list] [--row-menu <row>]
 //!             [--pick <row>] [--focus filter]
 //!             [--settings <section> [--group <n>] [--find <text>]]
+//!             [--cleaners <step>...]           (with --tab 3: see CleanersPage::picture_steps)
 //!                                              draws the window into a picture, with no window
 //! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run,
 //!                                              which writes no settings)
@@ -43,6 +45,8 @@
 
 #![windows_subsystem = "windows"]
 
+mod cleaners_draw;
+mod cleaners_page;
 mod clock;
 mod file_view;
 mod find;
@@ -160,8 +164,8 @@ pub(crate) enum Msg {
     /// A folder (or a CSV file) was picked in Windows' dialog opened for scan request `ask`
     /// ([`Next::ask_scan`]); None when it was cancelled.
     Picked(u64, Option<Source>),
-    /// A line for the footer from a worker (a CSV export's result).
-    Said(String),
+    /// A worker's status line or refusal (such as a CSV export's result).
+    Said(Result<String, String>),
     /// The free space of the volume `subject` is on, read on a worker for the header's request
     /// number `asked`: (total, free) bytes.
     Space(PathBuf, u64, Option<(u64, u64)>),
@@ -676,7 +680,7 @@ impl Next {
         self.writer.get_or_insert_with(|| {
             SettingsWriter::spawn(save_settings_file, move |why| {
                 if let Some(proxy) = &proxy {
-                    proxy.send(Msg::Said(why));
+                    proxy.send(Msg::Said(Err(why)));
                 }
             })
         })
@@ -700,11 +704,21 @@ impl Next {
     }
 
     /// Closes the window, the place it has now saved first. A scan still reading is stopped.
-    fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn quit_window(&mut self, cx: &mut Cx<'_, Msg>) {
+        let place = self.saves.then(|| self.place.capture_now(cx.window())).flatten();
+        self.quit(place, SETTINGS_FLUSH, |note| {
+            if let Some(note) = note {
+                rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title("Sprawl").set_description(note).set_buttons(rfd::MessageButtons::Ok).show();
+            }
+            cx.exit();
+        });
+    }
+
+    fn quit(&mut self, place: Option<String>, memory_limit: Duration, finish: impl FnOnce(Option<String>)) {
         if let Some(job) = &self.page.header.job {
             job.progress.cancel();
         }
-        if let Some(value) = self.place.capture_now(cx.window()).filter(|_| self.saves) {
+        if let Some(value) = place {
             self.write_setting(PLACE_KEY, value);
         }
         // every setting asked for is written before the window goes, and a CSV export being
@@ -712,10 +726,10 @@ impl Next {
         // goes (the footer goes with it)
         let flushed = self.writer.as_ref().map_or(Ok(()), |w| w.flush(SETTINGS_FLUSH));
         let export_done = self.export.take().is_none_or(|export| finished_within(&export, EXPORT_WAIT));
-        if let Some(note) = close_note(flushed, export_done) {
-            rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title("Sprawl").set_description(note).set_buttons(rfd::MessageButtons::Ok).show();
-        }
-        cx.exit();
+        let memory = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|s| s.body())
+            .and_then(|body| body.flush_memory(memory_limit).err());
+        let lines: Vec<_> = [close_note(flushed, export_done), memory].into_iter().flatten().collect();
+        finish((!lines.is_empty()).then(|| lines.join("\n\n")));
     }
 
     /// Shows tab `i`.
@@ -802,6 +816,16 @@ impl Next {
     /// came since it was asked.
     fn scan_answer(&self, ask: u64) -> bool {
         ask == self.scan_ask
+    }
+
+    fn scan_here_answer(&mut self, ask: u64, folder: Option<PathBuf>) -> Option<PathBuf> {
+        if !self.scan_answer(ask) {
+            return None;
+        }
+        if folder.is_none() {
+            self.refuse("That folder is gone.");
+        }
+        folder
     }
 
     /// File > Stop Scan, Esc, and Stop: the scan reading is told to stop, and a scan asked for
@@ -1061,7 +1085,7 @@ impl Next {
                 // as the WinUI front end: every picked result, up to ten windows
                 let paths = self.command_paths(MAX_OPEN);
                 if paths.is_empty() {
-                    self.page.said = Some(format!("Explore Folder: pick {} first.", self.row_word()));
+                    self.refuse(format!("Explore Folder: pick {} first.", self.row_word()));
                 }
                 for p in paths {
                     platform::reveal_in_file_manager(&p);
@@ -1069,12 +1093,12 @@ impl Next {
             }
             Cmd::CommandPrompt => match self.command_paths(1).pop() {
                 Some(p) => command_prompt(p),
-                None => self.page.said = Some(format!("Command Prompt Here: pick {} first.", self.row_word())),
+                None => self.refuse(format!("Command Prompt Here: pick {} first.", self.row_word())),
             },
             Cmd::CopyPath => {
                 let paths = self.command_paths(100_000);
                 if paths.is_empty() {
-                    self.page.said = Some(format!("Copy Path: pick {} first.", self.row_word()));
+                    self.refuse(format!("Copy Path: pick {} first.", self.row_word()));
                 } else {
                     self.page.said = Some(copy_paths(&paths));
                 }
@@ -1084,23 +1108,25 @@ impl Next {
                 // front end, nothing with no scan on screen. One export at a time, into a file
                 // of its own (never over an earlier one), waited for at close.
                 if self.export.as_ref().is_some_and(|e| !e.is_finished()) {
-                    self.page.said = Some("Export CSV: the last export is still being written.".into());
+                    self.refuse("Export CSV: the last export is still being written.");
                 } else {
                     match self.export_scope() {
                         Ok(Some(tree)) => {
                             if let Some(proxy) = self.proxy.clone() {
                                 self.export = Some(std::thread::spawn(move || {
                                     let (path, res) = export_new(&user_dir("Documents"), &stamp(), &tree);
-                                    proxy.send(Msg::Said(commands_logic::save_result(&path, res)));
+                                    let failed = res.is_err();
+                                    let line = commands_logic::save_result(&path, res);
+                                    proxy.send(Msg::Said(if failed { Err(line) } else { Ok(line) }));
                                 }));
                             }
                         }
                         Ok(None) => {}
-                        Err(why) => self.page.said = Some(why.into()),
+                        Err(why) => self.refuse(why),
                     }
                 }
             }
-            Cmd::Exit => return self.quit(cx),
+            Cmd::Exit => return self.quit_window(cx),
             Cmd::ShowHeader => {
                 let on = !self.page.show_header;
                 self.switch("oHeader", on);
@@ -1134,15 +1160,7 @@ impl Next {
             // the Search table has no such column (its tab's refusal, as the WinUI front end's)
             Cmd::SortTitle(title) if !self.page.on_search() => self.sort_view(&view_of(cx), ViewCmd::Sort(title), title),
             Cmd::SortTitle(title) => self.page.said = Some(commands_logic::sort_refusal(page::TABS[self.page.tab], title)),
-            Cmd::View(ViewCmd::CopyInfo) => {
-                // the rows on screen of the table shown
-                let tab = self.page.tab;
-                if self.page.slots.get(tab).is_some_and(|s| s.is_built()) {
-                    self.view_command(&view_of(cx), tab, ViewCmd::CopyInfo);
-                } else {
-                    self.page.said = Some("Copy file and size info: open Tree View or File View first.".into());
-                }
-            }
+            Cmd::View(ViewCmd::CopyInfo) => self.copy_info(&view_of(cx)),
             // folding and the parent are Tree View's, whichever tab is shown
             Cmd::View(v) => self.tree_command(&view_of(cx), cx.now(), v),
             Cmd::ShowTypes => {
@@ -1557,7 +1575,7 @@ impl Next {
     fn view_command(&mut self, view: &View, tab: usize, cmd: ViewCmd) -> Option<Done> {
         let mut done = self.body_command(view, tab, cmd)?;
         if done.preparing {
-            self.page.said = Some(preparing_note(tab));
+            self.refuse(preparing_note(tab));
         }
         if let Some((text, said)) = done.copy.take() {
             self.page.said = Some(if platform::set_clipboard_text(&text) { said } else { "Couldn't put the rows on the clipboard.".into() });
@@ -1566,6 +1584,32 @@ impl Next {
             self.keep(key, line);
         }
         Some(done)
+    }
+
+    /// File > Copy file and size info: the rows on screen of the table shown; a tab with no
+    /// table of the scan's files (Search, Cleaners) says so.
+    fn copy_info(&mut self, view: &View) {
+        let tab = self.page.tab;
+        if self.page.slots.get(tab).is_some_and(|s| s.has_table()) {
+            self.view_command(view, tab, ViewCmd::CopyInfo);
+        } else {
+            self.refuse(COPY_INFO_REFUSAL);
+        }
+    }
+
+    fn worker_note(&mut self, note: Result<String, String>) {
+        match note {
+            Ok(text) => self.page.said = Some(text),
+            Err(reason) => self.refuse(reason),
+        }
+    }
+
+    fn refuse(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()) {
+            body.show_refusal(&reason);
+        }
+        self.page.said = Some(reason);
     }
 
     /// File > Reset tree expansion, Expand All, Select Parent and Reselect Child (and the row
@@ -1577,7 +1621,9 @@ impl Next {
     /// and its picks as they are. Expand All on a file does nothing, as there.
     fn tree_command(&mut self, view: &View, now: Instant, v: ViewCmd) {
         let from = self.page.tab;
-        if from != page::TREE_TAB && matches!(v, ViewCmd::SelectParent | ViewCmd::ExpandAll) && self.page.slots.get(from).is_some_and(|s| s.is_built()) {
+        // a tab with a table of the scan's files carries its row over; one with none (Search,
+        // Cleaners) leaves Tree View's own
+        if from != page::TREE_TAB && matches!(v, ViewCmd::SelectParent | ViewCmd::ExpandAll) && self.page.slots.get(from).is_some_and(|s| s.has_table()) {
             let node = self.page.slots.get_mut(from).and_then(|s| s.body()).and_then(|b| b.primary_node());
             let Some(node) = node else {
                 // no row on that tab: nothing to act on
@@ -1588,7 +1634,7 @@ impl Next {
             }
             let carried = self.carry_row(view, node);
             if carried.preparing {
-                self.page.said = Some(preparing_note(page::TREE_TAB));
+                self.refuse(preparing_note(page::TREE_TAB));
             }
             if !carried.redraw {
                 return;
@@ -1617,7 +1663,7 @@ impl Next {
         let tab = self.page.tab;
         if self.view_command(view, tab, cmd).is_none_or(|d| d.refused) {
             let name = if self.page.slots.get(tab).is_some_and(|s| s.is_built()) { page::TABS[tab] } else { "" };
-            self.page.said = Some(commands_logic::sort_refusal(name, title));
+            self.refuse(commands_logic::sort_refusal(name, title));
         }
     }
 
@@ -1636,6 +1682,72 @@ impl Next {
         let (w, h) = cx.size();
         let view = View { w, h, active: cx.focused(), maximized: cx.maximized(), caret_on: false, bar_active: false };
         self.body_event(cx, event, &view)
+    }
+
+    /// The shown tab's page has a text box with the keyboard (the Cleaners goal box): its
+    /// frame. None on Search, while a popup is open, or while the window's own boxes or the
+    /// menu bar have the keyboard.
+    fn body_box(&mut self, popup: bool) -> Option<Rect> {
+        if self.page.on_search() || popup || self.page.focus != Focus::Rows || self.page.strip.is_active() {
+            return None;
+        }
+        self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()).and_then(|b| b.typing())
+    }
+
+    /// Where the input method's window goes for the shown page's box.
+    fn body_ime(&mut self) -> Option<Rect> {
+        self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()).and_then(|b| b.ime_rect())
+    }
+
+    fn body_caret(&mut self, anim: &mut mdshared_ui::anim::Animator, popup: bool, active: bool) -> Option<(Rect, bool)> {
+        let rect = self.body_box(popup)?;
+        let blink = self.blink;
+        let body = self.page.slots.get_mut(self.page.tab)?.body()?;
+        Some((rect, body.caret(anim, blink, active)))
+    }
+
+    /// The tab's page whose timer `name` is (the Cleaners goal box's edge scroll), by tab.
+    fn timer_owner(&mut self, name: &str) -> Option<usize> {
+        self.page.slots.iter_mut().position(|s| s.body().is_some_and(|b| b.owns_timer(name)))
+    }
+
+    /// A timer of a tab's page: given to the page whose it is. True when one took it.
+    fn body_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if !self.dispatch_body_timer(name, cx.now(), |body| { body.timer(cx, name); }) {
+            return false;
+        }
+        cx.request_redraw_all();
+        true
+    }
+
+    fn dispatch_body_timer(&mut self, name: &str, now: Instant, native: impl FnOnce(&mut dyn tabs::Body)) -> bool {
+        let Some(tab) = self.timer_owner(name) else { return false };
+        if let Some(body) = self.page.slots.get_mut(tab).and_then(|s| s.body()) {
+            if !body.wake_timer(name, now) {
+                native(body);
+            }
+        }
+        true
+    }
+
+    fn register_body_timer(&mut self, register: impl FnOnce(&str, Instant)) {
+        if let Some((name, at)) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()).and_then(|body| body.redraw_timer()) {
+            register(name, at);
+        }
+    }
+
+    fn place_event(&mut self, event: &Event, now: Instant, register: impl FnOnce(&str, Instant)) -> bool {
+        match event {
+            Event::Resize { .. } => {
+                if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|slot| slot.body()) {
+                    body.viewport_changed();
+                }
+            }
+            Event::Moved { .. } => {}
+            _ => return false,
+        }
+        register("place", self.place.changed(now));
+        true
     }
 
     /// Gives the shown tab's built body an event; true when it took it.
@@ -1700,12 +1812,7 @@ impl Next {
     fn open_paths(&self, paths: Vec<PathBuf>) {
         let Some(proxy) = self.proxy.clone() else { return };
         std::thread::spawn(move || {
-            // each is opened; the footer says the last one's line
-            let mut said = None;
-            for p in &paths {
-                said = Some(open_path(p));
-            }
-            if let Some(said) = said {
+            if let Some(said) = open_each(&paths, open_path) {
                 proxy.send(Msg::Said(said));
             }
         });
@@ -1723,13 +1830,22 @@ impl Next {
     }
 }
 
+fn open_each(paths: &[PathBuf], mut open: impl FnMut(&Path) -> Result<String, String>) -> Option<Result<String, String>> {
+    paths.iter().map(|path| open(path))
+        .reduce(|previous, next| if previous.is_err() { previous } else { next })
+}
+
 /// Opens `path` with Explorer; what the footer says about it.
-fn open_path(path: &Path) -> String {
+fn open_path(path: &Path) -> Result<String, String> {
+    open_path_with(path, |p| std::process::Command::new(explorer()).arg(p).spawn().map(|_| ()))
+}
+
+fn open_path_with(path: &Path, launch: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<String, String> {
     let Ok(m) = std::fs::metadata(path) else {
-        return format!("{} isn't there any more. Scan again to update the results.", path.display());
+        return Err(format!("{} isn't there any more. Scan again to update the results.", path.display()));
     };
-    let _ = std::process::Command::new(explorer()).arg(path).spawn();
-    format!("{} {}", if m.is_dir() { "Opened" } else { "Opening" }, path.display())
+    launch(path).map_err(|err| format!("Couldn't open {}: {err}", path.display()))?;
+    Ok(format!("{} {}", if m.is_dir() { "Opened" } else { "Opening" }, path.display()))
 }
 
 /// The folder "Scan here" reads for the row at `p`: the row itself when it is a folder, else its
@@ -1801,9 +1917,9 @@ impl App for Next {
         self.marks.step("place restored");
         // The list of saved scans and every place are read on other threads: the box is on
         // screen and takes typing first, and the results fill in when they are read.
-        let (proxy, folders) = (cx.proxy(), std::mem::take(&mut self.folders));
+        let (proxy, folders, profile) = (cx.proxy(), std::mem::take(&mut self.folders), self.saves);
         std::thread::spawn(move || {
-            for Pending { label, read } in find::pending(&folders, &settings) {
+            for Pending { label, read } in find::pending(&folders, &settings, profile) {
                 if !proxy.send(Msg::Reading(label.clone())) {
                     return;
                 }
@@ -1845,12 +1961,8 @@ impl App for Next {
             return;
         }
         // the window's place is saved once it has been still for a moment
-        if matches!(event, Event::Moved { .. } | Event::Resize { .. }) {
-            let at = self.place.changed(cx.now());
-            cx.timer_at("place", at);
-            if matches!(event, Event::Moved { .. }) {
-                return;
-            }
+        if self.place_event(&event, cx.now(), |name, at| cx.timer_at(name, at)) && matches!(event, Event::Moved { .. }) {
+            return;
         }
         // the Settings page, when open, has every event but the title row's
         if self.settings_event(cx, &event) {
@@ -2172,18 +2284,18 @@ impl App for Next {
             Msg::Filtered(pattern, base, tree) => self.filtered(pattern, base, tree),
             Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
             Msg::Picked(..) => return,
-            Msg::Said(text) => self.page.said = Some(text),
+            Msg::Said(text) => self.worker_note(text),
             Msg::Space(subject, asked, space) => {
                 if !self.page.header.set_space(&subject, asked, space) {
                     return;
                 }
             }
-            Msg::ScanHere(ask, _) if !self.scan_answer(ask) => return,
-            Msg::ScanHere(_, Some(folder)) => {
-                self.show_tab(cx, 0);
-                self.start_scan(cx, Source::Folder(folder));
+            Msg::ScanHere(ask, folder) => {
+                if let Some(folder) = self.scan_here_answer(ask, folder) {
+                    self.show_tab(cx, 0);
+                    self.start_scan(cx, Source::Folder(folder));
+                }
             }
-            Msg::ScanHere(_, None) => self.page.said = Some("That folder is gone.".into()),
             Msg::Prepared => {}
         }
         cx.request_redraw_all();
@@ -2199,6 +2311,7 @@ impl App for Next {
                 return;
             }
             _ if self.settings_timer(cx, name) => return,
+            _ if self.body_timer(cx, name) => return,
             "filter" => {
                 self.apply_filter(false);
                 cx.request_redraw_all();
@@ -2232,7 +2345,12 @@ impl App for Next {
             Focus::Rows => false,
         };
         let focused = typing && active;
-        let caret_on = if self.page.focus == Focus::Filter {
+        // a box of the tab's page has the keyboard (the Cleaners goal box): its caret blinks
+        let body_caret = self.body_caret(cx.anim(), popup, active);
+        let body_box = body_caret.map(|(r, _)| r);
+        let caret_on = if let Some((_, on)) = body_caret {
+            on
+        } else if self.page.focus == Focus::Filter {
             self.page.filter.field_mut().blink_caret(cx.anim(), "filter", self.blink, focused)
         } else {
             self.page.field.field_mut().blink_caret(cx.anim(), "search", self.blink, focused)
@@ -2279,6 +2397,10 @@ impl App for Next {
             // the caret's blink redraws its box only
             cx.animating(ime_rect);
         }
+        if let Some(r) = body_box.filter(|_| active) {
+            cx.animating(r);
+        }
+        self.register_body_timer(|name, at| cx.timer_at(name, at));
         if self.page.header.job.is_some() && self.page.show_header {
             // the bar runs and the count of items read goes up while a scan reads
             cx.animating(header::cards(l.cards).select);
@@ -2298,7 +2420,12 @@ impl App for Next {
         let menu_open = self.page.input.menu_open() || self.page.filter_input.menu_open();
         let ime = typing && !menu_open;
         let text_rect = if self.page.focus == Focus::Filter { self.page.filter.text_rect(l.filter) } else { self.page.field.text_rect(l.field) };
-        cx.set_ime_focus(ime.then_some(text_rect));
+        let ime_at = match body_box {
+            // the page's box, by its text (none while its edit menu is open)
+            Some(_) => self.body_ime(),
+            None => ime.then_some(text_rect),
+        };
+        cx.set_ime_focus(ime_at);
         self.snap_button(cx, w);
         self.marks.drawn.get_or_insert_with(Instant::now);
     }
@@ -2432,6 +2559,8 @@ struct Args {
     settings: Option<String>,
     group: usize,
     find: String,
+    /// Pictures only: the Cleaners page's steps (`--cleaners <step>`, repeatable).
+    cleaners: Vec<String>,
 }
 
 /// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
@@ -2488,6 +2617,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--settings") => a.settings = Some(text()),
             Some("--group") => a.group = text().parse().unwrap_or(0),
             Some("--find") => a.find = text(),
+            Some("--cleaners") => a.cleaners.push(text()),
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
@@ -2500,9 +2630,10 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
 /// (the picker lists the scanned folder's own drive, named plainly).
 fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
-    let dark = a.dark.unwrap_or_else(platform::system_is_dark);
+    sprawl_advisor::set_read_only(true);
+    let dark = a.dark.unwrap_or(true);
     let mut gfx = Gfx::new();
-    let mut page = Page::new(dark, false, &Settings::default(), gfx.has_system_icon(page::icon::SEARCH));
+    let mut page = Page::with_policy(dark, false, &Settings::default(), gfx.has_system_icon(page::icon::SEARCH), run_policy(a));
     if let Some(section) = &a.settings {
         return settings_picture(a, section, &mut page, &mut gfx, out);
     }
@@ -2595,7 +2726,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     // a tab with a view in it: set up as the flags ask, over its own layout (drawn above)
     let mut view_row_menu = None;
     if !page.on_search() && page.slots.get(page.tab).is_some_and(|s| s.is_built()) {
-        let pic = Picture { expand: a.expand, picks: a.picks.clone(), run: a.run, sorts: a.sorts.clone(), show: a.show.clone(), hide: a.hide.clone(), ext: a.ext.clone(), columns_menu: a.columns_menu, row_menu: a.row_menu };
+        let pic = Picture { expand: a.expand, picks: a.picks.clone(), run: a.run, sorts: a.sorts.clone(), show: a.show.clone(), hide: a.hide.clone(), ext: a.ext.clone(), columns_menu: a.columns_menu, row_menu: a.row_menu, cleaners: a.cleaners.clone() };
         let tree = page.shown_tree().cloned();
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
         let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: true };
@@ -2668,6 +2799,19 @@ fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &mut Gfx, out
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
 }
 
+/// What File > Copy file and size info says on a tab with no table of the scan's files.
+const COPY_INFO_REFUSAL: &str = "Copy file and size info: open Tree View or File View first.";
+
+/// What a run may read and write of the user's: a picture's (`--screenshot`) and a timed run's
+/// (`--seconds`, `--time-first-paint`) nothing; a window opened to be used, its own.
+fn run_policy(a: &Args) -> cleaners_page::Policy {
+    cleaners_page::Policy::for_run(a.shot.is_some(), a.time || a.seconds.is_some())
+}
+
+fn startup_settings(policy: cleaners_page::Policy, load: impl FnOnce() -> Settings + Send + 'static) -> Option<std::thread::JoinHandle<Settings>> {
+    policy.profile.then(|| std::thread::spawn(load))
+}
+
 fn main() {
     let main = Instant::now();
     clock::born();
@@ -2685,21 +2829,26 @@ fn main() {
         }
         return;
     }
+    let policy = run_policy(&a);
+    if !policy.profile {
+        sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
+        sprawl_advisor::set_read_only(true);
+    }
     // The settings (one small file) are read on another thread while the window is made: the
     // window's place, the table's columns and the menus' ticks need them before the first
     // frame, and the read costs a few milliseconds the window need not wait for.
-    let reading = std::thread::spawn(Settings::load);
+    let reading = startup_settings(policy, Settings::load);
     let mut marks = Marks { main: Some(main), ..Marks::default() };
     marks.step("arguments read");
     let dark = platform::system_is_dark();
     marks.step("theme asked");
-    let mut page = Page::new(dark, false, &Settings::default(), false);
+    let mut page = Page::with_policy(dark, false, &Settings::default(), false, policy);
     marks.step("page made");
     if !a.query.is_empty() {
         // searched as soon as a place is read
         page.field.field_mut().set_text(&a.query);
     }
-    let app = Next::new(page, Some(reading), a.folders, a.time, a.seconds, marks);
+    let app = Next::new(page, reading, a.folders, a.time, a.seconds, marks);
     // `dark` is kept by the host through the system's settings changes (the toolkit's W14)
     let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env();
     if let Err(e) = host::run(config, app) {
@@ -3213,7 +3362,7 @@ mod tests {
         assert_eq!(folder_to_scan(keep.clone()), Some(keep.clone()));
         assert_eq!(folder_to_scan(keep.join("keep.bin")), Some(keep.clone()));
         assert_eq!(folder_to_scan(dir.path().join("gone").join("x.bin")), None);
-        assert!(open_path(&dir.path().join("gone")).contains("isn't there any more"));
+        assert!(open_path(&dir.path().join("gone")).unwrap_err().contains("isn't there any more"));
     }
 
     /// The window over a folder of three files, read as a place for Search, and the results of
@@ -3473,5 +3622,299 @@ mod tests {
         // a folder given at start, for Search
         let place = find::scan(dir.path(), &skips).unwrap();
         assert!(place.ix.len() > 1 && (0..place.ix.len() as u32).all(|id| place.ix.name(id) != "skip.bin"));
+    }
+
+    /// A Cleaners page of the tests' own, with a read taken (its reader answers on the
+    /// caller's thread), or with the read started and its answer waiting.
+    fn cleaners(started: bool) -> cleaners_page::CleanersPage {
+        let mut pg = cleaners_page::CleanersPage::new().wired(Some(cleaners_page::tests::ok_reader()), None, None);
+        pg.inline = true;
+        pg.start_read();
+        if !started {
+            pg.poll();
+        }
+        pg
+    }
+
+    #[test]
+    fn the_cleaners_goal_box_has_its_caret_input_method_timer_and_menu_through_the_window() {
+        let mut n = next();
+        let mut pg = cleaners(false);
+        // drawn once, so the box has its place; the box pressed has the keyboard
+        let _ = cleaners_page::tests::draw_for(&mut pg, WINDOW.w, WINDOW.h);
+        let goal = pg.geo.goal;
+        assert!(goal.w > 0.0);
+        pg.goal_focused = true;
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
+        n.show_tab_at(Instant::now(), page::CLEANERS_TAB);
+        assert_eq!(n.page.focus, Focus::Rows, "the tab's page has the keyboard");
+        // the window keeps its caret blinking there, and its input method by its text
+        let mut anim = mdshared_ui::anim::Animator::new();
+        assert_eq!(n.body_caret(&mut anim, false, true), Some((goal, true)));
+        assert_eq!(n.body_caret(&mut anim, false, false), Some((goal, false)));
+        let ime = n.body_ime().expect("the input method by the box");
+        assert!(goal.x <= ime.x && ime.right() <= goal.right(), "{ime:?} in {goal:?}");
+        // its edge-scroll timer is the page's
+        assert_eq!(n.timer_owner(cleaners_page::GOAL_TIMER), Some(page::CLEANERS_TAB));
+        assert_eq!(n.timer_owner("filter"), None);
+        // the filter box takes the keyboard, or a popup opens: not the page's box then
+        n.page.focus = Focus::Filter;
+        assert_eq!(n.body_box(false), None);
+        n.page.focus = Focus::Rows;
+        assert_eq!(n.body_box(true), None);
+        // a right-click opens its edit menu: a popup of the page's, which the window draws and
+        // gives every event to first; the input method waits while it is open
+        let mut gfx = Gfx::new();
+        let mut pg = cleaners(false);
+        let _ = cleaners_page::tests::draw_for(&mut pg, WINDOW.w, WINDOW.h);
+        pg.goal_focused = true;
+        pg.right_click_goal(&mut gfx);
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
+        assert!(n.page.slots[page::CLEANERS_TAB].menu_open());
+        assert!(n.page.slots[page::CLEANERS_TAB].menu_bounds().is_none(), "the open menu has no placement yet");
+        let mut bmp = mdshared_text::Bitmap::new(WINDOW.w as u32, WINDOW.h as u32);
+        n.page.paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &WINDOW, None);
+        let bounds = n.page.slots[page::CLEANERS_TAB].menu_bounds().expect("the host painted and placed the menu");
+        assert!(bounds.w > 40.0 && bounds.h > 40.0 && bounds.y < goal.y && bounds.right() <= WINDOW.w, "{bounds:?}");
+        assert_eq!(n.body_caret(&mut anim, true, true), None);
+        assert_eq!(n.body_ime(), None);
+        // another tab: the menu closes
+        n.show_tab_at(Instant::now(), page::TREE_TAB);
+        assert!(!n.page.slots[page::CLEANERS_TAB].menu_open());
+    }
+
+    #[test]
+    fn the_file_commands_on_a_tab_with_no_table_say_so_or_act_on_tree_view() {
+        let mut n = next();
+        n.page.tab = page::CLEANERS_TAB;
+        n.copy_info(&WINDOW);
+        assert_eq!(n.page.said.as_deref(), Some(COPY_INFO_REFUSAL));
+        // Select Parent from Cleaners acts on Tree View's own row, as from Search
+        let a = fixture();
+        let (cache, _) = with_views(&mut n, &a, true);
+        prepare(&mut n, &cache, &[page::TREE_TAB, page::FILES_TAB]);
+        let carried = n.carry_row(&WINDOW, 4);
+        assert!(carried.redraw, "Tree View on big.bin");
+        n.page.tab = page::CLEANERS_TAB;
+        n.tree_command(&WINDOW, Instant::now(), ViewCmd::SelectParent);
+        assert_eq!(body(&mut n, page::TREE_TAB).primary_node(), Some(3), "big.bin's folder");
+        assert_eq!(n.page.tab, page::TREE_TAB, "shown");
+    }
+
+    #[test]
+    fn the_tabs_count_takes_a_read_that_came_back_while_its_tab_was_away() {
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(cleaners(true));
+        assert_eq!(n.page.tab, page::SEARCH_TAB);
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(WINDOW.w as u32, WINDOW.h as u32);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        n.page.paint(&mut p, &WINDOW, None);
+        assert_eq!(n.page.counts[page::CLEANERS_TAB], Some(4));
+    }
+
+    #[test]
+    fn a_picture_and_a_timed_run_read_none_of_the_users_and_a_window_its_own() {
+        let line = |words: &[&str]| args_from(words.iter().map(std::ffi::OsString::from)).unwrap();
+        assert_eq!(run_policy(&line(&["--screenshot", "out.png"])), cleaners_page::Policy::SEALED);
+        assert_eq!(run_policy(&line(&["--seconds", "3"])), cleaners_page::Policy::SEALED);
+        assert_eq!(run_policy(&line(&["--time-first-paint"])), cleaners_page::Policy::SEALED);
+        assert_eq!(run_policy(&line(&[])), cleaners_page::Policy::LIVE);
+        for a in [line(&["--seconds", "3"]), line(&["--time-first-paint"])] {
+            let policy = run_policy(&a);
+            assert!(startup_settings(policy, || panic!("sealed startup opened settings")).is_none());
+            assert!(find::pending_with(&[], policy.profile, || panic!("sealed startup looked for saved scans")).is_empty());
+        }
+        assert!(startup_settings(cleaners_page::Policy::LIVE, Settings::default).unwrap().join().is_ok());
+    }
+
+    #[test]
+    fn window_close_drains_the_latest_cleaners_memory_and_combines_failures() {
+        let (pg, saved) = cleaners_page::tests::queued_saves_for_close();
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
+        let writer = SettingsWriter::spawn(|_| Err("Couldn't save the settings: denied".into()), |_| {});
+        writer.set(PLACE_KEY, "test".into());
+        n.writer = Some(writer);
+        let mut finished = false;
+        n.quit(None, Duration::from_secs(5), |note| {
+            let note = note.unwrap();
+            assert!(note.contains("Couldn't save the settings: denied"));
+            assert!(note.contains("Couldn't save what the Advisor remembers: test failure"));
+            let saved = saved.lock().unwrap();
+            assert_eq!(saved.len(), 2);
+            assert_eq!(saved[1].0.cleaner_ticks, ["app.discord/cache", "app.firefox/startup"]);
+            assert_eq!(saved[1].1.cleaner_ticks, ["app.discord/cache"]);
+            finished = true;
+        });
+        assert!(finished);
+    }
+
+    #[test]
+    fn window_close_reports_expiry_of_the_memory_deadline() {
+        let (pg, release) = cleaners_page::tests::blocked_save_for_close();
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
+        n.quit(None, Duration::ZERO, |note| {
+            assert!(note.unwrap().contains("The last changes may be unsaved."));
+        });
+        release.send(()).unwrap();
+        n.quit(None, Duration::from_secs(5), |note| assert!(note.is_none()));
+    }
+
+    #[test]
+    fn the_host_dispatches_the_idle_cleaners_refresh_timer() {
+        let now = Instant::now();
+        let (pg, ran) = cleaners_page::tests::process_timer_page(now);
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
+        n.page.tab = page::CLEANERS_TAB;
+        let mut registered = None;
+        n.register_body_timer(|name, at| registered = Some((name.to_owned(), at)));
+        let (timer, deadline) = registered.expect("the host registered the Cleaners timer");
+        assert_eq!(timer, "cleaners-processes");
+        assert!(deadline > now);
+        assert!(n.dispatch_body_timer(&timer, deadline, |_| panic!("process timer took the native field route")));
+        ran.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    // Shares the real Cleaners page with assertions while delivering the host's body calls.
+    struct RoutedCleaners(Rc<RefCell<cleaners_page::CleanersPage>>);
+
+    impl tabs::Body for RoutedCleaners {
+        fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
+            tabs::Body::paint(&mut *self.0.borrow_mut(), p, pane, f);
+        }
+        fn hides_footer(&self) -> bool { true }
+        fn leave(&mut self) { tabs::Body::leave(&mut *self.0.borrow_mut()); }
+        fn viewport_changed(&mut self) { tabs::Body::viewport_changed(&mut *self.0.borrow_mut()); }
+        fn show_said(&mut self, said: Option<&str>) { tabs::Body::show_said(&mut *self.0.borrow_mut(), said); }
+        fn show_refusal(&mut self, reason: &str) { tabs::Body::show_refusal(&mut *self.0.borrow_mut(), reason); }
+    }
+
+    #[test]
+    fn the_host_resize_and_tab_return_refuse_a_fresh_click_before_repaint() {
+        for resize in [true, false] {
+            use cleaners_page::Hit;
+            let pg = Rc::new(RefCell::new(cleaners_page::tests::page()));
+            let mut n = next();
+            n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(RoutedCleaners(pg.clone()));
+            let now = Instant::now();
+            n.show_tab_at(now, page::CLEANERS_TAB);
+            let geometry = cleaners_page::tests::draw_for(&mut pg.borrow_mut(), WINDOW.w, WINDOW.h);
+            let tick = geometry.hits.iter().find(|(_, h)| *h == Hit::AppTick("app.chrome".into())).unwrap().0;
+            if resize {
+                let mut registered = None;
+                assert!(n.place_event(&Event::Resize { w: 900.0, h: 560.0 }, now, |name, at| registered = Some((name.to_owned(), at))));
+                let (name, at) = registered.expect("resize registered the window-place timer");
+                assert_eq!(name, "place");
+                assert!(at > now);
+            } else {
+                n.show_tab_at(now, page::TREE_TAB);
+                n.show_tab_at(now, page::CLEANERS_TAB);
+            }
+            let mut pg = pg.borrow_mut();
+            let (x, y) = (tick.cx(), tick.cy());
+            pg.handle(&Event::Press { x, y, button: Button::Left, clicks: 1 });
+            pg.handle(&Event::Release { x, y, button: Button::Left });
+            assert!(pg.ticked_keys().is_empty(), "stale tick, resize={resize}");
+        }
+    }
+
+    #[test]
+    fn an_open_batch_preserves_failures_and_still_tries_every_path() {
+        let paths = [PathBuf::from("one"), PathBuf::from("two"), PathBuf::from("three")];
+        for failed in [Some(0), Some(1), Some(2), None] {
+            let mut called = Vec::new();
+            let result = open_each(&paths, |path| {
+                called.push(path.to_path_buf());
+                if failed == Some(called.len() - 1) { Err("open failed".into()) } else { Ok(path.display().to_string()) }
+            });
+            assert_eq!(called, paths);
+            assert_eq!(result, Some(failed.map_or(Ok("three".into()), |_| Err("open failed".into()))));
+        }
+        assert!(open_each(&[], |_| panic!("nothing to open")).is_none());
+    }
+
+    #[test]
+    fn an_explorer_spawn_error_reaches_the_mandatory_cleaners_slot() {
+        let dir = two_folders();
+        let path = dir.path().join("keep");
+        let pg = Rc::new(RefCell::new(cleaners_page::tests::page()));
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(RoutedCleaners(pg.clone()));
+        n.page.tab = page::CLEANERS_TAB;
+        pg.borrow_mut().act(&cleaners_page::Hit::Why("An older Cleaners note.".into()));
+        let result = open_path_with(&path, |attempt| {
+            assert_eq!(attempt, path);
+            Err(std::io::Error::other("fixture Explorer failure"))
+        });
+        n.worker_note(result);
+        assert!(pg.borrow().bar_pieces().first().is_some_and(|p|
+            p.keep && p.text.contains("fixture Explorer failure")));
+    }
+
+    #[test]
+    fn delayed_worker_errors_take_the_cleaners_warning_slot() {
+        let dir = two_folders();
+        let pg = Rc::new(RefCell::new(cleaners_page::tests::page()));
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(RoutedCleaners(pg.clone()));
+        n.page.tab = page::CLEANERS_TAB;
+        pg.borrow_mut().act(&cleaners_page::Hit::Why("An older Cleaners note.".into()));
+        let gone = open_path(&dir.path().join("gone")).unwrap_err();
+        n.worker_note(Err(gone.clone()));
+        assert!(pg.borrow().bar_pieces().first().is_some_and(|p| p.keep && p.text == gone));
+        n.worker_note(Err("Couldn't save the settings: denied".into()));
+        assert!(pg.borrow().bar_pieces().first().is_some_and(|p| p.keep && p.text == "Couldn't save the settings: denied"));
+    }
+
+    #[test]
+    fn a_delayed_scan_here_refusal_replaces_the_older_cleaners_note() {
+        let pg = Rc::new(RefCell::new(cleaners_page::tests::page()));
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(RoutedCleaners(pg.clone()));
+        n.page.tab = page::CLEANERS_TAB;
+        let stale = n.ask_scan();
+        let current = n.ask_scan();
+        pg.borrow_mut().act(&cleaners_page::Hit::Why("An older Cleaners note.".into()));
+        assert!(n.scan_here_answer(stale, None).is_none());
+        assert!(pg.borrow().bar_pieces().iter().any(|p| p.text == "An older Cleaners note."));
+        assert!(n.scan_here_answer(current, None).is_none());
+        assert!(pg.borrow().bar_pieces().first().is_some_and(|p| p.keep && p.text == "That folder is gone."));
+    }
+
+    #[test]
+    fn the_newest_window_refusal_is_mandatory_in_the_cleaners_bar() {
+        use cleaners_page::Hit;
+        struct PreparingTree;
+        impl tabs::Body for PreparingTree {
+            fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
+            fn command(&mut self, _: ViewCmd, _: Rect, _: &Frame) -> Done {
+                Done { preparing: true, ..Done::default() }
+            }
+        }
+        let pg = Rc::new(RefCell::new(cleaners_page::tests::page()));
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(RoutedCleaners(pg.clone()));
+        n.page.slots[page::TREE_TAB] = tabs::Slot::built(PreparingTree);
+        n.page.tab = page::CLEANERS_TAB;
+        pg.borrow_mut().act(&Hit::PartTick("app.chrome/cache".into()));
+        pg.borrow_mut().act(&Hit::Why("An older Cleaners note.".into()));
+        n.tree_command(&WINDOW, Instant::now(), ViewCmd::ExpandAll);
+        let waiting = preparing_note(page::TREE_TAB);
+        assert!(pg.borrow().bar_pieces().first().is_some_and(|p| p.keep && p.text == waiting));
+        n.copy_info(&WINDOW);
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(900, 560);
+        let view = View { w: 900.0, h: 560.0, ..WINDOW };
+        n.page.paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &view, None);
+        let pg = pg.borrow();
+        let pieces = pg.bar_pieces();
+        assert!(pieces[0].keep && pieces[0].text == COPY_INFO_REFUSAL);
+        assert!(pg.geo.bar_message.0.starts_with(COPY_INFO_REFUSAL));
+        assert!(pg.geo.bar_message.0.contains("takes time to get back"));
+        assert!(!pg.geo.bar_message.0.contains("older Cleaners"));
+        assert!(!pg.geo.bar_message.0.contains(&waiting));
     }
 }

@@ -380,6 +380,34 @@ pub fn advise_report_until(tree: &Tree, packs: &[RulePack], facts: &facts::Facts
     advise_report_in(tree, packs, facts, privacy_cleaners, places.as_ref(), std::env::var_os("USERPROFILE").as_deref().map(Path::new), "", stop)
 }
 
+/// The Cleaners findings of an isolated fixture. Its scan, rule packs and profile locations
+/// are supplied by the caller. The wider Advisor inventory needs machine sources.
+pub fn advise_cleaners_fixture(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, drive: &Path, home: &Path, places: &privacy::Places, privacy_cleaners: bool) -> Advice {
+    let never = safety::Never::fixture(drive, home, places);
+    let mut found = rules::run_fixture(tree, packs);
+    let mut seen: std::collections::HashSet<_> = found.iter().map(|f| f.path.to_string_lossy().to_lowercase()).collect();
+    for f in chromium::find_in(tree, facts, &seen, cleaners::part_min(), &never) {
+        if seen.insert(f.path.to_string_lossy().to_lowercase()) {
+            found.push(f);
+        }
+    }
+    let roots = [&places.local, &places.roaming].map(|p| p.to_string_lossy().into_owned());
+    found.extend(cleaners::by_shape_in(tree, &seen, &roots));
+    confidence::apply(&mut found, tree, facts, std::time::SystemTime::now());
+    let mut out = Advice::default();
+    for f in found {
+        match safety::check_in(&f, tree, &never, safety::CACHE_CARVE_OUTS, Some(home), Some(places)) {
+            Ok(f) => out.findings.push(f),
+            Err(r) => out.held.push((f, r)),
+        }
+    }
+    out.findings.sort_by_key(|f| std::cmp::Reverse(f.bytes));
+    if privacy_cleaners {
+        checked_privacy(&mut out, tree, &never, places, Some(home), privacy::find_fixture(tree, places));
+    }
+    out
+}
+
 /// The registry root `advise_report_in` reads the fixed lists under: this account's HKCU in
 /// production; a test key, or one that isn't there, in the tests (which never read Explorer's
 /// own lists).
@@ -391,17 +419,20 @@ pub(crate) fn advise_report_in(tree: &Tree, packs: &[RulePack], facts: &facts::F
     }
     let never = safety::Never::default_list();
     if let Some(places) = places {
-        for f in privacy::find_in(tree, places) {
-            match safety::check_in(&f, tree, &never, safety::CACHE_CARVE_OUTS, home, Some(places)) {
-                Ok(f) => out.privacy.push(f),
-                Err(r) => out.privacy_held.push((f, r)),
-            }
-        }
+        checked_privacy(&mut out, tree, &never, places, home, privacy::find_in(tree, places));
     }
-    // the fixed registry lists: not files, so not checked against the tree; their own module
-    // decides what may be read, written and put back
+    // The fixed registry lists are separate from privacy findings in the scanned files.
     out.privacy.extend(regclean::find_in(reg_root));
     out
+}
+
+fn checked_privacy(out: &mut Advice, tree: &Tree, never: &safety::Never, places: &privacy::Places, home: Option<&Path>, findings: Vec<Finding>) {
+    for f in findings {
+        match safety::check_in(&f, tree, never, safety::CACHE_CARVE_OUTS, home, Some(places)) {
+            Ok(f) => out.privacy.push(f),
+            Err(r) => out.privacy_held.push((f, r)),
+        }
+    }
 }
 
 /// Folders for tests to build their fixtures in. `temp_dir()` can be an 8.3 short name (as on a
