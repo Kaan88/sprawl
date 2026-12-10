@@ -193,6 +193,7 @@ pub struct Draft {
     sequence: u64,
     saved_at: HashMap<&'static str, u64>,
     outstanding: HashMap<&'static str, u64>,
+    outstanding_history: Option<HistoryChoice>,
 }
 
 /// The light or dark choice kept under `theme`.
@@ -319,7 +320,7 @@ impl Draft {
     /// [`snapshot`] of the store, which has nothing staged.
     pub fn new(settings: Settings, env: Env, store: Store) -> Draft {
         let values = Self::read(&settings, &env);
-        Draft { settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new() }
+        Draft { settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), outstanding_history: None }
     }
 
     fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
@@ -393,16 +394,21 @@ impl Draft {
         // a file the readers would refuse (a merged list of folders to skip over their limit, a
         // file over the size read) is not written: the save fails and the draft is kept
         staged.check_writes();
+        let mut submitted_history = None;
         for p in &changed {
             if p.key == "searchHistory" {
                 let keep = self.get(p.key) == "1";
-                let at = history_choice_time();
-                let choice = match &self.store {
-                    Store::Real => HistoryChoice::for_profile(keep, at),
-                    Store::File(file) => HistoryChoice::capture(keep, at, Some(file)),
-                    Store::Never => HistoryChoice::capture(keep, at, None),
-                };
+                // A Save that only retries this value must not turn it into a newer choice.
+                let choice = self.outstanding_history.filter(|choice| choice.keep == keep).unwrap_or_else(|| {
+                    let at = history_choice_time();
+                    match &self.store {
+                        Store::Real => HistoryChoice::for_profile(keep, at),
+                        Store::File(file) => HistoryChoice::capture(keep, at, Some(file)),
+                        Store::Never => HistoryChoice::capture(keep, at, None),
+                    }
+                });
                 staged.stage_search_history(choice);
+                submitted_history = Some(choice);
                 continue;
             }
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
@@ -440,6 +446,9 @@ impl Draft {
                 Err(WriteError::Failed(why)) => return Err(why),
                 Err(WriteError::Waiting(why)) => {
                     self.outstanding.extend(changed.iter().map(|p| (p.key, self.sequence)));
+                    if submitted_history.is_some() {
+                        self.outstanding_history = submitted_history;
+                    }
                     return Err(why);
                 }
             },
@@ -456,6 +465,9 @@ impl Draft {
         for p in &changed {
             self.outstanding.remove(p.key);
         }
+        if submitted_history.is_some() {
+            self.outstanding_history = None;
+        }
         Ok(changed.into_iter().map(|p| p.key).collect())
     }
 
@@ -468,6 +480,9 @@ impl Draft {
             for key in attempt.keys() {
                 if self.outstanding.get(key) == Some(&attempt.sequence) {
                     self.outstanding.remove(key);
+                    if key == "searchHistory" {
+                        self.outstanding_history = None;
+                    }
                 }
             }
         }

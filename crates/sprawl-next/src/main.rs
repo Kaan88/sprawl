@@ -4928,7 +4928,7 @@ mod tests {
     /// A window that writes its settings into `file` (made with `keepMe=1`), through a writer
     /// whose first write waits for the gate given, and posts to the channel returned.
     fn writing_window(tag: &str, gate: Option<std::sync::mpsc::Receiver<()>>) -> (Next, sprawl_core::local::OwnedDir, PathBuf, std::sync::mpsc::Receiver<Msg>) {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round9/fixtures");
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round10/fixtures");
         std::fs::create_dir_all(&target).unwrap();
         let dir = sprawl_core::local::OwnedDir::create_in(&target, tag).unwrap();
         let file = dir.path().join("Sprawl").join("settings.ini");
@@ -5149,6 +5149,41 @@ mod tests {
         assert_latest_opt_out(&a, &mut b, &file);
         assert_eq!(std::fs::read(&file).unwrap(), before);
         assert_eq!(a.settings_open.as_ref().unwrap().draft.get("searchHistory"), "0");
+    }
+
+    #[test]
+    fn a_units_save_retries_history_without_renewing_the_old_enable() {
+        let (mut a, _dir, file, a_inbox) = writing_window("history-units-retry", None);
+        let (mut b, b_inbox) = another_history_window(&file);
+        b.saved_pick(search_ui::Saved::Keep(false));
+        deliver_settings_message(&mut b, &b_inbox);
+        a.page.settings = Settings::load_from(&file);
+
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut a, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("searchHistory", "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+
+        turn_history_on_then_off(&mut b, &b_inbox, &file);
+        let opt_out = Settings::load_from(&file);
+        sp.draft.set("decimal", "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+        resume.send(()).unwrap();
+        assert_eq!(a.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+
+        // Route both history outcomes. The separate Settings completions would also change
+        // the global formatter used by other tests.
+        for _ in 0..2 {
+            deliver_settings_message(&mut a, &a_inbox);
+            let done = a_inbox.recv_timeout(Duration::from_secs(5)).expect("late Settings Save");
+            assert!(matches!(done, Msg::SettingsSavedLate(..)));
+        }
+        assert_latest_opt_out(&a, &mut b, &file);
+        let disk = Settings::load_from(&file);
+        assert_eq!(disk.get(sprawl_shell::settings::SEARCH_HISTORY_AT), opt_out.get(sprawl_shell::settings::SEARCH_HISTORY_AT));
+        assert_eq!(disk.bool("decimal"), Some(true), "the separate units setting was written");
     }
 
     #[test]
