@@ -1034,7 +1034,11 @@ impl State {
         let (tx, rx) = std::sync::mpsc::channel();
         let (flag, paths) = (stop.clone(), ask.paths.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(sprawl_advisor::clean::surprises(&paths, &spare, 5, &flag));
+            // the Keep list as the Delete's worker reads it (with what another window kept, each
+            // entry resolved), so the entries a yes waives are named as the worker names them
+            let mut spare = spare;
+            let found = sprawl_advisor::memory::refresh_keeps(&mut spare.keep).and_then(|()| sprawl_advisor::clean::surprises(&paths, &spare, 5, &flag));
+            let _ = tx.send(found);
         });
         self.advisor.delete_check = Some(DeleteCheck { rx, stop, gen: self.tree_gen, ask, prior, started: std::time::Instant::now() });
         self.check_card(true);
@@ -1437,8 +1441,9 @@ pub(crate) struct DeleteBasis {
 
 /// What a hand-picked Delete takes that a Delete otherwise leaves alone, once the user said yes
 /// knowing it: anything new or changed since the scan inside the picked items (`new`, see
-/// [`sprawl_advisor::clean::Spare::take_new`]), the Keep entries covering or inside the kept
-/// items listed (`kept`), the picked items that aren't the ones scanned (`replaced`), and the
+/// [`sprawl_advisor::clean::Spare::take_new`]), the kept items listed (`kept`) and the Keep
+/// entries the check found covering or inside them (`waived`: those entries, and no Keep added
+/// since), the picked items that aren't the ones scanned (`replaced`), and the
 /// name-protected items the check found besides those the warning named (`warn_more`).
 /// `asked`: every new item the check counted, to tell later which went without being in the
 /// question (None: too many to keep). `unseen`: what the check couldn't open or list whole,
@@ -1447,6 +1452,7 @@ pub(crate) struct DeleteBasis {
 pub(crate) struct Take {
     pub new: bool,
     pub kept: Vec<PathBuf>,
+    pub waived: Vec<PathBuf>,
     pub replaced: Vec<sprawl_advisor::clean::Replaced>,
     pub warn_more: Vec<PathBuf>,
     pub asked: Option<Vec<PathBuf>>,
@@ -1482,7 +1488,7 @@ pub(crate) struct DeleteCheck {
 /// What a yes to the question built from `found` takes. The one place a [`Take`] that takes
 /// anything is made.
 fn take_of(found: &sprawl_advisor::clean::Surprises) -> Take {
-    Take { new: true, kept: found.kept_all.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone(), unseen: found.unseen.clone() }
+    Take { new: true, kept: found.kept_all.clone(), waived: found.kept_entries.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone(), unseen: found.unseen.clone() }
 }
 
 /// What follows a hand-picked Delete's check.
@@ -1505,18 +1511,16 @@ fn after_check(found: Result<sprawl_advisor::clean::Surprises, String>, prior: O
         Err(why) => return AfterCheck::Refused(why),
     };
     let Some(prior) = prior else { return AfterCheck::Ask(found) };
-    // what an earlier question said it would leave stays left (the union), and a re-check that
-    // can read some of it now asks again rather than take it quietly
+    // what the question said it would leave (`prior.unseen`, what that question saw) stays left
+    // until a question that shows it readable is answered yes: a re-check that can read some
+    // of it now asks again, saying so (`readable_now`), rather than take it quietly. That
+    // question promises only what it saw itself, so a re-check after it that sees the same
+    // doesn't ask again.
     use sprawl_advisor::clean::ascii_key;
     let now: std::collections::HashSet<String> = found.unseen.iter().map(|p| ascii_key(p)).collect();
-    let released = prior.unseen.iter().any(|p| !now.contains(&ascii_key(p)));
-    for p in &prior.unseen {
-        if !found.unseen.iter().any(|q| ascii_key(q) == ascii_key(p)) {
-            found.unseen.push(p.clone());
-        }
-    }
+    found.readable_now = prior.unseen.iter().filter(|p| !now.contains(&ascii_key(p))).cloned().collect();
     // asked again only when there is more than the question said
-    if !released && !found_more(&prior, &found) {
+    if found.readable_now.is_empty() && !found_more(&prior, &found) {
         AfterCheck::Go(take_of(&found))
     } else {
         AfterCheck::Ask(found)
@@ -1532,18 +1536,21 @@ fn found_more(before: &sprawl_advisor::clean::Surprises, now: &sprawl_advisor::c
     let more = |was: &std::collections::HashSet<String>, is: &[PathBuf]| is.iter().any(|p| !was.contains(&ascii_key(p)));
     more(&set(a), b)
         || more(&set(&before.kept_all), &now.kept_all)
+        || more(&set(&before.kept_entries), &now.kept_entries)
         || now.replaced.iter().any(|r| !before.replaced.contains(r))
         || more(&set(&before.warn_more), &now.warn_more)
         || more(&set(&before.unseen), &now.unseen)
 }
 
-/// The Keep list for a Delete that took `take`: every entry that covers, or lies inside, an
-/// item the question listed as kept is dropped (ASCII letters folded, as NTFS does); the rest
-/// keep. What the check couldn't see keeps too: a yes takes new items, and the question
-/// couldn't list any in there.
+/// The Keep list for a Delete that took `take`: the entries the question went past
+/// (`take.waived`, the check's own entries, matched with ASCII letters folded as NTFS does)
+/// are dropped; every other keeps, one added after the question too, even where it covers an
+/// item the question listed. What the check couldn't see keeps too: a yes takes new items, and
+/// the question couldn't list any in there.
 pub(crate) fn keeps_after(kept: &[PathBuf], take: &Take) -> Vec<PathBuf> {
-    use sprawl_advisor::clean::within_ascii;
-    let mut out: Vec<PathBuf> = kept.iter().filter(|k| !take.kept.iter().any(|p| within_ascii(p, k) || within_ascii(k, p))).cloned().collect();
+    use sprawl_advisor::clean::ascii_key;
+    let waived: std::collections::HashSet<String> = take.waived.iter().map(|w| ascii_key(w)).collect();
+    let mut out: Vec<PathBuf> = kept.iter().filter(|k| !waived.contains(&ascii_key(k))).cloned().collect();
     out.extend(take.unseen.iter().cloned());
     out
 }
@@ -1666,6 +1673,11 @@ pub(crate) fn surprise_warning(s: &sprawl_advisor::clean::Surprises) -> String {
         let n = s.unseen.len() as u64;
         let (they, it) = if n == 1 { ("it", "It") } else { ("them", "They") };
         out.push_str(&format!("{} in here couldn't be read, so Sprawl can't say what is in {they}. {it} will be left as {}:\n{}\n", items(n), if n == 1 { "it is" } else { "they are" }, few(&s.unseen, n)));
+    }
+    if !s.readable_now.is_empty() {
+        let n = s.readable_now.len() as u64;
+        let (they, them, it) = if n == 1 { ("it was", "it", "It'll") } else { ("they were", "them", "They'll") };
+        out.push_str(&format!("{} in here couldn't be read when Sprawl asked before, so {they} to be left. Sprawl can read {them} now. {it} be deleted too:\n{}\n", items(n), few(&s.readable_now, n)));
     }
     if s.named_count > 0 {
         let (were, they) = if s.named_count == 1 { ("was", "It'll") } else { ("were", "They'll") };
@@ -2245,16 +2257,17 @@ mod tests {
         assert!(w.contains("2 items in here were created or changed after the scan"), "{w}");
     }
 
-    /// The worker's Keep list: an entry covering, or inside, a kept item the question listed
-    /// goes, whatever its case; others keep.
+    /// The worker's Keep list: the entries the check found for the kept items the question
+    /// listed go, whatever their case; others keep.
     #[test]
     fn the_keeps_shown_are_dropped_and_no_others() {
-        let take = Take { kept: vec![PathBuf::from(r"C:\Build\Target\Keep")], ..Default::default() };
+        let waived = vec![PathBuf::from(r"C:\Build\Target\Keep"), PathBuf::from(r"C:\Build"), PathBuf::from(r"C:\Build\Target\Keep\deep")];
+        let take = Take { kept: vec![PathBuf::from(r"C:\Build\Target\Keep")], waived, ..Default::default() };
         let kept = [PathBuf::from(r"c:\build\target\keep"), PathBuf::from(r"C:\Build"), PathBuf::from(r"C:\Build\Target\Keep\deep"), PathBuf::from(r"C:\Build\Target\Keeper"), PathBuf::from(r"D:\Other")];
         assert_eq!(keeps_after(&kept, &take), [PathBuf::from(r"C:\Build\Target\Keeper"), PathBuf::from(r"D:\Other")]);
         assert_eq!(keeps_after(&kept, &Take::default()), kept);
         // ASCII folding only: a look-alike (a Kelvin sign for the K) is another name
-        let kelvin = Take { kept: vec![PathBuf::from("C:\\\u{212A}eep")], ..Default::default() };
+        let kelvin = Take { kept: vec![PathBuf::from("C:\\\u{212A}eep")], waived: vec![PathBuf::from("C:\\\u{212A}eep")], ..Default::default() };
         assert_eq!(keeps_after(&[PathBuf::from(r"C:\keep")], &kelvin), [PathBuf::from(r"C:\keep")]);
         // what went without being in the question is said, and so is not being able to tell
         let late = Late { count: 12, paths: (0..10).map(|i| PathBuf::from(format!(r"C:\t\{i}"))).collect(), untracked: true };
@@ -2277,9 +2290,10 @@ mod tests {
         assert_eq!(code.matches("take_of(").count(), 3, "defined, and used on a yes and on a quiet re-check");
     }
 
-    /// Astra and Fable on PR 27, round 7 #1: what a question said it would leave stays left
-    /// through a quiet re-check, even when the re-check can read it now: that asks again, and
-    /// the question it asks still leaves it.
+    /// Astra and Fable on PR 27, rounds 7 #1 and 8 #7: what a question said it would leave
+    /// stays left through a quiet re-check. A re-check that can read it now asks again, once:
+    /// the new question says it goes now, and a yes to it takes it; a re-check after that
+    /// question that sees what it saw doesn't ask again.
     #[test]
     fn a_promise_to_leave_something_stands_through_a_re_check() {
         use sprawl_advisor::clean::Surprises;
@@ -2287,15 +2301,44 @@ mod tests {
         let asked = Surprises { all_new: Some(vec![]), unseen: vec![dark.clone()], ..Default::default() };
         // the re-check after a minute reads it
         let readable = Surprises { all_new: Some(vec![]), ..Default::default() };
-        match after_check(Ok(readable), Some(asked.clone())) {
-            AfterCheck::Ask(again) => assert_eq!(again.unseen, [dark.clone()], "the new question still leaves it"),
+        let again = match after_check(Ok(readable.clone()), Some(asked.clone())) {
+            AfterCheck::Ask(again) => again,
             _ => panic!("a re-check that would release it must ask again"),
+        };
+        assert_eq!(again.readable_now, [dark.clone()], "the new question says it can be read now");
+        assert!(surprise_warning(&again).contains("Sprawl can read it now. It'll be deleted too"), "{}", surprise_warning(&again));
+        // a yes to that question, after another minute: the re-check sees what it saw
+        match after_check(Ok(readable.clone()), Some(again.clone())) {
+            AfterCheck::Go(t) => assert!(t.unseen.is_empty(), "the question that showed it readable was answered yes"),
+            _ => panic!("nothing changed since the question: it isn't asked again"),
+        }
+        // unreadable again by then: asked again, and left
+        match after_check(Ok(asked.clone()), Some(again)) {
+            AfterCheck::Ask(a) => assert_eq!(a.unseen, [dark.clone()]),
+            _ => panic!("a change: asked again"),
         }
         // still unreadable: the yes stands, and keeps it
         match after_check(Ok(asked.clone()), Some(asked)) {
             AfterCheck::Go(t) => assert!(t.unseen.contains(&dark) && keeps_after(&[], &t).contains(&dark)),
             _ => panic!("nothing more: the yes stands"),
         }
+    }
+
+    /// Astra on PR 27, round 8 #1: only the Keep entries the question saw are waived. It listed
+    /// `P\one` as kept (by its own entry); after the yes another window keeps `P`: that entry
+    /// keeps, `P\two` included, though it covers `P\one`. A re-check that finds the new entry
+    /// asks again.
+    #[test]
+    fn a_keep_added_after_the_question_keeps() {
+        use sprawl_advisor::clean::Surprises;
+        let (p, one) = (PathBuf::from(r"C:\t\P"), PathBuf::from(r"C:\t\P\one"));
+        let found = Surprises { all_new: Some(vec![]), kept: vec![one.clone()], kept_count: 1, keeps: vec![one.clone()], kept_all: vec![one.clone()], kept_entries: vec![one.clone()], ..Default::default() };
+        let take = take_of(&found);
+        assert_eq!(keeps_after(&[one.clone(), p.clone()], &take), [p.clone()], "the entry seen goes, the one added since keeps");
+        let spare = sprawl_advisor::clean::Spare { keep: keeps_after(&[one.clone(), p.clone()], &take), ..Default::default() };
+        assert!(spare.keeps(&p.join("two")) && spare.keeps(&one), "P\\two stays, and so does P\\one under the new Keep");
+        let again = Surprises { kept_entries: vec![one, p], ..found.clone() };
+        assert!(found_more(&found, &again), "a re-check that finds the new entry asks again");
     }
 
     /// Astra on PR 27, round 6 #1: what the check couldn't see goes into the yes, which keeps

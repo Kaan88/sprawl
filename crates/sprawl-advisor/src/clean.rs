@@ -353,6 +353,10 @@ pub struct Surprises {
     pub keeps: Vec<PathBuf>,
     /// Every kept item's path (not only those shown): what the worker no longer keeps.
     pub kept_all: Vec<PathBuf>,
+    /// The entries of the check's Keep list that cover, or lie inside, one of those kept items
+    /// (ASCII letters folded, as NTFS does): the entries a yes waives, and no others. One added
+    /// to the list after the check keeps, even where it covers an item the question listed.
+    pub kept_entries: Vec<PathBuf>,
     /// Picked items that are not the items the scan saw at their paths.
     pub replaced: Vec<Replaced>,
     /// Items protected by their name (a vault, saved passwords, a disk image) that are new or
@@ -368,6 +372,10 @@ pub struct Surprises {
     /// Items the check couldn't open, and folders it couldn't list whole: what it didn't see.
     /// The Delete leaves them, and everything in them, as they are (see the app's Take).
     pub unseen: Vec<PathBuf>,
+    /// Set by the app on a re-check, never by [`surprises`]: what an earlier question said it
+    /// couldn't read and would leave, which this check could read. The question built from it
+    /// says they go now; only a yes to that question takes them.
+    pub readable_now: Vec<PathBuf>,
 }
 
 /// See [`Surprises::all_new`].
@@ -446,6 +454,7 @@ pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBo
             }
         }
     }
+    s.kept_entries = spare.keep.iter().filter(|k| s.kept_all.iter().any(|p| within_ascii(p, k) || within_ascii(k, p))).cloned().collect();
     Ok(s)
 }
 
@@ -6681,6 +6690,13 @@ pub(crate) mod tests {
         let base = cargo_like("kept");
         let keep = base.join("debug").join("build");
         let mut spare = scanned_now(&base);
+        // an entry inside the kept item and one elsewhere: only those bearing on what the
+        // question lists are the entries a yes waives (Astra on PR 27, round 8 #1)
+        let inside = keep.join("app-1");
+        let elsewhere = base.join("elsewhere");
+        spare.keep = vec![keep.clone(), inside.clone(), elsewhere];
+        let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false)).unwrap();
+        assert_eq!(s.kept_entries, [keep.clone(), inside]);
         spare.keep = vec![keep.clone()];
         let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false)).unwrap();
         assert_eq!((s.kept_count, s.kept.clone(), s.keeps.clone()), (1, vec![keep.clone()], vec![keep.clone()]));
