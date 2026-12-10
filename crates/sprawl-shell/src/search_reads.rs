@@ -280,7 +280,17 @@ pub fn can_search(q: &Query, reads: &Reads) -> bool {
 
 /// Search the scan, then check any date words against the matches on disk.
 pub fn search_scan(tree: &Tree, index: &Index, q: &Query, dates: ReadDates, cancel: &AtomicBool) -> (Option<Vec<usize>>, Said) {
-    let mut r = search(tree, index, q, cancel);
+    match search(tree, index, q, cancel) {
+        Some(hits) => read_dates(tree, hits, dates, cancel),
+        None => (None, Said::default()),
+    }
+}
+
+/// The matches `hits` (nodes of `tree`, the scan on screen) whose created and last-opened times
+/// are inside the `dc:`/`da:` ranges of `dates`, and what the reads said: all of them, read
+/// nothing, with no such word. `None` when `cancel` was set on the way (a newer search began).
+pub fn read_dates(tree: &Tree, hits: Vec<usize>, dates: ReadDates, cancel: &AtomicBool) -> (Option<Vec<usize>>, Said) {
+    let mut r = Some(hits);
     let mut said = Said::default();
     // `dc:`/`da:`: the times are read for the matches the other words left, here and
     // never on the window's thread; a newer search stops it and nothing is shown
@@ -377,23 +387,49 @@ pub fn search_count(query: &str, reads: &Reads, scan: Option<(&Tree, &[usize])>,
             }
         }
     }
+    let found = Found { files, folders, bytes, others: (others.len(), total), reading: places.is_reading(), has_places: places.has_places(), filtered };
+    count_words(reads, &found, size)
+}
+
+/// What a search found, counted by the front end that ran it, for [`count_words`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// The matches listed: files, folders and the files' bytes.
+    pub files: u64,
+    pub folders: u64,
+    pub bytes: u64,
+    /// Of other drives' and saved scans' matches: how many are listed, and how many there are.
+    pub others: (usize, usize),
+    /// A drive or a saved scan is being read.
+    pub reading: bool,
+    /// There are other drives or saved scans to search.
+    pub has_places: bool,
+    /// The scan on screen is the filter's view of it.
+    pub filtered: bool,
+}
+
+/// The count line's words for `found`, a search that ran: "12 files (3.1 GB), 4 folders", the
+/// cap, the filter, and what a `dc:`/`da:` search couldn't read (see [`search_count`], which
+/// counts 1.0.x's own rows first).
+pub fn count_words(reads: &Reads, found: &Found, size: impl Fn(u64) -> String) -> String {
+    let (files, folders, bytes) = (found.files, found.folders, found.bytes);
     let mut s = match (files, folders) {
         // other drives aren't searched when `dc:`/`da:` is in the query, so reading them is
         // not "nothing yet"
-        (0, 0) if places.is_reading() && places_searched(&reads.dates) => "Nothing yet; still reading drives".to_string(),
+        (0, 0) if found.reading && places_searched(&reads.dates) => "Nothing yet; still reading drives".to_string(),
         (0, 0) => "Nothing found".to_string(),
         (f, 0) => format!("{} file{}, {}", thousands(f), if f == 1 { "" } else { "s" }, size(bytes)),
         (0, d) => format!("{} folder{}", thousands(d), if d == 1 { "" } else { "s" }),
         (f, d) => format!("{} file{} ({}), {} folder{}", thousands(f), if f == 1 { "" } else { "s" }, size(bytes), thousands(d), if d == 1 { "" } else { "s" }),
     };
-    s += &capped_note(others.len(), total);
-    if filtered {
+    s += &capped_note(found.others.0, found.others.1);
+    if found.filtered {
         s += "; the scan's part is the filtered view";
     }
     // what a `dc:`/`da:` search read or couldn't, short for this one line (the whole wording
     // is in the no-match panel), and never passed off as a plain "no match"
     s += &count_suffix(reads);
-    if !places_searched(&reads.dates) && places.has_places() {
+    if !places_searched(&reads.dates) && found.has_places {
         s += "; dc: and da: search only this scan";
     }
     s

@@ -90,6 +90,19 @@ impl CompactIndex {
     /// A compact copy of `tree`'s items that can be reached from its root (a deleted branch is
     /// left out). The tree can be dropped afterwards.
     pub fn build(tree: &Tree) -> CompactIndex {
+        Self::build_into(tree, None)
+    }
+
+    /// [`build`](Self::build), with the tree's node of each item: `nodes[id]` is the node item
+    /// `id` was made from. For a scan that is shown and searched at once: what the index does
+    /// not keep (the allocated size, the times read from the disk) is the node's.
+    pub fn build_with_nodes(tree: &Tree) -> (CompactIndex, Vec<u32>) {
+        let mut nodes = Vec::with_capacity(tree.nodes.len());
+        let ix = Self::build_into(tree, Some(&mut nodes));
+        (ix, nodes)
+    }
+
+    fn build_into(tree: &Tree, mut nodes: Option<&mut Vec<u32>>) -> CompactIndex {
         let n0 = tree.nodes.len();
         let mut ix = CompactIndex { root: tree.root_path.clone(), ..Default::default() };
         if n0 == 0 {
@@ -151,6 +164,9 @@ impl CompactIndex {
                 ix.abs.push((id, node.name.as_str().into()));
             }
             ix.parent.push(parent);
+            if let Some(nodes) = nodes.as_deref_mut() {
+                nodes.push(old as u32);
+            }
             ix.size.push(node.size);
             ix.modified.push(node.modified.map_or(NO_TIME, unix_secs));
             ix.flags.push(flags);
@@ -726,6 +742,24 @@ mod tests {
         }
         assert_eq!(tree_paths(&t, &Query::parse("compressed:")).len(), 2);
         assert!(!Query::parse("compressed:unknown").errors().is_empty());
+    }
+
+    /// `build_with_nodes` gives the node each item was made from, and the same index as `build`:
+    /// a cut-off branch has no item and no node.
+    #[test]
+    fn each_item_knows_its_node() {
+        for t in [sample(), multiple()] {
+            let (c, nodes) = CompactIndex::build_with_nodes(&t);
+            assert_eq!(nodes.len(), c.len());
+            for id in 0..c.len() as u32 {
+                let n = nodes[id as usize] as usize;
+                assert_eq!(c.path_of(id), t.path_of(n), "{id}");
+                assert_eq!((c.size(id), c.is_dir(id)), (t.nodes[n].size, t.nodes[n].is_dir));
+            }
+            let plain = CompactIndex::build(&t);
+            assert_eq!((plain.len(), plain.memory()), (c.len(), c.memory()));
+        }
+        assert!(!CompactIndex::build_with_nodes(&sample()).1.contains(&8), "the cut-off node is no item");
     }
 
     #[test]

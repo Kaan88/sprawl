@@ -2,24 +2,60 @@
 //!
 //! The search itself is Sprawl's own: [`sprawl_core::query::Query`] reads the box,
 //! [`CompactIndex`] holds a place's names, sizes and times, and its `search` and `sort` do the
-//! work, as in the WinUI front end's Search tab (`search_more.rs`, the places that are not the
-//! scan on screen). A place here is a folder given on the command line, read now, or the
-//! newest saved scan of each root, as the WinUI front end loads them for Search.
+//! work. A place is the scan on screen ("this scan"), a folder given on the command line, or
+//! one of 1.0.16's other places, which [`sprawl_shell::search_places::Places`] reads and keeps:
+//! the drives switched on in "Search in" and the newest saved scans. The other places are
+//! searched with 1.0.16's own shared code (`search_places`: what the scan covers left out, each
+//! place sorted, the first `searchMaxHits` merged), and the `dc:` and `da:` words with its reads
+//! of each match's own times (`search_reads::read_dates`), on the scan on screen only.
 //!
-//! Deliberately not here: reading whole drives ("Also search"), the `dc:` and `da:` words'
-//! reads of each match's times, and anything that deletes, renames or moves. Nothing in this
-//! file writes to a disk.
+//! Deliberately not here: anything that deletes, renames or moves. Nothing in this file writes
+//! to a disk.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use sprawl_core::compact::{CompactIndex, SortBy};
-use sprawl_core::query::Query;
-use sprawl_shell::settings::Settings;
+use sprawl_core::query::{Query, ReadDates};
+use sprawl_core::Tree;
+use sprawl_shell::search_places::{self as sp, SortVal};
+use sprawl_shell::search_reads::{places_searched, Said};
 
-/// One searchable place: a folder read now, or a saved scan.
+/// What the results are ordered by: a column of the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    Name,
+    Size,
+    /// The allocated size, which only the scan on screen has (its tree's).
+    Allocated,
+    Modified,
+    Folder,
+}
+
+impl By {
+    /// The order a compact index sorts by. The other places have no allocated size: by
+    /// Allocated they are sorted by their size, as 1.0.16's `sort_by` sorts them.
+    pub fn compact(self) -> SortBy {
+        match self {
+            By::Name => SortBy::Name,
+            By::Size | By::Allocated => SortBy::Size,
+            By::Modified => SortBy::Modified,
+            By::Folder => SortBy::Folder,
+        }
+    }
+}
+
+/// The scan on screen's tree and the node of each item of its index: what the index does not
+/// keep (the allocated size, the path to read a time from) is read from the node.
+pub struct Nodes {
+    pub tree: Arc<Tree>,
+    /// `of[id]`: the node item `id` was made from.
+    pub of: Vec<u32>,
+}
+
+/// One searchable place: the scan on screen, a folder read now, a drive or a saved scan.
 pub struct Place {
     pub ix: Arc<CompactIndex>,
     /// Its root, as scanned.
@@ -32,12 +68,50 @@ pub struct Place {
     pub scan: bool,
     /// The scan's own extensions, biggest first (at most 60), for what `ext:` suggests.
     pub exts: Vec<String>,
+    /// A drive read for Search ("D:\"), switched on in "Search in".
+    pub drive: Option<String>,
+    /// For a drive or a saved scan: its slot among Search in's places (never reused).
+    pub slot: Option<usize>,
+    /// For the scan on screen: its tree and the node of each item.
+    pub nodes: Option<Nodes>,
 }
 
 impl Place {
     /// Items in it, its root not counted.
     pub fn items(&self) -> u64 {
         self.ix.len().saturating_sub(1) as u64
+    }
+
+    /// Item `id`'s allocated size: the scan on screen's only (other places do not keep it).
+    pub fn alloc(&self, id: u32) -> Option<u64> {
+        let n = self.nodes.as_ref()?;
+        let node = *n.of.get(id as usize)? as usize;
+        n.tree.nodes.get(node).map(|x| x.allocated)
+    }
+
+    /// A drive or a saved scan of Search in's places, as slot `k` holds it.
+    pub fn of_slot(k: usize, p: &sp::Place) -> Place {
+        Place {
+            ix: p.ix.clone(),
+            root: p.ix.root_path().to_path_buf(),
+            saved: p.as_of,
+            errors: p.errors,
+            scan: false,
+            exts: Vec::new(),
+            drive: p.drive.clone(),
+            slot: Some(k),
+            nodes: None,
+        }
+    }
+
+    /// This place as the shared search takes one (only its index, date and drive are read).
+    fn shared(&self) -> Arc<sp::Place> {
+        Arc::new(sp::Place { ix: self.ix.clone(), as_of: self.saved, read_at: SystemTime::UNIX_EPOCH, errors: self.errors, drive: self.drive.clone() })
+    }
+
+    /// A place whose root is read now (not a saved scan, not the scan on screen).
+    fn fresh(&self) -> bool {
+        !self.scan && self.saved.is_none()
     }
 }
 
@@ -53,14 +127,16 @@ pub struct Pending {
 pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
     let progress = sprawl_core::Progress::with_exclusions(skips);
     let tree = sprawl_core::scan_auto(folder, &progress).map_err(|e| e.to_string())?;
-    Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: false, exts: Vec::new() })
+    Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: false, exts: Vec::new(), drive: None, slot: None, nodes: None })
 }
 
-/// The scan on screen as a place, read from its tree (the names, sizes and times a search needs).
-pub fn of_scan(tree: &sprawl_core::Tree) -> Place {
-    let ix = Arc::new(CompactIndex::build(tree));
+/// The scan on screen as a place, read from its tree (the names, sizes and times a search needs,
+/// and the node of each item, for its allocated size and the `dc:`/`da:` reads).
+pub fn of_scan(tree: Arc<Tree>) -> Place {
+    let (ix, of) = CompactIndex::build_with_nodes(&tree);
+    let ix = Arc::new(ix);
     let exts = extensions(&ix);
-    Place { ix, root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true, exts }
+    Place { ix, root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true, exts, drive: None, slot: None, nodes: Some(Nodes { tree, of }) }
 }
 
 /// The 60 extensions that hold the most bytes of `ix`, biggest first, lower case.
@@ -80,41 +156,14 @@ fn extensions(ix: &CompactIndex) -> Vec<String> {
     all.into_iter().take(60).map(|(e, _)| e).collect()
 }
 
-/// The places to read at start: each folder given, or with none given the newest full saved
-/// scan of each root, when the user keeps scan history (`snapshots`) and Search may use it
-/// (`searchSnapshots`, three roots unless changed). The same choice the WinUI front end makes
-/// for its Search tab when no scan is on screen.
-pub fn pending(folders: &[PathBuf], settings: &Settings) -> Vec<Pending> {
-    if !folders.is_empty() {
-        return folders
-            .iter()
-            .map(|f| {
-                let folder = f.clone();
-                Pending { label: f.display().to_string(), read: Box::new(move || scan(&folder, &sprawl_advisor::exclusions::configured())) }
-            })
-            .collect();
-    }
-    let count = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::SEARCH_SNAPSHOTS) as usize;
-    if settings.bool("snapshots") != Some(true) || count == 0 {
-        return Vec::new();
-    }
-    let Some(base) = sprawl_advisor::history::base_dir() else { return Vec::new() };
-    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
-    let mut newest: Vec<sprawl_advisor::history::Entry> = Vec::new();
-    for e in sprawl_advisor::history::list(&base).into_iter().rev().filter(|e| e.full) {
-        if !newest.iter().any(|n| norm(&n.root) == norm(&e.root)) {
-            newest.push(e);
-        }
-    }
-    newest.truncate(count);
-    newest
-        .into_iter()
-        .map(|e| Pending {
-            label: format!("{} (saved {})", e.root.display(), sprawl_shell::format::fmt_time(e.taken)),
-            read: Box::new(move || {
-                let tree = sprawl_advisor::history::load(&e).map_err(|x| x.to_string())?;
-                Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: e.root.clone(), saved: Some(e.taken), errors: tree.errors, scan: false, exts: Vec::new() })
-            }),
+/// The folders given on the command line, each to read. (Saved scans and other drives are
+/// Search in's places, read as 1.0.16 reads them: see `Next::places_open`.)
+pub fn pending(folders: &[PathBuf]) -> Vec<Pending> {
+    folders
+        .iter()
+        .map(|f| {
+            let folder = f.clone();
+            Pending { label: f.display().to_string(), read: Box::new(move || scan(&folder, &sprawl_advisor::exclusions::configured())) }
         })
         .collect()
 }
@@ -127,13 +176,15 @@ pub struct Hits {
     /// The words searched (the box's, without the `dc:` and `da:` words): the rows are the answer
     /// to these, and act only while the box still holds them.
     pub query: String,
+    /// The `dc:` and `da:` words searched with them.
+    pub dates: ReadDates,
     /// The places it was searched in, as they were: `rows` index into these, and a scan or a
     /// filter that changes the page's places meanwhile changes nothing about what these rows are.
     pub places: Vec<Arc<Place>>,
     /// (place, item) in the sort order: the scan's matches all, the other places' at most the
     /// Search tab's cap (`searchMaxHits`).
     pub rows: Vec<(u32, u32)>,
-    /// How many matched in all, files and folders, and the files' bytes.
+    /// The rows listed: files, folders, and the files' bytes (1.0.16's count line counts these).
     pub files: u64,
     pub folders: u64,
     pub bytes: u64,
@@ -142,11 +193,20 @@ pub struct Hits {
     pub capped: Option<(u64, u64)>,
     /// The first word the box could not understand, in the query's own words.
     pub error: Option<String>,
+    /// What the `dc:`/`da:` reads said (with such a word): matches not read, not fully read,
+    /// with no time to read, and the notes that say why.
+    pub said: Option<Said>,
 }
 
 impl Hits {
+    /// The rows listed.
     pub fn total(&self) -> u64 {
         self.files + self.folders
+    }
+
+    /// Every match, those the cap left out included.
+    pub fn matches(&self) -> u64 {
+        self.rows.len() as u64 + self.capped.map_or(0, |(shown, all)| all.saturating_sub(shown))
     }
 
     /// The place and item of row `i` of the answer.
@@ -155,77 +215,80 @@ impl Hits {
     }
 }
 
-/// One merge key: what a row is ordered by across places.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Key {
-    Size(u64),
-    Time(Option<SystemTime>),
-    Text(u8, String, String),
-}
-
-fn key(ix: &CompactIndex, id: u32, by: SortBy, desc: bool) -> Key {
-    match by {
-        SortBy::Size => Key::Size(ix.size(id)),
-        SortBy::Modified => Key::Time(ix.modified(id)),
-        // folders before files whichever way round, as `CompactIndex::sort` orders one place
-        SortBy::Name => Key::Text(u8::from(ix.is_dir(id) == desc), ix.name(id).to_lowercase(), String::new()),
-        SortBy::Folder => {
-            let folder = ix.path_of(id).parent().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
-            Key::Text(0, folder, ix.name(id).to_lowercase())
-        }
-    }
-}
-
-/// The first `cap` rows of `lists` (each sorted already) merged in the same order, `None` when
-/// `cancel` was set on the way.
-fn merge(places: &[Arc<Place>], lists: &[Vec<(u32, u32)>], (by, desc): (SortBy, bool), cap: usize, cancel: &AtomicBool) -> Option<Vec<(u32, u32)>> {
-    let key_of = |row: (u32, u32)| key(&places[row.0 as usize].ix, row.1, by, desc);
-    let mut pos = vec![0usize; lists.len()];
-    let mut heads: Vec<Option<Key>> = lists.iter().map(|l| l.first().map(|&r| key_of(r))).collect();
-    let mut rows: Vec<(u32, u32)> = Vec::new();
-    while rows.len() < cap {
-        let mut best: Option<usize> = None;
-        for k in 0..lists.len() {
-            let Some(h) = &heads[k] else { continue };
-            let better = match best.and_then(|b| heads[b].as_ref()) {
-                None => true,
-                Some(b) => {
-                    if desc {
-                        h > b
-                    } else {
-                        h < b
-                    }
-                }
-            };
-            if better {
-                best = Some(k);
-            }
-        }
-        let Some(k) = best else { break };
-        rows.push(lists[k][pos[k]]);
-        pos[k] += 1;
-        heads[k] = lists[k].get(pos[k]).map(|&r| key_of(r));
-        if rows.len().is_multiple_of(4096) && cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
-        }
-    }
-    Some(rows)
-}
-
-/// The scan on screen's root, in the lower case the overlap rules compare.
+/// The scan on screen's root, in the lower case the overlap rules compare (none for a "Select
+/// Multiple" scan, as `search_places::current_root`).
 fn scan_root(places: &[Arc<Place>]) -> Option<String> {
-    places.iter().find(|p| p.scan).map(|p| sprawl_shell::search_places::norm(&p.root))
+    places.iter().find(|p| p.scan).filter(|p| p.root.as_os_str() != sprawl_core::MULTIPLE).map(|p| sp::norm(&p.root))
 }
 
-/// Searches every place for `text` and orders the matches, with the rules the WinUI front end
-/// has for places that overlap the scan on screen (`sprawl-shell/search_places.rs`): a saved scan
-/// of the scan's folder, or of a folder round it or inside it, is left out whole, and what a
-/// place read at start holds of the scan's folder is left out too, since the scan (or its
-/// filtered view) already says what is there. The scan's matches are all listed; the other
-/// places' are capped. `None` when `cancel` was set on the way (a newer search has started).
-pub fn search(places: &[Arc<Place>], text: &str, sort: (SortBy, bool), gen: u64, cancel: &AtomicBool) -> Option<Hits> {
+/// Whether place `k` is left out of a search because another place says what is there: a
+/// saved scan of the scan's folder, or of a folder round it or inside it (1.0.16's
+/// `forget_covered`, which Search in's places have done already), or a folder read now inside
+/// another one read now (a folder given at start on a drive switched on: the drive holds it).
+fn left_out(places: &[Arc<Place>], k: usize, cur: Option<&str>) -> bool {
+    let p = &places[k];
+    let r = sp::norm(&p.root);
+    if p.saved.is_some() && cur.is_some_and(|c| sp::within(c, &r) || sp::within(&r, c)) {
+        return true;
+    }
+    p.fresh() && places.iter().enumerate().any(|(j, o)| j != k && o.fresh() && sp::within(&r, &sp::norm(&o.root)) && (sp::norm(&o.root) != r || j < k))
+}
+
+/// Sorts the ids of place `p`: by its allocated size when that is asked for and it has one (the
+/// scan on screen), else as its index sorts. Equal keys keep their order.
+fn sort_ids(p: &Place, ids: &mut [u32], (by, desc): (By, bool)) {
+    if by == By::Allocated && p.nodes.is_some() {
+        ids.sort_by(|&a, &b| {
+            let o = p.alloc(a).cmp(&p.alloc(b));
+            if desc {
+                o.reverse()
+            } else {
+                o
+            }
+        });
+    } else {
+        p.ix.sort(ids, by.compact(), desc);
+    }
+}
+
+/// The key a row is merged by: the place's own sort key (the allocated size for the scan's rows
+/// by Allocated, which the others do not have: their size stands for it).
+fn key(p: &Place, id: u32, (by, desc): (By, bool)) -> SortVal {
+    match p.alloc(id).filter(|_| by == By::Allocated) {
+        Some(a) => SortVal::Num(a),
+        None => sp::compact_val(&p.ix, id, by.compact(), desc),
+    }
+}
+
+/// The matches of the scan on screen, `p`, whose created and last-opened times are inside the
+/// `dc:`/`da:` ranges, and what the reads said; `None` when `cancel` was set on the way. The
+/// times are read from each match's node path, as 1.0.16 reads them (`search_reads`).
+fn read_dates(p: &Place, ids: Vec<u32>, dates: ReadDates, cancel: &AtomicBool) -> Option<(Vec<u32>, Said)> {
+    let Some(n) = &p.nodes else { return Some((Vec::new(), Said::default())) };
+    let hits: Vec<usize> = ids.iter().map(|&id| n.of[id as usize] as usize).collect();
+    let (kept, said) = sprawl_shell::search_reads::read_dates(&n.tree, hits, dates, cancel);
+    let kept = kept?;
+    // the matches kept are in the order given: the ids are walked beside them
+    let mut out = Vec::with_capacity(kept.len());
+    let mut next = kept.iter().peekable();
+    for id in ids {
+        if next.peek().is_some_and(|&&node| n.of[id as usize] as usize == node) {
+            out.push(id);
+            next.next();
+        }
+    }
+    Some((out, said))
+}
+
+/// Searches every place for `text` and orders the matches. The scan on screen's matches are all
+/// listed, read for the `dc:`/`da:` words when there are any; with such a word nothing else is
+/// searched (`search_reads::places_searched`). The other places are searched with 1.0.16's
+/// shared code: what the scan covers left out (its filter's view says what is there), each
+/// sorted, and the first `searchMaxHits` of them merged; a saved scan that overlaps the scan is
+/// left out whole. `None` when `cancel` was set on the way (a newer search has started).
+pub fn search(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (By, bool), gen: u64, cancel: &AtomicBool) -> Option<Hits> {
     let q = Query::parse(text);
-    let mut hits = Hits { gen, query: text.to_string(), places: places.to_vec(), ..Hits::default() };
+    let mut hits = Hits { gen, query: text.to_string(), dates, places: places.to_vec(), ..Hits::default() };
     if q.is_empty() {
         return Some(hits);
     }
@@ -234,54 +297,96 @@ pub fn search(places: &[Arc<Place>], text: &str, sort: (SortBy, bool), gen: u64,
         return Some(hits);
     }
     let cur = scan_root(places);
-    let (by, desc) = sort;
-    let mut scan_rows: Vec<(u32, u32)> = Vec::new();
-    let mut other_lists: Vec<Vec<(u32, u32)>> = Vec::new();
-    let mut others_total = 0u64;
-    for (k, p) in places.iter().enumerate() {
-        let k = k as u32;
-        if let Some(c) = cur.as_deref().filter(|_| !p.scan) {
-            let r = sprawl_shell::search_places::norm(&p.root);
-            if p.saved.is_some() && (sprawl_shell::search_places::within(c, &r) || sprawl_shell::search_places::within(&r, c)) {
-                continue;
-            }
+    let scan = places.iter().position(|p| p.scan);
+    let mut mine: Vec<u32> = Vec::new();
+    if let Some(k) = scan {
+        let p = &places[k];
+        mine = p.ix.search(&q, cancel)?;
+        if !dates.is_empty() {
+            let (kept, said) = read_dates(p, mine, dates, cancel)?;
+            mine = kept;
+            hits.said = Some(said);
         }
-        let mut ids = p.ix.search(&q, cancel)?;
-        if let Some(r) = cur.as_deref().filter(|_| !p.scan).and_then(|c| sprawl_shell::search_places::covered(&p.ix, c)) {
-            ids.retain(|id| !r.contains(id));
-        }
-        for (n, &id) in ids.iter().enumerate() {
-            if n.is_multiple_of(4096) && cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            if p.ix.is_dir(id) {
-                hits.folders += 1;
-            } else {
-                hits.files += 1;
-                hits.bytes += p.ix.size(id);
-            }
-        }
-        p.ix.sort(&mut ids, by, desc);
-        let rows: Vec<(u32, u32)> = ids.into_iter().map(|id| (k, id)).collect();
-        if p.scan {
-            scan_rows = rows;
-        } else {
-            others_total += rows.len() as u64;
-            other_lists.push(rows);
+        sort_ids(p, &mut mine, sort);
+    }
+    // the other places, by 1.0.16's shared search: never for `dc:`/`da:`, which read each
+    // match's own time and only the scan on screen can do that
+    let mut others: Vec<(usize, u32)> = Vec::new();
+    if places_searched(&dates) {
+        let ks: Vec<usize> = (0..places.len()).filter(|&k| Some(k) != scan).collect();
+        let slots: Vec<Option<Arc<sp::Place>>> = ks.iter().map(|&k| (!left_out(places, k, cur.as_deref())).then(|| places[k].shared())).collect();
+        let (_, shown, total) = sp::search_places(&slots, &[], cur.as_deref(), &q, (sort.0.compact(), sort.1), cancel)?;
+        others = shown.into_iter().map(|(s, id)| (ks[s], id as u32)).collect();
+        if others.len() < total {
+            hits.capped = Some((others.len() as u64, total as u64));
         }
     }
-    let cap = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::SEARCH_MAX_HITS) as usize;
-    let others = merge(places, &other_lists, sort, cap, cancel)?;
-    if (others.len() as u64) < others_total {
-        hits.capped = Some((others.len() as u64, others_total));
+    if cancel.load(Ordering::Relaxed) {
+        return None;
     }
-    hits.rows = if scan_rows.is_empty() { others } else { merge(places, &[scan_rows, others], sort, usize::MAX, cancel)? };
+    hits.rows = match scan {
+        Some(k) if !others.is_empty() => {
+            // the scan's rows and the others' merged in the same order (a tie keeps the scan's first)
+            let lists = [mine, (0..others.len() as u32).collect()];
+            let merged = sp::merge_capped(&lists, |list, i| if list == 0 { key(&places[k], i, sort) } else { key(&places[others[i as usize].0], others[i as usize].1, sort) }, sort.1, usize::MAX);
+            merged.into_iter().map(|(list, i)| if list == 0 { (k as u32, i as u32) } else { (others[i].0 as u32, others[i].1) }).collect()
+        }
+        Some(k) => mine.into_iter().map(|id| (k as u32, id)).collect(),
+        None => others.into_iter().map(|(k, id)| (k as u32, id)).collect(),
+    };
+    count(&mut hits, cancel)?;
     Some(hits)
+}
+
+/// The rows' files, folders and bytes counted; `None` when `cancel` was set on the way.
+fn count(hits: &mut Hits, cancel: &AtomicBool) -> Option<()> {
+    let (mut files, mut folders, mut bytes) = (0u64, 0u64, 0u64);
+    for (n, &(k, id)) in hits.rows.iter().enumerate() {
+        if n.is_multiple_of(4096) && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let ix = &hits.places[k as usize].ix;
+        if ix.is_dir(id) {
+            folders += 1;
+        } else {
+            files += 1;
+            bytes += ix.size(id);
+        }
+    }
+    (hits.files, hits.folders, hits.bytes) = (files, folders, bytes);
+    Some(())
+}
+
+/// The answer `hits` in another order, for a `dc:`/`da:` search, whose rows are all the scan's:
+/// sorted again rather than searched again, so the times are not read twice (1.0.16 sorts the
+/// scan's results again on a sort change). `None` when it is not such an answer.
+pub fn resort(hits: &Hits, sort: (By, bool), gen: u64) -> Option<Hits> {
+    let k = hits.places.iter().position(|p| p.scan)?;
+    if hits.dates.is_empty() || hits.rows.iter().any(|&(pk, _)| pk as usize != k) {
+        return None;
+    }
+    let mut ids: Vec<u32> = hits.rows.iter().map(|&(_, id)| id).collect();
+    sort_ids(&hits.places[k], &mut ids, sort);
+    Some(Hits {
+        gen,
+        query: hits.query.clone(),
+        dates: hits.dates,
+        places: hits.places.clone(),
+        rows: ids.into_iter().map(|id| (k as u32, id)).collect(),
+        files: hits.files,
+        folders: hits.folders,
+        bytes: hits.bytes,
+        capped: None,
+        error: hits.error.clone(),
+        said: hits.said.clone(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NO_DATES: ReadDates = ReadDates { created: None, accessed: None };
 
     fn fixture(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("sprawl-next-find-{tag}-{}", std::process::id()));
@@ -299,11 +404,11 @@ mod tests {
         let place = Arc::new(scan(&dir, &[]).unwrap());
         assert_eq!(place.items(), 4);
         let cancel = AtomicBool::new(false);
-        let all = search(std::slice::from_ref(&place), "file:", (SortBy::Size, true), 7, &cancel).unwrap();
+        let all = search(std::slice::from_ref(&place), "file:", NO_DATES, (By::Size, true), 7, &cancel).unwrap();
         assert_eq!((all.gen, all.files, all.folders, all.bytes), (7, 3, 0, 5400));
         let names: Vec<String> = all.rows.iter().map(|&(_, id)| place.ix.name(id)).collect();
         assert_eq!(names, ["big.bin", "report.txt", "notes.md"]);
-        let some = search(std::slice::from_ref(&place), "ext:txt", (SortBy::Size, true), 8, &cancel).unwrap();
+        let some = search(std::slice::from_ref(&place), "ext:txt", NO_DATES, (By::Size, true), 8, &cancel).unwrap();
         assert_eq!((some.files, some.rows.len()), (1, 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -313,9 +418,9 @@ mod tests {
         let dir = fixture("two");
         let place = Arc::new(scan(&dir, &[]).unwrap());
         let cancel = AtomicBool::new(false);
-        let none = search(std::slice::from_ref(&place), "  ", (SortBy::Size, true), 1, &cancel).unwrap();
+        let none = search(std::slice::from_ref(&place), "  ", NO_DATES, (By::Size, true), 1, &cancel).unwrap();
         assert!(none.rows.is_empty() && none.error.is_none());
-        let bad = search(std::slice::from_ref(&place), "dm:2026-13", (SortBy::Size, true), 2, &cancel).unwrap();
+        let bad = search(std::slice::from_ref(&place), "dm:2026-13", NO_DATES, (By::Size, true), 2, &cancel).unwrap();
         assert!(bad.rows.is_empty() && bad.error.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -326,14 +431,14 @@ mod tests {
         std::fs::write(b.join("huge.bin"), vec![b'x'; 9000]).unwrap();
         let places = [Arc::new(scan(&a, &[]).unwrap()), Arc::new(scan(&b, &[]).unwrap())];
         let cancel = AtomicBool::new(false);
-        let hits = search(&places, "ext:bin", (SortBy::Size, true), 1, &cancel).unwrap();
+        let hits = search(&places, "ext:bin", NO_DATES, (By::Size, true), 1, &cancel).unwrap();
         let rows: Vec<(u32, String)> = hits.rows.iter().map(|&(k, id)| (k, places[k as usize].ix.name(id))).collect();
         assert_eq!(rows, [(1, "huge.bin".to_string()), (0, "big.bin".to_string()), (1, "big.bin".to_string())]);
-        let by_name = search(&places, "ext:bin", (SortBy::Name, false), 2, &cancel).unwrap();
+        let by_name = search(&places, "ext:bin", NO_DATES, (By::Name, false), 2, &cancel).unwrap();
         let names: Vec<String> = by_name.rows.iter().map(|&(k, id)| places[k as usize].ix.name(id)).collect();
         assert_eq!(names, ["big.bin", "big.bin", "huge.bin"]);
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(search(&places, "ext:bin", (SortBy::Size, true), 3, &cancel).is_none());
+        assert!(search(&places, "ext:bin", NO_DATES, (By::Size, true), 3, &cancel).is_none());
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
     }

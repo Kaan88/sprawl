@@ -281,6 +281,19 @@ impl Places {
         true
     }
 
+    /// The drive lists changed (Search in, Settings): each drive switched off is dropped (its
+    /// read stopped, its place and failure gone), then the new lists are kept and the saved
+    /// scans go, to be chosen again with the new lists. Always returns true: clear the old
+    /// results, then bump the generation and invalidate picks.
+    #[must_use = "reconciling the scope requires a generation bump and pick invalidation"]
+    pub fn reconcile(&mut self, on: BTreeSet<String>, off: BTreeSet<String>) -> bool {
+        let disabled: Vec<String> = self.drives_on.difference(&on).cloned().collect();
+        for d in disabled {
+            let _ = self.drop_drive(&d);
+        }
+        self.reset_scope(on, off)
+    }
+
     /// Drive `root` switched off: its read is stopped and forgotten, its place and failure go.
     /// Always returns true: the caller must bump the generation and invalidate picks for each
     /// drive removed from the scope, even when it had no index.

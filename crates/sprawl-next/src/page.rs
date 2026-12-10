@@ -41,12 +41,13 @@ use sprawl_shell::format::{fmt_time, thousands};
 use sprawl_shell::search_query::{self, CHIPS};
 use sprawl_shell::settings::Settings;
 
-use crate::find::{Hits, Place};
+use crate::find::{By, Hits, Place};
 use crate::header::{self, Header};
 use crate::look::{self, Ink};
-use crate::menus::{self, Cmd, Ticks, COL_FOLDER, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TICK};
+use crate::menus::{self, Cmd, Ticks, COL_ALLOC, COL_FOLDER, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TICK};
 use crate::rowmenu::{RowMenu, Surface};
-use crate::search_ui::{self, SearchUi};
+use crate::search_ui::{self, SearchUi, StripLine};
+use sprawl_shell::search_places::Places;
 use crate::tabs::{self, Frame, Slot};
 
 /// The window's title before a scan is on screen, as the WinUI front end's.
@@ -80,6 +81,11 @@ const SCOPE_W: f32 = 200.0;
 /// The filter box's width at the tab row's right end, and its placeholder, the WinUI front end's.
 const FILTER_W: f32 = 340.0;
 const FILTER_HINT: &str = "Filter: *.mp4;  node_modules;  *\\cache\\*";
+/// The strip under the results (1.0.16's SearchMore): a line's height, the least the strip
+/// takes, and the room above and below its lines.
+pub const STRIP_LINE: f32 = 20.0;
+const STRIP_LEAST: f32 = 32.0;
+const STRIP_PAD: (f32, f32) = (4.0, 6.0);
 /// The footer's line before anything else is said there.
 const FOOT_TIP: &str = "Preview of the port: the map, Advisor and Cleaners come next. Nothing here deletes, renames or moves a file.";
 /// The settings key of the results table's columns: widths, sort, order and the hidden ones,
@@ -166,6 +172,8 @@ pub enum Hover {
     Scope,
     Example(usize),
     Suggest(usize),
+    /// The Refresh or Try again button of the strip's line `.0` under the results.
+    StripButton(usize),
 }
 
 /// Where everything is, logical px, for a window `w` by `h`.
@@ -196,8 +204,15 @@ pub struct Lay {
     pub foot: Rect,
 }
 
-/// Where everything is for a window `w` by `h`, with the header cards shown or not.
+/// Where everything is for a window `w` by `h`, with the header cards shown or not, and the strip
+/// under the results one line high.
 pub fn lay(w: f32, h: f32, show_header: bool) -> Lay {
+    lay_strip(w, h, show_header, STRIP_LEAST)
+}
+
+/// [`lay`], with the strip under the results `strip_h` high: no less than one line, and never so
+/// high that the results have room for fewer than four rows.
+pub fn lay_strip(w: f32, h: f32, show_header: bool, strip_h: f32) -> Lay {
     let title = Rect::new(0.0, 0.0, w, chrome::TITLE_H);
     let menu = Rect::new(0.0, title.bottom(), w, menu_strip::HEIGHT);
     let cards = Rect::new(0.0, menu.bottom(), w, if show_header { header::ROW_H } else { 0.0 });
@@ -222,7 +237,8 @@ pub fn lay(w: f32, h: f32, show_header: bool) -> Lay {
     let scope = Rect::new(chips.right() - SCOPE_W, chips.y, SCOPE_W, chip::HEIGHT);
     let hint = Rect::new(x, chips.bottom() + 6.0, (pane.w - 18.0).max(0.0), 18.0);
     let header = Rect::new(pane.x + 1.0, hint.bottom() + 8.0, (pane.w - 2.0).max(0.0), table::HEADER_H);
-    let note = Rect::new(pane.x + 1.0, pane.bottom() - 33.0, (pane.w - 2.0).max(0.0), 32.0);
+    let strip_h = strip_h.min(pane.bottom() - 1.0 - header.bottom() - 4.0 * ROW_H).max(STRIP_LEAST);
+    let note = Rect::new(pane.x + 1.0, pane.bottom() - 1.0 - strip_h, (pane.w - 2.0).max(0.0), strip_h);
     let rows = Rect::new(header.x, header.bottom(), header.w, (note.y - header.bottom()).max(0.0));
     Lay { title, menu, cards, tabs, filter, pane, field, help, recent, count, use_filter, map, delete, chips, scope, hint, header, rows, note, foot }
 }
@@ -326,11 +342,20 @@ pub struct Page {
     /// The header's menu of columns, while it is open.
     pub col_menu: Option<Menu<ColumnChoice>>,
     pub scroll: f32,
+    /// What is searched: the scan on screen, the folders given at start, and Search in's places
+    /// (`more`), in that order.
     pub places: Vec<Arc<Place>>,
-    /// The places still being read, by name.
+    /// The folders given at start still being read, by name.
     pub reading: Vec<String>,
-    /// The places that could not be read: (name, why).
+    /// The folders given at start that could not be read: (name, why).
     pub failed: Vec<(String, String)>,
+    /// Search in's places, as 1.0.16 keeps them (shared): the other drives switched on and the
+    /// newest saved scans, being read, read or failed.
+    pub more: Places,
+    /// A `dc:`/`da:` search waits for a file operation to end, and runs again then.
+    pub dated_wait: bool,
+    /// The strip under the results' height, as last measured (`paint` measures it first).
+    strip_h: f32,
     pub hits: Hits,
     /// A search is running: the rows on screen are the last answer's.
     pub searching: bool,
@@ -394,6 +419,7 @@ impl Page {
             table::check_column(COL_TICK),
             Column::new(COL_NAME, "Name", 360.0).min(160.0).flex(3.0),
             Column::new(COL_SIZE, "Size", 96.0).min(72.0).align(Align::Right),
+            Column::new(COL_ALLOC, "Allocated", 96.0).min(72.0).align(Align::Right),
             Column::new(COL_MODIFIED, "Modified", 140.0).min(110.0),
             Column::new(COL_FOLDER, "Folder", 440.0).min(160.0).flex(2.0),
         ])
@@ -424,6 +450,9 @@ impl Page {
             places: Vec::new(),
             reading: Vec::new(),
             failed: Vec::new(),
+            more: Places::default(),
+            dated_wait: false,
+            strip_h: STRIP_LEAST,
             hits: Hits::default(),
             searching: false,
             focus: Focus::Field,
@@ -546,7 +575,7 @@ impl Page {
 
     /// Where everything is now, for a window `w` by `h`.
     pub fn lay(&self, w: f32, h: f32) -> Lay {
-        lay(w, h, self.show_header)
+        lay_strip(w, h, self.show_header, self.strip_h)
     }
 
     /// The tree on screen was replaced (a new scan, a filter on or off): every built body is told,
@@ -587,13 +616,14 @@ impl Page {
     }
 
     /// What the results are sorted by, from the table's header.
-    pub fn sort(&self) -> (SortBy, bool) {
+    pub fn sort(&self) -> (By, bool) {
         let s = self.table.sort().unwrap_or(Sort { column: COL_SIZE, descending: true });
         let by = match s.column {
-            COL_NAME => SortBy::Name,
-            COL_MODIFIED => SortBy::Modified,
-            COL_FOLDER => SortBy::Folder,
-            _ => SortBy::Size,
+            COL_NAME => By::Name,
+            COL_ALLOC => By::Allocated,
+            COL_MODIFIED => By::Modified,
+            COL_FOLDER => By::Folder,
+            _ => By::Size,
         };
         (by, s.descending)
     }
@@ -601,7 +631,7 @@ impl Page {
     /// Options, Sort by: the column with this id, biggest or newest first for sizes and
     /// dates and A to Z for the rest. False when the table is sorted that way already.
     pub fn sort_by(&mut self, column: u32) -> bool {
-        let to = Sort { column, descending: matches!(column, COL_SIZE | COL_MODIFIED) };
+        let to = Sort { column, descending: matches!(column, COL_SIZE | COL_ALLOC | COL_MODIFIED) };
         let changed = self.table.sort().map(|s| s.column) != Some(column);
         if changed {
             self.table.set_sort(Some(to));
