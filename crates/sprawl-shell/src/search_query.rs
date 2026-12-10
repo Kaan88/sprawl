@@ -6,7 +6,7 @@
 //! writes a word into the box, and taking a chip off removes its words from the box.
 
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sprawl_core::kinds;
 use sprawl_core::query::{Kind, Query, Word, WordKey};
@@ -716,13 +716,42 @@ impl History {
 }
 
 /// `%APPDATA%\Sprawl\searches.txt`, next to `settings.ini`.
-pub(crate) fn history_path() -> Option<PathBuf> {
+pub fn history_path() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Sprawl").join("searches.txt"))
 }
 
 pub fn history_load() -> History {
     if crate::settings::read_only() { return History::default(); }
-    history_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| History::parse(&t)).unwrap_or_default()
+    history_path().map(|p| history_load_at(&p)).unwrap_or_default()
+}
+
+/// The history kept in `path` (none when it is not there or cannot be read).
+pub fn history_load_at(path: &Path) -> History {
+    std::fs::read_to_string(path).map(|t| History::parse(&t)).unwrap_or_default()
+}
+
+/// Reads the history kept in `path` now, under a lock of its own (several windows and both
+/// front ends write it), makes `change` to it and writes it back, so what another window wrote
+/// since this one read it stays. The history as written, or why it could not be read or written
+/// (a file that cannot be read is left alone). In a screenshot run nothing is written.
+pub fn history_update_at(path: &Path, change: impl FnOnce(&mut History)) -> Result<History, String> {
+    let _locked = crate::settings::SettingsLock::take(path).map_err(|e| format!("Couldn't save the recent searches: {e}"))?;
+    let mut h = match std::fs::read_to_string(path) {
+        Ok(text) => History::parse(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => History::default(),
+        Err(e) => return Err(format!("Couldn't read the recent searches ({e}), so this change wasn't saved.")),
+    };
+    change(&mut h);
+    if crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(h);
+    }
+    let written = if h.pinned.is_empty() && h.recent.is_empty() {
+        // through its handle, never by name: a link there is left alone
+        sprawl_advisor::remove_local(path)
+    } else {
+        sprawl_advisor::write_local(path, h.to_text().as_bytes(), true)
+    };
+    written.map(|()| h).map_err(|e| format!("Couldn't save the recent searches: {e}"))
 }
 
 /// Write it (nothing in a screenshot run); an empty history removes the file.
@@ -1013,7 +1042,61 @@ mod merge_tests {
     #[test]
     fn edits_that_overlap_or_touch_merge_and_keep_the_caret_in_place() {
         assert_eq!(merge(vec![(4..12, String::new()), (11..19, String::new())]), vec![(4..19, String::new())]);
+        // touching (one ends where the next starts) is one edit too, whichever comes first
+        assert_eq!(merge(vec![(3..5, "y".into()), (1..3, "x".into())]), vec![(1..5, "xy".into())]);
+        assert_eq!(merge(vec![(1..2, String::new()), (4..6, String::new())]).len(), 2, "apart stays apart");
         let (s, at) = apply("abcdefgh", vec![(1..3, String::new()), (2..5, String::new())], 7);
         assert_eq!((s.as_str(), at), ("afgh", 3));
+        // the caret inside a cut goes to where the cut was; after both touching cuts, it moves back by both
+        let (s, at) = apply("abcdefgh", vec![(1..3, String::new()), (3..5, String::new())], 4);
+        assert_eq!((s.as_str(), at), ("afgh", 1));
+        let (s, at) = apply("abcdefgh", vec![(3..5, String::new()), (1..3, String::new())], 6);
+        assert_eq!((s.as_str(), at), ("afgh", 2));
+        // put: the caret is after the word it wrote, at the start, the middle and the end
+        for (before, after) in [("ext:jpg ext:png img", "img ext:gif"), ("a ext:jpg ext:png b", "a b ext:gif"), ("img ext:jpg ext:png", "img ext:gif")] {
+            let (t, at) = put(before, Chip::Type, "ext:gif");
+            assert_eq!(t, after, "{before}");
+            assert_eq!(&t[..at], after, "the caret after the new word in {before:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod history_file_tests {
+    use super::*;
+
+    /// Two windows over one history file: each change is made to the file as it is then, so one
+    /// window's clear and the other's pin both stay; a file that cannot be read is left alone.
+    #[test]
+    fn a_change_is_made_to_the_file_as_it_is_now_and_an_error_comes_back() {
+        let dir = std::env::temp_dir().join(format!("sprawl-shell-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("searches.txt");
+        let a = history_update_at(&path, |h| {
+            h.note("old one");
+            h.pin("kept pin");
+        })
+        .unwrap();
+        // window B read it then, and holds that copy
+        let b_copy = history_load_at(&path);
+        assert_eq!(b_copy, a);
+        // window A clears the recent searches; window B then pins one, from its old copy's view
+        history_update_at(&path, |h| h.recent.clear()).unwrap();
+        let b = history_update_at(&path, |h| h.pin("b's pin")).unwrap();
+        assert!(b.recent.is_empty(), "A's clear stays: {b:?}");
+        assert_eq!(b.pinned, ["kept pin", "b's pin"]);
+        assert_eq!(history_load_at(&path), b);
+        // all gone: the file goes
+        history_update_at(&path, |h| *h = History::default()).unwrap();
+        assert!(!path.exists());
+        // a folder where the file should be: not read, said, and left as it is
+        std::fs::create_dir_all(dir.join("taken")).unwrap();
+        let err = history_update_at(&dir.join("taken"), |h| {
+            h.note("x");
+        }).unwrap_err();
+        assert!(err.contains("recent searches"), "{err}");
+        assert!(dir.join("taken").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

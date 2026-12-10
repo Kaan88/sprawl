@@ -77,10 +77,10 @@ fn read(path: &Path) -> io::Result<Values> {
 
 /// A machine-wide mutex for one profile file, including separate Sprawl instances. It isn't
 /// the settings file (which is atomically replaced), and there is no lock file to get stranded.
-struct SettingsLock(windows::Win32::Foundation::HANDLE);
+pub(crate) struct SettingsLock(windows::Win32::Foundation::HANDLE);
 
 impl SettingsLock {
-    fn take(path: &Path) -> io::Result<Self> {
+    pub(crate) fn take(path: &Path) -> io::Result<Self> {
         use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
         let spelling = path.to_string_lossy().replace('/', "\\").to_lowercase();
