@@ -288,6 +288,9 @@ pub struct Page {
     /// pattern with it).
     pub tree: Option<Arc<Tree>>,
     pub filtered: Option<(String, Arc<Tree>)>,
+    /// When the scan on screen began to be read (for a CSV, when the file was written, if
+    /// earlier): a clean-up leaves alone anything newer (the WinUI front end's `scan_began`).
+    pub began: Option<std::time::SystemTime>,
     /// A new scan came while the filter box has text: the views show nothing, and the status
     /// line says it is filtering, until the box's view of the new scan is made. (The whole of
     /// it is never shown under a box that asks for less.)
@@ -361,6 +364,7 @@ impl Page {
             row_menu: None,
             tree: None,
             filtered: None,
+            began: None,
             held: false,
             title: TITLE.into(),
             rev: 0,
@@ -865,7 +869,7 @@ impl Page {
         } else {
             let shown = self.shown_tree().cloned();
             let focused = v.active && !self.strip.is_active() && self.focus == Focus::Rows;
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused };
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused, whole: self.tree.as_ref(), began: self.began, scanning: self.header.job.is_some() };
             if let Some(slot) = self.slots.get_mut(self.tab) {
                 // with no footer, what the window said shows in the page's own bar
                 if slot.hides_footer() {
@@ -914,7 +918,7 @@ impl Page {
         }
         let shown = self.shown_tree().cloned();
         if let Some(slot) = self.slots.get_mut(self.tab) {
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false };
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false, whole: self.tree.as_ref(), began: self.began, scanning: self.header.job.is_some() };
             slot.paint_menu(p, v.w, v.h, &f);
         }
         if let Some(m) = &mut self.row_menu {

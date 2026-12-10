@@ -1,9 +1,8 @@
 //! Sprawl on the mdshared-ui toolkit: the port's front end (docs/plans/plan-port-mdshared.md).
 //! The window is built round the pages: the title row, the menu bar with every command of the
 //! WinUI front end, the three header cards with the drive picker and Scan, the tab row with the
-//! filter box, the footer and the row menu. Of the pages, Search, Tree View, File View and
-//! Cleaners are built; the Advisor's slot (`tabs.rs`) shows a placeholder until its page comes.
-//! It opens on Search.
+//! filter box, the footer and the row menu. Every page is built: Search, Tree View, File View,
+//! the Advisor and Cleaners. It opens on Search.
 //!
 //! ```text
 //! sprawl-next [<folder>...] [--query <text>]   the window; each folder is read and searched,
@@ -17,6 +16,7 @@
 //!             [--pick <row>] [--focus filter]
 //!             [--settings <section> [--group <n>] [--find <text>]]
 //!             [--cleaners <step>...]           (with --tab 3: see CleanersPage::picture_steps)
+//!             [--advisor <step>...]            (with --tab 2: see AdvisorPage::picture_steps)
 //!                                              draws the window into a picture, with no window
 //! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run,
 //!                                              which writes no settings)
@@ -40,18 +40,28 @@
 //! run writes no settings (pictures of Settings use the store that never writes), and a
 //! `--screenshot` or `--seconds` with no value is refused rather than opening a window that would.
 //!
-//! Deliberately not here: anything that deletes, renames, moves or shrinks a file, updates,
-//! elevation (those menu rows are greyed), the map, and the other tabs' pages.
+//! What deletes: only the clean-up the Advisor and Cleaners share (`clean_flow`), started by the
+//! review sheet's red button after 1.0.16's gates, and the Advisor's Uncompress and the result's
+//! Put back, which undo a compress or a registry part; each after its own question. A clean-up
+//! that runs keeps the window awake, brings the scan up to date when it ends, and a close is
+//! asked about first (stopped after the item in hand, then the window closes).
+//!
+//! Deliberately not here: the Delete and Move commands, a wipe, updates, elevation (those menu
+//! rows are greyed), and the map.
 
 #![windows_subsystem = "windows"]
 
+mod advisor_draw;
+mod advisor_page;
 mod clean_flow;
 mod cleaners_draw;
 mod cleaners_page;
 mod clock;
 mod file_view;
 mod find;
+mod flow_draw;
 mod header;
+mod kit;
 mod listing;
 mod look;
 mod menus;
@@ -706,6 +716,13 @@ impl Next {
 
     /// Closes the window, the place it has now saved first. A scan still reading is stopped.
     fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
+        // a clean-up running is asked about first, as the WinUI front end asks: stopped after
+        // the item in hand, the window closes when it has (see `background`)
+        let mut ask = advisor_page::ask_dialog;
+        if self.page.slots.iter_mut().any(|s| s.hold_close(&mut ask)) {
+            cx.request_redraw_all();
+            return;
+        }
         if let Some(job) = &self.page.header.job {
             job.progress.cancel();
         }
@@ -721,6 +738,43 @@ impl Next {
             rfd::MessageDialog::new().set_level(rfd::MessageLevel::Warning).set_title("Sprawl").set_description(note).set_buttons(rfd::MessageButtons::Ok).show();
         }
         cx.exit();
+    }
+
+    /// Between events (a worker's wake): each body's clean-up progress and end taken in, the
+    /// scan brought up to date with what a clean-up removed, and the window closed when a
+    /// clean-up asked to stop for a close has stopped.
+    fn background(&mut self, cx: &mut Cx<'_, Msg>) {
+        let mut rescans = Vec::new();
+        let mut close = false;
+        for slot in &mut self.page.slots {
+            let b = slot.background();
+            rescans.extend(b.rescans);
+            close |= b.close;
+        }
+        if !rescans.is_empty() {
+            self.apply_rescans(&rescans);
+        }
+        if close {
+            self.quit(cx);
+        }
+    }
+
+    /// After a clean-up: each path it took as it is now (read again, or None when gone) goes
+    /// into the whole scan (the WinUI front end's `apply_rescans`); the views and the Advisor
+    /// get the new scan, and a filter on is made again from it.
+    fn apply_rescans(&mut self, rescans: &[(PathBuf, Option<sprawl_core::Tree>)]) {
+        let Some(whole) = self.page.tree.as_ref() else { return };
+        let mut t = (**whole).clone();
+        if !sprawl_shell::tree_edit::apply_rescans(&mut t, rescans) {
+            return;
+        }
+        self.page.tree = Some(Arc::new(t));
+        if self.page.filtered.is_some() || self.filtering.is_some() {
+            self.apply_filter(true);
+        } else {
+            self.tree_changed();
+            self.facts_follow_view();
+        }
     }
 
     /// Shows tab `i`.
@@ -869,6 +923,11 @@ impl Next {
                 if tree.method == sprawl_core::ScanMethod::Walk && !sprawl_core::is_elevated() {
                     self.page.said = Some(ADMIN_TIP.into());
                 }
+                // when the scan began (a CSV: when its file was written, if earlier): a
+                // clean-up leaves anything newer alone (the WinUI front end's `scan_began`)
+                let taken = std::time::SystemTime::now();
+                let began = taken.checked_sub(job.started.elapsed()).unwrap_or(taken);
+                self.page.began = Some(if csv { std::fs::metadata(&job.subject).and_then(|m| m.modified()).map_or(began, |t| t.min(began)) } else { began });
                 self.page.tree = Some(Arc::new(tree));
                 self.page.filtered = None;
                 self.filtering = None;
@@ -1551,8 +1610,9 @@ impl Next {
         let l = self.page.lay(view.w, view.h);
         let page = &mut self.page;
         let tree = page.shown_tree().cloned();
+        let (whole, began, scanning) = (page.tree.clone(), page.began, page.header.job.is_some());
         let body = page.slots.get_mut(tab).and_then(|s| s.body())?;
-        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, scanning };
         Some(body.command(cmd, l.pane, &f))
     }
 
@@ -1611,8 +1671,9 @@ impl Next {
         let l = self.page.lay(view.w, view.h);
         let page = &mut self.page;
         let tree = page.shown_tree().cloned();
+        let (whole, began, scanning) = (page.tree.clone(), page.began, page.header.job.is_some());
         let Some(body) = page.slots.get_mut(page::TREE_TAB).and_then(|s| s.body()) else { return Done { refused: true, ..Done::default() } };
-        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began, scanning };
         body.carry(node, l.pane, &f)
     }
 
@@ -1649,8 +1710,9 @@ impl Next {
         let focused = view.active && !self.page.strip.is_active() && self.page.focus == Focus::Rows;
         let page = &mut self.page;
         let tree = page.shown_tree().cloned();
+        let (whole, began, scanning) = (page.tree.clone(), page.began, page.header.job.is_some());
         let Some(body) = page.slots.get_mut(page.tab).and_then(|s| s.body()) else { return false };
-        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused };
+        let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused, whole: whole.as_ref(), began, scanning };
         match body.event(cx, event, l.pane, &f) {
             Took::Unused => false,
             Took::Used => {
@@ -1665,6 +1727,11 @@ impl Next {
             }
             Took::Saved(key, line) => {
                 self.keep(key, line);
+                cx.request_redraw_all();
+                true
+            }
+            Took::Tab(i) => {
+                self.show_tab(cx, i);
                 cx.request_redraw_all();
                 true
             }
@@ -2189,7 +2256,7 @@ impl App for Next {
                 self.start_scan(cx, Source::Folder(folder));
             }
             Msg::ScanHere(_, None) => self.page.said = Some("That folder is gone.".into()),
-            Msg::Prepared => {}
+            Msg::Prepared => self.background(cx),
         }
         cx.request_redraw_all();
     }
@@ -2439,6 +2506,8 @@ struct Args {
     find: String,
     /// Pictures only: the Cleaners page's steps (`--cleaners <step>`, repeatable).
     cleaners: Vec<String>,
+    /// Pictures only: the Advisor page's steps (`--advisor <step>`, repeatable).
+    advisor: Vec<String>,
 }
 
 /// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
@@ -2496,6 +2565,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--group") => a.group = text().parse().unwrap_or(0),
             Some("--find") => a.find = text(),
             Some("--cleaners") => a.cleaners.push(text()),
+            Some("--advisor") => a.advisor.push(text()),
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
@@ -2568,6 +2638,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
             }
             page.filtered = Some((a.filter.trim().to_string(), Arc::new(filtered)));
         }
+        page.began = Some(std::time::SystemTime::now() - started.elapsed());
         page.tree = Some(tree);
         page.tree_changed();
     }
@@ -2603,10 +2674,11 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     // a tab with a view in it: set up as the flags ask, over its own layout (drawn above)
     let mut view_row_menu = None;
     if !page.on_search() && page.slots.get(page.tab).is_some_and(|s| s.is_built()) {
-        let pic = Picture { expand: a.expand, picks: a.picks.clone(), run: a.run, sorts: a.sorts.clone(), show: a.show.clone(), hide: a.hide.clone(), ext: a.ext.clone(), columns_menu: a.columns_menu, row_menu: a.row_menu, cleaners: a.cleaners.clone() };
+        let pic = Picture { expand: a.expand, picks: a.picks.clone(), run: a.run, sorts: a.sorts.clone(), show: a.show.clone(), hide: a.hide.clone(), ext: a.ext.clone(), columns_menu: a.columns_menu, row_menu: a.row_menu, cleaners: a.cleaners.clone(), advisor: a.advisor.clone() };
         let tree = page.shown_tree().cloned();
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
-        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: true };
+        let whole = page.tree.clone();
+        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: true, whole: whole.as_ref(), began: page.began, scanning: false };
         if let Some(body) = page.slots.get_mut(page.tab).and_then(|s| s.body()) {
             view_row_menu = body.picture(&pic, l.pane, &f)?;
         }
@@ -3336,7 +3408,7 @@ mod tests {
         let l = n.page.lay(WINDOW.w, WINDOW.h);
         let tree = n.page.shown_tree().cloned();
         let (pal, ink) = (n.page.pal, n.page.ink);
-        let f = Frame { view: &WINDOW, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: tree.as_ref(), focused: true };
+        let f = Frame { view: &WINDOW, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: tree.as_ref(), focused: true, whole: None, began: None, scanning: false };
         let pic = Picture { picks: rows.to_vec(), ..Picture::default() };
         body(n, page::FILES_TAB).picture(&pic, l.pane, &f).unwrap();
     }

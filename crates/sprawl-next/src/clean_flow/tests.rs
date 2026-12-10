@@ -65,7 +65,7 @@ fn nowhere() -> PathBuf {
     PathBuf::from(r"C:\sprawl-flow-test-nowhere\Users\Ada")
 }
 
-fn finding(rel: &str, risk: Risk, action: Action) -> Finding {
+pub(crate) fn finding(rel: &str, risk: Risk, action: Action) -> Finding {
     let mut f = Finding {
         path: nowhere().join(rel),
         owner: None,
@@ -91,7 +91,7 @@ fn finding(rel: &str, risk: Risk, action: Action) -> Finding {
     f
 }
 
-fn report(findings: Vec<Finding>, privacy: Vec<Finding>) -> Report {
+pub(crate) fn report(findings: Vec<Finding>, privacy: Vec<Finding>) -> Report {
     let n = findings.len();
     Report {
         facts: Arc::new(sprawl_advisor::facts::Facts::default()),
@@ -124,7 +124,7 @@ fn report(findings: Vec<Finding>, privacy: Vec<Finding>) -> Report {
     }
 }
 
-fn tree() -> Arc<Tree> {
+pub(crate) fn tree() -> Arc<Tree> {
     Arc::new(Tree { volumes: Vec::new(), root_path: nowhere(), nodes: vec![Node { is_dir: true, ..Default::default() }], errors: 0, method: ScanMethod::Walk })
 }
 
@@ -403,15 +403,64 @@ fn a_review_of_one_row_shows_only_that_row() {
     assert_eq!(r.picked[0].1.title, "cache");
 }
 
+/// A press on the flow's pieces, with the bench's state.
+fn act_on(b: &mut Bench, flow: &mut FlowState, hit: crate::flow_draw::FlowHit, world: &dyn World) -> Acted {
+    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: b.report.privacy_on };
+    let mut changed = false;
+    let h = Hold { memory: &mut b.memory, memory_error: None, recycle_on: true, procs: &mut b.procs, busy: b.busy, memory_changed: &mut changed };
+    act(&mut b.c, flow, hit, Some(&a), h, world)
+}
+
+#[test]
+fn put_back_waits_for_other_work_and_says_why_it_failed() {
+    use crate::flow_draw::FlowHit;
+    let mut b = Bench::new(vec![], vec![]);
+    let mut flow = FlowState::default();
+    // a result with a registry part whose backup is not there
+    let rec = sprawl_advisor::regclean::Done { part: "registry.test".into(), title: "Test part".into(), removed: 2, backup: nowhere().join("backup.reg") };
+    b.c.set_done(Some(sprawl_shell::cleanup_logic::Done { registry: vec![rec], ..Default::default() }));
+    // another file operation or a scan running: nothing is put back, nothing said
+    b.busy = true;
+    assert_eq!(act_on(&mut b, &mut flow, FlowHit::RegBack(0), &Fake::default()), Acted::default());
+    assert_eq!(flow.said, None);
+    // a picture's run writes nothing
+    b.busy = false;
+    act_on(&mut b, &mut flow, FlowHit::RegBack(0), &Fake { read_only: true, ..Fake::default() });
+    assert_eq!(flow.said, None);
+    // the backup can't be read: said, and the part stays on the result
+    let out = act_on(&mut b, &mut flow, FlowHit::RegBack(0), &Fake::default());
+    assert!(!out.again);
+    assert!(flow.said.as_deref().is_some_and(|s| s.starts_with("The backup couldn't be put back: ")), "{:?}", flow.said);
+    assert_eq!(b.c.done().unwrap().registry.len(), 1);
+    // a part that isn't there: nothing
+    assert_eq!(act_on(&mut b, &mut flow, FlowHit::RegBack(5), &Fake::default()), Acted::default());
+}
+
+#[test]
+fn check_again_after_a_held_privacy_set_opens_its_review_again() {
+    use crate::flow_draw::FlowHit;
+    let mut b = Bench::new(vec![], vec![privacy_finding()]);
+    b.review_all();
+    let mut flow = FlowState { origin: Some(Origin::Cleaners), ..FlowState::default() };
+    // the run ended with the set held (its browser open): the result shows, the review closed
+    b.c.close_review();
+    b.c.set_done(Some(sprawl_shell::cleanup_logic::Done { privacy_open: vec!["Chrome".into()], ..Default::default() }));
+    act_on(&mut b, &mut flow, FlowHit::PrivacyAgain, &Fake::default());
+    assert!(b.c.done().is_none() && b.c.is_reviewing(), "the result closed and the review open again");
+    assert!(b.procs.is_some(), "the browsers read again");
+    assert!(!b.c.privacy_ok(), "asked again");
+    assert!(b.c.running().is_none());
+}
+
 // ---- a real clean-up, on a fixture profile only ------------------------------------------
 
 /// Where a fixture is made: `SPRAWL_FIXTURE_BASE` (the session's scratch folder), else the
 /// system's temporary folder. Never under Documents (where every file counts as the user's own).
-fn fixture_base() -> PathBuf {
+pub(crate) fn fixture_base() -> PathBuf {
     std::env::var_os("SPRAWL_FIXTURE_BASE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
 
-fn write(p: &Path, len: u64, age_days: u64) {
+pub(crate) fn write(p: &Path, len: u64, age_days: u64) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     let f = std::fs::File::create(p).unwrap();
     f.set_len(len).unwrap();
@@ -432,7 +481,7 @@ fn age_dir(p: &Path, age_days: u64) {
 
 /// The fixture's profile: old temporary files and a crash dump (what goes), a new temporary file
 /// (kept: newer than a week), and a document (never touched).
-fn build_fixture(fx: &Path) -> PathBuf {
+pub(crate) fn build_fixture(fx: &Path) -> PathBuf {
     let home = fx.join(r"Users\Ada");
     let local = home.join(r"AppData\Local");
     write(&local.join(r"Temp\old-a.tmp"), 2 << 20, 30);
@@ -449,7 +498,7 @@ fn build_fixture(fx: &Path) -> PathBuf {
 /// The parent's side: makes a fixture outside Documents, runs test `child` in a process of its own
 /// with every profile folder pointed inside it, hands what is on disk afterwards to `check`
 /// (with what the child printed), and takes the fixture away.
-fn with_fixture(child: &str, check: impl FnOnce(&Path, &str)) {
+pub(crate) fn with_fixture(child: &str, check: impl FnOnce(&Path, &str)) {
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
     let fx = fixture_base().join(format!("sprawl-flow-fixture-{}-{stamp}", std::process::id()));
     if let Some(docs) = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Documents")) {

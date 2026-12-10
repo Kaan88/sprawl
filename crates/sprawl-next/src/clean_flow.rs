@@ -108,7 +108,9 @@ pub fn context(a: Option<&Active>) -> Option<SelectionContext> {
 }
 
 /// 1.0.16's `cleanup_context_sync`: the ticks bound to the report on show. True when the
-/// context or the ticks changed since (the consents were then dropped).
+/// context or the ticks changed since (the consents were then dropped). (1.0.16's
+/// `cleanup_accept_context`, an explicit change to a finding, is [`Cleanup::accept_context`]
+/// with [`context`].)
 pub fn sync(c: &mut Cleanup, a: Option<&Active>) -> bool {
     let unchanged = c.bound_to(a.map(|a| a.tree.clone()), a.map(|a| (&a.report.findings[..], &a.report.privacy[..], &a.report.catalogue[..])));
     if unchanged {
@@ -117,12 +119,6 @@ pub fn sync(c: &mut Cleanup, a: Option<&Active>) -> bool {
     let changed = c.bind(context(a));
     let selection_changed = c.sync_confirmation_selection();
     changed || selection_changed
-}
-
-/// 1.0.16's `cleanup_accept_context`: an explicit change to a finding by the user keeps the
-/// ticks, but asks for fresh consent.
-pub fn accept(c: &mut Cleanup, a: Option<&Active>) {
-    c.accept_context(context(a));
 }
 
 /// The ticked findings of the report, in list order (index, finding).
@@ -401,6 +397,8 @@ pub struct Review {
     /// What would run, with its place in the list.
     pub picked: Vec<(usize, Finding)>,
     pub held: Vec<(Finding, String)>,
+    /// The privacy parts that would run (the tests hold it against what runs).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub privacy: Vec<Finding>,
     pub privacy_rows: Vec<PrivacyRow>,
     /// What `picked` frees, and whether that is "up to".
@@ -540,6 +538,121 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
     }
 }
 
+/// What a press on the flow's pieces asks of the page.
+#[derive(Debug, Default, PartialEq)]
+pub struct Acted {
+    /// The memory changed (the usual ticks) and is to be saved.
+    pub save_memory: bool,
+    /// The report is made again: the rules changed since it was made, or registry values were
+    /// put back.
+    pub again: bool,
+    /// The clean-up started: the page keeps the window awake while it runs.
+    pub started: bool,
+}
+
+/// A press on the review sheet, the run's bar or the result (1.0.16's AdvReviewBack, AdvOwnOk,
+/// AdvPrivOk, AdvClCheck, AdvCleanNow, AdvCleanStop, AdvCleanedOk, AdvCleanLog, AdvCleanCopy).
+/// The clean-up starts only from [`FlowHit::Run`], the sheet's red button.
+pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit, a: Option<&Active>, h: Hold, world: &dyn World) -> Acted {
+    use crate::flow_draw::FlowHit;
+    let mut out = Acted::default();
+    match hit {
+        FlowHit::Back => {
+            c.leave_review();
+            flow.said = None;
+        }
+        FlowHit::OwnOk => c.toggle_own_ok(),
+        FlowHit::PrivacyOk => c.toggle_privacy_ok(),
+        FlowHit::CheckAgain => *h.procs = Some(world.procs()),
+        FlowHit::Run => {
+            if !c.is_reviewing() {
+                return out;
+            }
+            let memory_changed = &mut *h.memory_changed;
+            let hold = Hold { memory: h.memory, memory_error: h.memory_error, recycle_on: h.recycle_on, procs: h.procs, busy: h.busy, memory_changed };
+            match start(c, a, hold, world) {
+                Ok(s) => {
+                    flow.started();
+                    flow.said = s.said;
+                    out.started = true;
+                }
+                Err(why) => {
+                    out.again = why == Refusal::Owed;
+                    flow.said = why.words();
+                }
+            }
+            out.save_memory = *h.memory_changed;
+        }
+        FlowHit::Stop => {
+            stop(c);
+            flow.stop_pressed = c.running().is_some();
+        }
+        FlowHit::Dismiss => {
+            c.set_done(None);
+            flow.lines.clear();
+            flow.said = None;
+        }
+        FlowHit::Log => {
+            // this run's own record (one file per run); a record that is gone or a Notepad that
+            // won't start is said, not ignored (Astra R11)
+            let log = c.done().and_then(|d| d.log.clone()).and_then(Result::ok);
+            flow.said = match log {
+                Some(p) if p.is_file() => open_log(&p).err().map(|e| format!("Notepad couldn't open the clean-up's record ({e}). It is at {}.", p.display())),
+                Some(p) => Some(format!("The clean-up's record is no longer at {}.", p.display())),
+                None => Some("This clean-up has no record to open.".to_string()),
+            };
+        }
+        FlowHit::Copy => {
+            let summary = c.done().map(|d| d.summary.clone()).unwrap_or_default();
+            flow.said = Some(if mdshared_ui::platform::set_clipboard_text(&summary) { "The clean-up's summary is on the clipboard.".into() } else { "Couldn't put the summary on the clipboard.".into() });
+        }
+        FlowHit::RegBack(i) => {
+            // 1.0.16's `registry_restore`: not while anything else runs, and a picture's run
+            // writes nothing
+            if c.running().is_some() || h.busy || world.read_only() {
+                return out;
+            }
+            let Some(rec) = c.done().and_then(|d| d.registry.get(i)).cloned() else { return out };
+            flow.said = Some(match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part)) {
+                Ok(n) => {
+                    if let Some(d) = c.done_mut() {
+                        d.registry.remove(i);
+                    }
+                    // the registry parts read again, so their counts match what is back
+                    out.again = true;
+                    format!("Put back {n} {} in {}. Values written since stay.", if n == 1 { "value" } else { "values" }, rec.title)
+                }
+                Err(e) => format!("The backup couldn't be put back: {e}"),
+            });
+        }
+        FlowHit::PrivacyAgain => {
+            // 1.0.16's AdvPvAgain: the result closed, the browsers read now, the review again
+            c.set_done(None);
+            flow.lines.clear();
+            flow.said = None;
+            *h.procs = Some(world.procs());
+            if let Some(a) = a {
+                if !ticked_privacy(c, a).is_empty() {
+                    c.review_ticks();
+                    let origin = flow.origin.unwrap_or(Origin::Cleaners);
+                    flow.opened(origin, &a.tree.root_path);
+                }
+            }
+        }
+        FlowHit::Card | FlowHit::SheetBar => {}
+    }
+    out
+}
+
+/// Open a run's record in Notepad, from the Windows folder (not whatever `notepad.exe` the search
+/// path finds first), as 1.0.16 does.
+pub fn open_log(p: &std::path::Path) -> std::io::Result<()> {
+    let win = std::env::var_os("SystemRoot").map(PathBuf::from).ok_or_else(|| std::io::Error::other("the Windows folder is unknown"))?;
+    let notepad = win.join("notepad.exe");
+    let notepad = if notepad.is_file() { notepad } else { win.join("System32").join("notepad.exe") };
+    std::process::Command::new(notepad).arg(p).spawn().map(|_| ())
+}
+
 /// Stop pressed: nothing after the item in hand starts.
 pub fn stop(c: &mut Cleanup) {
     if let Some(r) = c.running_mut() {
@@ -548,9 +661,154 @@ pub fn stop(c: &mut Cleanup) {
 }
 
 /// A clean-up that ended, for the window: what each item's folder holds now (None: gone), to
-/// bring the scan up to date.
+/// bring the scan up to date, and each item's last line for the result's pane.
 pub struct Ended {
     pub rescans: Vec<(PathBuf, Option<Tree>)>,
+    pub lines: Vec<ItemLine>,
+}
+
+/// How an item of a run shows: a mark, its title and its state, in 1.0.16's words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemLine {
+    pub title: String,
+    pub mark: Mark,
+    pub state: String,
+    pub fate: sprawl_shell::cleanup_logic::Fate,
+    pub privacy: bool,
+    /// What it freed, and what it sent to the Recycle Bin.
+    pub freed: u64,
+    pub recycled: u64,
+}
+
+/// An item's mark: waiting, running (a turning ring), done well, done with something to say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    Waiting,
+    Running,
+    Good,
+    Warn,
+}
+
+/// A finished compress's line: what it saved, and what it left (1.0.16's `compress_label`).
+fn compress_line(o: &clean::Outcome) -> (Mark, String) {
+    use sprawl_shell::cleanup_logic::succeeded;
+    let saved = crate::listing::size(o.freed);
+    let Some(c) = &o.compress else {
+        return (Mark::Warn, "Not compressed; nothing changed".to_string());
+    };
+    let busy = if c.in_use > 0 { format!("; {} file(s) in use left as they were", c.in_use) } else { String::new() };
+    match (succeeded(o), c.compressed) {
+        (true, 0) if c.already > 0 => (Mark::Good, "Already compressed".to_string()),
+        (true, 0) => (Mark::Good, format!("Nothing to compress{busy}")),
+        (true, n) => (Mark::Good, format!("Compressed {n} files, saved {saved}{busy}")),
+        (false, _) if o.stopped => (Mark::Warn, format!("Stopped part way: saved {saved}")),
+        (false, _) => (Mark::Warn, format!("Saved {saved}; some files couldn't be compressed")),
+    }
+}
+
+/// An item's line as 1.0.16's running panel writes it (its `cleanup_status_xaml`).
+pub fn item_line(it: &sprawl_shell::cleanup_logic::Item) -> ItemLine {
+    use sprawl_shell::cleanup_logic::{running_label, succeeded, Fate, ItemState};
+    let size = crate::listing::size;
+    let (mark, state) = match &it.state {
+        ItemState::Waiting => (Mark::Waiting, "Waiting".to_string()),
+        ItemState::Running(_) if it.privacy => (Mark::Running, "Removing...".to_string()),
+        ItemState::Done(o) if it.privacy && it.rule.as_deref().is_some_and(sprawl_advisor::regclean::is_id) && o.registry.as_ref().is_none_or(|r| r.removed == 0) => (Mark::Warn, "Nothing was removed".to_string()),
+        ItemState::Done(o) if it.privacy && o.problems.is_empty() && (o.edited.is_some() || o.files > 0 || o.registry.as_ref().is_some_and(|r| r.removed > 0)) => (Mark::Good, "Removed".to_string()),
+        ItemState::Done(o) if it.privacy && o.registry.as_ref().is_some_and(|r| r.removed > 0) => {
+            let n = o.registry.as_ref().map_or(0, |r| r.removed);
+            (Mark::Warn, format!("{n} {} removed; some couldn't go", if n == 1 { "value" } else { "values" }))
+        }
+        ItemState::Done(_) if it.privacy => (Mark::Warn, "Held back: nothing was changed".to_string()),
+        ItemState::Running(f) => (Mark::Running, running_label(it, *f)),
+        ItemState::Done(o) if it.fate == Fate::Compress => compress_line(o),
+        ItemState::Done(o) if o.tool_unconfirmed => (Mark::Warn, "Windows hasn't confirmed the tool stopped".to_string()),
+        ItemState::Done(o) if it.recycle && o.problems.is_empty() => (Mark::Good, format!("{} to the Recycle Bin", size(o.recycled))),
+        ItemState::Done(o) if it.recycle => (Mark::Warn, format!("{} to the Recycle Bin; some couldn't go", size(o.recycled))),
+        ItemState::Done(o) if o.saving_unknown && succeeded(o) => (Mark::Good, "Done; the saving couldn't be measured".to_string()),
+        ItemState::Done(o) if o.problems.is_empty() => (Mark::Good, format!("Freed {}", size(o.freed))),
+        ItemState::Done(o) => (Mark::Warn, format!("Freed {}; some couldn't go", size(o.freed))),
+    };
+    let (freed, recycled) = match &it.state {
+        ItemState::Done(o) => (o.freed, o.recycled),
+        _ => (0, 0),
+    };
+    ItemLine { title: it.title.clone(), mark, state, fate: it.fate, privacy: it.privacy, freed, recycled }
+}
+
+/// Which page a review and its clean-up are for: the report on that page's screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Advisor,
+    Cleaners,
+}
+
+/// The flow's own state besides the ticks (which are the shared [`Cleanup`]'s): what the pages
+/// draw of the review, the run and the result. Kept with the ticks, so both pages draw the same.
+#[derive(Default)]
+pub struct FlowState {
+    /// The page whose report the review or the clean-up is for.
+    pub origin: Option<Origin>,
+    /// The flow's last message (1.0.16's `adv_say`).
+    pub said: Option<String>,
+    /// The review sheet's list, scrolled.
+    pub sheet_scroll: f32,
+    /// The drive's size and free space when the review opened, and its letter ("C:").
+    pub free: Option<(u64, u64)>,
+    pub drive: String,
+    /// The root of the tree the review is of (its drive's free space is read after the run).
+    pub root: Option<PathBuf>,
+    /// When the run started and ended, and Stop pressed.
+    pub started_at: Option<SystemTime>,
+    pub ended_at: Option<SystemTime>,
+    pub stop_pressed: bool,
+    /// The run's items as they ended, for the result's pane.
+    pub lines: Vec<ItemLine>,
+    /// The drive's free space after the run.
+    pub free_after: Option<u64>,
+    /// What each cleaned item's folder holds now, for the window to put into the scan.
+    pub rescans: Vec<(PathBuf, Option<Tree>)>,
+    /// Another file operation runs (an uncompress, the Advisor's Remembered): no clean-up
+    /// starts meanwhile (1.0.16's `file_op`).
+    pub file_op: bool,
+}
+
+impl FlowState {
+    /// The review opened for `origin`'s report of the tree rooted at `root`.
+    pub fn opened(&mut self, origin: Origin, root: &std::path::Path) {
+        self.origin = Some(origin);
+        self.said = None;
+        self.sheet_scroll = 0.0;
+        self.drive = drive_of(root);
+        self.free = sprawl_advisor::hidden::free_space(root);
+        self.root = Some(root.to_path_buf());
+    }
+
+    /// The run started.
+    pub fn started(&mut self) {
+        self.started_at = Some(SystemTime::now());
+        self.ended_at = None;
+        self.stop_pressed = false;
+        self.lines.clear();
+    }
+
+    /// The run ended: its lines kept, its rescans for the window, the drive's free space read.
+    pub fn ended(&mut self, e: Ended, root: Option<&std::path::Path>) {
+        self.ended_at = Some(SystemTime::now());
+        self.lines = e.lines;
+        self.rescans.extend(e.rescans);
+        self.free_after = root.and_then(sprawl_advisor::hidden::free_space).map(|(_, f)| f);
+    }
+}
+
+/// "C:" for a path on drive C (what the review's free-space line names), else the path's root.
+pub fn drive_of(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    match s.get(..2) {
+        Some(d) if d.ends_with(':') => d.to_uppercase(),
+        _ => s.split('\\').take(4).collect::<Vec<_>>().join("\\"),
+    }
 }
 
 /// What [`poll`] saw.
@@ -579,11 +837,12 @@ pub fn poll(c: &mut Cleanup, memory: &mut Memory) -> Polled {
         c.set_done(Some(done));
         // (only the items that started: a stopped batch's waiting ones stay ticked)
         c.untick_started(run.items());
-        out.ended = Some(Ended { rescans: run.into_rescans() });
+        let lines = run.items().iter().map(item_line).collect();
+        out.ended = Some(Ended { rescans: run.into_rescans(), lines });
         out.redraw = true;
     }
     out
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

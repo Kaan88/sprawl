@@ -257,14 +257,18 @@ pub fn draw(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     let side = Rect::new(body.right() - SIDE_W.min(body.w * 0.34), body.y, SIDE_W.min(body.w * 0.34), body.h);
     let list = Rect::new(rail.right(), body.y, (side.x - rail.right()).max(0.0), body.h);
 
+    // while a clean-up runs or its result shows, the bar and the pane are the flow's
+    let flow_busy = pg.cleanup.running().is_some() || pg.cleanup.done().is_some();
     summary_bar(pg, &mut d, summary);
     d.hline(pane.x + 1.0, summary.bottom() - 1.0, pane.w - 2.0);
     rail_draw(pg, &mut d, rail, &mut geo);
     d.vline(rail.right() - 1.0, rail.y, rail.h);
     list_draw(pg, &mut d, list, &mut geo);
     d.vline(side.x, side.y, side.h);
-    side_draw(pg, &mut d, side, &mut geo, f.icon_face);
-    shared_bar(pg, &mut d, bar, &mut geo);
+    if !flow_busy {
+        side_draw(pg, &mut d, side, &mut geo, f.icon_face);
+        shared_bar(pg, &mut d, bar, &mut geo);
+    }
     // the goal box, with its own text and caret
     let goal = geo.goal;
     if goal.w > 0.0 {
@@ -273,7 +277,36 @@ pub fn draw(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
         field::draw(d.p, &gpal, goal, &mut pg.goal, look, f.view.caret_on && pg.goal_focused);
         d.hits.push((goal, Hit::Goal));
     }
-    geo.hits = d.hits;
+    let D { p, hits, hover, held, .. } = d;
+    geo.hits = hits;
+    // the clean-up flow's pieces: the run and the result in the bar and the pane, the review
+    // as a sheet over the page (the same as the Advisor's)
+    if flow_busy || pg.sheet_open() {
+        let mut k = crate::kit::Kit { p, pal, t, hc: f.high_contrast, hits: std::mem::take(&mut geo.hits), hover, held };
+        if let Some(run) = pg.cleanup.running().map(crate::flow_draw::RunView::of) {
+            let view = Rect::new(side.x + 1.0, side.y, side.w - 1.0, side.h);
+            let old = k.p.clip(view);
+            crate::flow_draw::run_pane(&mut k, view, &run, pg.flow.started_at);
+            k.p.restore(old);
+            crate::flow_draw::run_bar(&mut k, bar, &run, pg.flow.stop_pressed);
+        } else if let Some(done) = pg.cleanup.done() {
+            let view = Rect::new(side.x + 1.0, side.y, side.w - 1.0, side.h);
+            let old = k.p.clip(view);
+            crate::flow_draw::done_pane(&mut k, view, done, &pg.flow.lines, pg.flow.started_at, pg.flow.ended_at);
+            k.p.restore(old);
+            crate::flow_draw::done_bar(&mut k, bar, done, pg.flow.free_after);
+        }
+        if pg.sheet_open() {
+            if let Some(a) = pg.active() {
+                let review = crate::clean_flow::review(&pg.cleanup, &a, &pg.memory, pg.recycle_on, pg.procs.as_ref(), std::time::SystemTime::now());
+                let shown = |s: &str| pg.shown_text(s);
+                let (_, list, content) = crate::flow_draw::sheet(&mut k, pane, &review, &pg.cleanup, pg.recycle_on, pg.flow.sheet_scroll, pg.flow.free, &pg.flow.drive, pg.flow.said.as_deref(), &shown);
+                geo.sheet_list = list;
+                geo.sheet_content = content;
+            }
+        }
+        geo.hits = k.hits;
+    }
     pg.geo = geo;
 }
 
@@ -911,6 +944,7 @@ fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo, _icon_face
         },
         Some(Sel::Privacy(i)) => privacy_details(pg, d, x, y0, w, *i),
         Some(Sel::Status) => status_details(pg, d, x, y0, w),
+        Some(Sel::Preview) => preview_details(pg, d, x, y0, w),
         None => placeholder(d, view, y0),
     };
     d.p.restore(inner);
@@ -922,6 +956,56 @@ fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo, _icon_face
         d.hits.push((track, Hit::SideBar));
     }
     d.p.restore(old);
+}
+
+/// What Preview counted: the files that would go, each part's, and the biggest of them
+/// (1.0.16's `preview_xaml`). Nothing was deleted.
+fn preview_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32) -> f32 {
+    use sprawl_shell::cleaners_logic::{PreviewRun, PREVIEW_FILES};
+    let t = d.t;
+    let thousands = sprawl_shell::format::thousands;
+    let mut right = x + w;
+    d.button_left_of(&mut right, y + 12.0, 26.0, "Close", None, Kind::Secondary, Hit::PreviewClose, false);
+    match &pg.preview {
+        Some(PreviewRun::Done(items, keys)) => {
+            let bytes: u64 = items.iter().filter_map(|it| it.got.as_ref()).map(|g| g.bytes).sum();
+            let files: u64 = items.iter().filter_map(|it| it.got.as_ref()).map(|g| g.files).sum();
+            let head = format!("{} {} would go, {}", thousands(files), if files == 1 { "file" } else { "files" }, size(bytes));
+            y += d.para(Face::Semibold, 15.0, x, y, (right - x - 8.0).max(1.0), &head, t.t0).max(24.0) + 6.0;
+            y += d.para(Face::Ui, 12.5, x, y, w, "Counted now by the clean-up's own tests: what is protected, kept by you, or new since the read stays. Nothing was deleted.", t.t2) + 6.0;
+            if pg.ticked_keys() != *keys {
+                y += d.para(Face::Ui, 12.5, x, y, w, "The ticks changed since: preview again for these numbers.", t.warn) + 6.0;
+            }
+            for it in items {
+                let what = match &it.got {
+                    Some(g) => format!("{} files, {}", thousands(g.files), size(g.bytes)),
+                    None => "its program decides".into(),
+                };
+                let ww = d.p.measure(Face::Ui, 12.5, &what);
+                d.p.text_right(Face::Ui, 12.5, x + w, y + 9.0, &what, t.t2);
+                d.p.text(Face::Ui, 12.5, x, y + 9.0, &pg.shown_text(&it.title), t.t1, (w - ww - 10.0).max(0.0));
+                y += 21.0;
+            }
+            let mut biggest: Vec<&(std::path::PathBuf, u64)> = items.iter().filter_map(|it| it.got.as_ref()).flat_map(|g| g.biggest.iter()).collect();
+            biggest.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+            if !biggest.is_empty() {
+                y = details_lab(d, x, y, "The biggest of them");
+            }
+            for (path, b) in biggest.into_iter().take(PREVIEW_FILES) {
+                let sz = size(*b);
+                let sw = d.p.measure(Face::Ui, 12.0, &sz);
+                d.p.text_right(Face::Ui, 12.0, x + w, y + 8.0, &sz, t.t2);
+                d.p.text(Face::Mono, 11.5, x, y + 8.0, &pg.shown_text(&path.display().to_string()), t.t2, (w - sw - 10.0).max(0.0));
+                y += 18.0;
+            }
+            y
+        }
+        _ => {
+            d.p.text(Face::Semibold, 15.0, x, y + 12.0, "Counting what would go...", t.t0, (right - x - 8.0).max(1.0));
+            y += 30.0;
+            y + d.para(Face::Ui, 12.5, x, y, w, "Nothing is deleted: this only looks.", t.t2)
+        }
+    }
 }
 
 fn placeholder(d: &mut D, view: Rect, y0: f32) -> f32 {
@@ -1295,14 +1379,13 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
         d.vline(x + 4.0, bar.y + 14.0, bar.h - 28.0);
         x += 14.0;
     }
-    // from the right: Review, Preview, the goal, Untick all, Tick the safe ones. The clean-up
-    // flow is the Advisor's step: Review and Preview are in their places, and a press on them
-    // says they are not available here
+    // from the right: Review, Preview, the goal, Untick all, Tick the safe ones
     let mut right = bar.right() - 16.0;
-    d.button_left_of(&mut right, cy, 34.0, &review, None, Kind::Primary, Hit::Review, true);
+    d.button_left_of(&mut right, cy, 34.0, &review, None, Kind::Primary, Hit::Review, none);
     d.vline(right - 2.0, bar.y + 16.0, bar.h - 32.0);
     right -= 12.0;
-    d.button_left_of(&mut right, cy, 30.0, "Preview", None, Kind::Secondary, Hit::Preview, true);
+    let counting = matches!(pg.preview, Some(sprawl_shell::cleaners_logic::PreviewRun::Counting(_)));
+    d.button_left_of(&mut right, cy, 30.0, "Preview", None, Kind::Secondary, Hit::Preview, picked == 0 || counting);
     d.button_left_of(&mut right, cy, 30.0, "Tick", None, Kind::Secondary, Hit::GoalTick, !have);
     d.p.text(Face::Ui, 12.0, right - gb_w, cy, "GB", t.t2, gb_w + 1.0);
     right -= gb_w + 8.0;
