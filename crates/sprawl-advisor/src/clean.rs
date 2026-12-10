@@ -4287,6 +4287,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// PR 23 review: the exported `sprawl-clear` carries its cut into the delete, which reads
+    /// each item again as it meets it (the text Sprawl writes); Remove's and Match's deletes
+    /// get no cut.
+    #[test]
+    fn exported_clear_carries_its_cut_into_the_delete() {
+        let s = script(Path::new(r"C:\cache"), &Action::Clear { days: 7 }, false);
+        assert!(s.ends_with("; sprawl-clear 'C:\\cache' 7"), "{s}");
+        let clear = &RM_FN[RM_FN.find("function sprawl-clear(").unwrap()..];
+        let clear = &clear[..clear.find("function sprawl-match(").unwrap()];
+        assert!(clear.contains("$cut = [DateTime]::UtcNow.AddDays(-$days)") && clear.contains("ForEach-Object { sprawl-rm $_ $cut }"), "{clear}");
+        let rm = &RM_FN[..RM_FN.find("function sprawl-new(").unwrap()];
+        assert!(rm.starts_with("function sprawl-rm($i, $cut) {"), "{rm}");
+        assert!(rm.contains("if ($cut) { $i.Refresh(); if ($i.CreationTimeUtc -gt $cut -or ((($i.Attributes -band 1024) -or -not $i.PSIsContainer) -and $i.LastWriteTimeUtc -gt $cut)) { return } }"), "{rm}");
+        assert!(rm.contains("ForEach-Object { sprawl-rm $_ $cut }") && rm.contains("if ($cut -and $left) { return }"), "the cut goes down, and a folder left holding something stays: {rm}");
+        assert!(RM_FN.contains("sprawl-new($i, $cut) { if ($i.LastWriteTimeUtc -gt $cut -or $i.CreationTimeUtc -gt $cut)"), "the first pick in UTC, as the cut");
+        assert!(script(Path::new(r"C:\x"), &Action::Remove, false).ends_with("; sprawl-rm (Get-Item -LiteralPath 'C:\\x' -Force)"));
+        assert!(RM_FN.contains("elseif ($_.Name -like $like) { sprawl-rm $_ } "), "Match: no cut");
+    }
+
+    /// The same, run in Windows PowerShell 5.1: given the cut, the delete leaves what became new
+    /// in an old folder (a file made, an old file written) and the folder holding them, and
+    /// takes the old files beside them and a folder of old files below; without it, all goes.
+    #[cfg(windows)]
+    #[test]
+    fn exported_delete_with_the_cut_leaves_what_became_new() {
+        let base = race_fixture("sprawl-ps-clear-cut");
+        let old = base.join("cache").join("old");
+        made_late(&base);
+        appended(&old.join("a.bin"));
+        let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let run = |tail: String| {
+            let file = base.join("t.ps1");
+            std::fs::write(&file, format!("{RM_FN}; {tail}")).unwrap();
+            let out = std::process::Command::new(&ps).args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(&file).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
+        };
+        let q = crate::rules::ps_quote(&old.display().to_string());
+        let said = run(format!("sprawl-rm (Get-Item -LiteralPath {q} -Force) ([DateTime]::UtcNow.AddDays(-7))"));
+        assert!(said.trim().is_empty(), "no error: {said}");
+        assert_eq!(std::fs::metadata(old.join("a.bin")).map(|m| m.len()).ok(), Some(101), "written after the cut, it stays: {said}");
+        assert!(old.join("late.bin").exists() && old.join("later").is_dir(), "made after the cut, they stay");
+        assert!(!old.join("b.bin").exists() && !old.join("deep").exists(), "the old file beside them and the old folder below go");
+        let said = run(format!("sprawl-rm (Get-Item -LiteralPath {q} -Force)"));
+        assert!(!old.exists(), "without the cut all goes: {said}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// PR 23 review: [`whole`] given the cut refuses a folder in which something became new by
     /// it (a file made, an old file written), and only the cut does: asked directly, so a
     /// failed move to the bin can't hide a missing check.
