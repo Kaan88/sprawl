@@ -45,7 +45,7 @@ use crate::find::{Hits, Place};
 use crate::header::{self, Header};
 use crate::look::{self, Ink};
 use crate::menus::{self, Cmd, Ticks, COL_FOLDER, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TICK};
-use crate::rowmenu::RowMenu;
+use crate::rowmenu::{RowMenu, Surface};
 use crate::tabs::{self, Frame, Slot};
 
 /// The window's title before a scan is on screen, as the WinUI front end's.
@@ -406,8 +406,12 @@ impl Page {
         lay(w, h, self.show_header)
     }
 
-    /// The tree on screen was replaced (a new scan, a filter on or off): every built body is told.
+    /// The tree on screen was replaced (a new scan, a filter on or off): every built body is told,
+    /// and a row menu open on a view's rows closes, since its rows are of the old tree.
     pub fn tree_changed(&mut self) {
+        if self.row_menu.as_ref().is_some_and(|m| m.target.surface != Surface::Search) {
+            self.row_menu = None;
+        }
         let shown = self.shown_tree().cloned();
         for slot in &mut self.slots {
             if let Some(body) = slot.body() {
@@ -471,11 +475,15 @@ impl Page {
         r
     }
 
-    /// A new answer: the rows change, so the place in the list, the keyboard's row and the
-    /// ticks are for the old ones and go. An answer to an older search is dropped (false).
+    /// A new answer: the rows change, so the place in the list, the keyboard's row, the ticks
+    /// and a row menu open on a result are for the old ones and go. An answer to an older search
+    /// is dropped (false).
     pub fn set_hits(&mut self, hits: Hits, newest: u64) -> bool {
         if hits.gen != newest {
             return false;
+        }
+        if self.row_menu.as_ref().is_some_and(|m| m.target.surface == Surface::Search) {
+            self.row_menu = None;
         }
         self.hits = hits;
         self.searching = false;
@@ -1060,6 +1068,26 @@ mod tests {
         differs(&page, &v, "a scan on screen");
         page.header.status = "Scan stopped.".into();
         differs(&page, &v, "the status line");
+    }
+
+    #[test]
+    fn a_row_menu_closes_when_the_rows_it_was_opened_on_are_replaced() {
+        use crate::rowmenu::Target;
+        let mut page = page();
+        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![std::path::PathBuf::from(r"C:\old")], on_scan: surface != Surface::Search }, 10.0, 10.0, menu_look(), false, true));
+        for surface in [Surface::Tree, Surface::Files] {
+            page.row_menu = menu(surface);
+            page.set_hits(Hits { gen: 1, ..Hits::default() }, 1);
+            assert!(page.row_menu.is_some(), "a new search answer leaves a view's menu open");
+            page.tree_changed();
+            assert!(page.row_menu.is_none(), "a new scan or filter closes {surface:?}'s menu");
+        }
+        page.row_menu = menu(Surface::Search);
+        page.tree_changed();
+        assert!(page.row_menu.is_some(), "a new scan leaves a menu on a result open");
+        assert!(!page.set_hits(Hits { gen: 1, ..Hits::default() }, 2) && page.row_menu.is_some(), "an old answer changes nothing");
+        assert!(page.set_hits(Hits { gen: 2, ..Hits::default() }, 2));
+        assert!(page.row_menu.is_none(), "a new answer closes a menu on a result");
     }
 
     #[test]
