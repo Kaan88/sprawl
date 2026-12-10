@@ -233,6 +233,14 @@ fn export_new(dir: &Path, stamp: &str, tree: &Tree) -> (PathBuf, std::io::Result
     (path, Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a thousand exports of this minute are there already")))
 }
 
+/// The folder a scan command reads, worked out as the WinUI front end's `command` does:
+/// "scan this again" on the facts card (`ScanAgain`) is F5's `mScan`, the folder on screen;
+/// the Scan button and a drive picked read the picker's drive.
+fn scan_target(command: &str, current: Option<PathBuf>, picked: Option<&String>) -> Option<PathBuf> {
+    let command = if command == "ScanAgain" { "mScan" } else { command };
+    requested_scan(command, current, picked)
+}
+
 /// What reading `source` takes: the progress it reports on, made with `skips` (the folders not
 /// read) as the WinUI front end makes it (`Progress::with_exclusions`), and the read itself, for
 /// a worker to run.
@@ -581,7 +589,7 @@ impl Next {
     fn scan_command(&mut self, cx: &mut Cx<'_, Msg>, command: &str) {
         let current = commands_logic::current_scan(self.page.tree.as_deref());
         let picked = self.page.header.picked_root();
-        if let Some(path) = requested_scan(command, current, picked.as_ref()) {
+        if let Some(path) = scan_target(command, current, picked.as_ref()) {
             self.start_scan(cx, Source::Folder(path));
         }
     }
@@ -2107,6 +2115,22 @@ mod tests {
         let scope = n.export_scope().unwrap().unwrap();
         assert!(Arc::ptr_eq(&scope, &filtered), "the filter's view, as the WinUI front end exports its shown tree");
         assert_eq!(scope.nodes[ROOT].size, 10);
+    }
+
+    #[test]
+    fn scan_this_again_reads_the_folder_on_screen_not_the_picked_drive() {
+        let (shown, drive) = (PathBuf::from(r"D:\Projects"), r"C:\".to_string());
+        // what the facts card's button and F5 send, mapped as the WinUI front end maps them
+        assert_eq!(scan_target("ScanAgain", Some(shown.clone()), Some(&drive)), Some(shown.clone()));
+        assert_eq!(scan_target("ScanAgain", Some(shown.clone()), Some(&drive)), requested_scan("mScan", Some(shown.clone()), Some(&drive)));
+        assert_eq!(scan_target("mScan", Some(shown.clone()), Some(&drive)), Some(shown.clone()));
+        // the Scan button and a drive picked read the picker's drive
+        for command in ["ScanButton", "ScanSelectedDrive"] {
+            assert_eq!(scan_target(command, Some(shown.clone()), Some(&drive)), Some(PathBuf::from(r"C:\")));
+        }
+        // the facts card offers it with a scan on screen; with none it falls back as F5 does
+        assert_eq!(scan_target("ScanAgain", None, Some(&drive)), Some(PathBuf::from(r"C:\")));
+        assert!(commands_logic::SCAN_COMMANDS.contains(&"ScanAgain"));
     }
 
     /// A folder with `keep\a.bin` (100 bytes) and `skip\b.bin` (5000 bytes).
