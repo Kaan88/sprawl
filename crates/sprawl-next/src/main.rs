@@ -16,7 +16,8 @@
 //!             [--pick <row>] [--focus filter]
 //!             [--settings <section> [--group <n>] [--find <text>]]
 //!                                              draws the window into a picture, with no window
-//! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run)
+//! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run,
+//!                                              which writes no settings)
 //! ```
 //!
 //! `MDSHARED_BACKGROUND=1` keeps the window behind the others and never gives it the keyboard,
@@ -33,8 +34,9 @@
 //! `nextWindow`, the results table's columns `nextSearchColumns`) and the two switches it
 //! shares with the WinUI front end (`oHeader`, `oAuto`), through Sprawl's own settings code,
 //! which keeps every other line; a CSV export when asked; and, on its Save, the Settings page's
-//! keys, through the page's draft's store. A `--screenshot` or `--time-first-paint` run writes
-//! nothing (pictures of Settings use the store that never writes).
+//! keys, through the page's draft's store. A `--screenshot`, `--time-first-paint` or `--seconds`
+//! run writes no settings (pictures of Settings use the store that never writes), and a
+//! `--screenshot` or `--seconds` with no value is refused rather than opening a window that would.
 //!
 //! Deliberately not here: anything that deletes, renames, moves or shrinks a file, updates,
 //! elevation (those menu rows are greyed), the map, and the other tabs' pages.
@@ -220,7 +222,7 @@ struct Next {
     header_down: bool,
     /// The window's place, saved once it has been still for a moment.
     place: Saver,
-    /// Whether this run may write settings (not a timing run).
+    /// Whether this run may write settings: not a timing run (`--time-first-paint`, `--seconds`).
     saves: bool,
     /// When the tab was last changed: the line under the tabs slides for a moment after.
     tab_moved: Option<Instant>,
@@ -507,7 +509,8 @@ fn scan_reader(source: Source, skips: impl FnOnce() -> Vec<PathBuf> + Send, show
 
 impl Next {
     /// The window's state before it opens: `page` as made, the settings being read on
-    /// `settings`, the folders to read, and whether this is a timing run (which writes nothing).
+    /// `settings`, the folders to read, and whether this is a timing run (`time`, or a close
+    /// after `seconds`), which writes no settings.
     fn new(page: Page, settings: Option<std::thread::JoinHandle<Settings>>, folders: Vec<PathBuf>, time: bool, seconds: Option<u64>, marks: Marks) -> Next {
         Next {
             page,
@@ -519,7 +522,7 @@ impl Next {
             bar: BarPointer::new(),
             header_down: false,
             place: Saver::new(),
-            saves: !time,
+            saves: !time && seconds.is_none(),
             tab_moved: None,
             blink: None,
             pointer: (-1.0, -1.0),
@@ -2431,15 +2434,23 @@ struct Args {
     find: String,
 }
 
-fn args() -> Args {
+/// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
+/// `--seconds` with no number, would otherwise open a window that writes the user's settings.
+fn args() -> Result<Args, String> {
+    args_from(std::env::args_os().skip(1))
+}
+
+fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, String> {
     let mut a = Args { scale: 1.0, size: page::SIZE, ..Args::default() };
-    let mut it = std::env::args_os().skip(1);
     while let Some(x) = it.next() {
         let mut text = || it.next().map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
         match x.to_str() {
             Some("--time-first-paint") => a.time = true,
-            Some("--seconds") => a.seconds = text().parse().ok(),
-            Some("--screenshot") => a.shot = it.next().map(PathBuf::from),
+            Some("--seconds") => a.seconds = Some(text().parse().map_err(|_| "--seconds needs the number of seconds to stay open".to_string())?),
+            Some("--screenshot") => {
+                let out = it.next().filter(|v| !v.to_string_lossy().starts_with("--"));
+                a.shot = Some(out.map(PathBuf::from).ok_or("--screenshot needs the path of the picture to write")?);
+            }
             Some("--query") => a.query = text(),
             Some("--dark") => a.dark = Some(true),
             Some("--light") => a.dark = Some(false),
@@ -2480,7 +2491,7 @@ fn args() -> Args {
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
-    a
+    Ok(a)
 }
 
 /// `--screenshot`: the window drawn into a bitmap and written as a PNG, with no window.
@@ -2660,7 +2671,13 @@ fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &mut Gfx, out
 fn main() {
     let main = Instant::now();
     clock::born();
-    let a = args();
+    let a = match args() {
+        Ok(a) => a,
+        Err(why) => {
+            eprintln!("sprawl-next: {why}");
+            std::process::exit(2);
+        }
+    };
     if let Some(out) = &a.shot {
         if let Err(e) = screenshot(&a, out) {
             eprintln!("sprawl-next: {e}");
@@ -3001,6 +3018,28 @@ mod tests {
         release.send(()).unwrap();
         assert!(finished_within(&export, Duration::from_secs(5)));
         assert_eq!(close_note(Ok(()), true), None, "nothing to say");
+    }
+
+    /// A timed run and a picture's run never write settings, and a `--screenshot` or a
+    /// `--seconds` missing its value is refused instead of opening a window that would.
+    #[test]
+    fn timed_and_picture_runs_write_no_settings_and_a_missing_value_is_refused() {
+        let line = |words: &[&str]| args_from(words.iter().map(std::ffi::OsString::from));
+        let timed = line(&["--seconds", "3"]).unwrap();
+        assert_eq!(timed.seconds, Some(3));
+        let n = Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), timed.time, timed.seconds, Marks::default());
+        assert!(!n.saves, "a timed run writes nothing");
+        let mut n = n;
+        n.write_setting("units", "uGB".into());
+        assert!(n.writer.is_none() && n.draft_writer().is_none(), "and has no writer, nor a Save");
+        assert_eq!(settings_host::store_for(n.saves), settings_data::Store::Never);
+        // a window that is neither may write
+        assert!(Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), false, None, Marks::default()).saves);
+        // a picture: drawn and never a window
+        assert_eq!(line(&["--screenshot", "out.png", "--dark"]).unwrap().shot, Some(PathBuf::from("out.png")));
+        for bad in [&["--screenshot"][..], &["--screenshot", "--dark"], &["--seconds"], &["--seconds", "soon"], &["D:\\a", "--screenshot"]] {
+            assert!(line(bad).is_err(), "{bad:?}");
+        }
     }
 
     /// The window's writer over a temp file (never the user's), as the window makes its own:
