@@ -63,9 +63,12 @@ pub mod used;
 pub mod versions;
 pub mod recycle;
 
-/// The reads of this machine an analysis makes beyond the scan and the rule packs it is handed:
-/// the scanning exclusions in Settings, the compression probe (it opens files to measure them),
-/// the fixed drives' free space and the files' last-access times. A sealed analysis ([`advise_report_sealed`]) makes none.
+/// The reads of this machine an analysis makes beyond the scan and the rule packs it is handed
+/// (each by the name [`watch`](live::watch) gives it): the scanning exclusions in Settings, the
+/// known folders, an on-disk check of each finding, the compression probe (it opens files to
+/// measure them), the fixed drives' free space, the files' last-access times, git, version
+/// managers' settings, archives' indexes, installer packages and versions, and game libraries'
+/// manifests. A sealed analysis ([`advise_report_sealed`]) makes none.
 /// [`live::watch`] shows a test which were asked for on its thread, and answers each with
 /// nothing meanwhile, so the test itself reads none of them.
 pub mod live {
@@ -317,11 +320,17 @@ fn advise_all_until(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, stop:
     advise_all_in(tree, packs, facts, stop, true)
 }
 
-/// [`advise_all_until`]; `live` false for a sealed analysis: no scanning exclusions read from
-/// Settings, no compression probe, no fixed drives (so no "move it to another drive"), no
-/// last-access times. The finders that keep a never-list use this one, made once.
+/// [`advise_all_until`]; `live` false for a sealed analysis, which reads nothing of the machine
+/// beyond the scan: no scanning exclusions or known folders (its never-list is
+/// [`safety::Never::sealed`], which checks nothing on disk either), no compression probe, no
+/// fixed drives (so no "move it to another drive"), no last-access times, and none of the
+/// finders that read files to find anything (git, version managers, archives' indexes,
+/// installer packages and versions, game libraries). The finders that keep a never-list use
+/// this one, made once.
 fn advise_all_in(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, stop: impl Fn() -> bool + Send + Clone + 'static, live: bool) -> (Vec<Finding>, Vec<(Finding, safety::Rejection)>) {
-    let never = if live { safety::Never::default_list() } else { safety::Never::without_exclusions() };
+    let never = if live { safety::Never::default_list() } else { safety::Never::sealed() };
+    // a finder that reads files to find anything, run only in an analysis that may
+    let read = |f: &dyn Fn() -> Vec<Finding>| if live { f() } else { Vec::new() };
     let mut found = rules::run(tree, packs);
     for f in &mut found {
         // F3: WSL's and Docker's disk files become a shrink Sprawl runs when ticked
@@ -336,17 +345,17 @@ fn advise_all_in(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, stop: im
         .into_iter()
         // D: old worktrees, git history to pack, clones to download again (before the build
         // outputs inside them)
-        .chain(devgit::find(tree, &projects, tuning::get(&tuning::PROJECT_IDLE_DAYS)))
+        .chain(read(&|| devgit::find(tree, &projects, tuning::get(&tuning::PROJECT_IDLE_DAYS))))
         .chain(projects::build_outputs(tree, &projects, facts, tuning::get(&tuning::PROJECT_IDLE_DAYS), 100 << 20))
         .chain(anomaly::find(tree))
-        .chain(versions::find(tree, &projects, &facts.apps))
+        .chain(read(&|| versions::find(tree, &projects, &facts.apps)))
         // A3: copies the scan alone shows (same name and size; whole folders), nothing read
         .chain(dupes::likely_under(tree, tuning::get(&tuning::DUPES_MIN_MB) << 20, 1 << 30, &never))
         // A2: what things are, by their layout (an archive already extracted beside it)
-        .chain(kinds::archives_under(tree, 50 << 20, &never))
-        .chain(installers::find_under(tree, facts, 10 << 20, &never))
-        .chain(exe_installers::find_under(tree, facts, 10 << 20, &never))
-        .chain(game_leftovers::find(tree, facts, 50 << 20))
+        .chain(read(&|| kinds::archives_under(tree, 50 << 20, &never)))
+        .chain(read(&|| installers::find_under(tree, facts, 10 << 20, &never)))
+        .chain(read(&|| exe_installers::find_under(tree, facts, 10 << 20, &never)))
+        .chain(read(&|| game_leftovers::find(tree, facts, 50 << 20)))
         .chain(if live { remedies::compact_until(tree, stop) } else { Vec::new() })
         .chain(remedies::onedrive(tree))
         .chain(if live { remedies::moves(tree, &hidden::fixed_drives()) } else { Vec::new() });
@@ -511,15 +520,24 @@ mod tests {
         let dir = fixtures::dir("sprawl-sealed-analysis");
         std::fs::create_dir_all(dir.join("Cache")).unwrap();
         std::fs::write(dir.join(r"Cache\data"), [1u8; 4096]).unwrap();
+        // two copies the scan alone shows (sized, nothing written): a finding every analysis
+        // makes, so its checks run
+        for copy in ["a", "b"] {
+            std::fs::create_dir_all(dir.join(copy)).unwrap();
+            std::fs::File::create(dir.join(copy).join("movie.mkv")).unwrap().set_len(300 << 20).unwrap();
+        }
         let tree = sprawl_core::scan(&dir, |_| {}).unwrap();
         let facts = facts::Facts::from_apps(Vec::new());
         let packs = [RulePack::builtin()];
-        let (_, seen) = live::watch(|| advise_report_sealed(&tree, &packs, &facts, || false));
+        let (sealed, seen) = live::watch(|| advise_report_sealed(&tree, &packs, &facts, || false));
         assert!(seen.is_empty(), "{seen:?}");
-        let (_, mut seen) = live::watch(|| advise_report_until(&tree, &packs, &facts, false, || false));
+        let copies = |a: &Advice| a.findings.iter().chain(a.held.iter().map(|(f, _)| f)).any(|f| f.title.contains("copies of movie.mkv"));
+        assert!(copies(&sealed), "the scan's own findings are still made");
+        let (live_advice, mut seen) = live::watch(|| advise_report_until(&tree, &packs, &facts, false, || false));
+        assert!(copies(&live_advice));
         seen.sort();
         seen.dedup();
-        assert_eq!(seen, ["compression probe", "fixed drives", "last-access times", "scanning exclusions"]);
+        assert_eq!(seen, ["compression probe", "fixed drives", "game libraries", "git", "installer packages", "installer versions", "known folders", "last-access times", "on-disk checks", "scanning exclusions", "version managers", "zip indexes"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

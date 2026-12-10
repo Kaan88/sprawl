@@ -148,7 +148,8 @@ fn archives_with(tree: &Tree, min: u64, home: Option<&std::path::Path>) -> Vec<F
 }
 
 fn archives_never(tree: &Tree, min: u64, home: Option<&std::path::Path>, never: &crate::safety::Never, excluded: Vec<std::path::PathBuf>) -> Vec<Finding> {
-    if !never.complete() || tree.method == sprawl_core::ScanMethod::Csv {
+    // each archive's index is read from disk
+    if !crate::live::may("zip indexes") || !never.complete() || tree.method == sprawl_core::ScanMethod::Csv {
         return Vec::new();
     }
     let mut out = Vec::new();

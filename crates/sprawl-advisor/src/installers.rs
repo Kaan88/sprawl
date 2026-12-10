@@ -34,7 +34,8 @@ fn find_with(tree: &Tree, facts: &Facts, min: u64, home: Option<&Path>, read: im
 }
 
 fn find_never(tree: &Tree, facts: &Facts, min: u64, home: Option<&Path>, mut read: impl FnMut(&Path) -> Option<Installed>, never: &crate::safety::Never) -> Vec<Finding> {
-    if !never.complete() || tree.method == sprawl_core::ScanMethod::Csv {
+    // each package and its sources are read from disk
+    if !crate::live::may("installer packages") || !never.complete() || tree.method == sprawl_core::ScanMethod::Csv {
         return Vec::new();
     }
     let mut stack = vec![ROOT];

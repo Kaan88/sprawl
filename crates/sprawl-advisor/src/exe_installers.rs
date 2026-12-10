@@ -50,7 +50,8 @@ fn find_with(tree: &Tree, facts: &Facts, min: u64, home: Option<&Path>, read: im
 }
 
 fn find_never(tree: &Tree, facts: &Facts, min: u64, home: Option<&Path>, mut read: impl FnMut(&Path) -> Option<Version>, never: &crate::safety::Never) -> Vec<Finding> {
-    if !never.complete() || tree.method == sprawl_core::ScanMethod::Csv { return Vec::new(); }
+    // each program's version resource is read from disk
+    if !crate::live::may("installer versions") || !never.complete() || tree.method == sprawl_core::ScanMethod::Csv { return Vec::new(); }
     let mut stack = vec![ROOT];
     let mut out = Vec::new();
     let mut reads = 0;
