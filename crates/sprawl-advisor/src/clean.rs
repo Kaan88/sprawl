@@ -1667,6 +1667,13 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
         Some(cut) => kids.into_iter().filter(|k| !is_new(k, cut)).collect(),
         None => kids,
     };
+    #[cfg(test)]
+    if let Some(f) = AFTER_CUT.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+    // ...and that was decided before what is in them is deleted: each item is checked again
+    // below, from its own handle, as it is met
+    let cut_ft = cut.map(filetime);
     if let Some(ft) = ft {
         ctx.met(path, info.newest, ft);
     }
@@ -1721,6 +1728,16 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 continue;
             }
         };
+        // Clear: made or written after the cut since that was decided, it stays. A plain
+        // folder's write time moves with what is added in it, so only its creation counts: what
+        // is in it is checked here one by one, and a folder left holding any of it isn't deleted.
+        if let Some(cut) = cut_ft {
+            let folder = info.attrs & DIRECTORY != 0 && info.attrs & REPARSE == 0;
+            if info.created > cut || !folder && info.written > cut {
+                o.kept_new += 1;
+                continue;
+            }
+        }
         let changed = fresh(spare, &k, &info, ctx, &|| ft.is_some_and(|ft| ctx.changed(&top.path, now_of(&top.h).unwrap_or(i64::MAX), ft)));
         // protected by its name, new, and never shown by the warning: stays
         if (changed || top.in_new) && spare.named_inside_only(&k) {
@@ -2042,6 +2059,13 @@ impl Drop for Publishing {
         #[cfg(test)]
         PUBLISHING_HERE.with(|n| n.set(n.get() - 1));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once by [`tree`] on this thread just after Clear's cut picked the root's children:
+    /// a test changes the folder there, as another program could.
+    static AFTER_CUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -4031,6 +4055,71 @@ mod tests {
         assert_eq!(would_free(&logs, &m, &kept), Some(100));
         let freed = run(&logs, &m, &kept, &AtomicBool::new(false), &mut |_| {}).freed;
         assert_eq!(freed, 100, "the count and the run agree");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Created, written and accessed `days` ago (a file or a folder).
+    fn aged(p: &Path, days: u64) {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        let t = SystemTime::now() - Duration::from_secs(days * 86_400);
+        // FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS (a folder opens too)
+        let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(p).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_created(t).set_modified(t).set_accessed(t)).unwrap();
+    }
+
+    /// `cache\top.bin` (5 bytes) and `cache\old\a.bin`, `b.bin` (100, 20), all 40 days old; once
+    /// the run has picked by the cut, `cache\old\late.bin` (7) and the empty folder
+    /// `cache\old\later` are made, as another program could.
+    fn clear_race(name: &str, action: &Action) -> (PathBuf, Outcome) {
+        let base = crate::fixtures::dir(name);
+        let cache = base.join("cache");
+        let old = cache.join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(cache.join("top.bin"), vec![0u8; 5]).unwrap();
+        std::fs::write(old.join("a.bin"), vec![0u8; 100]).unwrap();
+        std::fs::write(old.join("b.bin"), vec![0u8; 20]).unwrap();
+        for p in [cache.join("top.bin"), old.join("a.bin"), old.join("b.bin"), old.clone()] {
+            aged(&p, 40);
+        }
+        let late = old.clone();
+        AFTER_CUT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(late.join("late.bin"), vec![0u8; 7]).unwrap();
+                std::fs::create_dir(late.join("later")).unwrap();
+            }))
+        });
+        let o = run(&cache, action, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        assert!(AFTER_CUT.with(|h| h.borrow().is_none()), "the run reached the point after the cut");
+        (base, o)
+    }
+
+    #[test]
+    fn clear_leaves_what_is_made_in_an_old_folder_after_the_cut() {
+        let (base, o) = clear_race("sprawl-clear-late", &Action::Clear { days: 7 });
+        let old = base.join("cache").join("old");
+        assert!(old.join("late.bin").exists(), "a file made after the cut stays: {:?}", o.problems);
+        assert!(old.join("later").is_dir(), "so does a folder made after it");
+        assert_eq!(o.kept_new, 2, "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clear_keeps_the_folder_holding_it_and_takes_the_old_files_beside_it() {
+        let (base, o) = clear_race("sprawl-clear-beside", &Action::Clear { days: 7 });
+        let cache = base.join("cache");
+        let old = cache.join("old");
+        assert!(old.is_dir(), "the folder holding what stays stays: {:?}", o.problems);
+        assert!(!old.join("a.bin").exists() && !old.join("b.bin").exists() && !cache.join("top.bin").exists(), "the old files go");
+        assert_eq!((o.freed, o.files), (125, 3), "{:?}", o.problems);
+        assert!(o.problems.is_empty(), "a folder left holding something is not a problem: {:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_still_takes_what_is_made_after_the_point_of_clear_s_cut() {
+        let (base, o) = clear_race("sprawl-remove-late", &Action::Remove);
+        assert!(!base.join("cache").exists(), "Remove takes it all: {:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_new), (132, 4, 0), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 
