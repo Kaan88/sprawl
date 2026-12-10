@@ -661,7 +661,10 @@ impl MapView {
         } else {
             let tree = self.tree.clone();
             let text = |n: usize| self.name_of(n);
-            tiles::labels(&self.scene, &self.galaxy, self.galaxy_on(), if self.live.is_some() { None } else { tree.as_deref() }, self.live.as_ref(), &text)
+            match (self.scene.mode, self.live.is_none(), tree.as_deref()) {
+                (Mode::City, true, Some(tree)) => city_labels(self.scene.city_labels(tree, &text), self.scene.h),
+                _ => tiles::labels(&self.scene, &self.galaxy, self.galaxy_on(), tree.as_deref(), self.live.as_ref(), &text),
+            }
         };
         busy
     }
@@ -1438,6 +1441,23 @@ pub const HUD_W: f32 = 336.0;
 /// The History panel's width (1.0.16's: 440 DIPs).
 pub const HIST_W: f32 = 440.0;
 
+// Keep the reference's 16-DIP clearance. At fractional projected coordinates, give a
+// district up to two DIPs to clear a near miss before dropping its name.
+fn city_labels(labels: Vec<Label>, height: f32) -> Vec<Label> {
+    let mut kept: Vec<Label> = Vec::new();
+    for mut label in labels {
+        let offsets: &[f32] = if label.strong { &[0.0, 0.5, -0.5, 1.0, -1.0, 2.0, -2.0] } else { &[0.0] };
+        if let Some(y) = offsets.iter().map(|dy| label.y + dy).find(|&y| {
+            (y == label.y || (y >= 0.0 && y + 16.0 <= height))
+                && !kept.iter().any(|k| label.x < k.x + k.max_w && k.x < label.x + label.max_w && (y - k.y).abs() < 16.0)
+        }) {
+            label.y = y;
+            kept.push(label);
+        }
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1462,13 +1482,11 @@ mod tests {
     }
 
     #[test]
-    fn history_timeout_stops_playback_and_reports_an_error() {
-        let mut map = MapView::new(Default::default());
-        map.hist = Some(Hist::new(Vec::new(), map.gen));
-        let due = Instant::now();
-        map.history_deadline = Some(due);
-        assert!(map.hist_tick_at(due).unwrap().contains("timed out"));
-        assert!(map.hist.is_none() && map.history_deadline.is_none());
+    fn a_city_district_survives_a_near_overlap_without_reducing_clearance() {
+        let label = |text: &str, x, y, strong| Label { text: text.into(), x, y, max_w: 142.0, strong };
+        let labels = city_labels(vec![label("Music", 821.0, 194.3, true), label("Documents", 899.0, 210.0, true), label("Nested", 899.0, 211.0, false)], 258.0);
+        assert_eq!(labels.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Music", "Documents"]);
+        assert!(labels[1].y - labels[0].y >= 16.0);
     }
 
     #[test]

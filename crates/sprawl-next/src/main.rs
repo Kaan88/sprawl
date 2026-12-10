@@ -911,8 +911,8 @@ impl Next {
                 if !(csv && remote) {
                     self.ask_space(root.clone());
                 }
-                if tree.method == sprawl_core::ScanMethod::Walk && !sprawl_core::is_elevated() {
-                    self.page.said = Some(ADMIN_TIP.into());
+                if let Some(tip) = scan_tip(tree.method, sprawl_core::is_elevated) {
+                    self.page.said = Some(tip);
                 }
                 self.page.tree = Some(Arc::new(tree));
                 self.page.filtered = None;
@@ -2633,6 +2633,15 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
     Ok(a)
 }
 
+fn scan_tip(method: sprawl_core::ScanMethod, elevated: impl FnOnce() -> bool) -> Option<String> {
+    (method == sprawl_core::ScanMethod::Walk && !elevated()).then(|| ADMIN_TIP.into())
+}
+
+fn finish_screenshot_scan(page: &mut Page, tree: &Tree) {
+    page.said = scan_tip(tree.method, || false);
+    page.title = format!("[{}]  -  Sprawl", tree.root_path.display());
+}
+
 /// `--screenshot`: the window drawn into a bitmap and written as a PNG, with no window.
 /// The folders given are read and the query searched before the picture is drawn, on this
 /// thread. Nothing of the user's is read or written: no settings, no saved scans, no drives
@@ -2689,7 +2698,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         hd.scanned = Some(Scanned::of(&tree, folder.clone(), secs));
         hd.space = drives::disk_space(a.scan.as_deref().unwrap_or(folder));
         hd.ended = true;
-        page.title = format!("[{}]  -  Sprawl", folder.display());
+        finish_screenshot_scan(&mut page, &tree);
         let tree = Arc::new(tree);
         if !a.filter.is_empty() {
             let filtered = sprawl_core::filter_tree(&tree, a.filter.trim());
@@ -2979,6 +2988,17 @@ mod tests {
         assert_eq!(n.page.tab, page::TREE_TAB);
         assert!(n.page.map.shown);
         assert_eq!(n.page.map.times, Some(Vec::new()));
+    }
+
+    #[test]
+    fn finished_walk_screenshots_include_the_same_tip_as_the_window() {
+        let mut page = next().page;
+        let mut tree = tree_of(&[]);
+        tree.method = sprawl_core::ScanMethod::Walk;
+        finish_screenshot_scan(&mut page, &tree);
+        assert_eq!(page.said.as_deref(), Some(ADMIN_TIP));
+        assert_eq!(page.said, scan_tip(tree.method, || false));
+        assert_eq!(scan_tip(tree.method, || true), None);
     }
 
     #[test]

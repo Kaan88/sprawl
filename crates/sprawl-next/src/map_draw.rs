@@ -389,53 +389,58 @@ impl MapView {
         let Some((pos, n)) = self.hist_slider() else { return };
         let pal = s.pal;
         let w = HIST_W.min(slot.w - 28.0);
-        let inner = w - 32.0;
+        let inner = w - 34.0;
         let info_h = measure_paragraph(p, 12.0, inner, &self.hist_text.info);
         let grew_h = if self.hist_text.grew.is_empty() { 16.0 } else { measure_paragraph(p, 12.0, inner, &self.hist_text.grew) };
-        let h = 12.0 + 24.0 + 4.0 + 26.0 + 4.0 + info_h + 4.0 + 4.0 + 32.0 + 4.0 + grew_h + 4.0 + 18.0 + 4.0 + 4.0 + 16.0 + 12.0;
+        let h = 13.0 + 24.0 + 4.0 + 24.0 + 4.0 + info_h + 4.0 + 4.0 + 26.0 + 4.0 + grew_h + 4.0 + 18.0 + 4.0 + 4.0 + 16.0 + 13.0;
         let r = Rect::new(slot.x + 14.0, slot.bottom() - 14.0 - h, w, h);
         self.hist_panel = Some(r);
         p.soft_shadow(r, 10.0, &Shade::POPUP, 1.0);
         p.frame(r, 10.0, pal.popup, s.line2());
-        let x = r.x + 16.0;
-        let mut y = r.y + 12.0;
+        let x = r.x + 17.0;
+        let mut y = r.y + 13.0;
         // the title and the close button
         s.icon(p, icon::HISTORY, glyph::CLOCK, 14.0, Rect::new(x, y, 16.0, 24.0), s.ink.link);
         p.text(Face::Semibold, 13.0, x + 24.0, y + 12.0, "History", pal.text, 200.0);
-        let close = Rect::new(r.right() - 16.0 - 24.0, y, 24.0, 24.0);
+        let close = Rect::new(r.right() - 17.0 - 24.0, y, 24.0, 24.0);
         if self.hover == Some(MapHover::Hist(HistPart::Close)) {
             p.rbox(close, 4.0, mix(pal.popup, pal.text, 0.08));
         }
         s.icon(p, icon::CLOSE, glyph::CLOSE, 12.0, close, pal.text);
         self.hist_rects.push((HistPart::Close, close));
         y += 24.0 + 4.0;
-        p.text(Face::Semibold, 18.0, x, y + 13.0, &self.hist_text.when, pal.text, inner);
-        y += 26.0 + 4.0;
+        p.text(Face::Semibold, 18.0, x, y + 12.0, &self.hist_text.when, pal.text, inner);
+        y += 24.0 + 4.0;
         p.paragraph(Face::Ui, 12.0, x, y, inner, &self.hist_text.info, pal.muted);
         y += info_h + 4.0 + 4.0;
         // Play and the slider, a tick for each scan
-        let play = Rect::new(x, y, 32.0, 32.0);
+        let play = Rect::new(x, y, 36.0, 26.0);
         let lit = self.hover == Some(MapHover::Hist(HistPart::Play));
         p.frame(play, 4.0, if lit { mix(s.item(), pal.text, 0.06) } else { s.item() }, pal.line);
         let playing = self.hist.as_ref().is_some_and(|h| h.is_playing());
         s.icon(p, if playing { icon::PAUSE } else { icon::PLAY }, if playing { glyph::PAUSE } else { glyph::PLAY }, 13.0, play, pal.text);
         self.hist_rects.push((HistPart::Play, play));
-        let track = Rect::new(play.right() + 10.0, y, inner - 42.0, 32.0);
-        let slider = mdshared_ui::slider::Slider::new(0.0, n as f32, pos as f32).step(1.0);
-        let look = mdshared_ui::slider::Look { hot: self.hover == Some(MapHover::Hist(HistPart::Slider)), pressed: self.sliding, ..mdshared_ui::slider::Look::default() };
-        mdshared_ui::slider::draw(p, pal, Rect::new(track.x, track.y, track.w, 22.0), &slider, look);
-        // the ticks under the track (TickPlacement Outside)
-        let (t0, _) = slider.thumb_center(Rect::new(track.x, track.y, track.w, 22.0));
-        let span = Rect::new(track.x, track.y, track.w, 22.0);
-        let first = mdshared_ui::slider::Slider::new(0.0, n as f32, 0.0).thumb_center(span).0;
-        let last = mdshared_ui::slider::Slider::new(0.0, n as f32, n as f32).thumb_center(span).0;
-        let _ = t0;
+        let track = Rect::new(play.right() + 10.0, y, inner - play.w - 10.0, play.h);
+        let (first, last) = history_track_centers(track);
+        let thumb_x = first + (last - first) * pos as f32 / n.max(1) as f32;
+        let cy = track.cy();
+        let rail = Rect::new(track.x, cy - 2.0, track.w, 4.0);
+        let accent = s.ink.link;
+        let rail_color = mix(pal.popup, pal.text, 0.60);
+        p.rbox(rail, 2.0, rail_color);
+        p.rbox(Rect::new(rail.x, rail.y, thumb_x - rail.x, rail.h), 2.0, accent);
         for k in 0..=n {
             let tx = first + (last - first) * k as f32 / n.max(1) as f32;
-            p.fill(Rect::new(tx - 0.5, track.y + 24.0, 1.0, 4.0), pal.faint);
+            for dy in [-10.0, 7.0] {
+                p.fill(Rect::new(tx.floor(), cy + dy, 1.0, 3.0), pal.faint);
+            }
         }
+        let thumb = Rect::new(thumb_x - 10.0, cy - 10.0, 20.0, 20.0);
+        p.rbox(thumb, 10.0, mix(pal.popup, pal.text, 0.18));
+        let dot = if self.sliding { 4.0 } else if self.hover == Some(MapHover::Hist(HistPart::Slider)) { 6.0 } else { 5.0 };
+        p.rbox(thumb.inset(10.0 - dot), dot, accent);
         self.hist_rects.push((HistPart::Slider, track));
-        y += 32.0 + 4.0;
+        y += play.h + 4.0;
         if self.hist_text.grew.is_empty() {
             y += 16.0;
         } else {
@@ -568,6 +573,11 @@ fn listing_size(m: &MapView, n: usize) -> String {
     crate::listing::size(t.nodes[n].size)
 }
 
+pub(crate) fn history_track_centers(track: Rect) -> (f32, f32) {
+    let inset = 9.0_f32.min(track.w * 0.5);
+    (track.x + inset, track.right() - inset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +635,32 @@ mod tests {
                 assert_eq!(pixel(&bmp, slot.cx() as u32, slot.cy() as u32), expected);
             }
         }
+    }
+
+    #[test]
+    fn history_places_ticks_above_and_below_the_centered_track() {
+        let pal = crate::look::palette(true, false);
+        let ink = crate::look::ink(true);
+        let skin = Skin { pal: &pal, ink: &ink, high_contrast: false, icon_face: false };
+        let mut map = map();
+        let base = crate::tests::history_fixture();
+        let tree = crate::listing::tests::tree_of(&[]);
+        let mut entries = sprawl_shell::history_logic::earlier_entries(base.path(), &tree, std::time::SystemTime::now());
+        entries.push(entries[0].clone());
+        map.hist = Some(sprawl_shell::history_logic::Hist::new(entries, 0));
+        let bmp = draw(pal.page, |p| map.paint_hist(p, &skin, SLOT));
+        let rect = |part| map.hist_rects.iter().find(|(p, _)| *p == part).unwrap().1;
+        let (play, track) = (rect(HistPart::Play), rect(HistPart::Slider));
+        assert_eq!(play.x, map.hist_panel.unwrap().x + 17.0);
+        assert_eq!((play.w, play.h), (36.0, 26.0));
+        assert_eq!(track.x - play.right(), 10.0);
+        assert_eq!(track.cy(), play.cy());
+        let (first, last) = history_track_centers(track);
+        let x = ((first + last) / 2.0).floor() as u32;
+        let cy = track.cy() as u32;
+        assert_eq!(pixel(&bmp, x, cy - 9), opaque(pal.faint));
+        assert_eq!(pixel(&bmp, x, cy + 8), opaque(pal.faint));
+        assert_ne!(pixel(&bmp, x, cy), opaque(pal.popup));
     }
 
     #[test]

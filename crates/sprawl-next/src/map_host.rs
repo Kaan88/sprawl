@@ -275,9 +275,8 @@ impl Next {
         let m = &mut self.page.map;
         let Some((_, n)) = m.hist_slider() else { return };
         let Some(&(_, track)) = m.hist_rects.iter().find(|(p, _)| *p == HistPart::Slider) else { return };
-        let span = Rect::new(track.x, track.y, track.w, 22.0);
-        let slider = mdshared_ui::slider::Slider::new(0.0, n as f32, 0.0).step(1.0);
-        let v = slider.value_at(span, x, span.cy()).round().clamp(0.0, n as f32) as usize;
+        let (first, last) = crate::map_draw::history_track_centers(track);
+        let v = if first < last { (((x - first) / (last - first)).clamp(0.0, 1.0) * n as f32).round() as usize } else { 0 };
         if Some(v) != m.hist.as_ref().map(|h| h.position()) {
             m.hist_seek(v);
         }
