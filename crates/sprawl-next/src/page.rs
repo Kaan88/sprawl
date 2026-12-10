@@ -37,7 +37,7 @@ use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
 use sprawl_core::compact::SortBy;
 use sprawl_core::{Tree, ROOT};
-use sprawl_shell::format::{fmt_time, size, thousands};
+use sprawl_shell::format::{fmt_time, thousands};
 use sprawl_shell::search_query::{self, CHIPS};
 use sprawl_shell::settings::Settings;
 
@@ -573,9 +573,9 @@ impl Page {
         let text = match (f, d) {
             (0, 0) if self.searching => "Searching...".to_string(),
             (0, 0) => "Nothing found".to_string(),
-            (f, 0) => format!("{} file{}, {}", thousands(f), plural(f), size(self.hits.bytes)),
+            (f, 0) => format!("{} file{}, {}", thousands(f), plural(f), crate::listing::size(self.hits.bytes)),
             (0, d) => format!("{} folder{}", thousands(d), plural(d)),
-            (f, d) => format!("{} file{} ({}), {} folder{}", thousands(f), plural(f), size(self.hits.bytes), thousands(d), plural(d)),
+            (f, d) => format!("{} file{} ({}), {} folder{}", thousands(f), plural(f), crate::listing::size(self.hits.bytes), thousands(d), plural(d)),
         };
         (text, false)
     }
@@ -1132,6 +1132,20 @@ mod tests {
         // global, which other tests read)
         assert_eq!((page.settings.bool("oHeader"), page.settings.bool("oAuto")), (Some(false), Some(true)));
         assert!(!page.settings.has_pending(), "the writer writes the file; this copy only reads");
+    }
+
+    #[test]
+    fn searchs_count_line_writes_its_size_in_the_unit_sizes_in_has() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-next-count").unwrap();
+        std::fs::write(dir.path().join("a.bin"), vec![b'x'; 2048]).unwrap();
+        let mut page = page();
+        page.places.push(Arc::new(crate::find::scan(dir.path(), &[]).unwrap()));
+        page.field.field_mut().set_text("a.bin");
+        assert!(page.set_hits(Hits { gen: 1, rows: Vec::new(), files: 1, folders: 0, bytes: 2048, error: None }, 1));
+        crate::listing::set_units("uB");
+        assert_eq!(page.count_line().0, "1 file, 2,048");
+        page.set_units("uKB");
+        assert_eq!(page.count_line().0, "1 file, 2.0 KiB");
     }
 
     #[test]
