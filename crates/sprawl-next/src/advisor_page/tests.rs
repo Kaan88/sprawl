@@ -314,6 +314,38 @@ pub(crate) fn closing_with_saves_in_flight() -> (AdvisorPage, CleanersTab, crate
     (pg, CleanersTab(shared), saved)
 }
 
+/// An uncompress that ended just before the window closes, its answer not yet taken in: the
+/// close takes it in (its folder off Remembered, that save queued) and waits for that save.
+#[test]
+fn closing_takes_in_an_uncompress_that_ended_and_waits_for_its_save() {
+    let saved: crate::cleaners_page::tests::Saved = Default::default();
+    let writes = saved.clone();
+    let sink: crate::cleaners_page::Sink = Arc::new(move |mine: &Memory, base: &Memory| {
+        std::thread::sleep(Duration::from_millis(200));
+        writes.lock().unwrap().push((mine.clone(), base.clone()));
+        Ok(())
+    });
+    let mut cl = CleanersPage::with_policy(Policy { persist: true, profile: true }).wired(None, Some(sink), None);
+    let c = Compressed { path: r"C:\sprawl-test-nowhere\compressed".into(), alg: "xpress8k".into(), when: 0, saved: 1 << 20, size: 2 << 20, partial: false };
+    let mut m = Memory::fresh();
+    m.compressed.push(c.clone());
+    cl.take_memory(Some(Ok(m)));
+    let shared = Rc::new(RefCell::new(cl));
+    let mut pg = AdvisorPage::new(shared.clone());
+    let (tx, rx) = channel();
+    tx.send((true, String::new())).unwrap();
+    pg.uncompress = Some(Uncompressing { record: c, rx, status: String::new() });
+    shared.borrow_mut().flow.file_op = true;
+    // the window closes before any paint or wake took the answer in
+    assert!(!pg.hold_close(&mut cancel), "nothing to ask: the window closes");
+    assert!(pg.uncompress.is_none() && !shared.borrow().flow.file_op, "the uncompress was taken in");
+    assert!(shared.borrow().memory.compressed.is_empty(), "its folder is off Remembered");
+    let mut tab = CleanersTab(shared);
+    assert_eq!(Body::flush_memory(&mut tab, Duration::from_secs(5)), Ok(()));
+    let w = saved.lock().unwrap();
+    assert!(w.last().is_some_and(|(mine, _)| mine.compressed.is_empty()), "the close waited for the save without it");
+}
+
 #[test]
 fn close_anyway_records_a_run_that_ended_while_it_was_asked() {
     let mut pg = page(vec![cache()]);

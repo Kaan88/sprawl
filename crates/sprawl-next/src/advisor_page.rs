@@ -1408,7 +1408,11 @@ impl AdvisorPage {
     /// close"); asked again meanwhile, the window may close at once ("Close anyway"), after a
     /// link being made has had its moment to finish (1.0.16's bounded `wait_for_publish`). True
     /// when the window stays open for now.
+    ///
+    /// An uncompress that finished but wasn't taken in yet is taken in first: its folder goes off
+    /// Remembered and that save is queued, for the close to wait for with the rest.
     pub fn hold_close(&mut self, ask: &mut dyn FnMut(&str, &str, &str) -> bool) -> bool {
+        self.uncompress_poll();
         if self.cl.borrow().cleanup.running().is_none() {
             return false;
         }
