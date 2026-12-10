@@ -2979,12 +2979,15 @@ mod run_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What each refresh of the Keep list does, in turn: fails, or finds a new Keep.
+    type KeepSteps = std::collections::VecDeque<Result<Option<PathBuf>, String>>;
+
     /// A stand-in for the worker's effects: it deletes nothing, and notes what it was asked.
     #[derive(Clone, Default)]
     struct Fake {
         privacy_on: bool,
-        /// What each refresh of the Keep list does, in turn: fails, or finds a new Keep.
-        keeps: Arc<Mutex<std::collections::VecDeque<Result<Option<PathBuf>, String>>>>,
+        /// [`KeepSteps`].
+        keeps: Arc<Mutex<KeepSteps>>,
         calls: Arc<Mutex<Vec<String>>>,
     }
 
