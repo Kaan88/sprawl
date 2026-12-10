@@ -190,6 +190,9 @@ pub struct SettingsPage {
     closing: bool,
     /// Where the input method's window goes, as last drawn: by the box that has the keyboard.
     ime: Option<Rect>,
+    /// A press went to a form and its release has not come: the form holds it (a slider's
+    /// thumb, a text selection), and the pointer leaving the window does not move it.
+    held: bool,
 }
 
 /// The glyph of a section in Windows' icon font, and the toolkit's own when there is none.
@@ -248,6 +251,7 @@ impl SettingsPage {
             reveal: None,
             closing: false,
             ime: None,
+            held: false,
         }
     }
 
@@ -923,13 +927,18 @@ impl SettingsPage {
         if out == Outcome::None && redraw { Outcome::Redraw } else { out }
     }
 
-    /// The pointer left the window.
+    /// The pointer left the window: what it lit is let go of. A press a form holds is left as
+    /// it is (a slider's thumb is not dragged to the edge): its release, or the press lost,
+    /// ends it.
     pub fn pointer_leave(&mut self) -> Outcome {
-        let had = self.hover.take().is_some();
-        self.each_shown(|b| {
-            b.form.pointer(-1.0, -1.0);
-        });
-        if had { Outcome::Redraw } else { Outcome::None }
+        let mut redraw = self.hover.take().is_some();
+        if !self.held {
+            // with nothing held, a move off every row only takes the hover away
+            self.each_shown(|b| {
+                redraw |= b.form.pointer(-1.0, -1.0) != FormOutcome::None;
+            });
+        }
+        if redraw { Outcome::Redraw } else { Outcome::None }
     }
 
     /// A press of the primary button.
@@ -957,6 +966,7 @@ impl SettingsPage {
         });
         match pressed {
             Some(r) => {
+                self.held = true;
                 if let (Some(i), Some(t)) = (r.which, self.theme.as_mut()) {
                     t.press(i);
                 }
@@ -972,6 +982,7 @@ impl SettingsPage {
     }
 
     fn release_in(&mut self, x: f32, y: f32, mut shaped: Option<Shaped<'_>>) -> Outcome {
+        self.held = false;
         let over = self.hit_at(x, y);
         if let Some(hit) = self.armed.release(over.as_ref()) {
             return self.hit_done(hit);
@@ -990,17 +1001,47 @@ impl SettingsPage {
     }
 
     /// A press the window lost (the keyboard went to another window, the press was taken).
+    /// What a form says it changed as it lets go (a slider's last value) goes to the draft, as
+    /// any change of a form does.
     pub fn cancel_press(&mut self) -> Outcome {
         let was = self.armed.cancel();
-        let mut changed = false;
-        self.each_shown(|b| {
-            changed |= b.form.cancel() != FormOutcome::None;
+        self.held = false;
+        let mut answers: Vec<Routed> = Vec::new();
+        let mut let_go = |b: &mut Built, which: Option<usize>| {
+            let o = b.form.cancel();
             b.form.cancel_text_pointer();
-        });
+            answers.push(Routed { o, slots: b.slots.clone(), press: None, which });
+        };
+        match self.shown {
+            Shown::Theme(_) => {
+                if let Some(t) = self.theme.as_mut() {
+                    for i in t.shown() {
+                        let_go(t.form_at(i), Some(i));
+                    }
+                }
+            }
+            _ => {
+                if let Some((b, _)) = self.target(None) {
+                    let_go(b, None);
+                }
+            }
+        }
         if let Some(t) = self.theme.as_mut() {
             t.release();
         }
-        if was || changed { Outcome::Redraw } else { Outcome::None }
+        let mut out = if was { Outcome::Redraw } else { Outcome::None };
+        for r in answers {
+            match self.after(r) {
+                Outcome::None | Outcome::Unused => {}
+                Outcome::Redraw => {
+                    if out == Outcome::None {
+                        out = Outcome::Redraw;
+                    }
+                }
+                other => out = other,
+            }
+        }
+        out
     }
 
     /// The wheel over the page, `dy` as the host gives it: positive when the content should
@@ -2029,6 +2070,40 @@ mod tests {
             assert_eq!(items(&mut r), [4, 5, 6, 7]);
             assert!(!r.page.scrolls());
         }
+    }
+
+    /// A slider's thumb held when the pointer leaves the window stays where it was dragged to
+    /// (it is not dragged to the start); the press lost then ends the drag, and the draft has
+    /// what the slider shows.
+    #[test]
+    fn a_held_slider_is_not_moved_by_the_pointer_leaving_and_its_last_value_is_kept() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::Map);
+        let id = r.page.find_shown(|b| b.id_of("lift")).unwrap();
+        let i = r.page.find_shown(|b| b.form.rows().iter().position(|row| row.id() == Some(id))).unwrap();
+        let track = r.page.find_shown(|b| Some(b.form.slider_rect(i))).unwrap();
+        assert!(track.w > 0.0, "lift is a slider");
+        // pressed on the track at three quarters, held, moved a little left
+        let (x, y) = (track.x + track.w * 0.75, track.cy());
+        r.page.pointer_move(x, y);
+        r.page.press(x, y, Mods::default(), 1);
+        r.page.pointer_move(x - 10.0, y);
+        let dragged = r.page.value("lift").to_string();
+        assert!(dragged.parse::<i32>().unwrap() > 0, "{dragged}");
+        // the pointer leaves the window with the thumb in hand
+        r.page.pointer_leave();
+        assert_eq!(r.page.value("lift"), dragged, "not dragged to the start");
+        assert_eq!(r.page.find_shown(|b| b.form.value(id)), Some(Value::Number(dragged.parse().unwrap())), "on screen either");
+        // the press is lost (the keyboard went to another window): the drag ends, and the
+        // draft is what the slider shows
+        r.page.cancel_press();
+        let shown = r.page.find_shown(|b| b.form.value(id));
+        assert_eq!(shown, Some(Value::Number(dragged.parse().unwrap())));
+        assert_eq!(r.page.value("lift"), dragged);
+        // with nothing held, leaving only takes the hover away
+        r.page.pointer_move(x, y);
+        r.page.pointer_leave();
+        assert_eq!(r.page.value("lift"), dragged);
     }
 
     /// Ten fixed drives at the smallest window: Search's drive rows come a page at a time, so its
