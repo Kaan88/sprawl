@@ -26,6 +26,7 @@ pub struct Settings {
     /// A list setting's value before this window first changed it (since the last save): what
     /// another window added to the list meanwhile is told apart from what this one removed.
     bases: Values,
+    search_fixed: Option<Vec<String>>,
     /// This save is not to stamp `settingsSchema` ([`save_unstamped`](Self::save_unstamped)).
     unstamped: bool,
     /// A save of this copy checks the file it would write ([`check_writes`](Self::check_writes)).
@@ -210,6 +211,13 @@ impl Settings {
         Ok((enabled, disabled))
     }
 
+    /// Stage the drive edits relative to the effective list shown by the Settings draft.
+    pub fn stage_search_drives(&mut self, base: &str, desired: String, fixed: Vec<String>) {
+        self.stage("searchDrivesOn", desired);
+        self.bases.insert("searchDrivesOn".into(), base.into());
+        self.search_fixed = Some(fixed);
+    }
+
     pub fn save(&mut self) -> io::Result<()> {
         self.save_at_controlled(path, read_only())
     }
@@ -249,9 +257,26 @@ impl Settings {
         if !self.unstamped {
             disk.entry(SCHEMA.into()).or_insert_with(|| VERSION.into());
         }
-        // a list another window changed since this one read it: both windows' changes stay
         let mut merged = Vec::new();
+        if let Some(fixed) = &self.search_fixed {
+            let latest = Self { values: disk.clone(), ..Self::default() };
+            let (mut on, mut off) = latest.search_drive_lists(fixed);
+            let base = crate::search_places::set_list(&self.bases["searchDrivesOn"]);
+            let desired = crate::search_places::set_list(self.get("searchDrivesOn").unwrap_or(""));
+            for drive in base.difference(&desired) {
+                on.remove(drive);
+                off.insert(drive.clone());
+            }
+            for drive in desired.difference(&base) {
+                off.remove(drive);
+                on.insert(drive.clone());
+            }
+            let join = |set: std::collections::BTreeSet<String>| set.into_iter().collect::<Vec<_>>().join(",");
+            merged.extend([("searchDrivesOn".into(), join(on)), ("searchDrivesOff".into(), join(off)), ("oSearchDrives".into(), "0".into())]);
+        }
+        // a list another window changed since this one read it: both windows' changes stay
         for (key, sep) in LISTS {
+            if key == "searchDrivesOn" && self.search_fixed.is_some() { continue; }
             let (Some(Some(mine)), Some(base)) = (self.pending.get(key), self.bases.get(key)) else { continue };
             let theirs = disk.get(key).map_or("", String::as_str);
             if theirs != base && theirs != mine {
@@ -275,6 +300,7 @@ impl Settings {
         sprawl_advisor::write_local(path, text.as_bytes(), true)?;
         self.pending.clear();
         self.bases.clear();
+        self.search_fixed = None;
         self.values.extend(merged);
         Ok(())
     }

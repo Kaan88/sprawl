@@ -396,6 +396,11 @@ impl Draft {
         for p in &changed {
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
             let v = self.get(p.key).to_string();
+            if p.key == "searchDrivesOn" {
+                let fixed = self.env.drives.iter().map(|(root, _)| root.clone()).collect();
+                staged.stage_search_drives(&self.orig[p.key], v, fixed);
+                continue;
+            }
             wizard_logic::stage_pref(&mut staged, p.key, &v, choices, |s| match p.kind {
                 Kind::Switch(_) => s.set_bool(p.key, v == "1"),
                 Kind::Number(k, _) => s.set(p.key, wizard_logic::choice_number(&v, k.floor, k.max).unwrap_or(k.default)),
