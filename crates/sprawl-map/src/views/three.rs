@@ -42,7 +42,7 @@ fn quad(o: &mut Out, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], col: [f
 fn camera(c: &Ctx, cam: Cam, target: [f32; 3], reach: f32, st: &mut ViewState) {
     let d = reach * cam.dist;
     // a slow turn on its own, plus what the user dragged
-    let yaw = cam.yaw + c.time * 0.05;
+    let yaw = cam.yaw + c.ambient_time() * 0.05;
     let e = [target[0] + d * cam.tilt.cos() * yaw.sin(), target[1] - d * cam.tilt.cos() * yaw.cos(), target[2] + d * cam.tilt.sin()];
     let p = perspective(34f32.to_radians(), c.w / c.h.max(1.0), d * 0.05, d * 6.0);
     st.vp = mul(&p, &look_at(e, target, [0.0, 0.0, 1.0]));
@@ -56,13 +56,13 @@ fn screen(c: &Ctx, vp: &[f32; 16], p: [f32; 3]) -> Option<[f32; 2]> {
 }
 
 /// One disc per scan (oldest at the bottom); each wedge a top folder, radius by size.
-pub(crate) fn rose(c: &Ctx, o: &mut Out, st: &mut ViewState) {
+pub fn rose(c: &Ctx, o: &mut Out, st: &mut ViewState) {
     let kids: Vec<usize> = c.kids(c.root).into_iter().take(12).collect();
     let mut layers: Vec<Vec<f32>> = c.history.iter().map(|(_, v)| kids.iter().map(|&k| v.get(k).copied().unwrap_or(0) as f32).collect()).collect();
     layers.push(kids.iter().map(|&k| (c.size)(k) as f32).collect());
     let peak = layers.iter().flatten().fold(1.0f32, |a, &b| a.max(b));
     let n = kids.len().max(1);
-    let gap = 0.35 + 0.35 * (0.5 + 0.5 * (c.time * 0.6).sin());
+    let gap = 0.35 + 0.35 * (0.5 + 0.5 * (c.ambient_time() * 0.6).sin());
     let thick = 10.0;
     let layer_h = thick * (1.0 + gap);
     let height = layer_h * layers.len() as f32;
@@ -121,7 +121,7 @@ pub(crate) fn rose(c: &Ctx, o: &mut Out, st: &mut ViewState) {
 
 /// The heightfield of the root, from its treemap.
 #[derive(Default)]
-pub(crate) struct Terrain {
+pub struct Terrain {
     gw: usize,
     gh: usize,
     size: [f32; 2],
@@ -170,7 +170,7 @@ fn build_terrain(c: &Ctx) -> Terrain {
     Terrain { gw, gh, size, z: s, col, tiles: out_tiles }
 }
 
-pub(crate) fn ridgeline(c: &Ctx, o: &mut Out, st: &mut ViewState) {
+pub fn ridgeline(c: &Ctx, o: &mut Out, st: &mut ViewState) {
     let fresh = st.terrain.as_ref().is_none_or(|t| (t.0, t.1, t.2) != (c.root, c.gen, c.paint));
     if fresh {
         st.terrain = Some((c.root, c.gen, c.paint, build_terrain(c)));
@@ -180,7 +180,7 @@ pub(crate) fn ridgeline(c: &Ctx, o: &mut Out, st: &mut ViewState) {
     let t = &st.terrain.as_ref().unwrap().3;
     let (sx, sy) = (t.size[0], t.size[1]);
     let grow = c.intro(1.2);
-    let water = 4.0 + 1.2 * (c.time * 0.7).sin();
+    let water = 4.0 + 1.2 * (c.ambient_time() * 0.7).sin();
     let at = |gx: usize, gy: usize| -> [f32; 3] {
         let i = gy * t.gw + gx;
         [gx as f32 / (t.gw - 1) as f32 * sx - sx * 0.5, sy * 0.5 - gy as f32 / (t.gh - 1) as f32 * sy, t.z[i] * grow]
@@ -257,7 +257,7 @@ fn rod(o: &mut Out, a: [f32; 3], b: [f32; 3], r: f32, col: [f32; 3]) {
 }
 
 /// Folders and big files as atoms, containment as bonds; a force layout in 3D.
-pub(crate) fn molecule(c: &Ctx, o: &mut Out, st: &mut ViewState) {
+pub fn molecule(c: &Ctx, o: &mut Out, st: &mut ViewState) {
     // the atoms: breadth first from the root, the biggest children of each, about 120 in all
     let atoms = super::memo("atoms", c, || {
         let mut list: Vec<(usize, Option<usize>)> = vec![(c.root, None)];

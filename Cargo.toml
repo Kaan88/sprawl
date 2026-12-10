@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/sprawl-core", "crates/sprawl-advisor", "crates/sprawl-install", "crates/sprawl-shell", "crates/sprawl", "crates/sprawl-next", "crates/sprawl-release", "crates/bindgen"]
-default-members = ["crates/sprawl-core", "crates/sprawl-advisor", "crates/sprawl-install", "crates/sprawl-shell", "crates/sprawl"]
+members = ["crates/sprawl-core", "crates/sprawl-advisor", "crates/sprawl-install", "crates/sprawl-shell", "crates/sprawl-map", "crates/sprawl", "crates/sprawl-next", "crates/sprawl-release", "crates/bindgen"]
+default-members = ["crates/sprawl-core", "crates/sprawl-advisor", "crates/sprawl-install", "crates/sprawl-shell", "crates/sprawl-map", "crates/sprawl"]
 
 [workspace.package]
 edition = "2021"

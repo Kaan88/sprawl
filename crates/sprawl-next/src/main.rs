@@ -53,6 +53,11 @@ mod find;
 mod header;
 mod listing;
 mod look;
+mod map;
+mod map_draw;
+mod map_bench;
+mod map_host;
+mod map_shot;
 mod menus;
 mod page;
 mod rowmenu;
@@ -175,6 +180,7 @@ pub(crate) enum Msg {
     /// A worker finished the scan the views show (nothing to carry: the views take it from
     /// their cache when they are drawn).
     Prepared,
+    HistoryReady,
 }
 
 /// What a secondary press on a Search result opens ([`Next::search_menu`]).
@@ -267,6 +273,12 @@ struct Next {
     export: Option<std::thread::JoinHandle<()>>,
     /// The thread that writes the settings, once one was written.
     writer: Option<SettingsWriter>,
+    /// When the map last moved on (its animation's clock).
+    map_dt: Instant,
+    /// The map's composition layer was asked for (once).
+    map_layer_tried: bool,
+    /// `--map-times`: the map's measuring run.
+    bench: Option<Box<map_bench::Bench>>,
 }
 
 /// A request to the settings writer.
@@ -547,6 +559,9 @@ impl Next {
             scan_line: None,
             export: None,
             writer: None,
+            map_dt: Instant::now(),
+            map_layer_tried: false,
+            bench: None,
         }
     }
 
@@ -633,9 +648,16 @@ impl Next {
         let p = &mut self.page;
         press::let_go_all(&mut [&mut p.field, &mut p.input, &mut p.filter, &mut p.filter_input, &mut p.header.drive, &mut self.bar, &mut p.armed]);
         p.table.cancel();
+        p.map.cancel_gesture();
         self.header_down = false;
         if let Some(body) = p.slots.get_mut(p.tab).and_then(|s| s.body()) {
             body.let_go();
+        }
+    }
+
+    fn record_pointer(&mut self, event: &Event) {
+        if let Event::PointerMove { x, y } = *event {
+            self.pointer = (x, y);
         }
     }
 
@@ -737,6 +759,27 @@ impl Next {
         self.show_tab_at(cx.now(), i);
     }
 
+    fn configure_benchmark(&mut self, folder: PathBuf, out: PathBuf) {
+        self.saves = false;
+        self.page.map.history_source = map::HistorySource::Fixture(None);
+        self.bench = Some(Box::new(map_bench::Bench::new(folder, out)));
+    }
+
+    fn apply_startup_settings(&mut self, settings: &Settings, now: Instant) -> Option<PathBuf> {
+        self.page.apply_settings(settings);
+        self.bench_begin(now)
+    }
+
+    /// A `--map-times` run's start, at `now`: Tree View shown (the map lies under its panes, and
+    /// the window opens on Search) and the map's frames timed. The folder to scan, when it is one.
+    fn bench_begin(&mut self, now: Instant) -> Option<PathBuf> {
+        let folder = self.bench.as_ref()?.folder();
+        self.show_tab_at(now, page::TREE_TAB);
+        self.page.map.shown = true;
+        self.page.map.times = Some(Vec::new());
+        Some(folder)
+    }
+
     /// [`show_tab`](Self::show_tab) at `now`.
     fn show_tab_at(&mut self, now: Instant, i: usize) {
         if i < page::TABS.len() && i != self.page.tab {
@@ -794,7 +837,7 @@ impl Next {
         // start_scan reads them, each time a scan starts: on the worker, before the walk
         let progress = Progress::new();
         let swapping = proxy.clone();
-        let read = scan_reader(source, sprawl_advisor::exclusions::configured, progress.clone(), move |own| {
+        let read = self.scan_worker(source, progress.clone(), move |own| {
             swapping.send(Msg::Skipping(gen, own));
         });
         std::thread::spawn(move || {
@@ -803,6 +846,15 @@ impl Next {
         self.set_title(cx, Some(&subject));
         self.page.header.job = Some(Job { subject, progress, started: Instant::now() });
         self.page.said = None;
+    }
+
+    fn scan_worker<S: FnOnce(Arc<Progress>) + Send>(&self, source: Source, progress: Arc<Progress>, swap: S) -> impl FnOnce() -> std::io::Result<Tree> + Send + use<S> {
+        self.scan_worker_with(source, progress, swap, sprawl_advisor::exclusions::configured)
+    }
+
+    fn scan_worker_with<S: FnOnce(Arc<Progress>) + Send, E: FnOnce() -> Vec<PathBuf> + Send>(&self, source: Source, progress: Arc<Progress>, swap: S, exclusions: E) -> impl FnOnce() -> std::io::Result<Tree> + Send + use<S, E> {
+        let benchmark = self.bench.is_some();
+        scan_reader(source, move || if benchmark { Vec::new() } else { exclusions() }, progress, swap)
     }
 
     /// A scan is asked for: its request number. Whatever was asked before and is still being
@@ -885,8 +937,8 @@ impl Next {
                 if !(csv && remote) {
                     self.ask_space(root.clone());
                 }
-                if tree.method == sprawl_core::ScanMethod::Walk && !sprawl_core::is_elevated() {
-                    self.page.said = Some(ADMIN_TIP.into());
+                if let Some(tip) = scan_tip(tree.method, sprawl_core::is_elevated) {
+                    self.page.said = Some(tip);
                 }
                 self.page.tree = Some(Arc::new(tree));
                 self.page.filtered = None;
@@ -1056,9 +1108,18 @@ impl Next {
         self.write_setting(key, if on { "1" } else { "0" }.into());
     }
 
+    fn refuses_bench_command(&self, cmd: Cmd) -> bool {
+        self.bench.is_some() && matches!(cmd, Cmd::ExportCsv | Cmd::SaveMap | Cmd::NewInstance | Cmd::SelectFolder | Cmd::OpenCsv | Cmd::Explore | Cmd::CommandPrompt)
+    }
+
     /// Runs a command of the menu bar (or its shortcut).
     fn run(&mut self, cx: &mut Cx<'_, Msg>, cmd: Cmd) {
         self.page.said = None;
+        if self.refuses_bench_command(cmd) {
+            self.page.said = Some("That command is unavailable during --map-times.".into());
+            cx.request_redraw_all();
+            return;
+        }
         match cmd {
             Cmd::Off => {}
             Cmd::ScanAgain => self.scan_command(cx, "mScan"),
@@ -1127,6 +1188,7 @@ impl Next {
                 }
             }
             Cmd::Exit => return self.quit_window(cx),
+            Cmd::MapSwitch(_) | Cmd::Antialias(_) | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::SaveMap => self.map_command(cmd),
             Cmd::ShowHeader => {
                 let on = !self.page.show_header;
                 self.switch("oHeader", on);
@@ -1195,6 +1257,10 @@ impl Next {
     /// Runs a row of the row menu on what it was opened for.
     fn run_row(&mut self, cx: &mut Cx<'_, Msg>, cmd: RowCmd, target: Target) {
         self.page.said = None;
+        if self.bench.is_some() && matches!(cmd, RowCmd::Open | RowCmd::Explore | RowCmd::Windows | RowCmd::CommandPrompt) {
+            self.page.said = Some("That command is unavailable during --map-times.".into());
+            return;
+        }
         let first = target.paths.first().cloned();
         match cmd {
             RowCmd::Off => {}
@@ -1245,6 +1311,12 @@ impl Next {
                     self.windows_menu(cx, p, target.on_scan, target.picked);
                 }
             }
+            RowCmd::MapHere => {
+                let node = first.and_then(|p| self.page.map.tree().and_then(|t| sprawl_advisor::find_path(t, &p)));
+                if let Some(n) = node {
+                    self.page.map.show_here(n);
+                }
+            }
         }
         cx.request_redraw_all();
     }
@@ -1253,6 +1325,11 @@ impl Next {
     /// checked by Sprawl; refused for several rows, a network path, a row of a scan still
     /// reading, and as administrator unless allowed (the WinUI front end's `shell_menu`).
     fn windows_menu(&mut self, cx: &mut Cx<'_, Msg>, path: PathBuf, on_scan: bool, picked: usize) {
+        if self.bench.is_some() {
+            self.page.said = Some("That command is unavailable during --map-times.".into());
+            cx.request_redraw_all();
+            return;
+        }
         if on_scan && self.page.header.job.is_some() {
             self.page.said = Some("A scan is running: the Windows menu for its rows is back when it has finished.".into());
             return;
@@ -1880,30 +1957,27 @@ fn copy_paths(paths: &[PathBuf]) -> String {
     }
 }
 
-impl App for Next {
-    type Message = Msg;
-
-    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.marks.window = Some(Instant::now());
-        self.proxy = Some(cx.proxy());
-        // the views' scans are made on workers, which wake the window when one is ready
-        let proxy = cx.proxy();
-        views_body::wake_with(move || {
-            proxy.send(Msg::Prepared);
-        });
-        winicon::set(cx.window());
-        self.marks.step("window icon set");
-        self.page.icon_face = cx.gfx().is_some_and(|g| g.has_system_icon(page::icon::SEARCH));
-        self.marks.step("icon font asked");
-        if cx.high_contrast() {
-            self.page.set_theme(self.page.dark, true);
-        }
-        self.blink = platform::caret_blink_time();
-        // the settings, read meanwhile: the table's columns, the menus' ticks, whether the
-        // header is shown, and the window where it was left
+impl Next {
+    fn start(&mut self, now: Instant, finish: impl FnOnce(&mut Self, Settings, Option<PathBuf>)) {
         let settings = self.settings.take().and_then(|reading| reading.join().ok()).unwrap_or_default();
+        let bench_folder = self.apply_startup_settings(&settings, now);
+        finish(self, settings, bench_folder);
+    }
+
+    fn event(&mut self, event: Event, map_layer: map::MapLayer, dispatch: impl FnOnce(&mut Self, Event, bool, bool)) {
+        self.record_pointer(&event);
+        let rebuilt = event == Event::LayersRebuilt;
+        let resized = matches!(event, Event::Resize { .. } | Event::Scale(_));
+        let mut create = rebuilt && self.page.map.layers_rebuilt(map_layer);
+        if resized {
+            self.page.map.rearm_retries();
+            create |= self.map_layer_tried && self.page.map.layer.is_none();
+        }
+        dispatch(self, event, rebuilt, create);
+    }
+
+    fn finish_window_start(&mut self, cx: &mut Cx<'_, Msg>, settings: Settings, bench_folder: Option<PathBuf>) {
         sprawl_shell::format::DECIMAL.store(settings.bool("decimal") == Some(true), Ordering::Relaxed);
-        self.page.apply_settings(&settings);
         self.mode = settings_host::saved_mode(&settings);
         settings_host::apply_tuning(&settings);
         if self.mode != 0 {
@@ -1918,17 +1992,19 @@ impl App for Next {
         // The list of saved scans and every place are read on other threads: the box is on
         // screen and takes typing first, and the results fill in when they are read.
         let (proxy, folders, profile) = (cx.proxy(), std::mem::take(&mut self.folders), self.saves);
-        std::thread::spawn(move || {
-            for Pending { label, read } in find::pending(&folders, &settings, profile) {
-                if !proxy.send(Msg::Reading(label.clone())) {
-                    return;
+        if self.bench.is_none() {
+            std::thread::spawn(move || {
+                for Pending { label, read } in find::pending(&folders, &settings, profile) {
+                    if !proxy.send(Msg::Reading(label.clone())) {
+                        return;
+                    }
+                    let proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        proxy.send(Msg::Place(label, read()));
+                    });
                 }
-                let proxy = proxy.clone();
-                std::thread::spawn(move || {
-                    proxy.send(Msg::Place(label, read()));
-                });
-            }
-        });
+            });
+        }
         let proxy = cx.proxy();
         platform::watch_system_dark(move || {
             proxy.send(Msg::Theme);
@@ -1936,9 +2012,13 @@ impl App for Next {
         if let Some(s) = self.seconds {
             cx.timer_at("close", cx.now() + Duration::from_secs(s));
         }
+        if let Some(folder) = bench_folder {
+            cx.timer_at("bench-deadline", cx.now() + map_bench::DEADLINE);
+            self.start_scan(cx, Source::Folder(folder));
+        }
     }
 
-    fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+    fn window_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         let (w, h) = cx.size();
         let l = self.page.lay(w, h);
         if let Event::Modifiers(m) = &event {
@@ -1948,12 +2028,16 @@ impl App for Next {
         if press::is_lost(&event) {
             self.let_go(cx);
             self.settings_lost(cx, &event);
+            if matches!(event, Event::Scale(_)) {
+                self.page.map.invalidate_picks();
+            }
             if event == Event::Focus(false) {
                 // Alt+Tab took the keyboard: the release of Alt never comes, and menus close
                 self.page.strip.close();
                 self.page.col_menu = None;
                 self.page.row_menu = None;
                 self.page.header.drive.close();
+                self.page.map.menu = None;
                 if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
                     body.hide();
                 }
@@ -1969,7 +2053,7 @@ impl App for Next {
             return;
         }
         // the popups first: the menus of columns and rows, the picker's list, then the bar
-        if self.columns_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
+        if self.columns_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.map_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
             return;
         }
         // the menu bar's shortcuts, which work with its menus closed, before the boxes and the
@@ -2002,6 +2086,10 @@ impl App for Next {
                 return;
             }
             _ => return,
+        }
+        // The filter's open menu can cover the map and has already received the event.
+        if self.map_event_to_host(cx, &event) {
+            return;
         }
         if self.page.on_search() {
             // the search box: it answers its own presses, keys, menu and input method
@@ -2052,7 +2140,6 @@ impl App for Next {
         }
         match event {
             Event::PointerMove { x, y } => {
-                self.pointer = (x, y);
                 if self.header_down {
                     // an edge being dragged, or a title on its way to another place
                     if self.page.table.drag_to(l.header, x, y) {
@@ -2247,6 +2334,50 @@ impl App for Next {
             _ => {}
         }
     }
+}
+
+impl App for Next {
+    type Message = Msg;
+
+    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.marks.window = Some(Instant::now());
+        self.proxy = Some(cx.proxy());
+        let proxy = cx.proxy();
+        self.page.map.history_wake = Some(Arc::new(move || { proxy.send(Msg::HistoryReady); }));
+        // the views' scans are made on workers, which wake the window when one is ready
+        let proxy = cx.proxy();
+        views_body::wake_with(move || {
+            proxy.send(Msg::Prepared);
+        });
+        winicon::set(cx.window());
+        self.marks.step("window icon set");
+        // the map's device and shaders are made on a thread of their own meanwhile
+        sprawl_map::gpu::prewarm();
+        self.page.icon_face = cx.gfx().is_some_and(|g| g.has_system_icon(page::icon::SEARCH));
+        self.marks.step("icon font asked");
+        if cx.high_contrast() {
+            self.page.set_theme(self.page.dark, true);
+        }
+        self.blink = platform::caret_blink_time();
+        Next::start(self, cx.now(), |app, settings, folder| app.finish_window_start(cx, settings, folder));
+    }
+
+    fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        let map_layer = if event == Event::LayersRebuilt {
+            map_host::MapFrameHost::map_layer(cx, &self.page.map)
+        } else {
+            map::MapLayer::Absent
+        };
+        Next::event(self, event, map_layer, |app, event, rebuilt, create| {
+            if rebuilt {
+                cx.request_redraw_all();
+            }
+            if create {
+                cx.timer_at("map-layer", cx.now());
+            }
+            app.window_event(cx, event);
+        });
+    }
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
         match message {
@@ -2296,7 +2427,7 @@ impl App for Next {
                     self.start_scan(cx, Source::Folder(folder));
                 }
             }
-            Msg::Prepared => {}
+            Msg::Prepared | Msg::HistoryReady => {}
         }
         cx.request_redraw_all();
     }
@@ -2304,6 +2435,8 @@ impl App for Next {
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         match name {
             "close" => return self.close_window(cx),
+            "bench" | "bench-deadline" => return self.bench_timer(cx, name),
+            "map-layer" => return self.create_map_layer(cx),
             "place" => {
                 if let Some(value) = self.place.capture(cx.now(), cx.window()).filter(|_| self.saves) {
                     self.write_setting(PLACE_KEY, value);
@@ -2334,6 +2467,9 @@ impl App for Next {
     }
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
+        if let Some(b) = &mut self.bench {
+            b.draw_start = Some(Instant::now());
+        }
         let (w, h) = cx.size();
         let active = cx.focused();
         let l = self.page.lay(w, h);
@@ -2365,6 +2501,10 @@ impl App for Next {
             self.marks.drawn.get_or_insert_with(Instant::now);
             return;
         }
+        // the map moved on and its 3D frame drawn, before the menus' copy is looked at: a new
+        // frame of it under an open menu is a change of what is under the menu
+        self.page.place_menus(p, &view);
+        let map = self.map_frame(cx, p, &view);
         let sliding = self.tab_moved.is_some_and(|at| cx.now().saturating_duration_since(at) < TAB_SLIDE);
         // The menus are frosted: each keeps a blurred copy of the page under it, taken when it
         // opens. When this frame draws the page under an open menu with anything changed, the
@@ -2388,7 +2528,7 @@ impl App for Next {
             }
             None => (self.under, self.under_asked) = (None, false),
         }
-        self.page.paint(p, &view, Some(cx.anim()));
+        self.map_paint(cx, p, &view, map);
         let ime_rect = match self.page.focus {
             Focus::Filter => l.filter,
             _ => l.field,
@@ -2431,10 +2571,24 @@ impl App for Next {
     }
 
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
+        let target = map_host::MapFrameHost::map_layer(cx, &self.page.map);
+        let composed = report.ok && cx.last_layer_frame().is_some_and(|layer| layer.frame == report.frame && layer.committed);
+        if self.map_presented(cx.now(), target, composed) {
+            cx.request_redraw_all();
+        }
         if !report.ok {
             return;
         }
-        if report.on_screen && !self.drives_asked && !self.time {
+        if self.bench.is_some() {
+            self.bench_presented(cx);
+        }
+        if report.on_screen && self.page.map.layer.is_none() && !self.map_layer_tried {
+            // The map's composition layer: its devices take some milliseconds, made once the
+            // first frame is up. Without one the map is drawn from frames read back.
+            self.map_layer_tried = true;
+            self.create_map_layer(cx);
+        }
+        if report.on_screen && !self.drives_asked && !self.time && self.bench.is_none() {
             // The drive picker's list, read once the first frame is up: asking every drive
             // for its label can wake a sleeping disk, and the window need not wait for it.
             self.drives_asked = true;
@@ -2559,6 +2713,12 @@ struct Args {
     settings: Option<String>,
     group: usize,
     find: String,
+    /// Pictures of the map (`--map <view>`, `--paint <colour>`, `--hover <x>,<y>`, `--history
+    /// <n>`, `--map-menu more|paint`, `--scanning`), on Tree View or File View over `--scan`.
+    map: map_shot::MapShot,
+    history_root: Option<PathBuf>,
+    /// `--map-times <folder> <out-dir>`: the map's measuring run in the window.
+    map_times: Option<(PathBuf, PathBuf)>,
     /// Pictures only: the Cleaners page's steps (`--cleaners <step>`, repeatable).
     cleaners: Vec<String>,
 }
@@ -2617,6 +2777,18 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--settings") => a.settings = Some(text()),
             Some("--group") => a.group = text().parse().unwrap_or(0),
             Some("--find") => a.find = text(),
+            Some("--map") => a.map.view = Some(text()),
+            Some("--paint") => a.map.paint = Some(text()),
+            Some("--hover") => a.map.hover = text().split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
+            Some("--history") => a.map.history = text().parse().ok(),
+            Some("--history-root") => a.history_root = Some(PathBuf::from(it.next().ok_or("--history-root needs a snapshot directory")?)),
+            Some("--map-menu") => a.map.menu = Some(text()),
+            Some("--scanning") => a.map.scanning = true,
+            Some("--map-times") => {
+                let folder = it.next().map(PathBuf::from).ok_or("--map-times needs a folder and a folder for its results")?;
+                let out = it.next().map(PathBuf::from).ok_or("--map-times needs a folder for its results")?;
+                a.map_times = Some((folder, out));
+            }
             Some("--cleaners") => a.cleaners.push(text()),
             _ => a.folders.push(PathBuf::from(x)),
         }
@@ -2624,16 +2796,25 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
     Ok(a)
 }
 
+fn scan_tip(method: sprawl_core::ScanMethod, elevated: impl FnOnce() -> bool) -> Option<String> {
+    (method == sprawl_core::ScanMethod::Walk && !elevated()).then(|| ADMIN_TIP.into())
+}
+
+fn finish_screenshot_scan(page: &mut Page, tree: &Tree) {
+    page.said = scan_tip(tree.method, || false);
+    page.title = format!("[{}]  -  Sprawl", tree.root_path.display());
+}
+
 /// `--screenshot`: the window drawn into a bitmap and written as a PNG, with no window.
 /// The folders given are read and the query searched before the picture is drawn, on this
 /// thread. Nothing of the user's is read or written: no settings, no saved scans, no drives
 /// (the picker lists the scanned folder's own drive, named plainly).
 fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
-    sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
-    sprawl_advisor::set_read_only(true);
+    seal_diagnostic_profile();
     let dark = a.dark.unwrap_or(true);
     let mut gfx = Gfx::new();
     let mut page = Page::with_policy(dark, false, &Settings::default(), gfx.has_system_icon(page::icon::SEARCH), run_policy(a));
+    page.map.history_source = map::HistorySource::Fixture(a.history_root.clone());
     if let Some(section) = &a.settings {
         return settings_picture(a, section, &mut page, &mut gfx, out);
     }
@@ -2680,7 +2861,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         hd.scanned = Some(Scanned::of(&tree, folder.clone(), secs));
         hd.space = drives::disk_space(a.scan.as_deref().unwrap_or(folder));
         hd.ended = true;
-        page.title = format!("[{}]  -  Sprawl", folder.display());
+        finish_screenshot_scan(&mut page, &tree);
         let tree = Arc::new(tree);
         if !a.filter.is_empty() {
             let filtered = sprawl_core::filter_tree(&tree, a.filter.trim());
@@ -2721,6 +2902,12 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         if *downs > 0 {
             page.strip.key(&KeyName::Right, Mods::default());
         }
+    }
+    // the map, when the tab shows one: set up as the flags ask, its frame drawn and read back
+    if page.map_slot(&view).is_some() {
+        map_shot::prepare(&mut page, &a.map, &view, a.scale, a.scan.as_deref())?;
+    } else if a.map.wanted() {
+        return Err("the map is on Tree View and File View over a scan: --tab 0 --scan <folder>".into());
     }
     let l = page.lay(w, h);
     // a tab with a view in it: set up as the flags ask, over its own layout (drawn above)
@@ -2799,13 +2986,17 @@ fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &mut Gfx, out
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
 }
 
+fn seal_diagnostic_profile() {
+    sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
+    sprawl_advisor::set_read_only(true);
+}
+
 /// What File > Copy file and size info says on a tab with no table of the scan's files.
 const COPY_INFO_REFUSAL: &str = "Copy file and size info: open Tree View or File View first.";
 
-/// What a run may read and write of the user's: a picture's (`--screenshot`) and a timed run's
-/// (`--seconds`, `--time-first-paint`) nothing; a window opened to be used, its own.
+/// A picture or timed run is sealed. An interactive run can use its own profile.
 fn run_policy(a: &Args) -> cleaners_page::Policy {
-    cleaners_page::Policy::for_run(a.shot.is_some(), a.time || a.seconds.is_some())
+    cleaners_page::Policy::for_run(a.shot.is_some(), a.time || a.seconds.is_some() || a.map_times.is_some())
 }
 
 fn startup_settings(policy: cleaners_page::Policy, load: impl FnOnce() -> Settings + Send + 'static) -> Option<std::thread::JoinHandle<Settings>> {
@@ -2831,8 +3022,7 @@ fn main() {
     }
     let policy = run_policy(&a);
     if !policy.profile {
-        sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
-        sprawl_advisor::set_read_only(true);
+        seal_diagnostic_profile();
     }
     // The settings (one small file) are read on another thread while the window is made: the
     // window's place, the table's columns and the menus' ticks need them before the first
@@ -2843,14 +3033,21 @@ fn main() {
     let dark = platform::system_is_dark();
     marks.step("theme asked");
     let mut page = Page::with_policy(dark, false, &Settings::default(), false, policy);
+    if !policy.profile {
+        page.map.history_source = map::HistorySource::Fixture(None);
+    }
     marks.step("page made");
     if !a.query.is_empty() {
         // searched as soon as a place is read
         page.field.field_mut().set_text(&a.query);
     }
-    let app = Next::new(page, reading, a.folders, a.time, a.seconds, marks);
+    let mut app = Next::new(page, reading, a.folders, a.time, a.seconds, marks);
+    if let Some((folder, out)) = a.map_times {
+        app.configure_benchmark(folder, out);
+    }
     // `dark` is kept by the host through the system's settings changes (the toolkit's W14)
-    let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env();
+    // the map's 3D frame is shown by a composition layer in its slot (toolkit's J1 layers)
+    let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env().layers(true);
     if let Err(e) = host::run(config, app) {
         eprintln!("sprawl-next: {e}");
         std::process::exit(1);
@@ -2938,6 +3135,96 @@ mod tests {
         fn primary_path(&self) -> Option<PathBuf> {
             self.0.clone()
         }
+    }
+
+    /// `--map-times` measures the map, which only Tree View and File View show: its run starts
+    /// on Tree View, not on Search where the window opens, or it waits for a map never drawn.
+    #[test]
+    fn a_measuring_run_starts_on_tree_view_with_the_maps_frames_timed() {
+        let mut n = next();
+        let mut settings = Settings::default();
+        settings.remember("oTreemap", "0");
+        n.settings = Some(std::thread::spawn(move || settings));
+        n.start(Instant::now(), |_, _, folder| assert!(folder.is_none()));
+        assert_eq!(n.page.tab, page::SEARCH_TAB);
+        assert!(!n.page.map.shown);
+        let out = temp("bench-begin");
+        let fixture = temp("bench-scan");
+        let folder = fixture.path().to_path_buf();
+        let excluded = folder.join("skip-me");
+        std::fs::create_dir(&excluded).unwrap();
+        std::fs::write(excluded.join("measured.bin"), b"benchmark fixture").unwrap();
+        let skipped = excluded.clone();
+        let read = n.scan_worker_with(Source::Folder(folder.clone()), Progress::new(), |_| {}, move || vec![skipped]);
+        assert_eq!(read().unwrap().nodes[ROOT].files, 0);
+        n.configure_benchmark(folder.clone(), out.path().to_path_buf());
+        let mut settings = Settings::default();
+        settings.remember("oTreemap", "0");
+        n.settings = Some(std::thread::spawn(move || settings));
+        n.start(Instant::now(), |n, _, start| {
+            assert_eq!(start.as_ref(), Some(&folder));
+            let scan = n.scan_worker_with(Source::Folder(start.unwrap()), Progress::new(), |_| {}, move || vec![excluded]);
+            let tree = scan().unwrap();
+            assert_eq!(tree.nodes[ROOT].files, 1);
+        });
+        assert_eq!(n.page.tab, page::TREE_TAB);
+        assert!(n.page.map.shown);
+        assert_eq!(n.page.map.times, Some(Vec::new()));
+    }
+
+    #[test]
+    fn finished_walk_screenshots_include_the_same_tip_as_the_window() {
+        let mut page = next().page;
+        let mut tree = tree_of(&[]);
+        tree.method = sprawl_core::ScanMethod::Walk;
+        finish_screenshot_scan(&mut page, &tree);
+        assert_eq!(page.said.as_deref(), Some(ADMIN_TIP));
+        assert_eq!(page.said, scan_tip(tree.method, || false));
+        assert_eq!(scan_tip(tree.method, || true), None);
+    }
+
+    #[test]
+    fn measuring_refuses_profile_writes_and_does_not_open_real_history() {
+        let mut n = next();
+        let out = temp("bench-profile");
+        n.configure_benchmark(PathBuf::from(r"C:\fixture\map"), out.path().to_path_buf());
+        let args = args_from(["--map-times", "fixture", "results"].into_iter().map(std::ffi::OsString::from)).unwrap();
+        let policy = run_policy(&args);
+        assert_eq!(policy, cleaners_page::Policy::SEALED);
+        assert!(startup_settings(policy, || panic!("benchmark opened settings")).is_none());
+        assert!(!n.saves);
+        assert!(n.page.map.history_base().is_none());
+        assert!(n.refuses_bench_command(Cmd::ExportCsv));
+        assert!(n.refuses_bench_command(Cmd::SaveMap));
+        assert!(!n.refuses_bench_command(Cmd::Exit));
+    }
+
+    pub(crate) fn history_fixture() -> sprawl_core::local::OwnedDir {
+        let base = temp("map-history");
+        let tree = tree_of(&[("one.bin", 0, 300, false), ("two.txt", 0, 600, false)]);
+        let taken = std::time::SystemTime::now() - Duration::from_secs(3600);
+        sprawl_advisor::history::prepare(&tree, taken, true).save(base.path(), 1 << 24).unwrap();
+        base
+    }
+
+    #[test]
+    fn map_history_fetches_with_the_applied_filter() {
+        let mut n = next();
+        let base = history_fixture();
+        let tree = Arc::new(tree_of(&[("one.bin", 0, 500, false)]));
+        n.page.filtered = Some(("*.bin".into(), tree));
+        n.page.tree_changed();
+        let m = &mut n.page.map;
+        m.history_source = map::HistorySource::Fixture(Some(base.path().to_path_buf()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.history_wake = Some(Arc::new(move || { let _ = tx.send(()); }));
+        assert!(m.hist_toggle(false).is_none());
+        m.hist_seek(0);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        m.hist_tick();
+        assert_eq!(m.hist.as_ref().unwrap().hist_view().0.unwrap()[0], 300);
+        m.hist_seek(1);
+        assert!(m.hist_text.info.starts_with(&format!("+{}", sprawl_shell::format::size(200))), "{}", m.hist_text.info);
     }
 
     #[test]
