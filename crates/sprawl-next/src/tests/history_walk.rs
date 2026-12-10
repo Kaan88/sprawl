@@ -133,6 +133,16 @@ impl Windows {
 }
 
 fn run_sequence(windows: &mut Windows, sequence: &[Action]) -> bool {
+    replay_sequence(windows, sequence, Check::EveryStep)
+}
+
+#[derive(Clone, Copy)]
+enum Check {
+    EveryStep,
+    LastStep,
+}
+
+fn replay_sequence(windows: &mut Windows, sequence: &[Action], check: Check) -> bool {
     // Every replay starts from the same saved choice. Reuse the fixture and writer threads.
     sprawl_advisor::write_local(&windows.file, b"keepMe=1\r\nsearchHistory=0\r\n", true).unwrap();
     windows.a.page.settings = Settings::load_from(&windows.file);
@@ -215,7 +225,9 @@ fn run_sequence(windows: &mut Windows, sequence: &[Action]) -> bool {
                 expected.revision += 1;
             }
         }
-        check_step(windows, &sp, &expected, prefix);
+        if matches!(check, Check::EveryStep) || step == sequence.len() {
+            check_step(windows, &sp, &expected, prefix);
+        }
     }
     let still_waiting = waiting.is_some();
     // Tear down only after queued work has completed and dropped its file handles.
@@ -264,4 +276,62 @@ fn history_sequence_walk() {
     let depth = 3;
     let count = walk(&mut windows, &mut Vec::new(), depth, false);
     eprintln!("checked {count} sequences through length {depth} and {} longer probes in {:.2?}", regressions.len(), start.elapsed());
+}
+
+fn walk_deep(
+    windows: &mut Windows,
+    sequence: &mut Vec<Action>,
+    start: Instant,
+    stop: &std::sync::atomic::AtomicBool,
+) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    if stop.load(Relaxed) {
+        return 0;
+    }
+    // Each proper prefix has already had its own check. Replay its actions for the new
+    // prefix, then probe Search Enter and check the saved and draft values at the last step.
+    let waiting = replay_sequence(windows, sequence, Check::LastStep);
+    let mut checked = 1;
+    if sequence.len() < 5 {
+        for action in Action::ALL.into_iter().filter(|action| action.available(waiting)) {
+            sequence.push(action);
+            checked += walk_deep(windows, sequence, start, stop);
+            sequence.pop();
+        }
+    }
+    if sequence.len() == 2 && !stop.load(Relaxed) {
+        eprintln!("checked {checked} sequences under {sequence:?} at {:.2?}", start.elapsed());
+    }
+    checked
+}
+
+#[test]
+#[ignore = "exhaustive five-action walk over real settings files"]
+fn history_sequence_walk_through_five_actions() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    let start = Instant::now();
+    let roots: Vec<_> = Action::ALL.into_iter().filter(|action| action.available(false)).collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(6);
+    let next_root = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let count = std::thread::scope(|threads| {
+        let handles: Vec<_> = (0..workers).map(|_| threads.spawn(|| {
+            let result = std::panic::catch_unwind(|| {
+                let mut windows = Windows::new();
+                let mut checked = 0;
+                while let Some(&root) = roots.get(next_root.fetch_add(1, Relaxed)) {
+                    checked += walk_deep(&mut windows, &mut vec![root], start, &stop);
+                }
+                checked
+            });
+            if result.is_err() {
+                stop.store(true, Relaxed);
+            }
+            result
+        })).collect();
+        handles.into_iter().map(|worker| worker.join().unwrap().unwrap_or_else(|error| std::panic::resume_unwind(error))).sum::<usize>()
+    });
+    eprintln!("checked {count} sequences through length 5 in {:.2?}", start.elapsed());
 }
