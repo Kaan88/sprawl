@@ -746,7 +746,7 @@ mod tests {
     #[test]
     fn merging_keeps_order_and_ties() {
         let lists = vec![vec![1, 4, 9], vec![], vec![2, 4, 5]];
-        let key = |k: usize, id: u32| (lists[k].len() as u32 * 0 + id, ());
+        let key = |_k: usize, id: u32| (id, ());
         let m = merge_capped(&lists, |k, id| key(k, id), false, 10);
         assert_eq!(m, [(0, 1), (2, 2), (0, 4), (2, 4), (2, 5), (0, 9)], "a tie keeps the list order");
         assert_eq!(merge_capped(&lists, |k, id| key(k, id), false, 3).len(), 3);
