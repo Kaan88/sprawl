@@ -3285,9 +3285,15 @@ mod tests {
         let excluded = folder.join("skip-me");
         std::fs::create_dir(&excluded).unwrap();
         std::fs::write(excluded.join("measured.bin"), b"benchmark fixture").unwrap();
+        // a window opened to be used skips what Settings > Scanning names; this timing run
+        // (`--time-first-paint`) is sealed, and reads no settings (round 5 #6)
+        let live = Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), false, None, Marks::default());
+        let skipped = excluded.clone();
+        let read = live.scan_worker_with(Source::Folder(folder.clone()), Progress::new(), |_| {}, move || vec![skipped]);
+        assert_eq!(read().unwrap().nodes[ROOT].files, 0);
         let skipped = excluded.clone();
         let read = n.scan_worker_with(Source::Folder(folder.clone()), Progress::new(), |_| {}, move || vec![skipped]);
-        assert_eq!(read().unwrap().nodes[ROOT].files, 0);
+        assert_eq!(read().unwrap().nodes[ROOT].files, 1);
         n.configure_benchmark(folder.clone(), out.path().to_path_buf());
         let mut settings = Settings::default();
         settings.remember("oTreemap", "0");
