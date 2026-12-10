@@ -257,6 +257,46 @@ pub trait Body {
     fn primary_path(&self) -> Option<PathBuf> {
         None
     }
+
+    /// The body shows a table of the scan's files and folders, which the file commands (Copy
+    /// file and size info, Select Parent, Expand All) act on.
+    fn has_table(&self) -> bool {
+        false
+    }
+
+    /// What the body's workers sent back is taken (a read done while its tab was away), before
+    /// the window reads the body's count. True when something changed.
+    fn settle(&mut self) -> bool {
+        false
+    }
+
+    /// A text box of the body's has the keyboard: its frame (the window keeps its caret
+    /// blinking there). None when none has.
+    fn typing(&self) -> Option<Rect> {
+        None
+    }
+
+    /// The caret of the body's box that has the keyboard, blinking on the window's animator:
+    /// whether it is shown now.
+    fn caret(&mut self, _anim: &mut mdshared_ui::anim::Animator, _blink: Option<std::time::Duration>, _focused: bool) -> bool {
+        false
+    }
+
+    /// Where the input method's window goes: by the body's box that has the keyboard, none
+    /// while its edit menu is open.
+    fn ime_rect(&self) -> Option<Rect> {
+        None
+    }
+
+    /// Whether timer `name` is the body's (a text box's edge scroll).
+    fn owns_timer(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// A timer of the body's fired. True when it was the body's.
+    fn timer(&mut self, _cx: &mut Cx<'_, crate::Msg>, _name: &str) -> bool {
+        false
+    }
 }
 
 /// The body a tab shows. (A slot is `Built` once a view is pointed at it.)
@@ -315,6 +355,19 @@ impl Slot {
     /// The tab has a body of its own.
     pub fn is_built(&self) -> bool {
         matches!(self, Slot::Built(_))
+    }
+
+    /// The slot's [`Body::has_table`]: the file commands act on its rows.
+    pub fn has_table(&self) -> bool {
+        matches!(self, Slot::Built(b) if b.has_table())
+    }
+
+    /// The slot's [`Body::settle`].
+    pub fn settle(&mut self) -> bool {
+        match self {
+            Slot::Built(b) => b.settle(),
+            _ => false,
+        }
     }
 
     pub fn footer(&self) -> Option<(String, String)> {
@@ -379,10 +432,11 @@ impl Slot {
 }
 
 /// The slots in the tab row's order (`page::TABS`): Tree View, File View and Cleaners built,
-/// Advisor as a placeholder until its page comes, Search as it is.
-pub fn slots(settings: &Settings) -> Vec<Slot> {
+/// Advisor as a placeholder until its page comes, Search as it is. `policy`: what this run lets
+/// the Cleaners page read and write.
+pub fn slots(settings: &Settings, policy: crate::cleaners_page::Policy) -> Vec<Slot> {
     let cache = crate::views_body::ScanCache::shared();
-    let mut cleaners = crate::cleaners_page::CleanersPage::new();
+    let mut cleaners = crate::cleaners_page::CleanersPage::with_policy(policy);
     cleaners.settings(settings);
     vec![Slot::built(crate::views_body::tree(settings, cache.clone())), Slot::built(crate::views_body::files(settings, cache)), Slot::Placeholder, Slot::built(cleaners), Slot::Search]
 }
@@ -401,7 +455,7 @@ mod tests {
 
     #[test]
     fn only_the_search_slot_is_the_search_page_and_a_built_body_is_reached() {
-        let mut s = slots(&Settings::default());
+        let mut s = slots(&Settings::default(), crate::cleaners_page::Policy::SEALED);
         assert_eq!(s.len(), crate::page::TABS.len());
         assert_eq!(s.iter().position(Slot::is_search), Some(crate::page::SEARCH_TAB));
         assert!(s[0].body().is_some() && s[1].body().is_some() && s[2].body().is_none() && s[3].body().is_some());

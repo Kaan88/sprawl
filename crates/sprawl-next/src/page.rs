@@ -303,8 +303,17 @@ pub struct Page {
 impl Page {
     /// The page as it opens. `settings` gives the menus' ticks and the table's saved columns;
     /// `icon_face` says whether Windows' icon font can be drawn (the caller may set the field
-    /// later, once it has a painter's fonts to ask).
+    /// later, once it has a painter's fonts to ask). A test's: it reads and writes none of the
+    /// user's ([`Policy::SEALED`](crate::cleaners_page::Policy)).
+    #[cfg(test)]
     pub fn new(dark: bool, high_contrast: bool, settings: &Settings, icon_face: bool) -> Page {
+        Page::with_policy(dark, high_contrast, settings, icon_face, crate::cleaners_page::Policy::SEALED)
+    }
+
+    /// The page as it opens for a run with `policy`: what it lets the Cleaners page read and
+    /// write (a window opened to be used is [`Policy::LIVE`](crate::cleaners_page::Policy);
+    /// [`Page::new`] reads and writes none of the user's).
+    pub fn with_policy(dark: bool, high_contrast: bool, settings: &Settings, icon_face: bool, policy: crate::cleaners_page::Policy) -> Page {
         // The box keeps its icon's room and draws no icon of its own (an empty path): the
         // search icon is drawn over that room, from the icon font or the toolkit's drawing.
         let mut field = FramedField::new().with_icon("").with_placeholder("Search files and folders").with_undo();
@@ -356,7 +365,7 @@ impl Page {
             show_header: ticks.header,
             filter: FramedField::new().with_placeholder(FILTER_HINT).with_undo(),
             filter_input: FieldInput::new().menu_look(menu_look()),
-            slots: tabs::slots(settings),
+            slots: tabs::slots(settings, policy),
             counts: [None; 5],
             row_menu: None,
             tree: None,
@@ -821,8 +830,10 @@ impl Page {
         }
 
         // the tab row, its count pills, and the filter box at its right end
-        for (i, slot) in self.slots.iter().enumerate() {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.is_built() {
+                // what a body's workers sent while its tab was away is taken first
+                slot.settle();
                 self.counts[i] = slot.count();
             }
         }

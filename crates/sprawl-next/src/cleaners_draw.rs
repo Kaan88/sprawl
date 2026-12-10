@@ -5,8 +5,13 @@
 //!
 //! The measures are the mockup's (`docs/mockups/port-mdshared-2026-12-09`, `screens-redesign.js`
 //! and `mock.css`): a 300 px rail of 29 px rows, a 396 px details pane, 40 px list and pane
-//! heads, 30 px kind heads, 40 px application rows, 36 px part rows and a 62 px bar. The texts
+//! heads, 30 px kind heads, 40 px application rows, 36 px part rows and a 62 px bar. A part's
+//! line that doesn't fit beside its title goes under it, wrapped, and the row grows. The texts
 //! about risk and the wording of actions are 1.0.16's.
+//!
+//! Nothing here reads a file or walks a tree: what costs that (the folders no cleaner knows,
+//! the AI's proposals matched, the AI's config, the community's fetch, a part's biggest files)
+//! was worked out with the read or when it was asked for.
 
 use mdshared_ui::check::{self, Tick};
 use mdshared_ui::controls::button::{self, Kind};
@@ -20,13 +25,13 @@ use mdshared_ui::segments::{self, Segment};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::toggle::{self, Toggle};
 use sprawl_advisor::cleaners::{Class, Closed, GROUPS};
-use sprawl_advisor::config::{AiConfig, Provider};
+use sprawl_advisor::config::Provider;
 use sprawl_advisor::{Risk, Source};
-use sprawl_shell::advisor_findings::risk_label;
 use sprawl_shell::cleaners_logic::{OwnFailed, PV_HELD, PV_NONE, PV_SUB};
 use sprawl_shell::cleanup_logic::key;
 
-use crate::cleaners_page::{is_registry_row, CleanersPage, Entry, Geo, Hit, Sel};
+use crate::cleaners_page::{is_registry_row, joined, CleanersPage, Entry, Geo, Hit, Piece, Sel, TagTone, Tone};
+use crate::cleaners_page::{NOT_HERE_PREVIEW, NOT_HERE_REVIEW, WHY_BUSY, WHY_FETCH_OFF, WHY_NOT_READ, WHY_NO_USUAL, WHY_OFFLINE};
 use crate::listing::size;
 use crate::look::Ink;
 use crate::tabs::Frame;
@@ -38,9 +43,11 @@ pub const BAR_H: f32 = 62.0;
 pub const HEAD_H: f32 = 40.0;
 const KIND_H: f32 = 30.0;
 const APP_H: f32 = 40.0;
-const PART_H: f32 = 36.0;
+pub const PART_H: f32 = 36.0;
 const RAIL_ROW: f32 = 29.0;
 const LAB: f32 = 11.5;
+/// What Check again says in a run that reads none of the user's folders.
+pub const WHY_SEALED: &str = "This run of Sprawl (a test, a picture or a timed run) reads none of your folders.";
 
 /// The mockup's colours for what the palette has no role for.
 #[derive(Clone, Copy)]
@@ -109,6 +116,41 @@ fn risk_colour(t: &Tones, r: Risk) -> Rgb {
     }
 }
 
+fn tone_colour(t: &Tones, tone: Tone) -> Rgb {
+    match tone {
+        Tone::Warn | Tone::Note => t.warn,
+        Tone::Said => t.t2,
+        Tone::Quiet => t.t3,
+    }
+}
+
+fn tag_colour(t: &Tones, tone: &TagTone) -> Rgb {
+    match tone {
+        TagTone::Muted => t.t2,
+        TagTone::Link => t.link,
+        TagTone::Risk(r) => risk_colour(t, *r),
+        TagTone::Alert => t.alert,
+    }
+}
+
+/// Of `pieces`, those shown in `room` on one line: the last that may be cut go first, never a
+/// warning (`keep`). False when even the warnings alone don't fit (they are then shortened as
+/// one).
+pub fn fit_pieces(measure: &mut dyn FnMut(&str) -> f32, pieces: &[Piece], room: f32) -> (Vec<Piece>, bool) {
+    let mut shown = pieces.to_vec();
+    loop {
+        if measure(&joined(&shown)) <= room {
+            return (shown, true);
+        }
+        match shown.iter().rposition(|p| !p.keep) {
+            Some(i) => {
+                shown.remove(i);
+            }
+            None => return (shown, false),
+        }
+    }
+}
+
 /// What a draw needs besides the page: the painter, the colours and the hits made so far.
 struct D<'a, 'p> {
     p: &'a mut Painter<'p>,
@@ -120,6 +162,9 @@ struct D<'a, 'p> {
     hits: Vec<(Rect, Hit)>,
     hover: Option<Hit>,
     held: Option<Hit>,
+    /// Where the part shown in the details was drawn in the list's content, and its height.
+    sel_top: Option<(f32, f32)>,
+    subs: Vec<(String, String)>,
 }
 
 impl D<'_, '_> {
@@ -128,7 +173,6 @@ impl D<'_, '_> {
         button::Look { hovered, pressed: hovered && self.held.as_ref() == Some(hit), disabled, high_contrast: self.hc, ..button::Look::default() }
     }
 
-    /// A button `h` high ending at `right` (or starting at `left`): its rectangle.
     fn button_w(&mut self, label: &str, icon: Option<&str>, kind: Kind) -> f32 {
         match icon {
             Some(_) => button::width_with_icon(self.p, label, kind),
@@ -136,32 +180,40 @@ impl D<'_, '_> {
         }
     }
 
-    fn button(&mut self, r: Rect, label: &str, icon: Option<&'static str>, kind: Kind, hit: Hit, disabled: bool) {
-        let look = self.look(&hit, disabled);
+    /// A button in `r`. `why_not`: it can't be used now, and why: drawn disabled, and a press
+    /// on it only says why.
+    #[allow(clippy::too_many_arguments)] // drawing call: a place, a label and its look
+    fn button(&mut self, r: Rect, label: &str, icon: Option<&'static str>, kind: Kind, hit: Hit, why_not: Option<&str>) {
+        let look = self.look(&hit, why_not.is_some());
         let pal = self.pal;
         match icon {
             Some(g) => button::draw_with_icon(self.p, &pal, r, Some(g), label, kind, look),
             None => button::draw(self.p, &pal, r, label, kind, look),
         }
-        self.hits.push((r, hit));
+        self.hits.push((r, why_not.map_or(hit, |w| Hit::Why(w.to_string()))));
     }
 
     /// A button laid from the right edge leftwards: its rectangle; `right` moves past it.
     #[allow(clippy::too_many_arguments)] // drawing call: a place, a label and its look
-    fn button_left_of(&mut self, right: &mut f32, cy: f32, h: f32, label: &str, icon: Option<&'static str>, kind: Kind, hit: Hit, disabled: bool) -> Rect {
+    fn button_left_of(&mut self, right: &mut f32, cy: f32, h: f32, label: &str, icon: Option<&'static str>, kind: Kind, hit: Hit, why_not: Option<&str>) -> Rect {
         let w = self.button_w(label, icon, kind);
         let r = Rect::new(*right - w, cy - h / 2.0, w, h);
-        self.button(r, label, icon, kind, hit, disabled);
+        self.button(r, label, icon, kind, hit, why_not);
         *right = r.x - 8.0;
         r
     }
 
-    /// A button laid from the left edge rightwards; `left` moves past it.
+    /// A button laid from `left` rightwards, on the next line down when it would pass `edge`
+    /// (`x0` starts a line, `top` is the line's top, both moved).
     #[allow(clippy::too_many_arguments)] // drawing call: a place, a label and its look
-    fn button_right_of(&mut self, left: &mut f32, cy: f32, h: f32, label: &str, icon: Option<&'static str>, kind: Kind, hit: Hit, disabled: bool) -> Rect {
+    fn button_flow(&mut self, left: &mut f32, top: &mut f32, x0: f32, edge: f32, h: f32, label: &str, icon: Option<&'static str>, kind: Kind, hit: Hit) -> Rect {
         let w = self.button_w(label, icon, kind);
-        let r = Rect::new(*left, cy - h / 2.0, w, h);
-        self.button(r, label, icon, kind, hit, disabled);
+        if *left > x0 && *left + w > edge {
+            *left = x0;
+            *top += h + 6.0;
+        }
+        let r = Rect::new(*left, *top, w, h);
+        self.button(r, label, icon, kind, hit, None);
         *left = r.right() + 6.0;
         r
     }
@@ -196,13 +248,32 @@ impl D<'_, '_> {
         self.p.text(Face::Semibold, LAB, x, cy, &text.to_uppercase(), t3, w);
     }
 
+    fn tag_w(&mut self, text: &str) -> f32 {
+        self.p.measure(Face::Ui, 11.5, text) + 14.0
+    }
+
     /// An outlined tag in `c`, at `x`: its width.
     fn tag(&mut self, x: f32, cy: f32, text: &str, c: Rgb) -> f32 {
-        let w = self.p.measure(Face::Ui, 11.5, text) + 14.0;
+        let w = self.tag_w(text);
         let r = Rect::new(x, cy - 9.5, w, 19.0);
         self.p.outline(r, 9.5, c);
         self.p.text(Face::Ui, 11.5, x + 7.0, cy, text, c, w);
         w
+    }
+
+    /// Tags from `x` across `w`, on as many lines as they need: the y under them.
+    fn tags(&mut self, x: f32, y: f32, w: f32, tags: &[(String, TagTone)]) -> f32 {
+        let t = self.t;
+        let (mut tx, mut cy) = (x, y + 9.5);
+        for (text, tone) in tags {
+            let tw = self.tag_w(text);
+            if tx > x && tx + tw > x + w {
+                tx = x;
+                cy += 19.0 + 6.0;
+            }
+            tx += self.tag(tx, cy, text, tag_colour(&t, tone)) + 6.0;
+        }
+        cy + 9.5
     }
 
     fn tick(&mut self, cx: f32, cy: f32, state: TickState, hit: Hit, enabled: bool) {
@@ -232,38 +303,121 @@ impl D<'_, '_> {
     fn para(&mut self, face: Face, sz: f32, x: f32, y: f32, w: f32, text: &str, c: Rgb) -> f32 {
         self.p.paragraph(face, sz, x, y, w.max(1.0), text, c)
     }
+
+    /// `pieces` on one line from `x`, each in its colour, in `room` (as [`fit_pieces`] keeps
+    /// them): the text drawn.
+    fn pieces(&mut self, x: f32, cy: f32, pieces: &[Piece], room: f32) -> String {
+        let t = self.t;
+        let p = &mut *self.p;
+        let (shown, fits) = fit_pieces(&mut |s| p.measure(Face::Ui, 12.0, s), pieces, room);
+        if !fits {
+            let text = self.p.elide(Face::Ui, 12.0, &joined(&shown), room);
+            let c = shown.first().map_or(t.t3, |p| tone_colour(&t, p.tone));
+            self.p.text(Face::Ui, 12.0, x, cy, &text, c, room);
+            return text;
+        }
+        let mut at = x;
+        let mut so_far = String::new();
+        for (i, piece) in shown.iter().enumerate() {
+            if i > 0 {
+                let sep = if so_far.ends_with('.') { " " } else { " \u{b7} " };
+                at += self.p.text(Face::Ui, 12.0, at, cy, sep, t.t3, room);
+                so_far += sep;
+            }
+            at += self.p.text(Face::Ui, 12.0, at, cy, &piece.text, tone_colour(&t, piece.tone), (x + room - at).max(0.0) + 1.0);
+            so_far += &piece.text;
+        }
+        so_far
+    }
 }
 
-/// Lays the page out in `pane` and paints it.
+/// Where a row's line goes: beside its title on the row's one line, or under the title,
+/// wrapped, the row grown to hold it.
+struct RowLine {
+    beside: bool,
+    /// The row's height, and its first line's centre from the row's top.
+    h: f32,
+    cy: f32,
+    x: f32,
+    w: f32,
+}
+
+/// A row's line laid out: `title_x` and the title's drawn width `tw`, the size's right edge
+/// `sx`, the row's right edge `right`.
+fn row_line(d: &mut D, title_x: f32, tw: f32, sx: f32, right: f32, line: &str) -> RowLine {
+    let x = (title_x + 160.0).max(title_x + tw + 10.0);
+    let room = sx - 100.0 - x;
+    if room > 0.0 && d.p.measure(Face::Ui, 12.0, line) <= room {
+        return RowLine { beside: true, h: PART_H, cy: PART_H / 2.0, x, w: room };
+    }
+    let w = (right - 12.0 - title_x).max(1.0);
+    let h = d.p.paragraph_height(Face::Ui, 12.0, w, line);
+    RowLine { beside: false, h: (30.0 + h + 8.0).max(PART_H), cy: 18.0, x: title_x, w }
+}
+
+/// Lays the page out in `pane` and paints it. A scroll offset left past the end by a change
+/// of content or of the window's size is brought back, and a part picked for a picture brought
+/// into view, before anything is hit: the page is then drawn again over the window's card.
 pub fn draw(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
-    if std::mem::take(&mut pg.reveal) {
-        // the part shown in the details, in view: the list's rows have fixed heights
-        let view_h = (pane.h - SUMMARY_H - BAR_H - HEAD_H).max(0.0);
-        if let Some(top) = sel_offset(pg) {
-            if top < pg.list_scroll || top + PART_H > pg.list_scroll + view_h {
-                pg.list_scroll = (top + PART_H + 2.0 * APP_H - view_h).max(0.0);
+    let reveal = std::mem::take(&mut pg.reveal);
+    draw_once(pg, p, pane, f);
+    let geo = &pg.geo;
+    let mut again = false;
+    if reveal {
+        // the part shown in the details, in view
+        if let Some((top, h)) = geo.sel_top {
+            let view_h = geo.list.h;
+            if top < pg.list_scroll || top + h > pg.list_scroll + view_h {
+                pg.list_scroll = (top + h + 2.0 * APP_H - view_h).max(0.0);
+                again = true;
             }
         }
     }
+    let clamp = |off: &mut f32, content: f32, view: f32| {
+        let most = (content - view).max(0.0);
+        if *off > most || *off < 0.0 {
+            *off = off.clamp(0.0, most);
+            true
+        } else {
+            false
+        }
+    };
+    let (lc, lh, sc, sh, rc, rh) = (geo.list_content, geo.list.h, geo.side_content, geo.side.h, geo.rail_content, geo.rail.h);
+    again |= clamp(&mut pg.list_scroll, lc, lh);
+    again |= clamp(&mut pg.side_scroll, sc, sh);
+    again |= clamp(&mut pg.rail_scroll, rc, rh);
+    if again {
+        p.frame(pane, 8.0, f.ink.card, f.pal.line);
+        draw_once(pg, p, pane, f);
+    }
+}
+
+fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     let pal = *f.pal;
     let t = tones(&pal, f.ink, f.high_contrast);
-    let mut d = D { p, pal, t, rail_row: RAIL_ROW, hc: f.high_contrast, hits: Vec::new(), hover: pg.hover.clone(), held: pg.held().cloned() };
-    let mut geo = Geo::default();
+    let mut d = D { p, pal, t, rail_row: RAIL_ROW, hc: f.high_contrast, hits: Vec::new(), hover: pg.hover.clone(), held: pg.held().cloned(), sel_top: None, subs: Vec::new() };
+    let mut geo = Geo { gen: pg.report().map(|r| r.tree), ..Geo::default() };
 
-    let summary = Rect::new(pane.x, pane.y, pane.w, SUMMARY_H);
+    // the summary takes the legend's real height: a narrow window wraps it
+    let (kinds, values) = kind_values(pg);
+    let parts: Vec<BarPart> = kinds.iter().zip(&values).map(|(k, v)| BarPart::new(k.1 as f32, kind_colour(GROUPS[k.0]), GROUPS[k.0], v)).collect();
+    let legend_w = pane.w - 32.0;
+    let legend_h = if parts.is_empty() || pg.report().is_none() { 16.0 } else { stackbar::legend(d.p, Rect::new(0.0, 0.0, legend_w, 16.0), None, &parts).height };
+    let summary_h = SUMMARY_H.max(67.0 + legend_h + 11.0);
+    let summary = Rect::new(pane.x, pane.y, pane.w, summary_h);
     let bar = Rect::new(pane.x, pane.bottom() - BAR_H, pane.w, BAR_H);
     let body = Rect::new(pane.x, summary.bottom(), pane.w, (bar.y - summary.bottom()).max(0.0));
     let rail = Rect::new(body.x, body.y, RAIL_W.min(body.w * 0.3), body.h);
     let side = Rect::new(body.right() - SIDE_W.min(body.w * 0.34), body.y, SIDE_W.min(body.w * 0.34), body.h);
     let list = Rect::new(rail.right(), body.y, (side.x - rail.right()).max(0.0), body.h);
 
-    summary_bar(pg, &mut d, summary);
+    summary_bar(pg, &mut d, summary, &parts);
     d.hline(pane.x + 1.0, summary.bottom() - 1.0, pane.w - 2.0);
     rail_draw(pg, &mut d, rail, &mut geo);
     d.vline(rail.right() - 1.0, rail.y, rail.h);
     list_draw(pg, &mut d, list, &mut geo);
     d.vline(side.x, side.y, side.h);
-    side_draw(pg, &mut d, side, &mut geo, f.icon_face);
+    side_draw(pg, &mut d, side, &mut geo);
     shared_bar(pg, &mut d, bar, &mut geo);
     // the goal box, with its own text and caret
     let goal = geo.goal;
@@ -274,48 +428,41 @@ pub fn draw(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
         d.hits.push((goal, Hit::Goal));
     }
     geo.hits = d.hits;
+    geo.sel_top = d.sel_top;
+    geo.subs = d.subs;
     pg.geo = geo;
 }
 
-/// Where the part shown in the details is in the list's content, laid out as `apps_list` lays
-/// it out.
-fn sel_offset(pg: &CleanersPage) -> Option<f32> {
-    let Some(Sel::Part(k)) = &pg.sel else { return None };
-    let mut y = 0.0;
-    let mut last = "";
-    for ci in pg.shown_rows() {
-        let c = &pg.rows[ci];
-        if c.group != last {
-            last = c.group;
-            y += KIND_H;
-        }
-        y += APP_H;
-        if pg.open.contains(&c.id) {
-            for p in &c.parts {
-                if p.key == *k {
-                    return Some(y);
-                }
-                y += PART_H;
-            }
-        }
-    }
-    None
+/// The kinds with something, biggest first, and their sizes as text.
+fn kind_values(pg: &CleanersPage) -> (Vec<(usize, u64)>, Vec<String>) {
+    let mut kinds: Vec<(usize, u64)> = pg.kinds().into_iter().filter(|k| k.2 > 0).map(|k| (k.0, k.2)).collect();
+    kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
+    let values = kinds.iter().map(|k| size(k.1)).collect();
+    (kinds, values)
 }
 
 // ---- the summary -------------------------------------------------------------------------
 
-fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect) {
+fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart]) {
     let x = r.x + 16.0;
     let right = r.right() - 16.0;
     let cy = r.y + 26.0;
     let t = d.t;
-    // Check again, at the right
+    // Check again, at the right: it says why when it can't read now
     let mut at = right;
     let reading = pg.reading();
-    d.button_left_of(&mut at, cy, 28.0, "Check again", Some(glyph::RELOAD), Kind::Secondary, Hit::Check, reading.is_some());
+    let why = if !pg.reads() {
+        Some(WHY_SEALED)
+    } else if reading.is_some() {
+        Some(WHY_BUSY)
+    } else {
+        None
+    };
+    d.button_left_of(&mut at, cy, 28.0, "Check again", Some(glyph::RELOAD), Kind::Secondary, Hit::Check, why);
     let Some(_) = pg.report() else {
         let msg = match reading {
             Some(n) => format!("Reading the folders the cleaners look at... {} items", sprawl_shell::format::thousands(n)),
+            None if !pg.reads() => WHY_SEALED.into(),
             None => match pg.own_failed {
                 Some(OwnFailed::NoFolders) => "None of the folders the cleaners look at is on this PC: there is nothing for them to clean.".into(),
                 Some(OwnFailed::Unreadable) => "The folders the cleaners look at couldn't be read. Press Check to try again.".into(),
@@ -352,15 +499,11 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect) {
         d.hits.push((Rect::new(lx - 2.0, cy - 10.0, lw + 4.0, 20.0), Hit::StatusDetails));
     }
     // the kinds, biggest first
-    let mut kinds: Vec<(usize, u64)> = pg.kinds().into_iter().filter(|k| k.2 > 0).map(|k| (k.0, k.2)).collect();
-    kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
-    let values: Vec<String> = kinds.iter().map(|k| size(k.1)).collect();
-    let parts: Vec<BarPart> = kinds.iter().zip(&values).map(|(k, v)| BarPart::new(k.1 as f32, kind_colour(GROUPS[k.0]), GROUPS[k.0], v)).collect();
     let pal = d.pal;
     let bar = Rect::new(x, r.y + 48.0, right - x, 12.0);
-    stackbar::draw_with(d.p, &pal, bar, &parts, &StackLook::default().high_contrast(d.hc).track(t.line));
-    let legend = stackbar::legend(d.p, Rect::new(x, r.y + 67.0, right - x, 16.0), None, &parts);
-    stackbar::draw_legend(d.p, &pal, &legend, None, &parts, d.hc);
+    stackbar::draw_with(d.p, &pal, bar, parts, &StackLook::default().high_contrast(d.hc).track(t.line));
+    let legend = stackbar::legend(d.p, Rect::new(x, r.y + 67.0, right - x, 16.0), None, parts);
+    stackbar::draw_legend(d.p, &pal, &legend, None, parts, d.hc);
 }
 
 // ---- the rail ----------------------------------------------------------------------------
@@ -495,7 +638,6 @@ fn kind_head(d: &mut D, x: f32, y: f32, w: f32, label: &str, right: &str) -> f32
 }
 
 fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
-    let t = d.t;
     let old = d.p.clip(list);
     let title = match pg.entry {
         Entry::All => "All applications".to_string(),
@@ -514,12 +656,23 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
     match pg.entry {
         Entry::All | Entry::Kind(_) => {
             // always in its place; with no usual ones left to tick (1.0.16 hid it then) it is
-            // disabled
-            let usual = pg.report().map(|r| sprawl_shell::cleaners_rows::usual_keys(r, &pg.memory, pg.cleanup.ticked())).is_some_and(|k| !k.is_empty());
-            d.button_left_of(&mut right, cy, 26.0, "Tick my usual ones", None, Kind::Secondary, Hit::Usual, !usual);
+            // disabled, and says why
+            let why = match pg.report() {
+                None => Some(WHY_NOT_READ),
+                Some(r) if sprawl_shell::cleaners_rows::usual_keys(r, &pg.memory, pg.cleanup.ticked()).is_empty() => Some(WHY_NO_USUAL),
+                Some(_) => None,
+            };
+            d.button_left_of(&mut right, cy, 26.0, "Tick my usual ones", None, Kind::Secondary, Hit::Usual, why);
         }
         Entry::Community => {
-            d.button_left_of(&mut right, cy, 26.0, "Fetch now", None, Kind::Secondary, Hit::Fetch, pg.memory.community_off || sprawl_advisor::offline());
+            let why = if pg.memory.community_off {
+                Some(WHY_FETCH_OFF)
+            } else if sprawl_advisor::offline() {
+                Some(WHY_OFFLINE)
+            } else {
+                None
+            };
+            d.button_left_of(&mut right, cy, 26.0, "Fetch now", None, Kind::Secondary, Hit::Fetch, why);
         }
         _ => {}
     }
@@ -536,6 +689,9 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
         Entry::Proposed => proposed_list(pg, d, view, y0),
         Entry::Unknown => unknown_list(pg, d, view, y0),
     };
+    if let Some((top, h)) = d.sel_top {
+        d.sel_top = Some((top - y0, h));
+    }
     d.p.restore(inner);
     d.clip_hits(first_hit, view);
     geo.list_content = end - y0;
@@ -546,7 +702,6 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
         geo.list_bar = Some((track, thumb));
         d.hits.push((track, Hit::ListBar));
     }
-    let _ = t;
     d.p.restore(old);
 }
 
@@ -579,71 +734,111 @@ fn apps_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
         // the application's row: its chevron, tick, name, parts and size
         let row = Rect::new(x, y, w, APP_H);
         let open = pg.open.contains(&c.id);
-        let hit = Hit::App(ci);
+        let hit = Hit::App(c.id.clone());
         d.row_ground(row, false, &hit);
         d.hits.push((row, hit));
         let cy = row.cy();
         d.p.icon(if open { glyph::DOWN } else { glyph::RIGHT }, 12.0, x + 21.0, cy, t.t3);
         if let Some(state) = pg.app_state(c) {
-            d.tick(x + 47.0, cy, state, Hit::AppTick(ci), true);
+            d.tick(x + 47.0, cy, state, Hit::AppTick(c.id.clone()), true);
         }
         let bytes = pg.app_bytes(c);
-        let size_text = if bytes > 0 { size(bytes) } else { String::new() };
+        let size_text = match bytes {
+            0 => String::new(),
+            b if pg.app_estimate(c) => format!("up to {}", size(b)),
+            b => size(b),
+        };
         let sx = row.right() - 12.0;
+        let szw = d.p.measure(Face::Ui, 13.0, &size_text);
         d.p.text_right(Face::Ui, 13.0, sx, cy, &size_text, t.t1);
         let sub = pg.app_sub(c);
-        let sub_x = sx - 90.0 - 10.0 - 150.0;
-        let sub_x = sub_x.max(x + 66.0 + 80.0);
-        d.p.text(Face::Ui, 12.0, sub_x, cy, &sub, t.t3, (sx - 90.0 - 10.0 - sub_x).max(0.0));
+        let size_room = szw.max(90.0);
+        let sub_x = (sx - size_room - 10.0 - 150.0).max(x + 66.0 + 80.0);
+        d.p.text(Face::Ui, 12.0, sub_x, cy, &sub, t.t3, (sx - size_room - 10.0 - sub_x).max(0.0));
         let name_c = if bytes > 0 { t.t0 } else { t.t2 };
         d.p.text(Face::Ui, 13.0, x + 66.0, cy, &c.name, name_c, (sub_x - 10.0 - x - 66.0).max(0.0));
         d.hline(x, row.bottom() - 1.0, w);
         y = row.bottom();
         if open {
-            for (pi, part) in c.parts.iter().enumerate() {
-                y = part_row(pg, d, r, view, y, ci, pi, c, part);
+            for part in &c.parts {
+                y = part_row(pg, d, r, view, y, c, part);
             }
         }
     }
     y
 }
 
-#[allow(clippy::too_many_arguments)]
-fn part_row(pg: &CleanersPage, d: &mut D, r: &sprawl_shell::advisor_report::Report, view: Rect, y: f32, ci: usize, pi: usize, c: &sprawl_shell::cleaners_rows::ClRow, p: &sprawl_shell::cleaners_rows::PartRow) -> f32 {
+fn part_row(pg: &CleanersPage, d: &mut D, r: &sprawl_shell::advisor_report::Report, view: Rect, y: f32, c: &sprawl_shell::cleaners_rows::ClRow, p: &sprawl_shell::cleaners_rows::PartRow) -> f32 {
     let t = d.t;
     let x = view.x;
-    let row = Rect::new(x, y, view.w, PART_H);
-    let hit = Hit::Part(ci, pi);
-    let picked = pg.sel == Some(Sel::Part(p.key.clone()));
-    d.row_ground(row, picked, &hit);
-    d.hits.push((row, hit));
-    let cy = row.cy();
     let bytes = p.bytes(r);
-    match pg.part_state(p) {
-        Some(on) => d.tick(x + 53.0, cy, if on { TickState::Checked } else { TickState::Unchecked }, Hit::PartTick(ci, pi), true),
-        None if bytes > 0 && pg.part_why_not(p).is_some() => d.p.icon(glyph::LOCK, 13.0, x + 53.0, cy, t.t3),
-        None => {}
-    }
-    let dot = if p.info { t.t3 } else if p.class == Class::Privacy { t.privacy } else { risk_colour(&t, p.risk) };
-    d.dot(x + 76.0, cy, dot);
     let (true_bytes, counted) = pg.part_true(p);
     let size_text = match (bytes, counted) {
         (0, _) => "-".into(),
         (_, false) => format!("up to {}", size(true_bytes)),
         (_, true) => size(true_bytes),
     };
-    let sx = row.right() - 12.0;
-    d.p.text_right(Face::Ui, 13.0, sx, cy, &size_text, if bytes > 0 { t.t1 } else { t.t3 });
     let title_x = x + 91.0;
-    let tw = d.p.text(Face::Ui, 13.0, title_x, cy, &p.title, if bytes > 0 { t.t0 } else { t.t2 }, 150.0);
-    let sub_x = (title_x + 160.0).max(title_x + tw + 10.0);
-    let sub = pg.part_sub(c, p);
-    // a part with a real cost says so while it is ticked (1.0.16's "Ticked: ...")
-    let ticked_cost = pg.part_state(p) == Some(true) && !p.cost.is_empty() && p.risk >= Risk::Amber;
-    let sub = if ticked_cost { format!("Ticked: {}", p.cost) } else { sub };
-    d.p.text(Face::Ui, 12.0, sub_x, cy, &sub, if ticked_cost { t.warn } else { t.t3 }, (sx - 100.0 - sub_x).max(0.0));
+    let tw = d.p.measure(Face::Ui, 13.0, &p.title).min(150.0);
+    let sx = view.right() - 12.0;
+    let pieces = pg.part_pieces(c, p);
+    let line = joined(&pieces);
+    let lay = row_line(d, title_x, tw, sx, view.right(), &line);
+    let row = Rect::new(x, y, view.w, lay.h);
+    let hit = Hit::Part(p.key.clone());
+    let picked = pg.sel == Some(Sel::Part(p.key.clone()));
+    if picked {
+        d.sel_top = Some((y, lay.h));
+    }
+    d.row_ground(row, picked, &hit);
+    d.hits.push((row, hit));
+    let cy = row.y + lay.cy;
+    match pg.part_state(p) {
+        Some(on) => d.tick(x + 53.0, cy, if on { TickState::Checked } else { TickState::Unchecked }, Hit::PartTick(p.key.clone()), true),
+        None if bytes > 0 => {
+            if let Some(why) = pg.part_why_not(p) {
+                // locked: a press on the lock says why
+                d.p.icon(glyph::LOCK, 13.0, x + 53.0, cy, t.t3);
+                d.hits.push((Rect::new(x + 43.0, cy - 10.0, 20.0, 20.0), Hit::Why(why.to_string())));
+            }
+        }
+        None => {}
+    }
+    let dot = if p.info { t.t3 } else if p.class == Class::Privacy { t.privacy } else { risk_colour(&t, pg.part_risk(p)) };
+    d.dot(x + 76.0, cy, dot);
+    d.p.text_right(Face::Ui, 13.0, sx, cy, &size_text, if bytes > 0 { t.t1 } else { t.t3 });
+    let title_room = if lay.beside { 150.0 } else { (sx - d.p.measure(Face::Ui, 13.0, &size_text) - 12.0 - title_x).max(0.0) };
+    d.p.text(Face::Ui, 13.0, title_x, cy, &p.title, if bytes > 0 { t.t0 } else { t.t2 }, title_room);
+    let drawn = if lay.beside {
+        d.pieces(lay.x, cy, &pieces, lay.w)
+    } else {
+        let c = if pieces.iter().any(|p| p.tone == Tone::Warn) { t.warn } else { t.t3 };
+        d.para(Face::Ui, 12.0, lay.x, row.y + 28.0, lay.w, &line, c);
+        line
+    };
+    d.subs.push((p.key.clone(), drawn));
     d.hline(x, row.bottom() - 1.0, view.w);
     row.bottom()
+}
+
+/// The held privacy parts, and why each is held (1.0.16's list under the parts).
+fn held_lines(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32, explorer: bool) -> f32 {
+    let t = d.t;
+    let Some(r) = pg.report() else { return y };
+    let held: Vec<&(sprawl_advisor::Finding, String)> = r.privacy_held.iter().filter(|(f, _)| matches!(&f.source, Source::Rule(id) if sprawl_advisor::regclean::part(id).is_some()) == explorer).collect();
+    if held.is_empty() {
+        return y;
+    }
+    let x = view.x + 12.0;
+    let w = view.w - 24.0;
+    y += 10.0;
+    y += d.para(Face::Ui, 12.0, x, y, w, &format!("{} {}:", held.len(), PV_HELD), t.t2) + 2.0;
+    for (f, why) in held {
+        let line = format!("{}: {why}", f.title);
+        y += d.para(Face::Ui, 12.0, x + 12.0, y, w - 12.0, &line, t.t3) + 2.0;
+        d.subs.push(("held".into(), line));
+    }
+    y + 8.0
 }
 
 fn privacy_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
@@ -660,6 +855,8 @@ fn privacy_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     let explorer = pg.entry == Entry::Explorer;
     let shown: Vec<_> = r.privacy_rows.iter().filter(|row| is_registry_row(r, row) == explorer).collect();
     if shown.is_empty() {
+        // what was held back is said before there being nothing
+        y = held_lines(pg, d, view, y, explorer);
         return empty_line(d, view, y, PV_NONE);
     }
     for row in shown {
@@ -667,24 +864,12 @@ fn privacy_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
         y = kind_head(d, x, y, view.w, &row.label, &format!("{n} {}", if n == 1 { "part" } else { "parts" }));
         for &i in row.parts() {
             let f = &r.privacy[i];
-            let line = Rect::new(x, y, view.w, PART_H);
-            let hit = Hit::Privacy(i);
-            d.row_ground(line, pg.sel == Some(Sel::Privacy(i)), &hit);
-            d.hits.push((line, hit));
-            let cy = line.cy();
-            let ticked = pg.cleanup.privacy_ticked().contains(&key(&f.path));
-            d.tick(x + 53.0, cy, if ticked { TickState::Checked } else { TickState::Unchecked }, Hit::PrivacyTick(i), true);
-            d.dot(x + 76.0, cy, t.privacy);
+            let k = key(&f.path);
             let (title, _, _) = privacy_words(f);
-            d.p.text(Face::Ui, 13.0, x + 91.0, cy, title, t.t0, 150.0);
             let reg = match &f.source {
                 Source::Rule(id) => sprawl_advisor::regclean::part(id),
                 _ => None,
             };
-            let mut sub = "Privacy".to_string();
-            if let Some(Some((app, _))) = Some(pg.app_open(f)) {
-                sub += &format!(" · {app} is open: close it first");
-            }
             let right = match reg {
                 Some(p) => {
                     let n = r.registry_counts.get(p.id).copied().unwrap_or(0);
@@ -692,19 +877,36 @@ fn privacy_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
                 }
                 None => size(f.bytes),
             };
-            let sx = line.right() - 12.0;
+            let title_x = x + 91.0;
+            let tw = d.p.measure(Face::Ui, 13.0, title).min(150.0);
+            let sx = view.right() - 12.0;
+            let pieces = pg.privacy_pieces(f);
+            let line = joined(&pieces);
+            let lay = row_line(d, title_x, tw, sx, view.right(), &line);
+            let row_r = Rect::new(x, y, view.w, lay.h);
+            let hit = Hit::Privacy(k.clone());
+            let picked = pg.sel == Some(Sel::Privacy(k.clone()));
+            d.row_ground(row_r, picked, &hit);
+            d.hits.push((row_r, hit));
+            let cy = row_r.y + lay.cy;
+            let ticked = pg.cleanup.privacy_ticked().contains(&k);
+            d.tick(x + 53.0, cy, if ticked { TickState::Checked } else { TickState::Unchecked }, Hit::PrivacyTick(k.clone()), true);
+            d.dot(x + 76.0, cy, t.privacy);
+            d.p.text(Face::Ui, 13.0, title_x, cy, title, t.t0, 150.0);
             d.p.text_right(Face::Ui, 13.0, sx, cy, &right, t.t1);
-            d.p.text(Face::Ui, 12.0, x + 251.0, cy, &sub, if ticked { t.warn } else { t.t3 }, (sx - 100.0 - x - 251.0).max(0.0));
-            d.hline(x, line.bottom() - 1.0, view.w);
-            y = line.bottom();
+            let drawn = if lay.beside {
+                d.pieces(lay.x, cy, &pieces, lay.w)
+            } else {
+                let c = if pieces.iter().any(|p| p.tone == Tone::Warn) { t.warn } else { t.t3 };
+                d.para(Face::Ui, 12.0, lay.x, row_r.y + 28.0, lay.w, &line, c);
+                line
+            };
+            d.subs.push((k, drawn));
+            d.hline(x, row_r.bottom() - 1.0, view.w);
+            y = row_r.bottom();
         }
     }
-    if !r.privacy_held.is_empty() {
-        let text = format!("{} {}", r.privacy_held.len(), PV_HELD);
-        d.p.text(Face::Ui, 12.0, x + 12.0, y + 14.0, &text, t.t3, view.w - 24.0);
-        y += 26.0;
-    }
-    y
+    held_lines(pg, d, view, y, explorer)
 }
 
 /// A privacy part's title, what it is and what it costs (1.0.16's words).
@@ -763,7 +965,7 @@ fn setting_row(d: &mut D, view: Rect, y: f32, label: &str, sub: &str) -> Rect {
 fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     let t = d.t;
     let off = pg.memory.community_off;
-    let st = sprawl_advisor::community::status();
+    let st = &pg.derived().community;
     let days = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::COMMUNITY_DAYS);
     // 1.0.16's line about where they come from
     let line = if off {
@@ -797,7 +999,7 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
         let r = setting_row(d, view, y, "Entries left out", "Cleaners Sprawl refuses: they touch folders on the never list");
         let label = format!("{} {} entries", if pg.left_shown { "Hide the" } else { "Show the" }, sprawl_shell::format::thousands(left as u64));
         let mut right = r.right() - 12.0;
-        d.button_left_of(&mut right, r.cy(), 26.0, &label, None, Kind::Secondary, Hit::LeftOut, false);
+        d.button_left_of(&mut right, r.cy(), 26.0, &label, None, Kind::Secondary, Hit::LeftOut, None);
         y = r.bottom();
         if pg.left_shown {
             for l in st.sources.iter().flat_map(|s| s.left_out.iter()).take(400) {
@@ -821,17 +1023,20 @@ fn proposed_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     }
     for p in &m.cleaner_proposals {
         let c = &p.cleaner;
-        let now = match pg.own.as_ref().and_then(|o| sprawl_advisor::cleaners::match_now(&o.tree, c).ok()) {
-            Some((0, _)) => "Matches nothing in this read now".to_string(),
-            Some((n, b)) => format!("Matches {} in {n} {} now", size(b), if n == 1 { "part" } else { "parts" }),
-            None => "Can't be matched against this read".to_string(),
+        // as matched with the read, not on this draw
+        let now = match pg.own.as_ref().map(|_| pg.derived().proposals.get(&c.id).copied().flatten()) {
+            Some(Some((0, _))) => "Matches nothing in this read now".to_string(),
+            Some(Some((n, b))) => format!("Matches {} in {n} {} now", size(b), if n == 1 { "part" } else { "parts" }),
+            _ => "Can't be matched against this read".to_string(),
         };
         let r = Rect::new(view.x, y, view.w, 40.0);
-        let nw = d.p.text(Face::Semibold, 13.0, r.x + 12.0, r.cy(), &c.name, t.t0, r.w * 0.4);
-        d.p.text(Face::Ui, 12.0, r.x + 24.0 + nw, r.cy(), &now, t.t3, r.w * 0.4);
+        // the buttons first, at the right: the text takes the room left of them
         let mut right = r.right() - 12.0;
-        d.button_left_of(&mut right, r.cy(), 26.0, "Dismiss", None, Kind::Secondary, Hit::Approve, false);
-        d.button_left_of(&mut right, r.cy(), 26.0, "Approve", None, Kind::Secondary, Hit::Approve, false);
+        d.button_left_of(&mut right, r.cy(), 26.0, "Dismiss", None, Kind::Secondary, Hit::Approve, None);
+        d.button_left_of(&mut right, r.cy(), 26.0, "Approve", None, Kind::Secondary, Hit::Approve, None);
+        let room = (right - 8.0 - (r.x + 12.0)).max(0.0);
+        let nw = d.p.text(Face::Semibold, 13.0, r.x + 12.0, r.cy(), &c.name, t.t0, room * 0.5);
+        d.p.text(Face::Ui, 12.0, r.x + 24.0 + nw, r.cy(), &now, t.t3, (room - nw - 12.0).max(0.0));
         y = r.bottom();
         for part in &c.parts {
             d.dot(view.x + 30.0, y + 9.0, risk_colour(&t, part.risk));
@@ -849,7 +1054,7 @@ fn proposed_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
 fn unknown_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     let t = d.t;
     let list = pg.unclaimed();
-    let ai = AiConfig::load().provider != Provider::Off;
+    let ai = pg.derived().ai != Provider::Off;
     let intro = if ai {
         "Big folders of programs in your AppData that no cleaner knows. The AI can look inside them in one go and propose cleaners; a second opinion checks each one, and you approve it before it is used."
     } else {
@@ -860,7 +1065,7 @@ fn unknown_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     if list.is_empty() {
         return empty_line(d, view, y, "Every big folder in your AppData has a cleaner, or none was read yet.");
     }
-    for (path, bytes) in &list {
+    for (path, bytes) in list {
         let r = Rect::new(view.x, y, view.w, PART_H);
         d.p.text(Face::Mono, 12.0, r.x + 12.0, r.cy(), &pg.shown_text(&path.display().to_string()), t.t2, r.w - 130.0);
         d.p.text_right(Face::Ui, 13.0, r.right() - 12.0, r.cy(), &size(*bytes), t.t1);
@@ -869,16 +1074,16 @@ fn unknown_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     }
     if ai {
         let label = if list.len() == 1 { "Ask the AI to look".to_string() } else { format!("Ask the AI about all {}", list.len()) };
-        let mut left = view.x + 12.0;
-        d.button_right_of(&mut left, y + 22.0, 28.0, &label, Some(glyph::SPARK), Kind::Secondary, Hit::AskUnknown, false);
-        y += 44.0;
+        let (mut left, mut top) = (view.x + 12.0, y + 8.0);
+        d.button_flow(&mut left, &mut top, view.x + 12.0, view.right() - 12.0, 28.0, &label, Some(glyph::SPARK), Kind::Secondary, Hit::AskUnknown);
+        y = top + 28.0 + 8.0;
     }
     y
 }
 
 // ---- the details pane --------------------------------------------------------------------
 
-fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo, _icon_face: bool) {
+fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo) {
     let t = d.t;
     let old = d.p.clip(side);
     // the pane's head: Details and Ask the AI, and who answers
@@ -892,7 +1097,7 @@ fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo, _icon_face
     if let Some(ask) = rects.get(1) {
         d.hits.push((*ask, Hit::AskTab));
     }
-    let provider = AiConfig::load().provider;
+    let provider = pg.derived().ai;
     if provider != Provider::Off {
         d.p.text_right(Face::Ui, 12.0, side.right() - 12.0, head_cy, provider.label(), t.t3);
     }
@@ -909,7 +1114,10 @@ fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo, _icon_face
             Some((c, p)) => part_details(pg, d, x, y0, w, c, p),
             None => placeholder(d, view, y0),
         },
-        Some(Sel::Privacy(i)) => privacy_details(pg, d, x, y0, w, *i),
+        Some(Sel::Privacy(k)) => match pg.privacy_by_key(k) {
+            Some(i) => privacy_details(pg, d, x, y0, w, i),
+            None => placeholder(d, view, y0),
+        },
         Some(Sel::Status) => status_details(pg, d, x, y0, w),
         None => placeholder(d, view, y0),
     };
@@ -959,6 +1167,19 @@ fn title_line(d: &mut D, x: f32, y: f32, w: f32, title: &str, right: &str) -> f3
     y + h.max(20.0)
 }
 
+/// A link in a fact's right column after `tw` of text, or on the line under it when it
+/// doesn't fit: the y under it.
+#[allow(clippy::too_many_arguments)] // drawing call: a place, a label and its look
+fn fact_link(d: &mut D, x: f32, y: f32, w: f32, tw: f32, link: &str, hit: Hit) -> f32 {
+    let t = d.t;
+    let lw = d.p.measure(Face::Ui, 12.5, link);
+    let hot = d.hover.as_ref() == Some(&hit);
+    let (lx, ly) = if x + 104.0 + tw + 8.0 + lw <= x + w { (x + 104.0 + tw + 8.0, y) } else { (x + 104.0, y + 18.0) };
+    d.p.text(Face::Ui, 12.5, lx, ly + 9.0, link, if hot { t.t0 } else { t.link }, lw + 1.0);
+    d.hits.push((Rect::new(lx - 2.0, ly, lw + 4.0, 18.0), hit));
+    ly + 25.0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sprawl_shell::cleaners_rows::ClRow, p: &sprawl_shell::cleaners_rows::PartRow) -> f32 {
     let t = d.t;
@@ -970,33 +1191,17 @@ fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sp
         (v, true) => size(v),
     };
     y = title_line(d, x, y, w, &format!("{} · {}", c.name, p.title), &right);
-    // the tags: its risk, a tip or privacy, its application open
-    let mut tx = x;
-    let ty = y + 6.0 + 9.5;
-    if p.info {
-        tx += d.tag(tx, ty, "Tip", t.t2) + 6.0;
-    } else if p.class == Class::Privacy {
-        tx += d.tag(tx, ty, "Privacy", t.link) + 6.0;
-    } else {
-        tx += d.tag(tx, ty, risk_label(p.risk), risk_colour(&t, p.risk)) + 6.0;
-        // what its risk says of it: safe parts come back by themselves
-        if p.risk == Risk::Green {
-            tx += d.tag(tx, ty, crate::cleaners_page::COMES_BACK_TAG, t.t2) + 6.0;
-        }
-    }
-    let open = p.findings.first().and_then(|&i| pg.app_open(&r.findings[i]));
-    if let Some((app, _)) = &open {
-        d.tag(tx, ty, &format!("{app} is open"), t.alert);
-    }
-    y += 6.0 + 19.0 + 2.0;
+    // the tags: its risk as checked, a tip or privacy, its application open
+    y = d.tags(x, y + 6.0, w, &pg.part_tags(p)) + 2.0;
     y = details_lab(d, x, y, "What it is");
     y += d.para(Face::Ui, 12.5, x, y, w, if p.why.is_empty() { "No description." } else { &p.why }, t.t1);
     y = details_lab(d, x, y, "If it goes");
+    let risk = pg.part_risk(p);
     let cost = if !p.cost.is_empty() {
         p.cost.as_str()
     } else if p.info {
         "Sprawl doesn't clean this itself: it is a tip."
-    } else if p.risk == Risk::Green {
+    } else if risk == Risk::Green {
         "Nothing you'd notice: the application makes it again when it needs it."
     } else {
         // never a reassurance that wasn't written for it
@@ -1021,6 +1226,7 @@ fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sp
         }
     }
     // the application being open
+    let open = p.findings.first().and_then(|&i| pg.app_open(&r.findings[i]));
     let def = c.def.map(|k| &r.catalogue[k]);
     let (in_use, colour) = match (&open, def) {
         (Some((app, Closed::Must)), _) => (format!("{app} is open, or that can't be told: close it first. This can't be cleaned while it runs."), t.warn),
@@ -1034,20 +1240,8 @@ fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sp
         let days = pg.part_days(p);
         let text = if days == 0 { "Everything in it goes.".to_string() } else { format!("What changed in the last {days} days stays.") };
         let tw = d.p.text(Face::Ui, 12.5, x + 104.0, y + 9.0, &text, t.t1, w - 104.0);
-        let link = "Keep more days";
-        let lw = d.p.measure(Face::Ui, 12.5, link);
-        let lx = x + 104.0 + tw + 8.0;
-        let hot = d.hover == Some(Hit::KeepMore);
         d.p.text(Face::Ui, 12.5, x, y + 9.0, "Keeps", t.t3, 92.0);
-        if lx + lw <= x + w {
-            d.p.text(Face::Ui, 12.5, lx, y + 9.0, link, if hot { t.t0 } else { t.link }, lw + 1.0);
-            d.hits.push((Rect::new(lx - 2.0, y, lw + 4.0, 18.0), Hit::KeepMore));
-            y += 25.0;
-        } else {
-            d.p.text(Face::Ui, 12.5, x + 104.0, y + 27.0, link, if hot { t.t0 } else { t.link }, lw + 1.0);
-            d.hits.push((Rect::new(x + 102.0, y + 18.0, lw + 4.0, 18.0), Hit::KeepMore));
-            y += 43.0;
-        }
+        y = fact_link(d, x, y, w, tw, "Keep more days", Hit::KeepMore);
     }
     // where the cleaner comes from, and its definition
     if let Some(dd) = def {
@@ -1055,13 +1249,7 @@ fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sp
         let tw = d.p.text(Face::Ui, 12.5, x + 104.0, y + 9.0, &from, t.t1, w - 104.0);
         d.p.text(Face::Ui, 12.5, x, y + 9.0, "From", t.t3, 92.0);
         let showing = pg.definitions.contains(&c.id);
-        let link = if showing { "Hide the definition" } else { "Show the definition" };
-        let lw = d.p.measure(Face::Ui, 12.5, link);
-        let hot = d.hover == Some(Hit::Definition);
-        let (lx, ly) = if x + 104.0 + tw + 8.0 + lw <= x + w { (x + 104.0 + tw + 8.0, y) } else { (x + 104.0, y + 18.0) };
-        d.p.text(Face::Ui, 12.5, lx, ly + 9.0, link, if hot { t.t0 } else { t.link }, lw + 1.0);
-        d.hits.push((Rect::new(lx - 2.0, ly, lw + 4.0, 18.0), Hit::Definition));
-        y = ly + 25.0;
+        y = fact_link(d, x, y, w, tw, if showing { "Hide the definition" } else { "Show the definition" }, Hit::Definition);
         if showing {
             let shade = mix(d.pal.pane, t.t0, 0.06);
             let h = d.p.paragraph_height(Face::Mono, 11.5, w - 20.0, &dd.text);
@@ -1070,53 +1258,42 @@ fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sp
             y += h + 24.0;
         }
     }
-    // the buttons
-    y += 4.0;
-    let mut left = x;
-    let cy = y + 15.0;
+    // the buttons, on as many lines as they need
+    let showing_files = pg.files.as_deref() == Some(p.key.as_str());
+    let (mut left, mut top) = (x, y + 4.0);
+    let mut any = false;
     if bytes > 0 {
-        let label = if pg.files.as_deref() == Some(p.key.as_str()) { "Hide the biggest files" } else { "Show the biggest files" };
-        d.button_right_of(&mut left, cy, 30.0, label, Some(glyph::OUTLINE), Kind::Secondary, Hit::Files, false);
+        let label = if showing_files { "Hide the folder's biggest files" } else { "Show the folder's biggest files" };
+        d.button_flow(&mut left, &mut top, x, x + w, 30.0, label, Some(glyph::OUTLINE), Kind::Secondary, Hit::Files);
+        any = true;
     }
     if !p.findings.is_empty() {
-        d.button_right_of(&mut left, cy, 30.0, "Show in Explorer", Some(glyph::OPEN_WITH), Kind::Secondary, Hit::Explorer, false);
+        d.button_flow(&mut left, &mut top, x, x + w, 30.0, "Show in Explorer", Some(glyph::OPEN_WITH), Kind::Secondary, Hit::Explorer);
+        any = true;
     }
-    y += 36.0;
-    let mut left = x;
-    d.button_right_of(&mut left, y + 13.0, 26.0, "Ask the AI: what happens if I clean this?", Some(glyph::SPARK), Kind::Subtle, Hit::AskPart, false);
-    y += 30.0;
-    if pg.files.as_deref() == Some(p.key.as_str()) && bytes > 0 {
+    y = if any { top + 30.0 + 6.0 } else { y + 4.0 };
+    let ask = "Ask the AI: what happens if I clean this?";
+    let ask = if d.button_w(ask, Some(glyph::SPARK), Kind::Subtle) <= w { ask } else { "Ask the AI about this part" };
+    let (mut left, mut top) = (x, y);
+    d.button_flow(&mut left, &mut top, x, x + w, 26.0, ask, Some(glyph::SPARK), Kind::Subtle, Hit::AskPart);
+    y = top + 30.0;
+    if showing_files && bytes > 0 {
         y = biggest_files(pg, d, x, y + 6.0, w, p);
     }
     y
 }
 
-/// The biggest files a part would remove, and where they are (1.0.16's `part_files`).
+/// The folder's biggest files and how many it holds (1.0.16's `part_files`), as worked out
+/// when they were asked for. They are what the folder holds now, not what a clean-up would
+/// take (one that keeps the last days takes less).
 fn biggest_files(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, p: &sprawl_shell::cleaners_rows::PartRow) -> f32 {
     let t = d.t;
-    let Some(o) = pg.own.as_ref() else { return y };
-    let (tree, r) = (&o.tree, &o.report);
-    let mut files: Vec<usize> = Vec::new();
-    let mut count = 0u64;
-    for &i in &p.findings {
-        let Some(n) = r.nodes.get(i).copied().flatten() else { continue };
-        let mut stack = vec![n];
-        while let Some(k) = stack.pop() {
-            let node = &tree.nodes[k];
-            if node.is_dir {
-                stack.extend_from_slice(&node.children);
-            } else {
-                count += 1;
-                files.push(k);
-            }
-        }
-    }
-    files.sort_by_key(|&k| std::cmp::Reverse(tree.nodes[k].size));
-    y = details_lab(d, x, y, &format!("{} files, the biggest", sprawl_shell::format::thousands(count)));
-    for &k in files.iter().take(12) {
-        let node = &tree.nodes[k];
-        d.p.text(Face::Mono, 12.0, x, y + 9.0, &node.name, t.t2, w - 90.0);
-        d.p.text_right(Face::Ui, 12.0, x + w, y + 9.0, &size(node.size), t.t2);
+    let gen = pg.report().map(|r| r.tree);
+    let Some((_, _, count, top)) = pg.files_list.as_ref().filter(|(k, g, _, _)| *k == p.key && Some(*g) == gen) else { return y };
+    y = details_lab(d, x, y, &format!("The folder's biggest files ({} in all)", sprawl_shell::format::thousands(*count)));
+    for (name, bytes) in top {
+        d.p.text(Face::Mono, 12.0, x, y + 9.0, name, t.t2, w - 90.0);
+        d.p.text_right(Face::Ui, 12.0, x + w, y + 9.0, &size(*bytes), t.t2);
         y += 20.0;
     }
     y
@@ -1143,22 +1320,15 @@ fn privacy_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, i: 
         None => title.to_string(),
     };
     y = title_line(d, x, y, w, &head, &right);
-    let ty = y + 6.0 + 9.5;
-    let mut tx = x;
-    tx += d.tag(tx, ty, "Privacy", t.link) + 6.0;
-    tx += d.tag(tx, ty, risk_label(f.risk), risk_colour(&t, f.risk)) + 6.0;
-    let open = pg.app_open(f);
-    if let Some((app, _)) = &open {
-        d.tag(tx, ty, &format!("{app} is open"), t.alert);
-    }
-    y += 6.0 + 19.0 + 2.0;
+    // privacy wording, never a space label
+    y = d.tags(x, y + 6.0, w, &pg.privacy_tags(f)) + 2.0;
     y = details_lab(d, x, y, "What it is");
     y += d.para(Face::Ui, 12.5, x, y, w, if why.is_empty() { "No description." } else { why }, t.t1);
     y = details_lab(d, x, y, "If it goes");
     y += d.para(Face::Ui, 12.5, x, y, w, if cost.is_empty() { "Its definition doesn't say." } else { cost }, t.t1);
     y = details_lab(d, x, y, "Facts");
     y = fact(d, x, y, w, "Where", &pg.shown_text(&f.path.display().to_string()), Face::Mono, t.t1);
-    let in_use = match &open {
+    let in_use = match pg.app_open(f) {
         Some((app, _)) => (format!("{app} is open, or that can't be told: close it first."), t.warn),
         None => ("Not open.".to_string(), t.good),
     };
@@ -1230,7 +1400,7 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
     let (picked, privacy, bytes, up_to, _) = pg.ticked_sum();
     let none = picked == 0 && privacy == 0;
     let have = pg.report().is_some();
-    let (_, safe_bytes) = pg.safe();
+    let (_, safe_bytes, safe_up_to) = pg.safe();
     // what each piece takes, to know what fits
     let names = ["Pick", "Review", "Clean"];
     let name_w: Vec<f32> = names.iter().enumerate().map(|(i, n)| d.p.measure(if i == 0 { Face::Semibold } else { Face::Ui }, 12.5, n)).collect();
@@ -1238,7 +1408,7 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
     let steps_short = 3.0 * 27.0 + name_w[0] + 7.0 + 2.0 * 23.0 + 14.0;
     let bw = |d: &mut D, l: &str, k: Kind| d.button_w(l, None, k);
     let safe_short = "Tick the safe ones".to_string();
-    let safe_long = if safe_bytes > 0 { format!("{safe_short} \u{b7} {}", size(safe_bytes)) } else { safe_short.clone() };
+    let safe_long = if safe_bytes > 0 { format!("{safe_short} \u{b7} {}{}", if safe_up_to { "up to " } else { "" }, size(safe_bytes)) } else { safe_short.clone() };
     let lead = "Free at least";
     let gb_w = d.p.measure(Face::Ui, 12.0, "GB");
     let lead_w = d.p.measure(Face::Ui, 12.0, lead) + 10.0;
@@ -1258,14 +1428,11 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
         (n, 0) => format!("{n} ticked"),
         (n, _) => format!("{n} ticked \u{b7} {}{}", if up_to { "up to " } else { "" }, size(bytes)),
     };
-    let sub = match (&pg.note, &pg.window_note) {
-        (Some(n), _) | (None, Some(n)) => n.clone(),
-        _ if !none => pg.ticked_phrase(),
-        _ => NOTHING_TICKED.to_string(),
-    };
-    // the line asks for its first sentence's room
-    let first = sub.split_inclusive(". ").next().unwrap_or("").trim_end().to_string();
-    let title_w = d.p.measure(Face::Semibold, 15.0, &title).max(d.p.measure(Face::Ui, 12.0, &first)) + 8.0;
+    let pieces = pg.bar_pieces();
+    // the line asks for the room of its warnings, and of its first piece
+    let kept: Vec<Piece> = pieces.iter().filter(|p| p.keep).cloned().collect();
+    let first = pieces.first().map_or(0.0, |p| d.p.measure(Face::Ui, 12.0, &p.text));
+    let title_w = d.p.measure(Face::Semibold, 15.0, &title).max(d.p.measure(Face::Ui, 12.0, &joined(&kept))).max(first) + 8.0;
     let fit = bar_fit(bar.w - 32.0, steps_w, steps_short, right_w, lead_w, size_w, title_w);
     let mut x = bar.x + 16.0;
     // the three steps: Pick now
@@ -1288,7 +1455,7 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
                 x += tw + 7.0;
             }
             if i < 2 {
-                d.p.fill(Rect::new(x, cy - 0.5, 16.0, 1.0), mix(ground_of(&t), t.t3, 0.6));
+                d.p.fill(Rect::new(x, cy - 0.5, 16.0, 1.0), mix(t.rowopen, t.t3, 0.6));
                 x += 16.0 + 7.0;
             }
         }
@@ -1299,11 +1466,12 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
     // flow is the Advisor's step: Review and Preview are in their places, and a press on them
     // says they are not available here
     let mut right = bar.right() - 16.0;
-    d.button_left_of(&mut right, cy, 34.0, &review, None, Kind::Primary, Hit::Review, true);
+    d.button_left_of(&mut right, cy, 34.0, &review, None, Kind::Primary, Hit::Review, Some(NOT_HERE_REVIEW));
     d.vline(right - 2.0, bar.y + 16.0, bar.h - 32.0);
     right -= 12.0;
-    d.button_left_of(&mut right, cy, 30.0, "Preview", None, Kind::Secondary, Hit::Preview, true);
-    d.button_left_of(&mut right, cy, 30.0, "Tick", None, Kind::Secondary, Hit::GoalTick, !have);
+    d.button_left_of(&mut right, cy, 30.0, "Preview", None, Kind::Secondary, Hit::Preview, Some(NOT_HERE_PREVIEW));
+    let not_read = (!have).then_some(WHY_NOT_READ);
+    d.button_left_of(&mut right, cy, 30.0, "Tick", None, Kind::Secondary, Hit::GoalTick, not_read);
     d.p.text(Face::Ui, 12.0, right - gb_w, cy, "GB", t.t2, gb_w + 1.0);
     right -= gb_w + 8.0;
     let goal = Rect::new(right - 64.0, cy - 15.0, 64.0, 30.0);
@@ -1317,43 +1485,12 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
     d.vline(right, bar.y + 16.0, bar.h - 32.0);
     right -= 10.0;
     if !none {
-        d.button_left_of(&mut right, cy, 30.0, "Untick all", None, Kind::Subtle, Hit::Untick, false);
+        d.button_left_of(&mut right, cy, 30.0, "Untick all", None, Kind::Subtle, Hit::Untick, None);
     }
     let safe_label = if fit.safe_size { safe_long } else { safe_short };
-    d.button_left_of(&mut right, cy, 30.0, &safe_label, None, Kind::Secondary, Hit::TickSafe, !have);
-    // what is ticked, in the room left
+    d.button_left_of(&mut right, cy, 30.0, &safe_label, None, Kind::Secondary, Hit::TickSafe, not_read);
+    // what is ticked, in the room left; its warnings are never what is cut to fit
     let room = (right - 8.0 - x).max(0.0);
     d.p.text(Face::Semibold, 15.0, x, cy - 9.0, &title, t.t0, room);
-    // with too little room the way to tick goes, and the promise stays
-    let sub = if sub == NOTHING_TICKED && d.p.measure(Face::Ui, 12.0, NOTHING_TICKED) > room { NOTHING_TICKED.split_once(". ").map_or(NOTHING_TICKED, |(_, b)| b).to_string() } else { sub };
-    let sub = whole_sentences(d.p, &sub, room);
-    let sub_c = if pg.note.is_some() { t.warn } else if pg.window_note.is_some() { t.t2 } else { t.t3 };
-    d.p.text(Face::Ui, 12.0, x, cy + 10.0, &sub, sub_c, room);
-}
-
-/// The bar's line with nothing ticked (the mockup's).
-const NOTHING_TICKED: &str = "Tick what should go. Nothing is removed before you review it and confirm.";
-
-/// As many whole sentences (or pieces of the short phrase) of `text` as fit in `room` on one line, the last ones left out
-/// first, so a line in a short room says less rather than stops in a word; the first sentence
-/// alone is shortened when even it does not fit.
-pub fn whole_sentences(p: &mut Painter, text: &str, room: f32) -> String {
-    if p.measure(Face::Ui, 12.0, text) <= room {
-        return text.to_string();
-    }
-    // sentences, or the short phrase's pieces ("deleted for good \u{b7} ...")
-    let sep = if text.contains(". ") { ". " } else { " \u{b7} " };
-    let parts: Vec<&str> = text.split_inclusive(sep).collect();
-    for n in (1..parts.len()).rev() {
-        let head = parts[..n].concat();
-        let head = head.trim_end().trim_end_matches('\u{b7}').trim_end();
-        if p.measure(Face::Ui, 12.0, head) <= room {
-            return head.to_string();
-        }
-    }
-    p.elide(Face::Ui, 12.0, text, room)
-}
-
-fn ground_of(t: &Tones) -> Rgb {
-    t.rowopen
+    d.pieces(x, cy + 10.0, &pieces, room);
 }

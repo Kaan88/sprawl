@@ -1,0 +1,945 @@
+//! The Cleaners page's tests: its state, its ticks and their memory, its reads and saves, and
+//! its layout at the window's sizes. Nothing here reads the user's profile or writes their
+//! memory: the pages are sealed, and the readers and writers are the tests' own.
+
+use super::*;
+use crate::look;
+use crate::page::View;
+use mdshared_ui::gfx::Gfx;
+use sprawl_advisor::clean::Action;
+use sprawl_advisor::{Remedy, RulePack};
+use sprawl_core::{Node, ScanMethod};
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+/// This account's own folder (another account's would not be tickable).
+fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Users\Test"))
+}
+
+fn finding_at(rule: &str, path: PathBuf, bytes: u64, risk: Risk) -> Finding {
+    let mut f = Finding {
+        path: path.clone(),
+        owner: None,
+        bytes,
+        risk,
+        remedy: Remedy::Delete,
+        command: None,
+        title: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        evidence: vec![],
+        confidence: 1.0,
+        source: Source::Rule(rule.into()),
+        allow_protected: false,
+        trusted: true,
+        builtin: true,
+        on_path: true,
+        action: None,
+        admin: false,
+        carved: Vec::new(),
+        gain: None,
+        forced_from: None,
+    };
+    f.set_action(Action::Clear { days: 0 }, false);
+    f
+}
+
+fn finding(rule: &str, rel: &str, bytes: u64, risk: Risk) -> Finding {
+    finding_at(rule, home().join(rel), bytes, risk)
+}
+
+const MB: u64 = 1 << 20;
+const FF_CACHE: &str = r"AppData\Local\Mozilla\Firefox\Profiles\a.default\cache2";
+const FF_START: &str = r"AppData\Local\Mozilla\Firefox\Profiles\a.default\startupCache";
+const CHROME: &str = r"AppData\Local\Google\Chrome\User Data\Default\Cache";
+const DISCORD: &str = r"AppData\Roaming\discord\Cache";
+const SLACK: &str = r"AppData\Roaming\Slack\Cache";
+
+/// The findings as the read makes them, over the built-in cleaners: Firefox's two parts,
+/// Chrome's cache (amber), Discord's, and Slack's two: its cache, which the safety checks
+/// raised to orange, and its logs, in another account's folder (they can't be ticked).
+fn findings() -> Vec<Finding> {
+    let other = home().parent().map(|p| p.join("Someone Else")).unwrap_or_else(|| PathBuf::from(r"C:\Users\Someone Else"));
+    let mut logs = finding_at("app.slack/logs", other.join(r"AppData\Roaming\Slack\logs"), 50 * MB, Risk::Green);
+    logs.set_action(Action::Tool { command: "Remove-Item x".into() }, false);
+    vec![
+        finding("web.firefox-cache", FF_CACHE, 600 * MB, Risk::Green),
+        finding("app.firefox/startup", FF_START, 30 * MB, Risk::Green),
+        finding("app.chrome/cache", CHROME, 2 << 30, Risk::Amber),
+        finding("app.discord/cache", DISCORD, 1 << 30, Risk::Green),
+        finding("app.slack/cache", SLACK, 300 * MB, Risk::Orange),
+        logs,
+    ]
+}
+
+/// Chrome's cookies, as a privacy part of this account's browser.
+fn cookies() -> Finding {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home().join(r"AppData\Local"));
+    let id = sprawl_advisor::cleaners::part_rule_id("privacy.chrome", "cookies");
+    let mut f = finding_at(&id, local.join(r"Google\Chrome\User Data\Default\Network\Cookies"), 2 * MB, Risk::Amber);
+    f.title = "Cookies".into();
+    f
+}
+
+fn report_of(gen: u64, findings: Vec<Finding>, privacy: Vec<Finding>) -> Report {
+    let catalogue = sprawl_advisor::cleaners::catalogue_with(&[RulePack::builtin()], !privacy.is_empty());
+    let found: HashSet<&str> = findings.iter().filter_map(|f| if let Source::Rule(id) = &f.source { Some(id.as_str()) } else { None }).collect();
+    let presence = catalogue.iter().map(|d| if d.parts.iter().any(|p| found.contains(p.rule.as_str())) { Presence::InScan } else { Presence::Absent }).collect();
+    let n = findings.len();
+    let privacy_rows = sprawl_shell::advisor_findings::privacy_rows(&privacy);
+    Report {
+        facts: Arc::new(sprawl_advisor::facts::Facts::default()),
+        tree: gen,
+        nodes: vec![None; n],
+        counted: vec![true; n],
+        held: Vec::new(),
+        kept: Vec::new(),
+        hidden: None,
+        growth: None,
+        owners: Vec::new(),
+        apps: Vec::new(),
+        uninstall: Vec::new(),
+        handoff: Vec::new(),
+        games: Vec::new(),
+        unexplained: Vec::new(),
+        quiet: HashSet::new(),
+        refill_observations: Vec::new(),
+        lens: Arc::new(Vec::new()),
+        refused: Vec::new(),
+        catalogue,
+        presence,
+        list_min: Default::default(),
+        privacy_on: !privacy.is_empty(),
+        privacy,
+        privacy_held: Vec::new(),
+        privacy_rows,
+        registry_counts: Default::default(),
+        findings,
+    }
+}
+
+fn tree() -> Arc<Tree> {
+    Arc::new(Tree { volumes: Vec::new(), root_path: home(), nodes: vec![Node { is_dir: true, ..Default::default() }], errors: 0, method: ScanMethod::Walk })
+}
+
+fn own_of(report: Report) -> Own {
+    Own { tree: tree(), report, began: SystemTime::now(), roots: 3, unread: Vec::new(), derived: Derived::default() }
+}
+
+fn own(gen: u64) -> Own {
+    own_of(report_of(gen, findings(), Vec::new()))
+}
+
+/// A page with a read taken, whose memory was read; it writes nothing (no sink).
+fn page() -> CleanersPage {
+    let mut pg = CleanersPage::new();
+    pg.inline = true;
+    pg.take(own(OWN_GEN + 1));
+    pg
+}
+
+type Saved = Arc<Mutex<Vec<(Memory, Memory)>>>;
+
+/// A memory writer that keeps what it was asked to write (mine, base), or fails.
+fn sink(fail: bool) -> (Sink, Saved) {
+    let saved: Saved = Arc::default();
+    let s = saved.clone();
+    (
+        Arc::new(move |mine: &Memory, base: &Memory| {
+            s.lock().unwrap().push((mine.clone(), base.clone()));
+            if fail { Err("the disk is full".into()) } else { Ok(()) }
+        }),
+        saved,
+    )
+}
+
+/// A page that writes its memory to `sink`, with a read memory to merge with.
+fn saving_page(sink: Sink) -> CleanersPage {
+    let mut pg = CleanersPage::new().wired(None, Some(sink), None);
+    pg.inline = true;
+    pg.memory_base = Some(pg.memory.clone());
+    pg.take(own(OWN_GEN + 1));
+    pg
+}
+
+type Jobs = Arc<Mutex<Vec<Option<Memory>>>>;
+
+/// A reader that answers with `make(gen)` and keeps the memory each job was given.
+fn reader(make: impl Fn(u64) -> Answer + Send + Sync + 'static) -> (Reader, Jobs) {
+    let jobs: Jobs = Arc::default();
+    let j = jobs.clone();
+    (
+        Arc::new(move |job: Job| {
+            j.lock().unwrap().push(job.memory.clone());
+            make(job.gen)
+        }),
+        jobs,
+    )
+}
+
+fn ok(gen: u64) -> Answer {
+    Answer { memory: None, procs: Some(HashSet::new()), own: Ok(own(gen)) }
+}
+
+/// A reader that answers with this file's report, for the window's tests.
+pub(crate) fn ok_reader() -> Reader {
+    reader(ok).0
+}
+
+/// The page drawn in a window `w` by `h` (dark), for the window's tests.
+pub(crate) fn draw_for(pg: &mut CleanersPage, w: f32, h: f32) -> Geo {
+    drawn(pg, w, h, true).1
+}
+
+fn keys(rels: &[&str]) -> BTreeSet<String> {
+    rels.iter().map(|r| key(&home().join(r))).collect()
+}
+
+fn row(pg: &CleanersPage, id: &str) -> usize {
+    pg.rows.iter().position(|c| c.id == id).unwrap()
+}
+
+fn part<'a>(pg: &'a CleanersPage, k: &str) -> (&'a ClRow, &'a PartRow) {
+    pg.part_by_key(k).unwrap()
+}
+
+fn running(exe: &str) -> Option<(Instant, Option<HashSet<String>>)> {
+    Some((Instant::now(), Some([exe.to_string()].into_iter().collect())))
+}
+
+#[test]
+fn the_rows_and_the_totals_are_the_reports() {
+    let pg = page();
+    // the applications with something here, in GROUPS' order, the biggest first in a kind
+    let ids: Vec<&str> = pg.rows.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["app.chrome", "app.firefox", "app.discord", "app.slack"]);
+    let (total, apps) = pg.total();
+    assert_eq!((total, apps), (630 * MB + (2 << 30) + (1 << 30) + 350 * MB, 4));
+    // the rail: Browsers and Chat, with their applications and sizes
+    let kinds: Vec<(&str, usize, u64)> = pg.kinds().into_iter().map(|(g, n, b)| (GROUPS[g], n, b)).collect();
+    assert_eq!(kinds, [("Browsers", 2, (2 << 30) + 630 * MB), ("Chat", 2, (1 << 30) + 350 * MB)]);
+    assert_eq!(pg.count(), Some(4));
+    // a kind picked in the rail shows only its applications
+    let mut pg = pg;
+    pg.act(&Hit::Rail(Entry::Kind(GROUPS.iter().position(|g| *g == "Chat").unwrap())));
+    assert_eq!(pg.shown_rows(), vec![row(&pg, "app.discord"), row(&pg, "app.slack")]);
+}
+
+#[test]
+fn an_applications_tick_takes_exactly_its_parts_and_a_partly_ticked_one_is_unticked_first() {
+    let mut pg = page();
+    let ff = row(&pg, "app.firefox");
+    assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Unchecked));
+    pg.act(&Hit::AppTick("app.firefox".into()));
+    assert_eq!(pg.ticked_keys(), keys(&[FF_CACHE, FF_START]));
+    assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Checked));
+    assert_eq!(pg.app_sub(&pg.rows[ff]), "2 parts · 2 ticked");
+    pg.act(&Hit::AppTick("app.firefox".into()));
+    assert_eq!(pg.ticked_keys(), BTreeSet::new());
+    // one part ticked: mixed, and the application's press unticks all of it (1.0.16's AdvClA)
+    pg.act(&Hit::PartTick("app.firefox/startup".into()));
+    assert_eq!(pg.ticked_keys(), keys(&[FF_START]));
+    assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Mixed));
+    pg.act(&Hit::AppTick("app.firefox".into()));
+    assert_eq!(pg.ticked_keys(), BTreeSet::new(), "mixed: the press unticks");
+    // Slack's box takes its orange cache (the user's own press), never its logs of another account
+    pg.act(&Hit::AppTick("app.slack".into()));
+    assert_eq!(pg.ticked_keys(), keys(&[SLACK]));
+    pg.act(&Hit::Untick);
+    assert_eq!(pg.ticked_keys(), BTreeSet::new());
+    // the bar's count follows the ticks
+    pg.act(&Hit::AppTick("app.firefox".into()));
+    let (picked, privacy, bytes, up_to, _) = pg.ticked_sum();
+    assert_eq!((picked, privacy, bytes, up_to), (2, 0, 630 * MB, false));
+    // a press on an application or a part that isn't listed does nothing
+    assert!(!pg.act(&Hit::AppTick("app.gone".into())));
+    assert!(!pg.act(&Hit::PartTick("app.gone/cache".into())));
+    assert_eq!(pg.ticked_keys(), keys(&[FF_CACHE, FF_START]));
+}
+
+#[test]
+fn ticks_are_remembered_and_put_back_when_the_tab_opens_unless_settings_say_not() {
+    let mut pg = page();
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    assert_eq!(pg.memory.cleaner_ticks, vec!["app.discord/cache".to_string()]);
+    assert!(pg.memory.cleaner_tick_definitions.contains_key("app.discord/cache"));
+    // the next time the tab opens, with this memory
+    let mut next = CleanersPage::new();
+    next.memory = pg.memory.clone();
+    next.take(own(OWN_GEN + 2));
+    assert_eq!(next.ticked_keys(), keys(&[DISCORD]), "put back");
+    // Settings > Cleaning, "Open Cleaners with my usual ticks" off: none put back
+    let mut off = CleanersPage::new();
+    off.memory = pg.memory.clone();
+    let mut s = Settings::default();
+    s.set_bool(USUAL_TICKS_KEY, false);
+    off.settings(&s);
+    off.take(own(OWN_GEN + 3));
+    assert_eq!(off.ticked_keys(), BTreeSet::new());
+}
+
+#[test]
+fn the_bar_counts_ticked_parts_and_says_what_they_are() {
+    let mut pg = page();
+    assert_eq!((pg.ticked_parts(), pg.ticked_phrase()), (0, String::new()));
+    pg.act(&Hit::AppTick("app.firefox".into()));
+    // two parts of Firefox, each safe: deleted for good, and they come back by themselves
+    assert_eq!(pg.ticked_parts(), 2);
+    assert_eq!(pg.ticked_phrase(), "deleted for good \u{b7} comes back by itself");
+    pg.act(&Hit::PartTick("app.chrome/cache".into()));
+    assert_eq!(pg.ticked_parts(), 3);
+    assert_eq!(pg.ticked_phrase(), "deleted for good \u{b7} comes back by itself \u{b7} takes time to get back");
+    // a part's line carries its risk and, for a safe one, that it comes back
+    let (c, p) = part(&pg, "app.firefox/startup");
+    assert_eq!(pg.part_sub(c, p), "Safe to delete \u{b7} comes back by itself");
+    // a ticked part that costs something says what, as 1.0.16's "Ticked: ..."
+    let (c, p) = part(&pg, "app.chrome/cache");
+    assert_eq!(pg.part_sub(c, p), format!("Ticked: {}", p.cost));
+}
+
+#[test]
+fn the_risk_shown_is_the_checked_findings_and_privacy_parts_get_privacy_words() {
+    let mut pg = page();
+    // Slack's cache: green in the catalogue, raised to orange by the checks
+    let (c, p) = part(&pg, "app.slack/cache");
+    assert_eq!(p.risk, Risk::Green, "the catalogue's");
+    assert_eq!(pg.part_risk(p), Risk::Orange);
+    let label = sprawl_shell::advisor_findings::risk_label(Risk::Orange);
+    assert_eq!(pg.part_sub(c, p), label, "no 'comes back by itself'");
+    assert_eq!(pg.part_tags(p), vec![(label.to_string(), TagTone::Risk(Risk::Orange))]);
+    // a privacy part: privacy wording, never a space label; its browser open says so
+    pg.privacy_on = true;
+    pg.take(own_of(report_of(OWN_GEN + 2, findings(), vec![cookies()])));
+    pg.procs = running("chrome.exe");
+    let f = cookies();
+    assert_eq!(pg.privacy_tags(&f), vec![("Privacy".to_string(), TagTone::Link), ("Google Chrome is open".to_string(), TagTone::Alert)]);
+    assert_eq!(joined(&pg.privacy_pieces(&f)), "Privacy \u{b7} close Google Chrome first");
+}
+
+#[test]
+fn the_window_draws_no_footer_under_this_page_and_its_notes_come_to_the_bar() {
+    let mut page = crate::page::Page::new(true, false, &Settings::default(), false);
+    page.tab = crate::page::CLEANERS_TAB;
+    let l = page.lay(1360.0, 860.0);
+    assert_eq!((l.pane.bottom(), l.foot.h), (850.0, 0.0));
+    page.tab = crate::page::SEARCH_TAB;
+    assert!(page.lay(1360.0, 860.0).foot.h > 0.0, "the other tabs keep it");
+    let mut pg = CleanersPage::new();
+    assert!(pg.hides_footer());
+    pg.show_said(Some("Copied the path."));
+    assert_eq!(pg.window_note.as_deref(), Some("Copied the path."));
+    assert_eq!(pg.bar_pieces().last().map(|p| (p.text.as_str(), p.tone)), Some(("Copied the path.", Tone::Said)));
+}
+
+#[test]
+fn tick_the_safe_ones_untick_all_and_a_goal_tick_exactly_what_1_0_16_ticks() {
+    let mut pg = page();
+    let (safe, bytes, up_to) = pg.safe();
+    // what comes back by itself: the green parts, never Chrome's amber cache, Slack's orange
+    // one or its logs of another account
+    assert_eq!(safe.into_iter().collect::<BTreeSet<_>>(), keys(&[FF_CACHE, FF_START, DISCORD]));
+    assert_eq!((bytes, up_to), (630 * MB + (1 << 30), false));
+    pg.act(&Hit::TickSafe);
+    assert_eq!(pg.ticked_keys(), keys(&[FF_CACHE, FF_START, DISCORD]));
+    pg.act(&Hit::Untick);
+    assert_eq!(pg.ticked_keys(), BTreeSet::new());
+    // enough for 1 GB: the plan's pick, green first; nothing orange, nothing of another
+    // account, and not everything
+    pg.goal.field_mut().set_text("1");
+    pg.act(&Hit::GoalTick);
+    assert_eq!(pg.ticked_keys(), keys(&[DISCORD]));
+    assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Ticked ")), "{:?}", pg.note);
+    // 20 GB can't be found: what can be is ticked, Chrome's amber cache among it, named
+    pg.goal.field_mut().set_text("20");
+    pg.act(&Hit::GoalTick);
+    assert_eq!(pg.ticked_keys(), keys(&[FF_CACHE, FF_START, DISCORD, CHROME]));
+    assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Only ")), "{:?}", pg.note);
+    assert_eq!(pg.goal_amber.as_deref(), Some("takes time to get back: Cache"));
+    pg.goal.field_mut().set_text("lots");
+    pg.act(&Hit::GoalTick);
+    assert_eq!(pg.note.as_deref(), Some("Type how many GB you need, like 20."));
+}
+
+#[test]
+fn review_and_preview_say_they_are_not_available_and_nothing_is_cleaned() {
+    let mut pg = page();
+    pg.act(&Hit::AppTick("app.firefox".into()));
+    pg.act(&Hit::Review);
+    assert_eq!(pg.note.as_deref(), Some(NOT_HERE_REVIEW));
+    assert!(!pg.cleanup.is_reviewing() && pg.cleanup.running.is_none() && pg.cleanup.done.is_none());
+    pg.act(&Hit::Preview);
+    assert_eq!(pg.note.as_deref(), Some(NOT_HERE_PREVIEW));
+    // the ticks are still there
+    assert_eq!(pg.ticked_sum().0, 2);
+    // another press says what it does instead
+    pg.act(&Hit::Rail(Entry::All));
+    assert_eq!(pg.note, None);
+}
+
+#[test]
+fn a_part_picked_shows_in_the_details_and_a_second_press_closes_them() {
+    let mut pg = page();
+    pg.act(&Hit::Part("app.chrome/cache".into()));
+    assert_eq!(pg.sel, Some(Sel::Part("app.chrome/cache".into())));
+    assert_eq!(pg.sel_row().map(|(c, p)| (c.name.as_str(), p.title.as_str())), Some(("Google Chrome", "Cache")));
+    pg.act(&Hit::Part("app.chrome/cache".into()));
+    assert_eq!(pg.sel, None);
+    // Keep more days: the next choice up, remembered (Chrome's cache keeps none of its own)
+    pg.act(&Hit::Part("app.chrome/cache".into()));
+    pg.act(&Hit::KeepMore);
+    assert_eq!(pg.memory.part_days.get("app.chrome/cache"), Some(&1));
+}
+
+#[test]
+fn turning_privacy_cleaners_off_leaves_their_entries_and_ticks() {
+    let mut pg = page();
+    let mut s = Settings::default();
+    s.set_bool(sprawl_advisor::privacy::SETTING, true);
+    pg.settings(&s);
+    assert!(pg.privacy_on && pg.own.is_none(), "their profiles are read: the read starts again");
+    pg.take(own_of(report_of(OWN_GEN + 5, findings(), vec![cookies()])));
+    let k = key(&cookies().path);
+    pg.act(&Hit::Rail(Entry::Browsers));
+    pg.act(&Hit::PrivacyTick(k.clone()));
+    assert_eq!(pg.cleanup.privacy_ticked().iter().cloned().collect::<Vec<_>>(), vec![k.clone()], "a real privacy part ticked");
+    s.set_bool(sprawl_advisor::privacy::SETTING, false);
+    pg.settings(&s);
+    assert_eq!(pg.entry, Entry::All);
+    assert!(pg.cleanup.privacy_ticked().is_empty());
+    // and a press on it now does nothing
+    assert!(!pg.act(&Hit::PrivacyTick(k)));
+}
+
+#[test]
+fn the_bar_gives_way_in_order_and_keeps_the_count_its_room() {
+    use crate::cleaners_draw::{bar_fit, BarFit};
+    // all of it
+    assert_eq!(bar_fit(1328.0, 250.0, 150.0, 540.0, 110.0, 50.0, 100.0), BarFit { step_names: true, steps: true, lead: true, safe_size: true });
+    // the steps' names first, then the goal's lead-in, the size, the steps (the count keeps
+    // 170 px: 150 + 170 + 540 + 110 + 50 = 1020)
+    let fit = |avail| {
+        let f = bar_fit(avail, 250.0, 150.0, 540.0, 110.0, 50.0, 100.0);
+        (f.step_names, f.lead, f.safe_size, f.steps)
+    };
+    assert_eq!(fit(1030.0), (false, true, true, true));
+    assert_eq!(fit(1000.0), (false, false, true, true));
+    assert_eq!(fit(900.0), (false, false, false, true));
+    assert_eq!(fit(800.0), (false, false, false, false));
+    // a long line under the count asks for more room (up to 360 px), and the steps' names go
+    let f = bar_fit(1300.0, 250.0, 150.0, 540.0, 110.0, 50.0, 400.0);
+    assert!(!f.step_names && f.lead && f.safe_size && f.steps);
+}
+
+#[test]
+fn the_bars_warnings_are_never_what_is_cut_and_notes_yield_to_them() {
+    let mut measure = |s: &str| s.chars().count() as f32 * 6.0;
+    let mut pg = page();
+    pg.privacy_on = true;
+    pg.take(own_of(report_of(OWN_GEN + 2, findings(), vec![cookies()])));
+    pg.act(&Hit::AppTick("app.firefox".into()));
+    pg.act(&Hit::PartTick("app.chrome/cache".into()));
+    pg.act(&Hit::AppTick("app.slack".into()));
+    pg.act(&Hit::PrivacyTick(key(&cookies().path)));
+    let pieces = pg.bar_pieces();
+    let texts: Vec<&str> = pieces.iter().map(|p| p.text.as_str()).collect();
+    // (Slack's orange cache is the user's own: to the Recycle Bin)
+    assert_eq!(texts, ["deleted for good", "to the Recycle Bin", "comes back by itself", "takes time to get back", "your own files", "privacy items are deleted without the Recycle Bin"]);
+    // a short room: what may go goes, from the end, never a warning
+    let (shown, fits) = crate::cleaners_draw::fit_pieces(&mut measure, &pieces, 700.0);
+    let texts: Vec<&str> = shown.iter().map(|p| p.text.as_str()).collect();
+    assert!(fits);
+    assert_eq!(texts, ["deleted for good", "takes time to get back", "your own files", "privacy items are deleted without the Recycle Bin"]);
+    let (shown, fits) = crate::cleaners_draw::fit_pieces(&mut measure, &pieces, 100.0);
+    assert!(!fits && shown.iter().all(|p| p.keep) && shown.len() == 3, "only the warnings, shortened as one");
+    // a press's note and the window's yield to them: the warnings first
+    pg.show_said(Some("Copied the path."));
+    let texts: Vec<String> = pg.bar_pieces().into_iter().map(|p| p.text).collect();
+    assert_eq!(texts, ["takes time to get back", "your own files", "privacy items are deleted without the Recycle Bin", "Copied the path."]);
+    // a goal's named amber note is a warning too, never the first to go
+    let mut pg = page();
+    pg.goal.field_mut().set_text("20");
+    pg.act(&Hit::GoalTick);
+    let pieces = pg.bar_pieces();
+    assert!(pieces.iter().any(|p| p.keep && p.text == "takes time to get back: Cache"), "{pieces:?}");
+    let (shown, _) = crate::cleaners_draw::fit_pieces(&mut measure, &pieces, 200.0);
+    assert!(shown.iter().any(|p| p.text == "takes time to get back: Cache"), "{shown:?}");
+}
+
+/// Draws the page in the window's pane at `w` by `h`: what it laid out.
+fn drawn(pg: &mut CleanersPage, w: f32, h: f32, dark: bool) -> (Rect, Geo) {
+    let mut gfx = Gfx::new();
+    let mut bmp = mdshared_text::Bitmap::new(w as u32, h as u32);
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let (pal, ink) = (look::palette(dark, false), look::ink(dark));
+    let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true };
+    // as the window lays it out for this page: no footer, the pane down to 10 px above the edge
+    let mut pane = crate::page::lay(w, h, true).pane;
+    pane.h = h - 10.0 - pane.y;
+    crate::cleaners_draw::draw(pg, &mut p, pane, &f);
+    (pane, pg.geo.clone())
+}
+
+fn hit_rect(geo: &Geo, h: &Hit) -> Option<Rect> {
+    geo.hits.iter().find(|(_, x)| x == h).map(|(r, _)| *r)
+}
+
+fn press(pg: &mut CleanersPage, r: Rect) {
+    pg.handle(&Event::Press { x: r.cx(), y: r.cy(), button: Button::Left, clicks: 1 });
+}
+
+fn release(pg: &mut CleanersPage, r: Rect) {
+    pg.handle(&Event::Release { x: r.cx(), y: r.cy(), button: Button::Left });
+}
+
+#[test]
+fn everything_drawn_is_inside_the_pane_and_the_three_columns_split_it() {
+    for (w, h) in [(1360.0, 860.0), (900.0, 560.0)] {
+        for dark in [true, false] {
+            let mut pg = page();
+            pg.act(&Hit::App("app.firefox".into()));
+            pg.act(&Hit::Part("web.firefox-cache".into()));
+            let (pane, geo) = drawn(&mut pg, w, h, dark);
+            for (r, hit) in &geo.hits {
+                assert!(r.x >= pane.x - 0.5 && r.right() <= pane.right() + 0.5 && r.y >= pane.y - 0.5 && r.bottom() <= pane.bottom() + 0.5, "{hit:?} at {r:?} outside {pane:?} ({w}x{h})");
+                // a row's hit is inside its own column: scrolled out of sight, it takes no press
+                if matches!(hit, Hit::App(_) | Hit::Part(..) | Hit::AppTick(_) | Hit::PartTick(..)) {
+                    assert!(r.y >= geo.list.y - 0.5 && r.bottom() <= geo.list.bottom() + 0.5, "{hit:?} at {r:?} outside the list {:?}", geo.list);
+                }
+                // the details' buttons and links are inside the pane's width
+                if matches!(hit, Hit::Files | Hit::Explorer | Hit::AskPart | Hit::KeepMore | Hit::Definition) {
+                    assert!(r.x >= geo.side.x - 0.5 && r.right() <= geo.side.right() + 0.5, "{hit:?} at {r:?} outside the details {:?} ({w}x{h})", geo.side);
+                }
+            }
+            // the details' two buttons are both there (the pane scrolled to its end), side by
+            // side or one under the other
+            pg.side_scroll = 1e6;
+            let (_, end) = drawn(&mut pg, w, h, dark);
+            let (files, explorer) = (hit_rect(&end, &Hit::Files).unwrap(), hit_rect(&end, &Hit::Explorer).unwrap());
+            assert!(files.right() <= explorer.x || files.bottom() <= explorer.y, "{files:?} {explorer:?}");
+            // the rail, the list and the details side by side, the list the widest at 1360
+            assert!(geo.list.x >= pane.x + 200.0 && geo.side.x > geo.list.right() - 1.0, "{geo:?}");
+            if w > 1000.0 {
+                assert_eq!(geo.side.w + 1.0, crate::cleaners_draw::SIDE_W);
+                assert!(geo.list.w > 600.0);
+            }
+            // every rail entry is there, or (a short window) the rail scrolls to it
+            let entries = [Entry::All, Entry::BuiltIn, Entry::Community, Entry::Proposed, Entry::Unknown];
+            if geo.rail_bar.is_none() {
+                for e in entries {
+                    assert!(geo.hits.iter().any(|(_, h)| *h == Hit::Rail(e)), "{e:?}");
+                }
+            } else {
+                assert!(h < 700.0 && geo.rail_content > geo.rail.h && geo.hits.iter().any(|(_, h)| *h == Hit::Rail(Entry::All)));
+            }
+            for b in [Hit::TickSafe, Hit::GoalTick, Hit::Goal, Hit::Why(NOT_HERE_PREVIEW.into()), Hit::Why(NOT_HERE_REVIEW.into())] {
+                assert!(geo.hits.iter().any(|(_, h)| *h == b), "{b:?} at {w}x{h}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_press_and_release_on_a_tick_ticks_it_and_the_wheel_scrolls() {
+    let mut pg = page();
+    let _ = drawn(&mut pg, 1360.0, 860.0, true);
+    let r = hit_rect(&pg.geo, &Hit::AppTick("app.firefox".into())).unwrap();
+    press(&mut pg, r);
+    release(&mut pg, r);
+    assert_eq!(pg.ticked_keys(), keys(&[FF_CACHE, FF_START]));
+    // the wheel over a list longer than its room moves it, within its content
+    for id in ["app.chrome", "app.firefox", "app.discord", "app.slack"] {
+        pg.act(&Hit::App(id.into()));
+    }
+    let _ = drawn(&mut pg, 900.0, 560.0, true);
+    let l = pg.geo.list;
+    assert!(pg.geo.list_content > l.h + 60.0, "{} in {}", pg.geo.list_content, l.h);
+    pg.handle(&Event::PointerMove { x: l.cx(), y: l.cy() });
+    pg.handle(&Event::Wheel { dx: 0.0, dy: -60.0, precise: true });
+    assert_eq!(pg.list_scroll, 60.0, "moved");
+    pg.handle(&Event::Wheel { dx: 0.0, dy: -100000.0, precise: true });
+    assert_eq!(pg.list_scroll, pg.geo.list_content - l.h, "to the end, no further");
+}
+
+#[test]
+fn a_read_installed_between_press_and_release_cant_redirect_the_click() {
+    let (s, saved) = sink(false);
+    let mut pg = saving_page(s);
+    let _ = drawn(&mut pg, 1360.0, 860.0, true);
+    // the press on Chrome's tick, the first row
+    assert_eq!(pg.rows[0].id, "app.chrome");
+    let r = hit_rect(&pg.geo, &Hit::AppTick("app.chrome".into())).unwrap();
+    press(&mut pg, r);
+    // a read lands: Firefox is now the bigger, and the first row
+    let mut f = findings();
+    f[0].bytes = 5 << 30;
+    pg.take(own_of(report_of(OWN_GEN + 2, f, Vec::new())));
+    assert_eq!(pg.rows[0].id, "app.firefox");
+    release(&mut pg, r);
+    pg.poll();
+    assert_eq!(pg.ticked_keys(), BTreeSet::new(), "nothing ticked");
+    assert!(saved.lock().unwrap().is_empty() && pg.memory.cleaner_ticks.is_empty(), "nothing remembered");
+    // a press over places laid out for the report before, with none drawn since, takes nothing
+    pg.geo.hits = vec![(r, Hit::AppTick("app.chrome".into()))];
+    pg.geo.gen = Some(OWN_GEN + 1);
+    press(&mut pg, r);
+    release(&mut pg, r);
+    assert_eq!(pg.ticked_keys(), BTreeSet::new(), "laid out for another report");
+}
+
+#[test]
+fn a_disabled_control_only_says_why() {
+    let (s, saved) = sink(false);
+    let mut pg = CleanersPage::new().wired(None, Some(s), None);
+    pg.inline = true;
+    // the choices saved last time, and Settings says not to put them back
+    let mut s = Settings::default();
+    s.set_bool(USUAL_TICKS_KEY, false);
+    pg.settings(&s);
+    let mut first = CleanersPage::new();
+    first.take(own(OWN_GEN + 1));
+    first.act(&Hit::PartTick("app.discord/cache".into()));
+    pg.memory = first.memory.clone();
+    pg.memory_base = Some(pg.memory.clone());
+    let before = pg.memory.clone();
+    assert_eq!(before.cleaner_ticks, ["app.discord/cache"]);
+    // nothing read yet: Tick the safe ones and the goal's Tick say so
+    let _ = drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(hit_rect(&pg.geo, &Hit::TickSafe).is_none() && hit_rect(&pg.geo, &Hit::GoalTick).is_none());
+    assert!(hit_rect(&pg.geo, &Hit::Why(WHY_NOT_READ.into())).is_some());
+    pg.take(own(OWN_GEN + 2));
+    assert_eq!(pg.ticked_keys(), BTreeSet::new(), "not put back");
+    // Tick my usual ones with none to tick: drawn disabled, and its press only says why
+    let _ = drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(hit_rect(&pg.geo, &Hit::Usual).is_none());
+    let r = hit_rect(&pg.geo, &Hit::Why(WHY_NO_USUAL.into())).unwrap();
+    press(&mut pg, r);
+    release(&mut pg, r);
+    assert_eq!(pg.note.as_deref(), Some(WHY_NO_USUAL));
+    // and Usual itself, with no keys, ticks and remembers nothing
+    pg.act(&Hit::Usual);
+    pg.poll();
+    assert_eq!(pg.ticked_keys(), BTreeSet::new());
+    assert!(saved.lock().unwrap().is_empty(), "the memory on disk is not written");
+    assert_eq!(pg.memory.cleaner_ticks, before.cleaner_ticks);
+    // Check again while a read goes on says so
+    let (rd, _) = reader(ok);
+    let mut busy = CleanersPage::new().wired(Some(rd), None, None);
+    busy.inline = true;
+    busy.start_read();
+    let _ = drawn(&mut busy, 1360.0, 860.0, true);
+    assert!(hit_rect(&busy.geo, &Hit::Check).is_none() && hit_rect(&busy.geo, &Hit::Why(WHY_BUSY.into())).is_some());
+}
+
+#[test]
+fn a_tick_goes_when_its_finding_changed_and_a_removed_privacy_part_doesnt_come_back_ticked() {
+    let mut pg = page();
+    pg.privacy_on = true;
+    pg.take(own_of(report_of(OWN_GEN + 2, findings(), vec![cookies()])));
+    pg.act(&Hit::PartTick("app.chrome/cache".into()));
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    pg.act(&Hit::PrivacyTick(key(&cookies().path)));
+    // a new read: Discord's the same, Chrome's cache at the same path is now orange
+    let mut f = findings();
+    f[2].risk = Risk::Orange;
+    pg.take(own_of(report_of(OWN_GEN + 3, f, vec![cookies()])));
+    assert_eq!(pg.ticked_keys(), keys(&[DISCORD]), "the changed one goes");
+    assert_eq!(pg.cleanup.privacy_ticked().len(), 1, "the unchanged privacy part stays");
+    // its action changed: it goes too
+    let mut f = findings();
+    f[3].set_action(Action::Remove, false);
+    pg.take(own_of(report_of(OWN_GEN + 4, f, vec![cookies()])));
+    assert_eq!(pg.ticked_keys(), BTreeSet::new());
+    // the privacy part gone in a read, and back in the next: not ticked
+    pg.take(own_of(report_of(OWN_GEN + 5, findings(), Vec::new())));
+    pg.take(own_of(report_of(OWN_GEN + 6, findings(), vec![cookies()])));
+    assert!(pg.cleanup.privacy_ticked().is_empty());
+    // Keep more days is the user's own change: the tick stays on the finding it changed
+    pg.act(&Hit::PartTick("app.chrome/cache".into()));
+    pg.act(&Hit::Part("app.chrome/cache".into()));
+    pg.act(&Hit::KeepMore);
+    let mut f = findings();
+    f[2].set_action(Action::Clear { days: 1 }, false);
+    pg.take(own_of(report_of(OWN_GEN + 7, f, vec![cookies()])));
+    assert_eq!(pg.ticked_keys(), keys(&[CHROME]));
+}
+
+#[test]
+fn keep_more_days_during_a_read_reads_again() {
+    let (rd, jobs) = reader(ok);
+    let mut pg = CleanersPage::new().wired(Some(rd), None, None);
+    pg.inline = true;
+    pg.take(own(OWN_GEN + 1));
+    pg.start_read();
+    // while it reads, the user keeps more days of Chrome's cache
+    pg.act(&Hit::Part("app.chrome/cache".into()));
+    pg.act(&Hit::KeepMore);
+    assert!(pg.poll());
+    let jobs = jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 2, "the read begun before the change is read again");
+    assert_eq!(jobs[1].as_ref().and_then(|m| m.part_days.get("app.chrome/cache")), Some(&1), "with the change");
+}
+
+#[test]
+fn a_read_that_came_back_while_the_tab_was_away_is_checked_for_age() {
+    let (rd, jobs) = reader(|gen| {
+        let mut o = own(gen);
+        o.began = SystemTime::now() - Duration::from_secs(600);
+        Answer { memory: None, procs: None, own: Ok(o) }
+    });
+    let mut pg = CleanersPage::new().wired(Some(rd), None, None);
+    pg.inline = true;
+    pg.start_read();
+    // the tab opens later: the read's answer is taken, and it is old
+    pg.shown();
+    assert!(pg.own.is_some());
+    assert_eq!(jobs.lock().unwrap().len(), 2, "read again");
+}
+
+#[test]
+fn a_memory_that_couldnt_be_read_is_said_and_nothing_is_saved() {
+    let (rd, _) = reader(|gen| Answer { memory: Some(Err("line 3: expected a table".into())), procs: None, own: Ok(own(gen)) });
+    let (s, saved) = sink(false);
+    let mut pg = CleanersPage::with_policy(Policy::LIVE).wired(Some(rd), Some(s), None);
+    pg.inline = true;
+    pg.start_read();
+    pg.poll();
+    let first = pg.bar_pieces().into_iter().next().unwrap();
+    assert_eq!(first, Piece::new(sprawl_shell::advisor_logic::memory_unreadable("line 3: expected a table"), true, Tone::Warn));
+    assert!(first.text.contains("won't write over it"), "saving is off, and said");
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    pg.poll();
+    assert!(saved.lock().unwrap().is_empty());
+}
+
+#[test]
+fn runs_that_may_not_read_the_profile_read_and_write_nothing() {
+    assert_eq!(Policy::for_run(true, false), Policy::SEALED, "a picture's");
+    assert_eq!(Policy::for_run(false, true), Policy::SEALED, "a timed run's");
+    assert_eq!(Policy::for_run(false, false), Policy::LIVE);
+    // a sealed page (every test's) has nothing to read with and nothing to write with
+    let mut pg = CleanersPage::new();
+    assert!(!pg.reads() && pg.saves.sink.is_none() && pg.procs_reader.is_none());
+    pg.start_read();
+    assert!(pg.reading().is_none());
+    pg.take(own(OWN_GEN + 1));
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    assert!(pg.saves.going.is_none(), "nothing written");
+    let live = CleanersPage::with_policy(Policy::LIVE);
+    assert!(live.reads() && live.saves.sink.is_some() && live.procs_reader.is_some());
+}
+
+/// A folder of this test's own under the worktree's target folder.
+fn scratch(tag: &str) -> PathBuf {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(r"..\..\target\c22r1-tests").join(format!("{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+#[test]
+fn a_pictures_read_reads_only_inside_its_fixture_and_shows_it_as_c() {
+    let root = scratch("fixture");
+    let fx = root.join("drive");
+    let inside = fx.join(r"Users\Ada\AppData\Local\Temp");
+    let outside = root.join("outside");
+    for d in [&inside, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("a.tmp"), vec![b'x'; 10]).unwrap();
+    }
+    let read = fixture_reader(fx.clone());
+    let a = read(Job { roots: vec![inside.clone(), outside.clone()], memory: None, privacy_on: false, gen: OWN_GEN + 1, progress: Progress::new(), profile: false });
+    let own = a.own.unwrap();
+    assert_eq!(own.roots, 1, "only the folder inside the fixture");
+    assert!(a.memory.is_none() && a.procs == Some(HashSet::new()), "no memory read, nothing running");
+    // a fixture's own folder: a sibling whose name starts the same is outside it
+    let twin = root.join("drive2");
+    std::fs::create_dir_all(&twin).unwrap();
+    let a = read(Job { roots: vec![twin], memory: None, privacy_on: false, gen: OWN_GEN + 2, progress: Progress::new(), profile: false });
+    assert!(matches!(a.own, Err(OwnFailed::NoFolders)));
+    // its paths shown from C:, whatever their case
+    let mut pg = CleanersPage::new();
+    pg.fixture = Some(fx.clone());
+    let shown = pg.shown_text(&format!(r"{}\Users\Ada", fx.display().to_string().to_uppercase()));
+    assert_eq!(shown, r"C:\Users\Ada");
+    pg.fixture = None;
+    assert_eq!(pg.shown_text(r"D:\x"), r"D:\x", "not a picture: as it is");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn saves_go_one_at_a_time_on_a_worker_merged_with_the_last_saved_and_failures_are_said() {
+    let (s, saved) = sink(false);
+    let mut pg = saving_page(s);
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    pg.act(&Hit::PartTick("app.firefox/startup".into()));
+    pg.act(&Hit::PartTick("web.firefox-cache".into()));
+    assert_eq!(saved.lock().unwrap().len(), 1, "one going; the others wait");
+    pg.poll();
+    {
+        let saved = saved.lock().unwrap();
+        assert_eq!(saved.len(), 2, "the latest goes once the first is done");
+        assert_eq!(saved[1].1, saved[0].0, "merged with what the first saved");
+        assert_eq!(saved[1].0.cleaner_ticks, ["app.discord/cache", "app.firefox/startup", "web.firefox-cache"]);
+    }
+    pg.poll();
+    assert_eq!(pg.memory_base.as_ref().map(|m| m.cleaner_ticks.clone()), Some(pg.memory.cleaner_ticks.clone()), "the last saved is the next base");
+    // a failure is said in the bar
+    let (s, _) = sink(true);
+    let mut pg = saving_page(s);
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    pg.poll();
+    assert_eq!(pg.save_error(), Some("the disk is full"));
+    assert!(pg.bar_pieces().iter().any(|p| p.keep && p.text == "Couldn't save what the advisor remembers: the disk is full"));
+}
+
+#[test]
+fn drawing_uses_what_was_worked_out_with_the_read() {
+    let big = home().join(r"AppData\Local\Big");
+    let mut pg = CleanersPage::new();
+    let mut o = own(OWN_GEN + 1);
+    // the tree has nothing in it: a list worked out on the draw would be empty
+    o.derived.unclaimed = vec![(big.clone(), 5 << 30)];
+    pg.take(o);
+    assert_eq!(pg.unclaimed(), [(big, 5 << 30)]);
+    pg.act(&Hit::Rail(Entry::Unknown));
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    let mut two = CleanersPage::new();
+    let mut o = own(OWN_GEN + 1);
+    o.derived.unclaimed = vec![(home().join(r"AppData\Local\Big"), 5 << 30), (home().join(r"AppData\Local\Bigger"), 6 << 30)];
+    two.take(o);
+    two.act(&Hit::Rail(Entry::Unknown));
+    let (_, more) = drawn(&mut two, 1360.0, 860.0, true);
+    assert_eq!(more.list_content - geo.list_content, crate::cleaners_draw::PART_H, "a row for each");
+    // the biggest files: a bounded pick, biggest first, and the count of them all
+    let mut nodes = vec![Node { is_dir: true, children: (1..=20).collect(), ..Default::default() }];
+    for i in 1..=20u64 {
+        nodes.push(Node { name: format!("f{i}"), size: i * 100, ..Default::default() });
+    }
+    let t = Tree { volumes: Vec::new(), root_path: home(), nodes, errors: 0, method: ScanMethod::Walk };
+    let (count, top) = biggest_files(&t, [0usize].into_iter(), 12);
+    assert_eq!(count, 20);
+    assert_eq!(top.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(), (9..=20).rev().map(|i| format!("f{i}")).collect::<Vec<_>>());
+    // worked out when asked for, not on a draw
+    let mut pg = page();
+    pg.act(&Hit::Part("app.discord/cache".into()));
+    assert!(pg.files_list.is_none());
+    pg.act(&Hit::Files);
+    assert_eq!(pg.files_list.as_ref().map(|(k, g, n, _)| (k.as_str(), *g, *n)), Some(("app.discord/cache", OWN_GEN + 1, 0)));
+}
+
+#[test]
+fn at_900_by_560_a_parts_line_has_room_and_its_warnings_show_whole() {
+    let mut pg = page();
+    pg.procs = running("chrome.exe");
+    pg.act(&Hit::App("app.chrome".into()));
+    pg.act(&Hit::App("app.slack".into()));
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    let sub = |geo: &Geo, k: &str| geo.subs.iter().find(|(key, _)| key == k).map(|(_, s)| s.clone());
+    assert_eq!(sub(&geo, "app.chrome/cache").as_deref(), Some("Takes time to get back \u{b7} Google Chrome is open: close it first"));
+    assert_eq!(sub(&geo, "app.slack/cache").as_deref(), Some(sprawl_shell::advisor_findings::risk_label(Risk::Orange)));
+    // a ticked part's cost, whole
+    pg.act(&Hit::PartTick("app.chrome/cache".into()));
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    let cost = part(&pg, "app.chrome/cache").1.cost.clone();
+    assert_eq!(sub(&geo, "app.chrome/cache"), Some(format!("Ticked: {cost}")));
+    // the privacy parts' lines too
+    let mut pg = page();
+    pg.privacy_on = true;
+    pg.take(own_of(report_of(OWN_GEN + 2, findings(), vec![cookies()])));
+    pg.procs = running("chrome.exe");
+    pg.act(&Hit::Rail(Entry::Browsers));
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    assert_eq!(sub(&geo, &key(&cookies().path)).as_deref(), Some("Privacy \u{b7} close Google Chrome first"));
+}
+
+#[test]
+fn the_scroll_offsets_are_brought_back_when_the_window_grows() {
+    let mut pg = page();
+    for id in ["app.chrome", "app.firefox", "app.discord", "app.slack"] {
+        pg.act(&Hit::App(id.into()));
+    }
+    pg.act(&Hit::Part("app.slack/logs".into()));
+    let _ = drawn(&mut pg, 900.0, 560.0, true);
+    pg.list_scroll = 1e6;
+    pg.side_scroll = 1e6;
+    pg.rail_scroll = 1e6;
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!((pg.list_scroll - (geo.list_content - geo.list.h)).abs() < 0.5, "at the bottom: {} of {}", pg.list_scroll, geo.list_content - geo.list.h);
+    assert!(pg.list_scroll > 0.0);
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert_eq!(pg.list_scroll, (geo.list_content - geo.list.h).max(0.0));
+    assert!((pg.side_scroll - (geo.side_content - geo.side.h).max(0.0)).abs() < 0.5 && (pg.rail_scroll - (geo.rail_content - geo.rail.h).max(0.0)).abs() < 0.5);
+    // the first entry is in view, and takes a press
+    pg.list_scroll = 1e6;
+    let _ = drawn(&mut pg, 900.0, 560.0, true);
+    pg.act(&Hit::App("app.slack".into()));
+    pg.act(&Hit::App("app.discord".into()));
+    pg.act(&Hit::App("app.firefox".into()));
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    let r = hit_rect(&geo, &Hit::App("app.chrome".into())).expect("the first entry takes a press");
+    assert!(r.y >= geo.list.y - 0.5 && r.h > 30.0, "{r:?} in {:?}", geo.list);
+    let r = hit_rect(&geo, &Hit::Rail(Entry::All)).unwrap();
+    assert!(r.h > 20.0 && r.y >= geo.rail.y);
+}
+
+#[test]
+fn every_unavailable_control_says_why() {
+    let mut pg = page();
+    pg.act(&Hit::App("app.slack".into()));
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    // Slack's logs, of another account: a lock, and why
+    let (_, logs) = part(&pg, "app.slack/logs");
+    assert_eq!(pg.part_why_not(logs), Some("Another account's"));
+    let r = hit_rect(&geo, &Hit::Why("Another account's".into())).expect("the lock says why");
+    press(&mut pg, r);
+    release(&mut pg, r);
+    assert_eq!(pg.note.as_deref(), Some("Another account's"));
+    assert!(pg.ticked_keys().is_empty());
+    // held privacy parts are named, with their reasons, before there being nothing
+    let mut pg = page();
+    pg.privacy_on = true;
+    let mut r = report_of(OWN_GEN + 2, findings(), Vec::new());
+    r.privacy_held = vec![(cookies(), "Chrome is open".into())];
+    pg.take(own_of(r));
+    pg.act(&Hit::Rail(Entry::Browsers));
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(geo.subs.iter().any(|(k, s)| k == "held" && s == "Cookies: Chrome is open"), "{:?}", geo.subs);
+}
+
+#[test]
+fn the_programs_running_are_looked_at_again_as_the_look_ages() {
+    let looks = Arc::new(Mutex::new(0));
+    let l = looks.clone();
+    let procs: Procs = Arc::new(move || {
+        *l.lock().unwrap() += 1;
+        Some(["discord.exe".to_string()].into_iter().collect())
+    });
+    let mut pg = CleanersPage::new().wired(None, None, Some(procs));
+    pg.inline = true;
+    pg.take(own(OWN_GEN + 1));
+    let t0 = Instant::now();
+    pg.procs = Some((t0, Some(HashSet::new())));
+    pg.refresh_procs(t0 + Duration::from_secs(1));
+    assert_eq!(*looks.lock().unwrap(), 0, "still fresh");
+    pg.refresh_procs(t0 + Duration::from_secs(4));
+    assert_eq!(*looks.lock().unwrap(), 1);
+    pg.poll();
+    let f = pg.report().unwrap().findings[3].clone();
+    assert_eq!(pg.app_open(&f).map(|(app, _)| app), Some("Discord".to_string()));
+}
+
+#[test]
+fn estimated_sizes_say_up_to_wherever_they_are_shown() {
+    let mut f = findings();
+    // Firefox's startup cache keeps its last week: what goes is up to its size
+    f[1].set_action(Action::Clear { days: 7 }, false);
+    let mut pg = CleanersPage::new();
+    pg.take(own_of(report_of(OWN_GEN + 1, f, Vec::new())));
+    let (_, _, up_to) = pg.safe();
+    assert!(up_to, "Tick the safe ones' size");
+    assert!(pg.app_estimate(&pg.rows[row(&pg, "app.firefox")]));
+    assert!(!pg.app_estimate(&pg.rows[row(&pg, "app.discord")]));
+    pg.goal.field_mut().set_text("20");
+    pg.act(&Hit::GoalTick);
+    assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Only up to ")), "{:?}", pg.note);
+}

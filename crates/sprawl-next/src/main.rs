@@ -1138,15 +1138,7 @@ impl Next {
             // the Search table has no such column (its tab's refusal, as the WinUI front end's)
             Cmd::SortTitle(title) if !self.page.on_search() => self.sort_view(&view_of(cx), ViewCmd::Sort(title), title),
             Cmd::SortTitle(title) => self.page.said = Some(commands_logic::sort_refusal(page::TABS[self.page.tab], title)),
-            Cmd::View(ViewCmd::CopyInfo) => {
-                // the rows on screen of the table shown
-                let tab = self.page.tab;
-                if self.page.slots.get(tab).is_some_and(|s| s.is_built()) {
-                    self.view_command(&view_of(cx), tab, ViewCmd::CopyInfo);
-                } else {
-                    self.page.said = Some("Copy file and size info: open Tree View or File View first.".into());
-                }
-            }
+            Cmd::View(ViewCmd::CopyInfo) => self.copy_info(&view_of(cx)),
             // folding and the parent are Tree View's, whichever tab is shown
             Cmd::View(v) => self.tree_command(&view_of(cx), cx.now(), v),
             Cmd::ShowTypes => {
@@ -1572,6 +1564,17 @@ impl Next {
         Some(done)
     }
 
+    /// File > Copy file and size info: the rows on screen of the table shown; a tab with no
+    /// table of the scan's files (Search, Cleaners) says so.
+    fn copy_info(&mut self, view: &View) {
+        let tab = self.page.tab;
+        if self.page.slots.get(tab).is_some_and(|s| s.has_table()) {
+            self.view_command(view, tab, ViewCmd::CopyInfo);
+        } else {
+            self.page.said = Some(COPY_INFO_REFUSAL.into());
+        }
+    }
+
     /// File > Reset tree expansion, Expand All, Select Parent and Reselect Child (and the row
     /// menu's Expand All) are Tree View's, whichever tab is shown. From File View the row the
     /// user had there is carried over first ([`carry_row`](Self::carry_row)), so the command acts
@@ -1581,7 +1584,9 @@ impl Next {
     /// and its picks as they are. Expand All on a file does nothing, as there.
     fn tree_command(&mut self, view: &View, now: Instant, v: ViewCmd) {
         let from = self.page.tab;
-        if from != page::TREE_TAB && matches!(v, ViewCmd::SelectParent | ViewCmd::ExpandAll) && self.page.slots.get(from).is_some_and(|s| s.is_built()) {
+        // a tab with a table of the scan's files carries its row over; one with none (Search,
+        // Cleaners) leaves Tree View's own
+        if from != page::TREE_TAB && matches!(v, ViewCmd::SelectParent | ViewCmd::ExpandAll) && self.page.slots.get(from).is_some_and(|s| s.has_table()) {
             let node = self.page.slots.get_mut(from).and_then(|s| s.body()).and_then(|b| b.primary_node());
             let Some(node) = node else {
                 // no row on that tab: nothing to act on
@@ -1640,6 +1645,36 @@ impl Next {
         let (w, h) = cx.size();
         let view = View { w, h, active: cx.focused(), maximized: cx.maximized(), caret_on: false, bar_active: false };
         self.body_event(cx, event, &view)
+    }
+
+    /// The shown tab's page has a text box with the keyboard (the Cleaners goal box): its
+    /// frame. None on Search, while a popup is open, or while the window's own boxes or the
+    /// menu bar have the keyboard.
+    fn body_box(&mut self, popup: bool) -> Option<Rect> {
+        if self.page.on_search() || popup || self.page.focus != Focus::Rows || self.page.strip.is_active() {
+            return None;
+        }
+        self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()).and_then(|b| b.typing())
+    }
+
+    /// Where the input method's window goes for the shown page's box.
+    fn body_ime(&mut self) -> Option<Rect> {
+        self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()).and_then(|b| b.ime_rect())
+    }
+
+    /// The tab's page whose timer `name` is (the Cleaners goal box's edge scroll), by tab.
+    fn timer_owner(&mut self, name: &str) -> Option<usize> {
+        self.page.slots.iter_mut().position(|s| s.body().is_some_and(|b| b.owns_timer(name)))
+    }
+
+    /// A timer of a tab's page: given to the page whose it is. True when one took it.
+    fn body_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        let Some(tab) = self.timer_owner(name) else { return false };
+        if let Some(body) = self.page.slots.get_mut(tab).and_then(|s| s.body()) {
+            body.timer(cx, name);
+        }
+        cx.request_redraw_all();
+        true
     }
 
     /// Gives the shown tab's built body an event; true when it took it.
@@ -2203,6 +2238,7 @@ impl App for Next {
                 return;
             }
             _ if self.settings_timer(cx, name) => return,
+            _ if self.body_timer(cx, name) => return,
             "filter" => {
                 self.apply_filter(false);
                 cx.request_redraw_all();
@@ -2236,7 +2272,13 @@ impl App for Next {
             Focus::Rows => false,
         };
         let focused = typing && active;
-        let caret_on = if self.page.focus == Focus::Filter {
+        // a box of the tab's page has the keyboard (the Cleaners goal box): its caret blinks
+        let body_box = self.body_box(popup);
+        let caret_on = if body_box.is_some() {
+            let blink = self.blink;
+            let anim = cx.anim();
+            self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()).is_some_and(|b| b.caret(anim, blink, active))
+        } else if self.page.focus == Focus::Filter {
             self.page.filter.field_mut().blink_caret(cx.anim(), "filter", self.blink, focused)
         } else {
             self.page.field.field_mut().blink_caret(cx.anim(), "search", self.blink, focused)
@@ -2283,6 +2325,9 @@ impl App for Next {
             // the caret's blink redraws its box only
             cx.animating(ime_rect);
         }
+        if let Some(r) = body_box.filter(|_| active) {
+            cx.animating(r);
+        }
         if self.page.header.job.is_some() && self.page.show_header {
             // the bar runs and the count of items read goes up while a scan reads
             cx.animating(header::cards(l.cards).select);
@@ -2302,7 +2347,12 @@ impl App for Next {
         let menu_open = self.page.input.menu_open() || self.page.filter_input.menu_open();
         let ime = typing && !menu_open;
         let text_rect = if self.page.focus == Focus::Filter { self.page.filter.text_rect(l.filter) } else { self.page.field.text_rect(l.field) };
-        cx.set_ime_focus(ime.then_some(text_rect));
+        let ime_at = match body_box {
+            // the page's box, by its text (none while its edit menu is open)
+            Some(_) => self.body_ime(),
+            None => ime.then_some(text_rect),
+        };
+        cx.set_ime_focus(ime_at);
         self.snap_button(cx, w);
         self.marks.drawn.get_or_insert_with(Instant::now);
     }
@@ -2507,9 +2557,10 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
 /// (the picker lists the scanned folder's own drive, named plainly).
 fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
+    sprawl_advisor::set_read_only(true);
     let dark = a.dark.unwrap_or_else(platform::system_is_dark);
     let mut gfx = Gfx::new();
-    let mut page = Page::new(dark, false, &Settings::default(), gfx.has_system_icon(page::icon::SEARCH));
+    let mut page = Page::with_policy(dark, false, &Settings::default(), gfx.has_system_icon(page::icon::SEARCH), run_policy(a));
     if let Some(section) = &a.settings {
         return settings_picture(a, section, &mut page, &mut gfx, out);
     }
@@ -2675,6 +2726,15 @@ fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &mut Gfx, out
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
 }
 
+/// What File > Copy file and size info says on a tab with no table of the scan's files.
+const COPY_INFO_REFUSAL: &str = "Copy file and size info: open Tree View or File View first.";
+
+/// What a run may read and write of the user's: a picture's (`--screenshot`) and a timed run's
+/// (`--seconds`, `--time-first-paint`) nothing; a window opened to be used, its own.
+fn run_policy(a: &Args) -> cleaners_page::Policy {
+    cleaners_page::Policy::for_run(a.shot.is_some(), a.time || a.seconds.is_some())
+}
+
 fn main() {
     let main = Instant::now();
     clock::born();
@@ -2700,7 +2760,13 @@ fn main() {
     marks.step("arguments read");
     let dark = platform::system_is_dark();
     marks.step("theme asked");
-    let mut page = Page::new(dark, false, &Settings::default(), false);
+    // what this run may read and write of the user's, settled before the page is made: a
+    // timed run reads none of it and writes nothing, the Advisor's own files included
+    let policy = run_policy(&a);
+    if policy != cleaners_page::Policy::LIVE {
+        sprawl_advisor::set_read_only(true);
+    }
+    let mut page = Page::with_policy(dark, false, &Settings::default(), false, policy);
     marks.step("page made");
     if !a.query.is_empty() {
         // searched as soon as a place is read
@@ -3480,5 +3546,96 @@ mod tests {
         // a folder given at start, for Search
         let place = find::scan(dir.path(), &skips).unwrap();
         assert!(place.ix.len() > 1 && (0..place.ix.len() as u32).all(|id| place.ix.name(id) != "skip.bin"));
+    }
+
+    /// A Cleaners page of the tests' own, with a read taken (its reader answers on the
+    /// caller's thread), or with the read started and its answer waiting.
+    fn cleaners(started: bool) -> cleaners_page::CleanersPage {
+        let mut pg = cleaners_page::CleanersPage::new().wired(Some(cleaners_page::tests::ok_reader()), None, None);
+        pg.inline = true;
+        pg.start_read();
+        if !started {
+            pg.poll();
+        }
+        pg
+    }
+
+    #[test]
+    fn the_cleaners_goal_box_has_its_caret_input_method_timer_and_menu_through_the_window() {
+        let mut n = next();
+        let mut pg = cleaners(false);
+        // drawn once, so the box has its place; the box pressed has the keyboard
+        let _ = cleaners_page::tests::draw_for(&mut pg, WINDOW.w, WINDOW.h);
+        let goal = pg.geo.goal;
+        assert!(goal.w > 0.0);
+        pg.goal_focused = true;
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
+        n.show_tab_at(Instant::now(), page::CLEANERS_TAB);
+        assert_eq!(n.page.focus, Focus::Rows, "the tab's page has the keyboard");
+        // the window keeps its caret blinking there, and its input method by its text
+        assert_eq!(n.body_box(false), Some(goal));
+        let ime = n.body_ime().expect("the input method by the box");
+        assert!(goal.x <= ime.x && ime.right() <= goal.right(), "{ime:?} in {goal:?}");
+        // its edge-scroll timer is the page's
+        assert_eq!(n.timer_owner(cleaners_page::GOAL_TIMER), Some(page::CLEANERS_TAB));
+        assert_eq!(n.timer_owner("filter"), None);
+        // the filter box takes the keyboard, or a popup opens: not the page's box then
+        n.page.focus = Focus::Filter;
+        assert_eq!(n.body_box(false), None);
+        n.page.focus = Focus::Rows;
+        assert_eq!(n.body_box(true), None);
+        // a right-click opens its edit menu: a popup of the page's, which the window draws and
+        // gives every event to first; the input method waits while it is open
+        let mut gfx = Gfx::new();
+        let mut pg = cleaners(false);
+        let _ = cleaners_page::tests::draw_for(&mut pg, WINDOW.w, WINDOW.h);
+        pg.goal_focused = true;
+        pg.right_click_goal(&mut gfx);
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
+        assert!(n.page.slots[page::CLEANERS_TAB].menu_open());
+        assert!(n.page.slots[page::CLEANERS_TAB].menu_bounds().is_some());
+        assert_eq!(n.body_ime(), None);
+        // another tab: the menu closes
+        n.show_tab_at(Instant::now(), page::TREE_TAB);
+        assert!(!n.page.slots[page::CLEANERS_TAB].menu_open());
+    }
+
+    #[test]
+    fn the_file_commands_on_a_tab_with_no_table_say_so_or_act_on_tree_view() {
+        let mut n = next();
+        n.page.tab = page::CLEANERS_TAB;
+        n.copy_info(&WINDOW);
+        assert_eq!(n.page.said.as_deref(), Some(COPY_INFO_REFUSAL));
+        // Select Parent from Cleaners acts on Tree View's own row, as from Search
+        let a = fixture();
+        let (cache, _) = with_views(&mut n, &a, true);
+        prepare(&mut n, &cache, &[page::TREE_TAB, page::FILES_TAB]);
+        let carried = n.carry_row(&WINDOW, 4);
+        assert!(carried.redraw, "Tree View on big.bin");
+        n.page.tab = page::CLEANERS_TAB;
+        n.tree_command(&WINDOW, Instant::now(), ViewCmd::SelectParent);
+        assert_eq!(body(&mut n, page::TREE_TAB).primary_node(), Some(3), "big.bin's folder");
+        assert_eq!(n.page.tab, page::TREE_TAB, "shown");
+    }
+
+    #[test]
+    fn the_tabs_count_takes_a_read_that_came_back_while_its_tab_was_away() {
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(cleaners(true));
+        assert_eq!(n.page.tab, page::SEARCH_TAB);
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(WINDOW.w as u32, WINDOW.h as u32);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        n.page.paint(&mut p, &WINDOW, None);
+        assert_eq!(n.page.counts[page::CLEANERS_TAB], Some(4));
+    }
+
+    #[test]
+    fn a_picture_and_a_timed_run_read_none_of_the_users_and_a_window_its_own() {
+        let line = |words: &[&str]| args_from(words.iter().map(std::ffi::OsString::from)).unwrap();
+        assert_eq!(run_policy(&line(&["--screenshot", "out.png"])), cleaners_page::Policy::SEALED);
+        assert_eq!(run_policy(&line(&["--seconds", "3"])), cleaners_page::Policy::SEALED);
+        assert_eq!(run_policy(&line(&["--time-first-paint"])), cleaners_page::Policy::SEALED);
+        assert_eq!(run_policy(&line(&[])), cleaners_page::Policy::LIVE);
     }
 }
