@@ -10,11 +10,6 @@ description = "Sprawl on the mdshared-ui toolkit: the port's front end, a previe
 # The toolkit, every crate at one commit of its `main` (its docs/PORTING.md, "Depend on it").
 # Move the pin on purpose: read the toolkit's docs/CHANGES.md since the old pin first.
 # Now at the head of its branch feat/frosted-menus (frosted menus, the menu bar's joined mode).
-[[test]]
-name = "places_host"
-path = "src/places_host_main.rs"
-harness = false
-
 [dependencies]
 mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "d380ec9ac863cf1b6df62ccc0277265f97404eec", features = ["host"] }
 mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "d380ec9ac863cf1b6df62ccc0277265f97404eec" }

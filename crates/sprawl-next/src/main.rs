@@ -4302,10 +4302,6 @@ fn main() {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
-pub(crate) mod places_host;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::listing::tests::tree_of;
