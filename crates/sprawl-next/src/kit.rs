@@ -154,3 +154,23 @@ impl<H: Clone + PartialEq> Kit<'_, '_, H> {
         mdshared_ui::slider::draw_spinner_at(self.p, &pal, cx, cy, 6.5, Some(phase));
     }
 }
+
+/// As many whole sentences (or pieces of the short phrase) of `text` as fit in `room` on one line, the last ones left out
+/// first, so a line in a short room says less rather than stops in a word; the first sentence
+/// alone is shortened when even it does not fit.
+pub fn whole_sentences(p: &mut Painter, text: &str, room: f32) -> String {
+    if p.measure(Face::Ui, 12.0, text) <= room {
+        return text.to_string();
+    }
+    // sentences, or the short phrase's pieces ("deleted for good \u{b7} ...")
+    let sep = if text.contains(". ") { ". " } else { " \u{b7} " };
+    let parts: Vec<&str> = text.split_inclusive(sep).collect();
+    for n in (1..parts.len()).rev() {
+        let head = parts[..n].concat();
+        let head = head.trim_end().trim_end_matches('\u{b7}').trim_end();
+        if p.measure(Face::Ui, 12.0, head) <= room {
+            return head.to_string();
+        }
+    }
+    p.elide(Face::Ui, 12.0, text, room)
+}

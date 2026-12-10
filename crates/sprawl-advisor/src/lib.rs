@@ -380,6 +380,17 @@ pub fn advise_report_until(tree: &Tree, packs: &[RulePack], facts: &facts::Facts
     advise_report_in(tree, packs, facts, privacy_cleaners, places.as_ref(), std::env::var_os("USERPROFILE").as_deref().map(Path::new), "", stop)
 }
 
+/// [`advise_report_until`] for a run that may not read the user's own registry (a picture of
+/// a fixture profile): the fixed Explorer lists are looked for under a key that is never there,
+/// so none is read.
+pub fn advise_report_sealed(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, privacy_cleaners: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> Advice {
+    let places = if privacy_cleaners { privacy::Places::current() } else { None };
+    advise_report_in(tree, packs, facts, privacy_cleaners, places.as_ref(), std::env::var_os("USERPROFILE").as_deref().map(Path::new), SEALED_REGISTRY, stop)
+}
+
+/// The key a sealed run looks for the fixed registry lists under: not there.
+pub const SEALED_REGISTRY: &str = r"Software\Sprawl-sealed-run-reads-no-lists";
+
 /// The registry root `advise_report_in` reads the fixed lists under: this account's HKCU in
 /// production; a test key, or one that isn't there, in the tests (which never read Explorer's
 /// own lists).
@@ -402,6 +413,22 @@ pub(crate) fn advise_report_in(tree: &Tree, packs: &[RulePack], facts: &facts::F
     // decides what may be read, written and put back
     out.privacy.extend(regclean::find_in(reg_root));
     out
+}
+
+/// Folders for tests to build their fixtures in. `temp_dir()` can be an 8.3 short name (as on a
+/// CI runner, where it is `C:\Users\RUNNER~1\AppData\Local\Temp`), while a scan or the hold
+/// before a delete or an edit says every folder the long way: hand the app, and compare against,
+/// the same long spelling (`sprawl_core::canonical_root`) or look-ups and "does it lead where it
+/// says" checks find nothing.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    /// A fresh folder named `<tag>-<pid>` under temp_dir(), by its long path.
+    pub(crate) fn dir(tag: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        sprawl_core::canonical_root(&base)
+    }
 }
 
 #[cfg(test)]
@@ -432,8 +459,7 @@ mod tests {
     }
 
     fn temp_tree(tag: &str) -> (PathBuf, Tree) {
-        let dir = std::env::temp_dir().join(format!("dt-adv-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = fixtures::dir(&format!("dt-adv-{tag}"));
         std::fs::create_dir_all(dir.join("cache").join("deep")).unwrap();
         std::fs::create_dir_all(dir.join("keep")).unwrap();
         std::fs::write(dir.join("cache").join("deep").join("blob.bin"), vec![7u8; 300_000]).unwrap();

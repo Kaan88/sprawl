@@ -1457,7 +1457,7 @@ mod tests {
     use super::*;
 
     fn fixture(tag: &str) -> (PathBuf, PathBuf, Tree) {
-        let dir = std::env::temp_dir().join(format!("sprawl-history-{}-{tag}", std::process::id()));
+        let dir = crate::fixtures::dir(&format!("sprawl-history-{tag}"));
         let data = dir.join("data");
         fs::create_dir_all(&data).unwrap();
         fs::write(data.join("a.bin"), b"data").unwrap();
@@ -1716,10 +1716,8 @@ mod tests {
 
     #[test]
     fn save_list_project() {
-        let base = std::env::temp_dir().join(format!("dt-hist-{}", std::process::id()));
-        let data = std::env::temp_dir().join(format!("dt-hist-data-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let _ = fs::remove_dir_all(&data);
+        let base = crate::fixtures::dir("dt-hist");
+        let data = crate::fixtures::dir("dt-hist-data");
         fs::create_dir_all(data.join("sub")).unwrap();
         fs::write(data.join("sub").join("a.bin"), vec![1u8; 1000]).unwrap();
         fs::write(data.join("b.bin"), vec![1u8; 300]).unwrap();

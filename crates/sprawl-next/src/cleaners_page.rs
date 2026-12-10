@@ -8,14 +8,21 @@
 //! report ([`sprawl_shell::advisor_report`]) and lists the applications and parts as
 //! [`sprawl_shell::cleaners_rows`] lays them out. The UI never waits: the read reports its count
 //! as it goes and wakes the window when it is done. Ticks are the shared clean-up's
-//! ([`Cleanup`]): an application's tick, a part's, a privacy part's one by one, Tick the safe
-//! ones, Untick all, tick enough for a goal and Tick my usual ones, each as 1.0.16 does it. The
-//! user's ticks are remembered in the Advisor's memory as 1.0.16 remembers them, and put back
-//! each time the tab opens unless Settings > Cleaning says not to.
+//! ([`Cleanup`]), bound to the findings they were made on as 1.0.16 binds them: an
+//! application's tick, a part's, a privacy part's one by one, Tick the safe ones, Untick all,
+//! tick enough for a goal and Tick my usual ones, each as 1.0.16 does it. The user's ticks are
+//! remembered in the Advisor's memory as 1.0.16 remembers them (written on a worker), and put
+//! back each time the tab opens unless Settings > Cleaning says not to.
+//!
+//! What a run may read and write is its [`Policy`], given when the page is made: a normal
+//! window reads the user's folders and memory and writes the memory; tests, a picture's run
+//! (`--screenshot`, which reads only its fixture) and a timed run (`--seconds`,
+//! `--time-first-paint`) read none of the user's and write nothing.
 //!
 //! The model is plain state: [`CleanersPage`] holds the read, the ticks and what is open;
 //! `cleaners_draw` lays the page out and paints it from that state, and records where things
-//! are for the events here.
+//! are for the events here. A press is named by what it is on (a cleaner's id, a part's key),
+//! never by a place in a list a newer read may have reordered.
 //!
 //! Review and Preview are the shared clean-up flow's (`clean_flow`, the Advisor's step, which goes
 //! through the safety review): Review opens the same review sheet as the Advisor, over this
@@ -24,15 +31,16 @@
 //! memory and the ticks here are the ones the Advisor uses too (`advisor_page` holds this page).
 //!
 //! Deliberately not here: a wipe, and anything that writes a rule. The AI's pane, the community
-//! fetch and the approval of the AI's cleaners are not wired either. A picture's run
-//! (`--screenshot`) reads the folders on its own thread and never writes.
+//! fetch and the approval of the AI's cleaners are not wired either.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
+use mdshared_ui::anim::Animator;
 use mdshared_ui::controls::checkbox::State as TickState;
 use mdshared_ui::controls::field::FramedField;
 use mdshared_ui::cursor::Cursor;
@@ -42,13 +50,14 @@ use mdshared_ui::keys::KeyName;
 use mdshared_ui::press::Armed;
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use sprawl_advisor::cleaners::{Class, Presence, GROUPS};
+use sprawl_advisor::config::Provider;
 use sprawl_advisor::memory::Memory;
 use sprawl_advisor::{Finding, Risk, Source};
 use sprawl_core::{Progress, Tree};
-use sprawl_shell::advisor_report::{analyse, Report};
+use sprawl_shell::advisor_report::{analyse_in, Report};
 use sprawl_shell::cleaners_logic::{status_parts, OwnFailed, UNCLAIMED_MAX, UNCLAIMED_MIN};
 use sprawl_shell::cleaners_rows::{self as rows, app_tick_takes, box_takes, cleaner_layout, own_failed_drops, ClRow, PartRow, OWN_GEN};
-use sprawl_shell::cleanup_logic::{enough_ticks, key, safe_ticks, still_tickable, untickable, Cleanup};
+use sprawl_shell::cleanup_logic::{enough_ticks, key, safe_ticks, still_tickable, untickable, Cleanup, SelectionContext};
 use sprawl_shell::settings::Settings;
 
 use crate::clean_flow::{self, Active, FlowState, Origin};
@@ -59,16 +68,32 @@ use crate::tabs::{Body, Frame, Picture, Took};
 pub const USUAL_TICKS_KEY: &str = "clUsualTicks";
 /// How long the tab's own read stays good: an older one is read again when the tab opens.
 const FRESH_SECS: u64 = 300;
+/// How long a look at the programs running stays good (1.0.16's `cleaner_procs`).
+const PROCS_FRESH: Duration = Duration::from_secs(3);
 /// What the bar says for a button whose step is not built yet (the Settings page's wording).
 pub const NOT_HERE_AI: &str = "Not available here: this preview does not ask the AI.";
 pub const NOT_HERE_SETTING: &str = "Not available here: change it in Sprawl's Settings.";
 pub const NOT_HERE_FETCH: &str = "Not available here: this preview does not fetch them.";
+pub const NOT_HERE_APPROVE: &str = "Not available here: this preview does not change your rules.";
+/// Why a control can't be used now: what a press on it says.
+pub const WHY_NOT_READ: &str = "Nothing is listed yet: wait for the read of the folders the cleaners look at.";
+pub const WHY_BUSY: &str = "The folders the cleaners look at are being read now.";
+pub const WHY_NO_USUAL: &str = "None of your usual ones is here to tick, or they are all ticked already.";
+pub const WHY_FETCH_OFF: &str = "Community cleaners are turned off: turn them on in Settings > AI and connections.";
+/// Review and Preview with nothing ticked, and Preview while it counts.
+pub const WHY_NOTHING_TICKED: &str = "Nothing is ticked: tick what should go first.";
+pub const WHY_COUNTING: &str = "Preview is counting what would go now.";
+pub const WHY_OFFLINE: &str = "Sprawl is set to stay offline: change it in Settings > AI and connections.";
 /// The timer of a text selection that scrolls at the edge of the goal box.
 pub const GOAL_TIMER: &str = "cleaners-goal";
+/// The goal box's caret, on the window's animator.
+pub const GOAL_CARET: &str = "cleaners-goal-caret";
 /// The details' tag for a part whose risk says it regrows (Green: "comes back by itself when
 /// needed").
 pub const COMES_BACK_TAG: &str = "Comes back by itself";
-pub const NOT_HERE_APPROVE: &str = "Not available here: this preview does not change your rules.";
+/// The bar's line with nothing ticked (the mockup's): the way to tick, and the promise.
+pub const TICK_WHAT: &str = "Tick what should go.";
+pub const NOTHING_GOES: &str = "Nothing is removed before you review it and confirm.";
 
 /// The rail's entries: the kinds of application, the privacy cleaners, and where cleaners
 /// come from.
@@ -90,28 +115,34 @@ pub enum Entry {
 pub enum Sel {
     /// A cleaner's part, by its key.
     Part(String),
-    /// A privacy part, by its index in the report's `privacy`.
-    Privacy(usize),
+    /// A privacy part, by its path's key (`key`).
+    Privacy(String),
     /// What was read for this list, and what was left out (the summary's Details).
     Status,
     /// What Preview counted (the exact files the ticks would remove).
     Preview,
 }
 
-/// Where a press can land.
+/// Where a press can land. A row is named by what it is (a cleaner's id, a part's key, a
+/// privacy part's path key), never by its place in the list: a read that lands between a press
+/// and its release reorders the rows, and a place would then name another row.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
     Rail(Entry),
     Check,
     StatusDetails,
-    /// An application's row (opens or closes it), by its index in the rows.
-    App(usize),
-    AppTick(usize),
-    /// A part's row (shows it in the details), by its application and its index there.
-    Part(usize, usize),
-    PartTick(usize, usize),
-    Privacy(usize),
-    PrivacyTick(usize),
+    /// An application's row (opens or closes it), by its cleaner's id.
+    App(String),
+    AppTick(String),
+    /// A part's row (shows it in the details), by the part's key.
+    Part(String),
+    PartTick(String),
+    /// A privacy part's row and its tick, by its path's key.
+    Privacy(String),
+    PrivacyTick(String),
+    /// A control that can't be used now (a disabled button, a part that can't be ticked): a
+    /// press says why, and does nothing else.
+    Why(String),
     Usual,
     TickSafe,
     Untick,
@@ -155,25 +186,158 @@ pub struct Own {
     pub roots: usize,
     /// Folders the cleaners look at that couldn't be opened, with Windows' reason.
     pub unread: Vec<(PathBuf, String)>,
+    /// What the page shows of this read that costs a walk or a file to work out, worked out
+    /// once with it (on the read's worker), never on a draw.
+    pub derived: Derived,
 }
 
-/// What a read sends back: the memory when it was read for it, and the read.
-type Answer = (Option<Result<Memory, String>>, Option<HashSet<String>>, Result<Own, OwnFailed>);
+/// What a read's report shows that is worked out once with it: the folders no cleaner knows,
+/// what the AI's proposed cleaners match now, who answers the AI, and the community cleaners'
+/// fetch.
+#[derive(Clone, Debug, Default)]
+pub struct Derived {
+    pub unclaimed: Vec<(PathBuf, u64)>,
+    /// By the proposed cleaner's id: how many parts and bytes it matches now (None: it can't be
+    /// matched against this read).
+    pub proposals: HashMap<String, Option<(usize, u64)>>,
+    pub ai: Provider,
+    pub community: sprawl_advisor::community::Status,
+}
+
+impl Derived {
+    /// Worked out for `tree` and `catalogue`, with `memory`'s proposals; the AI's config and the
+    /// community's status read only when `profile` lets the user's files be read.
+    pub fn of(tree: &Tree, catalogue: &[sprawl_advisor::cleaners::CleanerDef], memory: &Memory, profile: bool) -> Derived {
+        let mut unclaimed = sprawl_advisor::cleaners::unclaimed(tree, catalogue, UNCLAIMED_MIN);
+        unclaimed.truncate(UNCLAIMED_MAX);
+        let proposals = memory.cleaner_proposals.iter().map(|p| (p.cleaner.id.clone(), sprawl_advisor::cleaners::match_now(tree, &p.cleaner).ok())).collect();
+        let (ai, community) = if profile { (sprawl_advisor::config::AiConfig::load().provider, sprawl_advisor::community::status()) } else { (Provider::Off, Default::default()) };
+        Derived { unclaimed, proposals, ai, community }
+    }
+}
+
+/// What a read sends back: the memory when it was read for it, the programs running (None:
+/// Windows couldn't say), and the read.
+pub struct Answer {
+    pub memory: Option<Result<Memory, String>>,
+    pub procs: Option<HashSet<String>>,
+    pub own: Result<Own, OwnFailed>,
+}
+
+/// What a read is asked for.
+pub struct Job {
+    pub roots: Vec<PathBuf>,
+    /// The memory the page has (None: not read yet, the read reads it).
+    pub memory: Option<Memory>,
+    pub privacy_on: bool,
+    pub gen: u64,
+    pub progress: Arc<Progress>,
+    /// The user's own files (the AI's config, the community's status) may be read.
+    pub profile: bool,
+}
+
+/// What reads the folders: the real [`read`], a picture's [`fixture_reader`], or a test's.
+pub type Reader = Arc<dyn Fn(Job) -> Answer + Send + Sync>;
+/// What writes the memory, merged with what is on disk since `base` (mine, base): the real
+/// [`Memory::save_merged`], or a test's.
+pub type Sink = Arc<dyn Fn(&Memory, &Memory) -> Result<(), String> + Send + Sync>;
+/// What lists the programs running (None: Windows couldn't say).
+pub type Procs = Arc<dyn Fn() -> Option<HashSet<String>> + Send + Sync>;
+
+/// What this run of Sprawl lets the page do: write the Advisor's memory (`persist`), and read
+/// the user's own (`profile`: the memory, the folders the cleaners look at, the AI's config,
+/// the programs running). A normal window does both; tests, a picture's run and a timed run do
+/// neither ([`Policy::for_run`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy {
+    pub persist: bool,
+    pub profile: bool,
+}
+
+impl Policy {
+    pub const LIVE: Policy = Policy { persist: true, profile: true };
+    pub const SEALED: Policy = Policy { persist: false, profile: false };
+
+    /// The policy of a run: a picture's (`--screenshot`) or a timed one (`--seconds`,
+    /// `--time-first-paint`) is sealed, a window opened to be used is live.
+    pub fn for_run(picture: bool, timed: bool) -> Policy {
+        if picture || timed {
+            Policy::SEALED
+        } else {
+            Policy::LIVE
+        }
+    }
+}
+
+/// A part's folder's biggest files: the part's key, the report's generation, how many files,
+/// and the biggest (name, size).
+pub type FilesList = (String, u64, u64, Vec<(String, u64)>);
 
 /// A read going on.
 struct Reading {
     progress: Arc<Progress>,
     rx: Receiver<Answer>,
+    /// The memory's own choices (keep more days) as they were when the read began: a read
+    /// begun before a change is dropped, and the folders read again.
+    memory_rev: u64,
+}
+
+/// The memory's saves: one at a time, on a worker; asked again while one is going, the latest
+/// memory goes when it is done (merged with the one before it as its base).
+#[derive(Default)]
+struct Saves {
+    sink: Option<Sink>,
+    /// The save going on: the memory sent, and its answer.
+    going: Option<(Memory, Receiver<Result<(), String>>)>,
+    again: bool,
+    /// The last save failed, and why.
+    error: Option<String>,
+}
+
+/// One piece of the shared bar's line: its text, whether it is never the piece cut to fit (a
+/// warning), and how it is coloured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub text: String,
+    pub keep: bool,
+    pub tone: Tone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// What ticking or saving costs, or a problem: the warning colour.
+    Warn,
+    /// What a press of this page's said (why a control does nothing, what a goal ticked).
+    Note,
+    /// What the window said (a command's answer).
+    Said,
+    /// The rest: quiet.
+    Quiet,
+}
+
+impl Piece {
+    fn new(text: impl Into<String>, keep: bool, tone: Tone) -> Piece {
+        Piece { text: text.into(), keep, tone }
+    }
+}
+
+/// A tag in the details, and how it is coloured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TagTone {
+    Muted,
+    Link,
+    Risk(Risk),
+    Alert,
 }
 
 /// Wakes the window a few times a second while a read goes on, so its count moves; stops when
 /// the read is done or dropped.
-fn keep_awake(done: Arc<std::sync::atomic::AtomicBool>, progress: Arc<Progress>) {
+fn keep_awake(done: Arc<AtomicBool>, progress: Arc<Progress>) {
     std::thread::spawn(move || {
         // at most ten minutes of it, whatever happens to the read
         for _ in 0..2400 {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            if progress.is_cancelled() || done.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(250));
+            if progress.is_cancelled() || done.load(Ordering::Relaxed) {
                 break;
             }
             crate::views_body::wake();
@@ -184,6 +348,9 @@ fn keep_awake(done: Arc<std::sync::atomic::AtomicBool>, progress: Arc<Progress>)
 /// What the last draw laid out, for the events after it.
 #[derive(Default, Clone, Debug)]
 pub struct Geo {
+    /// The report the hits were laid out for (its generation): a press made over another
+    /// report's rows is let go.
+    pub gen: Option<u64>,
     pub hits: Vec<(Rect, Hit)>,
     pub list: Rect,
     pub list_content: f32,
@@ -198,6 +365,11 @@ pub struct Geo {
     /// The review sheet's list and how tall its content is (for its wheel).
     pub sheet_list: Rect,
     pub sheet_content: f32,
+    /// Where the part shown in the details is in the list's content (its top), when it is
+    /// listed.
+    pub sel_top: Option<(f32, f32)>,
+    /// The line drawn beside or under each part and privacy part (by its key), as drawn.
+    pub subs: Vec<(String, String)>,
 }
 
 pub struct CleanersPage {
@@ -207,14 +379,30 @@ pub struct CleanersPage {
     pub usual_ticks: bool,
     /// Settings > Cleaning, "Send my own files to the Recycle Bin instead of deleting them".
     pub recycle_on: bool,
-    /// A picture's run: nothing is written, the read is made on the caller's thread.
+    /// A picture's run: no read starts by itself, the read is made on the caller's thread.
     pub picture: bool,
+    /// Reads and saves are made on the caller's thread (a picture's run, tests): their answers
+    /// are still taken at the next [`poll`](Self::poll), as a worker's are.
+    pub(crate) inline: bool,
+    /// What this run lets the page read and write.
+    pub policy: Policy,
+    /// A picture's fixture: the folder that stands for the system drive (`SystemDrive`), which
+    /// every folder of the user's the read looks in is inside. Its paths are shown from `C:`.
+    pub fixture: Option<PathBuf>,
+    /// What reads the folders (None: this run reads none of the user's).
+    reader: Option<Reader>,
+    /// What lists the programs running (None: only the read's own look).
+    procs_reader: Option<Procs>,
     /// A picture of the read as it goes: its answer is not taken.
     frozen: bool,
     pub memory: Memory,
     memory_base: Option<Memory>,
     memory_loaded: bool,
+    /// The memory couldn't be read: why. Nothing is saved then.
     pub memory_error: Option<String>,
+    /// Bumped by each change the read itself acts on (keep more days).
+    memory_rev: u64,
+    saves: Saves,
     pub own: Option<Own>,
     reading: Option<Reading>,
     pub own_failed: Option<OwnFailed>,
@@ -229,8 +417,14 @@ pub struct CleanersPage {
     pub flow: FlowState,
     /// What Preview counted, or is counting.
     pub preview: Option<sprawl_shell::cleaners_logic::PreviewRun>,
-    /// The programs running when the folders were read (None inside: Windows couldn't say).
-    pub procs: Option<Option<HashSet<String>>>,
+    /// The programs running as last looked at, and when (None inside: Windows couldn't say).
+    pub procs: Option<(Instant, Option<HashSet<String>>)>,
+    procs_rx: Option<Receiver<Option<HashSet<String>>>>,
+    /// The folder's biggest files of the part whose files are shown, worked out when they were
+    /// asked for: its key, the report's generation, how many files, and the biggest twelve.
+    pub files_list: Option<FilesList>,
+    /// What a goal ticked that takes time to get back, named (a warning the bar keeps).
+    pub goal_amber: Option<String>,
     /// A scan is reading (from the window): no clean-up starts meanwhile, as in 1.0.16.
     pub scanning: bool,
     /// The tab just opened: the user's remembered ticks are to be put back.
@@ -253,8 +447,7 @@ pub struct CleanersPage {
     pub goal: FramedField,
     goal_input: FieldInput,
     pub goal_focused: bool,
-    /// What the bar says instead of its sizes: why a button does nothing here, or what a goal
-    /// ticked.
+    /// What the bar says of a press: why a button does nothing here, or what a goal ticked.
     pub note: Option<String>,
     /// What the window said last (a command's answer): the footer's line, which this page has
     /// in its bar instead.
@@ -276,17 +469,35 @@ impl Default for CleanersPage {
 }
 
 impl CleanersPage {
+    /// A page that reads and writes nothing of the user's ([`Policy::SEALED`]).
     pub fn new() -> CleanersPage {
+        Self::with_policy(Policy::SEALED)
+    }
+
+    /// A page for a run with `policy`: a live run reads the folders and the memory, and writes
+    /// the memory; a sealed one starts with a new memory it never writes, and reads nothing.
+    pub fn with_policy(policy: Policy) -> CleanersPage {
+        let reader: Option<Reader> = policy.profile.then(|| Arc::new(read) as Reader);
+        let sink: Option<Sink> = policy.persist.then(|| Arc::new(|mine: &Memory, base: &Memory| mine.save_merged(base).map(|_| ()).map_err(|e| e.to_string())) as Sink);
+        let procs_reader: Option<Procs> = policy.profile.then(|| Arc::new(sprawl_advisor::procs::running) as Procs);
         CleanersPage {
             privacy_on: false,
             usual_ticks: true,
             recycle_on: true,
             picture: false,
+            inline: false,
+            policy,
+            fixture: None,
+            reader,
+            procs_reader,
             frozen: false,
             memory: Memory::fresh(),
             memory_base: None,
-            memory_loaded: false,
+            // a sealed run has nothing to read: its memory is a new one, from the start
+            memory_loaded: !policy.profile,
             memory_error: None,
+            memory_rev: 0,
+            saves: Saves { sink, ..Saves::default() },
             own: None,
             reading: None,
             own_failed: None,
@@ -298,6 +509,9 @@ impl CleanersPage {
             preview: None,
             procs: None,
             scanning: false,
+            procs_rx: None,
+            files_list: None,
+            goal_amber: None,
             restore_pending: true,
             visible: false,
             entry: Entry::All,
@@ -324,6 +538,16 @@ impl CleanersPage {
         }
     }
 
+    /// The page with these in place of the run's own reader, memory writer and look at the
+    /// programs running (tests).
+    #[cfg(test)]
+    pub(crate) fn wired(mut self, reader: Option<Reader>, sink: Option<Sink>, procs: Option<Procs>) -> CleanersPage {
+        self.reader = reader;
+        self.saves.sink = sink;
+        self.procs_reader = procs;
+        self
+    }
+
     /// The report on show.
     pub fn report(&self) -> Option<&Report> {
         self.own.as_ref().map(|o| &o.report)
@@ -332,6 +556,11 @@ impl CleanersPage {
     /// The read is going on: how many items it has read so far.
     pub fn reading(&self) -> Option<u64> {
         self.reading.as_ref().map(|r| r.progress.items())
+    }
+
+    /// This run reads the folders the cleaners look at (not a test's or a timed run's).
+    pub fn reads(&self) -> bool {
+        self.reader.is_some()
     }
 
     fn touch(&mut self) {
@@ -350,10 +579,15 @@ impl CleanersPage {
     /// root would be the drive's, which is never read; on a folder it would be the whole fixture.
     pub fn roots_all(&mut self) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let (privacy_on, picture) = (self.privacy_on, self.picture);
+        // the user's own cleaners are in their profile: read only when this run may read it
+        // (a picture's, from its fixture)
+        let own_packs = self.policy.profile || self.fixture.is_some();
         self.roots
             .get_or_insert_with(|| {
                 let mut packs = vec![sprawl_advisor::RulePack::builtin()];
-                packs.extend(sprawl_advisor::memory::load_packs().0);
+                if own_packs {
+                    packs.extend(sprawl_advisor::memory::load_packs().0);
+                }
                 // with privacy cleaners on, the browsers' profile folders are read too
                 let mut catalogue = sprawl_advisor::cleaners::catalogue_with(&packs, privacy_on);
                 if picture {
@@ -381,81 +615,121 @@ impl CleanersPage {
     }
 
     /// Reads the cleaners' folders and checks them, off the UI thread (the tab opened, Check
-    /// again). Every finding passes the same safety checks, against this read. A picture's run
-    /// reads on this thread.
+    /// again). Every finding passes the same safety checks, against this read. A run that reads
+    /// none of the user's folders starts nothing.
     pub fn start_read(&mut self) {
         if self.reading.is_some() {
             return;
         }
+        let Some(reader) = self.reader.clone() else { return };
         self.own_failed = None;
         let mut roots = self.roots_all().0;
         self.own_count += 1;
         let gen = OWN_GEN + self.own_count;
         let memory = self.memory_loaded.then(|| self.memory.clone());
-        let privacy_on = self.privacy_on;
-        let progress = sprawl_advisor::exclusions::progress();
+        // the folders Settings > Scanning says to skip are the user's: read from their settings
+        // only by a run that may
+        let progress = if self.policy.profile { sprawl_advisor::exclusions::progress() } else { Progress::new() };
         roots.retain(|p| !progress.excludes(&sprawl_core::canonical_root(p)));
-        let p2 = progress.clone();
+        let job = Job { roots, memory, privacy_on: self.privacy_on, gen, progress: progress.clone(), profile: self.policy.profile };
         let (tx, rx) = channel();
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
         let d2 = done.clone();
-        let job = move || {
-            let _ = tx.send(read(roots, memory, privacy_on, gen, p2));
-            d2.store(true, std::sync::atomic::Ordering::Relaxed);
+        let work = move || {
+            let _ = tx.send(reader(job));
+            d2.store(true, Ordering::Relaxed);
             crate::views_body::wake();
         };
-        if self.picture {
-            job();
+        if self.picture || self.inline {
+            work();
         } else {
             keep_awake(done, progress.clone());
-            std::thread::spawn(job);
+            std::thread::spawn(work);
         }
-        self.reading = Some(Reading { progress, rx });
+        self.reading = Some(Reading { progress, rx, memory_rev: self.memory_rev });
         self.touch();
     }
 
-    /// The read, when it is done: its report shown, the ticks set for it. True when something
+    /// What came back from the workers: a read, a save of the memory, a look at the programs
+    /// running. A read's report is shown and the ticks set for it; one begun before a change
+    /// it acts on (keep more days) is dropped and the folders read again. True when something
     /// changed.
     pub fn poll(&mut self) -> bool {
+        let mut changed = self.poll_saves();
+        changed |= self.poll_procs();
         if self.frozen {
-            return false;
+            return changed;
         }
-        let Some(r) = &self.reading else { return false };
-        let (memory, procs, got) = match r.rx.try_recv() {
+        let Some(r) = &self.reading else { return changed };
+        let a = match r.rx.try_recv() {
             Ok(a) => a,
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => (None, None, Err(OwnFailed::Unreadable)),
+            Err(TryRecvError::Empty) => return changed,
+            Err(TryRecvError::Disconnected) => Answer { memory: None, procs: None, own: Err(OwnFailed::Unreadable) },
         };
+        let stale = r.memory_rev != self.memory_rev;
         self.reading = None;
-        match memory {
-            Some(Ok(m)) => {
-                self.memory_base = Some(m.clone());
-                self.memory = m;
-                self.memory_loaded = true;
-            }
-            Some(Err(e)) => self.memory_error = Some(e),
-            None => {}
-        }
-        self.procs = Some(procs);
-        match got {
-            Ok(o) => self.take(o),
-            Err(why) => {
-                // a failed read replaces the last one: its report and its ticks go
-                self.own_failed = Some(why);
-                own_failed_drops(&mut self.cleanup);
-                self.own = None;
-                self.rows.clear();
+        if !self.memory_loaded {
+            match a.memory {
+                Some(Ok(m)) => {
+                    self.memory_base = Some(m.clone());
+                    self.memory = m;
+                    self.memory_loaded = true;
+                    self.memory_error = None;
+                }
+                // 1.0.16's `memory_unreadable`: said, and nothing is written over it
+                Some(Err(e)) => self.memory_error = Some(e),
+                None => {}
             }
         }
+        self.procs = Some((Instant::now(), a.procs));
+        if stale {
+            // read with the old choices: its findings would act on them
+            self.start_read();
+            self.touch();
+            return true;
+        }
+        self.install(a.own);
         self.touch();
         true
     }
 
-    /// A read's result on show: its rows, and the ticks for it (1.0.16's `cleanup_defaults`,
-    /// then the remembered ticks when the tab has just opened).
+    /// A read's result on show, or its failure: either way the rows change, so a press held
+    /// over the old ones is let go and their places forgotten.
+    fn install(&mut self, got: Result<Own, OwnFailed>) {
+        match got {
+            Ok(o) => self.take(o),
+            Err(why) => {
+                self.forget_rows();
+                // a failed read replaces the last one: its report and its ticks go
+                self.own_failed = Some(why);
+                own_failed_drops(&mut self.cleanup);
+                self.cleanup.bind(None);
+                self.own = None;
+                self.rows.clear();
+            }
+        }
+    }
+
+    /// The rows on show are about to change: a press held over them, a thumb held, the hover
+    /// and where things were drawn all go.
+    fn forget_rows(&mut self) {
+        self.armed.cancel();
+        self.drag = None;
+        self.hover = None;
+        self.geo = Geo::default();
+        self.files_list = None;
+    }
+
+    /// A read's result on show: its rows, and the ticks for it (1.0.16's `cleanup_defaults`:
+    /// the ticks bound to this report first, then the user's own ticks that still apply, then
+    /// the remembered ticks when the tab has just opened).
     pub fn take(&mut self, o: Own) {
+        self.forget_rows();
         let r = &o.report;
         let gen = r.tree;
+        // 1.0.16's `cleanup_context_sync`: a tick whose finding changed (its action, its risk,
+        // its cleaner's definition) or went goes, a privacy part's too
+        self.cleanup.bind(Some(SelectionContext::new(&o.tree, r.findings.clone(), r.privacy.clone(), r.catalogue.clone())));
         if self.cleanup.ticked_for() != Some(gen) {
             // ticks the user chose stay, for findings that are still there and can be ticked
             if !self.cleanup.auto() && self.cleanup.ticked_for().is_some() {
@@ -466,10 +740,12 @@ impl CleanersPage {
             }
         }
         self.rows = cleaner_layout(r);
-        self.own = Some(o);
-        if matches!(&self.sel, Some(Sel::Privacy(_))) {
-            self.sel = None;
+        if let Some(Sel::Privacy(k)) = &self.sel {
+            if !r.privacy.iter().any(|f| key(&f.path) == *k) {
+                self.sel = None;
+            }
         }
+        self.own = Some(o);
         self.restore_ticks();
     }
 
@@ -501,19 +777,100 @@ impl CleanersPage {
         }
     }
 
-    /// Writes the memory, merged with what is on disk; never in a picture's run, and never one
-    /// that was not read first.
+    /// Writes the memory, merged with what is on disk, on a worker: never in a run that may
+    /// not write it, and never one that was not read first. Asked again while a save is going,
+    /// the latest memory goes when that one is done.
     fn save_memory(&mut self) {
-        if self.picture || sprawl_shell::settings::read_only() || !self.memory_loaded {
+        if !self.memory_loaded {
             return;
         }
-        let Some(base) = self.memory_base.as_ref() else { return };
-        match self.memory.save_merged(base) {
-            Ok(out) => {
-                self.memory_base = Some(self.memory.clone());
-                let _ = out;
+        let Some(sink) = self.saves.sink.clone() else { return };
+        let Some(base) = self.memory_base.clone() else { return };
+        if self.saves.going.is_some() {
+            self.saves.again = true;
+            return;
+        }
+        let mine = self.memory.clone();
+        let sent = mine.clone();
+        let (tx, rx) = channel();
+        let work = move || {
+            let _ = tx.send(sink(&sent, &base));
+            crate::views_body::wake();
+        };
+        if self.inline {
+            work();
+        } else {
+            std::thread::spawn(work);
+        }
+        self.saves.going = Some((mine, rx));
+    }
+
+    /// A save's answer: the memory saved is the base the next one is merged with; a failure is
+    /// said in the bar until a save goes through.
+    fn poll_saves(&mut self) -> bool {
+        let Some((_, rx)) = &self.saves.going else { return false };
+        let got = match rx.try_recv() {
+            Ok(got) => got,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("the save stopped before it was done".to_string()),
+        };
+        let Some((mine, _)) = self.saves.going.take() else { return false };
+        match got {
+            Ok(()) => {
+                self.memory_base = Some(mine);
+                self.saves.error = None;
             }
-            Err(e) => self.note = Some(format!("Couldn't save what the advisor remembers: {e}")),
+            Err(e) => self.saves.error = Some(e),
+        }
+        if std::mem::take(&mut self.saves.again) {
+            self.save_memory();
+        }
+        self.touch();
+        true
+    }
+
+    /// The last save of the memory failed: why.
+    pub fn save_error(&self) -> Option<&str> {
+        self.saves.error.as_deref()
+    }
+
+    /// The programs running are looked at again when the last look is older than a few
+    /// seconds (1.0.16's `cleaner_procs`), on a worker; the answer comes at a later poll.
+    pub fn refresh_procs(&mut self, now: Instant) {
+        if self.procs_rx.is_some() {
+            return;
+        }
+        let Some(look) = self.procs_reader.clone() else { return };
+        if self.procs.as_ref().is_some_and(|(t, _)| now.saturating_duration_since(*t) < PROCS_FRESH) {
+            return;
+        }
+        let (tx, rx) = channel();
+        let work = move || {
+            let _ = tx.send(look());
+            crate::views_body::wake();
+        };
+        if self.inline {
+            work();
+        } else {
+            std::thread::spawn(work);
+        }
+        self.procs_rx = Some(rx);
+    }
+
+    fn poll_procs(&mut self) -> bool {
+        let Some(rx) = &self.procs_rx else { return false };
+        match rx.try_recv() {
+            Ok(now) => {
+                self.procs_rx = None;
+                self.procs = Some((Instant::now(), now));
+                self.touch();
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.procs_rx = None;
+                false
+            }
         }
     }
 
@@ -679,7 +1036,7 @@ impl CleanersPage {
     }
 
     /// The keys of the ticked findings now, sorted (to tell a preview made for other ticks).
-    pub fn ticked_keys(&self) -> Vec<String> {
+    pub fn preview_keys(&self) -> Vec<String> {
         let Some(r) = self.report() else { return Vec::new() };
         let mut now: Vec<String> = self.cleanup.ticked_findings(&r.findings, &r.counted).into_iter().map(|(_, f)| key(&f.path)).collect();
         now.sort();
@@ -699,6 +1056,12 @@ impl CleanersPage {
     /// What an application frees: its parts that aren't tips.
     pub fn app_bytes(&self, c: &ClRow) -> u64 {
         c.parts.iter().filter(|p| !p.info).map(|p| self.part_true(p).0).sum()
+    }
+
+    /// Whether what an application frees is an estimate (a part whose clean-up takes only some
+    /// of its folder): its size is "up to".
+    pub fn app_estimate(&self, c: &ClRow) -> bool {
+        c.parts.iter().filter(|p| !p.info).any(|p| !self.part_true(p).1)
     }
 
     /// Everything the cleaners can free, and in how many applications (1.0.16's headline).
@@ -775,10 +1138,17 @@ impl CleanersPage {
         p.findings.first().and_then(|&i| untickable(&r.findings[i], r.counted[i])).filter(|w| !w.is_empty())
     }
 
+    /// A part's risk as its findings were checked (the safety checks raise a catalogue's risk:
+    /// another account's, the user's own files), the catalogue's when nothing of it is here.
+    pub fn part_risk(&self, p: &PartRow) -> Risk {
+        let Some(r) = self.report() else { return p.risk };
+        p.findings.iter().map(|&i| r.findings[i].risk).max().unwrap_or(p.risk)
+    }
+
     /// The application of a finding's cleaner part when it is open.
     pub fn app_open(&self, f: &Finding) -> Option<(String, sprawl_advisor::cleaners::Closed)> {
         let r = self.report()?;
-        let now = self.procs.as_ref().and_then(|s| s.as_ref());
+        let now = self.procs.as_ref().and_then(|(_, s)| s.as_ref());
         rows::app_open(r, f, now)
     }
 
@@ -803,29 +1173,85 @@ impl CleanersPage {
         }
     }
 
-    /// A part's line beside its title (1.0.16's wording): its risk, and its application open.
-    pub fn part_sub(&self, c: &ClRow, p: &PartRow) -> String {
-        let mut sub = if p.info {
+    /// A part's line beside its title (1.0.16's wording), as pieces: its risk (the checked
+    /// finding's), that its size waits for a scan, and its application open. The warnings (the
+    /// application open, a ticked part's cost) are the pieces kept when the line is cut.
+    pub fn part_pieces(&self, c: &ClRow, p: &PartRow) -> Vec<Piece> {
+        let risk = self.part_risk(p);
+        // a part with a real cost says so while it is ticked (1.0.16's "Ticked: ...")
+        if self.part_state(p) == Some(true) && !p.cost.is_empty() && risk >= Risk::Amber {
+            return vec![Piece::new(format!("Ticked: {}", p.cost), true, Tone::Warn)];
+        }
+        let label = if p.info {
             "Tip".to_string()
         } else {
             match p.class {
                 Class::Privacy => "Privacy".to_string(),
-                Class::Space => sprawl_shell::advisor_findings::risk_label(p.risk).to_string(),
+                Class::Space => sprawl_shell::advisor_findings::risk_label(risk).to_string(),
             }
         };
+        let mut out = vec![Piece::new(label, false, Tone::Quiet)];
         if self.part_left_out(c, p) {
-            sub += &format!(" · not in the quick read: size shown after a scan of {}", sprawl_shell::cleaners_logic::sys_drive());
+            out.push(Piece::new(format!("not in the quick read: size shown after a scan of {}", sprawl_shell::cleaners_logic::sys_drive()), false, Tone::Quiet));
         }
         let r = self.report();
         let open = r.and_then(|r| p.findings.first().and_then(|&i| self.app_open(&r.findings[i])));
         match &open {
-            Some((app, sprawl_advisor::cleaners::Closed::Must)) => sub += &format!(" · {app} is open: close it first"),
-            Some((app, sprawl_advisor::cleaners::Closed::Warn)) => sub += &format!(" · {app} is open"),
+            Some((app, sprawl_advisor::cleaners::Closed::Must)) => out.push(Piece::new(format!("{app} is open: close it first"), true, Tone::Warn)),
+            Some((app, sprawl_advisor::cleaners::Closed::Warn)) => out.push(Piece::new(format!("{app} is open"), true, Tone::Warn)),
             // what its risk says of it: a safe part comes back by itself
-            _ if !p.info && p.class == Class::Space && p.risk == Risk::Green && !p.findings.is_empty() => sub += " \u{b7} comes back by itself",
+            _ if !p.info && p.class == Class::Space && risk == Risk::Green && !p.findings.is_empty() => out.push(Piece::new("comes back by itself", false, Tone::Quiet)),
             _ => {}
         }
-        sub
+        out
+    }
+
+    /// A part's line, whole.
+    #[cfg(test)]
+    pub fn part_sub(&self, c: &ClRow, p: &PartRow) -> String {
+        joined(&self.part_pieces(c, p))
+    }
+
+    /// A privacy part's line (1.0.16's: not the space labels, what it is and whether it can go
+    /// now).
+    pub fn privacy_pieces(&self, f: &Finding) -> Vec<Piece> {
+        let mut out = vec![Piece::new("Privacy", false, Tone::Quiet)];
+        if let Some((app, _)) = self.app_open(f) {
+            out.push(Piece::new(format!("close {app} first"), true, Tone::Warn));
+        }
+        out
+    }
+
+    /// The details' tags for a part: its risk (the checked finding's), a tip or privacy, that
+    /// it comes back, its application open.
+    pub fn part_tags(&self, p: &PartRow) -> Vec<(String, TagTone)> {
+        let risk = self.part_risk(p);
+        let mut out = Vec::new();
+        if p.info {
+            out.push(("Tip".to_string(), TagTone::Muted));
+        } else if p.class == Class::Privacy {
+            out.push(("Privacy".to_string(), TagTone::Link));
+        } else {
+            out.push((sprawl_shell::advisor_findings::risk_label(risk).to_string(), TagTone::Risk(risk)));
+            // what its risk says of it: safe parts come back by themselves
+            if risk == Risk::Green {
+                out.push((COMES_BACK_TAG.to_string(), TagTone::Muted));
+            }
+        }
+        let r = self.report();
+        if let Some((app, _)) = r.and_then(|r| p.findings.first().and_then(|&i| self.app_open(&r.findings[i]))) {
+            out.push((format!("{app} is open"), TagTone::Alert));
+        }
+        out
+    }
+
+    /// The details' tags for a privacy part: privacy wording, never a space label.
+    pub fn privacy_tags(&self, f: &Finding) -> Vec<(String, TagTone)> {
+        let mut out = vec![("Privacy".to_string(), TagTone::Link)];
+        if let Some((app, _)) = self.app_open(f) {
+            out.push((format!("{app} is open"), TagTone::Alert));
+        }
+        out
     }
 
     /// How many parts are ticked: a part with any of its findings ticked counts once, a ticked
@@ -846,42 +1272,86 @@ impl CleanersPage {
         n + privacy
     }
 
-    /// The bar's short phrase for what is ticked (the mockup's "deleted for good · comes back
+    /// What is ticked, in the bar's short phrase (the mockup's "deleted for good · comes back
     /// by itself"): what a clean-up does to them, in the review's groups (`Fate`), then what
-    /// their risk says (1.0.16's words), then the privacy parts'.
-    pub fn ticked_phrase(&self) -> String {
+    /// their risk says (1.0.16's words), then the privacy parts'. What costs something (amber,
+    /// orange, privacy) is a warning, never cut to fit.
+    pub fn ticked_pieces(&self) -> Vec<Piece> {
         use sprawl_shell::cleanup_logic::Fate;
-        let Some(r) = self.report() else { return String::new() };
+        let Some(r) = self.report() else { return Vec::new() };
         let picked = self.cleanup.ticked_findings(&r.findings, &r.counted);
-        let mut words: Vec<&str> = Vec::new();
+        let mut out = Vec::new();
         let mut fates: Vec<Fate> = picked.iter().map(|(_, f)| sprawl_shell::cleanup_logic::outcome(f, self.recycle_on)).collect();
         fates.sort_by_key(|f| *f as u8);
         fates.dedup();
         for fate in fates {
-            words.push(match fate {
-                Fate::Gone => "deleted for good",
-                Fate::Bin => "to the Recycle Bin",
-                Fate::Tool => "cleaned by its own program",
-                Fate::Link => "copies made links",
-                Fate::Compress => "compressed in place",
-                Fate::Shrink => "shrunk in place",
-            });
+            out.push(Piece::new(
+                match fate {
+                    Fate::Gone => "deleted for good",
+                    Fate::Bin => "to the Recycle Bin",
+                    Fate::Tool => "cleaned by its own program",
+                    Fate::Link => "copies made links",
+                    Fate::Compress => "compressed in place",
+                    Fate::Shrink => "shrunk in place",
+                },
+                false,
+                Tone::Quiet,
+            ));
         }
         let mut risks: Vec<Risk> = picked.iter().filter(|(_, f)| sprawl_shell::cleanup_logic::counts_as_space(f)).map(|(_, f)| f.risk).collect();
         risks.sort();
         risks.dedup();
         for risk in risks {
-            words.push(match risk {
-                Risk::Green => "comes back by itself",
-                Risk::Amber => "takes time to get back",
-                Risk::Orange => "your own files",
-                Risk::Red => "never",
+            out.push(match risk {
+                Risk::Green => Piece::new("comes back by itself", false, Tone::Quiet),
+                // what a goal ticked of it, named
+                Risk::Amber => Piece::new(self.goal_amber.clone().unwrap_or_else(|| "takes time to get back".into()), true, Tone::Warn),
+                Risk::Orange => Piece::new("your own files", true, Tone::Warn),
+                Risk::Red => Piece::new("never", true, Tone::Warn),
             });
         }
         if self.privacy_on && !self.cleanup.ticked_privacy(&r.privacy).is_empty() {
-            words.push("privacy items are deleted without the Recycle Bin");
+            out.push(Piece::new("privacy items are deleted without the Recycle Bin", true, Tone::Warn));
         }
-        words.join(" \u{b7} ")
+        out
+    }
+
+    /// The short phrase, whole.
+    #[cfg(test)]
+    pub fn ticked_phrase(&self) -> String {
+        joined(&self.ticked_pieces())
+    }
+
+    /// The shared bar's line under the count, as pieces in order: a memory that couldn't be
+    /// read or saved, then what is ticked (its warnings kept), or a press's note after the
+    /// warnings of what is ticked (a note yields to them), or with nothing ticked the way to
+    /// tick and the promise.
+    pub fn bar_pieces(&self) -> Vec<Piece> {
+        let mut out = Vec::new();
+        if let Some(e) = &self.memory_error {
+            out.push(Piece::new(sprawl_shell::advisor_logic::memory_unreadable(e), true, Tone::Warn));
+        }
+        if let Some(e) = self.save_error() {
+            out.push(Piece::new(format!("Couldn't save what the advisor remembers: {e}"), true, Tone::Warn));
+        }
+        let ticked = self.ticked_pieces();
+        let note = match (&self.note, &self.window_note) {
+            (Some(n), _) => Some(Piece::new(n.clone(), false, Tone::Note)),
+            (None, Some(n)) => Some(Piece::new(n.clone(), false, Tone::Said)),
+            _ => None,
+        };
+        match note {
+            Some(note) => {
+                out.extend(ticked.into_iter().filter(|p| p.keep));
+                out.push(note);
+            }
+            None if !ticked.is_empty() => out.extend(ticked),
+            None => {
+                out.push(Piece::new(TICK_WHAT, false, Tone::Quiet));
+                out.push(Piece::new(NOTHING_GOES, true, Tone::Quiet));
+            }
+        }
+        out
     }
 
     /// Part `p` looks only in folders the quick read left out (the component store,
@@ -918,12 +1388,30 @@ impl CleanersPage {
     }
 
     /// A text with paths in it as a picture shows it: the fixture's folder that stands for the
-    /// system drive (`SystemDrive` naming a folder) is written as `C:`, so no path of the
-    /// machine the picture was made on is in it. Elsewhere the text as it is.
+    /// system drive is written as `C:`, so no path of the machine the picture was made on is in
+    /// it. Elsewhere the text as it is.
     pub fn shown_text(&self, text: &str) -> String {
-        match std::env::var("SystemDrive") {
-            Ok(sys) if self.picture && sys.len() > 2 => text.replace(&sys, "C:"),
-            _ => text.to_string(),
+        match &self.fixture {
+            Some(fx) => {
+                let fx = fx.to_string_lossy();
+                let fx = fx.trim_end_matches('\\');
+                if fx.is_empty() {
+                    return text.to_string();
+                }
+                // as written, whatever its case
+                let lower = text.to_lowercase();
+                let needle = fx.to_lowercase();
+                let mut out = String::with_capacity(text.len());
+                let mut at = 0;
+                while let Some(i) = lower[at..].find(&needle) {
+                    out.push_str(&text[at..at + i]);
+                    out.push_str("C:");
+                    at += i + needle.len();
+                }
+                out.push_str(&text[at..]);
+                out
+            }
+            None => text.to_string(),
         }
     }
 
@@ -950,12 +1438,20 @@ impl CleanersPage {
         (picked.len(), privacy, bytes, up_to, on_disk)
     }
 
-    /// What "Tick the safe ones" ticks, and what that frees.
-    pub fn safe(&self) -> (HashSet<String>, u64) {
-        let Some(r) = self.report() else { return (HashSet::new(), 0) };
+    /// The keys of the ticked findings (for the tests' exact sets).
+    #[cfg(test)]
+    pub fn ticked_keys(&self) -> std::collections::BTreeSet<String> {
+        self.cleanup.ticked().iter().cloned().collect()
+    }
+
+    /// What "Tick the safe ones" ticks, what that frees, and whether that is "up to".
+    pub fn safe(&self) -> (HashSet<String>, u64, bool) {
+        let Some(r) = self.report() else { return (HashSet::new(), 0, false) };
         let safe = safe_ticks(&r.findings, &r.counted, &r.quiet);
-        let bytes = r.findings.iter().zip(&r.counted).filter(|(f, c)| **c && safe.contains(&key(&f.path))).map(|(f, _)| self.cleanup.review_size(f).0).sum();
-        (safe, bytes)
+        let picked: Vec<&Finding> = r.findings.iter().zip(&r.counted).filter(|(f, c)| **c && safe.contains(&key(&f.path))).map(|(f, _)| f).collect();
+        let bytes = picked.iter().map(|f| self.cleanup.review_size(f).0).sum();
+        let up_to = picked.iter().any(|f| self.cleanup.review_size(f).1);
+        (safe, bytes, up_to)
     }
 
     /// The privacy rows of browsers (not Explorer's), and the Explorer lists' parts.
@@ -966,12 +1462,21 @@ impl CleanersPage {
         (browsers, lists)
     }
 
-    /// Folders of programs no cleaner knows (1.0.16's Unknown applications card).
-    pub fn unclaimed(&self) -> Vec<(PathBuf, u64)> {
-        let Some(o) = self.own.as_ref() else { return Vec::new() };
-        let mut v = sprawl_advisor::cleaners::unclaimed(&o.tree, &o.report.catalogue, UNCLAIMED_MIN);
-        v.truncate(UNCLAIMED_MAX);
-        v
+    /// The privacy part at path key `k`: its index in the report's privacy parts.
+    pub fn privacy_by_key(&self, k: &str) -> Option<usize> {
+        self.report()?.privacy.iter().position(|f| key(&f.path) == k)
+    }
+
+    /// What was worked out with the read on show (empty before one).
+    pub fn derived(&self) -> &Derived {
+        static NONE: std::sync::OnceLock<Derived> = std::sync::OnceLock::new();
+        self.own.as_ref().map_or_else(|| NONE.get_or_init(Derived::default), |o| &o.derived)
+    }
+
+    /// Folders of programs no cleaner knows (1.0.16's Unknown applications card), as worked
+    /// out with the read.
+    pub fn unclaimed(&self) -> &[(PathBuf, u64)] {
+        &self.derived().unclaimed
     }
 
     /// The built-in cleaners in the catalogue (privacy ones only while they are on).
@@ -990,6 +1495,7 @@ impl CleanersPage {
     /// A press taken (its release on the same thing): what it does. True when the page changed.
     pub fn act(&mut self, hit: &Hit) -> bool {
         self.note = None;
+        self.goal_amber = None;
         match hit.clone() {
             Hit::Rail(e) => {
                 if self.entry != e {
@@ -1005,50 +1511,83 @@ impl CleanersPage {
                 }
             }
             Hit::Check => {
-                if self.reading.is_none() {
+                if self.reading.is_some() {
+                    self.note = Some(WHY_BUSY.into());
+                } else {
                     self.start_read();
                 }
             }
+            Hit::Why(why) => self.note = Some(why),
             Hit::StatusDetails => self.pick(Sel::Status),
-            Hit::App(ci) => {
-                let Some(c) = self.rows.get(ci) else { return false };
-                if !self.open.remove(&c.id) {
-                    self.open.insert(c.id.clone());
-                }
-            }
-            Hit::AppTick(ci) => self.tick_app(ci),
-            Hit::Part(ci, pi) => {
-                let Some(p) = self.rows.get(ci).and_then(|c| c.parts.get(pi)) else { return false };
-                let k = p.key.clone();
-                self.pick(Sel::Part(k));
-            }
-            Hit::PartTick(ci, pi) => self.tick_part(ci, pi),
-            Hit::Privacy(i) => self.pick(Sel::Privacy(i)),
-            Hit::PrivacyTick(i) => {
-                if !self.privacy_on {
+            Hit::App(id) => {
+                if !self.rows.iter().any(|c| c.id == id) {
                     return false;
                 }
-                let Some(k) = self.report().and_then(|r| r.privacy.get(i)).map(|f| key(&f.path)) else { return false };
+                if !self.open.remove(&id) {
+                    self.open.insert(id);
+                }
+            }
+            Hit::AppTick(id) => {
+                if !self.tick_app(&id) {
+                    return false;
+                }
+            }
+            Hit::Part(k) => {
+                if self.part_by_key(&k).is_none() {
+                    return false;
+                }
+                self.pick(Sel::Part(k));
+            }
+            Hit::PartTick(k) => {
+                if !self.tick_part(&k) {
+                    return false;
+                }
+            }
+            Hit::Privacy(k) => {
+                if self.privacy_by_key(&k).is_none() {
+                    return false;
+                }
+                self.pick(Sel::Privacy(k));
+            }
+            Hit::PrivacyTick(k) => {
+                if !self.privacy_on || self.privacy_by_key(&k).is_none() {
+                    return false;
+                }
                 self.cleanup.toggle_privacy(k);
             }
             Hit::Usual => {
-                let keys = match self.report() {
-                    Some(r) => rows::usual_keys(r, &self.memory, self.cleanup.ticked()),
-                    None => return false,
-                };
+                let Some(r) = self.report() else { return false };
+                let keys = rows::usual_keys(r, &self.memory, self.cleanup.ticked());
+                // nothing to tick: said, and nothing ticked or remembered
+                if keys.is_empty() {
+                    self.note = Some(WHY_NO_USUAL.into());
+                    self.touch();
+                    return true;
+                }
                 self.cleanup.tick_many(keys);
                 self.remember_ticks();
             }
             Hit::TickSafe => {
-                let (safe, _) = self.safe();
+                if self.report().is_none() {
+                    return false;
+                }
+                let (safe, _, _) = self.safe();
                 self.cleanup.select_safe(safe);
                 self.remember_ticks();
             }
             Hit::Untick => {
+                if self.report().is_none() {
+                    return false;
+                }
                 self.cleanup.untick_all();
                 self.remember_ticks();
             }
-            Hit::GoalTick => self.tick_goal(),
+            Hit::GoalTick => {
+                if self.report().is_none() {
+                    return false;
+                }
+                self.tick_goal();
+            }
             Hit::Goal => self.goal_focused = true,
             Hit::Preview => {
                 let counting = matches!(self.preview, Some(sprawl_shell::cleaners_logic::PreviewRun::Counting(_)));
@@ -1082,7 +1621,12 @@ impl CleanersPage {
             }
             Hit::Files => {
                 let Some(k) = self.sel_row().map(|(_, p)| p.key.clone()) else { return false };
-                self.files = if self.files.as_deref() == Some(k.as_str()) { None } else { Some(k) };
+                if self.files.as_deref() == Some(k.as_str()) {
+                    self.files = None;
+                } else {
+                    self.files_list = self.list_files(&k);
+                    self.files = Some(k);
+                }
             }
             Hit::Explorer => {
                 if let Some(path) = self.sel_path() {
@@ -1107,10 +1651,15 @@ impl CleanersPage {
         }
     }
 
+    /// The application and part at part key `k`.
+    pub fn part_by_key(&self, k: &str) -> Option<(&ClRow, &PartRow)> {
+        self.rows.iter().flat_map(|c| c.parts.iter().map(move |p| (c, p))).find(|(_, p)| p.key == k)
+    }
+
     /// The application and part the details show.
     pub fn sel_row(&self) -> Option<(&ClRow, &PartRow)> {
         let Some(Sel::Part(k)) = &self.sel else { return None };
-        self.rows.iter().flat_map(|c| c.parts.iter().map(move |p| (c, p))).find(|(_, p)| p.key == *k)
+        self.part_by_key(k)
     }
 
     /// The folder or file "Show in Explorer" shows: the part's first place, or the privacy
@@ -1119,17 +1668,27 @@ impl CleanersPage {
         let r = self.report()?;
         match &self.sel {
             Some(Sel::Part(_)) => self.sel_row().and_then(|(_, p)| p.findings.first()).map(|&i| r.findings[i].path.clone()),
-            Some(Sel::Privacy(i)) => r.privacy.get(*i).map(|f| f.path.clone()),
+            Some(Sel::Privacy(k)) => self.privacy_by_key(k).map(|i| r.privacy[i].path.clone()),
             _ => None,
         }
     }
 
+    /// The folder's biggest files for part `k` (1.0.16's `part_files`): how many files it holds
+    /// and the biggest twelve, worked out once, when they are asked for.
+    fn list_files(&self, k: &str) -> Option<FilesList> {
+        let o = self.own.as_ref()?;
+        let (_, p) = self.part_by_key(k)?;
+        let nodes = p.findings.iter().filter_map(|&i| o.report.nodes.get(i).copied().flatten());
+        let (count, top) = biggest_files(&o.tree, nodes, 12);
+        Some((k.to_string(), o.report.tree, count, top))
+    }
+
     /// An application's tick pressed (1.0.16's AdvClA): partly ticked, the first press unticks
     /// the application, as a box that shows a mark; else its caches and logs are ticked, or
-    /// unticked when all already are.
-    fn tick_app(&mut self, ci: usize) {
-        let Some(r) = self.report() else { return };
-        let Some(c) = self.rows.get(ci) else { return };
+    /// unticked when all already are. False when no such application is listed.
+    fn tick_app(&mut self, id: &str) -> bool {
+        let Some(r) = self.report() else { return false };
+        let Some(c) = self.rows.iter().find(|c| c.id == id) else { return false };
         let keys: Vec<String> = self.app_takes(c).iter().map(|&k| key(&r.findings[k].path)).collect();
         let any = c.parts.iter().flat_map(|p| p.findings.iter()).any(|&k| self.cleanup.ticked().contains(&key(&r.findings[k].path)));
         let all = !keys.is_empty() && keys.iter().all(|k| self.cleanup.ticked().contains(k));
@@ -1140,15 +1699,18 @@ impl CleanersPage {
             self.cleanup.tick_many(keys);
         }
         self.remember_ticks();
+        true
     }
 
     /// A part's tick pressed (1.0.16's AdvClT): all of it ticked, or unticked when it all is.
-    fn tick_part(&mut self, ci: usize, pi: usize) {
-        let Some(r) = self.report() else { return };
-        let Some(p) = self.rows.get(ci).and_then(|c| c.parts.get(pi)) else { return };
-        let keys: Vec<String> = p.tickable(r).map(|k| key(&r.findings[k].path)).collect();
+    /// False when no such part is listed.
+    fn tick_part(&mut self, k: &str) -> bool {
+        let Some(r) = self.report() else { return false };
+        let Some((_, p)) = self.part_by_key(k) else { return false };
+        let keys: Vec<String> = p.tickable(r).map(|i| key(&r.findings[i].path)).collect();
         self.cleanup.tick_many(keys);
         self.remember_ticks();
+        true
     }
 
     /// "Tick" beside the goal: enough ticked for the GB asked (1.0.16's AdvSelGoal).
@@ -1161,26 +1723,31 @@ impl CleanersPage {
             return;
         };
         let Some(r) = self.own.as_ref().map(|o| &o.report) else { return };
-        let (ticked, got) = enough_ticks(&r.findings, &r.counted, &r.quiet, need, rows::goal_may_pick);
+        let (ticked, _) = enough_ticks(&r.findings, &r.counted, &r.quiet, need, rows::goal_may_pick);
         self.cleanup.select_enough(ticked);
         let size = crate::listing::size;
-        // what costs something to get back is named, so it isn't ticked unnoticed
-        let amber: Vec<String> = self.cleanup.ticked_findings(&r.findings, &r.counted).iter().filter(|(_, f)| f.risk == Risk::Amber).map(|(_, f)| f.title.clone()).collect();
-        let named = match amber.len() {
-            0 => String::new(),
-            1..=3 => format!(" Takes time to get back: {}.", amber.join(", ")),
-            n => format!(" Takes time to get back: {} and {} more.", amber[..3].join(", "), n - 3),
+        let picked = self.cleanup.ticked_findings(&r.findings, &r.counted);
+        let got: u64 = picked.iter().map(|(_, f)| self.cleanup.review_size(f).0).sum();
+        let up_to = if picked.iter().any(|(_, f)| self.cleanup.review_size(f).1) { "up to " } else { "" };
+        // what costs something to get back is named, so it isn't ticked unnoticed: a warning
+        // the bar keeps
+        let amber: Vec<String> = picked.iter().filter(|(_, f)| f.risk == Risk::Amber).map(|(_, f)| f.title.clone()).collect();
+        self.goal_amber = match amber.len() {
+            0 => None,
+            1..=3 => Some(format!("takes time to get back: {}", amber.join(", "))),
+            n => Some(format!("takes time to get back: {} and {} more", amber[..3].join(", "), n - 3)),
         };
         self.note = Some(if got >= need {
-            format!("Ticked {} of findings for the {} you need.{named}", size(got), size(need))
+            format!("Ticked {up_to}{} of findings for the {} you need.", size(got), size(need))
         } else {
-            format!("Only {} can be found without your own files; tick those yourself if you want.{named}", size(got))
+            format!("Only {up_to}{} can be found without your own files; tick those yourself if you want.", size(got))
         });
         self.remember_ticks();
     }
 
     /// "Keep more days" (1.0.16's AdvClK): the next choice up, remembered, and the report's
-    /// findings act on it now.
+    /// findings act on it now; the ticks stay on them (1.0.16's `cleanup_accept_context`), and
+    /// a read begun before the change is read again.
     fn keep_more(&mut self) {
         let Some((rule, findings, def, cur)) = self.sel_row().map(|(_, p)| (p.key.clone(), p.findings.clone(), p.keep_days.unwrap_or(0), self.part_days(p))) else { return };
         let choices = sprawl_shell::cleaners_logic::day_choices(def);
@@ -1190,6 +1757,7 @@ impl CleanersPage {
         } else {
             self.memory.part_days.insert(rule, next);
         }
+        self.memory_rev += 1;
         self.save_memory();
         if let Some(o) = self.own.as_mut() {
             for k in findings {
@@ -1200,6 +1768,8 @@ impl CleanersPage {
                     }
                 }
             }
+            let r = &o.report;
+            self.cleanup.accept_context(Some(SelectionContext::new(&o.tree, r.findings.clone(), r.privacy.clone(), r.catalogue.clone())));
         }
     }
 
@@ -1276,11 +1846,16 @@ impl CleanersPage {
                 }
                 let at = self.hit_at(*x, *y);
                 let Some(h) = self.armed.release(at.as_ref()) else { return (false, None, false) };
-                let changed = self.act(&h);
-                (changed || true, None, true)
+                // a press made over another report's rows does nothing
+                if self.geo.gen != self.report().map(|r| r.tree) {
+                    self.touch();
+                    return (true, None, true);
+                }
+                self.act(&h);
+                (true, None, true)
             }
             Event::Wheel { dy, .. } => {
-                let (x, y) = self.pointer();
+                let (x, y) = self.pointer;
                 let step = -dy;
                 if self.geo.side.contains(x, y) {
                     let most = (self.geo.side_content - self.geo.side.h).max(0.0);
@@ -1306,51 +1881,116 @@ impl CleanersPage {
         }
     }
 
-    fn pointer(&self) -> (f32, f32) {
-        self.pointer
+    /// A right-click on the goal box, as the window passes it on: its edit menu opens (tests).
+    #[cfg(test)]
+    pub(crate) fn right_click_goal(&mut self, gfx: &mut mdshared_ui::gfx::Gfx) {
+        let r = self.geo.goal;
+        let area = self.goal.input_area(r, 1.0);
+        self.goal_input.secondary_press(self.goal.field_mut(), gfx, area, (r.cx(), r.cy()), Instant::now());
+    }
+
+    /// The goal box has the keyboard (and no edit menu of its is open): where the input
+    /// method's window goes.
+    pub fn goal_ime(&self) -> Option<Rect> {
+        (self.goal_focused && !self.goal_input.menu_open() && self.geo.goal.w > 0.0).then(|| self.goal.text_rect(self.geo.goal))
     }
 }
 
-/// One read of the cleaners' folders and its report (1.0.16's `own_start` worker): one folder
-/// this account can't open is left out and named, not a failure of the whole read. The memory
-/// is read first when it has not been, and the running programs after.
-fn read(roots: Vec<PathBuf>, memory: Option<Memory>, privacy_on: bool, gen: u64, progress: Arc<Progress>) -> Answer {
-    let (loaded, memory) = match memory {
+/// Pieces joined as they read: after a sentence a space, else a middle dot.
+pub fn joined(pieces: &[Piece]) -> String {
+    let mut s = String::new();
+    for p in pieces {
+        if !s.is_empty() {
+            s += if s.ends_with('.') { " " } else { " \u{b7} " };
+        }
+        s += &p.text;
+    }
+    s
+}
+
+/// The biggest `n` files under `nodes` of `tree`, biggest first, and how many files there are:
+/// a selection bounded to `n` (a heap), not a sort of them all.
+pub fn biggest_files(tree: &Tree, nodes: impl Iterator<Item = usize>, n: usize) -> (u64, Vec<(String, u64)>) {
+    use std::cmp::Reverse;
+    let mut heap: BinaryHeap<Reverse<(u64, Reverse<usize>)>> = BinaryHeap::with_capacity(n + 1);
+    let mut count = 0u64;
+    for start in nodes {
+        let mut stack = vec![start];
+        while let Some(k) = stack.pop() {
+            let Some(node) = tree.nodes.get(k) else { continue };
+            if node.is_dir {
+                stack.extend_from_slice(&node.children);
+            } else {
+                count += 1;
+                heap.push(Reverse((node.size, Reverse(k))));
+                if heap.len() > n {
+                    heap.pop();
+                }
+            }
+        }
+    }
+    let mut top: Vec<(u64, usize)> = heap.into_iter().map(|Reverse((s, Reverse(k)))| (s, k)).collect();
+    top.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    (count, top.into_iter().map(|(s, k)| (tree.nodes[k].name.clone(), s)).collect())
+}
+
+/// One read of the cleaners' folders and its report (1.0.16's `own_start` worker), for a run
+/// that may read the user's own: the memory is read first when it has not been, and the
+/// running programs after.
+fn read(job: Job) -> Answer {
+    let (loaded, memory) = match job.memory {
         Some(m) => (None, m),
         None => match Memory::load_app() {
             Ok(m) => (Some(Ok(m.clone())), m),
             Err(e) => (Some(Err(e.to_string())), Memory::fresh()),
         },
     };
+    let own = read_folders(job.roots, &memory, job.privacy_on, job.gen, &job.progress, job.profile);
+    Answer { memory: loaded, procs: sprawl_advisor::procs::running(), own }
+}
+
+/// A picture's read: only the folders inside its fixture (the folder that stands for the
+/// system drive, where its user's profile is), with a new memory, and nothing running.
+pub fn fixture_reader(fixture: PathBuf) -> Reader {
+    let inside = format!("{}\\", key(&fixture).trim_end_matches('\\'));
+    Arc::new(move |mut job: Job| {
+        job.roots.retain(|r| key(r).starts_with(&inside));
+        let memory = job.memory.take().unwrap_or_else(Memory::fresh);
+        let own = read_folders(job.roots, &memory, job.privacy_on, job.gen, &job.progress, false);
+        Answer { memory: None, procs: Some(HashSet::new()), own }
+    })
+}
+
+/// The folders read and checked: one folder this account can't open is left out and named,
+/// not a failure of the whole read.
+fn read_folders(roots: Vec<PathBuf>, memory: &Memory, privacy_on: bool, gen: u64, progress: &Arc<Progress>, profile: bool) -> Result<Own, OwnFailed> {
     let began = SystemTime::now();
-    let own = (|| {
-        if roots.is_empty() {
-            return Err(OwnFailed::NoFolders);
+    if roots.is_empty() {
+        return Err(OwnFailed::NoFolders);
+    }
+    let (mut ok, mut unread) = (Vec::new(), Vec::new());
+    for r in roots {
+        match std::fs::read_dir(&r) {
+            Ok(_) => ok.push(r),
+            Err(e) => unread.push((r, e.to_string())),
         }
-        let (mut ok, mut unread) = (Vec::new(), Vec::new());
-        for r in roots {
-            match std::fs::read_dir(&r) {
-                Ok(_) => ok.push(r),
-                Err(e) => unread.push((r, e.to_string())),
-            }
-        }
-        let roots = ok;
-        if roots.is_empty() {
-            return Err(OwnFailed::Unreadable);
-        }
-        let tree = Arc::new(sprawl_core::scan_many_inventory(&roots, &progress).map_err(|_| OwnFailed::Unreadable)?);
-        if progress.is_cancelled() {
-            return Err(OwnFailed::Unreadable);
-        }
-        let measured_at = began.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let stop = progress.clone();
-        let (report, _) = sprawl_shell::advisor_logic::caught(|| analyse(&tree, gen, &memory, privacy_on, measured_at, move || stop.is_cancelled())).ok_or(OwnFailed::Unreadable)?;
-        if progress.is_cancelled() {
-            return Err(OwnFailed::Unreadable);
-        }
-        Ok(Own { tree, report, began, roots: roots.len(), unread })
-    })();
-    (loaded, sprawl_advisor::procs::running(), own)
+    }
+    let roots = ok;
+    if roots.is_empty() {
+        return Err(OwnFailed::Unreadable);
+    }
+    let tree = Arc::new(sprawl_core::scan_many_inventory(&roots, progress).map_err(|_| OwnFailed::Unreadable)?);
+    if progress.is_cancelled() {
+        return Err(OwnFailed::Unreadable);
+    }
+    let measured_at = began.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let stop = progress.clone();
+    let (report, _) = sprawl_shell::advisor_logic::caught(|| analyse_in(&tree, gen, memory, privacy_on, measured_at, !profile, move || stop.is_cancelled())).ok_or(OwnFailed::Unreadable)?;
+    if progress.is_cancelled() {
+        return Err(OwnFailed::Unreadable);
+    }
+    let derived = Derived::of(&tree, &report.catalogue, memory, profile);
+    Ok(Own { tree, report, began, roots: roots.len(), unread, derived })
 }
 
 /// "just now", "a minute ago", "5 minutes ago", "3 hours ago" (1.0.16's `cl_status`).
@@ -1370,7 +2010,7 @@ pub fn is_registry_row(r: &Report, row: &sprawl_shell::advisor_findings::PrivRow
 }
 
 /// Explorer opened with `path` picked.
-fn show_in_explorer(path: &std::path::Path) {
+fn show_in_explorer(path: &Path) {
     let windir = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let _ = std::process::Command::new(windir.join("explorer.exe")).arg(format!("/select,{}", path.display())).spawn();
 }
@@ -1392,6 +2032,7 @@ impl CleanersPage {
             self.privacy_on = privacy;
             self.cleanup.clear_privacy_selection();
             self.roots = None;
+            self.forget_rows();
             let had = self.own.take().is_some();
             self.rows.clear();
             if let Some(r) = self.reading.take() {
@@ -1407,13 +2048,15 @@ impl CleanersPage {
         self.touch();
     }
 
-    /// The tab came on screen: its remembered ticks are put back, and the folders read again
-    /// when the last read is older than a few minutes.
+    /// The tab came on screen: a read that came back while it was away is taken, its
+    /// remembered ticks are put back, and the folders read again when the read on show is
+    /// older than a few minutes.
     fn shown(&mut self) {
         if self.visible {
             return;
         }
         self.visible = true;
+        self.poll();
         self.restore_pending = true;
         self.restore_ticks();
         let old = self.own.as_ref().is_none_or(|o| o.began.elapsed().map_or(true, |d| d.as_secs() > FRESH_SECS));
@@ -1422,17 +2065,23 @@ impl CleanersPage {
         }
     }
 
-    /// A picture's run (`--cleaners <step>`, repeatable): the steps, in order. `privacy` turns
-    /// privacy cleaners on; `reading` draws the read as it goes (the read is left running);
-    /// `entry:<all|kind name|browsers|explorer|builtin|community|proposed|unknown>` picks a rail
-    /// entry; `open:<cleaner id>` opens an application; `app:<cleaner id>` presses its tick;
-    /// `tick:<part key>` presses a part's tick; `sel:<part key>` shows a part's details;
-    /// `privacy-tick:<n>` and `privacy-sel:<n>` the nth privacy part's; `safe` presses Tick the
-    /// safe ones; `goal:<GB>` ticks enough for a goal; `files` and `definition` open those in
-    /// the details; `review` presses Review; `details` shows the status's Details.
+    /// A picture's run (`--cleaners <step>`, repeatable): the steps, in order. The folders read
+    /// are only those inside the fixture `SystemDrive` names (a folder): a picture never reads
+    /// the machine's own. `privacy` turns privacy cleaners on; `reading` draws the read as it
+    /// goes (the read is left running); `entry:<all|kind name|browsers|explorer|builtin|
+    /// community|proposed|unknown>` picks a rail entry; `open:<cleaner id>` opens an
+    /// application; `app:<cleaner id>` presses its tick; `tick:<part key>` presses a part's
+    /// tick; `sel:<part key>` shows a part's details; `privacy-tick:<n>` and `privacy-sel:<n>`
+    /// the nth privacy part's; `safe` presses Tick the safe ones; `goal:<GB>` ticks enough for
+    /// a goal; `files` and `definition` open those in the details; `review` presses Review;
+    /// `details` shows the status's Details.
     pub fn picture_steps(&mut self, steps: &[String]) -> Result<(), String> {
+        let fixture = std::env::var_os("SystemDrive").map(PathBuf::from).filter(|p| p.as_os_str().len() > 2).ok_or("a picture of the Cleaners page reads only a fixture: SystemDrive must name its folder")?;
         self.picture = true;
         self.visible = true;
+        self.reader = Some(fixture_reader(fixture.clone()));
+        self.fixture = Some(fixture);
+        self.procs = Some((Instant::now(), Some(HashSet::new())));
         // a read the first draw started is let go: the picture's own is made here
         if let Some(r) = self.reading.take() {
             r.progress.cancel();
@@ -1449,7 +2098,7 @@ impl CleanersPage {
             self.start_read();
             self.picture = true;
             self.frozen = true;
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(150));
             return Ok(());
         }
         self.start_read();
@@ -1457,10 +2106,8 @@ impl CleanersPage {
         if self.own.is_none() {
             return Err(format!("the cleaners' folders couldn't be read: {:?}", self.own_failed));
         }
-        let find_part = |pg: &CleanersPage, k: &str| -> Result<(usize, usize), String> {
-            pg.rows.iter().enumerate().find_map(|(ci, c)| c.parts.iter().position(|p| p.key == k).map(|pi| (ci, pi))).ok_or_else(|| format!("no part {k}"))
-        };
-        let find_app = |pg: &CleanersPage, id: &str| -> Result<usize, String> { pg.rows.iter().position(|c| c.id == id).ok_or_else(|| format!("no cleaner {id}")) };
+        let has_part = |pg: &CleanersPage, k: &str| -> Result<String, String> { pg.part_by_key(k).map(|(_, p)| p.key.clone()).ok_or_else(|| format!("no part {k}")) };
+        let has_app = |pg: &CleanersPage, id: &str| -> Result<String, String> { pg.rows.iter().find(|c| c.id == id).map(|c| c.id.clone()).ok_or_else(|| format!("no cleaner {id}")) };
         for s in steps {
             let (what, arg) = s.split_once(':').unwrap_or((s.as_str(), ""));
             match what {
@@ -1479,26 +2126,26 @@ impl CleanersPage {
                     self.act(&Hit::Rail(e));
                 }
                 "open" => {
-                    let ci = find_app(self, arg)?;
-                    self.act(&Hit::App(ci));
+                    let id = has_app(self, arg)?;
+                    self.act(&Hit::App(id));
                 }
                 "app" => {
-                    let ci = find_app(self, arg)?;
-                    self.act(&Hit::AppTick(ci));
+                    let id = has_app(self, arg)?;
+                    self.act(&Hit::AppTick(id));
                 }
                 "tick" => {
-                    let (ci, pi) = find_part(self, arg)?;
-                    self.act(&Hit::PartTick(ci, pi));
+                    let k = has_part(self, arg)?;
+                    self.act(&Hit::PartTick(k));
                 }
                 "sel" => {
-                    let (ci, pi) = find_part(self, arg)?;
-                    self.act(&Hit::Part(ci, pi));
+                    let k = has_part(self, arg)?;
+                    self.act(&Hit::Part(k));
                     self.reveal = true;
                 }
                 "privacy-tick" | "privacy-sel" => {
                     let n: usize = arg.parse().map_err(|_| format!("{s}: a number"))?;
-                    let i = self.report().and_then(|r| r.privacy_rows.iter().flat_map(|row| row.parts().iter().copied()).nth(n)).ok_or_else(|| format!("no privacy part {n}"))?;
-                    self.act(&if what == "privacy-tick" { Hit::PrivacyTick(i) } else { Hit::Privacy(i) });
+                    let k = self.report().and_then(|r| r.privacy_rows.iter().flat_map(|row| row.parts().iter().copied()).nth(n).map(|i| key(&r.privacy[i].path))).ok_or_else(|| format!("no privacy part {n}"))?;
+                    self.act(&if what == "privacy-tick" { Hit::PrivacyTick(k) } else { Hit::Privacy(k) });
                 }
                 "safe" => {
                     self.act(&Hit::TickSafe);
@@ -1534,6 +2181,9 @@ impl Body for CleanersPage {
         self.preview_poll();
         self.sync_flow();
         self.poll_flow();
+        if self.own.is_some() {
+            self.refresh_procs(Instant::now());
+        }
         crate::cleaners_draw::draw(self, p, pane, f);
     }
 
@@ -1562,13 +2212,16 @@ impl Body for CleanersPage {
                 _ => {}
             }
         }
-        // the goal box has its own keys and caret while it has the keyboard, and a press on it
+        // the goal box has its own keys, caret, menu and input method while it has the
+        // keyboard, and a press on it
         let on_box = matches!(event, Event::Press { x, y, .. } if self.geo.goal.contains(*x, *y));
         let enter = matches!(event, Event::Key(k) if k.name == Some(KeyName::Enter));
         let escape = matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape));
-        if (self.goal_focused || on_box) && !enter && !(escape && self.goal_focused) {
+        let menu = self.goal_input.menu_open();
+        if (self.goal_focused || on_box || menu) && !(enter && !menu) && !(escape && self.goal_focused && !menu) {
             let goal = self.geo.goal;
-            match self.goal.on_event(cx, &mut self.goal_input, goal, self.goal_focused, event) {
+            let focused = self.goal_focused && f.focused;
+            match self.goal.on_event(cx, &mut self.goal_input, goal, focused, event) {
                 FieldOutcome::Unused => {}
                 FieldOutcome::Focus => {
                     self.goal_focused = true;
@@ -1609,6 +2262,7 @@ impl Body for CleanersPage {
         self.armed.cancel();
         self.drag = None;
         self.hover = None;
+        self.goal_input.close_menu();
         self.touch();
     }
 
@@ -1619,6 +2273,10 @@ impl Body for CleanersPage {
 
     fn apply_settings(&mut self, settings: &Settings) {
         self.settings(settings);
+    }
+
+    fn settle(&mut self) -> bool {
+        self.poll()
     }
 
     fn stamp(&self) -> u64 {
@@ -1640,6 +2298,45 @@ impl Body for CleanersPage {
         self.report().map(|_| self.total().1 as u64)
     }
 
+    fn menu_open(&self) -> bool {
+        self.goal_input.menu_open()
+    }
+
+    fn menu_bounds(&self) -> Option<Rect> {
+        self.goal_input.menu_bounds()
+    }
+
+    fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
+        self.goal_input.draw_menu(p, f.pal, Rect::new(0.0, 0.0, w, h));
+    }
+
+    fn typing(&self) -> Option<Rect> {
+        (self.goal_focused && self.geo.goal.w > 0.0).then_some(self.geo.goal)
+    }
+
+    fn caret(&mut self, anim: &mut Animator, blink: Option<Duration>, focused: bool) -> bool {
+        self.goal.field_mut().blink_caret(anim, GOAL_CARET, blink, focused && self.goal_focused)
+    }
+
+    fn ime_rect(&self) -> Option<Rect> {
+        self.goal_ime()
+    }
+
+    fn owns_timer(&self, name: &str) -> bool {
+        name == GOAL_TIMER
+    }
+
+    fn timer(&mut self, cx: &mut Cx<'_, crate::Msg>, name: &str) -> bool {
+        if name != GOAL_TIMER {
+            return false;
+        }
+        let goal = self.geo.goal;
+        if self.goal.on_timer(cx, &mut self.goal_input, goal, name) != FieldOutcome::Unused {
+            self.touch();
+        }
+        true
+    }
+
     fn picture(&mut self, s: &Picture, _pane: Rect, _f: &Frame) -> Result<Option<Took>, String> {
         if !s.cleaners.is_empty() {
             self.picture_steps(&s.cleaners)?;
@@ -1649,423 +2346,5 @@ impl Body for CleanersPage {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::look;
-    use crate::page::View;
-    use mdshared_ui::gfx::Gfx;
-    use sprawl_advisor::clean::Action;
-    use sprawl_advisor::{Remedy, RulePack};
-    use sprawl_core::{Node, ScanMethod};
-
-    /// This account's own folder (another account's would not be tickable).
-    fn home() -> PathBuf {
-        std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Users\Test"))
-    }
-
-    fn finding(rule: &str, rel: &str, bytes: u64, risk: Risk) -> Finding {
-        let path = home().join(rel);
-        let mut f = Finding {
-            path: path.clone(),
-            owner: None,
-            bytes,
-            risk,
-            remedy: Remedy::Delete,
-            command: None,
-            title: rel.to_string(),
-            evidence: vec![],
-            confidence: 1.0,
-            source: Source::Rule(rule.into()),
-            allow_protected: false,
-            trusted: true,
-            builtin: true,
-            on_path: true,
-            action: None,
-            admin: false,
-            carved: Vec::new(),
-            gain: None,
-            forced_from: None,
-        };
-        f.set_action(Action::Clear { days: 0 }, false);
-        f
-    }
-
-    /// A report as the read makes one, over the built-in cleaners: Firefox's two parts, Chrome's
-    /// cache (amber) and Discord's.
-    fn report(gen: u64) -> Report {
-        let catalogue = sprawl_advisor::cleaners::catalogue_with(&[RulePack::builtin()], false);
-        let findings = vec![
-            finding("web.firefox-cache", r"AppData\Local\Mozilla\Firefox\Profiles\a.default\cache2", 600 << 20, Risk::Green),
-            finding("app.firefox/startup", r"AppData\Local\Mozilla\Firefox\Profiles\a.default\startupCache", 30 << 20, Risk::Green),
-            finding("app.chrome/cache", r"AppData\Local\Google\Chrome\User Data\Default\Cache", 2 << 30, Risk::Amber),
-            finding("app.discord/cache", r"AppData\Roaming\discord\Cache", 1 << 30, Risk::Green),
-        ];
-        let found: HashSet<&str> = findings.iter().filter_map(|f| if let Source::Rule(id) = &f.source { Some(id.as_str()) } else { None }).collect();
-        let presence = catalogue.iter().map(|d| if d.parts.iter().any(|p| found.contains(p.rule.as_str())) { Presence::InScan } else { Presence::Absent }).collect();
-        let n = findings.len();
-        Report {
-            facts: Arc::new(sprawl_advisor::facts::Facts::default()),
-            tree: gen,
-            nodes: vec![None; n],
-            counted: vec![true; n],
-            held: Vec::new(),
-            kept: Vec::new(),
-            hidden: None,
-            growth: None,
-            owners: Vec::new(),
-            apps: Vec::new(),
-            uninstall: Vec::new(),
-            handoff: Vec::new(),
-            games: Vec::new(),
-            unexplained: Vec::new(),
-            quiet: HashSet::new(),
-            refill_observations: Vec::new(),
-            lens: Arc::new(Vec::new()),
-            refused: Vec::new(),
-            catalogue,
-            presence,
-            list_min: Default::default(),
-            privacy_on: false,
-            privacy: Vec::new(),
-            privacy_held: Vec::new(),
-            privacy_rows: Vec::new(),
-            registry_counts: Default::default(),
-            findings,
-        }
-    }
-
-    fn own(gen: u64) -> Own {
-        let tree = Tree { volumes: Vec::new(), root_path: home(), nodes: vec![Node { is_dir: true, ..Default::default() }], errors: 0, method: ScanMethod::Walk };
-        Own { tree: Arc::new(tree), report: report(gen), began: SystemTime::now(), roots: 3, unread: Vec::new() }
-    }
-
-    /// A page with a read taken, whose memory was read (and is never written: a picture's).
-    fn page() -> CleanersPage {
-        let mut pg = CleanersPage::new();
-        pg.picture = true;
-        pg.memory_loaded = true;
-        pg.take(own(OWN_GEN + 1));
-        pg
-    }
-
-    fn row(pg: &CleanersPage, id: &str) -> usize {
-        pg.rows.iter().position(|c| c.id == id).unwrap()
-    }
-
-    fn part(pg: &CleanersPage, key: &str) -> (usize, usize) {
-        pg.rows.iter().enumerate().find_map(|(ci, c)| c.parts.iter().position(|p| p.key == key).map(|pi| (ci, pi))).unwrap()
-    }
-
-    #[test]
-    fn the_rows_and_the_totals_are_the_reports() {
-        let pg = page();
-        // the applications with something here, in GROUPS' order, the biggest first in a kind
-        let ids: Vec<&str> = pg.rows.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["app.chrome", "app.firefox", "app.discord"]);
-        let (total, apps) = pg.total();
-        assert_eq!((total, apps), ((600 << 20) + (30 << 20) + (2 << 30) + (1 << 30), 3));
-        // the rail: Browsers and Chat, with their applications and sizes
-        let kinds: Vec<(&str, usize, u64)> = pg.kinds().into_iter().map(|(g, n, b)| (GROUPS[g], n, b)).collect();
-        assert_eq!(kinds, [("Browsers", 2, (2 << 30) + (630 << 20)), ("Chat", 1, 1 << 30)]);
-        assert_eq!(pg.count(), Some(3));
-        // a kind picked in the rail shows only its applications
-        let mut pg = pg;
-        pg.act(&Hit::Rail(Entry::Kind(GROUPS.iter().position(|g| *g == "Chat").unwrap())));
-        assert_eq!(pg.shown_rows(), vec![row(&pg, "app.discord")]);
-    }
-
-    #[test]
-    fn an_applications_tick_takes_its_parts_and_a_partly_ticked_one_is_unticked_first() {
-        let mut pg = page();
-        let ff = row(&pg, "app.firefox");
-        assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Unchecked));
-        pg.act(&Hit::AppTick(ff));
-        assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Checked));
-        assert_eq!(pg.app_sub(&pg.rows[ff]), "2 parts · 2 ticked");
-        pg.act(&Hit::AppTick(ff));
-        assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Unchecked));
-        // one part ticked: mixed, and the application's press unticks it (1.0.16's AdvClA)
-        let (ci, pi) = part(&pg, "app.firefox/startup");
-        pg.act(&Hit::PartTick(ci, pi));
-        assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Mixed));
-        assert_eq!(pg.part_state(&pg.rows[ci].parts[pi]), Some(true));
-        pg.act(&Hit::AppTick(ff));
-        assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Unchecked));
-        // the bar's count follows the ticks
-        pg.act(&Hit::AppTick(ff));
-        let (picked, privacy, bytes, up_to, _) = pg.ticked_sum();
-        assert_eq!((picked, privacy, bytes, up_to), (2, 0, 630 << 20, false));
-    }
-
-    #[test]
-    fn ticks_are_remembered_and_put_back_when_the_tab_opens_unless_settings_say_not() {
-        let mut pg = page();
-        let (ci, pi) = part(&pg, "app.discord/cache");
-        pg.act(&Hit::PartTick(ci, pi));
-        assert_eq!(pg.memory.cleaner_ticks, vec!["app.discord/cache".to_string()]);
-        assert!(pg.memory.cleaner_tick_definitions.contains_key("app.discord/cache"));
-        // the next time the tab opens, with this memory
-        let mut next = CleanersPage::new();
-        next.picture = true;
-        next.memory = pg.memory.clone();
-        next.memory_loaded = true;
-        next.take(own(OWN_GEN + 2));
-        let c = &next.rows[row(&next, "app.discord")];
-        assert_eq!(next.part_state(&c.parts[0]), Some(true), "put back");
-        assert_eq!(next.ticked_sum().0, 1);
-        // Settings > Cleaning, "Open Cleaners with my usual ticks" off: none put back
-        let mut off = CleanersPage::new();
-        off.picture = true;
-        off.memory = pg.memory.clone();
-        off.memory_loaded = true;
-        let mut s = Settings::default();
-        s.set_bool(USUAL_TICKS_KEY, false);
-        off.settings(&s);
-        off.take(own(OWN_GEN + 3));
-        assert_eq!(off.ticked_sum().0, 0);
-    }
-
-    #[test]
-    fn the_bar_counts_ticked_parts_and_says_what_they_are() {
-        let mut pg = page();
-        assert_eq!((pg.ticked_parts(), pg.ticked_phrase()), (0, String::new()));
-        let ff = row(&pg, "app.firefox");
-        pg.act(&Hit::AppTick(ff));
-        // two parts of Firefox, each safe: deleted for good, and they come back by themselves
-        assert_eq!(pg.ticked_parts(), 2);
-        assert_eq!(pg.ticked_phrase(), "deleted for good \u{b7} comes back by itself");
-        let (ci, pi) = part(&pg, "app.chrome/cache");
-        pg.act(&Hit::PartTick(ci, pi));
-        assert_eq!(pg.ticked_parts(), 3);
-        assert_eq!(pg.ticked_phrase(), "deleted for good \u{b7} comes back by itself \u{b7} takes time to get back");
-        // a part's line carries its risk and, for a safe one, that it comes back
-        let (ci, pi) = part(&pg, "app.firefox/startup");
-        assert_eq!(pg.part_sub(&pg.rows[ci], &pg.rows[ci].parts[pi]), "Safe to delete \u{b7} comes back by itself");
-        let (ci, pi) = part(&pg, "app.chrome/cache");
-        assert!(pg.part_sub(&pg.rows[ci], &pg.rows[ci].parts[pi]).starts_with("Takes time to get back"));
-    }
-
-    #[test]
-    fn the_window_draws_no_footer_under_this_page_and_its_notes_come_to_the_bar() {
-        let mut page = crate::page::Page::new(true, false, &Settings::default(), false);
-        page.tab = crate::page::CLEANERS_TAB;
-        let l = page.lay(1360.0, 860.0);
-        assert_eq!((l.pane.bottom(), l.foot.h), (850.0, 0.0));
-        page.tab = crate::page::SEARCH_TAB;
-        assert!(page.lay(1360.0, 860.0).foot.h > 0.0, "the other tabs keep it");
-        let mut pg = CleanersPage::new();
-        assert!(pg.hides_footer());
-        pg.show_said(Some("Copied the path."));
-        assert_eq!(pg.window_note.as_deref(), Some("Copied the path."));
-    }
-
-    #[test]
-    fn tick_the_safe_ones_untick_all_and_a_goal_tick_as_1_0_16_does() {
-        let mut pg = page();
-        let (safe, bytes) = pg.safe();
-        // what comes back by itself: the green parts, never Chrome's amber cache
-        assert_eq!(safe.len(), 3);
-        assert_eq!(bytes, (630 << 20) + (1 << 30));
-        pg.act(&Hit::TickSafe);
-        assert_eq!(pg.ticked_sum().0, 3);
-        pg.act(&Hit::Untick);
-        assert_eq!(pg.ticked_sum().0, 0);
-        pg.goal.field_mut().set_text("1");
-        pg.act(&Hit::GoalTick);
-        assert!(pg.ticked_sum().2 >= 1 << 30, "enough for 1 GB");
-        assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Ticked ")), "{:?}", pg.note);
-        pg.goal.field_mut().set_text("lots");
-        pg.act(&Hit::GoalTick);
-        assert_eq!(pg.note.as_deref(), Some("Type how many GB you need, like 20."));
-    }
-
-    #[test]
-    fn the_red_button_waits_while_a_scan_or_another_file_operation_runs() {
-        let mut pg = page();
-        let ff = row(&pg, "app.firefox");
-        pg.act(&Hit::AppTick(ff));
-        pg.act(&Hit::Review);
-        assert!(pg.sheet_open());
-        // the memory unreadable: a press past the busy gate stops at the next one, before
-        // anything is planned
-        pg.memory_error = Some("x".into());
-        pg.scanning = true;
-        pg.act(&Hit::Flow(FlowHit::Run));
-        assert_eq!(pg.flow.said, None, "a scan running: nothing is said and nothing runs (1.0.16's)");
-        pg.scanning = false;
-        pg.flow.file_op = true;
-        pg.act(&Hit::Flow(FlowHit::Run));
-        assert_eq!(pg.flow.said, None, "an uncompress running: the same");
-        pg.flow.file_op = false;
-        pg.act(&Hit::Flow(FlowHit::Run));
-        assert!(pg.flow.said.as_deref().is_some_and(|s| s.starts_with("Nothing was cleaned. What the Advisor remembers")), "{:?}", pg.flow.said);
-        assert!(pg.cleanup.running().is_none());
-    }
-
-    #[test]
-    fn review_opens_the_shared_sheet_and_nothing_runs_before_its_button() {
-        let mut pg = page();
-        let ff = row(&pg, "app.firefox");
-        pg.act(&Hit::AppTick(ff));
-        pg.act(&Hit::Review);
-        assert!(pg.sheet_open(), "the review sheet is open over this page");
-        assert!(pg.cleanup.running().is_none() && pg.cleanup.done().is_none());
-        // the sheet's boxes and Back run nothing
-        pg.act(&Hit::Flow(FlowHit::OwnOk));
-        pg.act(&Hit::Flow(FlowHit::CheckAgain));
-        pg.act(&Hit::Flow(FlowHit::Back));
-        assert!(!pg.sheet_open() && pg.cleanup.running().is_none());
-        // the ticks are still there
-        assert_eq!(pg.ticked_sum().0, 2);
-        // the red button does nothing with the review closed
-        pg.act(&Hit::Flow(FlowHit::Run));
-        assert!(pg.cleanup.running().is_none());
-    }
-
-    #[test]
-    fn preview_counts_and_deletes_nothing() {
-        let mut pg = page();
-        let ff = row(&pg, "app.firefox");
-        pg.act(&Hit::AppTick(ff));
-        pg.act(&Hit::Preview);
-        // a picture's page counts on this thread
-        pg.preview_poll();
-        assert!(matches!(pg.preview, Some(sprawl_shell::cleaners_logic::PreviewRun::Done(..))));
-        assert_eq!(pg.sel, Some(Sel::Preview));
-        assert!(pg.cleanup.running().is_none());
-        pg.act(&Hit::PreviewClose);
-        assert!(pg.preview.is_none() && pg.sel.is_none());
-    }
-
-    #[test]
-    fn a_part_picked_shows_in_the_details_and_a_second_press_closes_them() {
-        let mut pg = page();
-        let (ci, pi) = part(&pg, "app.chrome/cache");
-        pg.act(&Hit::Part(ci, pi));
-        assert_eq!(pg.sel, Some(Sel::Part("app.chrome/cache".into())));
-        assert_eq!(pg.sel_row().map(|(c, p)| (c.name.as_str(), p.title.as_str())), Some(("Google Chrome", "Cache")));
-        pg.act(&Hit::Part(ci, pi));
-        assert_eq!(pg.sel, None);
-        // Keep more days: the next choice up, remembered (Chrome's cache keeps none of its own)
-        pg.act(&Hit::Part(ci, pi));
-        pg.act(&Hit::KeepMore);
-        assert_eq!(pg.memory.part_days.get("app.chrome/cache"), Some(&1));
-    }
-
-    #[test]
-    fn turning_privacy_cleaners_off_leaves_their_entries_and_ticks() {
-        let mut pg = page();
-        let mut s = Settings::default();
-        s.set_bool(sprawl_advisor::privacy::SETTING, true);
-        pg.settings(&s);
-        assert!(pg.privacy_on && pg.own.is_none(), "their profiles are read: the read starts again");
-        pg.take(own(OWN_GEN + 5));
-        pg.act(&Hit::Rail(Entry::Browsers));
-        s.set_bool(sprawl_advisor::privacy::SETTING, false);
-        pg.settings(&s);
-        assert_eq!(pg.entry, Entry::All);
-        assert!(pg.cleanup.privacy_ticked().is_empty());
-    }
-
-    #[test]
-    fn the_bar_gives_way_in_order_and_keeps_the_count_its_room() {
-        // all of it
-        assert_eq!(crate::cleaners_draw::bar_fit(1328.0, 250.0, 150.0, 540.0, 110.0, 50.0, 100.0), crate::cleaners_draw::BarFit { step_names: true, steps: true, lead: true, safe_size: true });
-        // the steps' names first, then the goal's lead-in, the size, the steps (the count keeps
-        // 170 px: 150 + 170 + 540 + 110 + 50 = 1020)
-        let fit = |avail| {
-            let f = crate::cleaners_draw::bar_fit(avail, 250.0, 150.0, 540.0, 110.0, 50.0, 100.0);
-            (f.step_names, f.lead, f.safe_size, f.steps)
-        };
-        assert_eq!(fit(1030.0), (false, true, true, true));
-        assert_eq!(fit(1000.0), (false, false, true, true));
-        assert_eq!(fit(900.0), (false, false, false, true));
-        assert_eq!(fit(800.0), (false, false, false, false));
-        // a long line under the count asks for more room (up to 360 px), and the steps' names go
-        let f = crate::cleaners_draw::bar_fit(1300.0, 250.0, 150.0, 540.0, 110.0, 50.0, 400.0);
-        assert!(!f.step_names && f.lead && f.safe_size && f.steps);
-    }
-
-    /// Draws the page in the window's pane at `w` by `h`: what it laid out.
-    fn drawn(pg: &mut CleanersPage, w: f32, h: f32, dark: bool) -> (Rect, Geo) {
-        let mut gfx = Gfx::new();
-        let mut bmp = mdshared_text::Bitmap::new(w as u32, h as u32);
-        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-        let (pal, ink) = (look::palette(dark, false), look::ink(dark));
-        let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
-        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scanning: false };
-        // as the window lays it out for this page: no footer, the pane down to 10 px above the edge
-        let mut pane = crate::page::lay(w, h, true).pane;
-        pane.h = h - 10.0 - pane.y;
-        crate::cleaners_draw::draw(pg, &mut p, pane, &f);
-        (pane, pg.geo.clone())
-    }
-
-    #[test]
-    fn everything_drawn_is_inside_the_pane_and_the_three_columns_split_it() {
-        for (w, h) in [(1360.0, 860.0), (900.0, 560.0)] {
-            for dark in [true, false] {
-                let mut pg = page();
-                let ff = row(&pg, "app.firefox");
-                pg.act(&Hit::App(ff));
-                let (ci, pi) = part(&pg, "web.firefox-cache");
-                pg.act(&Hit::Part(ci, pi));
-                let (pane, geo) = drawn(&mut pg, w, h, dark);
-                for (r, hit) in &geo.hits {
-                    assert!(r.x >= pane.x - 0.5 && r.right() <= pane.right() + 0.5 && r.y >= pane.y - 0.5 && r.bottom() <= pane.bottom() + 0.5, "{hit:?} at {r:?} outside {pane:?} ({w}x{h})");
-                    // a row's hit is inside its own column: scrolled out of sight, it takes no press
-                    if matches!(hit, Hit::App(_) | Hit::Part(..) | Hit::AppTick(_) | Hit::PartTick(..)) {
-                        assert!(r.y >= geo.list.y - 0.5 && r.bottom() <= geo.list.bottom() + 0.5, "{hit:?} at {r:?} outside the list {:?}", geo.list);
-                    }
-                }
-                // the rail, the list and the details side by side, the list the widest at 1360
-                assert!(geo.list.x >= pane.x + 200.0 && geo.side.x > geo.list.right() - 1.0, "{geo:?}");
-                if w > 1000.0 {
-                    assert_eq!(geo.side.w + 1.0, crate::cleaners_draw::SIDE_W);
-                    assert!(geo.list.w > 600.0);
-                }
-                // every rail entry is there, or (a short window) the rail scrolls to it
-                let entries = [Entry::All, Entry::BuiltIn, Entry::Community, Entry::Proposed, Entry::Unknown];
-                if geo.rail_bar.is_none() {
-                    for e in entries {
-                        assert!(geo.hits.iter().any(|(_, h)| *h == Hit::Rail(e)), "{e:?}");
-                    }
-                } else {
-                    assert!(h < 700.0 && geo.rail_content > geo.rail.h && geo.hits.iter().any(|(_, h)| *h == Hit::Rail(Entry::All)));
-                }
-                for b in [Hit::TickSafe, Hit::GoalTick, Hit::Preview, Hit::Review, Hit::Goal] {
-                    assert!(geo.hits.iter().any(|(_, h)| *h == b), "{b:?} at {w}x{h}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_press_and_release_on_a_tick_ticks_it() {
-        let mut pg = page();
-        let _ = drawn(&mut pg, 1360.0, 860.0, true);
-        let ff = row(&pg, "app.firefox");
-        let r = pg.geo.hits.iter().find(|(_, h)| *h == Hit::AppTick(ff)).map(|(r, _)| *r).unwrap();
-        let (x, y) = (r.cx(), r.cy());
-        pg.handle(&Event::Press { x, y, button: Button::Left, clicks: 1 });
-        pg.handle(&Event::Release { x, y, button: Button::Left });
-        assert_eq!(pg.app_state(&pg.rows[ff]), Some(TickState::Checked));
-        // the wheel over the list scrolls it, within its content
-        let _ = drawn(&mut pg, 1360.0, 560.0, true);
-        let l = pg.geo.list;
-        pg.handle(&Event::PointerMove { x: l.cx(), y: l.cy() });
-        pg.handle(&Event::Wheel { dx: 0.0, dy: -400.0, precise: true });
-        assert!(pg.list_scroll >= 0.0 && pg.list_scroll <= (pg.geo.list_content - l.h).max(0.0));
-    }
-
-    #[test]
-    fn a_picture_shows_the_fixtures_drive_as_c() {
-        let mut pg = CleanersPage::new();
-        let sys = std::env::var("SystemDrive").unwrap_or_default();
-        assert_eq!(pg.shown_text(&format!(r"{sys}\x")), format!(r"{sys}\x"), "not a picture: as it is");
-        pg.picture = true;
-        if sys.len() <= 2 {
-            assert_eq!(pg.shown_text(r"C:\x"), r"C:\x", "a real drive stays");
-        }
-    }
-}
+#[path = "cleaners_page_tests.rs"]
+pub(crate) mod tests;

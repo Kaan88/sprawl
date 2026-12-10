@@ -900,10 +900,7 @@ mod tests {
     }
 
     fn dir(name: &str) -> Temp {
-        let p = std::env::temp_dir().join(format!("sprawl-dbedit-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        Temp(p)
+        Temp(crate::fixtures::dir(&format!("sprawl-dbedit-{name}")))
     }
 
     fn open(path: &Path) -> Connection {

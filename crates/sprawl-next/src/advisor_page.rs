@@ -1567,6 +1567,42 @@ impl Body for CleanersTab {
     fn picture(&mut self, s: &Picture, pane: Rect, f: &Frame) -> Result<Option<Took>, String> {
         self.0.borrow_mut().picture(s, pane, f)
     }
+
+    fn settle(&mut self) -> bool {
+        self.0.borrow_mut().settle()
+    }
+
+    fn menu_open(&self) -> bool {
+        self.0.borrow().menu_open()
+    }
+
+    fn menu_bounds(&self) -> Option<Rect> {
+        self.0.borrow().menu_bounds()
+    }
+
+    fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
+        self.0.borrow_mut().paint_menu(p, w, h, f);
+    }
+
+    fn typing(&self) -> Option<Rect> {
+        self.0.borrow().typing()
+    }
+
+    fn caret(&mut self, anim: &mut mdshared_ui::anim::Animator, blink: Option<std::time::Duration>, focused: bool) -> bool {
+        self.0.borrow_mut().caret(anim, blink, focused)
+    }
+
+    fn ime_rect(&self) -> Option<Rect> {
+        self.0.borrow().ime_rect()
+    }
+
+    fn owns_timer(&self, name: &str) -> bool {
+        self.0.borrow().owns_timer(name)
+    }
+
+    fn timer(&mut self, cx: &mut Cx<'_, crate::Msg>, name: &str) -> bool {
+        self.0.borrow_mut().timer(cx, name)
+    }
 }
 
 #[cfg(test)]

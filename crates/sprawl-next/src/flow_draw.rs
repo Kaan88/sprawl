@@ -165,7 +165,7 @@ pub fn run_bar<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, bar: Rect, 
         sub += &format!(" \u{b7} {c}");
     }
     sub += " \u{b7} you can keep using Sprawl meanwhile";
-    let sub = crate::cleaners_draw::whole_sentences(k.p, &sub, room);
+    let sub = crate::kit::whole_sentences(k.p, &sub, room);
     k.p.text(Face::Ui, 12.0, x, cy + 10.0, &sub, t.t3, room);
 }
 
@@ -203,7 +203,7 @@ pub fn done_bar<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, bar: Rect,
     // 1.0.16's words
     let free = free_after.map_or(String::new(), |f| format!(" The disk now has {} free.", size(f)));
     let line = format!("{} The tree, the map and the findings are updated.{free}", sprawl_shell::cleanup_logic::done_words(d));
-    let line = crate::cleaners_draw::whole_sentences(k.p, &line, room);
+    let line = crate::kit::whole_sentences(k.p, &line, room);
     k.p.text(Face::Ui, 12.0, x, cy + 10.0, &line, t.t2, room);
 }
 

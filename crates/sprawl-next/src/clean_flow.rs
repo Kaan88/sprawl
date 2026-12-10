@@ -20,7 +20,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use sprawl_advisor::clean::{self, Action, Spare};
 use sprawl_advisor::cleaners::{Class, Closed};
@@ -100,6 +100,9 @@ impl World for Live {
         sprawl_advisor::procs::running()
     }
 }
+
+/// The programs running as last looked at, and when (None inside: Windows couldn't say).
+pub type Seen = Option<(Instant, Option<HashSet<String>>)>;
 
 /// The ticks' context: the tree and the report they are made on.
 pub fn context(a: Option<&Active>) -> Option<SelectionContext> {
@@ -207,7 +210,7 @@ pub const OWED: &str = "Your rules changed since this list was made: checking ag
 
 /// 1.0.16's "AdvClean": the review of the ticks, with the running programs read again and the
 /// "up to" items counted.
-pub fn open_review(c: &mut Cleanup, a: &Active, memory: &Memory, procs: &mut Option<Option<HashSet<String>>>, world: &dyn World) -> Opened {
+pub fn open_review(c: &mut Cleanup, a: &Active, memory: &Memory, procs: &mut Seen, world: &dyn World) -> Opened {
     if ticked(c, a).is_empty() && ticked_privacy(c, a).is_empty() {
         return Opened::Nothing;
     }
@@ -216,7 +219,7 @@ pub fn open_review(c: &mut Cleanup, a: &Active, memory: &Memory, procs: &mut Opt
     }
     c.review_ticks();
     // the browsers: as they are now
-    *procs = Some(world.procs());
+    *procs = Some((Instant::now(), world.procs()));
     measure(c, a, memory);
     Opened::Review
 }
@@ -294,7 +297,7 @@ pub struct Hold<'a> {
     /// Settings > Cleaning, "Send my own files to the Recycle Bin".
     pub recycle_on: bool,
     /// The programs running, as last read: read again here.
-    pub procs: &'a mut Option<Option<HashSet<String>>>,
+    pub procs: &'a mut Seen,
     /// A scan or another file operation is running.
     pub busy: bool,
     /// Set when the memory changed (the usual ticks) and is to be saved.
@@ -358,12 +361,12 @@ pub fn start(c: &mut Cleanup, a: Option<&Active>, h: Hold, world: &dyn World) ->
     if let Err(e) = world.refresh_keeps(&mut spare.keep) {
         return Err(Refusal::Keeps(e));
     }
-    *h.procs = Some(world.procs());
+    *h.procs = Some((Instant::now(), world.procs()));
     if remember_usual(a, h.memory, &picked.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>()) {
         *h.memory_changed = true;
     }
     let bin_on = h.recycle_on;
-    let procs = h.procs.clone();
+    let procs = h.procs.clone().map(|(_, p)| p);
     // the privacy sets after the rest, checked the same way (their own set checks inside)
     let plan = c.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, bin_on, |f| part_gate(a, f), |f| app_open(a, procs.as_ref(), f));
     if plan.items().is_empty() {
@@ -563,7 +566,7 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
         }
         FlowHit::OwnOk => c.toggle_own_ok(),
         FlowHit::PrivacyOk => c.toggle_privacy_ok(),
-        FlowHit::CheckAgain => *h.procs = Some(world.procs()),
+        FlowHit::CheckAgain => *h.procs = Some((Instant::now(), world.procs())),
         FlowHit::Run => {
             if !c.is_reviewing() {
                 return out;
@@ -630,7 +633,7 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
             c.set_done(None);
             flow.lines.clear();
             flow.said = None;
-            *h.procs = Some(world.procs());
+            *h.procs = Some((Instant::now(), world.procs()));
             if let Some(a) = a {
                 if !ticked_privacy(c, a).is_empty() {
                     c.review_ticks();

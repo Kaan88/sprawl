@@ -812,6 +812,10 @@ impl<V: Listing> Body for ViewBody<V> {
         self.menu_target().0
     }
 
+    fn has_table(&self) -> bool {
+        true
+    }
+
     fn targets(&self) -> RowTargets {
         let Some(scan) = self.view.scan() else { return RowTargets::default() };
         let t = &scan.tree;

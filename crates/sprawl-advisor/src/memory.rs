@@ -1263,8 +1263,10 @@ mod keep_store_tests {
         let mut seen = Vec::new();
         refresh_keeps_with(&mut seen, || Ok(saved), |p| Err(std::io::Error::other(sprawl_core::local::NonLocalDrive(p.to_path_buf())))).unwrap();
         assert_eq!(seen, vec![away.to_path_buf()]);
-        let gone = std::env::temp_dir().join("sprawl-no-such-folder").join("~backup");
+        let base = crate::fixtures::dir("sprawl-keep-gone");
+        let gone = base.join("~backup");
         assert_eq!(checked_keep_path(&gone, true, |_| Err(std::io::ErrorKind::NotFound.into())).unwrap(), sprawl_core::local::lexical(&gone).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1985,9 +1987,6 @@ mod tests {
     fn hand_edited_packs_are_checked_at_load() {
         std::env::set_var("SystemDrive", "C:");
         std::env::set_var("SystemRoot", r"C:\Windows");
-        std::env::set_var("LOCALAPPDATA", r"C:\Users\sam\AppData\Local");
-        std::env::set_var("APPDATA", r"C:\Users\sam\AppData\Roaming");
-        std::env::set_var("USERPROFILE", r"C:\Users\sam");
         std::env::set_var("ProgramData", r"C:\ProgramData");
         let load = |rule: &str| check_pack_text(&pack_with(rule), &mut Default::default());
         assert!(load("remedy = 'delete'\npaths = ['%LOCALAPPDATA%\\Tool\\cache']").is_ok());

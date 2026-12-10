@@ -145,7 +145,7 @@ struct Bench {
     report: Report,
     memory: Memory,
     memory_error: Option<String>,
-    procs: Option<Option<HashSet<String>>>,
+    procs: crate::clean_flow::Seen,
     busy: bool,
 }
 
@@ -169,7 +169,7 @@ impl Bench {
         sync(&mut self.c, Some(&a));
         let opened = open_review(&mut self.c, &a, &self.memory, &mut self.procs, &Fake::default());
         assert_eq!(opened, Opened::Review);
-        let _ = review(&self.c, &a, &self.memory, true, self.procs.as_ref(), SystemTime::now());
+        let _ = review(&self.c, &a, &self.memory, true, self.procs.as_ref().map(|(_, p)| p), SystemTime::now());
     }
 
     fn press(&mut self, world: &dyn World) -> Result<Started, Refusal> {
@@ -624,7 +624,7 @@ fn child_cleans_its_fixture() {
         poll(&mut b.c, &mut b.memory);
         std::thread::sleep(Duration::from_millis(20));
     }
-    let shown = review(&b.c, &a, &b.memory, false, b.procs.as_ref(), SystemTime::now());
+    let shown = review(&b.c, &a, &b.memory, false, b.procs.as_ref().map(|(_, p)| p), SystemTime::now());
     assert!(shown.held.is_empty(), "{:?}", shown.held.iter().map(|h| &h.1).collect::<Vec<_>>());
     assert!(shown.can_run && !shown.own, "green items: no box to tick");
     let mut changed = false;
