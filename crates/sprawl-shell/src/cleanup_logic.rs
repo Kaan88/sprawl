@@ -18,6 +18,10 @@ use sprawl_core::Tree;
 pub struct Cleanup {
     context: Option<SelectionContext>,
     confirmation_selection: Option<(HashSet<String>, HashSet<String>, Option<String>)>,
+    /// What else the consents were given under besides the ticks (the port's front end: how
+    /// the review deletes, the privacy setting), as [`Cleanup::sync_confirmation_terms`] was
+    /// last told. Unused by the WinUI front end.
+    confirmation_terms: Option<u64>,
     /// Ticked findings, by lower-case path.
     ticked: HashSet<String>,
     /// The compression the user picked for a compress item (B1), by lower-case path.
@@ -114,6 +118,23 @@ impl Cleanup {
         self.reviewed_compressions.get_mut().clear();
         self.confirmation_selection = Some(next);
         true
+    }
+
+    /// The port's front end: what else the review shows and the consents cover besides the
+    /// ticks (how each item is deleted, to the Recycle Bin or for good; the privacy setting),
+    /// as one fingerprint. When it changes the consents and the review's receipts go, as when the
+    /// ticks change, and true is returned; the first fingerprint told takes nothing away.
+    pub fn sync_confirmation_terms(&mut self, terms: u64) -> bool {
+        match self.confirmation_terms.replace(terms) {
+            Some(old) if old != terms => {
+                self.own_ok = false;
+                self.privacy_ok = false;
+                self.reviewed_tools.get_mut().clear();
+                self.reviewed_compressions.get_mut().clear();
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn bind(&mut self, next: Option<SelectionContext>) -> bool {
