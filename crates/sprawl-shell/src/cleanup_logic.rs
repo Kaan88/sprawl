@@ -1085,7 +1085,8 @@ impl Cleanup {
                     Some(one) => *one == k,
                     None => self.ticked.contains(&k),
                 };
-                chosen && untickable(f, counted[*i]).is_none()
+                // one a ticked item covers doesn't run (nor count) on its own
+                chosen && untickable(f, counted[*i]).is_none() && (self.single.is_some() || !crate::advisor_logic::covered_by_ticked(findings, f, &self.ticked))
             })
             .map(|(i, f)| (i, self.with_choices(f)))
             .collect()
@@ -1164,24 +1165,23 @@ impl Cleanup {
     /// finding's tick goes. Preview and the run then take each file once, in one item.
     pub fn tick_promoted(&mut self, i: usize, findings: &[Finding], counted: &mut Vec<bool>) {
         let Some(at) = findings.get(i).map(|f| f.path.clone()) else { return };
-        // only what lies under it: any other row keeps its tick
-        self.recount(findings, counted, |p| p != at.as_path() && sprawl_advisor::finding::within(p, &at));
         self.tick_forced(key(&at));
+        self.recount(findings, counted);
     }
 
     /// The report's findings changed (some added, such as duplicates or the AI's; some gone):
-    /// `counted` is made again ([`crate::advisor_logic::counted_of`]), and a ticked row that is
-    /// inside another item now, and wasn't, loses its tick.
+    /// `counted` is made again ([`crate::advisor_logic::counted_of`]), and a ticked row that a
+    /// ticked item covers now loses its tick ([`crate::advisor_logic::covered_by_ticked`]).
     pub fn findings_changed(&mut self, findings: &[Finding], counted: &mut Vec<bool>) {
-        let was: HashSet<String> = findings.iter().zip(counted.iter()).filter(|(_, c)| !**c).map(|(f, _)| key(&f.path)).collect();
-        self.recount(findings, counted, |p| !was.contains(&key(p)));
+        self.recount(findings, counted);
     }
 
-    /// `counted` made again for `findings`; the ticks go from rows now inside another item for
-    /// which `untick` holds.
-    fn recount(&mut self, findings: &[Finding], counted: &mut Vec<bool>, untick: impl Fn(&Path) -> bool) {
+    /// `counted` made again for `findings`; the ticks go from rows a ticked item covers (an
+    /// item nobody ticked takes no tick).
+    fn recount(&mut self, findings: &[Finding], counted: &mut Vec<bool>) {
         *counted = crate::advisor_logic::counted_of(findings);
-        for (f, _) in findings.iter().zip(counted.iter()).filter(|(f, c)| !**c && untick(&f.path)) {
+        let ticked = self.ticked.clone();
+        for f in findings.iter().filter(|f| crate::advisor_logic::covered_by_ticked(findings, f, &ticked)) {
             let k = key(&f.path);
             self.ticked.remove(&k);
             self.ai_ticked.remove(&k);
@@ -4127,6 +4127,41 @@ mod run_tests {
         let with = c.selection(false).stamp(&set);
         c.toggle(key(&beside));
         assert_ne!(with, c.selection(false).stamp(&set), "an item beside its second file bears on it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra and Fable on PR 27, round 7 #5: only a ticked item covers, and by every path the
+    /// covered one needs: an unticked parent added later takes no tick, and a duplicate group
+    /// whose kept copy is inside a ticked folder doesn't run (its keeper would go from under it).
+    #[test]
+    fn only_ticked_items_cover_by_every_path() {
+        let dir = fixture("cover-paths");
+        let parent = folder(&dir, "parent");
+        let inner = folder(&parent, "inner");
+        let mut findings = vec![finding(&inner, Risk::Green, Remedy::Delete, Action::Remove)];
+        let mut counted = vec![true];
+        let mut c = Cleanup::default();
+        c.toggle(key(&inner));
+        // a parent nobody ticked arrives
+        findings.push(finding(&parent, Risk::Green, Remedy::Delete, Action::Remove));
+        counted.push(true);
+        c.findings_changed(&findings, &mut counted);
+        assert!(c.ticked().contains(&key(&inner)), "an unticked parent takes no tick");
+        // a duplicate group: copies elsewhere, the kept copy inside a ticked folder
+        let ticked_dir = folder(&dir, "ticked");
+        let keeper = ticked_dir.join("keep.bin");
+        let copy = folder(&dir, "elsewhere").join("copy.bin");
+        let mut dup = finding(&copy, Risk::Orange, Remedy::Command, Action::Remove);
+        dup.set_action(Action::Link { keep: keeper.clone(), copies: vec![copy.clone()] }, false);
+        findings.push(finding(&ticked_dir, Risk::Green, Remedy::Delete, Action::Remove));
+        findings.push(dup);
+        counted.extend([true, true]);
+        c.toggle(key(&ticked_dir));
+        c.toggle(key(&copy));
+        let picked: Vec<PathBuf> = c.ticked_findings(&findings, &counted).into_iter().map(|(_, f)| f.path).collect();
+        assert!(!picked.contains(&copy), "covered by its keeper's folder: it doesn't run");
+        c.findings_changed(&findings, &mut counted);
+        assert!(!c.ticked().contains(&key(&copy)) && c.ticked().contains(&key(&ticked_dir)) && c.ticked().contains(&key(&inner)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
