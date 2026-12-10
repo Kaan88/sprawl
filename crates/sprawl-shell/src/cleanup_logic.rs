@@ -4152,12 +4152,15 @@ mod run_tests {
         let keeper = ticked_dir.join("keep.bin");
         let copy = folder(&dir, "elsewhere").join("copy.bin");
         let mut dup = finding(&copy, Risk::Orange, Remedy::Command, Action::Remove);
+        dup.source = Source::Rule("remedy.duplicates".into());
         dup.set_action(Action::Link { keep: keeper.clone(), copies: vec![copy.clone()] }, false);
+        assert!(clean::action(&dup).is_some() && untickable(&dup, true).is_none(), "a link run that could run");
         findings.push(finding(&ticked_dir, Risk::Green, Remedy::Delete, Action::Remove));
         findings.push(dup);
         counted.extend([true, true]);
-        c.toggle(key(&ticked_dir));
         c.toggle(key(&copy));
+        assert!(c.ticked_findings(&findings, &counted).iter().any(|(_, f)| f.path == copy), "alone, it runs");
+        c.toggle(key(&ticked_dir));
         let picked: Vec<PathBuf> = c.ticked_findings(&findings, &counted).into_iter().map(|(_, f)| f.path).collect();
         assert!(!picked.contains(&copy), "covered by its keeper's folder: it doesn't run");
         c.findings_changed(&findings, &mut counted);
