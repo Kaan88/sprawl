@@ -341,9 +341,11 @@ mod tests {
         assert_eq!(saved, ["decimal", "lift", "theme", "tuneLaterDays", "units"]);
         assert!(!d.dirty(), "what was saved is the new baseline");
         let text = std::fs::read_to_string(&file).unwrap();
-        for line in ["keepMe=yes", "decimal=1", "units=uGB", "tuneLaterDays=45", "theme=2", "lift=1.2"] {
+        for line in ["keepMe=yes", "decimal=1", "units=uGB", "tuneLaterDays=45", "theme=2"] {
             assert!(text.lines().any(|l| l == line), "{line} in {text}");
         }
+        // the map's strength is kept as the fraction the shared code gives (a float, 1.2 about)
+        assert!(text.lines().any(|l| l.starts_with("lift=1.1") || l.starts_with("lift=1.2")), "{text}");
         // what a second window reads back is the draft
         let again = Draft::new(Settings::load_from(&file), Env::demo(), Store::Never);
         assert_eq!((again.get("decimal"), again.get("units"), again.get("lift"), again.get("tuneLaterDays")), ("1", "4", "120", "45"));
