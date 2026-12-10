@@ -497,8 +497,9 @@ mod tests {
         let mut tree = crate::listing::tests::tree_of(&parts);
         tree.root_path = PathBuf::from(r"X:\");
         let startup = Arc::new(Place { scan: false, ..of_scan(&tree) });
-        tree.root_path = PathBuf::from(r"X:\covered");
-        let live = Arc::new(of_scan(&tree));
+        let mut live_tree = crate::listing::tests::tree_of(&[]);
+        live_tree.root_path = PathBuf::from(r"X:\covered");
+        let live = Arc::new(of_scan(&live_tree));
         let places = [startup, live];
 
         // Three polls while looking for the folder and three while walking its subtree.
@@ -510,7 +511,7 @@ mod tests {
         }).collect();
         assert!(missed.is_empty(), "did not stop at these phases and polls: {missed:?}");
         let all = search(&places, "file:", (SortBy::Size, true), 1, &Steps::new(None)).unwrap();
-        assert!(all.files > 9_000);
+        assert_eq!(all.files, 9_000);
     }
 
     #[test]
