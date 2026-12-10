@@ -1455,8 +1455,8 @@ impl SettingsPage {
         }
     }
 
-    pub(crate) fn late_saved(&mut self, attempt: crate::settings_data::SaveAttempt, written: &sprawl_shell::settings::Settings) {
-        if let Some(latest) = self.draft.late_saved(attempt, written) {
+    pub(crate) fn late_saved(&mut self, attempt: crate::settings_data::SaveAttempt, written: &sprawl_shell::settings::Settings, follow_theme: bool) {
+        if let Some(latest) = self.draft.late_saved(attempt, written, follow_theme) {
             self.edits += 1;
             if latest && self.note().is_some_and(|(why, bad)| bad && why.starts_with(crate::SAVE_WAIT_TIMEOUT)) {
                 self.say("Settings saved.", false);

@@ -698,19 +698,30 @@ mod tests {
 
     #[test]
     fn a_protected_path_is_refused() {
-        // nothing is touched: the refusal comes before the disk is looked at
-        for path in [r"C:\Windows\System32", r"C:\Windows", r"C:\"] {
-            let p = Pick { path: PathBuf::from(path), is_dir: true, size: 0, secs: None, place: 0, id: 1, gen: 0 };
-            assert!(check_now(&p, &crate::commands::path_refusal).is_err(), "{path}");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round9");
+        std::fs::create_dir_all(&fixture).unwrap();
+        let dir = sprawl_core::local::OwnedDir::create_in(&fixture, "delete-policy").unwrap();
+        let excluded = dir.path().join("excluded");
+        let never = sprawl_advisor::safety::Never::inert();
+        let refusal = |path: &Path| crate::commands::path_refusal_by(
+            path,
+            || vec![excluded.clone()],
+            |s| Ok(never.hit(s).map(str::to_owned)),
+        );
+        let pick = |path| Pick { path, is_dir: true, size: 0, secs: None, place: 0, id: 1, gen: 0 };
+        for path in [r"C:\Windows\System32", r"C:\Windows"] {
+            let why = check_now(&pick(PathBuf::from(path)), &refusal).unwrap_err();
+            assert!(why.contains("is protected"), "{why}");
         }
-        // a path written oddly is refused too
-        let p = Pick { path: PathBuf::from(r"C:\temp\..\Windows"), is_dir: true, size: 0, secs: None, place: 0, id: 1, gen: 0 };
-        assert!(check_now(&p, &crate::commands::path_refusal).is_err());
-        // and an ordinary file under the temp folder is not
-        let t = Temp::new("plain");
-        let f = t.0.join("a.txt");
+        for path in [dir.path().to_path_buf(), excluded.join("inside")] {
+            let why = check_now(&pick(path), &refusal).unwrap_err();
+            assert!(why.contains("excluded in Settings"), "{why}");
+        }
+        let why = check_now(&pick(PathBuf::from(r"C:\temp\..\Windows")), &refusal).unwrap_err();
+        assert!(why.contains("a path written like this"), "{why}");
+        let f = dir.path().join("a.txt");
         std::fs::write(&f, b"x").unwrap();
-        assert_eq!(check_now(&pick_of_disk(&f), &crate::commands::path_refusal), Ok(()));
+        assert_eq!(check_now(&pick_of_disk(&f), &refusal), Ok(()));
     }
 
     #[test]

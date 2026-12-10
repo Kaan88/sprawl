@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sprawl_advisor::config::{AiConfig, Provider};
 use sprawl_shell::prefs::{self, Kind, Pref, Sec, PREFS};
-use sprawl_shell::settings::Settings;
+use sprawl_shell::settings::{HistoryChoice, Settings};
 use sprawl_shell::theme_options::{self, Opt, OPTS, THEME_GROUPS};
 use sprawl_shell::wizard_logic::{self, PrefChoices, SettingGroup, SettingsHit};
 
@@ -410,7 +410,14 @@ impl Draft {
         staged.check_writes();
         for p in &changed {
             if p.key == "searchHistory" {
-                staged.stage_search_history(self.get(p.key) == "1", history_choice_time());
+                let keep = self.get(p.key) == "1";
+                let at = history_choice_time();
+                let choice = match &self.store {
+                    Store::Real => HistoryChoice::for_profile(keep, at),
+                    Store::File(file) => HistoryChoice::capture(keep, at, Some(file)),
+                    Store::Never => HistoryChoice::capture(keep, at, None),
+                };
+                staged.stage_search_history(choice);
                 continue;
             }
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
@@ -486,10 +493,29 @@ impl Draft {
         }
     }
 
+    /// A late Save from the previous draft changes the reopened draft's theme baseline.
+    /// Keep a theme the user picked in the reopened draft.
+    fn follow_saved_theme(&mut self, written: &Settings) {
+        let edited = self.values.get(MODE_KEY) != self.orig.get(MODE_KEY) || self.outstanding.contains_key(MODE_KEY);
+        match written.get(MODE_KEY) {
+            Some(mode) => self.settings.remember(MODE_KEY, mode),
+            None => self.settings.forget(MODE_KEY),
+        }
+        let value = saved_mode(written).to_string();
+        if !edited {
+            self.values.insert(MODE_KEY, value.clone());
+        }
+        self.orig.insert(MODE_KEY, value);
+    }
+
     /// Apply a late completion to its own draft. Keep edits made after submission and
     /// skip keys already confirmed by a newer Save. Returns whether this is the latest attempt.
-    pub fn late_saved(&mut self, attempt: SaveAttempt, written: &Settings) -> Option<bool> {
+    pub fn late_saved(&mut self, attempt: SaveAttempt, written: &Settings, follow_theme: bool) -> Option<bool> {
         if !Arc::ptr_eq(&self.identity, &attempt.draft) {
+            if follow_theme {
+                self.follow_saved_theme(written);
+                return Some(false);
+            }
             return None;
         }
         self.save_finished(&attempt);
