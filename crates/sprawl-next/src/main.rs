@@ -962,7 +962,8 @@ impl Next {
         let allowed = sprawl_shell::admin_store::get(SHELL_MENU_KEY);
         // the menu runs its own loop until it closes: no press of this window is held after it
         self.let_go(cx);
-        match shellmenu::show(owner, &path, allowed, SHELL_MENU_WHAT, self.mods.shift) {
+        let shift = self.mods.shift;
+        match shellmenu::show(owner, &path, allowed, SHELL_MENU_WHAT, move || shift) {
             Ok(Shown::Closed) => {}
             Ok(Shown::Ran(verb)) => {
                 if on_scan {
