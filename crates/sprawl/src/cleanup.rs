@@ -834,9 +834,8 @@ impl State {
             }
             if rows > 0 {
                 x += &format!(
-                    r##"<TextBlock Text="At least {} row{} would go, in one transaction. The file may not get smaller." FontSize="{{$fs12}}" Foreground="{{$text3}}" Margin="16,0,0,0" TextWrapping="Wrap"/>"##,
-                    rows,
-                    if rows == 1 { "" } else { "s" }
+                    r##"<TextBlock Text="{}, in one transaction: all of them or none. The file may not get smaller." FontSize="{{$fs12}}" Foreground="{{$text3}}" Margin="16,0,0,0" TextWrapping="Wrap"/>"##,
+                    ui::esc(&sprawl_advisor::privacy::rows_words(rows))
                 );
             }
             x += "</StackPanel>";

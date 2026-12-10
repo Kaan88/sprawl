@@ -104,12 +104,22 @@ fn unknown(browser: &str) -> String {
 /// The read is `immutable`: even a read-only SQLite open of a database in WAL mode makes a
 /// `-shm` and a `-wal` beside it, and Sprawl must leave nothing in a browser's profile (those
 /// would also count as new files when the edit is checked). A browser that closed cleanly has
-/// checkpointed its log, so the file itself is what the edit will see; after a crash the log may
-/// hold rows this count doesn't, which is why the review says "at least".
+/// checkpointed its log, so the file itself is what the edit will see.
+///
+/// The writer's own read-only checks come first ([`edit_database`], [`edit_open`]): the file
+/// passes `integrity_check`, its format is one Sprawl knows, and no foreign key already points
+/// at a row that isn't there. A database the edit would refuse so shows no rows. What still
+/// depends on the transaction (a table Sprawl doesn't know keyed to a page that goes rolls the
+/// whole edit back) can't be read without writing, so the count is "up to"
+/// ([`crate::privacy::rows_words`]): all of it goes in one transaction, or none.
 pub(crate) fn rows(kind: Edit, db: &Path) -> Option<u64> {
     let conn = open_read(db).ok()?;
     conn.execute_batch("PRAGMA query_only = 1").ok()?;
+    integrity(&conn).ok()?;
     let schema = Schema::check(&conn, kind, "").ok()?;
+    if foreign_key_orphan(&conn) != Ok(false) {
+        return None;
+    }
     schema.count(&conn, kind).ok()
 }
 
@@ -1313,7 +1323,8 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
             "{:?}",
             f.action
         );
-        assert!(f.evidence.iter().any(|e| e.contains("At least 23 rows would go")), "{:?}", f.evidence);
+        assert!(f.evidence.iter().any(|e| e.contains("Up to 23 rows would go")), "{:?}", f.evidence);
+        assert!(!f.evidence.iter().any(|e| e.contains("At least")), "the transaction may roll back: no row is promised");
         // the fixture's other databases aren't readable as their formats, so their parts aren't offered
         assert!(!found.iter().any(|f| f.title.contains("Form history") || f.title.contains("Autofill")), "{found:?}");
         // the safety check takes it, with no space claimed
@@ -1398,6 +1409,30 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert!(err.contains("this version of Firefox isn't one Sprawl knows how to edit"), "{err}");
         assert_eq!(std::fs::read(&db_path).unwrap(), before, "the transaction rolled back");
         assert!(!backups.exists(), "the copy of the failed try is gone");
+    }
+
+    /// Astra on PR 27, round 8 #5: the count goes by the writer's read-only checks. A database
+    /// with a reference that already points at a missing page, which the edit refuses before
+    /// writing anything, shows no rows that would go, in the finding or in Preview.
+    #[test]
+    fn a_dangling_reference_shows_no_rows() {
+        let (base, places) = crate::privacy::tests::fixture("dangling");
+        let fp = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release");
+        let db = fp.join("places.sqlite");
+        std::fs::remove_file(&db).unwrap();
+        {
+            let c = places_db(&db, 89);
+            c.execute_batch("PRAGMA foreign_keys = OFF; CREATE TABLE extra_refs (id INTEGER PRIMARY KEY, place_id INTEGER REFERENCES moz_places(id)); INSERT INTO extra_refs (id, place_id) VALUES (1, 999);").unwrap();
+        }
+        let part = crate::privacy::part("privacy.firefox/history").unwrap();
+        assert!(apply(Edit::FirefoxHistory, &db, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap_err().contains("broken links"), "the edit refuses it");
+        assert_eq!(rows(Edit::FirefoxHistory, &db), None, "no rows promised");
+        let p = crate::clean::edit_preview(part, &db, &Spare::default(), &places);
+        assert_eq!((p.files, p.rows), (0, 0), "Preview shows nothing would go");
+        let tree = sprawl_core::scan(&base, |_| {}).unwrap();
+        assert!(!crate::privacy::find_in(&tree, &places).iter().any(|f| f.title.contains("Browsing history")), "and the part isn't offered");
+        // a reference to a page that would go is the transaction's to refuse: "up to"
+        assert_eq!(crate::privacy::rows_words(23), "Up to 23 rows would go");
     }
 
     /// A copy that can't be removed is reported, not silently left, and the item still fails

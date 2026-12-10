@@ -55,6 +55,13 @@ pub const SETTING: &str = "privacyCleaners";
 /// write-ahead log and shared-memory index.
 pub const SIDE_FILES: &[&str] = &["-journal", "-wal", "-shm"];
 
+/// What an edit's count of `rows` says, in the finding and in the confirmation: "Up to 23 rows
+/// would go". Never "at least": the edit takes them in one transaction, which a table Sprawl
+/// doesn't know (or a browser starting) rolls back whole ([`edit::rows`]).
+pub fn rows_words(rows: u64) -> String {
+    format!("Up to {rows} row{} would go", if rows == 1 { "" } else { "s" })
+}
+
 /// Words no privacy text may use: each says or implies that the files are beyond recovery, or
 /// that removing them is without cost. For the app's own wording as well as this file's.
 pub const PROMISE_WORDS: &[&str] = &["wipe", "secure", "unrecoverable", "irrecoverable", "recoverable", "safe", "shred", "permanent", "forever", "for good", "erase", "scrub", "no trace", "untraceable", "gone completely", "cannot be recovered", "can't be recovered", "can not be recovered", "overwritten so", "clean slate", "harmless", "nothing to lose"];
@@ -536,7 +543,7 @@ pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
                             part.cost.to_string(),
                             part.why.to_string(),
                             where_it_is,
-                            format!("At least {rows} row{} would go, in {}", if rows == 1 { "" } else { "s" }, files[0].display()),
+                            format!("{}, in {}", rows_words(rows), files[0].display()),
                             format!("A checked copy is kept in {backups} before it is edited; the last {KEEP_BACKUPS} copies are kept; ones older than 30 days go at the next edit."),
                             closed,
                             DELETED_NOTE.to_string(),
