@@ -53,8 +53,6 @@ mod map;
 mod map_draw;
 mod map_bench;
 mod map_host;
-#[cfg(feature = "map-host-test")]
-mod map_host_test;
 mod map_shot;
 mod menus;
 mod page;
@@ -837,8 +835,12 @@ impl Next {
     }
 
     fn scan_worker<S: FnOnce(Arc<Progress>) + Send>(&self, source: Source, progress: Arc<Progress>, swap: S) -> impl FnOnce() -> std::io::Result<Tree> + Send + use<S> {
-        let skips: fn() -> Vec<PathBuf> = if self.bench.is_some() { Vec::new } else { sprawl_advisor::exclusions::configured };
-        scan_reader(source, skips, progress, swap)
+        self.scan_worker_with(source, progress, swap, sprawl_advisor::exclusions::configured)
+    }
+
+    fn scan_worker_with<S: FnOnce(Arc<Progress>) + Send, E: FnOnce() -> Vec<PathBuf> + Send>(&self, source: Source, progress: Arc<Progress>, swap: S, exclusions: E) -> impl FnOnce() -> std::io::Result<Tree> + Send + use<S, E> {
+        let benchmark = self.bench.is_some();
+        scan_reader(source, move || if benchmark { Vec::new() } else { exclusions() }, progress, swap)
     }
 
     /// A scan is asked for: its request number. Whatever was asked before and is still being
@@ -1839,34 +1841,27 @@ fn copy_paths(paths: &[PathBuf]) -> String {
     }
 }
 
-impl App for Next {
-    type Message = Msg;
-
-    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.marks.window = Some(Instant::now());
-        self.proxy = Some(cx.proxy());
-        let proxy = cx.proxy();
-        self.page.map.history_wake = Some(Arc::new(move || { proxy.send(Msg::HistoryReady); }));
-        // the views' scans are made on workers, which wake the window when one is ready
-        let proxy = cx.proxy();
-        views_body::wake_with(move || {
-            proxy.send(Msg::Prepared);
-        });
-        winicon::set(cx.window());
-        self.marks.step("window icon set");
-        // the map's device and shaders are made on a thread of their own meanwhile
-        sprawl_map::gpu::prewarm();
-        self.page.icon_face = cx.gfx().is_some_and(|g| g.has_system_icon(page::icon::SEARCH));
-        self.marks.step("icon font asked");
-        if cx.high_contrast() {
-            self.page.set_theme(self.page.dark, true);
-        }
-        self.blink = platform::caret_blink_time();
-        // the settings, read meanwhile: the table's columns, the menus' ticks, whether the
-        // header is shown, and the window where it was left
+impl Next {
+    fn start(&mut self, now: Instant, finish: impl FnOnce(&mut Self, Settings, Option<PathBuf>)) {
         let settings = self.settings.take().and_then(|reading| reading.join().ok()).unwrap_or_default();
+        let bench_folder = self.apply_startup_settings(&settings, now);
+        finish(self, settings, bench_folder);
+    }
+
+    fn event(&mut self, event: Event, dispatch: impl FnOnce(&mut Self, Event, bool, bool)) {
+        self.record_pointer(&event);
+        let rebuilt = event == Event::LayersRebuilt;
+        let resized = matches!(event, Event::Resize { .. } | Event::Scale(_));
+        let mut create = rebuilt && self.page.map.layers_rebuilt();
+        if resized {
+            self.page.map.rearm_retries();
+            create |= self.map_layer_tried && self.page.map.layer.is_none();
+        }
+        dispatch(self, event, rebuilt, create);
+    }
+
+    fn finish_window_start(&mut self, cx: &mut Cx<'_, Msg>, settings: Settings, bench_folder: Option<PathBuf>) {
         sprawl_shell::format::DECIMAL.store(settings.bool("decimal") == Some(true), Ordering::Relaxed);
-        let bench_folder = self.apply_startup_settings(&settings, cx.now());
         self.mode = settings_host::saved_mode(&settings);
         settings_host::apply_tuning(&settings);
         if self.mode != 0 {
@@ -1907,18 +1902,7 @@ impl App for Next {
         }
     }
 
-    fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        self.record_pointer(&event);
-        if event == Event::LayersRebuilt {
-            self.page.map.layers_rebuilt();
-            cx.request_redraw_all();
-        }
-        if matches!(event, Event::Resize { .. } | Event::Scale(_)) {
-            self.page.map.rearm_retries();
-            if self.map_layer_tried && self.page.map.layer.is_none() {
-                cx.timer_at("map-layer", cx.now());
-            }
-        }
+    fn window_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         let (w, h) = cx.size();
         let l = self.page.lay(w, h);
         if let Event::Modifiers(m) = &event {
@@ -2238,6 +2222,45 @@ impl App for Next {
             _ => {}
         }
     }
+}
+
+impl App for Next {
+    type Message = Msg;
+
+    fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.marks.window = Some(Instant::now());
+        self.proxy = Some(cx.proxy());
+        let proxy = cx.proxy();
+        self.page.map.history_wake = Some(Arc::new(move || { proxy.send(Msg::HistoryReady); }));
+        // the views' scans are made on workers, which wake the window when one is ready
+        let proxy = cx.proxy();
+        views_body::wake_with(move || {
+            proxy.send(Msg::Prepared);
+        });
+        winicon::set(cx.window());
+        self.marks.step("window icon set");
+        // the map's device and shaders are made on a thread of their own meanwhile
+        sprawl_map::gpu::prewarm();
+        self.page.icon_face = cx.gfx().is_some_and(|g| g.has_system_icon(page::icon::SEARCH));
+        self.marks.step("icon font asked");
+        if cx.high_contrast() {
+            self.page.set_theme(self.page.dark, true);
+        }
+        self.blink = platform::caret_blink_time();
+        Next::start(self, cx.now(), |app, settings, folder| app.finish_window_start(cx, settings, folder));
+    }
+
+    fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        Next::event(self, event, |app, event, rebuilt, create| {
+            if rebuilt {
+                cx.request_redraw_all();
+            }
+            if create {
+                cx.timer_at("map-layer", cx.now());
+            }
+            app.window_event(cx, event);
+        });
+    }
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
         match message {
@@ -2416,6 +2439,11 @@ impl App for Next {
     }
 
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
+        let target = map_host::MapFrameHost::map_layer(cx, &self.page.map);
+        let composed = report.ok && cx.last_layer_frame().is_some_and(|layer| layer.frame == report.frame && layer.committed);
+        if self.map_presented(cx.now(), target, composed) {
+            cx.request_redraw_all();
+        }
         if !report.ok {
             return;
         }
@@ -2833,14 +2861,6 @@ fn read_startup_preferences(benchmark: bool) -> Option<std::thread::JoinHandle<S
 }
 
 fn main() {
-    #[cfg(feature = "map-host-test")]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-map-host")) {
-        if let Err(e) = map_host_test::run() {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-        return;
-    }
     let main = Instant::now();
     clock::born();
     let a = match args() {
@@ -2978,13 +2998,29 @@ mod tests {
         let mut n = next();
         let mut settings = Settings::default();
         settings.remember("oTreemap", "0");
-        assert_eq!(n.apply_startup_settings(&settings, Instant::now()), None);
+        n.settings = Some(std::thread::spawn(move || settings));
+        n.start(Instant::now(), |_, _, folder| assert!(folder.is_none()));
         assert_eq!(n.page.tab, page::SEARCH_TAB);
         assert!(!n.page.map.shown);
         let out = temp("bench-begin");
-        let folder = PathBuf::from(r"C:\fixture\map");
+        let fixture = temp("bench-scan");
+        let folder = fixture.path().to_path_buf();
+        let excluded = folder.join("skip-me");
+        std::fs::create_dir(&excluded).unwrap();
+        std::fs::write(excluded.join("measured.bin"), b"benchmark fixture").unwrap();
+        let skipped = excluded.clone();
+        let read = n.scan_worker_with(Source::Folder(folder.clone()), Progress::new(), |_| {}, move || vec![skipped]);
+        assert_eq!(read().unwrap().nodes[ROOT].files, 0);
         n.configure_benchmark(folder.clone(), out.path().to_path_buf());
-        assert_eq!(n.apply_startup_settings(&settings, Instant::now()), Some(folder));
+        let mut settings = Settings::default();
+        settings.remember("oTreemap", "0");
+        n.settings = Some(std::thread::spawn(move || settings));
+        n.start(Instant::now(), |n, _, start| {
+            assert_eq!(start.as_ref(), Some(&folder));
+            let scan = n.scan_worker_with(Source::Folder(start.unwrap()), Progress::new(), |_| {}, move || vec![excluded]);
+            let tree = scan().unwrap();
+            assert_eq!(tree.nodes[ROOT].files, 1);
+        });
         assert_eq!(n.page.tab, page::TREE_TAB);
         assert!(n.page.map.shown);
         assert_eq!(n.page.map.times, Some(Vec::new()));

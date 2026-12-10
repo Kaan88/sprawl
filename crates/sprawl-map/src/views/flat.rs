@@ -138,7 +138,7 @@ pub fn waffle(c: &Ctx, o: &mut Out, only_reclaim: bool) {
     }
     let ox = 18.0;
     let oy = (c.h - rows as f32 * cell) * 0.5;
-    let pulse = 0.5 + 0.5 * (c.ambient_time() * 2.4).sin();
+    let mut pulse = None;
     let mut i = 0usize;
     let fill = c.intro(0.9);
     for (k, n, _) in &shares {
@@ -151,6 +151,7 @@ pub fn waffle(c: &Ctx, o: &mut Out, only_reclaim: bool) {
             // squares fill in row by row as the view opens
             if (i as f32) < fill * count as f32 {
                 let win = j < lit;
+                let pulse = if win { *pulse.get_or_insert_with(|| 0.5 + 0.5 * (c.ambient_time() * 2.4).sin()) } else { 0.0 };
                 let base = c.col(*k);
                 let (col, a) = if only_reclaim && !win {
                     (scale(base, 0.35), 0.35)

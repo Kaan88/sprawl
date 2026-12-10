@@ -11,9 +11,6 @@ description = "Sprawl on the mdshared-ui toolkit: the port's front end, a previe
 # Move the pin on purpose: read the toolkit's docs/CHANGES.md since the old pin first.
 # Now at the head of its branch port/integration-layers: port/integration with feat/frosted-menus
 # (frosted menus, the menu bar's joined mode) and main's composition layers (J1) merged in.
-[features]
-map-host-test = []
-
 [dependencies]
 mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "5bd8281e244389639376bb4b8e0daee8586b1a0f", features = ["host", "layers"] }
 mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "5bd8281e244389639376bb4b8e0daee8586b1a0f" }

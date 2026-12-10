@@ -330,7 +330,9 @@ impl State {
             m.galaxy.selected = self.selected;
             m.galaxy.update(dt)
         } else {
-            self.map.scene.update(dt)
+            let moving = self.map.scene.update(dt);
+            let (lights, _) = self.map.scene.city_lights(now);
+            moving || lights
         };
         crate::bench::Split::at(&mut split, if busy { "map animate (moving)" } else { "map animate (settled)" });
         let want_capture = self.map.capture.is_some();

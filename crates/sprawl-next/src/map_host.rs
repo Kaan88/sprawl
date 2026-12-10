@@ -19,6 +19,44 @@ use crate::page::{self, View};
 use crate::rowmenu::{Surface, Target};
 use crate::{Msg, Next};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MapLayer {
+    Absent,
+    Down,
+    Ready(u64),
+}
+
+pub(crate) trait MapFrameHost {
+    fn now(&self) -> Instant;
+    fn scale(&self) -> f32;
+    fn frosted(&self) -> bool;
+    fn map_layer(&self, map: &crate::map::MapView) -> MapLayer;
+    fn rebuild_map_layers(&mut self) -> bool;
+    fn draw_map(&mut self, map: &mut crate::map::MapView, slot: Rect, px: (u32, u32), busy: bool, read_back: bool);
+    fn anim(&mut self) -> &mut mdshared_ui::anim::Animator;
+    fn animating(&mut self, rect: Rect);
+}
+
+impl MapFrameHost for Cx<'_, Msg> {
+    fn now(&self) -> Instant { Cx::now(self) }
+    fn scale(&self) -> f32 { Cx::scale(self) }
+    fn frosted(&self) -> bool { Cx::frosted(self) }
+    fn map_layer(&self, map: &crate::map::MapView) -> MapLayer {
+        map.layer.map_or(MapLayer::Absent, |id| self.layer_target(id).map_or(MapLayer::Down, |target| MapLayer::Ready(target.generation)))
+    }
+    fn rebuild_map_layers(&mut self) -> bool {
+        match self.rebuild_layers() {
+            Ok(()) => true,
+            Err(e) => { eprintln!("map layers: {e}"); false }
+        }
+    }
+    fn draw_map(&mut self, map: &mut crate::map::MapView, slot: Rect, px: (u32, u32), busy: bool, read_back: bool) {
+        map.draw_frame(slot, px, self.scale(), busy, read_back);
+    }
+    fn anim(&mut self) -> &mut mdshared_ui::anim::Animator { Cx::anim(self) }
+    fn animating(&mut self, rect: Rect) { Cx::animating(self, rect); }
+}
+
 impl Next {
     pub(crate) fn create_map_layer(&mut self, cx: &mut Cx<'_, Msg>) {
         let m = &mut self.page.map;
@@ -62,7 +100,7 @@ impl Next {
 
     /// Before a frame is drawn: the map in step with the page, moved on, its 3D frame drawn.
     /// Answers the slot and how the frame reaches the window, None when no map is shown.
-    pub(crate) fn map_frame(&mut self, cx: &mut Cx<'_, Msg>, p: &Painter, view: &View) -> Option<(Rect, bool)> {
+    pub(crate) fn map_frame(&mut self, cx: &mut impl MapFrameHost, p: &Painter, view: &View) -> Option<(Rect, bool)> {
         let started = Instant::now();
         let slot = self.page.map_slot(view);
         let selected = self.map_selected();
@@ -70,13 +108,13 @@ impl Next {
         let tree = self.page.shown_tree().cloned();
         let m = &mut self.page.map;
         m.sync(tree.as_ref(), self.page.header.job.as_ref(), selected, free);
-        let dt = self.map_dt.elapsed().as_secs_f32().min(0.05);
-        self.map_dt = Instant::now();
+        let now = cx.now();
+        let dt = now.saturating_duration_since(self.map_dt).as_secs_f32().min(0.05);
+        self.map_dt = now;
         let hud = m.hud_step(self.page.header.job.as_ref(), dt);
-        if let Some(said) = m.hist_tick() {
+        if let Some(said) = m.hist_tick_at(now) {
             self.page.said = Some(said);
         }
-        let now = cx.now();
         m.gpu_retry.consume_due(now);
         m.layer_retry.consume_due(now);
         let Some(slot) = slot else {
@@ -84,27 +122,29 @@ impl Next {
             return None;
         };
         let m = &mut self.page.map;
-        let busy = m.update(slot.w, slot.h);
+        let busy = m.update(slot.w, slot.h, now);
         let updated = started.elapsed();
         let covered = menu_needs_picture(self.page.menu_bounds(), slot);
         let m = &mut self.page.map;
-        let mut layer = !covered && !cx.frosted() && !m.waiting() && m.layer.is_some() && m.layer_retry.ready();
-        if layer && m.layer.is_some_and(|id| cx.layer_target(id).is_err()) {
-            m.rebuilding_layers = true;
-            if let Err(e) = cx.rebuild_layers() {
-                eprintln!("map layers: {e}");
-                m.layer_failed(now);
-                layer = false;
-            }
+        let target = cx.map_layer(m);
+        let mut layer = !covered && !cx.frosted() && !m.waiting() && target != MapLayer::Absent && m.layer_retry.ready();
+        if layer && target == MapLayer::Down && !cx.rebuild_map_layers() {
+            m.layer_failed(now);
+            layer = false;
         }
+        let (light_frame, lights) = if m.views_on() || m.galaxy_on() || !m.gpu_retry.ready() || m.waiting() {
+            (false, None)
+        } else {
+            m.scene.city_lights(now)
+        };
         let px = device_size(p, slot);
-        let read_back = !layer && (busy || m.show == Show::Layer || m.picture.is_none() || !m.drawn_once
+        let read_back = !layer && (busy || light_frame || m.show == Show::Layer || m.picture.is_none() || !m.drawn_once
             || m.gpu_size != Some((px, cx.scale())) || m.presented != Some(slot));
-        m.draw_frame(slot, px, cx.scale(), busy, read_back);
+        cx.draw_map(m, slot, px, busy || light_frame, read_back);
         if let Some(times) = &mut m.times {
             times.push((updated.as_secs_f64() * 1000.0, (started.elapsed() - updated).as_secs_f64() * 1000.0));
         }
-        if schedule_map(cx.anim(), now, m, busy, hud || self.page.header.job.is_some()) {
+        if schedule_map(cx.anim(), now, m, busy, hud || self.page.header.job.is_some(), lights) {
             cx.animating(map_room(&self.page.lay(view.w, view.h)));
         }
         Some((slot, layer))
@@ -115,7 +155,8 @@ impl Next {
     pub(crate) fn map_paint(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, view: &View, map: Option<(Rect, bool)>) {
         self.page.paint_base(p, view, Some(cx.anim()));
         let now = cx.now();
-        self.paint_map_surface(p, view, map, now, |op, m, p| match op {
+        let target = cx.map_layer(&self.page.map);
+        self.paint_map_surface(p, view, map, now, target, |op, m, p| match op {
             SurfaceOp::Attach => m.attach(cx),
             SurfaceOp::Place(slot, ground) => m.layer.is_some_and(|layer| cx.place_layer(p, layer, slot, ground).is_ok()),
             SurfaceOp::Hide => {
@@ -126,21 +167,24 @@ impl Next {
             }
             SurfaceOp::Capture(slot) => m.draw_frame(slot, device_size(p, slot), cx.scale(), true, true),
         });
-        let m = &self.page.map;
+        let m = &mut self.page.map;
         if map.is_some() && wake_map(cx.anim(), now, false, m.layer_retry.deadline(), m.gpu_retry.deadline()) {
             cx.animating(map_room(&self.page.lay(view.w, view.h)));
         }
         self.page.paint_over(p, view);
     }
 
-    fn paint_map_surface(&mut self, p: &mut Painter, view: &View, map: Option<(Rect, bool)>, now: Instant, mut output: impl FnMut(SurfaceOp, &mut crate::map::MapView, &mut Painter) -> bool) {
+    fn paint_map_surface(&mut self, p: &mut Painter, view: &View, map: Option<(Rect, bool)>, now: Instant, target: MapLayer, mut output: impl FnMut(SurfaceOp, &mut crate::map::MapView, &mut Painter) -> bool) {
         let m = &mut self.page.map;
         m.show = Show::Picture;
+        m.placed_generation = None;
         let mut capture = None;
         if let Some((slot, true)) = map.filter(|(slot, _)| m.frame_slot == Some(*slot) && m.layer_retry.ready()) {
             if output(SurfaceOp::Attach, m, p) && output(SurfaceOp::Place(slot, crate::map_draw::ground(self.page.pal.dark)), m, p) {
                 m.show = Show::Layer;
-                m.layer_retry.reset();
+                if let MapLayer::Ready(generation) = target {
+                    m.placed_generation = Some(generation);
+                }
                 return;
             }
             m.layer_failed(now);
@@ -151,6 +195,20 @@ impl Next {
             output(SurfaceOp::Capture(slot), m, p);
         }
         self.page.paint_map_picture(p, view);
+    }
+
+    /// Placement only queues composition. The toolkit reports the result after presenting.
+    pub(crate) fn map_presented(&mut self, now: Instant, target: MapLayer, composed: bool) -> bool {
+        let m = &mut self.page.map;
+        let Some(placed) = m.placed_generation.take() else { return false };
+        if target != MapLayer::Ready(placed) {
+            m.layer_failed(now);
+            return true;
+        }
+        if composed {
+            m.layer_retry.reset();
+        }
+        false
     }
 
     /// The bar's open menu (More views, Colour) takes the events while open; true when it took one.
@@ -534,11 +592,12 @@ fn wake_map(anim: &mut mdshared_ui::anim::Animator, now: Instant, active: bool, 
     at.is_some()
 }
 
-fn schedule_map(anim: &mut mdshared_ui::anim::Animator, now: Instant, map: &crate::map::MapView, changed: bool, hud: bool) -> bool {
+fn schedule_map(anim: &mut mdshared_ui::anim::Animator, now: Instant, map: &crate::map::MapView, changed: bool, hud: bool, lights: Option<Instant>) -> bool {
     let moving = if map.views_on() { map.views.moving } else { changed };
     let active = hud || (map.gpu_retry.ready() && !map.waiting() && (moving || !map.drawn_once));
     let history = map.hist.as_ref().and_then(|h| h.playback_deadline()).into_iter().chain(map.history_deadline).min();
-    wake_map(anim, now, active, history, map.gpu_retry.deadline())
+    let retry = map.gpu_retry.deadline().into_iter().chain(lights).min();
+    wake_map(anim, now, active, history, retry)
 }
 
 enum SurfaceOp {
@@ -611,6 +670,197 @@ mod tests {
         (Next::new(page, None, Vec::new(), true, None, Default::default()), slot)
     }
 
+    struct Headless {
+        now: Instant,
+        anim: mdshared_ui::anim::Animator,
+        layer: MapLayer,
+        read_back: bool,
+        busy: bool,
+    }
+
+    impl Headless {
+        fn new() -> Self {
+            Self { now: Instant::now(), anim: mdshared_ui::anim::Animator::new(), layer: MapLayer::Absent, read_back: false, busy: false }
+        }
+
+        fn frame(&mut self, n: &mut Next) -> (Option<(Rect, bool)>, Option<Instant>) {
+            let mut bmp = mdshared_text::Bitmap::new(1, 1);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            self.anim.begin_frame(self.now);
+            let frame = n.map_frame(self, &p, &VIEW);
+            (frame, self.anim.end_frame())
+        }
+
+        fn place(&mut self, n: &mut Next, frame: Option<(Rect, bool)>) {
+            let mut bmp = mdshared_text::Bitmap::new(1, 1);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            n.paint_map_surface(&mut p, &VIEW, frame, self.now, self.layer, |_, _, _| true);
+        }
+    }
+
+    impl MapFrameHost for Headless {
+        fn now(&self) -> Instant { self.now }
+        fn scale(&self) -> f32 { 1.0 }
+        fn frosted(&self) -> bool { false }
+        fn map_layer(&self, _: &crate::map::MapView) -> MapLayer { self.layer }
+        fn rebuild_map_layers(&mut self) -> bool { false }
+        fn draw_map(&mut self, m: &mut crate::map::MapView, slot: Rect, _: (u32, u32), busy: bool, read_back: bool) {
+            self.read_back = read_back;
+            self.busy = busy;
+            m.drawn_once = true;
+            m.frame_slot = Some(slot);
+            m.presented = Some(slot);
+            if read_back {
+                m.picture = Some((1, 1, vec![0, 0, 0, 255]));
+            }
+        }
+        fn anim(&mut self) -> &mut mdshared_ui::anim::Animator { &mut self.anim }
+        fn animating(&mut self, _: Rect) {}
+    }
+
+    #[test]
+    fn late_composition_failures_exhaust_the_budget_across_generations() {
+        let (mut n, slot) = map_window(Mode::Map);
+        let mut host = Headless::new();
+        for generation in 1..=3 {
+            host.layer = MapLayer::Ready(generation);
+            let (frame, _) = host.frame(&mut n);
+            assert_eq!(frame, Some((slot, true)));
+            host.place(&mut n, frame);
+            assert_eq!(n.page.map.show, Show::Layer);
+            assert!(n.map_presented(host.now, MapLayer::Ready(generation + 1), true));
+            host.now += Duration::from_secs(1);
+        }
+        assert!(n.page.map.layer_retry.exhausted());
+        host.layer = MapLayer::Ready(4);
+        let (frame, _) = host.frame(&mut n);
+        assert_eq!(frame, Some((slot, false)));
+        assert!(host.read_back && n.page.map.picture.is_some());
+
+        n.page.map.rearm_retries();
+        n.page.map.layer_failed(host.now);
+        host.now += Duration::from_secs(1);
+        let (frame, _) = host.frame(&mut n);
+        host.place(&mut n, frame);
+        assert!(!n.map_presented(host.now, host.layer, false));
+        n.page.map.layer_failed(host.now);
+        assert!(!n.page.map.layer_retry.exhausted());
+        host.now += Duration::from_secs(1);
+        let (frame, _) = host.frame(&mut n);
+        host.place(&mut n, frame);
+        assert!(!n.map_presented(host.now, host.layer, true));
+        n.page.map.layer_failed(host.now);
+        n.page.map.layer_failed(host.now);
+        assert!(!n.page.map.layer_retry.exhausted());
+    }
+
+    #[test]
+    fn layers_rebuilt_rearms_exhausted_creation_when_the_layer_is_absent() {
+        let (mut n, _) = map_window(Mode::Map);
+        let now = Instant::now();
+        for _ in 0..3 {
+            n.page.map.layer_create_retry.fail(now, Duration::from_secs(1));
+        }
+        assert!(n.page.map.layer_create_retry.exhausted());
+        n.event(Event::LayersRebuilt, |n, _, redraw, create| {
+            assert!(redraw && create);
+            assert!(n.page.map.layer_create_retry.ready());
+        });
+    }
+
+    #[test]
+    fn a_waffle_without_reclaimable_cells_leaves_no_host_deadline() {
+        let (mut n, _) = map_window(Mode::Map);
+        n.page.map.scene.animate = true;
+        n.page.map.set_view(Some(sprawl_map::views::Kind::Waffle));
+        let mut host = Headless::new();
+        assert!(host.frame(&mut n).1.is_some(), "the introduction schedules a frame");
+        n.page.map.views.since = sprawl_map::views::time_now() - 1.0;
+        for _ in 0..8 {
+            if host.frame(&mut n).1.is_none() {
+                assert!(!n.page.map.views.moving);
+                return;
+            }
+            host.now += Duration::from_millis(16);
+        }
+        panic!("Waffle kept scheduling without reclaimable cells");
+    }
+
+    #[test]
+    fn city_lights_schedule_the_next_host_frame_and_treemap_sleeps() {
+        let (mut n, _) = map_window(Mode::City);
+        n.page.map.scene.animate = true;
+        let mut host = Headless::new();
+        let mut idle_deadline = None;
+        for _ in 0..240 {
+            let (_, due) = host.frame(&mut n);
+            if !host.busy {
+                idle_deadline = due;
+                break;
+            }
+            host.now += Duration::from_millis(16);
+        }
+        let due = idle_deadline.expect("settled City still schedules its lights");
+        assert!(due > host.now && due <= host.now + Duration::from_millis(125));
+        host.now = due;
+        assert_eq!(host.frame(&mut n).1, Some(host.now + Duration::from_millis(125)));
+        assert!(host.busy);
+        n.page.map.set_mode(Mode::Map);
+        n.page.map.scene.animate = false;
+        for _ in 0..8 {
+            if host.frame(&mut n).1.is_none() { return; }
+            host.now += Duration::from_millis(16);
+        }
+        panic!("settled Treemap kept scheduling");
+    }
+
+    #[test]
+    fn a_history_result_finished_in_settings_survives_its_expired_deadline() {
+        let (mut n, _) = map_window(Mode::Map);
+        let base = crate::tests::history_fixture();
+        let m = &mut n.page.map;
+        m.history_source = crate::map::HistorySource::Fixture(Some(base.path().to_path_buf()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.history_wake = Some(Arc::new(move || { let _ = tx.send(()); }));
+        assert!(m.hist_toggle(false).is_none());
+        m.hist_seek(0);
+        let deadline = m.history_deadline.expect("snapshot read started");
+        // Settings draws without map_frame. Wait for both the result and the finished-worker wake.
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        let mut host = Headless::new();
+        host.now = deadline + Duration::from_secs(1);
+        host.frame(&mut n);
+        let m = &n.page.map;
+        assert!(n.page.said.is_none());
+        assert!(m.hist.as_ref().unwrap().hist_view().0.is_some());
+        assert_eq!(m.history_deadline, None);
+    }
+
+    #[test]
+    fn overdue_history_with_a_worker_still_open_reports_a_timeout() {
+        let (mut n, _) = map_window(Mode::Map);
+        let base = crate::tests::history_fixture();
+        let (ready, entered) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel::<()>();
+        let resume = std::sync::Mutex::new(resume);
+        let m = &mut n.page.map;
+        m.history_source = crate::map::HistorySource::Fixture(Some(base.path().to_path_buf()));
+        m.history_wake = Some(Arc::new(move || {
+            let _ = ready.send(());
+            let _ = resume.lock().unwrap().recv();
+        }));
+        assert!(m.hist_toggle(false).is_none());
+        let due = m.history_deadline.unwrap();
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(m.hist_tick_at(due).unwrap().contains("timed out"));
+        assert!(m.hist.is_none() && m.history_deadline.is_none());
+        drop(release);
+    }
+
     fn pointer_on_tile(n: &Next, slot: Rect) -> (f32, f32) {
         for y in (20..slot.h as i32 - 20).step_by(4) {
             for x in (20..slot.w as i32 - 20).step_by(4) {
@@ -623,8 +873,9 @@ mod tests {
     }
 
     fn event(n: &mut Next, event: Event) -> (bool, Redraw) {
-        n.record_pointer(&event);
-        n.map_event(&VIEW, Instant::now(), &event)
+        let mut result = (false, Redraw::Nothing);
+        n.event(event, |n, event, _, _| result = n.map_event(&VIEW, Instant::now(), &event));
+        result
     }
 
     #[test]
@@ -763,7 +1014,7 @@ mod tests {
                 let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
                 let mut ops = Vec::new();
                 n.page.map.layer_retry.consume_due(now);
-                n.paint_map_surface(&mut p, &VIEW, Some((slot, true)), now, |op, m, _| match op {
+                n.paint_map_surface(&mut p, &VIEW, Some((slot, true)), now, MapLayer::Ready(1), |op, m, _| match op {
                     SurfaceOp::Attach => { ops.push("attach"); attach_ok }
                     SurfaceOp::Place(_, ground) => {
                         assert_eq!(ground, [0, 0, 0]);
@@ -829,20 +1080,21 @@ mod tests {
         m.history_wake = Some(Arc::new(move || { let _ = tx.send(()); }));
         assert!(m.hist_toggle(false).is_none());
         m.hist_play();
-        let mut anim = mdshared_ui::anim::Animator::new();
-        for _ in 0..6 {
-            let now = Instant::now();
-            anim.begin_frame(now);
-            m.hist_tick();
+        let mut host = Headless::new();
+        for _ in 0..8 {
+            host.now = Instant::now();
+            let (_, due) = host.frame(&mut n);
+            let m = &n.page.map;
             let history = m.hist.as_ref().unwrap();
             if !history.is_playing() {
                 assert_eq!(history.position(), 1);
-                assert_eq!(anim.end_frame(), None);
-                return;
+                for _ in 0..120 {
+                    if host.frame(&mut n).1.is_none() { return; }
+                    host.now += Duration::from_millis(16);
+                }
+                panic!("the host kept scheduling after playback ended");
             }
-            m.drawn_once = true;
-            schedule_map(&mut anim, now, m, false, false);
-            match anim.end_frame() {
+            match due {
                 Some(at) if m.history_deadline == Some(at) => rx.recv_timeout(Duration::from_secs(2)).expect("snapshot worker must wake before the timeout"),
                 Some(at) => std::thread::sleep(at.saturating_duration_since(Instant::now())),
                 None => rx.recv_timeout(Duration::from_secs(2)).expect("snapshot worker must wake the loop"),
@@ -853,15 +1105,10 @@ mod tests {
 
     #[test]
     fn a_settled_map_has_no_animator_deadline() {
-        let (mut n, slot) = map_window(Mode::Map);
-        let now = Instant::now();
-        let mut anim = mdshared_ui::anim::Animator::new();
-        anim.begin_frame(now);
-        let active = n.page.map.update_by(slot.w, slot.h, 0.016);
-        n.page.map.drawn_once = true;
-        assert!(!active);
-        assert!(!schedule_map(&mut anim, now, &n.page.map, active, false));
-        assert_eq!(anim.end_frame(), None);
+        let (mut n, _) = map_window(Mode::Map);
+        let mut host = Headless::new();
+        assert_eq!(host.frame(&mut n).1, None);
+        assert!(!host.busy);
     }
 
     #[test]
@@ -870,15 +1117,11 @@ mod tests {
         let (x, y) = pointer_on_tile(&n, slot);
         n.page.map.scene.animate = true;
         event(&mut n, Event::PointerMove { x, y });
-        n.page.map.drawn_once = true;
-        let mut now = Instant::now();
-        let mut anim = mdshared_ui::anim::Animator::new();
+        let mut host = Headless::new();
+        host.now += Duration::from_millis(16);
         for step in 0..240 {
-            anim.begin_frame(now);
-            let changed = n.page.map.update_by(slot.w, slot.h, 0.016);
-            schedule_map(&mut anim, now, &n.page.map, changed, false);
-            match anim.end_frame() {
-                Some(at) => now = at,
+            match host.frame(&mut n).1 {
+                Some(at) => host.now = at,
                 None => {
                     assert!(step > 0, "a fresh hover starts a spring");
                     assert!(n.page.map.tip.is_some());
@@ -891,24 +1134,16 @@ mod tests {
 
     #[test]
     fn rings_draws_its_last_sweep_frame_then_stops_scheduling() {
-        let (mut n, slot) = map_window(Mode::Map);
+        let (mut n, _) = map_window(Mode::Map);
         n.page.map.scene.animate = true;
         n.page.map.set_view(Some(sprawl_map::views::Kind::Rings));
-        let mut anim = mdshared_ui::anim::Animator::new();
-        let now = Instant::now();
-        anim.begin_frame(now);
-        let changed = n.page.map.update_by(slot.w, slot.h, 0.016);
-        assert!(schedule_map(&mut anim, now, &n.page.map, changed, false));
-        assert!(anim.end_frame().is_some());
-        n.page.map.drawn_once = true;
+        let mut host = Headless::new();
+        host.now = host.frame(&mut n).1.expect("the sweep schedules another frame");
         n.page.map.views.since = sprawl_map::views::time_now() - 0.8;
-        let now = Instant::now();
-        anim.begin_frame(now);
-        let changed = n.page.map.update_by(slot.w, slot.h, 0.016);
-        assert!(changed, "the completed sweep must still be drawn");
-        assert!(!schedule_map(&mut anim, now, &n.page.map, changed, false));
-        assert_eq!(anim.end_frame(), None);
-        assert!(!n.page.map.update_by(slot.w, slot.h, 0.016));
+        assert_eq!(host.frame(&mut n).1, None);
+        assert!(host.busy, "the completed sweep must still be drawn");
+        assert_eq!(host.frame(&mut n).1, None);
+        assert!(!host.busy);
     }
 
     #[test]
@@ -939,20 +1174,16 @@ mod tests {
         let (mut n, slot) = map_window(Mode::Map);
         n.page.map.scene.animate = true;
         n.page.map.wheel_at(slot.w / 2.0, slot.h / 2.0, 120);
-        let mut now = Instant::now();
-        let mut anim = mdshared_ui::anim::Animator::new();
+        let mut host = Headless::new();
+        host.now += Duration::from_millis(16);
         for frame in 0..300 {
-            anim.begin_frame(now);
-            let active = n.page.map.update_by(slot.w, slot.h, 0.016);
-            n.page.map.drawn_once = true;
-            schedule_map(&mut anim, now, &n.page.map, active, false);
-            let due = anim.end_frame();
-            if !active {
+            let due = host.frame(&mut n).1;
+            if !host.busy {
                 assert!(frame > 0);
                 assert_eq!(due, None);
                 return;
             }
-            now = due.expect("only the animator can schedule the next frame");
+            host.now = due.expect("only the animator can schedule the next frame");
         }
         panic!("the camera did not settle");
     }

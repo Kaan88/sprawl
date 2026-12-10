@@ -186,7 +186,7 @@ pub struct MapView {
     pub gpu_retry: Retry,
     pub layer_retry: Retry,
     pub layer_create_retry: Retry,
-    pub rebuilding_layers: bool,
+    pub placed_generation: Option<u64>,
     requested_gpu_size: Option<((u32, u32), f32)>,
     // the switches of Options > Map and Options > Show
     pub shown: bool,
@@ -288,7 +288,7 @@ impl MapView {
             gpu_retry: Retry::default(),
             layer_retry: Retry::default(),
             layer_create_retry: Retry::default(),
-            rebuilding_layers: false,
+            placed_generation: None,
             requested_gpu_size: None,
             shown: true,
             by_alloc: false,
@@ -609,9 +609,8 @@ impl MapView {
 
     /// Moves the map on to this frame: the layout when it changed, the animation, the view's
     /// shapes, the names. `w` by `h` DIPs is the slot. True while it moves.
-    pub fn update(&mut self, w: f32, h: f32) -> bool {
-        let now = Instant::now();
-        let dt = (now - self.last).as_secs_f32().min(0.05);
+    pub fn update(&mut self, w: f32, h: f32, now: Instant) -> bool {
+        let dt = now.saturating_duration_since(self.last).as_secs_f32().min(0.05);
         self.last = now;
         self.update_by(w, h, dt)
     }
@@ -813,11 +812,15 @@ impl MapView {
 
     /// The layers were made again (a lost device of the host's): the swap chain goes on the new
     /// target at the next frame.
-    pub fn layers_rebuilt(&mut self) {
+    pub fn layers_rebuilt(&mut self) -> bool {
         self.attached = None;
-        if !std::mem::take(&mut self.rebuilding_layers) {
-            self.rearm_retries();
+        if self.layer.is_none() {
+            self.layer_create_retry.reset();
+            return true;
         }
+        // An automatic rebuild is also reported after a failed composition. It must not
+        // erase the failure budget for the existing layer.
+        false
     }
 
     pub fn rearm_retries(&mut self) {
@@ -1367,11 +1370,7 @@ impl MapView {
         self.hist_tick_at(Instant::now())
     }
 
-    fn hist_tick_at(&mut self, now: Instant) -> Option<String> {
-        if self.history_deadline.is_some_and(|at| at <= now) {
-            self.hist_close();
-            return Some("History timed out reading a snapshot. Open History to retry.".into());
-        }
+    pub(crate) fn hist_tick_at(&mut self, now: Instant) -> Option<String> {
         let h = self.hist.as_mut()?;
         let got = h.hist_receive();
         if !h.is_reading() {
@@ -1384,6 +1383,10 @@ impl MapView {
         let pos = h.position();
         if h.shown_ready(pos) {
             self.hist_show(pos);
+        }
+        if self.history_deadline.is_some_and(|at| at <= now) {
+            self.hist_close();
+            return Some("History timed out reading a snapshot. Open History to retry.".into());
         }
         self.hist_fetch();
         let h = self.hist.as_mut()?;

@@ -89,6 +89,7 @@ pub struct Scene {
     mouse_rel: (f32, f32),
     wave: Option<f32>,
     time: f32,
+    city_lights_at: Option<std::time::Instant>,
     // camera
     pub tilt_on: bool,
     pub cushion: f32,
@@ -160,6 +161,7 @@ impl Default for Scene {
             mouse_rel: (0.5, 0.5),
             wave: None,
             time: 0.0,
+            city_lights_at: None,
             tilt_on: true,
             cushion: 1.0,
             lift_scale: 1.0,
@@ -433,7 +435,9 @@ impl Scene {
         self.vp = m;
         self.ivp = invert(&m).unwrap_or(IDENTITY);
         self.eye = e;
-        still || gliding || (city && self.animate)
+        // The ambient City sway shares the window-light cadence. Only input-driven camera
+        // movement calls for intermediate frames.
+        still || gliding
     }
 
     /// Wheel zoom toward the screen point (DIPs). False when already all the way out and the
@@ -814,6 +818,19 @@ impl Scene {
             self.settled_frames += 1;
         }
         self.settled_frames < 3
+    }
+
+    /// Request idle City presents at eight frames per second for the shader's window lights.
+    pub fn city_lights(&mut self, now: std::time::Instant) -> (bool, Option<std::time::Instant>) {
+        if self.mode != Mode::City || !self.animate || self.instances.is_empty() {
+            self.city_lights_at = None;
+            return (false, None);
+        }
+        let due = self.city_lights_at.is_none_or(|at| at <= now);
+        if due {
+            self.city_lights_at = Some(now + std::time::Duration::from_millis(125));
+        }
+        (due, self.city_lights_at)
     }
 
     /// Folder names for the label pass: "Users\ (629.9 GB)".
