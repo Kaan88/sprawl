@@ -94,6 +94,7 @@ const ACCESS: &str = "the files' last-access times, which this PC keeps";
 
 /// `access`: the newest last-access time of the files in a path, and whether all of them were
 /// read; None where these times aren't kept.
+#[cfg(test)]
 pub(crate) fn find_at(tree: &Tree, facts: &Facts, seen: &HashSet<String>, now: SystemTime, access: &mut dyn FnMut(&std::path::Path) -> Option<(SystemTime, bool)>) -> Vec<Finding> {
     find_never(tree, facts, seen, now, access, &crate::safety::Never::default_list())
 }
