@@ -1543,9 +1543,11 @@ pub(crate) fn edit_preview(part: &crate::privacy::PrivacyPart, file: &Path, spar
     if md.is_dir() || attrs(&md) & (REPARSE | crate::dupes::NOT_LOCAL) != 0 || spare.keeps(file) || new || has_link_above(file, places) {
         return Preview::default();
     }
-    // and new by the run's own test ([`hold_plain`]), its side files with it
+    // and by the edit's own checks ([`hold_plain`]: a second name, where it leads, new), its
+    // side files with it: one the edit would refuse shows no rows
     let own = edit_files(file);
-    if own.iter().any(|f| win::open_attrs(f).map_or(true, |(_, i)| spare.is_new_part(f, &i, &own))) {
+    let refused = |f: &Path| sprawl_core::local::lexical(f).is_err() || win::open_attrs(f).map_or(true, |(h, i)| plain_refusal(f, &h, &i, spare, &own).is_err());
+    if own.iter().any(|f| refused(f)) {
         return Preview::default();
     }
     let rows = crate::privacy::edit_rows(kind, file).unwrap_or(0);
@@ -1653,20 +1655,28 @@ pub(crate) fn hold_plain(p: &Path, spare: &Spare, own: &[PathBuf]) -> Result<Hel
         return Err(format!("{e}"));
     }
     let (handle, info) = win::open_held(p).map_err(|e| format!("couldn't be opened as itself ({e})"))?;
+    plain_refusal(p, &handle, &info, spare, own)?;
+    Ok(HeldFile { handle, size: info.size })
+}
+
+/// Why the file at `p`, opened as `handle` with `info`, isn't one an edit takes
+/// ([`hold_plain`]): not a plain local file, a second name, not where its path says, or
+/// changed since the scan. The edit and its preview go by the same checks.
+fn plain_refusal(p: &Path, handle: &win::Handle, info: &win::Info, spare: &Spare, own: &[PathBuf]) -> Result<(), String> {
     if info.attrs & (DIRECTORY | REPARSE) != 0 || info.attrs & crate::dupes::NOT_LOCAL != 0 {
         return Err("not a plain local file".into());
     }
     if info.links != 1 {
         return Err("it has another name (a hard link), so Sprawl leaves it alone".into());
     }
-    match win::final_path(&handle) {
+    match win::final_path(handle) {
         Some(real) if same_path(&real, p) => {}
         _ => return Err("it doesn't lead where its path says".into()),
     }
-    if spare.is_new_part(p, &info, own) {
+    if spare.is_new_part(p, info, own) {
         return Err("it changed since the scan; scan again".into());
     }
-    Ok(HeldFile { handle, size: info.size })
+    Ok(())
 }
 
 /// Delete a privacy part's set: every file listed and their side files, all or none.

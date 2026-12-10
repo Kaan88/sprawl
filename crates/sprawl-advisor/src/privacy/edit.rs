@@ -1733,4 +1733,23 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert_eq!(crate::clean::edit_preview(autofill, &web, &alone, &places).rows, 3);
         assert_eq!(edit(&alone), Ok(3));
     }
+
+    /// Astra on PR 27, round 7 #6: the privacy confirmation goes by the edit's own checks: a
+    /// database with a second name, which the edit refuses, shows no rows that "would go".
+    #[test]
+    fn a_database_the_edit_refuses_shows_no_rows() {
+        let base = dir("refused-preview");
+        let local = base.join("Local");
+        let places = Places { local: local.clone(), roaming: base.join("Roaming") };
+        let profile = local.join(r"Google\Chrome\User Data\Default");
+        std::fs::create_dir_all(&profile).unwrap();
+        let web = profile.join("Web Data");
+        drop(web_data_db(&web));
+        let autofill = crate::privacy::part("privacy.chrome/autofill").unwrap();
+        assert_eq!(crate::clean::edit_preview(autofill, &web, &Spare::default(), &places).rows, 3, "a plain database shows its rows");
+        std::fs::hard_link(&web, base.join("second name")).unwrap();
+        assert!(apply(Edit::ChromiumAutofill, &web, &[], &base.join("backups"), "Chrome", &Spare::default()).unwrap_err().contains("another name"));
+        let p = crate::clean::edit_preview(autofill, &web, &Spare::default(), &places);
+        assert_eq!((p.files, p.rows), (0, 0), "the edit refuses it: no rows would go");
+    }
 }
