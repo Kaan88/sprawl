@@ -413,12 +413,17 @@ mod tests {
     struct Steps {
         flag: AtomicBool,
         seen: std::cell::RefCell<Vec<&'static str>>,
-        trip: Option<&'static str>,
+        trip: Option<(&'static str, usize)>,
+        progress: std::cell::Cell<usize>,
     }
 
     impl Steps {
         fn new(trip: Option<&'static str>) -> Steps {
-            Steps { flag: AtomicBool::new(false), seen: Default::default(), trip }
+            Self::after(trip.map(|step| (step, 1)))
+        }
+
+        fn after(trip: Option<(&'static str, usize)>) -> Steps {
+            Steps { flag: AtomicBool::new(false), seen: Default::default(), trip, progress: Default::default() }
         }
     }
 
@@ -428,7 +433,12 @@ mod tests {
         }
         fn stop(&self, at: &'static str) -> bool {
             self.seen.borrow_mut().push(at);
-            self.trip == Some(at)
+            let Some((step, poll)) = self.trip else { return false };
+            if step != at {
+                return false;
+            }
+            self.progress.set(self.progress.get() + 1);
+            self.progress.get() == poll
         }
     }
 
@@ -480,9 +490,10 @@ mod tests {
     #[test]
     fn the_worker_can_stop_during_overlap_walk_filtering_and_row_conversion() {
         let names: Vec<String> = (0..9_000).map(|i| format!("f{i:05}.bin")).collect();
-        let mut parts = vec![("covered", 0, 0, true)];
-        parts.extend(names.iter().map(|n| (n.as_str(), 1, 1, false)));
-        parts.extend(names.iter().map(|n| (n.as_str(), 0, 1, false)));
+        let mut parts: Vec<_> = names.iter().map(|n| (n.as_str(), 0, 1, false)).collect();
+        let covered = parts.len() + 1;
+        parts.push(("covered", 0, 0, true));
+        parts.extend(names.iter().map(|n| (n.as_str(), covered, 1, false)));
         let mut tree = crate::listing::tests::tree_of(&parts);
         tree.root_path = PathBuf::from(r"X:\");
         let startup = Arc::new(Place { scan: false, ..of_scan(&tree) });
@@ -490,10 +501,14 @@ mod tests {
         let live = Arc::new(of_scan(&tree));
         let places = [startup, live];
 
-        for step in ["overlap walk", "overlap filter", "row conversion"] {
-            let stop = Steps::new(Some(step));
-            assert!(search(&places, "file:", (SortBy::Size, true), 1, &stop).is_none(), "cancelled during {step}");
-        }
+        // Three polls while looking for the folder and three while walking its subtree.
+        // The filter sees 18,000 matches, and row conversion still has 9,000 after filtering.
+        let missed: Vec<_> = [("overlap walk", 6), ("overlap filter", 3), ("row conversion", 2)].into_iter().filter(|&(step, poll)| {
+            let stop = Steps::after(Some((step, poll)));
+            let answer = search(&places, "file:", (SortBy::Size, true), 1, &stop);
+            answer.is_some() || stop.progress.get() != poll
+        }).collect();
+        assert!(missed.is_empty(), "did not stop at these phases and polls: {missed:?}");
         let all = search(&places, "file:", (SortBy::Size, true), 1, &Steps::new(None)).unwrap();
         assert!(all.files > 9_000);
     }

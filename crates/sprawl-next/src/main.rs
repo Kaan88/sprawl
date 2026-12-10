@@ -189,6 +189,8 @@ pub(crate) enum Msg {
     Place(String, Result<Place, String>),
     /// A search's answer.
     Hits(Hits),
+    /// The worker exited, possibly with a search still awaiting its answer.
+    SearchWorkerExited(u64),
     /// The view on screen read as a place for Search (its names, sizes and times): the reading
     /// numbered `.0`.
     ScanPlace(u64, Place),
@@ -238,11 +240,22 @@ fn next_job(rx: &std::sync::mpsc::Receiver<SearchJob>) -> Result<Option<SearchJo
 
 /// The search worker: it takes each newest job ([`next_job`]) and gives `answer` the answers of
 /// those not cancelled on the way, until the window is gone.
-fn search_worker(rx: std::sync::mpsc::Receiver<SearchJob>, answer: impl Fn(Hits)) {
+fn search_worker(rx: std::sync::mpsc::Receiver<SearchJob>, run: impl Fn(&SearchJob) -> Option<Hits>, answer: impl Fn(Hits)) {
     while let Ok(next) = next_job(&rx) {
-        if let Some(hits) = next.as_ref().and_then(run_job) {
+        if let Some(hits) = next.as_ref().and_then(&run) {
             answer(hits);
         }
+    }
+}
+
+struct SearchWorkerExit {
+    worker: u64,
+    post: Poster,
+}
+
+impl Drop for SearchWorkerExit {
+    fn drop(&mut self) {
+        self.post.send(Msg::SearchWorkerExited(self.worker));
     }
 }
 
@@ -378,6 +391,8 @@ struct Next {
     /// Where searches are sent: the search worker's queue (made when first needed; a test puts
     /// its own here and runs the jobs itself).
     search_tx: Option<std::sync::mpsc::Sender<SearchJob>>,
+    search_worker_id: u64,
+    search_sent: Option<u64>,
     pending: Option<Source>,
     /// The newest scan request ([`ask_scan`](Self::ask_scan)): an answer worked out on a worker
     /// for an older one (a folder looked up, a dialog) starts nothing.
@@ -766,6 +781,8 @@ impl Next {
             },
             place_latest: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             search_tx: None,
+            search_worker_id: 0,
+            search_sent: None,
             pending: None,
             scan_ask: 0,
             filtering: None,
@@ -861,16 +878,16 @@ impl Next {
             return;
         }
         let job = SearchJob { places: self.page.places.clone(), text, sort: self.page.sort(), gen: self.gen, place_gen, cancel: self.cancel.clone() };
-        if let Some(tx) = self.searcher() {
-            if let Err(std::sync::mpsc::SendError(job)) = tx.send(job) {
-                self.search_tx = None;
-                self.page.set_hits(Hits {
-                    gen: job.gen,
-                    place_gen: job.place_gen,
-                    query: job.text,
-                    error: Some("Search stopped. Change the query to try again.".into()),
-                    ..Hits::default()
-                }, self.gen);
+        if self.search_tx.is_none() {
+            self.start_search_worker(run_job);
+        }
+        if let Some(tx) = &self.search_tx {
+            match tx.send(job) {
+                Ok(()) => self.search_sent = Some(self.gen),
+                Err(_) => {
+                    self.search_tx = None;
+                    self.search_stopped();
+                }
             }
         }
     }
@@ -886,18 +903,36 @@ impl Next {
 
     /// The one thread that searches, made when first asked: a search sent while it runs one waits,
     /// and of those that wait only the newest is run (a cancelled one is not).
-    fn searcher(&mut self) -> Option<&std::sync::mpsc::Sender<SearchJob>> {
-        if self.search_tx.is_none() {
-            let proxy = self.proxy.clone()?;
-            let (tx, rx) = std::sync::mpsc::channel::<SearchJob>();
-            std::thread::spawn(move || {
-                search_worker(rx, |hits| {
-                    proxy.send(Msg::Hits(hits));
-                });
-            });
-            self.search_tx = Some(tx);
+    fn start_search_worker(&mut self, run: impl Fn(&SearchJob) -> Option<Hits> + Send + 'static) {
+        let Some(post) = self.post.clone() else { return };
+        self.search_worker_id += 1;
+        let worker = self.search_worker_id;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _exit = SearchWorkerExit { worker, post: post.clone() };
+            search_worker(rx, run, |hits| post.send(Msg::Hits(hits)));
+        });
+        self.search_tx = Some(tx);
+    }
+
+    fn search_worker_exited(&mut self, worker: u64) {
+        if worker != self.search_worker_id {
+            return;
         }
-        self.search_tx.as_ref()
+        self.search_tx = None;
+        if self.search_sent.take() == Some(self.gen) && self.page.searching {
+            self.search_stopped();
+        }
+    }
+
+    fn search_stopped(&mut self) {
+        self.page.set_hits(Hits {
+            gen: self.gen,
+            place_gen: self.page.place_gen,
+            query: self.page.ui.reads.plain.clone(),
+            error: Some("Search stopped. Change the query to try again.".into()),
+            ..Hits::default()
+        }, self.gen);
     }
 
     /// The box's text changed (typed, or written by a chip, an example or a saved search): the
@@ -1595,6 +1630,7 @@ impl Next {
     fn search_message(&mut self, active: bool, message: Msg) -> Option<Msg> {
         match message {
             Msg::ScanPlace(seq, place) => self.take_scan_place(active, seq, place),
+            Msg::SearchWorkerExited(worker) => self.search_worker_exited(worker),
             Msg::HistoryLanded(landed) => self.history_landed(landed),
             Msg::HistoryRecovered(Ok(_)) => self.page.ui.history = None,
             Msg::HistoryRecovered(Err(why)) => self.page.said = Some(why),
@@ -3130,7 +3166,7 @@ impl App for Next {
             Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
             Msg::Picked(..) => return,
             Msg::Said(text) => self.page.said = Some(text),
-            Msg::ScanPlace(..) | Msg::HistoryLanded(_) | Msg::HistoryRecovered(_) | Msg::SettingsSaveFailed(_) | Msg::SettingsSavedLate(..) => unreachable!("handled by search_message"),
+            Msg::ScanPlace(..) | Msg::SearchWorkerExited(_) | Msg::HistoryLanded(_) | Msg::HistoryRecovered(_) | Msg::SettingsSaveFailed(_) | Msg::SettingsSavedLate(..) => unreachable!("handled by search_message"),
             Msg::Space(subject, asked, space) => {
                 if !self.page.header.set_space(&subject, asked, space) {
                     return;
@@ -4818,7 +4854,7 @@ mod tests {
         n.page.places_changed();
         type_in(&mut n, "nothing-like-this");
         assert!(answer(&mut n, &rx));
-        let none = n.page.none_text();
+        let none = n.page.none_text().expect("a complete search has a no-match headline");
         assert!(none.starts_with("No") || none.contains("nothing-like-this"), "{none}");
         assert!(!none.contains("add a drive"), "{none}");
     }
@@ -5397,6 +5433,32 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_that_panics_after_receiving_a_job_settles_search_and_is_replaced() {
+        let dir = folder_of("worker-panics", &[("a.bin", 10)]);
+        let mut n = next();
+        let (post, inbox) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(post));
+        n.page.places.push(Arc::new(scan_place_of(dir.path())));
+        n.start_search_worker(|job| panic!("test worker accepted search {}", job.gen));
+        type_in(&mut n, "a");
+        assert!(n.page.searching, "the job made it into the worker's queue");
+        let exit = inbox.recv_timeout(Duration::from_secs(5)).expect("worker exit notification");
+        assert!(matches!(exit, Msg::SearchWorkerExited(_)));
+        assert!(n.search_message(true, exit).is_none());
+        assert!(!n.page.searching);
+        assert!(n.page.hits.error.as_deref().is_some_and(|why| why.contains("Search stopped")));
+        assert!(n.search_tx.is_none());
+
+        type_in(&mut n, "a.bin");
+        let Msg::Hits(hits) = inbox.recv_timeout(Duration::from_secs(5)).expect("replacement worker result") else {
+            panic!("expected a search result");
+        };
+        assert!(n.page.set_hits(hits, n.gen));
+        assert_eq!(n.page.hits.files, 1);
+        assert!(n.page.hits.error.is_none());
+    }
+
+    #[test]
     fn a_disconnected_search_worker_settles_the_answer_with_an_error() {
         let dir = folder_of("worker-stopped", &[("a.bin", 10)]);
         let (mut n, rx) = dispatching();
@@ -5449,7 +5511,7 @@ mod tests {
         // the worker starts with three waiting, as when typing outran it
         let (to, answers) = std::sync::mpsc::channel::<Hits>();
         let worker = std::thread::spawn(move || {
-            search_worker(rx, move |h| {
+            search_worker(rx, run_job, move |h| {
                 to.send(h).unwrap();
             })
         });
@@ -5623,6 +5685,21 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_extension_query_has_no_no_match_panel() {
+        let dir = folder_of("incomplete-extension", &[("a.bin", 10)]);
+        let (mut n, rx) = dispatching();
+        n.page.places.push(Arc::new(scan_place_of(dir.path())));
+        type_in(&mut n, "ext:");
+        assert!(answer(&mut n, &rx));
+        assert!(n.page.none_text().is_none(), "{:?}", n.page.none_text());
+
+        type_in(&mut n, "ext:zzzz");
+        assert!(answer(&mut n, &rx));
+        let none = n.page.none_text().expect("a complete query gets a no-match panel");
+        assert!(none.contains("ext:zzzz") && none.contains("in this scan"), "{none}");
+    }
+
+    #[test]
     fn no_match_headline_names_only_the_places_the_job_searched() {
         let live = folder_of("headline-live", &[("sub/a.bin", 10)]);
         let skipped = live.path().join("sub");
@@ -5636,7 +5713,7 @@ mod tests {
         n.page.places_changed();
         type_in(&mut n, "a-name-that-isnt-in-the-fixtures");
         assert!(answer(&mut n, &rx));
-        let none = n.page.none_text();
+        let none = n.page.none_text().expect("a complete search has a no-match headline");
         assert!(none.contains("this scan"), "{none}");
         assert!(none.contains(other.path().to_str().unwrap()), "{none}");
         assert!(!none.contains(skipped.to_str().unwrap()), "{none}");
