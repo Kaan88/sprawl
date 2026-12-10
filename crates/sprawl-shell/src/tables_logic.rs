@@ -493,13 +493,19 @@ pub fn sort_children(t: &mut Tree, alloc: &[u64], sort: (usize, bool)) {
     }
 }
 
-/// How Tree View orders a folder's children for the column `c` (reversed with `desc`).
-fn child_order<'a>(t: &'a Tree, alloc: &'a [u64], (c, desc): (usize, bool)) -> impl Fn(&usize, &usize) -> Ordering + 'a {
+/// How Tree View orders two children of one folder for the column `c` of [`TREE`] (reversed
+/// with `desc`): the order a header click puts them in, which [`child_order`] sorts with. The
+/// port's tree view sorts the children it hands its outline with this, for the same rows as
+/// the WinUI front end's.
+pub fn cmp_children(t: &Tree, alloc: &[u64], (c, desc): (usize, bool), a: usize, b: usize) -> Ordering {
     let key = TREE[c].key;
-    move |&a, &b| {
-        let o = if key == Key::Name { cmp_names(&t.nodes[a].name, &t.nodes[b].name) } else { cmp_nodes(t, alloc, key, a, b) };
-        if desc { o.reverse() } else { o }
-    }
+    let o = if key == Key::Name { cmp_names(&t.nodes[a].name, &t.nodes[b].name) } else { cmp_nodes(t, alloc, key, a, b) };
+    if desc { o.reverse() } else { o }
+}
+
+/// How Tree View orders a folder's children for the column `c` (reversed with `desc`).
+fn child_order<'a>(t: &'a Tree, alloc: &'a [u64], sort: (usize, bool)) -> impl Fn(&usize, &usize) -> Ordering + 'a {
+    move |&a, &b| cmp_children(t, alloc, sort, a, b)
 }
 
 /// Every node's place in name order and every folder's place in path order, both as the

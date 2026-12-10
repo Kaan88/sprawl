@@ -32,10 +32,19 @@
 #![windows_subsystem = "windows"]
 
 mod clock;
+// The two views' events and settings are called by the window shell (the port's `port/window`
+// branch plugs them into its tab slots); until then the picture run and the tests are their
+// only callers.
+#[allow(dead_code)]
+mod file_view;
 mod find;
+#[allow(dead_code)]
+mod listing;
 mod look;
 mod menus;
 mod page;
+#[allow(dead_code)]
+mod tree_view;
 mod winicon;
 
 use std::path::PathBuf;
@@ -45,7 +54,7 @@ use std::time::{Duration, Instant};
 
 use mdshared_ui::chrome::{self, WinButton};
 use mdshared_ui::cursor::Cursor;
-use mdshared_ui::gfx::{Gfx, Painter, Rect};
+use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
 use mdshared_ui::host::{self, App, Button, Config, Cx, Event, Presented, Proxy};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::menu::Menu;
@@ -868,6 +877,17 @@ struct Args {
     by_pointer: bool,
     columns_menu: bool,
     hide: Vec<String>,
+    /// Pictures of a view alone (`--view tree|files`): the folder shown as another path, the
+    /// levels of the tree opened, the rows picked (a click and Ctrl+clicks, then a Shift+click
+    /// run), the titles clicked, the columns brought back, and the file type picked.
+    view: Option<String>,
+    shown_as: Option<PathBuf>,
+    expand: usize,
+    picks: Vec<usize>,
+    run: Option<(usize, usize)>,
+    sorts: Vec<usize>,
+    show: Vec<String>,
+    ext: Option<String>,
 }
 
 fn args() -> Args {
@@ -900,6 +920,14 @@ fn args() -> Args {
             Some("--by-pointer") => a.by_pointer = true,
             Some("--columns-menu") => a.columns_menu = true,
             Some("--hide") => a.hide.push(text()),
+            Some("--show") => a.show.push(text()),
+            Some("--view") => a.view = Some(text()),
+            Some("--as") => a.shown_as = Some(PathBuf::from(text())),
+            Some("--expand") => a.expand = text().parse().unwrap_or(0),
+            Some("--pick") => a.picks = text().split(',').filter_map(|v| v.parse().ok()).collect(),
+            Some("--pick-run") => a.run = text().split_once('-').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
+            Some("--sort") => a.sorts.extend(text().parse::<usize>().ok()),
+            Some("--select-type") => a.ext = Some(text()),
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
@@ -913,6 +941,9 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
     let dark = a.dark.unwrap_or_else(platform::system_is_dark);
     let mut gfx = Gfx::new();
+    if let Some(kind) = &a.view {
+        return view_screenshot(a, out, kind, dark, &mut gfx);
+    }
     let mut page = Page::new(dark, false, &Settings::default(), gfx.has_system_icon(page::icon::SEARCH));
     if let Some(tab) = a.tab {
         page.tab = tab;
@@ -963,6 +994,151 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         page.col_menu = Some(menu);
     }
     page.paint(&mut p, &view, None);
+    drop(p);
+    bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// What a picture's run needs of a view, the same for Tree View and File View.
+trait Shot {
+    fn load(&mut self, scan: Arc<listing::Scan>);
+    fn grid(&mut self) -> &mut listing::Grid;
+    fn types(&mut self) -> &mut listing::Types;
+    fn sort(&mut self, column: usize) -> bool;
+    fn click(&mut self, row: usize, ctrl: bool, shift: bool);
+    fn open(&mut self, depth: usize);
+    fn draw(&mut self, p: &mut Painter, skin: &listing::Skin, area: Rect);
+    fn draw_menu(&mut self, p: &mut Painter, skin: &listing::Skin, w: f32, h: f32);
+    /// The footer's two sides.
+    fn footer(&self) -> (String, String);
+}
+
+impl Shot for tree_view::TreeView {
+    fn load(&mut self, scan: Arc<listing::Scan>) {
+        self.set_scan(Some(scan));
+    }
+    fn grid(&mut self) -> &mut listing::Grid {
+        &mut self.grid
+    }
+    fn types(&mut self) -> &mut listing::Types {
+        &mut self.types
+    }
+    fn sort(&mut self, column: usize) -> bool {
+        self.sort_by_column(column)
+    }
+    fn click(&mut self, row: usize, ctrl: bool, shift: bool) {
+        self.click_row(row, ctrl, shift);
+    }
+    fn open(&mut self, depth: usize) {
+        self.open_to(depth);
+    }
+    fn draw(&mut self, p: &mut Painter, skin: &listing::Skin, area: Rect) {
+        tree_view::TreeView::draw(self, p, skin, area, false);
+    }
+    fn draw_menu(&mut self, p: &mut Painter, skin: &listing::Skin, w: f32, h: f32) {
+        tree_view::TreeView::draw_menu(self, p, skin, w, h);
+    }
+    fn footer(&self) -> (String, String) {
+        (self.footer_left(), self.footer_right())
+    }
+}
+
+impl Shot for file_view::FileView {
+    fn load(&mut self, scan: Arc<listing::Scan>) {
+        self.set_scan(Some(scan));
+    }
+    fn grid(&mut self) -> &mut listing::Grid {
+        &mut self.grid
+    }
+    fn types(&mut self) -> &mut listing::Types {
+        &mut self.types
+    }
+    fn sort(&mut self, column: usize) -> bool {
+        self.sort_by_column(column)
+    }
+    fn click(&mut self, row: usize, ctrl: bool, shift: bool) {
+        self.click_row(row, ctrl, shift);
+    }
+    fn open(&mut self, _depth: usize) {}
+    fn draw(&mut self, p: &mut Painter, skin: &listing::Skin, area: Rect) {
+        file_view::FileView::draw(self, p, skin, area, false);
+    }
+    fn draw_menu(&mut self, p: &mut Painter, skin: &listing::Skin, w: f32, h: f32) {
+        file_view::FileView::draw_menu(self, p, skin, w, h);
+    }
+    fn footer(&self) -> (String, String) {
+        (self.footer_left(), self.footer_right())
+    }
+}
+
+/// `--screenshot` with `--view tree|files`: one of the two views drawn alone on the window's
+/// ground, with its footer, over the first folder given. The folder may be shown as another
+/// path (`--as`) so no real path is on the picture.
+fn view_screenshot(a: &Args, out: &std::path::Path, kind: &str, dark: bool, gfx: &mut Gfx) -> Result<(), String> {
+    let folder = a.folders.first().ok_or("--view needs a folder")?;
+    let scan = Arc::new(listing::Scan::read(folder, a.shown_as.as_deref())?);
+    let skin = listing::Skin::new(dark, false, gfx.has_system_icon(page::icon::SEARCH));
+    let settings = Settings::default();
+    let mut tree;
+    let mut files;
+    let view: &mut dyn Shot = match kind {
+        "tree" => {
+            tree = tree_view::TreeView::new(&settings);
+            &mut tree
+        }
+        "files" => {
+            files = file_view::FileView::new(&settings);
+            &mut files
+        }
+        other => return Err(format!("no view {other}: tree or files")),
+    };
+    view.load(scan);
+    let column = |view: &mut dyn Shot, title: &str| view.grid().table.columns().iter().position(|c| c.title.eq_ignore_ascii_case(title)).ok_or_else(|| format!("no column {title}"));
+    for title in &a.hide {
+        let k = column(view, title)?;
+        view.grid().table.set_shown(k, false);
+    }
+    for title in &a.show {
+        let k = column(view, title)?;
+        view.grid().table.set_shown(k, true);
+    }
+    for &c in &a.sorts {
+        view.sort(c);
+    }
+    view.open(a.expand);
+    for (i, &k) in a.picks.iter().enumerate() {
+        view.click(k, i > 0, false);
+    }
+    if let Some((x, y)) = a.run {
+        view.click(x, false, false);
+        view.click(y, false, true);
+    }
+    if let Some(ext) = &a.ext {
+        view.types().selected = Some(ext.clone());
+    }
+    let (w, h) = a.size;
+    let area = Rect::new(20.0, 16.0, w - 40.0, h - 16.0 - 40.0);
+    let mut bmp = mdshared_text::Bitmap::new((w * a.scale).round() as u32, (h * a.scale).round() as u32);
+    let mut p = Painter::new(&mut bmp, gfx, a.scale);
+    // drawn once so the columns know their places, then the menu asked for is opened as a
+    // secondary press on a title opens it, and the picture drawn
+    p.fill(Rect::new(0.0, 0.0, w, h), skin.pal.page);
+    view.draw(&mut p, &skin, area);
+    if a.columns_menu {
+        let (card, _) = listing::panes(area);
+        let g = listing::geo(card);
+        let at = view.grid().table.cell(g.header, 2);
+        view.grid().open_menu(at.cx(), g.header.bottom());
+        if let Some(menu) = &mut view.grid().col_menu {
+            menu.step(true);
+        }
+    }
+    p.fill(Rect::new(0.0, 0.0, w, h), skin.pal.page);
+    view.draw(&mut p, &skin, area);
+    let (left, right) = view.footer();
+    let foot = Rect::new(0.0, h - 30.0, w, 30.0);
+    let right_w = p.text_right(Face::Ui, 12.0, foot.right() - 20.0, foot.cy(), &right, skin.pal.faint);
+    p.text(Face::Ui, 12.0, 20.0, foot.cy(), &left, skin.pal.faint, (foot.w - 60.0 - right_w).max(0.0));
+    view.draw_menu(&mut p, &skin, w, h);
     drop(p);
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
 }
