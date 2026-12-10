@@ -4341,13 +4341,12 @@ mod tests {
     fn whole_with_the_cut_refuses_a_folder_holding_what_became_new() {
         let cut = filetime(SystemTime::now() - Duration::from_secs(7 * 86_400));
         let stop = AtomicBool::new(false);
-        let cases: [(&str, fn(&Path)); 2] = [("sprawl-whole-late", made_late), ("sprawl-whole-append", |base| appended(&base.join(r"cache\old\a.bin")))];
-        for (name, late) in cases {
+        for (name, append) in [("sprawl-whole-late", false), ("sprawl-whole-append", true)] {
             let base = race_fixture(name);
             let old = base.join("cache").join("old");
             let whole_by = |cut| whole(&old, &Spare::default(), &stop, &RunCtx::default(), false, cut).map(|w| (w.bytes, w.files));
             assert_eq!(whole_by(Some(cut)), Some((123, 3)), "{name}: old by every time, it can go whole");
-            late(&base);
+            if append { appended(&old.join("a.bin")) } else { made_late(&base) }
             assert_eq!(whole_by(Some(cut)), None, "{name}: something in it is new by the cut");
             assert!(whole_by(None).is_some(), "{name}: only the cut refuses it");
             let _ = std::fs::remove_dir_all(&base);
