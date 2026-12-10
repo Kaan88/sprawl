@@ -1728,15 +1728,10 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                 continue;
             }
         };
-        // Clear: made or written after the cut since that was decided, it stays. A plain
-        // folder's write time moves with what is added in it, so only its creation counts: what
-        // is in it is checked here one by one, and a folder left holding any of it isn't deleted.
-        if let Some(cut) = cut_ft {
-            let folder = info.attrs & DIRECTORY != 0 && info.attrs & REPARSE == 0;
-            if info.created > cut || !folder && info.written > cut {
-                o.kept_new += 1;
-                continue;
-            }
+        // Clear: new by the cut since that was decided, it stays ([`new_by_cut`])
+        if cut_ft.is_some_and(|cut| new_by_cut(&info, cut, ctx)) {
+            o.kept_new += 1;
+            continue;
         }
         let changed = fresh(spare, &k, &info, ctx, &|| ft.is_some_and(|ft| ctx.changed(&top.path, now_of(&top.h).unwrap_or(i64::MAX), ft)));
         // protected by its name, new, and never shown by the warning: stays
@@ -1855,6 +1850,26 @@ fn fresh(spare: &Spare, p: &Path, info: &win::Info, ctx: &RunCtx, folder_changed
     true
 }
 
+/// Clear: the item opened as `info` is new by `cut` (a FILETIME), checked again from its own
+/// handle as the walker (or [`whole`]) meets it, after Clear's first pick by age ([`is_new`])
+/// was made. It was made after the cut; or, but for a plain folder, written or changed after
+/// it (a file moved in from elsewhere on the volume keeps its old birth and write times; only
+/// its change time is new), the change time not counted for a file this run already took
+/// another name of (as in [`fresh`]). A plain folder's write and change times move with what
+/// is added in it, so only its birth counts: what is in it is checked one by one, and a folder
+/// left holding any of it isn't deleted (145).
+///
+/// Accepted limits: a folder moved in with old dates is still walked, and what in it is old by
+/// every time goes (its contents' change times don't move with it; nothing cheap tells it from
+/// a folder that was always there). A write between reading the times and the delete is not
+/// seen. A folder sent to the bin whole goes as one rename: something made in it after
+/// [`whole`] looked goes with it. And the first pick keeps a child that is new anywhere inside
+/// whole, while the walker keeps only the items that became new after it.
+fn new_by_cut(info: &win::Info, cut: i64, ctx: &RunCtx) -> bool {
+    let folder = info.attrs & DIRECTORY != 0 && info.attrs & REPARSE == 0;
+    info.created > cut || !folder && (info.written > cut || info.newest > cut && !ctx.had_a_name_taken(info))
+}
+
 /// What [`whole`] found in a folder that can go as one.
 #[derive(Debug, Default)]
 struct Whole {
@@ -1899,7 +1914,7 @@ fn whole(p: &Path, spare: &Spare, stop: &AtomicBool, ctx: &RunCtx, in_new: bool,
             return None;
         }
         // Clear: something in it is new by the cut, so it goes one item at a time (and stays)
-        if cut.is_some_and(|cut| info.created > cut || info.attrs & DIRECTORY == 0 && info.written > cut) {
+        if cut.is_some_and(|cut| new_by_cut(&info, cut, ctx)) {
             return None;
         }
         // nothing in `p` was changed by this run yet: its folders' own times say it
@@ -3015,6 +3030,22 @@ pub(crate) mod win {
         Ok(out)
     }
 
+    /// Tests: all four times of the item at `p` (a file, a folder or a link itself) set to `t`, a
+    /// FILETIME; the change time too, which std can't set.
+    #[cfg(test)]
+    pub(crate) fn set_times(p: &Path, t: i64) -> std::io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES; FILE_FLAG_BACKUP_SEMANTICS (a folder opens too),
+        // FILE_FLAG_OPEN_REPARSE_POINT (a link itself)
+        let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000 | 0x0020_0000).open(p)?;
+        let basic = Basic { created: t, accessed: t, written: t, changed: t, attrs: 0 };
+        if unsafe { SetFileInformationByHandle(borrowed(&f).0, 0, (&basic as *const Basic).cast(), std::mem::size_of::<Basic>() as u32) } != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
     /// Delete exactly the opened item (an empty folder, a file, a link), read-only or not.
     pub(crate) fn delete(h: &Handle) -> std::io::Result<()> {
         // POSIX semantics (the name goes at once) and read-only ignored: Windows 10 1809 and later
@@ -4064,45 +4095,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Created, written and accessed `days` ago (a file or a folder).
+    /// Made, written, accessed and changed `days` ago (a file or a folder).
     fn aged(p: &Path, days: u64) {
-        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
-        let t = SystemTime::now() - Duration::from_secs(days * 86_400);
-        // FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS (a folder opens too)
-        let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(p).unwrap();
-        f.set_times(std::fs::FileTimes::new().set_created(t).set_modified(t).set_accessed(t)).unwrap();
+        win::set_times(p, filetime(SystemTime::now() - Duration::from_secs(days * 86_400))).unwrap();
     }
 
-    /// `cache\top.bin` (5 bytes) and `cache\old\a.bin`, `b.bin` (100, 20), all 40 days old; once
-    /// the run has picked by the cut, `cache\old\late.bin` (7) and the empty folder
-    /// `cache\old\later` are made, as another program could.
+    /// `cache\top.bin` (5 bytes), `cache\old\a.bin`, `b.bin` (100, 20), `cache\old\deep\c.bin`
+    /// (3), and `outside.bin` (9) beside `cache`, all 40 days old by every time; once the run has
+    /// picked by the cut, `cache\old\late.bin` (7) and the empty folder `cache\old\later` are
+    /// made, as another program could.
     fn clear_race(name: &str, action: &Action) -> (PathBuf, Outcome) {
         clear_race_with(name, action, false)
     }
 
     /// [`clear_race`], with the fixture's own Recycle Bin (`base\bin`) when `with_bin`.
     fn clear_race_with(name: &str, action: &Action, with_bin: bool) -> (PathBuf, Outcome) {
+        race(name, action, with_bin, |base| {
+            let old = base.join("cache").join("old");
+            std::fs::write(old.join("late.bin"), vec![0u8; 7]).unwrap();
+            std::fs::create_dir(old.join("later")).unwrap();
+        })
+    }
+
+    /// [`clear_race_with`]'s folders, with `late` (given the fixture's folder) run once the run
+    /// has picked by the cut.
+    fn race(name: &str, action: &Action, with_bin: bool, late: impl FnOnce(&Path) + 'static) -> (PathBuf, Outcome) {
         let base = crate::fixtures::dir(name);
         let cache = base.join("cache");
         let old = cache.join("old");
-        std::fs::create_dir_all(&old).unwrap();
+        let deep = old.join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(cache.join("top.bin"), vec![0u8; 5]).unwrap();
         std::fs::write(old.join("a.bin"), vec![0u8; 100]).unwrap();
         std::fs::write(old.join("b.bin"), vec![0u8; 20]).unwrap();
-        for p in [cache.join("top.bin"), old.join("a.bin"), old.join("b.bin"), old.clone()] {
+        std::fs::write(deep.join("c.bin"), vec![0u8; 3]).unwrap();
+        std::fs::write(base.join("outside.bin"), vec![0u8; 9]).unwrap();
+        for p in [cache.join("top.bin"), old.join("a.bin"), old.join("b.bin"), deep.join("c.bin"), deep.clone(), old.clone(), base.join("outside.bin")] {
             aged(&p, 40);
         }
-        let late = old.clone();
-        AFTER_CUT.with(|h| {
-            *h.borrow_mut() = Some(Box::new(move || {
-                std::fs::write(late.join("late.bin"), vec![0u8; 7]).unwrap();
-                std::fs::create_dir(late.join("later")).unwrap();
-            }))
-        });
+        let at = base.clone();
+        AFTER_CUT.with(|h| *h.borrow_mut() = Some(Box::new(move || late(&at))));
         let mut bin = with_bin.then(|| test_bin(&base, 1 << 30));
         let o = run_with(&cache, action, &Spare::default(), bin.as_mut(), &AtomicBool::new(false), &mut |_| {});
         assert!(AFTER_CUT.with(|h| h.borrow().is_none()), "the run reached the point after the cut");
         (base, o)
+    }
+
+    /// One byte added to the end of `p`.
+    fn appended(p: &Path) {
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(p).unwrap().write_all(&[1]).unwrap();
+    }
+
+    #[test]
+    fn clear_leaves_an_old_file_written_after_the_cut() {
+        let (base, o) = race("sprawl-clear-append", &Action::Clear { days: 7 }, false, |base| appended(&base.join(r"cache\old\a.bin")));
+        let old = base.join("cache").join("old");
+        assert_eq!(std::fs::metadata(old.join("a.bin")).map(|m| m.len()).ok(), Some(101), "written after the cut, it stays: {:?}", o.problems);
+        assert!(!old.join("b.bin").exists() && !old.join("deep").exists(), "what is old beside it goes");
+        assert_eq!((o.freed, o.files, o.kept_new), (28, 3, 1), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clear_to_the_bin_doesnt_move_whole_a_folder_holding_an_old_file_written_after_the_cut() {
+        let (base, o) = race("sprawl-clear-bin-append", &Action::Clear { days: 7 }, true, |base| appended(&base.join(r"cache\old\a.bin")));
+        let old = base.join("cache").join("old");
+        assert_eq!(std::fs::metadata(old.join("a.bin")).map(|m| m.len()).ok(), Some(101), "it stays in place: {:?}", o.problems);
+        let binned: Vec<String> = in_bin(&base).iter().map(|(p, _, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert!(!binned.iter().any(|n| n == "old"), "its folder isn't moved whole: {binned:?}");
+        assert_eq!((o.recycled, o.recycled_files, o.kept_new), (28, 3, 1), "{binned:?} {:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clear_leaves_a_file_made_two_levels_down_after_the_cut() {
+        let (base, o) = race("sprawl-clear-deep", &Action::Clear { days: 7 }, false, |base| std::fs::write(base.join(r"cache\old\deep\new.bin"), b"new").unwrap());
+        let deep = base.join("cache").join("old").join("deep");
+        assert!(deep.join("new.bin").exists(), "it stays: {:?}", o.problems);
+        assert!(!deep.join("c.bin").exists() && !deep.parent().unwrap().join("a.bin").exists(), "the old files around it go");
+        assert_eq!((o.freed, o.files, o.kept_new), (128, 4, 1), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clear_leaves_a_junction_made_after_the_cut() {
+        let made = std::rc::Rc::new(std::cell::Cell::new(false));
+        let m = made.clone();
+        let (base, o) = race("sprawl-clear-junction", &Action::Clear { days: 7 }, false, move |base| {
+            std::fs::create_dir_all(base.join("target")).unwrap();
+            std::fs::write(base.join("target").join("precious.txt"), b"keep").unwrap();
+            let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(base.join(r"cache\old\j")).arg(base.join("target")).output().is_ok_and(|o| o.status.success());
+            m.set(ok);
+        });
+        if made.get() {
+            assert!(std::fs::symlink_metadata(base.join(r"cache\old\j")).is_ok(), "the junction stays: {:?}", o.problems);
+            assert!(base.join("target").join("precious.txt").exists());
+            assert_eq!((o.freed, o.files, o.kept_new), (128, 4, 1), "{:?}", o.problems);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clear_leaves_an_old_file_moved_in_after_the_cut() {
+        let (base, o) = race("sprawl-clear-moved", &Action::Clear { days: 7 }, false, |base| std::fs::rename(base.join("outside.bin"), base.join(r"cache\old\moved.bin")).unwrap());
+        let old = base.join("cache").join("old");
+        assert!(old.join("moved.bin").exists(), "moved in after the cut, with its old dates, it stays: {:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_new), (128, 4, 1), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -4114,7 +4214,7 @@ mod tests {
         let binned: Vec<String> = in_bin(&base).iter().map(|(p, _, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert!(!binned.iter().any(|n| n == "old"), "the folder isn't moved whole: {binned:?}");
         assert!(!old.join("a.bin").exists() && !old.join("b.bin").exists() && !cache.join("top.bin").exists(), "the old files go to the bin one by one: {binned:?}");
-        assert_eq!((o.recycled, o.recycled_files, o.kept_new), (125, 3, 2), "{:?}", o.problems);
+        assert_eq!((o.recycled, o.recycled_files, o.kept_new), (128, 4, 2), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4135,7 +4235,7 @@ mod tests {
         let old = cache.join("old");
         assert!(old.is_dir(), "the folder holding what stays stays: {:?}", o.problems);
         assert!(!old.join("a.bin").exists() && !old.join("b.bin").exists() && !cache.join("top.bin").exists(), "the old files go");
-        assert_eq!((o.freed, o.files), (125, 3), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files), (128, 4), "{:?}", o.problems);
         assert!(o.problems.is_empty(), "a folder left holding something is not a problem: {:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -4144,7 +4244,7 @@ mod tests {
     fn remove_still_takes_what_is_made_after_the_point_of_clear_s_cut() {
         let (base, o) = clear_race("sprawl-remove-late", &Action::Remove);
         assert!(!base.join("cache").exists(), "Remove takes it all: {:?}", o.problems);
-        assert_eq!((o.freed, o.files, o.kept_new), (132, 4, 0), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, o.kept_new), (135, 5, 0), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 
