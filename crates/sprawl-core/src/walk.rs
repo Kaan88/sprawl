@@ -896,7 +896,11 @@ mod tests {
         let excluded = dir.join("skip");
         let p = Progress::with_exclusions(&[excluded.clone()]);
         let tree = crate::scan_auto(&dir, &p).unwrap();
-        assert_eq!(tree.method, ScanMethod::Walk);
+        // an elevated machine reads the whole volume through the MFT instead, and the same
+        // exclusions hold there; where there is no MFT read to be had the scan walks
+        if !crate::is_elevated() {
+            assert_eq!(tree.method, ScanMethod::Walk);
+        }
         assert_eq!(tree.nodes[ROOT].size, 7);
         assert_eq!(tree.nodes[ROOT].files, 1);
         assert!(!tree.nodes.iter().any(|n| n.name == "skip" || n.name == "secret"));
