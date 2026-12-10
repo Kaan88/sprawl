@@ -309,6 +309,11 @@ impl Settings {
         !self.pending.is_empty()
     }
 
+    /// Whether saving this copy would write or remove this key.
+    pub fn has_pending_key(&self, key: &str) -> bool {
+        self.pending.contains_key(key)
+    }
+
     pub fn remove(&mut self, key: &str) {
         self.values.remove(key);
         self.pending.insert(key.to_string(), None);

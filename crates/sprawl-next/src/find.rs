@@ -126,10 +126,7 @@ pub fn of_scan(tree: Arc<Tree>) -> Place {
 
 /// Stop work on an index that was superseded while being built.
 pub fn of_scan_until(tree: Arc<Tree>, wanted: impl Fn() -> bool) -> Option<Place> {
-    let (ix, of) = CompactIndex::build_with_nodes(&tree);
-    if !wanted() {
-        return None;
-    }
+    let (ix, of) = CompactIndex::build_with_nodes_until(&tree, &wanted)?;
     let exts = extensions(&ix, &wanted)?;
     Some(Place { ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true, exts, slot: None, nodes: Some(Nodes { tree, of }) })
 }
@@ -179,7 +176,7 @@ pub struct Hits {
     pub query: String,
     /// The `dc:` and `da:` words searched with them.
     pub dates: ReadDates,
-    /// The places it was searched in, as they were: `rows` index into these, and a scan or a
+    /// The places it actually searched, after scope and overlap filtering: `rows` index into these, and a scan or a
     /// filter that changes the page's places meanwhile changes nothing about what these rows are.
     pub places: Vec<Arc<Place>>,
     /// (place, item) in the sort order: the scan's matches all, the other places' at most the
@@ -301,11 +298,22 @@ fn read_dates(p: &Place, ids: Vec<u32>, dates: ReadDates, cancel: &dyn Stop) -> 
     Some((out, said))
 }
 
+fn collect_rows(rows: impl Iterator<Item = (usize, usize)>, cancel: &dyn Stop) -> Option<Vec<(u32, u32)>> {
+    let mut out = Vec::with_capacity(rows.size_hint().0);
+    for (i, (k, id)) in rows.enumerate() {
+        if i != 0 && i.is_multiple_of(4096) && cancel.stop("row conversion") {
+            return None;
+        }
+        out.push((k as u32, id as u32));
+    }
+    Some(out)
+}
+
 /// The visible scan's matches are uncapped. Other places use the shared overlap, ordering and
 /// cap rules. Date words only search the visible scan, using each match's own on-disk times.
 pub fn search(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (By, bool), gen: u64, cancel: &dyn Stop) -> Option<Hits> {
     let q = Query::parse(text);
-    let mut hits = Hits { gen, query: text.to_string(), dates, places: places.to_vec(), ..Hits::default() };
+    let mut hits = Hits { gen, query: text.to_string(), dates, ..Hits::default() };
     if cancel.stop("start") {
         return None;
     }
@@ -317,24 +325,37 @@ pub fn search(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (By, bo
         return Some(hits);
     }
     let roots: Vec<_> = places.iter().map(|p| sp::norm(&p.root)).collect();
-    let scan = places.iter().position(|p| p.scan);
-    let cur = scan.and_then(|k| sp::current_root(places[k].nodes.as_ref().map(|n| &*n.tree)));
-    let mut lists: Vec<Vec<u32>> = vec![Vec::new(); places.len()];
+    let cur = places.iter().find_map(|p| p.nodes.as_ref().filter(|_| p.scan)).and_then(|n| sp::current_root(Some(&n.tree)));
+    let mut scan = None;
+    let mut lists = Vec::with_capacity(places.len());
     for (k, p) in places.iter().enumerate() {
         if !p.scan && (!places_searched(&dates) || left_out(places, &roots, k, cur.as_deref())) {
             continue;
         }
+        if p.scan {
+            scan = Some(hits.places.len());
+        }
+        hits.places.push(p.clone());
         let mut ids = p.ix.search(&q, cancel.flag())?;
         if cancel.stop("overlap") {
             return None;
         }
         let mut searched = p.items();
-        if let Some(range) = cur.as_deref().filter(|_| !p.scan).and_then(|c| sp::covered(&p.ix, c)) {
-            ids.retain(|id| !range.contains(id));
-            if cancel.stop("overlap") {
-                return None;
+        if let Some(cur) = cur.as_deref().filter(|_| !p.scan) {
+            if let Some(range) = sp::covered_until(&p.ix, cur, || !cancel.stop("overlap walk"))? {
+                let mut kept = 0;
+                for n in 0..ids.len() {
+                    if n.is_multiple_of(4096) && cancel.stop("overlap filter") {
+                        return None;
+                    }
+                    if !range.contains(&ids[n]) {
+                        ids[kept] = ids[n];
+                        kept += 1;
+                    }
+                }
+                ids.truncate(kept);
+                searched = searched.saturating_sub(range.len() as u64);
             }
-            searched = searched.saturating_sub(range.len() as u64);
         }
         hits.searched += searched;
         if !dates.is_empty() {
@@ -346,14 +367,14 @@ pub fn search(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (By, bo
             return None;
         }
         sort_ids(p, &mut ids, sort);
-        lists[k] = ids;
+        lists.push(ids);
     }
     let mine = scan.map(|k| std::mem::take(&mut lists[k])).unwrap_or_default();
     let other_total: usize = lists.iter().map(Vec::len).sum();
     let others = if other_total == 0 {
         Vec::new()
     } else {
-        sp::merge_capped_until(&lists, |k, id| key(&places[k], id, sort), sort.1, sp::max_hits(), || cancel.stop("merge"))?
+        sp::merge_capped_until(&lists, |k, id| key(&hits.places[k], id, sort), sort.1, sp::max_hits(), || cancel.stop("merge"))?
     };
     if others.len() < other_total {
         hits.capped = Some((others.len() as u64, other_total as u64));
@@ -366,25 +387,22 @@ pub fn search(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (By, bo
             let lists = [mine, (0..others.len() as u32).collect()];
             let merged = sp::merge_capped_until(&lists, |list, id| {
                 if list == 0 {
-                    key(&places[k], id, sort)
+                    key(&hits.places[k], id, sort)
                 } else {
                     let (place, item) = others[id as usize];
-                    key(&places[place], item as u32, sort)
+                    key(&hits.places[place], item as u32, sort)
                 }
             }, sort.1, usize::MAX, || cancel.stop("merge"))?;
-            merged.into_iter().map(|(list, id)| {
-                let (place, item) = if list == 0 { (k, id) } else { others[id] };
-                (place as u32, item as u32)
-            }).collect()
+            collect_rows(merged.into_iter().map(|(list, id)| if list == 0 { (k, id) } else { others[id] }), cancel)?
         }
-        Some(k) if !mine.is_empty() => mine.into_iter().map(|id| (k as u32, id)).collect(),
-        _ => others.into_iter().map(|(k, id)| (k as u32, id as u32)).collect(),
+        Some(k) if !mine.is_empty() => collect_rows(mine.into_iter().map(|id| (k, id as usize)), cancel)?,
+        _ => collect_rows(others.into_iter(), cancel)?,
     };
     for (i, &(k, id)) in hits.rows.iter().enumerate() {
         if i.is_multiple_of(4096) && cancel.stop("count") {
             return None;
         }
-        let ix = &places[k as usize].ix;
+        let ix = &hits.places[k as usize].ix;
         if ix.is_dir(id) {
             hits.folders += 1;
         } else {
@@ -508,15 +526,62 @@ mod tests {
         let names: Vec<String> = (0..9000).map(|i| format!("f{i:05}.e{}", i % 7)).collect();
         let parts: Vec<(&str, usize, u64, bool)> = names.iter().map(|n| (n.as_str(), 0, 3, false)).collect();
         let tree = crate::listing::tests::tree_of(&parts);
-        assert!(of_scan_until(Arc::new(tree.clone()), || false).is_none(), "not wanted after the index is built");
-        // wanted when the index is built, then a newer reading is asked for while counting
+        assert!(of_scan_until(Arc::new(tree.clone()), || false).is_none(), "not wanted before construction");
         let asked = std::cell::Cell::new(0);
+        CompactIndex::build_until(&tree, || {
+            asked.set(asked.get() + 1);
+            true
+        }).unwrap();
+        let indexing = asked.replace(0);
         let wanted = || {
             asked.set(asked.get() + 1);
-            asked.get() < 3
+            asked.get() <= indexing + 1
         };
         assert!(of_scan_until(Arc::new(tree.clone()), wanted).is_none());
         assert_eq!(of_scan_until(Arc::new(tree.clone()), || true).map(|p| p.exts.len()), Some(7));
+    }
+
+    #[test]
+    fn the_worker_can_stop_during_overlap_walk_filtering_and_row_conversion() {
+        let names: Vec<String> = (0..9_000).map(|i| format!("f{i:05}.bin")).collect();
+        let mut parts = vec![("covered", 0, 0, true)];
+        parts.extend(names.iter().map(|n| (n.as_str(), 1, 1, false)));
+        parts.extend(names.iter().map(|n| (n.as_str(), 0, 1, false)));
+        let mut tree = crate::listing::tests::tree_of(&parts);
+        tree.root_path = PathBuf::from(r"X:\");
+        let drive = sp::Place { ix: Arc::new(CompactIndex::build(&tree)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some(r"X:\".into()) };
+        let startup = Arc::new(Place::of_slot(0, &drive));
+        tree.root_path = PathBuf::from(r"X:\covered");
+        let live = Arc::new(of_scan(Arc::new(tree)));
+        let places = [startup, live];
+
+        for step in ["overlap walk", "overlap filter", "row conversion"] {
+            let stop = Steps::new(Some(step));
+            assert!(search(&places, "file:", ReadDates::default(), (By::Size, true), 1, &stop).is_none(), "cancelled during {step}");
+        }
+        let all = search(&places, "file:", ReadDates::default(), (By::Size, true), 1, &Steps::new(None)).unwrap();
+        assert!(all.files > 9_000);
+    }
+
+    #[test]
+    fn an_obsolete_scan_read_stops_while_building_the_index() {
+        let names: Vec<String> = (0..9_000).map(|i| format!("f{i:05}.bin")).collect();
+        let parts: Vec<_> = names.iter().map(|n| (n.as_str(), 0, 1, false)).collect();
+        let tree = crate::listing::tests::tree_of(&parts);
+        let polls = std::cell::Cell::new(0);
+        let wanted = || {
+            polls.set(polls.get() + 1);
+            polls.get() != 2
+        };
+        assert!(of_scan_until(Arc::new(tree.clone()), wanted).is_none(), "poll the newer reading during construction");
+        assert_eq!(polls.get(), 2);
+        polls.set(0);
+        assert!(of_scan_until(Arc::new(tree.clone()), || {
+            polls.set(polls.get() + 1);
+            true
+        }).is_some());
+        // The wide child list, the main traversal and the extension count all poll.
+        assert!(polls.get() >= 8, "{} polls", polls.get());
     }
 
     #[test]

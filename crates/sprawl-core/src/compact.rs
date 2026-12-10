@@ -90,24 +90,38 @@ impl CompactIndex {
     /// A compact copy of `tree`'s items that can be reached from its root (a deleted branch is
     /// left out). The tree can be dropped afterwards.
     pub fn build(tree: &Tree) -> CompactIndex {
-        Self::build_into(tree, None)
+        Self::build_until(tree, || true).expect("an uncancelled index build completes")
     }
 
-    /// [`build`](Self::build), with the tree's node of each item: `nodes[id]` is the node item
-    /// `id` was made from. For a scan that is shown and searched at once: what the index does
-    /// not keep (the allocated size, the times read from the disk) is the node's.
+    /// Build an index while it is still wanted, including within wide directories.
+    pub fn build_until(tree: &Tree, wanted: impl Fn() -> bool) -> Option<CompactIndex> {
+        Self::build_into(tree, None, wanted)
+    }
+
+    /// Build the index and record the tree's node for each item ID.
     pub fn build_with_nodes(tree: &Tree) -> (CompactIndex, Vec<u32>) {
-        let mut nodes = Vec::with_capacity(tree.nodes.len());
-        let ix = Self::build_into(tree, Some(&mut nodes));
-        (ix, nodes)
+        Self::build_with_nodes_until(tree, || true).expect("an uncancelled index build completes")
     }
 
-    fn build_into(tree: &Tree, mut nodes: Option<&mut Vec<u32>>) -> CompactIndex {
+    /// Build an index and its node map while the scan is still wanted.
+    pub fn build_with_nodes_until(tree: &Tree, wanted: impl Fn() -> bool) -> Option<(CompactIndex, Vec<u32>)> {
+        let mut nodes = Vec::new();
+        let ix = Self::build_into(tree, Some(&mut nodes), wanted)?;
+        Some((ix, nodes))
+    }
+
+    fn build_into(tree: &Tree, mut nodes: Option<&mut Vec<u32>>, wanted: impl Fn() -> bool) -> Option<CompactIndex> {
+        if !wanted() {
+            return None;
+        }
+        if let Some(nodes) = &mut nodes {
+            nodes.reserve(tree.nodes.len());
+        }
         let n0 = tree.nodes.len();
         let mut ix = CompactIndex { root: tree.root_path.clone(), ..Default::default() };
         if n0 == 0 {
             ix.starts.push(0);
-            return ix;
+            return Some(ix);
         }
         ix.blob.reserve(n0 * 20);
         for v in [&mut ix.starts, &mut ix.parent] {
@@ -119,7 +133,12 @@ impl CompactIndex {
         ix.depth.reserve(n0);
         let mut seen = vec![false; n0];
         let mut stack: Vec<(usize, u32, u8)> = vec![(ROOT, u32::MAX, 0)];
+        let mut visited = 0usize;
         while let Some((old, parent, depth)) = stack.pop() {
+            visited += 1;
+            if visited.is_multiple_of(4096) && !wanted() {
+                return None;
+            }
             if old >= n0 || seen[old] {
                 continue;
             }
@@ -172,9 +191,15 @@ impl CompactIndex {
             ix.flags.push(flags);
             ix.depth.push(depth);
             let next = depth.saturating_add(1);
-            for &c in node.children.iter().rev() {
+            for (n, &c) in node.children.iter().rev().enumerate() {
+                if n != 0 && n.is_multiple_of(4096) && !wanted() {
+                    return None;
+                }
                 stack.push((c, id, next));
             }
+        }
+        if !wanted() {
+            return None;
         }
         ix.starts.push(ix.blob.len() as u32);
         ix.blob.shrink_to_fit();
@@ -187,7 +212,7 @@ impl CompactIndex {
         ix.depth.shrink_to_fit();
         ix.odd.shrink_to_fit();
         ix.abs.shrink_to_fit();
-        ix
+        Some(ix)
     }
 
     /// Items, the root included.

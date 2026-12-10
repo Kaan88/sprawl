@@ -35,6 +35,34 @@ pub enum HistoryStore {
 }
 
 impl HistoryStore {
+    pub fn disk_path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Disk(path) => Some(path),
+            Self::Memory(_) => None,
+        }
+    }
+
+    /// Decide whether to record the query while holding the history lock.
+    pub fn note(&mut self, cache: &History, settings: &sprawl_shell::settings::Settings, q: &str) -> Result<History, String> {
+        if let Some(path) = self.disk_path() {
+            let ini = path.with_file_name("settings.ini");
+            return sq::history_change_at(path, |h| {
+                let stored = sprawl_shell::settings::Settings::load_from(&ini);
+                if let Some(why) = stored.unreadable() {
+                    return Err(format!("Couldn't check whether to keep recent searches: {why}"));
+                }
+                Ok(sprawl_shell::search_logic::search_keeps_history(&stored) && h.note(q))
+            });
+        }
+        let mut h = cache.clone();
+        if let Self::Memory(log) = self {
+            if sprawl_shell::search_logic::search_keeps_history(settings) && h.note(q) {
+                log.push(h.clone());
+            }
+        }
+        Ok(h)
+    }
+
     /// The history as it is kept now in its file; None in memory, where the window's copy is it.
     pub fn load(&self) -> Option<History> {
         match self {

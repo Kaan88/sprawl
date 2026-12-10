@@ -220,19 +220,29 @@ impl Next {
 
     /// What the page asked of the window.
     pub(crate) fn settings_outcome(&mut self, cx: &mut Cx<'_, Msg>, out: Outcome) {
+        let view = crate::view_of(cx);
+        self.route_settings_outcome(&view, out, |next, out| next.settings_effect(cx, out));
+    }
+
+    pub(crate) fn route_settings_outcome(&mut self, view: &View, out: Outcome, effect: impl FnOnce(&mut Self, Outcome)) {
+        let out = match out {
+            Outcome::Quit => {
+                self.quit_saved(view);
+                Outcome::Quit
+            }
+            Outcome::Saved(keys) => self.take_saved(view, &keys).map_or(Outcome::Redraw, Outcome::Mode),
+            other => other,
+        };
+        effect(self, out);
+    }
+
+    fn settings_effect(&mut self, cx: &mut Cx<'_, Msg>, out: Outcome) {
         match out {
             Outcome::None | Outcome::Unused => return,
             Outcome::Redraw => {}
             Outcome::Closed => return self.close_settings(cx),
-            Outcome::Quit => {
-                self.quit_saved(&crate::view_of(cx));
-                return self.quit(cx);
-            }
-            Outcome::Saved(keys) => {
-                if let Some(mode) = self.take_saved(&crate::view_of(cx), &keys) {
-                    self.set_mode(cx, mode);
-                }
-            }
+            Outcome::Quit => return self.quit(cx),
+            Outcome::Saved(_) => unreachable!("handled by route_settings_outcome"),
             Outcome::Mode(i) => self.set_mode(cx, i),
             Outcome::Open(act) => {
                 let var = if act == Act::OpenLocal { "LOCALAPPDATA" } else { "APPDATA" };
@@ -277,9 +287,6 @@ impl Next {
         if stored.iter().any(|key| matches!(*key, "searchDrivesOn" | "searchDrivesOff" | "snapshots" | "searchSnapshots")) {
             self.search_settings_changed();
         }
-        // recent searches switched off in Settings go, as when the menu switches them off (the pinned stay):
-        // here, once the Save has been written
-        self.history_setting_saved(&saved, &stored);
         if stored.contains(&"oTypes") {
             for tab in [crate::page::TREE_TAB, crate::page::FILES_TAB] {
                 self.view_command(view, tab, crate::tabs::ViewCmd::Layout);
