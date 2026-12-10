@@ -801,6 +801,13 @@ impl<V: Listing> Body for ViewBody<V> {
         self.view.leave();
     }
 
+    fn let_go(&mut self) {
+        self.view.cancel();
+        self.bar.cancel();
+        self.types_bar.cancel();
+        self.rev += 1;
+    }
+
     fn primary_path(&self) -> Option<PathBuf> {
         self.menu_target().0
     }
@@ -1155,6 +1162,27 @@ mod tests {
         let (x, y) = row_at(2);
         send(&mut f, press(x, y, Button::Left, 1), Mods::default(), &t);
         assert!(f.view.picks.selected().is_some());
+    }
+
+    #[test]
+    fn a_lost_press_lets_go_of_a_scroll_bar_being_dragged() {
+        let items: Vec<(String, usize, u64, bool)> = (0..200).map(|i| (format!("f{i}.dat"), 0usize, 10 + i as u64, false)).collect();
+        let t = Arc::new(tree_of_names(&items));
+        let mut f = super::files(&Settings::default(), ScanCache::queued());
+        with_frame(Some(&t), |fr| wait_for_scan(&mut f, fr));
+        laid_out(&mut f);
+        let g = listing::geo(listing::panes(PANE).0);
+        let (_, thumb) = f.view.grid().rows(g.rows, 200).thumb(g.rows).unwrap();
+        let (x, y) = (thumb.cx(), thumb.cy());
+        send(&mut f, press(x, y, Button::Left, 1), Mods::default(), &t);
+        assert!(f.bar.active().0, "the thumb is held");
+        // the press is lost (the window's let_go on PressLost, Focus(false) or Scale): no
+        // release comes, and the next move drags nothing
+        Body::let_go(&mut f);
+        assert!(!f.bar.active().0);
+        let at = f.view.grid().scroll;
+        send(&mut f, Event::PointerMove { x, y: y + 60.0 }, Mods::default(), &t);
+        assert_eq!(f.view.grid().scroll, at, "nothing dragged after the press was lost");
     }
 
     /// Like `tree_of` with names of its own.

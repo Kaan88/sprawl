@@ -557,11 +557,20 @@ impl Next {
     /// of it, or the scale changed, and no release is coming. Everything the page holds that
     /// can hold a press is in the list; the table is called by hand, as the toolkit says.
     fn let_go(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.let_go_presses();
+        cx.request_redraw_all();
+    }
+
+    /// [`let_go`](Self::let_go) without the redraw: the shown tab's body lets go of its own
+    /// presses too (a scroll bar's drag, a title or an edge of its table held).
+    fn let_go_presses(&mut self) {
         let p = &mut self.page;
         press::let_go_all(&mut [&mut p.field, &mut p.input, &mut p.filter, &mut p.filter_input, &mut p.header.drive, &mut self.bar, &mut p.armed]);
         p.table.cancel();
         self.header_down = false;
-        cx.request_redraw_all();
+        if let Some(body) = p.slots.get_mut(p.tab).and_then(|s| s.body()) {
+            body.let_go();
+        }
     }
 
     /// The scroll bar's view of the rows, and its bars, for the toolkit's bar pointer.
@@ -3033,6 +3042,32 @@ mod tests {
         assert_eq!(n.page.tab, page::FILES_TAB);
         assert_eq!(n.page.said.as_deref(), Some(preparing_note(page::TREE_TAB).as_str()));
         assert_eq!(body(&mut n, page::TREE_TAB).primary_node(), None, "Tree View was not moved");
+    }
+
+    /// A body that counts the presses it was told to let go of.
+    struct Holding(Rc<RefCell<usize>>);
+    impl tabs::Body for Holding {
+        fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
+        fn let_go(&mut self) {
+            *self.0.borrow_mut() += 1;
+        }
+    }
+
+    #[test]
+    fn every_lost_press_reaches_the_shown_views_body() {
+        // the events the window lets go of every press for (`event` calls `let_go` on each)
+        for e in [Event::PressLost { button: Button::Left }, Event::Focus(false), Event::Scale(1.5)] {
+            assert!(press::is_lost(&e), "{e:?}");
+        }
+        let mut n = next();
+        let count = Rc::new(RefCell::new(0));
+        n.page.slots[page::FILES_TAB] = tabs::Slot::built(Holding(count.clone()));
+        n.page.tab = page::FILES_TAB;
+        n.let_go_presses();
+        assert_eq!(*count.borrow(), 1, "the body's bars and table let go");
+        n.page.tab = page::TREE_TAB;
+        n.let_go_presses();
+        assert_eq!(*count.borrow(), 1, "a body not shown holds no press");
     }
 
     /// A folder with `keep\a.bin` (100 bytes) and `skip\b.bin` (5000 bytes).

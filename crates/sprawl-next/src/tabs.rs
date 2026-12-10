@@ -216,6 +216,10 @@ pub trait Body {
     /// popup closes.
     fn hide(&mut self) {}
 
+    /// A press the window lost (the keyboard gone, the press lost, the scale changed): every
+    /// press the body holds is let go of, with no release; its popup stays.
+    fn let_go(&mut self) {}
+
     /// The settings file was read: the columns the user left are taken from it.
     fn apply_settings(&mut self, _settings: &Settings) {}
 
