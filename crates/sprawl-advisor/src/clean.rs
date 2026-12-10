@@ -285,6 +285,11 @@ pub struct Spare {
     /// and is counted apart ([`Outcome::unasked`]). None: the check found too many to remember,
     /// so what went can't be told apart ([`Outcome::untracked`]).
     pub asked: Option<std::sync::Arc<Asked>>,
+    /// The items of the plan this run is one of, by path: every item a clean-up was handed or
+    /// had ticked, this one too. An item the scan can't tell for sure stays when another of
+    /// them is in the same folder ([`plan_crowded`]), whatever order they run in. None: the
+    /// item is judged alone.
+    pub plan_roots: Option<std::sync::Arc<Vec<PathBuf>>>,
 }
 
 /// What a hand-picked Delete's question listed: the new items the check counted (by exact
@@ -544,7 +549,7 @@ pub fn seen_in(tree: std::sync::Arc<sprawl_core::Tree>) -> Seen {
 
 impl std::fmt::Debug for Spare {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Spare").field("since", &self.since).field("keep", &self.keep).field("seen", &self.seen.is_some()).field("warned", &self.warned).field("take_new", &self.take_new).field("take_root_replaced", &self.take_root_replaced).field("asked", &self.asked.is_some()).finish()
+        f.debug_struct("Spare").field("since", &self.since).field("keep", &self.keep).field("seen", &self.seen.is_some()).field("warned", &self.warned).field("take_new", &self.take_new).field("take_root_replaced", &self.take_root_replaced).field("asked", &self.asked.is_some()).field("plan_roots", &self.plan_roots).finish()
     }
 }
 
@@ -647,6 +652,31 @@ impl Spare {
         let Some(since) = self.since else { return false };
         p.parent().is_none_or(|d| win::open_attrs(d).map_or(true, |(_, i)| i.newest > filetime(since)))
     }
+
+    /// Another item of the plan this run is one of is in the same folder as `p`
+    /// ([`Spare::plan_roots`], [`plan_crowded`]).
+    pub(crate) fn plan_crowded(&self, p: &Path) -> bool {
+        self.plan_roots.as_ref().is_some_and(|roots| plan_crowded(roots, p))
+    }
+}
+
+/// Another of a plan's items `roots` is in the folder `p` is in (names compared ignoring case,
+/// `p` itself not counted).
+///
+/// The rule it serves, in every run but a hand-picked Delete: an item the scan can't tell for
+/// sure (no id, or not one it can match) stays, as new, when this holds. Each item of a plan
+/// runs on its own, and an item with no id in a folder changed since the scan stays
+/// ([`Spare::is_new_in`]); so before, of two such items side by side, the one that ran first
+/// went and its delete moved the folder's time, which held the other. Decided from the plan
+/// before anything runs, the answer is the same in every order, and Preview, given the same
+/// plan, counts what the run frees. It is [`crowd`] for the plan's own items.
+pub fn plan_crowded(roots: &[PathBuf], p: &Path) -> bool {
+    let me = lower(p);
+    let Some(folder) = me.parent() else { return false };
+    roots.iter().any(|r| {
+        let r = lower(r);
+        r != me && r.parent() == Some(folder)
+    })
 }
 
 /// [`Spare::warned`] from the paths a Delete's warning named.
@@ -1229,9 +1259,10 @@ pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_b
         Action::Match { pattern } => Some(pattern.as_str()),
         _ => None,
     };
-    // what is new is decided by the run's own test (its times, its id, the folder it is in),
-    // each item read through a handle that only reads its attributes (Astra 1.0.2 round 4)
-    let new = |k: &Path, i: &win::Info| spare.is_new(k, i);
+    // what is new is decided by the run's own test (its times, its id, the folder it is in,
+    // the plan's other items beside it: [`plan_crowded`]), each item read through a handle
+    // that only reads its attributes (Astra 1.0.2 round 4)
+    let new = |k: &Path, i: &win::Info| spare.is_new_in(k, i, Some(&|| spare.plan_crowded(k) || spare.folder_changed_now(k)));
     // ...and, for Clear, what is newer than the age limit by the run's own check, as it meets
     // each item ([`new_by_cut`]; no name was taken yet, so a fresh context)
     let (cut_ft, ctx) = (cut.map(filetime), RunCtx::default());
@@ -1797,7 +1828,12 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             return o.problem(path,"left alone: it is not the item that was scanned (another one is at this path now); scan again");
         }
         root_new = true;
-    } else if fresh(spare, path, &info, ctx, &|| ft.is_some_and(|ft| ctx.changed(parent, parent_now().unwrap_or(i64::MAX), ft))) {
+    } else if fresh(spare, path, &info, ctx, &|| {
+        // its folder changed, or, the scan unable to tell it for sure, another item of the same
+        // plan is beside it and may go first ([`plan_crowded`]); a hand-picked Delete tells its
+        // own changes apart
+        (!ctx.mask && spare.plan_crowded(path)) || ft.is_some_and(|ft| ctx.changed(parent, parent_now().unwrap_or(i64::MAX), ft))
+    }) {
         if !spare.take_new {
             o.kept_new += 1;
             return;
@@ -4535,7 +4571,7 @@ mod tests {
             let scan = SystemTime::now();
             let seen = seen_now(&base);
             std::thread::sleep(Duration::from_millis(50));
-            Spare { since: Some(scan), keep: Vec::new(), seen, warned: None, take_new: false, take_root_replaced: None, asked: None }
+            Spare { since: Some(scan), keep: Vec::new(), seen, warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None }
         };
         // 1. a whole old folder moved into the cache keeps its old times, as do the files in
         // it: it stays, and what the scan saw in the cache goes
@@ -4604,7 +4640,7 @@ mod tests {
         std::fs::create_dir_all(cache.join("new_dir")).unwrap();
         std::fs::write(cache.join("new_dir").join("x.bin"), vec![0u8; 7]).unwrap();
         std::fs::write(cache.join("new.dmp"), vec![0u8; 7]).unwrap();
-        let spare = Spare { since: Some(scan), keep: vec![], seen: seen.clone(), warned: None, take_new: false, take_root_replaced: None, asked: None };
+        let spare = Spare { since: Some(scan), keep: vec![], seen: seen.clone(), warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None };
         let stop = AtomicBool::new(false);
 
         // Match counts only the new files it would have removed
@@ -5824,7 +5860,7 @@ mod tests {
         assert_eq!(preview(&base, &Action::Clear { days: 0 }, &none, 0).unwrap().bytes, 600);
         // made or changed after the scan began: stays
         let scan = std::sync::Arc::new(sprawl_core::walk::inventory(&base, &sprawl_core::Progress::new()).unwrap());
-        let spare = Spare { since: Some(SystemTime::now()), keep: Vec::new(), seen: Some(seen_in(scan)), warned: None, take_new: false, take_root_replaced: None, asked: None };
+        let spare = Spare { since: Some(SystemTime::now()), keep: Vec::new(), seen: Some(seen_in(scan)), warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None };
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(base.join("new.log"), vec![0u8; 50]).unwrap();
         assert_eq!(preview(&base, &m, &spare, 0).unwrap().bytes, 500, "the new log stays");
@@ -5877,13 +5913,13 @@ mod tests {
         let m = Action::Match { pattern: "*.log".into() };
         let since = Some(SystemTime::now());
         std::thread::sleep(Duration::from_millis(20));
-        let spare = Spare { since, keep: Vec::new(), seen: Some(seen), warned: None, take_new: false, take_root_replaced: None, asked: None };
+        let spare = Spare { since, keep: Vec::new(), seen: Some(seen), warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None };
         assert_eq!(preview(&base.join("two"), &m, &spare, 0).unwrap().bytes, 100, "the same volume: it goes");
         // the scan was of another volume (a drive letter given to another disk since): held,
         // though nothing changed since
         let mut other = scan;
         for v in &mut other.volumes { v.1 ^= 1; }
-        let spare = Spare { since, keep: Vec::new(), seen: Some(seen_in(std::sync::Arc::new(other))), warned: None, take_new: false, take_root_replaced: None, asked: None };
+        let spare = Spare { since, keep: Vec::new(), seen: Some(seen_in(std::sync::Arc::new(other))), warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None };
         assert_eq!(preview(&base.join("two"), &m, &spare, 0).unwrap().bytes, 0, "another volume: held");
         drop(owned);
     }
@@ -5947,7 +5983,7 @@ mod tests {
         // an existing file moved in after the scan keeps its birth and write times; only its
         // change time is new (Astra's case)
         std::fs::rename(base.join("mine.doc"), cache.join("mine.doc")).unwrap();
-        let spare = Spare { since: Some(scan), keep: Vec::new(), seen: seen.clone(), warned: None, take_new: false, take_root_replaced: None, asked: None };
+        let spare = Spare { since: Some(scan), keep: Vec::new(), seen: seen.clone(), warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None };
         let stop = AtomicBool::new(false);
         let mut bin = test_bin(&base, 1 << 30);
         let o = run_with(&cache, &Action::Remove, &spare, Some(&mut bin), &stop, &mut |_| {});
@@ -6307,7 +6343,7 @@ mod tests {
         let seen = seen_now(&base);
         std::thread::sleep(Duration::from_millis(50));
         std::fs::write(mine.join("old").join("new.txt"), vec![0u8; 5]).unwrap();
-        let spare = Spare { since: Some(scan), keep: vec![mine.join("keep")], seen: seen.clone(), warned: None, take_new: false, take_root_replaced: None, asked: None };
+        let spare = Spare { since: Some(scan), keep: vec![mine.join("keep")], seen: seen.clone(), warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None };
         let mut bin = test_bin(&base, 1 << 30);
         let o = run_with(&mine, &Action::Remove, &spare, Some(&mut bin), &stop, &mut |_| {});
         assert!(o.problems.is_empty(), "{:?}", o.problems);
@@ -6470,7 +6506,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let since = SystemTime::now();
         std::thread::sleep(Duration::from_millis(50));
-        Spare { since: Some(since), keep: Vec::new(), seen: Some(seen_in(scan)), warned: None, take_new: false, take_root_replaced: None, asked: None }
+        Spare { since: Some(since), keep: Vec::new(), seen: Some(seen_in(scan)), warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None }
     }
 
     #[test]
@@ -6993,6 +7029,61 @@ mod tests {
         }
         drop(tag);
         drop(bin);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 4 #1: two items of one plan side by side, A and B, which the scan
+    /// has no id for (as on FAT). Each runs on its own, and before, whichever ran first went,
+    /// moving the folder's time, which held the other. Judged in the plan, both stay in either
+    /// order, and Preview, given the same plan, counts nothing for either. Alone in the plan (the
+    /// plan's other item in another folder), such an item goes, and Preview counts it.
+    #[test]
+    fn items_of_one_plan_side_by_side_stay_in_either_order() {
+        let base = crate::fixtures::dir("sprawl-plan-crowd");
+        let make = |case: &str| {
+            let dir = base.join(case).join("folder");
+            std::fs::create_dir_all(dir.join("a")).unwrap();
+            std::fs::write(dir.join("a").join("x.bin"), vec![0u8; 5]).unwrap();
+            std::fs::write(dir.join("b.bin"), vec![0u8; 7]).unwrap();
+            (dir.join("a"), dir.join("b.bin"))
+        };
+        let (ab, ba, before, alone) = (make("a-then-b"), make("b-then-a"), make("before"), make("alone"));
+        let elsewhere = base.join("elsewhere").join("c");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let since = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(50));
+        let seen: Seen = std::sync::Arc::new(|_: &Path| SeenAt::Unknown);
+        let alone_spare = Spare { since: Some(since), seen: Some(seen), ..Default::default() };
+        let in_plan = |(a, b): &(PathBuf, PathBuf)| Spare { plan_roots: Some(std::sync::Arc::new(vec![a.clone(), b.clone()])), ..alone_spare.clone() };
+        // as each item ran alone before: the first to run goes, and holds the other
+        let spare = alone_spare.clone();
+        let first = run(&before.0, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+        let second = run(&before.1, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+        assert_eq!((before.0.exists(), first.freed, before.1.exists(), second.kept_new), (false, 5, true, 1), "the order decided it");
+        for (case, reversed) in [(&ab, false), (&ba, true)] {
+            let spare = in_plan(case);
+            let order = if reversed { [&case.1, &case.0] } else { [&case.0, &case.1] };
+            for p in order {
+                assert_eq!(preview(p, &Action::Remove, &spare, 0).map(|p| (p.bytes, p.files)), Some((0, 0)), "{}", p.display());
+            }
+            for p in order {
+                let o = run(p, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+                assert!(p.exists(), "{}: {:?}", p.display(), o.problems);
+                assert_eq!((o.freed, o.files, o.kept_new), (0, 0, 1), "{}: {:?}", p.display(), o.problems);
+            }
+        }
+        // the plan's other item in another folder: alone here, it goes
+        let spare = Spare { plan_roots: Some(std::sync::Arc::new(vec![alone.0.clone(), elsewhere.clone()])), ..alone_spare.clone() };
+        let p = preview(&alone.0, &Action::Remove, &spare, 0).unwrap();
+        let o = run(&alone.0, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+        assert!(!alone.0.exists(), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, p.bytes, p.files), (5, 1, 5, 1), "{:?}", o.problems);
+        // a hand-picked Delete tells its own changes apart: the plan doesn't hold it
+        let mut ctx = RunCtx::hand_picked();
+        let spare = in_plan(&ab);
+        let o = run_ctx(&ab.0, &Action::Remove, &spare, None, &AtomicBool::new(false), &mut ctx, &mut |_| {});
+        assert!(!ab.0.exists(), "{:?}", o.problems);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

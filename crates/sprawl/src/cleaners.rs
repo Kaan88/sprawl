@@ -267,6 +267,7 @@ impl State {
             take_new: false,
             take_root_replaced: None,
             asked: None,
+            plan_roots: None,
         }
     }
 

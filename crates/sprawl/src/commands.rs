@@ -1028,6 +1028,7 @@ impl State {
             take_new: false,
             take_root_replaced: None,
             asked: None,
+            plan_roots: None,
         };
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1269,7 +1270,7 @@ impl State {
                 }
                 let key = sprawl_advisor::clean::ascii_key(&path);
                 let take_root_replaced = take.replaced.iter().find(|r| sprawl_advisor::clean::ascii_key(&r.path) == key).map(|r| (r.id, r.volume));
-                let spare = Spare { since: Some(since), keep, seen: seen.clone(), warned: warned.clone(), take_new: take.new, take_root_replaced, asked: asked.clone() };
+                let spare = Spare { since: Some(since), keep, seen: seen.clone(), warned: warned.clone(), take_new: take.new, take_root_replaced, asked: asked.clone(), plan_roots: None };
                 let mut bin = (!permanent).then(|| sprawl_advisor::recycle::bin_for(&path));
                 let outcome = clean::run_ctx(&path, &Action::Remove, &spare, bin.as_mut(), &stop, &mut ctx, &mut |n| {
                     if last.elapsed().as_millis() >= 200 {

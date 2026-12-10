@@ -1185,7 +1185,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let err = apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap_err();
         assert!(err.contains("another name"), "{err}");
         std::fs::remove_file(base.join("same file")).unwrap();
-        let old = Spare { since: Some(std::time::SystemTime::UNIX_EPOCH), keep: Vec::new(), seen: None, warned: None, take_new: false, take_root_replaced: None, asked: None };
+        let old = Spare { since: Some(std::time::SystemTime::UNIX_EPOCH), keep: Vec::new(), seen: None, warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None };
         let err = apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &old).unwrap_err();
         assert!(err.contains("changed since the scan"), "{err}");
         // a symbolic link at the file itself, when Windows lets a test make one

@@ -44,7 +44,11 @@ pub struct Cleanup {
     pub done: Option<Done>,
     /// What a pattern or keep-days item would free now, counted when the review opens (by path key).
     pub measured: std::collections::HashMap<String, u64>,
-    measuring: Option<Receiver<(String, u64)>>,
+    /// For each of [`Cleanup::measured`]: whether another item of the plan was beside it when
+    /// it was counted ([`clean::plan_crowded`]). A count made otherwise than the ticks are now
+    /// is no longer shown as counted.
+    measured_crowded: std::collections::HashMap<String, bool>,
+    measuring: Option<Receiver<(String, u64, bool)>>,
     /// Ticked privacy parts (Report::privacy), by lower-case path: only ever by the user, one by
     /// one. A set that went is unticked; one held back stays ticked for "Check again".
     privacy_ticked: HashSet<String>,
@@ -140,6 +144,7 @@ impl Cleanup {
         self.armed = None;
         self.ai_ticked.clear();
         self.measured.clear();
+        self.measured_crowded.clear();
         self.measuring = None;
         self.context = next;
         true
@@ -874,6 +879,9 @@ type Work = (PathBuf, Action, Option<(String, Vec<String>)>, bool, bool, Option<
 pub struct PlannedRun {
     work: Vec<Work>,
     items: Vec<Item>,
+    /// The plan's items as the review had them ([`Cleanup::plan_keys`]): with the work's own,
+    /// they are the run's [`clean::Spare::plan_roots`].
+    roots: Vec<PathBuf>,
 }
 
 impl PlannedRun {
@@ -898,6 +906,7 @@ impl Cleanup {
         self.own_ok = false;
         self.privacy_ok = false;
         self.measured.clear();
+        self.measured_crowded.clear();
         self.measuring = None;
     }
 
@@ -1056,11 +1065,15 @@ impl Cleanup {
         if work.is_empty() {
             return;
         }
+        // counted in the plan the ticks make now, as the run will judge it ([`Cleanup::plan_run`])
+        let roots = std::sync::Arc::new(c.plan_keys());
+        let mut spare = spare;
+        spare.plan_roots = Some(roots.clone());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             for (p, a, to_bin) in work {
                 if let Some(b) = clean::would_free_to(&p, &a, &spare, to_bin) {
-                    if tx.send((key(&p), b)).is_err() {
+                    if tx.send((key(&p), b, clean::plan_crowded(&roots, &p))).is_err() {
                         return;
                     }
                 }
@@ -1085,13 +1098,34 @@ impl Cleanup {
             self.measuring = None;
         }
         let any = !got.is_empty();
-        self.measured.extend(got);
+        for (k, b, crowded) in got {
+            self.measured.insert(k.clone(), b);
+            self.measured_crowded.insert(k, crowded);
+        }
         Some((any, done))
+    }
+
+    /// The plan the ticks make now, by path key: the one row under review, or every ticked
+    /// finding and privacy part. Each of a run's items, and each count of what one would free,
+    /// is judged in it ([`clean::Spare::plan_roots`]).
+    fn plan_keys(&self) -> Vec<PathBuf> {
+        match &self.single {
+            Some(one) => vec![PathBuf::from(one)],
+            None => self.ticked.iter().chain(&self.privacy_ticked).map(PathBuf::from).collect(),
+        }
+    }
+
+    /// `f` was counted ([`Cleanup::measure_to`]) in a plan that judges it as the ticks would now:
+    /// with, or without, another of the plan's items beside it.
+    pub fn measured_now(&self, f: &Finding) -> bool {
+        let k = key(&f.path);
+        self.measured.contains_key(&k)
+            && self.measured_crowded.get(&k).is_none_or(|&c| c == clean::plan_crowded(&self.plan_keys(), &f.path))
     }
 
     /// The size the review shows for a ticked finding: counted now, or "up to" the scan's.
     pub fn review_size(&self, f: &Finding) -> (u64, bool) {
-        match self.measured.get(&key(&f.path)) {
+        match self.measured.get(&key(&f.path)).filter(|_| self.measured_now(f)) {
             Some(&b) => (b, false),
             None => match f.gain {
                 Some(g) => (g, true),
@@ -1271,7 +1305,7 @@ impl Cleanup {
                 fate: outcome(&f, bin_on),
             });
         }
-        PlannedRun { work, items }
+        PlannedRun { work, items, roots: self.plan_keys() }
     }
 
     /// What ran no longer counts as ticked (only the items that started: a stopped batch's
@@ -1369,7 +1403,10 @@ impl Running {
 
     /// [`Running::start`] with the worker's effects given.
     fn start_with(plan: PlannedRun, held: Vec<String>, mut spare: clean::Spare, fx: impl Effects) -> Running {
-        let PlannedRun { work, items } = plan;
+        let PlannedRun { work, items, roots } = plan;
+        // each item is judged in the whole plan, whatever order they run in: one the scan can't
+        // tell for sure stays beside another of them ([`clean::plan_crowded`])
+        spare.plan_roots = Some(Arc::new(roots.into_iter().chain(work.iter().map(|w| w.0.clone())).collect()));
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
@@ -2942,10 +2979,19 @@ mod run_tests {
         assert_eq!(shown.iter().map(|(i, f)| (*i, f.title.as_str())).collect::<Vec<_>>(), [(0, "ok"), (1, "raised"), (2, "kept"), (4, "open"), (5, "unknown"), (6, "warn"), (7, "closed")]);
         assert_eq!(review_held.iter().map(|(f, why)| (f.title.as_str(), why.as_str())).collect::<Vec<_>>(), [("net", net_why.as_str())]);
         // the run, as the front end starts it: every tick, checked again
+        for f in &ticks {
+            c.toggle(key(&f.path));
+        }
+        let mut all: Vec<PathBuf> = ticks.iter().map(|f| PathBuf::from(key(&f.path))).collect();
         let (picked, mut held) = c.shown_as_runnable(ticks.into_iter().enumerate().collect());
         assert!(held.is_empty());
         let plan = c.plan_run(picked.into_iter().map(|(_, f)| f), &mut held, &t, &never, &spare, true, gate, app_open);
         assert_eq!(titles(plan.items()), ["ok", "warn", "closed"]);
+        // each item is judged in the plan as the review had it: every tick, those held back too
+        let mut roots = plan.roots.clone();
+        roots.sort();
+        all.sort();
+        assert_eq!(roots, all);
         assert!(plan.items().iter().all(|it| !it.recycle && matches!(it.state, ItemState::Waiting)));
         // each row's work: in the same order, and the application to check again just before
         assert_eq!(plan.work.iter().map(|w| (w.0.clone(), w.2.clone())).collect::<Vec<_>>(),
@@ -3106,6 +3152,9 @@ mod run_tests {
     /// What each refresh of the Keep list does, in turn: fails, or finds a new Keep.
     type KeepSteps = std::collections::VecDeque<Result<Option<PathBuf>, String>>;
 
+    /// An execution's item, and the names of the plan's items it was judged in.
+    type Judged = (String, Option<Vec<String>>);
+
     /// A stand-in for the worker's effects: it deletes nothing, and notes what it was asked.
     #[derive(Clone, Default)]
     struct Fake {
@@ -3115,6 +3164,8 @@ mod run_tests {
         calls: Arc<Mutex<Vec<String>>>,
         /// What each execution was handed: the item, its action, the receipts, the Keep list.
         execs: Arc<Mutex<Vec<String>>>,
+        /// See [`Judged`].
+        plans: Arc<Mutex<Vec<Judged>>>,
     }
 
     fn name(p: &Path) -> String {
@@ -3169,6 +3220,11 @@ mod run_tests {
         ) -> Outcome {
             let n = name(path);
             self.note(format!("run {n}"));
+            self.plans.lock().unwrap().push((n.clone(), spare.plan_roots.as_ref().map(|r| {
+                let mut names: Vec<String> = r.iter().map(|p| name(p)).collect();
+                names.sort();
+                names
+            })));
             let command = match action { Action::Tool { command } => command.as_str(), _ => "" };
             self.execs.lock().unwrap().push(format!(
                 "{n}: {action:?}, external {:?}, compression {:?}, keep {:?}",
@@ -3208,7 +3264,7 @@ mod run_tests {
             work.push((p.clone(), Action::Remove, gate, false, privacy, None, None));
             items.push(Item { privacy, ..row(&p, Fate::Gone) });
         }
-        PlannedRun { work, items }
+        PlannedRun { work, items, roots: Vec::new() }
     }
 
     /// Poll until the worker ends: the labels, in order.
@@ -3349,7 +3405,7 @@ mod run_tests {
             (plain.clone(), Action::Remove, None, false, false, None, None),
         ];
         let items = vec![row(&tool.path, Fate::Tool), row(&packed.path, Fate::Compress), row(&plain, Fate::Gone)];
-        let mut run = Running::start_with(PlannedRun { work, items }, vec![], clean::Spare::default(), fake.clone());
+        let mut run = Running::start_with(PlannedRun { work, items, roots: Vec::new() }, vec![], clean::Spare::default(), fake.clone());
         finish(&mut run);
         assert_eq!(*fake.execs.lock().unwrap(), [
             format!("tool: Tool {{ command: {command:?} }}, external Some({described:?}), compression None, keep []"),
@@ -3488,5 +3544,58 @@ mod run_tests {
         assert_eq!(memory.compressed.len(), 1);
         let r = &memory.compressed[0];
         assert_eq!((r.path.as_str(), r.alg.as_str(), r.saved, r.size, r.partial), (r"C:\Fixture\packed", "xpress8k", 400, 1000, false));
+    }
+
+    /// Astra on PR 27, round 4 #1: every item of a run is judged in the whole plan, whatever
+    /// order they run in: each is handed the plan's items, its own work and what the review had
+    /// ticked ([`clean::Spare::plan_roots`]).
+    #[test]
+    fn each_item_is_judged_in_the_whole_plan() {
+        let dir = fixture("plan-roots");
+        let fake = Fake::default();
+        let mut plan = planned(&dir, &["first", "after"]);
+        plan.roots = vec![dir.join("ticked")];
+        let mut run = Running::start_with(plan, vec![], clean::Spare::default(), fake.clone());
+        finish(&mut run);
+        let all = Some(vec!["after".to_string(), "first".into(), "ticked".into()]);
+        assert_eq!(*fake.plans.lock().unwrap(), [("first".to_string(), all.clone()), ("after".to_string(), all)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra on PR 27, round 4 #1: what the review counts for an item is counted in the plan
+    /// the ticks make, as the run judges it. Two ticked items side by side that the scan has no
+    /// id for (as on FAT) count nothing; unticking one makes the other's count stale (shown "up
+    /// to" again, and counted again), and counted again it is what it frees alone.
+    #[test]
+    fn the_review_counts_each_item_in_the_plan_the_ticks_make() {
+        let dir = fixture("plan-measure");
+        let (a, b) = (folder(&dir, "a"), folder(&dir, "b"));
+        let fa = finding(&a, Risk::Green, Remedy::Delete, Action::Match { pattern: "*.bin".into() });
+        let fb = finding(&b, Risk::Green, Remedy::Delete, Action::Match { pattern: "*.bin".into() });
+        assert!(fa.estimate() && fb.estimate());
+        std::thread::sleep(Duration::from_millis(50));
+        let since = std::time::SystemTime::now();
+        std::thread::sleep(Duration::from_millis(50));
+        let seen: clean::Seen = Arc::new(|_: &Path| clean::SeenAt::Unknown);
+        let spare = clean::Spare { since: Some(since), seen: Some(seen), ..Default::default() };
+        let measure = |c: &mut Cleanup, findings: Vec<Finding>| {
+            c.measure(findings, spare.clone());
+            let until = Instant::now() + Duration::from_secs(60);
+            while !matches!(c.poll_measured(), Some((_, true)) | None) {
+                assert!(Instant::now() < until, "the count never ended");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut c = Cleanup::default();
+        c.toggle(key(&a));
+        c.toggle(key(&b));
+        measure(&mut c, vec![fa.clone(), fb.clone()]);
+        assert_eq!((c.review_size(&fa), c.review_size(&fb)), ((0, false), (0, false)), "side by side, neither goes");
+        c.toggle(key(&b));
+        assert!(!c.measured_now(&fa));
+        assert_eq!(c.review_size(&fa), (1000, true), "counted beside b: shown \"up to\" now");
+        measure(&mut c, vec![fa.clone()]);
+        assert_eq!(c.review_size(&fa), (1000, false), "alone, its file goes");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

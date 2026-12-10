@@ -272,7 +272,7 @@ impl State {
             return;
         }
         let c = &self.advisor.cleanup;
-        let ticked: Vec<Finding> = self.ticked_findings().into_iter().map(|(_, f)| f).filter(|f| !c.measured.contains_key(&key(&f.path))).collect();
+        let ticked: Vec<Finding> = self.ticked_findings().into_iter().map(|(_, f)| f).filter(|f| !c.measured_now(f)).collect();
         self.measure(ticked);
     }
 
