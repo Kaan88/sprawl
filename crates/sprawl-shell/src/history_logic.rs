@@ -127,6 +127,16 @@ impl Hist {
         self.unreadable
     }
 
+    /// How many earlier scans the slider holds: its last position, Now, is this number.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// No earlier scan is left on the slider.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Whether playback is currently running.
     pub fn is_playing(&self) -> bool {
         self.playing

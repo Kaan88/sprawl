@@ -235,6 +235,12 @@ impl ScanCache {
         }
     }
 
+    /// The scan of `tree` in whatever order it was made (the map's colours and sizes), or None
+    /// while a worker makes it (one is started when none is).
+    pub fn scan_for(&mut self, tree: &Arc<Tree>) -> Option<Arc<Scan>> {
+        self.get(tree, None)
+    }
+
     /// The scan of `tree` (in File View's order `files` when asked), waiting for the worker (a
     /// picture's run, which has no window to wake).
     fn wait(&mut self, tree: &Arc<Tree>, files: Option<(usize, bool)>) -> Arc<Scan> {

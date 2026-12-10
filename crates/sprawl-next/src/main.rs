@@ -49,6 +49,10 @@ mod find;
 mod header;
 mod listing;
 mod look;
+mod map;
+mod map_draw;
+mod map_host;
+mod map_shot;
 mod menus;
 mod page;
 mod rowmenu;
@@ -263,6 +267,10 @@ struct Next {
     export: Option<std::thread::JoinHandle<()>>,
     /// The thread that writes the settings, once one was written.
     writer: Option<SettingsWriter>,
+    /// When the map last moved on (its animation's clock).
+    map_dt: Instant,
+    /// The map's composition layer was asked for (once).
+    map_layer_tried: bool,
 }
 
 /// A request to the settings writer.
@@ -543,6 +551,8 @@ impl Next {
             scan_line: None,
             export: None,
             writer: None,
+            map_dt: Instant::now(),
+            map_layer_tried: false,
         }
     }
 
@@ -1101,6 +1111,7 @@ impl Next {
                 }
             }
             Cmd::Exit => return self.quit(cx),
+            Cmd::MapSwitch(_) | Cmd::Antialias(_) | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::SaveMap => self.map_command(cmd),
             Cmd::ShowHeader => {
                 let on = !self.page.show_header;
                 self.switch("oHeader", on);
@@ -1225,6 +1236,12 @@ impl Next {
             RowCmd::Windows => {
                 if let Some(p) = first {
                     self.windows_menu(cx, p, target.on_scan, target.picked);
+                }
+            }
+            RowCmd::MapHere => {
+                let node = first.and_then(|p| self.page.map.tree().and_then(|t| sprawl_advisor::find_path(t, &p)));
+                if let Some(n) = node {
+                    self.page.map.show_here(n);
                 }
             }
         }
@@ -1777,6 +1794,8 @@ impl App for Next {
         });
         winicon::set(cx.window());
         self.marks.step("window icon set");
+        // the map's device and shaders are made on a thread of their own meanwhile
+        sprawl_map::gpu::prewarm();
         self.page.icon_face = cx.gfx().is_some_and(|g| g.has_system_icon(page::icon::SEARCH));
         self.marks.step("icon font asked");
         if cx.high_contrast() {
@@ -1838,10 +1857,14 @@ impl App for Next {
                 self.page.col_menu = None;
                 self.page.row_menu = None;
                 self.page.header.drive.close();
+                self.page.map.menu = None;
                 if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
                     body.hide();
                 }
             }
+            // a press held on the map is let go of
+            self.page.map.held = None;
+            self.page.map.sliding = false;
             return;
         }
         // the window's place is saved once it has been still for a moment
@@ -1857,7 +1880,7 @@ impl App for Next {
             return;
         }
         // the popups first: the menus of columns and rows, the picker's list, then the bar
-        if self.columns_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
+        if self.columns_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.map_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
             return;
         }
         // the menu bar's shortcuts, which work with its menus closed, before the boxes and the
@@ -1867,6 +1890,10 @@ impl App for Next {
             if !repeat {
                 self.run(cx, cmd);
             }
+            return;
+        }
+        // the map's room: its bar, the map, the History panel
+        if self.map_event(cx, &event) {
             return;
         }
         // the filter box, on every tab: it answers its own presses, keys, menu and input method
@@ -2247,6 +2274,9 @@ impl App for Next {
             self.marks.drawn.get_or_insert_with(Instant::now);
             return;
         }
+        // the map moved on and its 3D frame drawn, before the menus' copy is looked at: a new
+        // frame of it under an open menu is a change of what is under the menu
+        let map = self.map_frame(cx, &view);
         let sliding = self.tab_moved.is_some_and(|at| cx.now().saturating_duration_since(at) < TAB_SLIDE);
         // The menus are frosted: each keeps a blurred copy of the page under it, taken when it
         // opens. When this frame draws the page under an open menu with anything changed, the
@@ -2270,7 +2300,7 @@ impl App for Next {
             }
             None => (self.under, self.under_asked) = (None, false),
         }
-        self.page.paint(p, &view, Some(cx.anim()));
+        self.map_paint(cx, p, &view, map);
         let ime_rect = match self.page.focus {
             Focus::Filter => l.filter,
             _ => l.field,
@@ -2306,6 +2336,18 @@ impl App for Next {
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
         if !report.ok {
             return;
+        }
+        if report.on_screen && self.page.map.layer.is_none() && !self.map_layer_tried {
+            // The map's composition layer: its devices take some milliseconds, made once the
+            // first frame is up. Without one the map is drawn from frames read back.
+            self.map_layer_tried = true;
+            match cx.create_layer() {
+                Ok(layer) => {
+                    self.page.map.layer = Some(layer);
+                    cx.request_redraw_all();
+                }
+                Err(e) => eprintln!("map layer: {e}"),
+            }
         }
         if report.on_screen && !self.drives_asked && !self.time {
             // The drive picker's list, read once the first frame is up: asking every drive
@@ -2432,6 +2474,9 @@ struct Args {
     settings: Option<String>,
     group: usize,
     find: String,
+    /// Pictures of the map (`--map <view>`, `--paint <colour>`, `--hover <x>,<y>`, `--history
+    /// <n>`, `--map-menu more|paint`, `--scanning`), on Tree View or File View over `--scan`.
+    map: map_shot::MapShot,
 }
 
 /// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
@@ -2488,6 +2533,12 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--settings") => a.settings = Some(text()),
             Some("--group") => a.group = text().parse().unwrap_or(0),
             Some("--find") => a.find = text(),
+            Some("--map") => a.map.view = Some(text()),
+            Some("--paint") => a.map.paint = Some(text()),
+            Some("--hover") => a.map.hover = text().split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
+            Some("--history") => a.map.history = text().parse().ok(),
+            Some("--map-menu") => a.map.menu = Some(text()),
+            Some("--scanning") => a.map.scanning = true,
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
@@ -2590,6 +2641,12 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         if *downs > 0 {
             page.strip.key(&KeyName::Right, Mods::default());
         }
+    }
+    // the map, when the tab shows one: set up as the flags ask, its frame drawn and read back
+    if page.map_slot(&view).is_some() {
+        map_shot::prepare(&mut page, &a.map, &view, a.scale, a.scan.as_deref())?;
+    } else if a.map.wanted() {
+        return Err("the map is on Tree View and File View over a scan: --tab 0 --scan <folder>".into());
     }
     let l = page.lay(w, h);
     // a tab with a view in it: set up as the flags ask, over its own layout (drawn above)
@@ -2701,7 +2758,8 @@ fn main() {
     }
     let app = Next::new(page, Some(reading), a.folders, a.time, a.seconds, marks);
     // `dark` is kept by the host through the system's settings changes (the toolkit's W14)
-    let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env();
+    // the map's 3D frame is shown by a composition layer in its slot (toolkit's J1 layers)
+    let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env().layers(true);
     if let Err(e) = host::run(config, app) {
         eprintln!("sprawl-next: {e}");
         std::process::exit(1);

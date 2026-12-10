@@ -344,8 +344,14 @@ impl Slot {
 
 /// The slots in the tab row's order (`page::TABS`): Tree View and File View built, Advisor and
 /// Cleaners as placeholders until their pages come, Search as it is.
+#[cfg(test)]
 pub fn slots(settings: &Settings) -> Vec<Slot> {
-    let cache = crate::views_body::ScanCache::shared();
+    slots_with(settings, crate::views_body::ScanCache::shared())
+}
+
+/// The slots, the views sharing `cache` (the scans prepared for the tree on screen, which the
+/// map shares too).
+pub fn slots_with(settings: &Settings, cache: std::rc::Rc<std::cell::RefCell<crate::views_body::ScanCache>>) -> Vec<Slot> {
     vec![Slot::built(crate::views_body::tree(settings, cache.clone())), Slot::built(crate::views_body::files(settings, cache)), Slot::Placeholder, Slot::Placeholder, Slot::Search]
 }
 

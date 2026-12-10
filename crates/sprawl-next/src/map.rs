@@ -1,0 +1,1265 @@
+//! The map under the pane, as the WinUI front end's (`crates/sprawl/src/treemap.rs`, `ui.rs`'s
+//! MapBar and MapBorder): the map bar (Treemap, City, Galaxy, More views, Colour, Tweaks, the
+//! path in the middle, History at the right), and the map itself in all of 1.0.16's 20 views,
+//! with the folder names, the view's caption, the key, the scan panel while a scan runs, the
+//! History panel and a tooltip for what the pointer is on.
+//!
+//! The map's rules are sprawl-map's (the scene, the galaxy, the views, the colours, the scan
+//! panel's model); this file keeps them in step with the window and the scan on screen. The 3D
+//! frame is drawn by sprawl-map's Direct3D renderer into a composition swap chain that the
+//! toolkit's composition layer shows in the map's slot ([`Show::Layer`]): nothing is copied,
+//! and everything the toolkit draws over the slot (the names, the panels, the tooltip, a menu)
+//! is shown above it with its true alpha. When a frosted menu lies over the map its blurred
+//! copy must be of the map, so for as long as one does, and for a picture's run, each frame is
+//! read back and drawn into the window's own pixels instead ([`Show::Picture`], the toolkit's
+//! `live_picture`); the layer is hidden meanwhile.
+//!
+//! Deliberately not here: anything that deletes or opens a clean-up from the map (the row menu
+//! a tile opens is the views' own, with its delete rows greyed), the Tweaks panel (its button is
+//! drawn as 1.0.16 places it, not available yet), the Search page's map (its Map button stays
+//! greyed), the live change pulses (a file watcher, not in the port yet) and saving History's
+//! snapshots (the WinUI front end saves them; this one reads them).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime};
+
+use mdshared_ui::gfx::Rect;
+use mdshared_ui::submenu::{Cascade, Node};
+use mdshared_ui::menu::Item;
+use sprawl_core::{Tree, ROOT};
+use sprawl_map::galaxy::Galaxy;
+use sprawl_map::gpu::{Frame, Gpu, Label};
+use sprawl_map::hud::{Hud, Live};
+use sprawl_map::scene::{Mode, Scene, FREE};
+use sprawl_map::tiles::{self, LiveMap};
+use sprawl_map::views::{self, FrameIn, Kind, Paint, Views, ALL, GROUPS, PAINTS};
+use sprawl_shell::history_logic::{self, Hist};
+use sprawl_shell::settings::Settings;
+
+use crate::listing::{self, Scan};
+use crate::views_body::ScanCache;
+
+/// The map bar's height with its margins (1.0.16's: 6 px above and below a 26 px row).
+pub const BAR_H: f32 = 38.0;
+/// A bar item's height.
+pub const ITEM_H: f32 = 26.0;
+/// The map's corner radius and the inset of its slot inside its one-pixel line.
+pub const CORNER: f32 = 8.0;
+/// The share of the room under the tabs the map takes beside the pane's 1.5 (1.0.16's rows:
+/// 1.5* and 1.25*).
+pub const SHARE: f32 = 1.25;
+
+/// An item of the map bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum BarItem {
+    Treemap,
+    City,
+    Galaxy,
+    More,
+    /// Waffle's "Showing:" switch.
+    Only,
+    Paint,
+    Tweaks,
+    History,
+}
+
+/// A part of the History panel that answers the pointer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum HistPart {
+    Close,
+    Play,
+    Slider,
+    Growth,
+}
+
+/// What the pointer is on, in the map's room.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum MapHover {
+    Bar(BarItem),
+    Hist(HistPart),
+    /// The map itself.
+    Map,
+}
+
+/// A row of the map bar's menus.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MapCmd {
+    /// A group's name: a row that is off.
+    Off,
+    View(Kind),
+    Paint(Paint),
+}
+
+/// How the 3D frame reaches the window this frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Show {
+    /// The composition layer shows the swap chain in the map's slot.
+    Layer,
+    /// The frame read back from the graphics card, drawn into the window's pixels.
+    Picture,
+}
+
+/// The History panel's words, as the WinUI front end's HistWhen, HistInfo and HistGrew.
+#[derive(Default, Clone)]
+pub struct HistText {
+    pub when: String,
+    pub info: String,
+    pub grew: String,
+}
+
+/// The map's state: its scene, galaxy and views, the scan it shows, the renderer and the
+/// pointer.
+pub struct MapView {
+    pub scene: Scene,
+    pub galaxy: Galaxy,
+    pub views: Views,
+    /// While a scan runs: its top-level entries growing as they are found.
+    pub live: Option<LiveMap>,
+    /// The scan panel's model, and what it showed last (its picture of the block map).
+    pub hud: Hud,
+    pub hud_shown: Option<HudShown>,
+    pub hud_pic: Option<Vec<u8>>,
+    /// The History panel, while open, and its words.
+    pub hist: Option<Hist>,
+    pub hist_text: HistText,
+    /// The tree the map was laid out for, with its generation (bumped for each new tree).
+    tree: Option<Arc<Tree>>,
+    pub gen: u64,
+    /// When the tree on screen was scanned (History compares with the scans before).
+    pub taken: SystemTime,
+    /// The tree's prepared scan (allocated sizes, file types and their colours), shared with
+    /// the views' tables.
+    pub scan: Option<Arc<Scan>>,
+    cache: Rc<RefCell<ScanCache>>,
+    /// The folder the map shows.
+    pub root: usize,
+    /// The node the views have picked (Tree View's row), lit on the map.
+    pub selected: Option<usize>,
+    /// The tree's files as they were laid out: a new layout is needed.
+    pub dirty: bool,
+    /// The renderer has drawn since the map last changed.
+    pub drawn_once: bool,
+    /// The slot's size in DIPs and the scale it was last drawn at.
+    pub dims: (f32, f32, f32),
+    // the switches of Options > Map and Options > Show
+    pub shown: bool,
+    pub by_alloc: bool,
+    pub show_labels: bool,
+    pub show_free: bool,
+    pub mirror: bool,
+    pub cushion_strength: f32,
+    pub aa: u32,
+    /// Free bytes of the scanned drive, when a whole drive was scanned.
+    pub free: Option<u64>,
+    // the renderer
+    gpu: Option<Gpu>,
+    pub gpu_error: Option<String>,
+    resize_fails: u32,
+    stalled: Option<Instant>,
+    /// The composition layer, and the target generation the swap chain is attached to.
+    pub layer: Option<mdshared_ui::host::layers::LayerId>,
+    attached: Option<u64>,
+    /// The last frame read back (premultiplied BGRA, the slot's size in device px).
+    pub picture: Option<(u32, u32, Vec<u8>)>,
+    /// How the frame reached the window last.
+    pub show: Show,
+    /// The folder names of this frame (DIPs of the slot).
+    pub labels: Vec<Label>,
+    // the pointer
+    pub hover: Option<MapHover>,
+    pub armed: mdshared_ui::press::Armed<MapHover>,
+    /// What the pointer is on in the map, and where (window px), for the tooltip.
+    pub tip: Option<(usize, f32, f32)>,
+    /// A shape of a view that is no node (a file type's bar): its words, where.
+    pub tip_text: Option<(String, f32, f32)>,
+    /// The bar's line: the root's path, or what the pointer is on.
+    pub path_line: String,
+    pub last_pointer: (f32, f32),
+    pub drag_dist: f32,
+    /// A button held over the map: rotating (left) or panning (middle or right).
+    pub held: Option<mdshared_ui::host::Button>,
+    /// The bar's menu while open (More views or Colour).
+    pub menu: Option<(BarItem, Cascade<MapCmd>)>,
+    /// The bar's items where they were drawn last.
+    pub bar_rects: Vec<(BarItem, Rect)>,
+    /// The History panel's parts where they were drawn last.
+    pub hist_rects: Vec<(HistPart, Rect)>,
+    /// The History slider's track, while dragged.
+    pub sliding: bool,
+    last: Instant,
+    /// When the live picture last took the scan's top-level sizes.
+    last_live: Instant,
+    /// Counts the frames drawn (each one a new picture under the menus' frosted copy).
+    pub frames: u64,
+    /// The frame's work, for `--map-times` (ms): the scene's update and the renderer's.
+    pub times: Option<Vec<(f64, f64)>>,
+}
+
+/// The scan panel's words this frame (sprawl-map's `Shown` without its picture).
+#[derive(Clone, Default)]
+pub struct HudShown {
+    pub pct: String,
+    pub files: String,
+    pub folders: String,
+    pub bytes: String,
+    pub rate: String,
+    pub method: String,
+    pub lanes: Vec<Option<sprawl_map::hud::LaneShown>>,
+}
+
+impl MapView {
+    pub fn new(cache: Rc<RefCell<ScanCache>>) -> MapView {
+        MapView {
+            scene: Scene::default(),
+            galaxy: Galaxy::default(),
+            views: Views::default(),
+            live: None,
+            hud: Hud::default(),
+            hud_shown: None,
+            hud_pic: None,
+            hist: None,
+            hist_text: HistText::default(),
+            tree: None,
+            gen: 0,
+            taken: SystemTime::now(),
+            scan: None,
+            cache,
+            root: ROOT,
+            selected: None,
+            dirty: true,
+            drawn_once: false,
+            dims: (0.0, 0.0, 1.0),
+            shown: true,
+            by_alloc: false,
+            show_labels: true,
+            show_free: false,
+            mirror: true,
+            cushion_strength: 1.0,
+            aa: 4,
+            free: None,
+            gpu: None,
+            gpu_error: None,
+            resize_fails: 0,
+            stalled: None,
+            layer: None,
+            attached: None,
+            picture: None,
+            show: Show::Layer,
+            labels: Vec::new(),
+            hover: None,
+            armed: mdshared_ui::press::Armed::new(),
+            tip: None,
+            tip_text: None,
+            path_line: String::new(),
+            last_pointer: (0.0, 0.0),
+            drag_dist: 0.0,
+            held: None,
+            menu: None,
+            bar_rects: Vec::new(),
+            hist_rects: Vec::new(),
+            sliding: false,
+            last: Instant::now(),
+            last_live: Instant::now(),
+            frames: 0,
+            times: None,
+        }
+    }
+
+    /// The settings file was read: Options > Show > Map, Options > Map's switches and
+    /// antialiasing, the Theme page's map tunings (lift, cushion, tilt, animation, palette),
+    /// and the view and colour switch last left (the WinUI front end's keys and defaults).
+    pub fn apply_settings(&mut self, s: &Settings) {
+        self.shown = s.bool("oTreemap").unwrap_or(true);
+        self.scene.tilt_on = s.bool("oTilt").unwrap_or(true);
+        self.show_labels = s.bool("oNames").unwrap_or(true);
+        self.by_alloc = s.bool("oAlloc").unwrap_or(false);
+        self.show_free = s.bool("oFree").unwrap_or(false);
+        self.mirror = s.bool("oMirror").unwrap_or(true);
+        self.scene.mirror = self.mirror;
+        self.aa = sprawl_shell::commands_logic::antialias_samples(s.get("aa").unwrap_or("aaMedium"));
+        self.scene.lift_scale = s.num("lift").unwrap_or(1.0) as f32;
+        self.cushion_strength = s.num("cushion").unwrap_or(1.0) as f32;
+        self.scene.cushion = if s.bool("oCushion").unwrap_or(true) { self.cushion_strength } else { 0.0 };
+        self.scene.tilt_amount = s.num("tilt").unwrap_or(0.44) as f32;
+        // never chosen in Sprawl: Windows' "Animation effects" decides
+        self.scene.animate = s.bool("animate").unwrap_or_else(|| !mdshared_ui::platform::motion_reduced());
+        sprawl_map::paint::set_palette(s.num("palette").unwrap_or(0.0) as usize);
+        if let Some(v) = s.get("view") {
+            match v {
+                "ModeCity" => self.scene.mode = Mode::City,
+                "ModeGalaxy" => self.scene.mode = Mode::Galaxy,
+                "ModeMap" => self.scene.mode = Mode::Map,
+                cmd => self.views.kind = ALL.iter().find(|a| a.1 == cmd).map(|a| a.0),
+            }
+        }
+        if let Some(p) = s.get("paint").and_then(|v| PAINTS.iter().find(|x| x.1 == v)) {
+            self.views.paint = p.0;
+        }
+        if let Some(g) = &mut self.gpu {
+            let _ = g.set_samples(self.aa);
+        }
+        self.dirty = true;
+        self.drawn_once = false;
+    }
+
+    /// One of Options > Map's switches changed (`oTilt`, `oNames`, `oAlloc`, `oCushion`,
+    /// `oFree`, `oMirror`) or antialiasing (`aaOff` ... `aaHigh`), as the WinUI front end's
+    /// command does.
+    pub fn switch(&mut self, key: &str, on: bool) {
+        match key {
+            "oAlloc" => self.by_alloc = on,
+            "oFree" => self.show_free = on,
+            "oMirror" => {
+                self.mirror = on;
+                self.scene.mirror = on;
+            }
+            "oCushion" => self.scene.cushion = if on { self.cushion_strength } else { 0.0 },
+            "oNames" => self.show_labels = on,
+            "oTilt" => self.scene.tilt_on = on,
+            "oTreemap" => self.shown = on,
+            aa if aa.starts_with("aa") => {
+                self.aa = sprawl_shell::commands_logic::antialias_samples(aa);
+                if let Some(g) = &mut self.gpu {
+                    if let Err(e) = g.set_samples(self.aa) {
+                        eprintln!("antialiasing: {e}");
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.render();
+    }
+
+    /// A number that changes whenever the map would draw anything else: a new frame, what the
+    /// pointer is on, the bar's and the panels' words (for the frosted menus' copy of what is
+    /// under them).
+    pub fn stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.frames, self.shown, &self.path_line, self.tip.map(|t| (t.0, t.1.to_bits(), t.2.to_bits())), self.tip_text.as_ref().map(|t| t.0.clone())).hash(&mut h);
+        (self.hover, self.armed.held().copied(), &self.hist_text.when, &self.hist_text.info, &self.hist_text.grew, self.hist.as_ref().map(|h| (h.position(), h.is_playing()))).hash(&mut h);
+        (self.hud.opacity().to_bits(), self.hud_shown.as_ref().map(|s| (s.files.clone(), s.pct.clone())), self.scene.mode as u8, self.views.kind, self.views.paint, self.views.waffle_only).hash(&mut h);
+        h.finish()
+    }
+
+    /// Ask for a new layout on the next frame (tree, root, units or options changed).
+    pub fn render(&mut self) {
+        self.dirty = true;
+        self.drawn_once = false;
+    }
+
+    /// The galaxy replaces the treemap once a scan has finished.
+    pub fn galaxy_on(&self) -> bool {
+        self.scene.mode == Mode::Galaxy && self.live.is_none() && self.tree.is_some()
+    }
+
+    /// One of the other views is on, over a finished scan.
+    pub fn views_on(&self) -> bool {
+        self.views.kind.is_some() && self.tree.is_some() && self.live.is_none()
+    }
+
+    /// The tree the map shows.
+    pub fn tree(&self) -> Option<&Arc<Tree>> {
+        self.tree.as_ref()
+    }
+
+    /// The map's sizes: allocated when Options > Map > Allocated Size is on and known.
+    fn size_of(&self, n: usize) -> u64 {
+        let Some(t) = &self.tree else { return 0 };
+        match &self.scan {
+            Some(s) if self.by_alloc && s.alloc.len() == t.nodes.len() => s.alloc[n],
+            _ => t.nodes[n].size,
+        }
+    }
+
+    /// "name\ (size)", as the WinUI front end's names on the map.
+    pub fn name_of(&self, n: usize) -> String {
+        let Some(t) = &self.tree else { return String::new() };
+        let slash = if t.nodes[n].is_dir { "\\" } else { "" };
+        format!("{}{slash} ({})", t.nodes[n].name, listing::size(self.size_of(n)))
+    }
+
+    /// Keeps the map in step with the window: the tree on screen (`tree`, the filter's view
+    /// when one is on), the scan reading (`job`), the views' picked row. A new tree starts the
+    /// map at its root, its folders opening out of the live picture.
+    pub fn sync(&mut self, tree: Option<&Arc<Tree>>, job: Option<&crate::header::Job>, selected: Option<usize>, free: Option<u64>) {
+        // a scan reading: the live picture of its top-level entries
+        match (job, &mut self.live) {
+            (Some(job), Some(live)) => {
+                let now = Live::of(&job.progress);
+                if !now.top.is_empty() && self.last_live.elapsed().as_millis() > 120 {
+                    live.update(&now.top);
+                    self.last_live = Instant::now();
+                    self.dirty = true;
+                }
+            }
+            (Some(job), None) => {
+                // the map shows the scan growing; a drive's used space lets the panel estimate
+                self.scene.clear();
+                self.live = Some(LiveMap::new());
+                self.hist_close();
+                self.dirty = true;
+                let s = job.subject.display().to_string();
+                let drive = s.len() <= 3 && s.as_bytes().get(1) == Some(&b':');
+                let expected = if drive { sprawl_shell::drives::disk_space(&job.subject).map(|(t, f)| t.saturating_sub(f)).unwrap_or(0) } else { 0 };
+                self.hud.reset(expected);
+            }
+            (None, _) => {}
+        }
+        let same = match (tree, &self.tree) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            let live = if job.is_none() { self.live.take() } else { None };
+            match (tree, live.filter(|l| !l.index.is_empty())) {
+                // Let the live boxes open up into the real folders.
+                (Some(t), Some(live)) => {
+                    let real: HashMap<&str, usize> = t.nodes[ROOT].children.iter().map(|&c| (t.nodes[c].name.as_str(), c)).collect();
+                    let lt = &live.tree;
+                    self.scene.rekey(&|old| if old == ROOT { Some(ROOT) } else { real.get(lt.nodes[old].name.as_str()).copied() });
+                    self.scene.start_wave();
+                    self.taken = SystemTime::now();
+                }
+                _ => self.scene.clear(),
+            }
+            self.tree = tree.cloned();
+            self.gen += 1;
+            self.root = ROOT;
+            self.scan = None;
+            self.hist_close();
+            self.views.shown = None;
+            self.views.hover = None;
+            self.galaxy.hover = None;
+            self.tip = None;
+            self.render();
+        } else if job.is_none() && self.live.is_some() {
+            // a scan stopped with the old tree kept: the live picture goes
+            self.live = None;
+            self.scene.clear();
+            self.render();
+        }
+        // the prepared scan (its colours), made for the views' tables on a worker
+        if self.scan.is_none() {
+            if let Some(t) = &self.tree {
+                self.scan = self.cache.borrow_mut().scan_for(t);
+                if self.scan.is_some() {
+                    self.render();
+                }
+            }
+        }
+        if self.selected != selected {
+            self.selected = selected;
+        }
+        if self.free != free {
+            self.free = free;
+            if self.show_free {
+                self.render();
+            }
+        }
+        if self.path_line.is_empty() || self.hover != Some(MapHover::Map) {
+            self.path_line = self.root_line();
+        }
+    }
+
+    /// The bar's line at rest: the root's path.
+    pub fn root_line(&self) -> String {
+        match &self.tree {
+            Some(t) if self.live.is_none() => t.path_of(self.root).display().to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// The scan is not ready for the map (its colours are being worked out): nothing is drawn.
+    pub fn waiting(&self) -> bool {
+        self.live.is_none() && self.tree.is_some() && self.scan.is_none()
+    }
+
+    fn relayout(&mut self) {
+        // History panel: sizes as they were then, colours by what changed since the snapshot before.
+        let (hist_display, hist_base) = self.hist.as_ref().map(Hist::hist_view).unwrap_or((None, None));
+        let galaxy = self.galaxy_on();
+        let empty = HashMap::new();
+        let (alloc, colours): (&[u64], &HashMap<String, usize>) = match &self.scan {
+            Some(s) => (&s.alloc, &s.colours),
+            None => (&[], &empty),
+        };
+        let free = if self.show_free && self.root == ROOT { self.free } else { None };
+        tiles::relayout(
+            &mut self.scene,
+            &mut self.galaxy,
+            tiles::Input {
+                galaxy,
+                tree: if self.live.is_some() { None } else { self.tree.as_deref() },
+                live: self.live.as_ref(),
+                root: self.root,
+                alloc,
+                by_alloc: self.by_alloc,
+                colours,
+                free,
+                hist_display: hist_display.as_deref().map(Vec::as_slice),
+                hist_base: hist_base.as_deref().map(Vec::as_slice),
+            },
+        );
+        self.dirty = false;
+    }
+
+    /// The colours, reclaimable bytes and risk of every node for the views (no Advisor's report
+    /// in the port yet: risk and growth light nothing).
+    fn views_cache(&mut self) {
+        let Some(t) = self.tree.clone() else { return };
+        let paint = self.views.paint;
+        if self.views.cache_holds(self.gen, paint, None) {
+            return;
+        }
+        let empty = HashMap::new();
+        let colours = self.scan.as_ref().map_or(&empty, |s| &s.colours);
+        let out = views::node_colours(&t, paint, &[], None, &[], colours);
+        self.views.set_cache(self.gen, paint, None, out, Vec::new(), Vec::new());
+    }
+
+    /// Moves the map on to this frame: the layout when it changed, the animation, the view's
+    /// shapes, the names. `w` by `h` DIPs is the slot. True while it moves.
+    pub fn update(&mut self, w: f32, h: f32) -> bool {
+        let now = Instant::now();
+        let dt = (now - self.last).as_secs_f32().min(0.05);
+        self.last = now;
+        self.update_by(w, h, dt)
+    }
+
+    /// [`update`](Self::update) by `dt` seconds (a picture's run plays the motion out by steps).
+    pub fn update_by(&mut self, w: f32, h: f32, dt: f32) -> bool {
+        if (w, h) != (self.scene.w, self.scene.h) {
+            self.scene.w = w;
+            self.scene.h = h;
+            self.dirty = true;
+            self.drawn_once = false;
+        }
+        if self.waiting() {
+            return false;
+        }
+        if self.dirty {
+            self.relayout();
+            self.drawn_once = false;
+        }
+        self.scene.selected = self.selected;
+        self.scene.highlight_ext = None;
+        self.scene.lens = None;
+        self.scene.shrink = None;
+        // A selected folder lights up its whole block on the map.
+        if self.live.is_none() {
+            if let Some(t) = &self.tree {
+                let folder = self.selected.filter(|&n| n != self.root && t.nodes.get(n).is_some_and(|n| n.is_dir));
+                self.scene.set_hover_folder(t, folder);
+            }
+        }
+        let busy = if self.views_on() {
+            self.views_frame()
+        } else if self.galaxy_on() {
+            self.galaxy.w = self.scene.w;
+            self.galaxy.h = self.scene.h;
+            self.galaxy.animate = self.scene.animate;
+            self.galaxy.selected = self.selected;
+            self.galaxy.update(dt)
+        } else {
+            self.scene.update(dt)
+        };
+        self.labels = if !self.show_labels {
+            Vec::new()
+        } else if self.views_on() {
+            self.views.out.labels.iter().map(|l| Label { x: l.x, y: l.y, max_w: l.max_w, text: l.text.clone(), strong: l.strong }).collect()
+        } else {
+            let tree = self.tree.clone();
+            let text = |n: usize| self.name_of(n);
+            tiles::labels(&self.scene, &self.galaxy, self.galaxy_on(), if self.live.is_some() { None } else { tree.as_deref() }, self.live.as_ref(), &text)
+        };
+        busy
+    }
+
+    /// Build this frame of the view on; true while it moves.
+    fn views_frame(&mut self) -> bool {
+        let Some(kind) = self.views.kind else { return false };
+        self.views_cache();
+        if matches!(kind, Kind::Tideline | Kind::TreeRings | Kind::Isobars | Kind::Rose) {
+            self.views.load_history(self.gen, self.tree.clone(), self.taken);
+        }
+        let Some(t) = self.tree.clone() else { return false };
+        let by_alloc = self.by_alloc && self.scan.as_ref().is_some_and(|s| s.alloc.len() == t.nodes.len());
+        let alloc: &[u64] = self.scan.as_ref().map_or(&[], |s| &s.alloc);
+        let size = |n: usize| if by_alloc { alloc[n] } else { t.nodes[n].size };
+        let fmt = |v: u64| listing::size(v);
+        let empty = HashMap::new();
+        let colours = self.scan.as_ref().map_or(&empty, |s| &s.colours);
+        let ext_colour = |e: &str| colours.get(e).map(|&k| views::palette(k)).unwrap_or([0.45, 0.45, 0.48]);
+        let f = FrameIn {
+            tree: &t,
+            gen: self.gen,
+            root: self.root,
+            animate: self.scene.animate,
+            selected: self.selected,
+            show_labels: self.show_labels,
+            drawn_once: self.drawn_once,
+            size: &size,
+            fmt: &fmt,
+            ext_colour: &ext_colour,
+            w: self.scene.w,
+            h: self.scene.h,
+        };
+        self.views.frame(kind, f)
+    }
+
+    /// The scan panel moves on by a frame: true while it shows (fading in, on, or out).
+    pub fn hud_step(&mut self, job: Option<&crate::header::Job>, dt: f32) -> bool {
+        let live = job.map(|j| Live::of(&j.progress));
+        let (fade, shown) = self.hud.step(dt, live.as_ref(), &|_| HUD_W - 28.0);
+        if let Some(s) = shown {
+            if s.bitmap.is_some() {
+                self.hud_pic = s.bitmap;
+            }
+            self.hud_shown = Some(HudShown { pct: s.pct, files: s.files, folders: s.folders, bytes: s.bytes, rate: s.rate, method: s.method, lanes: s.lanes });
+        }
+        fade || self.hud.opacity() > 0.0
+    }
+
+    // ------------------------------------------------------------------ the renderer
+
+    /// Makes the renderer for a slot of `w` by `h` DIPs at `scale`, or sizes it again; a lost
+    /// device or three failed resizes in a row make it again (as 1.0.16). False when there is
+    /// no renderer (it could not start: `gpu_error` says why).
+    fn gpu_ready(&mut self, w: f32, h: f32, scale: f32) -> bool {
+        if (w, h, scale) != self.dims || self.gpu.is_none() {
+            self.dims = (w, h, scale);
+            self.dirty = true;
+            self.drawn_once = false;
+            match &mut self.gpu {
+                Some(g) => match g.resize(w, h, (scale, scale)) {
+                    Ok(()) => self.resize_fails = 0,
+                    Err(e) => {
+                        // the swap chain kept its old size: tried again next frame; after a
+                        // few tries, or with the GPU lost, it is all made again
+                        eprintln!("resize: {e}");
+                        self.resize_fails += 1;
+                        self.dims = (0.0, 0.0, 1.0);
+                        if self.resize_fails >= 3 || g.lost() {
+                            self.drop_gpu();
+                            self.resize_fails = 0;
+                        }
+                    }
+                },
+                None if self.gpu_error.is_none() => match Gpu::new(w, h, (scale, scale)) {
+                    Ok(mut g) => {
+                        g.pixel_for_pixel();
+                        if let Err(e) = g.set_samples(self.aa) {
+                            eprintln!("antialiasing: {e}");
+                        }
+                        self.gpu = Some(g);
+                        self.attached = None;
+                    }
+                    Err(e) => {
+                        eprintln!("GPU treemap unavailable: {e}");
+                        self.gpu_error = Some(e);
+                    }
+                },
+                None => {}
+            }
+        }
+        self.gpu.is_some()
+    }
+
+    fn drop_gpu(&mut self) {
+        self.gpu = None;
+        self.attached = None;
+        self.dims = (0.0, 0.0, 1.0);
+    }
+
+    /// Hands the swap chain to the composition layer's visual when it is not on the layer's
+    /// current target (a new swap chain, a rebuilt layer). True when it is shown there.
+    pub fn attach(&mut self, cx: &mut mdshared_ui::host::Cx<'_, crate::Msg>) -> bool {
+        let (Some(layer), Some(g)) = (self.layer, &self.gpu) else { return false };
+        let Ok(target) = cx.layer_target(layer) else { return false };
+        if self.attached == Some(target.generation) {
+            return true;
+        }
+        use windows::core::Interface;
+        use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
+        // SAFETY: the host lends a live IDCompositionVisual2* (an IDCompositionVisual) until the
+        // layer is removed or LayersRebuilt arrives; it is borrowed for this call and cloned.
+        let visual = unsafe { IDCompositionVisual::from_raw_borrowed(&target.visual) }.cloned();
+        let Some(visual) = visual else { return false };
+        // SAFETY: SetContent takes the swap chain (a COM object this map owns) as the visual's content.
+        let set = unsafe { visual.SetContent(g.swap_chain()) };
+        match set.and_then(|()| cx.commit_layers().map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e.to_string()))) {
+            Ok(()) => {
+                self.attached = Some(target.generation);
+                true
+            }
+            Err(e) => {
+                eprintln!("map layer: {e}");
+                false
+            }
+        }
+    }
+
+    /// The layers were made again (a lost device of the host's): the swap chain goes on the new
+    /// target at the next frame.
+    pub fn layers_rebuilt(&mut self) {
+        self.attached = None;
+        self.drawn_once = false;
+    }
+
+    /// Draws the 3D frame if it moved or was never drawn, into the swap chain (and reads it
+    /// back for a picture when `read_back`). `w` by `h` DIPs at `scale` is the slot. Answers
+    /// whether a frame was drawn.
+    pub fn draw_frame(&mut self, w: f32, h: f32, scale: f32, busy: bool, read_back: bool) -> bool {
+        if self.waiting() || w < 8.0 || h < 8.0 {
+            return false;
+        }
+        if !self.gpu_ready(w, h, scale) {
+            return false;
+        }
+        if !(busy || !self.drawn_once || read_back) {
+            return false;
+        }
+        let now = Instant::now();
+        let g = self.gpu.as_ref().unwrap();
+        // The swap chain's waitable object says a frame is free. A frame slot that never comes
+        // back would stop the map for good: after a quarter second without one it is drawn
+        // anyway (Present then waits a frame at most).
+        let ready = g.ready();
+        let stalled = if ready { None } else { Some(*self.stalled.get_or_insert(now)) };
+        self.stalled = stalled;
+        let overdue = stalled.is_some_and(|t| now - t >= std::time::Duration::from_millis(250));
+        if overdue {
+            self.stalled = None;
+        }
+        if !(ready || read_back || overdue) {
+            return false;
+        }
+        let views = self.views_on();
+        let galaxy = self.galaxy_on();
+        let (vp, eye) = if views { (self.views.vp, self.views.eye) } else if galaxy { (self.galaxy.vp, self.galaxy.eye) } else { (self.scene.vp, self.scene.eye) };
+        let flat = views && !self.views.kind.is_some_and(|k| k.is_3d());
+        let mirror = self.mirror && self.scene.tilt_on && !galaxy && !views;
+        let frame = Frame {
+            vp,
+            eye,
+            light: tiles::LIGHT,
+            size: [self.scene.w, self.scene.h],
+            cushion: self.scene.cushion,
+            time: tiles::frame_time(),
+            mirror,
+            floor: mirror.then(|| tiles::floor(self.scene.mode, self.scene.w, self.scene.h)),
+            instances: if galaxy || views { &[] } else { &self.scene.instances },
+            stars: if galaxy && !views { &self.galaxy.instances } else { &[] },
+            right: self.galaxy.right,
+            up: self.galaxy.up,
+            // the names are the toolkit's, drawn over the frame
+            labels: &[],
+            mesh: if views { &self.views.out.tris } else { &[] },
+            lines: if views { &self.views.out.lines } else { &[] },
+            mesh_2d: flat,
+        };
+        let g = self.gpu.as_mut().unwrap();
+        g.want_capture = read_back;
+        let mut lost = false;
+        match g.render(&frame) {
+            Err(e) => {
+                eprintln!("render: {e}");
+                lost = g.lost();
+            }
+            Ok(()) if read_back => self.picture = g.captured.take(),
+            Ok(()) => {}
+        }
+        self.frames += 1;
+        self.drawn_once = !lost;
+        if lost {
+            // made again on the next frame, at the slot's size then
+            self.drop_gpu();
+        }
+        !lost
+    }
+
+    // ------------------------------------------------------------------ the pointer
+
+    /// The node at `(x, y)` of the slot (DIPs), never one the tree does not have.
+    pub fn node_at(&self, x: f32, y: f32) -> Option<usize> {
+        if self.live.is_some() {
+            return None;
+        }
+        let len = self.tree.as_ref().map_or(0, |t| t.nodes.len());
+        let n = if self.views_on() {
+            self.views.out.pick(x, y)
+        } else if self.galaxy_on() {
+            self.galaxy.pick(x, y)
+        } else {
+            self.scene.hit(x, y).filter(|&n| n != FREE)
+        };
+        n.filter(|&n| n < len)
+    }
+
+    /// The pointer moved over the map to `(x, y)` of the slot. `rotate`: the left button held
+    /// (turns the city, the galaxy and the 3D views); `pan`: the middle or right button held
+    /// (drags the view). Answers whether anything shown changed.
+    pub fn hover_at(&mut self, x: f32, y: f32, rotate: bool, pan: bool) -> bool {
+        let (px, py) = self.last_pointer;
+        self.last_pointer = (x, y);
+        let (dx, dy) = (x - px, y - py);
+        if pan {
+            self.drag_dist += (dx * dx + dy * dy).sqrt();
+        }
+        if rotate && self.scene.mode == Mode::City {
+            self.scene.drag(dx, dy);
+        }
+        let before = (self.tip.map(|t| t.0), self.tip_text.as_ref().map(|t| t.0.clone()), self.path_line.clone());
+        if self.views_on() {
+            if rotate {
+                self.views.turn(dx, dy);
+            }
+            let n = self.views.out.pick(x, y).filter(|&n| self.tree.as_ref().is_some_and(|t| n < t.nodes.len()));
+            if n.is_none() {
+                if let Some(tip) = self.views.out.tip_at(x, y).map(str::to_string) {
+                    self.views.hover = None;
+                    self.tip = None;
+                    self.path_line = tip.clone();
+                    self.tip_text = Some((tip, x, y));
+                    return true;
+                }
+            }
+            self.tip_text = None;
+            self.views.hover = n;
+            self.path_line = match n {
+                Some(n) => {
+                    let t = self.tree.as_ref().unwrap();
+                    let fmt = |b: u64| listing::size(b);
+                    let extra = self.views.out_note(n, t, &fmt);
+                    format!("{}   ({}){extra}", t.path_of(n).display(), listing::size(t.nodes[n].size))
+                }
+                None => self.root_line(),
+            };
+            self.tip = n.map(|n| (n, x, y));
+            return rotate || before != (self.tip.map(|t| t.0), None, self.path_line.clone()) || self.tip.is_some();
+        }
+        if pan && !self.galaxy_on() {
+            self.scene.pan(x, y, dx, dy);
+        }
+        if self.galaxy_on() {
+            if rotate {
+                self.galaxy.drag(dx, dy);
+            }
+            if pan {
+                self.galaxy.pan(x, y, dx, dy);
+            }
+            let n = self.galaxy.pick(x, y);
+            self.galaxy.hover = n;
+            if let Some(t) = &self.tree {
+                self.path_line = match n {
+                    Some(n) => {
+                        let kind = if t.nodes[n].is_dir { "" } else { "   planet" };
+                        format!("{}   ({}){kind}", t.path_of(n).display(), listing::size(t.nodes[n].size))
+                    }
+                    None => t.path_of(self.root).display().to_string(),
+                };
+            }
+            self.tip = n.map(|n| (n, x, y));
+            self.tip_text = None;
+            return true;
+        }
+        let n = self.scene.pointer(x, y);
+        self.tip_text = None;
+        if self.live.is_some() {
+            self.tip = None;
+            return before.0.is_some();
+        }
+        if n == Some(FREE) {
+            let free = self.free.unwrap_or(0);
+            self.path_line = format!("Free space   ({})", listing::size(free));
+            self.tip = None;
+            self.tip_text = Some((self.path_line.clone(), x, y));
+            return true;
+        }
+        if let (Some(t), Some(n)) = (&self.tree, n) {
+            self.path_line = format!("{}   ({})", t.path_of(n).display(), listing::size(t.nodes[n].size));
+        }
+        self.tip = n.map(|n| (n, x, y));
+        // the tiles lift under the pointer: the scene moves
+        true
+    }
+
+    /// The pointer left the map.
+    pub fn leave(&mut self) {
+        self.scene.leave();
+        self.galaxy.hover = None;
+        self.views.hover = None;
+        self.tip = None;
+        self.tip_text = None;
+        self.path_line = self.root_line();
+    }
+
+    /// A button went down on the map.
+    pub fn press_at(&mut self, x: f32, y: f32) {
+        self.last_pointer = (x, y);
+        self.drag_dist = 0.0;
+    }
+
+    /// Double-click at `(x, y)` of the slot: zoom into the folder one level below the map's root
+    /// (Lens re-centres instead). True when the map changed.
+    pub fn zoom_at(&mut self, x: f32, y: f32) -> bool {
+        if self.views_on() {
+            let picked = if self.views.kind == Some(Kind::Lens) { self.node_at(x, y) } else { None };
+            if self.views.double(picked) {
+                return true;
+            }
+        }
+        let Some(n) = self.node_at(x, y) else { return false };
+        self.scene.reset_view();
+        self.galaxy.reset_view();
+        let Some(t) = self.tree.clone() else { return false };
+        if self.views_on() {
+            // the root itself (a centre, a base bar) goes up; anything else is gone into
+            let target = if n == self.root { t.nodes[n].parent } else if t.nodes[n].is_dir { Some(n) } else { t.nodes[n].parent };
+            return self.set_root(target);
+        }
+        if self.galaxy_on() {
+            // fly into the star's folder (a planet's folder for a file)
+            let target = if t.nodes[n].is_dir { Some(n) } else { t.nodes[n].parent };
+            return self.set_root(target);
+        }
+        let mut c = n;
+        while let Some(p) = t.nodes[c].parent {
+            if p == self.root {
+                break;
+            }
+            c = p;
+        }
+        if t.nodes[c].is_dir && c != self.root {
+            return self.set_root(Some(c));
+        }
+        false
+    }
+
+    fn set_root(&mut self, to: Option<usize>) -> bool {
+        match to.filter(|&f| f != self.root) {
+            Some(f) => {
+                self.root = f;
+                self.path_line = self.root_line();
+                self.render();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// File > Zoom in Treemap: into the folder of the picked row (or the root).
+    pub fn zoom_in(&mut self) -> bool {
+        let Some(t) = self.tree.clone() else { return false };
+        let to = sprawl_shell::commands_logic::map_folder(&t, self.selected.unwrap_or(ROOT));
+        self.root = to;
+        self.path_line = self.root_line();
+        self.render();
+        true
+    }
+
+    /// File > Zoom out Treemap: up a folder.
+    pub fn zoom_out(&mut self) -> bool {
+        let parent = self.tree.as_ref().and_then(|t| t.nodes[self.root].parent);
+        self.set_root(parent)
+    }
+
+    /// The row menu's Show on Treemap: the map's root becomes the row's folder.
+    pub fn show_here(&mut self, n: usize) -> bool {
+        let Some(t) = self.tree.clone() else { return false };
+        if n >= t.nodes.len() {
+            return false;
+        }
+        self.root = sprawl_shell::commands_logic::map_folder(&t, n);
+        self.path_line = self.root_line();
+        self.scene.reset_view();
+        self.galaxy.reset_view();
+        self.render();
+        true
+    }
+
+    /// Mouse wheel over the map: the camera zooms; past the whole map it goes up a folder, and
+    /// in it into the folder under the pointer.
+    pub fn wheel_at(&mut self, x: f32, y: f32, delta: i32) -> bool {
+        if self.views_on() {
+            if self.views.wheel(delta) {
+                return true;
+            }
+            return if delta > 0 { self.zoom_at(x, y) } else { self.zoom_out() };
+        }
+        if self.galaxy_on() {
+            self.galaxy.zoom(x, y, delta);
+            return true;
+        }
+        if self.scene.view_zoom(x, y, delta) {
+            return true;
+        }
+        let moved = if delta > 0 { self.zoom_at(x, y) } else { self.zoom_out() };
+        self.scene.reset_view();
+        moved
+    }
+
+    // ------------------------------------------------------------------ the bar
+
+    /// Switch between the treemap, the city and the galaxy (a view off).
+    pub fn set_mode(&mut self, mode: Mode) {
+        let was_view = self.views.kind.is_some();
+        if was_view {
+            self.set_view(None);
+        }
+        if self.scene.mode == mode && !was_view {
+            return;
+        }
+        self.scene.mode = mode;
+        self.scene.reset_view();
+        self.galaxy.reset_view();
+        // Tiles change shape (folders become buildings), so start the layout afresh.
+        self.scene.clear();
+        self.render();
+    }
+
+    /// Switch to view `k` (None: back to the treemap, city or galaxy).
+    pub fn set_view(&mut self, k: Option<Kind>) {
+        self.views.kind = k;
+        self.views.hover = None;
+        self.views.shown = None;
+        self.views.cam = views::Cam::default();
+        if k.is_some() {
+            // the history plays on the treemap
+            self.hist_close();
+        }
+        self.tip = None;
+        self.render();
+    }
+
+    /// The colour switch.
+    pub fn set_paint(&mut self, p: Paint) {
+        self.views.paint = p;
+        self.render();
+    }
+
+    /// Waffle's "only what can go" switch.
+    pub fn only_toggle(&mut self) {
+        self.views.waffle_only = !self.views.waffle_only;
+        self.render();
+    }
+
+    /// The setting key and value the bar's last switch keeps (`view`, `paint`).
+    pub fn view_setting(&self) -> (&'static str, &'static str) {
+        match self.views.kind {
+            Some(k) => ("view", ALL.iter().find(|a| a.0 == k).map_or("ModeMap", |a| a.1)),
+            None => (
+                "view",
+                match self.scene.mode {
+                    Mode::Map => "ModeMap",
+                    Mode::City => "ModeCity",
+                    Mode::Galaxy => "ModeGalaxy",
+                },
+            ),
+        }
+    }
+
+    pub fn paint_setting(&self) -> &'static str {
+        PAINTS.iter().find(|x| x.0 == self.views.paint).map_or("PaintTypes", |x| x.1)
+    }
+
+    /// Colours and Tweaks act on the treemap alone.
+    pub fn tweaks_apply(&self) -> bool {
+        self.scene.mode == Mode::Map && self.views.kind.is_none()
+    }
+
+    /// The More views menu, as 1.0.16's: a group's name, its views ("Rings: one ring per folder
+    /// level"), and the last group in a submenu.
+    pub fn more_menu(anchor: Rect, look: mdshared_ui::menu::Look) -> Cascade<MapCmd> {
+        let view = |k: Kind| Item::new(MapCmd::View(k), format!("{}: {}", k.name(), k.short()));
+        let mut nodes = Vec::new();
+        for (g, (group, kinds)) in GROUPS.iter().enumerate() {
+            if g + 1 == GROUPS.len() {
+                let item = Item::new(MapCmd::Off, *group).sep();
+                nodes.push(Node::submenu(item, kinds.iter().map(|&k| Node::new(view(k))).collect()));
+            } else {
+                // the group's name: a row that is off
+                let mut head = Item::new(MapCmd::Off, *group).enabled(false);
+                if g > 0 {
+                    head = head.sep();
+                }
+                nodes.push(Node::new(head));
+                nodes.extend(kinds.iter().map(|&k| Node::new(view(k))));
+            }
+        }
+        Cascade::new(nodes, anchor).with_look(look)
+    }
+
+    /// The Colour menu: Types, Risk, Owner, Growth, the one in force ticked.
+    pub fn colour_menu(&self, anchor: Rect, look: mdshared_ui::menu::Look) -> Cascade<MapCmd> {
+        let nodes = PAINTS.iter().map(|&(p, _, name)| Node::new(Item::new(MapCmd::Paint(p), name).checked(p == self.views.paint))).collect();
+        Cascade::new(nodes, anchor).with_look(look)
+    }
+
+    /// Opens the bar's menu for `item` (More views, Colour) under its button, as drawn last.
+    pub fn open_menu(&mut self, item: BarItem, look: mdshared_ui::menu::Look, high_contrast: bool) -> bool {
+        let Some(&(_, r)) = self.bar_rects.iter().find(|(i, _)| *i == item) else { return false };
+        let menu = match item {
+            BarItem::More => MapView::more_menu(r, look),
+            BarItem::Paint => self.colour_menu(r, look),
+            _ => return false,
+        };
+        self.tip = None;
+        self.menu = Some((item, menu.high_contrast(high_contrast)));
+        true
+    }
+
+    /// [`open_menu`](Self::open_menu) for a picture: the menu as the pointer leaves it, with
+    /// its first choice lit.
+    pub fn open_menu_for_picture(&mut self, item: BarItem, look: mdshared_ui::menu::Look) {
+        if self.open_menu(item, look, false) {
+            if let Some((_, m)) = &mut self.menu {
+                let _ = m.key(&mdshared_ui::keys::KeyName::Down);
+            }
+        }
+    }
+
+    /// What More views says: "More views", or the view on.
+    pub fn more_label(&self) -> &'static str {
+        self.views.kind.map_or("More views", |k| k.name())
+    }
+
+    /// What the colour switch says.
+    pub fn paint_label(&self) -> String {
+        format!("Colour: {}", PAINTS.iter().find(|x| x.0 == self.views.paint).map_or("", |x| x.2))
+    }
+
+    // ------------------------------------------------------------------ History
+
+    /// History in the bar: opens the panel at Now over the treemap, or closes it. `snapshots_off`
+    /// is Settings > History's switch. Answers what the footer should say when nothing opens.
+    pub fn hist_toggle(&mut self, snapshots_off: bool) -> Option<String> {
+        if self.hist.is_some() {
+            self.hist_close();
+            return None;
+        }
+        // the history plays on the treemap
+        if self.views.kind.is_some() {
+            self.set_view(None);
+            self.set_mode(Mode::Map);
+        }
+        let Some(t) = self.tree.clone() else {
+            return Some("Scan something first: the history shows how it changed between scans.".into());
+        };
+        let base = sprawl_advisor::history::base_dir()?;
+        let entries = history_logic::earlier_entries(&base, &t, self.taken);
+        if entries.is_empty() {
+            return Some(history_logic::no_earlier_scans(snapshots_off).into());
+        }
+        let n = entries.len();
+        self.hist = Some(Hist::new(entries, self.gen));
+        self.hist_seek(n);
+        None
+    }
+
+    pub fn hist_close(&mut self) {
+        if self.hist.take().is_some() {
+            self.sliding = false;
+            self.render();
+        }
+    }
+
+    /// Go to position `pos` (0..=entries, the last is now). Shown at once when its snapshots
+    /// are read already; otherwise the map stays on the last one shown until they are.
+    pub fn hist_seek(&mut self, pos: usize) {
+        let Some(h) = &mut self.hist else { return };
+        if self.tree.is_none() || self.gen != h.generation() {
+            self.hist_close();
+            return;
+        }
+        let (pos, ready) = h.hist_seek(pos);
+        if ready {
+            self.hist_show(pos);
+        } else {
+            self.hist_text.when = h.reading_when(pos);
+            self.hist_text.info = "Reading that scan from History...".into();
+        }
+        self.hist_fetch();
+    }
+
+    fn hist_fetch(&mut self) {
+        let Some(t) = self.tree.clone() else { return };
+        let Some(h) = self.hist.as_mut() else { return };
+        h.hist_fetch(t, String::new());
+    }
+
+    fn hist_show(&mut self, pos: usize) {
+        let Some(h) = &mut self.hist else { return };
+        let (when, shown) = h.hist_show(pos, |_, _| {});
+        self.hist_text.when = when;
+        let t = self.tree.clone().unwrap();
+        let h = self.hist.as_ref().unwrap();
+        let mut info = String::new();
+        let grew = shown.details(&t, h, self.root, |i| info = i.to_string());
+        self.hist_text.info = info;
+        self.hist_text.grew = grew;
+        self.render();
+    }
+
+    /// Each frame: snapshots read meanwhile, and the time-lapse's next step. True while the
+    /// panel waits for something or plays (the window keeps drawing).
+    pub fn hist_tick(&mut self) -> Option<String> {
+        let got = self.hist.as_mut().map_or_else(Vec::new, Hist::hist_receive);
+        for (i, w) in got {
+            match w {
+                Some(w) => {
+                    let Some(h) = self.hist.as_mut() else { return None };
+                    h.hist_cache(i, w);
+                }
+                None => {
+                    let Some(h) = self.hist.as_mut() else { return None };
+                    let Some(alive) = h.hist_drop(i) else { continue };
+                    if alive == 0 {
+                        let lost = h.unreadable_count();
+                        self.hist_close();
+                        return Some(history_logic::unreadable_line(lost, true));
+                    }
+                    let pos = h.position();
+                    self.hist_seek(pos);
+                }
+            }
+        }
+        let h = self.hist.as_ref()?;
+        let pos = h.position();
+        if h.shown_ready(pos) {
+            self.hist_show(pos);
+        }
+        self.hist_fetch();
+        let h = self.hist.as_mut()?;
+        if let Some((next, _ended)) = h.hist_tick() {
+            self.hist_seek(next);
+        }
+        None
+    }
+
+    /// Play: steps through the scans, from the first when at Now.
+    pub fn hist_play(&mut self) {
+        let Some(h) = &mut self.hist else { return };
+        let (_, restart) = h.hist_play();
+        if restart {
+            self.hist_seek(0);
+        }
+    }
+
+    /// Where the slider stands and its last position (Now): the earlier scans are positions
+    /// 0 to n - 1.
+    pub fn hist_slider(&self) -> Option<(usize, usize)> {
+        let h = self.hist.as_ref()?;
+        Some((h.position(), h.len()))
+    }
+}
+
+/// The scan panel's width (1.0.16's Hud: 336 DIPs).
+pub const HUD_W: f32 = 336.0;
+/// The History panel's width (1.0.16's: 440 DIPs).
+pub const HIST_W: f32 = 440.0;

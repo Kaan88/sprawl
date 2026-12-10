@@ -1,0 +1,544 @@
+//! The map's drawing: the bar, the map's frame and ground, and what lies over the 3D frame
+//! (the names, the view's caption, the key, the scan panel, the History panel, the tooltip),
+//! as 1.0.16 draws them (`crates/sprawl/src/ui.rs`, `hud.rs`, `history.rs`, `views/mod.rs`'s
+//! key). Everything over the frame is drawn with the painter the map's slot was placed with,
+//! so over the composition layer it shows with its true alpha.
+
+use mdshared_ui::gfx::{mix, rgb, Face, Painter, Path, Rect, Rgb, Shade};
+use mdshared_ui::glyph;
+use mdshared_ui::theme::Palette;
+use sprawl_core::ROOT;
+use sprawl_map::views::Paint;
+
+use crate::look::Ink;
+use crate::map::{BarItem, HistPart, MapHover, MapView, CORNER, HIST_W, HUD_W, ITEM_H};
+
+/// The icons of the bar and the panels (Segoe Fluent Icons, 1.0.16's).
+mod icon {
+    pub const TREEMAP: char = '\u{F0E2}';
+    pub const CITY: char = '\u{E80F}';
+    pub const GALAXY: char = '\u{E7FC}';
+    pub const MORE: char = '\u{E8A9}';
+    pub const TWEAKS: char = '\u{E790}';
+    pub const HISTORY: char = '\u{E81C}';
+    pub const CHEVRON: char = '\u{E70D}';
+    pub const CLOSE: char = '\u{E711}';
+    pub const PLAY: char = '\u{E768}';
+    pub const PAUSE: char = '\u{E769}';
+}
+
+/// What the map is drawn with.
+pub struct Skin<'a> {
+    pub pal: &'a Palette,
+    pub ink: &'a Ink,
+    pub high_contrast: bool,
+    /// Windows' icon font is there (else the toolkit's drawn glyphs).
+    pub icon_face: bool,
+}
+
+impl Skin<'_> {
+    fn icon(&self, p: &mut Painter, code: char, stock: &str, size: f32, r: Rect, c: Rgb) {
+        if self.icon_face {
+            p.system_icon(code, size, r, c);
+        } else {
+            p.icon(stock, size, r.cx(), r.cy(), c);
+        }
+    }
+
+    /// The map bar's group (1.0.16's `{$hover}` behind the modes).
+    fn group(&self) -> Rgb {
+        mix(self.ink.card, self.pal.text, if self.pal.dark { 0.10 } else { 0.08 })
+    }
+
+    /// An item at rest (1.0.16's `{$panel}`).
+    fn item(&self) -> Rgb {
+        if self.pal.dark {
+            mix(self.ink.ground, self.ink.card, 1.6)
+        } else {
+            self.ink.row
+        }
+    }
+
+    /// The firmer edge (`{$line2}`).
+    fn line2(&self) -> Rgb {
+        self.ink.edge
+    }
+}
+
+/// The map's ground: 1.0.16's `#38000000` over the page, which the frame's gaps show.
+pub fn ground(pal: &Palette) -> Rgb {
+    mix(pal.page, rgb(0x000000), 0x38 as f32 / 255.0)
+}
+
+/// The bar's items in order, and what each says.
+fn bar_items(m: &MapView) -> Vec<(BarItem, char, &'static str, String, bool)> {
+    let mut v = vec![
+        (BarItem::Treemap, icon::TREEMAP, glyph::TREEMAP, "Treemap".to_string(), false),
+        (BarItem::City, icon::CITY, glyph::FOLDER, "City".to_string(), false),
+        (BarItem::Galaxy, icon::GALAXY, glyph::SPARK, "Galaxy".to_string(), false),
+        (BarItem::More, icon::MORE, glyph::TREEMAP, m.more_label().to_string(), true),
+    ];
+    if m.views.kind == Some(sprawl_map::views::Kind::Waffle) {
+        v.push((BarItem::Only, '\0', "", if m.views.waffle_only { "Showing: what can go" } else { "Showing: everything" }.to_string(), false));
+    }
+    v.push((BarItem::Paint, '\0', "", m.paint_label(), true));
+    if m.tweaks_apply() {
+        v.push((BarItem::Tweaks, icon::TWEAKS, glyph::SLIDERS, "Tweaks".to_string(), false));
+    }
+    v
+}
+
+impl MapView {
+    /// Whether a bar item is lit (the mode or view on, History open).
+    fn lit(&self, item: BarItem) -> bool {
+        let none = self.views.kind.is_none();
+        match item {
+            BarItem::Treemap => none && self.scene.mode == sprawl_map::scene::Mode::Map,
+            BarItem::City => none && self.scene.mode == sprawl_map::scene::Mode::City,
+            BarItem::Galaxy => none && self.scene.mode == sprawl_map::scene::Mode::Galaxy,
+            BarItem::More => !none,
+            BarItem::History => self.hist.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Draws the map bar in `r` (its 6 px margins included). `path` shows the line in the
+    /// middle (Options > Show > Map on).
+    pub fn paint_bar(&mut self, p: &mut Painter, s: &Skin, r: Rect, path: bool) {
+        let pal = s.pal;
+        let row = Rect::new(r.x + 1.0, r.y + 6.0, r.w - 2.0, ITEM_H);
+        let items = bar_items(self);
+        // each item's width: its padding, icon, words and chevron
+        let widths: Vec<f32> = items
+            .iter()
+            .map(|(_, code, _, label, drop)| {
+                let text = p.measure(Face::Ui, 12.0, label);
+                let icon = if *code != '\0' { 12.0 + 6.0 } else { 0.0 };
+                if *drop {
+                    10.0 + icon + text + 8.0 + 12.0 + 4.0
+                } else {
+                    9.0 + icon + text + 9.0
+                }
+            })
+            .collect();
+        let total: f32 = widths.iter().sum::<f32>() + 4.0 * (widths.len() as f32 - 1.0) + 4.0;
+        let group = Rect::new(row.x, row.y, total, ITEM_H);
+        p.rbox(group, 7.0, s.group());
+        self.bar_rects.clear();
+        let mut x = group.x + 2.0;
+        for ((item, code, stock, label, drop), w) in items.into_iter().zip(widths) {
+            let b = Rect::new(x, group.y + 2.0, w, ITEM_H - 4.0);
+            self.paint_item(p, s, b, item, code, stock, &label, drop);
+            self.bar_rects.push((item, b));
+            x += w + 4.0;
+        }
+        // History at the right
+        let hw = 9.0 + 12.0 + 6.0 + p.measure(Face::Ui, 12.0, "History") + 9.0;
+        let hb = Rect::new(row.right() - hw, row.y + 2.0, hw, ITEM_H - 4.0);
+        self.paint_item(p, s, hb, BarItem::History, icon::HISTORY, glyph::CLOCK, "History", false);
+        self.bar_rects.push((BarItem::History, hb));
+        if path {
+            // the path, in the middle of the room between the group and History
+            let room = Rect::new(group.right() + 12.0, row.y, (hb.x - 12.0 - group.right() - 12.0).max(0.0), ITEM_H);
+            let w = p.measure(Face::Ui, 12.0, &self.path_line).min(room.w);
+            p.text(Face::Ui, 12.0, room.x + (room.w - w) / 2.0, room.cy(), &self.path_line, pal.muted, room.w);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // one bar item: its place, its icon, its words, whether it drops
+    fn paint_item(&self, p: &mut Painter, s: &Skin, b: Rect, item: BarItem, code: char, stock: &str, label: &str, drop: bool) {
+        let pal = s.pal;
+        let lit = self.lit(item);
+        let hovered = self.hover == Some(MapHover::Bar(item));
+        let pressed = self.armed.shows_pressed(&MapHover::Bar(item), self.hover.as_ref());
+        let off = item == BarItem::Tweaks;
+        let fill = if lit {
+            if pressed {
+                mix(pal.accent, pal.on_accent, 0.12)
+            } else if hovered {
+                mix(pal.accent, pal.on_accent, 0.06)
+            } else {
+                pal.accent
+            }
+        } else if pressed && !off {
+            mix(s.item(), pal.text, 0.12)
+        } else if hovered && !off {
+            mix(s.item(), pal.text, 0.06)
+        } else {
+            s.item()
+        };
+        p.rbox(b, 4.0, fill);
+        if s.high_contrast {
+            p.outline(b, 4.0, pal.line);
+        }
+        let ink = if lit {
+            pal.on_accent
+        } else if off {
+            pal.faint
+        } else {
+            pal.text
+        };
+        let mut x = b.x + if drop { 10.0 } else { 9.0 };
+        if code != '\0' {
+            s.icon(p, code, stock, 12.0, Rect::new(x, b.y, 12.0, b.h), ink);
+            x += 12.0 + 6.0;
+        }
+        let tw = p.measure(Face::Ui, 12.0, label);
+        p.text(Face::Ui, 12.0, x, b.cy(), label, ink, tw + 1.0);
+        if drop {
+            s.icon(p, icon::CHEVRON, glyph::DOWN, 8.0, Rect::new(b.right() - 4.0 - 12.0, b.y, 12.0, b.h), ink);
+        }
+    }
+
+    /// The map's line and ground under the frame: everything drawn before the slot is placed.
+    /// `r` is the map's box, its line included.
+    pub fn paint_under(&self, p: &mut Painter, s: &Skin, r: Rect) {
+        p.rbox(r, CORNER, s.pal.line);
+        p.rbox(r.inset(1.0), CORNER - 1.0, ground(s.pal));
+    }
+
+    /// Over the placed slot: the rounded corners and the line again (the slot is square; the
+    /// content is cut to it), so the frame shows inside 1.0.16's rounded box.
+    pub fn paint_corners(&self, p: &mut Painter, s: &Skin, r: Rect, page: Rgb) {
+        let rad = CORNER;
+        // each corner: the square less the quarter disc, in the page's colour
+        let k = 0.552_284_8 * rad;
+        let corners = [
+            (r.x, r.y, 1.0, 1.0),
+            (r.right(), r.y, -1.0, 1.0),
+            (r.x, r.bottom(), 1.0, -1.0),
+            (r.right(), r.bottom(), -1.0, -1.0),
+        ];
+        for (cx, cy, sx, sy) in corners {
+            let path = Path::new()
+                .move_to(cx, cy)
+                .line_to(cx + sx * rad, cy)
+                .curve_to((cx + sx * (rad - k), cy), (cx, cy + sy * (rad - k)), cx, cy + sy * rad)
+                .close();
+            p.fill_path(&path, page, 1.0);
+        }
+        p.outline(r, rad, s.pal.line);
+    }
+
+    /// Everything over the frame inside the slot `slot` (window px): the names, the caption,
+    /// the key, the scan panel, the History panel and the tooltip.
+    pub fn paint_over(&mut self, p: &mut Painter, s: &Skin, slot: Rect) {
+        let old = p.clip(slot);
+        self.paint_labels(p, slot);
+        if let Some(k) = self.views.kind.filter(|_| self.views_on()) {
+            // the view's hint as a caption on the map, where it is looked at
+            p.paragraph(Face::Ui, 12.0, slot.x + 14.0, slot.y + 10.0, (slot.w - 28.0).min(720.0), k.hint(), s.pal.text);
+        }
+        self.paint_key(p, s, slot);
+        self.paint_hud(p, s, slot);
+        self.paint_hist(p, s, slot);
+        self.paint_tip(p, s, slot);
+        if let Some(why) = &self.gpu_error {
+            let line = format!("The 3D treemap could not start: {why}");
+            p.text(Face::Ui, 13.0, slot.x + 16.0, slot.cy(), &line, s.pal.muted, slot.w - 32.0);
+        }
+        p.restore(old);
+    }
+
+    /// The folder and file names, as 1.0.16's renderer drew them: a shadow at 60 % black one
+    /// pixel down and right, then the name, the folders' semibold at 94 % white and the files'
+    /// at 78 % of a pale blue, cut at their width.
+    fn paint_labels(&self, p: &mut Painter, slot: Rect) {
+        for l in &self.labels {
+            let (face, size, colour, alpha) = if l.strong { (Face::Semibold, 11.5, rgb(0xFFFFFF), 0.94) } else { (Face::Ui, 10.5, rgb(0xDBE3F2), 0.78) };
+            let x = slot.x + l.x;
+            let y = slot.y + l.y;
+            let cy = y + size * 0.67;
+            for (dx, c, a) in [(1.0, rgb(0x000000), 0.6), (0.0, colour, alpha)] {
+                let cut = Rect::new(x + dx, y + dx, l.max_w, 20.0);
+                let old = p.clip(cut);
+                let under = p.snapshot(cut);
+                p.text(face, size, x + dx, cy + dx, &l.text, c, f32::INFINITY);
+                p.fade(&under, a);
+                p.restore(old);
+            }
+        }
+    }
+
+    /// The key in the map's corner: what the colours mean now, or why there is nothing to show
+    /// (1.0.16's `update_map_key`).
+    fn paint_key(&self, p: &mut Painter, s: &Skin, slot: Rect) {
+        let grey = [0.30, 0.33, 0.40];
+        let to_rgb = |c: [f32; 3]| [(c[0].clamp(0.0, 1.0) * 255.0) as u8, (c[1].clamp(0.0, 1.0) * 255.0) as u8, (c[2].clamp(0.0, 1.0) * 255.0) as u8];
+        enum Part {
+            Swatch(Rgb, String),
+            Note(String),
+        }
+        let mut parts = Vec::new();
+        match self.views.paint {
+            Paint::Types => {
+                if let Some(scan) = &self.scan {
+                    let mut top: Vec<_> = scan.exts.iter().collect();
+                    top.sort_by_key(|e| std::cmp::Reverse(e.size));
+                    for e in top.iter().take(6) {
+                        let c = scan.colours.get(&e.ext).map(|&k| sprawl_map::views::palette(k)).unwrap_or(grey);
+                        parts.push(Part::Swatch(to_rgb(c), if e.ext.is_empty() { "(none)".to_string() } else { format!(".{}", e.ext) }));
+                    }
+                }
+            }
+            Paint::Risk => parts.push(Part::Note("Risk needs the Advisor's check: open the Advisor tab.".into())),
+            Paint::Owner if !self.views_on() => parts.push(Part::Note("Owner colours show only in the More views (Rings, Suds and others).".into())),
+            Paint::Owner => parts.push(Part::Note("Owner needs the Advisor's check: open the Advisor tab.".into())),
+            Paint::Growth => parts.push(Part::Note("Growth needs an earlier scan of this folder, a day or more ago. History plays what there is.".into())),
+        }
+        if parts.is_empty() || self.live.is_some() {
+            return;
+        }
+        let mut w = 20.0;
+        for (i, part) in parts.iter().enumerate() {
+            w += if i > 0 { 12.0 } else { 0.0 };
+            w += match part {
+                Part::Swatch(_, t) => 10.0 + 5.0 + p.measure(Face::Ui, 12.0, t),
+                Part::Note(t) => p.measure(Face::Ui, 12.0, t),
+            };
+        }
+        let h = 26.0;
+        let r = Rect::new(slot.x + 12.0, slot.bottom() - 12.0 - h, w.min(slot.w - 24.0), h);
+        // 1.0.16's #B314161E, the same in light and dark
+        p.rbox_a(r, 6.0, rgb(0x14161E), 0xB3 as f32 / 255.0);
+        let mut x = r.x + 10.0;
+        let text1 = rgb(0xE6EAF2);
+        for part in parts {
+            match part {
+                Part::Swatch(c, t) => {
+                    p.rbox(Rect::new(x, r.cy() - 5.0, 10.0, 10.0), 2.0, c);
+                    x += 15.0;
+                    x += p.text(Face::Ui, 12.0, x, r.cy(), &t, text1, r.right() - 10.0 - x) + 12.0;
+                }
+                Part::Note(t) => {
+                    x += p.text(Face::Ui, 12.0, x, r.cy(), &t, rgb(0xB9C2D6), r.right() - 10.0 - x) + 12.0;
+                }
+            }
+        }
+        let _ = s;
+    }
+
+    /// The scan panel at the top right while a scan runs, fading in and out (1.0.16's Hud).
+    fn paint_hud(&self, p: &mut Painter, s: &Skin, slot: Rect) {
+        let o = self.hud.opacity();
+        let Some(shown) = self.hud_shown.as_ref().filter(|_| o > 0.0) else { return };
+        let pal = s.pal;
+        let h = 12.0 + 16.0 + 8.0 + 76.0 + 8.0 + 2.0 * 39.0 + 6.0 + 8.0 + 134.0 + 12.0;
+        let r = Rect::new(slot.right() - 14.0 - HUD_W, slot.y + 14.0, HUD_W, h);
+        let under = p.snapshot(r.inset(-24.0));
+        p.soft_shadow(r, 10.0, &Shade::POPUP, 1.0);
+        p.frame(r, 10.0, pal.popup, s.line2());
+        let x = r.x + 14.0;
+        let w = r.w - 28.0;
+        let mut y = r.y + 12.0;
+        // READING · FILE TABLE, and the percentage
+        p.text(Face::Semibold, 12.0, x, y + 8.0, &spaced(&shown.method), pal.faint, w - 60.0);
+        p.text_right(Face::Semibold, 12.0, x + w, y + 8.0, &shown.pct, pal.accent);
+        y += 16.0 + 8.0;
+        // the block map and the sparkline, stretched to the panel's width
+        if let Some(px) = &self.hud_pic {
+            let rgba = straight_rgba(px);
+            p.image(&rgba, sprawl_map::hud::BMP_W as u32, sprawl_map::hud::BMP_H as u32, Rect::new(x, y, w, 76.0), 0.0, 1.0);
+        }
+        y += 76.0 + 8.0;
+        let col = (w - 14.0) / 2.0;
+        for (i, (label, value)) in [("Files", &shown.files), ("Folders", &shown.folders), ("Data found", &shown.bytes), ("Items / s", &shown.rate)].into_iter().enumerate() {
+            let cx = x + (i % 2) as f32 * (col + 14.0);
+            let cy = y + (i / 2) as f32 * (39.0 + 6.0);
+            p.text(Face::Ui, 12.0, cx, cy + 8.0, label, pal.faint, col);
+            p.text(Face::Semibold, 17.0, cx, cy + 16.0 + 11.5, value, pal.text, col);
+        }
+        y += 2.0 * 39.0 + 6.0 + 8.0;
+        let lanes = Rect::new(x, y, w, 134.0);
+        let old = p.clip(lanes);
+        for lane in shown.lanes.iter().flatten() {
+            let ly = lanes.y + lane.y;
+            p.text(Face::Ui, 12.0, x, ly + 10.0, &lane.name, pal.text, 56.0);
+            let bar = Rect::new(x + 56.0 + 8.0, ly + 6.0, lane.width, 8.0);
+            p.rbox(bar, 4.0, [lane.colour.0, lane.colour.1, lane.colour.2]);
+            p.text_right(Face::Ui, 12.0, x + w, ly + 10.0, &lane.value, pal.muted);
+        }
+        p.restore(old);
+        if o < 1.0 {
+            p.fade(&under, o);
+        }
+    }
+
+    /// The History panel at the bottom left (1.0.16's HistPanel).
+    fn paint_hist(&mut self, p: &mut Painter, s: &Skin, slot: Rect) {
+        self.hist_rects.clear();
+        let Some((pos, n)) = self.hist_slider() else { return };
+        let pal = s.pal;
+        let w = HIST_W.min(slot.w - 28.0);
+        let inner = w - 32.0;
+        let info_h = measure_paragraph(p, 12.0, inner, &self.hist_text.info);
+        let grew_h = if self.hist_text.grew.is_empty() { 16.0 } else { measure_paragraph(p, 12.0, inner, &self.hist_text.grew) };
+        let h = 12.0 + 24.0 + 4.0 + 26.0 + 4.0 + info_h + 4.0 + 4.0 + 32.0 + 4.0 + grew_h + 4.0 + 18.0 + 4.0 + 4.0 + 16.0 + 12.0;
+        let r = Rect::new(slot.x + 14.0, slot.bottom() - 14.0 - h, w, h);
+        p.soft_shadow(r, 10.0, &Shade::POPUP, 1.0);
+        p.frame(r, 10.0, pal.popup, s.line2());
+        let x = r.x + 16.0;
+        let mut y = r.y + 12.0;
+        // the title and the close button
+        s.icon(p, icon::HISTORY, glyph::CLOCK, 14.0, Rect::new(x, y, 16.0, 24.0), s.ink.link);
+        p.text(Face::Semibold, 13.0, x + 24.0, y + 12.0, "History", pal.text, 200.0);
+        let close = Rect::new(r.right() - 16.0 - 24.0, y, 24.0, 24.0);
+        if self.hover == Some(MapHover::Hist(HistPart::Close)) {
+            p.rbox(close, 4.0, mix(pal.popup, pal.text, 0.08));
+        }
+        s.icon(p, icon::CLOSE, glyph::CLOSE, 12.0, close, pal.text);
+        self.hist_rects.push((HistPart::Close, close));
+        y += 24.0 + 4.0;
+        p.text(Face::Semibold, 18.0, x, y + 13.0, &self.hist_text.when, pal.text, inner);
+        y += 26.0 + 4.0;
+        p.paragraph(Face::Ui, 12.0, x, y, inner, &self.hist_text.info, pal.muted);
+        y += info_h + 4.0 + 4.0;
+        // Play and the slider, a tick for each scan
+        let play = Rect::new(x, y, 32.0, 32.0);
+        let lit = self.hover == Some(MapHover::Hist(HistPart::Play));
+        p.frame(play, 4.0, if lit { mix(s.item(), pal.text, 0.06) } else { s.item() }, pal.line);
+        let playing = self.hist.as_ref().is_some_and(|h| h.is_playing());
+        s.icon(p, if playing { icon::PAUSE } else { icon::PLAY }, if playing { glyph::PAUSE } else { glyph::PLAY }, 13.0, play, pal.text);
+        self.hist_rects.push((HistPart::Play, play));
+        let track = Rect::new(play.right() + 10.0, y, inner - 42.0, 32.0);
+        let slider = mdshared_ui::slider::Slider::new(0.0, n as f32, pos as f32).step(1.0);
+        let look = mdshared_ui::slider::Look { hot: self.hover == Some(MapHover::Hist(HistPart::Slider)), pressed: self.sliding, ..mdshared_ui::slider::Look::default() };
+        mdshared_ui::slider::draw(p, pal, Rect::new(track.x, track.y, track.w, 22.0), &slider, look);
+        // the ticks under the track (TickPlacement Outside)
+        let (t0, _) = slider.thumb_center(Rect::new(track.x, track.y, track.w, 22.0));
+        let span = Rect::new(track.x, track.y, track.w, 22.0);
+        let first = mdshared_ui::slider::Slider::new(0.0, n as f32, 0.0).thumb_center(span).0;
+        let last = mdshared_ui::slider::Slider::new(0.0, n as f32, n as f32).thumb_center(span).0;
+        let _ = t0;
+        for k in 0..=n {
+            let tx = first + (last - first) * k as f32 / n.max(1) as f32;
+            p.fill(Rect::new(tx - 0.5, track.y + 24.0, 1.0, 4.0), pal.faint);
+        }
+        self.hist_rects.push((HistPart::Slider, track));
+        y += 32.0 + 4.0;
+        if self.hist_text.grew.is_empty() {
+            y += 16.0;
+        } else {
+            y += p.paragraph(Face::Ui, 12.0, x, y, inner, &self.hist_text.grew, pal.muted);
+        }
+        y += 4.0;
+        // the link to the Advisor's Growth
+        let link = "What grew, and when the drive fills: Advisor > Growth";
+        let lw = p.measure(Face::Ui, 12.0, link);
+        let lr = Rect::new(x, y, lw, 18.0);
+        let lit = self.hover == Some(MapHover::Hist(HistPart::Growth));
+        p.text(Face::Ui, 12.0, x, lr.cy(), link, s.ink.link, inner);
+        if lit {
+            p.fill(Rect::new(x, lr.cy() + 7.0, lw, 1.0), s.ink.link);
+        }
+        self.hist_rects.push((HistPart::Growth, lr));
+        y += 18.0 + 4.0 + 4.0;
+        // grew, shrank, new, unchanged
+        let mut lx = x;
+        for (c, t) in [(rgb(0xFF5A45), "grew"), (rgb(0x4A8CFF), "shrank"), (rgb(0x2AD9FF), "new"), (rgb(0x3A3F4C), "unchanged")] {
+            p.rbox(Rect::new(lx, y + 3.0, 10.0, 10.0), 2.0, c);
+            lx += 15.0;
+            lx += p.text(Face::Ui, 12.0, lx, y + 8.0, t, pal.muted, 200.0) + 14.0;
+        }
+    }
+
+    /// The tooltip for the tile, star or shape under the pointer: its name, then its size, its
+    /// type and when it changed (the port's mockup), beside the pointer.
+    fn paint_tip(&self, p: &mut Painter, s: &Skin, slot: Rect) {
+        if self.held.is_some() || self.menu.is_some() {
+            return;
+        }
+        let pal = s.pal;
+        let (title, detail, at) = match (&self.tip, &self.tip_text) {
+            (Some((n, x, y)), _) => {
+                let Some(t) = self.tree() else { return };
+                let Some(node) = t.nodes.get(*n) else { return };
+                let name = if *n == ROOT { t.path_of(ROOT).display().to_string() } else { node.name.clone() };
+                let size = listing_size(self, *n);
+                let kind = if node.is_dir {
+                    format!("folder, {} items", sprawl_shell::format::thousands(node.items()))
+                } else {
+                    let ext = node.extension();
+                    if ext.is_empty() { "file".to_string() } else { format!("{} file", ext.to_uppercase()) }
+                };
+                let when = node.modified.map(|m| format!("  \u{b7}  changed {}", sprawl_shell::format::fmt_time(m))).unwrap_or_default();
+                (name, format!("{size}  \u{b7}  {kind}{when}"), (*x, *y))
+            }
+            (None, Some((text, x, y))) => (text.clone(), String::new(), (*x, *y)),
+            _ => return,
+        };
+        let tw = p.measure(Face::Semibold, 12.5, &title).max(if detail.is_empty() { 0.0 } else { p.measure(Face::Ui, 12.0, &detail) });
+        let w = (tw + 20.0).min(slot.w - 16.0);
+        let h = if detail.is_empty() { 28.0 } else { 46.0 };
+        let mut x = slot.x + at.0 + 14.0;
+        let mut y = slot.y + at.1 + 20.0;
+        if x + w > slot.right() - 8.0 {
+            x = (slot.x + at.0 - 14.0 - w).max(slot.x + 8.0);
+        }
+        if y + h > slot.bottom() - 8.0 {
+            y = (slot.y + at.1 - 12.0 - h).max(slot.y + 8.0);
+        }
+        let r = Rect::new(x, y, w, h);
+        p.soft_shadow(r, 6.0, &Shade::POPUP, 1.0);
+        p.frame(r, 6.0, pal.popup, pal.popup_line);
+        p.text(Face::Semibold, 12.5, r.x + 10.0, r.y + 14.0, &title, pal.text, r.w - 20.0);
+        if !detail.is_empty() {
+            p.text(Face::Ui, 12.0, r.x + 10.0, r.y + 32.0, &detail, pal.muted, r.w - 20.0);
+        }
+    }
+
+    /// Draws the bar's open menu, over everything else.
+    pub fn paint_menu(&mut self, p: &mut Painter, pal: &Palette, area: Rect) {
+        if let Some((_, menu)) = &mut self.menu {
+            menu.draw_in(p, pal, area);
+        }
+    }
+
+    /// The hit test of the map's room: the bar's items, the History panel's parts, the map.
+    pub fn hit(&self, x: f32, y: f32, map: Rect) -> Option<MapHover> {
+        if let Some((item, _)) = self.bar_rects.iter().find(|(_, r)| r.contains(x, y)) {
+            return Some(MapHover::Bar(*item));
+        }
+        if let Some((part, _)) = self.hist_rects.iter().find(|(_, r)| r.contains(x, y)) {
+            return Some(MapHover::Hist(*part));
+        }
+        map.contains(x, y).then_some(MapHover::Map)
+    }
+}
+
+/// "READING  ·  FILE TABLE" with 1.0.16's letter spacing (60/1000 em): a thin space between
+/// the letters.
+fn spaced(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && c != ' ' {
+            out.push('\u{200A}');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A premultiplied BGRA picture as straight RGBA, for the painter's smooth scaling.
+fn straight_rgba(bgra: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bgra.len());
+    for px in bgra.chunks_exact(4) {
+        let a = px[3];
+        let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8 };
+        out.extend_from_slice(&[un(px[2]), un(px[1]), un(px[0]), a]);
+    }
+    out
+}
+
+/// The height a paragraph of `text` takes in a column `w` wide.
+fn measure_paragraph(p: &mut Painter, size: f32, w: f32, text: &str) -> f32 {
+    if text.is_empty() {
+        return 16.0;
+    }
+    p.paragraph_height(Face::Ui, size, w, text)
+}
+
+fn listing_size(m: &MapView, n: usize) -> String {
+    let t = m.tree().unwrap();
+    crate::listing::size(t.nodes[n].size)
+}
