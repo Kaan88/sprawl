@@ -1001,11 +1001,7 @@ impl State {
             return None;
         }
         let now = self.advisor.cl.procs.as_ref().and_then(|(_, s)| s.as_ref());
-        match sprawl_advisor::procs::any_running(&d.running, now) {
-            Some(true) => Some((d.name.clone(), p.closed)),
-            None if p.closed == Closed::Must => Some((d.name.clone(), Closed::Must)),
-            _ => None,
-        }
+        open_as(sprawl_advisor::procs::any_running(&d.running, now), p.closed).map(|c| (d.name.clone(), c))
     }
 
     /// For a part that must have its application closed: the application and its programs, to
@@ -2098,6 +2094,32 @@ pub(crate) fn part_lens(t: &sprawl_core::Tree, nodes: Vec<usize>) -> Vec<u8> {
         stack.extend_from_slice(&t.nodes[k].children);
     }
     v
+}
+
+/// What an application counts as for a part that wants it `closed`, given whether its programs
+/// are running (`None`: Windows couldn't say): open as `closed` when running, open as `Must`
+/// when that can't be told and the part must have it closed, otherwise not open.
+fn open_as(running: Option<bool>, closed: Closed) -> Option<Closed> {
+    match running {
+        Some(true) => Some(closed),
+        None if closed == Closed::Must => Some(Closed::Must),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod open_as_tests {
+    use sprawl_advisor::cleaners::Closed;
+
+    #[test]
+    fn an_app_that_cant_be_told_counts_as_open_only_for_a_part_that_must_have_it_closed() {
+        assert_eq!(super::open_as(None, Closed::Must), Some(Closed::Must));
+        assert_eq!(super::open_as(None, Closed::Warn), None);
+        assert_eq!(super::open_as(Some(true), Closed::Must), Some(Closed::Must));
+        assert_eq!(super::open_as(Some(true), Closed::Warn), Some(Closed::Warn));
+        assert_eq!(super::open_as(Some(false), Closed::Must), None);
+        assert_eq!(super::open_as(Some(false), Closed::Warn), None);
+    }
 }
 
 #[cfg(test)]
