@@ -735,14 +735,21 @@ pub fn history_load_at(path: &Path) -> History {
 /// since this one read it stays. The history as written, or why it could not be read or written
 /// (a file that cannot be read is left alone). In a screenshot run nothing is written.
 pub fn history_update_at(path: &Path, change: impl FnOnce(&mut History)) -> Result<History, String> {
+    history_change_at(path, |h| {
+        change(h);
+        Ok(true)
+    })
+}
+
+/// Like [`history_update_at`], with a decision under the lock about whether to write.
+pub fn history_change_at(path: &Path, change: impl FnOnce(&mut History) -> Result<bool, String>) -> Result<History, String> {
     let _locked = crate::settings::SettingsLock::take(path).map_err(|e| format!("Couldn't save the recent searches: {e}"))?;
     let mut h = match std::fs::read_to_string(path) {
         Ok(text) => History::parse(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => History::default(),
         Err(e) => return Err(format!("Couldn't read the recent searches ({e}), so this change wasn't saved.")),
     };
-    change(&mut h);
-    if crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+    if !change(&mut h)? || crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(h);
     }
     let written = if h.pinned.is_empty() && h.recent.is_empty() {
