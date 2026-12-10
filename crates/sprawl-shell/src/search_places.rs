@@ -201,19 +201,33 @@ impl Places {
     /// True when a drive read started and the caller should refresh its status. Keep the old
     /// index, generation and picks until [`Self::poll_reading`] asks for invalidation.
     pub fn read_drive(&mut self, root: String) -> bool {
+        let path = std::path::PathBuf::from(&root);
+        self.read_drive_at(root, path)
+    }
+
+    #[doc(hidden)]
+    pub fn read_drive_at(&mut self, root: String, path: std::path::PathBuf) -> bool {
+        self.read_drive_with(root, path, sprawl_advisor::exclusions::configured)
+    }
+
+    fn read_drive_with(&mut self, root: String, path: std::path::PathBuf, exclusions: impl FnOnce() -> Vec<std::path::PathBuf> + Send + 'static) -> bool {
         if self.reading.iter().any(|r| r.drive.as_deref() == Some(&root)) {
             return false;
         }
         self.failed.retain(|f| f.0 != root);
-        let progress = sprawl_advisor::exclusions::progress();
+        let progress = sprawl_core::Progress::new();
         let (tx, rx) = channel();
         let (p2, r2) = (progress.clone(), root.clone());
         std::thread::spawn(move || {
-            let r = match sprawl_core::scan_auto(Path::new(&r2), &p2) {
+            if p2.is_cancelled() { return; }
+            p2.set_exclusions(&exclusions());
+            if p2.is_cancelled() { return; }
+            let r = match sprawl_core::scan_auto(&path, &p2) {
                 // switched off meanwhile: nobody waits for it
                 _ if p2.is_cancelled() => return,
                 Ok(t) => {
-                    let ix = Arc::new(CompactIndex::build(&t));
+                    let Some(ix) = CompactIndex::build_until(&t, || !p2.is_cancelled()) else { return };
+                    let ix = Arc::new(ix);
                     Ok(Place { ix, as_of: None, read_at: SystemTime::now(), errors: t.errors, drive: Some(r2) })
                 }
                 Err(e) => Err(e.to_string()),
@@ -699,6 +713,27 @@ mod tests {
     use super::*;
     use sprawl_core::{Node, Tree};
     use std::path::PathBuf;
+
+    #[test]
+    fn a_drive_can_be_cancelled_while_its_worker_resolves_exclusions() {
+        let (entered, worker) = channel();
+        let (release, resume) = channel();
+        let root = r"Q:\";
+        let mut places = Places::default();
+        let path = std::env::temp_dir().join("unused-cancelled-drive-fixture");
+        assert!(places.read_drive_with(root.into(), path, move || {
+            entered.send(std::thread::current().id()).unwrap();
+            let _ = resume.recv_timeout(std::time::Duration::from_secs(2));
+            Vec::new()
+        }));
+        assert_ne!(worker.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), std::thread::current().id());
+        let progress = places.reading[0].progress.clone().unwrap();
+        assert!(!progress.is_cancelled());
+        let _ = places.drop_drive(root);
+        assert!(progress.is_cancelled());
+        release.send(()).unwrap();
+        assert!(!places.is_reading());
+    }
 
     fn tree(root: &str, names: &[(&str, bool, usize, u64)]) -> Tree {
         let mut nodes = vec![Node { name: root.into(), is_dir: true, ..Default::default() }];
