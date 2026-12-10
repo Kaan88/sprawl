@@ -364,6 +364,12 @@ impl CompactIndex {
     /// The items that match `q` (never the root), in index order. `None` when `cancel` was
     /// set on the way. A query with [`Query::errors`] finds nothing.
     pub fn search(&self, q: &Query, cancel: &AtomicBool) -> Option<Vec<u32>> {
+        let hits = self.search_candidates(q, cancel)?;
+        Some(self.duplicate_matches(q, hits))
+    }
+
+    /// Match the query before applying its duplicate tests, so callers can mask overlapping rows first.
+    pub fn search_candidates(&self, q: &Query, cancel: &AtomicBool) -> Option<Vec<u32>> {
         let n = self.len();
         if n <= 1 || q.is_empty() || !q.errors().is_empty() {
             return Some(Vec::new());
@@ -385,9 +391,7 @@ impl CompactIndex {
             early.iter().all(|t| t.matches(&it))
         };
         let hits = par_filter(n, cancel, cheap)?;
-        let mut hits = hits;
         if path_terms.is_empty() {
-            hits = self.dupes(q, hits);
             return Some(hits.into_iter().map(|i| i as u32).collect());
         }
 
@@ -426,20 +430,19 @@ impl CompactIndex {
             runs.extend(p?);
         }
         runs.sort_unstable_by_key(|r| r.0);
-        let hits: Vec<usize> = runs.into_iter().flat_map(|r| r.1).map(|i| i as usize).collect();
-        Some(self.dupes(q, hits).into_iter().map(|i| i as u32).collect())
+        Some(runs.into_iter().flat_map(|r| r.1).collect())
     }
 
     /// `dupe:` and `sizedupe:`: among the matches of the rest of the query, the ones with a copy.
-    fn dupes(&self, q: &Query, hits: Vec<usize>) -> Vec<usize> {
+    pub fn duplicate_matches(&self, q: &Query, hits: Vec<u32>) -> Vec<u32> {
         let mut hits = hits;
         if q.dupe {
-            let keep = crate::query::keep_shared(hits.len(), |k| Some(self.low(hits[k])));
+            let keep = crate::query::keep_shared(hits.len(), |k| Some(self.low(hits[k] as usize)));
             hits = keep.into_iter().map(|k| hits[k]).collect();
         }
         if q.size_dupe {
             let keep = crate::query::keep_shared(hits.len(), |k| {
-                let i = hits[k];
+                let i = hits[k] as usize;
                 (self.flags[i] & DIR == 0).then_some(self.size[i])
             });
             hits = keep.into_iter().map(|k| hits[k]).collect();

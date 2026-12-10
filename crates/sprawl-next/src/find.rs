@@ -57,6 +57,7 @@ pub struct Nodes {
 
 /// One searchable place: the scan on screen, a folder read now, a drive or a saved scan.
 pub struct Place {
+    pub volume: Option<sprawl_shell::drives::VolumeStamp>,
     pub ix: Arc<CompactIndex>,
     /// Its root, as scanned.
     pub root: PathBuf,
@@ -90,6 +91,7 @@ impl Place {
     /// A drive or a saved scan of Search in's places, as slot `k` holds it.
     pub fn of_slot(k: usize, p: &sp::Place) -> Place {
         Place {
+            volume: None,
             ix: p.ix.clone(),
             root: p.ix.root_path().to_path_buf(),
             saved: p.as_of,
@@ -116,7 +118,7 @@ pub struct Pending {
 pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
     let progress = sprawl_core::Progress::with_exclusions(skips);
     let tree = sprawl_core::scan_auto(folder, &progress).map_err(|e| e.to_string())?;
-    Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: false, exts: Vec::new(), slot: None, nodes: None })
+    Ok(Place { volume: None, ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: false, exts: Vec::new(), slot: None, nodes: None })
 }
 
 /// Index the visible scan, retaining the tree for allocated sizes and date reads.
@@ -128,7 +130,7 @@ pub fn of_scan(tree: Arc<Tree>) -> Place {
 pub fn of_scan_until(tree: Arc<Tree>, wanted: impl Fn() -> bool) -> Option<Place> {
     let (ix, of) = CompactIndex::build_with_nodes_until(&tree, &wanted)?;
     let exts = extensions(&ix, &wanted)?;
-    Some(Place { ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true, exts, slot: None, nodes: Some(Nodes { tree, of }) })
+    Some(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true, exts, slot: None, nodes: Some(Nodes { tree, of }) })
 }
 
 /// The 60 extensions that hold the most bytes of `ix`, biggest first, lower case; None when
@@ -159,7 +161,15 @@ pub fn pending(folders: &[PathBuf]) -> Vec<Pending> {
         .iter()
         .map(|f| {
             let folder = f.clone();
-            Pending { label: f.display().to_string(), read: Box::new(move || scan(&folder, &sprawl_advisor::exclusions::configured())) }
+            Pending { label: f.display().to_string(), read: Box::new(move || {
+                let volume = sprawl_shell::drives::volume_stamp(&folder);
+                let mut place = scan(&folder, &sprawl_advisor::exclusions::configured())?;
+                if sprawl_shell::drives::volume_stamp(&folder) != volume {
+                    return Err("The drive changed while reading this folder.".into());
+                }
+                place.volume = volume;
+                Ok(place)
+            }) }
         })
         .collect()
 }
@@ -237,21 +247,37 @@ impl Stop for AtomicBool {
 /// A live scan owns its whole subtree, even if its filter left some items out. Saved scans
 /// that overlap a fresh read go as a whole. Nested fresh reads prefer the outer root.
 /// A saved place is superseded whole only by an equal or newer covering snapshot.
-fn left_out(places: &[Arc<Place>], roots: &[String], k: usize, cur: Option<&str>) -> bool {
-    let p = &places[k];
-    let root = &roots[k];
-    if cur.is_some_and(|c| sp::within(root, c) || (p.saved.is_some() && sp::within(c, root))) {
-        return true;
+fn eligible_places(places: &[Arc<Place>], roots: &[String], cur: Option<&str>, dates: &ReadDates) -> Vec<usize> {
+    let fresh: Vec<_> = places.iter().enumerate().filter_map(|(k, p)| {
+        if p.scan {
+            return Some(k);
+        }
+        if !places_searched(dates) || p.saved.is_some() || cur.is_some_and(|c| sp::within(&roots[k], c)) {
+            return None;
+        }
+        let covered = places.iter().enumerate().any(|(j, other)| {
+            !other.scan && other.saved.is_none() && j != k &&
+                sp::within(&roots[k], &roots[j]) && (roots[k] != roots[j] || j < k)
+        });
+        (!covered).then_some(k)
+    }).collect();
+    if !places_searched(dates) {
+        return fresh;
     }
-    places.iter().zip(roots).enumerate().any(|(j, (other, r))| {
-        j != k && !other.scan &&
-            if p.saved.is_some() && other.saved.is_none() {
-                sp::within(root, r) || sp::within(r, root)
-            } else {
-                p.saved.is_some() == other.saved.is_some() && sp::within(root, r) &&
-                    (other.saved > p.saved || (other.saved == p.saved && (root != r || j < k)))
-            }
-    })
+    let saved: Vec<_> = places.iter().enumerate().filter_map(|(k, p)| {
+        p.saved?;
+        let root = &roots[k];
+        let overlaps = |other: &str| sp::within(root, other) || sp::within(other, root);
+        (!cur.is_some_and(overlaps) && !fresh.iter().any(|&j| !places[j].scan && overlaps(&roots[j]))).then_some(k)
+    }).collect();
+    let mut eligible = fresh;
+    eligible.extend(saved.iter().copied().filter(|&k| !saved.iter().any(|&j| {
+        j != k && sp::within(&roots[k], &roots[j]) &&
+            (places[j].saved > places[k].saved ||
+                (places[j].saved == places[k].saved && (roots[k] != roots[j] || j < k)))
+    })));
+    eligible.sort_unstable();
+    eligible
 }
 
 fn omit_covered(ids: &mut Vec<u32>, mut spans: Vec<std::ops::Range<u32>>, cancel: &dyn Stop) -> Option<u64> {
@@ -361,15 +387,14 @@ pub fn search_using(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (
     let cur = places.iter().find_map(|p| p.nodes.as_ref().filter(|_| p.scan)).and_then(|n| sp::current_root(Some(&n.tree)));
     let mut scan = None;
     let mut lists = Vec::with_capacity(places.len());
-    for (k, p) in places.iter().enumerate() {
-        if !p.scan && (!places_searched(&dates) || left_out(places, &roots, k, cur.as_deref())) {
-            continue;
-        }
+    let eligible = eligible_places(places, &roots, cur.as_deref(), &dates);
+    for &k in &eligible {
+        let p = &places[k];
         if p.scan {
             scan = Some(hits.places.len());
         }
         hits.places.push(p.clone());
-        let mut ids = p.ix.search(&q, cancel.flag())?;
+        let mut ids = p.ix.search_candidates(&q, cancel.flag())?;
         if cancel.stop("overlap") {
             return None;
         }
@@ -379,14 +404,16 @@ pub fn search_using(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (
                 covered.extend(sp::covered_until(&p.ix, cur, || !cancel.stop("overlap walk"))?);
             }
             if let Some(taken) = p.saved {
-                for (other, root) in places.iter().zip(&roots) {
-                    if other.saved.is_some_and(|t| t > taken) && sp::within(root, &roots[k]) {
+                for &j in &eligible {
+                    let root = &roots[j];
+                    if places[j].saved.is_some_and(|t| t > taken) && sp::within(root, &roots[k]) {
                         covered.extend(sp::covered_until(&p.ix, root, || !cancel.stop("overlap walk"))?);
                     }
                 }
             }
         }
         let omitted = omit_covered(&mut ids, covered, cancel)?;
+        ids = p.ix.duplicate_matches(&q, ids);
         hits.searched += p.items().saturating_sub(omitted);
         if !dates.is_empty() {
             let (kept, said) = read_dates(p, ids, dates, cancel, opened.take())?;
@@ -456,6 +483,7 @@ mod tests {
         let mut inner = tree_of(&[("new.bin", 0, 30, false)]);
         inner.root_path = outer.root_path.join("inner");
         let saved = |tree: &Tree, age| Arc::new(Place {
+            volume: None,
             ix: Arc::new(CompactIndex::build(tree)),
             root: tree.root_path.clone(),
             saved: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(age)),
@@ -472,6 +500,43 @@ mod tests {
                 assert_eq!(names, [expected, "outside.bin"]);
                 assert_eq!(hits.files, 2);
             }
+        }
+    }
+
+    fn synthetic_place(root: &str, nodes: &[(&str, usize, u64, bool)], time: Option<u64>) -> Arc<Place> {
+        let mut tree = crate::listing::tests::tree_of(nodes);
+        tree.root_path = root.into();
+        Arc::new(Place {
+            volume: None, root: tree.root_path.clone(), ix: Arc::new(CompactIndex::build(&tree)),
+            saved: time.map(|t| std::time::UNIX_EPOCH + std::time::Duration::from_secs(t)),
+            errors: 0, scan: false, exts: Vec::new(), slot: None, nodes: None,
+        })
+    }
+
+    fn names(hits: &Hits) -> Vec<String> {
+        hits.rows.iter().map(|&row| {
+            let (p, id) = hits.item(row).unwrap();
+            p.ix.name(id)
+        }).collect()
+    }
+
+    #[test]
+    fn an_excluded_saved_ancestor_cannot_suppress_a_saved_sibling_subtree() {
+        let startup = synthetic_place(r"D:\Work\Other", &[("startup.bin", 0, 10, false)], None);
+        let outer = synthetic_place(r"D:\Work", &[("outer.bin", 0, 10, false)], Some(2));
+        let child = synthetic_place(r"D:\Work\Client", &[("client.bin", 0, 20, false)], Some(1));
+        let hits = search(&[startup, outer, child], "ext:bin", ReadDates::default(), (By::Size, true), 0, &AtomicBool::new(false)).unwrap();
+        assert_eq!(names(&hits), ["client.bin", "startup.bin"]);
+    }
+
+    #[test]
+    fn duplicate_queries_ignore_rows_masked_by_a_newer_saved_subtree() {
+        let outer = synthetic_place(r"D:\Work", &[("Client", 0, 0, true), ("repeated.bin", 1, 20, false),
+            ("repeated.bin", 0, 20, false), ("one.bin", 0, 9, false), ("two.bin", 0, 9, false)], Some(1));
+        let child = synthetic_place(r"D:\Work\Client", &[("new.bin", 0, 30, false)], Some(2));
+        for (query, expected) in [("dupe:", vec![]), ("sizedupe:", vec!["one.bin", "two.bin"])] {
+            let hits = search(&[outer.clone(), child.clone()], query, ReadDates::default(), (By::Size, true), 0, &AtomicBool::new(false)).unwrap();
+            assert_eq!(names(&hits), expected);
         }
     }
 

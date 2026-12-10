@@ -40,7 +40,42 @@ pub fn picker_name(d: &Drive) -> String {
 }
 
 /// The volume serial and current DOS mapping of each fixed drive.
-pub type FixedVolumes = std::collections::BTreeMap<String, Option<(u32, String)>>;
+type VolumeIdentity = (u32, String);
+pub type FixedVolumes = std::collections::BTreeMap<String, Option<VolumeIdentity>>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VolumeStamp {
+    pub root: String,
+    pub identity: Option<VolumeIdentity>,
+}
+
+impl VolumeStamp {
+    pub fn matches(&self, fixed: &FixedVolumes) -> bool {
+        self.identity.is_some() && fixed.get(&self.root) == Some(&self.identity)
+    }
+}
+
+/// Identity of the fixed drive letter used by a live reading.
+pub fn volume_stamp(path: &Path) -> Option<VolumeStamp> {
+    use std::path::{Component, Prefix};
+    let path = std::path::absolute(path).ok()?;
+    let Component::Prefix(prefix) = path.components().next()? else { return None };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else { return None };
+    let root = format!("{}:\\", char::from(letter.to_ascii_uppercase()));
+    let name = wide(&root);
+    if unsafe { GetDriveTypeW(name.as_ptr()) } != 3 { return None; }
+    let mut serial = 0;
+    let ok = unsafe { GetVolumeInformationW(name.as_ptr(), std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+    let identity = (ok != 0).then(|| identity(&root, serial)).flatten();
+    Some(VolumeStamp { root, identity })
+}
+
+fn identity(root: &str, serial: u32) -> Option<VolumeIdentity> {
+    let letter = wide(root.trim_end_matches('\\'));
+    let mut device = [0u16; 1024];
+    let mapped = unsafe { QueryDosDeviceW(letter.as_ptr(), device.as_mut_ptr(), device.len() as u32) };
+    (mapped != 0).then(|| (serial, from_wide(&device)))
+}
 
 pub struct DriveInventory {
     pub drives: Vec<Drive>,
@@ -79,10 +114,7 @@ pub fn inventory() -> DriveInventory {
             .to_string();
         }
         if kind == 3 {
-            let letter = wide(root.trim_end_matches('\\'));
-            let mut device = [0u16; 1024];
-            let mapped = unsafe { QueryDosDeviceW(letter.as_ptr(), device.as_mut_ptr(), device.len() as u32) };
-            fixed.insert(root.clone(), (ok != 0 && mapped != 0).then(|| (serial, from_wide(&device))));
+            fixed.insert(root.clone(), (ok != 0).then(|| identity(&root, serial)).flatten());
         }
         out.push(Drive { root, label, kind });
     }
