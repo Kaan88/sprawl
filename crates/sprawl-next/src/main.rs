@@ -203,7 +203,7 @@ pub(crate) enum Msg {
     /// menu's write failed.
     HistoryLanded(Result<HistoryWrite, String>),
     HistoryRecovered(Result<(), String>),
-    SettingsSaveFailed(String),
+    SettingsSaveFailed(settings_data::SaveAttempt, String),
     SettingsSavedLate(settings_data::SaveAttempt, Settings),
     /// Scan number `gen` reports on this progress from now on: one made with the folders it
     /// skips, read on its worker.
@@ -406,6 +406,7 @@ struct Next {
     export: Option<std::thread::JoinHandle<()>>,
     /// The thread that writes the settings, once one was written.
     writer: Option<SettingsWriter>,
+    settings_applied: std::collections::HashMap<&'static str, u64>,
 }
 
 /// A request to the settings writer.
@@ -425,13 +426,15 @@ enum SettingsJob {
 /// A saved setting and the result of clearing recent searches on its writer thread.
 struct HistoryWrite {
     keep: bool,
-    cleared: Option<Result<search_query::History, String>>,
+    cleared: Option<Result<Option<search_query::History>, String>>,
+    sequence: Option<u64>,
 }
 
 impl HistoryWrite {
     fn landed(keep: bool, path: Option<&Path>) -> Self {
         let cleared = path.filter(|_| !keep).map(search_ui::clear_history_if_off);
-        Self { keep, cleared }
+        let keep = keep || matches!(cleared, Some(Ok(None)));
+        Self { keep, cleared, sequence: None }
     }
 
     fn error(&self) -> Option<String> {
@@ -555,16 +558,18 @@ impl SettingsWriter {
 
     /// Writes the staged keys and handles any history clear before returning the Save result.
     /// A failed Save whose caller stopped waiting is posted and kept for the close note.
-    fn write_now(&self, draft: (Settings, settings_data::SaveAttempt), save: impl FnOnce(&mut Settings) -> std::io::Result<()> + Send + 'static, most: Duration, post: Option<Poster>, history_path: Option<PathBuf>) -> Result<Settings, String> {
+    fn write_now(&self, draft: (Settings, settings_data::SaveAttempt), save: impl FnOnce(&mut Settings) -> std::io::Result<()> + Send + 'static, most: Duration, post: Option<Poster>, history_path: Option<PathBuf>) -> Result<Settings, settings_data::WriteError> {
+        use settings_data::WriteError;
         let (answer, done) = std::sync::mpsc::sync_channel(0);
         let job = move || {
             let (mut staged, attempt) = draft;
             let history_changed = staged.has_pending_key("searchHistory");
-            let written = save(&mut staged).map(|()| staged).map_err(|e| format!("Couldn't save the settings: {e}"));
+            let written = attempt.write(&mut staged, save).map(|()| staged).map_err(|e| format!("Couldn't save the settings: {e}"));
             let mut failed = None;
             if let Some(s) = written.as_ref().ok().filter(|_| history_changed) {
                 let keep = sprawl_shell::search_logic::search_keeps_history(s);
-                let landed = HistoryWrite::landed(keep, history_path.as_deref());
+                let mut landed = HistoryWrite::landed(keep, history_path.as_deref());
+                landed.sequence = Some(attempt.sequence);
                 failed = landed.error();
                 if let Some(post) = &post {
                     post.send(Msg::HistoryLanded(Ok(landed)));
@@ -579,7 +584,7 @@ impl SettingsWriter {
                     }
                     Err(why) => {
                         if let Some(post) = &post {
-                            post.send(Msg::SettingsSaveFailed(why.clone()));
+                            post.send(Msg::SettingsSaveFailed(attempt, why.clone()));
                         }
                         failed = Some(why);
                     }
@@ -588,11 +593,11 @@ impl SettingsWriter {
             failed
         };
         let stopped = || "Sprawl's settings writer stopped, so the settings weren't saved.".to_string();
-        self.tx.send(SettingsJob::Write(Box::new(job))).map_err(|_| stopped())?;
+        self.tx.send(SettingsJob::Write(Box::new(job))).map_err(|_| WriteError::Failed(stopped()))?;
         match done.recv_timeout(most) {
-            Ok(answer) => answer,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!("{SAVE_WAIT_TIMEOUT} {} seconds, so they may not have been saved: press Save again.", most.as_secs())),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
+            Ok(answer) => answer.map_err(WriteError::Failed),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(WriteError::Waiting(format!("{SAVE_WAIT_TIMEOUT} {} seconds, so they may not have been saved: press Save again.", most.as_secs()))),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(WriteError::Failed(stopped())),
         }
     }
 }
@@ -789,6 +794,7 @@ impl Next {
             scan_line: None,
             export: None,
             writer: None,
+            settings_applied: Default::default(),
         }
     }
 
@@ -1085,13 +1091,23 @@ impl Next {
     /// Reflect a completed history write in the window, including any clear error.
     fn history_landed(&mut self, landed: Result<HistoryWrite, String>) {
         match landed {
-            Ok(HistoryWrite { keep, cleared }) => {
+            Ok(HistoryWrite { keep, cleared, sequence }) => {
+                if let Some(sequence) = sequence {
+                    let applied = self.settings_applied.entry("searchHistory").or_default();
+                    if *applied > sequence {
+                        if let Some(Err(why)) = cleared {
+                            self.settings_save_failed(why);
+                        }
+                        return;
+                    }
+                    *applied = sequence;
+                }
                 self.page.settings.remember("searchHistory", if keep { "1" } else { "0" });
                 match cleared {
-                    Some(Ok(history)) => self.page.ui.history = Some(history),
+                    Some(Ok(Some(history))) => self.page.ui.history = Some(history),
                     Some(Err(why)) => self.settings_save_failed(why),
                     None if !keep && self.history_store.disk_path().is_none() => self.clear_recent(),
-                    None => {}
+                    Some(Ok(None)) | None => {}
                 }
             }
             Err(why) => self.settings_save_failed(why),
@@ -1125,7 +1141,6 @@ impl Next {
     /// A row of the saved and recent searches' menu.
     fn saved_pick(&mut self, act: search_ui::Saved) {
         use search_ui::Saved;
-        let keep_on = sprawl_shell::search_logic::search_keeps_history(&self.page.settings);
         match act {
             Saved::Use(q) => {
                 let at = q.len();
@@ -1138,7 +1153,7 @@ impl Next {
                 self.history_change(|h| h.unpin(&q));
             }
             Saved::Clear => self.clear_recent(),
-            Saved::Keep => self.set_keep_history(!keep_on),
+            Saved::Keep => self.set_keep_history(!self.history_store.keeps_history(&self.page.settings)),
         }
     }
 
@@ -1198,7 +1213,7 @@ impl Next {
                 self.page.focus = Focus::Field;
             }
             Hover::Recent => {
-                let keep_on = sprawl_shell::search_logic::search_keeps_history(&self.page.settings);
+                let keep_on = self.history_store.keeps_history(&self.page.settings);
                 // as kept now: another window may have changed it
                 if let Some(h) = self.history_store.load() {
                     self.page.ui.history = Some(h);
@@ -1627,17 +1642,22 @@ impl Next {
         self.read_scan_place();
     }
 
-    fn search_message(&mut self, active: bool, message: Msg) -> Option<Msg> {
+    fn search_message(&mut self, view: &View, message: Msg, mode: impl FnOnce(&mut Self, usize)) -> Option<Msg> {
         match message {
-            Msg::ScanPlace(seq, place) => self.take_scan_place(active, seq, place),
+            Msg::ScanPlace(seq, place) => self.take_scan_place(view.active, seq, place),
             Msg::SearchWorkerExited(worker) => self.search_worker_exited(worker),
             Msg::HistoryLanded(landed) => self.history_landed(landed),
             Msg::HistoryRecovered(Ok(_)) => self.page.ui.history = None,
             Msg::HistoryRecovered(Err(why)) => self.page.said = Some(why),
-            Msg::SettingsSaveFailed(why) => self.settings_save_failed(why),
-            Msg::SettingsSavedLate(attempt, written) => {
+            Msg::SettingsSaveFailed(attempt, why) => {
                 if let Some(sp) = self.settings_open.as_mut() {
-                    sp.late_saved(attempt, &written);
+                    sp.draft.save_finished(&attempt);
+                }
+                self.settings_save_failed(why);
+            }
+            Msg::SettingsSavedLate(attempt, written) => {
+                if let Some(saved_mode) = self.late_settings_saved(view, attempt, &written) {
+                    mode(self, saved_mode);
                 }
             }
             other => return Some(other),
@@ -3116,7 +3136,7 @@ impl App for Next {
     }
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
-        let Some(message) = self.search_message(cx.focused(), message) else {
+        let Some(message) = self.search_message(&view_of(cx), message, |n, mode| n.set_mode(cx, mode)) else {
             cx.request_redraw_all();
             return;
         };
@@ -3166,7 +3186,7 @@ impl App for Next {
             Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
             Msg::Picked(..) => return,
             Msg::Said(text) => self.page.said = Some(text),
-            Msg::ScanPlace(..) | Msg::SearchWorkerExited(_) | Msg::HistoryLanded(_) | Msg::HistoryRecovered(_) | Msg::SettingsSaveFailed(_) | Msg::SettingsSavedLate(..) => unreachable!("handled by search_message"),
+            Msg::ScanPlace(..) | Msg::SearchWorkerExited(_) | Msg::HistoryLanded(_) | Msg::HistoryRecovered(_) | Msg::SettingsSaveFailed(..) | Msg::SettingsSavedLate(..) => unreachable!("handled by search_message"),
             Msg::Space(subject, asked, space) => {
                 if !self.page.header.set_space(&subject, asked, space) {
                     return;
@@ -4861,13 +4881,13 @@ mod tests {
 
     fn deliver_settings_message(n: &mut Next, inbox: &std::sync::mpsc::Receiver<Msg>) {
         let message = inbox.recv_timeout(Duration::from_secs(5)).expect("settings completion");
-        assert!(n.search_message(true, message).is_none());
+        assert!(n.search_message(&WINDOW, message, |_, _| {}).is_none());
     }
 
     /// A window that writes its settings into `file` (made with `keepMe=1`), through a writer
     /// whose first write waits for the gate given, and posts to the channel returned.
     fn writing_window(tag: &str, gate: Option<std::sync::mpsc::Receiver<()>>) -> (Next, sprawl_core::local::OwnedDir, PathBuf, std::sync::mpsc::Receiver<Msg>) {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round5/fixtures");
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round6/fixtures");
         std::fs::create_dir_all(&target).unwrap();
         let dir = sprawl_core::local::OwnedDir::create_in(&target, tag).unwrap();
         let file = dir.path().join("Sprawl").join("settings.ini");
@@ -4963,12 +4983,10 @@ mod tests {
         assert_eq!(n.page.settings.get("searchHistory"), Some("0"));
     }
 
-    #[test]
-    fn a_delayed_opt_out_clear_preserves_a_query_recorded_after_reenable() {
-        let (mut a, _dir, file, a_inbox) = writing_window("delayed-opt-out", None);
+    fn pause_after_history_opt_out(a: &mut Next, file: &Path) -> std::sync::mpsc::Sender<()> {
         let (written, off_landed) = std::sync::mpsc::channel();
         let (resume, wait) = std::sync::mpsc::channel();
-        let ini = file.clone();
+        let ini = file.to_path_buf();
         a.writer = Some(SettingsWriter::spawn(move |batch| {
             save_settings_with(batch, Settings::load_from(&ini), |s| s.save_unstamped_to(&ini))?;
             written.send(()).unwrap();
@@ -4977,6 +4995,13 @@ mod tests {
         }, |_| {}));
         a.set_keep_history(false);
         off_landed.recv_timeout(Duration::from_secs(5)).expect("A wrote the opt-out");
+        resume
+    }
+
+    #[test]
+    fn a_delayed_opt_out_clear_preserves_a_query_recorded_after_reenable() {
+        let (mut a, _dir, file, a_inbox) = writing_window("delayed-opt-out", None);
+        let resume = pause_after_history_opt_out(&mut a, &file);
         assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(false));
 
         let mut b = next();
@@ -5001,10 +5026,38 @@ mod tests {
         assert_eq!(history.recent.first().map(String::as_str), Some("query after re-enable"));
         assert_eq!(history.pinned, ["pinned one"]);
         assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(a.page.settings.bool("searchHistory"), Some(true), "the clear reported the preference it observed");
+
+        a.page.settings.remember("searchHistory", "0");
+        a.fire_search(Instant::now(), Hover::Recent, &l);
+        let (_, menu) = a.page.ui.menu.as_ref().unwrap();
+        let keep = menu.items.iter().find(|item| matches!(item.id, search_ui::Pop::Saved(search_ui::Saved::Keep))).unwrap();
+        assert!(keep.checked, "opening the menu read B's stored preference");
     }
 
     #[test]
-    fn first_visible_frame_finishes_an_interrupted_opt_out_on_the_writer() {
+    fn a_superseded_opt_out_does_not_read_unavailable_history() {
+        let (mut a, _dir, file, inbox) = writing_window("skip-unavailable-history", None);
+        let path = file.with_file_name("searches.txt");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let resume = pause_after_history_opt_out(&mut a, &file);
+        let mut b = next();
+        b.saves = true;
+        b.writer = Some(writer_over(&file, None));
+        b.history_store = search_ui::HistoryStore::Disk(path.clone());
+        b.set_keep_history(true);
+        assert_eq!(b.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut a, &inbox);
+        assert_eq!(a.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+        assert!(a.page.said.is_none(), "{:?}", a.page.said);
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn startup_recovery_waits_for_earlier_writes_and_reports_io_errors() {
         let (resume, gate) = std::sync::mpsc::channel();
         let (mut n, _dir, file, inbox) = writing_window("startup-recovery", Some(gate));
         let path = file.with_file_name("searches.txt");
@@ -5035,6 +5088,93 @@ mod tests {
         assert!(n.first_visible_frame(true));
         deliver_settings_message(&mut n, &inbox);
         assert!(n.page.said.as_deref().is_some_and(|why| why.contains("recent searches")));
+    }
+
+    #[test]
+    fn a_second_save_rewrites_timed_out_keys_even_at_the_original_value() {
+        let (mut n, _dir, file, inbox) = writing_window("retry-save", None);
+        let mut initial = Settings::load_from(&file);
+        initial.set_bool("searchHistory", false);
+        initial.set("scanExclude", r"D:\Old");
+        initial.save_unstamped_to(&file).unwrap();
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("searchHistory", "1");
+        sp.draft.set("scanExclude", r"D:\Old;D:\First");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, bad)| bad && why.starts_with(SAVE_WAIT_TIMEOUT)));
+
+        sp.draft.set("searchHistory", "0");
+        sp.draft.set("scanExclude", r"D:\Old");
+        let close_before_retry = sp.ask_close();
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        let retry_waited = sp.note().is_some_and(|(why, bad)| bad && why.starts_with(SAVE_WAIT_TIMEOUT));
+        let close_while_waiting = sp.ask_close();
+        n.settings_open = Some(sp);
+
+        let other = writer_over(&file, None);
+        other.set("scanExclude", r"D:\Old;D:\Other".into());
+        assert_eq!(other.flush(SETTINGS_FLUSH), Ok(()));
+        resume.send(()).unwrap();
+        assert_eq!(n.writer.as_ref().unwrap().flush(SETTINGS_CLOSE_WAIT), Ok(()));
+        let disk = Settings::load_from(&file);
+        assert_eq!(disk.bool("searchHistory"), Some(false));
+        assert_eq!(disk.get("scanExclude"), Some(r"D:\Old;D:\Other"), "the retry undoes its own first edit and preserves the other writer's addition");
+        assert_eq!(close_before_retry, settings_page::Outcome::Redraw);
+        assert_eq!(close_while_waiting, settings_page::Outcome::Redraw);
+        assert!(retry_waited);
+        for _ in 0..4 {
+            deliver_settings_message(&mut n, &inbox);
+        }
+        let close = n.settings_open.as_mut().unwrap().ask_close();
+        n.route_settings_outcome(&WINDOW, close, |n, out| {
+            assert_eq!(out, settings_page::Outcome::Quit);
+            assert_eq!(n.finish_quit(), None);
+        });
+    }
+
+    #[test]
+    fn a_late_save_updates_window_units_and_a_newer_save_wins() {
+        // Other tests read the global formatter while painting, so exercise it in a test process of its own.
+        const CHILD: &str = "SPRAWL_ROUND6_FORMAT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::a_late_save_updates_window_units_and_a_newer_save_wins"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+        let (mut n, _dir, file, inbox) = writing_window("late-window-units", None);
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("decimal", "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        n.settings_open = Some(sp);
+        resume.send(()).unwrap();
+
+        sprawl_shell::format::DECIMAL.store(false, Ordering::Relaxed);
+        deliver_settings_message(&mut n, &inbox);
+        assert_eq!(n.page.settings.bool("decimal"), Some(true));
+        assert_eq!(sprawl_shell::format::size(1000), "1.0 KB");
+
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut older = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        older.draft.set("oAuto", "0");
+        assert_eq!(older.save(), settings_page::Outcome::Redraw);
+        resume.send(()).unwrap();
+        let old_done = inbox.recv_timeout(Duration::from_secs(5)).expect("older Save finished");
+        assert!(matches!(old_done, Msg::SettingsSavedLate(..)));
+
+        let mut latest = settings_over(&mut n, &file);
+        latest.draft.set("oAuto", "1");
+        let out = latest.save();
+        n.settings_open = Some(latest);
+        n.route_settings_outcome(&WINDOW, out, |_, effect| assert_eq!(effect, settings_page::Outcome::Mode(0)));
+        assert!(n.search_message(&WINDOW, old_done, |_, _| {}).is_none());
+        assert_eq!(n.page.settings.bool("oAuto"), Some(true), "the older message cannot undo a newer Save");
     }
 
     #[test]
@@ -5082,7 +5222,7 @@ mod tests {
         a.saved_pick(search_ui::Saved::Keep);
         let landed = inbox.recv_timeout(Duration::from_secs(5)).expect("history write completed");
         assert!(search_query::history_load_at(&path).recent.is_empty(), "the writer cleared disk before UI delivery");
-        assert!(a.search_message(true, landed).is_none());
+        assert!(a.search_message(&WINDOW, landed, |_, _| {}).is_none());
         assert_eq!(a.history().pinned, ["pinned one"]);
         assert_eq!(b.history().recent.first().unwrap(), "from the other window");
 
@@ -5444,7 +5584,7 @@ mod tests {
         assert!(n.page.searching, "the job made it into the worker's queue");
         let exit = inbox.recv_timeout(Duration::from_secs(5)).expect("worker exit notification");
         assert!(matches!(exit, Msg::SearchWorkerExited(_)));
-        assert!(n.search_message(true, exit).is_none());
+        assert!(n.search_message(&WINDOW, exit, |_, _| {}).is_none());
         assert!(!n.page.searching);
         assert!(n.page.hits.error.as_deref().is_some_and(|why| why.contains("Search stopped")));
         assert!(n.search_tx.is_none());
@@ -5673,10 +5813,10 @@ mod tests {
         let l = n.page.lay(WINDOW.w, WINDOW.h);
         n.search_window_event(&Event::Focus(false), &l);
         let seq = n.place_seq;
-        assert!(n.search_message(false, Msg::ScanPlace(seq, scan_place_of(dir.path()))).is_none());
+        assert!(n.search_message(&View { active: false, ..WINDOW }, Msg::ScanPlace(seq, scan_place_of(dir.path())), |_, _| {}).is_none());
         assert!(n.page.ui.suggest.is_none(), "the late scan reopened suggestions");
 
-        assert!(n.search_message(true, Msg::ScanPlace(seq, scan_place_of(dir.path()))).is_none());
+        assert!(n.search_message(&WINDOW, Msg::ScanPlace(seq, scan_place_of(dir.path())), |_, _| {}).is_none());
         assert!(n.page.ui.suggest.is_some());
         draw_in_test(&mut n, &WINDOW);
         assert!(!n.page.ui.suggest_rows.is_empty(), "suggestions are drawn while the window has focus");

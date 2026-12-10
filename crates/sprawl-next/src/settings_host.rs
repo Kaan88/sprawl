@@ -276,7 +276,28 @@ impl Next {
     /// has it do. The light or dark saved, to show; None with no page open.
     pub(crate) fn take_saved(&mut self, view: &View, keys: &[&'static str]) -> Option<usize> {
         let sp = self.settings_open.as_ref()?;
-        let saved = with_saved(&self.page.settings, &sp.draft.settings, keys);
+        let written = sp.draft.settings.clone();
+        self.settings_applied.extend(keys.iter().map(|&key| (key, sp.draft.saved_at(key))));
+        self.apply_saved_settings(view, &written, keys)
+    }
+
+    pub(crate) fn late_settings_saved(&mut self, view: &View, attempt: settings_data::SaveAttempt, written: &Settings) -> Option<usize> {
+        let sequence = attempt.sequence;
+        let keys: Vec<_> = attempt.keys().filter(|&key| {
+            self.settings_applied.get(key).is_none_or(|&applied| applied < sequence)
+        }).collect();
+        if let Some(sp) = self.settings_open.as_mut() {
+            sp.late_saved(attempt, written);
+        }
+        self.settings_applied.extend(keys.iter().map(|&key| (key, sequence)));
+        self.apply_saved_settings(view, written, &keys)
+    }
+
+    fn apply_saved_settings(&mut self, view: &View, written: &Settings, keys: &[&'static str]) -> Option<usize> {
+        if keys.is_empty() {
+            return None;
+        }
+        let saved = with_saved(&self.page.settings, written, keys);
         let stored: Vec<&str> = keys.iter().flat_map(|k| settings_data::stored_keys(k)).copied().collect();
         if stored.contains(&"decimal") {
             sprawl_shell::format::DECIMAL.store(saved.bool("decimal") == Some(true), std::sync::atomic::Ordering::Relaxed);
