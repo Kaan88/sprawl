@@ -376,7 +376,15 @@ impl Schema {
 
     fn count_sql(&self, kind: Edit) -> Vec<String> {
         match kind {
-            Edit::FirefoxHistory => self.history_ops().into_iter().map(|(_, c)| c).collect(),
+            Edit::FirefoxHistory => {
+                let mut v: Vec<String> = self.history_ops().into_iter().map(|(_, c)| c).collect();
+                // the cached origin sums go too: rows taken out like any other, so the review
+                // counts them and the run's ceiling holds them
+                if self.has_meta {
+                    v.push(format!("SELECT COUNT(*) FROM moz_meta WHERE key LIKE '{META_SUMS}'"));
+                }
+                v
+            }
             Edit::FirefoxForms => vec!["SELECT COUNT(*) FROM moz_formhistory".to_string()],
             Edit::ChromiumAutofill => vec!["SELECT COUNT(*) FROM autofill".to_string()],
         }
@@ -415,7 +423,7 @@ impl Schema {
                 }
                 // the cached origin frecency sums are rebuilt from the pages that are left
                 if self.has_meta {
-                    v.push(("DELETE FROM moz_meta WHERE key LIKE 'origin_%frecency%'".to_string(), false));
+                    v.push((format!("DELETE FROM moz_meta WHERE key LIKE '{META_SUMS}'"), true));
                 }
                 v
             }
@@ -424,6 +432,9 @@ impl Schema {
         }
     }
 }
+
+/// The keys of Firefox's cached origin frecency sums in `moz_meta` (rebuilt from the pages left).
+const META_SUMS: &str = "origin_%frecency%";
 
 fn integrity(conn: &Connection) -> Result<(), String> {
     passes(conn, "integrity_check", "the database")
@@ -1036,7 +1047,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let before = std::fs::read(&db_path).unwrap();
         let backups = base.join("backups").join("privacy.firefox-history").join(stamp().unwrap());
         let rows = apply(Edit::FirefoxHistory, &db_path, &[], &backups, "Firefox", &Spare::default()).unwrap();
-        assert_eq!(rows, 23, "7 visits, 3 pages, and the rows keyed to them");
+        assert_eq!(rows, 26, "7 visits, 3 pages, the rows keyed to them, and Firefox's 3 cached origin sums");
         let c = open(&db_path);
         assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_historyvisits"), 0);
         let left: Vec<i64> = { let mut s = c.prepare("SELECT id FROM moz_places ORDER BY id").unwrap(); s.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect() };
@@ -1263,11 +1274,11 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let db_path = base.join("places.sqlite");
         places_db(&db_path, 89);
         let before = std::fs::read(&db_path).unwrap();
-        assert_eq!(rows(Edit::FirefoxHistory, &db_path), Some(23));
+        assert_eq!(rows(Edit::FirefoxHistory, &db_path), Some(26));
         assert_eq!(std::fs::read(&db_path).unwrap(), before, "measuring wrote nothing");
         assert_eq!(rows(Edit::FirefoxHistory, &base.join("missing.sqlite")), None);
         // and it agrees with the edit
-        assert_eq!(apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap(), 23);
+        assert_eq!(apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap(), 26);
 
     }
 
@@ -1282,7 +1293,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
             c.pragma_update(None, "journal_mode", "WAL").unwrap();
         }
         let rows = apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap();
-        assert_eq!(rows, 23);
+        assert_eq!(rows, 26);
         let c = open(&db_path);
         assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_historyvisits"), 0);
         assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_places"), 2);
@@ -1301,7 +1312,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         }
         let names = |p: &Path| { let mut v: Vec<String> = std::fs::read_dir(p).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(); v.sort(); v };
         let before = names(&base);
-        assert_eq!(rows(Edit::FirefoxHistory, &db_path), Some(23), "the main file is read");
+        assert_eq!(rows(Edit::FirefoxHistory, &db_path), Some(26), "the main file is read");
         assert_eq!(names(&base), before, "nothing was made beside it");
 
     }
@@ -1320,11 +1331,11 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let f = found.iter().find(|f| f.title == "Firefox: Browsing history (default-release)").expect("the history part");
         assert_eq!(f.bytes, 0, "a privacy edit is never counted as space");
         assert!(
-            matches!(&f.action, Some(crate::finding::Action::Edit { part, file, rows }) if part == "privacy.firefox/history" && file == &db && *rows == 23),
+            matches!(&f.action, Some(crate::finding::Action::Edit { part, file, rows }) if part == "privacy.firefox/history" && file == &db && *rows == 26),
             "{:?}",
             f.action
         );
-        assert!(f.evidence.iter().any(|e| e.contains("At least 23 rows would go")), "{:?}", f.evidence);
+        assert!(f.evidence.iter().any(|e| e.contains("At least 26 rows would go")), "{:?}", f.evidence);
         // the fixture's other databases aren't readable as their formats, so their parts aren't offered
         assert!(!found.iter().any(|f| f.title.contains("Form history") || f.title.contains("Autofill")), "{found:?}");
         // the safety check takes it, with no space claimed
@@ -1338,7 +1349,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert!(crate::safety::check_in(&bad, &tree, &never, crate::safety::CACHE_CARVE_OUTS, home, Some(&places)).is_err());
         // the review's preview: the database, its size and the rows, never bytes to free
         let preview = crate::clean::edit_preview(crate::privacy::part("privacy.firefox/history").unwrap(), &db, &crate::clean::Spare::default(), &places);
-        assert_eq!((preview.bytes, preview.files, preview.rows), (0, 1, 23));
+        assert_eq!((preview.bytes, preview.files, preview.rows), (0, 1, 26));
         assert_eq!(preview.biggest[0].0, db);
 
     }
@@ -1445,16 +1456,16 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let base = dir("shown-rows");
         let db_path = base.join("places.sqlite");
         places_db(&db_path, 89);
-        assert_eq!(rows(Edit::FirefoxHistory, &db_path), Some(23), "what the review's read counts");
+        assert_eq!(rows(Edit::FirefoxHistory, &db_path), Some(26), "what the review's read counts, the cached origin sums included");
         let before = std::fs::read(&db_path).unwrap();
         let folder = base.join("backups").join(stamp().unwrap());
         let mut notes = Vec::new();
-        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &folder, Some(22), "Firefox", &Spare::default(), &|| Ok(()), &mut notes).unwrap_err();
-        assert!(err.contains("more rows to take out than the review showed (23 now, 22 shown)") && err.ends_with(ROLLED_BACK), "{err}");
+        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &folder, Some(25), "Firefox", &Spare::default(), &|| Ok(()), &mut notes).unwrap_err();
+        assert!(err.contains("more rows to take out than the review showed (26 now, 25 shown)") && err.ends_with(ROLLED_BACK), "{err}");
         assert_eq!(std::fs::read(&db_path).unwrap(), before, "not a row changed");
         assert!(!folder.exists(), "no copy kept");
         let folder = base.join("backups").join(stamp().unwrap() + "-2");
-        assert_eq!(apply_guarded(Edit::FirefoxHistory, &db_path, &[], &folder, Some(23), "Firefox", &Spare::default(), &|| Ok(()), &mut notes), Ok(23));
+        assert_eq!(apply_guarded(Edit::FirefoxHistory, &db_path, &[], &folder, Some(26), "Firefox", &Spare::default(), &|| Ok(()), &mut notes), Ok(26));
     }
 
     /// The copy's folder is made new. One already there (a clock put back to an earlier time) is
