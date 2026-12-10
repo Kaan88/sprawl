@@ -1840,9 +1840,9 @@ impl App for Next {
         self.marks.step("place restored");
         // The list of saved scans and every place are read on other threads: the box is on
         // screen and takes typing first, and the results fill in when they are read.
-        let (proxy, folders) = (cx.proxy(), std::mem::take(&mut self.folders));
+        let (proxy, folders, profile) = (cx.proxy(), std::mem::take(&mut self.folders), self.saves);
         std::thread::spawn(move || {
-            for Pending { label, read } in find::pending(&folders, &settings) {
+            for Pending { label, read } in find::pending(&folders, &settings, profile) {
                 if !proxy.send(Msg::Reading(label.clone())) {
                     return;
                 }
@@ -2558,7 +2558,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
 fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
     sprawl_advisor::set_read_only(true);
-    let dark = a.dark.unwrap_or_else(platform::system_is_dark);
+    let dark = a.dark.unwrap_or(true);
     let mut gfx = Gfx::new();
     let mut page = Page::with_policy(dark, false, &Settings::default(), gfx.has_system_icon(page::icon::SEARCH), run_policy(a));
     if let Some(section) = &a.settings {
@@ -2735,6 +2735,10 @@ fn run_policy(a: &Args) -> cleaners_page::Policy {
     cleaners_page::Policy::for_run(a.shot.is_some(), a.time || a.seconds.is_some())
 }
 
+fn startup_settings(policy: cleaners_page::Policy, load: impl FnOnce() -> Settings + Send + 'static) -> Option<std::thread::JoinHandle<Settings>> {
+    policy.profile.then(|| std::thread::spawn(load))
+}
+
 fn main() {
     let main = Instant::now();
     clock::born();
@@ -2752,27 +2756,26 @@ fn main() {
         }
         return;
     }
+    let policy = run_policy(&a);
+    if !policy.profile {
+        sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
+        sprawl_advisor::set_read_only(true);
+    }
     // The settings (one small file) are read on another thread while the window is made: the
     // window's place, the table's columns and the menus' ticks need them before the first
     // frame, and the read costs a few milliseconds the window need not wait for.
-    let reading = std::thread::spawn(Settings::load);
+    let reading = startup_settings(policy, Settings::load);
     let mut marks = Marks { main: Some(main), ..Marks::default() };
     marks.step("arguments read");
     let dark = platform::system_is_dark();
     marks.step("theme asked");
-    // what this run may read and write of the user's, settled before the page is made: a
-    // timed run reads none of it and writes nothing, the Advisor's own files included
-    let policy = run_policy(&a);
-    if policy != cleaners_page::Policy::LIVE {
-        sprawl_advisor::set_read_only(true);
-    }
     let mut page = Page::with_policy(dark, false, &Settings::default(), false, policy);
     marks.step("page made");
     if !a.query.is_empty() {
         // searched as soon as a place is read
         page.field.field_mut().set_text(&a.query);
     }
-    let app = Next::new(page, Some(reading), a.folders, a.time, a.seconds, marks);
+    let app = Next::new(page, reading, a.folders, a.time, a.seconds, marks);
     // `dark` is kept by the host through the system's settings changes (the toolkit's W14)
     let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env();
     if let Err(e) = host::run(config, app) {
