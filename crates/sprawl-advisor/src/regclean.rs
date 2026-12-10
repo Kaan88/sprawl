@@ -651,13 +651,13 @@ fn index_names(name: &str, kind: u32, data: &[u8]) -> Option<Vec<String>> {
     const REG_EXPAND_SZ: u32 = 2;
     const REG_BINARY: u32 = 3;
     if name.eq_ignore_ascii_case("MRUList") {
-        if !(kind == REG_SZ || kind == REG_EXPAND_SZ) || data.len() % 2 != 0 {
+        if !(kind == REG_SZ || kind == REG_EXPAND_SZ) || !data.len().is_multiple_of(2) {
             return None;
         }
         let units: Vec<u16> = data.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
         Some(String::from_utf16(&units).ok()?.chars().map(|c| c.to_string()).collect())
     } else {
-        if kind != REG_BINARY || data.len() % 4 != 0 {
+        if kind != REG_BINARY || !data.len().is_multiple_of(4) {
             return None;
         }
         Some(data.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).take_while(|&n| n != u32::MAX).map(|n| n.to_string()).collect())

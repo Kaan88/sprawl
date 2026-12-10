@@ -479,7 +479,6 @@ fn apply(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browser: &str,
 /// is made new: one that is already there is somebody's earlier copy, and it is neither written
 /// into nor removed.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, max_rows: Option<u64>, browser: &str, spare: &Spare, guard: &dyn Fn() -> Result<(), String>, notes: &mut Vec<String>) -> Result<u64, String> {
     let held = crate::clean::hold_plain(db, spare)?;
     let mut held_sides = Vec::new();

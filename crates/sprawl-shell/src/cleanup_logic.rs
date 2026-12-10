@@ -3204,8 +3204,11 @@ mod run_tests {
         /// What each execution was handed: the item, its action, the receipts, the Keep list.
         execs: Arc<Mutex<Vec<String>>>,
         /// And what its review showed of it.
-        shown: Arc<Mutex<Vec<(String, Option<clean::Shown>)>>>,
+        shown: ShownSeen,
     }
+
+    /// Each execution's item and what its review showed of it.
+    type ShownSeen = Arc<Mutex<Vec<(String, Option<clean::Shown>)>>>;
 
     fn name(p: &Path) -> String {
         p.file_name().unwrap().to_string_lossy().into_owned()
