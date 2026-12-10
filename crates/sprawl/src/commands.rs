@@ -1500,14 +1500,26 @@ enum AfterCheck {
 /// a re-check after a yes. A refusal stops the Delete, first check or re-check alike: a yes
 /// takes new items the question didn't list, so it is never built from a check that didn't look.
 fn after_check(found: Result<sprawl_advisor::clean::Surprises, String>, prior: Option<sprawl_advisor::clean::Surprises>) -> AfterCheck {
-    let found = match found {
+    let mut found = match found {
         Ok(f) => f,
         Err(why) => return AfterCheck::Refused(why),
     };
-    match prior {
-        // asked again only when there is more than the question said
-        Some(prior) if !found_more(&prior, &found) => AfterCheck::Go(take_of(&found)),
-        _ => AfterCheck::Ask(found),
+    let Some(prior) = prior else { return AfterCheck::Ask(found) };
+    // what an earlier question said it would leave stays left (the union), and a re-check that
+    // can read some of it now asks again rather than take it quietly
+    use sprawl_advisor::clean::ascii_key;
+    let now: std::collections::HashSet<String> = found.unseen.iter().map(|p| ascii_key(p)).collect();
+    let released = prior.unseen.iter().any(|p| !now.contains(&ascii_key(p)));
+    for p in &prior.unseen {
+        if !found.unseen.iter().any(|q| ascii_key(q) == ascii_key(p)) {
+            found.unseen.push(p.clone());
+        }
+    }
+    // asked again only when there is more than the question said
+    if !released && !found_more(&prior, &found) {
+        AfterCheck::Go(take_of(&found))
+    } else {
+        AfterCheck::Ask(found)
     }
 }
 
@@ -2263,6 +2275,27 @@ mod tests {
         let code = &code[..code.find("#[cfg(test)]").unwrap()];
         assert_eq!(code.matches("Take { new: true").count(), 1);
         assert_eq!(code.matches("take_of(").count(), 3, "defined, and used on a yes and on a quiet re-check");
+    }
+
+    /// Astra and Fable on PR 27, round 7 #1: what a question said it would leave stays left
+    /// through a quiet re-check, even when the re-check can read it now: that asks again, and
+    /// the question it asks still leaves it.
+    #[test]
+    fn a_promise_to_leave_something_stands_through_a_re_check() {
+        use sprawl_advisor::clean::Surprises;
+        let dark = PathBuf::from(r"C:\t\dark");
+        let asked = Surprises { all_new: Some(vec![]), unseen: vec![dark.clone()], ..Default::default() };
+        // the re-check after a minute reads it
+        let readable = Surprises { all_new: Some(vec![]), ..Default::default() };
+        match after_check(Ok(readable), Some(asked.clone())) {
+            AfterCheck::Ask(again) => assert_eq!(again.unseen, [dark.clone()], "the new question still leaves it"),
+            _ => panic!("a re-check that would release it must ask again"),
+        }
+        // still unreadable: the yes stands, and keeps it
+        match after_check(Ok(asked.clone()), Some(asked)) {
+            AfterCheck::Go(t) => assert!(t.unseen.contains(&dark) && keeps_after(&[], &t).contains(&dark)),
+            _ => panic!("nothing more: the yes stands"),
+        }
     }
 
     /// Astra on PR 27, round 6 #1: what the check couldn't see goes into the yes, which keeps
