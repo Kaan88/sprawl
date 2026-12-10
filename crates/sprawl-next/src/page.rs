@@ -1223,7 +1223,7 @@ mod tests {
         page.paint(&mut p, &v, None);
         assert!(page.menu_bounds().is_none());
         page.strip.open_menu(0);
-        let l = lay(v.w, v.h, true);
+        let l = page.lay(v.w, v.h);
         page.col_menu = Some(Menu::new(page.table.column_menu("Reset columns", |c| c), l.header.cx(), l.header.bottom(), false).with_look(menu_look()));
         let taken = |page: &Page| (page.strip.cascade().and_then(|c| c.menu(0)).map(|m| m.glass_taken()), page.col_menu.as_ref().map(|m| m.glass_taken()));
         page.paint(&mut p, &v, None);
@@ -1303,7 +1303,7 @@ mod tests {
         assert_eq!(page.picks.len(), 1);
         differs(&page, &v, "the tick on another row");
         // a column's title being moved along the header
-        let l = lay(v.w, v.h, page.show_header);
+        let l = page.lay(v.w, v.h);
         page.table.layout(l.rows.w - 12.0);
         let title = page.table.cell(l.header, page.table.index_of(COL_SIZE).unwrap());
         assert!(page.table.press_movable(l.header, title.cx(), title.cy()).is_some());
