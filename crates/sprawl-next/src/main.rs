@@ -246,6 +246,9 @@ struct Next {
     place: Saver,
     /// Whether this run may write settings: not a timing run (`--time-first-paint`, `--seconds`).
     saves: bool,
+    /// Whether this run may read the user's own files (the folders Settings > Scanning skips,
+    /// in `settings.ini`): not a timing run, whose policy is sealed (`run_policy`).
+    profile: bool,
     /// When the tab was last changed: the line under the tabs slides for a moment after.
     tab_moved: Option<Instant>,
     /// The caret's blink time, read from the system at start.
@@ -555,6 +558,7 @@ impl Next {
             header_down: false,
             place: Saver::new(),
             saves: !time && seconds.is_none(),
+            profile: !time && seconds.is_none(),
             tab_moved: None,
             blink: None,
             pointer: (-1.0, -1.0),
@@ -944,8 +948,10 @@ impl Next {
     }
 
     fn scan_worker_with<S: FnOnce(Arc<Progress>) + Send, E: FnOnce() -> Vec<PathBuf> + Send>(&self, source: Source, progress: Arc<Progress>, swap: S, exclusions: E) -> impl FnOnce() -> std::io::Result<Tree> + Send + use<S, E> {
-        let benchmark = self.bench.is_some();
-        scan_reader(source, move || if benchmark { Vec::new() } else { exclusions() }, progress, swap)
+        // a benchmark, or a run sealed from the user's profile (`--seconds`, `--time-first-paint`),
+        // reads no settings file: nothing is skipped
+        let sealed = self.bench.is_some() || !self.profile;
+        scan_reader(source, move || if sealed { Vec::new() } else { exclusions() }, progress, swap)
     }
 
     /// A scan is asked for: its request number. Whatever was asked before and is still being
@@ -3590,6 +3596,14 @@ mod tests {
         assert_eq!(timed.seconds, Some(3));
         let n = Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), timed.time, timed.seconds, Marks::default());
         assert!(!n.saves, "a timed run writes nothing");
+        // Round 5 #6: and its scans read no settings.ini: Select folder in a `--seconds`
+        // window skips nothing the user's settings name
+        let fixture = temp("timed-scan");
+        let skip = fixture.path().join("skip-me");
+        std::fs::create_dir(&skip).unwrap();
+        std::fs::write(skip.join("kept.bin"), b"timed fixture").unwrap();
+        let read = n.scan_worker_with(Source::Folder(fixture.path().to_path_buf()), Progress::new(), |_| {}, move || vec![skip]);
+        assert_eq!(read().unwrap().nodes[ROOT].files, 1, "the profile's exclusions were not read");
         let mut n = n;
         n.write_setting("units", "uGB".into());
         assert!(n.writer.is_none() && n.draft_writer().is_none(), "and has no writer, nor a Save");
