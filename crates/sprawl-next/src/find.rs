@@ -44,9 +44,10 @@ pub struct Pending {
 }
 
 /// Reads `folder` now, the fastest way this process may (the folder walk unless it runs as
-/// administrator on NTFS), and keeps only what a search needs.
-pub fn scan(folder: &Path) -> Result<Place, String> {
-    let progress = sprawl_core::Progress::new();
+/// administrator on NTFS), and keeps only what a search needs. `skips`: the folders not read,
+/// Settings > Scanning's list as the WinUI front end's scans take it (none for a picture).
+pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
+    let progress = sprawl_core::Progress::with_exclusions(skips);
     let tree = sprawl_core::scan_auto(folder, &progress).map_err(|e| e.to_string())?;
     Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors })
 }
@@ -61,7 +62,7 @@ pub fn pending(folders: &[PathBuf], settings: &Settings) -> Vec<Pending> {
             .iter()
             .map(|f| {
                 let folder = f.clone();
-                Pending { label: f.display().to_string(), read: Box::new(move || scan(&folder)) }
+                Pending { label: f.display().to_string(), read: Box::new(move || scan(&folder, &sprawl_advisor::exclusions::configured())) }
             })
             .collect();
     }
@@ -216,7 +217,7 @@ mod tests {
     #[test]
     fn a_folder_read_now_is_searched_with_sprawls_own_query_language_and_sorted_by_size() {
         let dir = fixture("one");
-        let place = Arc::new(scan(&dir).unwrap());
+        let place = Arc::new(scan(&dir, &[]).unwrap());
         assert_eq!(place.items(), 4);
         let cancel = AtomicBool::new(false);
         let all = search(std::slice::from_ref(&place), "file:", (SortBy::Size, true), 7, &cancel).unwrap();
@@ -231,7 +232,7 @@ mod tests {
     #[test]
     fn an_empty_box_finds_nothing_and_a_word_not_understood_is_reported_not_searched() {
         let dir = fixture("two");
-        let place = Arc::new(scan(&dir).unwrap());
+        let place = Arc::new(scan(&dir, &[]).unwrap());
         let cancel = AtomicBool::new(false);
         let none = search(std::slice::from_ref(&place), "  ", (SortBy::Size, true), 1, &cancel).unwrap();
         assert!(none.rows.is_empty() && none.error.is_none());
@@ -244,7 +245,7 @@ mod tests {
     fn two_places_are_merged_in_the_sort_order_and_a_cancelled_search_answers_nothing() {
         let (a, b) = (fixture("three-a"), fixture("three-b"));
         std::fs::write(b.join("huge.bin"), vec![b'x'; 9000]).unwrap();
-        let places = [Arc::new(scan(&a).unwrap()), Arc::new(scan(&b).unwrap())];
+        let places = [Arc::new(scan(&a, &[]).unwrap()), Arc::new(scan(&b, &[]).unwrap())];
         let cancel = AtomicBool::new(false);
         let hits = search(&places, "ext:bin", (SortBy::Size, true), 1, &cancel).unwrap();
         let rows: Vec<(u32, String)> = hits.rows.iter().map(|&(k, id)| (k, places[k as usize].ix.name(id))).collect();

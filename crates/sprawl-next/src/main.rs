@@ -233,6 +233,19 @@ fn export_new(dir: &Path, stamp: &str, tree: &Tree) -> (PathBuf, std::io::Result
     (path, Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a thousand exports of this minute are there already")))
 }
 
+/// What reading `source` takes: the progress it reports on, made with `skips` (the folders not
+/// read) as the WinUI front end makes it (`Progress::with_exclusions`), and the read itself, for
+/// a worker to run.
+fn scan_reader(source: Source, skips: &[PathBuf]) -> (Arc<Progress>, impl FnOnce() -> std::io::Result<Tree> + Send) {
+    let progress = Progress::with_exclusions(skips);
+    let reading = progress.clone();
+    let read = move || match &source {
+        Source::Folder(p) => sprawl_core::scan_auto(p, &reading),
+        Source::Csv(p) => sprawl_core::load_csv(p, &reading),
+    };
+    (progress, read)
+}
+
 impl Next {
     /// The window's state before it opens: `page` as made, the settings being read on
     /// `settings`, the folders to read, and whether this is a timing run (which writes nothing).
@@ -430,17 +443,14 @@ impl Next {
         let Some(proxy) = self.proxy.clone() else { return };
         self.scan_gen += 1;
         let gen = self.scan_gen;
-        let progress = Progress::new();
         let subject = match &source {
             Source::Folder(p) | Source::Csv(p) => p.clone(),
         };
-        let reading = progress.clone();
+        // the folders Settings > Scanning says to skip, read as the WinUI front end's
+        // start_scan reads them, each time a scan starts
+        let (progress, read) = scan_reader(source, &sprawl_advisor::exclusions::configured());
         std::thread::spawn(move || {
-            let result = match &source {
-                Source::Folder(p) => sprawl_core::scan_auto(p, &reading),
-                Source::Csv(p) => sprawl_core::load_csv(p, &reading),
-            };
-            proxy.send(Msg::Scanned(gen, result));
+            proxy.send(Msg::Scanned(gen, read()));
         });
         self.set_title(cx, Some(&subject));
         self.page.header.job = Some(Job { subject, progress, started: Instant::now() });
@@ -1888,7 +1898,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         }
     }
     for f in &a.folders {
-        match find::scan(f) {
+        match find::scan(f, &[]) {
             Ok(place) => page.places.push(Arc::new(place)),
             Err(why) => page.failed.push((f.display().to_string(), why)),
         }
@@ -2097,5 +2107,33 @@ mod tests {
         let scope = n.export_scope().unwrap().unwrap();
         assert!(Arc::ptr_eq(&scope, &filtered), "the filter's view, as the WinUI front end exports its shown tree");
         assert_eq!(scope.nodes[ROOT].size, 10);
+    }
+
+    /// A folder with `keep\a.bin` (100 bytes) and `skip\b.bin` (5000 bytes).
+    fn two_folders() -> sprawl_core::local::OwnedDir {
+        let dir = temp("skips");
+        for (sub, n) in [("keep", 100), ("skip", 5000)] {
+            std::fs::create_dir(dir.path().join(sub)).unwrap();
+            std::fs::write(dir.path().join(sub).join(format!("{sub}.bin")), vec![b'x'; n]).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn the_folders_settings_says_to_skip_are_not_read_by_a_scan_nor_by_a_folder_read_at_start() {
+        let dir = two_folders();
+        // the list as Settings > Scanning keeps it, parsed by the WinUI front end's own code
+        let skips = sprawl_advisor::exclusions::parse(&dir.path().join("skip").display().to_string()).unwrap();
+        let (progress, read) = scan_reader(Source::Folder(dir.path().to_path_buf()), &skips);
+        assert!(progress.excludes(&dir.path().join("skip").join("skip.bin")));
+        let tree = read().unwrap();
+        assert!(!tree.nodes.iter().any(|n| n.name == "skip.bin"), "nothing under the skipped folder");
+        assert_eq!(tree.nodes[ROOT].size, 100);
+        // with no list, both are read
+        let (_, read) = scan_reader(Source::Folder(dir.path().to_path_buf()), &[]);
+        assert_eq!(read().unwrap().nodes[ROOT].size, 5100);
+        // a folder given at start, for Search
+        let place = find::scan(dir.path(), &skips).unwrap();
+        assert!(place.ix.len() > 1 && (0..place.ix.len() as u32).all(|id| place.ix.name(id) != "skip.bin"));
     }
 }
