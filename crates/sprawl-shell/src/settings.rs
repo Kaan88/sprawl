@@ -231,6 +231,17 @@ impl Settings {
         }
     }
 
+    /// `key` is `value` in this copy only: nothing is staged for a save. For a copy kept to read
+    /// from (the menus' ticks) whose writes go to the file through another instance.
+    pub fn remember(&mut self, key: &str, value: impl ToString) {
+        self.values.insert(key.to_string(), value.to_string());
+    }
+
+    /// Whether this copy has changes staged that a save would write.
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub fn remove(&mut self, key: &str) {
         self.values.remove(key);
         self.pending.insert(key.to_string(), None);
@@ -373,6 +384,16 @@ mod tests {
         s.set("scanExclude", "D:\\Private");
         let r = s.save_at_controlled(|| panic!("screenshot cannot inspect the profile"), true);
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_remembered_value_is_read_back_and_never_staged() {
+        let mut s = Settings::default();
+        s.remember("units", "uGB");
+        assert_eq!(s.get("units"), Some("uGB"));
+        assert!(!s.has_pending());
+        s.set("units", "uMB");
+        assert!(s.has_pending());
     }
 
     #[test]

@@ -390,14 +390,16 @@ impl Page {
             "oTypes" => crate::listing::set_types_shown(on),
             _ => return,
         }
-        self.settings.set_bool(key, on);
+        // the page's copy is read for the menus' ticks; the file is written by the window's
+        // settings writer, so nothing is staged here
+        self.settings.remember(key, if on { "1" } else { "0" });
         self.options_menu();
     }
 
     /// Options > Sizes in: the unit is kept (`uDyn`, `uB`, `uKB`, `uMB`, `uGB`, `uTB`) and ticked.
     pub fn set_units(&mut self, name: &'static str) {
         crate::listing::set_units(name);
-        self.settings.set("units", name.to_string());
+        self.settings.remember("units", name);
         self.options_menu();
     }
 
@@ -1105,6 +1107,17 @@ mod tests {
             empty(&mut page);
             assert_eq!(page.focus, Focus::Rows, "{}'s rows keep it", TABS[tab]);
         }
+    }
+
+    #[test]
+    fn the_pages_copy_of_the_settings_records_switches_and_units_and_stages_no_write() {
+        let mut page = page();
+        page.set_switch("oHeader", false);
+        page.set_switch("oAuto", true);
+        // (Sizes in goes through the same remember; not set here, as the unit is the views'
+        // global, which other tests read)
+        assert_eq!((page.settings.bool("oHeader"), page.settings.bool("oAuto")), (Some(false), Some(true)));
+        assert!(!page.settings.has_pending(), "the writer writes the file; this copy only reads");
     }
 
     #[test]

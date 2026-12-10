@@ -1258,9 +1258,10 @@ impl Next {
         }
     }
 
-    /// Keeps a setting of this front end's own: in the page's copy, and in the file.
+    /// Keeps a setting of this front end's own: in the page's copy (recorded, never staged
+    /// there), and in the file through the settings writer.
     fn keep(&mut self, key: &'static str, line: String) {
-        self.page.settings.set(key, line.clone());
+        self.page.settings.remember(key, line.clone());
         self.write_setting(key, line);
     }
 
@@ -2422,6 +2423,10 @@ mod tests {
         let mut n = next();
         n.write_setting("units", "uGB".into());
         assert!(n.writer.is_none());
+        // what the window keeps is recorded in its copy, which stages nothing to write back
+        n.keep("nextTreeColumns", "a line".into());
+        assert_eq!(n.page.settings.get("nextTreeColumns"), Some("a line"));
+        assert!(!n.page.settings.has_pending());
     }
 
     #[test]
