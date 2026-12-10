@@ -51,6 +51,7 @@ mod listing;
 mod look;
 mod map;
 mod map_draw;
+mod map_bench;
 mod map_host;
 mod map_shot;
 mod menus;
@@ -271,6 +272,8 @@ struct Next {
     map_dt: Instant,
     /// The map's composition layer was asked for (once).
     map_layer_tried: bool,
+    /// `--map-times`: the map's measuring run.
+    bench: Option<Box<map_bench::Bench>>,
 }
 
 /// A request to the settings writer.
@@ -553,6 +556,7 @@ impl Next {
             writer: None,
             map_dt: Instant::now(),
             map_layer_tried: false,
+            bench: None,
         }
     }
 
@@ -731,6 +735,15 @@ impl Next {
     /// Shows tab `i`.
     fn show_tab(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         self.show_tab_at(cx.now(), i);
+    }
+
+    /// A `--map-times` run's start, at `now`: Tree View shown (the map lies under its panes, and
+    /// the window opens on Search) and the map's frames timed. The folder to scan, when it is one.
+    fn bench_begin(&mut self, now: Instant) -> Option<PathBuf> {
+        let folder = self.bench.as_ref()?.folder();
+        self.show_tab_at(now, page::TREE_TAB);
+        self.page.map.times = Some(Vec::new());
+        Some(folder)
     }
 
     /// [`show_tab`](Self::show_tab) at `now`.
@@ -1839,6 +1852,10 @@ impl App for Next {
         if let Some(s) = self.seconds {
             cx.timer_at("close", cx.now() + Duration::from_secs(s));
         }
+        if let Some(folder) = self.bench_begin(cx.now()) {
+            cx.timer_at("bench-deadline", cx.now() + map_bench::DEADLINE);
+            self.start_scan(cx, Source::Folder(folder));
+        }
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
@@ -2219,6 +2236,7 @@ impl App for Next {
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         match name {
             "close" => return self.close_window(cx),
+            "bench" | "bench-deadline" => return self.bench_timer(cx, name),
             "place" => {
                 if let Some(value) = self.place.capture(cx.now(), cx.window()).filter(|_| self.saves) {
                     self.write_setting(PLACE_KEY, value);
@@ -2248,6 +2266,9 @@ impl App for Next {
     }
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
+        if let Some(b) = &mut self.bench {
+            b.draw_start = Some(Instant::now());
+        }
         let (w, h) = cx.size();
         let active = cx.focused();
         let l = self.page.lay(w, h);
@@ -2336,6 +2357,9 @@ impl App for Next {
     fn presented(&mut self, cx: &mut Cx<'_, Msg>, report: &Presented) {
         if !report.ok {
             return;
+        }
+        if self.bench.is_some() {
+            self.bench_presented(cx);
         }
         if report.on_screen && self.page.map.layer.is_none() && !self.map_layer_tried {
             // The map's composition layer: its devices take some milliseconds, made once the
@@ -2477,6 +2501,8 @@ struct Args {
     /// Pictures of the map (`--map <view>`, `--paint <colour>`, `--hover <x>,<y>`, `--history
     /// <n>`, `--map-menu more|paint`, `--scanning`), on Tree View or File View over `--scan`.
     map: map_shot::MapShot,
+    /// `--map-times <folder> <out-dir>`: the map's measuring run in the window.
+    map_times: Option<(PathBuf, PathBuf)>,
 }
 
 /// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
@@ -2539,6 +2565,11 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--history") => a.map.history = text().parse().ok(),
             Some("--map-menu") => a.map.menu = Some(text()),
             Some("--scanning") => a.map.scanning = true,
+            Some("--map-times") => {
+                let folder = it.next().map(PathBuf::from).ok_or("--map-times needs a folder and a folder for its results")?;
+                let out = it.next().map(PathBuf::from).ok_or("--map-times needs a folder for its results")?;
+                a.map_times = Some((folder, out));
+            }
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
@@ -2756,7 +2787,12 @@ fn main() {
         // searched as soon as a place is read
         page.field.field_mut().set_text(&a.query);
     }
-    let app = Next::new(page, Some(reading), a.folders, a.time, a.seconds, marks);
+    let mut app = Next::new(page, Some(reading), a.folders, a.time, a.seconds, marks);
+    if let Some((folder, out)) = a.map_times {
+        // a measuring run writes no settings
+        app.saves = false;
+        app.bench = Some(Box::new(map_bench::Bench::new(folder, out)));
+    }
     // `dark` is kept by the host through the system's settings changes (the toolkit's W14)
     // the map's 3D frame is shown by a composition layer in its slot (toolkit's J1 layers)
     let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env().layers(true);
@@ -2847,6 +2883,23 @@ mod tests {
         fn primary_path(&self) -> Option<PathBuf> {
             self.0.clone()
         }
+    }
+
+    /// `--map-times` measures the map, which only Tree View and File View show: its run starts
+    /// on Tree View, not on Search where the window opens, or it waits for a map never drawn.
+    #[test]
+    fn a_measuring_run_starts_on_tree_view_with_the_maps_frames_timed() {
+        let mut n = next();
+        assert_eq!(n.page.tab, page::SEARCH_TAB);
+        assert_eq!(n.bench_begin(Instant::now()), None, "no measuring run, nothing moves");
+        assert_eq!(n.page.tab, page::SEARCH_TAB);
+        // the run's results folder (made by Bench::new), under the worktree's target
+        let out = Path::new(env!("CARGO_MANIFEST_DIR")).join(r"..\..\target\test-scratch\bench-begin");
+        n.bench = Some(Box::new(map_bench::Bench::new(PathBuf::from(r"C:\fixture\map"), out.clone())));
+        assert_eq!(n.bench_begin(Instant::now()), Some(PathBuf::from(r"C:\fixture\map")));
+        assert_eq!(n.page.tab, page::TREE_TAB);
+        assert_eq!(n.page.map.times, Some(Vec::new()));
+        let _ = std::fs::remove_dir(out);
     }
 
     #[test]
