@@ -131,6 +131,9 @@ pub(crate) enum Msg {
     /// "Scan here": the folder of the row it was asked on, worked out on a worker; None when
     /// it is gone.
     ScanHere(Option<PathBuf>),
+    /// A worker finished the scan the views show (nothing to carry: the views take it from
+    /// their cache when they are drawn).
+    Prepared,
 }
 
 /// What a scan reads.
@@ -511,8 +514,9 @@ impl Next {
     /// Shows tab `i`.
     fn show_tab(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         if i < page::TABS.len() && i != self.page.tab {
+            // the picks made on the tab go with it (a lost keyboard only lets go of presses)
             if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
-                body.hide();
+                body.leave();
             }
             self.page.tab = i;
             self.page.col_menu = None;
@@ -867,8 +871,17 @@ impl Next {
                     self.page.said = Some("Copy file and size info: open Tree View or File View first.".into());
                 }
             }
-            // folding and the parent are Tree View's, whichever tab is shown
+            // folding and the parent are Tree View's, whichever tab is shown: from File View the
+            // row the user had there is carried over, and the commands that move the picture
+            // show Tree View (`reveal` of the WinUI front end, which shows it)
             Cmd::View(v) => {
+                let from = self.page.tab;
+                if from != page::TREE_TAB && matches!(v, ViewCmd::SelectParent | ViewCmd::ExpandAll) {
+                    self.carry_row(cx, from);
+                }
+                if from != page::TREE_TAB && matches!(v, ViewCmd::SelectParent | ViewCmd::ReselectChild) {
+                    self.show_tab(cx, page::TREE_TAB);
+                }
                 self.view_command(cx, page::TREE_TAB, v);
             }
             Cmd::ShowTypes => {
@@ -935,7 +948,7 @@ impl Next {
             }
             RowCmd::Windows => {
                 if let Some(p) = first {
-                    self.windows_menu(cx, p, target.on_scan, target.paths.len());
+                    self.windows_menu(cx, p, target.on_scan, target.picked);
                 }
             }
         }
@@ -988,7 +1001,8 @@ impl Next {
         self.page.focus = Focus::Rows;
         let paths = self.page.target_paths(100_000);
         // a result comes from a saved scan or a folder read at start, never the scan on screen
-        self.open_row_menu(Target { surface: Surface::Search, paths, on_scan: false }, x, y, by_key);
+        let picked = paths.len();
+        self.open_row_menu(Target { surface: Surface::Search, paths, picked, on_scan: false }, x, y, by_key);
     }
 
     /// Opens the row menu on `target` at `(x, y)`.
@@ -1258,6 +1272,20 @@ impl Next {
         !done.refused
     }
 
+    /// The row the user had on tab `from` becomes the row Tree View is on, so a command of Tree
+    /// View's from another tab acts on it and not on what Tree View had picked out of sight.
+    fn carry_row(&mut self, cx: &mut Cx<'_, Msg>, from: usize) -> bool {
+        let Some(node) = self.page.slots.get_mut(from).and_then(|s| s.body()).and_then(|b| b.targets().primary_node) else { return false };
+        let (w, h) = cx.size();
+        let l = self.page.lay(w, h);
+        let view = View { w, h, active: cx.focused(), maximized: cx.maximized(), caret_on: false, bar_active: false };
+        let page = &mut self.page;
+        let tree = page.shown_tree().cloned();
+        let Some(body) = page.slots.get_mut(page::TREE_TAB).and_then(|s| s.body()) else { return false };
+        let f = Frame { view: &view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false };
+        body.carry(node, l.pane, &f)
+    }
+
     /// Options > Sort by on a view's table: a column the table does not show says so, as the
     /// WinUI front end's `sort_refusal` does.
     fn sort_view(&mut self, cx: &mut Cx<'_, Msg>, cmd: ViewCmd, title: &str) {
@@ -1310,14 +1338,14 @@ impl Next {
                 cx.request_redraw_all();
                 true
             }
-            Took::RowMenu { surface, paths, on_scan, x, y, by_key } => {
+            Took::RowMenu { surface, paths, picked, on_scan, x, y, by_key } => {
                 self.page.focus = Focus::Rows;
-                self.open_row_menu(Target { surface, paths, on_scan }, x, y, by_key);
+                self.open_row_menu(Target { surface, paths, picked, on_scan }, x, y, by_key);
                 cx.request_redraw_all();
                 true
             }
-            Took::WindowsMenu { path, on_scan } => {
-                self.windows_menu(cx, path, on_scan, 1);
+            Took::WindowsMenu { path, on_scan, picked } => {
+                self.windows_menu(cx, path, on_scan, picked);
                 cx.request_redraw_all();
                 true
             }
@@ -1405,6 +1433,11 @@ impl App for Next {
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         self.marks.window = Some(Instant::now());
         self.proxy = Some(cx.proxy());
+        // the views' scans are made on workers, which wake the window when one is ready
+        let proxy = cx.proxy();
+        views_body::wake_with(move || {
+            proxy.send(Msg::Prepared);
+        });
         winicon::set(cx.window());
         self.marks.step("window icon set");
         self.page.icon_face = cx.gfx().is_some_and(|g| g.has_system_icon(page::icon::SEARCH));
@@ -1788,6 +1821,7 @@ impl App for Next {
                 self.start_scan(cx, Source::Folder(folder));
             }
             Msg::ScanHere(None) => self.page.said = Some("That folder is gone.".into()),
+            Msg::Prepared => {}
         }
         cx.request_redraw_all();
     }
@@ -2166,8 +2200,8 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         }
         page.focus = Focus::Rows;
     }
-    if let Some(Took::RowMenu { surface, paths, on_scan, x, y, .. }) = view_row_menu {
-        let mut m = RowMenu::new(Target { surface, paths, on_scan }, x, y, page::menu_look(), page.icon_face, true);
+    if let Some(Took::RowMenu { surface, paths, picked, on_scan, x, y, .. }) = view_row_menu {
+        let mut m = RowMenu::new(Target { surface, paths, picked, on_scan }, x, y, page::menu_look(), page.icon_face, true);
         for _ in 0..4 {
             m.menu.step(true);
         }
@@ -2193,7 +2227,8 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         page.cursor = Some(i);
         page.focus = Focus::Rows;
         let r = page.rows(l.rows).rect(l.rows, i);
-        let target = Target { surface: Surface::Search, paths: page.target_paths(100_000), on_scan: false };
+        let paths = page.target_paths(100_000);
+        let target = Target { surface: Surface::Search, picked: paths.len(), paths, on_scan: false };
         let mut m = RowMenu::new(target, r.x + 150.0, r.cy(), page::menu_look(), page.icon_face, true);
         for _ in 0..4 {
             m.menu.step(true);

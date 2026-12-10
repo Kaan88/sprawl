@@ -60,6 +60,26 @@ pub struct Picture {
     pub row_menu: Option<usize>,
 }
 
+/// The rows a command acts on, as a body keeps them: three different sets, which a command must
+/// not mix up. File > Explore Folder, Command Prompt Here and Copy Path act on `primary`;
+/// a delete would act on `top`.
+#[derive(Default, Debug, PartialEq)]
+pub struct RowTargets {
+    /// The primary row: the one clicked or the keyboard is on (the WinUI front end's
+    /// `selected_path`), the root included.
+    pub primary: Option<PathBuf>,
+    /// The primary row's node number in the tree on screen.
+    pub primary_node: Option<usize>,
+    /// Every row picked, those inside a picked folder and the root included (at most 100,000
+    /// paths; `picked_count` is the whole number).
+    pub picked: Vec<PathBuf>,
+    pub picked_count: usize,
+    /// The top-most picked rows: what is inside another picked folder is left out, and the root
+    /// (what a delete counts; the Windows menu is refused when `top_count` is more than one).
+    pub top: Vec<PathBuf>,
+    pub top_count: usize,
+}
+
 /// What a body did with an event. (Made by the views once they are in their slots.)
 #[allow(dead_code)]
 #[derive(Debug, PartialEq)]
@@ -69,10 +89,12 @@ pub enum Took {
     /// The body took it (and asked for the redraw it needs).
     Used,
     /// Open the row menu at `(x, y)` (window px) for these rows. `by_key`: the Menu key or
-    /// Shift+F10 asked, so the menu opens with its first row lit.
-    RowMenu { surface: Surface, paths: Vec<PathBuf>, on_scan: bool, x: f32, y: f32, by_key: bool },
-    /// Shift+right-click on a row: Explorer's own menu for it, straight away.
-    WindowsMenu { path: PathBuf, on_scan: bool },
+    /// Shift+F10 asked, so the menu opens with its first row lit. From a view `paths` is the
+    /// primary row alone, and `picked` the top-most rows picked (what the Windows menu counts).
+    RowMenu { surface: Surface, paths: Vec<PathBuf>, picked: usize, on_scan: bool, x: f32, y: f32, by_key: bool },
+    /// Shift+right-click on a row: Explorer's own menu for it, straight away (`picked` is how
+    /// many rows are picked, which it is refused for when more than one).
+    WindowsMenu { path: PathBuf, on_scan: bool, picked: usize },
     /// The body took it, and has a setting of its own to keep (the columns it was left with):
     /// the settings key and its line, written through the window's settings code.
     Saved(&'static str, String),
@@ -120,6 +142,24 @@ pub trait Body {
     /// px). Moves, presses, releases, the wheel, keys and timers all come here.
     fn event(&mut self, _cx: &mut Cx<'_, crate::Msg>, _event: &Event, _pane: Rect, _f: &Frame) -> Took {
         Took::Unused
+    }
+
+    /// The tab was left for another (not: the window lost the keyboard): [`hide`](Self::hide),
+    /// and the picks made go.
+    fn leave(&mut self) {
+        self.hide();
+    }
+
+    /// The rows a command acts on: the primary row, every row picked, and the top-most of those.
+    fn targets(&self) -> RowTargets {
+        RowTargets::default()
+    }
+
+    /// A command from another tab acts on this body's tree with the row the user had there: node
+    /// `node` becomes the row this body is on, its folders opened. False when this body has no
+    /// such thing.
+    fn carry(&mut self, _node: usize, _pane: Rect, _f: &Frame) -> bool {
+        false
     }
 
     /// The tree on screen was replaced (a new scan, a filter on or off): rows, picks and

@@ -13,9 +13,12 @@
 //! Deliberately not here: anything that changes a file (rename in place, delete, move). The
 //! places for them are marked `TODO(port)` in the views, naming the WinUI function.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use mdshared_ui::slider::{self, ProgressLook};
 use mdshared_ui::cursor::Cursor;
@@ -25,6 +28,8 @@ use mdshared_ui::host::{Button, Event};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::menu::Menu;
 use mdshared_ui::rows::Rows;
+use mdshared_ui::scroll::{BarOutcome, BarPointer};
+use mdshared_ui::viewport::Viewport;
 use mdshared_ui::table::{self, Align, Column, ColumnChoice, HeaderHit, HeaderRelease, HeaderStyle, RowState, Selection, Sort, SortMark, Table};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::{scroll, submenu, tokens};
@@ -63,6 +68,12 @@ pub fn set_units(name: &str) {
         _ => 0,
     };
     UNITS.store(n, Ordering::Relaxed);
+}
+
+/// Which unit sizes are shown in (the settings' `units`, as a number): part of what the drawing
+/// depends on.
+pub fn units() -> u8 {
+    UNITS.load(Ordering::Relaxed)
 }
 
 /// Options > Show > File Types: the pane beside the list, or the list over the whole area.
@@ -117,10 +128,13 @@ impl Skin {
 pub struct Scan {
     pub tree: Arc<Tree>,
     pub alloc: Vec<u64>,
-    /// The name and folder places File View sorts by: made when a sort first needs them.
-    pub ranks: Arc<Ranks>,
-    /// Every file, biggest first.
-    pub files: Vec<usize>,
+    /// The name and folder places File View sorts by, made on the worker after the scan is on
+    /// screen ([`Scan::make_ranks`]); until then a sort compares the slow way.
+    ranks: OnceLock<Arc<Ranks>>,
+    /// Every file, in the order of `files_sort` (biggest first unless File View's saved sort
+    /// says another).
+    pub files: Arc<Vec<usize>>,
+    pub files_sort: (usize, bool),
     /// The file types, biggest first.
     pub exts: Vec<ExtRow>,
     /// Each of the biggest types' place among the colours.
@@ -128,17 +142,32 @@ pub struct Scan {
 }
 
 impl Scan {
+    /// A scan of a small tree for a test, the name and folder places made as well.
     #[cfg(test)]
     pub fn from_tree(tree: Tree) -> Scan {
         let p = logic::prepare(tree, DEFAULT_SORTS, look::COLOUR_COUNT);
-        Scan { tree: p.tree, alloc: p.alloc, ranks: p.ranks, files: p.files, exts: p.exts, colours: p.colours }
+        let scan = Scan { tree: p.tree, alloc: p.alloc, ranks: OnceLock::new(), files: Arc::new(p.files), files_sort: DEFAULT_SORTS.files, exts: p.exts, colours: p.colours };
+        scan.make_ranks();
+        scan
     }
 
     /// The window's own tree, shared and not copied (its children keep their order: the views
-    /// order the children of a folder themselves when it opens).
-    pub fn from_arc(tree: Arc<Tree>) -> Scan {
-        let p = logic::prepare_arc(tree, DEFAULT_SORTS, look::COLOUR_COUNT);
-        Scan { tree: p.tree, alloc: p.alloc, ranks: p.ranks, files: p.files, exts: p.exts, colours: p.colours }
+    /// order the children of a folder themselves when it opens), with every file in the order
+    /// `files_sort` says. This is the long job: it runs on a worker ([`crate::views_body`]).
+    pub fn from_arc(tree: Arc<Tree>, files_sort: (usize, bool)) -> Scan {
+        let p = logic::prepare_arc(tree, logic::Sorts { files: files_sort, ..DEFAULT_SORTS }, look::COLOUR_COUNT);
+        Scan { tree: p.tree, alloc: p.alloc, ranks: OnceLock::new(), files: Arc::new(p.files), files_sort, exts: p.exts, colours: p.colours }
+    }
+
+    /// Makes the name and folder places (seconds on a big scan: the worker does it once the scan
+    /// is shown, as the WinUI front end's `ranks_start` does).
+    pub fn make_ranks(&self) {
+        self.ranks.get_or_init(|| Arc::new(Ranks::of(&self.tree)));
+    }
+
+    /// The places, or empty ones while they are being made (a sort then compares directly).
+    pub fn ranks(&self) -> Arc<Ranks> {
+        self.ranks.get().cloned().unwrap_or_default()
     }
 
     /// The colour of a file type: its place among the biggest, else the grey.
@@ -204,15 +233,99 @@ pub trait RowNodes {
     fn row_of(&self, node: usize) -> Option<usize>;
 }
 
+/// What a command acts on: the top-most picked nodes and their size.
+#[derive(Debug, PartialEq)]
+pub struct Top {
+    pub nodes: Vec<usize>,
+    pub size: u64,
+}
+
+/// [`Picks::top`]'s answer, kept until the picks or the rows change.
+#[derive(Default, Clone)]
+struct TopCache(RefCell<Option<(u64, Rc<Top>)>>);
+
+impl std::fmt::Debug for TopCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TopCache")
+    }
+}
+
 /// The keyboard's row and the rows picked, as the WinUI front end keeps them (`selected` and
 /// `marked`), by node number, so folding a folder or sorting leaves them where they are.
-#[derive(Default, Clone, Debug, PartialEq)]
+///
+/// Three different sets come out of them, which a command must not mix up: the primary row (the
+/// row clicked or the keyboard is on: [`primary`](Self::primary)), every row picked
+/// ([`picked`](Self::picked)) and the top-most of those ([`top`](Self::top)), which is what a
+/// delete or the footer counts. The fields are private so every change goes through a method
+/// that makes the kept answer of `top` stale.
+#[derive(Default, Clone, Debug)]
 pub struct Picks {
-    pub selected: Option<usize>,
-    pub marked: BTreeSet<usize>,
+    selected: Option<usize>,
+    marked: BTreeSet<usize>,
+    /// Counts the changes to the picks and to the rows they are read against.
+    rev: u64,
+    kept: TopCache,
+}
+
+impl PartialEq for Picks {
+    fn eq(&self, other: &Picks) -> bool {
+        self.selected == other.selected && self.marked == other.marked
+    }
 }
 
 impl Picks {
+    /// The keyboard's row, as the last click, key or menu left it.
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    /// The row a single-item command acts on: the one clicked or the keyboard is on.
+    pub fn primary(&self) -> Option<usize> {
+        self.selected
+    }
+
+    /// The rows picked on top of the keyboard's row (Ctrl or Shift, Ctrl+A).
+    pub fn marked(&self) -> &BTreeSet<usize> {
+        &self.marked
+    }
+
+    /// The rows the picks are read against changed (a folder opened, a new order): what was
+    /// worked out from them is worked out again.
+    pub fn touch(&mut self) {
+        self.rev += 1;
+    }
+
+    /// The keyboard's row goes to `n` (or nowhere); the marks stay.
+    pub fn select(&mut self, n: Option<usize>) {
+        self.touch();
+        self.selected = n;
+    }
+
+    /// `n` alone is picked: no marks, the keyboard on it.
+    pub fn pick_only(&mut self, n: usize) {
+        self.touch();
+        self.marked.clear();
+        self.selected = Some(n);
+    }
+
+    /// The marks go, the keyboard's row stays.
+    pub fn clear_marks(&mut self) {
+        self.touch();
+        self.marked.clear();
+    }
+
+    /// `n` joins the marks.
+    pub fn mark(&mut self, n: usize) {
+        self.touch();
+        self.marked.insert(n);
+    }
+
+    /// Only the marks `keep` says yes to stay.
+    pub fn retain_marks(&mut self, keep: impl FnMut(&usize) -> bool) {
+        self.touch();
+        self.marked.retain(keep);
+    }
+
     /// Whether a row is drawn picked: one of the marks, or the keyboard's row when nothing else
     /// is marked.
     pub fn is_picked(&self, node: usize) -> bool {
@@ -227,6 +340,7 @@ impl Picks {
     /// A click on row `k`: Ctrl adds it or takes it away, Shift picks the run from the keyboard's
     /// row, neither picks it alone (`row_tapped_inner`).
     pub fn click(&mut self, rows: &impl RowNodes, k: usize, ctrl: bool, shift: bool) {
+        self.touch();
         let n = rows.node(k);
         if shift {
             let from = self.selected_listed(rows).and_then(|s| rows.row_of(s)).unwrap_or(k);
@@ -260,6 +374,7 @@ impl Picks {
     /// Shift the run joins the picks, without it the picks go unless the keyboard stays on its
     /// row where they stay (`keeps`).
     pub fn step(&mut self, rows: &impl RowNodes, from: usize, to: usize, shift: bool, keeps: bool) {
+        self.touch();
         if shift {
             self.marked.extend(self.selected_listed(rows));
         } else if !keeps {
@@ -273,7 +388,11 @@ impl Picks {
 
     /// Ctrl+A: every row picked.
     pub fn select_all(&mut self, rows: &impl RowNodes) {
-        self.marked = (0..rows.count()).map(|i| rows.node(i)).collect();
+        self.touch();
+        // sorted before it is a set, which the set then takes in one pass
+        let mut all: Vec<usize> = (0..rows.count()).map(|i| rows.node(i)).collect();
+        all.sort_unstable();
+        self.marked = all.into_iter().collect();
         if self.selected_listed(rows).is_none() && rows.count() > 0 {
             self.selected = Some(rows.node(0));
         }
@@ -282,38 +401,59 @@ impl Picks {
     /// Esc: the picks go (the keyboard's row stays). False when there were none.
     pub fn drop_marks(&mut self) -> bool {
         let had = !self.marked.is_empty();
+        if had {
+            self.touch();
+        }
         self.marked.clear();
         had
     }
 
     /// A secondary press on node `n`: the menu acts on the picks when `n` is one of them, else
-    /// on `n` alone (`menu_pick`).
+    /// on `n` alone (`menu_pick`). Either way `n` is the primary row.
     pub fn menu_on(&mut self, n: usize) {
+        self.touch();
         if !self.marked.contains(&n) {
             self.marked.clear();
         }
         self.selected = Some(n);
     }
 
-    /// What a command acts on, top-most nodes only (what is inside another picked folder counts
-    /// once, as Delete will): the picks and the keyboard's row if listed, or with no picks the
-    /// keyboard's row alone (`tree_targets`, `topmost`).
-    pub fn targets(&self, rows: &impl RowNodes, tree: &Tree) -> Vec<usize> {
-        let mut all = self.marked.clone();
+    /// Every node picked, the root and what is inside another picked folder included
+    /// (`picked_nodes` before `topmost`): the marks, or the keyboard's row when none are marked.
+    pub fn picked(&self, rows: &impl RowNodes) -> Vec<usize> {
+        let mut all: Vec<usize> = self.marked.iter().copied().collect();
         if self.marked.is_empty() {
-            all.extend(self.selected);
-        } else {
-            all.extend(picked_selected(&self.marked, self.selected_listed(rows)));
+            all.extend(self.selected_listed(rows));
         }
-        topmost(tree, all)
+        all
+    }
+
+    /// What a delete or the footer counts, top-most nodes only (what is inside another picked
+    /// folder counts once, the root never): the marks, or with none the keyboard's row alone
+    /// (`tree_targets`, `topmost`). Worked out once for the picks as they are.
+    pub fn top(&self, tree: &Tree) -> Rc<Top> {
+        if let Some((rev, top)) = &*self.kept.0.borrow() {
+            if *rev == self.rev {
+                return top.clone();
+            }
+        }
+        let extra = if self.marked.is_empty() { self.selected } else { None };
+        let top = Rc::new(topmost(tree, &self.marked, extra));
+        *self.kept.0.borrow_mut() = Some((self.rev, top.clone()));
+        top
+    }
+
+    /// [`top`](Self::top)'s nodes.
+    #[cfg(test)]
+    pub fn targets(&self, tree: &Tree) -> Vec<usize> {
+        self.top(tree).nodes.clone()
     }
 
     /// The footer's left side: what is picked and its size, or the keyboard's row and its size.
-    pub fn footer(&self, rows: &impl RowNodes, tree: &Tree) -> String {
+    pub fn footer(&self, tree: &Tree) -> String {
         if !self.marked.is_empty() {
-            let top = self.targets(rows, tree);
-            let total: u64 = top.iter().map(|&n| tree.nodes[n].size).sum();
-            return rows_logic::picks_note(top.len(), size(total));
+            let top = self.top(tree);
+            return rows_logic::picks_note(top.nodes.len(), size(top.size));
         }
         match self.selected {
             Some(n) if n < tree.nodes.len() => rows_logic::selection_note(&tree.path_of(n), size(tree.nodes[n].size)),
@@ -322,23 +462,31 @@ impl Picks {
     }
 }
 
-/// `all` as top-most nodes of the scan (the root and numbers past the tree dropped).
-pub fn topmost(tree: &Tree, mut all: BTreeSet<usize>) -> Vec<usize> {
-    all.remove(&ROOT);
-    all.iter()
-        .copied()
-        .filter(|&n| n < tree.nodes.len())
-        .filter(|&n| {
-            let mut p = tree.nodes[n].parent;
-            while let Some(q) = p {
-                if all.contains(&q) {
-                    return false;
+/// `marked` and `extra` as top-most nodes of the scan (the root and numbers past the tree
+/// dropped), with the bytes they hold.
+pub fn topmost(tree: &Tree, marked: &BTreeSet<usize>, extra: Option<usize>) -> Top {
+    let n = tree.nodes.len();
+    let all = || marked.iter().copied().chain(extra.filter(|e| !marked.contains(e))).filter(|&i| i != ROOT && i < n);
+    // only a folder can hold another picked node: with none picked, nothing needs its parents read
+    let folders: HashSet<usize> = all().filter(|&i| tree.nodes[i].is_dir).collect();
+    let nodes: Vec<usize> = if folders.is_empty() {
+        all().collect()
+    } else {
+        all()
+            .filter(|&i| {
+                let mut p = tree.nodes[i].parent;
+                while let Some(q) = p {
+                    if folders.contains(&q) {
+                        return false;
+                    }
+                    p = tree.nodes[q].parent;
                 }
-                p = tree.nodes[q].parent;
-            }
-            true
-        })
-        .collect()
+                true
+            })
+            .collect()
+    };
+    let size = nodes.iter().map(|&i| tree.nodes[i].size).sum();
+    Top { nodes, size }
 }
 
 // ------------------------------------------------------------------------------ the percent cell
@@ -417,7 +565,14 @@ pub struct Grid {
     pub col_menu: Option<Menu<ColumnChoice>>,
     pub hot: Option<Hot>,
     header_down: bool,
+    /// The line the empty rows show.
+    pub note: &'static str,
 }
+
+/// What the rows say while there is no scan to list.
+pub const NOTHING: &str = "Nothing scanned yet.";
+/// What the rows say while the scan is being made ready.
+pub const PREPARING: &str = "Preparing the list...";
 
 /// What a press in a header became.
 #[derive(Debug, PartialEq)]
@@ -430,7 +585,20 @@ pub enum Headed {
 
 impl Grid {
     pub fn new(table: Table, key: &'static str) -> Grid {
-        Grid { table, key, scroll: 0.0, col_menu: None, hot: None, header_down: false }
+        Grid { table, key, scroll: 0.0, col_menu: None, hot: None, header_down: false, note: NOTHING }
+    }
+
+    /// A new scan replaced what the rows showed: back to the top, nothing lit (the lit row was
+    /// a row of the old list).
+    pub fn reset_for_scan(&mut self) {
+        self.scroll = 0.0;
+        self.hot = None;
+    }
+
+    /// The message an empty list draws, centred in `rows`.
+    pub fn draw_note(&self, p: &mut Painter, skin: &Skin, rows: Rect) {
+        let w = p.measure(Face::Ui, 13.0, self.note).min(rows.w);
+        p.text(Face::Ui, 13.0, rows.x + (rows.w - w) / 2.0, rows.y + (rows.h / 3.0).max(ROW_H), self.note, skin.pal.faint, rows.w);
     }
 
     /// The rows' geometry for `count` rows in `area` (the pane's `rows`).
@@ -613,6 +781,33 @@ impl Grid {
     }
 }
 
+/// A press, a move or a release the scroll bar of a list may take, before the rows under it see
+/// it (as Search's list does through the toolkit's bar pointer): the new scroll when the bar
+/// moved it, and the outcome. `over` says the event was the bar's. The repeat of a held track
+/// has no timer here: a press on the track pages once.
+pub fn bar_event(bar: &mut BarPointer, rows: &Rows, area: Rect, event: &Event, now: Instant) -> (BarOutcome, Option<f32>) {
+    let mut vp = Viewport::new((0.0, f64::from(rows.content())), (0.0, f64::from(rows.view)));
+    vp.offset.1 = f64::from(rows.scroll);
+    let bars = (rows.thumb(area), None);
+    let changed = |c: bool| {
+        let mut out = BarOutcome::default();
+        out.changed = c;
+        out
+    };
+    let out = match event {
+        Event::Press { x, y, button: Button::Left, .. } => bar.press(&mut vp, bars, *x, *y, now),
+        Event::Release { x, y, button: Button::Left } => bar.release(bars, *x, *y),
+        Event::Press { x, y, .. } => bar.other_press_taken(bars, *x, *y),
+        Event::Release { x, y, .. } => bar.other_release(bars, *x, *y),
+        Event::PointerMove { x, y } => bar.pointer_move(&mut vp, bars, *x, *y),
+        Event::PointerLeave => changed(bar.leave()),
+        Event::Focus(false) | Event::PressLost { .. } => changed(bar.cancel()),
+        _ => BarOutcome::default(),
+    };
+    let scrolled = out.scrolled.then(|| rows.clamp_scroll(vp.offset.1 as f32));
+    (out, scrolled)
+}
+
 /// A pane's card: its shadow, then the fill and the line round it.
 pub fn draw_card(p: &mut Painter, skin: &Skin, card: Rect) {
     p.shadow_with(card, 8.0, skin.pal.dark, 0.35);
@@ -695,12 +890,17 @@ impl Types {
         self.rows = scan.map(|s| s.exts.iter().map(|e| ExtRow { ext: e.ext.clone(), size: e.size, alloc: e.alloc, files: e.files, percent: e.percent }).collect()).unwrap_or_default();
         self.selected = None;
         self.scroll = 0.0;
+        // the lit row and a title in hand belonged to the old list
+        self.hot = None;
+        self.header_down = false;
+        self.table.cancel();
         self.sorted();
     }
 
-    /// What the pane's drawing depends on besides the scan: for the host's stamp of a frame.
-    pub fn state(&self) -> String {
-        format!("{:?} {} {:?} {:?} {} {}", self.hot, self.scroll.to_bits(), self.sort, self.selected, self.header_down, self.table.to_setting())
+    /// The pane's rows and where its scroll bar is, for the bar's pointer.
+    pub fn bar_rows(&self, card: Rect) -> (Rows, Rect) {
+        let g = geo(card);
+        (self.row_rows(&g), g.rows)
     }
 
     fn sorted(&mut self) {
@@ -851,6 +1051,10 @@ impl Types {
     /// A key while the pane has the keyboard (`ext_key`): the arrows and page keys move the
     /// picked type, Esc lets it go. True when it was used.
     pub fn key(&mut self, card: Rect, name: &KeyName) -> bool {
+        // no types, no keys: Esc goes on to whoever else wants it (`ext_key` of the WinUI front end)
+        if self.rows.is_empty() {
+            return false;
+        }
         let Some(code) = vk(name) else { return false };
         let g = geo(card);
         let at = self.selected.as_ref().and_then(|s| self.rows.iter().position(|r| &r.ext == s));
@@ -1007,33 +1211,91 @@ pub(crate) mod tests {
         assert_eq!(p.selected, Some(15));
     }
 
+    /// All of a small tree's rows in node order, for the picks' tests.
+    struct All(usize);
+    impl RowNodes for All {
+        fn count(&self) -> usize {
+            self.0
+        }
+        fn node(&self, row: usize) -> usize {
+            row + 1
+        }
+        fn row_of(&self, node: usize) -> Option<usize> {
+            (node >= 1 && node <= self.0).then(|| node - 1)
+        }
+    }
+
+    /// 1 docs/, 2 docs/a.txt, 3 docs/b.txt, 4 c.txt
+    fn docs() -> Tree {
+        tree_of(&[("docs", 0, 0, true), ("a.txt", 1, 10, false), ("b.txt", 1, 20, false), ("c.txt", 0, 5, false)])
+    }
+
     #[test]
     fn what_a_command_acts_on_counts_a_folder_and_what_is_inside_it_once() {
-        // 1 docs/, 2 docs/a.txt, 3 docs/b.txt, 4 c.txt
-        let t = tree_of(&[("docs", 0, 0, true), ("a.txt", 1, 10, false), ("b.txt", 1, 20, false), ("c.txt", 0, 5, false)]);
-        struct All(usize);
-        impl RowNodes for All {
-            fn count(&self) -> usize {
-                self.0
-            }
-            fn node(&self, row: usize) -> usize {
-                row + 1
-            }
-            fn row_of(&self, node: usize) -> Option<usize> {
-                (node >= 1 && node <= self.0).then(|| node - 1)
-            }
-        }
+        let t = docs();
         let rows = All(4);
-        let p = Picks { marked: [1, 2, 4].into_iter().collect(), selected: Some(4) };
-        assert_eq!(p.targets(&rows, &t), [1, 4]);
-        assert!(p.footer(&rows, &t).starts_with("2 picked"), "{}", p.footer(&rows, &t));
+        let mut p = Picks::default();
+        p.mark(1);
+        p.mark(2);
+        p.mark(4);
+        p.select(Some(4));
+        assert_eq!(p.targets(&t), [1, 4]);
+        assert!(p.footer(&t).starts_with("2 picked"), "{}", p.footer(&t));
         // a lone keyboard row is what a command acts on
         let q = Picks { selected: Some(3), ..Picks::default() };
-        assert_eq!(q.targets(&rows, &t), [3]);
-        assert!(q.footer(&rows, &t).contains("b.txt"));
+        assert_eq!(q.targets(&t), [3]);
+        assert!(q.footer(&t).contains("b.txt"));
         // the root is never a target
         let r = Picks { selected: Some(ROOT), ..Picks::default() };
-        assert!(r.targets(&rows, &t).is_empty());
+        assert!(r.targets(&t).is_empty());
+        // ...but it is the primary row and a picked one: the three sets are not the same set
+        assert_eq!((r.primary(), r.picked(&rows).len()), (Some(ROOT), 0), "the root is not a row of this list");
+        let both = Picks { selected: Some(2), marked: [1, 2, 4].into_iter().collect(), ..Picks::default() };
+        assert_eq!(both.primary(), Some(2), "the primary row is the keyboard's, whichever the top-most are");
+        assert_eq!(both.picked(&rows), [1, 2, 4], "every pick, the file inside the picked folder included");
+        assert_eq!(both.top(&t).nodes, [1, 4], "the top-most leave it out");
+        assert_eq!(both.top(&t).size, 35);
+    }
+
+    #[test]
+    fn the_top_most_set_and_its_size_are_kept_until_the_picks_change() {
+        let t = docs();
+        let rows = All(4);
+        let mut p = Picks::default();
+        p.select_all(&rows);
+        let (a, b) = (p.top(&t), p.top(&t));
+        assert!(Rc::ptr_eq(&a, &b), "asked again without a change: the same answer, not worked out again");
+        assert_eq!((a.nodes.as_slice(), a.size), ([1, 4].as_slice(), 35));
+        // every kind of change makes it stale
+        p.click(&rows, 3, false, false);
+        let c = p.top(&t);
+        assert!(!Rc::ptr_eq(&a, &c) && c.nodes == [4]);
+        p.menu_on(1);
+        assert_eq!(p.top(&t).nodes, [1]);
+        p.mark(4);
+        assert_eq!(p.top(&t).nodes, [4], "with a mark, the keyboard's row alone is not a pick");
+        p.clear_marks();
+        assert_eq!(p.top(&t).nodes, [1]);
+        p.retain_marks(|_| true);
+        p.select(Some(3));
+        assert_eq!(p.top(&t).nodes, [3]);
+        assert_eq!(p.clone().top(&t).nodes, [3], "a copy of the picks answers the same");
+    }
+
+    #[test]
+    fn two_hundred_thousand_picked_files_have_no_folder_above_them_to_check() {
+        // all the files of one folder picked: no folder is picked, so none of their parents is read
+        let mut items = vec![("d", 0usize, 0u64, true)];
+        items.extend((0..200_000u64).map(|i| ("f", 1usize, i % 100, false)));
+        let t = tree_of(&items);
+        let marked: BTreeSet<usize> = (2..=items.len()).collect();
+        let top = topmost(&t, &marked, None);
+        assert_eq!(top.nodes.len(), 200_000);
+        assert_eq!(top.size, t.nodes[1].size);
+        // with the folder picked as well, it covers them all
+        let mut with_folder = marked.clone();
+        with_folder.insert(1);
+        assert_eq!(topmost(&t, &with_folder, None).nodes, [1]);
     }
 
     #[test]

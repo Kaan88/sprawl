@@ -678,6 +678,13 @@ impl Page {
         (self.strip.access_visible(), self.strip.is_active(), self.field.clear_held()).hash(&mut h);
         // the box, the answer and its ticks, the lines of text about them
         (self.field.text(), self.hits.gen, self.hits.rows.len(), self.searching, self.picks.len(), &self.said).hash(&mut h);
+        // which results are ticked, not only how many: one tick moved to another row draws
+        // differently (a sum of each tick's own hash, so the set's order does not matter)
+        self.picks.iter().fold(0u64, |sum, pick| {
+            let mut one = std::collections::hash_map::DefaultHasher::new();
+            pick.hash(&mut one);
+            sum.wrapping_add(one.finish())
+        }).hash(&mut h);
         (self.places.len(), &self.reading, self.failed.len()).hash(&mut h);
         // the table: widths, sort, order, hidden columns, an edge or a title being dragged
         (self.table.to_setting(), self.table.dragging()).hash(&mut h);
@@ -686,6 +693,8 @@ impl Page {
         let hd = &self.header;
         (self.show_header, hd.status_line(Instant::now()), hd.ended, hd.drive.selected(), hd.drives.len(), hd.auto_scan).hash(&mut h);
         (hd.scanned.as_ref().map(|s| (s.root.clone(), s.bytes, s.files)), hd.selected.clone(), hd.space).hash(&mut h);
+        // the busy bar of a scan runs by itself: a new step of it every 33 ms while one is running
+        hd.job.as_ref().map(|j| Instant::now().saturating_duration_since(j.started).as_millis() / 33).hash(&mut h);
         (&self.title, self.filter.text(), self.focus == Focus::Filter, self.filter.clear_held(), self.counts).hash(&mut h);
         (self.tree.as_ref().map(Arc::as_ptr), self.filtered.as_ref().map(|(f, _)| f.clone()), self.held, self.slots.get(self.tab).map(Slot::stamp)).hash(&mut h);
         h.finish()
@@ -1124,7 +1133,7 @@ mod tests {
     fn a_row_menu_closes_when_the_rows_it_was_opened_on_are_replaced() {
         use crate::rowmenu::Target;
         let mut page = page();
-        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![std::path::PathBuf::from(r"C:\old")], on_scan: surface != Surface::Search }, 10.0, 10.0, menu_look(), false, true));
+        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![std::path::PathBuf::from(r"C:\old")], picked: 1, on_scan: surface != Surface::Search }, 10.0, 10.0, menu_look(), false, true));
         for surface in [Surface::Tree, Surface::Files] {
             page.row_menu = menu(surface);
             page.set_hits(Hits { gen: 1, ..Hits::default() }, 1);
