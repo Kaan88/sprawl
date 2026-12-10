@@ -630,4 +630,109 @@ mod tests {
         assert_eq!((left, right.w), (area, 0.0), "the list takes the whole area");
         assert!(listing::panes(area).1.w > 0.0);
     }
+
+    /// Asks the view for its scan until it has one (a worker may be making it); the time the
+    /// calls took on this thread, in ms, not the waiting between them.
+    fn wait_for_scan<V: Listing>(b: &mut ViewBody<V>, f: &Frame) -> f64 {
+        let mut spent = std::time::Duration::ZERO;
+        for _ in 0..60_000 {
+            let at = std::time::Instant::now();
+            b.command(ViewCmd::Layout, PANE, f);
+            spent += at.elapsed();
+            if b.view.scan().is_some() {
+                return spent.as_secs_f64() * 1000.0;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the scan was never made");
+    }
+
+    /// A tree of about `top * (1 + sub * (1 + files))` nodes: `top` folders, each with `sub`
+    /// folders, each with `files` files.
+    fn big_tree(top: usize, sub: usize, files: usize) -> Arc<Tree> {
+        use sprawl_core::Node;
+        let mut t = Tree { root_path: std::path::PathBuf::from("C:\\synthetic"), ..Tree::default() };
+        t.nodes.push(Node { name: "synthetic".into(), is_dir: true, ..Node::default() });
+        let add = |t: &mut Tree, name: String, parent: usize, size: u64, is_dir: bool| {
+            let id = t.nodes.len();
+            t.nodes.push(Node { name, is_dir, size, allocated: size, files: u64::from(!is_dir), parent: Some(parent), ..Node::default() });
+            t.nodes[parent].children.push(id);
+            id
+        };
+        for a in 0..top {
+            let d = add(&mut t, format!("top{a}"), 0, 0, true);
+            for b in 0..sub {
+                let e = add(&mut t, format!("sub{b}"), d, 0, true);
+                for f in 0..files {
+                    add(&mut t, format!("file{f}.dat"), e, ((a * 7 + b * 13 + f * 31) % 9973) as u64 + 1, false);
+                }
+            }
+        }
+        for id in (1..t.nodes.len()).rev() {
+            let p = t.nodes[id].parent.unwrap_or(0);
+            let (size, alloc, files, folders) = (t.nodes[id].size, t.nodes[id].allocated, t.nodes[id].files, t.nodes[id].folders + u64::from(t.nodes[id].is_dir));
+            t.nodes[p].size += size;
+            t.nodes[p].allocated += alloc;
+            t.nodes[p].files += files;
+            t.nodes[p].folders += folders;
+        }
+        Arc::new(t)
+    }
+
+    /// The time the UI thread spends on the big-tree jobs (`cargo test --release -p sprawl-next
+    /// -- --ignored --nocapture timing`). `SPRAWL_TIMING_SIZES` gives the node counts to try
+    /// (default 1.2 million; `SPRAWL_TIMING_SKIP_FOLDING` leaves out the folding jobs); the tree is made in memory, nothing touches the disk.
+    #[test]
+    #[ignore = "a timing run, not a check"]
+    fn timing_of_the_jobs_on_a_big_tree() {
+        use std::time::Instant;
+        let sizes: Vec<usize> = std::env::var("SPRAWL_TIMING_SIZES").ok().map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_else(|| vec![1_220_000]);
+        for size in sizes {
+            // top folders of 100 subfolders of 60 files: 6,101 nodes each
+            let tree = big_tree((size / 6_101).max(1), 100, 60);
+            println!("--- {} nodes", tree.nodes.len());
+            let cache = ScanCache::shared();
+            let (mut t, mut f) = (super::tree(&Settings::default(), cache.clone()), super::files(&Settings::default(), cache));
+            let ms = |at: Instant| at.elapsed().as_secs_f64() * 1000.0;
+            with_frame(Some(&tree), |fr| {
+                // the first view: what the UI thread does until the view can draw
+                println!("first view (Tree):        UI thread {:9.1} ms", wait_for_scan(&mut t, fr));
+                println!("first view (Files):       UI thread {:9.1} ms", wait_for_scan(&mut f, fr));
+                let ctrl_a = KeyPress { name: Some(KeyName::Char('a')), mods: Mods { ctrl: true, ..Mods::default() }, text: None, repeat: false };
+                let at = Instant::now();
+                f.view.key(PANE, &ctrl_a);
+                let a = ms(at);
+                let at = Instant::now();
+                let footer = f.view.footer();
+                println!("Ctrl+A (Files):           UI thread {a:9.1} ms, then the footer {:9.1} ms ({})", ms(at), footer.0);
+                let at = Instant::now();
+                let _ = f.view.footer();
+                println!("footer again (a paint):   UI thread {:9.1} ms", ms(at));
+                let at = Instant::now();
+                f.view.sort_by_column(0);
+                println!("resort Files by name:     UI thread {:9.1} ms", ms(at));
+                if std::env::var_os("SPRAWL_TIMING_SKIP_FOLDING").is_some() {
+                    return;
+                }
+                let at = Instant::now();
+                t.command(ViewCmd::ExpandAll, PANE, fr);
+                println!("Expand All (Tree):        UI thread {:9.1} ms, {} rows", ms(at), t.view.rows().count());
+                let at = Instant::now();
+                t.view.sort_by_column(0);
+                println!("resort Tree by name:      UI thread {:9.1} ms", ms(at));
+                let at = Instant::now();
+                t.view.key(PANE, &ctrl_a);
+                let a = ms(at);
+                let at = Instant::now();
+                let footer = t.view.footer();
+                println!("Ctrl+A (Tree, all rows):  UI thread {a:9.1} ms, then the footer {:9.1} ms ({})", ms(at), footer.0);
+                let at = Instant::now();
+                t.command(ViewCmd::Reset, PANE, fr);
+                println!("Reset (F4):               UI thread {:9.1} ms, {} rows", ms(at), t.view.rows().count());
+                let at = Instant::now();
+                t.view.toggle(1);
+                println!("open one folder:          UI thread {:9.1} ms", ms(at));
+            });
+        }
+    }
 }
