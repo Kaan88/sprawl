@@ -146,6 +146,7 @@ impl Drop for DialogTurn {
 }
 
 struct ScanAnswer {
+    root: Option<String>,
     volume: Option<drives::VolumeStamp>,
     observed: Instant,
     result: std::io::Result<Tree>,
@@ -298,7 +299,7 @@ enum RowRun {
     /// Nothing (what the footer says, if anything, is said already).
     Nothing,
     /// Search's Open: each result opened.
-    Open(Vec<PathBuf>),
+    Open(Vec<RowPath>),
     /// A view's Open: its row opened.
     OpenOne(PathBuf),
     Explore(Vec<PathBuf>),
@@ -307,7 +308,7 @@ enum RowRun {
     Copy(Vec<PathBuf>),
     /// A command of a view's body, on tab `.0`.
     View(usize, ViewCmd),
-    Windows { path: PathBuf, on_scan: bool, picked: usize },
+    Windows { path: RowPath, on_scan: bool, picked: usize },
 }
 
 /// What the window does after a key on the Search page.
@@ -326,7 +327,7 @@ enum KeyAct {
 #[derive(Debug, PartialEq)]
 enum SearchMenu {
     /// Explorer's own menu for the result's path, with the count of results picked.
-    Windows(PathBuf, usize, bool),
+    Windows(Target),
     /// The row menu, on these results.
     Rows(Target),
 }
@@ -407,7 +408,7 @@ struct Next {
     /// The drives have been asked for (once the first frame is on screen).
     drives_asked: bool,
     drive_request_pending: bool,
-    fixed_inventory: drives::FixedVolumes,
+    local_inventory: drives::LocalVolumes,
     /// Only a complete inventory makes an unlisted letter unavailable at this time.
     inventory_at: Option<Instant>,
     /// A completed scan can update its own letter without establishing anything about the rest.
@@ -842,9 +843,9 @@ fn scan_with_volume(folder: Option<&Path>, read: impl FnOnce() -> std::io::Resul
     let observed = Instant::now();
     let after = stamp();
     let unchanged = before == after;
-    let volume = after.or_else(|| folder.and_then(drives::drive_root).map(|root| drives::VolumeStamp { root, identity: None }));
-    if unchanged { return ScanAnswer { volume, observed, result }; }
-    ScanAnswer { volume, observed, result: Err(std::io::Error::other("The drive changed during the scan")) }
+    let root = folder.and_then(drives::drive_root);
+    if unchanged { return ScanAnswer { root, volume: after, observed, result }; }
+    ScanAnswer { root, volume: after, observed, result: Err(std::io::Error::other("The drive changed during the scan")) }
 }
 
 fn scan_needs_admin_tip() -> bool {
@@ -921,7 +922,7 @@ impl Next {
             under_asked: false,
             drives_asked: false,
             drive_request_pending: false,
-            fixed_inventory: Default::default(),
+            local_inventory: Default::default(),
             inventory_at: None,
             volume_observations: Default::default(),
             awaiting_scan_volume: None,
@@ -1112,16 +1113,16 @@ impl Next {
             return;
         }
         self.inventory_at = Some(observed);
-        let changed: Vec<_> = self.fixed_inventory.iter().filter(|(root, before)| {
-            before.is_none() || inventory.fixed.get(*root) != Some(*before)
+        let changed: Vec<_> = self.local_inventory.iter().filter(|(root, before)| {
+            before.is_none() || inventory.local.get(*root) != Some(*before)
         }).map(|(root, _)| root.clone()).collect();
-        self.fixed_inventory = inventory.fixed;
+        self.local_inventory = inventory.local;
         self.volume_observations.clear();
-        let fixed = &self.fixed_inventory;
+        let local = &self.local_inventory;
         let old_count = self.page.places.len();
-        self.page.places.retain(|p| p.volume.as_ref().is_none_or(|volume| volume.matches(fixed)));
+        self.page.places.retain(|p| p.volume.as_ref().is_none_or(|volume| volume.matches(local)));
         let places_removed = old_count != self.page.places.len();
-        let scan_replaced = self.scan_volume.as_ref().is_some_and(|volume| !volume.matches(fixed));
+        let scan_replaced = self.scan_volume.as_ref().is_some_and(|volume| !volume.matches(local));
         if scan_replaced {
             self.clear_live_scan();
             self.page.header.status = "The drive changed. Scan it again to see its files.".into();
@@ -1157,7 +1158,9 @@ impl Next {
         #[cfg(test)]
         if let Some(path) = self.drive_fixtures.get(&root) {
             let path = path.clone();
-            self.page.more.read_drive_using(root, Vec::new, move |_| sprawl_core::scan_std(&path, |_| {}));
+            let identity = self.local_inventory.get(&root).cloned().flatten();
+            let stamp = drives::VolumeStamp { root: root.clone(), identity };
+            self.page.more.read_drive_using(root, Vec::new, move |_| Some(stamp.clone()), move |_| sprawl_core::scan_std(&path, |_| {}));
         }
         #[cfg(not(test))]
         self.page.more.read_drive(root);
@@ -2056,8 +2059,9 @@ impl Next {
         let job = self.page.header.job.take().unwrap();
         self.page.header.ended = true;
         let secs = job.started.elapsed().as_secs_f64();
-        let ScanAnswer { volume, observed, result } = answer;
-        let current = volume.as_ref().is_none_or(|stamp| self.observe_scan_volume(stamp, observed, effect));
+        let ScanAnswer { root, volume, observed, result } = answer;
+        let unstamped_root = root.map(|root| drives::VolumeStamp { root, identity: None });
+        let current = volume.as_ref().or(unstamped_root.as_ref()).is_none_or(|stamp| self.observe_scan_volume(stamp, observed, effect));
         if let Some(source) = self.pending.take() {
             effect(SearchEffect::StartScan(source));
             return;
@@ -2069,7 +2073,7 @@ impl Next {
         } else { result };
         match result {
             Ok(tree) => {
-                self.scan_volume = volume.filter(|stamp| stamp.identity.is_some());
+                self.scan_volume = volume;
                 let csv = tree.method == sprawl_core::ScanMethod::Csv;
                 let root = if csv { tree.root_path.clone() } else { job.subject.clone() };
                 let line = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method));
@@ -2131,7 +2135,7 @@ impl Next {
     }
 
     fn scan_observation_is_stale(&self, stamp: &drives::VolumeStamp, observed: Instant) -> bool {
-        !stamp.matches(&self.fixed_inventory) && (self.inventory_at.is_some_and(|time| observed < time) ||
+        !stamp.matches(&self.local_inventory) && (self.inventory_at.is_some_and(|time| observed < time) ||
             self.volume_observations.get(&stamp.root).is_some_and(|&time| observed < time))
     }
 
@@ -2149,10 +2153,10 @@ impl Next {
 
     fn observe_scan_volume(&mut self, stamp: &drives::VolumeStamp, observed: Instant, effect: &mut impl FnMut(SearchEffect)) -> bool {
         if self.scan_observation_is_stale(stamp, observed) { return false; }
-        let known = stamp.matches(&self.fixed_inventory);
+        let known = stamp.matches(&self.local_inventory);
         self.volume_observations.entry(stamp.root.clone()).and_modify(|time| *time = (*time).max(observed)).or_insert(observed);
         if known { return true; }
-        self.fixed_inventory.insert(stamp.root.clone(), stamp.identity.clone());
+        self.local_inventory.insert(stamp.root.clone(), stamp.identity.clone());
         let _ = self.page.more.drop_drive(&stamp.root);
         let before = self.page.places.len();
         self.page.places.retain(|p| p.volume.as_ref().is_none_or(|old| old.root != stamp.root || (stamp.identity.is_some() && old == stamp)));
@@ -2184,7 +2188,7 @@ impl Next {
                 }
                 match result {
                     Ok(place) if place.volume.as_ref().is_some_and(|stamp| {
-                        (self.inventory_at.is_some() || self.fixed_inventory.contains_key(&stamp.root)) && !stamp.matches(&self.fixed_inventory)
+                        (self.inventory_at.is_some() || self.local_inventory.contains_key(&stamp.root)) && !stamp.matches(&self.local_inventory)
                     }) => {
                         self.page.failed.push((label, "The drive changed while reading this folder.".into()));
                     }
@@ -2727,6 +2731,17 @@ impl Next {
                     self.page.said = Some(commands_logic::open_limit_note(s.rows.len(), MAX_OPEN));
                     return RowRun::Nothing;
                 }
+                if cmd == RowCmd::Open {
+                    let paths: Vec<_> = s.rows.iter().filter_map(|&row| self.search_row_path(row)).collect();
+                    if paths.is_empty() { return RowRun::Nothing; }
+                    self.note_search();
+                    return RowRun::Open(paths);
+                }
+                if cmd == RowCmd::Windows {
+                    return s.rows.first().and_then(|&row| self.search_row_path(row)).map_or(RowRun::Nothing, |path| {
+                        RowRun::Windows { path, on_scan: target.on_scan, picked: s.rows.len() }
+                    });
+                }
                 (self.page.paths_of(&s.rows, most), s.rows.len())
             }
             None => (target.paths.clone(), target.picked),
@@ -2739,22 +2754,24 @@ impl Next {
             (RowCmd::ExpandAll, _) => RowRun::View(page::TREE_TAB, ViewCmd::ExpandAll),
             (RowCmd::CopyInfo, _) => RowRun::View(if target.surface == Surface::Files { page::FILES_TAB } else { page::TREE_TAB }, ViewCmd::CopyInfo),
             (_, None) => RowRun::Nothing,
-            (RowCmd::Open, Some(_)) if target.surface == Surface::Search => {
-                // every picked result: a file with its program, a folder in Explorer; used, so noted
-                self.note_search();
-                RowRun::Open(paths)
-            }
             (RowCmd::Open, Some(p)) => RowRun::OpenOne(p),
             (RowCmd::Explore, Some(_)) => RowRun::Explore(paths.into_iter().take(MAX_OPEN).collect()),
             (RowCmd::ScanHere, Some(p)) => RowRun::ScanHere(p),
             (RowCmd::CommandPrompt, Some(p)) => RowRun::CommandPrompt(p),
             (RowCmd::CopyPath, Some(_)) => RowRun::Copy(paths),
-            (RowCmd::Windows, Some(p)) => RowRun::Windows { path: p, on_scan: target.on_scan, picked: rows },
+            (RowCmd::Windows, Some(p)) => RowRun::Windows { path: RowPath { path: p, volume: None }, on_scan: target.on_scan, picked: rows },
         }
+    }
+
+    /// Keeps the path and the volume it was read from together until the action runs.
+    fn search_row_path(&self, row: (u32, u32)) -> Option<RowPath> {
+        let (place, id) = self.page.hits.item(row)?;
+        Some(RowPath { path: place.ix.path_of(id), volume: place.volume.clone() })
     }
 
     /// Runs a row of the row menu on what it was opened for.
     fn run_row(&mut self, cx: &mut Cx<'_, Msg>, cmd: RowCmd, target: Target) {
+        let search = target.surface == Surface::Search;
         match self.resolve_row(cmd, target) {
             RowRun::Nothing => {}
             RowRun::Open(paths) => self.open_paths(paths),
@@ -2781,7 +2798,9 @@ impl Next {
             RowRun::View(tab, v) => {
                 self.view_command(&view_of(cx), tab, v);
             }
-            RowRun::Windows { path, on_scan, picked } => self.windows_menu(cx, path, on_scan, picked),
+            RowRun::Windows { path, on_scan, picked } => {
+                self.windows_menu(cx, &path.path, on_scan, picked, search.then_some(&path));
+            }
         }
         cx.request_redraw_all();
     }
@@ -2805,8 +2824,8 @@ impl Next {
     /// "Windows menu...": Explorer's own menu for one row, at the pointer. What it does is not
     /// checked by Sprawl; refused as [`windows_refusal`](Self::windows_refusal) says, and as
     /// administrator unless allowed.
-    fn windows_menu(&mut self, cx: &mut Cx<'_, Msg>, path: PathBuf, on_scan: bool, picked: usize) {
-        if let Some(why) = self.windows_refusal(&path, on_scan, picked) {
+    fn windows_menu(&mut self, cx: &mut Cx<'_, Msg>, path: &Path, on_scan: bool, picked: usize, row: Option<&RowPath>) {
+        if let Some(why) = self.windows_refusal(path, on_scan, picked) {
             self.page.said = Some(why);
             return;
         }
@@ -2815,7 +2834,14 @@ impl Next {
         // the menu runs its own loop until it closes: no press of this window is held after it
         self.let_go(cx);
         let shift = self.mods.shift;
-        match shellmenu::show(owner, &path, allowed, SHELL_MENU_WHAT, move || shift) {
+        let shown = if let Some(row) = row {
+            row.show_windows_with(drives::volume_stamp, |path, recheck| {
+                shellmenu::show_with_recheck(owner, path, allowed, SHELL_MENU_WHAT, || shift, recheck)
+            })
+        } else {
+            shellmenu::show(owner, path, allowed, SHELL_MENU_WHAT, || shift)
+        };
+        match shown {
             Ok(Shown::Closed) => {}
             Ok(Shown::Ran(verb)) => {
                 if on_scan {
@@ -2855,9 +2881,8 @@ impl Next {
         self.page.focus = Focus::Rows;
         // the picks, or with none the keyboard's row (`search_delete::count`), counted as rows
         let rows = self.page.target_rows();
-        if shift && !by_key && rows.len() <= 1 {
-            let (place, id) = self.page.hits.item(row)?;
-            return Some(SearchMenu::Windows(place.ix.path_of(id), 1, place.scan));
+        if shift && !by_key && rows.len() == 1 {
+            return Some(SearchMenu::Windows(self.page.search_target(rows)));
         }
         // whether they come from the scan on screen (which a command's after-warning and a
         // running scan's refusal are about) is read from the rows' own places
@@ -3272,7 +3297,7 @@ impl Next {
                 true
             }
             Took::WindowsMenu { path, on_scan, picked } => {
-                self.windows_menu(cx, path, on_scan, picked);
+                self.windows_menu(cx, &path, on_scan, picked, None);
                 cx.request_redraw_all();
                 true
             }
@@ -3299,14 +3324,12 @@ fn explorer() -> PathBuf {
 impl Next {
     /// Open on results: Explorer opens each (the WinUI front end's `search_open`); one that is
     /// gone is said so. On a worker, since a path may be on a sleeping disk or a share.
-    fn open_paths(&self, paths: Vec<PathBuf>) {
+    fn open_paths(&self, paths: Vec<RowPath>) {
         let Some(proxy) = self.proxy.clone() else { return };
         std::thread::spawn(move || {
-            // each is opened; the footer says the last one's line
-            let mut said = None;
-            for p in &paths {
-                said = Some(open_path(p));
-            }
+            let said = open_rows_with(&paths, drives::volume_stamp,
+                |p| std::fs::metadata(p).ok().map(|m| m.is_dir()),
+                |p| { let _ = std::process::Command::new(explorer()).arg(p).spawn(); });
             if let Some(said) = said {
                 proxy.send(Msg::Said(said));
             }
@@ -3333,13 +3356,65 @@ impl Next {
     }
 }
 
-/// Opens `path` with Explorer; what the footer says about it.
-fn open_path(path: &Path) -> String {
-    let Ok(m) = std::fs::metadata(path) else {
-        return format!("{} isn't there any more. Scan again to update the results.", path.display());
-    };
-    let _ = std::process::Command::new(explorer()).arg(path).spawn();
-    format!("{} {}", if m.is_dir() { "Opened" } else { "Opening" }, path.display())
+#[derive(Debug, PartialEq)]
+struct RowPath {
+    path: PathBuf,
+    volume: Option<drives::VolumeStamp>,
+}
+
+const ROW_DRIVE_CHANGED: &str = "The drive has changed. Scan it again before acting on this row.";
+const ROW_VOLUME_UNRECORDED: &str = "This row has no recorded volume identity. Scan its drive first.";
+
+impl RowPath {
+    fn verify(&self, mut probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>) -> Result<(), String> {
+        if self.volume.as_ref().is_some_and(|recorded| {
+            recorded.identity.is_none() || probe(&self.path).as_ref() != Some(recorded)
+        }) {
+            return Err(ROW_DRIVE_CHANGED.into());
+        }
+        Ok(())
+    }
+
+    fn show_windows_with(
+        &self,
+        mut probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
+        show: impl FnOnce(&Path, &mut dyn FnMut() -> Result<(), String>) -> Result<Shown, String>,
+    ) -> Result<Shown, String> {
+        if self.volume.as_ref().is_none_or(|stamp| stamp.identity.is_none()) {
+            return Err(ROW_VOLUME_UNRECORDED.into());
+        }
+        let mut check = || self.verify(&mut probe);
+        check()?;
+        show(&self.path, &mut check)
+    }
+}
+
+/// Open each distinct path at most once, checking every selected row that supplies it.
+fn open_rows_with(
+    rows: &[RowPath],
+    mut probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
+    mut is_folder: impl FnMut(&Path) -> Option<bool>,
+    mut launch: impl FnMut(&Path),
+) -> Option<String> {
+    let mut said = None;
+    let mut refused = None;
+    let mut opened = std::collections::HashSet::new();
+    for row in rows {
+        let key = row.path.to_string_lossy().to_lowercase();
+        if !opened.insert(key.clone()) { continue; }
+        let folder = is_folder(&row.path);
+        let check = rows.iter().filter(|r| r.path.to_string_lossy().to_lowercase() == key)
+            .try_for_each(|r| r.verify(&mut probe));
+        if let Err(why) = check {
+            refused = Some(why);
+        } else if let Some(folder) = folder {
+            launch(&row.path);
+            said = Some(format!("{} {}", if folder { "Opened" } else { "Opening" }, row.path.display()));
+        } else {
+            said = Some(format!("{} isn't there any more. Scan again to update the results.", row.path.display()));
+        }
+    }
+    refused.or(said)
 }
 
 /// The folder "Scan here" reads for the row at `p`: the row itself when it is a folder, else its
@@ -3650,7 +3725,7 @@ impl App for Next {
                 Some(Hover::Header(_)) => self.open_columns(cx, x, y),
                 Some(Hover::Row(i)) if self.mods.shift => {
                     match self.search_menu(i, true, false) {
-                        Some(SearchMenu::Windows(path, picked, on_scan)) => self.windows_menu(cx, path, on_scan, picked),
+                        Some(SearchMenu::Windows(target)) => self.run_row(cx, RowCmd::Windows, target),
                         Some(SearchMenu::Rows(target)) => self.open_row_menu(target, x, y, false),
                         None => {}
                     }
@@ -5065,7 +5140,9 @@ mod tests {
         assert_eq!(folder_to_scan(keep.clone()), Some(keep.clone()));
         assert_eq!(folder_to_scan(keep.join("keep.bin")), Some(keep.clone()));
         assert_eq!(folder_to_scan(dir.path().join("gone").join("x.bin")), None);
-        assert!(open_path(&dir.path().join("gone")).contains("isn't there any more"));
+        let row = RowPath { path: dir.path().join("gone"), volume: None };
+        let said = open_rows_with(&[row], |_| None, |p| std::fs::metadata(p).ok().map(|m| m.is_dir()), |_| panic!("gone"));
+        assert!(said.unwrap().contains("isn't there any more"));
     }
 
     /// The window over a folder of three files, read as a place for Search, and the results of
@@ -5286,6 +5363,7 @@ mod tests {
         let p = find::scan(dir, &[]).unwrap();
         let now = std::time::SystemTime::now();
         Place::of_slot(0, &search_places::Place {
+            volume: None,
             ix: p.ix,
             as_of: saved.then_some(now),
             read_at: now,
@@ -5319,7 +5397,7 @@ mod tests {
     pub(super) fn fixture_inventory(roots: &[(&str, u32)]) -> drives::DriveInventory {
         drives::DriveInventory {
             drives: roots.iter().map(|(root, _)| Drive { root: (*root).into(), label: "Fixture".into(), kind: 3 }).collect(),
-            fixed: roots.iter().map(|(root, serial)| ((*root).into(), Some((*serial, "fixture".into())))).collect(),
+            local: roots.iter().map(|(root, serial)| ((*root).into(), Some((*serial, "fixture".into())))).collect(),
         }
     }
 
@@ -5526,7 +5604,7 @@ mod tests {
             spawn_scan_read(Poster::Test(send), gen, Some(folder.clone()), move || {
                 if removable { Ok(fixture_tree(r"D:\Live", "removable.bin")) }
                 else { Err(std::io::Error::other("fixture drive unplugged")) }
-            }, || None);
+            }, move || removable.then(|| disk_stamp(2)));
             let failed = messages.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(n.dispatch_search_message(&WINDOW, failed, |_| {}).is_none());
             assert!(matches!(n.resolve_row(RowCmd::Open, old), RowRun::Nothing));
@@ -5536,6 +5614,8 @@ mod tests {
                 assert!(n.dispatch_search_message(&WINDOW, indexed, |_| {}).is_none());
                 assert!(answer(&mut n, &answers));
                 assert_eq!(name_of(&n, n.page.hits.rows[0]), "removable.bin");
+                let (place, _) = n.page.hits.item(n.page.hits.rows[0]).unwrap();
+                assert_eq!(place.volume, Some(disk_stamp(2)));
             } else {
                 assert!(n.page.tree.is_none(), "a failed read cannot keep the unplugged tree");
             }
@@ -5768,7 +5848,7 @@ mod tests {
         let scan = Arc::new(sprawl_core::walk::inventory(&drive.path().join("branch"), &Progress::new()).unwrap());
         let (mut n, rx) = dispatching();
         let cached = find::scan(drive.path(), &[]).unwrap();
-        n.page.more.push_place_for_test(Arc::new(search_places::Place { ix: cached.ix, as_of: None, read_at: std::time::SystemTime::now(), errors: 0, drive: Some(r"Q:\".into()) }));
+        n.page.more.push_place_for_test(Arc::new(search_places::Place { volume: None, ix: cached.ix, as_of: None, read_at: std::time::SystemTime::now(), errors: 0, drive: Some(r"Q:\".into()) }));
         n.sync_search_places();
         n.set_box("ext:bin", 7);
         assert!(answer(&mut n, &rx));
@@ -5834,6 +5914,8 @@ mod tests {
         assert!(answer(&mut n, &rx));
         let row = n.page.hits.rows[0];
         assert_eq!(name_of(&n, row), "drive.bin");
+        let (place, _) = n.page.hits.item(row).unwrap();
+        assert_eq!(place.volume.as_ref().and_then(|stamp| stamp.identity.as_ref()).map(|id| id.0), Some(1));
         assert!(!n.page.rows_on_scan(&[row]));
         n.search_row_menu(0, 20.0, 20.0, false);
         let target = n.page.row_menu.as_ref().unwrap().target.clone();
@@ -6174,6 +6256,7 @@ mod tests {
                 let (send, receive) = std::sync::mpsc::channel();
                 n.page.more.queue_read_for_test(root.into(), Some(root.into()), None, receive);
                 send.send(Ok(search_places::Place {
+                    volume: None,
                     ix: find::scan(other.path(), &[]).unwrap().ix,
                     as_of: None, read_at: std::time::SystemTime::now(), errors: 0, drive: Some(root.into()),
                 })).ok().unwrap();
@@ -7330,6 +7413,117 @@ mod tests {
         assert!(log[2].recent.is_empty() && log[2].pinned == ["p"]);
     }
 
+    fn disk_stamp(serial: u32) -> drives::VolumeStamp {
+        drives::VolumeStamp { root: r"D:\".into(), identity: Some((serial, "fixture".into())) }
+    }
+
+    fn stamped_search() -> Next {
+        let (mut n, answers) = dispatching();
+        let mut place = find::of_scan(Arc::new(fixture_tree(r"D:\Work", "report.pdf")));
+        place.volume = Some(disk_stamp(1));
+        n.page.places.push(Arc::new(place));
+        n.set_box("ext:pdf", 7);
+        assert!(answer(&mut n, &answers));
+        n.page.cursor = Some(0);
+        n
+    }
+
+    fn search_actions(n: &mut Next) -> (Vec<RowPath>, RowPath) {
+        let t = n.open_targets().unwrap();
+        let RowRun::Open(open) = n.resolve_row(RowCmd::Open, t) else { panic!("Open") };
+        let Some(SearchMenu::Windows(t)) = n.search_menu(0, true, false) else { panic!("Shift-right-click") };
+        let RowRun::Windows { path, .. } = n.resolve_row(RowCmd::Windows, t) else { panic!("Windows menu") };
+        (open, path)
+    }
+
+    fn check_search_actions(open: &[RowPath], windows: &RowPath, serial: Option<u32>) {
+        let probe = |_: &Path| serial.map(disk_stamp);
+        let launched = std::cell::Cell::new(false);
+        let said = open_rows_with(open, probe, |_| Some(false), |_| launched.set(true)).unwrap();
+        let shown = std::cell::Cell::new(false);
+        let result = windows.show_windows_with(probe, |_, _| {
+            shown.set(true);
+            Ok(Shown::Closed)
+        });
+        if serial == Some(1) {
+            assert!(launched.get() && shown.get());
+            assert_eq!(result, Ok(Shown::Closed));
+        } else {
+            assert!(!launched.get() && !shown.get());
+            assert_eq!(said, ROW_DRIVE_CHANGED);
+            assert_eq!(result, Err(ROW_DRIVE_CHANGED.into()));
+        }
+    }
+
+    #[test]
+    fn a_fixed_swap_before_discovery_refuses_open_and_shift_right_click() {
+        let mut n = stamped_search();
+        let (open, windows) = search_actions(&mut n);
+        assert!(n.page.live(), "no discovery has invalidated the displayed rows");
+        check_search_actions(&open, &windows, Some(2));
+        check_search_actions(&open, &windows, None);
+        check_search_actions(&open, &windows, Some(1));
+        let Some(SearchMenu::Rows(t)) = n.search_menu(0, false, false) else { panic!("row menu") };
+        let RowRun::Windows { path, .. } = n.resolve_row(RowCmd::Windows, t) else { panic!("Windows menu") };
+        check_search_actions(&open, &path, Some(2));
+    }
+
+    #[test]
+    fn delayed_removable_actions_refuse_a_replacement_after_a_failed_rescan() {
+        let mut n = stamped_search();
+        n.page.tree = Some(Arc::new(fixture_tree(r"D:\Work", "report.pdf")));
+        n.scan_volume = Some(disk_stamp(1));
+        let (open, windows) = search_actions(&mut n);
+        n.scan_gen += 1;
+        let folder = PathBuf::from(r"D:\Work");
+        n.page.header.job = Some(Job { subject: folder.clone(), progress: Progress::new(), started: Instant::now() });
+        let (send, messages) = std::sync::mpsc::channel();
+        spawn_scan_read(Poster::Test(send), n.scan_gen, Some(folder), || Err(std::io::Error::other("unplugged")), || None);
+        assert!(n.dispatch_search_message(&WINDOW, messages.recv_timeout(Duration::from_secs(5)).unwrap(), |_| {}).is_none());
+        assert!(n.page.tree.is_none());
+        check_search_actions(&open, &windows, Some(2));
+        check_search_actions(&open, &windows, Some(1));
+    }
+
+    #[test]
+    fn the_windows_menu_rechecks_after_the_user_chooses_a_verb() {
+        let mut n = stamped_search();
+        let (_, windows) = search_actions(&mut n);
+        let serial = std::cell::Cell::new(1);
+        let invoked = std::cell::Cell::new(false);
+        let result = windows.show_windows_with(|_| Some(disk_stamp(serial.get())), |_, recheck| {
+            serial.set(2);
+            recheck()?;
+            invoked.set(true);
+            Ok(Shown::Closed)
+        });
+        assert_eq!(result, Err(ROW_DRIVE_CHANGED.into()));
+        assert!(!invoked.get());
+    }
+
+    #[test]
+    fn an_unstamped_duplicate_does_not_bypass_the_stamped_rows_open_check() {
+        let mut n = stamped_search();
+        let (mut open, _) = search_actions(&mut n);
+        open.insert(0, RowPath { path: open[0].path.clone(), volume: None });
+        let said = open_rows_with(&open, |_| Some(disk_stamp(2)), |_| Some(false), |_| panic!("stale duplicate"));
+        assert_eq!(said.as_deref(), Some(ROW_DRIVE_CHANGED));
+    }
+
+    #[test]
+    fn an_unstamped_result_can_open_an_existing_path_but_cannot_show_shell_verbs() {
+        let row = RowPath { path: PathBuf::from(r"D:\Work\saved.pdf"), volume: None };
+        let opened = std::cell::Cell::new(false);
+        let said = open_rows_with(std::slice::from_ref(&row), |_| panic!("no recorded drive"),
+            |_| Some(false), |_| opened.set(true));
+        assert!(opened.get() && said.unwrap().starts_with("Opening"));
+        let missing = open_rows_with(std::slice::from_ref(&row), |_| panic!("no recorded drive"),
+            |_| None, |_| panic!("missing path"));
+        assert!(missing.unwrap().contains("isn't there any more"));
+        let result = row.show_windows_with(|_| panic!("no recorded drive"), |_, _| panic!("no shell menu"));
+        assert_eq!(result, Err(ROW_VOLUME_UNRECORDED.into()));
+    }
+
     #[test]
     fn the_windows_menu_and_the_row_menu_know_which_results_are_of_the_scan_on_screen() {
         let live = folder_of("onscan-a", &[("one.bin", 10)]);
@@ -7340,19 +7534,19 @@ mod tests {
         assert!(answer(&mut n, &rx));
         let at = |n: &Next, name: &str| n.page.hits.rows.iter().position(|&r| name_of(n, r) == name).unwrap();
         let (i_live, i_other) = (at(&n, "one.bin"), at(&n, "two.bin"));
-        assert!(matches!(n.search_menu(i_live, true, false), Some(SearchMenu::Windows(_, 1, true))));
-        assert!(matches!(n.search_menu(i_other, true, false), Some(SearchMenu::Windows(_, 1, false))));
+        assert!(matches!(n.search_menu(i_live, true, false), Some(SearchMenu::Windows(t)) if t.picked == 1 && t.on_scan));
+        assert!(matches!(n.search_menu(i_other, true, false), Some(SearchMenu::Windows(t)) if t.picked == 1 && !t.on_scan));
         // the row menu's Windows menu... gets the row's origin where it runs
         let Some(SearchMenu::Rows(t)) = n.search_menu(i_live, false, false) else { panic!("rows") };
         assert!(t.on_scan);
         let RowRun::Windows { path, on_scan, picked } = n.resolve_row(RowCmd::Windows, t) else { panic!("the Windows menu") };
-        assert_eq!((path, on_scan, picked), (live.path().join("one.bin"), true, 1));
+        assert_eq!((path.path, on_scan, picked), (live.path().join("one.bin"), true, 1));
         // so a running scan refuses it for the scan's rows, not for another place's
         n.page.header.job = Some(Job { subject: live.path().to_path_buf(), progress: Progress::new(), started: Instant::now() });
         assert!(n.windows_refusal(&live.path().join("one.bin"), on_scan, 1).is_some_and(|w| w.contains("scan is running")));
         let Some(SearchMenu::Rows(t)) = n.search_menu(i_other, false, false) else { panic!("rows") };
         let RowRun::Windows { path, on_scan, .. } = n.resolve_row(RowCmd::Windows, t) else { panic!("the Windows menu") };
-        assert!(!on_scan && n.windows_refusal(&path, on_scan, 1).is_none());
+        assert!(!on_scan && n.windows_refusal(&path.path, on_scan, 1).is_none());
         n.page.header.job = None;
         // both picked: not all of the scan, and two rows
         n.page.toggle_all();
@@ -7367,7 +7561,7 @@ mod tests {
         n.page.row_menu = None;
         n.page.clear_picks();
         let Some(SearchMenu::Rows(t)) = n.search_menu(i_live, false, false) else { panic!("rows") };
-        assert_eq!(n.resolve_row(RowCmd::Open, t), RowRun::Open(vec![live.path().join("one.bin")]));
+        assert_eq!(n.resolve_row(RowCmd::Open, t), RowRun::Open(vec![RowPath { path: live.path().join("one.bin"), volume: None }]));
         let search_ui::HistoryStore::Memory(log) = &n.history_store else { unreachable!() };
         assert_eq!(log.last().map(|h| h.recent.clone()), Some(vec![".bin".to_string()]));
     }
@@ -7864,11 +8058,11 @@ mod tests {
         assert_eq!(n.page.paths_of(&t.search.expect("results").rows, 10), [path(&n, 1), path(&n, 2)]);
         assert_eq!(n.page.cursor, Some(2));
         // on a result that is not picked: it alone, and Explorer's menu for it with a count of one
-        assert_eq!(n.search_menu(0, true, false), Some(SearchMenu::Windows(path(&n, 0), 1, false)));
+        assert_eq!(n.search_menu(0, true, false), Some(SearchMenu::Windows(n.page.search_target(vec![n.page.hits.rows[0]]))));
         assert!(n.page.picks.is_empty() && n.page.cursor == Some(0));
         // one result picked, Shift+right-click on it: Explorer's menu
         n.page.toggle_pick(1);
-        assert_eq!(n.search_menu(1, true, false), Some(SearchMenu::Windows(path(&n, 1), 1, false)));
+        assert_eq!(n.search_menu(1, true, false), Some(SearchMenu::Windows(n.page.search_target(vec![n.page.hits.rows[1]]))));
         // the menu key never opens Explorer's menu, nor does a plain right-click
         assert!(matches!(n.search_menu(1, true, true), Some(SearchMenu::Rows(_))));
         assert!(matches!(n.search_menu(1, false, false), Some(SearchMenu::Rows(ref t)) if t.picked == 1));

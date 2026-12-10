@@ -39,9 +39,9 @@ pub fn picker_name(d: &Drive) -> String {
     format!("[{}] {}", d.root.trim_end_matches('\\'), d.label)
 }
 
-/// The volume serial and current DOS mapping of each fixed drive.
+/// The volume serial and current DOS mapping of a local drive.
 type VolumeIdentity = (u32, String);
-pub type FixedVolumes = std::collections::BTreeMap<String, Option<VolumeIdentity>>;
+pub type LocalVolumes = std::collections::BTreeMap<String, Option<VolumeIdentity>>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VolumeStamp {
@@ -50,8 +50,8 @@ pub struct VolumeStamp {
 }
 
 impl VolumeStamp {
-    pub fn matches(&self, fixed: &FixedVolumes) -> bool {
-        self.identity.is_some() && fixed.get(&self.root) == Some(&self.identity)
+    pub fn matches(&self, local: &LocalVolumes) -> bool {
+        self.identity.is_some() && local.get(&self.root) == Some(&self.identity)
     }
 }
 
@@ -64,14 +64,24 @@ pub fn drive_root(path: &Path) -> Option<String> {
     Some(format!("{}:\\", char::from(letter.to_ascii_uppercase())))
 }
 
-/// Identity of the fixed drive letter used by a live reading.
+/// Identity of the local drive letter used by a live reading.
 pub fn volume_stamp(path: &Path) -> Option<VolumeStamp> {
+    volume_stamp_with(path, |name| unsafe { GetDriveTypeW(name.as_ptr()) }, |root, name| {
+        let mut serial = 0;
+        let ok = unsafe { GetVolumeInformationW(name.as_ptr(), std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+        (ok != 0).then(|| identity(root, serial)).flatten()
+    })
+}
+
+fn local_drive(kind: u32) -> bool {
+    matches!(kind, 2 | 3 | 5 | 6)
+}
+
+fn volume_stamp_with(path: &Path, kind: impl FnOnce(&[u16]) -> u32, identify: impl FnOnce(&str, &[u16]) -> Option<VolumeIdentity>) -> Option<VolumeStamp> {
     let root = drive_root(path)?;
     let name = wide(&root);
-    if unsafe { GetDriveTypeW(name.as_ptr()) } != 3 { return None; }
-    let mut serial = 0;
-    let ok = unsafe { GetVolumeInformationW(name.as_ptr(), std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
-    let identity = (ok != 0).then(|| identity(&root, serial)).flatten();
+    if !local_drive(kind(&name)) { return None; }
+    let identity = identify(&root, &name);
     Some(VolumeStamp { root, identity })
 }
 
@@ -84,7 +94,7 @@ fn identity(root: &str, serial: u32) -> Option<VolumeIdentity> {
 
 pub struct DriveInventory {
     pub drives: Vec<Drive>,
-    pub fixed: FixedVolumes,
+    pub local: LocalVolumes,
 }
 
 pub fn drives() -> Vec<Drive> {
@@ -94,7 +104,7 @@ pub fn drives() -> Vec<Drive> {
 pub fn inventory() -> DriveInventory {
     let mask = unsafe { GetLogicalDrives() };
     let mut out = Vec::new();
-    let mut fixed = std::collections::BTreeMap::new();
+    let mut local = LocalVolumes::new();
     for i in 0..26u32 {
         if mask & (1 << i) == 0 {
             continue;
@@ -118,12 +128,12 @@ pub fn inventory() -> DriveInventory {
             }
             .to_string();
         }
-        if kind == 3 {
-            fixed.insert(root.clone(), (ok != 0).then(|| identity(&root, serial)).flatten());
+        if local_drive(kind) {
+            local.insert(root.clone(), (ok != 0).then(|| identity(&root, serial)).flatten());
         }
         out.push(Drive { root, label, kind });
     }
-    DriveInventory { drives: out, fixed }
+    DriveInventory { drives: out, local }
 }
 
 /// The fixed drives' roots (`C:\` style), by kind alone: nothing else is asked of any drive.
@@ -146,6 +156,19 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_volume_probes_include_removable_optical_and_ram_drives() {
+        let path = Path::new(r"d:\Work");
+        for kind in [2, 3, 5, 6] {
+            let stamp = volume_stamp_with(path, |_| kind, |root, _| Some((7, root.into()))).unwrap();
+            assert_eq!(stamp.root, r"D:\");
+            assert_eq!(stamp.identity, Some((7, r"D:\".into())));
+        }
+        for kind in [0, 1, 4] {
+            assert!(volume_stamp_with(path, |_| kind, |_, _| panic!("no local volume to identify")).is_none());
+        }
+    }
 
     #[test]
     fn tests_that_contact_windows_volumes_are_opt_in() {

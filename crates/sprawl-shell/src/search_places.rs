@@ -35,6 +35,7 @@ pub(crate) fn capped_note_in(shown: usize, total: usize, where_: &str) -> String
 
 /// A place that isn't the scan on screen, as a search-only index.
 pub struct Place {
+    pub volume: Option<crate::drives::VolumeStamp>,
     pub ix: Arc<CompactIndex>,
     /// From a saved scan: its date.
     pub as_of: Option<SystemTime>,
@@ -190,7 +191,7 @@ impl Places {
             std::thread::spawn(move || {
                 let r = sprawl_advisor::history::load(&e).map_err(|x| x.to_string()).map(|t| {
                     let ix = Arc::new(CompactIndex::build(&t));
-                    Place { ix, as_of: Some(e.taken), read_at: SystemTime::now(), errors: t.errors, drive: None }
+                    Place { volume: None, ix, as_of: Some(e.taken), read_at: SystemTime::now(), errors: t.errors, drive: None }
                 });
                 let _ = tx.send(r);
             });
@@ -202,11 +203,11 @@ impl Places {
     /// index, generation and picks until [`Self::poll_reading`] asks for invalidation.
     pub fn read_drive(&mut self, root: String) -> bool {
         let path = std::path::PathBuf::from(&root);
-        self.read_drive_using(root, sprawl_advisor::exclusions::configured, move |progress| sprawl_core::scan_auto(&path, progress))
+        self.read_drive_using(root, sprawl_advisor::exclusions::configured, crate::drives::volume_stamp, move |progress| sprawl_core::scan_auto(&path, progress))
     }
 
     #[doc(hidden)]
-    pub fn read_drive_using(&mut self, root: String, exclusions: impl FnOnce() -> Vec<std::path::PathBuf> + Send + 'static, read: impl FnOnce(&sprawl_core::Progress) -> std::io::Result<sprawl_core::Tree> + Send + 'static) -> bool {
+    pub fn read_drive_using(&mut self, root: String, exclusions: impl FnOnce() -> Vec<std::path::PathBuf> + Send + 'static, mut stamp: impl FnMut(&Path) -> Option<crate::drives::VolumeStamp> + Send + 'static, read: impl FnOnce(&sprawl_core::Progress) -> std::io::Result<sprawl_core::Tree> + Send + 'static) -> bool {
         if self.reading.iter().any(|r| r.drive.as_deref() == Some(&root)) {
             return false;
         }
@@ -218,13 +219,21 @@ impl Places {
             if p2.is_cancelled() { return; }
             p2.set_exclusions(&exclusions());
             if p2.is_cancelled() { return; }
-            let r = match read(&p2) {
+            let path = Path::new(&r2);
+            let before = stamp(path);
+            let tree = read(&p2);
+            let r = match tree {
                 // switched off meanwhile: nobody waits for it
                 _ if p2.is_cancelled() => return,
                 Ok(t) => {
+                    let after = stamp(path);
+                    if before != after {
+                        let _ = tx.send(Err("The drive changed while reading it.".into()));
+                        return;
+                    }
                     let Some(ix) = CompactIndex::build_until(&t, || !p2.is_cancelled()) else { return };
                     let ix = Arc::new(ix);
-                    Ok(Place { ix, as_of: None, read_at: SystemTime::now(), errors: t.errors, drive: Some(r2) })
+                    Ok(Place { volume: after, ix, as_of: None, read_at: SystemTime::now(), errors: t.errors, drive: Some(r2) })
                 }
                 Err(e) => Err(e.to_string()),
             };
@@ -741,7 +750,7 @@ mod tests {
         let skip = fixture.join("skip");
         let path = skip.clone();
         let (observed, events) = channel();
-        assert!(places.read_drive_using(r"Q:\".into(), move || vec![skip], move |progress| {
+        assert!(places.read_drive_using(r"Q:\".into(), move || vec![skip], |_| None, move |progress| {
             observed.send(progress.excludes(&path)).unwrap();
             Ok(tree(r"Q:\fixture", &[("kept.bin", false, 0, 4)]))
         }));
@@ -758,7 +767,7 @@ mod tests {
             entered.send(std::thread::current().id()).unwrap();
             let _ = resume.recv_timeout(std::time::Duration::from_secs(2));
             Vec::new()
-        }, |_| panic!("cancelled read reached its reader")));
+        }, |_| None, |_| panic!("cancelled read reached its reader")));
         assert_ne!(worker.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), std::thread::current().id());
         let progress = places.reading[0].progress.clone().unwrap();
         assert!(!progress.is_cancelled());
@@ -781,7 +790,7 @@ mod tests {
     }
 
     fn place(t: &Tree, drive: &str) -> Option<Arc<Place>> {
-        Some(Arc::new(Place { ix: Arc::new(CompactIndex::build(t)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some(drive.into()) }))
+        Some(Arc::new(Place { volume: None, ix: Arc::new(CompactIndex::build(t)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some(drive.into()) }))
     }
 
     #[test]

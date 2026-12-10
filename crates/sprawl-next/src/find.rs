@@ -91,7 +91,7 @@ impl Place {
     /// A drive or a saved scan of Search in's places, as slot `k` holds it.
     pub fn of_slot(k: usize, p: &sp::Place) -> Place {
         Place {
-            volume: None,
+            volume: p.volume.clone(),
             ix: p.ix.clone(),
             root: p.ix.root_path().to_path_buf(),
             saved: p.as_of,
@@ -162,16 +162,20 @@ pub fn pending(folders: &[PathBuf]) -> Vec<Pending> {
         .map(|f| {
             let folder = f.clone();
             Pending { label: f.display().to_string(), read: Box::new(move || {
-                let volume = sprawl_shell::drives::volume_stamp(&folder);
-                let mut place = scan(&folder, &sprawl_advisor::exclusions::configured())?;
-                if sprawl_shell::drives::volume_stamp(&folder) != volume {
-                    return Err("The drive changed while reading this folder.".into());
-                }
-                place.volume = volume;
-                Ok(place)
+                stamped_folder(&folder, sprawl_shell::drives::volume_stamp, || scan(&folder, &sprawl_advisor::exclusions::configured()))
             }) }
         })
         .collect()
+}
+
+fn stamped_folder(folder: &Path, mut stamp: impl FnMut(&Path) -> Option<sprawl_shell::drives::VolumeStamp>, read: impl FnOnce() -> Result<Place, String>) -> Result<Place, String> {
+    let volume = stamp(folder);
+    let mut place = read()?;
+    if stamp(folder) != volume {
+        return Err("The drive changed while reading this folder.".into());
+    }
+    place.volume = volume;
+    Ok(place)
 }
 
 /// The answer to one search.
@@ -476,6 +480,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_startup_folder_keeps_the_stamp_taken_while_reading_it() {
+        use sprawl_shell::drives::VolumeStamp;
+        let stamp = VolumeStamp { root: r"D:\".into(), identity: Some((9, "fixture".into())) };
+        let folder = Path::new(r"D:\Work");
+        let mut tree = crate::listing::tests::tree_of(&[("report.pdf", 0, 10, false)]);
+        tree.root_path = folder.into();
+        let tree = Arc::new(tree);
+        let reading = || Ok(of_scan(tree.clone()));
+        let place = stamped_folder(folder, |_| Some(stamp.clone()), reading).unwrap();
+        assert_eq!(place.volume, Some(stamp.clone()));
+        let different = VolumeStamp { identity: Some((10, "fixture".into())), ..stamp.clone() };
+        let mut probes = [Some(stamp), Some(different)].into_iter();
+        assert!(stamped_folder(folder, |_| probes.next().unwrap(), reading).is_err());
+    }
+
+    #[test]
     fn nested_saved_scans_use_the_freshest_answer_under_each_root() {
         use crate::listing::tests::tree_of;
         let mut outer = tree_of(&[("inner", 0, 0, true), ("old.bin", 1, 20, false), ("outside.bin", 0, 10, false)]);
@@ -682,7 +702,7 @@ mod tests {
         parts.extend(names.iter().map(|n| (n.as_str(), covered, 1, false)));
         let mut tree = crate::listing::tests::tree_of(&parts);
         tree.root_path = PathBuf::from(r"X:\");
-        let drive = sp::Place { ix: Arc::new(CompactIndex::build(&tree)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some(r"X:\".into()) };
+        let drive = sp::Place { volume: None, ix: Arc::new(CompactIndex::build(&tree)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some(r"X:\".into()) };
         let startup = Arc::new(Place::of_slot(0, &drive));
         let mut live_tree = crate::listing::tests::tree_of(&[]);
         live_tree.root_path = PathBuf::from(r"X:\covered");
