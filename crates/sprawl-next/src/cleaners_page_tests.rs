@@ -1407,3 +1407,19 @@ fn remembered_ticks_wait_while_a_clean_up_runs() {
     assert_eq!(next.ticked_keys(), BTreeSet::new(), "nothing put back under the run");
     assert!(next.restore_pending, "put back once it has ended");
 }
+
+#[test]
+fn a_press_on_a_disabled_tick_during_a_run_says_why_in_this_tabs_running_pane() {
+    let mut pg = writing_page();
+    let t = tree();
+    let spare = sprawl_advisor::clean::Spare::default();
+    let plan = pg.cleanup.plan_run(std::iter::empty(), &mut Vec::new(), &t, &sprawl_advisor::safety::Never::default_list(), &spare, true, |_| None, |_| None);
+    pg.cleanup.started(sprawl_shell::cleanup_logic::Running::start(plan, Vec::new(), spare));
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    let before = geo.side_content;
+    let why = hit_rect(&geo, &Hit::Why(crate::advisor_page::WHY_RUNNING.into())).expect("a tick, disabled, says why");
+    press(&mut pg, why);
+    release(&mut pg, why);
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(geo.side_content >= before + 14.0, "the reason is painted in the running pane: {before} -> {}", geo.side_content);
+}

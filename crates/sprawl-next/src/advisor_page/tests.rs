@@ -1021,6 +1021,38 @@ fn an_analysis_begun_before_a_filter_is_dropped_and_clearing_it_looks_again() {
 }
 
 #[test]
+fn a_press_on_a_disabled_tick_during_a_run_says_why_in_the_running_pane() {
+    let mut pg = page(vec![cache()]);
+    start_empty_run(&pg);
+    drawn(&mut pg, 1360.0, 860.0, true);
+    let before = pg.geo.side_content;
+    let why = hit_rect(&pg, &Hit::Why(WHY_RUNNING.into())).expect("the tick, disabled, says why");
+    press_at(&mut pg, why, 1);
+    release_at(&mut pg, why);
+    drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(pg.geo.side_content >= before + 14.0, "the reason is painted in the running pane: {before} -> {}", pg.geo.side_content);
+}
+
+#[test]
+fn the_ticks_stay_while_an_uncompress_runs_and_say_why() {
+    let mut pg = page(vec![cache()]);
+    let (_answer, rx) = channel();
+    let record = Compressed { path: r"C:\sprawl-test-nowhere".into(), alg: "xpress8k".into(), when: 0, saved: 1, size: 2, partial: false };
+    pg.uncompress = Some(Uncompressing { record, rx, status: String::new() });
+    pg.cl.borrow_mut().flow.file_op = true;
+    pg.act(&Hit::Tick(k(&pg, 0)));
+    assert!(ticked(&pg).is_empty());
+    assert_eq!(pg.note.as_deref(), Some(WHY_FILE_OP));
+    drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(hit_rect(&pg, &Hit::Why(WHY_FILE_OP.into())).is_some(), "drawn disabled, saying why");
+    assert!(hit_rect(&pg, &Hit::Tick(k(&pg, 0))).is_none());
+    // the Cleaners tab's ticks too
+    let mut cl = pg.cl.borrow_mut();
+    cl.act(&crate::cleaners_page::Hit::Usual);
+    assert_eq!(cl.note.as_deref(), Some(WHY_FILE_OP));
+}
+
+#[test]
 fn a_report_owed_after_put_back_is_made_when_the_advisor_shows() {
     let mut pg = page(vec![cache()]);
     // a window's page (a picture's run never puts anything back)

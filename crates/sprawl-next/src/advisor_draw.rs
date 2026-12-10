@@ -92,7 +92,9 @@ fn draw_once(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
     // the pane scrolls (Put back and Check again are always reachable), with what the flow said
     // last at its top
     let view = Rect::new(side.x + 1.0, side.y + HEAD_H, side.w - 1.0, (side.h - HEAD_H).max(0.0));
-    let said = cl.flow.said.as_deref();
+    // what a press on a disabled control said (why), over what the flow said last
+    let said = flow_draw::said_with(pg.note.as_deref(), cl.flow.said.as_deref());
+    let said = said.as_deref();
     let flow_content = if let Some(run) = &running {
         side_head(pg, &mut k, side, false);
         let old = k.p.clip(view);
@@ -170,8 +172,8 @@ fn summary_bar(pg: &AdvisorPage, k: &mut K, r: Rect, done: bool) {
     let cy = r.y + 26.0;
     let mut at = right;
     // Check again: disabled, and saying why, while it can't look now
-    let why = if pg.cl.borrow().cleanup.running().is_some() {
-        Some(crate::advisor_page::WHY_RUNNING)
+    let why = if let Some(why) = pg.frozen() {
+        Some(why)
     } else if pg.blocked.is_some() {
         pg.blocked
     } else if pg.analysing() || pg.scanning || pg.whole.is_none() {
@@ -257,11 +259,12 @@ fn summary_bar(pg: &AdvisorPage, k: &mut K, r: Rect, done: bool) {
     }
 }
 
-/// A tick, drawn disabled while a clean-up runs: a press on it then says why.
-fn tick_or_why(k: &mut K, cx: f32, cy: f32, state: TickState, hit: Hit, running: bool) {
-    k.tick(cx, cy, state, hit, !running);
-    if running {
-        k.hits.push((Rect::new(cx - 13.5, cy - 13.5, 27.0, 27.0), Hit::Why(crate::advisor_page::WHY_RUNNING.into())));
+/// A tick, drawn disabled while the ticks are frozen (a clean-up or another file operation
+/// runs, `frozen` why): a press on it then says why.
+fn tick_or_why(k: &mut K, cx: f32, cy: f32, state: TickState, hit: Hit, frozen: Option<&str>) {
+    k.tick(cx, cy, state, hit, frozen.is_none());
+    if let Some(why) = frozen {
+        k.hits.push((Rect::new(cx - 13.5, cy - 13.5, 27.0, 27.0), Hit::Why(why.into())));
     }
 }
 
@@ -545,7 +548,7 @@ fn group_head(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, s: &crate::adviso
     match pg.group_state(s) {
         Some(state) => {
             // the members it shows now are the ones its press ticks
-            tick_or_why(k, x + 8.5, cy, state, Hit::GroupTick(s.group, pg.group_members(s)), pg.cl.borrow().cleanup.running().is_some());
+            tick_or_why(k, x + 8.5, cy, state, Hit::GroupTick(s.group, pg.group_members(s)), pg.frozen());
             x += 17.0 + 10.0;
         }
         None if s.group == Group::Admin => {
@@ -614,7 +617,7 @@ fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row, group: Gr
     };
     if let (Row::Finding(i), true) = (row, tickable) {
         let state = if pg.is_ticked(i) { TickState::Checked } else { TickState::Unchecked };
-        tick_or_why(k, x + 8.5, cy, state, Hit::Tick(key(&f.path)), pg.cl.borrow().cleanup.running().is_some());
+        tick_or_why(k, x + 8.5, cy, state, Hit::Tick(key(&f.path)), pg.frozen());
     } else {
         k.p.icon(glyph::LOCK, 12.0, x + 8.5, cy, t.t3);
         if let Some(why) = &lock {
@@ -812,16 +815,16 @@ fn details(pg: &AdvisorPage, k: &mut K, x: f32, mut y: f32, w: f32, f: &sprawl_a
     // the actions, by weight: clean just this, then where it is
     y += 6.0;
     let mut left = x;
-    let running = pg.cl.borrow().cleanup.running().is_some();
+    let frozen = pg.frozen();
     if tickable {
         let label = match outcome(f, bin_on) {
             Fate::Compress => "Compress just this\u{2026}",
             Fate::Shrink => "Shrink just this\u{2026}",
             _ => "Clean up just this\u{2026}",
         };
-        let br = k.button_right_of(&mut left, y + 16.0, 32.0, label, None, Kind::Secondary, Hit::CleanOne, running);
-        if running {
-            k.hits.push((br, Hit::Why(crate::advisor_page::WHY_RUNNING.into())));
+        let br = k.button_right_of(&mut left, y + 16.0, 32.0, label, None, Kind::Secondary, Hit::CleanOne, frozen.is_some());
+        if let Some(why) = frozen {
+            k.hits.push((br, Hit::Why(why.into())));
         }
     }
     k.button_right_of(&mut left, y + 16.0, 30.0, "Show in Explorer", Some(glyph::OPEN), Kind::Secondary, Hit::Explorer, false);

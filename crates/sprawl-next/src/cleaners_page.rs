@@ -1008,6 +1008,18 @@ impl CleanersPage {
         self.own.as_ref().map(|o| Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on })
     }
 
+    /// Why the ticks are frozen now: a clean-up runs, or another file operation (the Advisor's
+    /// uncompress); None when they aren't.
+    pub fn frozen(&self) -> Option<&'static str> {
+        if self.cleanup.running().is_some() {
+            Some(crate::advisor_page::WHY_RUNNING)
+        } else if self.flow.file_op {
+            Some(crate::advisor_page::WHY_FILE_OP)
+        } else {
+            None
+        }
+    }
+
     /// This page's review is open over it.
     pub fn sheet_open(&self) -> bool {
         self.cleanup.is_reviewing() && self.flow.origin == Some(Origin::Cleaners) && self.cleanup.running().is_none()
@@ -1635,8 +1647,8 @@ impl CleanersPage {
         // while a clean-up runs the plan is fixed: nothing changes the ticks, the remembered
         // choices or the read
         let changes = matches!(hit, Hit::AppTick(_) | Hit::PartTick(_) | Hit::PrivacyTick(_) | Hit::Usual | Hit::TickSafe | Hit::Untick | Hit::GoalTick | Hit::Goal | Hit::Check | Hit::KeepMore | Hit::Review | Hit::Preview);
-        if changes && self.cleanup.running().is_some() {
-            self.note = Some(crate::advisor_page::WHY_RUNNING.into());
+        if let Some(why) = self.frozen().filter(|_| changes) {
+            self.note = Some(why.into());
             self.touch();
             return true;
         }

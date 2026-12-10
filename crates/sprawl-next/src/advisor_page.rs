@@ -266,6 +266,8 @@ pub struct Cached {
 
 /// Why a press did nothing while a clean-up runs (the ticks, the goal, Check again).
 pub const WHY_RUNNING: &str = "A clean-up is running: the ticks stay as they are until it has finished.";
+/// The same while another file operation runs (an uncompress).
+pub const WHY_FILE_OP: &str = "A file operation is running: the ticks stay as they are until it has finished.";
 /// Why the Advisor doesn't look at the scan on screen (1.0.16's words).
 pub const WHY_CSV: &str = "This view came from a CSV file, which may not match the disk. Scan the folder to get advice.";
 pub const WHY_FILTER: &str = "A filter is on. Clear it to get advice on the whole scan.";
@@ -906,8 +908,8 @@ impl AdvisorPage {
     /// A press taken (its release on the same thing): what it does. True when the page changed.
     pub fn act(&mut self, hit: &Hit) -> bool {
         self.note = None;
-        if Self::changes_ticks(hit) && self.cl.borrow().cleanup.running().is_some() {
-            self.note = Some(WHY_RUNNING.into());
+        if let Some(why) = self.frozen().filter(|_| Self::changes_ticks(hit)) {
+            self.note = Some(why.into());
             self.touch();
             return true;
         }
@@ -1154,6 +1156,19 @@ impl AdvisorPage {
         }
         if out.again {
             self.start_analysis();
+        }
+    }
+
+    /// Why the ticks are frozen now: a clean-up runs, or another file operation (an uncompress,
+    /// on either tab); None when they aren't.
+    pub fn frozen(&self) -> Option<&'static str> {
+        let cl = self.cl.borrow();
+        if cl.cleanup.running().is_some() {
+            Some(WHY_RUNNING)
+        } else if cl.flow.file_op || self.uncompress.is_some() {
+            Some(WHY_FILE_OP)
+        } else {
+            None
         }
     }
 

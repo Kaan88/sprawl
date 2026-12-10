@@ -285,12 +285,13 @@ impl D<'_, '_> {
         }
     }
 
-    /// A tick, drawn disabled while a clean-up runs: a press on it then says why.
-    fn tick_unless_running(&mut self, cx: f32, cy: f32, state: TickState, hit: Hit, running: bool) {
-        self.tick(cx, cy, state, hit, !running);
-        if running {
+    /// A tick, drawn disabled while the ticks are frozen (a clean-up or another file operation
+    /// runs, `frozen` why): a press on it then says why.
+    fn tick_unless_running(&mut self, cx: f32, cy: f32, state: TickState, hit: Hit, frozen: Option<&str>) {
+        self.tick(cx, cy, state, hit, frozen.is_none());
+        if let Some(why) = frozen {
             let r = Rect::new((cx - 8.5).round(), (cy - 8.5).round(), 17.0, 17.0);
-            self.hits.push((r.inset(-5.0), Hit::Why(crate::advisor_page::WHY_RUNNING.into())));
+            self.hits.push((r.inset(-5.0), Hit::Why(why.into())));
         }
     }
 
@@ -453,7 +454,9 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
         // the run and the result in the pane, which scrolls (Put back and Check again are always
         // reachable), with what the flow said last at its top
         let view = Rect::new(side.x + 1.0, side.y, side.w - 1.0, side.h);
-        let said = pg.flow.said.as_deref();
+        // what a press on a disabled control said (why), over what the flow said last
+        let said = crate::flow_draw::said_with(pg.note.as_deref(), pg.flow.said.as_deref());
+        let said = said.as_deref();
         let content = if let Some(run) = pg.cleanup.running().map(crate::flow_draw::RunView::of) {
             let old = k.p.clip(view);
             let c = crate::flow_draw::run_pane(&mut k, view, &run, pg.flow.started_at, said, pg.side_scroll);
@@ -522,8 +525,8 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart]) {
         Some(WHY_SEALED)
     } else if reading.is_some() {
         Some(WHY_BUSY)
-    } else if pg.cleanup.running().is_some() {
-        Some(crate::advisor_page::WHY_RUNNING)
+    } else if let Some(why) = pg.frozen() {
+        Some(why)
     } else {
         None
     };
@@ -729,7 +732,7 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
             // always in its place; with no usual ones left to tick (1.0.16 hid it then) it is
             // disabled, and says why
             let why = match pg.report() {
-                _ if pg.cleanup.running().is_some() => Some(crate::advisor_page::WHY_RUNNING),
+                _ if pg.frozen().is_some() => pg.frozen(),
                 None => Some(WHY_NOT_READ),
                 Some(r) if sprawl_shell::cleaners_rows::usual_keys(r, &pg.memory, pg.cleanup.ticked()).is_empty() => Some(WHY_NO_USUAL),
                 Some(_) => None,
@@ -815,7 +818,7 @@ fn apps_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
         let cy = row.cy();
         d.p.icon(if open { glyph::DOWN } else { glyph::RIGHT }, 12.0, x + 21.0, cy, t.t3);
         if let Some(state) = pg.app_state(c) {
-            d.tick_unless_running(x + 47.0, cy, state, Hit::AppTick(c.id.clone()), pg.cleanup.running().is_some());
+            d.tick_unless_running(x + 47.0, cy, state, Hit::AppTick(c.id.clone()), pg.frozen());
         }
         let bytes = pg.app_bytes(c);
         let size_text = match bytes {
@@ -870,7 +873,7 @@ fn part_row(pg: &CleanersPage, d: &mut D, r: &sprawl_shell::advisor_report::Repo
     d.hits.push((row, hit));
     let cy = row.y + lay.cy;
     match pg.part_state(p) {
-        Some(on) => d.tick_unless_running(x + 53.0, cy, if on { TickState::Checked } else { TickState::Unchecked }, Hit::PartTick(p.key.clone()), pg.cleanup.running().is_some()),
+        Some(on) => d.tick_unless_running(x + 53.0, cy, if on { TickState::Checked } else { TickState::Unchecked }, Hit::PartTick(p.key.clone()), pg.frozen()),
         None if bytes > 0 => {
             if let Some(why) = pg.part_why_not(p) {
                 // locked: a press on the lock says why
@@ -969,7 +972,7 @@ fn privacy_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
             d.hits.push((row_r, hit));
             let cy = row_r.y + lay.cy;
             let ticked = pg.cleanup.privacy_ticked().contains(&k);
-            d.tick_unless_running(x + 53.0, cy, if ticked { TickState::Checked } else { TickState::Unchecked }, Hit::PrivacyTick(k.clone()), pg.cleanup.running().is_some());
+            d.tick_unless_running(x + 53.0, cy, if ticked { TickState::Checked } else { TickState::Unchecked }, Hit::PrivacyTick(k.clone()), pg.frozen());
             d.dot(x + 76.0, cy, t.privacy);
             d.p.text(Face::Ui, 13.0, title_x, cy, title, t.t0, 150.0);
             d.p.text_right(Face::Ui, 13.0, sx, cy, &right, t.t1);

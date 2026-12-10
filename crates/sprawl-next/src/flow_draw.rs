@@ -393,6 +393,16 @@ fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect
     y
 }
 
+/// What the running pane and the result say at their top: why the page's last press did
+/// nothing (a disabled control's reason), then what the flow said last.
+pub fn said_with(note: Option<&str>, said: Option<&str>) -> Option<String> {
+    match (note, said) {
+        (Some(n), Some(s)) => Some(format!("{n}\n{s}")),
+        (Some(n), None) => Some(n.to_string()),
+        (None, s) => s.map(str::to_string),
+    }
+}
+
 // ---- the review sheet -------------------------------------------------------------------------
 
 /// What the sheet's list holds, row by row, so its height is known before it is drawn.
