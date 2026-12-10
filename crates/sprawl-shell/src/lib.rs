@@ -10,3 +10,6 @@ pub mod wizard_logic;
 pub mod commands_logic;
 pub mod tables_logic;
 pub mod tables_rows_logic;
+pub mod drives;
+pub mod shellmenu;
+pub mod admin_store;

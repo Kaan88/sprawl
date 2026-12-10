@@ -100,10 +100,6 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> isize;
-    fn GetLogicalDrives() -> u32;
-    fn GetDriveTypeW(root: *const u16) -> u32;
-    fn GetVolumeInformationW(root: *const u16, name: *mut u16, name_len: u32, serial: *mut u32, max: *mut u32, flags: *mut u32, fs: *mut u16, fs_len: u32) -> i32;
-    fn GetDiskFreeSpaceExW(root: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
     fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
     fn GlobalLock(mem: isize) -> *mut c_void;
     fn GlobalUnlock(mem: isize) -> i32;
@@ -119,65 +115,8 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn from_wide(buf: &[u16]) -> String {
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..n])
-}
-
-/// One drive letter with its label, like "[C:] Local Disk".
-pub struct Drive {
-    pub root: String,
-    pub label: String,
-    /// GetDriveType: 2 removable, 3 fixed, 4 network, 5 optical.
-    pub kind: u32,
-}
-
-pub fn drives() -> Vec<Drive> {
-    let mask = unsafe { GetLogicalDrives() };
-    let mut out = Vec::new();
-    for i in 0..26u32 {
-        if mask & (1 << i) == 0 {
-            continue;
-        }
-        let letter = (b'A' + i as u8) as char;
-        let root = format!("{letter}:\\");
-        let w = wide(&root);
-        let kind = unsafe { GetDriveTypeW(w.as_ptr()) };
-        let mut name = [0u16; 261];
-        let ok = unsafe {
-            GetVolumeInformationW(w.as_ptr(), name.as_mut_ptr(), 261, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0)
-        };
-        let mut label = if ok != 0 { from_wide(&name) } else { String::new() };
-        if label.is_empty() {
-            label = match kind {
-                2 => "Removable Disk",
-                4 => "Network Drive",
-                5 => "CD Drive",
-                _ => "Local Disk",
-            }
-            .to_string();
-        }
-        out.push(Drive { root, label, kind });
-    }
-    out
-}
-
-/// The fixed drives' roots (`C:\` style), by kind alone: nothing else is asked of any drive.
-pub fn fixed_drives() -> Vec<String> {
-    let mask = unsafe { GetLogicalDrives() };
-    (0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i as u8) as char))
-        .filter(|root| unsafe { GetDriveTypeW(wide(root).as_ptr()) } == 3).collect()
-}
-
-/// (total, free) bytes of the volume holding `path`.
-pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
-    let s = path.display().to_string();
-    let root = if s.len() >= 2 && s.as_bytes()[1] == b':' { format!("{}\\", &s[..2]) } else { s };
-    let w = wide(&root);
-    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-    let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
-    (ok != 0).then_some((total, free))
-}
+/// The drives and the volume numbers: moved to sprawl-shell, which the new front end reads too.
+pub use sprawl_shell::drives::{disk_space, fixed_drives, drives};
 
 #[repr(C)]
 struct Placement {

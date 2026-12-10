@@ -1,0 +1,107 @@
+//! The system's drives and a volume's free space: the drive picker's list, the header's drive
+//! line, and the low-space check's roots.
+//!
+//! Moved from the WinUI front end's `win32.rs`, which now takes them from here. Nothing is
+//! cached: each call asks Windows, so a drive plugged in since the last ask is in the list.
+//! (A disconnected network drive can make `drives` take a moment; the callers that run before
+//! a window shows call it on a thread of their own.)
+
+use std::path::Path;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn from_wide(buf: &[u16]) -> String {
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..n])
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLogicalDrives() -> u32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetVolumeInformationW(root: *const u16, name: *mut u16, name_len: u32, serial: *mut u32, max: *mut u32, flags: *mut u32, fs: *mut u16, fs_len: u32) -> i32;
+    fn GetDiskFreeSpaceExW(root: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+}
+
+/// One drive letter with its label, like "[C:] Local Disk".
+pub struct Drive {
+    pub root: String,
+    pub label: String,
+    /// GetDriveType: 2 removable, 3 fixed, 4 network, 5 optical.
+    pub kind: u32,
+}
+
+/// The picker's words for `d`: "[C:] Local Disk".
+pub fn picker_name(d: &Drive) -> String {
+    format!("[{}] {}", d.root.trim_end_matches('\\'), d.label)
+}
+
+pub fn drives() -> Vec<Drive> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root = format!("{letter}:\\");
+        let w = wide(&root);
+        let kind = unsafe { GetDriveTypeW(w.as_ptr()) };
+        let mut name = [0u16; 261];
+        let ok = unsafe {
+            GetVolumeInformationW(w.as_ptr(), name.as_mut_ptr(), 261, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0)
+        };
+        let mut label = if ok != 0 { from_wide(&name) } else { String::new() };
+        if label.is_empty() {
+            label = match kind {
+                2 => "Removable Disk",
+                4 => "Network Drive",
+                5 => "CD Drive",
+                _ => "Local Disk",
+            }
+            .to_string();
+        }
+        out.push(Drive { root, label, kind });
+    }
+    out
+}
+
+/// The fixed drives' roots (`C:\` style), by kind alone: nothing else is asked of any drive.
+pub fn fixed_drives() -> Vec<String> {
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i as u8) as char))
+        .filter(|root| unsafe { GetDriveTypeW(wide(root).as_ptr()) } == 3).collect()
+}
+
+/// (total, free) bytes of the volume holding `path`.
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    let s = path.display().to_string();
+    let root = if s.len() >= 2 && s.as_bytes()[1] == b':' { format!("{}\\", &s[..2]) } else { s };
+    let w = wide(&root);
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
+    (ok != 0).then_some((total, free))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pc_has_drives_and_each_is_named_as_the_picker_says_it() {
+        let all = drives();
+        assert!(!all.is_empty(), "a Windows PC has at least one drive");
+        for d in &all {
+            assert!(d.root.len() == 3 && d.root.ends_with(":\\"), "{}", d.root);
+            assert!(!d.label.is_empty());
+            assert_eq!(picker_name(d), format!("[{}] {}", d.root.trim_end_matches('\\'), d.label), "the picker's form, as 1.0.16's DriveBox shows it");
+        }
+    }
+
+    #[test]
+    fn a_volume_that_is_not_there_gives_no_numbers() {
+        assert_eq!(disk_space(Path::new(r"?:\no-such-volume")), None);
+    }
+}
