@@ -361,7 +361,7 @@ impl SettingsPage {
     /// list them, Search's, are made again, and no other.
     pub fn set_drives(&mut self, drives: Vec<(String, String)>) {
         if self.draft.env.drives != drives {
-            self.draft.env.drives = drives;
+            self.draft.set_drives(drives);
             let search = Sec::ALL.iter().position(|s| *s == Sec::Search).unwrap_or(0);
             self.built[search] = None;
             self.one.retain(|(sec, _), _| *sec != search);

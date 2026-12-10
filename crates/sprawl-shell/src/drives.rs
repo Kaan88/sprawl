@@ -21,6 +21,7 @@ fn from_wide(buf: &[u16]) -> String {
 extern "system" {
     fn GetLogicalDrives() -> u32;
     fn GetDriveTypeW(root: *const u16) -> u32;
+    fn QueryDosDeviceW(device: *const u16, target: *mut u16, max: u32) -> u32;
     fn GetVolumeInformationW(root: *const u16, name: *mut u16, name_len: u32, serial: *mut u32, max: *mut u32, flags: *mut u32, fs: *mut u16, fs_len: u32) -> i32;
     fn GetDiskFreeSpaceExW(root: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
 }
@@ -38,9 +39,22 @@ pub fn picker_name(d: &Drive) -> String {
     format!("[{}] {}", d.root.trim_end_matches('\\'), d.label)
 }
 
+/// The volume serial and current DOS mapping of each fixed drive.
+pub type FixedVolumes = std::collections::BTreeMap<String, Option<(u32, String)>>;
+
+pub struct DriveInventory {
+    pub drives: Vec<Drive>,
+    pub fixed: FixedVolumes,
+}
+
 pub fn drives() -> Vec<Drive> {
+    inventory().drives
+}
+
+pub fn inventory() -> DriveInventory {
     let mask = unsafe { GetLogicalDrives() };
     let mut out = Vec::new();
+    let mut fixed = std::collections::BTreeMap::new();
     for i in 0..26u32 {
         if mask & (1 << i) == 0 {
             continue;
@@ -50,8 +64,9 @@ pub fn drives() -> Vec<Drive> {
         let w = wide(&root);
         let kind = unsafe { GetDriveTypeW(w.as_ptr()) };
         let mut name = [0u16; 261];
+        let mut serial = 0;
         let ok = unsafe {
-            GetVolumeInformationW(w.as_ptr(), name.as_mut_ptr(), 261, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            GetVolumeInformationW(w.as_ptr(), name.as_mut_ptr(), 261, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0)
         };
         let mut label = if ok != 0 { from_wide(&name) } else { String::new() };
         if label.is_empty() {
@@ -63,9 +78,15 @@ pub fn drives() -> Vec<Drive> {
             }
             .to_string();
         }
+        if kind == 3 {
+            let letter = wide(root.trim_end_matches('\\'));
+            let mut device = [0u16; 1024];
+            let mapped = unsafe { QueryDosDeviceW(letter.as_ptr(), device.as_mut_ptr(), device.len() as u32) };
+            fixed.insert(root.clone(), (ok != 0 && mapped != 0).then(|| (serial, from_wide(&device))));
+        }
         out.push(Drive { root, label, kind });
     }
-    out
+    DriveInventory { drives: out, fixed }
 }
 
 /// The fixed drives' roots (`C:\` style), by kind alone: nothing else is asked of any drive.

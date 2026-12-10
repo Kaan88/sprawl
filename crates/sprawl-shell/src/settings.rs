@@ -159,6 +159,57 @@ impl Settings {
         true
     }
 
+    pub fn legacy_search_drives(&self) -> bool {
+        self.get(SCHEMA).is_none() && self.get("searchDrivesOn").is_none() && self.bool("oSearchDrives") == Some(true)
+    }
+
+    /// Explicit Search drive lists, or the choices implied by the unstamped WinUI switch.
+    pub fn search_drive_lists(&self, fixed: &[String]) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
+        let mut migrated;
+        let settings = if self.legacy_search_drives() {
+            migrated = self.clone();
+            migrated.migrate_search(|| fixed.to_vec());
+            &migrated
+        } else {
+            self
+        };
+        (crate::search_places::set_list(settings.get("searchDrivesOn").unwrap_or("")),
+         crate::search_places::set_list(settings.get("searchDrivesOff").unwrap_or("")))
+    }
+
+    /// Apply a single drive choice to the profile as it stands under the settings lock.
+    pub fn edit_search_drive(root: &str, on: bool, fixed: &[String]) -> io::Result<(String, String)> {
+        if read_only() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Screenshot mode does not save settings"));
+        }
+        let file = path().ok_or_else(|| io::Error::other("APPDATA is not set"))?;
+        Self::edit_search_drive_at(&file, root, on, fixed)
+    }
+
+    #[doc(hidden)]
+    pub fn edit_search_drive_at(file: &Path, root: &str, on: bool, fixed: &[String]) -> io::Result<(String, String)> {
+        let _locked = SettingsLock::take(file)?;
+        let disk = read(file)?;
+        let mut settings = Self { values: disk.clone(), checked: true, unstamped: true, ..Self::default() };
+        settings.migrate_search(|| fixed.to_vec());
+        let (mut enabled, mut disabled) = settings.search_drive_lists(fixed);
+        if on {
+            disabled.remove(root);
+            enabled.insert(root.to_owned());
+        } else {
+            enabled.remove(root);
+            disabled.insert(root.to_owned());
+        }
+        let join = |items: std::collections::BTreeSet<String>| items.into_iter().collect::<Vec<_>>().join(",");
+        let (enabled, disabled) = (join(enabled), join(disabled));
+        settings.set("searchDrivesOn", &enabled);
+        settings.set("searchDrivesOff", &disabled);
+        if settings.has_pending() {
+            settings.save_locked(file, disk)?;
+        }
+        Ok((enabled, disabled))
+    }
+
     pub fn save(&mut self) -> io::Result<()> {
         self.save_at_controlled(path, read_only())
     }
@@ -191,7 +242,10 @@ impl Settings {
     fn save_at(&mut self, path: &Path) -> io::Result<()> {
         if self.pending.is_empty() { return Ok(()); }
         let _locked = SettingsLock::take(path)?;
-        let mut disk = read(path)?;
+        self.save_locked(path, read(path)?)
+    }
+
+    fn save_locked(&mut self, path: &Path, mut disk: Values) -> io::Result<()> {
         if !self.unstamped {
             disk.entry(SCHEMA.into()).or_insert_with(|| VERSION.into());
         }

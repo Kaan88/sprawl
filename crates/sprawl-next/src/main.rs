@@ -199,7 +199,7 @@ pub(crate) enum Msg {
     /// A folder picked in Windows' dialog for the Where chip's "Inside a folder...".
     Folder(Option<PathBuf>),
     /// The drives, and the free space of the first one's volume.
-    Drives(Vec<Drive>, Option<(u64, u64)>),
+    Drives(drives::DriveInventory, Option<(u64, u64)>),
     /// "Keep a history of searches" was written into the settings file (by the menu, a Settings
     /// Save, a Save at the close prompt), whenever that was: what the file now says, or why the
     /// menu's write failed.
@@ -207,7 +207,8 @@ pub(crate) enum Msg {
     HistoryRecovered(Result<(), String>),
     SettingsSaveFailed(String),
     SettingsSavedLate(settings_data::SaveAttempt, Settings),
-    SearchScopeLanded(Result<(String, String), String>),
+    SearchScopeLanded(u64, Result<ScopeWrite, String>),
+    SettingsScopeLanded(ScopeWrite),
     SavedScanList(u64, Vec<sprawl_advisor::history::Entry>),
     /// Scan number `gen` reports on this progress from now on: one made with the folders it
     /// skips, read on its worker.
@@ -242,9 +243,10 @@ fn next_job(rx: &std::sync::mpsc::Receiver<SearchJob>) -> Result<Option<SearchJo
     Ok((!job.cancel.load(Ordering::Relaxed)).then_some(job))
 }
 
-fn search_drive_lists(settings: &Settings) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
-    (search_places::set_list(settings.get("searchDrivesOn").unwrap_or("")),
-     search_places::set_list(settings.get("searchDrivesOff").unwrap_or("")))
+fn discover_search_drives() -> (drives::DriveInventory, Option<(u64, u64)>) {
+    let list = drives::inventory();
+    let space = list.drives.first().and_then(|d| drives::disk_space(Path::new(&d.root)));
+    (list, space)
 }
 
 /// The search worker: it takes each newest job ([`next_job`]) and gives `answer` the answers of
@@ -359,6 +361,8 @@ struct Next {
     /// scan is the old view's, so nothing is searched until the reading comes.
     scan_pending: bool,
     scope_saving: bool,
+    scope_attempt: u64,
+    search_reads_due: Option<Instant>,
     saved_scan_request: u64,
     bar: BarPointer,
     /// A left press on the table's header is held: the moves and the release are the table's.
@@ -386,6 +390,12 @@ struct Next {
     under_asked: bool,
     /// The drives have been asked for (once the first frame is on screen).
     drives_asked: bool,
+    drive_request_pending: bool,
+    fixed_inventory: drives::FixedVolumes,
+    #[cfg(test)]
+    saved_fixture: Option<PathBuf>,
+    #[cfg(test)]
+    drive_fixtures: std::collections::HashMap<String, PathBuf>,
     /// The Settings page while it is open (built when opened, dropped when left), the title the
     /// window had, and the light or dark pick in force (an index of `THEME_CHOICES`).
     settings_open: Option<Box<settings_page::SettingsPage>>,
@@ -431,7 +441,20 @@ enum SettingsJob {
     Write(Box<dyn FnOnce() -> Option<String> + Send>),
     /// The menu's own history write and its clear, run together in order.
     SetHistory(bool, Option<PathBuf>, Option<Poster>),
-    SetSearchScope(String, String, Poster),
+    SetSearchScope(ScopeEdit, Poster),
+}
+
+struct ScopeEdit {
+    attempt: u64,
+    root: String,
+    on: bool,
+    fixed: Vec<String>,
+}
+
+#[derive(Debug)]
+struct ScopeWrite {
+    revision: u64,
+    lists: (String, String),
 }
 
 /// A saved setting and the result of clearing recent searches on its writer thread.
@@ -475,11 +498,22 @@ type Answer = std::sync::mpsc::Sender<Result<(), String>>;
 /// The Settings page's Save is written by it too ([`write_now`](Self::write_now)), in its turn.
 #[derive(Clone)]
 struct SettingsWriter {
+    scope_revision: Arc<std::sync::atomic::AtomicU64>,
     tx: std::sync::mpsc::Sender<SettingsJob>,
 }
 
 impl SettingsWriter {
-    fn spawn(mut save: impl FnMut(&[(&'static str, String)]) -> Result<(), String> + Send + 'static, report: impl Fn(String) + Send + 'static) -> SettingsWriter {
+    fn spawn(save: impl FnMut(&[(&'static str, String)]) -> Result<(), String> + Send + 'static, report: impl Fn(String) + Send + 'static) -> SettingsWriter {
+        Self::spawn_with_scope(save, |edit| Settings::edit_search_drive(&edit.root, edit.on, &edit.fixed).map_err(|e| e.to_string()), report)
+    }
+
+    fn spawn_with_scope(
+        mut save: impl FnMut(&[(&'static str, String)]) -> Result<(), String> + Send + 'static,
+        save_scope: impl Fn(ScopeEdit) -> Result<(String, String), String> + Send + 'static,
+        report: impl Fn(String) + Send + 'static,
+    ) -> SettingsWriter {
+        let scope_revision = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let revision = scope_revision.clone();
         let (tx, rx) = std::sync::mpsc::channel::<SettingsJob>();
         std::thread::spawn(move || {
             let mut failed = Vec::new();
@@ -511,12 +545,15 @@ impl SettingsWriter {
                                 post.send(Msg::HistoryLanded(landed));
                             }
                         }
-                        SettingsJob::SetSearchScope(on, off, post) => {
+                        SettingsJob::SetSearchScope(edit, post) => {
                             write_batch(&mut save, &report, &mut batch, &mut failed);
-                            let batch = [("searchDrivesOn", on.clone()), ("searchDrivesOff", off.clone())];
-                            let result = save(&batch);
+                            let attempt = edit.attempt;
+                            let result = save_scope(edit).map(|lists| ScopeWrite {
+                                revision: revision.fetch_add(1, Ordering::SeqCst) + 1,
+                                lists,
+                            });
                             failed.extend(result.as_ref().err().cloned());
-                            post.send(Msg::SearchScopeLanded(result.map(|()| (on, off))));
+                            post.send(Msg::SearchScopeLanded(attempt, result));
                         }
                     }
                 }
@@ -530,7 +567,7 @@ impl SettingsWriter {
                 }
             }
         });
-        SettingsWriter { tx }
+        SettingsWriter { tx, scope_revision }
     }
 
     /// `key` is to be `value`.
@@ -538,11 +575,11 @@ impl SettingsWriter {
         let _ = self.tx.send(SettingsJob::Set(key, value));
     }
 
-    fn set_search_scope(&self, on: String, off: String, post: Poster) {
-        if let Err(std::sync::mpsc::SendError(SettingsJob::SetSearchScope(_, _, post))) =
-            self.tx.send(SettingsJob::SetSearchScope(on, off, post))
+    fn set_search_scope(&self, edit: ScopeEdit, post: Poster) {
+        if let Err(std::sync::mpsc::SendError(SettingsJob::SetSearchScope(edit, post))) =
+            self.tx.send(SettingsJob::SetSearchScope(edit, post))
         {
-            post.send(Msg::SearchScopeLanded(Err("Sprawl's settings writer stopped.".into())));
+            post.send(Msg::SearchScopeLanded(edit.attempt, Err("Sprawl's settings writer stopped.".into())));
         }
     }
 
@@ -584,10 +621,16 @@ impl SettingsWriter {
     /// A failed Save whose caller stopped waiting is posted and kept for the close note.
     fn write_now(&self, draft: (Settings, settings_data::SaveAttempt), save: impl FnOnce(&mut Settings) -> std::io::Result<()> + Send + 'static, most: Duration, post: Option<Poster>, history_path: Option<PathBuf>) -> Result<Settings, String> {
         let (answer, done) = std::sync::mpsc::sync_channel(0);
+        let revision = self.scope_revision.clone();
         let job = move || {
             let (mut staged, attempt) = draft;
             let history_changed = staged.has_pending_key("searchHistory");
+            let scope_changed = ["searchDrivesOn", "searchDrivesOff", "oSearchDrives"].iter().any(|key| staged.has_pending_key(key));
             let written = save(&mut staged).map(|()| staged).map_err(|e| format!("Couldn't save the settings: {e}"));
+            let scope = written.as_ref().ok().filter(|_| scope_changed).map(|s| ScopeWrite {
+                revision: revision.fetch_add(1, Ordering::SeqCst) + 1,
+                lists: (s.get("searchDrivesOn").unwrap_or("").into(), s.get("searchDrivesOff").unwrap_or("").into()),
+            });
             let mut failed = None;
             if let Some(s) = written.as_ref().ok().filter(|_| history_changed) {
                 let keep = sprawl_shell::search_logic::search_keeps_history(s);
@@ -601,6 +644,7 @@ impl SettingsWriter {
                 match late {
                     Ok(written) => {
                         if let Some(post) = &post {
+                            if let Some(scope) = scope { post.send(Msg::SettingsScopeLanded(scope)); }
                             post.send(Msg::SettingsSavedLate(attempt, written));
                         }
                     }
@@ -784,6 +828,8 @@ impl Next {
             post: None,
             scan_pending: false,
             scope_saving: false,
+            scope_attempt: 0,
+            search_reads_due: None,
             saved_scan_request: 0,
             bar: BarPointer::new(),
             header_down: false,
@@ -799,6 +845,12 @@ impl Next {
             under: None,
             under_asked: false,
             drives_asked: false,
+            drive_request_pending: false,
+            fixed_inventory: Default::default(),
+            #[cfg(test)]
+            saved_fixture: None,
+            #[cfg(test)]
+            drive_fixtures: Default::default(),
             settings_open: None,
             title_before: None,
             mode: 0,
@@ -935,24 +987,89 @@ impl Next {
         self.page.places.extend(self.page.more.slots().iter().enumerate().filter_map(|(k, p)| {
             p.as_ref().map(|p| Arc::new(Place::of_slot(k, p)))
         }));
-        self.page.places_changed();
+        self.page.touch();
+    }
+
+    fn other_search_places_changed(&mut self) {
+        self.sync_search_places();
+        if self.page.ui.reads.dates.is_empty() {
+            self.page.places_changed();
+            self.search();
+        }
+    }
+
+    fn open_scope_menu(&mut self, scope: Rect, discover: impl FnOnce() -> (drives::DriveInventory, Option<(u64, u64)>) + Send + 'static) {
+        self.request_search_drive_inventory(discover);
+        self.open_search_places();
+        self.page.ui.menu = Some((search_ui::Anchor::Scope, self.page.scope_menu(scope)));
+    }
+
+    fn request_search_drive_inventory(&mut self, discover: impl FnOnce() -> (drives::DriveInventory, Option<(u64, u64)>) + Send + 'static) {
+        let Some(post) = self.post.clone().filter(|_| self.saves && !self.drive_request_pending) else { return };
+        self.drive_request_pending = true;
+        std::thread::spawn(move || {
+            let (list, space) = discover();
+            post.send(Msg::Drives(list, space));
+        });
+    }
+
+    fn accept_search_drive_inventory(&mut self, inventory: drives::DriveInventory, space: Option<(u64, u64)>, scope: Rect) {
+        self.drive_request_pending = false;
+        let changed: Vec<_> = self.fixed_inventory.iter().filter(|(root, before)| {
+            before.is_none() || inventory.fixed.get(*root) != Some(*before)
+        }).map(|(root, _)| root.clone()).collect();
+        self.fixed_inventory = inventory.fixed;
+        for root in &changed {
+            let _ = self.page.more.drop_drive(root);
+        }
+        self.page.header.set_drives(inventory.drives, space);
+        if let Some(sp) = self.settings_open.as_mut() {
+            sp.set_drives(settings_host::fixed(&self.page));
+        }
+        let (on, _) = self.page.settings.search_drive_lists(&self.page.fixed_search_drives());
+        if &on != self.page.more.drives_on() {
+            self.search_settings_changed();
+        } else if !changed.is_empty() {
+            self.other_search_places_changed();
+        }
+        if self.page.on_search() {
+            self.open_search_places();
+            if matches!(self.page.ui.menu, Some((search_ui::Anchor::Scope, _))) {
+                self.page.ui.menu = Some((search_ui::Anchor::Scope, self.page.scope_menu(scope)));
+            }
+        }
+    }
+
+    fn start_search_drive(&mut self, root: String) {
+        #[cfg(test)]
+        if let Some(path) = self.drive_fixtures.get(&root) {
+            self.page.more.read_drive_at(root, path.clone());
+        }
+        #[cfg(not(test))]
+        self.page.more.read_drive(root);
     }
 
     fn open_search_places(&mut self) {
-        let settings = &self.page.settings;
-        self.page.more.initialize_scope(|| search_drive_lists(settings));
+        let fixed = self.page.fixed_search_drives();
+        let snapshots = self.page.settings.bool("snapshots");
+        self.page.more.initialize_scope(|| self.page.settings.search_drive_lists(&fixed));
         // Pictures and timed runs use only their explicit fixtures.
         let Some(post) = self.post.clone().filter(|_| self.saves) else { return };
         let cur = search_places::current_root(self.page.shown_tree().map(Arc::as_ref));
-        let fixed = self.page.fixed_search_drives();
         for root in self.page.more.drives_to_read(&fixed, cur.as_deref()) {
-            self.page.more.read_drive(root);
+            self.start_search_drive(root);
         }
         let count = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::SEARCH_SNAPSHOTS) as usize;
-        if self.page.more.try_saved_scans(settings.bool("snapshots"), count) {
+        if self.page.more.try_saved_scans(snapshots, count) {
             let request = self.saved_scan_request;
+            #[cfg(test)]
+            let fixture = self.saved_fixture.clone();
             std::thread::spawn(move || {
-                let entries = sprawl_advisor::history::base_dir().map(|p| sprawl_advisor::history::list(&p)).unwrap_or_default();
+                #[cfg(test)]
+                let base = fixture;
+                #[cfg(not(test))]
+                let base = sprawl_advisor::history::base_dir();
+                let entries = base.map(|p| sprawl_advisor::history::list(&p)).unwrap_or_default();
                 post.send(Msg::SavedScanList(request, entries));
             });
         }
@@ -971,39 +1088,61 @@ impl Next {
         if self.scope_saving || !self.page.offered_drives().contains(&root) {
             return;
         }
-        let (on, off) = self.page.more.toggle_drive(root);
-        let join = |set: std::collections::BTreeSet<String>| set.into_iter().collect::<Vec<_>>().join(",");
-        let (on, off) = (join(on), join(off));
         if let Some(post) = self.post.clone().filter(|_| self.saves) {
+            self.scope_attempt += 1;
+            let edit = ScopeEdit {
+                attempt: self.scope_attempt,
+                on: !self.page.more.drives_on().contains(&root),
+                root,
+                fixed: self.page.fixed_search_drives(),
+            };
             self.scope_saving = true;
             self.invalidate_search();
-            self.settings_writer().set_search_scope(on, off, post);
+            self.settings_writer().set_search_scope(edit, post);
         } else if self.seconds.is_none() && !self.time {
-            self.search_scope_landed(Ok((on, off)));
+            let (on, off) = self.page.more.toggle_drive(root);
+            let join = |set: std::collections::BTreeSet<String>| set.into_iter().collect::<Vec<_>>().join(",");
+            self.apply_scope_lists(join(on), join(off));
         }
     }
 
-    fn search_scope_landed(&mut self, result: Result<(String, String), String>) {
-        self.scope_saving = false;
+    fn search_scope_landed(&mut self, attempt: u64, result: Result<ScopeWrite, String>) {
+        if attempt != self.scope_attempt {
+            return;
+        }
         match result {
-            Ok((on, off)) => {
-                self.page.settings.remember("searchDrivesOn", on);
-                self.page.settings.remember("searchDrivesOff", off);
-                self.search_settings_changed();
-            }
+            Ok(write) => self.apply_scope_write(write),
             Err(why) => {
-                self.search();
-                self.page.said = Some(format!("Couldn't save Search scope: {why}"));
+                if self.scope_saving {
+                    self.scope_saving = false;
+                    self.search();
+                    self.page.said = Some(format!("Couldn't save Search scope: {why}"));
+                }
             }
         }
+    }
+
+    fn apply_scope_write(&mut self, write: ScopeWrite) {
+        if self.writer.as_ref().is_some_and(|writer| writer.scope_revision.load(Ordering::SeqCst) == write.revision) {
+            self.scope_saving = false;
+            self.apply_scope_lists(write.lists.0, write.lists.1);
+        }
+    }
+
+    fn apply_scope_lists(&mut self, on: String, off: String) {
+        self.page.settings.remember("searchDrivesOn", on);
+        self.page.settings.remember("searchDrivesOff", off);
+        self.page.settings.remember("oSearchDrives", "0");
+        self.search_settings_changed();
     }
 
     fn search_settings_changed(&mut self) {
         self.saved_scan_request += 1;
-        let (on, off) = search_drive_lists(&self.page.settings);
+        let (on, off) = self.page.settings.search_drive_lists(&self.page.fixed_search_drives());
         self.page.more.mark_scope_remembered();
         if self.page.more.reconcile(on, off) {
             self.sync_search_places();
+            self.page.places_changed();
             self.search();
         }
         if self.page.on_search() {
@@ -1022,18 +1161,34 @@ impl Next {
             }
         }
         if changed {
-            self.sync_search_places();
-            self.search();
-        } else if self.page.dated_wait && !self.file_operation_running() {
+            self.other_search_places_changed();
+        }
+        if self.page.dated_wait && !self.file_operation_running() {
             self.search();
         }
         self.page.touch();
     }
 
-    fn watch_search_reads(&self, cx: &mut Cx<'_, Msg>) {
-        if self.page.more.is_reading() || self.page.dated_wait {
-            cx.timer_at("search-reads", cx.now() + Duration::from_millis(150));
+    fn watch_search_reads(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.arm_search_reads(cx.now(), |due| cx.timer_at("search-reads", due));
+    }
+
+    fn arm_search_reads(&mut self, now: Instant, arm: impl FnOnce(Instant)) {
+        if self.search_reads_due.is_none() && (self.page.more.is_reading() || self.page.dated_wait) {
+            let due = now + Duration::from_millis(150);
+            self.search_reads_due = Some(due);
+            arm(due);
         }
+    }
+
+    fn search_reads_timer(&mut self, name: &str, now: Instant, arm: impl FnOnce(Instant)) -> bool {
+        if name != "search-reads" {
+            return false;
+        }
+        self.search_reads_due = None;
+        self.poll_search_reads();
+        self.arm_search_reads(now, arm);
+        true
     }
 
     fn file_operation_running(&self) -> bool {
@@ -1359,14 +1514,13 @@ impl Next {
             Hover::MapBtn => self.page.said = Some(search_ui::NOT_HERE_MAP.into()),
             Hover::DeleteBtn => self.page.said = Some(search_ui::NOT_HERE_DELETE.into()),
             Hover::Scope => {
-                self.open_search_places();
-                self.page.ui.menu = Some((search_ui::Anchor::Scope, self.page.scope_menu(l.scope)));
+                self.open_scope_menu(l.scope, discover_search_drives);
             }
             Hover::StripButton(i) => {
                 if let Some((_, drive)) = self.page.ui.strip_buttons.get(i) {
                     let root = drive.clone();
                     if self.saves && self.page.more.drives_on().contains(&root) && self.page.offered_drives().contains(&root) {
-                        self.page.more.read_drive(root);
+                        self.start_search_drive(root);
                     }
                 }
             }
@@ -1803,7 +1957,8 @@ impl Next {
                     sp.late_saved(attempt, &written);
                 }
             }
-            Msg::SearchScopeLanded(landed) => self.search_scope_landed(landed),
+            Msg::SearchScopeLanded(attempt, landed) => self.search_scope_landed(attempt, landed),
+            Msg::SettingsScopeLanded(landed) => self.apply_scope_write(landed),
             Msg::SavedScanList(request, entries) => self.take_saved_scan_list(request, entries),
             other => return Some(other),
         }
@@ -1821,6 +1976,7 @@ impl Next {
         self.page.places.retain(|p| !p.scan);
         self.page.places.insert(0, Arc::new(place));
         self.sync_search_places();
+        self.page.places_changed();
         self.read_box();
         // the suggestions for a word being typed take its extensions
         if active && self.page.focus == Focus::Field && self.settings_open.is_none() && self.typing_box() {
@@ -1843,21 +1999,24 @@ impl Next {
         self.page.places_changed();
         self.invalidate_search();
         let Some(tree) = self.page.shown_tree().cloned() else {
-            self.scan_pending = false;
             self.page.places.retain(|p| !p.scan);
+            self.scan_pending = self.page.held;
+            if self.scan_pending {
+                return;
+            }
             self.sync_search_places();
             self.read_box();
             self.search();
             return;
         };
         self.scan_pending = true;
-        let (Some(proxy), seq) = (self.proxy.clone(), self.place_seq) else { return };
+        let (Some(post), seq) = (self.post.clone(), self.place_seq) else { return };
         let latest = self.place_latest.clone();
         std::thread::spawn(move || {
             // a reading that a newer one has overtaken is not made, nor finished
             let wanted = || latest.load(Ordering::Relaxed) == seq;
             if let Some(place) = find::of_scan_until(tree, wanted).filter(|_| wanted()) {
-                proxy.send(Msg::ScanPlace(seq, place));
+                post.send(Msg::ScanPlace(seq, place));
             }
         });
     }
@@ -2734,6 +2893,17 @@ impl Next {
 
     /// Options > Sort by on a view's table: a column the table does not show says so, as the
     /// WinUI front end's `sort_refusal` does.
+    fn sort_column(&mut self, view: &View, column: u32) {
+        if self.page.on_search() {
+            if self.page.sort_by(column) {
+                self.search();
+                self.save_table();
+            }
+        } else if let Some(title) = menus::sort_title(column) {
+            self.sort_view(view, ViewCmd::Sort(title), title);
+        }
+    }
+
     fn sort_view(&mut self, view: &View, cmd: ViewCmd, title: &str) {
         let tab = self.page.tab;
         if self.view_command(view, tab, cmd).is_none_or(|d| d.refused) {
@@ -2893,17 +3063,6 @@ trait PageDrawHost {
 impl PageDrawHost for Cx<'_, Msg> {
     fn animation(&mut self) -> Option<&mut mdshared_ui::anim::Animator> {
         Some(self.anim())
-    fn sort_column(&mut self, view: &View, column: u32) {
-        if self.page.on_search() {
-            if self.page.sort_by(column) {
-                self.search();
-                self.save_table();
-            }
-        } else if let Some(title) = menus::sort_title(column) {
-            self.sort_view(view, ViewCmd::Sort(title), title);
-        }
-    }
-
     }
 
     fn ime_focus(&mut self, rect: Option<Rect>) {
@@ -3338,13 +3497,8 @@ impl App for Next {
             }
             Msg::Folder(None) => {}
             Msg::Drives(list, space) => {
-                self.page.header.set_drives(list, space);
-                if self.page.on_search() {
-                    self.open_search_places();
-                }
-                if let Some(sp) = self.settings_open.as_mut() {
-                    sp.set_drives(settings_host::fixed(&self.page));
-                }
+                let (w, h) = cx.size();
+                self.accept_search_drive_inventory(list, space, self.page.lay(w, h).scope);
             }
             Msg::Skipping(gen, own) => self.skipping(gen, own),
             Msg::Scanned(gen, result) => self.scanned(cx, gen, result),
@@ -3353,7 +3507,7 @@ impl App for Next {
             Msg::Picked(..) => return,
             Msg::Said(text) => self.page.said = Some(text),
             Msg::ScanPlace(..) | Msg::SearchWorkerExited(_) | Msg::HistoryLanded(_) | Msg::HistoryRecovered(_) | Msg::SettingsSaveFailed(_) | Msg::SettingsSavedLate(..) |
-            Msg::SearchScopeLanded(_) | Msg::SavedScanList(..) => unreachable!("handled by search_message"),
+            Msg::SearchScopeLanded(..) | Msg::SettingsScopeLanded(_) | Msg::SavedScanList(..) => unreachable!("handled by search_message"),
             Msg::Space(subject, asked, space) => {
                 if !self.page.header.set_space(&subject, asked, space) {
                     return;
@@ -3381,9 +3535,7 @@ impl App for Next {
                 return;
             }
             _ if self.settings_timer(cx, name) => return,
-            "search-reads" => {
-                self.poll_search_reads();
-                self.watch_search_reads(cx);
+            _ if self.search_reads_timer(name, cx.now(), |due| cx.timer_at("search-reads", due)) => {
                 cx.request_redraw_all();
                 return;
             }
@@ -3491,13 +3643,7 @@ impl App for Next {
         if self.first_visible_frame(report.on_screen) {
             // The drive picker's list, read once the first frame is up: asking every drive
             // for its label can wake a sleeping disk, and the window need not wait for it.
-            if let Some(proxy) = self.proxy.clone() {
-                std::thread::spawn(move || {
-                    let list = drives::drives();
-                    let space = list.first().and_then(|d| drives::disk_space(Path::new(&d.root)));
-                    proxy.send(Msg::Drives(list, space));
-                });
-            }
+            self.request_search_drive_inventory(discover_search_drives);
         }
         if !self.time {
             return;

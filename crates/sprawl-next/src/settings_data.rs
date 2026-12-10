@@ -200,7 +200,12 @@ pub fn initial(settings: &Settings, env: &Env, p: &Pref) -> Option<String> {
             let cap = settings.num("snapshot_cap_mb").unwrap_or(1024.0) as u32;
             prefs::CAPS_MB.iter().position(|&c| c == cap).unwrap_or(1).to_string()
         }
-        "uninstaller" | "scanExclude" | "programFolders" | "searchDrivesOn" => settings.get(p.key).unwrap_or("").to_string(),
+        "uninstaller" | "scanExclude" | "programFolders" => settings.get(p.key).unwrap_or("").to_string(),
+        "searchDrivesOn" if !settings.legacy_search_drives() => settings.get(p.key).unwrap_or("").to_string(),
+        "searchDrivesOn" => {
+            let fixed: Vec<_> = env.drives.iter().map(|(root, _)| root.clone()).collect();
+            settings.search_drive_lists(&fixed).0.into_iter().collect::<Vec<_>>().join(",")
+        }
         "searchColumns" => settings.get("searchColsHidden").unwrap_or("").to_string(),
         "communityFetch" => on(env.community == Some(true)),
         "oExplorer" => on(env.explorer),
@@ -258,6 +263,17 @@ impl Draft {
 
     fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
         PREFS.iter().filter_map(|p| Some((p.key, initial(settings, env, p)?))).collect()
+    }
+
+    pub fn set_drives(&mut self, drives: Vec<(String, String)>) {
+        self.env.drives = drives;
+        let key = "searchDrivesOn";
+        if self.values.get(key) == self.orig.get(key) && self.settings.legacy_search_drives() {
+            let roots: Vec<_> = self.env.drives.iter().map(|(root, _)| root.clone()).collect();
+            let on = self.settings.search_drive_lists(&roots).0.into_iter().collect::<Vec<_>>().join(",");
+            self.values.insert(key, on.clone());
+            self.orig.insert(key, on);
+        }
     }
 
     pub fn get(&self, key: &str) -> &str {

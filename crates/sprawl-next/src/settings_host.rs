@@ -284,6 +284,9 @@ impl Next {
         }
         apply_tuning(&saved);
         self.page.apply_saved(&saved, &stored);
+        if stored.contains(&"searchDrivesOn") {
+            self.scope_saving = false;
+        }
         if stored.iter().any(|key| matches!(*key, "searchDrivesOn" | "searchDrivesOff" | "snapshots" | "searchSnapshots")) {
             self.search_settings_changed();
         }
