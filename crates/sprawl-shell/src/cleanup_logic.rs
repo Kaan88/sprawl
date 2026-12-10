@@ -19,7 +19,7 @@ pub struct Cleanup {
     context: Option<SelectionContext>,
     /// What the consent boxes were ticked for: the ticks, the privacy ticks, the one row under
     /// review, and where things go (the Recycle Bin setting).
-    confirmation_selection: Option<(HashSet<String>, HashSet<String>, Option<String>, bool)>,
+    confirmation_selection: Option<Consented>,
     /// Ticked findings, by lower-case path.
     ticked: HashSet<String>,
     /// The compression the user picked for a compress item (B1), by lower-case path.
@@ -69,6 +69,9 @@ pub struct Cleanup {
     /// until the user touches the row.
     ai_ticked: HashSet<String>,
 }
+
+/// What the consent boxes were ticked for ([`Cleanup::sync_confirmation_selection`]).
+type Consented = (HashSet<String>, HashSet<String>, Option<String>, bool);
 
 pub struct SelectionContext {
     tree: std::sync::Weak<Tree>,
