@@ -282,11 +282,12 @@ impl Next {
                     changed = true;
                 }
                 cx.set_cursor(Cursor::Default);
-                if self.page.hover.take().is_some() {
-                    changed = true;
-                }
-                if changed {
-                    cx.request_redraw_all();
+                let page_hover = self.page.hover.take().is_some();
+                let room = Rect::new(l.map_bar.x, l.map_bar.y, l.map_bar.w, l.map_bar.h + l.map.h);
+                match hover_redraw(changed, page_hover, room) {
+                    Redraw::All => cx.request_redraw_all(),
+                    Redraw::Room(r) => cx.request_redraw(r),
+                    Redraw::Nothing => {}
                 }
                 true
             }
@@ -441,7 +442,7 @@ impl Next {
         m.draw_frame(w, h, scale, true, true);
         let msg = match m.picture.clone() {
             Some((cw, ch, mut px)) => {
-                for q in px.chunks_exact_mut(4) {
+                for q in px.as_chunks_mut::<4>().0 {
                     q.swap(0, 2);
                     q[3] = 255;
                 }
@@ -456,3 +457,40 @@ impl Next {
     }
 }
 
+/// What a pointer move over the map's room asks to be drawn again.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Redraw {
+    Nothing,
+    /// The map's room: its bar (the hovered path), the map and the tooltip, which stays inside
+    /// the map's slot.
+    Room(Rect),
+    All,
+}
+
+/// A pointer move over the map: when only the map's hover changed, its room is drawn again; the
+/// whole window only when a hover elsewhere on the page was let go of too. Drawing the whole
+/// window for every step of the pointer held the map to some 30 frames a second while hovering.
+pub(crate) fn hover_redraw(changed: bool, page_hover: bool, room: Rect) -> Redraw {
+    if page_hover {
+        Redraw::All
+    } else if changed {
+        Redraw::Room(room)
+    } else {
+        Redraw::Nothing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hovering_the_map_draws_its_room_again_not_the_window() {
+        let room = Rect::new(20.0, 540.0, 1320.0, 290.0);
+        assert_eq!(hover_redraw(true, false, room), Redraw::Room(room));
+        assert_eq!(hover_redraw(false, false, room), Redraw::Nothing);
+        // a row or a button hovered before the pointer came onto the map is drawn plain again
+        assert_eq!(hover_redraw(false, true, room), Redraw::All);
+        assert_eq!(hover_redraw(true, true, room), Redraw::All);
+    }
+}
