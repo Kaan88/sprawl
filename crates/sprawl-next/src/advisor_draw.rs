@@ -495,12 +495,18 @@ fn compressed_list(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32) -> f32 {
     let busy = cl.cleanup.running().is_some() || cl.flow.file_op || pg.uncompress.is_some() || pg.scanning;
     let sealed = pg.sealed();
     for c in list.iter().rev() {
-        let r = Rect::new(view.x, y, view.w, ROW_H);
-        let cy = r.cy();
         // gone only when Windows says it is not there (access denied is not "gone")
         let gone = crate::advisor_page::folder_gone(&c.path);
-        let mut right = view.right() - 14.0;
         let (label, hit) = if gone { ("Forget", Hit::Forget(c.path.clone())) } else { ("Uncompress", Hit::Uncompress(c.path.clone())) };
+        // the folder's path names what Forget or Uncompress acts on: wrapped, never cut, so the
+        // row is as tall as it needs
+        let x = view.x + 12.0;
+        let room = (view.right() - 14.0 - k.button_w(label, None, Kind::Secondary) - 8.0 - x).max(0.0);
+        let path = shown_text(pg, &c.path);
+        let path_h = k.fitted_h(Face::Ui, 13.0, room, 18.0, &path);
+        let r = Rect::new(view.x, y, view.w, (path_h + 24.0).max(ROW_H));
+        let cy = r.cy();
+        let mut right = view.right() - 14.0;
         let why = if sealed {
             Some(crate::advisor_page::WHY_SEALED_WRITES)
         } else if (!gone && busy) || (gone && pg.uncompress.is_some()) {
@@ -512,13 +518,12 @@ fn compressed_list(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32) -> f32 {
         if let Some(why) = why {
             k.hits.push((br, Hit::Why(why.into())));
         }
-        let x = view.x + 12.0;
-        let room = (right - 8.0 - x).max(0.0);
-        k.p.text(Face::Ui, 13.0, x, cy - 8.0, &shown_text(pg, &c.path), t.t0, room);
+        let top = r.y + (r.h - path_h - 17.0) / 2.0;
+        k.fitted(Face::Ui, 13.0, x, top, room, 18.0, &path, t.t0);
         let when = sprawl_core::local_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(c.when));
         let state = if gone { " \u{b7} the folder is gone" } else { "" };
         let sub = format!("{} on {} \u{b7} saved {} of {}{state}", c.alg.to_uppercase(), when, size(c.saved), size(c.size));
-        k.p.text(Face::Ui, 12.0, x, cy + 9.0, &sub, t.t3, room);
+        k.p.text(Face::Ui, 12.0, x, top + path_h + 8.0, &sub, t.t3, room);
         k.hline(view.x, r.bottom() - 1.0, view.w);
         y = r.bottom();
     }

@@ -964,6 +964,24 @@ fn forget_acts_once_for_a_double_click_though_the_next_record_moves_under_it() {
     assert_eq!(pg.cl.borrow().memory.compressed, [a, b], "the second press of the double-click forgets nothing");
 }
 
+/// Remembered shows the whole path of a folder before Forget takes its record: a long one wraps
+/// and its row grows, never cut.
+#[test]
+fn forget_shows_the_whole_path_first() {
+    let gone = |tail: &str| Compressed { path: crate::clean_flow::tests::fixture_base().join(format!("sprawl-never-made-{tail}")).display().to_string(), alg: "xpress8k".into(), when: 0, saved: 1, size: 2, partial: false };
+    let content = |c: &Compressed| {
+        let mut pg = page(vec![]);
+        pg.cl.borrow_mut().memory.compressed = vec![c.clone()];
+        pg.act(&Hit::Rail(Entry::Remembered));
+        drawn(&mut pg, 1360.0, 860.0, true);
+        assert!(hit_rect(&pg, &Hit::Forget(c.path.clone())).is_some());
+        pg.geo.list_content
+    };
+    let short = content(&gone("a"));
+    let long = content(&gone(&"averylongfoldernamewithoutanyspace\\".repeat(8)));
+    assert!(long >= short + 16.0, "the long path wraps onto lines of its own: {long} against {short}");
+}
+
 #[test]
 fn put_back_of_a_cleaners_run_pressed_on_the_advisor_waits_for_the_windows_scan() {
     let mut pg = page(vec![]);
