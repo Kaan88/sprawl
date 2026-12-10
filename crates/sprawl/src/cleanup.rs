@@ -152,8 +152,11 @@ impl State {
             Ok(g) => {
                 if let Some(r) = self.advisor.report.as_mut() {
                     r.findings[i] = g;
+                    // what it holds is inside it now: counted no more, and unticked
+                    let mut counted = std::mem::take(&mut r.counted);
+                    self.advisor.cleanup.tick_promoted(i, &r.findings, &mut counted);
+                    r.counted = counted;
                 }
-                self.advisor.cleanup.tick_forced(k);
                 self.cleanup_accept_context();
             }
             Err(why) => {

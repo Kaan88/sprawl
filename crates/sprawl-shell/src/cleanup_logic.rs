@@ -1074,6 +1074,23 @@ impl Cleanup {
         self.auto = false;
     }
 
+    /// R7c: tick finding `i` of `findings`, which a second click made a delete of its whole
+    /// path ([`forced_delete`]; `findings[i]` is that delete now). What it holds is inside
+    /// another item from now on, as in a report made so
+    /// ([`crate::advisor_logic::inside_another`]): `counted` is made again, and a covered
+    /// finding's tick goes. Preview and the run then take each file once, in one item.
+    pub fn tick_promoted(&mut self, i: usize, findings: &[Finding], counted: &mut Vec<bool>) {
+        *counted = findings.iter().map(|f| !crate::advisor_logic::inside_another(findings, f)).collect();
+        for (f, _) in findings.iter().zip(counted.iter()).filter(|(_, c)| !**c) {
+            let k = key(&f.path);
+            self.ticked.remove(&k);
+            self.ai_ticked.remove(&k);
+        }
+        if let Some(f) = findings.get(i) {
+            self.tick_forced(key(&f.path));
+        }
+    }
+
     /// Tick all of `keys` (a cleaner's part), or untick them when they are all ticked already.
     pub fn tick_many(&mut self, keys: Vec<String>) {
         if keys.is_empty() {
@@ -3737,6 +3754,33 @@ mod run_tests {
         assert_eq!(c.counted(&own, false), Some(0));
         assert_eq!(c.counted(&own, true), None, "to the bin now: not counted so");
         assert_eq!(c.review_size(&own, true), (5, false), "the scan's figure, not the count for deleting");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra on PR 27, round 5 #5: a folder made a delete of its whole path on a second click
+    /// covers what is ticked inside it: that is inside another item from then on, its tick
+    /// goes, and Preview counts each file once, as the run takes it once.
+    #[test]
+    fn a_promoted_folder_covers_what_is_ticked_inside_it() {
+        let dir = fixture("promote");
+        let parent = folder(&dir, "parent");
+        let child = folder(&parent, "cache");
+        let mut info = finding(&parent, Risk::Green, Remedy::Info, Action::Remove);
+        (info.action, info.command) = (None, None);
+        let cache = finding(&child, Risk::Green, Remedy::Delete, Action::Remove);
+        let mut findings = vec![info.clone(), cache];
+        let mut counted = vec![true, true];
+        let mut c = Cleanup::default();
+        c.toggle(key(&child));
+        findings[0] = forced_delete(&info);
+        c.tick_promoted(0, &findings, &mut counted);
+        assert_eq!(counted, [true, false], "the cache is inside the folder now");
+        assert!(!c.ticked().contains(&key(&child)) && c.ticked().contains(&key(&parent)), "its tick went: it isn't in the plan");
+        let picked = c.ticked_findings(&findings, &counted);
+        assert_eq!(picked.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0]);
+        let plan = c.count_plan(true);
+        let counts: Vec<(u64, u64)> = picked.iter().map(|(_, f)| plan.job(f).unwrap().preview(&clean::Spare::default(), 0).map(|(p, _)| (p.files, p.bytes)).unwrap()).collect();
+        assert_eq!(counts, [(2, 2000)], "each file once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
