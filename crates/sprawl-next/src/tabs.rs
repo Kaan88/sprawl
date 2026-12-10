@@ -177,6 +177,13 @@ pub trait Body {
     fn command(&mut self, _cmd: ViewCmd, _pane: Rect, _f: &Frame) -> Done {
         Done { refused: true, ..Done::default() }
     }
+
+    /// The row File > Explore Folder, Command Prompt Here and Copy Path act on: the primary row
+    /// (the keyboard's row), as the WinUI front end's `selected_path` is off Search. None with
+    /// no scan or no such row.
+    fn primary_path(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// The body a tab shows. (A slot is `Built` once a view is pointed at it.)
@@ -258,6 +265,14 @@ impl Slot {
     pub fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
         if let Slot::Built(b) = self {
             b.paint_menu(p, w, h, f);
+        }
+    }
+
+    /// The slot's [`Body::primary_path`].
+    pub fn primary_path(&self) -> Option<PathBuf> {
+        match self {
+            Slot::Built(b) => b.primary_path(),
+            _ => None,
         }
     }
 

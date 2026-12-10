@@ -595,12 +595,22 @@ impl Next {
     }
 
     /// The paths a File menu command acts on: on the Search page the picked results (or the
-    /// keyboard's row), at most `most`. The other tabs' rows come with their pages.
+    /// keyboard's row), at most `most`; on another tab its view's primary row alone, as the
+    /// WinUI front end's `menu_paths` and `menu_primary_path` take `selected_path` off Search.
     fn command_paths(&self, most: usize) -> Vec<PathBuf> {
         if self.page.on_search() {
             self.page.target_paths(most)
         } else {
-            Vec::new()
+            self.page.slots.get(self.page.tab).and_then(|s| s.primary_path()).into_iter().take(most).collect()
+        }
+    }
+
+    /// What the rows of the page shown are called in a note: Search's results, a view's rows.
+    fn row_word(&self) -> &'static str {
+        if self.page.on_search() {
+            "a result"
+        } else {
+            "a row"
         }
     }
 
@@ -649,7 +659,7 @@ impl Next {
                 // as the WinUI front end: every picked result, up to ten windows
                 let paths = self.command_paths(MAX_OPEN);
                 if paths.is_empty() {
-                    self.page.said = Some("Explore Folder: pick a result first.".into());
+                    self.page.said = Some(format!("Explore Folder: pick {} first.", self.row_word()));
                 }
                 for p in paths {
                     platform::reveal_in_file_manager(&p);
@@ -657,12 +667,12 @@ impl Next {
             }
             Cmd::CommandPrompt => match self.command_paths(1).pop() {
                 Some(p) => command_prompt(p),
-                None => self.page.said = Some("Command Prompt Here: pick a result first.".into()),
+                None => self.page.said = Some(format!("Command Prompt Here: pick {} first.", self.row_word())),
             },
             Cmd::CopyPath => {
                 let paths = self.command_paths(100_000);
                 if paths.is_empty() {
-                    self.page.said = Some("Copy Path: pick a result first.".into());
+                    self.page.said = Some(format!("Copy Path: pick {} first.", self.row_word()));
                 } else {
                     self.page.said = Some(copy_paths(&paths));
                 }
@@ -2131,6 +2141,32 @@ mod tests {
         // the facts card offers it with a scan on screen; with none it falls back as F5 does
         assert_eq!(scan_target("ScanAgain", None, Some(&drive)), Some(PathBuf::from(r"C:\")));
         assert!(commands_logic::SCAN_COMMANDS.contains(&"ScanAgain"));
+    }
+
+    /// A view whose keyboard's row is at `path`.
+    struct OnRow(Option<PathBuf>);
+    impl tabs::Body for OnRow {
+        fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
+        fn primary_path(&self) -> Option<PathBuf> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn the_file_menus_row_commands_take_the_shown_views_primary_row() {
+        let mut n = next();
+        let row = PathBuf::from(r"C:\fixture\docs");
+        n.page.slots[page::TREE_TAB] = tabs::Slot::built(OnRow(Some(row.clone())));
+        n.page.slots[page::FILES_TAB] = tabs::Slot::built(OnRow(None));
+        n.page.tab = page::TREE_TAB;
+        assert_eq!(n.command_paths(MAX_OPEN), [row.clone()]);
+        assert_eq!(n.command_paths(1), [row]);
+        n.page.tab = page::FILES_TAB;
+        assert!(n.command_paths(MAX_OPEN).is_empty(), "no row, nothing");
+        n.page.tab = 2;
+        assert!(n.command_paths(MAX_OPEN).is_empty(), "a tab with no page");
+        n.page.tab = page::SEARCH_TAB;
+        assert!(n.command_paths(MAX_OPEN).is_empty(), "Search's own: no result picked");
     }
 
     /// A folder with `keep\a.bin` (100 bytes) and `skip\b.bin` (5000 bytes).
