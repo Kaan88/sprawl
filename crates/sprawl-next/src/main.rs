@@ -53,6 +53,8 @@ mod map;
 mod map_draw;
 mod map_bench;
 mod map_host;
+#[cfg(feature = "map-host-test")]
+mod map_host_test;
 mod map_shot;
 mod menus;
 mod page;
@@ -2822,6 +2824,14 @@ fn read_startup_preferences(benchmark: bool) -> Option<std::thread::JoinHandle<S
 }
 
 fn main() {
+    #[cfg(feature = "map-host-test")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-map-host")) {
+        if let Err(e) = map_host_test::run() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let main = Instant::now();
     clock::born();
     let a = match args() {
