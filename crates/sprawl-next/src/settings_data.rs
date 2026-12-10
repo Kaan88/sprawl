@@ -300,6 +300,9 @@ impl Draft {
             return Ok(Vec::new());
         }
         let mut staged = self.settings.clone();
+        // a file the readers would refuse (a merged list of folders to skip over their limit, a
+        // file over the size read) is not written: the save fails and the draft is kept
+        staged.check_writes();
         for p in &changed {
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
             let v = self.get(p.key).to_string();
@@ -579,6 +582,30 @@ pub(crate) mod tests {
         one.set("units", "4");
         assert_eq!(one.save().unwrap(), ["units"]);
         assert_eq!(disk(), "D:\\Old;D:\\One;D:\\Two");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 99 folders to skip, and two windows' drafts that each add one: the second Save, whose
+    /// list merged with the first's would hold 101 (which the scans' reader refuses, so every
+    /// drive would count as skipped), fails with why; the file is as the first wrote it and the
+    /// draft keeps its change.
+    #[test]
+    fn two_drafts_adding_to_99_folders_to_skip_the_second_save_fails_and_writes_nothing() {
+        let (root, file) = scratch("exclude-limit");
+        let list: Vec<String> = (1..=99).map(|i| format!("D:\\Skip {i}")).collect();
+        std::fs::write(&file, format!("settingsSchema=1\r\nscanExclude={}\r\n", list.join(";"))).unwrap();
+        let store = Store::File(file.clone());
+        let open = || Draft::new(snapshot(&store, &Settings::default()), Env::demo(), store.clone());
+        let (mut one, mut two) = (open(), open());
+        one.set("scanExclude", format!("{};D:\\One", list.join(";")));
+        two.set("scanExclude", format!("{};D:\\Two", list.join(";")));
+        assert!(one.invalid().is_none() && two.invalid().is_none(), "each list alone has 100");
+        one.save().unwrap();
+        let written = std::fs::read(&file).unwrap();
+        let why = two.save().unwrap_err();
+        assert!(why.starts_with("Couldn't save the settings") && why.contains("at most 100"), "{why}");
+        assert_eq!(std::fs::read(&file).unwrap(), written, "the file is unchanged");
+        assert!(two.dirty() && two.get("scanExclude").ends_with("D:\\Two"), "the draft is kept");
         let _ = std::fs::remove_dir_all(root);
     }
 

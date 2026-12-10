@@ -348,6 +348,8 @@ fn save_settings_with(batch: &[(&'static str, String)], mut s: Settings, save: i
     if let Some(why) = s.unreadable() {
         return Err(format!("Settings couldn't be read ({why}), so this change wasn't saved."));
     }
+    // a file the readers would refuse is never written (the WinUI front end's saves do not ask)
+    s.check_writes();
     for (key, value) in batch {
         s.set(key, value.clone());
     }

@@ -28,7 +28,12 @@ pub struct Settings {
     bases: Values,
     /// This save is not to stamp `settingsSchema` ([`save_unstamped`](Self::save_unstamped)).
     unstamped: bool,
+    /// A save of this copy checks the file it would write ([`check_writes`](Self::check_writes)).
+    checked: bool,
 }
+
+/// The most the settings file may hold: what [`read`] (and the scan exclusions' reader) accepts.
+const MAX_FILE: usize = 1 << 20;
 
 /// The settings that are lists, and what separates their items. Two windows that each add to
 /// one both keep their item: a save puts this window's additions and removals on the list as
@@ -55,7 +60,7 @@ fn path() -> Option<PathBuf> {
 
 fn read(path: &Path) -> io::Result<Values> {
     let root = path.parent().and_then(Path::parent).ok_or_else(|| io::Error::other("No settings folder"))?;
-    let bytes = sprawl_core::local::read_checked(root, &["Sprawl"], "settings.ini", 1 << 20)?;
+    let bytes = sprawl_core::local::read_checked(root, &["Sprawl"], "settings.ini", MAX_FILE as u64)?;
     let Some(bytes) = bytes else { return Ok(Values::new()) };
     let text = String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut values = Values::new();
@@ -199,6 +204,9 @@ impl Settings {
                 merged.push((key.to_string(), merge_list(base, mine, theirs, sep)));
             }
         }
+        if self.checked {
+            self.check(&disk, &merged)?;
+        }
         for (key, value) in &merged {
             self.pending.insert(key.clone(), Some(value.clone()));
         }
@@ -214,6 +222,39 @@ impl Settings {
         self.pending.clear();
         self.bases.clear();
         self.values.extend(merged);
+        Ok(())
+    }
+
+    /// From now on a save of this copy refuses to write a file Sprawl could not use, and then
+    /// leaves the file and what is staged as they were: a `scanExclude` the scans' reader would
+    /// refuse (more than 100 folders, say, once another window's are merged in under the file's
+    /// lock), or a file bigger than the 1 MiB [`load`](Self::load) reads. Off unless asked for
+    /// (the mdshared-ui port asks): the WinUI front end saves as it always has.
+    pub fn check_writes(&mut self) {
+        self.checked = true;
+    }
+
+    /// The checks of [`check_writes`](Self::check_writes) on the file a save would write: `disk`
+    /// as read under the lock, with the lists `merged` and this copy's changes put on it.
+    fn check(&self, disk: &Values, merged: &[(String, String)]) -> io::Result<()> {
+        let mut out = disk.clone();
+        let changes = self.pending.iter().map(|(k, v)| (k, v.as_ref())).chain(merged.iter().map(|(k, v)| (k, Some(v))));
+        for (key, value) in changes {
+            match value {
+                Some(v) => out.insert(key.clone(), v.clone()),
+                None => out.remove(key),
+            };
+        }
+        if self.pending.contains_key("scanExclude") {
+            if let Some(list) = out.get("scanExclude") {
+                sprawl_advisor::exclusions::parse(list).map_err(|why| io::Error::new(io::ErrorKind::InvalidData, format!("the folders to skip, with any another window added meanwhile, can't be used: {why}")))?;
+            }
+        }
+        // the file as the save writes it: `key=value` and a line break each
+        let size: usize = out.iter().map(|(k, v)| k.len() + v.len() + 3).sum();
+        if size > MAX_FILE {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the settings would be bigger than the 1 MiB Sprawl reads"));
+        }
         Ok(())
     }
 
@@ -415,6 +456,79 @@ mod tests {
         b.save_at(&p).unwrap();
         assert_eq!(read(&p).unwrap()["scanExclude"], "E:\\Mine");
         assert_eq!(merge_list("C:\\", "C:\\,D:\\", "c:\\,E:\\", ','), "c:\\,E:\\,D:\\");
+    }
+
+    /// 99 folders to skip, then two windows that each add one: with the checks on, the second
+    /// save, whose merged list has 101, is refused and the file is left as the first wrote it.
+    #[test]
+    fn a_checked_save_refuses_a_merged_exclusion_list_the_reader_would_refuse() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-settings").unwrap();
+        let p = dir.path().join("Sprawl").join("settings.ini");
+        let list: Vec<String> = (1..=99).map(|i| format!("D:\\Skip {i}")).collect();
+        let mut first = Settings::default();
+        first.set("scanExclude", list.join(";"));
+        first.save_at(&p).unwrap();
+        let (mut a, mut b) = (Settings::load_at(Some(&p)), Settings::load_at(Some(&p)));
+        a.check_writes();
+        b.check_writes();
+        a.set("scanExclude", format!("{};D:\\One", list.join(";")));
+        a.save_at(&p).unwrap();
+        let written = std::fs::read(&p).unwrap();
+        assert_eq!(sprawl_advisor::exclusions::parse(&read(&p).unwrap()["scanExclude"]).unwrap().len(), 100);
+        b.set("scanExclude", format!("{};D:\\Two", list.join(";")));
+        let why = b.save_at(&p).unwrap_err();
+        assert!(why.to_string().contains("at most 100"), "{why}");
+        assert_eq!(std::fs::read(&p).unwrap(), written, "the file is unchanged");
+        assert_eq!(b.get("scanExclude"), Some(format!("{};D:\\Two", list.join(";")).as_str()), "this copy keeps its own list");
+        assert!(b.has_pending(), "and its change is still staged");
+        // removing one of its own first, the same copy saves: the merged list has 100 again
+        b.set("scanExclude", list[1..].join(";") + ";D:\\Two");
+        b.save_at(&p).unwrap();
+        assert_eq!(sprawl_advisor::exclusions::parse(&read(&p).unwrap()["scanExclude"]).unwrap().len(), 100);
+    }
+
+    /// Without the checks (the WinUI front end) the same two saves behave as they always have:
+    /// both are written, and the file holds 101 folders.
+    #[test]
+    fn an_unchecked_save_writes_the_merged_list_as_before() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-settings").unwrap();
+        let p = dir.path().join("Sprawl").join("settings.ini");
+        let list: Vec<String> = (1..=99).map(|i| format!("D:\\Skip {i}")).collect();
+        let mut first = Settings::default();
+        first.set("scanExclude", list.join(";"));
+        first.save_at(&p).unwrap();
+        let (mut a, mut b) = (Settings::load_at(Some(&p)), Settings::load_at(Some(&p)));
+        a.set("scanExclude", format!("{};D:\\One", list.join(";")));
+        a.save_at(&p).unwrap();
+        b.set("scanExclude", format!("{};D:\\Two", list.join(";")));
+        b.save_at(&p).unwrap();
+        assert_eq!(read(&p).unwrap()["scanExclude"].split(';').count(), 101);
+        // nor is a big file refused
+        let mut big = Settings::load_at(Some(&p));
+        big.set("big", "x".repeat(MAX_FILE));
+        big.save_at(&p).unwrap();
+        assert!(std::fs::metadata(&p).unwrap().len() > MAX_FILE as u64);
+    }
+
+    /// With the checks on, a file bigger than the reader takes is never written; one that fits
+    /// to the byte is.
+    #[test]
+    fn a_checked_save_refuses_a_file_bigger_than_the_reader_takes() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-settings").unwrap();
+        let p = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&p, b"keepMe=1\r\n", false).unwrap();
+        let mut s = Settings::load_at(Some(&p));
+        s.check_writes();
+        s.unstamped = true;
+        // "keepMe=1\r\n" is 10 bytes, "big=" and its "\r\n" 6 more
+        s.set("big", "x".repeat(MAX_FILE - 16 + 1));
+        assert!(s.save_at(&p).unwrap_err().to_string().contains("1 MiB"));
+        assert_eq!(std::fs::read(&p).unwrap(), b"keepMe=1\r\n", "the file is unchanged");
+        assert!(s.has_pending());
+        s.set("big", "x".repeat(MAX_FILE - 16));
+        s.save_at(&p).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), MAX_FILE as u64);
+        assert_eq!(read(&p).unwrap()["big"].len(), MAX_FILE - 16, "and the reader takes it");
     }
 
     #[test]
