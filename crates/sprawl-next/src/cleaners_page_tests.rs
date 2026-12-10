@@ -630,7 +630,7 @@ fn painted(pg: &mut CleanersPage, w: f32, h: f32, dark: bool, focused: bool) -> 
     let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
     let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
     // as the window lays it out for this page: no footer, the pane down to 10 px above the edge
-    let mut pane = crate::page::lay(w, h, true).pane;
+    let mut pane = crate::page::lay(w, h, true, crate::page::MapRoom::None).pane;
     pane.h = h - 10.0 - pane.y;
     crate::cleaners_draw::draw(pg, &mut p, pane, &f);
     (pane, pg.geo.clone(), bmp)

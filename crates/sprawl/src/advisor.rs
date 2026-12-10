@@ -394,28 +394,7 @@ pub(crate) fn tip_mark(size: u32, attrs: &str) -> String {
 /// Lens tile colours by risk code (linear-ish, like the palette). The colour-blind safe risks
 /// (blue, orange, vermillion) replace the first three.
 pub(crate) fn lens_colour(code: u8) -> [f32; 3] {
-    if crate::tokens::current().risks == crate::tokens::Risks::Safe {
-        match code {
-            1 => return [0.20, 0.58, 0.88],
-            2 => return [0.90, 0.62, 0.0],
-            3 => return [0.84, 0.37, 0.0],
-            _ => {}
-        }
-    }
-    match code {
-        1 => [0.20, 0.72, 0.42],
-        2 => [0.95, 0.62, 0.16],
-        3 => [0.98, 0.36, 0.18],
-        // growth, from a little to the most
-        10 => [0.42, 0.36, 0.20],
-        11 => [0.70, 0.52, 0.16],
-        12 => [0.95, 0.62, 0.14],
-        13 => [1.00, 0.40, 0.22],
-        14 => [1.00, 0.22, 0.48],
-        // a search match
-        crate::search::LENS_MATCH => [0.30, 0.80, 1.00],
-        _ => [0.85, 0.20, 0.22],
-    }
+    sprawl_map::paint::lens_colour_with(code, crate::tokens::current().risks == crate::tokens::Risks::Safe)
 }
 
 

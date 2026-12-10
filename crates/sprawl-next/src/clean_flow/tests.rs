@@ -765,7 +765,7 @@ fn a_child_refuses_a_root_that_leads_out_of_its_fixture_and_a_fixture_is_never_r
 
 /// The Advisor's pane at the smallest window (900 by 560), as the window lays it out.
 fn small_pane() -> mdshared_ui::gfx::Rect {
-    let mut pane = crate::page::lay(900.0, 560.0, true).pane;
+    let mut pane = crate::page::lay(900.0, 560.0, true, crate::page::MapRoom::None).pane;
     pane.h = 560.0 - 10.0 - pane.y;
     pane
 }

@@ -9,10 +9,11 @@ description = "Sprawl on the mdshared-ui toolkit: the port's front end, a previe
 
 # The toolkit, every crate at one commit of its `main` (its docs/PORTING.md, "Depend on it").
 # Move the pin on purpose: read the toolkit's docs/CHANGES.md since the old pin first.
-# Now at the head of its branch feat/frosted-menus (frosted menus, the menu bar's joined mode).
+# Now at the head of its branch port/integration-layers: port/integration with feat/frosted-menus
+# (frosted menus, the menu bar's joined mode) and main's composition layers (J1) merged in.
 [dependencies]
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "d380ec9ac863cf1b6df62ccc0277265f97404eec", features = ["host"] }
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "d380ec9ac863cf1b6df62ccc0277265f97404eec" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "5bd8281e244389639376bb4b8e0daee8586b1a0f", features = ["host", "layers"] }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "5bd8281e244389639376bb4b8e0daee8586b1a0f" }
 # The toolkit's own winit, named only to reach the window's handle for its icon (winicon.rs).
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 # The toolkit's own file dialog crate (the same version and features), named only for File >
@@ -24,3 +25,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Wind
 sprawl-core = { path = "../sprawl-core" }
 sprawl-advisor = { path = "../sprawl-advisor" }
 sprawl-shell = { path = "../sprawl-shell" }
+sprawl-map = { path = "../sprawl-map" }
+# The map's swap chain is handed to the toolkit's composition layer (a DirectComposition visual).
+windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi"] }

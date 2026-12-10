@@ -235,6 +235,12 @@ impl ScanCache {
         }
     }
 
+    /// The scan of `tree` in whatever order it was made (the map's colours and sizes), or None
+    /// while a worker makes it (one is started when none is).
+    pub fn scan_for(&mut self, tree: &Arc<Tree>) -> Option<Arc<Scan>> {
+        self.get(tree, None)
+    }
+
     /// The scan of `tree` (in File View's order `files` when asked), waiting for the worker (a
     /// picture's run, which has no window to wake).
     fn wait(&mut self, tree: &Arc<Tree>, files: Option<(usize, bool)>) -> Arc<Scan> {
@@ -785,6 +791,20 @@ impl<V: Listing> Body for ViewBody<V> {
 
     fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
         self.view.draw_menu(p, &skin(f), w, h);
+    }
+
+    fn place_menu(&mut self, p: &mut Painter, window: Rect) {
+        if let Some(menu) = &mut self.view.grid_mut().col_menu {
+            menu.place_in(p, window);
+        }
+    }
+
+    fn pointer_leave(&mut self) -> bool {
+        let changed = self.view.pointer_leave();
+        if changed {
+            self.rev += 1;
+        }
+        changed
     }
 
     fn hide(&mut self) {

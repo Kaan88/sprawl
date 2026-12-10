@@ -96,7 +96,7 @@ fn drawn(pg: &mut AdvisorPage, w: f32, h: f32, dark: bool) -> Rect {
     let (pal, ink) = (crate::look::palette(dark, false), crate::look::ink(dark));
     let view = crate::page::View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
     let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
-    let mut pane = crate::page::lay(w, h, true).pane;
+    let mut pane = crate::page::lay(w, h, true, crate::page::MapRoom::None).pane;
     pane.h = h - 10.0 - pane.y;
     crate::advisor_draw::draw(pg, &mut p, pane, &f);
     pane
@@ -1013,7 +1013,7 @@ fn painted(pg: &mut AdvisorPage) {
     let view = crate::page::View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
     let t = pg.whole.clone();
     let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: t.as_ref(), focused: true, whole: t.as_ref(), began: pg.began, scan_id: 0, scanning: false, filtered: false };
-    let mut pane = crate::page::lay(1360.0, 860.0, true).pane;
+    let mut pane = crate::page::lay(1360.0, 860.0, true, crate::page::MapRoom::None).pane;
     pane.h = 860.0 - 10.0 - pane.y;
     Body::paint(pg, &mut p, pane, &f);
 }

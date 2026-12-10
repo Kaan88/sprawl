@@ -89,6 +89,7 @@ pub struct Scene {
     mouse_rel: (f32, f32),
     wave: Option<f32>,
     time: f32,
+    city_lights_at: Option<std::time::Instant>,
     // camera
     pub tilt_on: bool,
     pub cushion: f32,
@@ -160,6 +161,7 @@ impl Default for Scene {
             mouse_rel: (0.5, 0.5),
             wave: None,
             time: 0.0,
+            city_lights_at: None,
             tilt_on: true,
             cushion: 1.0,
             lift_scale: 1.0,
@@ -375,9 +377,6 @@ impl Scene {
         self.yaw += (ty - self.yaw) * k;
         let (w, h) = (self.w.max(1.0), self.h.max(1.0));
         let city = self.mode == Mode::City;
-        if city && self.animate {
-            self.orbit += dt * 0.07;
-        }
         // The city sways gently instead of turning all the way, so it can fill the panel.
         let (oy, ot) = (0.4 * self.orbit.sin() + self.drag_yaw + self.yaw * 2.0, (1.02 + self.drag_tilt).clamp(0.35, 1.3));
         // Near and far planes follow the camera distance, so the depth buffer keeps its precision
@@ -433,7 +432,9 @@ impl Scene {
         self.vp = m;
         self.ivp = invert(&m).unwrap_or(IDENTITY);
         self.eye = e;
-        still || gliding || (city && self.animate)
+        // The ambient City sway shares the window-light cadence. Only input-driven camera
+        // movement calls for intermediate frames.
+        still || gliding
     }
 
     /// Wheel zoom toward the screen point (DIPs). False when already all the way out and the
@@ -499,20 +500,42 @@ impl Scene {
         (x + self.w / 2.0, self.h / 2.0 - y)
     }
 
+    fn pick_ray(&self, px: f32, py: f32) -> ([f32; 3], [Option<f32>; 3]) {
+        let (nx, ny) = (px / self.w * 2.0 - 1.0, 1.0 - py / self.h * 2.0);
+        let point = |z| {
+            let p = xform(&self.ivp, [nx, ny, z, 1.0]);
+            [p[0] / p[3] + self.w / 2.0, self.h / 2.0 - p[1] / p[3], p[2] / p[3]]
+        };
+        let a = point(0.0);
+        let inv = sub(point(1.0), a).map(|v| (v.abs() > f32::EPSILON).then(|| v.recip()));
+        (a, inv)
+    }
+
     // ------------------------------------------------------------ pointer
 
     /// Pointer moved to screen DIPs; returns the file under it.
     pub fn pointer(&mut self, px: f32, py: f32) -> Option<usize> {
-        self.mouse_rel = (px / self.w.max(1.0), py / self.h.max(1.0));
         let (x, y) = self.unproject(px, py);
-        self.mouse = Some((x, y));
         let hit = self.hit_layout(x, y, false);
+        self.mark_pointer((px, py), (x, y), hit);
+        hit
+    }
+
+    pub fn pointer_displayed(&mut self, px: f32, py: f32) -> Option<usize> {
+        let (x, y) = self.unproject(px, py);
+        let hit = self.hit_displayed_tile(px, py);
+        self.mark_pointer((px, py), (x, y), hit.filter(|a| !a.is_dir).map(|a| a.node as usize));
+        hit.map(|a| a.node as usize)
+    }
+
+    fn mark_pointer(&mut self, (px, py): (f32, f32), point: (f32, f32), hit: Option<usize>) {
+        self.mouse_rel = (px / self.w.max(1.0), py / self.h.max(1.0));
+        self.mouse = Some(point);
         if hit != self.hover_leaf {
             self.hover_leaf = hit;
             self.hover_parent = hit.and_then(|n| self.slot.get(&(n as u32)).map(|&i| self.anims[i].parent));
         }
         self.settled_frames = 0;
-        hit
     }
 
     /// Drag with the left button in the city view turns and tilts the camera.
@@ -564,6 +587,26 @@ impl Scene {
         self.hit_layout(x, y, false).or_else(|| self.hit_layout(x, y, true))
     }
 
+    /// Hit the interpolated layout used by this frame, including a tile fading out.
+    pub fn hit_displayed(&self, px: f32, py: f32) -> Option<usize> {
+        self.hit_displayed_tile(px, py).map(|a| a.node as usize)
+    }
+
+    fn hit_displayed_tile(&self, px: f32, py: f32) -> Option<Anim> {
+        let (origin, ray) = self.pick_ray(px, py);
+        // The instance list is in draw order, with the undrawn root omitted.
+        let drawn = self.anims.iter().filter(|a| !(a.is_dir && a.depth == 0)).zip(&self.instances);
+        drawn.filter_map(|(a, tile)| {
+            let [x, y, w, h] = tile.rect;
+            let height = tile.fx[0] + tile.fx[1];
+            if w <= 0.0 || h <= 0.0 {
+                return None;
+            }
+            box_depth(origin, ray, [x, y, 0.0], [x + w, y + h, height]).map(|depth| (depth, a))
+        }).min_by(|a, b| a.0.total_cmp(&b.0))
+            .and_then(|(_, a)| a.present.then_some(*a))
+    }
+
     // ------------------------------------------------------------ per frame
 
     /// dev (SPRAWL_TIMING): how many rectangles the map holds (each is updated every frame).
@@ -574,6 +617,14 @@ impl Scene {
     /// Advance animations by `dt` seconds and rebuild the instance list. Returns false once
     /// everything has come to rest (nothing needs drawing until something changes).
     pub fn update(&mut self, dt: f32) -> bool {
+        self.update_with_elapsed(dt, dt)
+    }
+
+    /// Update with a bounded animation step and a separate elapsed time for the City orbit.
+    pub fn update_with_elapsed(&mut self, dt: f32, elapsed: f32) -> bool {
+        if self.mode == Mode::City && self.animate {
+            self.orbit += elapsed * 0.07;
+        }
         if !self.pulses.is_empty() {
             self.pulses.retain(|_, p| {
                 *p -= dt / 1.8;
@@ -736,7 +787,7 @@ impl Scene {
                 let v = if a.depth == 1 { 0.15 } else { 0.12 };
                 ([v, v * 1.04, v * 1.25], 1.0)
             } else if let (Some(code), Some((_, true))) = (lens_v.filter(|&c| c > 0), &self.lens) {
-                (crate::advisor::lens_colour(code), 0.0)
+                (crate::paint::lens_colour(code), 0.0)
             } else {
                 (a.info.colour, 0.0)
             };
@@ -763,7 +814,7 @@ impl Scene {
                 fx: [base_h, a.lift.max(0.0), a.glow, a.dim],
             });
         }
-        if self.wave.is_some() || self.mouse.is_some() && self.animate || !self.pulses.is_empty() {
+        if self.wave.is_some() || !self.pulses.is_empty() {
             moving = true;
         }
         if moving || cam_moving {
@@ -772,6 +823,19 @@ impl Scene {
             self.settled_frames += 1;
         }
         self.settled_frames < 3
+    }
+
+    /// Request idle City presents at eight frames per second for the shader's window lights.
+    pub fn city_lights(&mut self, now: std::time::Instant) -> (bool, Option<std::time::Instant>) {
+        if self.mode != Mode::City || !self.animate || self.instances.is_empty() {
+            self.city_lights_at = None;
+            return (false, None);
+        }
+        let due = self.city_lights_at.is_none_or(|at| at <= now);
+        if due {
+            self.city_lights_at = Some(now + std::time::Duration::from_millis(125));
+        }
+        (due, self.city_lights_at)
     }
 
     /// Folder names for the label pass: "Users\ (629.9 GB)".
@@ -817,9 +881,28 @@ impl Scene {
 
 }
 
+/// First intersection of the screen ray with a rendered tile's box, between the clip planes.
+fn box_depth(origin: [f32; 3], inverse_ray: [Option<f32>; 3], low: [f32; 3], high: [f32; 3]) -> Option<f32> {
+    let (mut near, mut far) = (0.0f32, 1.0f32);
+    for i in 0..3 {
+        if let Some(inv) = inverse_ray[i] {
+            let a = (low[i] - origin[i]) * inv;
+            let b = (high[i] - origin[i]) * inv;
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+            if near > far {
+                return None;
+            }
+        } else if origin[i] < low[i] || origin[i] > high[i] {
+            return None;
+        }
+    }
+    Some(near)
+}
+
 // ---------------------------------------------------------------- column-major 4x4 math
 
-pub(crate) fn perspective(fy: f32, aspect: f32, n: f32, f: f32) -> [f32; 16] {
+pub fn perspective(fy: f32, aspect: f32, n: f32, f: f32) -> [f32; 16] {
     let t = 1.0 / (fy / 2.0).tan();
     // right-handed, depth 0..1 (Direct3D)
     [t / aspect, 0., 0., 0., 0., t, 0., 0., 0., 0., f / (n - f), -1., 0., 0., n * f / (n - f), 0.]
@@ -828,23 +911,23 @@ pub(crate) fn perspective(fy: f32, aspect: f32, n: f32, f: f32) -> [f32; 16] {
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-pub(crate) fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
-pub(crate) fn norm(a: [f32; 3]) -> [f32; 3] {
+pub fn norm(a: [f32; 3]) -> [f32; 3] {
     let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-9);
     [a[0] / l, a[1] / l, a[2] / l]
 }
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-pub(crate) fn look_at(e: [f32; 3], t: [f32; 3], up: [f32; 3]) -> [f32; 16] {
+pub fn look_at(e: [f32; 3], t: [f32; 3], up: [f32; 3]) -> [f32; 16] {
     let z = norm(sub(e, t));
     let x = norm(cross(up, z));
     let y = cross(z, x);
     [x[0], y[0], z[0], 0., x[1], y[1], z[1], 0., x[2], y[2], z[2], 0., -dot(x, e), -dot(y, e), -dot(z, e), 1.]
 }
-pub(crate) fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+pub fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     let mut o = [0.0; 16];
     for c in 0..4 {
         for r in 0..4 {
@@ -853,14 +936,14 @@ pub(crate) fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     }
     o
 }
-pub(crate) fn xform(m: &[f32; 16], p: [f32; 4]) -> [f32; 4] {
+pub fn xform(m: &[f32; 16], p: [f32; 4]) -> [f32; 4] {
     let mut o = [0.0; 4];
     for (r, v) in o.iter_mut().enumerate() {
         *v = m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r] * p[3];
     }
     o
 }
-pub(crate) fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
+pub fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
     // Gauss-Jordan on a row-major copy.
     let mut a = [[0f64; 8]; 4];
     for r in 0..4 {
@@ -913,6 +996,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn map_picks_the_interpolated_rectangle() {
+        let mut s = Scene { w: 400.0, h: 200.0, ..Default::default() };
+        s.camera(1.0);
+        s.anims.push(Anim {
+            node: 5, parent: 0, is_dir: false, depth: 1, label: false, present: true,
+            x: 20.0, y: 20.0, w: 50.0, h: 50.0, tx: 220.0, ty: 20.0, tw: 50.0, th: 50.0,
+            lift: 0.0, vel: 0.0, glow: 0.0, dim: 0.0, info: Info::default(), under_hover_folder: false,
+        });
+        s.instances.push(Instance { rect: [21.0, 21.0, 48.0, 48.0], parent: [0.0; 4], color: [0.0; 4], fx: [0.0; 4] });
+        let (x, y) = s.project(45.0, 45.0, 0.0);
+        assert_eq!(s.hit_displayed(x, y), Some(5));
+        assert_eq!(s.hit(x, y), None);
+        let (x, y) = s.project(245.0, 45.0, 0.0);
+        assert_eq!(s.hit_displayed(x, y), None);
+    }
+
+    #[test]
+    fn displayed_hits_exclude_the_root_and_gaps_and_pick_the_upper_tile() {
+        let mut s = Scene { w: 400.0, h: 200.0, tilt_on: false, ..Default::default() };
+        s.camera(1.0);
+        let root = Anim {
+            node: 0, parent: 0, is_dir: true, depth: 0, label: false, present: true,
+            x: 0.0, y: 0.0, w: 400.0, h: 200.0, tx: 0.0, ty: 0.0, tw: 400.0, th: 200.0,
+            lift: 0.0, vel: 0.0, glow: 0.0, dim: 0.0, info: Info::default(), under_hover_folder: false,
+        };
+        let tile = Anim { node: 1, is_dir: false, depth: 3, x: 150.0, y: 70.0, w: 100.0, h: 60.0, ..root };
+        s.anims.extend([root, tile, Anim { node: 2, depth: 1, ..tile }]);
+        let drawn = Instance { rect: [158.0, 78.0, 84.0, 44.0], parent: [0.0; 4], color: [0.0; 4], fx: [2.0, 0.0, 0.0, 0.0] };
+        s.instances.extend([drawn, Instance { fx: [9.0, 0.0, 0.0, 0.0], ..drawn }]);
+        for (x, y) in [(120.0, 100.0), (152.0, 100.0)] {
+            let (px, py) = s.project(x, y, 0.0);
+            assert_eq!(s.hit_displayed(px, py), None);
+        }
+        let (px, py) = s.project(200.0, 100.0, 9.0);
+        assert_eq!(s.hit_displayed(px, py), Some(2));
+    }
+
+    #[test]
     fn unproject_inverts_project() {
         let mut s = Scene { w: 1200.0, h: 400.0, ..Default::default() };
         let _ = s.camera(1.0);
@@ -927,7 +1048,7 @@ mod tests {
 /// A label is drawn only where it doesn't run into one already kept: the top-level folders'
 /// first, then the widest. On a tilted map a folder's band and its first child's lie only a
 /// few pixels apart, and both names on top of each other read as neither.
-pub(crate) fn declutter(mut labels: Vec<Label>) -> Vec<Label> {
+pub fn declutter(mut labels: Vec<Label>) -> Vec<Label> {
     // the text is 11.5 px: a line takes about 14
     const LINE: f32 = 14.0;
     labels.sort_by(|a, b| b.strong.cmp(&a.strong).then(b.max_w.total_cmp(&a.max_w)));

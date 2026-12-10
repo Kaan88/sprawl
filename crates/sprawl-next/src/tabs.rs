@@ -185,6 +185,11 @@ pub trait Body {
 
     /// The tab was left for another (not: the window lost the keyboard): [`hide`](Self::hide),
     /// and the picks made go.
+    /// Clears pointer hover when another part of the page takes the pointer.
+    fn pointer_leave(&mut self) -> bool {
+        false
+    }
+
     fn leave(&mut self) {
         self.hide();
     }
@@ -261,6 +266,8 @@ pub trait Body {
 
     /// Draws the popup, over everything else, in a window `w` by `h`.
     fn paint_menu(&mut self, _p: &mut Painter, _w: f32, _h: f32, _f: &Frame) {}
+
+    fn place_menu(&mut self, _p: &mut Painter, _window: Rect) {}
 
     /// The tab was left, or the window lost the keyboard: presses held are let go and the
     /// popup closes.
@@ -539,10 +546,10 @@ impl Slot {
 }
 
 /// The slots in the tab row's order (`page::TABS`): Tree View, File View, the Advisor and
-/// Cleaners built, Search as it is. The Advisor holds the Cleaners page: the ticks, the memory
-/// and the clean-up are one for both. `policy`: what this run lets the two pages read and write.
-pub fn slots(settings: &Settings, policy: crate::cleaners_page::Policy) -> Vec<Slot> {
-    let cache = crate::views_body::ScanCache::shared();
+/// Cleaners built, Search as it is. Tree View and File View share the map's scan cache. The
+/// Advisor holds the Cleaners page: the ticks, the memory and the clean-up are one for both.
+/// `policy`: what this run lets the two pages read and write.
+pub fn slots_with(settings: &Settings, policy: crate::cleaners_page::Policy, cache: std::rc::Rc<std::cell::RefCell<crate::views_body::ScanCache>>) -> Vec<Slot> {
     let mut cleaners = crate::cleaners_page::CleanersPage::with_policy(policy);
     cleaners.settings(settings);
     let shared = std::rc::Rc::new(std::cell::RefCell::new(cleaners));
@@ -571,7 +578,7 @@ mod tests {
 
     #[test]
     fn only_the_search_slot_is_the_search_page_and_a_built_body_is_reached() {
-        let mut s = slots(&Settings::default(), crate::cleaners_page::Policy::SEALED);
+        let mut s = slots_with(&Settings::default(), crate::cleaners_page::Policy::SEALED, crate::views_body::ScanCache::shared());
         assert_eq!(s.len(), crate::page::TABS.len());
         assert_eq!(s.iter().position(Slot::is_search), Some(crate::page::SEARCH_TAB));
         assert!(s[0].body().is_some() && s[1].body().is_some() && s[2].body().is_some() && s[3].body().is_some());
