@@ -938,6 +938,37 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Round 5 #4: a file the part declares but the set didn't name (Chrome's optional
+    /// `Shortcuts`), made during the usage check, while every reviewed file is held: the whole
+    /// set is held, nothing deleted. There before the run starts: held too, and the review
+    /// doesn't offer the set. The set never grows to take it.
+    #[test]
+    fn a_declared_file_made_during_the_checks_holds_the_set() {
+        let (base, places) = fixture("shortcuts-late");
+        let prof = places.local.join(r"Google\Chrome\User Data\Default");
+        let shortcuts = prof.join("Shortcuts");
+        std::fs::remove_file(&shortcuts).unwrap();
+        let history = vec![prof.join("History"), prof.join("Visited Links"), prof.join("Top Sites")];
+        let late = |_: &[PathBuf]| -> Option<Vec<String>> {
+            write(&shortcuts, 60);
+            Some(Vec::new())
+        };
+        let o = run_set("privacy.chrome/history", &history, &Spare::default(), &places, Some(&none_running()), &late);
+        assert!(o.files == 0 && o.problems.iter().any(|p| p.contains("Shortcuts") && p.contains("written while the set was being checked") && p.contains("nothing in this set was deleted")), "{:?}", o.problems);
+        assert!(history.iter().all(|f| f.exists()) && shortcuts.exists(), "all stay");
+        // there already when the run starts: held before anything is opened
+        let o = run_set("privacy.chrome/history", &history, &Spare::default(), &places, Some(&none_running()), &nobody);
+        assert!(o.files == 0 && o.problems.iter().any(|p| p.contains("Shortcuts") && p.contains("isn't among this set's files")), "{:?}", o.problems);
+        assert_eq!(crate::clean::set_preview(part("privacy.chrome/history").unwrap(), &history, &Spare::default(), &places).files, 0, "the review doesn't offer it");
+        // named with the rest: the set goes whole
+        let mut all = history.clone();
+        all.push(shortcuts.clone());
+        assert_eq!(crate::clean::set_preview(part("privacy.chrome/history").unwrap(), &all, &Spare::default(), &places).files, 5, "History, its journal, and the three made from it");
+        let o = run_set("privacy.chrome/history", &all, &Spare::default(), &places, Some(&none_running()), &nobody);
+        assert!(o.problems.is_empty() && o.files == 5, "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Bound to the review that confirmed the run, a set whose files now are not the ones it
     /// showed (a log written since, one gone) is held whole; exactly those, it goes.
     #[test]

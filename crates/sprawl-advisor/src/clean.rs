@@ -1325,11 +1325,45 @@ fn members_differ(members: &[PathBuf], shown: &[PathBuf], then: &str) -> Option<
     None
 }
 
+/// A file the part declares (any of [`crate::privacy::PrivacyPart::files`], Chrome's optional
+/// `Shortcuts`, `Visited Links` and `Top Sites` included, or a side file of one) that is in
+/// the set's profile now and isn't among `members`: the set the scan or the review read is not
+/// the whole set any more, and it is held. `members` never grows by it: what goes stays what
+/// was read. Err when Windows can't say whether one is there.
+fn unlisted_member(part: &crate::privacy::PrivacyPart, members: &[PathBuf], places: &crate::privacy::Places) -> Result<Option<PathBuf>, String> {
+    let Some(first) = members.first() else { return Ok(None) };
+    let Some(m) = crate::privacy::member(part, first, places) else { return Err(format!("{} is not one of this part's files", first.display())) };
+    let there = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        // can't tell whether it is there: the set can't be known to be complete
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    };
+    for rel in part.files {
+        let file = m.profile.join(rel);
+        if !there(&file)? {
+            continue;
+        }
+        let mut each = vec![file.clone()];
+        each.extend(crate::privacy::SIDE_FILES.iter().map(|sfx| PathBuf::from(format!("{}{sfx}", file.display()))));
+        for p in each {
+            if !members.iter().any(|x| same_path(x, &p)) && there(&p)? {
+                return Ok(Some(p));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// What [`set`] would delete now, by its tests other than "is the browser open" and "can each
 /// file be opened alone": all the files of the set, or nothing.
 pub(crate) fn set_preview(part: &crate::privacy::PrivacyPart, files: &[PathBuf], spare: &Spare, places: &crate::privacy::Places) -> Preview {
     use std::os::windows::fs::MetadataExt;
     let Ok(members) = set_members(part, files, places) else { return Preview::default() };
+    // a declared file there now that the set doesn't name: held, so not offered
+    if !matches!(unlisted_member(part, &members, places), Ok(None)) {
+        return Preview::default();
+    }
     let since = spare.since.map(filetime);
     let mut all = Vec::new();
     for m in &members {
@@ -1514,6 +1548,13 @@ pub(crate) fn set(
             return o.problem(&at, format!("{why}; {whole}. Review it again"));
         }
     }
+    // every file the part declares for this profile, listed again: one there now that the set
+    // doesn't name (a `Shortcuts` made since the scan) holds it
+    match unlisted_member(part, &members, places) {
+        Ok(None) => {}
+        Ok(Some(p)) => return o.problem(&p, format!("is there now and isn't among this set's files; {whole}. Scan again")),
+        Err(e) => return o.problem(&at, format!("{e}; {whole}")),
+    }
     if let Some(gone) = files.iter().find(|f| std::fs::symlink_metadata(f).is_err()) {
         return o.problem(gone, format!("no longer there, so the set changed since the scan; {whole}"));
     }
@@ -1570,6 +1611,13 @@ pub(crate) fn set(
                 return o.problem(&at, format!("{why}: written while the set was being checked; {whole}"));
             }
         }
+        Err(e) => return o.problem(&at, format!("{e}; {whole}")),
+    }
+    // and every file the part declares for this profile, listed again while all are held: one
+    // made meanwhile (Chrome's `Shortcuts` during the usage check) holds the whole set
+    match unlisted_member(part, &members, places) {
+        Ok(None) => {}
+        Ok(Some(p)) => return o.problem(&p, format!("is there now and wasn't in the set when it was read: written while the set was being checked; {whole}")),
         Err(e) => return o.problem(&at, format!("{e}; {whole}")),
     }
     // Side files first, databases last (`open` has the databases first): should a mark ever fail
