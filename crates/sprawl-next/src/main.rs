@@ -1563,7 +1563,7 @@ impl Next {
     fn view_command(&mut self, view: &View, tab: usize, cmd: ViewCmd) -> Option<Done> {
         let mut done = self.body_command(view, tab, cmd)?;
         if done.preparing {
-            self.page.said = Some(preparing_note(tab));
+            self.refuse(preparing_note(tab));
         }
         if let Some((text, said)) = done.copy.take() {
             self.page.said = Some(if platform::set_clipboard_text(&text) { said } else { "Couldn't put the rows on the clipboard.".into() });
@@ -1615,7 +1615,7 @@ impl Next {
             }
             let carried = self.carry_row(view, node);
             if carried.preparing {
-                self.page.said = Some(preparing_note(page::TREE_TAB));
+                self.refuse(preparing_note(page::TREE_TAB));
             }
             if !carried.redraw {
                 return;
@@ -3791,12 +3791,23 @@ mod tests {
     #[test]
     fn the_newest_window_refusal_is_mandatory_in_the_cleaners_bar() {
         use cleaners_page::Hit;
+        struct PreparingTree;
+        impl tabs::Body for PreparingTree {
+            fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
+            fn command(&mut self, _: ViewCmd, _: Rect, _: &Frame) -> Done {
+                Done { preparing: true, ..Done::default() }
+            }
+        }
         let pg = Rc::new(RefCell::new(cleaners_page::tests::page()));
         let mut n = next();
         n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(RoutedCleaners(pg.clone()));
+        n.page.slots[page::TREE_TAB] = tabs::Slot::built(PreparingTree);
         n.page.tab = page::CLEANERS_TAB;
         pg.borrow_mut().act(&Hit::PartTick("app.chrome/cache".into()));
         pg.borrow_mut().act(&Hit::Why("An older Cleaners note.".into()));
+        n.tree_command(&WINDOW, Instant::now(), ViewCmd::ExpandAll);
+        let waiting = preparing_note(page::TREE_TAB);
+        assert!(pg.borrow().bar_pieces().first().is_some_and(|p| p.keep && p.text == waiting));
         n.copy_info(&WINDOW);
         let mut gfx = Gfx::new();
         let mut bmp = mdshared_text::Bitmap::new(900, 560);
@@ -3808,5 +3819,6 @@ mod tests {
         assert!(pg.geo.bar_message.0.starts_with(COPY_INFO_REFUSAL));
         assert!(pg.geo.bar_message.0.contains("takes time to get back"));
         assert!(!pg.geo.bar_message.0.contains("older Cleaners"));
+        assert!(!pg.geo.bar_message.0.contains(&waiting));
     }
 }
