@@ -1105,7 +1105,10 @@ impl AdvisorPage {
     fn flow_act(&mut self, h: FlowHit) {
         let origin = self.cl.borrow().flow.origin;
         if origin == Some(Origin::Cleaners) && matches!(h, FlowHit::PrivacyAgain | FlowHit::RegBack(_)) {
-            self.cl.borrow_mut().flow_act(h);
+            // with the window's busy state as this tab's frame has it now (the hidden Cleaners
+            // tab's is as it was last drawn)
+            let busy = self.scanning || self.uncompress.is_some();
+            self.cl.borrow_mut().flow_act_busy(h, busy);
             // the review opened again is the Cleaners tab's: it is shown there
             if self.cl.borrow().sheet_open() {
                 self.want_tab = Some(crate::page::CLEANERS_TAB);
@@ -1727,11 +1730,14 @@ impl AdvisorPage {
 impl Body for AdvisorPage {
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
         self.settle_shown(f);
-        // the ticks bound to the report on show (1.0.16's `render_advisor` does it each time)
+        // the ticks bound to the report on show (1.0.16's `render_advisor` does it each time),
+        // but not under a Cleaners run or its result: its ticks (the privacy parts held back,
+        // for Check again) are the Cleaners read's
         {
             let cl = self.cl.clone();
             let mut cl = cl.borrow_mut();
-            if let Some(a) = self.active_with(cl.recycle_on) {
+            let cleaners_run = cl.flow.origin == Some(Origin::Cleaners) && (cl.cleanup.running().is_some() || cl.cleanup.done().is_some());
+            if let Some(a) = self.active_with(cl.recycle_on).filter(|_| !cleaners_run) {
                 clean_flow::sync(&mut cl.cleanup, Some(&a));
             }
         }

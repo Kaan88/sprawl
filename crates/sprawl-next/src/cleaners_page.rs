@@ -831,9 +831,11 @@ impl CleanersPage {
         }
     }
 
-    /// The tab opened: its remembered ticks are put back once a report is there.
+    /// The tab opened: its remembered ticks are put back once a report is there, never while a
+    /// clean-up runs (its plan is fixed and the ticks it leaves are its result's): then once it
+    /// has ended.
     fn restore_ticks(&mut self) {
-        if !self.restore_pending {
+        if !self.restore_pending || self.cleanup.running().is_some() {
             return;
         }
         let Some(r) = self.own.as_ref().map(|o| &o.report) else { return };
@@ -1044,8 +1046,16 @@ impl CleanersPage {
         }
     }
 
-    /// A press on the review sheet, the run's bar or the result.
+    /// A press on the review sheet, the run's bar or the result, on this tab: busy while this
+    /// tab's frame says a scan runs, or another file operation does.
     pub fn flow_act(&mut self, h: FlowHit) {
+        self.flow_act_busy(h, self.scanning);
+    }
+
+    /// [`flow_act`](Self::flow_act) with the window's busy state given: a result's Put back or
+    /// Check again pressed on the Advisor comes here while this tab is hidden, its own
+    /// `scanning` as last drawn (the Advisor's frame is the window's now).
+    pub fn flow_act_busy(&mut self, h: FlowHit, busy: bool) {
         let mut changed = false;
         // the red button acts on this page's own review only (the Advisor's is over its report)
         if h == FlowHit::Run && self.flow.origin != Some(Origin::Cleaners) {
@@ -1053,7 +1063,7 @@ impl CleanersPage {
             return;
         }
         let a = self.own.as_ref().map(|o| Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on });
-        let hold = clean_flow::Hold { memory: &mut self.memory, memory_error: self.memory_error.as_deref(), recycle_on: self.recycle_on, procs: &mut self.procs, busy: self.scanning || self.flow.file_op, memory_changed: &mut changed };
+        let hold = clean_flow::Hold { memory: &mut self.memory, memory_error: self.memory_error.as_deref(), recycle_on: self.recycle_on, procs: &mut self.procs, busy: busy || self.flow.file_op, memory_changed: &mut changed };
         let world = clean_flow::Live { sealed: !self.policy.persist };
         let out = clean_flow::act(&mut self.cleanup, &mut self.flow, h, a.as_ref(), hold, &world);
         if out.save_memory {

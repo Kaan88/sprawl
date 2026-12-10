@@ -911,6 +911,68 @@ fn forget_acts_once_for_a_double_click_though_the_next_record_moves_under_it() {
 }
 
 #[test]
+fn put_back_of_a_cleaners_run_pressed_on_the_advisor_waits_for_the_windows_scan() {
+    let mut pg = page(vec![]);
+    let (done, ids) = three_parts();
+    {
+        let mut cl = pg.cl.borrow_mut();
+        cl.cleanup.set_done(Some(done));
+        cl.flow.origin = Some(clean_flow::Origin::Cleaners);
+        cl.flow.restore_with = Some(restored_ok);
+        // the hidden Cleaners tab as it was last drawn: no scan
+        cl.scanning = false;
+    }
+    let before = restored();
+    // the window's frame, as the Advisor has it now: a scan runs
+    pg.scanning = true;
+    pg.act(&Hit::Flow(FlowHit::RegBack(ids[0])));
+    assert_eq!(restored(), before, "nothing is put back while the scan runs");
+    pg.scanning = false;
+    pg.act(&Hit::Flow(FlowHit::RegBack(ids[0])));
+    assert_eq!(restored(), before + 1);
+}
+
+/// The page painted as the window paints it (its frame's scan the page's own).
+fn painted(pg: &mut AdvisorPage) {
+    let mut gfx = Gfx::new();
+    let mut bmp = mdshared_text::Bitmap::new(1360, 860);
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
+    let view = crate::page::View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
+    let t = pg.whole.clone();
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: t.as_ref(), focused: true, whole: t.as_ref(), began: pg.began, scanning: false };
+    let mut pane = crate::page::lay(1360.0, 860.0, true).pane;
+    pane.h = 860.0 - 10.0 - pane.y;
+    Body::paint(pg, &mut p, pane, &f);
+}
+
+#[test]
+fn a_cleaners_result_keeps_its_held_privacy_ticks_while_the_advisor_paints() {
+    let mut pg = page(vec![cache()]);
+    let pf = crate::clean_flow::tests::privacy_finding();
+    {
+        // the Cleaners read: a privacy part ticked, its run ended with it held (its browser open)
+        let mut cl = pg.cl.borrow_mut();
+        let cl = &mut *cl;
+        cl.privacy_on = true;
+        cl.own = Some(crate::cleaners_page::Own { tree: tree(), report: report(vec![], vec![pf.clone()]), began: SystemTime::now(), roots: 0, unread: Vec::new(), derived: Default::default() });
+        let o = cl.own.as_ref().unwrap();
+        let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: true, bin_on: true };
+        clean_flow::sync(&mut cl.cleanup, Some(&a));
+        cl.cleanup.toggle_privacy(key(&pf.path));
+        cl.cleanup.set_done(Some(sprawl_shell::cleanup_logic::Done { privacy_open: vec!["Chrome".into()], ..Default::default() }));
+        cl.flow.origin = Some(clean_flow::Origin::Cleaners);
+    }
+    // the Advisor shows that result, painted as the window paints it
+    painted(&mut pg);
+    assert!(!pg.cl.borrow().cleanup.privacy_ticked().is_empty(), "the held part stays ticked");
+    // Check again: the Cleaners tab's review of it opens again, over that tab
+    pg.act(&Hit::Flow(FlowHit::PrivacyAgain));
+    assert!(pg.cl.borrow().sheet_open());
+    assert_eq!(pg.take_tab(), Some(crate::page::CLEANERS_TAB));
+}
+
+#[test]
 fn a_report_owed_after_put_back_is_made_when_the_advisor_shows() {
     let mut pg = page(vec![cache()]);
     // a window's page (a picture's run never puts anything back)

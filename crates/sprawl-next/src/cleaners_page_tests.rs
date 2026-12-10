@@ -1390,3 +1390,20 @@ fn put_back_on_this_tab_acts_once_for_a_double_click() {
     assert_eq!(crate::advisor_page::tests::restored(), before + 1, "nothing more is put back");
     assert_eq!(pg.cleanup.done().unwrap().registry.len(), 2);
 }
+
+#[test]
+fn remembered_ticks_wait_while_a_clean_up_runs() {
+    let mut pg = page();
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    // the next time the tab opens, with this memory, while a clean-up runs (one with nothing
+    // in it, never polled here)
+    let mut next = CleanersPage::new();
+    next.memory = pg.memory.clone();
+    let t = tree();
+    let spare = sprawl_advisor::clean::Spare::default();
+    let plan = next.cleanup.plan_run(std::iter::empty(), &mut Vec::new(), &t, &sprawl_advisor::safety::Never::default_list(), &spare, true, |_| None, |_| None);
+    next.cleanup.started(sprawl_shell::cleanup_logic::Running::start(plan, Vec::new(), spare));
+    next.take(own(OWN_GEN + 2));
+    assert_eq!(next.ticked_keys(), BTreeSet::new(), "nothing put back under the run");
+    assert!(next.restore_pending, "put back once it has ended");
+}

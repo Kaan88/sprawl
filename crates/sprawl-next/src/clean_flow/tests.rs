@@ -161,7 +161,7 @@ pub(crate) fn tree() -> Arc<Tree> {
 }
 
 /// A privacy part as the engine makes one (cookies of a Chrome profile).
-fn privacy_finding() -> Finding {
+pub(crate) fn privacy_finding() -> Finding {
     let path = nowhere().join(r"AppData\Local\Google\Chrome\User Data\Default\Network\Cookies");
     let mut f = finding("cookies", Risk::Amber, Action::Remove);
     f.path = path.clone();
