@@ -883,8 +883,7 @@ mod tests {
     use super::*;
 
     fn tree_with(tag: &str, dirs: &[&str]) -> (PathBuf, Tree) {
-        let base = std::env::temp_dir().join(format!("sprawl-versions-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir(&format!("sprawl-versions-{tag}"));
         for d in dirs {
             let p = base.join(d);
             std::fs::create_dir_all(&p).unwrap();
@@ -986,7 +985,7 @@ mod tests {
     #[test]
     fn avd_references_are_complete_bounded_and_support_relocated_data() {
         use std::os::windows::fs::OpenOptionsExt;
-        let base = std::env::temp_dir().join(format!("sprawl-avd-completeness-{}", std::process::id()));
+        let base = crate::fixtures::dir("sprawl-avd-completeness");
         let root = base.join("avd");
         let relocated = base.join("elsewhere/Pixel.avd");
         std::fs::create_dir_all(&root).unwrap();

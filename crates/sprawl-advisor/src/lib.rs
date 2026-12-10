@@ -404,6 +404,22 @@ pub(crate) fn advise_report_in(tree: &Tree, packs: &[RulePack], facts: &facts::F
     out
 }
 
+/// Folders for tests to build their fixtures in. `temp_dir()` can be an 8.3 short name (as on a
+/// CI runner, where it is `C:\Users\RUNNER~1\AppData\Local\Temp`), while a scan or the hold
+/// before a delete or an edit says every folder the long way: hand the app, and compare against,
+/// the same long spelling (`sprawl_core::canonical_root`) or look-ups and "does it lead where it
+/// says" checks find nothing.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    /// A fresh folder named `<tag>-<pid>` under temp_dir(), by its long path.
+    pub(crate) fn dir(tag: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        sprawl_core::canonical_root(&base)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,8 +448,7 @@ mod tests {
     }
 
     fn temp_tree(tag: &str) -> (PathBuf, Tree) {
-        let dir = std::env::temp_dir().join(format!("dt-adv-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = fixtures::dir(&format!("dt-adv-{tag}"));
         std::fs::create_dir_all(dir.join("cache").join("deep")).unwrap();
         std::fs::create_dir_all(dir.join("keep")).unwrap();
         std::fs::write(dir.join("cache").join("deep").join("blob.bin"), vec![7u8; 300_000]).unwrap();

@@ -274,8 +274,7 @@ mod tests {
 
     #[test]
     fn archives_already_extracted() {
-        let dir = std::env::temp_dir().join(format!("sprawl-kinds-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-kinds");
         std::fs::create_dir_all(dir.join(r"mod\textures")).unwrap();
         std::fs::create_dir_all(dir.join(r"pack\pack")).unwrap();
         std::fs::create_dir_all(dir.join("half")).unwrap();

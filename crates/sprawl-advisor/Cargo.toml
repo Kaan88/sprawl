@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "UI-free advisor for Sprawl: findings, rule packs, safety checks and compact scan snapshots."
 
+[features]
+# Receipt constructors for other crates' tests. Never on in a release build.
+test-support = []
+
 [dependencies]
 sprawl-core = { path = "../sprawl-core" }
 serde = { version = "1", features = ["derive"] }

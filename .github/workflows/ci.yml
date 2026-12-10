@@ -1,0 +1,50 @@
+# Sprawl's checks on Windows: the workspace's tests and clippy, on every pull request and on
+# the branches work is merged into. Sprawl is a Windows app (WinUI 3), so there is one job.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, port/base, port/next-preview]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The Windows App SDK's NuGet packages (metadata and the bootstrap library) into sdk/;
+      # the script only downloads and unzips.
+      - name: Windows App SDK packages
+        shell: pwsh
+        run: ./tools/setup.ps1
+
+      # One advisor test times a real PowerShell child and fails when the whole suite runs
+      # beside it (on a developer machine too); it passes alone, so it runs alone below.
+      - name: Tests
+        run: cargo test --workspace -- --skip stopped_nvm_fixture_waits_for_native_child_before_releasing_settings
+
+      - name: The PowerShell-child timing test, alone
+        run: cargo test -p sprawl-advisor --lib stopped_nvm_fixture_waits_for_native_child_before_releasing_settings
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
