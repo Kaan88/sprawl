@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn a_question_has_its_actions_word_and_no_with_no_the_default() {
-        for (_, _, action) in [crate::advisor_page::CLOSE_STOP, crate::advisor_page::CLOSE_NOW, ("", "", "Uncompress")] {
+        for (_, _, action) in [crate::advisor_page::CLOSE_STOP, crate::advisor_page::CLOSE_NOW, crate::advisor_page::CLOSE_UNCOMPRESS, ("", "", "Uncompress")] {
             let b = buttons(action);
             assert_eq!(b[0], (YES_ID, action.to_string()));
             assert_eq!(b[1], (NO_ID, "No".to_string()));

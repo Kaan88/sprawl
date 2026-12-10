@@ -327,6 +327,16 @@ pub const CLOSE_STOP: (&str, &str, &str) = (
     "A clean-up is still running.\n\nSprawl stops it after the item it is on, then closes. What is already deleted stays deleted; the rest is left as it was.",
     "Stop and close",
 );
+/// Asked when the window is closed again while it waits for an Uncompress.
+pub const CLOSE_UNCOMPRESS: (&str, &str, &str) = (
+    "Close Sprawl now?",
+    "Sprawl closes when the uncompress has finished. Closing now can leave the folder part uncompressed; it stays in Remembered, to uncompress again.",
+    "Close anyway",
+);
+
+/// What the page says while the window waits for an Uncompress to close.
+pub const CLOSING_AFTER_UNCOMPRESS: &str = "Closing when the uncompress has finished...";
+
 pub const CLOSE_NOW: (&str, &str, &str) = (
     "Close Sprawl now?",
     "The clean-up is still finishing the item it is on. Closing now can leave that item part done (a virtual disk still attached, a file under its .sprawl-original name).",
@@ -392,6 +402,9 @@ pub struct AdvisorPage {
     rev: u64,
     /// The window asked to close while a clean-up ran: it closes when the clean-up has stopped.
     close_after: bool,
+    /// The window was asked to close while an uncompress ran: it closes once that has ended,
+    /// been taken in and its save queued.
+    close_after_uncompress: bool,
     /// A picture's run: a running clean-up as the bar and the pane show one (never a real run).
     pub demo_run: Option<RunView>,
     /// The tab the window is asked to open (Application caches opens Cleaners).
@@ -465,6 +478,7 @@ impl AdvisorPage {
             pointer: (0.0, 0.0),
             rev: 0,
             close_after: false,
+            close_after_uncompress: false,
             demo_run: None,
             want_tab: None,
             ticks_owed: false,
@@ -1410,6 +1424,12 @@ impl AdvisorPage {
     pub fn background_poll(&mut self) -> Background {
         let mut b = Background { redraw: self.poll_analysis(), ..Background::default() };
         b.redraw |= self.uncompress_poll();
+        // the close waited for the uncompress: it has ended and is taken in (its save queued,
+        // which the window's close waits for)
+        if self.close_after_uncompress && self.uncompress.is_none() {
+            self.close_after_uncompress = false;
+            b.close = true;
+        }
         let mut cl = self.cl.borrow_mut();
         b.redraw |= cl.poll_flow();
         // what the clean-up changed, whichever page's poll took its end in, for the scan it ran on
@@ -1449,6 +1469,18 @@ impl AdvisorPage {
     /// Remembered and that save is queued, for the close to wait for with the rest.
     pub fn hold_close(&mut self, ask: &mut dyn FnMut(&str, &str, &str) -> bool) -> bool {
         self.uncompress_poll();
+        // an uncompress running: the window closes when it has ended (asked again meanwhile,
+        // it may close at once, the record left in Remembered)
+        if self.uncompress.is_some() {
+            if self.close_after_uncompress {
+                let (title, text, button) = CLOSE_UNCOMPRESS;
+                return !ask(title, text, button);
+            }
+            self.close_after_uncompress = true;
+            self.note = Some(CLOSING_AFTER_UNCOMPRESS.into());
+            self.touch();
+            return true;
+        }
         if self.cl.borrow().cleanup.running().is_none() {
             return false;
         }

@@ -314,6 +314,46 @@ pub(crate) fn closing_with_saves_in_flight() -> (AdvisorPage, CleanersTab, crate
     (pg, CleanersTab(shared), saved)
 }
 
+/// The window closed while an uncompress runs: it stays open until the uncompress has ended,
+/// then closes with its folder off Remembered and that save waited for. Closed again meanwhile,
+/// it is asked first.
+#[test]
+fn closing_waits_for_a_running_uncompress() {
+    let saved: crate::cleaners_page::tests::Saved = Default::default();
+    let writes = saved.clone();
+    let sink: crate::cleaners_page::Sink = Arc::new(move |mine: &Memory, base: &Memory| {
+        writes.lock().unwrap().push((mine.clone(), base.clone()));
+        Ok(())
+    });
+    let mut cl = CleanersPage::with_policy(Policy { persist: true, profile: true }).wired(None, Some(sink), None);
+    let c = Compressed { path: r"C:\sprawl-test-nowhere\compressed".into(), alg: "xpress8k".into(), when: 0, saved: 1 << 20, size: 2 << 20, partial: false };
+    let mut m = Memory::fresh();
+    m.compressed.push(c.clone());
+    cl.take_memory(Some(Ok(m)));
+    let shared = Rc::new(RefCell::new(cl));
+    let mut pg = AdvisorPage::new(shared.clone());
+    let (tx, rx) = channel();
+    pg.uncompress = Some(Uncompressing { record: c, rx, status: String::new() });
+    shared.borrow_mut().flow.file_op = true;
+    // the close: nothing asked, the window stays while the worker runs
+    QUESTIONS.with(|q| q.set(0));
+    assert!(pg.hold_close(&mut cancel), "the window stays while it runs");
+    assert_eq!(QUESTIONS.with(Cell::get), 0);
+    assert_eq!(pg.note.as_deref(), Some(CLOSING_AFTER_UNCOMPRESS));
+    assert!(!pg.background_poll().close, "not before it has ended");
+    // closed again meanwhile: asked; No keeps waiting
+    assert!(pg.hold_close(&mut cancel));
+    assert_eq!(QUESTIONS.with(Cell::get), 1);
+    // it ends: taken in, its save queued, and the window closes
+    tx.send((true, String::new())).unwrap();
+    assert!(pg.background_poll().close);
+    assert!(shared.borrow().memory.compressed.is_empty(), "its folder is off Remembered");
+    assert!(!pg.hold_close(&mut cancel), "nothing to wait for now");
+    let mut tab = CleanersTab(shared);
+    assert_eq!(Body::flush_memory(&mut tab, Duration::from_secs(5)), Ok(()));
+    assert!(saved.lock().unwrap().last().is_some_and(|(mine, _)| mine.compressed.is_empty()), "the close waited for the save without it");
+}
+
 /// An uncompress that ended just before the window closes, its answer not yet taken in: the
 /// close takes it in (its folder off Remembered, that save queued) and waits for that save.
 #[test]
