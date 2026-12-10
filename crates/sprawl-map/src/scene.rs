@@ -377,9 +377,6 @@ impl Scene {
         self.yaw += (ty - self.yaw) * k;
         let (w, h) = (self.w.max(1.0), self.h.max(1.0));
         let city = self.mode == Mode::City;
-        if city && self.animate {
-            self.orbit += dt * 0.07;
-        }
         // The city sways gently instead of turning all the way, so it can fill the panel.
         let (oy, ot) = (0.4 * self.orbit.sin() + self.drag_yaw + self.yaw * 2.0, (1.02 + self.drag_tilt).clamp(0.35, 1.3));
         // Near and far planes follow the camera distance, so the depth buffer keeps its precision
@@ -620,6 +617,14 @@ impl Scene {
     /// Advance animations by `dt` seconds and rebuild the instance list. Returns false once
     /// everything has come to rest (nothing needs drawing until something changes).
     pub fn update(&mut self, dt: f32) -> bool {
+        self.update_with_elapsed(dt, dt)
+    }
+
+    /// Update with a bounded animation step and a separate elapsed time for the City orbit.
+    pub fn update_with_elapsed(&mut self, dt: f32, elapsed: f32) -> bool {
+        if self.mode == Mode::City && self.animate {
+            self.orbit += elapsed * 0.07;
+        }
         if !self.pulses.is_empty() {
             self.pulses.retain(|_, p| {
                 *p -= dt / 1.8;

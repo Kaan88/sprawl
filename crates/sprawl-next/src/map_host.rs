@@ -817,6 +817,48 @@ mod tests {
     }
 
     #[test]
+    fn idle_city_wakes_advance_the_camera_as_far_as_continuous_frames() {
+        let (mut idle, _) = map_window(Mode::City);
+        let (mut continuous, _) = map_window(Mode::City);
+        let mut host = Headless::new();
+        let mut frequent = Headless::new();
+        frequent.now = host.now;
+        host.frame(&mut idle);
+        frequent.frame(&mut continuous);
+        idle.page.map.scene.animate = true;
+        continuous.page.map.scene.animate = true;
+
+        let mut wake = None;
+        for _ in 0..240 {
+            host.now += Duration::from_millis(10);
+            frequent.now = host.now;
+            frequent.frame(&mut continuous);
+            let (_, due) = host.frame(&mut idle);
+            if !host.busy {
+                wake = due;
+                break;
+            }
+        }
+        host.now = wake.expect("a settled City has a scheduled lights frame");
+        let mut previous = idle.page.map.scene.eye;
+        for _ in 0..3 {
+            while frequent.now < host.now {
+                frequent.now = (frequent.now + Duration::from_millis(10)).min(host.now);
+                frequent.frame(&mut continuous);
+            }
+            let (_, due) = host.frame(&mut idle);
+            let eye = idle.page.map.scene.eye;
+            assert_ne!(eye, previous, "the camera sways without input");
+            for (a, b) in eye.into_iter().zip(continuous.page.map.scene.eye) {
+                assert!((a - b).abs() < 0.02, "idle eye {eye:?} differs from continuous {:?}", continuous.page.map.scene.eye);
+            }
+            previous = eye;
+            assert_eq!(due, Some(host.now + Duration::from_millis(125)));
+            host.now = due.unwrap();
+        }
+    }
+
+    #[test]
     fn a_history_result_finished_in_settings_survives_its_expired_deadline() {
         let (mut n, _) = map_window(Mode::Map);
         let base = crate::tests::history_fixture();

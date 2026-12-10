@@ -610,13 +610,17 @@ impl MapView {
     /// Moves the map on to this frame: the layout when it changed, the animation, the view's
     /// shapes, the names. `w` by `h` DIPs is the slot. True while it moves.
     pub fn update(&mut self, w: f32, h: f32, now: Instant) -> bool {
-        let dt = now.saturating_duration_since(self.last).as_secs_f32().min(0.05);
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f32();
         self.last = now;
-        self.update_by(w, h, dt)
+        self.update_map(w, h, elapsed.min(0.05), elapsed)
     }
 
     /// [`update`](Self::update) by `dt` seconds (a picture's run plays the motion out by steps).
     pub fn update_by(&mut self, w: f32, h: f32, dt: f32) -> bool {
+        self.update_map(w, h, dt, dt)
+    }
+
+    fn update_map(&mut self, w: f32, h: f32, dt: f32, elapsed: f32) -> bool {
         if (w, h) != (self.scene.w, self.scene.h) {
             self.invalidate_picks();
             self.scene.w = w;
@@ -651,7 +655,7 @@ impl MapView {
             self.galaxy.selected = self.selected;
             self.galaxy.update(dt)
         } else {
-            self.scene.update(dt)
+            self.scene.update_with_elapsed(dt, elapsed)
         };
         self.labels = if !self.show_labels {
             Vec::new()
