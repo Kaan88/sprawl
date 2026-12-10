@@ -103,6 +103,9 @@ const SHELL_MENU_WHAT: &str = "The Windows menu";
 /// The footer's tip after a folder walk, the WinUI front end's.
 const ADMIN_TIP: &str = "Tip: Options > Restart as Administrator reads the MFT directly, which is much faster on big drives.";
 
+/// File > Open CSV's dialog is open (one at a time).
+static CSV_DIALOG: AtomicBool = AtomicBool::new(false);
+
 /// What a worker thread tells the loop.
 pub(crate) enum Msg {
     /// The system's light or dark setting may have changed (the settings portal on Linux).
@@ -752,9 +755,15 @@ impl Next {
                 });
             }
             Cmd::OpenCsv => {
+                // one file, as the WinUI front end's pick_csv: the toolkit's picker takes several
                 let Some(proxy) = self.proxy.clone() else { return };
-                platform::pick_files_async(None, "CSV files", &["csv"], move |v| {
-                    proxy.send(Msg::Picked(v.into_iter().next().map(Source::Csv)));
+                if platform::dialog_open() || CSV_DIALOG.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::spawn(move || {
+                    let file = rfd::FileDialog::new().add_filter("CSV files", &["csv"]).add_filter("All files", &["*"]).pick_file();
+                    CSV_DIALOG.store(false, Ordering::SeqCst);
+                    proxy.send(Msg::Picked(file.map(Source::Csv)));
                 });
             }
             Cmd::StopScan => self.stop_scan(),

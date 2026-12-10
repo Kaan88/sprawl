@@ -15,6 +15,9 @@ mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "807
 mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "807b0d4ce0458fa8279b3700fa2b6388909a52bc" }
 # The toolkit's own winit, named only to reach the window's handle for its icon (winicon.rs).
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
+# The toolkit's own file dialog crate (the same version and features), named only for File >
+# Open CSV's one-file picker: the toolkit's own picker lets several files be picked.
+rfd = { version = "0.15.4", default-features = false }
 sprawl-core = { path = "../sprawl-core" }
 sprawl-advisor = { path = "../sprawl-advisor" }
 sprawl-shell = { path = "../sprawl-shell" }
