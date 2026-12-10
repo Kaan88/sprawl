@@ -1135,9 +1135,9 @@ impl Next {
         self.volume_observations.clear();
         let local = &self.local_inventory;
         let old_count = self.page.places.len();
-        self.page.places.retain(|p| p.volume.as_ref().is_none_or(|volume| volume.matches(local)));
+        self.page.places.retain(|p| p.volume.as_ref().is_none_or(|volume| (p.scan && volume.identity.is_none()) || volume.matches(local)));
         let places_removed = old_count != self.page.places.len();
-        let scan_replaced = self.scan_volume.as_ref().is_some_and(|volume| !volume.matches(local));
+        let scan_replaced = self.scan_volume.as_ref().is_some_and(|volume| volume.identity.is_some() && !volume.matches(local));
         if scan_replaced {
             self.clear_live_scan();
             self.page.header.status = "The drive changed. Scan it again to see its files.".into();
@@ -2082,7 +2082,9 @@ impl Next {
             effect(SearchEffect::StartScan(source));
             return;
         }
-        let result = if !current {
+        // A newer inventory cannot confirm or disprove a successful read with an unknown stamp.
+        let readable = current || result.is_ok() && volume.as_ref().is_some_and(|stamp| stamp.identity.is_none());
+        let result = if !readable {
             Err(std::io::Error::other("The drive changed during the scan"))
         } else if job.progress.is_cancelled() {
             Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped"))
@@ -7548,6 +7550,40 @@ mod tests {
         let scan = scan_reader_with(Source::RowFolder(folder), Vec::new, Progress::new(), |_| {},
             |_| Some(disk_stamp(2)), |_, _| panic!("deferred scan touched the replacement"));
         assert_eq!(std::thread::spawn(scan).join().unwrap().err().unwrap().to_string(), ROW_DRIVE_CHANGED);
+    }
+
+    #[test]
+    fn a_successful_scan_with_unknown_identity_stays_viewable_after_inventory() {
+        for inventory_first in [false, true] {
+            let (mut n, answers) = dispatching();
+            let (send, messages) = std::sync::mpsc::channel();
+            n.post = Some(Poster::Test(send.clone()));
+            let folder = PathBuf::from(r"D:\Work");
+            n.scan_gen += 1;
+            n.page.header.job = Some(Job { subject: folder.clone(), progress: Progress::new(), started: Instant::now() });
+            let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: None };
+            spawn_scan_read(Poster::Test(send), n.scan_gen, Some(folder), || Ok(fixture_tree(r"D:\Work", "report.pdf")), move || Some(stamp.clone()));
+            let scanned = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+            let deliver_inventory = |n: &mut Next| {
+                let inventory = Msg::Drives(Instant::now(), fixture_inventory(&[(r"D:\", 1)]), None);
+                assert!(n.dispatch_search_message(&WINDOW, inventory, |_| {}).is_none());
+            };
+            if inventory_first { deliver_inventory(&mut n); }
+            assert!(n.dispatch_search_message(&WINDOW, scanned, |_| {}).is_none());
+            let indexed = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(indexed, Msg::ScanPlace(..)));
+            assert!(n.dispatch_search_message(&WINDOW, indexed, |_| {}).is_none());
+            if !inventory_first { deliver_inventory(&mut n); }
+            assert!(n.page.tree.is_some(), "inventory cannot disprove an identity that was never known");
+            assert!(n.page.header.scanned.is_some());
+            n.set_box("ext:pdf", 7);
+            assert!(answer(&mut n, &answers));
+            assert_eq!(name_of(&n, n.page.hits.rows[0]), "report.pdf");
+            let Some(SearchMenu::Windows(target)) = n.search_menu(0, true, false) else { panic!("windows menu") };
+            let RowRun::Windows { path, .. } = n.resolve_row(RowCmd::Windows, target) else { panic!("windows action") };
+            let result = path.show_windows_with(|_| Some(disk_stamp(1)), |_, _| panic!("unknown identity"));
+            assert_eq!(result, Err(ROW_VOLUME_UNRECORDED.into()));
+        }
     }
 
     #[test]
