@@ -6871,19 +6871,22 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Astra on PR 27, round 3 #2: an item the scan can't tell for sure stays when anything
-    /// else in its folder could go or be refused, in a run other than a hand-picked Delete.
-    /// Three old files, one of them offline (known by its id, it stays, refused) and two the scan
-    /// has no id for:
-    /// in all six orders nothing goes (at `4e8ba54` the offline file went, at `39ecebf` the
-    /// first unidentified one met went), and Preview counts what the run frees. Alone in its
+    /// Astra on PR 27, round 3 #2 and round 4 #5: an item the scan can't tell for sure stays
+    /// when anything else in its folder could go or be refused, in a run other than a
+    /// hand-picked Delete. Three old files, each with its own role: one offline (known by its
+    /// id, it stays, refused), one the scan has no id for (it stays, as new), and one known by
+    /// its id (it goes). Each role is given to each name in turn, so the walk meets them in all
+    /// six orders, deleting for good and sending to the Recycle Bin (where the folder can't go
+    /// whole). In every order only the known file goes (at `39ecebf` the unidentified one went
+    /// too when the walk met it first), and Preview counts what the run frees. Alone in its
     /// folder, or beside only what Clear finds recent, such an item still goes, and Preview
     /// counts it.
     #[test]
     fn an_unidentified_item_stays_in_a_crowded_folder_in_every_order() {
         let base = crate::fixtures::dir("sprawl-crowd");
         let roles = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
-        let actions = [("remove", Action::Remove), ("clear", Action::Clear { days: 0 }), ("match", Action::Match { pattern: "*.bin".into() })];
+        let actions = [("remove", Action::Remove), ("clear", Action::Clear { days: 0 }), ("match", Action::Match { pattern: "*.bin".into() }), ("bin", Action::Remove)];
+        let names = ["a.bin", "b.bin", "c.bin"];
         let old = filetime(SystemTime::now() - Duration::from_secs(10 * 86_400));
         let (mut cases, mut ids) = (Vec::new(), std::collections::HashMap::new());
         for (name, _) in &actions {
@@ -6891,11 +6894,14 @@ pub(crate) mod tests {
                 // its own parent, which nothing changes after the scan time
                 let case = base.join(format!("{name}-{i}")).join("case");
                 std::fs::create_dir_all(&case).unwrap();
-                for (n, f) in ["a.bin", "b.bin", "c.bin"].iter().enumerate() {
+                for (n, f) in names.iter().enumerate() {
                     std::fs::write(case.join(f), vec![0u8; 3 + 2 * n]).unwrap();
-                    // role 0: the offline file, which the scan knows by its id
+                    // role 0: the offline file; role 2: a plain one. The scan knows both by
+                    // their ids, and has none for role 1
                     if order[n] == 0 {
                         mark_offline(&case.join(f));
+                    }
+                    if order[n] != 1 {
                         let info = win::open_attrs(&case.join(f)).unwrap().1;
                         assert!(info.id_exact && info.volume.is_some());
                         ids.insert(lower(&case.join(f)), SeenAt::Item(info.id, info.volume));
@@ -6919,19 +6925,25 @@ pub(crate) mod tests {
         // a scan with no id for the others (as on FAT or ReFS, where it has none at all)
         let seen: Seen = std::sync::Arc::new(move |p: &Path| ids.get(&lower(p)).copied().unwrap_or(SeenAt::Unknown));
         let spare = Spare { since: Some(since), seen: Some(seen), ..Default::default() };
+        let mut bin = test_bin(&base, 1 << 30);
         let mut cases = cases.into_iter();
         for (name, action) in &actions {
+            let to_bin = *name == "bin";
             for order in roles {
                 let case = cases.next().unwrap();
-                let p = preview(&case, action, &spare, 0).unwrap();
-                let o = run(&case, action, &spare, &AtomicBool::new(false), &mut |_| {});
-                let left: Vec<bool> = ["a.bin", "b.bin", "c.bin"].iter().map(|f| case.join(f).exists()).collect();
-                assert_eq!(left, [true; 3], "{name} {order:?}: everything stays: {:?}", o.problems);
-                assert_eq!((o.freed, o.files, o.kept_new), (0, 0, 2), "{name} {order:?}: {:?}", o.problems);
-                assert_eq!((p.bytes, p.files), (o.freed, o.files), "{name} {order:?}: Preview agrees");
+                let p = preview_to(&case, action, &spare, 0, to_bin).unwrap();
+                let o = run_with(&case, action, &spare, to_bin.then_some(&mut bin), &AtomicBool::new(false), &mut |_| {});
+                let left: Vec<bool> = names.iter().map(|f| case.join(f).exists()).collect();
+                assert_eq!(left, order.map(|r| r != 2), "{name} {order:?}: only the known plain file goes: {:?}", o.problems);
+                // the known plain file's size: 3, 5 or 7 bytes by its name
+                let size = 3 + 2 * order.iter().position(|&r| r == 2).unwrap() as u64;
+                let (gone, files) = if to_bin { (o.recycled, o.recycled_files) } else { (o.freed, o.files) };
+                assert_eq!((gone, files, o.kept_new), (size, 1, 1), "{name} {order:?}: {:?}", o.problems);
+                assert_eq!((p.bytes, p.files), (gone, files), "{name} {order:?}: Preview agrees");
                 assert_eq!(o.problems.len(), 1, "{name} {order:?}: only the offline file is said: {:?}", o.problems);
             }
         }
+        drop(bin);
         let p = preview(&alone, &Action::Remove, &spare, 0).unwrap();
         let o = run(&alone, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
         assert!(!alone.exists(), "{:?}", o.problems);
@@ -7087,6 +7099,35 @@ pub(crate) mod tests {
         let spare = in_plan(&ab);
         let o = run_ctx(&ab.0, &Action::Remove, &spare, None, &AtomicBool::new(false), &mut ctx, &mut |_| {});
         assert!(!ab.0.exists(), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 4 #5: to the Recycle Bin, a folder goes whole only when nothing in
+    /// it must stay, and an item the scan can't tell for sure must stay in a crowded folder, as
+    /// one by one. An all-local folder with a known file and an unidentified one: the folder
+    /// isn't moved whole, the known file goes to the bin, the other stays, and Preview to the
+    /// bin agrees.
+    #[test]
+    fn to_the_bin_a_crowded_unidentified_item_keeps_its_folder_from_going_whole() {
+        let base = crate::fixtures::dir("sprawl-crowd-whole");
+        let case = base.join("parent").join("case");
+        std::fs::create_dir_all(&case).unwrap();
+        std::fs::write(case.join("known.bin"), vec![0u8; 5]).unwrap();
+        std::fs::write(case.join("unknown.bin"), vec![0u8; 7]).unwrap();
+        let info = win::open_attrs(&case.join("known.bin")).unwrap().1;
+        let known = (lower(&case.join("known.bin")), SeenAt::Item(info.id, info.volume));
+        std::thread::sleep(Duration::from_millis(50));
+        let since = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(50));
+        let seen: Seen = std::sync::Arc::new(move |p: &Path| if lower(p) == known.0 { known.1 } else { SeenAt::Unknown });
+        let spare = Spare { since: Some(since), seen: Some(seen), ..Default::default() };
+        let p = preview_to(&case, &Action::Remove, &spare, 0, true).unwrap();
+        let mut bin = test_bin(&base, 1 << 30);
+        let o = run_with(&case, &Action::Remove, &spare, Some(&mut bin), &AtomicBool::new(false), &mut |_| {});
+        assert!(case.join("unknown.bin").exists() && !case.join("known.bin").exists(), "{:?}", o.problems);
+        assert_eq!((o.recycled, o.recycled_files, o.kept_new), (5, 1, 1), "{:?}", o.problems);
+        assert_eq!((p.bytes, p.files), (5, 1), "Preview agrees");
+        drop(bin);
         let _ = std::fs::remove_dir_all(&base);
     }
 
