@@ -9,6 +9,7 @@
 //! sprawl-next --screenshot <out.png> [<folder>...] [--query <text>] [--dark | --light]
 //!             [--scale <n>] [--size <w>x<h>] [--tab <n>] [--menu <title>[:<downs>]]
 //!             [--by-pointer] [--columns-menu] [--hide <column>]
+//!             [--settings <section> [--group <n>] [--find <text>]]
 //!                                              draws the window into a picture, with no window
 //! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run)
 //! ```
@@ -40,6 +41,12 @@ mod page;
 // now; the window shell takes it in when the branches meet.
 #[allow(dead_code)]
 mod settings_data;
+#[allow(dead_code)]
+mod settings_page;
+#[allow(dead_code)]
+mod settings_rows;
+#[allow(dead_code)]
+mod settings_theme;
 mod winicon;
 
 use std::path::PathBuf;
@@ -872,6 +879,11 @@ struct Args {
     by_pointer: bool,
     columns_menu: bool,
     hide: Vec<String>,
+    /// Pictures only: the Settings page's section, the group picked in its rail, and a Find
+    /// text (`--settings <section> [--group <n>] [--find <text>]`).
+    settings: Option<String>,
+    group: usize,
+    find: String,
 }
 
 fn args() -> Args {
@@ -904,6 +916,9 @@ fn args() -> Args {
             Some("--by-pointer") => a.by_pointer = true,
             Some("--columns-menu") => a.columns_menu = true,
             Some("--hide") => a.hide.push(text()),
+            Some("--settings") => a.settings = Some(text()),
+            Some("--group") => a.group = text().parse().unwrap_or(0),
+            Some("--find") => a.find = text(),
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
@@ -916,6 +931,10 @@ fn args() -> Args {
 fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     sprawl_shell::settings::READ_ONLY.store(true, Ordering::Relaxed);
     let dark = a.dark.unwrap_or_else(platform::system_is_dark);
+    if let Some(section) = &a.settings {
+        let shot = settings_page::Shot { section: section.clone(), group: a.group, find: a.find.clone(), dark, scale: a.scale, size: a.size };
+        return settings_page::picture(&shot, out);
+    }
     let mut gfx = Gfx::new();
     let mut page = Page::new(dark, false, &Settings::default(), gfx.has_system_icon(page::icon::SEARCH));
     if let Some(tab) = a.tab {

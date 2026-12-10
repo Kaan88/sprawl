@@ -284,7 +284,7 @@ pub fn find(query: &str) -> Vec<SettingsHit> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A settings file of its own in a folder of its own: never the user's.
