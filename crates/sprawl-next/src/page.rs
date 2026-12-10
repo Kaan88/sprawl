@@ -392,6 +392,44 @@ impl Page {
         self.touch();
     }
 
+    /// A Settings Save wrote the settings file's keys `keys`: `settings` is the window's copy
+    /// with their new values, and only what they change is applied. What no key of theirs
+    /// touches stays as it is on screen: the results table's columns and the views' columns and
+    /// sorts (applied again, Tree View would sort its rows again), whatever the window's copy
+    /// holds of them.
+    pub fn apply_saved(&mut self, settings: &Settings, keys: &[&str]) {
+        let has = |k: &str| keys.contains(&k);
+        if has(TABLE_KEY) {
+            if let Some(saved) = settings.get(TABLE_KEY) {
+                self.table.apply_setting(saved);
+            }
+        }
+        let ticks = Ticks::from(settings);
+        if has("oHeader") {
+            self.show_header = ticks.header;
+        }
+        if has("oAuto") {
+            self.header.auto_scan = ticks.auto_scan;
+        }
+        if has("oTypes") {
+            crate::listing::set_types_shown(ticks.types);
+        }
+        if has("units") {
+            crate::listing::set_units(settings.get("units").unwrap_or("uDyn"));
+        }
+        self.settings = settings.clone();
+        if has(crate::tree_view::COLUMNS_KEY) || has(crate::file_view::COLUMNS_KEY) {
+            for slot in &mut self.slots {
+                if let Some(body) = slot.body() {
+                    body.apply_settings(settings);
+                }
+            }
+        }
+        self.strip.set_menu(1, menus::options(settings, ticks));
+        self.strip.set_menu(2, menus::help(settings));
+        self.touch();
+    }
+
     /// Options > Show > Header or File Types, or Scan as Soon as a Drive Is Picked, changed: the
     /// setting is kept and the Options menu ticks it.
     pub fn set_switch(&mut self, key: &str, on: bool) {

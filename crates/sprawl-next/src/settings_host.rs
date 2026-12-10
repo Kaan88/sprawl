@@ -7,9 +7,10 @@
 //! Settings page exists, before then. What the page asks of the window comes back as an
 //! [`Outcome`], which [`Next::settings_outcome`] answers:
 //!
-//! - `Saved`: the keys the page saved become the window's, and only those (its menus' ticks, the
-//!   units, the header and the rest `Page::apply_settings` reads, the Search limits), and the
-//!   light or dark is applied.
+//! - `Saved`: the keys the page saved (written by the window's one settings writer, in turn
+//!   with the menus' writes: [`Next::draft_writer`]) become the window's, and only those, and
+//!   only what they change is applied (`Page::apply_saved`: the menus' ticks, the units, the
+//!   header; the Search limits), and the light or dark is applied.
 //! - `Mode`: the light or dark is shown at once; Cancel puts back the saved one.
 //! - `Open`: Roaming or Local data in Explorer (a folder only is opened; nothing deletes).
 //! - `Quit`: the window closes. Every way of closing it comes through [`Next::close_window`],
@@ -164,7 +165,9 @@ impl Next {
             body.hide();
         }
         let env = env_of(&self.page);
-        let sp = build(self.page.settings.clone(), env, store_for(self.saves), 0, &self.page, platform_dark());
+        let mut sp = build(self.page.settings.clone(), env, store_for(self.saves), 0, &self.page, platform_dark());
+        // Save writes through the window's one settings writer, after what the menus asked for
+        sp.draft.writer = self.draft_writer();
         self.settings_open = Some(sp);
         self.title_before = Some(std::mem::replace(&mut self.page.title, TITLE.into()));
         cx.set_title("Settings - Sprawl");
@@ -214,12 +217,8 @@ impl Next {
             Outcome::Closed => return self.close_settings(cx),
             Outcome::Quit => return self.quit(cx),
             Outcome::Saved(keys) => {
-                if let Some(sp) = self.settings_open.as_ref() {
-                    let saved = with_saved(&self.page.settings, &sp.draft.settings, &keys);
-                    sprawl_shell::format::DECIMAL.store(saved.bool("decimal") == Some(true), std::sync::atomic::Ordering::Relaxed);
-                    apply_tuning(&saved);
-                    self.page.apply_settings(&saved);
-                    self.set_mode(cx, saved_mode(&saved));
+                if let Some(mode) = self.take_saved(&crate::view_of(cx), &keys) {
+                    self.set_mode(cx, mode);
                 }
             }
             Outcome::Mode(i) => self.set_mode(cx, i),
@@ -238,6 +237,27 @@ impl Next {
             }
         }
         cx.request_redraw_all();
+    }
+
+    /// What the window takes of a Save of settings `keys`: their values in its own copy, and
+    /// only what they change applied (the numbers' style, the limits, the menus' ticks, the
+    /// units, the panes). A File Types pane hidden gives up the keyboard, as the menu's switch
+    /// has it do. The light or dark saved, to show; None with no page open.
+    pub(crate) fn take_saved(&mut self, view: &View, keys: &[&'static str]) -> Option<usize> {
+        let sp = self.settings_open.as_ref()?;
+        let saved = with_saved(&self.page.settings, &sp.draft.settings, keys);
+        let stored: Vec<&str> = keys.iter().flat_map(|k| settings_data::stored_keys(k)).copied().collect();
+        if stored.contains(&"decimal") {
+            sprawl_shell::format::DECIMAL.store(saved.bool("decimal") == Some(true), std::sync::atomic::Ordering::Relaxed);
+        }
+        apply_tuning(&saved);
+        self.page.apply_saved(&saved, &stored);
+        if stored.contains(&"oTypes") {
+            for tab in [crate::page::TREE_TAB, crate::page::FILES_TAB] {
+                self.view_command(view, tab, crate::tabs::ViewCmd::Layout);
+            }
+        }
+        Some(saved_mode(&saved))
     }
 
     /// While the page is open it has every event but the title row's: the caption buttons and
@@ -390,20 +410,22 @@ mod tests {
     }
 
     /// The window takes the keys a Save wrote, and only those: its own copy may have moved on
-    /// since the page opened (the results table's columns dragged meanwhile, say).
+    /// since the page opened. (The results table's columns changed meanwhile, through the
+    /// window's own `save_table`, are in `main.rs`'s
+    /// `a_table_change_then_an_unrelated_settings_save_keeps_the_table_as_it_is`.)
     #[test]
     fn a_save_puts_back_nothing_but_its_own_keys() {
         let mut window = Settings::default();
-        window.remember(crate::page::TABLE_KEY, "the layout now");
+        window.remember("oHeader", "0");
         window.remember("units", "uKB");
         let mut page_copy = Settings::default();
-        page_copy.set(crate::page::TABLE_KEY, "the layout when Settings opened");
+        page_copy.set("oHeader", "1");
         page_copy.set("units", "uKB");
         page_copy.set("decimal", "1");
         page_copy.set("searchDrivesOn", "D:\\");
         page_copy.set("searchDrivesOff", "");
         let after = with_saved(&window, &page_copy, &["decimal", "searchDrivesOn"]);
-        assert_eq!(after.get(crate::page::TABLE_KEY), Some("the layout now"));
+        assert_eq!(after.get("oHeader"), Some("0"), "a key the Save did not write is the window's");
         assert_eq!((after.get("decimal"), after.get("searchDrivesOn"), after.get("searchDrivesOff")), (Some("1"), Some("D:\\"), Some("")));
         // a key the save removed (Map animations back to Follow Windows) goes
         window.remember("animate", "1");

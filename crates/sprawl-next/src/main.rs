@@ -269,6 +269,10 @@ enum SettingsJob {
     /// Answer on this once everything asked for before is written: whether it all was (the
     /// last failure since the flush before, when one was not).
     Flush(Answer),
+    /// A write of its own (the Settings page's Save), run in its turn: everything asked for
+    /// before it is written first, and nothing asked for after it is written before it. It
+    /// answers its asker itself.
+    Write(Box<dyn FnOnce() + Send>),
 }
 
 /// Where a flush of the settings writer is answered.
@@ -277,6 +281,8 @@ type Answer = std::sync::mpsc::Sender<Result<(), String>>;
 /// The one thread that writes this window's settings, in the order they were asked for. What
 /// has queued up while it wrote is written together, a key's newest value winning, through
 /// `save`; what `save` says went wrong goes to `report` (the footer), and to the next flush.
+/// The Settings page's Save is written by it too ([`write_now`](Self::write_now)), in its turn.
+#[derive(Clone)]
 struct SettingsWriter {
     tx: std::sync::mpsc::Sender<SettingsJob>,
 }
@@ -286,6 +292,16 @@ impl SettingsWriter {
         let (tx, rx) = std::sync::mpsc::channel::<SettingsJob>();
         std::thread::spawn(move || {
             let mut failed: Option<String> = None;
+            // writes what has gathered, if anything has: a failure is said and kept for the flush
+            let mut write = |batch: &mut Vec<(&'static str, String)>, failed: &mut Option<String>| {
+                if !batch.is_empty() {
+                    if let Err(why) = save(batch) {
+                        report(why.clone());
+                        *failed = Some(why);
+                    }
+                    batch.clear();
+                }
+            };
             while let Ok(first) = rx.recv() {
                 let (mut batch, mut done): (Vec<(&'static str, String)>, Vec<Answer>) = (Vec::new(), Vec::new());
                 for job in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
@@ -295,14 +311,13 @@ impl SettingsWriter {
                             None => batch.push((key, value)),
                         },
                         SettingsJob::Flush(answer) => done.push(answer),
+                        SettingsJob::Write(job) => {
+                            write(&mut batch, &mut failed);
+                            job();
+                        }
                     }
                 }
-                if !batch.is_empty() {
-                    if let Err(why) = save(&batch) {
-                        report(why.clone());
-                        failed = Some(why);
-                    }
-                }
+                write(&mut batch, &mut failed);
                 if !done.is_empty() {
                     let answer = failed.take().map_or(Ok(()), Err);
                     for to in done {
@@ -329,6 +344,23 @@ impl SettingsWriter {
             Ok(answer) => answer,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!("Saving the settings took longer than {} seconds, so the last changes may not have been saved.", most.as_secs())),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(unsaved()),
+        }
+    }
+
+    /// Writes `staged` with `save`, in its turn after everything asked for before, and waits for
+    /// it at most `most`: the settings as written (a list another window changed meanwhile
+    /// holds both windows' items), or why they were not.
+    fn write_now(&self, mut staged: Settings, save: impl FnOnce(&mut Settings) -> std::io::Result<()> + Send + 'static, most: Duration) -> Result<Settings, String> {
+        let (answer, done) = std::sync::mpsc::channel();
+        let job = move || {
+            let _ = answer.send(save(&mut staged).map(|()| staged).map_err(|e| format!("Couldn't save the settings: {e}")));
+        };
+        let stopped = || "Sprawl's settings writer stopped, so the settings weren't saved.".to_string();
+        self.tx.send(SettingsJob::Write(Box::new(job))).map_err(|_| stopped())?;
+        match done.recv_timeout(most) {
+            Ok(answer) => answer,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!("Saving the settings took longer than {} seconds, so they may not have been saved: press Save again.", most.as_secs())),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
         }
     }
 }
@@ -620,8 +652,10 @@ impl Next {
     }
 
     /// The results table's columns changed (a width, the sort, the order, a hidden one): saved.
+    /// Kept in the page's copy too, as the views' columns are: a Settings Save later puts back
+    /// the window's copy of the keys it did not write, which is then this layout.
     fn save_table(&mut self) {
-        self.write_setting(page::TABLE_KEY, self.page.table.to_setting());
+        self.keep(page::TABLE_KEY, self.page.table.to_setting());
     }
 
     /// Writes `key` into the settings file, through the window's one writer (made the first time
@@ -630,17 +664,36 @@ impl Next {
         if !self.saves {
             return;
         }
-        if self.writer.is_none() {
-            let proxy = self.proxy.clone();
-            self.writer = Some(SettingsWriter::spawn(save_settings_file, move |why| {
+        self.settings_writer().set(key, value);
+    }
+
+    /// The window's one settings writer, made the first time it is needed.
+    fn settings_writer(&mut self) -> &SettingsWriter {
+        let proxy = self.proxy.clone();
+        self.writer.get_or_insert_with(|| {
+            SettingsWriter::spawn(save_settings_file, move |why| {
                 if let Some(proxy) = &proxy {
                     proxy.send(Msg::Said(why));
                 }
-            }));
+            })
+        })
+    }
+
+    /// How the Settings page's Save writes the user's settings: through the window's one writer,
+    /// in its turn, so a change a menu asked for before the Save is written before it and can
+    /// never land after it and undo it. Unstamped, as every save of this front end. None in a
+    /// run that writes no settings.
+    pub(crate) fn draft_writer(&mut self) -> Option<settings_data::Writer> {
+        self.draft_writer_with(Settings::save_unstamped)
+    }
+
+    /// [`draft_writer`](Self::draft_writer) with the save given (a test's temp file).
+    fn draft_writer_with(&mut self, save: impl Fn(&mut Settings) -> std::io::Result<()> + Clone + Send + 'static) -> Option<settings_data::Writer> {
+        if !self.saves {
+            return None;
         }
-        if let Some(w) = &self.writer {
-            w.set(key, value);
-        }
+        let writer = self.settings_writer().clone();
+        Some(Box::new(move |staged| writer.write_now(staged, save.clone(), SETTINGS_FLUSH)))
     }
 
     /// Closes the window, the place it has now saved first. A scan still reading is stopped.
@@ -2948,6 +3001,127 @@ mod tests {
         release.send(()).unwrap();
         assert!(finished_within(&export, Duration::from_secs(5)));
         assert_eq!(close_note(Ok(()), true), None, "nothing to say");
+    }
+
+    /// The window's writer over a temp file (never the user's), as the window makes its own:
+    /// each batch through `save_settings_with`. Its first write waits for `gate`, so what is asked
+    /// for meanwhile queues up behind it.
+    fn writer_over(file: &Path, gate: Option<std::sync::mpsc::Receiver<()>>) -> SettingsWriter {
+        let (file, mut gate) = (file.to_path_buf(), gate);
+        SettingsWriter::spawn(
+            move |batch| {
+                if let Some(g) = gate.take() {
+                    let _ = g.recv();
+                }
+                save_settings_with(batch, Settings::load_from(&file), |s| s.save_unstamped_to(&file))
+            },
+            |_| {},
+        )
+    }
+
+    /// The Settings page as the window opens it, over `file`, its Save through the window's
+    /// writer (`draft_writer`, with the temp file's save).
+    fn settings_over(n: &mut Next, file: &Path) -> Box<settings_page::SettingsPage> {
+        let mut sp = settings_host::build(n.page.settings.clone(), settings_data::Env::demo(), settings_data::Store::File(file.to_path_buf()), 0, &n.page, true);
+        let p = file.to_path_buf();
+        sp.draft.writer = n.draft_writer_with(move |s: &mut Settings| s.save_unstamped_to(&p));
+        assert!(sp.draft.writer.is_some());
+        sp
+    }
+
+    /// Options > Sizes in GB is still waiting in the window's writer when Settings' Save of KB is
+    /// pressed: the menu's write goes first and the Save's last, so the file ends in KB, and the
+    /// draft and the window take the file as written.
+    #[test]
+    fn a_menu_write_queued_before_a_settings_save_is_written_first_and_cannot_undo_it() {
+        let dir = temp("save-order");
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"units=uMB\r\nkeepMe=1\r\n", false).unwrap();
+        let mut n = next();
+        n.saves = true;
+        let (open, gate) = std::sync::mpsc::channel();
+        n.writer = Some(writer_over(&file, Some(gate)));
+        // the menu: Options > Sizes in > GB, its write held in the writer
+        n.page.set_units("uGB");
+        n.write_setting("units", "uGB".into());
+        // Settings opened meanwhile (the file still says MB), KB picked, Save pressed
+        let mut sp = settings_over(&mut n, &file);
+        assert_eq!(sp.draft.get("units"), "3", "MB, as the file has it");
+        sp.draft.set("units", "2");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            open.send(()).unwrap();
+        });
+        assert_eq!(sp.save(), settings_page::Outcome::Saved(vec!["units"]));
+        release.join().unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("units=uKB\r\n") && text.contains("keepMe=1\r\n"), "the Save's value is the last written: {text}");
+        assert_eq!(n.writer.as_ref().unwrap().flush(Duration::from_secs(5)), Ok(()));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("units=uKB\r\n"), "and nothing lands after it");
+        // the draft is the file as written, nothing left to save; the window takes the unit
+        assert_eq!(sp.draft.settings.get("units"), Some("uKB"));
+        assert!(!sp.draft.dirty());
+        n.settings_open = Some(sp);
+        assert_eq!(n.take_saved(&WINDOW, &["units"]), Some(0));
+        assert_eq!(n.page.settings.get("units"), Some("uKB"));
+        assert_eq!(listing::units(), 2, "KB on screen");
+    }
+
+    /// A save the writer could not make comes back to the page as why, and the draft is kept.
+    #[test]
+    fn a_settings_save_the_writer_could_not_make_keeps_the_draft() {
+        let dir = temp("save-refused");
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"this line is not a setting\r\n", false).unwrap();
+        let mut n = next();
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("decimal", "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, bad)| bad && why.starts_with("Couldn't save the settings")), "{:?}", sp.note());
+        assert!(sp.draft.dirty());
+        assert_eq!(std::fs::read(&file).unwrap(), b"this line is not a setting\r\n");
+        // a run that writes no settings gives the page no writer
+        n.saves = false;
+        assert!(n.draft_writer().is_none());
+    }
+
+    /// The results table's columns changed (a column hidden from its menu) and kept through
+    /// `save_table`; a Settings Save of an unrelated setting then leaves the table as it is.
+    #[test]
+    fn a_table_change_then_an_unrelated_settings_save_keeps_the_table_as_it_is() {
+        let dir = temp("table-save");
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"keepMe=1\r\n", false).unwrap();
+        // the window as it opened over a saved layout
+        let mut start = Settings::default();
+        let opened = Page::new(true, false, &Settings::default(), false).table.to_setting();
+        start.remember(page::TABLE_KEY, &opened);
+        let mut n = Next::new(Page::new(true, false, &start, false), None, Vec::new(), true, None, Marks::default());
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        // the Modified column hidden, as its menu does, and the layout kept
+        let k = n.page.table.columns().iter().position(|c| c.title == "Modified").unwrap();
+        n.page.table.set_shown(k, false);
+        n.save_table();
+        let changed = n.page.table.to_setting();
+        assert_ne!(changed, opened);
+        assert_eq!(n.page.settings.get(page::TABLE_KEY), Some(changed.as_str()), "the window's copy has the new layout");
+        // Settings, the header switched off and saved
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("oHeader", "0");
+        assert_eq!(sp.save(), settings_page::Outcome::Saved(vec!["oHeader"]));
+        n.settings_open = Some(sp);
+        n.take_saved(&WINDOW, &["oHeader"]);
+        assert_eq!(n.page.table.to_setting(), changed, "the table is as it was left");
+        assert_eq!(n.page.settings.get(page::TABLE_KEY), Some(changed.as_str()));
+        assert_eq!(n.page.settings.get("oHeader"), Some("0"));
+        assert!(!n.page.show_header, "the saved key is applied");
+        // and the file has both
+        assert_eq!(n.writer.as_ref().unwrap().flush(Duration::from_secs(5)), Ok(()));
+        let disk = Settings::load_from(&file);
+        assert_eq!((disk.get(page::TABLE_KEY), disk.get("oHeader")), (Some(changed.as_str()), Some("0")));
     }
 
     #[test]

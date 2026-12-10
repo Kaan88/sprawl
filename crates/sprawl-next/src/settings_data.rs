@@ -6,7 +6,8 @@
 //! as the WinUI front end's `wizard_finish` does) and writes them through Sprawl's own settings
 //! code, which writes those keys only and keeps every other key as the file has it. Where the
 //! file is, or that none is written at all, is the page's [`Store`]: a picture or a test never
-//! has the user's own.
+//! has the user's own. The user's own is written by the window's one settings writer, in turn
+//! with the menus' writes ([`Writer`]), and the draft then takes the settings as written.
 //!
 //! The draft's settings are a snapshot with nothing staged ([`snapshot`]): a Save writes the
 //! keys changed in the draft and nothing another copy of the settings had waiting, and a Save
@@ -27,7 +28,7 @@ use sprawl_shell::wizard_logic::{self, PrefChoices, SettingGroup, SettingsHit};
 /// Where Save writes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Store {
-    /// The user's own settings file, through `Settings::save`.
+    /// The user's own settings file, through the window's settings writer ([`Draft::writer`]).
     Real,
     /// A file of `<root>/Sprawl/settings.ini` form, for tests.
     File(PathBuf),
@@ -97,12 +98,21 @@ pub struct Invalid {
     pub message: String,
 }
 
+/// How a Save reaches the settings file when the window has a settings writer: the staged
+/// settings are written in their turn with the window's other writes, and the settings as
+/// written come back (a list another window changed meanwhile holds both windows' items), or
+/// why they were not.
+pub type Writer = Box<dyn FnMut(Settings) -> Result<Settings, String>>;
+
 /// The draft, and what it was when the page opened.
 pub struct Draft {
     /// Sprawl's settings as read (and as last saved); Save stages into a copy.
     pub settings: Settings,
     pub env: Env,
     pub store: Store,
+    /// The window's settings writer, which Save writes through. The user's own file
+    /// ([`Store::Real`]) is written through it only; a test's file is written directly without one.
+    pub writer: Option<Writer>,
     values: HashMap<&'static str, String>,
     orig: HashMap<&'static str, String>,
 }
@@ -231,7 +241,7 @@ impl Draft {
     /// [`snapshot`] of the store, which has nothing staged.
     pub fn new(settings: Settings, env: Env, store: Store) -> Draft {
         let values = Self::read(&settings, &env);
-        Draft { settings, env, store, orig: values.clone(), values }
+        Draft { settings, env, store, writer: None, orig: values.clone(), values }
     }
 
     fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
@@ -312,14 +322,18 @@ impl Draft {
                 _ => {}
             });
         }
-        match &self.store {
-            // unstamped, as every save of this front end: the WinUI one's legacy migration
-            // still runs (`Settings::save_unstamped`)
-            Store::Real => staged.save_unstamped().map_err(|e| format!("Couldn't save the settings: {e}"))?,
-            Store::File(path) => staged.save_to(path).map_err(|e| format!("Couldn't save the settings: {e}"))?,
-            Store::Never => return Err("This run does not save settings.".into()),
-        }
-        self.settings = staged;
+        let written = match (&self.store, self.writer.as_mut()) {
+            (Store::Never, _) => return Err("This run does not save settings.".into()),
+            // in its turn with the window's other writes (unstamped there, as every save of this
+            // front end: the WinUI one's legacy migration still runs)
+            (_, Some(write)) => write(staged)?,
+            (Store::Real, None) => return Err("Couldn't save the settings: this window has no settings writer.".into()),
+            (Store::File(path), None) => {
+                staged.save_to(path).map_err(|e| format!("Couldn't save the settings: {e}"))?;
+                staged
+            }
+        };
+        self.settings = written;
         self.values = Self::read(&self.settings, &self.env);
         self.orig = self.values.clone();
         Ok(changed.into_iter().map(|p| p.key).collect())
