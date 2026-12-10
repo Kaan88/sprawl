@@ -15,6 +15,7 @@ mod ask;
 mod bridge;
 mod app;
 mod cleanup;
+pub(crate) use sprawl_shell::cleanup_logic;
 mod commands;
 pub(crate) use sprawl_shell::commands_logic;
 mod coverage;
@@ -33,6 +34,7 @@ mod tables;
 pub(crate) use sprawl_shell::tables_logic;
 pub(crate) use sprawl_shell::tables_rows_logic;
 mod wiping;
+pub(crate) use sprawl_shell::wiping_logic;
 mod views;
 pub(crate) use sprawl_shell::watch;
 mod treemap;
@@ -450,8 +452,7 @@ pub(crate) fn launch() -> windows_core::Result<()> {
         let tab = look::start_tab(look::start_choice(choice), s.settings.get("lastTab"), first.is_some(), restart);
         if restart {
             // ticks only become ticks for findings of the new report; the review still asks
-            s.advisor.cleanup.pending = Some(a.ticks.iter().take(500).map(|p| crate::cleanup::key(p)).collect());
-            s.advisor.cleanup.pending_left = a.ticks_left;
+            s.advisor.cleanup.carry_over(a.ticks.iter().take(500).map(|p| crate::cleanup::key(p)).collect(), a.ticks_left);
             s.command("TabAdvisor");
         } else {
             s.open_on(tab);

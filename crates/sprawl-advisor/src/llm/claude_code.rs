@@ -242,10 +242,9 @@ impl ClaudeCode {
         }
         // the rest of the output; a grandchild still holding the pipe mustn't keep this waiting
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !finished {
-            match orx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(Some(l)) => take(l, &mut out, &mut written, &mut self.sink),
-                _ => break,
+        if !finished {
+            while let Ok(Some(l)) = orx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                take(l, &mut out, &mut written, &mut self.sink);
             }
         }
         // whatever it started ends now

@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use sprawl_advisor::cleaners::{CleanerDef, Class, Closed, Presence, GROUPS, SHAPE};
+use sprawl_advisor::cleaners::{Class, Closed, Presence, GROUPS, SHAPE};
 use sprawl_advisor::{Finding, Risk, Source};
 
 use crate::advisor::Report;
@@ -13,6 +13,7 @@ use sprawl_advisor::config::{AiConfig, Provider};
 use crate::cleanup::{key, untickable};
 use crate::state::State;
 use crate::ui;
+pub(crate) use sprawl_shell::cleaners_logic::{cl_columns, cl_narrow, day_choices, group_of, presences, status_parts, sys_drive, unclaimed_question, OwnFailed, PrevItem, PreviewRun, GROUP_APPS, PREVIEW_FILES, PV_HEAD, PV_HELD, PV_NONE, PV_SUB, UNCLAIMED_MAX, UNCLAIMED_MIN};
 
 /// Bulk choices must use the actual finding's raised risk and current gates, not catalogue risk.
 fn auto_finding(f: &Finding, counted: bool, quiet: bool) -> bool {
@@ -104,35 +105,6 @@ pub(crate) struct ClState {
     pub(crate) hide_group: bool,
 }
 
-/// How many applications the Advisor's Cleaners group lists.
-const GROUP_APPS: usize = 5;
-
-/// One ticked item, previewed.
-pub(crate) struct PrevItem {
-    pub(crate) title: String,
-    pub(crate) key: String,
-    /// None: a program's own command decides what goes.
-    pub(crate) got: Option<sprawl_advisor::clean::Preview>,
-}
-
-pub(crate) enum PreviewRun {
-    Counting(std::sync::mpsc::Receiver<Vec<PrevItem>>),
-    /// The items, and the ticks they were counted for.
-    Done(Vec<PrevItem>, Vec<String>),
-}
-
-/// How many of the biggest files a preview lists.
-const PREVIEW_FILES: usize = 25;
-
-/// Why the Cleaners tab's own read gave nothing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum OwnFailed {
-    /// None of the cleaners' folders is here (or all are excluded): nothing to read, not a failure.
-    NoFolders,
-    /// The read failed or was stopped.
-    Unreadable,
-}
-
 /// The cleaners' folders as read by the Cleaners tab itself, and the report made from them.
 pub(crate) struct Own {
     pub(crate) tree: Arc<sprawl_core::Tree>,
@@ -151,32 +123,9 @@ const OWN_GEN: u64 = 1 << 62;
 /// What a failed own read drops besides the report: the ticks, a review and a single pick made
 /// in an earlier own read. A scan's ticks stay.
 fn own_failed_drops(c: &mut crate::cleanup::Cleanup) {
-    if c.ticked_for.is_some_and(|g| g >= OWN_GEN) {
-        c.ticked.clear();
-        c.ticked_for = None;
-        c.review = false;
-        c.single = None;
-        c.privacy_ticked.clear();
-        c.privacy_ok = false;
-        c.ai_ticked.clear();
-        c.own_ok = false;
+    if c.ticked_for().is_some_and(|g| g >= OWN_GEN) {
+        c.forget_ticks();
     }
-}
-
-/// The folders left out of an own read, each with why Windows wouldn't open it: no guess that
-/// administrator rights would help.
-/// Below this window width the Cleaners tab folds the AI's column (the list, the details and
-/// the AI need about 1,150 view pixels side by side).
-pub(crate) const CL_AI_ROOM: f64 = 1180.0;
-
-pub(crate) fn cl_narrow(win_w: f64) -> bool {
-    win_w > 0.0 && win_w < CL_AI_ROOM
-}
-
-/// The Cleaners tab's right-hand columns: (the details, the AI). Wide: both, the AI as the
-/// user keeps it. Narrow: one of them, the AI only while opened there (`ai_narrow`).
-pub(crate) fn cl_columns(narrow: bool, kept_open: bool, ai_narrow: bool) -> (bool, bool) {
-    if narrow { (!ai_narrow, ai_narrow) } else { (true, kept_open) }
 }
 
 impl ClState {
@@ -200,27 +149,6 @@ impl ClState {
     }
 }
 
-/// The Cleaners tab's status: one line of counts, and the Details sheet's rows with the
-/// folders and reasons in full (proposal 4).
-fn status_parts(when: &str, roots: usize, scanning: bool, unread: &[(std::path::PathBuf, String)], out: &[std::path::PathBuf], drive: &str) -> (String, Vec<(&'static str, String)>) {
-    let mut line = vec![format!("Checked {when}"), format!("{roots} folders read")];
-    // the cleaners look at this account's and Windows' folders, wherever the scan is
-    let mut rows = vec![("Read", format!("The {roots} folders the cleaners look at (this account's and Windows' own, whatever drive is scanned), read for this tab {when}."))];
-    if scanning {
-        line.push("a scan is running: this list stays until it ends".into());
-    }
-    if !unread.is_empty() {
-        line.push(format!("{} couldn't be opened", unread.len()));
-        rows.push(("Not opened", unread.iter().map(|(p, why)| format!("{} ({why})", p.display())).collect::<Vec<_>>().join("\n")));
-    }
-    if !out.is_empty() {
-        line.push(format!("{} large {} left out (scan {drive} for them)", out.len(), if out.len() == 1 { "one" } else { "ones" }));
-        let names: Vec<String> = out.iter().map(|p| p.display().to_string()).collect();
-        rows.push(("Left out", format!("Large, so this quick read leaves them out: {}. Scan {drive} to see what they hold.", names.join(" and "))));
-    }
-    (line.join(" \u{00B7} "), rows)
-}
-
 /// The line under the Cleaners total and its Details link (`link`, or nothing). The line gives
 /// way, trimmed with its whole text in a tooltip; the link never does: with two `Auto` columns
 /// a long line ("a scan is running..." with both counts) pushed Details past the edge at 1000
@@ -230,19 +158,6 @@ fn status_row_xaml(from: &str, link: &str) -> String {
         r##"<Grid ColumnSpacing="8" HorizontalAlignment="Left"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{0}" ToolTipService.ToolTip="{0}" FontSize="{{$fs12}}" Foreground="{{$text3}}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>{link}</Grid>"##,
         ui::esc(from)
     )
-}
-
-/// Folders no cleaner knows are listed from this size.
-const UNCLAIMED_MIN: u64 = 100 << 20;
-/// At most this many of them.
-const UNCLAIMED_MAX: usize = 6;
-
-/// The "keep the last N days" choices offered for a part whose definition keeps `def`.
-fn day_choices(def: u32) -> Vec<u32> {
-    let mut v: Vec<u32> = [def, 1, 3, 7, 30, 90].into_iter().filter(|&d| d >= def).collect();
-    v.sort_unstable();
-    v.dedup();
-    v
 }
 
 /// One cleaner as listed.
@@ -281,11 +196,6 @@ impl PartRow {
     fn tickable<'a>(&'a self, r: &'a Report) -> impl Iterator<Item = usize> + 'a {
         self.findings.iter().copied().filter(move |&i| untickable(&r.findings[i], r.counted[i]).is_none())
     }
-}
-
-/// Where in the group order a group goes.
-fn group_of(g: &str) -> &'static str {
-    GROUPS.iter().copied().find(|x| *x == g).unwrap_or("Other")
 }
 
 impl State {
@@ -841,17 +751,11 @@ impl State {
                 let Some(c) = rows.get(i) else { return };
                 let keys: Vec<String> = c.parts.iter().filter(|p| app_tick_takes(p)).flat_map(|p| p.tickable(r).filter(|&k| box_takes(r, k)).map(|k| key(&r.findings[k].path))).collect();
                 // partly ticked: the first press unticks the app, as a box that shows a mark
-                let any = c.parts.iter().flat_map(|p| p.findings.iter()).any(|&k| self.advisor.cleanup.ticked.contains(&key(&r.findings[k].path)));
-                let all = !keys.is_empty() && keys.iter().all(|k| self.advisor.cleanup.ticked.contains(k));
+                let any = c.parts.iter().flat_map(|p| p.findings.iter()).any(|&k| self.advisor.cleanup.ticked().contains(&key(&r.findings[k].path)));
+                let all = !keys.is_empty() && keys.iter().all(|k| self.advisor.cleanup.ticked().contains(k));
                 if any && !all {
                     let mine: Vec<String> = c.parts.iter().flat_map(|p| p.findings.iter()).map(|&k| key(&r.findings[k].path)).collect();
-                    for k in mine {
-                        self.advisor.cleanup.ticked.remove(&k);
-                    }
-                    let c = &mut self.advisor.cleanup;
-                    c.single = None;
-                    c.own_ok = false;
-                    c.auto = false;
+                    self.advisor.cleanup.untick_many(mine);
                 } else {
                     self.cleanup_tick_many(keys);
                 }
@@ -1014,11 +918,7 @@ impl State {
             return None;
         }
         let now = self.advisor.cl.procs.as_ref().and_then(|(_, s)| s.as_ref());
-        match sprawl_advisor::procs::any_running(&d.running, now) {
-            Some(true) => Some((d.name.clone(), p.closed)),
-            None if p.closed == Closed::Must => Some((d.name.clone(), Closed::Must)),
-            _ => None,
-        }
+        open_as(sprawl_advisor::procs::any_running(&d.running, now), p.closed).map(|c| (d.name.clone(), c))
     }
 
     /// For a part that must have its application closed: the application and its programs, to
@@ -1042,7 +942,7 @@ impl State {
             .filter(|(i, f)| auto_takes(r, *i) && matches!(&f.source, Source::Rule(id) if usual.contains(id)
                 && sprawl_advisor::cleaners::selection_fingerprint(&r.catalogue, id).is_some_and(|fp| self.advisor.memory.usual_definitions.get(id) == Some(&fp))))
             .map(|(_, f)| key(&f.path))
-            .filter(|k| !self.advisor.cleanup.ticked.contains(k))
+            .filter(|k| !self.advisor.cleanup.ticked().contains(k))
             .collect()
     }
 
@@ -1247,7 +1147,7 @@ impl State {
             s += &format!("## {} ({})\n", c.name, crate::format::size(total));
             for p in parts {
                 let (bytes, counted) = self.part_true(r, p);
-                let ticked = p.findings.iter().any(|&i| self.advisor.cleanup.ticked.contains(&key(&r.findings[i].path)));
+                let ticked = p.findings.iter().any(|&i| self.advisor.cleanup.ticked().contains(&key(&r.findings[i].path)));
                 let kind = if p.info {
                     " [tip: Sprawl doesn't clean it]".to_string()
                 } else if p.class == Class::Privacy {
@@ -1405,7 +1305,7 @@ impl State {
             return x;
         }
         let running = self.advisor.cleanup.running.is_some();
-        let ticked = |i: usize| self.advisor.cleanup.ticked.contains(&key(&r.findings[i].path));
+        let ticked = |i: usize| self.advisor.cleanup.ticked().contains(&key(&r.findings[i].path));
         let mut part_no = 0usize;
         let mut last_group = "";
         for (ci, c) in rows.iter().enumerate() {
@@ -1498,7 +1398,7 @@ impl State {
     fn tab_part_row(&self, r: &Report, c: &ClRow, p: &PartRow, n: usize, running: bool) -> String {
         let bytes = p.bytes(r);
         let tickable: Vec<usize> = p.tickable(r).collect();
-        let all_ticked = !tickable.is_empty() && tickable.iter().all(|&i| self.advisor.cleanup.ticked.contains(&key(&r.findings[i].path)));
+        let all_ticked = !tickable.is_empty() && tickable.iter().all(|&i| self.advisor.cleanup.ticked().contains(&key(&r.findings[i].path)));
         let why_not = p.findings.first().and_then(|&i| untickable(&r.findings[i], r.counted[i])).filter(|w| !w.is_empty());
         let tick = if !tickable.is_empty() {
             format!(
@@ -1849,8 +1749,7 @@ impl State {
                     && sprawl_advisor::cleaners::selection_fingerprint(&r.catalogue, &p.key).is_some_and(|fp| self.advisor.memory.cleaner_tick_definitions.get(&p.key) == Some(&fp)))
                     .flat_map(|p| p.tickable(r).filter(|&i| auto_takes(r, i)).map(|i| key(&r.findings[i].path))).collect()
             };
-            self.advisor.cleanup.ticked.extend(keys);
-            self.advisor.cleanup.own_ok = false;
+            self.advisor.cleanup.tick_remembered(keys);
             return;
         }
         if !changed {
@@ -1859,7 +1758,7 @@ impl State {
         let r = self.advice().unwrap();
         let rows = self.cleaner_layout(r);
         // the parts of this report as ticked now; remembered parts not here stay remembered
-        let ticked = &self.advisor.cleanup.ticked;
+        let ticked = self.advisor.cleanup.ticked();
         let here: HashSet<&str> = rows.iter().flat_map(|c| c.parts.iter()).filter(|p| p.tickable(r).next().is_some()).map(|p| p.key.as_str()).collect();
         let mut now: Vec<String> = self.advisor.memory.cleaner_ticks.iter().filter(|k| !here.contains(k.as_str())).cloned().collect();
         now.extend(
@@ -1927,7 +1826,7 @@ impl State {
             return x;
         }
         let running = self.advisor.cleanup.running.is_some();
-        let ticked = |i: usize| self.advisor.cleanup.ticked.contains(&key(&r.findings[i].path));
+        let ticked = |i: usize| self.advisor.cleanup.ticked().contains(&key(&r.findings[i].path));
         x += r##"<StackPanel Spacing="2" Margin="10,0,0,0">"##;
         for &(ci, b) in apps.iter().take(GROUP_APPS) {
             let c = &rows[ci];
@@ -1976,12 +1875,6 @@ impl State {
     }
 }
 
-/// The Privacy group's wording, held to `privacy::PROMISE_WORDS` by a test.
-pub(crate) const PV_HEAD: &str = "Privacy";
-pub(crate) const PV_SUB: &str = "Cookies, history and what forms remember in this account's browsers, by profile, and the short lists Explorer keeps in this account's own registry. They free almost no space: each is ticked on its own, and nothing here is ticked for you.";
-pub(crate) const PV_NONE: &str = "Nothing in this account's browsers or Explorer registry lists was found in what was read.";
-pub(crate) const PV_HELD: &str = "held back by Sprawl's checks";
-
 impl State {
     /// Settings > Cleaning, "Show privacy cleaners" (off unless switched on).
     pub(crate) fn privacy_on(&self) -> bool {
@@ -2020,7 +1913,7 @@ impl State {
             let name = &row.label;
             let tip = if row.tip.is_empty() { String::new() } else { format!(r##" ToolTipService.ToolTip="{}""##, ui::esc(&row.tip)) };
             x += &format!(r##"<StackPanel Spacing="1" Margin="34,2,0,4"><TextBlock Text="{}" FontSize="{{$fs13}}"{tip}/>"##, ui::esc(name));
-            for &i in &row.parts {
+            for &i in row.parts() {
                 let f = &r.privacy[i];
                 let browser = match &f.source {
                     Source::Rule(id) => sprawl_advisor::privacy::part(id),
@@ -2030,7 +1923,7 @@ impl State {
                     Source::Rule(id) => sprawl_advisor::regclean::part(id),
                     _ => None,
                 };
-                let ticked = self.advisor.cleanup.privacy_ticked.contains(&key(&f.path));
+                let ticked = self.advisor.cleanup.privacy_ticked().contains(&key(&f.path));
                 // not the space labels ("your own files"): what it is, and whether it can go now
                 let mut sub = match reg {
                     Some(p) => {
@@ -2071,32 +1964,10 @@ impl State {
     }
 }
 
-/// The system drive, "C:".
-fn sys_drive() -> String {
-    std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into())
-}
-
 /// What an application's own tick takes: its parts that free space and are safe or amber.
 /// Privacy parts and the user's own files are ticked one by one.
 fn app_tick_takes(p: &PartRow) -> bool {
     !p.info && p.class == Class::Space && p.risk <= Risk::Amber
-}
-
-/// The cleaners and where each one's application is, for a report (off the UI thread).
-pub(crate) fn presences(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], findings: &[Finding]) -> Vec<Presence> {
-    let found: HashSet<&str> = findings.iter().filter_map(|f| if let Source::Rule(id) = &f.source { Some(id.as_str()) } else { None }).collect();
-    catalogue.iter().map(|d| sprawl_advisor::cleaners::presence(tree, d, d.parts.iter().any(|p| found.contains(p.rule.as_str())))).collect()
-}
-
-/// The question the Unknown applications card's button asks: every folder in one go.
-fn unclaimed_question(list: &[(std::path::PathBuf, u64)]) -> String {
-    let folders: Vec<String> = list.iter().map(|(p, b)| format!("- {} ({})", p.display(), crate::format::size(*b))).collect();
-    let one = list.len() == 1;
-    format!(
-        "Look inside {}:\n{}\nFor each: which program is it, and which of its folders come back by themselves (caches, logs, crash dumps)? Where some do, propose a cleaner for them with propose_cleaner, one per program; leave out anything that is the user's own data, settings or sign-ins. Then sum up in a line per folder what you found and what you proposed.",
-        if one { "this folder" } else { "these folders" },
-        folders.join("\n")
-    )
 }
 
 /// The map lens for a part: its nodes and everything under them lit. A node number that isn't
@@ -2114,17 +1985,34 @@ pub(crate) fn part_lens(t: &sprawl_core::Tree, nodes: Vec<usize>) -> Vec<u8> {
     v
 }
 
+/// What an application counts as for a part that wants it `closed`, given whether its programs
+/// are running (`None`: Windows couldn't say): open as `closed` when running, open as `Must`
+/// when that can't be told and the part must have it closed, otherwise not open.
+fn open_as(running: Option<bool>, closed: Closed) -> Option<Closed> {
+    match running {
+        Some(true) => Some(closed),
+        None if closed == Closed::Must => Some(Closed::Must),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod open_as_tests {
+    use sprawl_advisor::cleaners::Closed;
+
+    #[test]
+    fn an_app_that_cant_be_told_counts_as_open_only_for_a_part_that_must_have_it_closed() {
+        assert_eq!(super::open_as(None, Closed::Must), Some(Closed::Must));
+        assert_eq!(super::open_as(None, Closed::Warn), None);
+        assert_eq!(super::open_as(Some(true), Closed::Must), Some(Closed::Must));
+        assert_eq!(super::open_as(Some(true), Closed::Warn), Some(Closed::Warn));
+        assert_eq!(super::open_as(Some(false), Closed::Must), None);
+        assert_eq!(super::open_as(Some(false), Closed::Warn), None);
+    }
+}
+
 #[cfg(test)]
 mod own_failed_tests {
-    #[test]
-    fn unknown_apps_are_asked_about_in_one_go() {
-        let list = vec![(std::path::PathBuf::from(r"C:\Users\x\AppData\Local\Android"), 16u64 << 30), (std::path::PathBuf::from(r"C:\Users\x\AppData\Local\RHI"), 2u64 << 30)];
-        let q = super::unclaimed_question(&list);
-        assert!(q.starts_with("Look inside these folders:"), "{q}");
-        assert!(q.contains(r"\Local\Android (") && q.contains(r"\Local\RHI ("), "{q}");
-        assert!(q.contains("one per program"));
-        assert!(super::unclaimed_question(&list[..1]).starts_with("Look inside this folder:"));
-    }
     use super::*;
 
     /// A part's lens never indexes past the tree it is drawn on (the tab's own read's node
@@ -2141,36 +2029,18 @@ mod own_failed_tests {
     #[test]
     fn a_failed_read_drops_the_old_reads_ticks_only() {
         let mut c = crate::cleanup::Cleanup::default();
-        c.ticked.insert("c:/x".into());
-        c.ticked_for = Some(OWN_GEN + 3);
+        c.no_ticks(OWN_GEN + 3);
+        c.toggle("c:/x".into());
         c.begin_review();
-        c.privacy_ticked.insert("c:/y".into());
+        c.toggle_privacy("c:/y".into());
         own_failed_drops(&mut c);
-        assert!(c.ticked.is_empty() && c.ticked_for.is_none() && !c.review && c.privacy_ticked.is_empty());
+        assert!(c.ticked().is_empty() && c.ticked_for().is_none() && !c.is_reviewing() && c.privacy_ticked().is_empty());
         // a scan's ticks aren't the tab's own read's
         let mut c = crate::cleanup::Cleanup::default();
-        c.ticked.insert("c:/x".into());
-        c.ticked_for = Some(7);
+        c.no_ticks(7);
+        c.toggle("c:/x".into());
         own_failed_drops(&mut c);
-        assert_eq!(c.ticked.len(), 1);
-    }
-
-    #[test]
-    fn an_unopened_folder_says_why_without_guessing() {
-        let unread = [(std::path::PathBuf::from(r"C:\Windows\Temp"), "Access is denied. (os error 5)".to_string()), (std::path::PathBuf::from(r"C:\Windows\LiveKernelReports"), "Access is denied. (os error 5)".to_string())];
-        let out = [std::path::PathBuf::from(r"C:\Windows.old"), std::path::PathBuf::from(r"C:\Windows\WinSxS")];
-        let (line, rows) = status_parts("just now", 9, false, &unread, &out, "C:");
-        // one line of counts (proposal 4): no paths, no OS error text
-        assert_eq!(line, "Checked just now \u{00B7} 9 folders read \u{00B7} 2 couldn't be opened \u{00B7} 2 large ones left out (scan C: for them)");
-        // the paths and reasons in full, in Details
-        let not_opened = &rows.iter().find(|r| r.0 == "Not opened").unwrap().1;
-        assert_eq!(not_opened, "C:\\Windows\\Temp (Access is denied. (os error 5))\nC:\\Windows\\LiveKernelReports (Access is denied. (os error 5))");
-        assert!(rows.iter().any(|r| r.0 == "Left out" && r.1.contains(r"C:\Windows.old and C:\Windows\WinSxS")));
-        assert!(!line.contains("administrator") && rows.iter().all(|r| !r.1.contains("administrator")));
-        // nothing left out: just the count
-        let (line, rows) = status_parts("2 minutes ago", 5, true, &[], &[], "C:");
-        assert_eq!(line, "Checked 2 minutes ago \u{00B7} 5 folders read \u{00B7} a scan is running: this list stays until it ends");
-        assert_eq!(rows.len(), 1);
+        assert_eq!(c.ticked().len(), 1);
     }
 
     /// Review P3-5: the status line gives way to its Details link (a `*` column that trims),
@@ -2185,15 +2055,6 @@ mod own_failed_tests {
         let shown = ui::esc(&line);
         assert_eq!(x.matches(shown.as_str()).count(), 2, "the text and its tooltip: {x}");
         assert!(x.contains("TextTrimming=\"CharacterEllipsis\"") && x.ends_with("Content=\"Details\"/></Grid>"));
-    }
-
-    /// Astra R09: below the room for three columns the AI's column is folded.
-    #[test]
-    fn the_ai_column_folds_in_a_narrow_window() {
-        assert!(cl_narrow(1000.0) && cl_narrow(1150.0));
-        assert!(!cl_narrow(1280.0) && !cl_narrow(0.0), "0: not measured yet");
-        assert_eq!(cl_columns(false, true, false), (true, true));
-        assert_eq!(cl_columns(true, true, false), (true, false), "narrow: folded, whatever is kept");
     }
 
     /// Review: narrow, with the AI's column opened, picking a part or Preview brings the
