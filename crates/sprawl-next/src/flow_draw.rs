@@ -40,8 +40,9 @@ pub enum FlowHit {
     Dismiss,
     Log,
     Copy,
-    /// The result's Put back of registry part `n` (its values written back from its backup).
-    RegBack(usize),
+    /// The result's Put back of a registry part (its values written back from its backup), by
+    /// the record's identity ([`clean_flow::reg_id`](crate::clean_flow::reg_id)).
+    RegBack(u64),
     /// The result's Check again, for a privacy set held because its browser was open: the
     /// running programs read again and the review opened again.
     PrivacyAgain,
@@ -238,11 +239,25 @@ fn item_row<H: Clone + PartialEq>(k: &mut Kit<H>, x: f32, y: f32, w: f32, title:
     y + 38.0
 }
 
-/// The pane while the clean-up runs: each item's state, in 1.0.16's words.
-pub fn run_pane<H: Clone + PartialEq>(k: &mut Kit<H>, area: Rect, run: &RunView, started: Option<std::time::SystemTime>) {
+/// What the flow said last (why nothing ran, a record or the clipboard that failed, what Put
+/// back did, why Sprawl stayed open), at the top of the pane while it runs and after.
+fn said_line<H: Clone + PartialEq>(k: &mut Kit<H>, x: f32, y: f32, w: f32, said: Option<&str>) -> f32 {
+    let Some(text) = said else { return y };
+    let t = k.t;
+    let h = k.p.paragraph_height(Face::Ui, 12.0, w - 24.0, text);
+    let warn = t.warn;
+    k.wash(Rect::new(x, y, w, h + 14.0), warn, 0.14);
+    k.para(Face::Ui, 12.0, x + 12.0, y + 7.0, w - 24.0, text, t.t1);
+    y + h + 14.0 + 10.0
+}
+
+/// The pane while the clean-up runs: each item's state, in 1.0.16's words, scrolled by
+/// `scroll`. The content's height (the page scrolls it).
+pub fn run_pane<H: Clone + PartialEq>(k: &mut Kit<H>, area: Rect, run: &RunView, started: Option<std::time::SystemTime>, said: Option<&str>, scroll: f32) -> f32 {
     let t = k.t;
     let (x, w) = (area.x + 14.0, area.w - 28.0);
-    let mut y = area.y + 12.0;
+    let y0 = area.y + 12.0 - scroll;
+    let mut y = said_line(k, x, y0, w, said);
     k.p.text(Face::Semibold, 15.0, x, y + 9.0, "Cleaning up", t.t0, w);
     y += 22.0;
     let n = run.items.len();
@@ -251,28 +266,30 @@ pub fn run_pane<H: Clone + PartialEq>(k: &mut Kit<H>, area: Rect, run: &RunView,
     y += 26.0;
     for l in &run.items {
         y = item_row(k, x, y, w, &l.title, l.mark, &l.state);
-        if y > area.bottom() - 40.0 {
-            break;
-        }
     }
     y += 12.0;
-    k.para(Face::Ui, 12.0, x, y, w, "Stop ends it after the item it is on. What is already removed stays removed.", t.t3);
+    y += k.para(Face::Ui, 12.0, x, y, w, "Stop ends it after the item it is on. What is already removed stays removed.", t.t3);
+    y - y0 + 24.0
 }
 
 /// The pane after the clean-up: what was removed by what happened to it, what was left alone
-/// and why, and how to keep it from coming back (1.0.16's result card, whole).
-pub fn done_pane<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, d: &Done, lines: &[ItemLine], started: Option<std::time::SystemTime>, ended: Option<std::time::SystemTime>) -> f32 {
+/// and why, and how to keep it from coming back (1.0.16's result card, whole), scrolled by
+/// `scroll` so Put back and Check again are always reachable. The content's height.
+#[allow(clippy::too_many_arguments)] // drawing call: the result and where it is drawn
+pub fn done_pane<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, d: &Done, lines: &[ItemLine], started: Option<std::time::SystemTime>, ended: Option<std::time::SystemTime>, said: Option<&str>, scroll: f32) -> f32 {
     let first = k.hits.len();
-    let y = done_pane_in(k, area, d, lines, started, ended);
-    // a button below the pane's edge takes no press
+    let y0 = area.y + 12.0 - scroll;
+    let y = done_pane_in(k, area, y0, d, lines, started, ended, said);
+    // a button scrolled out of the pane takes no press
     k.clip_hits(first, area);
-    y
+    y - y0 + 24.0
 }
 
-fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, d: &Done, lines: &[ItemLine], started: Option<std::time::SystemTime>, ended: Option<std::time::SystemTime>) -> f32 {
+#[allow(clippy::too_many_arguments)] // drawing call: the result and where it is drawn
+fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, y0: f32, d: &Done, lines: &[ItemLine], started: Option<std::time::SystemTime>, ended: Option<std::time::SystemTime>, said: Option<&str>) -> f32 {
     let t = k.t;
     let (x, w) = (area.x + 14.0, area.w - 28.0);
-    let mut y = area.y + 12.0;
+    let mut y = said_line(k, x, y0, w, said);
     k.p.text(Face::Semibold, 15.0, x, y + 9.0, "What was removed", t.t0, w);
     y += 22.0;
     if let Some(e) = ended {
@@ -345,10 +362,10 @@ fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect
     // the registry parts that went, each with Put back (from the backup written first)
     if !d.registry.is_empty() {
         y += k.para(Face::Ui, 12.0, x, y, w, "Registry entries removed. Each part's values were copied to a backup first: Put back writes the removed values back; values written since stay.", t.t2) + 6.0;
-        for (i, r) in d.registry.iter().enumerate() {
+        for r in &d.registry {
             let cy = y + 15.0;
             let mut right = x + w;
-            k.button_left_of(&mut right, cy, 28.0, "Put back", None, Kind::Secondary, H::from(FlowHit::RegBack(i)), false);
+            k.button_left_of(&mut right, cy, 28.0, "Put back", None, Kind::Secondary, H::from(FlowHit::RegBack(crate::clean_flow::reg_id(r))), false);
             let n = if r.removed == 1 { "1 value".to_string() } else { format!("{} values", r.removed) };
             let nw = k.p.measure(Face::Ui, 12.0, &n);
             k.p.text_right(Face::Ui, 12.0, right, cy, &n, t.t2);
@@ -419,29 +436,59 @@ fn wraps(f: &sprawl_advisor::Finding) -> bool {
     matches!(sprawl_advisor::clean::action(f), Some((sprawl_advisor::clean::Action::Tool { .. }, _)))
 }
 
+/// Where the sheet was drawn: the view that scrolls (everything between the title and
+/// the buttons), how tall that content is, its scroll bar (track, thumb), and the red button.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SheetGeo {
+    pub view: Rect,
+    pub content: f32,
+    pub bar: Option<(Rect, Rect)>,
+    pub run: Rect,
+}
+
+/// The sheet's card for a page's pane `area`: centred over the page above its bar, so the
+/// sheet's buttons are never where the bar's Review was (a double-click can't reach both).
+pub fn sheet_card(area: Rect) -> Rect {
+    let room = Rect::new(area.x, area.y, area.w, (area.h - crate::cleaners_draw::BAR_H).max(260.0).min(area.h));
+    let cw = 900.0f32.min(area.w - 40.0).max(320.0);
+    let ch = 700.0f32.min(room.h - 24.0).max(260.0);
+    overlay::sheet_card(room, cw, ch)
+}
+
 /// The sheet over `area` (the page): the scrim, the card with the review, and its buttons.
-/// `shown`: a text with paths as the page shows it (a picture's fixture as C:). The card's
-/// rectangle, and the list's view and content height (for its scrolling).
+/// Everything between the title and the buttons scrolls as one (the list, the privacy parts,
+/// the warnings and the boxes), so nothing runs under the buttons or out of the card; a press
+/// outside the view is never one of its boxes. `shown`: a text with paths as the page shows it
+/// (a picture's fixture as C:).
 #[allow(clippy::too_many_arguments)] // drawing call: the review and where it is drawn
-pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r: &Review, c: &Cleanup, bin_on: bool, scroll_y: f32, free: Option<(u64, u64)>, drive: &str, said: Option<&str>, shown: &dyn Fn(&str) -> String) -> (Rect, Rect, f32) {
+pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r: &Review, c: &Cleanup, bin_on: bool, scroll_y: f32, free: Option<(u64, u64)>, drive: &str, said: Option<&str>, shown: &dyn Fn(&str) -> String) -> SheetGeo {
     let t = k.t;
     let pal = k.pal;
     overlay::draw_scrim(k.p, &pal, area, 8.0, 1.0);
-    let cw = 900.0f32.min(area.w - 40.0).max(320.0);
-    let ch = 700.0f32.min(area.h - 24.0).max(260.0);
-    let card = overlay::sheet_card(area, cw, ch);
+    let card = sheet_card(area);
     k.p.shadow_with(card, 10.0, pal.dark, 0.35);
     k.p.frame(card, 10.0, if pal.dark { mix(pal.pane, mdshared_ui::gfx::rgb(0xFFFFFF), 0.04) } else { pal.pane }, t.edge);
-    // a press anywhere on the card is the sheet's; nothing reaches the page under it
+    // a press anywhere on the page is the sheet's; nothing reaches the page under it
     k.hits.push((area, H::from(FlowHit::Card)));
     let old = k.p.clip(card);
     let (x, w) = (card.x + 22.0, card.w - 44.0);
     // the title and the steps
-    let mut y = card.y + 16.0;
+    let y = card.y + 16.0;
     let sw = steps_w(k, 1, true);
     steps(k, card.right() - 22.0 - sw, y + 12.0, 1, true);
     k.p.text(Face::Semibold, 17.0, x, y + 12.0, &r.title, t.t0, (w - sw - 16.0).max(0.0));
-    y += 24.0 + 12.0;
+    let top = y + 24.0 + 10.0;
+    // the buttons, and what the last press said over them, stay; the rest scrolls between
+    let said_h = said.map_or(0.0, |s| k.p.paragraph_height(Face::Ui, 12.0, w, s) + 6.0);
+    let foot_h = 58.0 + said_h;
+    let view = Rect::new(card.x + 1.0, top, card.w - 2.0, (card.bottom() - foot_h - top).max(0.0));
+    k.hline(card.x + 1.0, view.y, card.w - 2.0);
+    k.hline(card.x + 1.0, view.bottom(), card.w - 2.0);
+    let inner = Rect::new(view.x, view.y + 1.0, view.w, (view.h - 2.0).max(0.0));
+    let clip = k.p.clip(inner);
+    let first = k.hits.len();
+    let y0 = inner.y + 10.0 - scroll_y;
+    let mut y = y0;
     // free space now and after: what the bin holds is freed only once it is emptied
     let gone: u64 = r.picked.iter().filter(|(_, f)| !sprawl_shell::cleanup_logic::goes_to_bin(f, bin_on)).map(|(_, f)| c.review_size(f).0).sum();
     let binned: u64 = r.bytes.saturating_sub(gone);
@@ -468,7 +515,7 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
         k.p.text(Face::Ui, 12.0, lx, cy, &after, t.t2, (x + w - lx).max(0.0));
         y += 22.0;
     }
-    // 1.0.16's lead line (what is deleted for good) and how the run goes about it
+    // 1.0.16's lead line (what is deleted without the Recycle Bin) and how the run goes about it
     if !r.lead.is_empty() {
         y += k.para(Face::Semibold, 13.0, x, y + 2.0, w, &r.lead, t.warn) + 4.0;
     }
@@ -476,38 +523,34 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
         y += k.para(Face::Ui, 12.0, x, y + 2.0, w, &r.method, t.t2) + 2.0;
     }
     y += 8.0;
-    // what stays under the list: worked out first, so the list takes the rest
-    // what the last press said (why nothing ran), over the buttons
-    let said_h = said.map_or(0.0, |s| k.p.paragraph_height(Face::Ui, 12.0, w, s) + 6.0);
-    let foot_h = 64.0 + said_h;
-    let below = below_list(k, x, w, r, c, false, 0.0);
-    let list_top = y;
-    let list_bottom = (card.bottom() - foot_h - below - 10.0).max(list_top + 90.0);
-    let list = Rect::new(x, list_top, w, list_bottom - list_top);
     // the list: groups, rows, what is held back, what is kept
-    k.p.outline(list, 8.0, t.line);
-    let inner = Rect::new(list.x + 1.0, list.y + 1.0, list.w - 2.0, list.h - 2.0);
-    let clip = k.p.clip(inner);
     let lines = sheet_lines(r);
-    let mut ly = inner.y - scroll_y;
-    let first = k.hits.len();
-    for line in &lines {
-        ly = sheet_line(k, inner, ly, line, r, c, bin_on, shown);
+    if !lines.is_empty() {
+        let list_top = y;
+        let row = Rect::new(x + 1.0, y + 1.0, w - 2.0, 0.0);
+        let mut ly = row.y;
+        for line in &lines {
+            ly = sheet_line(k, row, ly, line, r, c, bin_on, shown);
+        }
+        k.p.outline(Rect::new(x, list_top, w, ly + 1.0 - list_top), 8.0, t.line);
+        y = ly + 1.0 + 10.0;
     }
-    let content = ly + scroll_y - inner.y;
-    k.clip_hits(first, inner);
+    // the privacy parts, the warnings and the boxes, under the list
+    y += below_list(k, x, w, r, c, true, y);
+    let content = y - y0 + 10.0;
     k.p.restore(clip);
+    k.clip_hits(first, inner);
+    let mut geo = SheetGeo { view: inner, content, bar: None, run: Rect::default() };
     if let Some((track, thumb)) = scroll::scrollbar(Rect::new(inner.right() - 10.0, inner.y, 10.0, inner.h), content, inner.h, scroll_y) {
         scroll::draw_scrollbar(k.p, &pal, track, thumb, k.hover.as_ref() == Some(&H::from(FlowHit::SheetBar)));
         k.hits.push((track, H::from(FlowHit::SheetBar)));
+        geo.bar = Some((track, thumb));
     }
-    // the privacy parts, the warnings and the boxes, under the list
-    below_list(k, x, w, r, c, true, list.bottom() + 10.0);
     if let Some(text) = said {
-        k.para(Face::Ui, 12.0, x, card.bottom() - foot_h + 2.0, w, text, t.warn);
+        k.para(Face::Ui, 12.0, x, card.bottom() - foot_h + 8.0, w, text, t.warn);
     }
     // Back, the promise, and the button that names what it does
-    let fy = card.bottom() - 32.0 - 2.0;
+    let fy = card.bottom() - 30.0;
     let mut left = x;
     let back_w = k.button_w("Back", None, Kind::Secondary).max(90.0);
     let br = Rect::new(left, fy - 16.0, back_w, 32.0);
@@ -515,14 +558,14 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
     left = br.right() + 12.0;
     let mut right = x + w;
     let kind = if r.danger { Kind::Destructive } else { Kind::Primary };
-    k.button_left_of(&mut right, fy, 36.0, &r.button, None, kind, H::from(FlowHit::Run), !r.can_run);
+    geo.run = k.button_left_of(&mut right, fy, 36.0, &r.button, None, kind, H::from(FlowHit::Run), !r.can_run);
     let promise = "Nothing has been removed yet.";
     let pw = k.p.measure(Face::Ui, 12.0, promise);
     if right - 8.0 - pw > left {
         k.p.text(Face::Ui, 12.0, right - 4.0 - pw, fy, promise, t.t3, pw + 1.0);
     }
     k.p.restore(old);
-    (card, inner, content)
+    geo
 }
 
 #[allow(clippy::too_many_arguments)] // drawing call: a line of the list and where it goes

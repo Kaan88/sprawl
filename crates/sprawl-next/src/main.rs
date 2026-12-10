@@ -410,6 +410,12 @@ const SETTINGS_FLUSH: Duration = Duration::from_secs(5);
 /// How long closing waits for a CSV export still being written.
 const EXPORT_WAIT: Duration = Duration::from_secs(10);
 
+/// A clean-up's rescans, made for the scan that began at `ran_on`, go into the scan on screen
+/// (begun at `now`) only when it is that scan.
+fn rescans_for(ran_on: Option<std::time::SystemTime>, now: Option<std::time::SystemTime>) -> bool {
+    ran_on.is_some() && ran_on == now
+}
+
 /// Whether `job` finished within `most` (checked every few milliseconds).
 fn finished_within(job: &std::thread::JoinHandle<()>, most: Duration) -> bool {
     let until = Instant::now() + most;
@@ -740,6 +746,12 @@ impl Next {
         cx.exit();
     }
 
+    /// `why` while a clean-up or an uncompress runs (no scan starts, no Windows menu opens),
+    /// else None.
+    fn file_op_refusal(&self, why: &'static str) -> Option<&'static str> {
+        self.page.slots.iter().any(|s| s.file_op_running()).then_some(why)
+    }
+
     /// Between events (a worker's wake): each body's clean-up progress and end taken in, the
     /// scan brought up to date with what a clean-up removed, and the window closed when a
     /// clean-up asked to stop for a close has stopped.
@@ -748,7 +760,11 @@ impl Next {
         let mut close = false;
         for slot in &mut self.page.slots {
             let b = slot.background();
-            rescans.extend(b.rescans);
+            // what a clean-up changed goes into the scan it ran on only: one that replaced it
+            // has its own reading of those folders
+            if rescans_for(b.rescans_scan, self.page.began) {
+                rescans.extend(b.rescans);
+            }
             close |= b.close;
         }
         if !rescans.is_empty() {
@@ -823,6 +839,12 @@ impl Next {
     /// Starts reading `source`. A scan already reading is stopped first, and this one starts
     /// when it has (the WinUI front end's `pending_scan`).
     fn start_scan(&mut self, cx: &mut Cx<'_, Msg>, source: Source) {
+        // a new scan would replace the tree a clean-up is checking and reading again (1.0.16's
+        // `start`)
+        if let Some(why) = self.file_op_refusal(advisor_page::WHY_SCAN_BUSY) {
+            self.page.said = Some(why.into());
+            return;
+        }
         if let Some(job) = &self.page.header.job {
             job.progress.cancel();
             self.pending = Some(source);
@@ -1291,6 +1313,12 @@ impl Next {
     /// checked by Sprawl; refused for several rows, a network path, a row of a scan still
     /// reading, and as administrator unless allowed (the WinUI front end's `shell_menu`).
     fn windows_menu(&mut self, cx: &mut Cx<'_, Msg>, path: PathBuf, on_scan: bool, picked: usize) {
+        // a delete from that menu in the middle of a clean-up would change the tree it is
+        // checking (1.0.16's `shell_menu`)
+        if let Some(why) = self.file_op_refusal(advisor_page::WHY_MENU_BUSY) {
+            self.page.said = Some(why.into());
+            return;
+        }
         if on_scan && self.page.header.job.is_some() {
             self.page.said = Some("A scan is running: the Windows menu for its rows is back when it has finished.".into());
             return;
@@ -3710,5 +3738,51 @@ mod tests {
         assert_eq!(run_policy(&line(&["--seconds", "3"])), cleaners_page::Policy::SEALED);
         assert_eq!(run_policy(&line(&["--time-first-paint"])), cleaners_page::Policy::SEALED);
         assert_eq!(run_policy(&line(&[])), cleaners_page::Policy::LIVE);
+    }
+
+    /// A body for the window's tests: a review sheet open, or a clean-up running, as asked.
+    struct Busy {
+        sheet: bool,
+        running: bool,
+    }
+
+    impl tabs::Body for Busy {
+        fn paint(&mut self, _: &mut Painter, _: Rect, _: &tabs::Frame) {}
+        fn file_op_running(&self) -> bool {
+            self.running
+        }
+        fn sheet_open(&self) -> bool {
+            self.sheet
+        }
+    }
+
+    #[test]
+    fn settings_dont_open_over_a_review_sheet() {
+        let mut n = next();
+        n.page.tab = 2;
+        assert_eq!(n.settings_refused(), None, "the Advisor with no review open");
+        n.page.slots[2] = tabs::Slot::built(Busy { sheet: true, running: false });
+        assert_eq!(n.settings_refused(), Some(settings_host::SETTINGS_OVER_REVIEW));
+        n.page.slots[2] = tabs::Slot::built(Busy { sheet: false, running: false });
+        assert_eq!(n.settings_refused(), None);
+    }
+
+    #[test]
+    fn no_scan_and_no_windows_menu_while_a_clean_up_or_an_uncompress_runs() {
+        let mut n = next();
+        assert_eq!(n.file_op_refusal(advisor_page::WHY_SCAN_BUSY), None);
+        // the real pages say a clean-up runs whichever tab shows
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(Busy { sheet: false, running: true });
+        assert_eq!(n.file_op_refusal(advisor_page::WHY_SCAN_BUSY), Some("A file operation is running: scan again when it has finished."));
+        assert_eq!(n.file_op_refusal(advisor_page::WHY_MENU_BUSY), Some("A clean-up or file operation is running: the Windows menu is back when it has finished."));
+    }
+
+    #[test]
+    fn a_clean_ups_rescans_go_only_into_the_scan_it_ran_on() {
+        let t0 = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let t1 = t0 + std::time::Duration::from_secs(5);
+        assert!(rescans_for(Some(t0), Some(t0)));
+        assert!(!rescans_for(Some(t0), Some(t1)), "a scan that replaced it keeps its own reading");
+        assert!(!rescans_for(None, Some(t0)) && !rescans_for(Some(t0), None));
     }
 }

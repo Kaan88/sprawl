@@ -359,9 +359,36 @@ fn tick_the_safe_ones_untick_all_and_a_goal_tick_exactly_what_1_0_16_ticks() {
     assert_eq!(pg.note.as_deref(), Some("Type how many GB you need, like 20."));
 }
 
+/// A page that may write (the red button is not a sealed run's), with nothing wired to write
+/// with.
+fn writing_page() -> CleanersPage {
+    let mut pg = CleanersPage::with_policy(Policy { persist: true, profile: false }).wired(None, None, None);
+    pg.inline = true;
+    pg.take(own(OWN_GEN + 1));
+    pg
+}
+
+#[test]
+fn a_sealed_runs_red_button_runs_nothing() {
+    // a test's, a picture's and a timed run's page: refused before any gate that says something
+    let mut pg = page();
+    assert_eq!(pg.policy, Policy::SEALED);
+    pg.memory_error = Some("x".into());
+    pg.act(&Hit::AppTick("app.firefox".into()));
+    pg.act(&Hit::Review);
+    pg.act(&Hit::Flow(FlowHit::Run));
+    assert_eq!(pg.flow.said, None);
+    let mut w = writing_page();
+    w.memory_error = Some("x".into());
+    w.act(&Hit::AppTick("app.firefox".into()));
+    w.act(&Hit::Review);
+    w.act(&Hit::Flow(FlowHit::Run));
+    assert!(w.flow.said.as_deref().is_some_and(|s| s.starts_with("Nothing was cleaned. What the Advisor remembers")), "{:?}", w.flow.said);
+}
+
 #[test]
 fn the_red_button_waits_while_a_scan_or_another_file_operation_runs() {
-    let mut pg = page();
+    let mut pg = writing_page();
     pg.act(&Hit::AppTick("app.firefox".into()));
     pg.act(&Hit::Review);
     assert!(pg.sheet_open());
@@ -398,21 +425,6 @@ fn review_opens_the_shared_sheet_and_nothing_runs_before_its_button() {
     // the red button does nothing with the review closed
     pg.act(&Hit::Flow(FlowHit::Run));
     assert!(pg.cleanup.running().is_none());
-}
-
-#[test]
-fn preview_counts_and_deletes_nothing() {
-    let mut pg = page();
-    pg.picture = true;
-    pg.act(&Hit::AppTick("app.firefox".into()));
-    pg.act(&Hit::Preview);
-    // a picture's page counts on this thread
-    pg.preview_poll();
-    assert!(matches!(pg.preview, Some(sprawl_shell::cleaners_logic::PreviewRun::Done(..))));
-    assert_eq!(pg.sel, Some(Sel::Preview));
-    assert!(pg.cleanup.running().is_none());
-    pg.act(&Hit::PreviewClose);
-    assert!(pg.preview.is_none() && pg.sel.is_none());
 }
 
 #[test]
@@ -1012,4 +1024,126 @@ fn a_part_brought_into_view_shows_its_top_in_a_short_list() {
     let (top, h) = geo.sel_top.unwrap();
     assert!(h + 80.0 > geo.list.h, "a row and two after it don't fit: {h} in {}", geo.list.h);
     assert!(top >= pg.list_scroll - 0.5 && top + h.min(geo.list.h) <= pg.list_scroll + geo.list.h + 0.5, "{top} {h} at {} in {}", pg.list_scroll, geo.list.h);
+}
+
+// ---- round 1 of pull request 24: the clean-up flow on this tab ------------------------------
+
+#[test]
+fn a_double_click_on_review_never_confirms_the_review_it_opened() {
+    // Discord's cache alone: green, so the red button needs no box ticked
+    let mut pg = writing_page();
+    pg.memory_error = Some("x".into());
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    let review = hit_rect(&geo, &Hit::Review).expect("Review is pressable");
+    press(&mut pg, review);
+    release(&mut pg, review);
+    assert!(pg.sheet_open());
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    let run = hit_rect(&geo, &Hit::Flow(FlowHit::Run)).expect("the red button is pressable");
+    assert!(!(run.x < review.right() && review.x < run.right() && run.y < review.bottom() && review.y < run.bottom()), "never where Review was");
+    // the second press of the double-click, even on the red button
+    let second = Event::Press { x: run.cx(), y: run.cy(), button: Button::Left, clicks: 2 };
+    if pg.sheet_input(&second).is_none() {
+        pg.handle(&second);
+    }
+    let up = Event::Release { x: run.cx(), y: run.cy(), button: Button::Left };
+    if pg.sheet_input(&up).is_none() {
+        pg.handle(&up);
+    }
+    assert_eq!(pg.flow.said, None, "the opening click sequence confirms nothing");
+    // a press of its own acts (it reaches the memory gate)
+    let one = Event::Press { x: run.cx(), y: run.cy(), button: Button::Left, clicks: 1 };
+    if pg.sheet_input(&one).is_none() {
+        pg.handle(&one);
+    }
+    if pg.sheet_input(&up).is_none() {
+        pg.handle(&up);
+    }
+    assert!(pg.flow.said.as_deref().is_some_and(|s| s.starts_with("Nothing was cleaned. What the Advisor remembers")), "{:?}", pg.flow.said);
+}
+
+#[test]
+fn nothing_changes_the_ticks_or_the_read_while_a_clean_up_runs() {
+    let mut pg = writing_page();
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    let before = pg.ticked_keys();
+    let spare = sprawl_advisor::clean::Spare::default();
+    let plan = pg.cleanup.plan_run(std::iter::empty(), &mut Vec::new(), &tree(), &sprawl_advisor::safety::Never::default_list(), &spare, true, |_| None, |_| None);
+    pg.cleanup.started(sprawl_shell::cleanup_logic::Running::start(plan, Vec::new(), spare));
+    for h in [Hit::AppTick("app.firefox".into()), Hit::PartTick("app.discord/cache".into()), Hit::Usual, Hit::TickSafe, Hit::Untick, Hit::GoalTick, Hit::Check, Hit::Review, Hit::Preview] {
+        pg.act(&h);
+        assert_eq!(pg.ticked_keys(), before, "{h:?}");
+        assert_eq!(pg.note.as_deref(), Some(crate::advisor_page::WHY_RUNNING), "{h:?} says why");
+    }
+    assert!(pg.reading().is_none() && !pg.sheet_open() && pg.preview.is_none());
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(hit_rect(&geo, &Hit::Check).is_none() && hit_rect(&geo, &Hit::Why(crate::advisor_page::WHY_RUNNING.into())).is_some());
+}
+
+#[test]
+fn rules_owed_are_settled_by_this_tabs_own_read_when_it_is_made() {
+    let (rd, _) = reader(ok);
+    let mut pg = CleanersPage::new().wired(Some(rd), None, None);
+    pg.inline = true;
+    pg.memory.rules_gen = pg.memory.rules_seen + 1;
+    // the read failed: still owed
+    let (bad, _) = reader(|_| Answer { memory: None, procs: None, own: Err(OwnFailed::Unreadable) });
+    let mut failed = CleanersPage::new().wired(Some(bad), None, None);
+    failed.inline = true;
+    failed.memory.rules_gen = failed.memory.rules_seen + 1;
+    failed.start_read();
+    failed.poll();
+    assert!(failed.memory.check_owed());
+    pg.start_read();
+    pg.poll();
+    assert!(!pg.memory.check_owed(), "a read made with the rules as they are settles it");
+}
+
+#[test]
+fn a_read_after_put_back_is_made_again_even_with_one_in_flight() {
+    let (rd, jobs) = reader(ok);
+    let mut pg = CleanersPage::new().wired(Some(rd), None, None);
+    pg.inline = true;
+    pg.frozen = true;
+    pg.start_read();
+    assert_eq!(jobs.lock().unwrap().len(), 1);
+    pg.flow.remake_cleaners = true;
+    pg.poll_flow();
+    assert_eq!(jobs.lock().unwrap().len(), 2, "read again, the one in flight dropped");
+    assert!(!pg.flow.remake_cleaners);
+}
+
+/// A fixture folder made fresh under the session's fixture base (never under Documents, never one
+/// already there).
+fn fresh_fixture(name: &str) -> PathBuf {
+    let base = crate::clean_flow::tests::fixture_base();
+    std::fs::create_dir_all(&base).unwrap();
+    let stamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let fx = base.join(format!("sprawl-{name}-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&fx).expect("a new folder");
+    fx
+}
+
+#[test]
+fn preview_counts_on_a_fixture_and_deletes_nothing() {
+    let fx = fresh_fixture("preview");
+    let cache = fx.join(FF_CACHE);
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("entry"), vec![0u8; 4096]).unwrap();
+    let mut pg = writing_page();
+    pg.picture = true;
+    let mut own = own_of(report_of(OWN_GEN + 2, vec![finding_at("web.firefox-cache", cache.clone(), 4096, Risk::Green), finding_at("app.firefox/startup", fx.join(FF_START), 0, Risk::Green)], Vec::new()));
+    own.tree = Arc::new(Tree { root_path: fx.clone(), ..(*tree()).clone() });
+    pg.take(own);
+    pg.act(&Hit::AppTick("app.firefox".into()));
+    pg.act(&Hit::Preview);
+    pg.preview_poll();
+    assert!(matches!(pg.preview, Some(sprawl_shell::cleaners_logic::PreviewRun::Done(..))));
+    assert_eq!(pg.sel, Some(Sel::Preview));
+    assert!(pg.cleanup.running().is_none());
+    assert!(cache.join("entry").exists(), "Preview only counts");
+    pg.act(&Hit::PreviewClose);
+    assert!(pg.preview.is_none() && pg.sel.is_none());
+    let _ = std::fs::remove_dir_all(&fx);
 }

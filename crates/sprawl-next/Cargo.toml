@@ -18,6 +18,9 @@ winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] 
 # The toolkit's own file dialog crate (the same version and features), named only for File >
 # Open CSV's one-file picker: the toolkit's own picker lets several files be picked.
 rfd = { version = "0.15.4", default-features = false }
+# Windows' own message box, for the window's questions with Cancel as the default answer (rfd's
+# pair makes OK the default, and loses the button's words); the version sprawl-core uses.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 sprawl-core = { path = "../sprawl-core" }
 sprawl-advisor = { path = "../sprawl-advisor" }
 sprawl-shell = { path = "../sprawl-shell" }

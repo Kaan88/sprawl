@@ -16,10 +16,10 @@ use mdshared_ui::glyph;
 use mdshared_ui::scroll;
 use mdshared_ui::segments::{self, Segment};
 use mdshared_ui::theme::Palette;
-use sprawl_advisor::config::{AiConfig, Provider};
+use sprawl_advisor::config::Provider;
 use sprawl_advisor::{Remedy, Source};
 use sprawl_shell::advisor_findings::{risk_label, risk_words_for};
-use sprawl_shell::cleanup_logic::{goes_to_bin, outcome, Fate};
+use sprawl_shell::cleanup_logic::{goes_to_bin, key, outcome, Fate};
 
 use crate::advisor_page::{AdvisorPage, Entry, Geo, Group, Hit, Row, NOT_HERE_AI, NOT_HERE_UNSEEN};
 use crate::kit::whole_sentences;
@@ -35,12 +35,37 @@ const RAIL_ROW: f32 = 29.0;
 
 type K<'a, 'p> = Kit<'a, 'p, Hit>;
 
-/// Lays the page out in `pane` and paints it.
+/// Lays the page out in `pane` and paints it. A scroll offset left past the end by a change of
+/// content or of the window's size is brought back before anything is hit: the page is then
+/// drawn again over the window's card.
 pub fn draw(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
+    draw_once(pg, p, pane, f);
+    let geo = &pg.geo;
+    let clamp = |off: &mut f32, content: f32, view: f32| {
+        let most = (content - view).max(0.0);
+        if *off > most || *off < 0.0 {
+            *off = off.clamp(0.0, most);
+            true
+        } else {
+            false
+        }
+    };
+    let (lc, lh, sc, sh, rc, rh, shc, shh) = (geo.list_content, geo.list.h, geo.side_content, geo.side.h, geo.rail_content, geo.rail.h, geo.sheet_content, geo.sheet_list.h);
+    let mut again = clamp(&mut pg.list_scroll, lc, lh);
+    again |= clamp(&mut pg.side_scroll, sc, sh);
+    again |= clamp(&mut pg.rail_scroll, rc, rh);
+    again |= clamp(&mut pg.cl.borrow_mut().flow.sheet_scroll, shc, shh);
+    if again {
+        p.frame(pane, 8.0, f.ink.card, f.pal.line);
+        draw_once(pg, p, pane, f);
+    }
+}
+
+fn draw_once(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
     let pal = *f.pal;
     let t = tones(&pal, f.ink, f.high_contrast);
     let mut k = Kit { p, pal, t, hc: f.high_contrast, hits: Vec::new(), hover: pg.hover.clone(), held: pg.held().cloned() };
-    let mut geo = Geo::default();
+    let mut geo = Geo { gen: pg.report.as_ref().map(|r| r.tree), ..Geo::default() };
     let summary = Rect::new(pane.x, pane.y, pane.w, SUMMARY_H);
     let bar = Rect::new(pane.x, pane.bottom() - BAR_H, pane.w, BAR_H);
     let body = Rect::new(pane.x, summary.bottom(), pane.w, (bar.y - summary.bottom()).max(0.0));
@@ -64,19 +89,35 @@ pub fn draw(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
     }
     k.vline(side.x, side.y, side.h);
     // the run and the result in the pane, under its head (Details stays the tab on show)
+    // the pane scrolls (Put back and Check again are always reachable), with what the flow said
+    // last at its top
     let view = Rect::new(side.x + 1.0, side.y + HEAD_H, side.w - 1.0, (side.h - HEAD_H).max(0.0));
-    if let Some(run) = &running {
+    let said = cl.flow.said.as_deref();
+    let flow_content = if let Some(run) = &running {
         side_head(pg, &mut k, side, false);
         let old = k.p.clip(view);
-        flow_draw::run_pane(&mut k, view, run, cl.flow.started_at);
+        let c = flow_draw::run_pane(&mut k, view, run, cl.flow.started_at, said, pg.side_scroll);
         k.p.restore(old);
         flow_draw::run_bar(&mut k, bar, run, cl.flow.stop_pressed);
+        Some(c)
     } else if let Some(d) = cl.cleanup.done() {
         side_head(pg, &mut k, side, false);
         let old = k.p.clip(view);
-        flow_draw::done_pane(&mut k, view, d, &cl.flow.lines, cl.flow.started_at, cl.flow.ended_at);
+        let c = flow_draw::done_pane(&mut k, view, d, &cl.flow.lines, cl.flow.started_at, cl.flow.ended_at, said, pg.side_scroll);
         k.p.restore(old);
         flow_draw::done_bar(&mut k, bar, d, cl.flow.free_after);
+        Some(c)
+    } else {
+        None
+    };
+    if let Some(c) = flow_content {
+        geo.side = view;
+        geo.side_content = c;
+        if let Some((track, thumb)) = scroll::scrollbar(Rect::new(view.right() - 10.0, view.y, 10.0, view.h), c, view.h, pg.side_scroll) {
+            scroll::draw_scrollbar(k.p, &pal, track, thumb, k.hover == Some(Hit::SideBar));
+            geo.side_bar = Some((track, thumb));
+            k.hits.push((track, Hit::SideBar));
+        }
     } else {
         side_draw(pg, &mut k, side, &mut geo);
         pick_bar(pg, &mut k, bar, &mut geo, cl.flow.said.as_deref());
@@ -95,9 +136,11 @@ pub fn draw(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
         if let Some(a) = pg.active() {
             let review = crate::clean_flow::review(&cl.cleanup, &a, &cl.memory, cl.recycle_on, cl.procs.as_ref().map(|(_, p)| p), std::time::SystemTime::now());
             let shown = |s: &str| shown_text(pg, s);
-            let (_, list, content) = flow_draw::sheet(&mut k, pane, &review, &cl.cleanup, cl.recycle_on, cl.flow.sheet_scroll, cl.flow.free, &cl.flow.drive, cl.flow.said.as_deref(), &shown);
-            geo.sheet_list = list;
-            geo.sheet_content = content;
+            let sg = flow_draw::sheet(&mut k, pane, &review, &cl.cleanup, cl.recycle_on, cl.flow.sheet_scroll, cl.flow.free, &cl.flow.drive, cl.flow.said.as_deref(), &shown);
+            geo.sheet_list = sg.view;
+            geo.sheet_content = sg.content;
+            geo.sheet_bar = sg.bar;
+            geo.sheet_gen = Some(cl.flow.sheet_gen);
         }
     }
     geo.hits = k.hits;
@@ -126,8 +169,24 @@ fn summary_bar(pg: &AdvisorPage, k: &mut K, r: Rect, done: bool) {
     let right = r.right() - 16.0;
     let cy = r.y + 26.0;
     let mut at = right;
-    let busy = pg.analysing() || pg.scanning || pg.whole.is_none();
-    k.button_left_of(&mut at, cy, 28.0, "Check again", Some(glyph::RELOAD), Kind::Secondary, Hit::Check, busy);
+    // Check again: disabled, and saying why, while it can't look now
+    let why = if pg.cl.borrow().cleanup.running().is_some() {
+        Some(crate::advisor_page::WHY_RUNNING)
+    } else if pg.blocked.is_some() {
+        pg.blocked
+    } else if pg.analysing() || pg.scanning || pg.whole.is_none() {
+        Some("The Advisor looks at the scan once it is done.")
+    } else {
+        None
+    };
+    let cr = k.button_left_of(&mut at, cy, 28.0, "Check again", Some(glyph::RELOAD), Kind::Secondary, Hit::Check, why.is_some());
+    if let Some(why) = why.filter(|_| pg.whole.is_some()) {
+        k.hits.push((cr, Hit::Why(why.into())));
+    }
+    if let Some(why) = pg.blocked {
+        k.p.text(Face::Ui, 15.0, x, cy, why, t.t2, at - x - 12.0);
+        return;
+    }
     if pg.report.is_none() {
         let msg = if pg.whole.is_none() {
             "Scan a drive or a folder: the Advisor looks at the scan on screen."
@@ -195,6 +254,14 @@ fn summary_bar(pg: &AdvisorPage, k: &mut K, r: Rect, done: bool) {
         let room = (right - lx).max(0.0);
         let shown = k.p.elide(Face::Ui, 12.0, &text, room);
         k.p.text_right(Face::Ui, 12.0, right, ly, &shown, t.t3);
+    }
+}
+
+/// A tick, drawn disabled while a clean-up runs: a press on it then says why.
+fn tick_or_why(k: &mut K, cx: f32, cy: f32, state: TickState, hit: Hit, running: bool) {
+    k.tick(cx, cy, state, hit, !running);
+    if running {
+        k.hits.push((Rect::new(cx - 13.5, cy - 13.5, 27.0, 27.0), Hit::Why(crate::advisor_page::WHY_RUNNING.into())));
     }
 }
 
@@ -332,7 +399,9 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
         k.hline(view.x, y + h + 15.0, view.w);
         y + h + 16.0
     };
-    if pg.report.is_none() {
+    if let Some(why) = pg.blocked {
+        y = note(k, y, why);
+    } else if pg.report.is_none() {
         y = note(k, y, if pg.whole.is_none() { "Nothing to look at yet: scan a drive or a folder." } else { "The findings come once the scan is looked at." });
     } else {
         match pg.entry {
@@ -416,13 +485,25 @@ fn compressed_list(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32) -> f32 {
         return y + 40.0;
     }
     let busy = cl.cleanup.running().is_some() || cl.flow.file_op || pg.uncompress.is_some() || pg.scanning;
-    for (i, c) in list.iter().enumerate().rev() {
+    let sealed = pg.sealed();
+    for c in list.iter().rev() {
         let r = Rect::new(view.x, y, view.w, ROW_H);
         let cy = r.cy();
-        let gone = std::fs::symlink_metadata(&c.path).is_err();
+        // gone only when Windows says it is not there (access denied is not "gone")
+        let gone = crate::advisor_page::folder_gone(&c.path);
         let mut right = view.right() - 14.0;
-        let (label, hit) = if gone { ("Forget", Hit::Forget(i)) } else { ("Uncompress", Hit::Uncompress(i)) };
-        k.button_left_of(&mut right, cy, 28.0, label, None, Kind::Secondary, hit, !gone && busy);
+        let (label, hit) = if gone { ("Forget", Hit::Forget(c.path.clone())) } else { ("Uncompress", Hit::Uncompress(c.path.clone())) };
+        let why = if sealed {
+            Some(crate::advisor_page::WHY_SEALED_WRITES)
+        } else if (!gone && busy) || (gone && pg.uncompress.is_some()) {
+            Some("Another file operation is running: wait until it has finished.")
+        } else {
+            None
+        };
+        let br = k.button_left_of(&mut right, cy, 28.0, label, None, Kind::Secondary, hit, why.is_some());
+        if let Some(why) = why {
+            k.hits.push((br, Hit::Why(why.into())));
+        }
         let x = view.x + 12.0;
         let room = (right - 8.0 - x).max(0.0);
         k.p.text(Face::Ui, 13.0, x, cy - 8.0, &shown_text(pg, &c.path), t.t0, room);
@@ -463,7 +544,8 @@ fn group_head(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, s: &crate::adviso
     x += 12.0 + 10.0;
     match pg.group_state(s) {
         Some(state) => {
-            k.tick(x + 8.5, cy, state, Hit::GroupTick(s.group), pg.cl.borrow().cleanup.running().is_none());
+            // the members it shows now are the ones its press ticks
+            tick_or_why(k, x + 8.5, cy, state, Hit::GroupTick(s.group, pg.group_members(s)), pg.cl.borrow().cleanup.running().is_some());
             x += 17.0 + 10.0;
         }
         None if s.group == Group::Admin => {
@@ -510,8 +592,10 @@ fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row, group: Gr
     let t = k.t;
     let Some(r) = pg.report.as_ref() else { return y };
     let rr = Rect::new(view.x, y, view.w, ROW_H);
-    let hit = Hit::Row(row);
-    k.row_ground(rr, pg.sel == Some(row), &hit);
+    let Some(pick) = pg.pick_of(row) else { return y };
+    let picked = pg.sel.as_ref() == Some(&pick);
+    let hit = Hit::Row(pick);
+    k.row_ground(rr, picked, &hit);
     k.hits.push((rr, hit));
     k.hline(view.x, rr.bottom() - 1.0, view.w);
     let cy = rr.cy();
@@ -523,11 +607,19 @@ fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row, group: Gr
     let bin_on = pg.cl.borrow().recycle_on;
     // the tick, or a lock where Sprawl doesn't clean it here
     let tickable = matches!(row, Row::Finding(i) if pg.tickable(i));
+    // a lock in a group whose rows are ticked says why
+    let lock = match row {
+        Row::Finding(i) if group.tickable() || group == Group::Admin => pg.lock_reason(i),
+        _ => None,
+    };
     if let (Row::Finding(i), true) = (row, tickable) {
         let state = if pg.is_ticked(i) { TickState::Checked } else { TickState::Unchecked };
-        k.tick(x + 8.5, cy, state, Hit::Tick(i), pg.cl.borrow().cleanup.running().is_none());
+        tick_or_why(k, x + 8.5, cy, state, Hit::Tick(key(&f.path)), pg.cl.borrow().cleanup.running().is_some());
     } else {
         k.p.icon(glyph::LOCK, 12.0, x + 8.5, cy, t.t3);
+        if let Some(why) = &lock {
+            k.hits.push((Rect::new(x, cy - 11.0, 17.0, 22.0), Hit::Why(why.clone())));
+        }
     }
     x += 17.0 + 10.0;
     let dot = if matches!(group, Group::Uninstall | Group::Howto | Group::Unseen) { t.t3 } else { risk_colour(&t, f.risk) };
@@ -556,9 +648,10 @@ fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row, group: Gr
         let link = t.link;
         k.tag(x + title_w + 8.0, cy - 8.0, "AI", link);
     }
-    let owner = match why {
-        Some(why) => format!("Not offered: {why}"),
-        None => f.owner.clone().unwrap_or_else(|| risk_label(f.risk).to_string()),
+    let owner = match (why, &lock) {
+        (Some(why), _) => format!("Not offered: {why}"),
+        (None, Some(lock)) => format!("Locked: {lock}"),
+        (None, None) => f.owner.clone().unwrap_or_else(|| risk_label(f.risk).to_string()),
     };
     let sub = shown_text(pg, &format!("{owner} \u{b7} {}", f.path.display()));
     k.p.text(Face::Ui, 12.0, x, cy + 9.0, &sub, t.t3, room);
@@ -587,7 +680,8 @@ fn side_head(pg: &AdvisorPage, k: &mut K, side: Rect, live: bool) {
         k.hits.push((*a, Hit::PaneDetails));
         k.hits.push((*b, Hit::PaneAsk));
     }
-    let provider = AiConfig::load().provider;
+    // who answers the AI, as read with the report (never read on a draw)
+    let provider = pg.ai;
     if provider != Provider::Off {
         k.p.text_right(Face::Ui, 12.0, side.right() - 12.0, head_cy, provider.label(), t.t3);
     }
@@ -725,7 +819,10 @@ fn details(pg: &AdvisorPage, k: &mut K, x: f32, mut y: f32, w: f32, f: &sprawl_a
             Fate::Shrink => "Shrink just this\u{2026}",
             _ => "Clean up just this\u{2026}",
         };
-        k.button_right_of(&mut left, y + 16.0, 32.0, label, None, Kind::Secondary, Hit::CleanOne, running);
+        let br = k.button_right_of(&mut left, y + 16.0, 32.0, label, None, Kind::Secondary, Hit::CleanOne, running);
+        if running {
+            k.hits.push((br, Hit::Why(crate::advisor_page::WHY_RUNNING.into())));
+        }
     }
     k.button_right_of(&mut left, y + 16.0, 30.0, "Show in Explorer", Some(glyph::OPEN), Kind::Secondary, Hit::Explorer, false);
     y += 32.0 + 8.0;
@@ -796,7 +893,10 @@ fn pick_bar(pg: &AdvisorPage, k: &mut K, bar: Rect, geo: &mut Geo, said: Option<
         x += 14.0;
     }
     let mut right = bar.right() - 16.0;
-    k.button_left_of(&mut right, cy, 34.0, &review, None, Kind::Primary, Hit::Review, none);
+    let rr = k.button_left_of(&mut right, cy, 34.0, &review, None, Kind::Primary, Hit::Review, none);
+    if none && have {
+        k.hits.push((rr, Hit::Why(crate::cleaners_page::WHY_NOTHING_TICKED.into())));
+    }
     k.vline(right - 2.0, bar.y + 16.0, bar.h - 32.0);
     right -= 12.0;
     k.button_left_of(&mut right, cy, 30.0, "Tick", None, Kind::Secondary, Hit::GoalTick, !have);

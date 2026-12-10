@@ -286,6 +286,15 @@ impl D<'_, '_> {
         }
     }
 
+    /// A tick, drawn disabled while a clean-up runs: a press on it then says why.
+    fn tick_unless_running(&mut self, cx: f32, cy: f32, state: TickState, hit: Hit, running: bool) {
+        self.tick(cx, cy, state, hit, !running);
+        if running {
+            let r = Rect::new((cx - 8.5).round(), (cy - 8.5).round(), 17.0, 17.0);
+            self.hits.push((r.inset(-5.0), Hit::Why(crate::advisor_page::WHY_RUNNING.into())));
+        }
+    }
+
     /// A row's ground: lit when picked or under the pointer.
     fn row_ground(&mut self, r: Rect, picked: bool, hit: &Hit) {
         if picked {
@@ -387,6 +396,8 @@ pub fn draw(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     again |= clamp(&mut pg.list_scroll, lc, lh);
     again |= clamp(&mut pg.side_scroll, sc, sh);
     again |= clamp(&mut pg.rail_scroll, rc, rh);
+    let (shc, shh) = (geo.sheet_content, geo.sheet_list.h);
+    again |= clamp(&mut pg.flow.sheet_scroll, shc, shh);
     if again {
         p.frame(pane, 8.0, f.ink.card, f.pal.line);
         draw_once(pg, p, pane, f);
@@ -440,27 +451,44 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     // as a sheet over the page (the same as the Advisor's)
     if flow_busy || pg.sheet_open() {
         let mut k = crate::kit::Kit { p, pal, t, hc: f.high_contrast, hits: std::mem::take(&mut geo.hits), hover, held };
-        if let Some(run) = pg.cleanup.running().map(crate::flow_draw::RunView::of) {
-            let view = Rect::new(side.x + 1.0, side.y, side.w - 1.0, side.h);
+        // the run and the result in the pane, which scrolls (Put back and Check again are always
+        // reachable), with what the flow said last at its top
+        let view = Rect::new(side.x + 1.0, side.y, side.w - 1.0, side.h);
+        let said = pg.flow.said.as_deref();
+        let content = if let Some(run) = pg.cleanup.running().map(crate::flow_draw::RunView::of) {
             let old = k.p.clip(view);
-            crate::flow_draw::run_pane(&mut k, view, &run, pg.flow.started_at);
+            let c = crate::flow_draw::run_pane(&mut k, view, &run, pg.flow.started_at, said, pg.side_scroll);
             k.p.restore(old);
             crate::flow_draw::run_bar(&mut k, bar, &run, pg.flow.stop_pressed);
+            Some(c)
         } else if let Some(done) = pg.cleanup.done() {
-            let view = Rect::new(side.x + 1.0, side.y, side.w - 1.0, side.h);
             let old = k.p.clip(view);
-            crate::flow_draw::done_pane(&mut k, view, done, &pg.flow.lines, pg.flow.started_at, pg.flow.ended_at);
+            let c = crate::flow_draw::done_pane(&mut k, view, done, &pg.flow.lines, pg.flow.started_at, pg.flow.ended_at, said, pg.side_scroll);
             k.p.restore(old);
             crate::flow_draw::done_bar(&mut k, bar, done, pg.flow.free_after);
+            Some(c)
+        } else {
+            None
+        };
+        if let Some(c) = content {
+            geo.side = view;
+            geo.side_content = c;
+            if let Some((track, thumb)) = scroll::scrollbar(Rect::new(view.right() - 10.0, view.y, 10.0, view.h), c, view.h, pg.side_scroll) {
+                scroll::draw_scrollbar(k.p, &pal, track, thumb, k.hover == Some(Hit::SideBar));
+                geo.side_bar = Some((track, thumb));
+                k.hits.push((track, Hit::SideBar));
+            }
         }
         if pg.sheet_open() {
             if let Some(a) = pg.active() {
                 let procs = pg.procs.as_ref().map(|(_, p)| p);
                 let review = crate::clean_flow::review(&pg.cleanup, &a, &pg.memory, pg.recycle_on, procs, std::time::SystemTime::now());
                 let shown = |s: &str| pg.shown_text(s);
-                let (_, list, content) = crate::flow_draw::sheet(&mut k, pane, &review, &pg.cleanup, pg.recycle_on, pg.flow.sheet_scroll, pg.flow.free, &pg.flow.drive, pg.flow.said.as_deref(), &shown);
-                geo.sheet_list = list;
-                geo.sheet_content = content;
+                let sg = crate::flow_draw::sheet(&mut k, pane, &review, &pg.cleanup, pg.recycle_on, pg.flow.sheet_scroll, pg.flow.free, &pg.flow.drive, pg.flow.said.as_deref(), &shown);
+                geo.sheet_list = sg.view;
+                geo.sheet_content = sg.content;
+                geo.sheet_bar = sg.bar;
+                geo.sheet_gen = Some(pg.flow.sheet_gen);
             }
         }
         geo.hits = k.hits;
@@ -490,6 +518,8 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart]) {
         Some(WHY_SEALED)
     } else if reading.is_some() {
         Some(WHY_BUSY)
+    } else if pg.cleanup.running().is_some() {
+        Some(crate::advisor_page::WHY_RUNNING)
     } else {
         None
     };
@@ -693,6 +723,7 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
             // always in its place; with no usual ones left to tick (1.0.16 hid it then) it is
             // disabled, and says why
             let why = match pg.report() {
+                _ if pg.cleanup.running().is_some() => Some(crate::advisor_page::WHY_RUNNING),
                 None => Some(WHY_NOT_READ),
                 Some(r) if sprawl_shell::cleaners_rows::usual_keys(r, &pg.memory, pg.cleanup.ticked()).is_empty() => Some(WHY_NO_USUAL),
                 Some(_) => None,
@@ -775,7 +806,7 @@ fn apps_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
         let cy = row.cy();
         d.p.icon(if open { glyph::DOWN } else { glyph::RIGHT }, 12.0, x + 21.0, cy, t.t3);
         if let Some(state) = pg.app_state(c) {
-            d.tick(x + 47.0, cy, state, Hit::AppTick(c.id.clone()), true);
+            d.tick_unless_running(x + 47.0, cy, state, Hit::AppTick(c.id.clone()), pg.cleanup.running().is_some());
         }
         let bytes = pg.app_bytes(c);
         let size_text = match bytes {
@@ -829,7 +860,7 @@ fn part_row(pg: &CleanersPage, d: &mut D, r: &sprawl_shell::advisor_report::Repo
     d.hits.push((row, hit));
     let cy = row.y + lay.cy;
     match pg.part_state(p) {
-        Some(on) => d.tick(x + 53.0, cy, if on { TickState::Checked } else { TickState::Unchecked }, Hit::PartTick(p.key.clone()), true),
+        Some(on) => d.tick_unless_running(x + 53.0, cy, if on { TickState::Checked } else { TickState::Unchecked }, Hit::PartTick(p.key.clone()), pg.cleanup.running().is_some()),
         None if bytes > 0 => {
             if let Some(why) = pg.part_why_not(p) {
                 // locked: a press on the lock says why
@@ -925,7 +956,7 @@ fn privacy_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
             d.hits.push((row_r, hit));
             let cy = row_r.y + lay.cy;
             let ticked = pg.cleanup.privacy_ticked().contains(&k);
-            d.tick(x + 53.0, cy, if ticked { TickState::Checked } else { TickState::Unchecked }, Hit::PrivacyTick(k.clone()), true);
+            d.tick_unless_running(x + 53.0, cy, if ticked { TickState::Checked } else { TickState::Unchecked }, Hit::PrivacyTick(k.clone()), pg.cleanup.running().is_some());
             d.dot(x + 76.0, cy, t.privacy);
             d.p.text(Face::Ui, 13.0, title_x, cy, title, t.t0, 150.0);
             d.p.text_right(Face::Ui, 13.0, sx, cy, &right, t.t1);

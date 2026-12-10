@@ -1,13 +1,15 @@
 //! The Advisor page's tests: the ticks, the review sheet and its red button through the page (the
 //! gates the page hands the flow: a scan or another file operation running, the report the
-//! review was for), Application caches, the close asked about while a clean-up runs, Remembered's
-//! Uncompress up to its question, and a real clean-up through the page, only ever on a fixture
+//! review was for, the run's policy), presses bound to the report and the sheet they were made
+//! on, Application caches, the close asked about while a clean-up runs, Remembered's Uncompress
+//! up to its question and Forget, and a real clean-up through the page, only ever on a fixture
 //! profile in a child process of its own (as `clean_flow`'s).
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::time::Duration;
 
+use mdshared_ui::gfx::Gfx;
 use sprawl_advisor::clean::Action;
 use sprawl_advisor::memory::Compressed;
 use sprawl_advisor::Source;
@@ -15,51 +17,128 @@ use sprawl_shell::cleanup_logic::Running;
 
 use super::*;
 use crate::clean_flow::tests::{finding, report, tree, with_fixture};
+use crate::cleaners_page::Policy;
 
-/// A page over `findings` (nowhere on this PC: a press that got through every gate would find
-/// them gone), as a picture's run has it: nothing is written.
-fn page(findings: Vec<Finding>) -> AdvisorPage {
-    let mut cl = CleanersPage::new();
+/// A run's policy that may write (the red button is not refused as a picture's), with nothing
+/// wired to write with: the memory is never saved anywhere.
+const WRITES: Policy = Policy { persist: true, profile: false };
+
+/// A Cleaners page for a test: `policy`, no reader, no memory writer, no look at the programs.
+fn cleaners(policy: Policy) -> CleanersPage {
+    let mut cl = CleanersPage::with_policy(policy).wired(None, None, None);
     cl.picture = true;
     cl.take_memory(Some(Ok(Memory::fresh())));
-    let mut pg = AdvisorPage::new(Rc::new(RefCell::new(cl)));
+    cl
+}
+
+/// Report `r` installed as the page installs one (its rows worked out with it).
+fn install(pg: &mut AdvisorPage, r: Report) {
+    pg.cached = AdvisorPage::cache_of(&r, &pg.cl.borrow().memory);
+    pg.report = Some(r);
+}
+
+/// A page over `findings` (nowhere on this PC: a press that got through every gate would find
+/// them gone), on screen, with `policy`.
+fn page_with(findings: Vec<Finding>, policy: Policy) -> AdvisorPage {
+    let mut pg = AdvisorPage::new(Rc::new(RefCell::new(cleaners(policy))));
     pg.picture = true;
+    pg.visible = true;
     let t = tree();
     pg.whole = Some(t.clone());
     pg.analysed = Some(t);
     pg.began = Some(SystemTime::now());
-    pg.report = Some(report(findings, vec![]));
+    install(&mut pg, report(findings, vec![]));
     pg
+}
+
+fn page(findings: Vec<Finding>) -> AdvisorPage {
+    page_with(findings, WRITES)
 }
 
 fn cache() -> Finding {
     finding("cache", Risk::Green, Action::Clear { days: 0 })
 }
 
+fn green(n: &str) -> Finding {
+    finding(n, Risk::Green, Action::Clear { days: 0 })
+}
+
+fn k(pg: &AdvisorPage, i: usize) -> String {
+    key(&pg.report.as_ref().unwrap().findings[i].path)
+}
+
 fn said(pg: &AdvisorPage) -> Option<String> {
     pg.cl.borrow().flow.said.clone()
 }
 
+fn ticked(pg: &AdvisorPage) -> std::collections::BTreeSet<String> {
+    pg.cl.borrow().cleanup.ticked().iter().cloned().collect()
+}
+
 /// Ticked and reviewed: the sheet open over the page.
 fn reviewed(pg: &mut AdvisorPage) {
-    pg.act(&Hit::Tick(0));
+    let k0 = k(pg, 0);
+    pg.act(&Hit::Tick(k0));
     pg.act(&Hit::Review);
     assert!(pg.sheet_open());
 }
 
+/// What the memory gate says: a press that reached it got past every gate before.
+fn memory_words() -> Option<String> {
+    clean_flow::Refusal::Memory("x".into()).words()
+}
+
+/// The page drawn at `w` by `h` as the window lays it out: the pane, and where things are.
+fn drawn(pg: &mut AdvisorPage, w: f32, h: f32, dark: bool) -> Rect {
+    let mut gfx = Gfx::new();
+    let mut bmp = mdshared_text::Bitmap::new(w as u32, h as u32);
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let (pal, ink) = (crate::look::palette(dark, false), crate::look::ink(dark));
+    let view = crate::page::View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scanning: false };
+    let mut pane = crate::page::lay(w, h, true).pane;
+    pane.h = h - 10.0 - pane.y;
+    crate::advisor_draw::draw(pg, &mut p, pane, &f);
+    pane
+}
+
+fn hit_rect(pg: &AdvisorPage, h: &Hit) -> Option<Rect> {
+    pg.geo.hits.iter().rev().find(|(_, x)| x == h).map(|(r, _)| *r)
+}
+
+fn press_at(pg: &mut AdvisorPage, r: Rect, clicks: u32) {
+    pg.handle(&Event::Press { x: r.cx(), y: r.cy(), button: Button::Left, clicks });
+}
+
+fn release_at(pg: &mut AdvisorPage, r: Rect) {
+    pg.handle(&Event::Release { x: r.cx(), y: r.cy(), button: Button::Left });
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// A report made on the worker, as the page takes one in (`poll_analysis`).
+fn arrives(pg: &mut AdvisorPage, answer: Answer) {
+    let (tx, rx) = channel();
+    tx.send(answer).unwrap();
+    pg.analysing = Some(Analysing { progress: Progress::new(), rx, tree: pg.whole.clone().unwrap() });
+}
+
 #[test]
 fn a_tick_and_a_groups_tick_are_the_shared_ticks() {
-    let mut pg = page(vec![cache(), finding("cache2", Risk::Green, Action::Clear { days: 0 })]);
-    let s = pg.sections().into_iter().find(|s| s.group == Group::Safe).unwrap();
-    assert_eq!(s.rows, [Row::Finding(0), Row::Finding(1)]);
-    assert_eq!(pg.group_state(&s), Some(TickState::Unchecked));
-    pg.act(&Hit::Tick(1));
-    assert_eq!(pg.group_state(&s), Some(TickState::Mixed));
+    let mut pg = page(vec![cache(), green("cache2")]);
+    let state = |pg: &AdvisorPage| pg.group_state(pg.sections().iter().find(|s| s.group == Group::Safe).unwrap());
+    assert_eq!(pg.sections().iter().find(|s| s.group == Group::Safe).unwrap().rows, [Row::Finding(0), Row::Finding(1)]);
+    let both = vec![k(&pg, 0), k(&pg, 1)];
+    assert_eq!(state(&pg), Some(TickState::Unchecked));
+    pg.act(&Hit::Tick(k(&pg, 1)));
+    assert_eq!(state(&pg), Some(TickState::Mixed));
     // partly ticked: the group's box unticks first
-    pg.act(&Hit::GroupTick(Group::Safe));
-    assert_eq!(pg.group_state(&s), Some(TickState::Unchecked));
-    pg.act(&Hit::GroupTick(Group::Safe));
-    assert_eq!(pg.group_state(&s), Some(TickState::Checked));
+    pg.act(&Hit::GroupTick(Group::Safe, both.clone()));
+    assert_eq!(state(&pg), Some(TickState::Unchecked));
+    pg.act(&Hit::GroupTick(Group::Safe, both));
+    assert_eq!(state(&pg), Some(TickState::Checked));
     assert_eq!(pg.cl.borrow().cleanup.ticked().len(), 2, "the Cleaners tab's ticks are these");
 }
 
@@ -114,8 +193,13 @@ fn a_review_of_another_scan_runs_nothing() {
 fn the_cleaners_tabs_red_button_never_runs_the_advisors_review() {
     let mut pg = page(vec![cache()]);
     reviewed(&mut pg);
+    let (tree, report) = (pg.analysed.clone().unwrap(), crate::clean_flow::tests::report(vec![cache()], vec![]));
     let mut cl = pg.cl.borrow_mut();
     assert_eq!(cl.flow.origin, Some(clean_flow::Origin::Advisor));
+    // the Cleaners page has a read of the very same tree and findings: without its guard, its
+    // red button would get past the context gate to the next one
+    cl.memory_error = Some("x".into());
+    cl.own = Some(crate::cleaners_page::Own { tree, report, began: SystemTime::now(), roots: 0, unread: Vec::new(), derived: Default::default() });
     cl.flow_act(FlowHit::Run);
     assert_eq!(cl.flow.said.as_deref(), Some("The scan or cleanup actions changed. Review the current items and confirm again."));
     assert!(cl.cleanup.running().is_none());
@@ -135,7 +219,7 @@ fn a_tip_has_no_tick() {
     tip.remedy = Remedy::Info;
     let mut pg = page(vec![tip]);
     assert!(!pg.tickable(0));
-    pg.act(&Hit::Tick(0));
+    pg.act(&Hit::Tick(k(&pg, 0)));
     assert!(pg.cl.borrow().cleanup.ticked().is_empty());
 }
 
@@ -174,11 +258,15 @@ fn closing_while_a_clean_up_runs_is_asked_about_first() {
     }));
     assert!(pg.cl.borrow().flow.stop_pressed && pg.close_after);
     assert_eq!(pg.cl.borrow().flow.said.as_deref(), Some("Stopping the clean-up after this item, then closing..."));
-    // asked again meanwhile: Close anyway closes at once, Cancel waits on
+    // asked again meanwhile: Close anyway closes once a link being made has had its moment,
+    // Cancel waits on
+    WAITED.with(|w| w.set(0));
+    pg.closing_wait = waited;
     assert!(pg.hold_close(&mut |t, _, b| {
         asked.borrow_mut().push(format!("{t} / {b}"));
         false
     }));
+    assert_eq!(WAITED.with(Cell::get), 0, "Cancel: nothing waited for");
     assert!(!pg.hold_close(&mut |t, _, b| {
         asked.borrow_mut().push(format!("{t} / {b}"));
         true
@@ -187,6 +275,15 @@ fn closing_while_a_clean_up_runs_is_asked_about_first() {
         *asked.borrow(),
         ["Close Sprawl? / Stop and close", "Close Sprawl? / Stop and close", "Close Sprawl now? / Close anyway", "Close Sprawl now? / Close anyway"]
     );
+    assert_eq!(WAITED.with(Cell::get), 2000, "Close anyway: 1.0.16's bounded wait for a link being made, two seconds");
+}
+
+thread_local! {
+    static WAITED: Cell<u128> = const { Cell::new(0) };
+}
+
+fn waited(d: Duration) {
+    WAITED.with(|w| w.set(w.get() + d.as_millis()));
 }
 
 thread_local! {
@@ -198,10 +295,14 @@ fn cancel(_: &str, _: &str, _: &str) -> bool {
     false
 }
 
-/// A folder of the session's fixtures (never under Documents), and the record of its compress.
+/// A folder of the session's fixtures (never under Documents), made fresh (one already there is
+/// never used, nor taken away), and the record of its compress.
 fn compressed_folder(name: &str) -> (std::path::PathBuf, Compressed) {
-    let dir = crate::clean_flow::tests::fixture_base().join(format!("sprawl-uncompress-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let stamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let base = crate::clean_flow::tests::fixture_base();
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = base.join(format!("sprawl-uncompress-{}-{name}-{stamp}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a new folder");
     let c = Compressed { path: dir.display().to_string(), alg: "xpress8k".into(), when: 0, saved: 1 << 20, size: 2 << 20, partial: false };
     (dir, c)
 }
@@ -213,12 +314,12 @@ fn uncompress_asks_first_and_cancel_runs_nothing() {
     pg.question = cancel;
     pg.cl.borrow_mut().memory.compressed.push(c.clone());
     QUESTIONS.with(|q| q.set(0));
-    pg.act(&Hit::Uncompress(0));
+    pg.act(&Hit::Uncompress(c.path.clone()));
     assert_eq!(QUESTIONS.with(Cell::get), 1, "the question is asked");
     assert!(pg.uncompress.is_none() && !pg.cl.borrow().flow.file_op, "Cancel: nothing runs");
-    assert_eq!(pg.cl.borrow().memory.compressed, [c]);
+    assert_eq!(pg.cl.borrow().memory.compressed, std::slice::from_ref(&c));
     // Forget is only for a folder that is gone
-    pg.act(&Hit::Forget(0));
+    pg.act(&Hit::Forget(c.path.clone()));
     assert_eq!(pg.cl.borrow().memory.compressed.len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -228,10 +329,10 @@ fn uncompress_is_not_asked_while_a_clean_up_runs() {
     let (dir, c) = compressed_folder("busy");
     let mut pg = page(vec![]);
     pg.question = cancel;
-    pg.cl.borrow_mut().memory.compressed.push(c);
+    pg.cl.borrow_mut().memory.compressed.push(c.clone());
     start_empty_run(&pg);
     QUESTIONS.with(|q| q.set(0));
-    pg.act(&Hit::Uncompress(0));
+    pg.act(&Hit::Uncompress(c.path.clone()));
     assert_eq!(QUESTIONS.with(Cell::get), 0);
     assert!(pg.uncompress.is_none());
     let _ = std::fs::remove_dir_all(&dir);
@@ -254,35 +355,37 @@ fn uncompress_runs_only_the_record_that_was_asked_about() {
 /// The fixture read as a scan, and the Advisor page over it with its report made, the temporary
 /// files and the crash dumps ticked and reviewed (a child's own process only).
 fn child_page() -> (AdvisorPage, Arc<Tree>, SystemTime) {
-    let fx = PathBuf::from(std::env::var_os("SPRAWL_FLOW_CHILD").expect("only as the parent's child"));
+    // every root checked inside the fixture before the first write
+    let fx = crate::clean_flow::tests::child_fixture();
     let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
-    assert!(home.starts_with(&fx) && PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).starts_with(&fx));
     // an old installer in Downloads: a finding of the Advisor's own (the fixture's temporary
     // files and crash dumps are the Windows cleaner's, ticked on the Cleaners tab)
     crate::clean_flow::tests::write(&home.join(r"Downloads\old-setup.exe"), 60 << 20, 120);
     let began = SystemTime::now();
     let tree = Arc::new(sprawl_core::scan_auto(&fx, &Progress::new()).unwrap());
-    let mut cl = CleanersPage::new();
+    // a window's policy: in this child every folder of the user's is the fixture's
+    let mut cl = CleanersPage::with_policy(Policy::LIVE);
     cl.picture = true;
     // deleted for good: a fixture's file never goes to the real Recycle Bin
     cl.recycle_on = false;
     cl.take_memory(Some(Ok(Memory::load_app().unwrap())));
     let mut pg = AdvisorPage::new(Rc::new(RefCell::new(cl)));
     pg.picture = true;
-    pg.scan(Some(&tree), Some(began), false);
+    pg.visible = true;
+    pg.scan(Some(&tree), Some(began), false, false);
     pg.poll_analysis();
     let want = |pg: &AdvisorPage, rule: &str| pg.report.as_ref().unwrap().findings.iter().position(|f| matches!(&f.source, Source::Rule(id) if id == rule)).unwrap_or_else(|| panic!("no {rule}"));
     // the cleaners' parts are not ticked here: Application caches are the Cleaners tab's
     for rule in ["win.user-temp", "win.crash-dumps"] {
         let i = want(&pg, rule);
         assert!(!pg.tickable(i), "{rule} is ticked on the Cleaners tab only");
-        pg.act(&Hit::Tick(i));
+        pg.act(&Hit::Tick(k(&pg, i)));
     }
     assert!(pg.cl.borrow().cleanup.ticked().is_empty());
     let i = want(&pg, "user.old-installers");
     assert_eq!(AdvisorPage::place(pg.report.as_ref().unwrap(), i, &AdvisorPage::cache_findings(pg.report.as_ref().unwrap())), Some(Group::Own), "the user's own files");
     assert!(pg.tickable(i));
-    pg.act(&Hit::Tick(i));
+    pg.act(&Hit::Tick(k(&pg, i)));
     pg.act(&Hit::Review);
     assert!(pg.sheet_open());
     // the counts of the "up to" items come in
@@ -367,7 +470,7 @@ fn child_cleans_through_the_sheet() {
     let mut t = (*tree).clone();
     assert!(sprawl_shell::tree_edit::apply_rescans(&mut t, &rescans));
     let t = Arc::new(t);
-    pg.scan(Some(&t), Some(began), false);
+    pg.scan(Some(&t), Some(began), false, false);
     pg.poll_analysis();
     let r = pg.report.as_ref().unwrap();
     assert!(!r.findings.iter().any(|f| matches!(&f.source, Source::Rule(id) if id == "user.old-installers")), "the installer is gone from the findings");
@@ -393,4 +496,316 @@ fn child_closes_after_stop() {
 fn a_fixture_is_never_under_documents() {
     let docs = PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join("Documents");
     assert!(!crate::clean_flow::tests::fixture_base().starts_with(Path::new(&docs)));
+}
+
+// ---- round 1 of pull request 24: input bound to what the user saw ---------------------------
+
+#[test]
+fn a_double_click_on_review_never_confirms_the_review_it_opened() {
+    let mut pg = page(vec![cache()]);
+    pg.cl.borrow_mut().memory_error = Some("x".into());
+    pg.act(&Hit::Tick(k(&pg, 0)));
+    drawn(&mut pg, 900.0, 560.0, true);
+    let review = hit_rect(&pg, &Hit::Review).expect("Review is pressable");
+    press_at(&mut pg, review, 1);
+    release_at(&mut pg, review);
+    assert!(pg.sheet_open());
+    // a press before the sheet was drawn is the sheet's, and does nothing
+    press_at(&mut pg, review, 2);
+    release_at(&mut pg, review);
+    assert_eq!(said(&pg), None);
+    drawn(&mut pg, 900.0, 560.0, true);
+    let run = hit_rect(&pg, &Hit::Flow(FlowHit::Run)).expect("the green item needs no box: Run is pressable");
+    assert!(!overlaps(run, review), "the sheet's red button is never where Review was: {run:?} {review:?}");
+    // the double-click's second press, even right on the red button, is swallowed
+    press_at(&mut pg, run, 2);
+    release_at(&mut pg, run);
+    assert_eq!(said(&pg), None, "the opening click sequence confirms nothing");
+    assert!(pg.cl.borrow().cleanup.running().is_none() && pg.sheet_open());
+    // a press of its own on the red button acts (it reaches the memory gate)
+    press_at(&mut pg, run, 1);
+    release_at(&mut pg, run);
+    assert_eq!(said(&pg), memory_words());
+}
+
+#[test]
+fn the_red_button_acts_only_on_a_press_made_on_its_own_sheet() {
+    let mut pg = page(vec![cache()]);
+    pg.cl.borrow_mut().memory_error = Some("x".into());
+    reviewed(&mut pg);
+    drawn(&mut pg, 1360.0, 860.0, false);
+    let run = hit_rect(&pg, &Hit::Flow(FlowHit::Run)).unwrap();
+    press_at(&mut pg, run, 1);
+    // the review closed and opened again between the press and its release: another sheet
+    pg.act(&Hit::Flow(FlowHit::Back));
+    pg.act(&Hit::Review);
+    release_at(&mut pg, run);
+    assert_eq!(said(&pg), None, "a press begun on another sheet runs nothing");
+}
+
+#[test]
+fn a_report_made_between_a_press_and_its_release_cant_redirect_it() {
+    let mut pg = page(vec![green("a"), green("b")]);
+    drawn(&mut pg, 1360.0, 860.0, true);
+    let (ka, kb) = (k(&pg, 0), k(&pg, 1));
+    let tick_a = hit_rect(&pg, &Hit::Tick(ka.clone())).unwrap();
+    pg.sel = Some(Pick::Finding(ka.clone()));
+    press_at(&mut pg, tick_a, 1);
+    // a recheck of the same tree lands, the rows the other way round
+    let rules = pg.cl.borrow().memory.rules_gen;
+    arrives(&mut pg, (None, Some(report(vec![green("b"), green("a")], vec![])), rules, Provider::Off));
+    assert!(pg.poll_analysis());
+    release_at(&mut pg, tick_a);
+    assert!(ticked(&pg).is_empty(), "the press held went with the old rows");
+    assert_eq!(pg.sel, None, "the pick goes with the report");
+    // a tick names its finding: in the new order it is still "a"
+    pg.act(&Hit::Tick(ka.clone()));
+    assert_eq!(ticked(&pg), [ka.clone()].into_iter().collect());
+    assert_eq!(pg.finding_at(&kb), Some(0));
+    // an index out of a shorter report is never reached
+    assert!(!pg.tickable(9) && !pg.is_ticked(9) && pg.row_size(9) == (0, false));
+}
+
+#[test]
+fn a_groups_tick_ticks_only_the_members_it_showed() {
+    let mut pg = page(vec![green("a"), green("b"), green("c")]);
+    let seen = vec![k(&pg, 0), "c:\\gone".to_string()];
+    pg.act(&Hit::GroupTick(Group::Safe, seen));
+    assert_eq!(ticked(&pg), [k(&pg, 0)].into_iter().collect(), "not b or c, which came after it was drawn");
+}
+
+#[test]
+fn clean_up_just_this_is_bound_to_the_findings_identity() {
+    let mut pg = page(vec![green("a"), green("b")]);
+    pg.sel = Some(Pick::Finding(k(&pg, 1)));
+    pg.act(&Hit::CleanOne);
+    assert!(pg.sheet_open());
+    assert_eq!(pg.cl.borrow().cleanup.single(), Some(k(&pg, 1).as_str()));
+    pg.act(&Hit::Flow(FlowHit::Back));
+    // a pick of a finding no longer in the report opens nothing
+    pg.sel = Some(Pick::Finding("c:\\gone".into()));
+    pg.act(&Hit::CleanOne);
+    assert!(!pg.sheet_open());
+}
+
+#[test]
+fn a_report_made_while_another_tab_shows_waits_until_the_advisor_shows() {
+    let mut pg = page(vec![cache()]);
+    reviewed(&mut pg);
+    pg.visible = false;
+    let rules = pg.cl.borrow().memory.rules_gen;
+    arrives(&mut pg, (None, Some(report(vec![green("other")], vec![])), rules, Provider::Off));
+    assert!(!pg.background_poll().redraw);
+    assert_eq!(pg.report.as_ref().unwrap().findings[0].title, "cache", "not installed while away");
+    assert!(pg.cl.borrow().cleanup.is_reviewing(), "the ticks under the other tab's review are not rebound");
+    pg.visible = true;
+    assert!(pg.poll_analysis());
+    assert_eq!(pg.report.as_ref().unwrap().findings[0].title, "other");
+}
+
+#[test]
+fn rules_owed_are_settled_only_by_a_report_made() {
+    let mut pg = page(vec![cache()]);
+    let rules = {
+        let mut cl = pg.cl.borrow_mut();
+        cl.memory.rules_gen = cl.memory.rules_seen + 1;
+        cl.memory.rules_gen
+    };
+    // a recheck that failed (or was stopped): what was owed stays owed
+    arrives(&mut pg, (None, None, rules, Provider::Off));
+    pg.poll_analysis();
+    assert!(pg.cl.borrow().memory.check_owed(), "a failed check settles nothing");
+    arrives(&mut pg, (None, Some(report(vec![cache()], vec![])), rules, Provider::Off));
+    pg.poll_analysis();
+    assert!(!pg.cl.borrow().memory.check_owed());
+}
+
+#[test]
+fn nothing_changes_the_ticks_while_a_clean_up_runs() {
+    let mut pg = page(vec![green("a"), green("b")]);
+    pg.act(&Hit::Tick(k(&pg, 0)));
+    start_empty_run(&pg);
+    let before = ticked(&pg);
+    let both = vec![k(&pg, 0), k(&pg, 1)];
+    for h in [Hit::Tick(k(&pg, 1)), Hit::GroupTick(Group::Safe, both), Hit::TickSafe, Hit::Untick, Hit::GoalTick, Hit::Review, Hit::Check] {
+        pg.act(&h);
+        assert_eq!(ticked(&pg), before, "{h:?}");
+        assert_eq!(pg.note.as_deref(), Some(WHY_RUNNING), "{h:?} says why");
+    }
+    assert!(!pg.analysing() && !pg.sheet_open());
+    // drawn: the ticks and Check again say why
+    drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(hit_rect(&pg, &Hit::Tick(k(&pg, 1))).is_none() && hit_rect(&pg, &Hit::Check).is_none());
+    assert!(hit_rect(&pg, &Hit::Why(WHY_RUNNING.into())).is_some());
+}
+
+#[test]
+fn a_csv_or_a_filtered_view_is_not_advised_on() {
+    let mut pg = page(vec![cache()]);
+    let csv = Arc::new(Tree { method: sprawl_core::ScanMethod::Csv, ..(*tree()).clone() });
+    pg.scan(Some(&csv), Some(SystemTime::now()), false, false);
+    assert_eq!(pg.blocked, Some(WHY_CSV));
+    assert!(!pg.analysing() && pg.report.is_none() && pg.active().is_none());
+    let walk = tree();
+    pg.scan(Some(&walk), Some(SystemTime::now()), false, true);
+    assert_eq!(pg.blocked, Some(WHY_FILTER));
+    assert!(!pg.analysing() && pg.active().is_none());
+    // the filter cleared: looked at
+    pg.scan(Some(&walk), Some(SystemTime::now()), false, false);
+    assert_eq!(pg.blocked, None);
+    assert!(pg.analysing() || pg.report.is_some());
+}
+
+#[test]
+fn a_scan_that_ends_with_no_report_is_looked_at() {
+    let mut pg = page(vec![cache()]);
+    let t = pg.whole.clone().unwrap();
+    // looked at before; the report went (the rescans' tree came while a scan was starting)
+    pg.gen = 1;
+    pg.report = None;
+    pg.scan(Some(&t), Some(SystemTime::now()), true, false);
+    assert!(!pg.analysing());
+    pg.scan(Some(&t), Some(SystemTime::now()), false, false);
+    assert!(pg.analysing() || pg.report.is_some(), "the scan stopped, the same tree on screen: looked at again");
+}
+
+#[test]
+fn forget_takes_a_record_only_when_its_folder_is_not_found() {
+    let mut pg = page(vec![]);
+    let odd = Compressed { path: "C:\\bad\0name".into(), alg: "xpress8k".into(), when: 0, saved: 1, size: 2, partial: false };
+    let gone = Compressed { path: crate::clean_flow::tests::fixture_base().join("sprawl-never-made-folder").display().to_string(), ..odd.clone() };
+    assert!(!folder_gone(&odd.path), "an error other than not found is not gone");
+    assert!(folder_gone(&gone.path));
+    pg.cl.borrow_mut().memory.compressed = vec![odd.clone(), gone.clone()];
+    pg.act(&Hit::Forget(odd.path.clone()));
+    assert_eq!(pg.cl.borrow().memory.compressed.len(), 2, "kept");
+    pg.act(&Hit::Forget(gone.path.clone()));
+    assert_eq!(pg.cl.borrow().memory.compressed, [odd]);
+}
+
+#[test]
+fn a_timed_or_picture_run_refuses_the_red_button_uncompress_and_forget() {
+    // `--seconds` and `--screenshot` settle a sealed policy before any page is made
+    let policy = Policy::for_run(false, true);
+    assert_eq!(policy, Policy::SEALED);
+    let mut pg = page_with(vec![cache()], policy);
+    pg.cl.borrow_mut().memory_error = Some("x".into());
+    reviewed(&mut pg);
+    pg.act(&Hit::Flow(FlowHit::Run));
+    assert_eq!(said(&pg), None, "refused before any gate that says something");
+    assert!(pg.cl.borrow().cleanup.running().is_none());
+    // Uncompress isn't asked, Forget forgets nothing
+    let (dir, c) = compressed_folder("sealed");
+    let gone = Compressed { path: crate::clean_flow::tests::fixture_base().join("sprawl-never-made-folder").display().to_string(), ..c.clone() };
+    pg.question = cancel;
+    pg.cl.borrow_mut().memory.compressed = vec![c.clone(), gone.clone()];
+    QUESTIONS.with(|q| q.set(0));
+    pg.act(&Hit::Uncompress(c.path.clone()));
+    pg.act(&Hit::Forget(gone.path.clone()));
+    assert_eq!(QUESTIONS.with(Cell::get), 0);
+    assert_eq!(pg.cl.borrow().memory.compressed.len(), 2);
+    let _ = std::fs::remove_dir(&dir);
+    // a window's own policy gets to the gate after
+    let mut live = page(vec![cache()]);
+    live.cl.borrow_mut().memory_error = Some("x".into());
+    reviewed(&mut live);
+    live.act(&Hit::Flow(FlowHit::Run));
+    assert_eq!(said(&live), memory_words());
+}
+
+#[test]
+fn the_question_defaults_to_cancel_and_only_ok_says_yes() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDOK, MB_DEFBUTTON2, MB_OKCANCEL};
+    let style = question_style();
+    assert_eq!(style & MB_DEFBUTTON2, MB_DEFBUTTON2, "Enter answers Cancel");
+    assert_eq!(style & 0xF, MB_OKCANCEL);
+    assert!(answered_yes(IDOK) && !answered_yes(IDCANCEL) && !answered_yes(0));
+    for (_, text, button) in [CLOSE_STOP, CLOSE_NOW] {
+        let t = question_text(text, button);
+        assert!(t.starts_with(text) && t.contains(&format!("OK: {button}.")) && t.contains("Cancel (Enter or Esc): nothing is done."));
+    }
+}
+
+#[test]
+fn a_locked_row_says_why_and_the_offsets_are_brought_back_before_a_hit() {
+    let mut pg = page(vec![green("a"), green("b")]);
+    let mut r = report(vec![green("a"), green("b")], vec![]);
+    r.counted[1] = false;
+    install(&mut pg, r);
+    assert_eq!(pg.lock_reason(1).as_deref(), Some("Inside another item"));
+    assert_eq!(pg.lock_reason(0), None);
+    pg.list_scroll = 50_000.0;
+    drawn(&mut pg, 900.0, 560.0, false);
+    assert!(pg.list_scroll <= (pg.geo.list_content - pg.geo.list.h).max(0.0));
+    assert!(hit_rect(&pg, &Hit::Why("Inside another item".into())).is_some());
+}
+
+#[test]
+fn the_sheet_scrolls_as_one_and_nothing_takes_a_press_outside_it() {
+    let many: Vec<Finding> = (0..24).map(|i| finding(&format!("mine{i}"), Risk::Orange, Action::Remove)).collect();
+    let mut pg = page(many);
+    let all: Vec<String> = (0..24).map(|i| k(&pg, i)).collect();
+    pg.cl.borrow_mut().cleanup.tick_more(all);
+    pg.act(&Hit::Review);
+    assert!(pg.sheet_open());
+    drawn(&mut pg, 900.0, 560.0, true);
+    let view = pg.geo.sheet_list;
+    assert!(pg.geo.sheet_content > view.h && pg.geo.sheet_bar.is_some(), "it scrolls");
+    assert!(hit_rect(&pg, &Hit::Flow(FlowHit::OwnOk)).is_none(), "the box below the view takes no press");
+    // the thumb, dragged to the bottom, brings the box into view, above the buttons
+    let (_, thumb) = pg.geo.sheet_bar.unwrap();
+    press_at(&mut pg, thumb, 1);
+    pg.handle(&Event::PointerMove { x: thumb.cx(), y: view.bottom() + 200.0 });
+    pg.handle(&Event::Release { x: thumb.cx(), y: view.bottom() + 200.0, button: Button::Left });
+    assert!(pg.cl.borrow().flow.sheet_scroll > 0.0);
+    drawn(&mut pg, 900.0, 560.0, true);
+    let own = hit_rect(&pg, &Hit::Flow(FlowHit::OwnOk)).expect("in view now");
+    let run = hit_rect(&pg, &Hit::Flow(FlowHit::Run));
+    assert!(own.y >= view.y && own.bottom() <= view.bottom());
+    assert!(run.is_none_or(|r| r.y >= view.bottom()), "the buttons stay under the view");
+}
+
+#[test]
+fn the_result_scrolls_so_put_back_is_always_reachable_and_says_what_happened() {
+    let mut pg = page(vec![]);
+    let recs: Vec<sprawl_advisor::regclean::Done> = (0..30).map(|i| sprawl_advisor::regclean::Done { part: format!("registry.p{i}"), title: format!("Part {i}"), removed: 1, backup: PathBuf::from(format!("b{i}.reg")) }).collect();
+    let last = clean_flow::reg_id(recs.last().unwrap());
+    pg.cl.borrow_mut().cleanup.set_done(Some(sprawl_shell::cleanup_logic::Done { registry: recs, ..Default::default() }));
+    pg.cl.borrow_mut().flow.said = Some("The clean-up's summary is on the clipboard.".into());
+    drawn(&mut pg, 900.0, 560.0, true);
+    assert!(pg.geo.side_content > pg.geo.side.h);
+    assert!(hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(last))).is_none());
+    pg.side_scroll = 1e6;
+    drawn(&mut pg, 900.0, 560.0, true);
+    let r = hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(last))).expect("scrolled to it");
+    assert!(r.bottom() <= pg.geo.side.bottom() + 0.5);
+}
+
+#[test]
+fn a_report_owed_after_put_back_is_made_when_the_advisor_shows() {
+    let mut pg = page(vec![cache()]);
+    // a window's page (a picture's run never puts anything back)
+    pg.picture = false;
+    pg.cl.borrow_mut().flow.remake_advisor = true;
+    let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
+    let view = crate::page::View { w: 900.0, h: 560.0, active: true, maximized: false, caret_on: false, bar_active: false };
+    let whole = pg.whole.clone();
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: whole.as_ref(), focused: true, whole: whole.as_ref(), began: pg.began, scanning: false };
+    pg.settle_shown(&f);
+    assert!(!pg.cl.borrow().flow.remake_advisor);
+    assert!(pg.analysing() || pg.checked_at.is_some(), "made again");
+}
+
+#[test]
+fn a_cleaners_read_that_comes_back_while_the_tab_is_away_waits() {
+    let mut cl = CleanersPage::new().wired(Some(crate::cleaners_page::tests::ok_reader()), None, None);
+    cl.inline = true;
+    cl.start_read();
+    let shared = Rc::new(RefCell::new(cl));
+    let mut tab = CleanersTab(shared.clone());
+    assert!(!Body::settle(&mut tab), "the Cleaners tab is not on screen: its read waits");
+    assert!(shared.borrow().own.is_none() && shared.borrow().reading().is_some());
+    // taken when the tab shows (its own poll)
+    assert!(shared.borrow_mut().poll());
+    assert!(shared.borrow().own.is_some());
 }

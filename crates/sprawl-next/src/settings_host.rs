@@ -38,6 +38,8 @@ use mdshared_ui::chrome::WinButton;
 
 /// The window's title while Settings is open.
 pub const TITLE: &str = "Settings  -  Sprawl";
+/// What a press on Settings says while a review sheet is open.
+pub const SETTINGS_OVER_REVIEW: &str = "Close the review first (Back): Settings can change what it shows.";
 
 /// Where the page's Save writes: the user's own settings file only in a real window (one that
 /// may write settings at all); never in a picture or a timing run.
@@ -164,6 +166,13 @@ impl Next {
         if self.settings_open.is_some() {
             return;
         }
+        // not over a review: a setting saved there (the Recycle Bin) would change what its
+        // consents were given for
+        if let Some(why) = self.settings_refused() {
+            self.page.said = Some(why.into());
+            cx.request_redraw_all();
+            return;
+        }
         // whatever popup was open is closed; the tab under keeps all it had
         self.page.strip.close();
         self.page.col_menu = None;
@@ -181,6 +190,11 @@ impl Next {
         self.title_before = Some(std::mem::replace(&mut self.page.title, TITLE.into()));
         cx.set_title("Settings - Sprawl");
         cx.request_redraw_all();
+    }
+
+    /// Why Settings doesn't open now: a review sheet is open on the tab shown.
+    pub(crate) fn settings_refused(&self) -> Option<&'static str> {
+        self.page.slots.get(self.page.tab).is_some_and(|s| s.sheet_open()).then_some(SETTINGS_OVER_REVIEW)
     }
 
     /// Back or Cancel: the page is dropped, the saved light or dark and the title come back.

@@ -123,6 +123,9 @@ pub enum Took {
 pub struct Background {
     pub redraw: bool,
     pub rescans: Vec<(PathBuf, Option<Tree>)>,
+    /// When the scan the clean-up ran on began: the rescans go into that scan only, never into
+    /// one that replaced it.
+    pub rescans_scan: Option<std::time::SystemTime>,
     pub close: bool,
 }
 
@@ -290,6 +293,18 @@ pub trait Body {
     /// asked to stop after the item in hand, and [`background`](Self::background) says when to
     /// close; or the user kept it open).
     fn hold_close(&mut self, _ask: &mut dyn FnMut(&str, &str, &str) -> bool) -> bool {
+        false
+    }
+
+    /// A clean-up or another file operation (an uncompress) of the body's runs: the window
+    /// starts no scan and opens no Windows menu meanwhile.
+    fn file_op_running(&self) -> bool {
+        false
+    }
+
+    /// The body has a review sheet open over it: Settings doesn't open over it (a setting saved
+    /// there could change what the sheet's consents were given for).
+    fn sheet_open(&self) -> bool {
         false
     }
 
@@ -462,6 +477,22 @@ impl Slot {
         match self {
             Slot::Built(b) => b.background(),
             _ => Background::default(),
+        }
+    }
+
+    /// The slot's [`Body::file_op_running`].
+    pub fn file_op_running(&self) -> bool {
+        match self {
+            Slot::Built(b) => b.file_op_running(),
+            _ => false,
+        }
+    }
+
+    /// The slot's [`Body::sheet_open`].
+    pub fn sheet_open(&self) -> bool {
+        match self {
+            Slot::Built(b) => b.sheet_open(),
+            _ => false,
         }
     }
 

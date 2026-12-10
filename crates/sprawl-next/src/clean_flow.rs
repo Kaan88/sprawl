@@ -39,12 +39,18 @@ pub struct Active<'a> {
     pub began: SystemTime,
     /// Settings > Cleaning, "Show privacy cleaners", as the page has it now.
     pub privacy_on: bool,
+    /// Settings > Cleaning, "Send my own files to the Recycle Bin", as the page has it now: how
+    /// the review says each item goes, which the consents are given for.
+    pub bin_on: bool,
 }
 
 /// What the flow asks of Windows and of Settings: [`Live`] in the app, a stand-in in the tests.
 pub trait World {
-    /// A picture's run, or a Sprawl that writes nothing.
+    /// A picture's run, a timed run, or a Sprawl that writes nothing.
     fn read_only(&self) -> bool;
+    /// The protected "Clean-up commands from your own folders" switch, loaded into the
+    /// executor's flag before a review shows what runs (1.0.16 loads it at startup).
+    fn load_user_tools(&self) {}
     /// The privacy cleaners' setting, read from disk now.
     fn privacy_setting_on(&self) -> bool;
     /// Why a tool's command would not be run as administrator ([`clean::elevated_risk`]).
@@ -58,8 +64,18 @@ pub trait World {
     fn procs(&self) -> Option<HashSet<String>>;
 }
 
-/// The app's [`World`].
-pub struct Live;
+/// The app's [`World`]. `sealed`: this run of Sprawl may write nothing of the user's (a
+/// picture's, a timed run's: the page's [`Policy`](crate::cleaners_page::Policy) without
+/// `persist`).
+pub struct Live {
+    pub sealed: bool,
+}
+
+/// This process writes nothing: a picture's run or a timed run said so before any page was
+/// made (the shell's flag, the Advisor's own).
+pub fn process_sealed() -> bool {
+    sprawl_shell::settings::read_only() || sprawl_advisor::read_only()
+}
 
 /// The administrator switch for tool commands from the user's own folders (1.0.16's
 /// `admin::USER_TOOLS`), and what its refusal says.
@@ -68,7 +84,15 @@ pub const USER_TOOLS_WHAT: &str = "Clean-up commands from your own folders";
 
 impl World for Live {
     fn read_only(&self) -> bool {
-        sprawl_shell::settings::read_only()
+        self.sealed || process_sealed()
+    }
+
+    fn load_user_tools(&self) {
+        // 1.0.16's `admin_flags` at startup: the switch is read where only an administrator can
+        // write it (a sealed run reads none of the user's)
+        if !self.sealed {
+            sprawl_advisor::ELEVATED_USER_TOOLS.store(sprawl_shell::admin_store::get(USER_TOOLS_KEY), std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn privacy_setting_on(&self) -> bool {
@@ -114,14 +138,25 @@ pub fn context(a: Option<&Active>) -> Option<SelectionContext> {
 /// context or the ticks changed since (the consents were then dropped). (1.0.16's
 /// `cleanup_accept_context`, an explicit change to a finding, is [`Cleanup::accept_context`]
 /// with [`context`].)
+///
+/// What the consents were given under besides the ticks is checked too ([`terms`]): a change of
+/// how the review deletes (Settings' Recycle Bin switch saved with the review open) takes the
+/// consents and the receipts away, as a change of the ticks does.
 pub fn sync(c: &mut Cleanup, a: Option<&Active>) -> bool {
+    let terms_changed = a.is_some_and(|a| c.sync_confirmation_terms(terms(a)));
     let unchanged = c.bound_to(a.map(|a| a.tree.clone()), a.map(|a| (&a.report.findings[..], &a.report.privacy[..], &a.report.catalogue[..])));
     if unchanged {
-        return c.sync_confirmation_selection();
+        return c.sync_confirmation_selection() | terms_changed;
     }
     let changed = c.bind(context(a));
     let selection_changed = c.sync_confirmation_selection();
-    changed || selection_changed
+    changed || selection_changed || terms_changed
+}
+
+/// What the review shows besides the ticks and the report, which the consents are given for:
+/// to the Recycle Bin or for good, and whether privacy parts are shown.
+pub fn terms(a: &Active) -> u64 {
+    u64::from(a.bin_on) | (u64::from(a.privacy_on) << 1)
 }
 
 /// The ticked findings of the report, in list order (index, finding).
@@ -217,6 +252,8 @@ pub fn open_review(c: &mut Cleanup, a: &Active, memory: &Memory, procs: &mut See
     if memory.check_owed() {
         return Opened::Owed;
     }
+    // the review records what it holds back: with the administrator switch as it is
+    world.load_user_tools();
     c.review_ticks();
     // the browsers: as they are now
     *procs = Some((Instant::now(), world.procs()));
@@ -225,12 +262,16 @@ pub fn open_review(c: &mut Cleanup, a: &Active, memory: &Memory, procs: &mut See
 }
 
 /// 1.0.16's "AdvRun": the review of one finding (its row's Clean up just this...).
-pub fn open_one(c: &mut Cleanup, a: &Active, memory: &Memory, finding: usize) -> Opened {
+pub fn open_one(c: &mut Cleanup, a: &Active, memory: &Memory, k: &str, world: &dyn World) -> Opened {
     if memory.check_owed() {
         return Opened::Owed;
     }
-    let Some(k) = a.report.findings.get(finding).map(|f| key(&f.path)) else { return Opened::Nothing };
-    c.review_one(k);
+    // by the finding's identity: a report made since can't put another finding in its place
+    if !a.report.findings.iter().any(|f| key(&f.path) == k) {
+        return Opened::Nothing;
+    }
+    world.load_user_tools();
+    c.review_one(k.to_string());
     measure(c, a, memory);
     Opened::Review
 }
@@ -518,7 +559,8 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
     }
     Review {
         title: review_title(&picked, privacy.len(), bytes, up_to, &|v| size(v)),
-        lead: if picked.is_empty() { String::new() } else { lead_line(&outcomes, privacy.len()) },
+        // 1.0.16's: the privacy items alone still say they are deleted without the Recycle Bin
+        lead: lead_line(&outcomes, privacy.len()),
         method: if picked.is_empty() { String::new() } else { review_method(&picked, a.began) },
         age: scan_age_words(a.began, now),
         own_words: own_ok_words(&picked, bin_on),
@@ -546,8 +588,7 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
 pub struct Acted {
     /// The memory changed (the usual ticks) and is to be saved.
     pub save_memory: bool,
-    /// The report is made again: the rules changed since it was made, or registry values were
-    /// put back.
+    /// The report is made again: the rules changed since it was made.
     pub again: bool,
     /// The clean-up started: the page keeps the window awake while it runs.
     pub started: bool,
@@ -609,20 +650,23 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
             let summary = c.done().map(|d| d.summary.clone()).unwrap_or_default();
             flow.said = Some(if mdshared_ui::platform::set_clipboard_text(&summary) { "The clean-up's summary is on the clipboard.".into() } else { "Couldn't put the summary on the clipboard.".into() });
         }
-        FlowHit::RegBack(i) => {
+        FlowHit::RegBack(id) => {
             // 1.0.16's `registry_restore`: not while anything else runs, and a picture's run
             // writes nothing
             if c.running().is_some() || h.busy || world.read_only() {
                 return out;
             }
-            let Some(rec) = c.done().and_then(|d| d.registry.get(i)).cloned() else { return out };
+            // the record by its backup and part, never by its place: a second press where the
+            // button was finds nothing (the record is gone), not the next part
+            let Some(rec) = c.done().and_then(|d| d.registry.iter().find(|r| reg_id(r) == id)).cloned() else { return out };
             flow.said = Some(match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part)) {
                 Ok(n) => {
                     if let Some(d) = c.done_mut() {
-                        d.registry.remove(i);
+                        d.registry.retain(|r| reg_id(r) != id);
                     }
-                    // the registry parts read again, so their counts match what is back
-                    out.again = true;
+                    // both tabs' reports read again, so their registry counts match what is back
+                    flow.remake_advisor = true;
+                    flow.remake_cleaners = true;
                     format!("Put back {n} {} in {}. Values written since stay.", if n == 1 { "value" } else { "values" }, rec.title)
                 }
                 Err(e) => format!("The backup couldn't be put back: {e}"),
@@ -645,6 +689,15 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
         FlowHit::Card | FlowHit::SheetBar => {}
     }
     out
+}
+
+/// A registry record's identity for its Put back: its backup file and its part.
+pub fn reg_id(r: &sprawl_advisor::regclean::Done) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    r.backup.hash(&mut h);
+    r.part.hash(&mut h);
+    h.finish()
 }
 
 /// Open a run's record in Notepad, from the Windows folder (not whatever `notepad.exe` the search
@@ -774,11 +827,27 @@ pub struct FlowState {
     /// Another file operation runs (an uncompress, the Advisor's Remembered): no clean-up
     /// starts meanwhile (1.0.16's `file_op`).
     pub file_op: bool,
+    /// Bumped each time the review opens: the red button acts only on a press that began on
+    /// the sheet of this generation, as drawn.
+    pub sheet_gen: u64,
+    /// The review just opened: the rest of the click sequence that opened it (a double-click's
+    /// second press) is swallowed, until a single click.
+    pub swallow: bool,
+    /// When the scan on screen began (from the window, on each draw and event), and the scan the
+    /// running or last clean-up ran on: its rescans go only into that scan.
+    pub window_scan: Option<SystemTime>,
+    pub run_scan: Option<SystemTime>,
+    /// Put back wrote registry values back: each page's report is made again (the Advisor's,
+    /// the Cleaners tab's), a read in flight read again.
+    pub remake_advisor: bool,
+    pub remake_cleaners: bool,
 }
 
 impl FlowState {
     /// The review opened for `origin`'s report of the tree rooted at `root`.
     pub fn opened(&mut self, origin: Origin, root: &std::path::Path) {
+        self.sheet_gen = self.sheet_gen.wrapping_add(1);
+        self.swallow = true;
         self.origin = Some(origin);
         self.said = None;
         self.sheet_scroll = 0.0;
@@ -787,8 +856,29 @@ impl FlowState {
         self.root = Some(root.to_path_buf());
     }
 
+    /// A left press on the open sheet, `clicks` its click count, `drawn` the sheet's generation
+    /// as last drawn: the generation it may arm for, or None when it is swallowed (the rest of
+    /// the click sequence that opened the review, a press before the sheet was drawn).
+    pub fn sheet_press(&mut self, clicks: u32, drawn: Option<u64>) -> Option<u64> {
+        let swallowing = self.swallow;
+        // a single click ends the sequence that opened it
+        if clicks < 2 {
+            self.swallow = false;
+        }
+        if (clicks >= 2 && swallowing) || drawn != Some(self.sheet_gen) {
+            return None;
+        }
+        Some(self.sheet_gen)
+    }
+
+    /// The red button's release acts only for a press that began on this sheet as drawn.
+    pub fn run_release_ok(&self, pressed: Option<u64>) -> bool {
+        pressed == Some(self.sheet_gen)
+    }
+
     /// The run started.
     pub fn started(&mut self) {
+        self.run_scan = self.window_scan;
         self.started_at = Some(SystemTime::now());
         self.ended_at = None;
         self.stop_pressed = false;

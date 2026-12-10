@@ -46,6 +46,7 @@ use mdshared_ui::host::{Button, Cx, Event};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::press::Armed;
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
+use sprawl_advisor::config::Provider;
 use sprawl_advisor::finding::Group as FGroup;
 use sprawl_advisor::memory::Memory;
 use sprawl_advisor::{Finding, Remedy, Risk};
@@ -55,7 +56,7 @@ use sprawl_shell::cleaners_rows::goal_may_pick;
 use sprawl_shell::cleanup_logic::{enough_ticks, key, needs_admin, safe_ticks, still_tickable, untickable};
 use sprawl_shell::settings::Settings;
 
-use crate::clean_flow::{self, Active, Origin};
+use crate::clean_flow::{self, Active, Origin, World};
 use crate::cleaners_page::CleanersPage;
 use crate::flow_draw::{FlowHit, RunView};
 use crate::tabs::{Background, Body, Frame, Picture, Took};
@@ -152,7 +153,8 @@ pub enum Entry {
     Remembered,
 }
 
-/// A row of the list.
+/// A row of the list, by its place in the report on show (only ever used with that report: a
+/// press and the pick name a row by [`Pick`] instead).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Row {
     Finding(usize),
@@ -160,24 +162,39 @@ pub enum Row {
     Held(usize),
 }
 
-/// Where a press can land.
+/// A row by what it is (its path's key), never its place: a report made between a press and its
+/// release can reorder the rows, and a place would then name another one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Pick {
+    Finding(String),
+    Held(String),
+}
+
+/// Where a press can land. Everything that acts on a row, a group's members or a remembered
+/// folder names it by its identity.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
     Rail(Entry),
     Check,
-    Row(Row),
-    Tick(usize),
-    GroupTick(Group),
+    Row(Pick),
+    /// A finding's tick, by its path's key.
+    Tick(String),
+    /// A group's tick, with the members (by key) it showed when it was drawn: only those are
+    /// ticked, never one that came in a newer report.
+    GroupTick(Group, Vec<String>),
     Fold(Group),
+    /// A control that can't be used now: a press says why, and does nothing else.
+    Why(String),
     PaneDetails,
     PaneAsk,
     /// The details' "Clean up just this...".
     CleanOne,
     ShowCommand,
     Explorer,
-    /// Remembered: Uncompress the nth folder Sprawl compressed, or Forget one that is gone.
-    Uncompress(usize),
-    Forget(usize),
+    /// Remembered: Uncompress a folder Sprawl compressed, or Forget one that is gone, by the
+    /// record's folder.
+    Uncompress(String),
+    Forget(String),
     AskAbout,
     TickSafe,
     Untick,
@@ -205,6 +222,11 @@ pub struct Section {
 /// What the last draw laid out, for the events after it.
 #[derive(Default, Clone, Debug)]
 pub struct Geo {
+    /// The report's generation the places were laid out for: a release over places laid out
+    /// for another report does nothing.
+    pub gen: Option<u64>,
+    /// The review sheet's generation drawn ([`FlowState::sheet_gen`](crate::clean_flow::FlowState)), when it was.
+    pub sheet_gen: Option<u64>,
     pub hits: Vec<(Rect, Hit)>,
     pub list: Rect,
     pub list_content: f32,
@@ -218,17 +240,41 @@ pub struct Geo {
     pub goal: Rect,
     pub sheet_list: Rect,
     pub sheet_content: f32,
+    pub sheet_bar: Option<(Rect, Rect)>,
 }
 
-/// What a report's worker sends back: the memory when it was read for it, the report, and the
-/// rules' count the report was made with.
-type Answer = (Option<Result<Memory, String>>, Option<Report>, u64);
+/// What a report's worker sends back: the memory when it was read for it, the report, the
+/// rules' count the report was made with, and who answers the AI (read with it, off the UI
+/// thread; Off in a run that reads none of the user's).
+type Answer = (Option<Result<Memory, String>>, Option<Report>, u64, Provider);
 
 struct Analysing {
     progress: Arc<Progress>,
     rx: Receiver<Answer>,
     tree: Arc<Tree>,
 }
+
+/// What the page shows of a report that costs the whole report to work out, worked out once
+/// when it is installed (never on a draw): the caches the Cleaners tab ticks, every group with
+/// its rows in order, and how many applications those caches are in.
+#[derive(Default)]
+pub struct Cached {
+    pub caches: HashSet<usize>,
+    pub sections: Vec<Section>,
+    pub cache_apps: usize,
+}
+
+/// Why a press did nothing while a clean-up runs (the ticks, the goal, Check again).
+pub const WHY_RUNNING: &str = "A clean-up is running: the ticks stay as they are until it has finished.";
+/// Why the Advisor doesn't look at the scan on screen (1.0.16's words).
+pub const WHY_CSV: &str = "This view came from a CSV file, which may not match the disk. Scan the folder to get advice.";
+pub const WHY_FILTER: &str = "A filter is on. Clear it to get advice on the whole scan.";
+/// Why a scan doesn't start, and the Windows menu doesn't open, while a clean-up or an
+/// uncompress runs (1.0.16's words).
+pub const WHY_SCAN_BUSY: &str = "A file operation is running: scan again when it has finished.";
+/// Why Uncompress and Forget do nothing in a run that writes nothing of the user's.
+pub const WHY_SEALED_WRITES: &str = "This run of Sprawl (a test, a picture or a timed run) changes nothing of yours.";
+pub const WHY_MENU_BUSY: &str = "A clean-up or file operation is running: the Windows menu is back when it has finished.";
 
 /// The window's wake while a clean-up runs: the bar's progress moves, and its end is taken in
 /// even when another tab is on show.
@@ -268,6 +314,20 @@ pub const CLOSE_NOW: (&str, &str, &str) = (
 
 pub struct AdvisorPage {
     pub cl: Shared,
+    /// The tab is on screen (drawn since it was last left): a report is installed only then.
+    visible: bool,
+    /// The scan on screen came from a CSV, or a filter is on: no advice (1.0.16's words).
+    pub blocked: Option<&'static str>,
+    /// What the report costs to work out, worked out when it was installed.
+    pub cached: Cached,
+    /// Who answers the AI, as read with the last report.
+    pub ai: Provider,
+    /// The review sheet's generation the press held began on (Run acts only on a press that
+    /// began on the sheet as drawn).
+    press_sheet: Option<u64>,
+    /// "Close anyway": what waits for a link being made to finish (1.0.16's bounded
+    /// `wait_for_publish`); a test's recorder in a test.
+    pub closing_wait: fn(std::time::Duration),
     /// The whole scan on screen (never a filtered view), when it began, and whether a scan runs.
     pub whole: Option<Arc<Tree>>,
     pub began: Option<SystemTime>,
@@ -281,7 +341,7 @@ pub struct AdvisorPage {
     /// A picture's run: nothing is written, the report is made on the caller's thread.
     pub picture: bool,
     pub entry: Entry,
-    pub sel: Option<Row>,
+    pub sel: Option<Pick>,
     /// The pane's Ask the AI tab is on show.
     pub ask: bool,
     /// The picked finding's command is shown.
@@ -324,21 +384,46 @@ pub struct Uncompressing {
     pub status: String,
 }
 
-/// The window's question as a Windows dialog: `button` or Cancel. True when `button` was pressed.
+/// The window's question as Windows' message box: OK or Cancel, with Cancel the default (Enter
+/// and Esc answer Cancel, as 1.0.16's questions answer No), the window's other windows held
+/// while it is open. The box's buttons can't carry the action's words: the text says what OK
+/// does. True when OK was pressed.
 pub fn ask_dialog(title: &str, text: &str, button: &str) -> bool {
-    let answer = rfd::MessageDialog::new()
-        .set_level(rfd::MessageLevel::Warning)
-        .set_title(title)
-        .set_description(text)
-        .set_buttons(rfd::MessageButtons::OkCancelCustom(button.into(), "Cancel".into()))
-        .show();
-    matches!(answer, rfd::MessageDialogResult::Ok) || matches!(&answer, rfd::MessageDialogResult::Custom(b) if b == button)
+    use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (t, c) = (wide(&question_text(text, button)), wide(title));
+    // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; no owner window
+    let answer = unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), question_style()) };
+    answered_yes(answer)
+}
+
+/// The question's style: OK and Cancel, the second (Cancel) the default, a warning, modal to
+/// the window's thread.
+pub fn question_style() -> windows_sys::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MB_TASKMODAL};
+    MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_TASKMODAL | MB_SETFOREGROUND
+}
+
+/// The question's text: 1.0.16's, and what each button does.
+pub fn question_text(text: &str, button: &str) -> String {
+    format!("{text}\n\nOK: {button}.\nCancel (Enter or Esc): nothing is done.")
+}
+
+/// The box's answer is OK (only OK: Cancel, Esc and closing the box are no).
+pub fn answered_yes(id: i32) -> bool {
+    id == windows_sys::Win32::UI::WindowsAndMessaging::IDOK
 }
 
 impl AdvisorPage {
     pub fn new(cl: Shared) -> AdvisorPage {
         AdvisorPage {
             cl,
+            visible: false,
+            blocked: None,
+            cached: Cached::default(),
+            ai: Provider::Off,
+            press_sheet: None,
+            closing_wait: sprawl_advisor::clean::wait_for_publish,
             whole: None,
             began: None,
             scanning: false,
@@ -383,26 +468,68 @@ impl AdvisorPage {
         self.armed.held()
     }
 
-    /// The report as the flow takes it: only while it is of the scan on screen.
+    /// The report as the flow takes it: only while it is of the scan on screen, and the scan may
+    /// be advised on (not a CSV, no filter on).
     pub fn active(&self) -> Option<Active<'_>> {
+        if self.blocked.is_some() {
+            return None;
+        }
         let (tree, report, began) = (self.analysed.as_ref()?, self.report.as_ref()?, self.began?);
         self.whole.as_ref().filter(|w| Arc::ptr_eq(w, tree))?;
-        Some(Active { tree, report, began, privacy_on: false })
+        Some(Active { tree, report, began, privacy_on: false, bin_on: self.cl.borrow().recycle_on })
+    }
+
+    /// The rows on show are about to change (a report installed, the scan replaced): a press
+    /// held, a thumb held, the hover, the pick and where things were drawn all go.
+    fn forget_rows(&mut self) {
+        self.armed.cancel();
+        self.press_sheet = None;
+        self.drag = None;
+        self.hover = None;
+        self.sel = None;
+        self.geo = Geo::default();
+    }
+
+    /// This run may write nothing of the user's: a picture's, a timed run's (its policy), or a
+    /// process sealed before any page was made.
+    pub fn sealed(&self) -> bool {
+        !self.cl.borrow().policy.persist || clean_flow::process_sealed()
+    }
+
+    /// The flow's [`World`](clean_flow::World) for this run.
+    fn world(&self) -> clean_flow::Live {
+        clean_flow::Live { sealed: !self.cl.borrow().policy.persist }
     }
 
     // ---- the report ------------------------------------------------------------------------
 
     /// The scan on screen, from the window: a new one (or the same one edited after a clean-up)
-    /// is analysed again.
-    pub fn scan(&mut self, whole: Option<&Arc<Tree>>, began: Option<SystemTime>, scanning: bool) {
-        self.scanning = scanning;
+    /// is analysed again. `filtered`: the window shows a filter's view of it. A CSV's scan and a
+    /// filtered one are not analysed (1.0.16's `advisor_refresh`); a scan that ends with no
+    /// report (one stopped after a clean-up's rescans landed) is.
+    pub fn scan(&mut self, whole: Option<&Arc<Tree>>, began: Option<SystemTime>, scanning: bool, filtered: bool) {
+        let was_scanning = std::mem::replace(&mut self.scanning, scanning);
         self.began = began;
+        let blocked = match whole {
+            Some(t) if t.method == sprawl_core::ScanMethod::Csv => Some(WHY_CSV),
+            Some(_) if filtered => Some(WHY_FILTER),
+            _ => None,
+        };
+        if blocked != self.blocked {
+            self.blocked = blocked;
+            self.forget_rows();
+            self.touch();
+        }
         let same = match (whole, self.whole.as_ref()) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
         };
         if same {
+            let stalled = self.report.is_none() || self.analysed.as_ref().zip(self.whole.as_ref()).is_some_and(|(a, w)| !Arc::ptr_eq(a, w));
+            if self.blocked.is_none() && !scanning && self.whole.is_some() && self.analysing.is_none() && stalled && (was_scanning || self.report.is_none() && self.gen == 0) {
+                self.start_analysis();
+            }
             return;
         }
         self.whole = whole.cloned();
@@ -411,24 +538,28 @@ impl AdvisorPage {
         }
         self.report = None;
         self.analysed = None;
-        self.sel = None;
+        self.cached = Cached::default();
+        self.forget_rows();
         self.touch();
-        if self.whole.is_some() && !scanning {
+        if self.whole.is_some() && !scanning && self.blocked.is_none() {
             self.start_analysis();
         }
     }
 
     /// Analyse the scan on a worker (on this thread in a picture's run).
     pub fn start_analysis(&mut self) {
+        if self.blocked.is_some() {
+            return;
+        }
         let Some(tree) = self.whole.clone() else { return };
         if let Some(a) = self.analysing.take() {
             a.progress.cancel();
         }
         self.gen += 1;
         let gen = self.gen;
-        let (memory, rules_gen) = {
+        let (memory, rules_gen, profile) = {
             let cl = self.cl.borrow();
-            (cl.memory_loaded().then(|| cl.memory.clone()), cl.memory.rules_gen)
+            (cl.memory_loaded().then(|| cl.memory.clone()), cl.memory.rules_gen, cl.policy.profile)
         };
         let progress = Progress::new();
         let (tx, rx) = channel();
@@ -445,7 +576,8 @@ impl AdvisorPage {
             let stop = p2.clone();
             let report = sprawl_shell::advisor_logic::caught(|| analyse(&t2, gen, &memory, false, measured_at, move || stop.is_cancelled()).0);
             let report = report.filter(|_| !p2.is_cancelled());
-            let _ = tx.send((loaded, report, rules_gen));
+            let ai = if profile { sprawl_advisor::config::AiConfig::load().provider } else { Provider::Off };
+            let _ = tx.send((loaded, report, rules_gen, ai));
             crate::views_body::wake();
         };
         if self.picture {
@@ -458,26 +590,39 @@ impl AdvisorPage {
     }
 
     /// The report, when it is made: its ticks set (1.0.16's `cleanup_defaults`) and the "up
-    /// to" items counted. True when something changed.
+    /// to" items counted. Taken only while the tab is on screen: a report made while another
+    /// tab shows waits, so it never rebinds the ticks under that tab's review. True when
+    /// something changed.
     pub fn poll_analysis(&mut self) -> bool {
+        if !self.visible {
+            return false;
+        }
         let Some(a) = &self.analysing else { return false };
-        let (memory, report, rules_gen) = match a.rx.try_recv() {
+        let (memory, report, rules_gen, ai) = match a.rx.try_recv() {
             Ok(v) => v,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => (None, None, 0),
+            Err(TryRecvError::Disconnected) => (None, None, 0, Provider::Off),
         };
         let Some(a) = self.analysing.take() else { return false };
-        let mut cl = self.cl.borrow_mut();
-        cl.take_memory(memory);
-        // a check that began with the rules as they are settles what was owed
-        cl.memory.check_finished(rules_gen);
+        self.cl.borrow_mut().take_memory(memory);
         if let Some(r) = report {
+            self.forget_rows();
+            self.ai = ai;
+            self.cached = Self::cache_of(&r, &self.cl.borrow().memory);
             self.report = Some(r);
             self.analysed = Some(a.tree);
             self.checked_at = Some(SystemTime::now());
+            let world = self.world();
+            let cl = self.cl.clone();
+            let mut cl = cl.borrow_mut();
             let cl = &mut *cl;
+            // a check of this report, begun with the rules as they are, settles what was owed
+            // (1.0.16 settles it only on a report made, and saves it)
+            if cl.memory.check_finished(rules_gen) && !world.read_only() {
+                cl.save_memory_now();
+            }
             if let (Some(tree), Some(r), Some(began)) = (self.analysed.as_ref(), self.report.as_ref(), self.began) {
-                let act = Active { tree, report: r, began, privacy_on: false };
+                let act = Active { tree, report: r, began, privacy_on: false, bin_on: cl.recycle_on };
                 clean_flow::sync(&mut cl.cleanup, Some(&act));
                 // ticks for a new report: the user's own that still apply, else none (Sprawl never
                 // ticks a delete by itself)
@@ -494,7 +639,6 @@ impl AdvisorPage {
                 }
             }
         }
-        drop(cl);
         self.touch();
         true
     }
@@ -543,17 +687,18 @@ impl AdvisorPage {
         })
     }
 
-    /// Every group with its rows, in the rail's order, each ranked as 1.0.16's Recommended
-    /// order ranks it.
-    pub fn sections(&self) -> Vec<Section> {
-        let Some(r) = self.report.as_ref() else { return Vec::new() };
+    /// What the page shows of report `r` that costs the whole report: worked out once, when the
+    /// report is installed. Every group with its rows, in the rail's order, each ranked as
+    /// 1.0.16's Recommended order ranks it.
+    pub fn cache_of(r: &Report, memory: &Memory) -> Cached {
         let caches = Self::cache_findings(r);
-        let cl = self.cl.borrow();
-        let learning = &cl.memory.learning;
+        let learning = &memory.learning;
         let mut by: Vec<Section> = Group::ALL.iter().map(|&g| Section { group: g, rows: Vec::new() }).collect();
         for i in 0..r.findings.len() {
             if let Some(g) = Self::place(r, i, &caches) {
-                by.iter_mut().find(|s| s.group == g).unwrap().rows.push(Row::Finding(i));
+                if let Some(s) = by.iter_mut().find(|s| s.group == g) {
+                    s.rows.push(Row::Finding(i));
+                }
             }
         }
         for s in &mut by {
@@ -579,42 +724,98 @@ impl AdvisorPage {
         // what the checks held back: the big ones, largest first (1.0.16 lists them so)
         let mut held: Vec<usize> = (0..r.held.len()).collect();
         held.sort_by_key(|&i| std::cmp::Reverse(r.held[i].0.bytes));
-        by.iter_mut().find(|s| s.group == Group::Held).unwrap().rows = held.into_iter().map(Row::Held).collect();
-        by
+        if let Some(s) = by.iter_mut().find(|s| s.group == Group::Held) {
+            s.rows = held.into_iter().map(Row::Held).collect();
+        }
+        let cache_apps = sprawl_shell::cleaners_rows::cleaner_layout(r).iter().filter(|c| c.parts.iter().flat_map(|p| p.findings.iter()).any(|i| caches.contains(i))).count();
+        Cached { caches, sections: by, cache_apps }
+    }
+
+    /// Every group with its rows (worked out with the report).
+    pub fn sections(&self) -> &[Section] {
+        if self.report.is_none() {
+            return &[];
+        }
+        &self.cached.sections
     }
 
     /// The groups the rail's entry shows.
-    pub fn shown_sections(&self) -> Vec<Section> {
+    pub fn shown_sections(&self) -> Vec<&Section> {
         let want: &[Group] = match self.entry {
             Entry::All => &[Group::Safe, Group::Slow, Group::Own, Group::Admin, Group::Left, Group::Build],
             Entry::Group(Group::Uninstall) => &[Group::Uninstall, Group::Howto],
             Entry::Group(Group::Know) => &[Group::Know, Group::Unseen, Group::Held],
-            Entry::Group(g) => return self.sections().into_iter().filter(|s| s.group == g).collect(),
+            Entry::Group(g) => return self.sections().iter().filter(|s| s.group == g).collect(),
             Entry::Caches | Entry::Growth | Entry::Remembered => &[],
         };
-        self.sections().into_iter().filter(|s| want.contains(&s.group) && (!s.rows.is_empty() || s.group == Group::Unseen)).collect()
+        self.sections().iter().filter(|s| want.contains(&s.group) && (!s.rows.is_empty() || s.group == Group::Unseen)).collect()
     }
 
-    /// Finding `i` can be ticked here.
+    /// Finding `i` of the report on show can be ticked here (an index out of the report: no).
     pub fn tickable(&self, i: usize) -> bool {
         let Some(r) = self.report.as_ref() else { return false };
-        let caches = Self::cache_findings(r);
-        Self::place(r, i, &caches).is_some_and(Group::tickable) && untickable(&r.findings[i], r.counted[i]).is_none() && !needs_admin(&r.findings[i])
+        let (Some(f), Some(&counted)) = (r.findings.get(i), r.counted.get(i)) else { return false };
+        Self::place(r, i, &self.cached.caches).is_some_and(Group::tickable) && untickable(f, counted).is_none() && !needs_admin(f)
+    }
+
+    /// Why finding `i` has a lock in a group whose rows are ticked: its own reason (1.0.16's
+    /// `untickable`), or that it needs administrator. None when it can be ticked.
+    pub fn lock_reason(&self, i: usize) -> Option<String> {
+        let r = self.report.as_ref()?;
+        let (f, &counted) = (r.findings.get(i)?, r.counted.get(i)?);
+        if self.tickable(i) {
+            return None;
+        }
+        Some(match untickable(f, counted) {
+            Some(why) if !why.is_empty() => why.to_string(),
+            _ if needs_admin(f) => "Needs administrator: restart Sprawl as administrator to tick it".to_string(),
+            _ => "Sprawl doesn't clean this one".to_string(),
+        })
+    }
+
+    /// The index of the finding with path key `k` in the report on show.
+    pub fn finding_at(&self, k: &str) -> Option<usize> {
+        self.report.as_ref()?.findings.iter().position(|f| key(&f.path) == k)
+    }
+
+    /// A row by what it is.
+    pub fn pick_of(&self, row: Row) -> Option<Pick> {
+        let r = self.report.as_ref()?;
+        Some(match row {
+            Row::Finding(i) => Pick::Finding(key(&r.findings.get(i)?.path)),
+            Row::Held(i) => Pick::Held(key(&r.held.get(i)?.0.path)),
+        })
+    }
+
+    /// The row a pick names in the report on show.
+    pub fn row_of(&self, p: &Pick) -> Option<Row> {
+        let r = self.report.as_ref()?;
+        match p {
+            Pick::Finding(k) => self.finding_at(k).map(Row::Finding),
+            Pick::Held(k) => r.held.iter().position(|(f, _)| key(&f.path) == *k).map(Row::Held),
+        }
     }
 
     /// The tick of finding `i`.
     pub fn is_ticked(&self, i: usize) -> bool {
-        let Some(r) = self.report.as_ref() else { return false };
-        self.cl.borrow().cleanup.ticked().contains(&key(&r.findings[i].path))
+        let Some(f) = self.report.as_ref().and_then(|r| r.findings.get(i)) else { return false };
+        self.cl.borrow().cleanup.ticked().contains(&key(&f.path))
+    }
+
+    /// A group's tickable members, by key, as they are now.
+    pub fn group_members(&self, s: &Section) -> Vec<String> {
+        let Some(r) = self.report.as_ref() else { return Vec::new() };
+        s.rows.iter().filter_map(|row| if let Row::Finding(i) = row { Some(*i) } else { None }).filter(|&i| self.tickable(i)).map(|i| key(&r.findings[i].path)).collect()
     }
 
     /// A group's tick: all its tickable rows ticked, some, or none.
     pub fn group_state(&self, s: &Section) -> Option<TickState> {
-        let rows: Vec<usize> = s.rows.iter().filter_map(|r| if let Row::Finding(i) = r { Some(*i) } else { None }).filter(|&i| self.tickable(i)).collect();
+        let rows = self.group_members(s);
         if !s.group.tickable() || rows.is_empty() {
             return None;
         }
-        let n = rows.iter().filter(|&&i| self.is_ticked(i)).count();
+        let cl = self.cl.borrow();
+        let n = rows.iter().filter(|k| cl.cleanup.ticked().contains(*k)).count();
         Some(match n {
             0 => TickState::Unchecked,
             n if n == rows.len() => TickState::Checked,
@@ -625,8 +826,7 @@ impl AdvisorPage {
     /// The size a row shows, and whether it is "up to" (the review's size for what can be
     /// cleaned, what it would win back for a tip).
     pub fn row_size(&self, i: usize) -> (u64, bool) {
-        let Some(r) = self.report.as_ref() else { return (0, false) };
-        let f = &r.findings[i];
+        let Some(f) = self.report.as_ref().and_then(|r| r.findings.get(i)) else { return (0, false) };
         match f.group() {
             FGroup::Yourself | FGroup::Know => (f.expected_gain(), f.estimate()),
             // not ticked here (a restart as administrator first): what it would win back
@@ -654,7 +854,7 @@ impl AdvisorPage {
         let mut t = Totals::default();
         let Some(r) = self.report.as_ref() else { return t };
         for s in self.sections() {
-            let b = self.group_bytes(&s);
+            let b = self.group_bytes(s);
             let n = s.rows.len();
             match s.group {
                 Group::Safe => t.safe = (n, b),
@@ -670,21 +870,30 @@ impl AdvisorPage {
                 Group::Unseen => {}
             }
         }
-        let caches = Self::cache_findings(r);
+        let caches = &self.cached.caches;
         let cl = self.cl.borrow();
-        t.caches = (
-            sprawl_shell::cleaners_rows::cleaner_layout(r).iter().filter(|c| c.parts.iter().flat_map(|p| p.findings.iter()).any(|i| caches.contains(i))).count(),
-            caches.iter().filter(|&&i| r.counted[i]).map(|&i| cl.cleanup.review_size(&r.findings[i]).0).sum(),
-        );
+        t.caches = (self.cached.cache_apps, caches.iter().filter(|&&i| r.counted.get(i).copied().unwrap_or(false)).map(|&i| cl.cleanup.review_size(&r.findings[i]).0).sum());
         t
     }
 
     // ---- what a press does -------------------------------------------------------------------
 
+    /// A press that changes the ticks or starts something: none does anything while a clean-up
+    /// runs (the plan that runs is fixed; the ticks it leaves are its result's).
+    fn changes_ticks(h: &Hit) -> bool {
+        matches!(h, Hit::Tick(_) | Hit::GroupTick(..) | Hit::TickSafe | Hit::Untick | Hit::GoalTick | Hit::Goal | Hit::Check | Hit::CleanOne | Hit::Review)
+    }
+
     /// A press taken (its release on the same thing): what it does. True when the page changed.
     pub fn act(&mut self, hit: &Hit) -> bool {
         self.note = None;
+        if Self::changes_ticks(hit) && self.cl.borrow().cleanup.running().is_some() {
+            self.note = Some(WHY_RUNNING.into());
+            self.touch();
+            return true;
+        }
         match hit.clone() {
+            Hit::Why(why) => self.note = Some(why),
             Hit::Rail(Entry::Caches) => {
                 // the same caches are ticked in one place only: the Cleaners tab
                 self.want_tab = Some(crate::page::CLEANERS_TAB);
@@ -704,24 +913,25 @@ impl AdvisorPage {
                 }
             }
             Hit::Check => {
-                if !self.analysing() && !self.scanning && self.cl.borrow().cleanup.running().is_none() {
+                if !self.analysing() && !self.scanning {
                     self.start_analysis();
                 }
             }
-            Hit::Row(row) => {
-                self.sel = if self.sel == Some(row) { None } else { Some(row) };
+            Hit::Row(p) => {
+                self.sel = if self.sel.as_ref() == Some(&p) { None } else { Some(p) };
                 self.side_scroll = 0.0;
                 self.show_command = false;
                 self.ask = false;
             }
-            Hit::Tick(i) => {
-                if !self.tickable(i) || self.cl.borrow().cleanup.running().is_some() {
+            Hit::Tick(k) => {
+                // by the finding's identity, in the report on show
+                let Some(i) = self.finding_at(&k) else { return false };
+                if !self.tickable(i) {
                     return false;
                 }
-                let k = key(&self.report.as_ref().unwrap().findings[i].path);
                 self.cl.borrow_mut().cleanup.toggle(k);
             }
-            Hit::GroupTick(g) => self.tick_group(g),
+            Hit::GroupTick(g, shown) => self.tick_group(g, &shown),
             Hit::Fold(g) => {
                 if !self.folded.remove(&g) {
                     self.folded.insert(g);
@@ -731,16 +941,8 @@ impl AdvisorPage {
             Hit::PaneAsk | Hit::AskAbout => self.ask = true,
             Hit::CleanOne => self.review_one(),
             Hit::ShowCommand => self.show_command = !self.show_command,
-            Hit::Uncompress(i) => self.uncompress_ask(i),
-            Hit::Forget(i) => {
-                // a record whose folder is gone: only the record goes
-                let mut cl = self.cl.borrow_mut();
-                let gone = cl.memory.compressed.get(i).is_some_and(|c| std::fs::symlink_metadata(&c.path).is_err());
-                if gone && self.uncompress.is_none() {
-                    cl.memory.compressed.remove(i);
-                    cl.save_memory_now();
-                }
-            }
+            Hit::Uncompress(path) => self.uncompress_ask(&path),
+            Hit::Forget(path) => self.forget(&path),
             Hit::Explorer => {
                 if let Some(path) = self.sel_path() {
                     show_in_explorer(&path);
@@ -762,20 +964,21 @@ impl AdvisorPage {
         true
     }
 
-    /// A group's tick: partly ticked, the first press unticks the group (a box that shows a
-    /// mark); else all its tickable rows are ticked, or unticked when all already are.
-    fn tick_group(&mut self, g: Group) {
-        let Some(s) = self.sections().into_iter().find(|s| s.group == g) else { return };
-        let Some(state) = self.group_state(&s) else { return };
-        let Some(r) = self.report.as_ref() else { return };
-        let keys: Vec<String> = s.rows.iter().filter_map(|row| if let Row::Finding(i) = row { Some(*i) } else { None }).filter(|&i| self.tickable(i)).map(|i| key(&r.findings[i].path)).collect();
-        let mut cl = self.cl.borrow_mut();
-        if cl.cleanup.running().is_some() {
+    /// A group's tick, for the members it showed when it was drawn (`shown`) that can still be
+    /// ticked: none of them ticked, all are ticked; else (a box that shows a mark) all are
+    /// unticked. A member that came in a newer report is never ticked by it.
+    fn tick_group(&mut self, g: Group, shown: &[String]) {
+        let Some(s) = self.sections().iter().find(|s| s.group == g) else { return };
+        let now = self.group_members(s);
+        let keys: Vec<String> = shown.iter().filter(|k| now.contains(k)).cloned().collect();
+        if keys.is_empty() {
             return;
         }
-        match state {
-            TickState::Unchecked => cl.cleanup.tick_more(keys),
-            _ => cl.cleanup.untick_many(keys),
+        let mut cl = self.cl.borrow_mut();
+        if keys.iter().any(|k| cl.cleanup.ticked().contains(k)) {
+            cl.cleanup.untick_many(keys);
+        } else {
+            cl.cleanup.tick_more(keys);
         }
     }
 
@@ -784,7 +987,7 @@ impl AdvisorPage {
     /// cache: those are the Cleaners tab's.
     pub fn safe(&self) -> (HashSet<String>, u64) {
         let Some(r) = self.report.as_ref() else { return (HashSet::new(), 0) };
-        let caches: HashSet<String> = Self::cache_findings(r).into_iter().map(|i| key(&r.findings[i].path)).collect();
+        let caches: HashSet<String> = self.cached.caches.iter().filter_map(|&i| r.findings.get(i)).map(|f| key(&f.path)).collect();
         let safe: HashSet<String> = safe_ticks(&r.findings, &r.counted, &r.quiet).into_iter().filter(|k| !caches.contains(k)).collect();
         let cl = self.cl.borrow();
         let bytes = r.findings.iter().zip(&r.counted).filter(|(f, c)| **c && safe.contains(&key(&f.path))).map(|(f, _)| cl.cleanup.review_size(f).0).sum();
@@ -802,7 +1005,7 @@ impl AdvisorPage {
             return;
         };
         let Some(r) = self.report.as_ref() else { return };
-        let caches: HashSet<String> = Self::cache_findings(r).into_iter().map(|i| key(&r.findings[i].path)).collect();
+        let caches: HashSet<String> = self.cached.caches.iter().filter_map(|&i| r.findings.get(i)).map(|f| key(&f.path)).collect();
         let (ticked, got) = enough_ticks(&r.findings, &r.counted, &r.quiet, need, |f| goal_may_pick(f) && !caches.contains(&key(&f.path)));
         let size = crate::listing::size;
         let mut cl = self.cl.borrow_mut();
@@ -821,19 +1024,31 @@ impl AdvisorPage {
         });
     }
 
+    /// The report as the flow takes it, with `bin_on` given (for a caller that holds the
+    /// Cleaners page already).
+    fn active_with(&self, bin_on: bool) -> Option<Active<'_>> {
+        if self.blocked.is_some() {
+            return None;
+        }
+        let (tree, report, began) = (self.analysed.as_ref()?, self.report.as_ref()?, self.began?);
+        self.whole.as_ref().filter(|w| Arc::ptr_eq(w, tree))?;
+        Some(Active { tree, report, began, privacy_on: false, bin_on })
+    }
+
     /// Review: the sheet over the page, for the ticks (1.0.16's AdvClean).
     fn review(&mut self) {
         self.goal_focused = false;
+        let world = self.world();
         let opened = {
             let cl = self.cl.clone();
             let mut cl = cl.borrow_mut();
             if cl.cleanup.running().is_some() {
                 return;
             }
-            let Some(a) = self.active() else { return };
+            let Some(a) = self.active_with(cl.recycle_on) else { return };
             let cl = &mut *cl;
             clean_flow::sync(&mut cl.cleanup, Some(&a));
-            let opened = clean_flow::open_review(&mut cl.cleanup, &a, &cl.memory, &mut cl.procs, &clean_flow::Live);
+            let opened = clean_flow::open_review(&mut cl.cleanup, &a, &cl.memory, &mut cl.procs, &world);
             if opened == clean_flow::Opened::Review {
                 cl.flow.opened(Origin::Advisor, &a.tree.root_path);
             }
@@ -852,22 +1067,24 @@ impl AdvisorPage {
     }
 
     /// The details' "Clean up just this...": the review of the picked finding alone (1.0.16's
-    /// AdvRun).
+    /// AdvRun), named by its identity.
     fn review_one(&mut self) {
-        let Some(Row::Finding(i)) = self.sel else { return };
+        let Some(Pick::Finding(k)) = self.sel.clone() else { return };
+        let Some(i) = self.finding_at(&k) else { return };
         if !self.tickable(i) {
             return;
         }
+        let world = self.world();
         let opened = {
             let cl = self.cl.clone();
             let mut cl = cl.borrow_mut();
             if cl.cleanup.running().is_some() {
                 return;
             }
-            let Some(a) = self.active() else { return };
+            let Some(a) = self.active_with(cl.recycle_on) else { return };
             let cl = &mut *cl;
             clean_flow::sync(&mut cl.cleanup, Some(&a));
-            let opened = clean_flow::open_one(&mut cl.cleanup, &a, &cl.memory, i);
+            let opened = clean_flow::open_one(&mut cl.cleanup, &a, &cl.memory, &k, &world);
             if opened == clean_flow::Opened::Review {
                 cl.flow.opened(Origin::Advisor, &a.tree.root_path);
             }
@@ -876,26 +1093,35 @@ impl AdvisorPage {
         self.opened(opened);
     }
 
-    /// A press on the review sheet, the run's bar or the result.
+    /// A press on the review sheet, the run's bar or the result. The result's Check again and
+    /// Put back go to the page whose report the run came from.
     fn flow_act(&mut self, h: FlowHit) {
+        let origin = self.cl.borrow().flow.origin;
+        if origin == Some(Origin::Cleaners) && matches!(h, FlowHit::PrivacyAgain | FlowHit::RegBack(_)) {
+            self.cl.borrow_mut().flow_act(h);
+            // the review opened again is the Cleaners tab's: it is shown there
+            if self.cl.borrow().sheet_open() {
+                self.want_tab = Some(crate::page::CLEANERS_TAB);
+            }
+            return;
+        }
+        let world = self.world();
+        let busy = self.scanning || self.uncompress.is_some();
         let cl = self.cl.clone();
         let mut cl = cl.borrow_mut();
         let cl = &mut *cl;
         // the sheet over this page is for this page's report; the bar's result and Stop for
         // whichever page started the run
-        let a = if cl.flow.origin == Some(Origin::Advisor) { self.active() } else { None };
-        let a = match (h, a) {
-            (FlowHit::Run, None) => {
-                // the report the review was for is gone: nothing runs
-                cl.flow.said = clean_flow::Refusal::Context.words();
-                return;
-            }
-            (_, a) => a,
-        };
+        let a = if origin == Some(Origin::Advisor) { self.active_with(cl.recycle_on) } else { None };
+        if h == FlowHit::Run && a.is_none() {
+            // the report the review was for is gone: nothing runs
+            cl.flow.said = clean_flow::Refusal::Context.words();
+            return;
+        }
         let mut changed = false;
-        let busy = self.scanning || cl.flow.file_op;
+        let busy = busy || cl.flow.file_op;
         let hold = clean_flow::Hold { memory: &mut cl.memory, memory_error: cl.memory_error.as_deref(), recycle_on: cl.recycle_on, procs: &mut cl.procs, busy, memory_changed: &mut changed };
-        let out = clean_flow::act(&mut cl.cleanup, &mut cl.flow, h, a.as_ref(), hold, &clean_flow::Live);
+        let out = clean_flow::act(&mut cl.cleanup, &mut cl.flow, h, a.as_ref(), hold, &world);
         if out.save_memory {
             cl.save_memory_now();
         }
@@ -913,15 +1139,23 @@ impl AdvisorPage {
         cl.cleanup.running().is_some() || cl.flow.file_op || self.uncompress.is_some() || self.scanning
     }
 
-    /// Remembered's Uncompress (1.0.16's `uncompress_ask` and `uncompress_start`): not while
-    /// anything else runs nor in a run that writes nothing; a folder under Program Files needs
-    /// administrator; the folder is identified first and the question names it; the answer
-    /// Uncompress runs it on exactly that folder, while the record is still the one asked about.
-    pub fn uncompress_ask(&mut self, i: usize) {
-        if self.file_busy() || sprawl_shell::settings::read_only() {
+    /// A clean-up or an uncompress runs: no scan starts, the Windows menu doesn't open (1.0.16's
+    /// `start` and `shell_menu`).
+    pub fn file_op_running(&self) -> bool {
+        let cl = self.cl.borrow();
+        cl.cleanup.running().is_some() || cl.flow.file_op || self.uncompress.is_some()
+    }
+
+    /// Remembered's Uncompress (1.0.16's `uncompress_ask` and `uncompress_start`), of the record
+    /// for folder `path`: not while anything else runs nor in a run that writes nothing; a
+    /// folder under Program Files needs administrator; the folder is identified first and the
+    /// question names it; the answer Uncompress runs it on exactly that folder, while the record
+    /// is still the one asked about.
+    pub fn uncompress_ask(&mut self, path: &str) {
+        if self.file_busy() || self.sealed() {
             return;
         }
-        let Some(c) = self.cl.borrow().memory.compressed.get(i).cloned() else { return };
+        let Some(c) = self.cl.borrow().memory.compressed.iter().find(|c| c.path == path).cloned() else { return };
         let path = PathBuf::from(&c.path);
         let pf = |v: &str| std::env::var_os(v).is_some_and(|d| sprawl_advisor::finding::within(&path, std::path::Path::new(&d)));
         if (pf("ProgramFiles") || pf("ProgramFiles(x86)")) && !sprawl_core::is_elevated() {
@@ -943,7 +1177,7 @@ impl AdvisorPage {
     }
 
     fn uncompress_start(&mut self, record: sprawl_advisor::memory::Compressed, reviewed: sprawl_advisor::remedies::ReviewedUndo) {
-        if self.file_busy() || sprawl_shell::settings::read_only() {
+        if self.file_busy() || self.sealed() {
             return;
         }
         let (keep, current) = {
@@ -964,6 +1198,19 @@ impl AdvisorPage {
         self.cl.borrow_mut().flow.file_op = true;
         self.uncompress = Some(Uncompressing { record, rx, status: "Checking and uncompressing exact files... this takes a few minutes on a big folder.".into() });
         self.touch();
+    }
+
+    /// Remembered's Forget, of the record for folder `path`: only the record goes, and only
+    /// when Windows says the folder is not there (any other error, access denied included,
+    /// keeps it); never while an uncompress runs, nor in a run that writes nothing.
+    fn forget(&mut self, path: &str) {
+        if self.uncompress.is_some() || self.sealed() || !folder_gone(path) {
+            return;
+        }
+        let mut cl = self.cl.borrow_mut();
+        let Some(i) = cl.memory.compressed.iter().position(|c| c.path == path) else { return };
+        cl.memory.compressed.remove(i);
+        cl.save_memory_now();
     }
 
     /// An uncompress that ended takes its folder off the list (1.0.16's `uncompress_poll`).
@@ -992,31 +1239,28 @@ impl AdvisorPage {
 
     /// The picked finding's path ("Show in Explorer").
     fn sel_path(&self) -> Option<PathBuf> {
-        let r = self.report.as_ref()?;
-        match self.sel? {
-            Row::Finding(i) => r.findings.get(i).map(|f| f.path.clone()),
-            Row::Held(i) => r.held.get(i).map(|(f, _)| f.path.clone()),
-        }
+        self.sel_finding().map(|(f, _)| f.path.clone())
     }
 
-    /// The picked finding.
+    /// The picked finding, by its identity in the report on show.
     pub fn sel_finding(&self) -> Option<(&Finding, Option<&str>)> {
         let r = self.report.as_ref()?;
-        match self.sel? {
+        match self.row_of(self.sel.as_ref()?)? {
             Row::Finding(i) => r.findings.get(i).map(|f| (f, None)),
             Row::Held(i) => r.held.get(i).map(|(f, why)| (f, Some(why.as_str()))),
         }
     }
 
-    /// The clean-up's progress and end (whichever page started it), the report's arrival, and
-    /// what the window must do. Called on the window's wakes.
+    /// The clean-up's progress and end (whichever page started it), the report's arrival (on
+    /// screen only), and what the window must do. Called on the window's wakes.
     pub fn background_poll(&mut self) -> Background {
         let mut b = Background { redraw: self.poll_analysis(), ..Background::default() };
         b.redraw |= self.uncompress_poll();
         let mut cl = self.cl.borrow_mut();
         b.redraw |= cl.poll_flow();
-        // what the clean-up changed, whichever page's poll took its end in
+        // what the clean-up changed, whichever page's poll took its end in, for the scan it ran on
         b.rescans = std::mem::take(&mut cl.flow.rescans);
+        b.rescans_scan = cl.flow.run_scan;
         if cl.cleanup.running().is_none() {
             AWAKE.store(false, Ordering::SeqCst);
             // "Stop and close": the run is recorded as usual, then Sprawl closes, unless its
@@ -1034,15 +1278,20 @@ impl AdvisorPage {
 
     /// The window is asked to close while a clean-up runs (1.0.16's `close_requested`): asked
     /// first, it is stopped after the item in hand and the window closes then ("Stop and
-    /// close"); asked again meanwhile, the window may close at once ("Close anyway"). True when
-    /// the window stays open for now.
+    /// close"); asked again meanwhile, the window may close at once ("Close anyway"), after a
+    /// link being made has had its moment to finish (1.0.16's bounded `wait_for_publish`). True
+    /// when the window stays open for now.
     pub fn hold_close(&mut self, ask: &mut dyn FnMut(&str, &str, &str) -> bool) -> bool {
         if self.cl.borrow().cleanup.running().is_none() {
             return false;
         }
         if self.close_after {
             let (title, text, button) = CLOSE_NOW;
-            return !ask(title, text, button);
+            if !ask(title, text, button) {
+                return true;
+            }
+            (self.closing_wait)(std::time::Duration::from_secs(2));
+            return false;
         }
         let (title, text, button) = CLOSE_STOP;
         if ask(title, text, button) {
@@ -1061,7 +1310,7 @@ impl AdvisorPage {
         self.geo.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone())
     }
 
-    fn sheet_open(&self) -> bool {
+    pub fn sheet_open(&self) -> bool {
         let cl = self.cl.borrow();
         cl.cleanup.is_reviewing() && cl.flow.origin == Some(Origin::Advisor) && cl.cleanup.running().is_none()
     }
@@ -1084,6 +1333,16 @@ impl AdvisorPage {
                     return (true, None, true);
                 }
                 Event::Key(_) => return (false, None, true),
+                Event::Press { clicks, button: Button::Left, .. } => {
+                    // the click sequence that opened the review is swallowed (the second click of
+                    // a double-click on Review), and so is a press before the sheet was drawn
+                    let drawn = self.geo.sheet_gen;
+                    self.press_sheet = self.cl.borrow_mut().flow.sheet_press(*clicks, drawn);
+                    if self.press_sheet.is_none() {
+                        self.armed.cancel();
+                        return (false, None, true);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1091,6 +1350,14 @@ impl AdvisorPage {
             Event::PointerMove { x, y } => {
                 self.pointer = (*x, *y);
                 if let Some((which, grab)) = self.drag.clone() {
+                    if which == Hit::Flow(FlowHit::SheetBar) {
+                        if let Some((track, thumb)) = self.geo.sheet_bar {
+                            let off = mdshared_ui::scroll::offset_for_thumb(track, thumb.h, y - grab, self.geo.sheet_content, self.geo.sheet_list.h);
+                            self.cl.borrow_mut().flow.sheet_scroll = off;
+                            self.touch();
+                        }
+                        return (true, None, true);
+                    }
                     let (bar, content, view) = match which {
                         Hit::ListBar => (self.geo.list_bar, self.geo.list_content, self.geo.list.h),
                         Hit::RailBar => (self.geo.rail_bar, self.geo.rail_content, self.geo.rail.h),
@@ -1117,18 +1384,19 @@ impl AdvisorPage {
             Event::Press { x, y, button: Button::Left, .. } => {
                 self.pointer = (*x, *y);
                 let h = self.hit_at(*x, *y);
-                self.goal_focused = h == Some(Hit::Goal);
-                if let Some(which @ (Hit::ListBar | Hit::SideBar | Hit::RailBar)) = &h {
-                    let bar = match which {
-                        Hit::ListBar => self.geo.list_bar,
-                        Hit::RailBar => self.geo.rail_bar,
-                        _ => self.geo.side_bar,
-                    };
-                    if let Some((_, thumb)) = bar {
-                        let grab = if thumb.contains(*x, *y) { *y - thumb.y } else { thumb.h / 2.0 };
-                        self.drag = Some((which.clone(), grab));
-                        return self.handle(&Event::PointerMove { x: *x, y: *y });
-                    }
+                self.goal_focused = h == Some(Hit::Goal) && self.cl.borrow().cleanup.running().is_none();
+                // a scroll bar's thumb, the sheet's included, is dragged
+                let bar = match &h {
+                    Some(Hit::ListBar) => self.geo.list_bar,
+                    Some(Hit::RailBar) => self.geo.rail_bar,
+                    Some(Hit::SideBar) => self.geo.side_bar,
+                    Some(Hit::Flow(FlowHit::SheetBar)) => self.geo.sheet_bar,
+                    _ => None,
+                };
+                if let (Some(which), Some((_, thumb))) = (h.clone(), bar) {
+                    let grab = if thumb.contains(*x, *y) { *y - thumb.y } else { thumb.h / 2.0 };
+                    self.drag = Some((which, grab));
+                    return self.handle(&Event::PointerMove { x: *x, y: *y });
                 }
                 match h {
                     Some(h) => {
@@ -1145,6 +1413,15 @@ impl AdvisorPage {
                 }
                 let at = self.hit_at(*x, *y);
                 let Some(h) = self.armed.release(at.as_ref()) else { return (false, None, false) };
+                let press_sheet = self.press_sheet.take();
+                // places laid out for another report take no press
+                if self.geo.gen != self.report.as_ref().map(|r| r.tree) {
+                    return (true, None, true);
+                }
+                // the red button: only a press that began on this sheet as it was drawn
+                if h == Hit::Flow(FlowHit::Run) && (!self.sheet_open() || !self.cl.borrow().flow.run_release_ok(press_sheet)) {
+                    return (true, None, true);
+                }
                 self.act(&h);
                 (true, None, true)
             }
@@ -1208,7 +1485,7 @@ impl AdvisorPage {
                 other => return Err(format!("no group {other}")),
             })
         };
-        let rows = |pg: &AdvisorPage| -> Vec<Row> { pg.shown_sections().into_iter().filter(|s| !pg.folded.contains(&s.group)).flat_map(|s| s.rows).collect() };
+        let rows = |pg: &AdvisorPage| -> Vec<Row> { pg.shown_sections().into_iter().filter(|s| !pg.folded.contains(&s.group)).flat_map(|s| s.rows.iter().copied()).collect() };
         for s in steps {
             let (what, arg) = s.split_once(':').unwrap_or((s.as_str(), ""));
             match what {
@@ -1224,19 +1501,21 @@ impl AdvisorPage {
                 "sel" | "tick" => {
                     let n: usize = arg.parse().map_err(|_| format!("{s}: a number"))?;
                     let row = *rows(self).get(n).ok_or_else(|| format!("no row {n}"))?;
-                    match (what, row) {
-                        ("sel", row) => {
-                            self.act(&Hit::Row(row));
+                    let pick = self.pick_of(row).ok_or_else(|| format!("no row {n}"))?;
+                    match (what, pick) {
+                        ("sel", pick) => {
+                            self.act(&Hit::Row(pick));
                         }
-                        ("tick", Row::Finding(i)) => {
-                            self.act(&Hit::Tick(i));
+                        ("tick", Pick::Finding(k)) => {
+                            self.act(&Hit::Tick(k));
                         }
                         _ => return Err(format!("row {n} has no tick")),
                     }
                 }
                 "group" => {
                     let g = group(arg)?;
-                    self.act(&Hit::GroupTick(g));
+                    let shown = self.sections().iter().find(|s| s.group == g).map(|s| self.group_members(s)).unwrap_or_default();
+                    self.act(&Hit::GroupTick(g, shown));
                 }
                 "fold" => {
                     let g = group(arg)?;
@@ -1352,6 +1631,12 @@ fn demo_done(pg: &mut AdvisorPage) {
     cl.cleanup.set_done(Some(d));
 }
 
+/// The folder of a remembered compression is not there: Windows says "not found" (any other
+/// error, access denied included, is not "gone").
+pub fn folder_gone(path: &str) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// The summary's numbers: (rows, bytes) of each group, and the caches counted on Cleaners.
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub struct Totals {
@@ -1383,25 +1668,50 @@ fn show_in_explorer(path: &std::path::Path) {
     let _ = std::process::Command::new(exe).arg(arg).spawn();
 }
 
+/// The window's scan as the Advisor takes it: the whole scan, when it began, whether a scan
+/// reads, and whether the window shows a filter's view of it.
+fn frame_scan<'a>(f: &Frame<'a>) -> (Option<&'a Arc<Tree>>, Option<SystemTime>, bool, bool) {
+    let filtered = match (f.tree, f.whole) {
+        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+        _ => false,
+    };
+    (f.whole, f.began, f.scanning, filtered)
+}
+
+impl AdvisorPage {
+    /// What every draw and event does first: the scan taken in, the tab marked as shown, what
+    /// came back from the workers taken (a report only now that the tab shows), and a report
+    /// owed after a Put back made again.
+    fn settle_shown(&mut self, f: &Frame) -> bool {
+        self.visible = true;
+        let (whole, began, scanning, filtered) = frame_scan(f);
+        self.scan(whole, began, scanning, filtered);
+        self.cl.borrow_mut().flow.window_scan = f.began;
+        let mut changed = self.poll_analysis();
+        if std::mem::take(&mut self.cl.borrow_mut().flow.remake_advisor) && !self.picture {
+            self.start_analysis();
+            changed = true;
+        }
+        changed | self.cl.borrow_mut().poll_flow()
+    }
+}
+
 impl Body for AdvisorPage {
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
-        self.scan(f.whole, f.began, f.scanning);
-        self.poll_analysis();
+        self.settle_shown(f);
         // the ticks bound to the report on show (1.0.16's `render_advisor` does it each time)
         {
             let cl = self.cl.clone();
             let mut cl = cl.borrow_mut();
-            if let Some(a) = self.active() {
+            if let Some(a) = self.active_with(cl.recycle_on) {
                 clean_flow::sync(&mut cl.cleanup, Some(&a));
             }
-            cl.poll_flow();
         }
         crate::advisor_draw::draw(self, p, pane, f);
     }
 
     fn event(&mut self, cx: &mut Cx<'_, crate::Msg>, event: &Event, _pane: Rect, f: &Frame) -> Took {
-        self.scan(f.whole, f.began, f.scanning);
-        if self.poll_analysis() | self.cl.borrow_mut().poll_flow() {
+        if self.settle_shown(f) {
             cx.request_redraw_all();
         }
         // the goal box has its own keys and caret while it has the keyboard, and a press on it
@@ -1446,11 +1756,13 @@ impl Body for AdvisorPage {
 
     fn leave(&mut self) {
         self.hide();
+        self.visible = false;
         self.goal_focused = false;
     }
 
     fn hide(&mut self) {
         self.armed.cancel();
+        self.press_sheet = None;
         self.drag = None;
         self.hover = None;
         self.touch();
@@ -1488,7 +1800,9 @@ impl Body for AdvisorPage {
     }
 
     fn picture(&mut self, s: &Picture, _pane: Rect, f: &Frame) -> Result<Option<Took>, String> {
-        self.scan(f.whole, f.began, f.scanning);
+        self.visible = true;
+        let (whole, began, scanning, filtered) = frame_scan(f);
+        self.scan(whole, began, scanning, filtered);
         // a picture's run: the report made on this thread, then the steps asked for
         if self.whole.is_some() {
             self.picture_steps(&s.advisor)?;
@@ -1502,6 +1816,14 @@ impl Body for AdvisorPage {
 
     fn hold_close(&mut self, ask: &mut dyn FnMut(&str, &str, &str) -> bool) -> bool {
         AdvisorPage::hold_close(self, ask)
+    }
+
+    fn file_op_running(&self) -> bool {
+        AdvisorPage::file_op_running(self)
+    }
+
+    fn sheet_open(&self) -> bool {
+        AdvisorPage::sheet_open(self)
     }
 }
 
@@ -1569,7 +1891,22 @@ impl Body for CleanersTab {
     }
 
     fn settle(&mut self) -> bool {
-        self.0.borrow_mut().settle()
+        // a read that came back while the tab is away waits until it shows: taken now, it would
+        // bind the shared ticks to it under the Advisor's review
+        let mut cl = self.0.borrow_mut();
+        if !cl.is_visible() {
+            return false;
+        }
+        cl.settle()
+    }
+
+    fn file_op_running(&self) -> bool {
+        let cl = self.0.borrow();
+        cl.cleanup.running().is_some() || cl.flow.file_op
+    }
+
+    fn sheet_open(&self) -> bool {
+        self.0.borrow().sheet_open()
     }
 
     fn menu_open(&self) -> bool {

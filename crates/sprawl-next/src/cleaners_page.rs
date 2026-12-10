@@ -280,6 +280,8 @@ struct Reading {
     /// The memory's own choices (keep more days) as they were when the read began: a read
     /// begun before a change is dropped, and the folders read again.
     memory_rev: u64,
+    /// The rules' count when the read began: its report, made, settles what was owed.
+    rules_gen: u64,
 }
 
 /// The memory's saves: one at a time, on a worker; asked again while one is going, the latest
@@ -365,6 +367,9 @@ pub struct Geo {
     /// The review sheet's list and how tall its content is (for its wheel).
     pub sheet_list: Rect,
     pub sheet_content: f32,
+    /// The review sheet's scroll bar (track, thumb), and its generation as drawn.
+    pub sheet_bar: Option<(Rect, Rect)>,
+    pub sheet_gen: Option<u64>,
     /// Where the part shown in the details is in the list's content (its top), when it is
     /// listed.
     pub sel_top: Option<(f32, f32)>,
@@ -427,6 +432,8 @@ pub struct CleanersPage {
     pub goal_amber: Option<String>,
     /// A scan is reading (from the window): no clean-up starts meanwhile, as in 1.0.16.
     pub scanning: bool,
+    /// The review sheet's generation the press held began on (the red button acts only on it).
+    press_sheet: Option<u64>,
     /// The tab just opened: the user's remembered ticks are to be put back.
     restore_pending: bool,
     /// The tab is on screen (it was drawn since it was last left).
@@ -509,6 +516,7 @@ impl CleanersPage {
             preview: None,
             procs: None,
             scanning: false,
+            press_sheet: None,
             procs_rx: None,
             files_list: None,
             goal_amber: None,
@@ -646,7 +654,7 @@ impl CleanersPage {
             keep_awake(done, progress.clone());
             std::thread::spawn(work);
         }
-        self.reading = Some(Reading { progress, rx, memory_rev: self.memory_rev });
+        self.reading = Some(Reading { progress, rx, memory_rev: self.memory_rev, rules_gen: self.memory.rules_gen });
         self.touch();
     }
 
@@ -667,6 +675,7 @@ impl CleanersPage {
             Err(TryRecvError::Disconnected) => Answer { memory: None, procs: None, own: Err(OwnFailed::Unreadable) },
         };
         let stale = r.memory_rev != self.memory_rev;
+        let rules_gen = r.rules_gen;
         self.reading = None;
         if !self.memory_loaded {
             match a.memory {
@@ -688,9 +697,90 @@ impl CleanersPage {
             self.touch();
             return true;
         }
+        let made = a.own.is_ok();
         self.install(a.own);
+        // a read begun with the rules as they are, made, settles what was owed (1.0.16 settles it
+        // only on a report made, and saves it)
+        if made && self.memory.check_finished(rules_gen) {
+            self.save_memory();
+        }
         self.touch();
         true
+    }
+
+    /// An event while this page's review sheet is open: Some(whether something changed) when
+    /// the sheet took it whole (the wheel, a key, Escape for Back, a press swallowed, the sheet's
+    /// thumb, a release of the red button pressed on another sheet); None when it goes on to
+    /// [`handle`](Self::handle). The click sequence that opened the review is swallowed (a
+    /// double-click's second press on Review), and so is a press before the sheet was drawn.
+    pub fn sheet_input(&mut self, event: &Event) -> Option<bool> {
+        if !self.sheet_open() {
+            return None;
+        }
+        self.goal_focused = false;
+        match event {
+            Event::Wheel { dy, .. } => {
+                let most = (self.geo.sheet_content - self.geo.sheet_list.h).max(0.0);
+                self.flow.sheet_scroll = (self.flow.sheet_scroll - dy).clamp(0.0, most);
+                self.touch();
+                Some(true)
+            }
+            Event::Key(k) if k.name == Some(KeyName::Escape) => {
+                self.act(&Hit::Flow(FlowHit::Back));
+                Some(true)
+            }
+            Event::Key(_) => Some(false),
+            Event::Press { x, y, clicks, button: Button::Left } => {
+                self.press_sheet = self.flow.sheet_press(*clicks, self.geo.sheet_gen);
+                if self.press_sheet.is_none() {
+                    self.let_go();
+                    return Some(false);
+                }
+                // the sheet's thumb is dragged
+                if let (Some(Hit::Flow(FlowHit::SheetBar)), Some((_, thumb))) = (self.hit_at(*x, *y), self.geo.sheet_bar) {
+                    let grab = if thumb.contains(*x, *y) { *y - thumb.y } else { thumb.h / 2.0 };
+                    self.drag = Some((Hit::Flow(FlowHit::SheetBar), grab));
+                    self.sheet_drag(*y);
+                    return Some(true);
+                }
+                None
+            }
+            Event::PointerMove { y, .. } if matches!(self.drag, Some((Hit::Flow(FlowHit::SheetBar), _))) => {
+                self.sheet_drag(*y);
+                Some(true)
+            }
+            Event::Release { button: Button::Left, .. } => {
+                // the red button: only for a press that began on this sheet as drawn
+                let pressed = self.press_sheet.take();
+                if self.held() == Some(&Hit::Flow(FlowHit::Run)) && !self.flow.run_release_ok(pressed) {
+                    self.let_go();
+                    return Some(true);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The sheet's thumb held at `y`: its list scrolled to match.
+    fn sheet_drag(&mut self, y: f32) {
+        let (Some((_, grab)), Some((track, thumb))) = (self.drag.clone(), self.geo.sheet_bar) else { return };
+        self.flow.sheet_scroll = mdshared_ui::scroll::offset_for_thumb(track, thumb.h, y - grab, self.geo.sheet_content, self.geo.sheet_list.h);
+        self.touch();
+    }
+
+    /// The tab is on screen.
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// The folders read again now, a read in flight dropped first (Put back wrote registry
+    /// values back: what it read may be from before).
+    pub fn read_again(&mut self) {
+        if let Some(r) = self.reading.take() {
+            r.progress.cancel();
+        }
+        self.start_read();
     }
 
     /// A read's result on show, or its failure: either way the rows change, so a press held
@@ -902,7 +992,7 @@ impl CleanersPage {
 
     /// This page's read as the flow takes it.
     pub fn active(&self) -> Option<Active<'_>> {
-        self.own.as_ref().map(|o| Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on })
+        self.own.as_ref().map(|o| Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on })
     }
 
     /// This page's review is open over it.
@@ -913,7 +1003,7 @@ impl CleanersPage {
     /// The ticks bound to this page's read (1.0.16's `cleanup_context_sync`, done on each draw).
     fn sync_flow(&mut self) {
         if let Some(o) = self.own.as_ref() {
-            let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on };
+            let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
             if clean_flow::sync(&mut self.cleanup, Some(&a)) {
                 self.preview = None;
             }
@@ -923,9 +1013,10 @@ impl CleanersPage {
     /// Review: the shared review sheet, over this page's read (1.0.16's AdvClean).
     fn review(&mut self) {
         let Some(o) = self.own.as_ref() else { return };
-        let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on };
+        let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
         clean_flow::sync(&mut self.cleanup, Some(&a));
-        match clean_flow::open_review(&mut self.cleanup, &a, &self.memory, &mut self.procs, &clean_flow::Live) {
+        let world = clean_flow::Live { sealed: !self.policy.persist };
+        match clean_flow::open_review(&mut self.cleanup, &a, &self.memory, &mut self.procs, &world) {
             clean_flow::Opened::Review => {
                 let root = o.tree.root_path.clone();
                 self.flow.opened(Origin::Cleaners, &root);
@@ -949,9 +1040,10 @@ impl CleanersPage {
             self.flow.said = clean_flow::Refusal::Context.words();
             return;
         }
-        let a = self.own.as_ref().map(|o| Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on });
+        let a = self.own.as_ref().map(|o| Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on });
         let hold = clean_flow::Hold { memory: &mut self.memory, memory_error: self.memory_error.as_deref(), recycle_on: self.recycle_on, procs: &mut self.procs, busy: self.scanning || self.flow.file_op, memory_changed: &mut changed };
-        let out = clean_flow::act(&mut self.cleanup, &mut self.flow, h, a.as_ref(), hold, &clean_flow::Live);
+        let world = clean_flow::Live { sealed: !self.policy.persist };
+        let out = clean_flow::act(&mut self.cleanup, &mut self.flow, h, a.as_ref(), hold, &world);
         if out.save_memory {
             self.save_memory();
         }
@@ -978,6 +1070,11 @@ impl CleanersPage {
                 self.start_read();
             }
         }
+        // Put back wrote registry values back: this tab's read is made again
+        if std::mem::take(&mut self.flow.remake_cleaners) && !self.picture {
+            self.read_again();
+            return true;
+        }
         p.redraw
     }
 
@@ -985,7 +1082,7 @@ impl CleanersPage {
     /// tests; nothing is deleted (1.0.16's `preview_start`).
     fn preview_start(&mut self) {
         let Some(o) = self.own.as_ref() else { return };
-        let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on };
+        let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
         let picked = clean_flow::ticked(&self.cleanup, &a);
         if picked.is_empty() {
             return;
@@ -1496,6 +1593,14 @@ impl CleanersPage {
     pub fn act(&mut self, hit: &Hit) -> bool {
         self.note = None;
         self.goal_amber = None;
+        // while a clean-up runs the plan is fixed: nothing changes the ticks, the remembered
+        // choices or the read
+        let changes = matches!(hit, Hit::AppTick(_) | Hit::PartTick(_) | Hit::PrivacyTick(_) | Hit::Usual | Hit::TickSafe | Hit::Untick | Hit::GoalTick | Hit::Goal | Hit::Check | Hit::KeepMore | Hit::Review | Hit::Preview);
+        if changes && self.cleanup.running().is_some() {
+            self.note = Some(crate::advisor_page::WHY_RUNNING.into());
+            self.touch();
+            return true;
+        }
         match hit.clone() {
             Hit::Rail(e) => {
                 if self.entry != e {
@@ -2176,6 +2281,7 @@ impl CleanersPage {
 impl Body for CleanersPage {
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
         self.scanning = f.scanning;
+        self.flow.window_scan = f.began;
         self.shown();
         self.poll();
         self.preview_poll();
@@ -2189,28 +2295,16 @@ impl Body for CleanersPage {
 
     fn event(&mut self, cx: &mut Cx<'_, crate::Msg>, event: &Event, _pane: Rect, f: &Frame) -> Took {
         self.scanning = f.scanning;
+        self.flow.window_scan = f.began;
         if self.poll() | self.preview_poll() | self.poll_flow() {
             cx.request_redraw_all();
         }
-        // the review sheet takes the wheel and Escape while it is open; its presses are hits
-        if self.sheet_open() {
-            self.goal_focused = false;
-            match event {
-                Event::Wheel { dy, .. } => {
-                    let most = (self.geo.sheet_content - self.geo.sheet_list.h).max(0.0);
-                    self.flow.sheet_scroll = (self.flow.sheet_scroll - dy).clamp(0.0, most);
-                    self.touch();
-                    cx.request_redraw_all();
-                    return Took::Used;
-                }
-                Event::Key(k) if k.name == Some(KeyName::Escape) => {
-                    self.act(&Hit::Flow(FlowHit::Back));
-                    cx.request_redraw_all();
-                    return Took::Used;
-                }
-                Event::Key(_) => return Took::Used,
-                _ => {}
+        // the review sheet takes the wheel, the keys and the presses it must hold while it is open
+        if let Some(changed) = self.sheet_input(event) {
+            if changed {
+                cx.request_redraw_all();
             }
+            return Took::Used;
         }
         // the goal box has its own keys, caret, menu and input method while it has the
         // keyboard, and a press on it
@@ -2218,7 +2312,7 @@ impl Body for CleanersPage {
         let enter = matches!(event, Event::Key(k) if k.name == Some(KeyName::Enter));
         let escape = matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape));
         let menu = self.goal_input.menu_open();
-        if (self.goal_focused || on_box || menu) && !(enter && !menu) && !(escape && self.goal_focused && !menu) {
+        if !self.sheet_open() && (self.goal_focused || on_box || menu) && !(enter && !menu) && !(escape && self.goal_focused && !menu) {
             let goal = self.geo.goal;
             let focused = self.goal_focused && f.focused;
             match self.goal.on_event(cx, &mut self.goal_input, goal, focused, event) {
