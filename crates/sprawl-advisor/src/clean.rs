@@ -2,6 +2,8 @@
 //! (which stay for "Save as script"). Same guarantees as those:
 //! - a junction or symbolic link is removed itself, never followed (also one made after the scan,
 //!   or one swapped in for a folder while it is being cleaned: see [`run`]);
+//! - a cloud or offline folder is never listed, and stays, also one that is a reparse point
+//!   (deleting it could take what it holds in the cloud away with it);
 //! - a name ending in a dot or space is skipped (Windows would act on its namesake);
 //! - read-only files go too; a folder's read-only bit is cleared only once it is empty;
 //! - `clear` and `match` do nothing when their folder is no longer a plain folder;
@@ -1228,7 +1230,8 @@ pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_b
     }
     let plain_dir = |i: &win::Info| i.attrs & DIRECTORY != 0 && i.attrs & REPARSE == 0;
     if !plain_dir(&top) {
-        // a file or a link: only Remove takes it (a folder link counts nothing)
+        // a file or a link: only Remove takes it (a folder link counts nothing, and a cloud or
+        // offline one, which the run leaves, nothing either)
         if matches!(action, Action::Remove) && top.attrs & DIRECTORY == 0 {
             take(path.to_path_buf(), &top, &mut out);
         }
@@ -1257,6 +1260,8 @@ pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_b
             if m.attrs & crate::dupes::NOT_LOCAL == 0 {
                 stack.extend(list(&k).map(|l| l.0).unwrap_or_default());
             }
+        // a folder with a reparse point counts nothing: the run removes a link as itself, frees
+        // nothing by it, and leaves a cloud or offline one
         } else if m.attrs & DIRECTORY == 0 && pattern.is_none_or(|p| like(&name, p)) {
             take(k, &m, &mut out);
         }
@@ -1751,6 +1756,10 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
                         ctx.changed_by_us(parent, parent_now());
                     }
                 }
+                // a reparse folder that is cloud or offline stays, as it does met in a folder
+                (Ok(_), None) if info.attrs & DIRECTORY != 0 && info.attrs & crate::dupes::NOT_LOCAL != 0 => {
+                    o.problem(path, "left alone: a cloud or offline folder");
+                }
                 (Ok(_), None) => {
                     ctx.before_ours(parent, parent_now(), ft);
                     if delete_one(path, &h, &info, o, progress) {
@@ -1981,12 +1990,15 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
             }
         } else if info.attrs & REPARSE != 0 && info.attrs & DIRECTORY != 0 {
             // a junction or folder link: Match leaves it; a delete removes the link itself, and
-            // with the Recycle Bin it stays (a link can't go to the bin)
+            // with the Recycle Bin it stays (a link can't go to the bin). A cloud or offline one
+            // stays either way: deleting it for good could take what it holds away with it
             if pattern.is_none() {
                 if recycling && recycling_refused(&info) {
                     o.problem(&k, "left alone: a non-link reparse folder cannot be recycled safely");
                 } else if recycling {
                     o.problem(&k, LINK_LEFT);
+                } else if info.attrs & crate::dupes::NOT_LOCAL != 0 {
+                    o.problem(&k, "left alone: a cloud or offline folder");
                 } else if {
                     ctx.before_ours(&top.path, now_of(&top.h), ft);
                     delete_one(&k, &h, &info, o, progress)
@@ -5059,6 +5071,61 @@ mod tests {
         });
         assert!(r.is_err(), "the test inside panicked");
         assert_eq!(win::open_attrs(&special).unwrap().1.attrs & REPARSE, 0, "the tag came off");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Fable on PR 23: a folder that is both a reparse point and cloud or offline stays when
+    /// deleting for good (as it does with the Recycle Bin), met in the folder cleaned (Remove,
+    /// and Clear of everything), deeper in it, or as the item itself; said as left alone. Each
+    /// is empty: what goes as one item is what would have gone. Preview agrees: it counts
+    /// nothing for one, and the run frees nothing by it.
+    #[test]
+    fn deleting_for_good_leaves_a_cloud_folder_that_is_a_reparse_point() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = crate::fixtures::dir("sprawl-remove-cloud-reparse");
+        // an empty folder with a tag that isn't a link, and marked offline
+        let cloud = |p: &Path| {
+            std::fs::create_dir_all(p).unwrap();
+            let tag = win::set_test_reparse(p).unwrap();
+            // FILE_WRITE_ATTRIBUTES; FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT
+            let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000 | 0x0020_0000).open(p).unwrap();
+            win::set_attributes(&f, DIRECTORY | 0x1000).unwrap();
+            drop(f);
+            let info = win::open_attrs(p).unwrap().1;
+            assert!(
+                info.attrs & (DIRECTORY | REPARSE) == DIRECTORY | REPARSE && info.tag & NAME_SURROGATE == 0 && info.attrs & crate::dupes::NOT_LOCAL != 0,
+                "a cloud folder with a reparse point: {:#x} {:#x}",
+                info.attrs,
+                info.tag
+            );
+            tag
+        };
+        let mut tags = Vec::new();
+        for (name, action) in [("remove", Action::Remove), ("clear", Action::Clear { days: 0 })] {
+            let cache = base.join(name);
+            let (top, deep) = (cache.join("cloud"), cache.join("sub").join("cloud"));
+            tags.push(cloud(&top));
+            tags.push(cloud(&deep));
+            std::fs::write(cache.join("x.bin"), vec![0u8; 11]).unwrap();
+            let p = preview(&cache, &action, &Spare::default(), 0).unwrap();
+            let o = run(&cache, &action, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+            assert!(top.exists() && deep.exists(), "{name}: the cloud folders stay: {:?}", o.problems);
+            assert!(!cache.join("x.bin").exists(), "{name}: {:?}", o.problems);
+            assert_eq!((o.freed, o.files, o.kept_new, o.recycled), (11, 1, 0, 0), "{name}: {:?}", o.problems);
+            assert_eq!((p.bytes, p.files), (o.freed, o.files), "{name}: Preview agrees");
+            assert_eq!(o.problems.len(), 2, "{name}: {:?}", o.problems);
+            for c in [&top, &deep] {
+                assert!(o.problems.iter().any(|p| p.starts_with(&format!("{}:", c.display())) && p.ends_with("left alone: a cloud or offline folder")), "{name}: {:?}", o.problems);
+            }
+        }
+        // the cloud folder itself, deleted for good
+        let top = base.join("remove").join("cloud");
+        let p = preview(&top, &Action::Remove, &Spare::default(), 0).unwrap();
+        let o = run(&top, &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        assert!(top.exists(), "{:?}", o.problems);
+        assert_eq!((o.freed, o.files, p.bytes, p.files), (0, 0, 0, 0), "{:?}", o.problems);
+        assert_eq!(o.problems, vec![format!("{}: left alone: a cloud or offline folder", top.display())]);
+        drop(tags);
         let _ = std::fs::remove_dir_all(&base);
     }
 
