@@ -33,7 +33,7 @@
 //! Paths take `%VAR%` environment variables, `*` and `?` inside one segment, and `**` for any
 //! number of segments. Matching ignores case. `{path}` in a command becomes the matched path.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sprawl_core::{Tree, MULTIPLE, ROOT};
 use serde::Deserialize;
@@ -273,6 +273,10 @@ impl RulePack {
 
 /// `%NAME%` replaced by the environment variable (left as it is when unset).
 pub fn expand(s: &str) -> String {
+    expand_with(s, |name| std::env::var(name).ok())
+}
+
+pub fn expand_with(s: &str, mut value: impl FnMut(&str) -> Option<String>) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(a) = rest.find('%') {
@@ -281,8 +285,8 @@ pub fn expand(s: &str) -> String {
         match after.find('%') {
             Some(b) => {
                 let name = &after[..b];
-                match std::env::var(name) {
-                    Ok(v) if !name.is_empty() => out.push_str(&v),
+                match value(name) {
+                    Some(v) if !name.is_empty() => out.push_str(&v),
                     _ => {
                         out.push('%');
                         out.push_str(name);
@@ -299,6 +303,24 @@ pub fn expand(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// An environment name resolved only against a Cleaners fixture.
+pub fn fixture_location(drive: &Path, home: &Path, places: &crate::privacy::Places, name: &str) -> Option<String> {
+    let path = match name.to_ascii_lowercase().as_str() {
+        "systemdrive" => drive.to_path_buf(),
+        "systemroot" | "windir" => drive.join("Windows"),
+        "userprofile" => home.to_path_buf(),
+        "localappdata" => places.local.clone(),
+        "appdata" => places.roaming.clone(),
+        "temp" | "tmp" => places.local.join("Temp"),
+        "programdata" => drive.join("ProgramData"),
+        "programfiles" | "programw6432" => drive.join("Program Files"),
+        "programfiles(x86)" => drive.join("Program Files (x86)"),
+        "public" => drive.join(r"Users\Public"),
+        _ => return None,
+    };
+    Some(path.to_string_lossy().into_owned())
 }
 
 /// `*` and `?` within one segment.
@@ -337,7 +359,11 @@ pub(crate) struct Pattern {
 
 impl Pattern {
     pub(crate) fn new(p: &str) -> Pattern {
-        Pattern { segs: segments(&expand(p)) }
+        Self::expanded(&expand(p))
+    }
+
+    pub(crate) fn expanded(p: &str) -> Pattern {
+        Pattern { segs: segments(p) }
     }
 
     fn close(&self, mut s: Vec<usize>) -> Vec<usize> {
@@ -429,6 +455,14 @@ fn old_enough(node: &sprawl_core::Node, days: Option<u32>) -> bool {
 /// matched by one rule isn't searched further by that rule, and a path is reported once (by the
 /// first rule that matched it).
 pub fn run(tree: &Tree, packs: &[RulePack]) -> Vec<Finding> {
+    run_with(tree, packs, Pattern::new)
+}
+
+pub(crate) fn run_fixture(tree: &Tree, packs: &[RulePack]) -> Vec<Finding> {
+    run_with(tree, packs, Pattern::expanded)
+}
+
+fn run_with(tree: &Tree, packs: &[RulePack], compile: impl Fn(&str) -> Pattern) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
     let mut taken = std::collections::HashSet::new();
     let starts: Vec<(usize, String)> = if tree.nodes[ROOT].name == MULTIPLE {
@@ -444,7 +478,7 @@ pub fn run(tree: &Tree, packs: &[RulePack]) -> Vec<Finding> {
             // keeps its own threshold
             let min = rule.min_bytes.unwrap_or_else(default_min);
             let min = if crate::cleaners::grouped(pack, &rule.id) { min.min(crate::cleaners::part_min()) } else { min };
-            for pat in rule.paths.iter().map(|p| Pattern::new(p)) {
+            for pat in rule.paths.iter().map(|p| compile(p)) {
                 for (start, base) in &starts {
                     let mut s = pat.start();
                     for part in segments(base) {
