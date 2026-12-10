@@ -2234,9 +2234,14 @@ mod tests {
             r.click(next);
             assert_eq!(drives(&mut r), ["H:\\", "I:\\", "J:\\", "K:\\"]);
             assert!(!r.page.scrolls());
-            r.page.draft.set("searchDrivesOn", "D:\\");
-            assert_eq!(r.page.save(), Outcome::Saved(vec!["searchDrivesOn"]));
-            assert_eq!(sprawl_shell::settings::Settings::load_from(&r.file()).get("searchDrivesOn"), Some(r"D:\"));
+            let id = r.page.find_shown(|b| b.slots.iter().position(|s| matches!(s, Slot::Drive(root) if root == r"H:\"))).unwrap() as u32 + 1;
+            let switch = r.page.find_shown(|b| {
+                let row = b.form.rows().iter().position(|row| row.id() == Some(id))?;
+                Some(b.form.control_rect(row))
+            }).unwrap();
+            r.click(switch);
+            assert!(matches!(r.page.save(), Outcome::Saved(keys) if keys.contains(&"searchDrivesOn")));
+            assert_eq!(sprawl_shell::settings::Settings::load_from(&r.file()).get("searchDrivesOn"), Some(r"H:\"));
         }
     }
 

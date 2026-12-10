@@ -4548,13 +4548,15 @@ mod tests {
     /// for meanwhile queues up behind it.
     fn writer_over(file: &Path, gate: Option<std::sync::mpsc::Receiver<()>>) -> SettingsWriter {
         let (file, mut gate) = (file.to_path_buf(), gate);
-        SettingsWriter::spawn(
+        let scope_file = file.clone();
+        SettingsWriter::spawn_with_scope(
             move |batch| {
                 if let Some(g) = gate.take() {
                     let _ = g.recv();
                 }
                 save_settings_with(batch, Settings::load_from(&file), |s| s.save_unstamped_to(&file))
             },
+            move |edit| Settings::edit_search_drive_at(&scope_file, &edit.root, edit.on, &edit.fixed).map_err(|e| e.to_string()),
             |_| {},
         )
     }
@@ -5005,29 +5007,175 @@ mod tests {
         p.ix.name(id)
     }
 
+    fn fixture_inventory(roots: &[(&str, u32)]) -> drives::DriveInventory {
+        drives::DriveInventory {
+            drives: roots.iter().map(|(root, _)| Drive { root: (*root).into(), label: "Fixture".into(), kind: 3 }).collect(),
+            fixed: roots.iter().map(|(root, serial)| ((*root).into(), Some((*serial, "fixture".into())))).collect(),
+        }
+    }
+
+    fn discover_fixture(n: &mut Next, messages: &std::sync::mpsc::Receiver<Msg>, roots: &[(&str, u32)]) {
+        let fixture = fixture_inventory(roots);
+        let scope = n.page.lay(WINDOW.w, WINDOW.h).scope;
+        n.open_scope_menu(scope, || (fixture, None));
+        let Msg::Drives(list, space) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected discovery from the worker");
+        };
+        n.accept_search_drive_inventory(list, space, scope);
+    }
+
+    fn drive_timer(n: &mut Next, now: Instant) {
+        assert!(n.search_reads_timer("search-reads", now, |_| {}));
+    }
+
+    fn collect_place_reads(n: &mut Next) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while n.page.more.is_reading() {
+            assert!(Instant::now() < until, "timed out reading the fixture");
+            drive_timer(n, Instant::now());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn scope_window(file: &Path) -> (Next, std::sync::mpsc::Receiver<Msg>) {
+        let mut n = next();
+        let (posted, messages) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(posted));
+        n.writer = Some(writer_over(file, None));
+        n.saves = true;
+        n.time = false;
+        n.page.settings = Settings::load_from(file);
+        (n, messages)
+    }
+
+    #[test]
+    fn an_old_dropdown_acknowledgment_cannot_replace_a_settings_save() {
+        let folder = temp("scope-old-ack");
+        let file = folder.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"searchDrivesOn=\r\n", false).unwrap();
+        let (mut n, messages) = scope_window(&file);
+        discover_fixture(&mut n, &messages, &[(r"D:\", 1), (r"E:\", 2)]);
+        n.toggle_search_drive(r"D:\".into());
+        let old = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(old, Msg::SearchScopeLanded(_, Ok(_))));
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("searchDrivesOn", r"E:\");
+        let saved = sp.save();
+        assert!(matches!(saved, settings_page::Outcome::Saved(_)));
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, saved, |_, _| {});
+        let generation = n.page.place_gen;
+        assert!(n.search_message(true, old).is_none());
+        assert_eq!(n.page.settings.get("searchDrivesOn"), Some(r"E:\"));
+        assert_eq!(n.page.more.on_list(), ["E:"]);
+        assert_eq!(n.page.place_gen, generation);
+    }
+
+    #[test]
+    fn stale_windows_commit_one_drive_choice_each() {
+        let folder = temp("scope-two-windows");
+        let file = folder.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"searchDrivesOn=\r\n", false).unwrap();
+        let (mut a, a_inbox) = scope_window(&file);
+        let (mut b, b_inbox) = scope_window(&file);
+        let fixed = [(r"D:\", 1), (r"E:\", 2)];
+        discover_fixture(&mut a, &a_inbox, &fixed);
+        discover_fixture(&mut b, &b_inbox, &fixed);
+        a.toggle_search_drive(r"E:\".into());
+        deliver_settings_message(&mut a, &a_inbox);
+        b.toggle_search_drive(r"D:\".into());
+        deliver_settings_message(&mut b, &b_inbox);
+        assert_eq!(b.page.more.on_list(), ["D:", "E:"]);
+        assert_eq!(Settings::load_from(&file).get("searchDrivesOn"), Some(r"D:\,E:\"));
+    }
+
+    #[test]
+    fn unstamped_winui_scope_is_used_after_discovery_and_written_on_the_first_edit() {
+        let folder = temp("scope-winui");
+        let file = folder.path().join("Sprawl").join("settings.ini");
+        let old = b"oSearchDrives=1\r\nsearchDrivesOff=D:\\\r\n";
+        sprawl_advisor::write_local(&file, old, false).unwrap();
+        let (mut n, messages) = scope_window(&file);
+        discover_fixture(&mut n, &messages, &[(r"D:\", 1), (r"E:\", 2), (r"F:\", 3)]);
+        assert_eq!(n.page.more.on_list(), ["E:", "F:"]);
+        assert_eq!(std::fs::read(&file).unwrap(), old);
+        n.toggle_search_drive(r"F:\".into());
+        deliver_settings_message(&mut n, &messages);
+        let saved = Settings::load_from(&file);
+        assert_eq!(saved.get("searchDrivesOn"), Some(r"E:\"));
+        assert_eq!(saved.get("searchDrivesOff"), Some(r"D:\,F:\"));
+        assert_eq!(saved.bool("oSearchDrives"), Some(false));
+        assert!(saved.get("settingsSchema").is_none());
+    }
+
+    #[test]
+    fn a_held_scan_never_republishes_a_cached_drive_row_for_an_excluded_file() {
+        let drive = folder_of("held-drive", &[("branch/hidden.bin", 30), ("branch/visible.bin", 10), ("other.bin", 5)]);
+        let scan = Arc::new(sprawl_core::scan_auto(&drive.path().join("branch"), &Progress::new()).unwrap());
+        let (mut n, rx) = dispatching();
+        let cached = find::scan(drive.path(), &[]).unwrap();
+        n.page.more.push_place_for_test(Arc::new(search_places::Place { ix: cached.ix, as_of: None, read_at: std::time::SystemTime::now(), errors: 0, drive: Some(r"Q:\".into()) }));
+        n.sync_search_places();
+        n.set_box("ext:bin", 7);
+        assert!(answer(&mut n, &rx));
+        let hidden = n.page.hits.rows.iter().position(|&r| name_of(&n, r) == "hidden.bin").unwrap();
+        n.search_row_menu(hidden, 20.0, 20.0, false);
+        let target = n.page.row_menu.as_ref().unwrap().target.clone();
+        n.page.tree = Some(scan.clone());
+        n.page.held = true;
+        n.tree_changed();
+        assert!(n.page.searching && !n.page.live() && rx.try_recv().is_err());
+        assert_eq!(n.resolve_row(RowCmd::Open, target), RowRun::Nothing);
+        let (posted, messages) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(posted));
+        let pattern = "visible.bin";
+        n.page.filter.field_mut().set_text(pattern);
+        n.filtering = Some(pattern.into());
+        n.filtered(pattern.into(), scan.clone(), sprawl_core::filter_tree(&scan, pattern));
+        assert!(n.page.searching && !n.page.live() && rx.try_recv().is_err());
+        let reading = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(reading, Msg::ScanPlace(..)));
+        assert!(n.search_message(true, reading).is_none());
+        assert!(answer(&mut n, &rx));
+        let names: Vec<_> = n.page.hits.rows.iter().map(|&r| name_of(&n, r)).collect();
+        assert_eq!(names, ["visible.bin", "other.bin"]);
+    }
+
+    #[test]
+    fn search_read_timer_keeps_the_first_deadline() {
+        let (mut n, _) = dispatching();
+        let (_complete, pending) = std::sync::mpsc::channel();
+        n.page.more.queue_read_for_test("pending".into(), None, None, pending);
+        let now = Instant::now();
+        let mut armed = Vec::new();
+        n.arm_search_reads(now, |due| armed.push(due));
+        n.arm_search_reads(now + Duration::from_millis(100), |due| armed.push(due));
+        assert_eq!(armed, [now + Duration::from_millis(150)]);
+        assert!(n.search_reads_timer("search-reads", armed[0], |due| armed.push(due)));
+        assert_eq!(armed[1], now + Duration::from_millis(300));
+    }
+
     #[test]
     fn drive_reads_join_and_leave_the_same_answer_generation() {
         let (mut n, rx) = dispatching();
         n.time = false;
-        n.saves = false;
+        n.saves = true;
+        n.page.settings.remember("searchDrivesOn", "Q:\\");
+        n.page.settings.remember("snapshots", "0");
+        let (post, messages) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(post));
         let live = folder_of("place-live", &[("live.bin", 10)]);
         n.page.places.push(Arc::new(scan_place_of(live.path())));
         let outside = folder_of("place-drive", &[("drive.bin", 20)]);
+        let replacement = folder_of("place-reassigned", &[("replacement.bin", 40)]);
         let root = r"Q:\".to_string();
-        n.page.header.set_drives(vec![Drive { root: root.clone(), label: "Fixture".into(), kind: 3 }], None);
+        n.drive_fixtures.insert(root.clone(), outside.path().into());
         n.set_box("ext:bin", 7);
         assert!(answer(&mut n, &rx));
-        n.toggle_search_drive(root.clone());
-
-        let (tx, pending) = std::sync::mpsc::channel();
-        n.page.more.queue_read_for_test(root.clone(), Some(root.clone()), None, pending);
-        let place = find::scan(outside.path(), &[]).unwrap();
-        tx.send(Ok(search_places::Place {
-            ix: place.ix, as_of: None, read_at: std::time::SystemTime::now(),
-            errors: 0, drive: Some(root.clone()),
-        })).ok().unwrap();
         let before = n.page.place_gen;
-        n.poll_search_reads();
+        discover_fixture(&mut n, &messages, &[(&root, 1)]);
+        assert!(n.page.more.is_reading());
+        collect_place_reads(&mut n);
         assert!(n.page.place_gen > before && !n.page.live());
         assert!(answer(&mut n, &rx));
         let row = n.page.hits.rows[0];
@@ -5044,15 +5192,58 @@ mod tests {
         let (late, pending) = std::sync::mpsc::channel();
         let progress = Progress::new();
         n.page.more.queue_read_for_test(root.clone(), Some(root.clone()), Some(progress.clone()), pending);
-        n.toggle_search_drive(root);
+        n.drive_fixtures.insert(root.clone(), replacement.path().into());
+        discover_fixture(&mut n, &messages, &[(&root, 2)]);
         assert!(progress.is_cancelled());
         assert!(late.send(Err("completed after removal".into())).is_err());
         assert!(n.page.row_menu.is_none());
         assert!(!n.page.set_hits(Hits { gen: n.gen, ..obsolete }, n.gen));
         assert!(matches!(n.resolve_row(RowCmd::Open, target), RowRun::Nothing));
+        collect_place_reads(&mut n);
+        assert!(answer(&mut n, &rx));
+        assert_eq!(name_of(&n, n.page.hits.rows[0]), "replacement.bin");
+        discover_fixture(&mut n, &messages, &[]);
+        assert!(n.page.more.drives_on().contains(&root));
+        assert!(!n.page.live());
         assert!(answer(&mut n, &rx));
         assert_eq!(n.page.hits.rows.len(), 1);
         assert_eq!(name_of(&n, n.page.hits.rows[0]), "live.bin");
+    }
+
+    #[test]
+    fn search_strip_lists_excluded_drives_and_routes_retry_from_the_painted_button() {
+        let (mut n, rx) = dispatching();
+        n.saves = true;
+        n.page.settings.remember("searchDrivesOn", r"Q:\");
+        n.page.settings.remember("snapshots", "0");
+        let fixture = folder_of("retry-drive", &[("retry.bin", 10)]);
+        let root = r"Q:\";
+        n.drive_fixtures.insert(root.into(), fixture.path().join("missing"));
+        let (post, messages) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(post));
+        n.set_box("ext:bin", 7);
+        discover_fixture(&mut n, &messages, &[(root, 1), (r"R:\", 2)]);
+        collect_place_reads(&mut n);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(WINDOW.w as u32, WINDOW.h as u32);
+        n.page.paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &WINDOW, None);
+        let [(button, retry)] = n.page.ui.strip_buttons.as_slice() else { panic!("expected one painted retry button") };
+        assert_eq!(retry, root);
+        let lay = n.page.lay(WINDOW.w, WINDOW.h);
+        let y = (button.bottom() as usize + 2)..((button.bottom() + button.h) as usize);
+        assert!(y.into_iter().any(|y| {
+            let line = &bmp.pixels[(y * bmp.width as usize * 4)..][..bmp.width as usize * 4];
+            let start = (lay.note.x as usize + 15) * 4;
+            line[start..start + 400].as_chunks::<4>().0.iter().any(|pixel| pixel != &line[start - 4..start])
+        }), "the not-included line has visible ink below the error");
+        let hover = n.target(WINDOW.w, WINDOW.h, button.cx(), button.cy()).unwrap();
+        assert_eq!(hover, Hover::StripButton(0));
+        n.drive_fixtures.insert(root.into(), fixture.path().into());
+        n.fire_search(Instant::now(), hover, &lay);
+        assert!(n.page.more.is_reading(), "the painted retry button started a new read");
+        collect_place_reads(&mut n);
+        assert!(answer(&mut n, &rx));
+        assert_eq!(name_of(&n, n.page.hits.rows[0]), "retry.bin");
     }
 
     #[test]
@@ -5066,7 +5257,9 @@ mod tests {
         sprawl_advisor::write_local(&file, b"units=uMB\r\n", false).unwrap();
         let (release, gate) = std::sync::mpsc::channel();
         let (post, messages) = std::sync::mpsc::channel();
-        n.writer = Some(writer_over(&file, Some(gate)));
+        let writer = writer_over(&file, None);
+        writer.tx.send(SettingsJob::Write(Box::new(move || { let _ = gate.recv(); None }))).ok().unwrap();
+        n.writer = Some(writer);
         n.post = Some(Poster::Test(post));
         let root = r"Q:\".to_string();
         n.page.header.set_drives(vec![Drive { root: root.clone(), label: "Fixture".into(), kind: 3 }], None);
@@ -5078,7 +5271,7 @@ mod tests {
         n.search();
         assert!(rx.try_recv().is_err(), "scope is still being saved");
         release.send(()).unwrap();
-        let Msg::SearchScopeLanded(landed) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else {
+        let Msg::SearchScopeLanded(attempt, landed) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else {
             panic!("expected the settings result")
         };
         assert!(landed.is_ok(), "{landed:?}");
@@ -5086,7 +5279,7 @@ mod tests {
         assert_eq!(Settings::load_from(&file).get("searchDrivesOff"), Some(""));
         // Apply the acknowledged setting without probing the fictitious volume.
         n.saves = false;
-        assert!(n.search_message(true, Msg::SearchScopeLanded(landed)).is_none());
+        assert!(n.search_message(true, Msg::SearchScopeLanded(attempt, landed)).is_none());
         assert!(n.page.more.drives_on().contains(&root));
         assert!(answer(&mut n, &rx));
         assert!(n.page.live());
@@ -5101,24 +5294,30 @@ mod tests {
         sprawl_advisor::history::prepare(&tree, now, true).save(history.path(), 1 << 20).unwrap();
         let (mut n, rx) = dispatching();
         n.set_box(".bin", 4);
-        let candidates = || sprawl_advisor::history::list(history.path());
-        n.saved_scan_request = 1;
-        assert!(n.search_message(true, Msg::SavedScanList(0, candidates())).is_none());
+        n.saves = true;
+        n.page.settings.remember("snapshots", "1");
+        n.saved_fixture = Some(history.path().into());
+        let (post, messages) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(post));
+        n.open_search_places();
+        let old = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(old, Msg::SavedScanList(..)));
+        n.search_settings_changed();
+        assert!(n.search_message(true, old).is_none());
         assert!(!n.page.more.is_reading());
-        assert!(n.search_message(true, Msg::SavedScanList(1, candidates())).is_none());
+        let current = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(current, Msg::SavedScanList(..)));
+        assert!(n.search_message(true, current).is_none());
         assert!(n.page.more.is_reading());
-        let until = Instant::now() + Duration::from_secs(10);
-        while n.page.more.is_reading() {
-            assert!(Instant::now() < until, "the saved scan should arrive");
-            n.poll_search_reads();
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        collect_place_reads(&mut n);
         assert!(answer(&mut n, &rx));
         let (source, _) = n.page.hits.item(n.page.hits.rows[0]).unwrap();
         assert!(source.saved.is_some());
         n.page.tree = Some(tree.clone());
         n.tree_changed();
-        n.take_scan_place(true, n.place_seq, find::of_scan(tree));
+        let current = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(current, Msg::ScanPlace(..)));
+        assert!(n.search_message(true, current).is_none());
         assert!(!n.page.more.has_places());
         assert!(answer(&mut n, &rx));
         assert!(n.page.rows_on_scan(&n.page.hits.rows));
@@ -5153,17 +5352,83 @@ mod tests {
         assert_eq!(n.page.ui.reads.unknown, 1);
         assert!(n.page.count_line().0.contains("no time to read"));
         assert!(n.page.count_line().0.contains("only this scan"));
-        let q = "ext:bin da:>=2000-01-01";
-        n.set_box(q, q.len());
-        assert!(answer(&mut n, &rx));
-        assert_eq!(n.page.hits.rows.len(), 1);
-        assert_eq!(name_of(&n, n.page.hits.rows[0]), "present.bin");
+    }
+
+    struct FixtureAccess {
+        kept: bool,
+        reads: usize,
+    }
+
+    impl search_reads::AccessTimes for FixtureAccess {
+        fn kept(&self) -> bool { self.kept }
+        fn reads_drive(&mut self, _: &Path) -> bool { self.kept }
+        fn of(&mut self, _: &Path) -> sprawl_advisor::used::LastOpened {
+            use sprawl_advisor::used::LastOpened;
+            if !self.kept {
+                return LastOpened::Unknown;
+            }
+            self.reads += 1;
+            LastOpened::At(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000), true)
+        }
+        fn notes(&self, _: usize) -> Vec<String> { vec!["Fixture last-access updates are off".into()] }
+    }
+
+    #[test]
+    fn external_reads_never_repeat_a_date_query_with_access_updates_on_or_off() {
+        let live = folder_of("date-access-live", &[("present.bin", 10)]);
+        let other = folder_of("date-access-drive", &[("other.bin", 20)]);
+        let tree = Arc::new(sprawl_core::scan_auto(live.path(), &Progress::new()).unwrap());
+        for kept in [true, false] {
+            let (mut n, rx) = dispatching();
+            n.page.tree = Some(tree.clone());
+            n.page.places.push(Arc::new(find::of_scan(tree.clone())));
+            let landed = |n: &mut Next, root: &str| {
+                let (send, receive) = std::sync::mpsc::channel();
+                n.page.more.queue_read_for_test(root.into(), Some(root.into()), None, receive);
+                send.send(Ok(search_places::Place {
+                    ix: find::scan(other.path(), &[]).unwrap().ix,
+                    as_of: None, read_at: std::time::SystemTime::now(), errors: 0, drive: Some(root.into()),
+                })).ok().unwrap();
+                drive_timer(n, Instant::now());
+            };
+            let query = "ext:bin da:>=2000-01-01";
+            n.set_box(query, query.len());
+            let job = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let gen = n.gen;
+            landed(&mut n, r"Q:\");
+            assert_eq!(n.gen, gen);
+            assert!(rx.try_recv().is_err());
+            let mut access = FixtureAccess { kept, reads: 0 };
+            let mut hits = find::search_using(&job.places, &job.text, job.dates, job.sort, job.gen, &*job.cancel, Some(&mut access)).unwrap();
+            hits.place_gen = job.place_gen;
+            assert_eq!(hits.rows.len(), usize::from(kept));
+            assert_eq!(hits.said.as_ref().map_or(0, |said| said.unknown), usize::from(!kept));
+            assert_eq!(access.reads, usize::from(kept));
+            assert!(n.page.set_hits(hits, gen));
+            landed(&mut n, r"R:\");
+            assert_eq!(n.gen, gen);
+            assert!(n.page.live());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    fn options_allocated(n: &mut Next) {
+        assert!(n.page.strip.open_menu(1));
+        for key in [KeyName::Down, KeyName::Down, KeyName::Down, KeyName::Down, KeyName::Right, KeyName::Down, KeyName::Down] {
+            let _ = n.page.strip.key(&key, Mods::default());
+        }
+        let menu_strip::Outcome::Chosen(Cmd::Sort(column)) = n.page.strip.key(&KeyName::Enter, Mods::default()) else {
+            panic!("expected Options > Sort by > Allocated");
+        };
+        assert_eq!(column, menus::COL_ALLOC);
+        n.sort_column(&WINDOW, column);
     }
 
     #[test]
     fn allocated_orders_live_rows_by_their_allocation_and_compact_rows_by_size() {
         let dir = folder_of("allocated-place", &[("large-logical.bin", 30), ("large-allocation.bin", 10)]);
         let other = folder_of("allocated-other", &[("compact.bin", 20)]);
+        let third = folder_of("allocated-third", &[("smaller-compact.bin", 15)]);
         let mut tree = sprawl_core::scan_auto(dir.path(), &Progress::new()).unwrap();
         for node in &mut tree.nodes {
             node.allocated = if node.name.as_str() == "large-allocation.bin" { 40 } else { 5 };
@@ -5171,16 +5436,35 @@ mod tests {
         let (mut n, rx) = dispatching();
         n.page.places.push(Arc::new(find::of_scan(Arc::new(tree))));
         n.page.places.push(Arc::new(find::scan(other.path(), &[]).unwrap()));
-        assert!(n.page.sort_by(menus::COL_ALLOC));
+        n.page.places.push(Arc::new(find::scan(third.path(), &[]).unwrap()));
+        options_allocated(&mut n);
         n.set_box("ext:bin", 7);
         assert!(answer(&mut n, &rx));
         let names: Vec<_> = n.page.hits.rows.iter().map(|&r| name_of(&n, r)).collect();
-        assert_eq!(names, ["large-allocation.bin", "compact.bin", "large-logical.bin"]);
+        assert_eq!(names, ["large-allocation.bin", "compact.bin", "smaller-compact.bin", "large-logical.bin"]);
         let alloc: Vec<_> = n.page.hits.rows.iter().map(|&r| {
             let (p, id) = n.page.hits.item(r).unwrap();
             p.alloc(id)
         }).collect();
-        assert_eq!(alloc, [Some(40), None, Some(5)]);
+        assert_eq!(alloc, [Some(40), None, None, Some(5)]);
+
+        struct Sorted(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
+        impl tabs::Body for Sorted {
+            fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
+            fn command(&mut self, cmd: ViewCmd, _: Rect, _: &Frame) -> Done {
+                if let ViewCmd::Sort(title) = cmd {
+                    self.0.borrow_mut().push(title);
+                }
+                Done::default()
+            }
+        }
+        for tab in [page::TREE_TAB, page::FILES_TAB] {
+            let titles = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            n.page.slots[tab] = tabs::Slot::built(Sorted(titles.clone()));
+            n.page.tab = tab;
+            options_allocated(&mut n);
+            assert_eq!(*titles.borrow(), ["Allocated"]);
+        }
     }
 
     #[test]
