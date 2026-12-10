@@ -1260,9 +1260,23 @@ impl CleanersPage {
         let previous = self.procs.as_ref().and_then(|(_, processes)| processes.as_ref());
         let current = look.1.as_ref();
         let rows_changed = previous != current && self.report().is_some_and(|report| {
-            report.findings.iter().chain(&report.privacy).any(|f| {
-                rows::app_open(report, f, previous) != rows::app_open(report, f, current)
-            })
+            // Process warnings can move the part below them and change scrollbar geometry.
+            let changed = |f: &Finding| rows::app_open(report, f, previous) != rows::app_open(report, f, current);
+            let part_changed = |p: &PartRow| p.findings.first().is_some_and(|&i| changed(&report.findings[i]));
+            let list_changed = match self.entry {
+                Entry::All | Entry::Kind(_) => self.shown_rows().into_iter()
+                    .map(|i| &self.rows[i]).filter(|c| self.open.contains(&c.id))
+                    .flat_map(|c| &c.parts).any(part_changed),
+                Entry::Browsers | Entry::Explorer => report.privacy_rows.iter()
+                    .filter(|row| is_registry_row(report, row) == (self.entry == Entry::Explorer))
+                    .flat_map(|row| row.parts()).any(|&i| changed(&report.privacy[i])),
+                _ => false,
+            };
+            list_changed || match &self.sel {
+                Some(Sel::Part(_)) => self.sel_row().is_some_and(|(_, p)| part_changed(p)),
+                Some(Sel::Privacy(k)) => self.privacy_by_key(k).is_some_and(|i| changed(&report.privacy[i])),
+                _ => false,
+            }
         });
         self.procs = Some(look);
         if rows_changed {
