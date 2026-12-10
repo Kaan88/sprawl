@@ -11,7 +11,7 @@
 use std::ffi::c_void;
 
 use windows::core::{Interface, PCSTR};
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -249,11 +249,23 @@ struct Constants {
     up: [f32; 4],
 }
 
+struct LatencyHandle(HANDLE);
+
+impl Drop for LatencyHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: DXGI transfers ownership of this handle to the caller.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
 pub struct Gpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     swap: IDXGISwapChain2,
-    waitable: HANDLE,
+    waitable: LatencyHandle,
+    present_lost: bool,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     layout: ID3D11InputLayout,
@@ -295,6 +307,14 @@ pub struct Gpu {
     /// The swap chain is shown at 1/scale (a XAML `SwapChainPanel`, which lays it out in DIPs);
     /// off for a visual that shows it pixel for pixel ([`Gpu::pixel_for_pixel`]).
     inverse_scale: bool,
+}
+
+type Captured = (u32, u32, Vec<u8>);
+
+fn checked_capture(present: windows::core::HRESULT, lost: &mut bool, capture: Option<Result<Captured, String>>) -> Result<Option<Captured>, String> {
+    *lost = matches!(present, DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DEVICE_HUNG);
+    hr(present.ok(), "Present")?;
+    capture.transpose()
 }
 
 fn hr<T>(r: windows::core::Result<T>, what: &str) -> Result<T, String> {
@@ -434,12 +454,17 @@ impl Gpu {
     /// 1/scale (the transform a XAML SwapChainPanel wants). The caller attaches the swap chain
     /// ([`swap_chain`](Self::swap_chain)).
     pub fn new(w: f32, h: f32, scale: (f32, f32)) -> Result<Self, String> {
+        let px = ((w * scale.0).round().max(1.0) as u32, (h * scale.1).round().max(1.0) as u32);
+        Self::new_pixels(px, scale)
+    }
+
+    /// Creates the renderer for a slot already measured in device pixels.
+    pub fn new_pixels(px: (u32, u32), scale: (f32, f32)) -> Result<Self, String> {
         // the device and the compiled shaders, made off the window's thread at launch ([`prewarm`])
         let Warm { device, ctx, vsb, psb, star, mesh } = take_warm()?;
         let dxgi: IDXGIDevice = hr(device.cast(), "IDXGIDevice")?;
         let factory: IDXGIFactory2 = hr(unsafe { dxgi.GetAdapter().and_then(|a| a.GetParent()) }, "DXGI factory")?;
 
-        let px = ((w * scale.0).round().max(1.0) as u32, (h * scale.1).round().max(1.0) as u32);
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: px.0,
             Height: px.1,
@@ -456,7 +481,7 @@ impl Gpu {
         let swap1: IDXGISwapChain1 = hr(unsafe { factory.CreateSwapChainForComposition(&device, &desc, None) }, "CreateSwapChainForComposition")?;
         let swap: IDXGISwapChain2 = hr(swap1.cast(), "IDXGISwapChain2")?;
         hr(unsafe { swap.SetMaximumFrameLatency(1) }, "SetMaximumFrameLatency")?;
-        let waitable = unsafe { swap.GetFrameLatencyWaitableObject() };
+        let waitable = LatencyHandle(unsafe { swap.GetFrameLatencyWaitableObject() });
         set_inverse_scale(&swap, scale);
 
         // Pipeline.
@@ -588,6 +613,7 @@ impl Gpu {
             ctx,
             swap,
             waitable,
+            present_lost: false,
             vs: vs.ok_or("vs")?,
             ps: ps.ok_or("ps")?,
             layout: layout.ok_or("layout")?,
@@ -690,6 +716,11 @@ impl Gpu {
     /// New panel size (DIPs) or composition scale.
     pub fn resize(&mut self, w: f32, h: f32, scale: (f32, f32)) -> Result<(), String> {
         let px = ((w * scale.0).round().max(1.0) as u32, (h * scale.1).round().max(1.0) as u32);
+        self.resize_pixels(px, scale)
+    }
+
+    /// Resizes to the device-pixel extent of the composition slot.
+    pub fn resize_pixels(&mut self, px: (u32, u32), scale: (f32, f32)) -> Result<(), String> {
         if px == self.px && scale == self.scale && self.msaa.is_some() && self.swap_size() == px {
             return Ok(());
         }
@@ -730,7 +761,7 @@ impl Gpu {
     /// True when the GPU was lost (a driver update or reset, the adapter removed): everything
     /// made on it must be made again.
     pub fn lost(&self) -> bool {
-        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+        self.present_lost || unsafe { self.device.GetDeviceRemovedReason() }.is_err()
     }
 
     /// The swap chain's buffers as DXGI has them, in pixels.
@@ -740,11 +771,27 @@ impl Gpu {
 
     /// True when the swap chain can take another frame without blocking.
     pub fn ready(&self) -> bool {
-        unsafe { WaitForSingleObject(self.waitable, 0) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(self.waitable.0, 0) == WAIT_OBJECT_0 }
     }
 
     pub fn render(&mut self, f: &Frame) -> Result<(), String> {
-        let Some((msaa_tex, rtv, dsv)) = self.msaa.clone() else { return Ok(()) };
+        self.render_frame(f, false)
+    }
+
+    /// The port requires a successful present and, when requested, a fresh capture.
+    pub fn render_checked(&mut self, f: &Frame) -> Result<(), String> {
+        self.render_frame(f, true)
+    }
+
+    fn render_frame(&mut self, f: &Frame, checked: bool) -> Result<(), String> {
+        let capture = self.want_capture;
+        if checked && capture {
+            self.want_capture = false;
+            self.captured = None;
+        }
+        let Some((msaa_tex, rtv, dsv)) = self.msaa.clone() else {
+            return if checked { Err("render targets unavailable".into()) } else { Ok(()) };
+        };
         let ctx = &self.ctx;
         let need = f.instances.len().max(f.stars.len());
         if need > self.inst_cap {
@@ -871,11 +918,16 @@ impl Gpu {
                 self.d2d.SetTarget(None);
                 let _ = std::mem::ManuallyDrop::into_inner(props.colorContext);
             }
-            if self.want_capture {
+            let captured = capture.then(|| {
                 self.want_capture = false;
-                self.captured = self.read_back(&back).ok();
+                self.read_back(&back)
+            });
+            let present = self.swap.Present(1, DXGI_PRESENT(0));
+            if checked {
+                self.captured = checked_capture(present, &mut self.present_lost, captured)?;
+            } else if let Some(capture) = captured {
+                self.captured = capture.ok();
             }
-            let _ = self.swap.Present(1, DXGI_PRESENT(0));
         }
         Ok(())
     }
@@ -958,6 +1010,37 @@ unsafe fn write<T: Copy>(ctx: &ID3D11DeviceContext, buf: &ID3D11Buffer, data: &[
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_present_or_readback_error_does_not_publish_a_capture() {
+        use super::*;
+        let mut lost = false;
+        let capture = Some(Ok((1, 1, vec![1, 2, 3, 255])));
+        assert!(checked_capture(DXGI_ERROR_DEVICE_REMOVED, &mut lost, capture.clone()).is_err());
+        assert!(lost);
+        assert!(checked_capture(windows::core::HRESULT(0), &mut lost, Some(Err("Map failed".into()))).is_err());
+        assert!(!lost);
+        assert_eq!(checked_capture(windows::core::HRESULT(0), &mut lost, capture.clone()).unwrap(), capture.unwrap().ok());
+    }
+
+    #[test]
+    fn the_latency_handle_is_closed_when_its_owner_drops() {
+        use super::{HANDLE, LatencyHandle};
+        use windows::Win32::Foundation::{CompareObjectHandles, DuplicateHandle, DUPLICATE_SAME_ACCESS};
+        use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
+        // SAFETY: the unnamed event is ours; the duplicate remains valid after dropping the owner.
+        unsafe {
+            let handle = CreateEventW(None, false, false, None).unwrap();
+            let owner = LatencyHandle(handle);
+            let process = GetCurrentProcess();
+            let mut witness = HANDLE::default();
+            DuplicateHandle(process, handle, process, &mut witness, 0, false, DUPLICATE_SAME_ACCESS).unwrap();
+            let witness = LatencyHandle(witness);
+            assert!(CompareObjectHandles(handle, witness.0).as_bool());
+            drop(owner);
+            assert!(!CompareObjectHandles(handle, witness.0).as_bool());
+        }
+    }
+
     /// Every shader compiles (a mistake in the HLSL otherwise shows only as a map that can't start).
     #[test]
     fn shaders_compile() {
