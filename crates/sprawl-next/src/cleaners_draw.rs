@@ -481,7 +481,7 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
         if pg.sheet_open() {
             if let Some(a) = pg.active() {
                 let procs = pg.procs.as_ref().map(|(_, p)| p);
-                let review = crate::clean_flow::review(&pg.cleanup, &a, &pg.memory, pg.recycle_on, procs, std::time::SystemTime::now());
+                let review = crate::clean_flow::review(&pg.cleanup, &a, &pg.memory, pg.recycle_on, procs, std::time::SystemTime::now(), &pg.flow.privacy_shown);
                 let shown = |s: &str| pg.shown_text(s);
                 let sg = crate::flow_draw::sheet(&mut k, pane, &review, &pg.cleanup, pg.recycle_on, pg.flow.sheet_scroll, pg.flow.free, &pg.flow.drive, pg.flow.said.as_deref(), &shown);
                 geo.sheet_list = sg.view;

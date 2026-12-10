@@ -27,11 +27,30 @@ struct Fake {
     admin: Result<(), String>,
     keeps: Result<(), String>,
     asked: RefCell<Vec<&'static str>>,
+    /// A privacy part's files as the executor's preview reads them now (None: unreadable).
+    preview: RefCell<Option<Vec<(PathBuf, u64)>>>,
+    /// A registry part's values now (count, fingerprint).
+    values: RefCell<Option<(usize, u64)>>,
+    /// What the run's registry removals were bound to.
+    bound: RefCell<Option<std::collections::HashMap<String, u64>>>,
+    /// Kept on disk since (the Keep list read again finds them).
+    kept: Vec<PathBuf>,
 }
 
 impl Default for Fake {
     fn default() -> Self {
-        Fake { read_only: false, privacy: true, risky: false, admin: Ok(()), keeps: Ok(()), asked: RefCell::new(Vec::new()) }
+        Fake {
+            read_only: false,
+            privacy: true,
+            risky: false,
+            admin: Ok(()),
+            keeps: Ok(()),
+            asked: RefCell::new(Vec::new()),
+            preview: RefCell::new(Some(vec![(nowhere().join("Cookies"), 4096)])),
+            values: RefCell::new(Some((2, 0xA11CE))),
+            bound: RefCell::new(None),
+            kept: Vec::new(),
+        }
     }
 }
 
@@ -50,8 +69,9 @@ impl World for Fake {
         self.asked.borrow_mut().push("admin");
         self.admin.clone()
     }
-    fn refresh_keeps(&self, _keep: &mut Vec<PathBuf>) -> Result<(), String> {
+    fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
         self.asked.borrow_mut().push("keeps");
+        keep.extend(self.kept.iter().cloned());
         self.keeps.clone()
     }
     fn procs(&self) -> Option<HashSet<String>> {
@@ -59,6 +79,15 @@ impl World for Fake {
     }
     fn load_user_tools(&self) {
         self.asked.borrow_mut().push("tools");
+    }
+    fn privacy_preview(&self, _f: &Finding, _spare: &sprawl_advisor::clean::Spare) -> Option<(Vec<(PathBuf, u64)>, u64)> {
+        self.preview.borrow().clone().map(|files| (files, 0))
+    }
+    fn registry_values(&self, _part: &str) -> Option<(usize, u64)> {
+        *self.values.borrow()
+    }
+    fn bind_registry(&self, reviewed: std::collections::HashMap<String, u64>) {
+        *self.bound.borrow_mut() = Some(reviewed);
     }
 }
 
@@ -150,11 +179,13 @@ struct Bench {
     memory_error: Option<String>,
     procs: crate::clean_flow::Seen,
     busy: bool,
+    /// The privacy parts as the open review read them.
+    shown: PrivacyShown,
 }
 
 impl Bench {
     fn new(findings: Vec<Finding>, privacy: Vec<Finding>) -> Bench {
-        Bench { c: Cleanup::default(), tree: tree(), report: report(findings, privacy), memory: Memory::fresh(), memory_error: None, procs: None, busy: false }
+        Bench { c: Cleanup::default(), tree: tree(), report: report(findings, privacy), memory: Memory::fresh(), memory_error: None, procs: None, busy: false, shown: PrivacyShown::default() }
     }
 
     fn active(&self) -> Active<'_> {
@@ -163,6 +194,11 @@ impl Bench {
 
     /// Everything ticked, the review opened as the sheet does, and drawn once (its receipts).
     fn review_all(&mut self) {
+        self.review_all_in(&Fake::default());
+    }
+
+    /// [`review_all`](Self::review_all), the privacy parts read in `world`.
+    fn review_all_in(&mut self, world: &Fake) {
         let keys: Vec<String> = self.report.findings.iter().map(|f| key(&f.path)).collect();
         self.c.tick_many(keys);
         for f in self.report.privacy.clone() {
@@ -170,16 +206,17 @@ impl Bench {
         }
         let a = Active { tree: &self.tree, report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on, bin_on: true };
         sync(&mut self.c, Some(&a));
-        let opened = open_review(&mut self.c, &a, &self.memory, &mut self.procs, &Fake::default());
+        let opened = open_review(&mut self.c, &a, &self.memory, &mut self.procs, world);
         assert_eq!(opened, Opened::Review);
-        let _ = review(&self.c, &a, &self.memory, true, self.procs.as_ref().map(|(_, p)| p), SystemTime::now());
+        self.shown = privacy_shown(&self.c, &a, &self.memory, world);
+        let _ = review(&self.c, &a, &self.memory, true, self.procs.as_ref().map(|(_, p)| p), SystemTime::now(), &self.shown);
     }
 
     fn press(&mut self, world: &dyn World) -> Result<Started, Refusal> {
         let a = Active { tree: &self.tree, report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on, bin_on: true };
         let mut changed = false;
         let h = Hold { memory: &mut self.memory, memory_error: self.memory_error.as_deref(), recycle_on: true, procs: &mut self.procs, busy: self.busy, memory_changed: &mut changed };
-        start(&mut self.c, Some(&a), h, world)
+        start(&mut self.c, Some(&a), h, &self.shown, world)
     }
 }
 
@@ -203,7 +240,7 @@ fn nothing_runs_before_the_press() {
     // ticks, the review, its consents and drawing it again run nothing
     b.c.toggle_own_ok();
     let a = b.active();
-    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now());
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
     assert_eq!(r.picked.len(), 2);
     assert!(b.c.running().is_none() && b.c.done().is_none());
 }
@@ -382,7 +419,7 @@ fn the_review_shows_its_groups_the_held_and_the_button_as_1_0_16() {
     let mut b = Bench::new(vec![cache(), mine(), compress()], vec![]);
     b.review_all();
     let a = b.active();
-    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now());
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
     assert_eq!(r.held.len(), 1, "the compress is held back, with its reason");
     assert_eq!(r.held[0].0.title, "compress");
     assert!(!r.held[0].1.is_empty());
@@ -395,7 +432,7 @@ fn the_review_shows_its_groups_the_held_and_the_button_as_1_0_16() {
     assert_eq!(r.own_words, "These are my own files and I want them gone (to the Recycle Bin)");
     b.c.toggle_own_ok();
     let a = b.active();
-    assert!(review(&b.c, &a, &b.memory, true, None, SystemTime::now()).can_run);
+    assert!(review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown).can_run);
 }
 
 #[test]
@@ -410,7 +447,7 @@ fn a_review_of_one_row_shows_only_that_row() {
     assert_eq!(open_one(&mut b.c, &a, &b.memory, "c:\\elsewhere", &Fake::default()), Opened::Nothing);
     assert!(!b.c.is_reviewing());
     assert_eq!(open_one(&mut b.c, &a, &b.memory, &k, &Fake::default()), Opened::Review);
-    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now());
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
     assert_eq!(r.picked.len(), 1);
     assert_eq!(r.picked[0].1.title, "cache");
 }
@@ -482,17 +519,17 @@ fn a_change_of_the_recycle_bin_setting_with_the_review_open_takes_the_consent_aw
     let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: false };
     let mut changed = false;
     let h = Hold { memory: &mut b.memory, memory_error: Some("x"), recycle_on: false, procs: &mut b.procs, busy: false, memory_changed: &mut changed };
-    assert_eq!(start(&mut b.c, Some(&a), h, &Fake::default()), Err(Refusal::Context), "the consent was for another way of deleting");
+    assert_eq!(start(&mut b.c, Some(&a), h, &b.shown, &Fake::default()), Err(Refusal::Context), "the consent was for another way of deleting");
     assert!(!b.c.own_ok(), "the box is unticked: asked again, under the new words");
     assert!(b.c.is_reviewing(), "the sheet stays, drawn again");
-    let r = review(&b.c, &a, &b.memory, false, None, SystemTime::now());
+    let r = review(&b.c, &a, &b.memory, false, None, SystemTime::now(), &b.shown);
     assert_eq!(r.own_words, "These are my own files, I want them gone, and I know they can't be brought back");
     assert!(!r.can_run);
     // the same terms again: nothing more is taken away (the memory gate is next)
     b.c.toggle_own_ok();
     let mut changed = false;
     let h = Hold { memory: &mut b.memory, memory_error: Some("x"), recycle_on: false, procs: &mut b.procs, busy: false, memory_changed: &mut changed };
-    assert_eq!(start(&mut b.c, Some(&a), h, &Fake::default()), Err(Refusal::Memory("x".into())));
+    assert_eq!(start(&mut b.c, Some(&a), h, &b.shown, &Fake::default()), Err(Refusal::Memory("x".into())));
 }
 
 #[test]
@@ -515,7 +552,7 @@ fn a_review_of_privacy_items_alone_says_they_are_deleted_without_the_recycle_bin
     let mut b = Bench::new(vec![], vec![privacy_finding()]);
     b.review_all();
     let a = b.active();
-    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now());
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
     assert_eq!(r.lead, "The privacy items are deleted without the Recycle Bin.");
 }
 
@@ -545,6 +582,74 @@ fn check_again_after_a_held_privacy_set_opens_its_review_again() {
     assert!(b.c.done().is_none() && b.c.is_reviewing(), "the result closed and the review open again");
     assert!(b.procs.is_some(), "the browsers read again");
     assert!(!b.c.privacy_ok(), "asked again");
+    assert!(b.c.running().is_none());
+    assert_eq!(flow.privacy_shown.parts.len(), 1, "the review opened again read its privacy part again");
+}
+
+/// The run's worker holds every privacy part while the privacy setting on disk is off, as it is
+/// in the tests' own APPDATA: checked first, so a gate broken in a test can't reach the
+/// registry or a browser's files.
+fn privacy_off_on_disk() {
+    assert!(!sprawl_shell::settings::Settings::disk_enabled(sprawl_advisor::privacy::SETTING), "the tests' APPDATA has privacy cleaners off");
+}
+
+#[test]
+fn a_privacy_item_the_review_held_back_is_not_run_when_it_can_be_read_at_the_press() {
+    privacy_off_on_disk();
+    let mut b = Bench::new(vec![], vec![privacy_finding()]);
+    // its files couldn't be read as the review opened
+    b.review_all_in(&Fake { preview: RefCell::new(None), ..Fake::default() });
+    b.c.toggle_privacy_ok();
+    let a = b.active();
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
+    assert!(r.privacy_rows.len() == 1 && r.privacy_rows[0].held, "the sheet says it will be held back");
+    assert!(r.privacy.is_empty() && !r.can_run, "and it is not among what runs");
+    // at the press its database can be read: it stays held, nothing is edited
+    match b.press(&Fake::default()) {
+        Err(Refusal::NothingPassed(held)) => assert!(held.iter().any(|h| h == "cookies: not cleaned, the review showed it held back. Review it again to include it"), "{held:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(b.c.running().is_none());
+    // a fresh review reads it, and shows it as one that runs
+    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: true, bin_on: true };
+    let shown = privacy_shown(&b.c, &a, &b.memory, &Fake::default());
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &shown);
+    assert!(r.privacy.len() == 1 && !r.privacy_rows[0].held);
+}
+
+/// A registry part as regclean makes one (the Run box's history).
+fn registry_finding() -> Finding {
+    let id = "registry.explorer/runmru";
+    let mut f = finding("runmru", Risk::Amber, Action::Remove);
+    f.path = PathBuf::from(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU");
+    f.title = "Windows Explorer: Run box history".into();
+    f.source = Source::Rule(id.into());
+    f.set_action(Action::Reg { part: id.into() }, false);
+    f
+}
+
+#[test]
+fn a_registry_value_added_after_the_review_is_not_removed() {
+    privacy_off_on_disk();
+    let mut b = Bench::new(vec![], vec![registry_finding()]);
+    b.review_all_in(&Fake { values: RefCell::new(Some((2, 0xA))), ..Fake::default() });
+    b.c.toggle_privacy_ok();
+    let a = b.active();
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
+    assert_eq!(r.privacy_rows[0].values, Some(2), "the count the review read (the report's is 0)");
+    // a third value since: the part is held, its removal bound to nothing, no run started
+    // (kept on disk too: were this gate broken, the plan would hold it, and still nothing starts)
+    let at_run = Fake { values: RefCell::new(Some((3, 0xB))), kept: vec![registry_finding().path], ..Fake::default() };
+    match b.press(&at_run) {
+        Err(Refusal::NothingPassed(held)) => assert!(held.iter().any(|h| h == "Windows Explorer: Run box history: not cleaned, its values changed since the review (3 now, 2 reviewed). Review it again"), "{held:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(at_run.bound.borrow().as_ref().is_some_and(|m| m.is_empty()) && b.c.running().is_none());
+    // the same values: it passes, its removal bound to exactly them before anything can run
+    // (kept since, so the plan holds it back and nothing starts here)
+    let same = Fake { values: RefCell::new(Some((2, 0xA))), kept: vec![registry_finding().path], ..Fake::default() };
+    assert!(matches!(b.press(&same), Err(Refusal::NothingPassed(_))));
+    assert_eq!(same.bound.borrow().as_ref().and_then(|m| m.get("registry.explorer/runmru")), Some(&0xA));
     assert!(b.c.running().is_none());
 }
 
@@ -680,7 +785,7 @@ fn child_bench() -> (Bench, SystemTime) {
     let (report, _) = sprawl_shell::advisor_report::analyse(&tree, 7, &memory, false, 0, || false);
     let want = |rule: &str| report.findings.iter().position(|f| matches!(&f.source, Source::Rule(id) if id == rule)).unwrap_or_else(|| panic!("no {rule} in {:?}", report.findings.iter().map(|f| &f.source).collect::<Vec<_>>()));
     let (temp, dumps) = (want("win.user-temp"), want("win.crash-dumps"));
-    let mut b = Bench { c: Cleanup::default(), tree, report, memory, memory_error: None, procs: None, busy: false };
+    let mut b = Bench { c: Cleanup::default(), tree, report, memory, memory_error: None, procs: None, busy: false, shown: PrivacyShown::default() };
     let keys = vec![key(&b.report.findings[temp].path), key(&b.report.findings[dumps].path)];
     b.c.tick_many(keys);
     (b, began)
@@ -697,7 +802,7 @@ fn child_stops_its_clean_up() {
     assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &Live { sealed: false }), Opened::Review);
     let mut changed = false;
     let h = Hold { memory: &mut b.memory, memory_error: None, recycle_on: false, procs: &mut b.procs, busy: false, memory_changed: &mut changed };
-    start(&mut b.c, Some(&a), h, &Live { sealed: false }).expect("every gate passes");
+    start(&mut b.c, Some(&a), h, &PrivacyShown::default(), &Live { sealed: false }).expect("every gate passes");
     stop(&mut b.c);
     let items: Vec<(PathBuf, String)> = b.c.running().unwrap().items().iter().map(|it| (it.path.clone(), key(&it.path))).collect();
     let mut ended = false;
@@ -744,12 +849,12 @@ fn child_cleans_its_fixture() {
         poll(&mut b.c, &mut b.memory);
         std::thread::sleep(Duration::from_millis(20));
     }
-    let shown = review(&b.c, &a, &b.memory, false, b.procs.as_ref().map(|(_, p)| p), SystemTime::now());
+    let shown = review(&b.c, &a, &b.memory, false, b.procs.as_ref().map(|(_, p)| p), SystemTime::now(), &PrivacyShown::default());
     assert!(shown.held.is_empty(), "{:?}", shown.held.iter().map(|h| &h.1).collect::<Vec<_>>());
     assert!(shown.can_run && !shown.own, "green items: no box to tick");
     let mut changed = false;
     let h = Hold { memory: &mut b.memory, memory_error: None, recycle_on: false, procs: &mut b.procs, busy: false, memory_changed: &mut changed };
-    let started = start(&mut b.c, Some(&a), h, &Live { sealed: false }).expect("every gate passes");
+    let started = start(&mut b.c, Some(&a), h, &PrivacyShown::default(), &Live { sealed: false }).expect("every gate passes");
     // what runs is exactly what the review showed
     let running: HashSet<String> = b.c.running().unwrap().items().iter().map(|it| key(&it.path)).collect();
     let reviewed: HashSet<String> = shown.picked.iter().map(|(_, f)| key(&f.path)).collect();

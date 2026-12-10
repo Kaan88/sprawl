@@ -1050,7 +1050,8 @@ impl AdvisorPage {
             clean_flow::sync(&mut cl.cleanup, Some(&a));
             let opened = clean_flow::open_review(&mut cl.cleanup, &a, &cl.memory, &mut cl.procs, &world);
             if opened == clean_flow::Opened::Review {
-                cl.flow.opened(Origin::Advisor, &a.tree.root_path);
+                let shown = clean_flow::privacy_shown(&cl.cleanup, &a, &cl.memory, &world);
+                cl.flow.opened(Origin::Advisor, &a.tree.root_path, shown);
             }
             opened
         };
@@ -1086,7 +1087,8 @@ impl AdvisorPage {
             clean_flow::sync(&mut cl.cleanup, Some(&a));
             let opened = clean_flow::open_one(&mut cl.cleanup, &a, &cl.memory, &k, &world);
             if opened == clean_flow::Opened::Review {
-                cl.flow.opened(Origin::Advisor, &a.tree.root_path);
+                let shown = clean_flow::privacy_shown(&cl.cleanup, &a, &cl.memory, &world);
+                cl.flow.opened(Origin::Advisor, &a.tree.root_path, shown);
             }
             opened
         };

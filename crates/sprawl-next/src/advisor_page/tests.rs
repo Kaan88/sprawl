@@ -446,7 +446,7 @@ fn child_cleans_through_the_sheet() {
     let shown = {
         let cl = pg.cl.borrow();
         let a = pg.active().unwrap();
-        clean_flow::review(&cl.cleanup, &a, &cl.memory, cl.recycle_on, cl.procs.as_ref().map(|(_, p)| p), SystemTime::now())
+        clean_flow::review(&cl.cleanup, &a, &cl.memory, cl.recycle_on, cl.procs.as_ref().map(|(_, p)| p), SystemTime::now(), &cl.flow.privacy_shown)
     };
     assert!(shown.held.is_empty() && shown.can_run && shown.own && shown.privacy.is_empty());
     assert_eq!(shown.button, "Delete 1 for good");

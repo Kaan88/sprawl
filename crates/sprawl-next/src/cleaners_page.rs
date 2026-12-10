@@ -1030,7 +1030,8 @@ impl CleanersPage {
         match clean_flow::open_review(&mut self.cleanup, &a, &self.memory, &mut self.procs, &world) {
             clean_flow::Opened::Review => {
                 let root = o.tree.root_path.clone();
-                self.flow.opened(Origin::Cleaners, &root);
+                let shown = clean_flow::privacy_shown(&self.cleanup, &a, &self.memory, &world);
+                self.flow.opened(Origin::Cleaners, &root, shown);
             }
             clean_flow::Opened::Nothing => {}
             clean_flow::Opened::Owed => {

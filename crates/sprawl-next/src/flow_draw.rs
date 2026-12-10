@@ -664,7 +664,7 @@ fn below_list<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, x: f32, w: f
             inner(k, &mut y, 12.0, 16.0, p.cost, t.warn);
             match p.values {
                 Some(n) => inner(k, &mut y, 12.0, 16.0, &if n == 1 { "1 value would be removed, after it is copied to a backup.".to_string() } else { format!("{n} values would be removed, after they are copied to a backup.") }, t.t3),
-                None if p.files.is_empty() => inner(k, &mut y, 12.0, 16.0, "Its files couldn't be read now: it will be held back.", t.t3),
+                None if p.held => inner(k, &mut y, 12.0, 16.0, "Its files couldn't be read now: it will be held back.", t.t3),
                 None => {}
             }
             for (path, b) in &p.files {

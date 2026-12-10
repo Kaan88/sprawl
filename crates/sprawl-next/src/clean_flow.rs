@@ -17,7 +17,7 @@
 //! What the window does round it (which tab, the scan, Settings) comes in through [`Active`]
 //! and [`World`]; [`Live`] is the app's, and the tests give their own to test each gate.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
@@ -62,6 +62,14 @@ pub trait World {
     fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String>;
     /// The programs running now (None: Windows couldn't say).
     fn procs(&self) -> Option<HashSet<String>>;
+    /// A privacy part's exact files and the rows a database edit would take out, as the
+    /// executor's own preview reads them now (None: they couldn't be read).
+    fn privacy_preview(&self, f: &Finding, spare: &Spare) -> Option<(Vec<(PathBuf, u64)>, u64)>;
+    /// A registry part's values now: how many, and their fingerprint (None: couldn't be read).
+    fn registry_values(&self, part: &str) -> Option<(usize, u64)>;
+    /// Binds the registry removals of the run about to start to the values its review showed
+    /// ([`sprawl_advisor::regclean::bind_reviewed`]).
+    fn bind_registry(&self, reviewed: HashMap<String, u64>);
 }
 
 /// The app's [`World`]. `sealed`: this run of Sprawl may write nothing of the user's (a
@@ -123,6 +131,101 @@ impl World for Live {
     fn procs(&self) -> Option<HashSet<String>> {
         sprawl_advisor::procs::running()
     }
+
+    fn privacy_preview(&self, f: &Finding, spare: &Spare) -> Option<(Vec<(PathBuf, u64)>, u64)> {
+        let (act, _) = clean::action(f)?;
+        clean::preview(&f.path, &act, spare, 0).map(|p| (p.biggest, p.rows))
+    }
+
+    fn registry_values(&self, part: &str) -> Option<(usize, u64)> {
+        // a sealed run reads none of the user's registry (and runs nothing)
+        if self.sealed {
+            return None;
+        }
+        sprawl_advisor::regclean::fingerprint(part)
+    }
+
+    fn bind_registry(&self, reviewed: HashMap<String, u64>) {
+        sprawl_advisor::regclean::bind_reviewed(reviewed);
+    }
+}
+
+/// What the review showed of each ticked privacy part when it opened (1.0.16's
+/// `privacy_review_xaml` reads it on every draw; here it is read once, so what the sheet shows
+/// is what was confirmed): its exact files and rows, or for a registry part its values (count
+/// and fingerprint). By the part's path key.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PrivacyShown {
+    pub parts: HashMap<String, ShownPart>,
+}
+
+/// One privacy part as the review showed it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShownPart {
+    pub files: Vec<(PathBuf, u64)>,
+    pub rows: u64,
+    /// A registry part: how many values would go, and their fingerprint.
+    pub values: Option<(usize, u64)>,
+}
+
+impl ShownPart {
+    /// The review showed it as one that runs: a registry part whose values were read, or a part
+    /// whose files were (else it said "Its files couldn't be read now: it will be held back").
+    pub fn runnable(&self) -> bool {
+        self.values.is_some() || !self.files.is_empty()
+    }
+}
+
+/// The ticked privacy parts as the review opening now shows them ([`PrivacyShown`]).
+pub fn privacy_shown(c: &Cleanup, a: &Active, memory: &Memory, world: &dyn World) -> PrivacyShown {
+    let sp = spare(a, memory);
+    let mut parts = HashMap::new();
+    for f in ticked_privacy(c, a) {
+        let reg = match &f.source {
+            Source::Rule(id) => sprawl_advisor::regclean::part(id),
+            _ => None,
+        };
+        let part = match reg {
+            Some(p) => ShownPart { values: world.registry_values(p.id), ..ShownPart::default() },
+            None => {
+                let (files, rows) = world.privacy_preview(&f, &sp).unwrap_or_default();
+                ShownPart { files, rows, values: None }
+            }
+        };
+        parts.insert(key(&f.path), part);
+    }
+    PrivacyShown { parts }
+}
+
+/// Of the ticked privacy parts, those that run: only what the review showed as runnable (an
+/// item it said would be held back stays held, even if it can be read now: a fresh review shows
+/// it), and a registry part only while its values are the ones it showed. The rest, with why,
+/// and the registry fingerprints the run is bound to.
+fn privacy_to_run(privacy: Vec<Finding>, shown: &PrivacyShown, world: &dyn World) -> (Vec<Finding>, Vec<String>, HashMap<String, u64>) {
+    let (mut run, mut held, mut bound) = (Vec::new(), Vec::new(), HashMap::new());
+    for f in privacy {
+        let Some(part) = shown.parts.get(&key(&f.path)).filter(|p| p.runnable()) else {
+            held.push(format!("{}: not cleaned, the review showed it held back. Review it again to include it", f.title));
+            continue;
+        };
+        if let (Some((n, fp)), Source::Rule(id)) = (part.values, &f.source) {
+            match world.registry_values(id) {
+                Some((_, now)) if now == fp => {
+                    bound.insert(id.clone(), fp);
+                }
+                Some((m, _)) => {
+                    held.push(format!("{}: not cleaned, its values changed since the review ({m} now, {n} reviewed). Review it again", f.title));
+                    continue;
+                }
+                None => {
+                    held.push(format!("{}: not cleaned, its values couldn't be read again", f.title));
+                    continue;
+                }
+            }
+        }
+        run.push(f);
+    }
+    (run, held, bound)
 }
 
 /// The programs running as last looked at, and when (None inside: Windows couldn't say).
@@ -348,7 +451,7 @@ pub struct Hold<'a> {
 /// 1.0.16's `cleanup_start`, from the review sheet's red button: each item is checked again
 /// first, and the gates come in 1.0.16's order. On `Ok` the clean-up is running
 /// ([`Cleanup::running`]); on `Err` nothing ran.
-pub fn start(c: &mut Cleanup, a: Option<&Active>, h: Hold, world: &dyn World) -> Result<Started, Refusal> {
+pub fn start(c: &mut Cleanup, a: Option<&Active>, h: Hold, shown: &PrivacyShown, world: &dyn World) -> Result<Started, Refusal> {
     if world.read_only() || c.running().is_some() || h.busy {
         return Err(Refusal::Busy);
     }
@@ -408,6 +511,13 @@ pub fn start(c: &mut Cleanup, a: Option<&Active>, h: Hold, world: &dyn World) ->
     }
     let bin_on = h.recycle_on;
     let procs = h.procs.clone().map(|(_, p)| p);
+    // of the privacy parts, only what the review showed as runnable, a registry part only with
+    // the values it showed
+    let (privacy, privacy_held, registry) = privacy_to_run(privacy, shown, world);
+    held.extend(privacy_held);
+    // the registry removals bound to what was reviewed, before anything can run: a value added
+    // since stays (a part the plan then holds back is bound for nothing)
+    world.bind_registry(registry);
     // the privacy sets after the rest, checked the same way (their own set checks inside)
     let plan = c.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, bin_on, |f| part_gate(a, f), |f| app_open(a, procs.as_ref(), f));
     if plan.items().is_empty() {
@@ -431,6 +541,8 @@ pub struct PrivacyRow {
     pub files: Vec<(PathBuf, u64)>,
     /// Rows a database edit would take out.
     pub rows: u64,
+    /// The review holds it back (its files couldn't be read when it opened): it doesn't run.
+    pub held: bool,
 }
 
 /// What the review shows, worked out as 1.0.16's `cleanup_review_xaml` works it out: the items
@@ -441,7 +553,8 @@ pub struct Review {
     /// What would run, with its place in the list.
     pub picked: Vec<(usize, Finding)>,
     pub held: Vec<(Finding, String)>,
-    /// The privacy parts that would run (the tests hold it against what runs).
+    /// The privacy parts that would run: only those the review showed as runnable (the tests
+    /// hold it against what runs).
     #[cfg_attr(not(test), allow(dead_code))]
     pub privacy: Vec<Finding>,
     pub privacy_rows: Vec<PrivacyRow>,
@@ -488,8 +601,10 @@ pub fn review_row(c: &Cleanup, f: &Finding, bin_on: bool) -> (String, String) {
     (words, right)
 }
 
-/// The review of the ticks, as the sheet shows it. `procs`: the programs running, as last read.
-pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Option<&Option<HashSet<String>>>, now: SystemTime) -> Review {
+/// The review of the ticks, as the sheet shows it. `procs`: the programs running, as last read;
+/// `shown`: the privacy parts as the review read them when it opened ([`privacy_shown`]).
+#[allow(clippy::too_many_arguments)]
+pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Option<&Option<HashSet<String>>>, now: SystemTime, shown: &PrivacyShown) -> Review {
     use sprawl_shell::cleanup_logic::{
         final_action, goes_to_bin, kept_inside, lead_line, outcome, own_ok_words, review_is_danger, review_method, review_title, scan_age_words, Fate,
     };
@@ -497,7 +612,10 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
     let all = ticked(c, a);
     // what the run will hold back is shown with its reason, and not counted
     let (picked, held) = c.review_split(all, || memory.kept_paths(), bin_on);
-    let privacy = ticked_privacy(c, a);
+    // a privacy part runs only as the review showed it when it opened; one it holds back says so
+    let ticked_privacy = ticked_privacy(c, a);
+    let runnable = |f: &Finding| shown.parts.get(&key(&f.path)).is_some_and(ShownPart::runnable);
+    let privacy: Vec<Finding> = ticked_privacy.iter().filter(|f| runnable(f)).cloned().collect();
     let bytes: u64 = picked.iter().map(|(_, f)| c.review_size(f).0).sum();
     let up_to = picked.iter().any(|(_, f)| c.review_size(f).1);
     let own = picked.iter().any(|(_, f)| f.risk >= Risk::Orange);
@@ -528,11 +646,11 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
             _ => {}
         }
     }
-    // the privacy parts: each with what it removes and its exact files
-    let sp = spare(a, memory);
+    // the privacy parts: each with what it removes and its exact files, as read when the review
+    // opened
     let mut privacy_rows = Vec::new();
     let mut privacy_open: Vec<String> = Vec::new();
-    for f in &privacy {
+    for f in &ticked_privacy {
         let browser = match &f.source {
             Source::Rule(id) => sprawl_advisor::privacy::part(id),
             _ => None,
@@ -541,7 +659,7 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
             Source::Rule(id) => sprawl_advisor::regclean::part(id),
             _ => None,
         };
-        let preview = clean::action(f).and_then(|(act, _)| clean::preview(&f.path, &act, &sp, 0));
+        let part = shown.parts.get(&key(&f.path));
         if let Some((app, _)) = app_open(a, procs, f) {
             let short = browser.map_or(app.as_str(), |p| p.browser().short).to_string();
             if !privacy_open.contains(&short) {
@@ -552,9 +670,11 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
             title: f.title.clone(),
             risk: f.risk,
             cost: browser.map_or_else(|| reg.map_or("", |p| p.cost), |p| p.cost),
-            values: reg.map(|p| a.report.registry_counts.get(p.id).copied().unwrap_or(0)),
-            files: preview.as_ref().map(|p| p.biggest.clone()).unwrap_or_default(),
-            rows: preview.as_ref().map_or(0, |p| p.rows),
+            // the values the review read (the removal is bound to exactly those), not the report's
+            values: reg.and(part.and_then(|p| p.values)).map(|(n, _)| n),
+            files: part.map(|p| p.files.clone()).unwrap_or_default(),
+            rows: part.map_or(0, |p| p.rows),
+            held: !runnable(f),
         });
     }
     Review {
@@ -614,7 +734,7 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
             }
             let memory_changed = &mut *h.memory_changed;
             let hold = Hold { memory: h.memory, memory_error: h.memory_error, recycle_on: h.recycle_on, procs: h.procs, busy: h.busy, memory_changed };
-            match start(c, a, hold, world) {
+            match start(c, a, hold, &flow.privacy_shown, world) {
                 Ok(s) => {
                     flow.started();
                     flow.said = s.said;
@@ -682,7 +802,8 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
                 if !ticked_privacy(c, a).is_empty() {
                     c.review_ticks();
                     let origin = flow.origin.unwrap_or(Origin::Cleaners);
-                    flow.opened(origin, &a.tree.root_path);
+                    let shown = privacy_shown(c, a, h.memory, world);
+                    flow.opened(origin, &a.tree.root_path, shown);
                 }
             }
         }
@@ -841,11 +962,16 @@ pub struct FlowState {
     /// the Cleaners tab's), a read in flight read again.
     pub remake_advisor: bool,
     pub remake_cleaners: bool,
+    /// The privacy parts as the open review read them: what the sheet shows of them, and all a
+    /// press on its red button may run of them.
+    pub privacy_shown: PrivacyShown,
 }
 
 impl FlowState {
-    /// The review opened for `origin`'s report of the tree rooted at `root`.
-    pub fn opened(&mut self, origin: Origin, root: &std::path::Path) {
+    /// The review opened for `origin`'s report of the tree rooted at `root`, its privacy parts
+    /// read as `shown` ([`privacy_shown`]).
+    pub fn opened(&mut self, origin: Origin, root: &std::path::Path, shown: PrivacyShown) {
+        self.privacy_shown = shown;
         self.sheet_gen = self.sheet_gen.wrapping_add(1);
         self.swallow = true;
         self.origin = Some(origin);
