@@ -1,9 +1,17 @@
 //! Clean-up done by Sprawl itself, in place of the PowerShell functions in [`RM_FN`]
 //! (which stay for "Save as script"). Same guarantees as those:
 //! - a junction or symbolic link is removed itself, never followed (also one made after the scan,
-//!   or one swapped in for a folder while it is being cleaned: see [`run`]);
-//! - a cloud or offline folder is never listed, and stays, also one that is a reparse point
-//!   (deleting it could take what it holds in the cloud away with it);
+//!   or one swapped in for a folder while it is being cleaned: see [`run`]); one that is cloud
+//!   or offline stays;
+//! - what is cloud or offline stays, deleted for good or sent to the Recycle Bin, file, folder
+//!   or link, and such a folder is never listed (listing it can download it). Sprawl knows it
+//!   by any of the offline, recall-on-open and recall-on-data-access attributes (0x1000,
+//!   0x40000, 0x400000), and takes every folder with a reparse point that isn't a link as one
+//!   too, bits or none (a cloud folder's tag can come without them). Deleting one could delete
+//!   it in the cloud and on every device it syncs to, for next to no space here. A file with
+//!   a reparse point that isn't a link and none of those bits (a cloud file wholly on this PC,
+//!   a compressed one) is not told from a local file: deleted for good it goes as one, and the
+//!   Recycle Bin leaves it;
 //! - a name ending in a dot or space is skipped (Windows would act on its namesake);
 //! - read-only files go too; a folder's read-only bit is cleared only once it is empty;
 //! - `clear` and `match` do nothing when their folder is no longer a plain folder;
