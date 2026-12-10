@@ -2134,6 +2134,16 @@ fn fixture_reader(fixture: Arc<Fixture>, discover: impl Fn(&Job, &Fixture) -> Ve
     })
 }
 
+/// The rule packs a run that reads none of the user's analyses with: the built-in rules, a
+/// picture's expanded to its fixture (the folder `SystemDrive` names), as the Cleaners read
+/// does.
+pub fn sealed_packs() -> Vec<sprawl_advisor::RulePack> {
+    std::env::var_os("SystemDrive")
+        .map(PathBuf::from)
+        .and_then(|root| Fixture::open(&root, |name| std::env::var_os(name).map(PathBuf::from)).ok())
+        .map_or_else(|| vec![sprawl_advisor::RulePack::builtin()], |f| f.analysis().packs)
+}
+
 struct Fixture {
     dir: sprawl_core::local::Directory,
     home: PathBuf,

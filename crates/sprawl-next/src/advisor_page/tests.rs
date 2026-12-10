@@ -972,6 +972,35 @@ fn a_cleaners_result_keeps_its_held_privacy_ticks_while_the_advisor_paints() {
     assert_eq!(pg.take_tab(), Some(crate::page::CLEANERS_TAB));
 }
 
+/// A file removed when it goes out of scope (also when the test fails).
+struct Gone(PathBuf);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn a_sealed_runs_advice_opens_nothing_of_the_users_or_the_machines() {
+    // a rule pack of the user's that can't be parsed, where an analysis that opened the user's
+    // packs would find it and list it as refused (the tests' own APPDATA, never the profile's)
+    let dir = sprawl_advisor::memory::rules_dir().expect("a rules folder");
+    let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join("AppData");
+    assert!(!dir.starts_with(&profile), "the tests' APPDATA is not the user's: {}", dir.display());
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = Gone(dir.join(format!("sprawl-test-{}-unparsable.toml", std::process::id())));
+    std::fs::write(&bad.0, "this is [[[ not a rule pack").unwrap();
+    // a picture's or a timed run's page, its report made as the first paint makes it
+    let mut pg = page_with(vec![], Policy::SEALED);
+    pg.report = None;
+    pg.start_analysis();
+    assert!(pg.poll_analysis());
+    let r = pg.report.as_ref().expect("a report");
+    assert!(r.refused.is_empty(), "no rule pack of the user's was opened: {:?}", r.refused);
+    assert!(r.apps.is_empty() && r.registry_counts.is_empty(), "no installed program, no registry list");
+}
+
 #[test]
 fn a_report_owed_after_put_back_is_made_when_the_advisor_shows() {
     let mut pg = page(vec![cache()]);

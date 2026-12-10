@@ -51,7 +51,7 @@ use sprawl_advisor::finding::Group as FGroup;
 use sprawl_advisor::memory::Memory;
 use sprawl_advisor::{Finding, Remedy, Risk};
 use sprawl_core::{Progress, Tree};
-use sprawl_shell::advisor_report::{analyse, Report};
+use sprawl_shell::advisor_report::{analyse, analyse_sealed, Report};
 use sprawl_shell::cleaners_rows::goal_may_pick;
 use sprawl_shell::cleanup_logic::{enough_ticks, key, needs_admin, safe_ticks, still_tickable, untickable};
 use sprawl_shell::settings::Settings;
@@ -579,7 +579,12 @@ impl AdvisorPage {
             };
             let measured_at = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let stop = p2.clone();
-            let report = sprawl_shell::advisor_logic::caught(|| analyse(&t2, gen, &memory, false, measured_at, move || stop.is_cancelled()).0);
+            // a run that reads none of the user's (a picture's, a timed run's): the scan and the
+            // built-in rules only (a picture's on its fixture), nothing of the machine's
+            let report = sprawl_shell::advisor_logic::caught(|| match profile {
+                true => analyse(&t2, gen, &memory, false, measured_at, move || stop.is_cancelled()).0,
+                false => analyse_sealed(&t2, gen, &memory, measured_at, crate::cleaners_page::sealed_packs(), move || stop.is_cancelled()).0,
+            });
             let report = report.filter(|_| !p2.is_cancelled());
             let ai = if profile { sprawl_advisor::config::AiConfig::load().provider } else { Provider::Off };
             let _ = tx.send((loaded, report, rules_gen, ai));

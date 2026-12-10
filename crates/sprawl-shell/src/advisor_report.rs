@@ -84,6 +84,39 @@ pub fn analyse(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, me
     analyse_in(tree, gen, memory, privacy_on, measured_at, None, stop, &Machine)
 }
 
+/// [`analyse`] for a run that reads none of the user's (a picture's, a timed run's): the scan
+/// and `packs` only (the built-in rules, a picture's expanded to its fixture). No installed
+/// programs or usage history, no rule packs of the user's or the community's, no privacy parts
+/// or registry lists, presence from the scan alone.
+pub fn analyse_sealed(tree: &Arc<Tree>, gen: u64, memory: &Memory, measured_at: u64, packs: Vec<RulePack>, stop: impl Fn() -> bool + Send + Clone + 'static) -> (Report, Arc<Facts>) {
+    analyse_in(tree, gen, memory, false, measured_at, None, stop, &Sealed(packs))
+}
+
+/// The sources of [`analyse_sealed`].
+struct Sealed(Vec<RulePack>);
+
+impl LiveSources for Sealed {
+    fn inputs(&self, _tree: &Tree, _memory: &Memory) -> (Facts, RuleInputs) {
+        (Facts::from_apps(Vec::new()), (self.0.clone(), Vec::new()))
+    }
+
+    fn presence(&self, tree: &Tree, catalogue: &[sprawl_advisor::cleaners::CleanerDef], findings: &[Finding]) -> Vec<sprawl_advisor::cleaners::Presence> {
+        crate::cleaners_logic::presences_in(tree, catalogue, findings, |tree, def, found| {
+            use sprawl_advisor::cleaners::{presence_in_scan, Presence};
+            if presence_in_scan(tree, def, found) { Presence::InScan } else { Presence::Absent }
+        })
+    }
+
+    fn registry_counts(&self) -> std::collections::HashMap<String, usize> {
+        Default::default()
+    }
+
+    fn advise(&self, tree: &Tree, packs: &[RulePack], facts: &Facts, _privacy: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> sprawl_advisor::Advice {
+        // never the privacy parts: they read the profile's browsers and the registry's lists
+        sprawl_advisor::advise_report_until(tree, packs, facts, false, stop)
+    }
+}
+
 pub struct FixtureAnalysis {
     pub home: PathBuf,
     pub places: sprawl_advisor::privacy::Places,
