@@ -2671,6 +2671,7 @@ dependencies = [
  "sprawl-advisor",
  "sprawl-core",
  "sprawl-install",
+ "sprawl-map",
  "sprawl-shell",
  "windows",
  "windows-collections 0.100.0",
@@ -2719,6 +2720,16 @@ dependencies = [
  "serde_json",
  "sha2",
  "sprawl-core",
+ "windows",
+]
+
+[[package]]
+name = "sprawl-map"
+version = "1.0.16"
+dependencies = [
+ "sprawl-advisor",
+ "sprawl-core",
+ "sprawl-shell",
  "windows",
 ]
 

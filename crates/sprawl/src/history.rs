@@ -6,7 +6,7 @@
 use sprawl_advisor::history;
 use sprawl_core::ROOT;
 
-pub(crate) use crate::history_logic::{change_colour, Hist};
+pub(crate) use crate::history_logic::Hist;
 use crate::history_logic::{earlier_entries, unreadable_line, HistSizes};
 #[cfg(test)]
 use crate::history_logic::snap_against;

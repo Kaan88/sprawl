@@ -14,7 +14,7 @@ fn top_kids(c: &Ctx, most: usize) -> Vec<usize> {
 }
 
 /// Folders as soap bubbles: area is size; they drift to the middle and push each other apart.
-pub(crate) fn suds(c: &Ctx, o: &mut Out, state: &mut HashMap<usize, [f32; 4]>) {
+pub fn suds(c: &Ctx, o: &mut Out, state: &mut HashMap<usize, [f32; 4]>) {
     let kids = top_kids(c, 42);
     let total: f32 = kids.iter().map(|&k| (c.size)(k) as f32).sum::<f32>().max(1.0);
     let area = c.w * c.h * 0.36;
@@ -164,7 +164,7 @@ fn power_cells(seeds: &[(usize, [f32; 2], f32)], rect: [f32; 4]) -> Vec<Vec<[f32
 
 /// A Voronoi treemap: each child of the root a pane whose area follows its size, relaxing every
 /// frame (weights adjust, seeds move to their pane's middle).
-pub(crate) fn glass(c: &Ctx, o: &mut Out, seeds: &mut Vec<(usize, [f32; 2], f32)>, made_for: &mut Option<GlassFor>) {
+pub fn glass(c: &Ctx, o: &mut Out, seeds: &mut Vec<(usize, [f32; 2], f32)>, made_for: &mut Option<GlassFor>) {
     let kids = top_kids(c, 60);
     let rect = [10.0, 10.0, c.w - 20.0, c.h - 20.0];
     // the folder, the scan and the panel's size the panes are laid out for; a new one starts over
@@ -215,7 +215,7 @@ pub(crate) fn glass(c: &Ctx, o: &mut Out, seeds: &mut Vec<(usize, [f32; 2], f32)
 
 /// What the glass's panes are laid out for, and how many frames they have relaxed.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct GlassFor {
+pub struct GlassFor {
     root: usize,
     gen: u64,
     size: (u32, u32),
@@ -263,7 +263,7 @@ fn relax(seeds: &mut [(usize, [f32; 2], f32)], size: &dyn Fn(usize) -> f32, rect
 use sprawl_core::kinds::family;
 
 /// Every file type as a bar around a ring, grouped by family; length is the square root of bytes.
-pub(crate) fn spectrum(c: &Ctx, o: &mut Out) {
+pub fn spectrum(c: &Ctx, o: &mut Out) {
     let stats = memo("exts", c, || {
         let mut by: HashMap<String, (u64, u64)> = HashMap::new();
         let mut stack = vec![c.root];

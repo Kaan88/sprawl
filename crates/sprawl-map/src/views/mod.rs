@@ -1,4 +1,4 @@
-﻿//! The other views of the map panel (from the View Lab): each one builds coloured triangles,
+//! The other views of the map panel (from the View Lab): each one builds coloured triangles,
 //! lines, labels and hit shapes every frame from the scanned tree, drawn by the GPU's mesh pass.
 //! The treemap, the city and the galaxy stay in `scene` and `galaxy`.
 
@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use sprawl_core::{Tree, ROOT};
 
 use crate::gpu::{Label, Vertex};
-use crate::state::{text, State};
+
 
 mod flat;
 mod packed;
@@ -17,7 +17,7 @@ mod three;
 
 /// One of the other views.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub(crate) enum Kind {
+pub enum Kind {
     Rings,
     Flame,
     Waffle,
@@ -38,7 +38,7 @@ pub(crate) enum Kind {
 }
 
 /// (view, its command, its name, what to do with it)
-pub(crate) const ALL: [(Kind, &str, &str, &str); 17] = [
+pub const ALL: [(Kind, &str, &str, &str); 17] = [
     (Kind::Rings, "ViewRings", "Rings", "Rings: one ring per folder level, arc length is size. Double-click a ring to zoom in, the centre to go back."),
     (Kind::Flame, "ViewFlame", "Flame Stack", "Flame Stack: width is size, height is depth. Double-click a bar to zoom in, the base to go back."),
     (Kind::Waffle, "ViewWaffle", "Waffle", "Waffle: every square is the same number of bytes; the glowing ones can be won back. The Showing button limits it to those."),
@@ -60,7 +60,7 @@ pub(crate) const ALL: [(Kind, &str, &str, &str); 17] = [
 
 /// What the colours of the views mean.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
-pub(crate) enum Paint {
+pub enum Paint {
     #[default]
     Types,
     Risk,
@@ -68,10 +68,10 @@ pub(crate) enum Paint {
     Growth,
 }
 
-pub(crate) const PAINTS: [(Paint, &str, &str); 4] = [(Paint::Types, "PaintTypes", "Types"), (Paint::Risk, "PaintRisk", "Risk"), (Paint::Owner, "PaintOwner", "Owner"), (Paint::Growth, "PaintGrowth", "Growth")];
+pub const PAINTS: [(Paint, &str, &str); 4] = [(Paint::Types, "PaintTypes", "Types"), (Paint::Risk, "PaintRisk", "Risk"), (Paint::Owner, "PaintOwner", "Owner"), (Paint::Growth, "PaintGrowth", "Growth")];
 
 /// The More views menu: (group, its views). The last group is a submenu.
-pub(crate) const GROUPS: [(&str, &[Kind]); 4] = [
+pub const GROUPS: [(&str, &[Kind]); 4] = [
     ("Size", &[Kind::Rings, Kind::Flame, Kind::Waffle, Kind::Suds, Kind::Glass]),
     ("What can go", &[Kind::Flow]),
     ("Over time", &[Kind::Tideline]),
@@ -80,27 +80,27 @@ pub(crate) const GROUPS: [(&str, &[Kind]); 4] = [
 
 impl Kind {
     /// The hint's first clause: what the view shows, for its menu entry.
-    pub(crate) fn short(self) -> &'static str {
+    pub fn short(self) -> &'static str {
         let h = self.hint();
         let body = h.split_once(": ").map_or(h, |x| x.1);
         let end = body.find(['.', ';', ',']).unwrap_or(body.len());
         &body[..end]
     }
 
-    pub(crate) fn is_3d(self) -> bool {
+    pub fn is_3d(self) -> bool {
         matches!(self, Kind::Rose | Kind::Ridgeline | Kind::Molecule)
     }
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         ALL.iter().find(|a| a.0 == self).map_or("", |a| a.2)
     }
-    pub(crate) fn hint(self) -> &'static str {
+    pub fn hint(self) -> &'static str {
         ALL.iter().find(|a| a.0 == self).map_or("", |a| a.3)
     }
 }
 
 /// A shape the pointer can hit, and the node it stands for.
 #[derive(Clone, Debug)]
-pub(crate) enum Shape {
+pub enum Shape {
     Rect([f32; 4]),
     /// Centre, inner and outer radius, start and end angle (radians, clockwise from up).
     Wedge([f32; 2], f32, f32, f32, f32),
@@ -141,7 +141,7 @@ impl Shape {
 
 /// What a view draws in one frame.
 #[derive(Default)]
-pub(crate) struct Out {
+pub struct Out {
     pub tris: Vec<Vertex>,
     pub lines: Vec<Vertex>,
     pub labels: Vec<Label>,
@@ -150,15 +150,15 @@ pub(crate) struct Out {
     pub tips: Vec<(Shape, String)>,
 }
 
-pub(crate) fn rgba(c: [f32; 3], a: f32) -> [f32; 4] {
+pub fn rgba(c: [f32; 3], a: f32) -> [f32; 4] {
     [c[0], c[1], c[2], a]
 }
 
-pub(crate) fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+pub fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
-pub(crate) fn scale(c: [f32; 3], k: f32) -> [f32; 3] {
+pub fn scale(c: [f32; 3], k: f32) -> [f32; 3] {
     [(c[0] * k).min(1.0), (c[1] * k).min(1.0), (c[2] * k).min(1.0)]
 }
 
@@ -250,7 +250,7 @@ impl Out {
 }
 
 /// What a view gets to build its frame.
-pub(crate) struct Ctx<'a> {
+pub struct Ctx<'a> {
     pub tree: &'a Tree,
     /// Changes whenever the tree does (for what a view keeps between frames).
     pub gen: u64,
@@ -318,7 +318,7 @@ impl Ctx<'_> {
 
 /// A 3D view's camera: turned by dragging, closer with the wheel.
 #[derive(Clone, Copy)]
-pub(crate) struct Cam {
+pub struct Cam {
     pub yaw: f32,
     pub tilt: f32,
     pub dist: f32,
@@ -332,7 +332,7 @@ impl Default for Cam {
 
 /// The views' state, kept in the map.
 #[derive(Default)]
-pub(crate) struct Views {
+pub struct Views {
     pub kind: Option<Kind>,
     pub paint: Paint,
     /// The map key's XAML, as last loaded.
@@ -364,195 +364,116 @@ pub(crate) struct Views {
     pub terrain: Option<(usize, u64, Paint, three::Terrain)>,
 }
 
-fn time_now() -> f32 {
+/// Seconds since the views first asked (the clock every view's motion runs on).
+pub fn time_now() -> f32 {
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f32()
 }
 
-impl State {
-    /// One of the other views is on, over a finished scan.
-    pub(crate) fn views_on(&self) -> bool {
-        self.map.views.kind.is_some() && self.tree.is_some() && self.map.live.is_none()
-    }
+/// What a view's frame is built from, besides the views' own state ([`Views::frame`]).
+pub struct FrameIn<'a> {
+    pub tree: &'a Tree,
+    /// Changes whenever the tree does.
+    pub gen: u64,
+    /// The map's root.
+    pub root: usize,
+    /// Animations on (else no intro, no ambient motion, and no redraw once nothing changes).
+    pub animate: bool,
+    pub selected: Option<usize>,
+    pub show_labels: bool,
+    /// The map has been drawn since it last changed.
+    pub drawn_once: bool,
+    /// The size shown (length or allocated).
+    pub size: &'a dyn Fn(usize) -> u64,
+    pub fmt: &'a dyn Fn(u64) -> String,
+    /// File type colours.
+    pub ext_colour: &'a dyn Fn(&str) -> [f32; 3],
+    /// The map's size in DIPs.
+    pub w: f32,
+    pub h: f32,
+}
 
-    /// Switch to view `k` (None: back to the treemap, city or galaxy buttons).
-    pub(crate) fn set_view_kind(&mut self, k: Option<Kind>) {
-        self.map.views.kind = k;
-        self.map.views.hover = None;
-        self.map.views.shown = None;
-        self.map.views.cam = Cam::default();
-        if k.is_some() {
-            // the three buttons all look off while another view is on
-            for name in ["ModeMap", "ModeCity", "ModeGalaxy"] {
-                crate::look::paint(&self.root, name, crate::look::Pick::Mode, false);
-            }
+/// The colour of every node under the colour switch `paint`: a node's own colour when it has
+/// one (a file's type, a finding's risk, an app's colour, a growth code), and a folder without
+/// one the mix of its contents weighted by size (under Types, its biggest child's).
+/// `risk`, `growth` and `owners` are the Advisor's (empty without a report); `colours` is each
+/// of the biggest types' place among the colours.
+pub fn node_colours(t: &Tree, paint: Paint, risk: &[u8], growth: Option<&[u8]>, owners: &[Option<u32>], colours: &HashMap<String, usize>) -> Vec<[f32; 3]> {
+    let n = t.nodes.len();
+    let grey = [0.30, 0.33, 0.40];
+    let type_colour = |i: usize| -> [f32; 3] {
+        let ext = t.nodes[i].extension();
+        colours.get(&ext).map(|&k| palette(k)).unwrap_or([crate::paint::GREY.0 as f32 / 255.0, crate::paint::GREY.1 as f32 / 255.0, crate::paint::GREY.2 as f32 / 255.0])
+    };
+    // a node's own colour, when it has one; folders without one take their contents' mix
+    let fixed = |i: usize| -> Option<[f32; 3]> {
+        match paint {
+            Paint::Types => (!t.nodes[i].is_dir).then(|| type_colour(i)),
+            Paint::Risk => match risk.get(i).copied().unwrap_or(0) {
+                0 => (!t.nodes[i].is_dir).then_some(grey),
+                c => Some(crate::paint::lens_colour(c)),
+            },
+            Paint::Owner => match owners.get(i).copied().flatten() {
+                Some(o) => Some(palette(o as usize * 7 + 3)),
+                None => (!t.nodes[i].is_dir).then_some(grey),
+            },
+            Paint::Growth => match growth.map_or(0, |g| g[i]) {
+                0 => (!t.nodes[i].is_dir).then_some(grey),
+                c => Some(crate::paint::lens_colour(c)),
+            },
         }
-        crate::look::paint(&self.root, "ViewMore", crate::look::Pick::Mode, k.is_some());
-        text(&self.root, "ViewMoreText", k.map_or("More views", |k| k.name()));
-        if let Ok(e) = crate::state::find::<crate::bindings::Microsoft::UI::Xaml::UIElement>(&self.root, "ViewOnly") {
-            let _ = e.SetVisibility(if k == Some(Kind::Waffle) { crate::bindings::Microsoft::UI::Xaml::Visibility::Visible } else { crate::bindings::Microsoft::UI::Xaml::Visibility::Collapsed });
-        }
-        // the view's hint as a caption on the map, where it is looked at
-        text(&self.root, "MapCaption", k.map_or("", |k| k.hint()));
-        if let Ok(e) = crate::state::find::<crate::bindings::Microsoft::UI::Xaml::UIElement>(&self.root, "MapCaption") {
-            let _ = e.SetVisibility(if k.is_some() { crate::bindings::Microsoft::UI::Xaml::Visibility::Visible } else { crate::bindings::Microsoft::UI::Xaml::Visibility::Collapsed });
-        }
-        // remembered for next time
-        if let Some(k) = k {
-            if let Some(cmd) = ALL.iter().find(|a| a.0 == k).map(|a| a.1) {
-                self.settings.set("view", cmd);
-                self.persist_settings();
-            }
-        }
-        self.map.drawn_once = false;
-        self.tweaks_room();
-        self.render_map();
+    };
+    // bottom-up, weighted by size: a pre-order list walked backwards
+    let mut order = Vec::with_capacity(n);
+    let mut stack = vec![ROOT];
+    while let Some(i) = stack.pop() {
+        order.push(i);
+        stack.extend_from_slice(&t.nodes[i].children);
     }
-
-    pub(crate) fn set_paint(&mut self, p: Paint) {
-        self.map.views.paint = p;
-        text(&self.root, "ViewPaintText", &format!("Colour: {}", PAINTS.iter().find(|x| x.0 == p).map_or("", |x| x.2)));
-        if let Some(cmd) = PAINTS.iter().find(|x| x.0 == p).map(|x| x.1) {
-            self.settings.set("paint", cmd);
-            self.persist_settings();
-        }
-        self.map.drawn_once = false;
-        self.render_map();
-    }
-
-    /// The key in the map's corner: what the colours mean now, or why there is nothing to show.
-    pub(crate) fn update_map_key(&mut self) {
-        let hex = |c: [f32; 3]| format!("#FF{:02X}{:02X}{:02X}", (c[0].clamp(0.0, 1.0) * 255.0) as u8, (c[1].clamp(0.0, 1.0) * 255.0) as u8, (c[2].clamp(0.0, 1.0) * 255.0) as u8);
-        let swatch = |c: [f32; 3], label: &str| {
-            format!(
-                r##"<StackPanel Orientation="Horizontal" Spacing="5"><Rectangle Width="10" Height="10" RadiusX="2" RadiusY="2" Fill="{}" VerticalAlignment="Center"/><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text1}}"/></StackPanel>"##,
-                hex(c),
-                crate::ui::esc(label)
-            )
+    let mut acc = vec![[0f64; 4]; n];
+    let mut out = vec![grey; n];
+    // (size, colour) of each folder's biggest child, for Types
+    let mut biggest: Vec<(u64, Option<[f32; 3]>)> = vec![(0, None); n];
+    for &i in order.iter().rev() {
+        let c = match fixed(i) {
+            Some(c) => c,
+            None if paint == Paint::Types && biggest[i].1.is_some() => biggest[i].1.unwrap(),
+            None if acc[i][3] > 0.0 => [(acc[i][0] / acc[i][3]) as f32, (acc[i][1] / acc[i][3]) as f32, (acc[i][2] / acc[i][3]) as f32],
+            None => grey,
         };
-        let note = |t: &str| format!(r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}"/>"##, crate::ui::esc(t));
-        let grey = [0.30, 0.33, 0.40];
-        let paint = self.map.views.paint;
-        let report = self.advice().is_some();
-        let body = match paint {
-            Paint::Types => {
-                let mut top: Vec<&crate::state::ExtRow> = self.exts.iter().collect();
-                top.sort_by_key(|e| std::cmp::Reverse(e.size));
-                top.iter().take(6).map(|e| swatch(self.colours.get(&e.ext).map(|&k| palette(k)).unwrap_or(grey), &if e.ext.is_empty() { "(none)".to_string() } else { format!(".{}", e.ext) })).collect::<String>()
+        out[i] = c;
+        if let Some(p) = t.nodes[i].parent {
+            if t.nodes[i].size >= biggest[p].0 {
+                biggest[p] = (t.nodes[i].size, Some(c));
             }
-            Paint::Risk if !report => note("Risk needs the Advisor's check: open the Advisor tab."),
-            Paint::Risk if self.advice().is_some_and(|r| !r.lens.iter().any(|&c| c > 0)) => note("Risk: nothing here can be cleaned, so nothing is lit."),
-            Paint::Risk => [(1u8, "Safe to delete"), (2, "Takes time to get back"), (3, "Your own files")].iter().map(|(c, l)| swatch(crate::advisor::lens_colour(*c), l)).collect::<String>() + &swatch(grey, "Nothing found"),
-            Paint::Owner if !self.views_on() => note("Owner colours show only in the More views (Rings, Suds and others)."),
-            Paint::Owner if !report => note("Owner needs the Advisor's check: open the Advisor tab."),
-            Paint::Owner => note("One colour per app") + &swatch(grey, "No known owner"),
-            Paint::Growth if !report || self.advice().is_some_and(|r| r.growth.is_none()) => note("Growth needs an earlier scan of this folder, a day or more ago. History plays what there is."),
-            Paint::Growth if self.advisor.growth_lens.as_ref().is_none_or(|(_, l)| !l.iter().any(|&c| c > 0)) => note("Growth: nothing grew since the scan before."),
-            Paint::Growth => note("Lit: what grew since the scan before. More in Advisor > Growth."),
-        };
-        let xaml = format!(r##"<StackPanel {} Orientation="Horizontal" Spacing="12">{body}</StackPanel>"##, crate::ui::NS);
-        if self.map.views.key_shown == xaml {
-            return;
-        }
-        let Ok(host) = crate::state::find::<crate::bindings::Microsoft::UI::Xaml::Controls::Border>(&self.root, "MapKey") else { return };
-        if let Ok(el) = crate::state::load::<crate::bindings::Microsoft::UI::Xaml::UIElement>(&xaml) {
-            let _ = host.SetChild(&el);
-            self.map.views.key_shown = xaml;
+            let w = t.nodes[i].size.max(1) as f64;
+            for k in 0..3 {
+                acc[p][k] += c[k] as f64 * w;
+            }
+            acc[p][3] += w;
         }
     }
+    out
+}
 
-    /// The colours, reclaimable bytes and risk of every node, worked out again when the tree, the
-    /// colour switch or the Advisor's report changed.
-    fn views_cache(&mut self) {
-        let Some(t) = self.tree.clone() else { return };
-        let paint = self.map.views.paint;
-        let report_gen = self.advice().map(|r| r.tree);
-        if self.map.views.cache.as_ref().is_some_and(|c| c.0 == self.tree_gen && c.1 == paint && c.2 == report_gen) {
-            return;
-        }
-        let n = t.nodes.len();
-        // lens codes from the report: risk of each node, and the growth codes
-        let risk: Vec<u8> = self.advice().filter(|r| r.lens.len() == n).map(|r| r.lens.to_vec()).unwrap_or_default();
-        let growth: Option<std::sync::Arc<Vec<u8>>> = self.advisor.growth_lens.as_ref().filter(|(g, l)| *g == self.tree_gen && l.len() == n).map(|(_, l)| l.clone());
-        let mut reclaim = vec![0u64; if risk.is_empty() { 0 } else { n }];
-        if let Some(r) = self.advice() {
-            if !reclaim.is_empty() {
-                for (i, f) in r.findings.iter().enumerate() {
-                    if !r.counted.get(i).copied().unwrap_or(false) || !matches!(f.remedy, sprawl_advisor::Remedy::Delete | sprawl_advisor::Remedy::Command) {
-                        continue;
-                    }
-                    let Some(k) = r.nodes.get(i).copied().flatten() else { continue };
-                    let mut p = Some(k);
-                    while let Some(q) = p {
-                        reclaim[q] = reclaim[q].saturating_add(f.bytes);
-                        p = t.nodes[q].parent;
-                    }
-                }
-            }
-        }
-        let owners: Vec<Option<u32>> = self.advice().filter(|r| r.owners.len() == n).map(|r| r.owners.clone()).unwrap_or_default();
-        let grey = [0.30, 0.33, 0.40];
-        let colours = &self.colours;
-        let type_colour = |i: usize| -> [f32; 3] {
-            let ext = t.nodes[i].extension();
-            colours.get(&ext).map(|&k| palette(k)).unwrap_or([crate::paint::GREY.0 as f32 / 255.0, crate::paint::GREY.1 as f32 / 255.0, crate::paint::GREY.2 as f32 / 255.0])
-        };
-        // a node's own colour, when it has one; folders without one take their contents' mix
-        let fixed = |i: usize| -> Option<[f32; 3]> {
-            match paint {
-                Paint::Types => (!t.nodes[i].is_dir).then(|| type_colour(i)),
-                Paint::Risk => match risk.get(i).copied().unwrap_or(0) {
-                    0 => (!t.nodes[i].is_dir).then_some(grey),
-                    c => Some(crate::advisor::lens_colour(c)),
-                },
-                Paint::Owner => match owners.get(i).copied().flatten() {
-                    Some(o) => Some(palette(o as usize * 7 + 3)),
-                    None => (!t.nodes[i].is_dir).then_some(grey),
-                },
-                Paint::Growth => match growth.as_ref().map_or(0, |g| g[i]) {
-                    0 => (!t.nodes[i].is_dir).then_some(grey),
-                    c => Some(crate::advisor::lens_colour(c)),
-                },
-            }
-        };
-        // bottom-up, weighted by size: a pre-order list walked backwards
-        let mut order = Vec::with_capacity(n);
-        let mut stack = vec![ROOT];
-        while let Some(i) = stack.pop() {
-            order.push(i);
-            stack.extend_from_slice(&t.nodes[i].children);
-        }
-        let mut acc = vec![[0f64; 4]; n];
-        let mut out = vec![grey; n];
-        // (size, colour) of each folder's biggest child, for Types
-        let mut biggest: Vec<(u64, Option<[f32; 3]>)> = vec![(0, None); n];
-        for &i in order.iter().rev() {
-            let c = match fixed(i) {
-                Some(c) => c,
-                None if paint == Paint::Types && biggest[i].1.is_some() => biggest[i].1.unwrap(),
-                None if acc[i][3] > 0.0 => [(acc[i][0] / acc[i][3]) as f32, (acc[i][1] / acc[i][3]) as f32, (acc[i][2] / acc[i][3]) as f32],
-                None => grey,
-            };
-            out[i] = c;
-            if let Some(p) = t.nodes[i].parent {
-                if t.nodes[i].size >= biggest[p].0 {
-                    biggest[p] = (t.nodes[i].size, Some(c));
-                }
-                let w = t.nodes[i].size.max(1) as f64;
-                for k in 0..3 {
-                    acc[p][k] += c[k] as f64 * w;
-                }
-                acc[p][3] += w;
-            }
-        }
-        self.map.views.cache = Some((self.tree_gen, paint, report_gen, out, reclaim, risk));
+impl Views {
+    /// The colours, reclaim and risk are those of (tree generation, colour switch, report
+    /// generation): nothing to work out again.
+    pub fn cache_holds(&self, gen: u64, paint: Paint, report: Option<u64>) -> bool {
+        self.cache.as_ref().is_some_and(|c| c.0 == gen && c.1 == paint && c.2 == report)
+    }
+
+    /// Keeps what [`node_colours`] and the report gave for (tree generation, colour switch,
+    /// report generation).
+    pub fn set_cache(&mut self, gen: u64, paint: Paint, report: Option<u64>, colour: Vec<[f32; 3]>, reclaim: Vec<u64>, risk: Vec<u8>) {
+        self.cache = Some((gen, paint, report, colour, reclaim, risk));
     }
 
     /// Earlier scans of this folder, as sizes of this tree's nodes then (oldest first), loaded
-    /// on another thread (a whole drive's snapshot takes a while).
-    fn views_history(&mut self) {
-        let gen = self.tree_gen;
-        let v = &mut self.map.views;
+    /// on another thread (a whole drive's snapshot takes a while). `gen` is the tree's
+    /// generation, `taken` when the tree was scanned.
+    pub fn load_history(&mut self, gen: u64, tree: Option<std::sync::Arc<Tree>>, taken: std::time::SystemTime) {
+        let v = self;
         if v.history.as_ref().is_some_and(|h| h.0 == gen) {
             return;
         }
@@ -565,8 +486,8 @@ impl State {
                 return;
             }
         }
-        let (Some(t), Some(base)) = (self.tree.clone(), sprawl_advisor::history::base_dir()) else { return };
-        let me = self.scan_taken - std::time::Duration::from_secs(2);
+        let (Some(t), Some(base)) = (tree, sprawl_advisor::history::base_dir()) else { return };
+        let me = taken - std::time::Duration::from_secs(2);
         let (tx, rx) = std::sync::mpsc::channel();
         v.history_rx = Some((gen, rx));
         std::thread::spawn(move || {
@@ -581,69 +502,57 @@ impl State {
         });
     }
 
-    /// Build this frame of the view on; true while it moves.
-    pub(crate) fn views_frame(&mut self) -> bool {
-        let Some(kind) = self.map.views.kind else { return false };
-        self.views_cache();
-        if matches!(kind, Kind::Tideline | Kind::TreeRings | Kind::Isobars | Kind::Rose) {
-            self.views_history();
-        }
-        let Some(t) = self.tree.clone() else { return false };
+    /// Build this frame of view `kind`; true while it moves. The cache must hold the tree's
+    /// colours ([`set_cache`](Self::set_cache)).
+    pub fn frame(&mut self, kind: Kind, f: FrameIn) -> bool {
         let now = time_now();
-        let key = (kind, self.map_root, self.tree_gen);
-        if self.map.views.shown != Some(key) {
-            self.map.views.shown = Some(key);
-            self.map.views.since = now;
+        let key = (kind, f.root, f.gen);
+        if self.shown != Some(key) {
+            self.shown = Some(key);
+            self.since = now;
         }
         // Animations off: no intro, no ambient motion, and no redraw once nothing changes (the
         // packed layouts get a few seconds to settle after a change)
-        let animate = self.map.scene.animate;
+        let animate = f.animate;
         if !animate {
             use std::hash::{Hash, Hasher};
-            let v = &self.map.views;
+            let v = &*self;
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (key, v.paint as u8, v.hover, self.selected, v.lens_focus, v.waffle_only, self.map.show_labels).hash(&mut h);
-            for f in [v.cam.yaw, v.cam.tilt, v.cam.dist, self.map.scene.w, self.map.scene.h] {
-                f.to_bits().hash(&mut h);
+            (key, v.paint as u8, v.hover, f.selected, v.lens_focus, v.waffle_only, f.show_labels).hash(&mut h);
+            for x in [v.cam.yaw, v.cam.tilt, v.cam.dist, f.w, f.h] {
+                x.to_bits().hash(&mut h);
             }
             (v.history.as_ref().map(|x| x.1.len()), v.cache.as_ref().map(|c| (c.0, c.2))).hash(&mut h);
             let stamp = h.finish();
             if stamp != v.stamp {
-                self.map.views.stamp = stamp;
-                self.map.views.stamp_at = now;
-            } else if now - v.stamp_at > 3.0 && self.map.drawn_once {
+                self.stamp = stamp;
+                self.stamp_at = now;
+            } else if now - v.stamp_at > 3.0 && f.drawn_once {
                 return false;
             }
         }
-        let by_alloc = self.map.by_alloc && self.alloc.len() == t.nodes.len();
-        let alloc = &self.alloc;
-        let size = |n: usize| if by_alloc { alloc[n] } else { t.nodes[n].size };
-        let units = self.units;
-        let fmt = |v: u64| crate::state::size_with(units, v);
-        let colours = &self.colours;
-        let ext_colour = |e: &str| colours.get(e).map(|&k| palette(k)).unwrap_or([0.45, 0.45, 0.48]);
-        let v = &mut self.map.views;
-        let (_, _, _, colour, reclaim, risk) = v.cache.as_ref().expect("cache");
+        let v = self;
+        let Some((_, _, _, colour, reclaim, risk)) = v.cache.as_ref() else { return false };
         let empty = Vec::new();
         let history = v.history.as_ref().map_or(&empty, |h| &h.1);
         let ctx = Ctx {
-            tree: &t,
-            gen: self.tree_gen,
-            root: self.map_root,
-            size: &size,
+            tree: f.tree,
+            gen: f.gen,
+            root: f.root,
+            size: f.size,
             colour,
             reclaim,
             risk,
             paint: v.paint,
-            w: self.map.scene.w,
-            h: self.map.scene.h,
+            w: f.w,
+            h: f.h,
             t: if animate { now - v.since } else { 100.0 },
             time: if animate { now } else { 0.0 },
             hover: v.hover,
-            selected: self.selected,
-            fmt: &fmt,
+            selected: f.selected,
+            fmt: f.fmt,
             history,
-            ext_colour: &ext_colour,
+            ext_colour: f.ext_colour,
         };
         let mut out = std::mem::take(&mut v.out);
         out.clear();
@@ -680,7 +589,6 @@ impl State {
             Kind::Ridgeline => three::ridgeline(&ctx, &mut out, &mut st),
             Kind::Molecule => three::molecule(&ctx, &mut out, &mut st),
         }
-        let v = &mut self.map.views;
         v.out = out;
         v.suds = st.suds;
         v.glass = st.glass;
@@ -693,77 +601,47 @@ impl State {
         true
     }
 
-    /// The pointer over a view: what is under it, shown in the map's path line.
-    pub(crate) fn views_hover(&mut self, x: f64, y: f64, rotate: bool, dx: f32, dy: f32) {
-        let v = &mut self.map.views;
-        if rotate && v.kind.is_some_and(Kind::is_3d) {
+    /// The left button dragged over a 3D view turns it.
+    pub fn turn(&mut self, dx: f32, dy: f32) {
+        let v = self;
+        if v.kind.is_some_and(Kind::is_3d) {
             v.cam.yaw += dx * 0.008;
             v.cam.tilt = (v.cam.tilt + dy * 0.006).clamp(0.12, 1.35);
         }
-        let n = v.out.pick(x as f32, y as f32);
-        if n.is_none() {
-            if let Some(tip) = v.out.tip_at(x as f32, y as f32).map(str::to_string) {
-                v.hover = None;
-                text(&self.root, "MapPath", &tip);
-                return;
-            }
-        }
-        if n == v.hover {
-            return;
-        }
-        v.hover = n;
-        if let Some(t) = &self.tree {
-            let line = match n.filter(|&n| n < t.nodes.len()) {
-                Some(n) => {
-                    let extra = self.map.views.out_note(n, t, &|b| self.size(b));
-                    format!("{}   ({}){extra}", t.path_of(n).display(), self.size(t.nodes[n].size))
-                }
-                None => t.path_of(self.map_root).display().to_string(),
-            };
-            text(&self.root, "MapPath", &line);
-        }
     }
 
-    pub(crate) fn views_pick(&self, x: f64, y: f64) -> Option<usize> {
-        let len = self.tree.as_ref().map_or(0, |t| t.nodes.len());
-        self.map.views.out.pick(x as f32, y as f32).filter(|&n| n < len)
-    }
-
-    /// One rule in every view: a click selects (the tree follows), a double-click goes in, the
-    /// wheel zooms. Lens goes in by re-centring on what was double-clicked. True when handled.
-    pub(crate) fn views_double(&mut self, x: f64, y: f64) -> bool {
-        if self.map.views.kind == Some(Kind::Lens) {
-            if let Some(n) = self.views_pick(x, y) {
-                self.map.views.lens_focus = Some(n);
-                self.map.views.since = time_now();
+    /// Lens goes in by re-centring on what was double-clicked (`picked`): true when the view is
+    /// Lens, which takes the double-click.
+    pub fn double(&mut self, picked: Option<usize>) -> bool {
+        if self.kind == Some(Kind::Lens) {
+            if let Some(n) = picked {
+                self.lens_focus = Some(n);
+                self.since = time_now();
             }
             return true;
         }
         false
     }
 
-    /// Waffle's "only what can go" switch.
-    pub(crate) fn views_only_toggle(&mut self) {
-        self.map.views.waffle_only = !self.map.views.waffle_only;
-        text(&self.root, "ViewOnlyText", if self.map.views.waffle_only { "Showing: what can go" } else { "Showing: everything" });
-        self.map.drawn_once = false;
-        self.render_map();
-    }
-
     /// The wheel over a 3D view comes closer; elsewhere it goes up or into folders.
-    pub(crate) fn views_wheel(&mut self, delta: i32) -> bool {
-        let v = &mut self.map.views;
+    pub fn wheel(&mut self, delta: i32) -> bool {
+        let v = self;
         if v.kind.is_some_and(Kind::is_3d) {
             v.cam.dist = (v.cam.dist * (1.0 - delta as f32 / 1200.0)).clamp(0.3, 3.0);
             return true;
         }
         false
     }
+
+    /// The bytes below `n` the Advisor says can be won back (0 without a report).
+    pub fn reclaim_of(&self, n: usize) -> u64 {
+        self.cache.as_ref().and_then(|c| c.4.get(n).copied()).unwrap_or(0)
+    }
 }
 
 impl Views {
     /// What the path line adds for a node in this view (what can be won back in it).
-    fn out_note(&self, n: usize, _t: &Tree, fmt: &dyn Fn(u64) -> String) -> String {
+    pub fn out_note(&self, n: usize, _t: &Tree, fmt: &dyn Fn(u64) -> String) -> String {
         let r = self.cache.as_ref().and_then(|c| c.4.get(n).copied()).unwrap_or(0);
         if r > 0 {
             format!("   ·   {} can be won back", fmt(r))
@@ -774,7 +652,7 @@ impl Views {
 }
 
 /// The per-view state handed to a builder.
-pub(crate) struct ViewState {
+pub struct ViewState {
     pub suds: HashMap<usize, [f32; 4]>,
     pub glass: Vec<(usize, [f32; 2], f32)>,
     pub glass_for: Option<packed::GlassFor>,
@@ -788,13 +666,13 @@ pub(crate) struct ViewState {
     pub eye: [f32; 3],
 }
 
-pub(crate) fn palette(i: usize) -> [f32; 3] {
+pub fn palette(i: usize) -> [f32; 3] {
     let (r, g, b) = crate::paint::colour(i);
     [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
 }
 
 /// A small, stable pseudo-random number in 0..1 from a seed.
-pub(crate) fn hash01(seed: u64) -> f32 {
+pub fn hash01(seed: u64) -> f32 {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     x ^= x >> 29;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -807,7 +685,7 @@ thread_local! {
 }
 
 /// Work a view does once per tree and root (walking every file below it), kept between frames.
-pub(crate) fn memo<T: 'static>(name: &'static str, c: &Ctx, make: impl FnOnce() -> T) -> std::rc::Rc<T> {
+pub fn memo<T: 'static>(name: &'static str, c: &Ctx, make: impl FnOnce() -> T) -> std::rc::Rc<T> {
     let key = (name, c.root, c.gen);
     if let Some(v) = MEMO.with(|m| m.borrow().get(&key).cloned()) {
         if let Ok(v) = v.downcast::<T>() {
@@ -825,7 +703,7 @@ pub(crate) fn memo<T: 'static>(name: &'static str, c: &Ctx, make: impl FnOnce() 
 }
 
 /// Every file below `root`, biggest first (at most `most`).
-pub(crate) fn biggest_files(c: &Ctx, most: usize) -> std::rc::Rc<Vec<usize>> {
+pub fn biggest_files(c: &Ctx, most: usize) -> std::rc::Rc<Vec<usize>> {
     memo("files", c, || {
         let mut files: Vec<usize> = Vec::new();
         let mut stack = vec![c.root];

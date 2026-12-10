@@ -736,7 +736,7 @@ impl Scene {
                 let v = if a.depth == 1 { 0.15 } else { 0.12 };
                 ([v, v * 1.04, v * 1.25], 1.0)
             } else if let (Some(code), Some((_, true))) = (lens_v.filter(|&c| c > 0), &self.lens) {
-                (crate::advisor::lens_colour(code), 0.0)
+                (crate::paint::lens_colour(code), 0.0)
             } else {
                 (a.info.colour, 0.0)
             };
@@ -819,7 +819,7 @@ impl Scene {
 
 // ---------------------------------------------------------------- column-major 4x4 math
 
-pub(crate) fn perspective(fy: f32, aspect: f32, n: f32, f: f32) -> [f32; 16] {
+pub fn perspective(fy: f32, aspect: f32, n: f32, f: f32) -> [f32; 16] {
     let t = 1.0 / (fy / 2.0).tan();
     // right-handed, depth 0..1 (Direct3D)
     [t / aspect, 0., 0., 0., 0., t, 0., 0., 0., 0., f / (n - f), -1., 0., 0., n * f / (n - f), 0.]
@@ -828,23 +828,23 @@ pub(crate) fn perspective(fy: f32, aspect: f32, n: f32, f: f32) -> [f32; 16] {
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-pub(crate) fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
-pub(crate) fn norm(a: [f32; 3]) -> [f32; 3] {
+pub fn norm(a: [f32; 3]) -> [f32; 3] {
     let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-9);
     [a[0] / l, a[1] / l, a[2] / l]
 }
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-pub(crate) fn look_at(e: [f32; 3], t: [f32; 3], up: [f32; 3]) -> [f32; 16] {
+pub fn look_at(e: [f32; 3], t: [f32; 3], up: [f32; 3]) -> [f32; 16] {
     let z = norm(sub(e, t));
     let x = norm(cross(up, z));
     let y = cross(z, x);
     [x[0], y[0], z[0], 0., x[1], y[1], z[1], 0., x[2], y[2], z[2], 0., -dot(x, e), -dot(y, e), -dot(z, e), 1.]
 }
-pub(crate) fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+pub fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     let mut o = [0.0; 16];
     for c in 0..4 {
         for r in 0..4 {
@@ -853,14 +853,14 @@ pub(crate) fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     }
     o
 }
-pub(crate) fn xform(m: &[f32; 16], p: [f32; 4]) -> [f32; 4] {
+pub fn xform(m: &[f32; 16], p: [f32; 4]) -> [f32; 4] {
     let mut o = [0.0; 4];
     for (r, v) in o.iter_mut().enumerate() {
         *v = m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r] * p[3];
     }
     o
 }
-pub(crate) fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
+pub fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
     // Gauss-Jordan on a row-major copy.
     let mut a = [[0f64; 8]; 4];
     for r in 0..4 {
@@ -927,7 +927,7 @@ mod tests {
 /// A label is drawn only where it doesn't run into one already kept: the top-level folders'
 /// first, then the widest. On a tilted map a folder's band and its first child's lie only a
 /// few pixels apart, and both names on top of each other read as neither.
-pub(crate) fn declutter(mut labels: Vec<Label>) -> Vec<Label> {
+pub fn declutter(mut labels: Vec<Label>) -> Vec<Label> {
     // the text is 11.5 px: a line takes about 14
     const LINE: f32 = 14.0;
     labels.sort_by(|a, b| b.strong.cmp(&a.strong).then(b.max_w.total_cmp(&a.max_w)));

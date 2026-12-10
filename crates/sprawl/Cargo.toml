@@ -12,6 +12,7 @@ sprawl-core = { path = "../sprawl-core" }
 sprawl-advisor = { path = "../sprawl-advisor" }
 sprawl-install = { path = "../sprawl-install" }
 sprawl-shell = { path = "../sprawl-shell" }
+sprawl-map = { path = "../sprawl-map" }
 windows-core = "0.100"
 windows-collections = "0.100"
 windows-reference = "0.100"

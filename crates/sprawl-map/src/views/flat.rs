@@ -6,7 +6,7 @@ use std::f32::consts::TAU;
 use super::{hash01, mix, rgba, scale, Ctx, Out, Shape};
 
 /// One ring per level around the root; the centre goes back up.
-pub(crate) fn rings(c: &Ctx, o: &mut Out) {
+pub fn rings(c: &Ctx, o: &mut Out) {
     let centre = [c.w * 0.5, c.h * 0.5];
     let outer = (c.w.min(c.h) * 0.5 - 14.0).max(40.0);
     let core = outer * 0.17;
@@ -66,7 +66,7 @@ pub(crate) fn rings(c: &Ctx, o: &mut Out) {
 }
 
 /// The folder tree as a flame graph: root at the bottom, children stacked above.
-pub(crate) fn flame(c: &Ctx, o: &mut Out) {
+pub fn flame(c: &Ctx, o: &mut Out) {
     let bar = 24.0;
     let (x0, w) = (10.0, c.w - 20.0);
     let base_y = c.h - 12.0 - bar;
@@ -109,7 +109,7 @@ pub(crate) fn flame(c: &Ctx, o: &mut Out) {
 }
 
 /// The root as a grid of equal squares; the ones the Advisor can win back glow.
-pub(crate) fn waffle(c: &Ctx, o: &mut Out, only_reclaim: bool) {
+pub fn waffle(c: &Ctx, o: &mut Out, only_reclaim: bool) {
     let total = (c.size)(c.root).max(1);
     let kids = c.kids(c.root);
     // as many squares as fit at about 22 DIPs, between 100 and 600
@@ -192,7 +192,7 @@ pub(crate) fn waffle(c: &Ctx, o: &mut Out, only_reclaim: bool) {
 }
 
 /// The biggest files as books on shelves, grouped by top folder, widest first in each.
-pub(crate) fn library(c: &Ctx, o: &mut Out) {
+pub fn library(c: &Ctx, o: &mut Out) {
     let shelf_h = 118.0f32.min((c.h - 24.0) / 2.0).max(40.0);
     let shelves = ((c.h - 16.0) / (shelf_h + 16.0)).floor().max(1.0) as usize;
     let (left, right) = (16.0, c.w - 16.0);

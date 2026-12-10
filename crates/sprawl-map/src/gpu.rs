@@ -1,4 +1,6 @@
-//! Direct3D 11 renderer for the treemap, drawn into a WinUI `SwapChainPanel`.
+//! Direct3D 11 renderer for the treemap, drawn into a composition swap chain: the WinUI front
+//! end hands it to a `SwapChainPanel`, the port to a DirectComposition visual (the toolkit's
+//! composition layer). Who shows the swap chain is the caller's ([`Gpu::swap_chain`]).
 //!
 //! Every tile is an instanced box (top + four sides) lit in the pixel shader with a cushion
 //! normal, rendered with 4x MSAA into an offscreen target, resolved into the swap chain's back
@@ -247,11 +249,6 @@ struct Constants {
     up: [f32; 4],
 }
 
-#[windows_core::interface("63aad0b8-7c24-40ff-85a8-640d944cc325")]
-unsafe trait ISwapChainPanelNative: windows_core::IUnknown {
-    fn SetSwapChain(&self, swapchain: *mut c_void) -> windows_core::HRESULT;
-}
-
 pub struct Gpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -295,6 +292,9 @@ pub struct Gpu {
     /// Set to read the next frame back into `captured` (BGRA rows).
     pub want_capture: bool,
     pub captured: Option<(u32, u32, Vec<u8>)>,
+    /// The swap chain is shown at 1/scale (a XAML `SwapChainPanel`, which lays it out in DIPs);
+    /// off for a visual that shows it pixel for pixel ([`Gpu::pixel_for_pixel`]).
+    inverse_scale: bool,
 }
 
 fn hr<T>(r: windows::core::Result<T>, what: &str) -> Result<T, String> {
@@ -430,9 +430,10 @@ fn make_warm() -> Result<Warm, String> {
 }
 
 impl Gpu {
-    /// Create the device and a swap chain of `w`x`h` DIPs at `scale`, and attach it to `panel`
-    /// (the XAML SwapChainPanel).
-    pub fn new(panel: &windows_core::IUnknown, w: f32, h: f32, scale: (f32, f32)) -> Result<Self, String> {
+    /// Create the device and a composition swap chain of `w`x`h` DIPs at `scale`, shown at
+    /// 1/scale (the transform a XAML SwapChainPanel wants). The caller attaches the swap chain
+    /// ([`swap_chain`](Self::swap_chain)).
+    pub fn new(w: f32, h: f32, scale: (f32, f32)) -> Result<Self, String> {
         // the device and the compiled shaders, made off the window's thread at launch ([`prewarm`])
         let Warm { device, ctx, vsb, psb, star, mesh } = take_warm()?;
         let dxgi: IDXGIDevice = hr(device.cast(), "IDXGIDevice")?;
@@ -457,12 +458,6 @@ impl Gpu {
         hr(unsafe { swap.SetMaximumFrameLatency(1) }, "SetMaximumFrameLatency")?;
         let waitable = unsafe { swap.GetFrameLatencyWaitableObject() };
         set_inverse_scale(&swap, scale);
-
-        // Hand the swap chain to the panel.
-        unsafe {
-            let native: ISwapChainPanelNative = windows_core::Interface::cast(panel).map_err(|e| format!("ISwapChainPanelNative: {e}"))?;
-            native.SetSwapChain(swap.as_raw()).ok().map_err(|e| format!("SetSwapChain: {e}"))?;
-        }
 
         // Pipeline.
         let mut vs = None;
@@ -628,9 +623,22 @@ impl Gpu {
             scale,
             want_capture: false,
             captured: None,
+            inverse_scale: true,
         };
         gpu.make_targets()?;
         Ok(gpu)
+    }
+
+    /// The swap chain, for the caller to show (a panel's `SetSwapChain`, a visual's `SetContent`).
+    pub fn swap_chain(&self) -> &IDXGISwapChain2 {
+        &self.swap
+    }
+
+    /// Shows the swap chain pixel for pixel from now on, with no 1/scale transform: for a
+    /// DirectComposition visual laid out in device pixels.
+    pub fn pixel_for_pixel(&mut self) {
+        self.inverse_scale = false;
+        set_inverse_scale(&self.swap, (1.0, 1.0));
     }
 
     /// Antialiasing: 1 (off), 2, 4 or 8 samples per pixel. Falls back to the most the GPU supports.
@@ -706,7 +714,7 @@ impl Gpu {
         if resized.is_ok() {
             self.px = px;
             self.scale = scale;
-            set_inverse_scale(&self.swap, scale);
+            set_inverse_scale(&self.swap, if self.inverse_scale { scale } else { (1.0, 1.0) });
         }
         // the targets again at the size the swap chain has now, so the map keeps drawing even
         // when the resize failed (the caller tries it again)

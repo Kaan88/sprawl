@@ -1,53 +1,36 @@
 //! The treemap panel: keeps the GPU renderer and the scene in step with the window, lays out
 //! the scanned tree (or the live picture while a scan runs) and handles the mouse over it.
 
-use std::collections::HashMap;
 use std::time::Instant;
 
-use sprawl_core::{Node, Tree, ROOT};
+use sprawl_core::ROOT;
 use windows_core::Interface;
 
 use crate::bindings::Microsoft::UI::Xaml::Controls::{ScrollViewer, SwapChainPanel};
 use crate::bindings::Microsoft::UI::Xaml::FrameworkElement;
 use crate::gpu::{Frame, Gpu};
-use crate::scene::{ext_key, Info, Mode, Scene, CITY_DEPTH, FREE};
+use crate::scene::{ext_key, Mode, Scene, CITY_DEPTH, FREE};
 use crate::state::{find, text, State, View};
 use crate::paint;
 
+/// The XAML panel's own interface, for handing it the map's swap chain.
+#[windows_core::interface("63aad0b8-7c24-40ff-85a8-640d944cc325")]
+unsafe trait ISwapChainPanelNative: windows_core::IUnknown {
+    fn SetSwapChain(&self, swapchain: *mut std::ffi::c_void) -> windows_core::HRESULT;
+}
+
+/// The renderer (sprawl-map's) with its swap chain handed to the XAML panel.
+fn gpu_on_panel(panel: &windows_core::IUnknown, w: f32, h: f32, scale: (f32, f32)) -> Result<Gpu, String> {
+    let gpu = Gpu::new(w, h, scale)?;
+    unsafe {
+        let native: ISwapChainPanelNative = windows_core::Interface::cast(panel).map_err(|e| format!("ISwapChainPanelNative: {e}"))?;
+        native.SetSwapChain(windows::core::Interface::as_raw(gpu.swap_chain())).ok().map_err(|e| format!("SetSwapChain: {e}"))?;
+    }
+    Ok(gpu)
+}
+
 /// While a scan runs the map shows the root's top-level entries growing as they are found.
-#[derive(Default)]
-pub(crate) struct LiveMap {
-    pub(crate) tree: Tree,
-    pub(crate) index: HashMap<String, usize>,
-}
-
-impl LiveMap {
-    pub(crate) fn new() -> Self {
-        let root = Node { is_dir: true, ..Default::default() };
-        LiveMap { tree: Tree { volumes: Vec::new(), nodes: vec![root], ..Default::default() }, index: HashMap::new() }
-    }
-
-    /// Update sizes of the top-level entries found so far.
-    pub(crate) fn update(&mut self, top: &[(String, u64)]) {
-        for (name, size) in top {
-            let i = match self.index.get(name) {
-                Some(&i) => i,
-                None => {
-                    let i = self.tree.nodes.len();
-                    self.tree.nodes.push(Node { name: name.clone(), files: 1, parent: Some(ROOT), ..Default::default() });
-                    self.tree.nodes[ROOT].children.push(i);
-                    self.index.insert(name.clone(), i);
-                    i
-                }
-            };
-            self.tree.nodes[i].size = *size;
-        }
-        let nodes = &self.tree.nodes;
-        let mut kids = nodes[ROOT].children.clone();
-        kids.sort_by(|a, b| nodes[*b].size.cmp(&nodes[*a].size));
-        self.tree.nodes[ROOT].children = kids;
-    }
-}
+pub(crate) use sprawl_map::tiles::LiveMap;
 
 pub(crate) struct MapView {
     pub(crate) panel: SwapChainPanel,
@@ -124,10 +107,6 @@ pub(crate) fn map_scale_override() -> Option<f64> {
     K.with(|k| *k)
 }
 
-fn palette_colour(i: usize) -> [f32; 3] {
-    let (r, g, b) = paint::colour(i);
-    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
-}
 
 impl State {
     /// Ask for a new layout on the next frame (tree, root, units or options changed).
@@ -146,78 +125,26 @@ impl State {
     fn relayout(&mut self) {
         // History panel: sizes as they were then, colours by what changed since the snapshot before.
         let (hist_display, hist_base) = self.hist_view().unwrap_or((None, None));
-        if self.galaxy_on() {
-            let m = &mut self.map;
-            let t = self.tree.as_ref().unwrap();
-            let alloc = &self.alloc;
-            let by_alloc = m.by_alloc && alloc.len() == t.nodes.len();
-            m.scene.clear();
-            let hd = hist_display.as_deref();
-            m.galaxy.relayout(t, self.map_root, &|n| hd.map_or(if by_alloc { alloc[n] } else { t.nodes[n].size }, |d| d[n]), &|k| palette_colour(k));
-            m.dirty = false;
-            return;
-        }
-        self.map.galaxy.clear();
+        let galaxy = self.galaxy_on();
         let m = &mut self.map;
-        if let Some(live) = &m.live {
-            let lt = &live.tree;
-            m.scene.relayout(lt, ROOT, &|n| lt.nodes[n].size, &|n| Info { colour: palette_colour(n.saturating_sub(1)), height: 4.0, ..Default::default() }, None);
-        } else if let Some(t) = &self.tree {
-            let alloc = &self.alloc;
-            let by_alloc = m.by_alloc && alloc.len() == t.nodes.len();
-            let colours = &self.colours;
-            let free = if m.show_free && self.map_root == ROOT { m.free } else { None };
-            let city = m.scene.mode == Mode::City;
-            // City heights: item counts on a log scale, the busiest building about a seventh of the
-            // city's width, so the skyline reads as streets and blocks instead of a wall of towers.
-            let hmax = (m.scene.w * m.scene.h).sqrt() * 0.18;
-            let span = (t.nodes[self.map_root].items().max(1) as f32 * 0.25).max(10.0).log10();
-            let now = std::time::SystemTime::now();
-            let hd = hist_display.as_deref();
-            let hb = hist_base.as_deref();
-            let size_now = |n: usize| hd.map_or(t.nodes[n].size, |d| d[n]);
-            let free = if hd.is_some() { None } else { free };
-            m.scene.relayout(t, self.map_root, &|n| if n == FREE { 0 } else { hd.map_or(if by_alloc { alloc[n] } else { t.nodes[n].size }, |d| d[n]) }, &|n| {
-                if n == FREE {
-                    return Info { colour: [0.20, 0.23, 0.29], ext_key: u32::MAX, height: 1.0, ..Default::default() };
-                }
-                if city {
-                    let node = &t.nodes[n];
-                    let items = if node.is_dir { node.items() } else { 1 };
-                    let height = 3.0 + hmax * ((1.0 + items as f32).log10() / span).min(1.0).powf(1.3);
-                    let age = node.modified.and_then(|m| now.duration_since(m).ok()).map(|d| d.as_secs_f32() / 86_400.0).unwrap_or(365.0);
-                    let accent = if age < 14.0 {
-                        [0.30, 0.82, 1.0]
-                    } else if age < 60.0 {
-                        [0.55, 0.5, 1.0]
-                    } else if age < 180.0 {
-                        [0.95, 0.45, 0.8]
-                    } else if age < 400.0 {
-                        [1.0, 0.65, 0.3]
-                    } else {
-                        [0.55, 0.6, 0.75]
-                    };
-                    let seed = ((n as u32).wrapping_mul(2_654_435_761) >> 8) as f32 / 16_777_216.0;
-                    return Info {
-                        colour: [accent[0] * 0.17 + 0.035, accent[1] * 0.17 + 0.04, accent[2] * 0.17 + 0.055],
-                        ext_key: u32::MAX - 1,
-                        height,
-                        extra: [seed, 0.82 - 0.62 * (age / 500.0).min(1.0), (age / 420.0).min(1.0), if age < 60.0 { 1.0 } else { 0.35 }],
-                    };
-                }
-                if let Some(b) = hb {
-                    return Info { colour: crate::history::change_colour(b[n], size_now(n)), ext_key: ext_key(&t.nodes[n].extension()), ..Default::default() };
-                }
-                let ext = t.nodes[n].extension();
-                let colour = colours
-                    .get(&ext)
-                    .map(|&i| palette_colour(i))
-                    .unwrap_or([paint::GREY.0 as f32 / 255.0, paint::GREY.1 as f32 / 255.0, paint::GREY.2 as f32 / 255.0]);
-                Info { colour, ext_key: ext_key(&ext), ..Default::default() }
-            }, free);
-        } else {
-            m.scene.clear();
-        }
+        let free = if m.show_free && self.map_root == ROOT { m.free } else { None };
+        // the layout's rules are sprawl-map's
+        sprawl_map::tiles::relayout(
+            &mut m.scene,
+            &mut m.galaxy,
+            sprawl_map::tiles::Input {
+                galaxy,
+                tree: self.tree.as_deref(),
+                live: m.live.as_ref(),
+                root: self.map_root,
+                alloc: &self.alloc,
+                by_alloc: m.by_alloc,
+                colours: &self.colours,
+                free,
+                hist_display: hist_display.as_deref().map(Vec::as_slice),
+                hist_base: hist_base.as_deref().map(Vec::as_slice),
+            },
+        );
         m.dirty = false;
     }
 
@@ -324,7 +251,7 @@ impl State {
                     }
                 },
                 None if self.map.gpu_error.is_none() => {
-                    let made = p.cast::<windows_core::IUnknown>().map_err(|e| e.to_string()).and_then(|u| Gpu::new(&u, w, h, (sx, sy)));
+                    let made = p.cast::<windows_core::IUnknown>().map_err(|e| e.to_string()).and_then(|u| gpu_on_panel(&u, w, h, (sx, sy)));
                     match made {
                         Ok(mut g) => {
                             if let Err(e) = g.set_samples(self.map.aa) {
@@ -431,26 +358,12 @@ impl State {
                     let frame = Frame {
                         vp,
                         eye,
-                        light: [-0.45, 0.55, 0.75],
+                        light: sprawl_map::tiles::LIGHT,
                         size: [m.scene.w, m.scene.h],
                         cushion: m.scene.cushion,
-                        time: { static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new(); T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f32() },
+                        time: sprawl_map::tiles::frame_time(),
                         mirror: m.mirror && m.scene.tilt_on && !galaxy && !views,
-                        floor: (m.mirror && m.scene.tilt_on && !galaxy && !views).then(|| {
-                            let (w, h) = (m.scene.w, m.scene.h);
-                            let rect = if m.scene.mode == Mode::Map {
-                                [-w * 0.6, -h * 0.3, w * 2.2, h * 1.9]
-                            } else {
-                                let l = w.max(h) * 1.2;
-                                [w / 2.0 - l, h / 2.0 - l, l * 2.0, l * 2.0]
-                            };
-                            crate::gpu::Instance {
-                                rect,
-                                parent: if m.scene.mode == Mode::Map { [w / 2.0, h / 2.0, 0.0, 0.0] } else { [w / 2.0, h / 2.0, 0.0, 0.0] },
-                                color: [0.0, 0.0, 0.0, 2.0],
-                                fx: [0.0; 4],
-                            }
-                        }),
+                        floor: (m.mirror && m.scene.tilt_on && !galaxy && !views).then(|| sprawl_map::tiles::floor(m.scene.mode, m.scene.w, m.scene.h)),
                         instances: if galaxy || views { &[] } else { &m.scene.instances },
                         stars: if galaxy && !views { &m.galaxy.instances } else { &[] },
                         right: m.galaxy.right,
@@ -503,34 +416,15 @@ impl State {
 
     fn map_labels(&self, galaxy: bool) -> Vec<crate::gpu::Label> {
         let m = &self.map;
-        if let Some(live) = &m.live {
-            if m.scene.mode != Mode::Map {
-                return Vec::new();
-            }
-            return m.scene.labels(&live.tree, &|_| String::new()).into_iter().filter(|l| !l.text.is_empty()).collect();
-        }
-        let Some(t) = &self.tree else { return Vec::new() };
-        let by_alloc = m.by_alloc && self.alloc.len() == t.nodes.len();
+        let t = self.tree.as_deref();
+        let by_alloc = t.is_some_and(|t| m.by_alloc && self.alloc.len() == t.nodes.len());
         let text = |n: usize| {
+            let t = t.unwrap();
             let v = if by_alloc { self.alloc[n] } else { t.nodes[n].size };
             let slash = if t.nodes[n].is_dir { "\\" } else { "" };
             format!("{}{slash} ({})", t.nodes[n].name, self.size(v))
         };
-        let ls = if galaxy {
-            m.galaxy.labels(t, &text)
-        } else if m.scene.mode == Mode::City {
-            m.scene.city_labels(t, &text)
-        } else {
-            return m.scene.labels(t, &text);
-        };
-        // keep the first of any labels that would overlap
-        let mut kept: Vec<crate::gpu::Label> = Vec::new();
-        for l in ls {
-            if !kept.iter().any(|k| l.x < k.x + k.max_w && k.x < l.x + l.max_w && (l.y - k.y).abs() < 16.0) {
-                kept.push(l);
-            }
-        }
-        kept
+        sprawl_map::tiles::labels(&m.scene, &m.galaxy, galaxy, t, m.live.as_ref(), &text)
     }
 
     // ------------------------------------------------------------ pointer

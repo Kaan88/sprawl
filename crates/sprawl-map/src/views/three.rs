@@ -56,7 +56,7 @@ fn screen(c: &Ctx, vp: &[f32; 16], p: [f32; 3]) -> Option<[f32; 2]> {
 }
 
 /// One disc per scan (oldest at the bottom); each wedge a top folder, radius by size.
-pub(crate) fn rose(c: &Ctx, o: &mut Out, st: &mut ViewState) {
+pub fn rose(c: &Ctx, o: &mut Out, st: &mut ViewState) {
     let kids: Vec<usize> = c.kids(c.root).into_iter().take(12).collect();
     let mut layers: Vec<Vec<f32>> = c.history.iter().map(|(_, v)| kids.iter().map(|&k| v.get(k).copied().unwrap_or(0) as f32).collect()).collect();
     layers.push(kids.iter().map(|&k| (c.size)(k) as f32).collect());
@@ -121,7 +121,7 @@ pub(crate) fn rose(c: &Ctx, o: &mut Out, st: &mut ViewState) {
 
 /// The heightfield of the root, from its treemap.
 #[derive(Default)]
-pub(crate) struct Terrain {
+pub struct Terrain {
     gw: usize,
     gh: usize,
     size: [f32; 2],
@@ -170,7 +170,7 @@ fn build_terrain(c: &Ctx) -> Terrain {
     Terrain { gw, gh, size, z: s, col, tiles: out_tiles }
 }
 
-pub(crate) fn ridgeline(c: &Ctx, o: &mut Out, st: &mut ViewState) {
+pub fn ridgeline(c: &Ctx, o: &mut Out, st: &mut ViewState) {
     let fresh = st.terrain.as_ref().is_none_or(|t| (t.0, t.1, t.2) != (c.root, c.gen, c.paint));
     if fresh {
         st.terrain = Some((c.root, c.gen, c.paint, build_terrain(c)));
@@ -257,7 +257,7 @@ fn rod(o: &mut Out, a: [f32; 3], b: [f32; 3], r: f32, col: [f32; 3]) {
 }
 
 /// Folders and big files as atoms, containment as bonds; a force layout in 3D.
-pub(crate) fn molecule(c: &Ctx, o: &mut Out, st: &mut ViewState) {
+pub fn molecule(c: &Ctx, o: &mut Out, st: &mut ViewState) {
     // the atoms: breadth first from the root, the biggest children of each, about 120 in all
     let atoms = super::memo("atoms", c, || {
         let mut list: Vec<(usize, Option<usize>)> = vec![(c.root, None)];

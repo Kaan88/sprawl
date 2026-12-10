@@ -10,9 +10,9 @@ const RISK_NAMES: [&str; 4] = ["No finding", "Comes back by itself", "Costs some
 
 fn risk_colour(r: usize) -> [f32; 3] {
     match r {
-        1 => crate::advisor::lens_colour(1),
-        2 => crate::advisor::lens_colour(2),
-        3 => crate::advisor::lens_colour(3),
+        1 => crate::paint::lens_colour(1),
+        2 => crate::paint::lens_colour(2),
+        3 => crate::paint::lens_colour(3),
         _ => [0.34, 0.37, 0.45],
     }
 }
@@ -73,7 +73,7 @@ fn ribbon(o: &mut Out, x0: f32, y0: f32, x1: f32, y1: f32, h: f32, col: [f32; 4]
     }
 }
 
-pub(crate) fn flow(c: &Ctx, o: &mut Out) {
+pub fn flow(c: &Ctx, o: &mut Out) {
     let f = flows(c);
     let nt = f.types.len() + 1;
     let nf = f.folders.len() + 1;
@@ -206,7 +206,7 @@ pub(crate) fn flow(c: &Ctx, o: &mut Out) {
 }
 
 /// Folders as rock layers: what can go on top, what to keep at the bottom.
-pub(crate) fn strata(c: &Ctx, o: &mut Out) {
+pub fn strata(c: &Ctx, o: &mut Out) {
     let mut kids: Vec<usize> = c.kids(c.root).into_iter().take(14).collect();
     let share = |k: usize| c.reclaim_of(k) as f32 / (c.size)(k).max(1) as f32;
     // the most that can go on top, then by size
@@ -264,7 +264,7 @@ pub(crate) fn strata(c: &Ctx, o: &mut Out) {
 }
 
 /// The folder tree as a tree: trunk at the bottom, branch thickness by size, leaves are files.
-pub(crate) fn grove(c: &Ctx, o: &mut Out) {
+pub fn grove(c: &Ctx, o: &mut Out) {
     let base = [c.w * 0.5, c.h - 8.0];
     let total = (c.size)(c.root).max(1) as f32;
     let trunk_w = (c.w.min(c.h) * 0.06).max(6.0);
@@ -355,7 +355,7 @@ impl Z {
 }
 
 /// The whole tree in a disc; the focus is large in the middle, far branches shrink to the rim.
-pub(crate) fn lens(c: &Ctx, o: &mut Out, focus: Option<usize>) {
+pub fn lens(c: &Ctx, o: &mut Out, focus: Option<usize>) {
     // a radial layout in the hyperbolic plane: each level one step out, angles by size
     let layout = memo("lens", c, || {
         let mut nodes: Vec<(usize, Option<usize>, Z)> = Vec::new();

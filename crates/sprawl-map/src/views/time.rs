@@ -38,9 +38,9 @@ fn spline(p: &[f32], t: f32) -> f32 {
 
 /// A scan's date as MM-DD, with the time when another scan in the list has the same date.
 fn when_in(c: &Ctx, t: std::time::SystemTime) -> String {
-    let full = crate::format::fmt_time(t);
+    let full = sprawl_shell::format::fmt_time(t);
     let day = full.get(5..10).unwrap_or("");
-    let twins = c.history.iter().filter(|h| crate::format::fmt_time(h.0).get(5..10) == Some(day)).count();
+    let twins = c.history.iter().filter(|h| sprawl_shell::format::fmt_time(h.0).get(5..10) == Some(day)).count();
     if twins > 1 {
         full.get(5..16).unwrap_or(day).to_string()
     } else {
@@ -48,7 +48,7 @@ fn when_in(c: &Ctx, t: std::time::SystemTime) -> String {
     }
 }
 
-pub(crate) fn tideline(c: &Ctx, o: &mut Out) {
+pub fn tideline(c: &Ctx, o: &mut Out) {
     if no_history(c, o) {
         return;
     }
@@ -99,7 +99,7 @@ pub(crate) fn tideline(c: &Ctx, o: &mut Out) {
     o.label(right - 40.0, bottom + 6.0, 60.0, "Now".into(), true);
 }
 
-pub(crate) fn tree_rings(c: &Ctx, o: &mut Out) {
+pub fn tree_rings(c: &Ctx, o: &mut Out) {
     if no_history(c, o) {
         return;
     }
@@ -146,7 +146,7 @@ pub(crate) fn tree_rings(c: &Ctx, o: &mut Out) {
     }
 }
 
-pub(crate) fn isobars(c: &Ctx, o: &mut Out) {
+pub fn isobars(c: &Ctx, o: &mut Out) {
     if no_history(c, o) {
         return;
     }
