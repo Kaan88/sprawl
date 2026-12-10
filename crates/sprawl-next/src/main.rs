@@ -5230,6 +5230,39 @@ mod tests {
     }
 
     #[test]
+    fn a_late_theme_save_updates_the_baseline_but_keeps_the_new_preview() {
+        let (mut n, _dir, file, inbox) = writing_window("late-theme-preview", None);
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set(settings_data::MODE_KEY, "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+        sp.draft.set(settings_data::MODE_KEY, "2");
+        n.settings_open = Some(sp);
+        let show_mode = |n: &mut Next, mode| {
+            n.mode = mode;
+            n.page.set_theme(mode == 2, false);
+        };
+        n.route_settings_outcome(&WINDOW, settings_page::Outcome::Mode(2), |n, out| {
+            let settings_page::Outcome::Mode(mode) = out else { panic!("theme preview") };
+            show_mode(n, mode);
+        });
+        assert_eq!((n.mode, n.page.dark), (2, true));
+
+        resume.send(()).unwrap();
+        let done = inbox.recv_timeout(Duration::from_secs(5)).expect("late Save finished");
+        assert!(n.search_message(&WINDOW, done, show_mode).is_none());
+        assert_eq!(Settings::load_from(&file).get(settings_data::MODE_KEY), Some("1"));
+        assert_eq!(n.page.settings.get(settings_data::MODE_KEY), Some("1"));
+        assert_eq!((n.mode, n.page.dark), (2, true), "the Dark preview stayed visible");
+        let draft = &mut n.settings_open.as_mut().unwrap().draft;
+        assert_eq!(draft.index(settings_data::MODE_KEY), 2);
+        assert!(draft.dirty());
+        draft.set(settings_data::MODE_KEY, "1");
+        assert!(!draft.dirty(), "Light is the saved baseline");
+    }
+
+    #[test]
     fn a_late_save_of_an_unrelated_key_keeps_the_open_theme_preview() {
         let (mut n, _dir, file, inbox) = writing_window("late-save-theme", None);
         let (resume, gate) = std::sync::mpsc::channel();
