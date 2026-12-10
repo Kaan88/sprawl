@@ -159,13 +159,19 @@ impl ThemeUi {
     }
 
     /// Puts the keyboard on option `key` (a key of the Theme page, `theme` for Light or dark).
-    pub fn reveal(&mut self, key: &str) {
+    /// An option shown fixed takes no keyboard: why it is fixed, then.
+    pub fn reveal(&mut self, key: &str) -> Option<String> {
+        let mut fixed = None;
         for (i, b) in self.forms.iter_mut().enumerate() {
             if let Some(id) = b.id_of(key).or_else(|| b.look_id(key)) {
-                b.form.focus_row(id);
-                self.focus = Some(i);
+                if b.form.focus_row(id) {
+                    self.focus = Some(i);
+                } else {
+                    fixed = b.form.disabled_reason(id).map(str::to_string);
+                }
             }
         }
+        fixed
     }
 
     /// The height of form `i` at width `w`: its heading, its card and the room after.

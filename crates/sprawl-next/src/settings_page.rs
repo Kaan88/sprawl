@@ -213,6 +213,11 @@ fn icon_of(sec: Sec) -> (char, &'static str) {
     (c, stock)
 }
 
+/// A setting's name, as its row (or the Theme page's option) gives it, for the bar.
+fn name_of(key: &str) -> &str {
+    sprawl_shell::prefs::get(key).map(|p| p.label).or_else(|| sprawl_shell::theme_options::opt(key).map(|o| o.label)).unwrap_or(key)
+}
+
 /// Save is Ctrl+S alone: Ctrl+Shift+S is the window's shortcut that opens this page.
 fn is_save_key(key: &KeyName, mods: Mods) -> bool {
     mods.ctrl && !mods.shift && !mods.alt && !mods.control && matches!(key, KeyName::Char('s' | 'S'))
@@ -486,7 +491,10 @@ impl SettingsPage {
         }
         self.sync_shown();
         if let Some(key) = self.reveal.take() {
-            self.reveal_in_shown(key);
+            // a row shown fixed takes no keyboard: the bar says why it is fixed
+            if let Some(why) = self.reveal_in_shown(key) {
+                self.note = Some((format!("{}: {why}.", name_of(key)), false));
+            }
         }
 
         // the main side: the header, the groups, the bar
@@ -528,28 +536,17 @@ impl SettingsPage {
         }
     }
 
-    /// Puts the keyboard on setting `key` in the form on screen (Find went to it).
-    fn reveal_in_shown(&mut self, key: &str) {
+    /// Puts the keyboard on setting `key` in the form on screen (Find went to it). A row shown
+    /// fixed takes no keyboard (the toolkit's form refuses it): why it is fixed, then.
+    fn reveal_in_shown(&mut self, key: &str) -> Option<String> {
+        let focus = |b: &mut Built| {
+            let id = b.id_of(key)?;
+            if b.form.focus_row(id) { None } else { b.form.disabled_reason(id).map(str::to_string) }
+        };
         match self.shown {
-            Shown::All => {
-                if let Some(b) = self.built[self.sec].as_mut() {
-                    if let Some(id) = b.id_of(key) {
-                        b.form.focus_row(id);
-                    }
-                }
-            }
-            Shown::One(g) => {
-                if let Some(b) = self.one.get_mut(&(self.sec, g)) {
-                    if let Some(id) = b.id_of(key) {
-                        b.form.focus_row(id);
-                    }
-                }
-            }
-            Shown::Theme(_) => {
-                if let Some(t) = self.theme.as_mut() {
-                    t.reveal(key);
-                }
-            }
+            Shown::All => self.built[self.sec].as_mut().and_then(focus),
+            Shown::One(g) => self.one.get_mut(&(self.sec, g)).and_then(focus),
+            Shown::Theme(_) => self.theme.as_mut().and_then(|t| t.reveal(key)),
         }
     }
 
@@ -1152,10 +1149,14 @@ impl SettingsPage {
     /// Pass the window's pointer, key, text, wheel and focus events; call [`timer`](Self::timer)
     /// for the timers this asks for, and set the cursor with [`cursor`](Self::cursor).
     pub fn event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event) -> Outcome {
-        if self.focus == Focus::Find {
+        // the Find box has its own events while it has the keyboard, and a press on it (of any
+        // button: the first right-click opens its edit menu) when it has not
+        let on_box = matches!(event, Event::Press { x, y, .. } if self.geo.find.contains(*x, *y));
+        if self.focus == Focus::Find || on_box {
             let before = self.find.text().to_string();
             let find = self.geo.find;
-            match self.find.on_event(cx, &mut self.input, find, true, event) {
+            let focused = self.focus == Focus::Find;
+            match self.find.on_event(cx, &mut self.input, find, focused, event) {
                 FieldOutcome::Unused => {}
                 FieldOutcome::Focus => {
                     self.focus = Focus::Find;
@@ -1198,6 +1199,13 @@ impl SettingsPage {
             Event::Preedit(pre) if self.focus == Focus::Page => {
                 if let Some((b, _)) = self.target(None) {
                     b.form.set_preedit(pre.clone());
+                }
+                Outcome::Redraw
+            }
+            // the input method stopped: what it was composing goes, not typed
+            Event::ImeDisabled if self.focus == Focus::Page => {
+                if let Some((b, _)) = self.target(None) {
+                    b.form.set_preedit(None);
                 }
                 Outcome::Redraw
             }
@@ -1259,9 +1267,11 @@ impl SettingsPage {
 
     // ---- find ------------------------------------------------------------------------------
 
-    /// What the box holds changed: find the settings it names.
+    /// What the box holds changed: find the settings it names. One the page does not show (the
+    /// AI's web lookup, with no provider chosen) is not offered.
     pub fn found(&mut self, _before: &str) {
-        self.hits = settings_data::find(self.find.text());
+        let ai_off = self.draft.env.ai.provider == sprawl_advisor::config::Provider::Off;
+        self.hits = settings_data::find(self.find.text()).into_iter().filter(|h| !(ai_off && h.2 == "aiWebLookup")).collect();
         self.pick = 0;
     }
 
@@ -1996,6 +2006,39 @@ mod tests {
         small.page.key(&KeyName::Enter, Mods::default(), None);
         small.draw();
         assert_eq!(Sec::ALL[small.page.section()], Sec::Data);
+    }
+
+    /// Find lands somewhere for every hit: a button of a section (Open Local data) gets the
+    /// keyboard; a row shown fixed, which takes none, is said in the bar with why; a setting the
+    /// page does not show (web lookup with no AI provider) is not offered.
+    #[test]
+    fn find_goes_to_buttons_says_why_a_row_is_fixed_and_offers_no_hidden_row() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::General);
+        r.page.find_text("open local data");
+        r.page.key(&KeyName::Enter, Mods::default(), None);
+        r.draw();
+        assert_eq!(Sec::ALL[r.page.section()], Sec::Data);
+        let at = r.page.built[r.page.section()].as_ref().unwrap();
+        assert_eq!(at.form.focus_id(), at.id_of(settings_data::OPEN_LOCAL));
+        assert_ne!(at.id_of(settings_data::OPEN_LOCAL), at.id_of(settings_data::OPEN_ROAMING));
+        // a fixed row: the bar says so
+        r.page.find_text("open sprawl on");
+        assert_eq!(r.page.hits()[0].2, "startTab");
+        r.page.key(&KeyName::Enter, Mods::default(), None);
+        r.draw();
+        assert!(r.page.note().is_some_and(|(t, _)| t.contains("Not available here")), "{:?}", r.page.note());
+        // a Theme option shown fixed, too
+        r.page.find_text("corners");
+        r.page.key(&KeyName::Enter, Mods::default(), None);
+        r.draw();
+        assert!(r.page.note().is_some_and(|(t, _)| t.starts_with("Corners")), "{:?}", r.page.note());
+        // the web lookup is found with a provider, and not without
+        r.page.find_text("search the web");
+        assert!(r.page.hits().iter().any(|h| h.2 == "aiWebLookup"));
+        r.page.draft.env.ai.provider = sprawl_advisor::config::Provider::Off;
+        r.page.find_text("search the web");
+        assert!(r.page.hits().iter().all(|h| h.2 != "aiWebLookup"));
     }
 
     /// The host's wheel is positive when the content should move down (the wheel turned up);

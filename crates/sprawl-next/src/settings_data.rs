@@ -369,7 +369,7 @@ impl Draft {
 pub fn place(key: &str) -> Option<(usize, usize)> {
     let key = match key {
         MODE_KEY => "mode",
-        RECOVERY => "dataFolder",
+        RECOVERY | OPEN_ROAMING | OPEN_LOCAL => "dataFolder",
         k => k,
     };
     Sec::ALL.iter().enumerate().find_map(|(si, s)| groups(*s).iter().position(|g| g.1.contains(&key)).map(|gi| (si, gi)))
@@ -377,6 +377,9 @@ pub fn place(key: &str) -> Option<(usize, usize)> {
 
 /// Find's name for Restore preference defaults, which is a button of the Data section.
 pub const RECOVERY: &str = "recovery";
+/// Find's names for the Data section's two buttons that open the data folders.
+pub const OPEN_ROAMING: &str = "openRoaming";
+pub const OPEN_LOCAL: &str = "openLocal";
 
 /// A section's groups as the page shows them: Sprawl's, and for Theme the presets and the options.
 pub fn groups(sec: Sec) -> &'static [SettingGroup] {
@@ -391,12 +394,16 @@ pub fn find(query: &str) -> Vec<SettingsHit> {
     let mut rows: Vec<(usize, &'static str, &'static str, &'static str, &'static str, &'static [SettingGroup])> = Vec::new();
     for p in PREFS.iter().filter(|p| p.sec != Sec::Theme) {
         if let Some(si) = Sec::ALL.iter().position(|s| *s == p.sec) {
-            rows.push((si, p.key, p.label, p.help, p.sec.title(), p.sec.groups()));
+            // the rows the page makes of a list have their own words: the columns' switches
+            let help = if p.key == "searchColumns" { columns_help(p.help) } else { p.help };
+            rows.push((si, p.key, p.label, help, p.sec.title(), p.sec.groups()));
         }
     }
     if let Some(data) = Sec::ALL.iter().position(|s| *s == Sec::Data) {
-        // the button's own group, for Find: Data has one group, with the folders and this
-        const DATA: &[SettingGroup] = &[("Data and recovery", &["dataFolder", RECOVERY])];
+        // the buttons' own group, for Find: Data has one group, with the folders and these
+        const DATA: &[SettingGroup] = &[("Data and recovery", &["dataFolder", OPEN_ROAMING, OPEN_LOCAL, RECOVERY])];
+        rows.push((data, OPEN_ROAMING, "Open Roaming data", "Settings, rules and what the Advisor remembers: the folder %APPDATA%\\Sprawl", Sec::Data.title(), DATA));
+        rows.push((data, OPEN_LOCAL, "Open Local data", "Scan history, logs and caches: the folder %LOCALAPPDATA%\\Sprawl", Sec::Data.title(), DATA));
         rows.push((data, RECOVERY, "Restore preference defaults", "Recovery: put every preference back to its default. Keeps scan history, the keep list and what the Advisor remembers.", Sec::Data.title(), DATA));
     }
     let theme = Sec::ALL.iter().position(|s| *s == Sec::Theme).unwrap_or(1);
@@ -412,6 +419,16 @@ pub fn find(query: &str) -> Vec<SettingsHit> {
         }
     }
     hits
+}
+
+/// What Find reads as the help of Search columns: its own, and the words of the switches the
+/// page makes of it ("Show the Allocated column").
+fn columns_help(help: &'static str) -> &'static str {
+    static HELP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HELP.get_or_init(|| {
+        let rows: Vec<String> = crate::settings_rows::COLUMN_TITLES.iter().map(|t| crate::settings_rows::column_label(t)).collect();
+        format!("{help} {}", rows.join(", "))
+    })
 }
 
 /// What Find reads as the help of each Theme option: its choices' words (Mica finds
@@ -697,8 +714,12 @@ pub(crate) mod tests {
         assert_eq!(find("mica")[0].2, "backdrop");
         let restore = find("restore preference defaults");
         assert_eq!((restore[0].2, Sec::ALL[restore[0].0]), (RECOVERY, Sec::Data));
+        // the rows a list is made into, and the Data section's buttons
+        assert_eq!(find("allocated column")[0].2, "searchColumns");
+        assert_eq!(find("open local data")[0].2, OPEN_LOCAL);
+        assert_eq!(find("open roaming")[0].2, OPEN_ROAMING);
         // every setting a hit can name is on a page
-        for q in ["a", "e", "size", "ai", "days", "dark", "recovery"] {
+        for q in ["a", "e", "size", "ai", "days", "dark", "recovery", "open", "column"] {
             for (s, g, key, _) in find(q) {
                 assert_eq!(place(key), Some((s, g)), "{key}");
             }

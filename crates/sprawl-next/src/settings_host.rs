@@ -326,7 +326,7 @@ impl Next {
             }
             _ => {}
         }
-        let input = matches!(event, Event::PointerMove { .. } | Event::PointerLeave | Event::Press { .. } | Event::Release { .. } | Event::Wheel { .. } | Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::MenuKey { .. });
+        let input = matches!(event, Event::PointerMove { .. } | Event::PointerLeave | Event::Press { .. } | Event::Release { .. } | Event::Wheel { .. } | Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::ImeEnabled | Event::ImeDisabled | Event::MenuKey { .. });
         if !input {
             return false;
         }

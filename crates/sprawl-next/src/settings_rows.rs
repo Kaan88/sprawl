@@ -12,7 +12,16 @@ use sprawl_shell::prefs::{self, Kind, Pref, Sec};
 use sprawl_shell::search_logic::{hidden_from, hidden_to};
 use sprawl_shell::wizard_logic;
 
-use crate::settings_data::{not_wired, not_wired_reason, typed, Draft, RECOVERY};
+use crate::settings_data::{not_wired, not_wired_reason, typed, Draft, OPEN_LOCAL, OPEN_ROAMING, RECOVERY};
+
+/// The results table's columns Settings > Search can hide, by their place in `COL_KEYS` less
+/// one (Name, the first, is always shown).
+pub const COLUMN_TITLES: [&str; 4] = ["Size", "Allocated", "Modified", "Folder"];
+
+/// The words of the row that shows or hides column `title`.
+pub fn column_label(title: &str) -> String {
+    format!("Show the {title} column")
+}
 
 /// What a button in a row does. `NotWired` ones are shown, as the mockup has them, and do
 /// nothing yet: the page says which function of the WinUI front end each one is waiting for.
@@ -294,9 +303,9 @@ impl<'a> Rows<'a> {
             }
             "searchColumns" => {
                 let hidden = hidden_from(self.d.get("searchColumns"));
-                for (i, title) in ["Size", "Allocated", "Modified", "Folder"].iter().enumerate() {
+                for (i, title) in COLUMN_TITLES.iter().enumerate() {
                     let at = i + 1;
-                    self.add(Slot::Column(at), |id| Row::toggle(id, format!("Show the {title} column"), hidden & (1 << at) == 0));
+                    self.add(Slot::Column(at), |id| Row::toggle(id, column_label(title), hidden & (1 << at) == 0));
                 }
             }
             "recentSearches" => {
@@ -364,7 +373,10 @@ impl<'a> Rows<'a> {
             }
             "dataFolder" => {
                 self.header("Your data");
-                self.action(Act::OpenRoaming, "Settings, rules and what the Advisor remembers", "Open Roaming data", "%APPDATA%\\Sprawl");
+                // each button is a row Find goes to (the first is the setting's own)
+                let roaming = self.action(Act::OpenRoaming, "Settings, rules and what the Advisor remembers", "Open Roaming data", "%APPDATA%\\Sprawl");
+                self.keys.push((OPEN_ROAMING, roaming));
+                self.key = Some(OPEN_LOCAL);
                 self.action(Act::OpenLocal, "Scan history, logs and caches", "Open Local data", "%LOCALAPPDATA%\\Sprawl");
                 self.header("Recovery");
                 self.key = Some(RECOVERY);
