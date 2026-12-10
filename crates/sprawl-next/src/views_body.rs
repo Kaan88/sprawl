@@ -1096,17 +1096,21 @@ mod tests {
         let (x, y) = row_at(2);
         let h = send(&mut f, press(x, y, Button::Right, 1), shift(), &a);
         assert_eq!(h.took, Took::WindowsMenu { path: a.path_of(7), on_scan: true, picked: 1 }, "the row clicked, not the first of the picks");
-        // two rows picked, then Shift+right-click on one of them: the row menu, the row clicked as primary, the real count
-        f.view.click(0, false, false);
-        f.view.click(3, true, false);
-        let (x, y) = row_at(3);
+        // three rows picked (a.txt node 2, v.mp4 node 6, big.bin node 4, the keyboard on big.bin),
+        // then Shift+right-click on v.mp4: the row menu, the row clicked as primary (neither
+        // node 2, the first of the picks in node order, nor the keyboard's row), the real count
+        f.view.click(3, false, false);
+        f.view.click(1, true, false);
+        f.view.click(0, true, false);
+        assert_eq!(f.view.primary(), Some(4));
+        let (x, y) = row_at(1);
         let h = send(&mut f, press(x, y, Button::Right, 1), shift(), &a);
         let Took::RowMenu { paths, picked, .. } = h.took else { panic!("{:?}", h.took) };
-        assert_eq!((paths, picked), (vec![a.path_of(2)], 2), "node 2 is not the first of the picks in node order");
-        // the plain right-click opens the row menu on the row too
-        let (x, y) = row_at(1);
+        assert_eq!((paths, picked), (vec![a.path_of(6)], 3), "v.mp4, the row clicked");
+        // the plain right-click opens the row menu on the row too: one not picked, alone
+        let (x, y) = row_at(2);
         let h = send(&mut f, press(x, y, Button::Right, 1), Mods::default(), &a);
-        assert!(matches!(h.took, Took::RowMenu { picked: 1, ref paths, .. } if *paths == [a.path_of(6)]));
+        assert!(matches!(h.took, Took::RowMenu { picked: 1, ref paths, .. } if *paths == [a.path_of(7)]), "{:?}", h.took);
     }
 
     #[test]
@@ -1244,16 +1248,22 @@ mod tests {
         with_frame(Some(&a), |fr| wait_for_scan(&mut t, fr));
         laid_out(&mut t);
         let s0 = t.stamp();
-        // a folder opens and another closes with the same number of rows: the old stamp (a row count) saw no change
-        let (x, y) = row_at(1);
-        send(&mut t, press(x, y, Button::Left, 2), Mods::default(), &a);
+        // a folder opens and another closes, the rows as many and the keyboard's row the same
+        // (the root) in both: only what is open differs, which a stamp of the row count and the
+        // selection did not see
+        let key = |name: KeyName| Event::Key(KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat: false });
+        for k in [KeyName::Down, KeyName::Right, KeyName::Up] {
+            send(&mut t, key(k), Mods::default(), &a);
+        }
         let s1 = t.stamp();
-        assert_ne!(s0, s1);
-        let (x, y) = row_at(1);
-        send(&mut t, press(x, y, Button::Left, 2), Mods::default(), &a);
-        let (x, y) = row_at(2);
-        send(&mut t, press(x, y, Button::Left, 2), Mods::default(), &a);
+        let docs_open = (t.view.rows().count(), t.view.selected(), t.view.is_open(1), t.view.is_open(5));
+        for k in [KeyName::Down, KeyName::Left, KeyName::Down, KeyName::Right, KeyName::Up, KeyName::Up] {
+            send(&mut t, key(k), Mods::default(), &a);
+        }
         let s2 = t.stamp();
+        let media_open = (t.view.rows().count(), t.view.selected(), t.view.is_open(1), t.view.is_open(5));
+        assert_eq!((docs_open, media_open), ((6, Some(ROOT), true, false), (6, Some(ROOT), false, true)), "the same rows and keyboard row, another folder open");
+        assert_ne!(s0, s1);
         assert_ne!(s1, s2);
         // the units are read from outside the body
         listing::set_units("uB");
