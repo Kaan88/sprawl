@@ -748,4 +748,14 @@ mod tests {
             assert_eq!(preset(i), written_out(i), "preset {i}");
         }
     }
+
+    /// The new Settings page takes a missing `look.<option>` to be the option's first choice
+    /// (`theme_options::index_of`): that is Sprawl's own look.
+    #[test]
+    fn the_defaults_the_new_page_knows_are_sprawls_own() {
+        for o in OPTS.iter().filter(|o| o.key != "mode") {
+            assert_eq!(name_of(&Look::default(), o.key).as_deref(), sprawl_shell::theme_options::default_name(o.key), "{}", o.key);
+            assert!(o.choices.iter().any(|c| Some(c.0) == sprawl_shell::theme_options::default_name(o.key)), "{}", o.key);
+        }
+    }
 }

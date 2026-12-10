@@ -102,6 +102,17 @@ impl Settings {
         Self::load_at(path().as_deref())
     }
 
+    /// The settings in the file at `path` (`<root>/Sprawl/settings.ini`), for tests and tools that
+    /// must never touch the user's own file. Written back only by [`save_to`](Self::save_to).
+    pub fn load_from(path: &Path) -> Self {
+        Self::load_at(Some(path))
+    }
+
+    /// Saves to the file at `path`, as [`save`](Self::save) does to the user's own.
+    pub fn save_to(&mut self, path: &Path) -> io::Result<()> {
+        self.save_at(path)
+    }
+
     fn load_at(path: Option<&Path>) -> Self {
         match path.map(read).transpose() {
             Ok(values) => Self { values: values.unwrap_or_default(), ..Self::default() },
