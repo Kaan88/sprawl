@@ -18,10 +18,12 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sprawl_advisor::config::{AiConfig, Provider};
 use sprawl_shell::prefs::{self, Kind, Pref, Sec, PREFS};
-use sprawl_shell::settings::Settings;
+use sprawl_shell::settings::{HistoryChoice, Settings};
 use sprawl_shell::theme_options::{self, Opt, OPTS, THEME_GROUPS};
 use sprawl_shell::wizard_logic::{self, PrefChoices, SettingGroup, SettingsHit};
 
@@ -104,7 +106,78 @@ pub struct Invalid {
 /// settings are written in their turn with the window's other writes, and the settings as
 /// written come back (a list another window changed meanwhile holds both windows' items), or
 /// why they were not.
-pub type Writer = Box<dyn FnMut(Settings) -> Result<Settings, String>>;
+pub type Writer = Box<dyn FnMut(Settings, SaveAttempt) -> Result<Settings, WriteError>>;
+
+pub enum WriteError {
+    Failed(String),
+    Waiting(String),
+}
+
+/// Time of a submitted history choice, comparable across windows.
+pub(crate) fn history_choice_time() -> u128 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // Use the wall clock across windows, and distinguish choices within one clock tick
+    // in this process.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let now = u64::try_from(now).unwrap_or(u64::MAX);
+    let advance = |last: u64| now.max(last.saturating_add(1));
+    let last = LAST.try_update(Relaxed, Relaxed, |last| Some(advance(last))).unwrap();
+    advance(last).into()
+}
+
+/// Options and the Settings draft share the window's order of writes.
+pub(crate) fn next_save_sequence() -> u64 {
+    static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Default)]
+struct SaveDraft {
+    // Values this draft asked to write successfully, before merging other windows' list edits.
+    written: Mutex<HashMap<&'static str, String>>,
+}
+
+/// Identifies the submitting draft and the values it asked this Save to write.
+pub struct SaveAttempt {
+    draft: Arc<SaveDraft>,
+    pub sequence: u64,
+    values: Vec<(&'static str, String)>,
+    retries: Vec<&'static str>,
+    history: Option<HistoryChoice>,
+}
+
+impl SaveAttempt {
+    pub fn keys(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.values.iter().map(|&(key, _)| key)
+    }
+
+    pub fn write(&self, staged: &mut Settings, save: impl FnOnce(&mut Settings) -> std::io::Result<()>) -> std::io::Result<()> {
+        let mut previous = self.draft.written.lock().unwrap();
+        for &key in &self.retries {
+            for &stored in stored_keys(key) {
+                if let Some(base) = previous.get(stored) {
+                    staged.rebase_staged_list(stored, base);
+                }
+            }
+        }
+        let intent: Vec<_> = self.keys().flat_map(stored_keys).copied()
+            .filter(|key| staged.has_pending_key(key))
+            .map(|key| (key, staged.get(key).map(str::to_owned)))
+            .collect();
+        save(staged)?;
+        for (key, value) in intent {
+            if let Some(value) = value {
+                previous.insert(key, value);
+            } else {
+                previous.remove(key);
+            }
+        }
+        Ok(())
+    }
+}
 
 /// The draft, and what it was when the page opened.
 pub struct Draft {
@@ -117,6 +190,12 @@ pub struct Draft {
     pub writer: Option<Writer>,
     values: HashMap<&'static str, String>,
     orig: HashMap<&'static str, String>,
+    identity: Arc<SaveDraft>,
+    sequence: u64,
+    saved_at: HashMap<&'static str, u64>,
+    outstanding: HashMap<&'static str, u64>,
+    /// The user's history edit, kept until the writer applies or refuses this choice.
+    history_edit: Option<HistoryChoice>,
 }
 
 /// The light or dark choice kept under `theme`.
@@ -217,14 +296,13 @@ pub fn is_admin(key: &str) -> bool {
 ///   the Advisor's memory, Explorer's menu, the administrator store;
 /// - Always run as administrator, which has the next start ask to elevate: left to Sprawl;
 /// - what the preview would save and not act on, where it has the thing they change: the
-///   results table's columns (it keeps its own), recent searches (it keeps none, so turning
-///   them off would clear nothing), the other drives Search may read (its Search reads none of
+///   results table's columns (it keeps its own), the other drives Search may read (its Search reads none of
 ///   them, and a write of the drive keys would also reset another window's Off list and the
 ///   legacy switch), where it opens, what a scan ends on, and the map (it has none).
 pub fn not_wired(key: &str) -> bool {
     is_admin(key)
         || matches!(key, "aiWebLookup" | "communityFetch" | "oExplorer" | "ai" | "mcp" | "oAlwaysAdmin")
-        || matches!(key, "searchColumns" | "searchHistory" | "searchDrivesOn" | "startTab" | "afterScan" | "oTreemap")
+        || matches!(key, "searchColumns" | "searchDrivesOn" | "startTab" | "afterScan" | "oTreemap")
 }
 
 /// Why a setting is fixed, in the words its row gives.
@@ -233,7 +311,6 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         k if is_admin(k) => "Set in Sprawl running as administrator",
         "oAlwaysAdmin" | "oExplorer" | "communityFetch" | "aiWebLookup" => "Not available here: change it in Sprawl",
         "searchColumns" => "Not available here: this preview's results keep their own columns",
-        "searchHistory" => "Not available here: this preview keeps no recent searches",
         "searchDrivesOn" => "Not available here: this preview's Search reads no other drive",
         "startTab" | "afterScan" | "oTreemap" => "Not available here: this preview does not act on it",
         _ => "Not available here",
@@ -245,7 +322,7 @@ impl Draft {
     /// [`snapshot`] of the store, which has nothing staged.
     pub fn new(settings: Settings, env: Env, store: Store) -> Draft {
         let values = Self::read(&settings, &env);
-        Draft { settings, env, store, writer: None, orig: values.clone(), values }
+        Draft { settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None }
     }
 
     fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
@@ -266,12 +343,31 @@ impl Draft {
     }
 
     pub fn set(&mut self, key: &'static str, value: impl Into<String>) {
-        self.values.insert(key, value.into());
+        let value = value.into();
+        if key == "searchHistory" && self.get(key) != value {
+            self.edit_history(value == "1");
+        }
+        self.values.insert(key, value);
+    }
+
+    fn edit_history(&mut self, keep: bool) {
+        let at = history_choice_time();
+        self.history_edit = Some(match &self.store {
+            Store::Real => HistoryChoice::for_profile(keep, at),
+            Store::File(file) => HistoryChoice::capture(keep, at, Some(file)),
+            Store::Never => HistoryChoice::capture(keep, at, None),
+        });
     }
 
     /// The settings that differ from when the draft was made, in the settings' order.
     pub fn changed(&self) -> Vec<&'static Pref> {
-        wizard_logic::changed_preferences(&self.values, &self.orig, PREFS.iter().map(|p| (p.key, p))).into_iter().map(|(p, _)| p).collect()
+        PREFS.iter().filter(|p| match p.key {
+            "aiWebLookup" => false,
+            "searchHistory" => self.history_edit.is_some(),
+            key => self.values.get(key).is_some_and(|value| {
+                self.outstanding.contains_key(key) || self.orig.get(key) != Some(value)
+            }),
+        }).collect()
     }
 
     /// Whether anything differs.
@@ -282,6 +378,7 @@ impl Draft {
     /// Cancel: the draft is what it was.
     pub fn cancel(&mut self) {
         self.values = self.orig.clone();
+        self.history_edit = None;
     }
 
     /// The first changed setting that cannot be saved, with where it is.
@@ -317,7 +414,10 @@ impl Draft {
         // a file the readers would refuse (a merged list of folders to skip over their limit, a
         // file over the size read) is not written: the save fails and the draft is kept
         staged.check_writes();
-        for p in &changed {
+        if let Some(choice) = self.history_edit {
+            staged.stage_search_history(choice);
+        }
+        for p in changed.iter().filter(|p| p.key != "searchHistory") {
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
             let v = self.get(p.key).to_string();
             wizard_logic::stage_pref(&mut staged, p.key, &v, choices, |s| match p.kind {
@@ -325,12 +425,38 @@ impl Draft {
                 Kind::Number(k, _) => s.set(p.key, wizard_logic::choice_number(&v, k.floor, k.max).unwrap_or(k.default)),
                 _ => {}
             });
+            if self.outstanding.contains_key(p.key) {
+                for &key in stored_keys(p.key) {
+                    if staged.has_pending_key(key) {
+                        continue;
+                    }
+                    match staged.get(key).map(str::to_owned) {
+                        Some(value) => staged.stage(key, value),
+                        None => staged.remove(key),
+                    }
+                }
+            }
         }
+        self.sequence = next_save_sequence();
+        let attempt = SaveAttempt {
+            draft: self.identity.clone(),
+            sequence: self.sequence,
+            values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).collect(),
+            retries: changed.iter().filter(|p| self.outstanding.contains_key(p.key)).map(|p| p.key).collect(),
+            history: self.history_edit,
+        };
         let written = match (&self.store, self.writer.as_mut()) {
             (Store::Never, _) => return Err("This run does not save settings.".into()),
             // in its turn with the window's other writes (unstamped there, as every save of this
             // front end: the WinUI one's legacy migration still runs)
-            (_, Some(write)) => write(staged)?,
+            (_, Some(write)) => match write(staged, attempt) {
+                Ok(written) => written,
+                Err(WriteError::Failed(why)) => return Err(why),
+                Err(WriteError::Waiting(why)) => {
+                    self.outstanding.extend(changed.iter().filter(|p| p.key != "searchHistory").map(|p| (p.key, self.sequence)));
+                    return Err(why);
+                }
+            },
             (Store::Real, None) => return Err("Couldn't save the settings: this window has no settings writer.".into()),
             (Store::File(path), None) => {
                 staged.save_to(path).map_err(|e| format!("Couldn't save the settings: {e}"))?;
@@ -340,7 +466,88 @@ impl Draft {
         self.settings = written;
         self.values = Self::read(&self.settings, &self.env);
         self.orig = self.values.clone();
+        self.saved_at.extend(changed.iter().map(|p| (p.key, self.sequence)));
+        for p in &changed {
+            self.outstanding.remove(p.key);
+        }
+        self.history_edit = None;
         Ok(changed.into_iter().map(|p| p.key).collect())
+    }
+
+    pub fn saved_at(&self, key: &str) -> u64 {
+        self.saved_at.get(key).copied().unwrap_or_default()
+    }
+
+    pub fn save_finished(&mut self, attempt: &SaveAttempt) {
+        if Arc::ptr_eq(&self.identity, &attempt.draft) {
+            for key in attempt.keys() {
+                if self.outstanding.get(key) == Some(&attempt.sequence) {
+                    self.outstanding.remove(key);
+                }
+            }
+        }
+    }
+
+    /// A late Save from the previous draft changes the reopened draft's theme baseline.
+    /// Keep a theme the user picked in the reopened draft.
+    fn follow_saved_theme(&mut self, written: &Settings) {
+        let edited = self.values.get(MODE_KEY) != self.orig.get(MODE_KEY) || self.outstanding.contains_key(MODE_KEY);
+        match written.get(MODE_KEY) {
+            Some(mode) => self.settings.remember(MODE_KEY, mode),
+            None => self.settings.forget(MODE_KEY),
+        }
+        let value = saved_mode(written).to_string();
+        if !edited {
+            self.values.insert(MODE_KEY, value.clone());
+        }
+        self.orig.insert(MODE_KEY, value);
+    }
+
+    /// Apply a late completion to its own draft. Keep edits made after submission and
+    /// skip keys already confirmed by a newer Save. Returns whether this is the latest attempt.
+    pub fn late_saved(&mut self, attempt: SaveAttempt, written: &Settings, follow_theme: bool) -> Option<bool> {
+        if !Arc::ptr_eq(&self.identity, &attempt.draft) {
+            if follow_theme {
+                self.follow_saved_theme(written);
+                return Some(false);
+            }
+            return None;
+        }
+        self.save_finished(&attempt);
+        if attempt.history == self.history_edit {
+            self.history_edit = None;
+        }
+        let mut saved = Self::read(written, &self.env);
+        let mut applied = false;
+        for (key, submitted) in attempt.values {
+            if self.saved_at.get(key).is_some_and(|&at| at >= attempt.sequence) {
+                continue;
+            }
+            for &stored in stored_keys(key) {
+                match written.get(stored) {
+                    Some(value) => self.settings.remember(stored, value),
+                    None => self.settings.forget(stored),
+                }
+            }
+            let edited = if key == "searchHistory" { self.history_edit.is_some() } else { self.get(key) != submitted };
+            match saved.remove(key) {
+                Some(value) => {
+                    if !edited {
+                        self.values.insert(key, value.clone());
+                    }
+                    self.orig.insert(key, value);
+                }
+                None => {
+                    if !edited {
+                        self.values.remove(key);
+                    }
+                    self.orig.remove(key);
+                }
+            }
+            self.saved_at.insert(key, attempt.sequence);
+            applied = true;
+        }
+        applied.then_some(attempt.sequence == self.sequence)
     }
 
     /// Reset: the defaults of `keys` (those on screen) staged in the draft, as the WinUI front end's
@@ -351,7 +558,12 @@ impl Draft {
         let plan = wizard_logic::reset_plan("section", &keys, is_admin);
         let elevated = self.env.elevated;
         let prefs = PREFS.iter().map(|p| (p.key, p));
+        let kept_history = self.on("searchHistory");
         wizard_logic::reset_draft(&mut self.values, plan.keys, elevated, prefs, is_admin, |p| p.default_value());
+        let keep = self.on("searchHistory");
+        if keep != kept_history {
+            self.edit_history(keep);
+        }
     }
 
     /// The choice picked for Theme page option `o` (not `mode`), as the settings keep it.
@@ -677,7 +889,7 @@ pub(crate) mod tests {
         // a light or dark the window does not know is Like Windows, as the window reads it
         assert_eq!(d.get("theme"), "0");
         assert_eq!(saved_mode(&d.settings), 0);
-        for k in ["oAlwaysAdmin", "adminClaudeCode", "oExplorer", "searchColumns", "searchHistory", "startTab", "afterScan", "oTreemap"] {
+        for k in ["oAlwaysAdmin", "adminClaudeCode", "oExplorer", "searchColumns", "startTab", "afterScan", "oTreemap"] {
             assert!(not_wired(k), "{k}");
         }
     }

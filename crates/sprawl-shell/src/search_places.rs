@@ -416,9 +416,14 @@ pub fn within(a: &str, b: &str) -> bool {
 /// The items of `ix` inside folder `cur` (lower case, no trailing `\`), as an id range (a
 /// folder and what is inside it are one run of ids); None when `cur` is not in it.
 pub fn covered(ix: &CompactIndex, cur: &str) -> Option<std::ops::Range<u32>> {
+    covered_until(ix, cur, || true).flatten()
+}
+
+/// The covered range, with an outer None when traversal was cancelled.
+pub fn covered_until(ix: &CompactIndex, cur: &str, wanted: impl Fn() -> bool) -> Option<Option<std::ops::Range<u32>>> {
     let root = norm(ix.root_path());
     if !within(cur, &root) {
-        return None;
+        return Some(None);
     }
     let n = ix.len() as u32;
     let rel = cur.get(root.len()..).unwrap_or("").trim_start_matches('\\');
@@ -428,20 +433,27 @@ pub fn covered(ix: &CompactIndex, cur: &str) -> Option<std::ops::Range<u32>> {
         let mut j = id + 1;
         let mut found = None;
         while j < n && ix.depth(j) > d {
+            if (j - id - 1).is_multiple_of(4096) && !wanted() {
+                return None;
+            }
             if ix.parent(j) == Some(id) && ix.name(j).to_lowercase() == comp {
                 found = Some(j);
                 break;
             }
             j += 1;
         }
-        id = found?;
+        let Some(found) = found else { return Some(None) };
+        id = found;
     }
     let d = ix.depth(id);
     let mut end = id + 1;
     while end < n && ix.depth(end) > d {
+        if (end - id - 1).is_multiple_of(4096) && !wanted() {
+            return None;
+        }
         end += 1;
     }
-    Some(id..end)
+    Some(Some(id..end))
 }
 
 /// The scan root used to exclude overlapping search places.

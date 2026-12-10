@@ -151,13 +151,13 @@ fn kept_list(mut live: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
 /// path (a disk image, a mail profile, a vault), which `Never::hit` on the folder doesn't see.
 /// The change check looks only at the folder's own modified time, which a file added deeper
 /// down doesn't move: what is below is as the drive's read found it.
-fn more_folder_refusal(place: &crate::search_more::Place, id: usize, path: &Path) -> Option<String> {
+fn more_folder_refusal(place: &crate::search_more::Place, id: usize, path: &Path, safety: impl FnOnce() -> sprawl_advisor::safety::Never) -> Option<String> {
     let ix = &place.ix;
     let id = id as u32;
     if std::fs::metadata(path).and_then(|m| m.modified()).map_or(true, |m| m > place.read_at) {
         return Some("The folder changed since its drive was read, so what it holds isn't known. Refresh the drive's results (or scan the folder) and try again.".into());
     }
-    let never = sprawl_advisor::safety::Never::default_list();
+    let never = safety();
     // the end-of-path entries taken once, and each item's name tested against their endings
     // before any path is built: a folder of a million items takes a fraction of a second
     let matcher = never.tail_matcher();
@@ -265,7 +265,7 @@ impl State {
                 }
                 let Some((ix, i)) = m.item(k, id) else { return Some("That result is gone from the list.".into()) };
                 if ix.is_dir(i) {
-                    if let Some(why) = more_folder_refusal(place, id, path) {
+                    if let Some(why) = more_folder_refusal(place, id, path, sprawl_advisor::safety::Never::default_list) {
                         return Some(why);
                     }
                 }
@@ -623,12 +623,18 @@ mod tests {
         // (the index keeps its items in its own order: look the folders up by name)
         let id = |name: &str| (0..p.ix.len() as u32).find(|&i| p.ix.name(i) == name).unwrap() as usize;
         let (vms, docs) = (id("vms"), id("docs"));
-        let why = more_folder_refusal(&p, vms, &t.0.join("vms")).unwrap_or_default();
+        let policy_reads = std::cell::Cell::new(0);
+        let safety = || {
+            policy_reads.set(policy_reads.get() + 1);
+            sprawl_advisor::safety::Never::inert()
+        };
+        let why = more_folder_refusal(&p, vms, &t.0.join("vms"), safety).unwrap_or_default();
         assert!(why.contains("win11.vhdx") && why.contains("protected"), "{why}");
-        assert_eq!(more_folder_refusal(&p, docs, &t.0.join("docs")), None);
+        assert_eq!(more_folder_refusal(&p, docs, &t.0.join("docs"), safety), None);
         // a read older than the folder says nothing about what is in it now
         let old = place(std::time::UNIX_EPOCH);
-        assert!(more_folder_refusal(&old, docs, &t.0.join("docs")).is_some());
+        assert!(more_folder_refusal(&old, docs, &t.0.join("docs"), safety).is_some());
+        assert_eq!(policy_reads.get(), 2, "the two current indexes used the fixture policy");
         // a relative spelling is refused too
         assert!(path_refusal_for_rename(Path::new("relative.txt"), &[]).is_some());
     }
@@ -688,7 +694,7 @@ mod tests {
         let p = place(index_of(&root, &items));
         let big = (0..p.ix.len() as u32).find(|&i| p.ix.name(i) == "big").unwrap() as usize;
         let start = std::time::Instant::now();
-        assert_eq!(more_folder_refusal(&p, big, &t.0), None);
+        assert_eq!(more_folder_refusal(&p, big, &t.0, sprawl_advisor::safety::Never::inert), None);
         assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
         // a folder 256 levels down: below depth 255 the index's depth no longer separates what
         // is inside from what follows, and a disk image at the bottom is still found
@@ -700,7 +706,7 @@ mod tests {
         let p = place(index_of(&root, &items));
         let at = (0..p.ix.len() as u32).find(|&i| p.ix.name(i) == "d256").unwrap();
         assert_eq!(p.ix.depth(at), 255, "depth is saturated here");
-        let why = more_folder_refusal(&p, at as usize, &t.0).unwrap_or_default();
+        let why = more_folder_refusal(&p, at as usize, &t.0, sprawl_advisor::safety::Never::inert).unwrap_or_default();
         assert!(why.contains("win11.vhdx"), "{why}");
     }
 

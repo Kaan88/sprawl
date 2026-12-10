@@ -220,16 +220,29 @@ impl Next {
 
     /// What the page asked of the window.
     pub(crate) fn settings_outcome(&mut self, cx: &mut Cx<'_, Msg>, out: Outcome) {
+        let view = crate::view_of(cx);
+        self.route_settings_outcome(&view, out, |next, out| next.settings_effect(cx, out));
+    }
+
+    pub(crate) fn route_settings_outcome(&mut self, view: &View, out: Outcome, effect: impl FnOnce(&mut Self, Outcome)) {
+        let out = match out {
+            Outcome::Quit => {
+                self.quit_saved(view);
+                Outcome::Quit
+            }
+            Outcome::Saved(keys) => self.take_saved(view, &keys).map_or(Outcome::Redraw, Outcome::Mode),
+            other => other,
+        };
+        effect(self, out);
+    }
+
+    fn settings_effect(&mut self, cx: &mut Cx<'_, Msg>, out: Outcome) {
         match out {
             Outcome::None | Outcome::Unused => return,
             Outcome::Redraw => {}
             Outcome::Closed => return self.close_settings(cx),
             Outcome::Quit => return self.quit_window(cx),
-            Outcome::Saved(keys) => {
-                if let Some(mode) = self.take_saved(&crate::view_of(cx), &keys) {
-                    self.set_mode(cx, mode);
-                }
-            }
+            Outcome::Saved(_) => unreachable!("handled by route_settings_outcome"),
             Outcome::Mode(i) => self.set_mode(cx, i),
             Outcome::Open(act) => {
                 let var = if act == Act::OpenLocal { "LOCALAPPDATA" } else { "APPDATA" };
@@ -248,13 +261,47 @@ impl Next {
         cx.request_redraw_all();
     }
 
+    /// The page said Quit: a Save made at its close prompt is applied first, as any Save is
+    /// ([`take_saved`](Self::take_saved)), before the window goes.
+    pub(crate) fn quit_saved(&mut self, view: &View) {
+        let keys = self.settings_open.as_mut().map(|sp| std::mem::take(&mut sp.saved_on_close)).unwrap_or_default();
+        if !keys.is_empty() {
+            self.take_saved(view, &keys);
+        }
+    }
+
     /// What the window takes of a Save of settings `keys`: their values in its own copy, and
     /// only what they change applied (the numbers' style, the limits, the menus' ticks, the
     /// units, the panes). A File Types pane hidden gives up the keyboard, as the menu's switch
     /// has it do. The light or dark saved, to show; None with no page open.
     pub(crate) fn take_saved(&mut self, view: &View, keys: &[&'static str]) -> Option<usize> {
         let sp = self.settings_open.as_ref()?;
-        let saved = with_saved(&self.page.settings, &sp.draft.settings, keys);
+        let written = sp.draft.settings.clone();
+        self.settings_applied.extend(keys.iter().map(|&key| (key, sp.draft.saved_at(key))));
+        self.apply_saved_settings(view, &written, keys)
+    }
+
+    pub(crate) fn late_settings_saved(&mut self, view: &View, attempt: settings_data::SaveAttempt, written: &Settings) -> Option<usize> {
+        let sequence = attempt.sequence;
+        let keys: Vec<_> = attempt.keys().filter(|&key| {
+            self.settings_applied.get(key).is_none_or(|&applied| applied < sequence)
+        }).collect();
+        let theme = keys.contains(&settings_data::MODE_KEY);
+        if let Some(sp) = self.settings_open.as_mut() {
+            sp.late_saved(attempt, written, theme);
+        }
+        self.settings_applied.extend(keys.iter().map(|&key| (key, sequence)));
+        let saved = self.apply_saved_settings(view, written, &keys);
+        saved.filter(|_| theme).map(|mode| {
+            self.settings_open.as_ref().map_or(mode, |sp| sp.draft.index(settings_data::MODE_KEY))
+        })
+    }
+
+    fn apply_saved_settings(&mut self, view: &View, written: &Settings, keys: &[&'static str]) -> Option<usize> {
+        if keys.is_empty() {
+            return None;
+        }
+        let saved = with_saved(&self.page.settings, written, keys);
         let stored: Vec<&str> = keys.iter().flat_map(|k| settings_data::stored_keys(k)).copied().collect();
         if stored.contains(&"decimal") {
             sprawl_shell::format::DECIMAL.store(saved.bool("decimal") == Some(true), std::sync::atomic::Ordering::Relaxed);

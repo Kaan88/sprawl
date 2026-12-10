@@ -14,6 +14,7 @@ pub fn read_only() -> bool {
 
 const SCHEMA: &str = "settingsSchema";
 const VERSION: &str = "1";
+pub const SEARCH_HISTORY_AT: &str = "searchHistoryAt";
 type Values = BTreeMap<String, String>;
 
 #[derive(Clone, Default)]
@@ -30,6 +31,57 @@ pub struct Settings {
     unstamped: bool,
     /// A save of this copy checks the file it would write ([`check_writes`](Self::check_writes)).
     checked: bool,
+    history_choice: Option<HistoryChoice>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Revision {
+    Unknown,
+    Missing,
+    File { id: Option<(u64, u128)>, len: u64, written_at: u64 },
+}
+
+impl Revision {
+    fn of(file: &std::fs::File) -> Self {
+        use std::os::windows::fs::MetadataExt;
+        let Ok(md) = file.metadata() else { return Self::Unknown };
+        // Where available, the file ID also distinguishes atomic replacements with
+        // identical lengths and write times.
+        Self::File { id: sprawl_core::local::full_identity(file).ok(), len: md.len(), written_at: md.last_write_time() }
+    }
+
+    fn confirms_same_file(self, previous: Self) -> bool {
+        matches!(self, Self::File { id: Some(_), .. }) && self == previous
+    }
+}
+
+/// A port window's history choice, captured at the control edit or menu action.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HistoryChoice {
+    pub keep: bool,
+    at: u128,
+    revision: Revision,
+}
+
+impl HistoryChoice {
+    pub fn for_profile(keep: bool, at: u128) -> Self {
+        Self::capture(keep, at, path().as_deref())
+    }
+
+    pub fn capture(keep: bool, at: u128, file: Option<&Path>) -> Self {
+        let revision = if keep {
+            file.map_or(Revision::Unknown, |path| match open_revision_folder(path)
+                .and_then(|folder| sprawl_core::local::entry_metadata(&folder, "settings.ini"))
+            {
+                Ok(md) => Revision::File { id: md.id, len: md.len, written_at: md.written_at },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Revision::Missing,
+                Err(_) => Revision::Unknown,
+            })
+        } else {
+            Revision::Unknown
+        };
+        Self { keep, at, revision }
+    }
 }
 
 /// The most the settings file may hold: what [`read`] (and the scan exclusions' reader) accepts.
@@ -58,10 +110,27 @@ fn path() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Sprawl").join("settings.ini"))
 }
 
+/// Query the settings file by name through its parent so the released WinUI writer can
+/// replace it. Windows' legacy atomic replace can fail even with a share-delete file handle.
+fn open_revision_folder(path: &Path) -> io::Result<std::fs::File> {
+    use sprawl_core::local::{self, READ_DATA, SHARE_DELETE, SHARE_READ, SHARE_WRITE};
+    local::directory(settings_root(path)?)?.open_dir_itself("Sprawl", READ_DATA, SHARE_READ | SHARE_WRITE | SHARE_DELETE)
+}
+
+fn settings_root(path: &Path) -> io::Result<&Path> {
+    path.parent().and_then(Path::parent).ok_or_else(|| io::Error::other("No settings folder"))
+}
+
 fn read(path: &Path) -> io::Result<Values> {
-    let root = path.parent().and_then(Path::parent).ok_or_else(|| io::Error::other("No settings folder"))?;
-    let bytes = sprawl_core::local::read_checked(root, &["Sprawl"], "settings.ini", MAX_FILE as u64)?;
-    let Some(bytes) = bytes else { return Ok(Values::new()) };
+    read_settings(path, false).map(|(values, _)| values)
+}
+
+fn read_settings(path: &Path, track_revision: bool) -> io::Result<(Values, Revision)> {
+    let root = settings_root(path)?;
+    let read = sprawl_core::local::read_checked_with(root, &["Sprawl"], "settings.ini", MAX_FILE as u64, |file| {
+        if track_revision { Revision::of(file) } else { Revision::Unknown }
+    })?;
+    let Some((bytes, revision)) = read else { return Ok((Values::new(), Revision::Missing)) };
     let text = String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut values = Values::new();
     for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
@@ -72,15 +141,15 @@ fn read(path: &Path) -> io::Result<Values> {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "The settings file has a malformed line"));
         }
     }
-    Ok(values)
+    Ok((values, revision))
 }
 
 /// A machine-wide mutex for one profile file, including separate Sprawl instances. It isn't
 /// the settings file (which is atomically replaced), and there is no lock file to get stranded.
-struct SettingsLock(windows::Win32::Foundation::HANDLE);
+pub(crate) struct SettingsLock(windows::Win32::Foundation::HANDLE);
 
 impl SettingsLock {
-    fn take(path: &Path) -> io::Result<Self> {
+    pub(crate) fn take(path: &Path) -> io::Result<Self> {
         use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
         let spelling = path.to_string_lossy().replace('/', "\\").to_lowercase();
@@ -191,8 +260,20 @@ impl Settings {
     fn save_at(&mut self, path: &Path) -> io::Result<()> {
         if self.pending.is_empty() { return Ok(()); }
         let _locked = SettingsLock::take(path)?;
-        let mut disk = read(path)?;
-        if !self.unstamped {
+        let enabling = self.history_choice.filter(|choice| choice.keep);
+        let (mut disk, revision) = read_settings(path, enabling.is_some())?;
+        // An opt-out always lands. A delayed opt-in must also respect the unstamped
+        // opt-out an older Sprawl can write by replacing the file.
+        let superseded = enabling.is_some_and(|choice| {
+            let stored = disk.get(SEARCH_HISTORY_AT).and_then(|value| value.parse::<u128>().ok());
+            let disk_off = disk.get("searchHistory").is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+            let replaced = !revision.confirms_same_file(choice.revision);
+            stored.is_some_and(|stored| stored >= choice.at) || (disk_off && replaced)
+        });
+        let history_key = |key: &str| matches!(key, "searchHistory" | SEARCH_HISTORY_AT);
+        let changes = self.pending.iter().filter(|(key, _)| !(superseded && history_key(key)));
+        let writes_file = changes.clone().next().is_some();
+        if writes_file && !self.unstamped {
             disk.entry(SCHEMA.into()).or_insert_with(|| VERSION.into());
         }
         // a list another window changed since this one read it: both windows' changes stay
@@ -204,23 +285,32 @@ impl Settings {
                 merged.push((key.to_string(), merge_list(base, mine, theirs, sep)));
             }
         }
-        if self.checked {
-            self.check(&disk, &merged)?;
-        }
-        for (key, value) in &merged {
-            self.pending.insert(key.clone(), Some(value.clone()));
-        }
-        for (key, value) in &self.pending {
+        let merged_values = merged.iter().map(|(key, value)| (key, Some(value.as_str())));
+        for (key, value) in changes.map(|(key, value)| (key, value.as_deref())).chain(merged_values) {
             match value {
-                Some(v) if !key.contains(['=', '\r', '\n']) && !v.contains(['\r', '\n']) => { disk.insert(key.clone(), v.clone()); }
+                Some(v) if !key.contains(['=', '\r', '\n']) && !v.contains(['\r', '\n']) => { disk.insert(key.clone(), v.to_owned()); }
                 Some(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "A setting contains a line break")),
                 None => { disk.remove(key); }
             }
         }
-        let text: String = disk.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect();
-        sprawl_advisor::write_local(path, text.as_bytes(), true)?;
+        if writes_file {
+            if self.checked {
+                Self::check(&disk, self.pending.contains_key("scanExclude"))?;
+            }
+            let text: String = disk.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect();
+            sprawl_advisor::write_local(path, text.as_bytes(), true)?;
+        }
+        if superseded {
+            for key in ["searchHistory", SEARCH_HISTORY_AT] {
+                match disk.get(key) {
+                    Some(value) => self.remember(key, value),
+                    None => self.forget(key),
+                }
+            }
+        }
         self.pending.clear();
         self.bases.clear();
+        self.history_choice = None;
         self.values.extend(merged);
         Ok(())
     }
@@ -234,24 +324,15 @@ impl Settings {
         self.checked = true;
     }
 
-    /// The checks of [`check_writes`](Self::check_writes) on the file a save would write: `disk`
-    /// as read under the lock, with the lists `merged` and this copy's changes put on it.
-    fn check(&self, disk: &Values, merged: &[(String, String)]) -> io::Result<()> {
-        let mut out = disk.clone();
-        let changes = self.pending.iter().map(|(k, v)| (k, v.as_ref())).chain(merged.iter().map(|(k, v)| (k, Some(v))));
-        for (key, value) in changes {
-            match value {
-                Some(v) => out.insert(key.clone(), v.clone()),
-                None => out.remove(key),
-            };
-        }
-        if self.pending.contains_key("scanExclude") {
-            if let Some(list) = out.get("scanExclude") {
+    /// The checks of [`check_writes`](Self::check_writes) on the file the save would write.
+    fn check(disk: &Values, exclusions_changed: bool) -> io::Result<()> {
+        if exclusions_changed {
+            if let Some(list) = disk.get("scanExclude") {
                 sprawl_advisor::exclusions::parse(list).map_err(|why| io::Error::new(io::ErrorKind::InvalidData, format!("the folders to skip, with any another window added meanwhile, can't be used: {why}")))?;
             }
         }
         // the file as the save writes it: `key=value` and a line break each
-        let size: usize = out.iter().map(|(k, v)| k.len() + v.len() + 3).sum();
+        let size: usize = disk.iter().map(|(k, v)| k.len() + v.len() + 3).sum();
         if size > MAX_FILE {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "the settings would be bigger than the 1 MiB Sprawl reads"));
         }
@@ -285,11 +366,30 @@ impl Settings {
     pub fn set(&mut self, key: &str, value: impl ToString) {
         let value = value.to_string();
         if self.get(key) != Some(&value) {
-            if LISTS.iter().any(|(list, _)| *list == key) && !self.bases.contains_key(key) {
-                self.bases.insert(key.to_string(), self.get(key).unwrap_or("").to_string());
-            }
-            self.values.insert(key.to_string(), value.clone());
-            self.pending.insert(key.to_string(), Some(value));
+            self.stage(key, value);
+        }
+    }
+
+    /// Stage an explicit write even when this snapshot already holds that value.
+    pub fn stage(&mut self, key: &str, value: String) {
+        if LISTS.iter().any(|(list, _)| *list == key) && !self.bases.contains_key(key) {
+            self.bases.insert(key.to_string(), self.get(key).unwrap_or("").to_string());
+        }
+        self.values.insert(key.to_string(), value.clone());
+        self.pending.insert(key.to_string(), Some(value));
+    }
+
+    /// Stage a history choice captured at submission.
+    pub fn stage_search_history(&mut self, choice: HistoryChoice) {
+        self.stage("searchHistory", if choice.keep { "1" } else { "0" }.into());
+        self.stage(SEARCH_HISTORY_AT, choice.at.to_string());
+        self.history_choice = Some(choice);
+    }
+
+    /// For a retry of a list, merge against the preceding successful intent of this draft.
+    pub fn rebase_staged_list(&mut self, key: &str, previous: &str) {
+        if let Some(base) = self.bases.get_mut(key) {
+            previous.clone_into(base);
         }
     }
 
@@ -307,6 +407,11 @@ impl Settings {
     /// Whether this copy has changes staged that a save would write.
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// Whether saving this copy would write or remove this key.
+    pub fn has_pending_key(&self, key: &str) -> bool {
+        self.pending.contains_key(key)
     }
 
     pub fn remove(&mut self, key: &str) {
@@ -347,6 +452,49 @@ fn unreadable_settings_work_offline() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn revision_fixture() -> (sprawl_core::local::OwnedDir, PathBuf) {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round10");
+        std::fs::create_dir_all(&target).unwrap();
+        let dir = sprawl_core::local::OwnedDir::create_in(&target, "settings-revision").unwrap();
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"searchHistory=0\r\n", false).unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn history_revision_needs_no_payload_access() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use sprawl_core::local::{SHARE_DELETE, SHARE_WRITE};
+        let (_dir, file) = revision_fixture();
+        // The open writer shares neither reads of the payload nor parseable contents.
+        let mut writer = std::fs::OpenOptions::new().write(true).share_mode(SHARE_WRITE | SHARE_DELETE).open(&file).unwrap();
+        std::io::Write::write_all(&mut writer, b"this is not an ini file").unwrap();
+        writer.sync_all().unwrap();
+        assert!(std::fs::read(&file).is_err(), "the fixture denies payload access");
+        let choice = HistoryChoice::capture(true, 1, Some(&file));
+        assert!(matches!(choice.revision, Revision::File { id: Some(_), .. }), "file revision from metadata alone");
+    }
+
+    #[test]
+    fn history_revision_handle_allows_the_settings_writer_to_replace_the_file() {
+        let (_dir, file) = revision_fixture();
+        let before = HistoryChoice::capture(true, 1, Some(&file)).revision;
+        let folder = open_revision_folder(&file).unwrap();
+        // The capture handle stays open through the same atomic replacement WinUI uses.
+        std::thread::scope(|threads| {
+            threads.spawn(|| sprawl_advisor::write_local(&file, b"searchHistory=1\r\n", true)).join().unwrap().unwrap();
+        });
+        let after = sprawl_core::local::entry_metadata(&folder, "settings.ini").unwrap().id.unwrap();
+        assert!(matches!(before, Revision::File { id: Some(id), .. } if id != after));
+        assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(true));
+    }
+
+    #[test]
+    fn equal_history_metadata_without_a_file_id_cannot_confirm_an_unchanged_file() {
+        let revision = Revision::File { id: None, len: 42, written_at: 100 };
+        assert!(!revision.confirms_same_file(revision));
+    }
 
     #[test]
     fn migration_requires_an_explicit_legacy_choice() {
