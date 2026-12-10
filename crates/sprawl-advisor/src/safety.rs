@@ -66,7 +66,7 @@ impl fmt::Display for Rejection {
 pub struct Never {
     inventory_only: bool,
     fixture: Option<FixturePlaces>,
-    excluded: Vec<std::path::PathBuf>,
+    pub(crate) excluded: Vec<std::path::PathBuf>,
     patterns: Vec<(String, Pattern)>,
     user_data: Vec<Pattern>,
     user_roots: Vec<String>,
@@ -477,6 +477,13 @@ impl FixturePlaces {
 impl Never {
     pub fn default_list() -> Never {
         Self::from_locations(std::env::var("USERPROFILE").ok().as_deref(), personal_places())
+    }
+
+    /// [`default_list`](Self::default_list) without the scanning exclusions from Settings: a
+    /// sealed analysis's (a picture's, a timed run's), which reads none of the user's settings
+    /// and runs nothing.
+    pub(crate) fn without_exclusions() -> Never {
+        Self::with_locations(std::env::var("USERPROFILE").ok().as_deref(), personal_places(), Vec::new())
     }
 
     pub(crate) fn fixture(drive: &std::path::Path, home: &std::path::Path, places: &crate::privacy::Places) -> Never {

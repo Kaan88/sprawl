@@ -63,8 +63,17 @@ fn newest(tree: &Tree) -> Vec<Option<SystemTime>> {
 /// what another finding already covers (`seen`, lower-case paths, either way round), links,
 /// and anything without a date.
 pub fn find(tree: &Tree, facts: &Facts, seen: &HashSet<String>) -> Vec<Finding> {
+    find_under(tree, facts, seen, &crate::safety::Never::default_list(), true)
+}
+
+/// [`find`] with the analysis's own never-list; `live` false for a sealed analysis: no
+/// last-access times (the machine's), the scan's own dates only.
+pub(crate) fn find_under(tree: &Tree, facts: &Facts, seen: &HashSet<String>, never: &crate::safety::Never, live: bool) -> Vec<Finding> {
+    if !live {
+        return find_never(tree, facts, seen, SystemTime::now(), &mut |_| None, never);
+    }
     // last-access times, only where this machine keeps them, on NTFS drives, within a budget
-    let kept = crate::used::access_times_kept();
+    let kept = crate::live::may("last-access times") && crate::used::access_times_kept();
     let mut ntfs: std::collections::HashMap<char, bool> = Default::default();
     let mut budget = ACCESS_BUDGET;
     let mut access = |p: &std::path::Path| -> Option<(SystemTime, bool)> {
@@ -75,7 +84,7 @@ pub fn find(tree: &Tree, facts: &Facts, seen: &HashSet<String>) -> Vec<Finding> 
         let (t, complete) = crate::used::accessed_in(p, &mut budget);
         t.map(|t| (t, complete))
     };
-    find_at(tree, facts, seen, SystemTime::now(), &mut access)
+    find_never(tree, facts, seen, SystemTime::now(), &mut access, never)
 }
 
 /// The most folder entries read for last-access times in one look.
@@ -86,7 +95,10 @@ const ACCESS: &str = "the files' last-access times, which this PC keeps";
 /// `access`: the newest last-access time of the files in a path, and whether all of them were
 /// read; None where these times aren't kept.
 pub(crate) fn find_at(tree: &Tree, facts: &Facts, seen: &HashSet<String>, now: SystemTime, access: &mut dyn FnMut(&std::path::Path) -> Option<(SystemTime, bool)>) -> Vec<Finding> {
-    let never = crate::safety::Never::default_list();
+    find_never(tree, facts, seen, now, access, &crate::safety::Never::default_list())
+}
+
+fn find_never(tree: &Tree, facts: &Facts, seen: &HashSet<String>, now: SystemTime, access: &mut dyn FnMut(&std::path::Path) -> Option<(SystemTime, bool)>, never: &crate::safety::Never) -> Vec<Finding> {
     let since = now.checked_sub(Duration::from_secs(IDLE_DAYS * 86_400)).unwrap_or(SystemTime::UNIX_EPOCH);
     let newest = newest(tree);
     let mut out = Vec::new();

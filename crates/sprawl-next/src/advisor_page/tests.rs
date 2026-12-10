@@ -1079,6 +1079,19 @@ fn a_sealed_runs_advice_opens_nothing_of_the_users_or_the_machines() {
     assert!(r.apps.is_empty() && r.registry_counts.is_empty(), "no installed program, no registry list");
 }
 
+/// A timed run's page (sealed, not a picture): the report it takes in is not measured on the
+/// disk.
+#[test]
+fn a_timed_runs_report_is_not_measured_live() {
+    let mut pg = page_with(vec![], Policy::SEALED);
+    pg.picture = false;
+    let up_to = finding("old", Risk::Green, Action::Clear { days: 30 });
+    let rules = pg.cl.borrow().memory.rules_gen;
+    arrives(&mut pg, (None, Some(report(vec![up_to], vec![])), rules, Provider::Off));
+    assert!(pg.poll_analysis());
+    assert!(!pg.cl.borrow().cleanup.is_measuring(), "nothing measured live");
+}
+
 #[test]
 fn an_analysis_begun_before_a_filter_is_dropped_and_clearing_it_looks_again() {
     let mut pg = page_with(vec![], Policy::SEALED);

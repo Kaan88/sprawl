@@ -672,6 +672,7 @@ impl AdvisorPage {
         if !self.ticks_owed {
             return;
         }
+        let sealed = self.sealed();
         let cl = self.cl.clone();
         let mut cl = cl.borrow_mut();
         let cl = &mut *cl;
@@ -693,7 +694,9 @@ impl AdvisorPage {
                 cl.cleanup.no_ticks(r.tree);
             }
         }
-        if !self.picture {
+        // what each "up to" item would free is measured on the disk: never in a picture's or a
+        // timed run, which read nothing live
+        if !self.picture && !sealed {
             clean_flow::measure_report(&mut cl.cleanup, &act, &cl.memory);
         }
     }

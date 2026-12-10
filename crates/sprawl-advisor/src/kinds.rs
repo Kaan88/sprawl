@@ -136,14 +136,23 @@ pub fn archives(tree: &Tree, min: u64) -> Vec<Finding> {
     archives_with(tree, min, home.as_deref())
 }
 
+/// [`archives`] with the analysis's own never-list and its exclusions (a sealed analysis's has
+/// none read).
+pub(crate) fn archives_under(tree: &Tree, min: u64, never: &crate::safety::Never) -> Vec<Finding> {
+    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+    archives_never(tree, min, home.as_deref(), never, never.excluded.clone())
+}
+
 fn archives_with(tree: &Tree, min: u64, home: Option<&std::path::Path>) -> Vec<Finding> {
-    let never = crate::safety::Never::default_list();
+    archives_never(tree, min, home, &crate::safety::Never::default_list(), crate::exclusions::configured())
+}
+
+fn archives_never(tree: &Tree, min: u64, home: Option<&std::path::Path>, never: &crate::safety::Never, excluded: Vec<std::path::PathBuf>) -> Vec<Finding> {
     if !never.complete() || tree.method == sprawl_core::ScanMethod::Csv {
         return Vec::new();
     }
     let mut out = Vec::new();
     let mut stack = vec![sprawl_core::ROOT];
-    let excluded = crate::exclusions::configured();
     let (mut reads, mut entries, mut matches) = (64u64 << 20, 50_000u64, 50_000usize);
     let mut attempted = 0;
     while let Some(n) = stack.pop() {

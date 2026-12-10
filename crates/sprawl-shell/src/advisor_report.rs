@@ -113,8 +113,13 @@ impl LiveSources for Sealed {
     }
 
     fn advise(&self, tree: &Tree, packs: &[RulePack], facts: &Facts, _privacy: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> sprawl_advisor::Advice {
-        // never the privacy parts: they read the profile's browsers and the registry's lists
-        sprawl_advisor::advise_report_until(tree, packs, facts, false, stop)
+        // never the privacy parts (they read the profile's browsers and the registry's lists),
+        // nor the scanning exclusions, the compression probe or the fixed drives
+        sprawl_advisor::advise_report_sealed(tree, packs, facts, stop)
+    }
+
+    fn unexplained(&self, tree: &Tree, facts: &Facts, findings: &[Finding], labels: &[sprawl_advisor::memory::Label]) -> Vec<usize> {
+        sprawl_advisor::llm::report::unexplained_sealed(tree, facts, findings, labels)
     }
 }
 
@@ -138,6 +143,8 @@ trait LiveSources {
     fn presence(&self, tree: &Tree, catalogue: &[sprawl_advisor::cleaners::CleanerDef], findings: &[Finding]) -> Vec<sprawl_advisor::cleaners::Presence>;
     fn registry_counts(&self) -> std::collections::HashMap<String, usize>;
     fn advise(&self, tree: &Tree, packs: &[RulePack], facts: &Facts, privacy: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> sprawl_advisor::Advice;
+    /// The folders no finding explains.
+    fn unexplained(&self, tree: &Tree, facts: &Facts, findings: &[Finding], labels: &[sprawl_advisor::memory::Label]) -> Vec<usize>;
 }
 
 struct Machine;
@@ -159,6 +166,10 @@ impl LiveSources for Machine {
 
     fn advise(&self, tree: &Tree, packs: &[RulePack], facts: &Facts, privacy: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> sprawl_advisor::Advice {
         sprawl_advisor::advise_report_until(tree, packs, facts, privacy, stop)
+    }
+
+    fn unexplained(&self, tree: &Tree, facts: &Facts, findings: &[Finding], labels: &[sprawl_advisor::memory::Label]) -> Vec<usize> {
+        sprawl_advisor::llm::report::unexplained(tree, facts, findings, labels)
     }
 }
 
@@ -273,7 +284,7 @@ fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, mea
         uninstall: facts.apps.iter().map(|a| a.uninstall()).collect(),
         handoff: facts.apps.iter().map(|a| a.handoff_args()).collect(),
         games: sprawl_advisor::goal::games(tree, &facts),
-        unexplained: (if fixture.is_some() { Vec::new() } else { sprawl_advisor::llm::report::unexplained(tree, &facts, &findings, &memory.labels) }).into_iter().map(|n| (tree.path_of(n), tree.nodes[n].size))
+        unexplained: (if fixture.is_some() { Vec::new() } else { live.unexplained(tree, &facts, &findings, &memory.labels) }).into_iter().map(|n| (tree.path_of(n), tree.nodes[n].size))
             .filter(|(p, _)| memory.hides(p).is_none() && !memory.learning.managed_libraries.iter().any(|lib| sprawl_advisor::finding::within(p, lib))).collect(),
         quiet,
         refill_observations,
@@ -315,6 +326,21 @@ mod tests {
         fn advise(&self, _: &Tree, _: &[RulePack], _: &Facts, _: bool, _: impl Fn() -> bool + Send + Clone + 'static) -> sprawl_advisor::Advice {
             panic!("opened live analysis sources, including the registry's fixed lists");
         }
+        fn unexplained(&self, _: &Tree, _: &Facts, _: &[Finding], _: &[sprawl_advisor::memory::Label]) -> Vec<usize> {
+            panic!("read the settings for the unexplained folders");
+        }
+    }
+
+    /// A picture's or a timed run's analysis reads none of the machine beyond the scan and the
+    /// packs it is handed: no scanning exclusions, compression probe or fixed drives.
+    #[test]
+    fn a_sealed_analysis_asks_for_no_live_read() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sealed-live").unwrap();
+        std::fs::create_dir_all(dir.path().join("Cache")).unwrap();
+        std::fs::File::create(dir.path().join(r"Cache\data")).unwrap().set_len(1 << 20).unwrap();
+        let tree = Arc::new(sprawl_core::scan(dir.path(), |_| {}).unwrap());
+        let (_, seen) = sprawl_advisor::live::watch(|| analyse_sealed(&tree, 1, &Memory::fresh(), 0, vec![RulePack::builtin()], || false));
+        assert!(seen.is_empty(), "{seen:?}");
     }
 
     #[test]
