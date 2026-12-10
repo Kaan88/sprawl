@@ -1455,6 +1455,15 @@ impl SettingsPage {
         }
     }
 
+    pub(crate) fn late_saved(&mut self, attempt: crate::settings_data::SaveAttempt, written: &sprawl_shell::settings::Settings) {
+        if let Some(latest) = self.draft.late_saved(attempt, written) {
+            self.edits += 1;
+            if latest && self.note().is_some_and(|(why, bad)| bad && why.starts_with(crate::SAVE_WAIT_TIMEOUT)) {
+                self.say("Settings saved.", false);
+            }
+        }
+    }
+
     /// Reset: the defaults of the settings on screen are staged in the draft: every group of the
     /// section when all are shown, the one group when the window shows one, as the WinUI front
     /// end's Reset this section resets the group it shows.
