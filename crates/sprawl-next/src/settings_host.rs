@@ -11,7 +11,10 @@
 //!   with the menus' writes: [`Next::draft_writer`]) become the window's, and only those, and
 //!   only what they change is applied (`Page::apply_saved`: the menus' ticks, the units, the
 //!   header; the Search limits), and the light or dark is applied.
-//! - `Mode`: the light or dark is shown at once; Cancel puts back the saved one.
+//! - `Mode`: the light or dark is shown at once; Cancel puts back the saved one. A known
+//!   difference from the WinUI front end: there a pick on the Theme page also becomes its
+//!   remembered Custom set (`theme_pick` in `themepage.rs`); here Save writes `theme` only, and
+//!   the remembered Custom set stays as it was.
 //! - `Open`: Roaming or Local data in Explorer (a folder only is opened; nothing deletes).
 //! - `Quit`: the window closes. Every way of closing it comes through [`Next::close_window`],
 //!   which asks the page first: with changes not saved, the page asks to save, discard or stay.
