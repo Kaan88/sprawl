@@ -53,7 +53,7 @@ mod search;
 mod search_more;
 mod search_delete;
 mod search_rename;
-pub(crate) use sprawl_shell::search_query;
+pub(crate) use sprawl_shell::{search_logic, search_places, search_query, search_reads};
 mod search_box;
 mod shellmenu;
 mod admin;
