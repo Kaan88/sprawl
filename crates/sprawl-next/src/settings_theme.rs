@@ -56,7 +56,7 @@ pub struct ThemeUi {
 }
 
 /// The lines `text` breaks into, none wider than `w` at `size`.
-fn wrap(p: &mut Painter, face: Face, size: f32, w: f32, text: &str) -> Vec<String> {
+pub(crate) fn wrap(p: &mut Painter, face: Face, size: f32, w: f32, text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         match lines.last_mut() {

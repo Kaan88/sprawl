@@ -18,9 +18,12 @@ use std::collections::HashMap;
 
 use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::controls::field::{self, FramedField};
-use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
+use mdshared_ui::gfx::{mix, Face, Painter, Rect};
 use mdshared_ui::glyph;
-use mdshared_ui::host::{Cx, Event};
+use std::time::Instant;
+
+use mdshared_ui::gfx::Gfx;
+use mdshared_ui::host::{Button, Cx, Event};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::press::Armed;
 use mdshared_ui::settings::{Form, Outcome as FormOutcome, Value};
@@ -43,6 +46,15 @@ pub const FOOT_H: f32 = 60.0;
 const ROW_H: f32 = 32.0;
 const SUB_H: f32 = 27.0;
 const GAP: f32 = 2.0;
+/// The timer of a text selection that scrolls at the edge of its field.
+pub const SCROLL: &str = "settings-text-scroll";
+
+/// What the toolkit's shaped text selection needs of the window: its fonts, the time, the scale.
+struct Shaped<'a> {
+    gfx: &'a mut Gfx,
+    now: Instant,
+    scale: f32,
+}
 
 /// What the host must do after an event.
 #[derive(Clone, Debug, PartialEq)]
@@ -135,6 +147,8 @@ pub struct SettingsPage {
     hover: Option<Hit>,
     armed: Armed<Hit>,
     geo: Geometry,
+    /// Where the pointer was last, for the wheel and the cursor.
+    pointer: (f32, f32),
 }
 
 /// The glyph of a section in Windows' icon font, and the toolkit's own when there is none.
@@ -181,6 +195,7 @@ impl SettingsPage {
             hover: None,
             armed: Armed::new(),
             geo: Geometry::default(),
+            pointer: (-1.0, -1.0),
         }
     }
 
@@ -351,7 +366,6 @@ impl SettingsPage {
         p.fill(Rect::new(rail.right() - 1.0, rail.y, 1.0, rail.h), pal.line);
         self.draw_rail(p, &pal, &ink, rail, caret_on);
         self.draw_results(p, &pal, &ink);
-        self.draw_popups(p, &pal, body);
     }
 
     fn draw_head(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, head: Rect) {
@@ -365,24 +379,34 @@ impl SettingsPage {
             p.icon(stock, 18.0, icon.cx(), icon.cy(), pal.text);
         }
         let x = icon.right() + 12.0;
-        p.text(Face::Semibold, 20.0, x, icon.y + 11.0, sec.title(), pal.text, (head.w - 2.0 * PAD - 260.0).max(0.0));
-        let sub = match self.shown {
-            Shown::One(g) => {
-                let names = self.built[self.sec].as_ref().map(|b| b.headings.clone()).unwrap_or_default();
-                format!("Group {} of {}: {}. This window shows one group at a time.", g + 1, names.len(), names.get(g).map_or("", String::as_str))
-            }
-            Shown::Theme => format!("{} groups \u{b7} {} settings. Only Light or dark can be changed for now: the looks of the rest are not drawn yet.", settings_theme::GROUPS, settings_rows::count(sec)),
-            Shown::All => {
-                let ng = self.built[self.sec].as_ref().map_or(0, |b| b.headings.len());
-                format!("{ng} groups \u{b7} {} settings, all on this page", settings_rows::count(sec))
-            }
-        };
-        p.text(Face::Ui, 12.0, x, icon.y + 30.0, &sub, pal.faint, (head.w - 2.0 * PAD - 260.0).max(0.0));
-        if !matches!(sec, Sec::Theme | Sec::Ai) {
+        // Reset sits at the right; the lines at the left may use the room up to it
+        let reset = if matches!(sec, Sec::Theme | Sec::Ai | Sec::Data) {
+            Rect::default()
+        } else {
             let label = "Reset this section\u{2026}";
             let w = button::width(p, label, Kind::Secondary);
-            self.geo.reset = Rect::new(head.right() - PAD - w, icon.y + 5.0, w, 28.0);
-            self.draw_button(p, pal, self.geo.reset, label, Kind::Secondary, Hit::Reset, false);
+            Rect::new(head.right() - PAD - w, icon.y + 5.0, w, 28.0)
+        };
+        let right = if reset.w > 0.0 { reset.x - 14.0 } else { head.right() - PAD };
+        let room = (right - x).max(0.0);
+        p.text(Face::Semibold, 20.0, x, icon.y + 11.0, sec.title(), pal.text, room);
+        let n = settings_rows::count(sec);
+        let counts = |groups: usize| format!("{groups} {} \u{b7} {n} {}", if groups == 1 { "group" } else { "groups" }, if n == 1 { "setting" } else { "settings" });
+        let sub = match self.shown {
+            Shown::One(g) => {
+                let total = self.built[self.sec].as_ref().map_or(0, |b| b.headings.len());
+                format!("Group {} of {total}. This window shows one at a time.", g + 1)
+            }
+            Shown::Theme => {
+                let long = format!("{}. Only Light or dark can be changed for now: the looks of the rest are not drawn yet.", counts(settings_theme::GROUPS));
+                if p.measure(Face::Ui, 12.0, &long) <= room { long } else { format!("{}. Only Light or dark can be changed for now.", counts(settings_theme::GROUPS)) }
+            }
+            Shown::All => format!("{}, all on this page", counts(self.built[self.sec].as_ref().map_or(0, |b| b.headings.len()))),
+        };
+        p.text(Face::Ui, 12.0, x, icon.y + 30.0, &sub, pal.faint, room);
+        if reset.w > 0.0 {
+            self.geo.reset = reset;
+            self.draw_button(p, pal, reset, "Reset this section\u{2026}", Kind::Secondary, Hit::Reset, false);
         }
     }
 
@@ -400,34 +424,48 @@ impl SettingsPage {
         self.geo.save = save;
         self.draw_button(p, pal, cancel, "Cancel", Kind::Secondary, Hit::Cancel, false);
         self.draw_button(p, pal, save, "Save", Kind::Primary, Hit::Save, false);
-        let (text, bad) = match &self.note {
+        let (long, bad) = match &self.note {
             Some((t, bad)) => (t.clone(), *bad),
             None => ("Changes apply when you press Save. Lists that act at once say so.".to_string(), false),
         };
+        // the line that fits: the short form of the standing one, or a note over two lines
         let room = (save.x - cancel.right() - 28.0).max(0.0);
-        let w = p.measure(Face::Ui, 12.0, &text).min(room);
-        p.text(Face::Ui, 12.0, save.x - 14.0 - w, foot.cy(), &text, if bad { pal.warn } else { pal.muted }, room);
+        let text = if self.note.is_none() && p.measure(Face::Ui, 12.0, &long) > room { "Changes apply when you press Save.".to_string() } else { long };
+        let lines = crate::settings_theme::wrap(p, Face::Ui, 12.0, room, &text);
+        let ink = if bad { pal.warn } else { pal.muted };
+        let n = lines.len().min(2);
+        for (i, line) in lines.iter().take(2).enumerate() {
+            let w = p.measure(Face::Ui, 12.0, line).min(room);
+            let y = foot.cy() + (i as f32 - (n as f32 - 1.0) / 2.0) * 16.0;
+            p.text(Face::Ui, 12.0, save.x - 14.0 - w, y, line, ink, room);
+        }
     }
 
     fn draw_rail(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, rail: Rect, caret_on: bool) {
         let x = rail.x + 14.0;
         let w = rail.w - 28.0;
+        // a short window gets a closer rail, so that the nine sections and the open one's groups
+        // all show: rows of 28 and 24 px with no gap, the version line left out if it will not fit
+        let groups = self.group_names();
+        let tall = 8.0 + 34.0 + 10.0 + field::HEIGHT + 12.0 + 9.0 * (ROW_H + GAP) + groups.len() as f32 * (SUB_H + GAP) + 52.0;
+        let compact = tall > rail.h;
+        let (row_h, sub_h, gap) = if compact { (28.0, 24.0, 0.0) } else { (ROW_H, SUB_H, GAP) };
+        let back_h = if compact { 30.0 } else { 34.0 };
         // Back to Sprawl
-        let back = Rect::new(x, rail.y + 8.0, 150.0, 34.0);
+        let back = Rect::new(x, rail.y + if compact { 4.0 } else { 8.0 }, 150.0, back_h);
         self.geo.back = back;
         let look = button::Look { hovered: self.hover == Some(Hit::Back), pressed: self.armed.shows_pressed(&Hit::Back, self.hover.as_ref()), high_contrast: self.high_contrast, ..button::Look::default() };
         button::draw_with_icon(p, pal, back, Some(glyph::BACK), "Back to Sprawl", Kind::Subtle, look);
         // Find a setting
-        let find = Rect::new(x, back.bottom() + 10.0, w, field::HEIGHT);
+        let find = Rect::new(x, back.bottom() + if compact { 6.0 } else { 10.0 }, w, field::HEIGHT);
         self.geo.find = find;
         let flook = field::Look { focused: self.focus == Focus::Find, hovered_clear: false, pressed_clear: false, high_contrast: self.high_contrast, ..field::Look::default() };
         field::draw(p, pal, find, &mut self.find, flook, caret_on && self.focus == Focus::Find);
         // the sections, the open one with its groups under it
-        let mut y = find.bottom() + 12.0;
-        let groups = self.group_names();
+        let mut y = find.bottom() + if compact { 6.0 } else { 12.0 };
         self.geo.rail.clear();
         for (i, sec) in Sec::ALL.iter().enumerate() {
-            let row = Rect::new(rail.x + 14.0 - 4.0, y, w + 8.0, ROW_H);
+            let row = Rect::new(rail.x + 14.0 - 4.0, y, w + 8.0, row_h);
             let open = i == self.sec;
             let hovered = self.hover == Some(Hit::Section(i));
             if open && !matches!(self.shown, Shown::One(_)) {
@@ -449,10 +487,10 @@ impl SettingsPage {
                 p.icon(glyph::RIGHT, 10.0, row.right() - 14.0, row.cy(), pal.faint);
             }
             self.geo.rail.push((row, Hit::Section(i)));
-            y = row.bottom() + GAP;
+            y = row.bottom() + gap;
             if open {
                 for (g, name) in groups.iter().enumerate() {
-                    let sub = Rect::new(row.x, y, row.w, SUB_H);
+                    let sub = Rect::new(row.x, y, row.w, sub_h);
                     let on = matches!(self.shown, Shown::One(k) if k == g);
                     if on {
                         p.rbox(sub, 6.0, pal.hover);
@@ -461,12 +499,16 @@ impl SettingsPage {
                     }
                     p.text(Face::Ui, 12.5, sub.x + 37.0, sub.cy(), name, if on { ink.text0 } else { pal.muted }, sub.w - 44.0);
                     self.geo.rail.push((sub, Hit::Sub(g)));
-                    y = sub.bottom() + GAP;
+                    y = sub.bottom() + gap;
                 }
             }
         }
-        // the version and the folder of the settings file
+        // the version and the folder of the settings file, when there is room under the rows
         let foot = Rect::new(x, rail.bottom() - 52.0, w, 40.0);
+        if foot.y < y {
+            self.geo.folder = Rect::default();
+            return;
+        }
         p.text(Face::Ui, 12.0, foot.x, foot.y + 8.0, &format!("Sprawl {}", env!("CARGO_PKG_VERSION")), pal.faint, w);
         p.text(Face::Ui, 12.0, foot.x, foot.y + 28.0, "Settings file:", pal.faint, w);
         let lead = p.measure(Face::Ui, 12.0, "Settings file: ");
@@ -491,7 +533,8 @@ impl SettingsPage {
             return;
         }
         let find = self.geo.find;
-        let w = 400.0f32.min(self.geo.area.w - find.x - 8.0);
+        let longest = self.hits.iter().map(|h| p.measure(Face::Ui, 13.0, &h.3)).fold(0.0, f32::max);
+        let w = (longest + 40.0).max(300.0).min(self.geo.area.w - find.x - 8.0);
         let card = Rect::new(find.x, find.bottom() + 4.0, w, 8.0 + 30.0 * self.hits.len() as f32);
         p.shadow_with(card, 8.0, pal.dark, 0.35);
         p.frame(card, 8.0, pal.popup, pal.popup_line);
@@ -504,9 +547,6 @@ impl SettingsPage {
             self.geo.results.push(row);
         }
     }
-
-    /// The forms' own popups (a dropdown's list) are drawn by the forms; nothing else hangs here.
-    fn draw_popups(&mut self, _p: &mut Painter, _pal: &Palette, _body: Rect) {}
 
     // ---- the forms an event goes to --------------------------------------------------------
 
@@ -543,10 +583,6 @@ impl SettingsPage {
         }
     }
 
-    fn form_held(&mut self) -> bool {
-        self.each_form(|b| b.form.focus_id().map(|_| ())).is_some()
-    }
-
     // ---- events ----------------------------------------------------------------------------
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
@@ -574,13 +610,21 @@ impl SettingsPage {
         g.rail.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
     }
 
-    /// The pointer moved.
+    /// The pointer moved. (A window passes its `Gfx` too, through [`event`](Self::event): the
+    /// toolkit's form then selects text by the shaped glyphs.)
     pub fn pointer_move(&mut self, x: f32, y: f32) -> Outcome {
+        self.pointer_move_in(x, y, Mods::default(), None)
+    }
+
+    fn pointer_move_in(&mut self, x: f32, y: f32, mods: Mods, mut shaped: Option<Shaped<'_>>) -> Outcome {
         let hit = self.hit_at(x, y);
         let mut redraw = std::mem::replace(&mut self.hover, hit) != hit;
         let mut out = Outcome::None;
         let moved = self.each_form(|b| {
-            let o = b.form.pointer(x, y);
+            let o = match shaped.as_mut() {
+                Some(s) => b.form.pointer_motion((x, y), mods, s.now, s.gfx),
+                None => b.form.pointer(x, y),
+            };
             Some((o != FormOutcome::None, o, b.slots.clone()))
         });
         if let Some((changed, o, slots)) = moved {
@@ -602,6 +646,10 @@ impl SettingsPage {
 
     /// A press of the primary button.
     pub fn press(&mut self, x: f32, y: f32, mods: Mods, clicks: u32) -> Outcome {
+        self.press_in(x, y, mods, clicks, None)
+    }
+
+    fn press_in(&mut self, x: f32, y: f32, mods: Mods, clicks: u32, mut shaped: Option<Shaped<'_>>) -> Outcome {
         if self.focus == Focus::Find && !self.geo.find.contains(x, y) && self.hit_at(x, y).is_none_or(|h| !matches!(h, Hit::Result(_))) {
             self.close_find();
         }
@@ -614,8 +662,12 @@ impl SettingsPage {
             return Outcome::Redraw;
         }
         self.focus = Focus::Page;
+        let clicks = clicks.min(3) as u8;
         let pressed = self.each_form(|b| {
-            let o = b.form.press(x, y, mods, clicks.min(3) as u8);
+            let o = match shaped.as_mut() {
+                Some(s) => b.form.pointer_press((x, y), mods, clicks, s.now, s.gfx, s.scale),
+                None => b.form.press(x, y, mods, clicks),
+            };
             Some((o, b.slots.clone()))
         });
         match pressed {
@@ -626,12 +678,19 @@ impl SettingsPage {
 
     /// The button went up.
     pub fn release(&mut self, x: f32, y: f32) -> Outcome {
+        self.release_in(x, y, None)
+    }
+
+    fn release_in(&mut self, x: f32, y: f32, mut shaped: Option<Shaped<'_>>) -> Outcome {
         let over = self.hit_at(x, y);
         if let Some(hit) = self.armed.release(over.as_ref()) {
             return self.hit_done(hit);
         }
         let released = self.each_form(|b| {
-            let o = b.form.release(x, y);
+            let o = match shaped.as_mut() {
+                Some(s) => b.form.pointer_release((x, y), s.now, s.gfx),
+                None => b.form.release(x, y),
+            };
             Some((o, b.slots.clone()))
         });
         match released {
@@ -645,6 +704,7 @@ impl SettingsPage {
         let was = self.armed.cancel();
         let _ = self.each_form(|b| {
             b.form.cancel();
+            b.form.cancel_text_pointer();
             None::<()>
         });
         if was { Outcome::Redraw } else { Outcome::None }
@@ -726,22 +786,9 @@ impl SettingsPage {
         }
     }
 
-    /// Text an input method committed.
-    pub fn text(&mut self, text: &str) -> Outcome {
-        if self.focus == Focus::Find {
-            return Outcome::None;
-        }
-        let r = self.each_form(|b| {
-            let o = b.form.key(&KeyName::Char(' '), Mods::default(), None);
-            let _ = o;
-            let _ = text;
-            None::<()>
-        });
-        let _ = r;
-        Outcome::None
-    }
-
     /// The host's event, for the Find box (its own keys, menu and input method) and the rest.
+    /// Pass the window's pointer, key, text, wheel and focus events; call [`timer`](Self::timer)
+    /// for the timers this asks for, and set the cursor with [`cursor`](Self::cursor).
     pub fn event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event) -> Outcome {
         if self.focus == Focus::Find {
             let before = self.find.text().to_string();
@@ -759,22 +806,71 @@ impl SettingsPage {
                 _ => return Outcome::Redraw,
             }
         }
-        match event {
-            Event::PointerMove { x, y } => self.pointer_move(*x, *y),
+        let (now, scale, mods) = (cx.now(), cx.scale(), cx.mods());
+        let out = match event {
+            Event::PointerMove { x, y } => {
+                self.pointer = (*x, *y);
+                let shaped = cx.gfx().map(|gfx| Shaped { gfx, now, scale });
+                self.pointer_move_in(*x, *y, mods, shaped)
+            }
             Event::PointerLeave => self.pointer_leave(),
-            Event::Press { x, y, clicks, button: mdshared_ui::host::Button::Left } => self.press(*x, *y, cx.mods(), *clicks),
-            Event::Release { x, y, button: mdshared_ui::host::Button::Left } => self.release(*x, *y),
+            Event::Press { x, y, clicks, button: Button::Left } => {
+                self.pointer = (*x, *y);
+                let shaped = cx.gfx().map(|gfx| Shaped { gfx, now, scale });
+                self.press_in(*x, *y, mods, *clicks, shaped)
+            }
+            Event::Release { x, y, button: Button::Left } => {
+                let shaped = cx.gfx().map(|gfx| Shaped { gfx, now, scale });
+                self.release_in(*x, *y, shaped)
+            }
             Event::Wheel { dy, .. } => {
-                let (x, y) = (self.geo.body.cx(), self.geo.body.cy());
+                let (x, y) = self.pointer;
                 self.wheel(x, y, *dy)
             }
             Event::Key(k) => match &k.name {
                 Some(name) => self.key(name, k.mods, k.text.as_deref()),
                 None => Outcome::Unused,
             },
-            Event::PressLost { .. } => self.cancel_press(),
+            // text an input method committed, and what it is composing
+            Event::Text(text) if self.focus == Focus::Page => self.key(&KeyName::Char('\0'), Mods::default(), Some(text)),
+            Event::Preedit(pre) if self.focus == Focus::Page => {
+                let _ = self.each_form(|b| {
+                    b.form.set_preedit(pre.clone());
+                    None::<()>
+                });
+                Outcome::Redraw
+            }
+            Event::PressLost { .. } | Event::Focus(false) | Event::Scale(_) => self.cancel_press(),
             _ => Outcome::None,
+        };
+        self.wake(cx);
+        out
+    }
+
+    /// What the form needs of the window after an event: the cursor over what the pointer is
+    /// on, the timer of a text selection scrolling at an edge, the input method's place.
+    fn wake<M: 'static>(&mut self, cx: &mut Cx<'_, M>) {
+        let (x, y) = self.pointer;
+        let cursor = if self.hit_at(x, y).is_some() { None } else { self.each_form(|b| b.form.pointer_cursor_at(x, y)) };
+        cx.set_cursor(cursor.unwrap_or_default());
+        let deadline = self.each_form(|b| b.form.text_scroll_deadline());
+        match deadline {
+            Some(at) => cx.timer_at(SCROLL, at),
+            None => {
+                cx.cancel_timer(SCROLL);
+            }
         }
+    }
+
+    /// A timer the page asked for fired.
+    pub fn timer<M: 'static>(&mut self, cx: &mut Cx<'_, M>, name: &str) -> Outcome {
+        if name != SCROLL {
+            return Outcome::None;
+        }
+        let now = cx.now();
+        let moved = cx.gfx().and_then(|gfx| self.each_form(|b| b.form.tick_text_scroll(now, gfx).then_some(())));
+        self.wake(cx);
+        if moved.is_some() { Outcome::Redraw } else { Outcome::None }
     }
 
     // ---- find ------------------------------------------------------------------------------
@@ -943,11 +1039,6 @@ impl SettingsPage {
         self.draft.get(key)
     }
 
-    /// The colour the page uses for the ink of the Ink look, for the host's own bars.
-    pub fn ink(&self) -> Ink {
-        look::ink(self.dark())
-    }
-
     /// The rail's rows as last drawn: their rectangles and what each opens.
     pub fn rail_rects(&self) -> Vec<Rect> {
         self.geo.rail.iter().map(|(r, _)| *r).collect()
@@ -994,10 +1085,6 @@ impl SettingsPage {
         self.each_form(|b| Some((0..b.form.rows().len()).map(|i| b.form.rect_of_row(i).bottom()).fold(0.0, f32::max))).unwrap_or(0.0)
     }
 
-    /// The colours of an accent drawn over the page (for the host's focus ring).
-    pub fn accent(&self) -> Rgb {
-        self.palette().accent
-    }
 }
 
 /// What a picture of the page is asked for (`--settings`).

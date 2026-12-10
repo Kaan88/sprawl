@@ -268,7 +268,7 @@ impl<'a> Rows<'a> {
                     let _ = i;
                     self.mark(id, Mark::Controls(RowControls::new().button("Remove")));
                 }
-                let id = self.add(Slot::Act(Act::NotWired("PfB_keepAdd: memory::keep_path of the typed path")), |id| Row::text(id, "Keep another path", "").placeholder("A folder or file to keep, like D:\\Photos"));
+                let id = self.add(Slot::Act(Act::NotWired("PfB_keepAdd: memory::keep_path of the typed path")), |id| Row::text(id, "Keep another path", "").placeholder("A folder or file to keep"));
                 self.mark(id, Mark::Suffix(FieldSuffix::new().button("Add")));
             }
             "registryBackups" => {
@@ -322,7 +322,8 @@ impl<'a> Rows<'a> {
                 // TODO(wizard.rs `PfB_resetAll`): the reset itself is `Draft::reset` over every
                 // setting (`reset_plan`), but it also resets the Theme page's picks, the AI
                 // provider and the administrator switches, which this page does not hold yet.
-                self.action(Act::NotWired("PfB_resetAll: reset every preference, the Theme page, the AI provider and the administrator switches"), "Put every preference back to its default", "Restore preference defaults\u{2026}", "Keeps scan history, the keep list and what the Advisor remembers");
+                self.action(Act::NotWired("PfB_resetAll: reset every preference, the Theme page, the AI provider and the administrator switches"), "Put every preference back to its default", "Restore preference defaults\u{2026}", "");
+                self.describe("Recovery", "Keeps scan history, the keep list and what the Advisor remembers.");
             }
             _ => {}
         }

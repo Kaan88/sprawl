@@ -25,7 +25,8 @@
 //! What it writes: two settings of its own in Sprawl's settings file, the window's place
 //! (`nextWindow`) and the results table's columns (`nextSearchColumns`), through Sprawl's own
 //! settings code, which keeps every other line. A `--screenshot` or `--time-first-paint` run
-//! writes nothing.
+//! writes nothing. The Settings page (`settings_page.rs`, not yet in the window) writes only on
+//! its Save, through its draft's store, and is drawn by `--settings`.
 //!
 //! Deliberately not here: anything that deletes, renames or moves a file, updates, elevation,
 //! and the other tabs' pages.
