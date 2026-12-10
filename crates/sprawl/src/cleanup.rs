@@ -313,6 +313,9 @@ impl State {
                 self.advisor_redraw();
             }
         }
+        // a Keep added since a count leaves more than it counted: not exact any more
+        let keeps = self.advisor.memory.kept_paths();
+        self.advisor.cleanup.set_keeps(&keeps);
         // a count asked for while the last one went, of the selection as it is now
         if self.advisor.cleanup.recount_due() {
             self.cleanup_measure();

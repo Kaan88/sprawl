@@ -52,8 +52,11 @@ pub struct Cleanup {
     recount_owed: bool,
     /// See [`Cleanup::gen`].
     gen: u64,
-    /// Whether each drive is NTFS, once asked ([`Cleanup::known_for_sure`]).
-    ntfs: std::cell::RefCell<std::collections::HashMap<String, bool>>,
+    /// The Recycle Bin's room on each drive, as last read for the reviewed plan
+    /// ([`Cleanup::read_bin_rooms`]).
+    bin_rooms: Arc<std::collections::HashMap<String, u64>>,
+    /// The Keep list the counts were made with ([`Cleanup::set_keeps`]).
+    keeps: Vec<PathBuf>,
     /// Ticked privacy parts (Report::privacy), by lower-case path: only ever by the user, one by
     /// one. A set that went is unticked; one held back stays ticked for "Check again".
     privacy_ticked: HashSet<String>,
@@ -891,6 +894,7 @@ pub struct Selection {
     gen: u64,
     roots: Arc<Vec<PathBuf>>,
     bin_on: bool,
+    rooms: Arc<std::collections::HashMap<String, u64>>,
 }
 
 /// What a count of one finding was made in, by [`Selection::stamp`]: equal to the stamp the
@@ -903,6 +907,9 @@ pub struct Stamp {
     /// its action touches (a privacy set's files may be in several folders).
     context: Vec<PathBuf>,
     to_bin: bool,
+    /// Sent to the Recycle Bin: the room it had when read for the reviewed plan (None: not
+    /// read).
+    room: Option<u64>,
 }
 
 impl Selection {
@@ -922,7 +929,9 @@ impl Selection {
         let mut context: Vec<PathBuf> = own.iter().flat_map(|p| clean::plan_context(&self.roots, p)).filter(|r| !own.iter().any(|o| key(o) == key(r))).collect();
         context.sort();
         context.dedup();
-        Stamp { gen: self.gen, action, context, to_bin: goes_to_bin(f, self.bin_on) }
+        let to_bin = goes_to_bin(f, self.bin_on);
+        let room = if to_bin { self.rooms.get(&drive_of(&f.path)).copied() } else { None };
+        Stamp { gen: self.gen, action, context, to_bin, room }
     }
 
     /// The count of `f` to make in this selection, on any thread; None when Sprawl doesn't
@@ -943,8 +952,6 @@ pub struct Counted {
     stamp: Stamp,
     /// The drive, for the bin's room.
     drive: String,
-    /// To the bin: the room it had (0 where there is none).
-    room: Option<u64>,
 }
 
 impl Counted {
@@ -992,8 +999,7 @@ impl CountJob {
     pub fn preview(&self, spare: &clean::Spare, keep: usize) -> Option<(clean::Preview, Counted)> {
         let spare = clean::Spare { plan_roots: Some(self.roots.clone()), ..spare.clone() };
         let p = clean::preview_to(&self.path, &self.action, &spare, keep, self.stamp.to_bin)?;
-        let room = self.stamp.to_bin.then(|| bin_room(&self.path));
-        let c = Counted { bytes: p.bytes, stamp: self.stamp.clone(), drive: drive_of(&self.path), room };
+        let c = Counted { bytes: p.bytes, stamp: self.stamp.clone(), drive: drive_of(&self.path) };
         Some((p, c))
     }
 }
@@ -1233,7 +1239,7 @@ impl Cleanup {
     /// figure is counted in one, whoever asks for it (the review, Preview, the AI's question),
     /// and the run is planned from one ([`Cleanup::plan_run`]).
     pub fn selection(&self, bin_on: bool) -> Selection {
-        Selection { gen: self.gen, roots: Arc::new(self.plan_keys()), bin_on }
+        Selection { gen: self.gen, roots: Arc::new(self.plan_keys()), bin_on, rooms: self.bin_rooms.clone() }
     }
 
     /// The report's generation: it moves with a new report, a finding's action or setting
@@ -1265,36 +1271,43 @@ impl Cleanup {
         self.counted(f, bin_on).is_some()
     }
 
-    /// What is counted as sent to the Recycle Bin on `drive` doesn't fit the room the bin had:
-    /// the run holds what doesn't fit.
+    /// What is counted as sent to the Recycle Bin on `drive` doesn't fit the room the bin has,
+    /// as last read for the reviewed plan (not read: it doesn't): the run holds what doesn't fit.
     fn bin_overflows(&self, drive: &str) -> bool {
         let plan: HashSet<String> = self.plan_keys().iter().map(|p| key(p)).collect();
-        let to_bin = self.measured.iter().filter(|(k, c)| c.stamp.to_bin && c.stamp.gen == self.gen && c.drive == drive && plan.contains(*k));
-        let (sum, room) = to_bin.fold((0u64, u64::MAX), |(s, r), (_, c)| (s.saturating_add(c.bytes), r.min(c.room.unwrap_or(0))));
-        sum > room
+        let sum = self.measured.iter().filter(|(k, c)| c.stamp.to_bin && c.stamp.gen == self.gen && c.drive == drive && plan.contains(*k)).fold(0u64, |s, (_, c)| s.saturating_add(c.bytes));
+        sum > self.bin_rooms.get(drive).copied().unwrap_or(0)
     }
 
-    /// The scan knows the item at `p` for sure: by an id it had for it, on NTFS (where ids are
-    /// whole), on a volume it knows. Otherwise a clean-up may hold it whole
-    /// ([`clean::Spare::is_new`]).
-    fn known_for_sure(&self, p: &Path) -> bool {
-        let Some(t) = self.context.as_ref().and_then(|c| c.tree.upgrade()) else { return false };
-        let Some(n) = sprawl_advisor::find_path(&t, p) else { return false };
-        if t.nodes[n].id == 0 || t.volume_of(p).is_none() {
-            return false;
+    /// Read again the Recycle Bin's room on each drive that `findings` sent there (`bin_on`)
+    /// would use: counts made with another room are no longer exact ([`Stamp`]).
+    pub fn read_bin_rooms(&mut self, findings: &[Finding], bin_on: bool) {
+        let mut rooms = std::collections::HashMap::new();
+        for f in findings.iter().filter(|f| goes_to_bin(f, bin_on)) {
+            rooms.entry(drive_of(&f.path)).or_insert_with(|| bin_room(&f.path));
         }
-        *self.ntfs.borrow_mut().entry(drive_of(p)).or_insert_with(|| sprawl_core::mft::is_ntfs(p))
+        if !rooms.is_empty() {
+            let mut all = (*self.bin_rooms).clone();
+            all.extend(rooms);
+            self.bin_rooms = Arc::new(all);
+        }
+    }
+
+    /// The Keep list as it is now: one other than the counts were made with makes them no
+    /// longer exact (a Keep added after a count leaves more than it counted).
+    pub fn set_keeps(&mut self, keeps: &[PathBuf]) {
+        if self.keeps != keeps {
+            self.keeps = keeps.to_vec();
+            self.gen += 1;
+        }
     }
 
     /// A count of what `f` frees may differ from the scan's figure, so it is shown "up to"
-    /// until counted: it is an estimate; or a whole delete the run may hold whole (beside
-    /// another item of the plan, or one the scan doesn't know for sure: no id, not NTFS); or
-    /// sent to the Recycle Bin, whose room it may not fit.
+    /// until counted: an estimate, or a whole delete (an id proves which folder it is, not
+    /// what in it will go: anything new or changed inside stays).
     pub fn needs_count(&self, f: &Finding, bin_on: bool) -> bool {
-        let whole = matches!(f.action, Some(Action::Remove) | Some(Action::Clear { days: 0 }));
-        f.estimate()
-            || (whole && (clean::plan_crowded(&self.plan_keys(), &f.path) || !self.known_for_sure(&f.path)))
-            || (whole && goes_to_bin(f, bin_on))
+        let _ = bin_on;
+        f.estimate() || matches!(f.action, Some(Action::Remove) | Some(Action::Clear { days: 0 }))
     }
 
     /// Count again, on a thread, what the run would free for each of `findings` whose figure
@@ -1302,6 +1315,9 @@ impl Cleanup {
     /// (`bin_on`, the setting), as the run counts it; the answers replace the earlier ones as
     /// they come.
     pub fn measure_to(&mut self, findings: Vec<Finding>, spare: clean::Spare, bin_on: bool) {
+        // counted with this Keep list, and the bin's room read again for them
+        self.set_keeps(&spare.keep);
+        self.read_bin_rooms(&findings, bin_on);
         let sel = self.selection(bin_on);
         let work: Vec<CountJob> = findings.iter().filter(|f| self.needs_count(f, bin_on)).filter_map(|f| sel.job(f)).collect();
         if work.is_empty() {
@@ -1360,7 +1376,7 @@ impl Cleanup {
         match self.counted(f, bin_on) {
             Some(b) => {
                 let c = &self.measured[&key(&f.path)];
-                (b, c.stamp.to_bin && (b > c.room.unwrap_or(0) || self.bin_overflows(&c.drive)))
+                (b, c.stamp.to_bin && (c.stamp.room.is_none_or(|r| b > r) || self.bin_overflows(&c.drive)))
             }
             None => match f.gain {
                 Some(g) => (g, true),
@@ -4009,6 +4025,14 @@ mod run_tests {
     #[test]
     fn every_figure_is_exact_only_when_counted_in_the_selection_now() {
         let dir = fixture("selection");
+        let count_with = |c: &mut Cleanup, f: &Finding, bin_on: bool, keep: Vec<PathBuf>| {
+            c.measure_to(vec![f.clone()], clean::Spare { keep, ..Default::default() }, bin_on);
+            let until = Instant::now() + Duration::from_secs(60);
+            while !matches!(c.poll_measured(), Some((_, true)) | None) {
+                assert!(Instant::now() < until, "the count never ended");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         let count = |c: &mut Cleanup, f: &Finding, bin_on: bool| {
             c.measure_to(vec![f.clone()], clean::Spare::default(), bin_on);
             let until = Instant::now() + Duration::from_secs(60);
@@ -4033,7 +4057,14 @@ mod run_tests {
         let mut c = Cleanup::default();
         c.bind(Some(SelectionContext::new(&known, vec![fa.clone()], vec![], vec![])));
         c.toggle(key(&a));
-        assert_eq!(c.review_size(&fa, false), (5, false), "known for sure");
+        assert_eq!(c.review_size(&fa, false), (5, true), "an id proves which folder, not what in it goes: \"up to\" until counted");
+        count(&mut c, &fa, false);
+        assert_eq!(c.review_size(&fa, false), (5, false), "counted");
+        // a Keep added after the count: it leaves more than counted
+        c.set_keeps(&[a.join("data.bin")]);
+        assert_eq!(c.review_size(&fa, false), (5, true), "a Keep since the count: \"up to\"");
+        count_with(&mut c, &fa, false, vec![a.join("data.bin")]);
+        assert_eq!(c.review_size(&fa, false), (0, false), "counted with it: the kept file stays");
         let n = sprawl_advisor::find_path(&tree, &a).unwrap();
         tree.nodes[n].id = 0;
         let unknown = Arc::new(tree);
@@ -4075,6 +4106,11 @@ mod run_tests {
         count(&mut c, &f1, true);
         count(&mut c, &f2, true);
         assert_eq!((c.review_size(&f1, true), c.review_size(&f2, true)), ((5, false), (5, false)), "10 bytes fit 10");
+        // the room read again for the plan, smaller now: the counts made with the old room
+        // aren't exact, without counting again
+        TEST_ROOMS.lock().unwrap().iter_mut().filter(|r| r.0 == dir).for_each(|r| r.1 = 7);
+        c.read_bin_rooms(&[f1.clone(), f2.clone()], true);
+        assert_eq!((c.review_size(&f1, true), c.review_size(&f2, true)), ((5, true), (5, true)), "the room changed");
         TEST_ROOMS.lock().unwrap().iter_mut().filter(|r| r.0 == dir).for_each(|r| r.1 = 9);
         count(&mut c, &f1, true);
         count(&mut c, &f2, true);
