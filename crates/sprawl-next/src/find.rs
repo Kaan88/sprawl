@@ -235,8 +235,8 @@ impl Stop for AtomicBool {
 }
 
 /// A live scan owns its whole subtree, even if its filter left some items out. Saved scans
-/// that overlap a fresh read go as a whole. Of nested fresh reads (or nested saved scans),
-/// prefer the outer root, with the first place winning when the roots are the same.
+/// that overlap a fresh read go as a whole. Nested fresh reads prefer the outer root.
+/// A saved place is superseded whole only by an equal or newer covering snapshot.
 fn left_out(places: &[Arc<Place>], roots: &[String], k: usize, cur: Option<&str>) -> bool {
     let p = &places[k];
     let root = &roots[k];
@@ -248,10 +248,39 @@ fn left_out(places: &[Arc<Place>], roots: &[String], k: usize, cur: Option<&str>
             if p.saved.is_some() && other.saved.is_none() {
                 sp::within(root, r) || sp::within(r, root)
             } else {
-                p.saved.is_some() == other.saved.is_some() &&
-                    sp::within(root, r) && (root != r || j < k)
+                p.saved.is_some() == other.saved.is_some() && sp::within(root, r) &&
+                    (other.saved > p.saved || (other.saved == p.saved && (root != r || j < k)))
             }
     })
+}
+
+fn omit_covered(ids: &mut Vec<u32>, mut spans: Vec<std::ops::Range<u32>>, cancel: &dyn Stop) -> Option<u64> {
+    if spans.is_empty() {
+        return Some(0);
+    }
+    spans.sort_unstable_by_key(|span| span.start);
+    let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
+    for span in spans {
+        if let Some(last) = ranges.last_mut().filter(|last| last.end >= span.start) {
+            last.end = last.end.max(span.end);
+        } else {
+            ranges.push(span);
+        }
+    }
+    let mut kept = 0;
+    for n in 0..ids.len() {
+        if n.is_multiple_of(4096) && cancel.stop("overlap filter") {
+            return None;
+        }
+        let id = ids[n];
+        let range = ranges.partition_point(|range| range.end <= id);
+        if !ranges.get(range).is_some_and(|range| range.contains(&id)) {
+            ids[kept] = id;
+            kept += 1;
+        }
+    }
+    ids.truncate(kept);
+    Some(ranges.iter().map(|range| range.len() as u64).sum())
 }
 
 fn sort_ids(p: &Place, ids: &mut [u32], (by, desc): (By, bool)) {
@@ -273,7 +302,7 @@ fn key(p: &Place, id: u32, (by, desc): (By, bool)) -> SortVal {
     }
 }
 
-fn read_dates(p: &Place, ids: Vec<u32>, dates: ReadDates, cancel: &dyn Stop) -> Option<(Vec<u32>, Said)> {
+fn read_dates(p: &Place, ids: Vec<u32>, dates: ReadDates, cancel: &dyn Stop, opened: Option<&mut dyn sprawl_shell::search_reads::AccessTimes>) -> Option<(Vec<u32>, Said)> {
     let n = p.nodes.as_ref()?;
     let mut nodes = Vec::with_capacity(ids.len());
     for (i, &id) in ids.iter().enumerate() {
@@ -282,7 +311,7 @@ fn read_dates(p: &Place, ids: Vec<u32>, dates: ReadDates, cancel: &dyn Stop) -> 
         }
         nodes.push(n.of[id as usize] as usize);
     }
-    let (kept, said) = sprawl_shell::search_reads::read_dates(&n.tree, nodes, dates, cancel.flag());
+    let (kept, said) = sprawl_shell::search_reads::read_dates_using(&n.tree, nodes, dates, cancel.flag(), opened);
     let kept = kept?;
     let mut out = Vec::with_capacity(kept.len());
     let mut next = kept.into_iter().peekable();
@@ -312,6 +341,10 @@ fn collect_rows(rows: impl Iterator<Item = (usize, usize)>, cancel: &dyn Stop) -
 /// The visible scan's matches are uncapped. Other places use the shared overlap, ordering and
 /// cap rules. Date words only search the visible scan, using each match's own on-disk times.
 pub fn search(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (By, bool), gen: u64, cancel: &dyn Stop) -> Option<Hits> {
+    search_using(places, text, dates, sort, gen, cancel, None)
+}
+
+pub fn search_using(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (By, bool), gen: u64, cancel: &dyn Stop, mut opened: Option<&mut dyn sprawl_shell::search_reads::AccessTimes>) -> Option<Hits> {
     let q = Query::parse(text);
     let mut hits = Hits { gen, query: text.to_string(), dates, ..Hits::default() };
     if cancel.stop("start") {
@@ -340,26 +373,23 @@ pub fn search(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (By, bo
         if cancel.stop("overlap") {
             return None;
         }
-        let mut searched = p.items();
-        if let Some(cur) = cur.as_deref().filter(|_| !p.scan) {
-            if let Some(range) = sp::covered_until(&p.ix, cur, || !cancel.stop("overlap walk"))? {
-                let mut kept = 0;
-                for n in 0..ids.len() {
-                    if n.is_multiple_of(4096) && cancel.stop("overlap filter") {
-                        return None;
-                    }
-                    if !range.contains(&ids[n]) {
-                        ids[kept] = ids[n];
-                        kept += 1;
+        let mut covered = Vec::new();
+        if !p.scan {
+            if let Some(cur) = cur.as_deref() {
+                covered.extend(sp::covered_until(&p.ix, cur, || !cancel.stop("overlap walk"))?);
+            }
+            if let Some(taken) = p.saved {
+                for (other, root) in places.iter().zip(&roots) {
+                    if other.saved.is_some_and(|t| t > taken) && sp::within(root, &roots[k]) {
+                        covered.extend(sp::covered_until(&p.ix, root, || !cancel.stop("overlap walk"))?);
                     }
                 }
-                ids.truncate(kept);
-                searched = searched.saturating_sub(range.len() as u64);
             }
         }
-        hits.searched += searched;
+        let omitted = omit_covered(&mut ids, covered, cancel)?;
+        hits.searched += p.items().saturating_sub(omitted);
         if !dates.is_empty() {
-            let (kept, said) = read_dates(p, ids, dates, cancel)?;
+            let (kept, said) = read_dates(p, ids, dates, cancel, opened.take())?;
             ids = kept;
             hits.said = Some(said);
         }
@@ -417,6 +447,33 @@ pub fn search(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (By, bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_saved_scans_use_the_freshest_answer_under_each_root() {
+        use crate::listing::tests::tree_of;
+        let mut outer = tree_of(&[("inner", 0, 0, true), ("old.bin", 1, 20, false), ("outside.bin", 0, 10, false)]);
+        outer.root_path = PathBuf::from(r"X:\fixture");
+        let mut inner = tree_of(&[("new.bin", 0, 30, false)]);
+        inner.root_path = outer.root_path.join("inner");
+        let saved = |tree: &Tree, age| Arc::new(Place {
+            ix: Arc::new(CompactIndex::build(tree)),
+            root: tree.root_path.clone(),
+            saved: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(age)),
+            errors: 0, scan: false, exts: Vec::new(), slot: None, nodes: None,
+        });
+        for (a, b, expected) in [(1, 2, "new.bin"), (2, 1, "old.bin")] {
+            let (outer, inner) = (saved(&outer, a), saved(&inner, b));
+            for places in [[outer.clone(), inner.clone()], [inner.clone(), outer.clone()]] {
+                let hits = search(&places, "ext:bin", ReadDates::default(), (By::Size, true), 0, &AtomicBool::new(false)).unwrap();
+                let names: Vec<_> = hits.rows.iter().map(|&row| {
+                    let (p, id) = hits.item(row).unwrap();
+                    p.ix.name(id)
+                }).collect();
+                assert_eq!(names, [expected, "outside.bin"]);
+                assert_eq!(hits.files, 2);
+            }
+        }
+    }
 
     fn fixture(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("sprawl-next-find-{tag}-{}", std::process::id()));

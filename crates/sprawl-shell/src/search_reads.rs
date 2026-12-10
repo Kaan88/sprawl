@@ -67,20 +67,46 @@ enum ReadOutcome {
 /// the search's own thread: each path is one reading (a folder's last-opened time is its files'),
 /// nothing that wasn't read can be taken for a "no", and a newer search stops it (`None`) so a
 /// stale query never keeps reading the disk.
+#[cfg(test)]
 fn read_filter(tree: &sprawl_core::Tree, hits: Vec<usize>, dates: &sprawl_core::query::ReadDates, cancel: &AtomicBool) -> Option<ReadOutcome> {
     read_filter_with(tree, hits, dates, cancel, None)
 }
 
-/// [`read_filter`], with the `da:` reads already made when a test needs a given reading limit.
+/// The last-access queries used by date search.
+pub trait AccessTimes {
+    fn kept(&self) -> bool;
+    fn reads_drive(&mut self, path: &std::path::Path) -> bool;
+    fn of(&mut self, path: &std::path::Path) -> sprawl_advisor::used::LastOpened;
+    fn notes(&self, unknown: usize) -> Vec<String>;
+}
+
+impl AccessTimes for sprawl_advisor::used::Accessed {
+    fn kept(&self) -> bool { self.kept() }
+    fn reads_drive(&mut self, path: &std::path::Path) -> bool { self.reads_drive(path) }
+    fn of(&mut self, path: &std::path::Path) -> sprawl_advisor::used::LastOpened { self.of(path) }
+    fn notes(&self, unknown: usize) -> Vec<String> {
+        sprawl_advisor::used::notes(0, unknown, "match", "matches", self)
+    }
+}
+
+/// Filter matches with the selected last-access reader.
 fn read_filter_with(
     tree: &sprawl_core::Tree,
     hits: Vec<usize>,
     dates: &sprawl_core::query::ReadDates,
     cancel: &AtomicBool,
-    opened: Option<sprawl_advisor::used::Accessed>,
+    opened: Option<&mut dyn AccessTimes>,
 ) -> Option<ReadOutcome> {
     use sprawl_advisor::used::InRange;
-    let mut opened = dates.accessed.map(|_| opened.unwrap_or_else(sprawl_advisor::used::Accessed::new));
+    let mut system;
+    let mut opened = if dates.accessed.is_none() {
+        None
+    } else if let Some(reader) = opened {
+        Some(reader)
+    } else {
+        system = sprawl_advisor::used::Accessed::new();
+        Some(&mut system as &mut dyn AccessTimes)
+    };
     // a PC that keeps no last-access times can't answer `da:` however far the search is narrowed,
     // so that is said before "too many to read" (times-18); nothing is read for such a search
     let no_access = opened.as_ref().is_some_and(|a| !a.kept());
@@ -168,7 +194,7 @@ fn read_filter_with(
         notes.push(note);
     }
     if unknown_a > 0 {
-        notes.extend(sprawl_advisor::used::notes(0, unknown_a, "match", "matches", opened.as_ref().expect("one was made")));
+        notes.extend(opened.as_ref().expect("one was made").notes(unknown_a));
     }
     let missed = unread_c + unread_a + partial_a + unknown_c + unknown_a;
     Some(ReadOutcome::Kept { kept, notes, unread: unread_c + unread_a, partial: partial_a, unknown: unknown_c + unknown_a, decided: total.saturating_sub(missed) })
@@ -290,13 +316,18 @@ pub fn search_scan(tree: &Tree, index: &Index, q: &Query, dates: ReadDates, canc
 /// are inside the `dc:`/`da:` ranges of `dates`, and what the reads said: all of them, read
 /// nothing, with no such word. `None` when `cancel` was set on the way (a newer search began).
 pub fn read_dates(tree: &Tree, hits: Vec<usize>, dates: ReadDates, cancel: &AtomicBool) -> (Option<Vec<usize>>, Said) {
+    read_dates_using(tree, hits, dates, cancel, None)
+}
+
+/// Read dates with an explicit last-access source when supplied.
+pub fn read_dates_using(tree: &Tree, hits: Vec<usize>, dates: ReadDates, cancel: &AtomicBool, opened: Option<&mut dyn AccessTimes>) -> (Option<Vec<usize>>, Said) {
     let mut r = Some(hits);
     let mut said = Said::default();
     // `dc:`/`da:`: the times are read for the matches the other words left, here and
     // never on the window's thread; a newer search stops it and nothing is shown
     if !dates.is_empty() {
         r = match r {
-            Some(hits) => match read_filter(tree, hits, &dates, cancel) {
+            Some(hits) => match read_filter_with(tree, hits, &dates, cancel, opened) {
                 Some(ReadOutcome::Kept { kept, notes, unread, partial, unknown, decided }) => {
                     said = Said { notes, unread, partial, unknown, too_many: 0, decided };
                     Some(kept)
@@ -583,7 +614,7 @@ mod reads_tests {
         let node = |name: &str| tree.nodes.iter().position(|n| n.name == name).unwrap_or_else(|| panic!("{name} in the scan"));
         let hits = vec![node("big"), node("small.txt")];
         let dates = sprawl_core::query::ReadDates { created: None, accessed: Some((0, i64::MAX)) };
-        let outcome = read_filter_with(&tree, hits, &dates, &AtomicBool::new(false), Some(Accessed::with_budget(ANSWER_BUDGET)));
+        let outcome = read_filter_with(&tree, hits, &dates, &AtomicBool::new(false), Some(&mut Accessed::with_budget(ANSWER_BUDGET)));
         let Some(ReadOutcome::Kept { kept, unread, partial, .. }) = outcome else { panic!("an answer") };
         assert_eq!(kept, vec![node("small.txt")], "the small match is still listed");
         assert_eq!((unread, partial), (1, 0), "the folder the limit stopped is the reading limit, not a partial read");
@@ -635,7 +666,7 @@ mod reads_tests {
             sprawl_core::query::ReadDates { created: Some((0, i64::MAX)), accessed: None },
         ] {
             let hits = vec![0usize; super::READ_MOST + 1];
-            match read_filter_with(&tree, hits, &dates, &AtomicBool::new(false), Some(Accessed::with_budget(10))) {
+            match read_filter_with(&tree, hits, &dates, &AtomicBool::new(false), Some(&mut Accessed::with_budget(10))) {
                 Some(ReadOutcome::Kept { unknown, .. }) => assert_eq!(unknown, super::READ_MOST + 1),
                 _ => panic!("the drive's reason, not too many"),
             }
@@ -653,7 +684,7 @@ mod reads_tests {
         let nodes = vec![sprawl_core::Node { name: "x".into(), ..Default::default() }];
         let tree = sprawl_core::Tree { volumes: Vec::new(), root_path: "C:\\".into(), nodes, errors: 0, method: Default::default() };
         let hits = vec![0usize; super::READ_MOST + 1];
-        match read_filter_with(&tree, hits, &dates, &AtomicBool::new(false), Some(a)) {
+        match read_filter_with(&tree, hits, &dates, &AtomicBool::new(false), Some(&mut a)) {
             Some(ReadOutcome::Kept { notes, unknown, .. }) => {
                 assert_eq!(unknown, super::READ_MOST + 1);
                 assert!(notes.iter().any(|n| n.contains("last-access updates turned off")), "{notes:?}");
