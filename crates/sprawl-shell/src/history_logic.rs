@@ -161,6 +161,10 @@ impl Hist {
 
     /// Start reading missing snapshots if there is no read in progress.
     pub fn hist_fetch(&mut self, t: std::sync::Arc<Tree>, filter: String) {
+        self.hist_fetch_with_wake(t, filter, None);
+    }
+
+    pub fn hist_fetch_with_wake(&mut self, t: std::sync::Arc<Tree>, filter: String, wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
         let h = self;
         if h.job.is_some() {
             return;
@@ -188,6 +192,14 @@ impl Hist {
                 if tx.send((i, w)).is_err() {
                     return;
                 }
+                if let Some(wake) = &wake {
+                    wake();
+                }
+            }
+            // The receiver can now observe Disconnected and queue more missing snapshots.
+            drop(tx);
+            if let Some(wake) = wake {
+                wake();
             }
         });
         h.job = Some(rx);
@@ -313,6 +325,11 @@ impl Hist {
         h.next = Instant::now() + STEP;
         let playing = h.playing;
         (playing, restart)
+    }
+
+    /// Waiting snapshots wake the frontend when the worker sends their results.
+    pub fn playback_deadline(&self) -> Option<Instant> {
+        (self.playing && self.shown == Some(self.pos)).then_some(self.next)
     }
 
     /// Advance playback only after the current position is shown and its deadline has passed.

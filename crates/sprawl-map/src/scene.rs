@@ -503,16 +503,27 @@ impl Scene {
 
     /// Pointer moved to screen DIPs; returns the file under it.
     pub fn pointer(&mut self, px: f32, py: f32) -> Option<usize> {
-        self.mouse_rel = (px / self.w.max(1.0), py / self.h.max(1.0));
         let (x, y) = self.unproject(px, py);
-        self.mouse = Some((x, y));
         let hit = self.hit_layout(x, y, false);
+        self.mark_pointer((px, py), (x, y), hit);
+        hit
+    }
+
+    pub fn pointer_displayed(&mut self, px: f32, py: f32) -> Option<usize> {
+        let (x, y) = self.unproject(px, py);
+        let hit = self.hit_displayed_layout(x, y);
+        self.mark_pointer((px, py), (x, y), hit.filter(|a| !a.is_dir).map(|a| a.node as usize));
+        hit.map(|a| a.node as usize)
+    }
+
+    fn mark_pointer(&mut self, (px, py): (f32, f32), point: (f32, f32), hit: Option<usize>) {
+        self.mouse_rel = (px / self.w.max(1.0), py / self.h.max(1.0));
+        self.mouse = Some(point);
         if hit != self.hover_leaf {
             self.hover_leaf = hit;
             self.hover_parent = hit.and_then(|n| self.slot.get(&(n as u32)).map(|&i| self.anims[i].parent));
         }
         self.settled_frames = 0;
-        hit
     }
 
     /// Drag with the left button in the city view turns and tilts the camera.
@@ -562,6 +573,20 @@ impl Scene {
     pub fn hit(&self, px: f32, py: f32) -> Option<usize> {
         let (x, y) = self.unproject(px, py);
         self.hit_layout(x, y, false).or_else(|| self.hit_layout(x, y, true))
+    }
+
+    /// Hit the interpolated layout used by this frame, including a tile fading out.
+    pub fn hit_displayed(&self, px: f32, py: f32) -> Option<usize> {
+        let (x, y) = self.unproject(px, py);
+        self.hit_displayed_layout(x, y).map(|a| a.node as usize)
+    }
+
+    fn hit_displayed_layout(&self, x: f32, y: f32) -> Option<Anim> {
+        self.anims.iter()
+            .filter(|a| x >= a.x && y >= a.y && x < a.x + a.w && y < a.y + a.h)
+            .max_by_key(|a| (!a.is_dir, a.depth))
+            .filter(|a| a.present)
+            .copied()
     }
 
     // ------------------------------------------------------------ per frame
@@ -911,6 +936,22 @@ pub fn ext_key(ext: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_picks_the_interpolated_rectangle() {
+        let mut s = Scene { w: 400.0, h: 200.0, ..Default::default() };
+        s.camera(1.0);
+        s.anims.push(Anim {
+            node: 5, parent: 0, is_dir: false, depth: 1, label: false, present: true,
+            x: 20.0, y: 20.0, w: 50.0, h: 50.0, tx: 220.0, ty: 20.0, tw: 50.0, th: 50.0,
+            lift: 0.0, vel: 0.0, glow: 0.0, dim: 0.0, info: Info::default(), under_hover_folder: false,
+        });
+        let (x, y) = s.project(45.0, 45.0, 0.0);
+        assert_eq!(s.hit_displayed(x, y), Some(5));
+        assert_eq!(s.hit(x, y), None);
+        let (x, y) = s.project(245.0, 45.0, 0.0);
+        assert_eq!(s.hit_displayed(x, y), None);
+    }
 
     #[test]
     fn unproject_inverts_project() {

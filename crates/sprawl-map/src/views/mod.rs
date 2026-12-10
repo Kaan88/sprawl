@@ -473,6 +473,18 @@ impl Views {
     /// on another thread (a whole drive's snapshot takes a while). `gen` is the tree's
     /// generation, `taken` when the tree was scanned.
     pub fn load_history(&mut self, gen: u64, tree: Option<std::sync::Arc<Tree>>, taken: std::time::SystemTime) {
+        self.load_history_from(gen, tree, taken, sprawl_advisor::history::base_dir, None);
+    }
+
+    /// Discard projections for the previous tree while this tree's snapshots are loading.
+    pub fn load_current_history(&mut self, gen: u64, tree: Option<std::sync::Arc<Tree>>, taken: std::time::SystemTime, base: Option<std::path::PathBuf>, wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        if self.history.as_ref().is_some_and(|h| h.0 != gen) {
+            self.history = None;
+        }
+        self.load_history_from(gen, tree, taken, || base, wake);
+    }
+
+    fn load_history_from(&mut self, gen: u64, tree: Option<std::sync::Arc<Tree>>, taken: std::time::SystemTime, base: impl FnOnce() -> Option<std::path::PathBuf>, wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
         let v = self;
         if v.history.as_ref().is_some_and(|h| h.0 == gen) {
             return;
@@ -486,7 +498,7 @@ impl Views {
                 return;
             }
         }
-        let (Some(t), Some(base)) = (tree, sprawl_advisor::history::base_dir()) else { return };
+        let (Some(t), Some(base)) = (tree, base()) else { return };
         let me = taken - std::time::Duration::from_secs(2);
         let (tx, rx) = std::sync::mpsc::channel();
         v.history_rx = Some((gen, rx));
@@ -498,7 +510,11 @@ impl Views {
                 .iter()
                 .filter_map(|e| sprawl_advisor::history::load(e).ok().map(|old| (e.taken, sprawl_advisor::history::project(&t, &old))))
                 .collect();
-            let _ = tx.send(list);
+            if tx.send(list).is_ok() {
+                if let Some(wake) = wake {
+                    wake();
+                }
+            }
         });
     }
 
@@ -724,4 +740,14 @@ pub fn biggest_files(c: &Ctx, most: usize) -> std::rc::Rc<Vec<usize>> {
         files.sort_by_key(|&f| std::cmp::Reverse((c.size)(f)));
         files
     })
+}
+
+
+#[cfg(test)]
+#[test]
+fn the_port_drops_projections_for_the_previous_tree_while_loading() {
+    let now = std::time::SystemTime::now();
+    let mut views = Views { history: Some((1, vec![(now, vec![10, 20])])), ..Views::default() };
+    views.load_current_history(2, None, now, None, None);
+    assert!(views.history.is_none());
 }
