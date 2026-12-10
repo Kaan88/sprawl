@@ -203,6 +203,14 @@ pub trait Body {
         None
     }
 
+    /// The page has a bar of its own at the bottom and the window draws no footer under it.
+    fn hides_footer(&self) -> bool {
+        false
+    }
+
+    /// What the window said (a command's answer), for a page that hides the footer to show.
+    fn show_said(&mut self, _said: Option<&str>) {}
+
     /// A popup of the body's own (the columns' menu) is open: it takes every event first, and
     /// the window counts it among its popups.
     fn menu_open(&self) -> bool {
@@ -313,6 +321,18 @@ impl Slot {
         match self {
             Slot::Built(b) => b.footer(),
             _ => None,
+        }
+    }
+
+    /// The slot's [`Body::hides_footer`].
+    pub fn hides_footer(&self) -> bool {
+        matches!(self, Slot::Built(b) if b.hides_footer())
+    }
+
+    /// The slot's [`Body::show_said`].
+    pub fn show_said(&mut self, said: Option<&str>) {
+        if let Slot::Built(b) = self {
+            b.show_said(said);
         }
     }
 

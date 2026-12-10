@@ -24,7 +24,7 @@ use sprawl_advisor::config::{AiConfig, Provider};
 use sprawl_advisor::{Risk, Source};
 use sprawl_shell::advisor_findings::risk_label;
 use sprawl_shell::cleaners_logic::{OwnFailed, PV_HELD, PV_NONE, PV_SUB};
-use sprawl_shell::cleanup_logic::{bar_title, key};
+use sprawl_shell::cleanup_logic::key;
 
 use crate::cleaners_page::{is_registry_row, CleanersPage, Entry, Geo, Hit, Sel};
 use crate::listing::size;
@@ -513,10 +513,10 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
     let mut right = list.right() - 12.0;
     match pg.entry {
         Entry::All | Entry::Kind(_) => {
+            // always in its place; with no usual ones left to tick (1.0.16 hid it then) it is
+            // disabled
             let usual = pg.report().map(|r| sprawl_shell::cleaners_rows::usual_keys(r, &pg.memory, pg.cleanup.ticked())).is_some_and(|k| !k.is_empty());
-            if usual {
-                d.button_left_of(&mut right, cy, 26.0, "Tick my usual ones", None, Kind::Secondary, Hit::Usual, false);
-            }
+            d.button_left_of(&mut right, cy, 26.0, "Tick my usual ones", None, Kind::Secondary, Hit::Usual, !usual);
         }
         Entry::Community => {
             d.button_left_of(&mut right, cy, 26.0, "Fetch now", None, Kind::Secondary, Hit::Fetch, pg.memory.community_off || sprawl_advisor::offline());
@@ -683,7 +683,7 @@ fn privacy_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
             };
             let mut sub = "Privacy".to_string();
             if let Some(Some((app, _))) = Some(pg.app_open(f)) {
-                sub += &format!(" · close {app} first");
+                sub += &format!(" · {app} is open: close it first");
             }
             let right = match reg {
                 Some(p) => {
@@ -979,6 +979,10 @@ fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sp
         tx += d.tag(tx, ty, "Privacy", t.link) + 6.0;
     } else {
         tx += d.tag(tx, ty, risk_label(p.risk), risk_colour(&t, p.risk)) + 6.0;
+        // what its risk says of it: safe parts come back by themselves
+        if p.risk == Risk::Green {
+            tx += d.tag(tx, ty, crate::cleaners_page::COMES_BACK_TAG, t.t2) + 6.0;
+        }
     }
     let open = p.findings.first().and_then(|&i| pg.app_open(&r.findings[i]));
     if let Some((app, _)) = &open {
@@ -1235,18 +1239,29 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
     let bw = |d: &mut D, l: &str, k: Kind| d.button_w(l, None, k);
     let safe_short = "Tick the safe ones".to_string();
     let safe_long = if safe_bytes > 0 { format!("{safe_short} \u{b7} {}", size(safe_bytes)) } else { safe_short.clone() };
-    let lead = "or tick enough for";
+    let lead = "Free at least";
     let gb_w = d.p.measure(Face::Ui, 12.0, "GB");
     let lead_w = d.p.measure(Face::Ui, 12.0, lead) + 10.0;
-    let right_w = bw(d, "Review selection...", Kind::Primary) + 20.0 + bw(d, "Preview", Kind::Secondary) + 8.0 + bw(d, "Tick", Kind::Secondary) + 8.0 + gb_w + 8.0 + 64.0 + 8.0 + 20.0
+    let n_parts = pg.ticked_parts();
+    let review = match n_parts {
+        0 => "Review\u{2026}".to_string(),
+        1 => "Review 1 part\u{2026}".to_string(),
+        n => format!("Review {n} parts\u{2026}"),
+    };
+    let right_w = bw(d, &review, Kind::Primary) + 20.0 + bw(d, "Preview", Kind::Secondary) + 8.0 + bw(d, "Tick", Kind::Secondary) + 8.0 + gb_w + 8.0 + 64.0 + 8.0 + 20.0
         + if none { 0.0 } else { bw(d, "Untick all", Kind::Subtle) + 8.0 }
         + bw(d, &safe_short, Kind::Secondary) + 8.0;
     let size_w = bw(d, &safe_long, Kind::Secondary) - bw(d, &safe_short, Kind::Secondary);
-    let title = bar_title(picked, privacy, up_to, &size(bytes));
-    let sub = match &pg.note {
-        Some(n) => n.clone(),
-        None if !none => pg.ticked_fates(),
-        None => NOTHING_TICKED.to_string(),
+    // the mockup's count: the parts ticked, and what they free
+    let title = match (n_parts, picked) {
+        (0, _) => "Nothing ticked".to_string(),
+        (n, 0) => format!("{n} ticked"),
+        (n, _) => format!("{n} ticked \u{b7} {}{}", if up_to { "up to " } else { "" }, size(bytes)),
+    };
+    let sub = match (&pg.note, &pg.window_note) {
+        (Some(n), _) | (None, Some(n)) => n.clone(),
+        _ if !none => pg.ticked_phrase(),
+        _ => NOTHING_TICKED.to_string(),
     };
     // the line asks for its first sentence's room
     let first = sub.split_inclusive(". ").next().unwrap_or("").trim_end().to_string();
@@ -1284,7 +1299,7 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
     // flow is the Advisor's step: Review and Preview are in their places, and a press on them
     // says they are not available here
     let mut right = bar.right() - 16.0;
-    d.button_left_of(&mut right, cy, 34.0, "Review selection...", None, Kind::Primary, Hit::Review, true);
+    d.button_left_of(&mut right, cy, 34.0, &review, None, Kind::Primary, Hit::Review, true);
     d.vline(right - 2.0, bar.y + 16.0, bar.h - 32.0);
     right -= 12.0;
     d.button_left_of(&mut right, cy, 30.0, "Preview", None, Kind::Secondary, Hit::Preview, true);
@@ -1312,25 +1327,28 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) {
     // with too little room the way to tick goes, and the promise stays
     let sub = if sub == NOTHING_TICKED && d.p.measure(Face::Ui, 12.0, NOTHING_TICKED) > room { NOTHING_TICKED.split_once(". ").map_or(NOTHING_TICKED, |(_, b)| b).to_string() } else { sub };
     let sub = whole_sentences(d.p, &sub, room);
-    let sub_c = if pg.note.is_some() { t.warn } else { t.t3 };
+    let sub_c = if pg.note.is_some() { t.warn } else if pg.window_note.is_some() { t.t2 } else { t.t3 };
     d.p.text(Face::Ui, 12.0, x, cy + 10.0, &sub, sub_c, room);
 }
 
 /// The bar's line with nothing ticked (the mockup's).
 const NOTHING_TICKED: &str = "Tick what should go. Nothing is removed before you review it and confirm.";
 
-/// As many whole sentences of `text` as fit in `room` on one line, the last ones left out
+/// As many whole sentences (or pieces of the short phrase) of `text` as fit in `room` on one line, the last ones left out
 /// first, so a line in a short room says less rather than stops in a word; the first sentence
 /// alone is shortened when even it does not fit.
 pub fn whole_sentences(p: &mut Painter, text: &str, room: f32) -> String {
     if p.measure(Face::Ui, 12.0, text) <= room {
         return text.to_string();
     }
-    let parts: Vec<&str> = text.split_inclusive(". ").collect();
+    // sentences, or the short phrase's pieces ("deleted for good \u{b7} ...")
+    let sep = if text.contains(". ") { ". " } else { " \u{b7} " };
+    let parts: Vec<&str> = text.split_inclusive(sep).collect();
     for n in (1..parts.len()).rev() {
         let head = parts[..n].concat();
-        if p.measure(Face::Ui, 12.0, head.trim_end()) <= room {
-            return head.trim_end().to_string();
+        let head = head.trim_end().trim_end_matches('\u{b7}').trim_end();
+        if p.measure(Face::Ui, 12.0, head) <= room {
+            return head.to_string();
         }
     }
     p.elide(Face::Ui, 12.0, text, room)

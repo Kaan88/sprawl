@@ -470,7 +470,14 @@ impl Page {
 
     /// Where everything is now, for a window `w` by `h`.
     pub fn lay(&self, w: f32, h: f32) -> Lay {
-        lay(w, h, self.show_header)
+        let mut l = lay(w, h, self.show_header);
+        // a page with a bar of its own at the bottom (Cleaners) has no footer: its pane runs
+        // down to 10 px above the window's edge, as the mockup's does
+        if self.slots.get(self.tab).is_some_and(|s| s.hides_footer()) {
+            l.pane.h = (h - 10.0 - l.pane.y).max(0.0);
+            l.foot = Rect::new(0.0, h, w, 0.0);
+        }
+        l
     }
 
     /// The tree on screen was replaced (a new scan, a filter on or off): every built body is told,
@@ -860,11 +867,16 @@ impl Page {
             let focused = v.active && !self.strip.is_active() && self.focus == Focus::Rows;
             let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused };
             if let Some(slot) = self.slots.get_mut(self.tab) {
+                // with no footer, what the window said shows in the page's own bar
+                if slot.hides_footer() {
+                    slot.show_said(self.said.as_deref());
+                }
                 slot.paint(p, l.pane, &f, TABS[self.tab]);
             }
         }
 
         // the footer: what was said or picked at the left, what is on screen at the right
+        let hides_footer = self.slots.get(self.tab).is_some_and(|s| s.hides_footer());
         let body_foot = self.slots.get(self.tab).and_then(|s| s.footer());
         let right = if let Some((_, r)) = &body_foot {
             r.clone()
@@ -878,6 +890,7 @@ impl Page {
         } else {
             String::new()
         };
+        let right = if hides_footer { String::new() } else { right };
         let right_w = p.text_right(Face::Ui, 12.0, l.foot.right() - 24.0, l.foot.cy(), &right, pal.faint);
         let left = match &self.said {
             Some(said) => said.clone(),
@@ -885,7 +898,9 @@ impl Page {
             None if self.on_search() && !self.picks.is_empty() => format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), crate::listing::size(self.picked_bytes())),
             None => FOOT_TIP.to_string(),
         };
-        p.text(Face::Ui, 12.0, 24.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 72.0 - right_w).max(0.0));
+        if !hides_footer {
+            p.text(Face::Ui, 12.0, 24.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 72.0 - right_w).max(0.0));
+        }
 
         // the popups, over everything else: the boxes' edit menus, the picker's list, the
         // columns' menu, the row menu, the bar's

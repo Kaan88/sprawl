@@ -61,6 +61,9 @@ pub const NOT_HERE_SETTING: &str = "Not available here: change it in Sprawl's Se
 pub const NOT_HERE_FETCH: &str = "Not available here: this preview does not fetch them.";
 /// The timer of a text selection that scrolls at the edge of the goal box.
 pub const GOAL_TIMER: &str = "cleaners-goal";
+/// The details' tag for a part whose risk says it regrows (Green: "comes back by itself when
+/// needed").
+pub const COMES_BACK_TAG: &str = "Comes back by itself";
 pub const NOT_HERE_APPROVE: &str = "Not available here: this preview does not change your rules.";
 
 /// The rail's entries: the kinds of application, the privacy cleaners, and where cleaners
@@ -227,6 +230,9 @@ pub struct CleanersPage {
     /// What the bar says instead of its sizes: why a button does nothing here, or what a goal
     /// ticked.
     pub note: Option<String>,
+    /// What the window said last (a command's answer): the footer's line, which this page has
+    /// in its bar instead.
+    pub window_note: Option<String>,
     pub hover: Option<Hit>,
     armed: Armed<Hit>,
     /// A scroll bar's thumb held: which, and where on the thumb.
@@ -279,6 +285,7 @@ impl CleanersPage {
             goal_input: FieldInput::new().timer_name(GOAL_TIMER),
             goal_focused: false,
             note: None,
+            window_note: None,
             hover: None,
             armed: Armed::default(),
             drag: None,
@@ -614,11 +621,69 @@ impl CleanersPage {
         let r = self.report();
         let open = r.and_then(|r| p.findings.first().and_then(|&i| self.app_open(&r.findings[i])));
         match &open {
-            Some((app, sprawl_advisor::cleaners::Closed::Must)) => sub += &format!(" · close {app} first"),
+            Some((app, sprawl_advisor::cleaners::Closed::Must)) => sub += &format!(" · {app} is open: close it first"),
             Some((app, sprawl_advisor::cleaners::Closed::Warn)) => sub += &format!(" · {app} is open"),
+            // what its risk says of it: a safe part comes back by itself
+            _ if !p.info && p.class == Class::Space && p.risk == Risk::Green && !p.findings.is_empty() => sub += " \u{b7} comes back by itself",
             _ => {}
         }
         sub
+    }
+
+    /// How many parts are ticked: a part with any of its findings ticked counts once, a ticked
+    /// finding of no part listed here once, and each ticked privacy part (the mockup's count).
+    pub fn ticked_parts(&self) -> usize {
+        let Some(r) = self.report() else { return 0 };
+        let ticked = self.cleanup.ticked();
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut n = 0;
+        for p in self.rows.iter().flat_map(|c| c.parts.iter()) {
+            if p.findings.iter().any(|&i| ticked.contains(&key(&r.findings[i].path))) {
+                n += 1;
+                seen.extend(p.findings.iter().copied());
+            }
+        }
+        n += self.cleanup.ticked_findings(&r.findings, &r.counted).iter().filter(|(i, _)| !seen.contains(i)).count();
+        let privacy = if self.privacy_on { self.cleanup.ticked_privacy(&r.privacy).len() } else { 0 };
+        n + privacy
+    }
+
+    /// The bar's short phrase for what is ticked (the mockup's "deleted for good · comes back
+    /// by itself"): what a clean-up does to them, in the review's groups (`Fate`), then what
+    /// their risk says (1.0.16's words), then the privacy parts'.
+    pub fn ticked_phrase(&self) -> String {
+        use sprawl_shell::cleanup_logic::Fate;
+        let Some(r) = self.report() else { return String::new() };
+        let picked = self.cleanup.ticked_findings(&r.findings, &r.counted);
+        let mut words: Vec<&str> = Vec::new();
+        let mut fates: Vec<Fate> = picked.iter().map(|(_, f)| sprawl_shell::cleanup_logic::outcome(f, self.recycle_on)).collect();
+        fates.sort_by_key(|f| *f as u8);
+        fates.dedup();
+        for fate in fates {
+            words.push(match fate {
+                Fate::Gone => "deleted for good",
+                Fate::Bin => "to the Recycle Bin",
+                Fate::Tool => "cleaned by its own program",
+                Fate::Link => "copies made links",
+                Fate::Compress => "compressed in place",
+                Fate::Shrink => "shrunk in place",
+            });
+        }
+        let mut risks: Vec<Risk> = picked.iter().filter(|(_, f)| sprawl_shell::cleanup_logic::counts_as_space(f)).map(|(_, f)| f.risk).collect();
+        risks.sort();
+        risks.dedup();
+        for risk in risks {
+            words.push(match risk {
+                Risk::Green => "comes back by itself",
+                Risk::Amber => "takes time to get back",
+                Risk::Orange => "your own files",
+                Risk::Red => "never",
+            });
+        }
+        if self.privacy_on && !self.cleanup.ticked_privacy(&r.privacy).is_empty() {
+            words.push("privacy items are deleted without the Recycle Bin");
+        }
+        words.join(" \u{b7} ")
     }
 
     /// Part `p` looks only in folders the quick read left out (the component store,
@@ -666,6 +731,7 @@ impl CleanersPage {
 
     /// What a clean-up of the ticks would do to them, in the review's own first line (1.0.16's
     /// `lead_line`): deleted for good, to the Recycle Bin, changed in place.
+    #[allow(dead_code)] // the review's own words, for the review sheet of the Advisor step
     pub fn ticked_fates(&self) -> String {
         let Some(r) = self.report() else { return String::new() };
         let picked = self.cleanup.ticked_findings(&r.findings, &r.counted);
@@ -1320,10 +1386,15 @@ impl Body for CleanersPage {
         self.rev.wrapping_mul(1_000_003).wrapping_add(self.reading().unwrap_or(0))
     }
 
-    fn footer(&self) -> Option<(String, String)> {
-        let (total, apps) = self.total();
-        let right = if self.report().is_some() { format!("{apps} {}  |  {}", if apps == 1 { "application" } else { "applications" }, crate::listing::size(total)) } else { String::new() };
-        Some(("Preview of the port: Cleaners lists and ticks; cleaning up comes with the Advisor's step. Nothing here deletes, renames or moves a file.".into(), right))
+    fn hides_footer(&self) -> bool {
+        true
+    }
+
+    fn show_said(&mut self, said: Option<&str>) {
+        if self.window_note.as_deref() != said {
+            self.window_note = said.map(str::to_string);
+            self.touch();
+        }
     }
 
     fn count(&self) -> Option<u64> {
@@ -1516,6 +1587,40 @@ mod tests {
     }
 
     #[test]
+    fn the_bar_counts_ticked_parts_and_says_what_they_are() {
+        let mut pg = page();
+        assert_eq!((pg.ticked_parts(), pg.ticked_phrase()), (0, String::new()));
+        let ff = row(&pg, "app.firefox");
+        pg.act(&Hit::AppTick(ff));
+        // two parts of Firefox, each safe: deleted for good, and they come back by themselves
+        assert_eq!(pg.ticked_parts(), 2);
+        assert_eq!(pg.ticked_phrase(), "deleted for good \u{b7} comes back by itself");
+        let (ci, pi) = part(&pg, "app.chrome/cache");
+        pg.act(&Hit::PartTick(ci, pi));
+        assert_eq!(pg.ticked_parts(), 3);
+        assert_eq!(pg.ticked_phrase(), "deleted for good \u{b7} comes back by itself \u{b7} takes time to get back");
+        // a part's line carries its risk and, for a safe one, that it comes back
+        let (ci, pi) = part(&pg, "app.firefox/startup");
+        assert_eq!(pg.part_sub(&pg.rows[ci], &pg.rows[ci].parts[pi]), "Safe to delete \u{b7} comes back by itself");
+        let (ci, pi) = part(&pg, "app.chrome/cache");
+        assert!(pg.part_sub(&pg.rows[ci], &pg.rows[ci].parts[pi]).starts_with("Takes time to get back"));
+    }
+
+    #[test]
+    fn the_window_draws_no_footer_under_this_page_and_its_notes_come_to_the_bar() {
+        let mut page = crate::page::Page::new(true, false, &Settings::default(), false);
+        page.tab = crate::page::CLEANERS_TAB;
+        let l = page.lay(1360.0, 860.0);
+        assert_eq!((l.pane.bottom(), l.foot.h), (850.0, 0.0));
+        page.tab = crate::page::SEARCH_TAB;
+        assert!(page.lay(1360.0, 860.0).foot.h > 0.0, "the other tabs keep it");
+        let mut pg = CleanersPage::new();
+        assert!(pg.hides_footer());
+        pg.show_said(Some("Copied the path."));
+        assert_eq!(pg.window_note.as_deref(), Some("Copied the path."));
+    }
+
+    #[test]
     fn tick_the_safe_ones_untick_all_and_a_goal_tick_as_1_0_16_does() {
         let mut pg = page();
         let (safe, bytes) = pg.safe();
@@ -1609,7 +1714,9 @@ mod tests {
         let (pal, ink) = (look::palette(dark, false), look::ink(dark));
         let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
         let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true };
-        let pane = crate::page::lay(w, h, true).pane;
+        // as the window lays it out for this page: no footer, the pane down to 10 px above the edge
+        let mut pane = crate::page::lay(w, h, true).pane;
+        pane.h = h - 10.0 - pane.y;
         crate::cleaners_draw::draw(pg, &mut p, pane, &f);
         (pane, pg.geo.clone())
     }
