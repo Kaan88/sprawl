@@ -1,0 +1,524 @@
+//! Tree View and File View as the window's tab bodies ([`crate::tabs::Body`]): the events the
+//! window gives a body are mapped to the views' methods, what a view answers ([`Reaction`]) to
+//! what the window does ([`Took`]), and the window's colours to the views' [`Skin`].
+//!
+//! The scan a view shows is made from the tree on screen (the window's tree, or the filter
+//! box's view of it) the first time the view is drawn or asked something after the tree
+//! changed, never per frame, and shared between the two views ([`ScanCache`]) so it is made
+//! once. Nothing is made before the window's first frame: the views hold no scan until their
+//! tab is shown.
+//!
+//! Deliberately not here: the row menu, the Windows menu and the clipboard (the window's, which
+//! every surface shares), and Search's own page.
+
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use mdshared_ui::gfx::{Painter, Rect};
+use mdshared_ui::host::{Button, Cx, Event, KeyPress};
+use mdshared_ui::keys::{KeyName, Mods};
+use sprawl_core::{Tree, ROOT};
+use sprawl_shell::commands_logic;
+use sprawl_shell::settings::Settings;
+
+use crate::file_view::FileView;
+use crate::listing::{self, Grid, Picks, Reaction, Scan, Skin, Types};
+use crate::rowmenu::Surface;
+use crate::tabs::{Body, Done, Frame, Picture, Took, ViewCmd};
+use crate::tree_view::{Focus, TreeView};
+
+/// The most paths a row menu is opened on (as Search's).
+const MOST_PATHS: usize = 100_000;
+
+/// The scans made for the last two trees on screen (the whole tree and the filter box's view of
+/// it), shared by the two views.
+#[derive(Default)]
+pub struct ScanCache {
+    made: Vec<(Arc<Tree>, Arc<Scan>)>,
+}
+
+impl ScanCache {
+    pub fn shared() -> Rc<RefCell<ScanCache>> {
+        Rc::new(RefCell::new(ScanCache::default()))
+    }
+
+    /// The scan of `tree`: the one made before, else made now (the window's tree is shared, not
+    /// copied).
+    fn get(&mut self, tree: &Arc<Tree>) -> Arc<Scan> {
+        if let Some((_, s)) = self.made.iter().find(|(t, _)| Arc::ptr_eq(t, tree)) {
+            return s.clone();
+        }
+        let scan = Arc::new(Scan::from_arc(tree.clone()));
+        if self.made.len() == 2 {
+            self.made.remove(0);
+        }
+        self.made.push((tree.clone(), scan.clone()));
+        scan
+    }
+
+    /// The scans are no longer wanted (a new scan replaced the old: the trees they hold go).
+    fn forget(&mut self, keep: Option<&Arc<Tree>>) {
+        self.made.retain(|(t, _)| keep.is_some_and(|k| Arc::ptr_eq(t, k)));
+    }
+}
+
+/// What the two views have in common, as the body needs it.
+pub trait Listing {
+    const SURFACE: Surface;
+    fn set_scan(&mut self, scan: Option<Arc<Scan>>);
+    fn apply_settings(&mut self, settings: &Settings);
+    fn scan(&self) -> Option<&Arc<Scan>>;
+    fn grid(&self) -> &Grid;
+    fn grid_mut(&mut self) -> &mut Grid;
+    fn types(&self) -> &Types;
+    fn types_mut(&mut self) -> &mut Types;
+    fn picks(&self) -> &Picks;
+    fn click(&mut self, row: usize, ctrl: bool, shift: bool);
+    fn sort_column(&mut self, column: usize) -> bool;
+    /// A picture's levels of the tree opened (File View has none).
+    fn open(&mut self, _depth: usize) {}
+    fn draw(&mut self, p: &mut Painter, skin: &Skin, area: Rect);
+    fn draw_menu(&mut self, p: &mut Painter, skin: &Skin, w: f32, h: f32);
+    fn footer(&self) -> (String, String);
+    fn targets(&self) -> Vec<usize>;
+    fn pointer_move(&mut self, area: Rect, x: f32, y: f32) -> bool;
+    fn pointer_leave(&mut self) -> bool;
+    fn cursor(&self) -> mdshared_ui::cursor::Cursor;
+    fn press(&mut self, area: Rect, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> Reaction;
+    fn release(&mut self, area: Rect, x: f32, y: f32, button: Button) -> Reaction;
+    fn wheel(&mut self, area: Rect, x: f32, y: f32, dy: f32) -> bool;
+    fn cancel(&mut self);
+    fn menu_key(&mut self, area: Rect) -> Reaction;
+    fn key(&mut self, area: Rect, k: &KeyPress) -> Reaction;
+    /// The File Types pane was hidden or shown: the keyboard leaves it when it is hidden.
+    fn layout(&mut self);
+    /// The rows on screen with their depth, as Copy file and size info lists them.
+    fn copy_rows(&self) -> Vec<(usize, usize)>;
+    /// How many rows there are, and how they are sorted: for the stamp.
+    fn shape(&self) -> (usize, (usize, bool));
+    fn sort_title(&mut self, title: &str) -> bool;
+    fn sort_reverse(&mut self) -> bool;
+    /// The commands only Tree View has: folding and the parent. None for another view.
+    fn tree_command(&mut self, _cmd: ViewCmd, _area: Rect) -> Option<bool> {
+        None
+    }
+}
+
+macro_rules! listing {
+    ($ty:ty, $surface:expr, $($extra:item)*) => {
+        impl Listing for $ty {
+            const SURFACE: Surface = $surface;
+            fn set_scan(&mut self, scan: Option<Arc<Scan>>) {
+                <$ty>::set_scan(self, scan)
+            }
+            fn apply_settings(&mut self, settings: &Settings) {
+                <$ty>::apply_settings(self, settings)
+            }
+            fn scan(&self) -> Option<&Arc<Scan>> {
+                <$ty>::scan(self)
+            }
+            fn grid(&self) -> &Grid {
+                &self.grid
+            }
+            fn grid_mut(&mut self) -> &mut Grid {
+                &mut self.grid
+            }
+            fn types(&self) -> &Types {
+                &self.types
+            }
+            fn types_mut(&mut self) -> &mut Types {
+                &mut self.types
+            }
+            fn click(&mut self, row: usize, ctrl: bool, shift: bool) {
+                self.click_row(row, ctrl, shift)
+            }
+            fn sort_column(&mut self, column: usize) -> bool {
+                self.sort_by_column(column)
+            }
+            fn picks(&self) -> &Picks {
+                &self.picks
+            }
+            fn draw(&mut self, p: &mut Painter, skin: &Skin, area: Rect) {
+                <$ty>::draw(self, p, skin, area, false)
+            }
+            fn draw_menu(&mut self, p: &mut Painter, skin: &Skin, w: f32, h: f32) {
+                <$ty>::draw_menu(self, p, skin, w, h)
+            }
+            fn footer(&self) -> (String, String) {
+                (self.footer_left(), self.footer_right())
+            }
+            fn targets(&self) -> Vec<usize> {
+                <$ty>::targets(self)
+            }
+            fn pointer_move(&mut self, area: Rect, x: f32, y: f32) -> bool {
+                <$ty>::pointer_move(self, area, x, y)
+            }
+            fn pointer_leave(&mut self) -> bool {
+                <$ty>::pointer_leave(self)
+            }
+            fn cursor(&self) -> mdshared_ui::cursor::Cursor {
+                <$ty>::cursor(self)
+            }
+            fn press(&mut self, area: Rect, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> Reaction {
+                <$ty>::press(self, area, x, y, button, clicks, mods)
+            }
+            fn release(&mut self, area: Rect, x: f32, y: f32, button: Button) -> Reaction {
+                <$ty>::release(self, area, x, y, button)
+            }
+            fn wheel(&mut self, area: Rect, x: f32, y: f32, dy: f32) -> bool {
+                <$ty>::wheel(self, area, x, y, dy)
+            }
+            fn cancel(&mut self) {
+                <$ty>::cancel(self)
+            }
+            fn menu_key(&mut self, area: Rect) -> Reaction {
+                <$ty>::menu_key(self, area)
+            }
+            fn key(&mut self, area: Rect, k: &KeyPress) -> Reaction {
+                <$ty>::key(self, area, k)
+            }
+            fn layout(&mut self) {
+                if !listing::types_shown() && self.focus == Focus::Types {
+                    self.focus = Focus::Tree;
+                }
+            }
+            $($extra)*
+        }
+    };
+}
+
+listing! {
+    TreeView, Surface::Tree,
+    fn copy_rows(&self) -> Vec<(usize, usize)> {
+        self.rows().collect()
+    }
+    fn shape(&self) -> (usize, (usize, bool)) {
+        (self.rows().count(), self.sort())
+    }
+    fn sort_title(&mut self, title: &str) -> bool {
+        self.sort_by_title(title)
+    }
+    fn sort_reverse(&mut self) -> bool {
+        TreeView::sort_reverse(self)
+    }
+    fn open(&mut self, depth: usize) {
+        self.open_to(depth);
+    }
+    fn tree_command(&mut self, cmd: ViewCmd, area: Rect) -> Option<bool> {
+        Some(match cmd {
+            ViewCmd::Reset => {
+                self.collapse_all();
+                true
+            }
+            ViewCmd::ExpandAll => {
+                let from = self.selected().unwrap_or(ROOT);
+                self.expand_all(from);
+                true
+            }
+            ViewCmd::SelectParent => self.select_parent(area),
+            ViewCmd::ReselectChild => self.reselect_child(area),
+            _ => return None,
+        })
+    }
+}
+
+listing! {
+    FileView, Surface::Files,
+    fn copy_rows(&self) -> Vec<(usize, usize)> {
+        self.files().iter().map(|&n| (n, 0)).collect()
+    }
+    fn shape(&self) -> (usize, (usize, bool)) {
+        (self.files().len(), self.sort())
+    }
+    fn sort_title(&mut self, title: &str) -> bool {
+        self.sort_by_title(title)
+    }
+    fn sort_reverse(&mut self) -> bool {
+        FileView::sort_reverse(self)
+    }
+}
+
+/// A view in a tab's slot.
+pub struct ViewBody<V: Listing> {
+    view: V,
+    cache: Rc<RefCell<ScanCache>>,
+    /// The tree the view's scan was made from.
+    shown: Option<Arc<Tree>>,
+    pointer: (f32, f32),
+}
+
+pub fn tree(settings: &Settings, cache: Rc<RefCell<ScanCache>>) -> ViewBody<TreeView> {
+    ViewBody { view: TreeView::new(settings), cache, shown: None, pointer: (-1.0, -1.0) }
+}
+
+pub fn files(settings: &Settings, cache: Rc<RefCell<ScanCache>>) -> ViewBody<FileView> {
+    ViewBody { view: FileView::new(settings), cache, shown: None, pointer: (-1.0, -1.0) }
+}
+
+fn skin(f: &Frame) -> Skin {
+    Skin { pal: *f.pal, ink: *f.ink, high_contrast: f.high_contrast, icon_face: f.icon_face }
+}
+
+impl<V: Listing> ViewBody<V> {
+    /// The view shows the tree on screen: its scan is made when the tree is not the one it has.
+    fn ensure(&mut self, tree: Option<&Arc<Tree>>) {
+        let same = match (&self.shown, tree) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.shown = tree.cloned();
+        let scan = tree.map(|t| self.cache.borrow_mut().get(t));
+        self.view.set_scan(scan);
+    }
+
+    /// The paths of the nodes a command acts on.
+    fn paths(&self) -> Vec<std::path::PathBuf> {
+        let Some(scan) = self.view.scan() else { return Vec::new() };
+        self.view.targets().into_iter().take(MOST_PATHS).map(|n| scan.tree.path_of(n)).collect()
+    }
+
+    fn took(&mut self, cx: &mut Cx<'_, crate::Msg>, r: Reaction, by_key: bool, shift: bool) -> Took {
+        if r.redraw {
+            cx.request_redraw_all();
+        }
+        self.answer(r, by_key, shift)
+    }
+
+    /// What the window does for what the view answered.
+    fn answer(&mut self, r: Reaction, by_key: bool, shift: bool) -> Took {
+        if let Some((x, y)) = r.row_menu {
+            let paths = self.paths();
+            // Shift+right-click: Explorer's own menu for the row, straight away
+            if shift && !by_key {
+                if let Some(path) = paths.into_iter().next() {
+                    return Took::WindowsMenu { path, on_scan: true };
+                }
+                return Took::Used;
+            }
+            return Took::RowMenu { surface: V::SURFACE, paths, on_scan: true, x, y, by_key };
+        }
+        match r.save {
+            Some((key, line)) => Took::Saved(key, line),
+            None if r.redraw => Took::Used,
+            None => Took::Unused,
+        }
+    }
+}
+
+impl<V: Listing> Body for ViewBody<V> {
+    fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
+        self.ensure(f.tree);
+        self.view.draw(p, &skin(f), pane);
+    }
+
+    fn event(&mut self, cx: &mut Cx<'_, crate::Msg>, event: &Event, pane: Rect, f: &Frame) -> Took {
+        self.ensure(f.tree);
+        // the columns' menu is a popup: it takes the pointer and the keys while it is open
+        if self.view.grid().col_menu.is_some() {
+            if !matches!(event, Event::PointerMove { .. } | Event::Press { .. } | Event::Wheel { .. } | Event::Key(_)) {
+                return Took::Unused;
+            }
+            if let Event::PointerMove { .. } = event {
+                cx.set_cursor(mdshared_ui::cursor::Cursor::Default);
+            }
+            if let Some(r) = self.view.grid_mut().menu_event(event, self.pointer) {
+                let took = self.took(cx, r, false, false);
+                cx.request_redraw_all();
+                return if took == Took::Unused { Took::Used } else { took };
+            }
+        }
+        let mods = cx.mods();
+        match event {
+            Event::PointerMove { x, y } => {
+                self.pointer = (*x, *y);
+                if self.view.pointer_move(pane, *x, *y) {
+                    cx.request_redraw_all();
+                }
+                cx.set_cursor(self.view.cursor());
+                Took::Used
+            }
+            Event::PointerLeave => {
+                if self.view.pointer_leave() {
+                    cx.request_redraw_all();
+                }
+                Took::Unused
+            }
+            Event::Press { x, y, button, clicks } => {
+                let r = self.view.press(pane, *x, *y, *button, *clicks, mods);
+                let took = self.took(cx, r, false, mods.shift);
+                // a press in the pane is the body's, which then has the keyboard
+                if took == Took::Unused { Took::Used } else { took }
+            }
+            Event::Release { x, y, button } => {
+                let r = self.view.release(pane, *x, *y, *button);
+                self.took(cx, r, false, false)
+            }
+            Event::Wheel { dy, .. } => {
+                let (x, y) = self.pointer;
+                if !pane.contains(x, y) {
+                    return Took::Unused;
+                }
+                if self.view.wheel(pane, x, y, *dy) {
+                    cx.request_redraw_all();
+                }
+                Took::Used
+            }
+            Event::MenuKey { .. } => {
+                let r = self.view.menu_key(pane);
+                self.took(cx, r, true, false)
+            }
+            // F4, F6 and F8 (with Shift or not) are the window's menu commands, which act on the
+            // views through `command`
+            Event::Key(k) if matches!(k.name, Some(KeyName::F(4 | 6 | 8))) => Took::Unused,
+            Event::Key(k) => {
+                // Shift+F10 is the menu key's twin
+                let r = if k.name == Some(KeyName::F(10)) && k.mods.shift { self.view.menu_key(pane) } else { self.view.key(pane, k) };
+                self.took(cx, r, k.name == Some(KeyName::F(10)), false)
+            }
+            _ => Took::Unused,
+        }
+    }
+
+    fn tree_changed(&mut self, tree: Option<&Arc<Tree>>) {
+        // what the view holds belongs to the old tree: it is let go, and the new one is taken
+        // when the view is next drawn
+        self.shown = None;
+        self.view.set_scan(None);
+        self.cache.borrow_mut().forget(tree);
+    }
+
+    fn stamp(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.shown.as_ref().map(Arc::as_ptr).hash(&mut h);
+        let g = self.view.grid();
+        let picks = self.view.picks();
+        (format!("{:?}", g.hot), g.scroll.to_bits(), g.table.to_setting(), g.table.dragging(), g.col_menu.is_some()).hash(&mut h);
+        (picks.selected, &picks.marked).hash(&mut h);
+        (self.view.types().state(), self.view.shape(), listing::types_shown()).hash(&mut h);
+        h.finish()
+    }
+
+    fn own_cards(&self) -> bool {
+        true
+    }
+
+    fn footer(&self) -> Option<(String, String)> {
+        Some(self.view.footer())
+    }
+
+    fn menu_open(&self) -> bool {
+        self.view.grid().col_menu.is_some()
+    }
+
+    fn menu_bounds(&self) -> Option<Rect> {
+        self.view.grid().menu_bounds()
+    }
+
+    fn under_changed(&mut self) {
+        self.view.grid_mut().under_changed();
+    }
+
+    fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
+        self.view.draw_menu(p, &skin(f), w, h);
+    }
+
+    fn hide(&mut self) {
+        self.view.cancel();
+        self.view.grid_mut().col_menu = None;
+        self.view.pointer_leave();
+    }
+
+    fn picture(&mut self, s: &Picture, pane: Rect, f: &Frame) -> Result<Option<Took>, String> {
+        self.ensure(f.tree);
+        let column = |v: &mut V, title: &str| v.grid().table.columns().iter().position(|c| c.title.eq_ignore_ascii_case(title)).ok_or_else(|| format!("no column {title}"));
+        for title in &s.hide {
+            let k = column(&mut self.view, title)?;
+            self.view.grid_mut().table.set_shown(k, false);
+        }
+        for title in &s.show {
+            let k = column(&mut self.view, title)?;
+            self.view.grid_mut().table.set_shown(k, true);
+        }
+        for &c in &s.sorts {
+            self.view.sort_column(c);
+        }
+        self.view.open(s.expand);
+        for (i, &k) in s.picks.iter().enumerate() {
+            self.view.click(k, i > 0, false);
+        }
+        if let Some((x, y)) = s.run {
+            self.view.click(x, false, false);
+            self.view.click(y, false, true);
+        }
+        if let Some(ext) = &s.ext {
+            self.view.types_mut().selected = Some(ext.clone());
+        }
+        let g = listing::geo(listing::panes(pane).0);
+        if s.columns_menu {
+            let at = self.view.grid().table.cell(g.header, 2);
+            self.view.grid_mut().open_menu(at.cx(), g.header.bottom());
+            if let Some(menu) = &mut self.view.grid_mut().col_menu {
+                menu.step(true);
+            }
+        }
+        if let Some(i) = s.row_menu {
+            // as a right-click on the row's name would open it
+            let count = self.view.shape().0;
+            if i >= count {
+                return Err(format!("no row {i}"));
+            }
+            let r = self.view.grid().rows(g.rows, count).rect(g.rows, i);
+            let reaction = self.view.press(pane, r.x + 150.0, r.cy(), Button::Right, 1, Mods::default());
+            return Ok(Some(self.answer(reaction, false, false)));
+        }
+        Ok(None)
+    }
+
+    fn apply_settings(&mut self, settings: &Settings) {
+        self.view.apply_settings(settings);
+    }
+
+    fn command(&mut self, cmd: ViewCmd, pane: Rect, f: &Frame) -> Done {
+        self.ensure(f.tree);
+        if self.view.scan().is_none() && cmd != ViewCmd::Layout {
+            return Done::default();
+        }
+        let redraw = |save: Option<(&'static str, String)>| Done { redraw: true, save, ..Done::default() };
+        match cmd {
+            ViewCmd::Layout => {
+                self.view.layout();
+                redraw(None)
+            }
+            ViewCmd::Sort(title) => {
+                if self.view.sort_title(title) {
+                    redraw(self.view.grid().saved().save)
+                } else {
+                    Done { refused: true, ..Done::default() }
+                }
+            }
+            ViewCmd::Reverse => {
+                if self.view.sort_reverse() {
+                    redraw(self.view.grid().saved().save)
+                } else {
+                    Done { refused: true, ..Done::default() }
+                }
+            }
+            ViewCmd::CopyInfo => {
+                let Some(scan) = self.view.scan() else { return Done { refused: true, ..Done::default() } };
+                let text = commands_logic::copy_info(&scan.tree, &scan.alloc, &self.view.copy_rows(), |_| true, listing::size);
+                Done { redraw: true, copy: Some((text, "Copied the visible rows to the clipboard".into())), ..Done::default() }
+            }
+            other => match self.view.tree_command(other, pane) {
+                Some(_) => redraw(None),
+                None => Done { refused: true, ..Done::default() },
+            },
+        }
+    }
+}

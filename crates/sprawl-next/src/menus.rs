@@ -21,6 +21,8 @@ use mdshared_ui::menu_strip::TopMenu;
 use mdshared_ui::submenu::Node;
 use sprawl_shell::settings::Settings;
 
+use crate::tabs::ViewCmd;
+
 /// What a chosen row (or its shortcut) asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
@@ -55,6 +57,15 @@ pub enum Cmd {
     Sort(u32),
     /// Options, Sort by, Reverse Order.
     Reverse,
+    /// Options, Sort by: Allocated, Items or Files, which only the views' tables have.
+    SortTitle(&'static str),
+    /// File, a command on the views' rows: Reset tree expansion, Expand All, Select Parent,
+    /// Reselect Child, Copy file and size info.
+    View(ViewCmd),
+    /// Options, Show, File Types (F8).
+    ShowTypes,
+    /// Options, Sizes in: the setting's value (`uB`, `uKB` and so on).
+    Units(&'static str),
     /// Options, Scan as Soon as a Drive Is Picked.
     AutoScan,
     /// Ctrl+1, 2, 3 and 5: a tab (no menu row has these, as in the WinUI front end).
@@ -73,12 +84,13 @@ pub const COL_FOLDER: u32 = 4;
 pub struct Ticks {
     pub header: bool,
     pub auto_scan: bool,
+    pub types: bool,
 }
 
 impl Ticks {
-    /// As the settings file has them, or their defaults (both on).
+    /// As the settings file has them, or their defaults (all on).
     pub fn from(s: &Settings) -> Ticks {
-        Ticks { header: s.bool("oHeader").unwrap_or(true), auto_scan: s.bool("oAuto").unwrap_or(true) }
+        Ticks { header: s.bool("oHeader").unwrap_or(true), auto_scan: s.bool("oAuto").unwrap_or(true), types: s.bool("oTypes").unwrap_or(true) }
     }
 }
 
@@ -108,11 +120,10 @@ fn file_nodes() -> Vec<Node<Cmd>> {
         on(Cmd::OpenCsv, "Open CSV File...", "Ctrl+O"),
         on(Cmd::StopScan, "Stop Scan", "Esc"),
         on(Cmd::NewInstance, "New Instance", "Ctrl+N"),
-        // the tree's folding and its selection: Tree View, Part 3 step 2 (port/views)
-        off("Reset tree expansion", "F4").sep(),
-        off("Expand All", "Shift+F4"),
-        off("Select Parent", "F6"),
-        off("Reselect Child", "Shift+F6"),
+        on(Cmd::View(ViewCmd::Reset), "Reset tree expansion", "F4").sep(),
+        on(Cmd::View(ViewCmd::ExpandAll), "Expand All", "Shift+F4"),
+        on(Cmd::View(ViewCmd::SelectParent), "Select Parent", "F6"),
+        on(Cmd::View(ViewCmd::ReselectChild), "Reselect Child", "Shift+F6"),
         // the map: Part 3 step 4
         off("Zoom in Treemap", "F10"),
         off("Zoom out Treemap", "F11"),
@@ -128,9 +139,8 @@ fn file_nodes() -> Vec<Node<Cmd>> {
         // overwrites a drive's free space: wired to nothing in the window step
         off("Wipe Free Space on the Selected Drive...", ""),
         on(Cmd::ExportCsv, "Export to .CSV file...", "Ctrl+Shift+E").sep(),
-        // copies the tree's rows on screen: Tree View, Part 3 step 2
-        off("Copy file and size info to clipboard", "Ctrl+Shift+C"),
-        // the file-types table: Part 3 step 2
+        on(Cmd::View(ViewCmd::CopyInfo), "Copy file and size info to clipboard", "Ctrl+Shift+C"),
+        // the file-types table's export writes a file of the user's choosing: not in this build yet
         off("Export File Types to CSV file...", "Ctrl+Shift+X"),
         on(Cmd::Exit, "Exit", "Alt+F4").sep(),
     ])
@@ -143,6 +153,7 @@ pub fn options(s: &Settings, t: Ticks) -> TopMenu<Cmd> {
 fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
     let tick = |text: &str, hint: &str, key: &str, default: bool| off(text, hint).checked(s.bool(key).unwrap_or(default));
     let dot = |text: &str, key: &str, value: &str, default: &str| off(text, "").checked(s.get(key).unwrap_or(default) == value);
+    let unit = |text: &str, name: &'static str| on(Cmd::Units(name), text, "").checked(s.get("units").unwrap_or("uDyn") == name);
     let opens = |text: &str| Item::new(Cmd::Off, text).checked(false);
     let sort = |text: &str, id: u32| Item::new(Cmd::Sort(id), text);
     vec![
@@ -152,17 +163,12 @@ fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
             opens("Show").sep(),
             vec![
                 Node::new(on(Cmd::ShowHeader, "Header", "Ctrl+H").checked(t.header)),
-                // the file-types pane: Part 3 step 2
-                Node::new(tick("File Types", "F8", "oTypes", true)),
+                Node::new(on(Cmd::ShowTypes, "File Types", "F8").checked(t.types)),
                 // the map: Part 3 step 4
                 Node::new(tick("Map", "F9", "oTreemap", true)),
             ],
         ),
-        // fixed units are the tables' (and the shared size format has none yet): Part 3 step 2
-        Node::submenu(
-            opens("Sizes in"),
-            nodes(vec![dot("Best fit", "units", "uDyn", "uDyn"), dot("Bytes", "units", "uB", "uDyn"), dot("KB", "units", "uKB", "uDyn"), dot("MB", "units", "uMB", "uDyn"), dot("GB", "units", "uGB", "uDyn"), dot("TB", "units", "uTB", "uDyn")]),
-        ),
+        Node::submenu(opens("Sizes in"), nodes(vec![unit("Best fit", "uDyn"), unit("Bytes", "uB"), unit("KB", "uKB"), unit("MB", "uMB"), unit("GB", "uGB"), unit("TB", "uTB")])),
         // every row here sets the map up: Part 3 step 4
         Node::submenu(
             opens("Map"),
@@ -182,12 +188,12 @@ fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
             nodes(vec![
                 sort("Name", COL_NAME),
                 sort("Size", COL_SIZE),
-                // the Search table has no Allocated, Items or Files column; Tree View and
-                // File View bring them (Part 3 step 2)
-                off("Allocated", ""),
+                // the Search table has no Allocated, Items or Files column: on it they say so,
+                // as the WinUI front end's do
+                Item::new(Cmd::SortTitle("Allocated"), "Allocated"),
                 sort("Modified", COL_MODIFIED),
-                off("Items", ""),
-                off("Files", ""),
+                Item::new(Cmd::SortTitle("Items"), "Items"),
+                Item::new(Cmd::SortTitle("Files"), "Files"),
                 sort("Folder", COL_FOLDER),
                 Item::new(Cmd::Reverse, "Reverse Order").sep(),
             ]),
@@ -229,6 +235,12 @@ pub fn shortcut(key: &KeyName, m: Mods) -> Option<Cmd> {
     let ctrl_shift = m.ctrl && m.shift && !m.alt;
     Some(match key {
         KeyName::F(5) if plain => Cmd::ScanAgain,
+        KeyName::F(4) if plain => Cmd::View(ViewCmd::Reset),
+        KeyName::F(4) if m.shift && !m.ctrl && !m.alt => Cmd::View(ViewCmd::ExpandAll),
+        KeyName::F(6) if plain => Cmd::View(ViewCmd::SelectParent),
+        KeyName::F(6) if m.shift && !m.ctrl && !m.alt => Cmd::View(ViewCmd::ReselectChild),
+        KeyName::F(8) if plain => Cmd::ShowTypes,
+        KeyName::Char('c') if ctrl_shift => Cmd::View(ViewCmd::CopyInfo),
         KeyName::F(3) if plain => Cmd::SelectFolder,
         KeyName::Char('o') if ctrl => Cmd::OpenCsv,
         KeyName::Char('n') if ctrl => Cmd::NewInstance,
@@ -301,7 +313,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 11, "F5, F3, Ctrl+O, N, F, Shift+F, E, P, Shift+P, Shift+E and H");
+        assert_eq!(checked, 17, "F5, F3, Ctrl+O, N, F, Shift+F, E, P, Shift+P, Shift+E, H, F4, Shift+F4, F6, Shift+F6, F8 and Ctrl+Shift+C");
         assert_eq!(shortcut(&KeyName::Char('5'), Mods { ctrl: true, ..Mods::default() }), Some(Cmd::Tab(3)), "Ctrl+5 is Cleaners, as in the WinUI front end");
         assert_eq!(shortcut(&KeyName::Char('4'), Mods { ctrl: true, ..Mods::default() }), None, "Ctrl+4 was the hidden About tab's");
     }
@@ -310,7 +322,7 @@ mod tests {
     fn the_switches_tick_as_they_stand() {
         let s = Settings::default();
         for (header, auto_scan) in [(true, true), (false, false), (true, false)] {
-            let o = options_nodes(&s, Ticks { header, auto_scan });
+            let o = options_nodes(&s, Ticks { header, auto_scan, types: true });
             let shown = &o[1].children[0].item;
             let auto = o.iter().map(|n| &n.item).find(|i| i.label.starts_with("Scan as Soon")).unwrap();
             assert!(shown.enabled && auto.enabled);

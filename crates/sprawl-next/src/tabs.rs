@@ -23,6 +23,7 @@ use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::theme::Palette;
 use sprawl_core::Tree;
+use sprawl_shell::settings::Settings;
 
 use crate::look::Ink;
 use crate::page::View;
@@ -44,6 +45,21 @@ pub struct Frame<'a> {
     pub focused: bool,
 }
 
+/// What a picture's run asks of a view (`--expand`, `--pick`, `--pick-run`, `--sort`, `--show`,
+/// `--hide`, `--select-type`, `--columns-menu`, `--row-menu`).
+#[derive(Default, Clone)]
+pub struct Picture {
+    pub expand: usize,
+    pub picks: Vec<usize>,
+    pub run: Option<(usize, usize)>,
+    pub sorts: Vec<usize>,
+    pub show: Vec<String>,
+    pub hide: Vec<String>,
+    pub ext: Option<String>,
+    pub columns_menu: bool,
+    pub row_menu: Option<usize>,
+}
+
 /// What a body did with an event. (Made by the views once they are in their slots.)
 #[allow(dead_code)]
 #[derive(Debug, PartialEq)]
@@ -57,6 +73,41 @@ pub enum Took {
     RowMenu { surface: Surface, paths: Vec<PathBuf>, on_scan: bool, x: f32, y: f32, by_key: bool },
     /// Shift+right-click on a row: Explorer's own menu for it, straight away.
     WindowsMenu { path: PathBuf, on_scan: bool },
+    /// The body took it, and has a setting of its own to keep (the columns it was left with):
+    /// the settings key and its line, written through the window's settings code.
+    Saved(&'static str, String),
+}
+
+/// A command of the menu bar or the row menu that acts on a view's rows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewCmd {
+    /// File > Reset tree expansion (F4).
+    Reset,
+    /// File > Expand All (Shift+F4), the row menu's Expand All: the keyboard's row and all under it.
+    ExpandAll,
+    /// File > Select Parent (F6).
+    SelectParent,
+    /// File > Reselect Child (Shift+F6).
+    ReselectChild,
+    /// Options > Sort by, a column by its title.
+    Sort(&'static str),
+    /// Options > Sort by > Reverse Order.
+    Reverse,
+    /// File > Copy file and size info to clipboard (Ctrl+Shift+C), the row menu's Copy Name and Size.
+    CopyInfo,
+    /// Options > Show > File Types changed: the panes are laid out again.
+    Layout,
+}
+
+/// What a body did with a [`ViewCmd`].
+#[derive(Default, Debug, PartialEq)]
+pub struct Done {
+    /// The body has no such thing to do (a sort by a column it does not show).
+    pub refused: bool,
+    pub redraw: bool,
+    /// Text for the clipboard, and what to say about it.
+    pub copy: Option<(String, String)>,
+    pub save: Option<(&'static str, String)>,
 }
 
 /// A tab's page: Tree View, File View, and the later ones.
@@ -79,6 +130,52 @@ pub trait Body {
     /// frosted menus' copy of what is under them (`Page::under_stamp`).
     fn stamp(&self) -> u64 {
         0
+    }
+
+    /// The body draws its own cards (the window then draws none round the pane).
+    fn own_cards(&self) -> bool {
+        false
+    }
+
+    /// What the footer says: its left and right sides. None: the window's own.
+    fn footer(&self) -> Option<(String, String)> {
+        None
+    }
+
+    /// A popup of the body's own (the columns' menu) is open: it takes every event first, and
+    /// the window counts it among its popups.
+    fn menu_open(&self) -> bool {
+        false
+    }
+
+    /// The popup's drawn bounds, for the window's frosted copy.
+    fn menu_bounds(&self) -> Option<Rect> {
+        None
+    }
+
+    /// The page under the popup is about to be drawn with something changed.
+    fn under_changed(&mut self) {}
+
+    /// Draws the popup, over everything else, in a window `w` by `h`.
+    fn paint_menu(&mut self, _p: &mut Painter, _w: f32, _h: f32, _f: &Frame) {}
+
+    /// The tab was left, or the window lost the keyboard: presses held are let go and the
+    /// popup closes.
+    fn hide(&mut self) {}
+
+    /// The settings file was read: the columns the user left are taken from it.
+    fn apply_settings(&mut self, _settings: &Settings) {}
+
+    /// A picture's run only: the view set up as the flags ask (levels opened, rows picked, titles
+    /// clicked, columns shown, a type picked, a menu open). An answer of [`Took::RowMenu`] is the
+    /// row menu to open.
+    fn picture(&mut self, _s: &Picture, _pane: Rect, _f: &Frame) -> Result<Option<Took>, String> {
+        Ok(None)
+    }
+
+    /// A command of the menu bar or the row menu.
+    fn command(&mut self, _cmd: ViewCmd, _pane: Rect, _f: &Frame) -> Done {
+        Done { refused: true, ..Done::default() }
     }
 }
 
@@ -131,6 +228,39 @@ impl Slot {
         }
     }
 
+    pub fn own_cards(&self) -> bool {
+        matches!(self, Slot::Built(b) if b.own_cards())
+    }
+
+    /// The tab has a body of its own.
+    pub fn is_built(&self) -> bool {
+        matches!(self, Slot::Built(_))
+    }
+
+    pub fn footer(&self) -> Option<(String, String)> {
+        match self {
+            Slot::Built(b) => b.footer(),
+            _ => None,
+        }
+    }
+
+    pub fn menu_open(&self) -> bool {
+        matches!(self, Slot::Built(b) if b.menu_open())
+    }
+
+    pub fn menu_bounds(&self) -> Option<Rect> {
+        match self {
+            Slot::Built(b) => b.menu_bounds(),
+            _ => None,
+        }
+    }
+
+    pub fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
+        if let Slot::Built(b) = self {
+            b.paint_menu(p, w, h, f);
+        }
+    }
+
     /// The slot's [`Body::stamp`]; a placeholder never changes.
     pub fn stamp(&self) -> u64 {
         match self {
@@ -140,10 +270,11 @@ impl Slot {
     }
 }
 
-/// The slots in the tab row's order (`page::TABS`): Tree View, File View, Advisor and Cleaners
-/// as placeholders until their pages come, Search as it is.
-pub fn slots() -> Vec<Slot> {
-    vec![Slot::Placeholder, Slot::Placeholder, Slot::Placeholder, Slot::Placeholder, Slot::Search]
+/// The slots in the tab row's order (`page::TABS`): Tree View and File View built, Advisor and
+/// Cleaners as placeholders until their pages come, Search as it is.
+pub fn slots(settings: &Settings) -> Vec<Slot> {
+    let cache = crate::views_body::ScanCache::shared();
+    vec![Slot::built(crate::views_body::tree(settings, cache.clone())), Slot::built(crate::views_body::files(settings, cache)), Slot::Placeholder, Slot::Placeholder, Slot::Search]
 }
 
 #[cfg(test)]
@@ -160,11 +291,12 @@ mod tests {
 
     #[test]
     fn only_the_search_slot_is_the_search_page_and_a_built_body_is_reached() {
-        let mut s = slots();
+        let mut s = slots(&Settings::default());
         assert_eq!(s.len(), crate::page::TABS.len());
         assert_eq!(s.iter().position(Slot::is_search), Some(crate::page::SEARCH_TAB));
-        s[0] = Slot::built(Blank);
-        assert!(s[0].body().is_some() && s[1].body().is_none());
-        assert_eq!((s[0].stamp(), s[1].stamp()), (7, 0));
+        assert!(s[0].body().is_some() && s[1].body().is_some() && s[2].body().is_none());
+        s[2] = Slot::built(Blank);
+        assert!(s[2].body().is_some() && s[3].body().is_none());
+        assert_eq!((s[2].stamp(), s[3].stamp()), (7, 0));
     }
 }

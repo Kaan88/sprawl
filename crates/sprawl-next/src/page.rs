@@ -58,6 +58,9 @@ pub const MIN_SIZE: (f32, f32) = (900.0, 560.0);
 /// Search has a page in this build; the others are slots (`tabs.rs`).
 pub const TABS: [&str; 5] = ["Tree View", "File View", "Advisor", "Cleaners", "Search"];
 pub const SEARCH_TAB: usize = 4;
+/// Tree View's and File View's tabs.
+pub const TREE_TAB: usize = 0;
+pub const FILES_TAB: usize = 1;
 /// A result row's height, logical px.
 pub const ROW_H: f32 = 28.0;
 /// The height of the controls in the search row.
@@ -343,7 +346,7 @@ impl Page {
             show_header: ticks.header,
             filter: FramedField::new().with_placeholder(FILTER_HINT).with_undo(),
             filter_input: FieldInput::new().menu_look(menu_look()),
-            slots: tabs::slots(),
+            slots: tabs::slots(settings),
             counts: [None; 5],
             row_menu: None,
             tree: None,
@@ -362,25 +365,55 @@ impl Page {
         self.show_header = ticks.header;
         self.header.auto_scan = ticks.auto_scan;
         self.settings = settings.clone();
+        crate::listing::set_units(settings.get("units").unwrap_or("uDyn"));
+        crate::listing::set_types_shown(ticks.types);
+        for slot in &mut self.slots {
+            if let Some(body) = slot.body() {
+                body.apply_settings(settings);
+            }
+        }
         self.strip.set_menu(1, menus::options(settings, ticks));
         self.strip.set_menu(2, menus::help(settings));
     }
 
-    /// Options > Show > Header, or Scan as Soon as a Drive Is Picked, changed: the setting is
-    /// kept and the Options menu ticks it.
+    /// Options > Show > Header or File Types, or Scan as Soon as a Drive Is Picked, changed: the
+    /// setting is kept and the Options menu ticks it.
     pub fn set_switch(&mut self, key: &str, on: bool) {
         match key {
             "oHeader" => self.show_header = on,
             "oAuto" => self.header.auto_scan = on,
+            "oTypes" => crate::listing::set_types_shown(on),
             _ => return,
         }
         self.settings.set_bool(key, on);
-        self.strip.set_menu(1, menus::options(&self.settings, Ticks { header: self.show_header, auto_scan: self.header.auto_scan }));
+        self.options_menu();
+    }
+
+    /// Options > Sizes in: the unit is kept (`uDyn`, `uB`, `uKB`, `uMB`, `uGB`, `uTB`) and ticked.
+    pub fn set_units(&mut self, name: &'static str) {
+        crate::listing::set_units(name);
+        self.settings.set("units", name.to_string());
+        self.options_menu();
+    }
+
+    fn options_menu(&mut self) {
+        let ticks = Ticks { header: self.show_header, auto_scan: self.header.auto_scan, types: self.settings.bool("oTypes").unwrap_or(true) };
+        self.strip.set_menu(1, menus::options(&self.settings, ticks));
     }
 
     /// Where everything is now, for a window `w` by `h`.
     pub fn lay(&self, w: f32, h: f32) -> Lay {
         lay(w, h, self.show_header)
+    }
+
+    /// The tree on screen was replaced (a new scan, a filter on or off): every built body is told.
+    pub fn tree_changed(&mut self) {
+        let shown = self.shown_tree().cloned();
+        for slot in &mut self.slots {
+            if let Some(body) = slot.body() {
+                body.tree_changed(shown.as_ref());
+            }
+        }
     }
 
     /// The scan on screen as the views show it: the filter's view while a filter is on.
@@ -574,8 +607,9 @@ impl Page {
         let strip = self.strip.cascade().map(|c| join(c.presence_bounds(), self.strip.open().map_or(Rect::default(), |i| self.strip.tab_rect(i))));
         let columns = self.col_menu.as_ref().map(|m| m.drawn_bounds());
         let rows = self.row_menu.as_ref().map(|m| m.menu.drawn_bounds());
+        let body = self.slots.get(self.tab).and_then(|s| s.menu_bounds());
         let drives = self.header.drive.menu().map(|m| m.drawn_bounds());
-        [strip, columns, rows, drives, self.input.menu_bounds(), self.filter_input.menu_bounds()].into_iter().flatten().reduce(join)
+        [strip, columns, rows, body, drives, self.input.menu_bounds(), self.filter_input.menu_bounds()].into_iter().flatten().reduce(join)
     }
 
     /// The page under the open menus is about to be drawn with something changed: each menu
@@ -599,6 +633,9 @@ impl Page {
         }
         if let Some(m) = &mut self.row_menu {
             m.menu.under_changed();
+        }
+        if let Some(body) = self.slots.get_mut(self.tab).and_then(|s| s.body()) {
+            body.under_changed();
         }
         if let Some(menu) = self.header.drive.menu_mut() {
             menu.under_changed();
@@ -698,8 +735,12 @@ impl Page {
         field::draw(p, &Palette { field: ink.ground, muted: pal.faint, ..pal }, l.filter, &mut self.filter, flook, v.caret_on);
 
         // the pane, and the tab's body in it
-        p.shadow_with(l.pane, 8.0, pal.dark, 0.35);
-        p.frame(l.pane, 8.0, ink.card, pal.line);
+        // a body that draws its own cards (the views') has the window's ground round them
+        let own_cards = self.slots.get(self.tab).is_some_and(|s| s.own_cards());
+        if !own_cards {
+            p.shadow_with(l.pane, 8.0, pal.dark, 0.35);
+            p.frame(l.pane, 8.0, ink.card, pal.line);
+        }
         if self.on_search() {
             self.paint_search(p, v, &l);
         } else if let Some(slot) = self.slots.get_mut(self.tab) {
@@ -709,7 +750,10 @@ impl Page {
         }
 
         // the footer: what was said or picked at the left, what is on screen at the right
-        let right = if self.on_search() && !self.places.is_empty() {
+        let body_foot = self.slots.get(self.tab).and_then(|s| s.footer());
+        let right = if let Some((_, r)) = &body_foot {
+            r.clone()
+        } else if self.on_search() && !self.places.is_empty() {
             let searched: u64 = self.places.iter().map(|pl| pl.items()).sum();
             let shown = if (self.hits.rows.len() as u64) < self.hits.total() { format!("{} found, the first {} shown", thousands(self.hits.total()), thousands(self.hits.rows.len() as u64)) } else { format!("{} found", thousands(self.hits.total())) };
             format!("{shown}  |  {} items searched", thousands(searched))
@@ -722,6 +766,7 @@ impl Page {
         let right_w = p.text_right(Face::Ui, 12.0, l.foot.right() - 24.0, l.foot.cy(), &right, pal.faint);
         let left = match &self.said {
             Some(said) => said.clone(),
+            None if body_foot.as_ref().is_some_and(|(l, _)| !l.is_empty()) => body_foot.map(|(l, _)| l).unwrap_or_default(),
             None if self.on_search() && !self.picks.is_empty() => format!("{} picked  \u{b7}  {}", thousands(self.picks.len() as u64), size(self.picked_bytes())),
             None => FOOT_TIP.to_string(),
         };
@@ -736,6 +781,10 @@ impl Page {
         if let Some(menu) = &mut self.col_menu {
             menu.set_high_contrast(self.high_contrast);
             menu.draw(p, &mpal, v.w, v.h);
+        }
+        if let Some(slot) = self.slots.get_mut(self.tab) {
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: self.filtered.as_ref().map(|(_, t)| t).or(self.tree.as_ref()), focused: false };
+            slot.paint_menu(p, v.w, v.h, &f);
         }
         if let Some(m) = &mut self.row_menu {
             let danger = if pal.dark && !self.high_contrast { mdshared_ui::infobar::DARK_ERROR_INK } else { pal.danger };
@@ -866,7 +915,7 @@ impl Page {
                 p.restore(old);
             }
             if let Some(c) = c_size {
-                table::draw_cell_text(p, self.table.cell(r, c), Align::Right, &size(ix.size(id)), strong);
+                table::draw_cell_text(p, self.table.cell(r, c), Align::Right, &crate::listing::size(ix.size(id)), strong);
             }
             if let Some(c) = c_modified {
                 let when = ix.modified(id).map(fmt_time).unwrap_or_default();

@@ -38,6 +38,10 @@ pub enum RowCmd {
     CopyPath,
     /// Windows menu...: Explorer's own menu for the one row.
     Windows,
+    /// Expand All (Tree View): the row and everything under it opened.
+    ExpandAll,
+    /// Copy Name and Size: the rows on screen of the table, with their sizes, on the clipboard.
+    CopyInfo,
 }
 
 /// Which list the menu was opened on: the rows it has differ, as in the WinUI front end.
@@ -108,10 +112,10 @@ fn rows(target: &Target, windows_allowed: bool) -> Vec<Row> {
     out.push(row(RowCmd::CopyPath, "Copy Path", '\u{E8C8}', glyph::COPY, true));
     // the map: Part 3 step 4
     out.push(Row { sep: true, ..row(RowCmd::Off, "Show on Treemap", '\u{E80A}', glyph::TREEMAP, false) });
-    // the tree's folding: Tree View, Part 3 step 2
-    out.push(row(RowCmd::Off, "Expand All", '\u{E8A9}', glyph::OUTLINE, false));
-    // copies the tree's rows on screen with their allocated sizes: Tree View, Part 3 step 2
-    out.push(row(RowCmd::Off, "Copy Name and Size", '\u{E16F}', glyph::COPY, false));
+    // folds the tree: only Tree View has folds (a list of files, or of results, has none)
+    out.push(row(RowCmd::ExpandAll, "Expand All", '\u{E8A9}', glyph::OUTLINE, target.surface == Surface::Tree));
+    // copies the rows on screen of Tree View or File View; Search's results are not those
+    out.push(row(RowCmd::CopyInfo, "Copy Name and Size", '\u{E16F}', glyph::COPY, !search));
     // the three deletes: wired to nothing until they go through the safety gate (plan,
     // "Rules for every part"); Overwrite is never offered in Search, as in the WinUI front end
     out.push(Row { sep: true, hint: "Delete", ..row(RowCmd::Off, "Delete (to Recycle Bin)", '\u{E74D}', glyph::DELETE, false) });

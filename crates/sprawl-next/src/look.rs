@@ -40,6 +40,30 @@ pub fn ink(dark: bool) -> Ink {
     }
 }
 
+/// How many file types get their own colour; the rest are grey, as the WinUI front end's
+/// `paint::COUNT` has it.
+pub const COLOUR_COUNT: usize = 20;
+
+/// The colour for the `i`th biggest file type: the Classic palette of the WinUI front end's
+/// `paint.rs`, which the map's step of the port brings over whole (its four other palettes and
+/// the setting that picks between them are the map's to keep). Everything past the last one,
+/// and a type with no colour of its own, is the grey the WinUI front end draws.
+pub fn ext_colour(i: usize) -> Rgb {
+    const CLASSIC: [Rgb; COLOUR_COUNT] = [
+        rgb(0xEB7D14), rgb(0x2DAF41), rgb(0xC3CD19), rgb(0xCD2D96), rgb(0x1991EB),
+        rgb(0x9641D7), rgb(0x7D73F5), rgb(0xE12DCD), rgb(0xEB1923), rgb(0x87A52D),
+        rgb(0x19CDAF), rgb(0xA05F23), rgb(0x3C46E1), rgb(0xF5B92D), rgb(0x238282),
+        rgb(0xCD699B), rgb(0x69CDF5), rgb(0xAFAF41), rgb(0xF55F5F), rgb(0x5F9141),
+    ];
+    const GREY: Rgb = rgb(0x696970);
+    CLASSIC.get(i).copied().unwrap_or(GREY)
+}
+
+/// [`ext_colour`] for a type the scan gave no colour (past the first [`COLOUR_COUNT`]).
+pub fn ext_grey() -> Rgb {
+    rgb(0x696970)
+}
+
 /// The palette every toolkit drawing takes: Ink's surfaces and texts, the mockup's accent made
 /// legible by the toolkit ([`tokens::accented`]). Under a Windows contrast theme the system's
 /// own colours are used instead, as the toolkit does for every application.

@@ -376,6 +376,18 @@ pub struct Prepared<E = ExtRow> {
 pub fn prepare(mut tree: Tree, sorts: Sorts, colour_count: usize) -> Prepared {
     let alloc: Vec<u64> = tree.nodes.iter().map(|n| n.allocated).collect();
     sort_children(&mut tree, &alloc, sorts.tree);
+    prepare_shared(std::sync::Arc::new(tree), alloc, sorts, colour_count)
+}
+
+/// [`prepare`] for a tree somebody else holds too (the window's, which Search and the export
+/// read): its children are left in the order they have, since the views order the children of a
+/// folder themselves (`cmp_children`) when it opens, and the tree is not copied.
+pub fn prepare_arc(tree: std::sync::Arc<Tree>, sorts: Sorts, colour_count: usize) -> Prepared {
+    let alloc: Vec<u64> = tree.nodes.iter().map(|n| n.allocated).collect();
+    prepare_shared(tree, alloc, sorts, colour_count)
+}
+
+fn prepare_shared(tree: std::sync::Arc<Tree>, alloc: Vec<u64>, sorts: Sorts, colour_count: usize) -> Prepared {
     // the name and folder places are made after the tree is on screen (State::ranks_start):
     // here they would hold a finished scan back by seconds
     let ranks = std::sync::Arc::new(Ranks::default());
@@ -384,7 +396,7 @@ pub fn prepare(mut tree: Tree, sorts: Sorts, colour_count: usize) -> Prepared {
     let mut exts = ext_rows(&tree, &alloc);
     let colours = exts.iter().take(colour_count).enumerate().map(|(i, e)| (e.ext.clone(), i)).collect();
     sort_ext_rows(&mut exts, sorts.exts);
-    Prepared { tree: std::sync::Arc::new(tree), alloc, ranks, files, exts, colours, sorts }
+    Prepared { tree, alloc, ranks, files, exts, colours, sorts }
 }
 
 /// What the window worked out for the full tree while a filter shows part of it: kept, so
@@ -493,13 +505,19 @@ pub fn sort_children(t: &mut Tree, alloc: &[u64], sort: (usize, bool)) {
     }
 }
 
-/// How Tree View orders a folder's children for the column `c` (reversed with `desc`).
-fn child_order<'a>(t: &'a Tree, alloc: &'a [u64], (c, desc): (usize, bool)) -> impl Fn(&usize, &usize) -> Ordering + 'a {
+/// How Tree View orders two children of one folder for the column `c` of [`TREE`] (reversed
+/// with `desc`): the order a header click puts them in, which [`child_order`] sorts with. The
+/// port's tree view sorts the children it hands its outline with this, for the same rows as
+/// the WinUI front end's.
+pub fn cmp_children(t: &Tree, alloc: &[u64], (c, desc): (usize, bool), a: usize, b: usize) -> Ordering {
     let key = TREE[c].key;
-    move |&a, &b| {
-        let o = if key == Key::Name { cmp_names(&t.nodes[a].name, &t.nodes[b].name) } else { cmp_nodes(t, alloc, key, a, b) };
-        if desc { o.reverse() } else { o }
-    }
+    let o = if key == Key::Name { cmp_names(&t.nodes[a].name, &t.nodes[b].name) } else { cmp_nodes(t, alloc, key, a, b) };
+    if desc { o.reverse() } else { o }
+}
+
+/// How Tree View orders a folder's children for the column `c` (reversed with `desc`).
+fn child_order<'a>(t: &'a Tree, alloc: &'a [u64], sort: (usize, bool)) -> impl Fn(&usize, &usize) -> Ordering + 'a {
+    move |&a, &b| cmp_children(t, alloc, sort, a, b)
 }
 
 /// Every node's place in name order and every folder's place in path order, both as the

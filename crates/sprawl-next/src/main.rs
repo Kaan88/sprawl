@@ -40,13 +40,17 @@
 #![windows_subsystem = "windows"]
 
 mod clock;
+mod file_view;
 mod find;
 mod header;
+mod listing;
 mod look;
 mod menus;
 mod page;
 mod rowmenu;
 mod tabs;
+mod tree_view;
+mod views_body;
 mod winicon;
 
 use std::path::{Path, PathBuf};
@@ -82,7 +86,7 @@ use header::{Job, Scanned};
 use menus::Cmd;
 use page::{caption, Focus, Hover, Page, View};
 use rowmenu::{RowCmd, RowMenu, Surface, Target};
-use tabs::{Frame, Took};
+use tabs::{Done, Frame, Picture, Took, ViewCmd};
 
 /// The settings key of the window's place, as the toolkit's `window_state` writes it. A key
 /// of this front end's own: the WinUI front end's `window` holds another form.
@@ -309,12 +313,18 @@ impl Next {
     /// Shows tab `i`.
     fn show_tab(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         if i < page::TABS.len() && i != self.page.tab {
+            if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
+                body.hide();
+            }
             self.page.tab = i;
             self.page.col_menu = None;
             self.page.row_menu = None;
             self.page.hover = None;
-            if self.page.focus == Focus::Rows && !self.page.on_search() {
-                self.page.focus = Focus::Field;
+            // a tab with a table of its own has the keyboard on it at once; Search's box takes
+            // it back, and the filter box keeps it while it is being typed in
+            if self.page.focus != Focus::Filter {
+                let table = self.page.slots.get(i).is_some_and(|s| s.is_built());
+                self.page.focus = if table { Focus::Rows } else { Focus::Field };
             }
             self.tab_moved = Some(cx.now());
         }
@@ -431,12 +441,7 @@ impl Next {
 
     /// The views' tree was replaced: every built body is told.
     fn tree_changed(&mut self) {
-        let shown = self.page.shown_tree().cloned();
-        for slot in &mut self.page.slots {
-            if let Some(body) = slot.body() {
-                body.tree_changed(shown.as_ref());
-            }
-        }
+        self.page.tree_changed();
     }
 
     /// The filter box's text is applied to the scan on screen, on another thread: the views
@@ -595,16 +600,55 @@ impl Next {
                 let on = !self.page.header.auto_scan;
                 self.switch("oAuto", on);
             }
+            Cmd::Sort(column) if !self.page.on_search() => {
+                let title = match column {
+                    menus::COL_NAME => "Name",
+                    menus::COL_SIZE => "Size",
+                    menus::COL_MODIFIED => "Modified",
+                    _ => "Folder",
+                };
+                self.sort_view(cx, ViewCmd::Sort(title), title);
+            }
             Cmd::Sort(column) => {
                 if self.page.sort_by(column) {
                     self.search();
                     self.save_table();
                 }
             }
+            Cmd::Reverse if !self.page.on_search() => self.sort_view(cx, ViewCmd::Reverse, "Reverse Order"),
             Cmd::Reverse => {
                 self.page.sort_reverse();
                 self.search();
                 self.save_table();
+            }
+            // the Search table has no such column (its tab's refusal, as the WinUI front end's)
+            Cmd::SortTitle(title) if !self.page.on_search() => self.sort_view(cx, ViewCmd::Sort(title), title),
+            Cmd::SortTitle(title) => self.page.said = Some(commands_logic::sort_refusal(page::TABS[self.page.tab], title)),
+            Cmd::View(ViewCmd::CopyInfo) => {
+                // the rows on screen of the table shown
+                let tab = self.page.tab;
+                if self.page.slots.get(tab).is_some_and(|s| s.is_built()) {
+                    self.view_command(cx, tab, ViewCmd::CopyInfo);
+                } else {
+                    self.page.said = Some("Copy file and size info: open Tree View or File View first.".into());
+                }
+            }
+            // folding and the parent are Tree View's, whichever tab is shown
+            Cmd::View(v) => {
+                self.view_command(cx, page::TREE_TAB, v);
+            }
+            Cmd::ShowTypes => {
+                let on = !self.page.settings.bool("oTypes").unwrap_or(true);
+                self.switch("oTypes", on);
+                for tab in [page::TREE_TAB, page::FILES_TAB] {
+                    self.view_command(cx, tab, ViewCmd::Layout);
+                }
+            }
+            Cmd::Units(name) => {
+                self.page.set_units(name);
+                if self.saves {
+                    save_setting("units", name.into(), false);
+                }
             }
             Cmd::Tab(i) => self.show_tab(cx, i),
         }
@@ -653,6 +697,15 @@ impl Next {
                 }
             }
             RowCmd::CopyPath => self.page.said = Some(copy_paths(&target.paths)),
+            // Tree View's: the row menu was opened on it, with the row it was opened on as the
+            // keyboard's row
+            RowCmd::ExpandAll => {
+                self.view_command(cx, page::TREE_TAB, ViewCmd::ExpandAll);
+            }
+            RowCmd::CopyInfo => {
+                let tab = if target.surface == Surface::Files { page::FILES_TAB } else { page::TREE_TAB };
+                self.view_command(cx, tab, ViewCmd::CopyInfo);
+            }
             RowCmd::Windows => {
                 if let Some(p) = first {
                     self.windows_menu(cx, p, target.on_scan, target.paths.len());
@@ -949,6 +1002,59 @@ impl Next {
         true
     }
 
+    /// Runs `cmd` on the body of `tab`, which the window's colours and tree are given to.
+    fn body_command(&mut self, cx: &mut Cx<'_, Msg>, tab: usize, cmd: ViewCmd) -> Option<Done> {
+        let (w, h) = cx.size();
+        let l = self.page.lay(w, h);
+        let view = View { w, h, active: cx.focused(), maximized: cx.maximized(), caret_on: false, bar_active: false };
+        let page = &mut self.page;
+        let tree = page.shown_tree().cloned();
+        let body = page.slots.get_mut(tab).and_then(|s| s.body())?;
+        let f = Frame { view: &view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused: false };
+        Some(body.command(cmd, l.pane, &f))
+    }
+
+    /// A command of the views' rows, and what the body made of it: text for the clipboard, a
+    /// setting to keep.
+    fn view_command(&mut self, cx: &mut Cx<'_, Msg>, tab: usize, cmd: ViewCmd) -> bool {
+        let Some(done) = self.body_command(cx, tab, cmd) else { return false };
+        if let Some((text, said)) = done.copy {
+            self.page.said = Some(if platform::set_clipboard_text(&text) { said } else { "Couldn't put the rows on the clipboard.".into() });
+        }
+        if let Some((key, line)) = done.save {
+            self.keep(key, line);
+        }
+        !done.refused
+    }
+
+    /// Options > Sort by on a view's table: a column the table does not show says so, as the
+    /// WinUI front end's `sort_refusal` does.
+    fn sort_view(&mut self, cx: &mut Cx<'_, Msg>, cmd: ViewCmd, title: &str) {
+        let tab = self.page.tab;
+        if !self.view_command(cx, tab, cmd) {
+            let name = if self.page.slots.get(tab).is_some_and(|s| s.is_built()) { page::TABS[tab] } else { "" };
+            self.page.said = Some(commands_logic::sort_refusal(name, title));
+        }
+    }
+
+    /// Keeps a setting of this front end's own: in the page's copy, and in the file.
+    fn keep(&mut self, key: &'static str, line: String) {
+        self.page.settings.set(key, line.clone());
+        if self.saves {
+            save_setting(key, line, false);
+        }
+    }
+
+    /// Gives the shown body's open popup (the columns' menu) an event; true when it took it.
+    fn body_menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if !self.page.slots.get(self.page.tab).is_some_and(|s| s.menu_open()) {
+            return false;
+        }
+        let (w, h) = cx.size();
+        let view = View { w, h, active: cx.focused(), maximized: cx.maximized(), caret_on: false, bar_active: false };
+        self.body_event(cx, event, &view)
+    }
+
     /// Gives the shown tab's built body an event; true when it took it.
     fn body_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event, view: &View) -> bool {
         let l = self.page.lay(view.w, view.h);
@@ -963,6 +1069,15 @@ impl Next {
                 if matches!(event, Event::Press { .. }) {
                     self.page.focus = Focus::Rows;
                 }
+                // the pointer is over the body: nothing of the window's is lit
+                if matches!(event, Event::PointerMove { .. }) && self.page.hover.take().is_some() {
+                    cx.request_redraw_all();
+                }
+                true
+            }
+            Took::Saved(key, line) => {
+                self.keep(key, line);
+                cx.request_redraw_all();
                 true
             }
             Took::RowMenu { surface, paths, on_scan, x, y, by_key } => {
@@ -1083,6 +1198,9 @@ impl App for Next {
                 self.page.col_menu = None;
                 self.page.row_menu = None;
                 self.page.header.drive.close();
+                if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
+                    body.hide();
+                }
             }
             return;
         }
@@ -1095,7 +1213,7 @@ impl App for Next {
             }
         }
         // the popups first: the menus of columns and rows, the picker's list, then the bar
-        if self.columns_event(cx, &event) || self.row_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
+        if self.columns_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
             return;
         }
         // the filter box, on every tab: it answers its own presses, keys, menu and input method
@@ -1429,7 +1547,7 @@ impl App for Next {
         let (w, h) = cx.size();
         let active = cx.focused();
         let l = self.page.lay(w, h);
-        let popup = self.page.strip.is_active() || self.page.col_menu.is_some() || self.page.row_menu.is_some() || self.page.header.drive.is_open();
+        let popup = self.page.strip.is_active() || self.page.col_menu.is_some() || self.page.row_menu.is_some() || self.page.slots.get(self.page.tab).is_some_and(|s| s.menu_open()) || self.page.header.drive.is_open();
         // the box with the keyboard: the search box on its page, or the filter box on any
         let typing = match self.page.focus {
             Focus::Field => self.page.on_search() && !popup,
@@ -1607,8 +1725,18 @@ struct Args {
     no_header: bool,
     drive_list: bool,
     row_menu: Option<usize>,
-    pick: Vec<usize>,
     focus_filter: bool,
+    /// Pictures of Tree View and File View (`--tab 0` and `--tab 1`, over `--scan`): the scanned
+    /// folder shown as another path, the levels of the tree opened, the rows picked (a click and
+    /// Ctrl+clicks, then a Shift+click run; on Search, the results ticked), the titles clicked,
+    /// the columns brought back, and the file type picked. `--row-menu` is a row of the view.
+    shown_as: Option<PathBuf>,
+    expand: usize,
+    picks: Vec<usize>,
+    run: Option<(usize, usize)>,
+    sorts: Vec<usize>,
+    show: Vec<String>,
+    ext: Option<String>,
 }
 
 fn args() -> Args {
@@ -1646,8 +1774,14 @@ fn args() -> Args {
             Some("--no-header") => a.no_header = true,
             Some("--drive-list") => a.drive_list = true,
             Some("--row-menu") => a.row_menu = text().parse().ok(),
-            Some("--pick") => a.pick.extend(text().parse::<usize>().ok()),
             Some("--focus") => a.focus_filter = text() == "filter",
+            Some("--show") => a.show.push(text()),
+            Some("--as") => a.shown_as = Some(PathBuf::from(text())),
+            Some("--expand") => a.expand = text().parse().unwrap_or(0),
+            Some("--pick") => a.picks.extend(text().split(',').filter_map(|v| v.parse::<usize>().ok())),
+            Some("--pick-run") => a.run = text().split_once('-').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
+            Some("--sort") => a.sorts.extend(text().parse::<usize>().ok()),
+            Some("--select-type") => a.ext = Some(text()),
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
@@ -1667,9 +1801,11 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         page.tab = tab;
     }
     page.show_header = !a.no_header;
-    for title in &a.hide {
-        let k = page.table.columns().iter().position(|c| c.title.eq_ignore_ascii_case(title)).ok_or_else(|| format!("no column {title}"))?;
-        page.table.set_shown(k, false);
+    if page.on_search() {
+        for title in &a.hide {
+            let k = page.table.columns().iter().position(|c| c.title.eq_ignore_ascii_case(title)).ok_or_else(|| format!("no column {title}"))?;
+            page.table.set_shown(k, false);
+        }
     }
     for f in &a.folders {
         match find::scan(f) {
@@ -1683,20 +1819,26 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
             page.set_hits(hits, 1);
         }
     }
-    for &i in &a.pick {
-        page.toggle_pick(i);
+    if page.on_search() {
+        for &i in &a.picks {
+            page.toggle_pick(i);
+        }
     }
     if let Some(folder) = &a.scan {
         let started = Instant::now();
-        let tree = sprawl_core::scan_auto(folder, &Progress::new()).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let mut tree = sprawl_core::scan_auto(folder, &Progress::new()).map_err(|e| format!("{}: {e}", folder.display()))?;
         let secs = started.elapsed().as_secs_f64();
+        // `--as`: the folder shown as another path, so no real path is on the picture
+        let shown = a.shown_as.clone().unwrap_or_else(|| folder.clone());
+        tree.root_path = shown.clone();
+        let folder = &shown;
         let hd = &mut page.header;
         let root_text = folder.display().to_string();
         let letter = root_text.get(..3).filter(|r| r.ends_with(":\\")).unwrap_or(r"X:\").to_string();
         hd.set_drives(vec![Drive { root: letter, label: "Local Disk".into(), kind: 3 }], None);
         hd.status = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method));
         hd.scanned = Some(Scanned::of(&tree, folder.clone(), secs));
-        hd.space = drives::disk_space(folder);
+        hd.space = drives::disk_space(a.scan.as_deref().unwrap_or(folder));
         hd.ended = true;
         page.title = format!("[{}]  -  Sprawl", folder.display());
         let tree = Arc::new(tree);
@@ -1706,6 +1848,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
             page.filtered = Some((a.filter.trim().to_string(), Arc::new(filtered)));
         }
         page.tree = Some(tree);
+        page.tree_changed();
     }
     if !a.filter.is_empty() {
         page.filter.field_mut().set_text(&a.filter);
@@ -1736,7 +1879,26 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         }
     }
     let l = page.lay(w, h);
-    if a.columns_menu {
+    // a tab with a view in it: set up as the flags ask, over its own layout (drawn above)
+    let mut view_row_menu = None;
+    if !page.on_search() && page.slots.get(page.tab).is_some_and(|s| s.is_built()) {
+        let pic = Picture { expand: a.expand, picks: a.picks.clone(), run: a.run, sorts: a.sorts.clone(), show: a.show.clone(), hide: a.hide.clone(), ext: a.ext.clone(), columns_menu: a.columns_menu, row_menu: a.row_menu };
+        let tree = page.shown_tree().cloned();
+        let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
+        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: true };
+        if let Some(body) = page.slots.get_mut(page.tab).and_then(|s| s.body()) {
+            view_row_menu = body.picture(&pic, l.pane, &f)?;
+        }
+        page.focus = Focus::Rows;
+    }
+    if let Some(Took::RowMenu { surface, paths, on_scan, x, y, .. }) = view_row_menu {
+        let mut m = RowMenu::new(Target { surface, paths, on_scan }, x, y, page::menu_look(), page.icon_face, true);
+        for _ in 0..4 {
+            m.menu.step(true);
+        }
+        page.row_menu = Some(m);
+    }
+    if a.columns_menu && page.on_search() {
         let at = page.table.cell(l.header, 2);
         let mut menu = Menu::new(page.table.column_menu("Reset columns", |c| c), at.cx(), l.header.bottom(), false).with_look(page::menu_look());
         menu.step(true);
@@ -1747,7 +1909,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let _ = page.header.drive.press(field, field.cx(), field.cy());
         let _ = page.header.drive.release(field, field.cx(), field.cy());
     }
-    if let Some(i) = a.row_menu {
+    if let Some(i) = a.row_menu.filter(|_| page.on_search()) {
         // as a right-click on the row's name would open it, the pointer then on its fourth row
         let Some(&row) = page.hits.rows.get(i) else { return Err(format!("no result {i}")) };
         if !page.picks.contains(&row) {
