@@ -412,7 +412,11 @@ impl TreeView {
         let shown: HashSet<usize> = self.outline.visible().iter().map(|r| r.id).collect();
         self.picks.retain_marks(|n| shown.contains(n));
         if self.picks.selected().is_some_and(|s| !shown.contains(&s)) {
-            self.picks.select(Some(ROOT));
+            // the keyboard's row was folded away: it goes to the first mark still on screen, so
+            // a single-item command (Copy Path, Command Prompt Here) acts on a row that is
+            // picked, never on an unpicked root beside picks; with none left, to the root
+            let first_mark = self.outline.visible().iter().map(|r| r.id).find(|n| self.picks.marked().contains(n));
+            self.picks.select(Some(first_mark.unwrap_or(ROOT)));
         }
     }
 
@@ -865,6 +869,28 @@ mod tests {
         assert_eq!(names(&v), ["fixture", " docs", " media", " c.txt"]);
         assert_eq!(v.picks.selected(), Some(ROOT));
         assert_eq!(v.sort(), (2, true));
+    }
+
+    #[test]
+    fn f4_moves_a_folded_keyboard_row_to_a_mark_still_on_screen_never_to_an_unpicked_root() {
+        let mut v = view();
+        v.expand_all(ROOT);
+        let row = |v: &TreeView, n: usize| v.rows().position(|(r, _)| r == n).unwrap();
+        // media and c.txt marked, then the keyboard on big.bin inside docs/sub, marked too
+        v.click_row(row(&v, 5), false, false);
+        v.click_row(row(&v, 8), true, false);
+        v.click_row(row(&v, 4), true, false);
+        assert_eq!(v.picks.selected(), Some(4));
+        v.collapse_all();
+        // big.bin is folded away: the keyboard goes to media, the first mark on screen
+        assert_eq!(v.picks.marked().iter().copied().collect::<Vec<_>>(), [5, 8]);
+        assert_eq!(v.primary(), Some(5), "a picked row, not the root");
+        // with no mark left on screen, the root
+        let mut v = view();
+        v.expand_all(ROOT);
+        v.click_row(row(&v, 4), false, false);
+        v.collapse_all();
+        assert_eq!((v.primary(), v.picks.marked().len()), (Some(ROOT), 0));
     }
 
     #[test]
