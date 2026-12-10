@@ -1072,9 +1072,6 @@ pub(crate) mod tests {
     fn packs_imports_and_models_cannot_make_privacy_parts_or_carve_outs() {
         std::env::set_var("SystemDrive", "C:");
         std::env::set_var("SystemRoot", r"C:\Windows");
-        std::env::set_var("LOCALAPPDATA", r"C:\Users\sam\AppData\Local");
-        std::env::set_var("APPDATA", r"C:\Users\sam\AppData\Roaming");
-        std::env::set_var("USERPROFILE", r"C:\Users\sam");
         std::env::set_var("ProgramData", r"C:\ProgramData");
         let never = crate::safety::Never::default_list();
         let cleaner = |class: &str, path: &str, risk: &str| {

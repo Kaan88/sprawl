@@ -4152,7 +4152,13 @@ mod tests {
         }
         // checked again just before the run (as the app does): still kept, nothing repeated
         let again = crate::safety::check(&ok, &tree, &never).expect("a carved finding passes again");
-        assert_eq!((again.bytes, again.carved.len(), again.evidence.len()), (ok.bytes, 1, ok.evidence.len()));
+        assert_eq!(
+            (again.bytes, again.carved.len(), again.evidence.len()),
+            (ok.bytes, 1, ok.evidence.len()),
+            "{:?} beside {:?}",
+            ok.evidence,
+            again.evidence
+        );
         // what the review would count, and what the run frees, agree
         assert_eq!(would_free(&temp, &Action::Match { pattern: "*".into() }, &Spare::default()), Some(1200));
         let o = run(&temp, &Action::Clear { days: 0 }, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
