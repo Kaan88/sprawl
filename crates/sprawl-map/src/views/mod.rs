@@ -268,7 +268,9 @@ pub struct Ctx<'a> {
     pub h: f32,
     /// Seconds since this view (or its root) appeared, and since the program started.
     pub t: f32,
-    pub time: f32,
+    time: f32,
+    animate: bool,
+    moving: std::cell::Cell<bool>,
     pub hover: Option<usize>,
     pub selected: Option<usize>,
     pub fmt: &'a dyn Fn(u64) -> String,
@@ -309,9 +311,23 @@ impl Ctx<'_> {
             1.0
         }
     }
+    fn ambient_time(&self) -> f32 {
+        if self.animate {
+            self.moving.set(true);
+        }
+        self.time
+    }
+
+    fn moving(&self) {
+        self.moving.set(true);
+    }
+
     /// 0..1 over `secs` from when the view appeared, eased.
     pub fn intro(&self, secs: f32) -> f32 {
         let x = (self.t / secs).clamp(0.0, 1.0);
+        if x < 1.0 {
+            self.moving();
+        }
         1.0 - (1.0 - x).powi(3)
     }
 }
@@ -340,6 +356,8 @@ pub struct Views {
     /// With animations off: what the last frame was built from, and when that last changed.
     pub stamp: u64,
     pub stamp_at: f32,
+    /// The view has an unfinished transition or visible ambient motion.
+    pub moving: bool,
     pub out: Out,
     pub hover: Option<usize>,
     /// When the view or its root last changed (program seconds).
@@ -521,7 +539,15 @@ impl Views {
     /// Build this frame of view `kind`; true while it moves. The cache must hold the tree's
     /// colours ([`set_cache`](Self::set_cache)).
     pub fn frame(&mut self, kind: Kind, f: FrameIn) -> bool {
-        let now = time_now();
+        self.frame_inner(kind, f, time_now(), false)
+    }
+
+    /// Build the port's frame only when inputs or visible motion change.
+    pub fn frame_paced(&mut self, kind: Kind, f: FrameIn) -> bool {
+        self.frame_inner(kind, f, time_now(), true)
+    }
+
+    fn frame_inner(&mut self, kind: Kind, f: FrameIn, now: f32, paced: bool) -> bool {
         let key = (kind, f.root, f.gen);
         if self.shown != Some(key) {
             self.shown = Some(key);
@@ -530,11 +556,11 @@ impl Views {
         // Animations off: no intro, no ambient motion, and no redraw once nothing changes (the
         // packed layouts get a few seconds to settle after a change)
         let animate = f.animate;
-        if !animate {
+        if paced || !animate {
             use std::hash::{Hash, Hasher};
             let v = &*self;
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (key, v.paint as u8, v.hover, f.selected, v.lens_focus, v.waffle_only, f.show_labels).hash(&mut h);
+            (key, v.paint as u8, v.hover, f.selected, v.lens_focus, v.waffle_only, f.show_labels, animate).hash(&mut h);
             for x in [v.cam.yaw, v.cam.tilt, v.cam.dist, f.w, f.h] {
                 x.to_bits().hash(&mut h);
             }
@@ -543,7 +569,7 @@ impl Views {
             if stamp != v.stamp {
                 self.stamp = stamp;
                 self.stamp_at = now;
-            } else if now - v.stamp_at > 3.0 && f.drawn_once {
+            } else if f.drawn_once && (if paced { !v.moving } else { now - v.stamp_at > 3.0 }) {
                 return false;
             }
         }
@@ -564,6 +590,8 @@ impl Views {
             h: f.h,
             t: if animate { now - v.since } else { 100.0 },
             time: if animate { now } else { 0.0 },
+            animate,
+            moving: std::cell::Cell::new(false),
             hover: v.hover,
             selected: f.selected,
             fmt: f.fmt,
@@ -605,6 +633,8 @@ impl Views {
             Kind::Ridgeline => three::ridgeline(&ctx, &mut out, &mut st),
             Kind::Molecule => three::molecule(&ctx, &mut out, &mut st),
         }
+        let settling = matches!(kind, Kind::Suds | Kind::Molecule) && now - v.stamp_at < 3.0;
+        v.moving = ctx.moving.get() || (paced && settling);
         v.out = out;
         v.suds = st.suds;
         v.glass = st.glass;

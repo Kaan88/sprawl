@@ -85,7 +85,7 @@ pub fn flame(c: &Ctx, o: &mut Out) {
         let y = base_y - depth as f32 * bar;
         let base = c.col(n);
         // warm flicker on top of the type colour: a nod to the name
-        let flick = 1.0 + 0.04 * ((c.time * 3.0 + n as f32 * 0.37).sin());
+        let flick = 1.0 + 0.04 * ((c.ambient_time() * 3.0 + n as f32 * 0.37).sin());
         let col = scale(base, (0.9 + 0.06 * (depth % 2) as f32) * c.lit(n) * flick);
         let h = (bar - 2.0) * appear;
         o.rect_v(x + 0.5, y + (bar - 2.0 - h), (bw - 1.0).max(0.6), h, rgba(scale(col, 1.18), 0.98), rgba(scale(col, 0.82), 0.98));
@@ -138,7 +138,7 @@ pub fn waffle(c: &Ctx, o: &mut Out, only_reclaim: bool) {
     }
     let ox = 18.0;
     let oy = (c.h - rows as f32 * cell) * 0.5;
-    let pulse = 0.5 + 0.5 * (c.time * 2.4).sin();
+    let pulse = 0.5 + 0.5 * (c.ambient_time() * 2.4).sin();
     let mut i = 0usize;
     let fill = c.intro(0.9);
     for (k, n, _) in &shares {

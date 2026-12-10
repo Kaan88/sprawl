@@ -499,6 +499,17 @@ impl Scene {
         (x + self.w / 2.0, self.h / 2.0 - y)
     }
 
+    fn pick_ray(&self, px: f32, py: f32) -> ([f32; 3], [Option<f32>; 3]) {
+        let (nx, ny) = (px / self.w * 2.0 - 1.0, 1.0 - py / self.h * 2.0);
+        let point = |z| {
+            let p = xform(&self.ivp, [nx, ny, z, 1.0]);
+            [p[0] / p[3] + self.w / 2.0, self.h / 2.0 - p[1] / p[3], p[2] / p[3]]
+        };
+        let a = point(0.0);
+        let inv = sub(point(1.0), a).map(|v| (v.abs() > f32::EPSILON).then(|| v.recip()));
+        (a, inv)
+    }
+
     // ------------------------------------------------------------ pointer
 
     /// Pointer moved to screen DIPs; returns the file under it.
@@ -511,7 +522,7 @@ impl Scene {
 
     pub fn pointer_displayed(&mut self, px: f32, py: f32) -> Option<usize> {
         let (x, y) = self.unproject(px, py);
-        let hit = self.hit_displayed_layout(x, y);
+        let hit = self.hit_displayed_tile(px, py);
         self.mark_pointer((px, py), (x, y), hit.filter(|a| !a.is_dir).map(|a| a.node as usize));
         hit.map(|a| a.node as usize)
     }
@@ -577,16 +588,22 @@ impl Scene {
 
     /// Hit the interpolated layout used by this frame, including a tile fading out.
     pub fn hit_displayed(&self, px: f32, py: f32) -> Option<usize> {
-        let (x, y) = self.unproject(px, py);
-        self.hit_displayed_layout(x, y).map(|a| a.node as usize)
+        self.hit_displayed_tile(px, py).map(|a| a.node as usize)
     }
 
-    fn hit_displayed_layout(&self, x: f32, y: f32) -> Option<Anim> {
-        self.anims.iter()
-            .filter(|a| x >= a.x && y >= a.y && x < a.x + a.w && y < a.y + a.h)
-            .max_by_key(|a| (!a.is_dir, a.depth))
-            .filter(|a| a.present)
-            .copied()
+    fn hit_displayed_tile(&self, px: f32, py: f32) -> Option<Anim> {
+        let (origin, ray) = self.pick_ray(px, py);
+        // The instance list is in draw order, with the undrawn root omitted.
+        let drawn = self.anims.iter().filter(|a| !(a.is_dir && a.depth == 0)).zip(&self.instances);
+        drawn.filter_map(|(a, tile)| {
+            let [x, y, w, h] = tile.rect;
+            let height = tile.fx[0] + tile.fx[1];
+            if w <= 0.0 || h <= 0.0 {
+                return None;
+            }
+            box_depth(origin, ray, [x, y, 0.0], [x + w, y + h, height]).map(|depth| (depth, a))
+        }).min_by(|a, b| a.0.total_cmp(&b.0))
+            .and_then(|(_, a)| a.present.then_some(*a))
     }
 
     // ------------------------------------------------------------ per frame
@@ -788,7 +805,7 @@ impl Scene {
                 fx: [base_h, a.lift.max(0.0), a.glow, a.dim],
             });
         }
-        if self.wave.is_some() || self.mouse.is_some() && self.animate || !self.pulses.is_empty() {
+        if self.wave.is_some() || !self.pulses.is_empty() {
             moving = true;
         }
         if moving || cam_moving {
@@ -840,6 +857,25 @@ impl Scene {
         out
     }
 
+}
+
+/// First intersection of the screen ray with a rendered tile's box, between the clip planes.
+fn box_depth(origin: [f32; 3], inverse_ray: [Option<f32>; 3], low: [f32; 3], high: [f32; 3]) -> Option<f32> {
+    let (mut near, mut far) = (0.0f32, 1.0f32);
+    for i in 0..3 {
+        if let Some(inv) = inverse_ray[i] {
+            let a = (low[i] - origin[i]) * inv;
+            let b = (high[i] - origin[i]) * inv;
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+            if near > far {
+                return None;
+            }
+        } else if origin[i] < low[i] || origin[i] > high[i] {
+            return None;
+        }
+    }
+    Some(near)
 }
 
 // ---------------------------------------------------------------- column-major 4x4 math
@@ -946,11 +982,33 @@ mod tests {
             x: 20.0, y: 20.0, w: 50.0, h: 50.0, tx: 220.0, ty: 20.0, tw: 50.0, th: 50.0,
             lift: 0.0, vel: 0.0, glow: 0.0, dim: 0.0, info: Info::default(), under_hover_folder: false,
         });
+        s.instances.push(Instance { rect: [21.0, 21.0, 48.0, 48.0], parent: [0.0; 4], color: [0.0; 4], fx: [0.0; 4] });
         let (x, y) = s.project(45.0, 45.0, 0.0);
         assert_eq!(s.hit_displayed(x, y), Some(5));
         assert_eq!(s.hit(x, y), None);
         let (x, y) = s.project(245.0, 45.0, 0.0);
         assert_eq!(s.hit_displayed(x, y), None);
+    }
+
+    #[test]
+    fn displayed_hits_exclude_the_root_and_gaps_and_pick_the_upper_tile() {
+        let mut s = Scene { w: 400.0, h: 200.0, tilt_on: false, ..Default::default() };
+        s.camera(1.0);
+        let root = Anim {
+            node: 0, parent: 0, is_dir: true, depth: 0, label: false, present: true,
+            x: 0.0, y: 0.0, w: 400.0, h: 200.0, tx: 0.0, ty: 0.0, tw: 400.0, th: 200.0,
+            lift: 0.0, vel: 0.0, glow: 0.0, dim: 0.0, info: Info::default(), under_hover_folder: false,
+        };
+        let tile = Anim { node: 1, is_dir: false, depth: 3, x: 150.0, y: 70.0, w: 100.0, h: 60.0, ..root };
+        s.anims.extend([root, tile, Anim { node: 2, depth: 1, ..tile }]);
+        let drawn = Instance { rect: [158.0, 78.0, 84.0, 44.0], parent: [0.0; 4], color: [0.0; 4], fx: [2.0, 0.0, 0.0, 0.0] };
+        s.instances.extend([drawn, Instance { fx: [9.0, 0.0, 0.0, 0.0], ..drawn }]);
+        for (x, y) in [(120.0, 100.0), (152.0, 100.0)] {
+            let (px, py) = s.project(x, y, 0.0);
+            assert_eq!(s.hit_displayed(px, py), None);
+        }
+        let (px, py) = s.project(200.0, 100.0, 9.0);
+        assert_eq!(s.hit_displayed(px, py), Some(2));
     }
 
     #[test]

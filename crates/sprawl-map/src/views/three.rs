@@ -42,7 +42,7 @@ fn quad(o: &mut Out, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], col: [f
 fn camera(c: &Ctx, cam: Cam, target: [f32; 3], reach: f32, st: &mut ViewState) {
     let d = reach * cam.dist;
     // a slow turn on its own, plus what the user dragged
-    let yaw = cam.yaw + c.time * 0.05;
+    let yaw = cam.yaw + c.ambient_time() * 0.05;
     let e = [target[0] + d * cam.tilt.cos() * yaw.sin(), target[1] - d * cam.tilt.cos() * yaw.cos(), target[2] + d * cam.tilt.sin()];
     let p = perspective(34f32.to_radians(), c.w / c.h.max(1.0), d * 0.05, d * 6.0);
     st.vp = mul(&p, &look_at(e, target, [0.0, 0.0, 1.0]));
@@ -62,7 +62,7 @@ pub fn rose(c: &Ctx, o: &mut Out, st: &mut ViewState) {
     layers.push(kids.iter().map(|&k| (c.size)(k) as f32).collect());
     let peak = layers.iter().flatten().fold(1.0f32, |a, &b| a.max(b));
     let n = kids.len().max(1);
-    let gap = 0.35 + 0.35 * (0.5 + 0.5 * (c.time * 0.6).sin());
+    let gap = 0.35 + 0.35 * (0.5 + 0.5 * (c.ambient_time() * 0.6).sin());
     let thick = 10.0;
     let layer_h = thick * (1.0 + gap);
     let height = layer_h * layers.len() as f32;
@@ -180,7 +180,7 @@ pub fn ridgeline(c: &Ctx, o: &mut Out, st: &mut ViewState) {
     let t = &st.terrain.as_ref().unwrap().3;
     let (sx, sy) = (t.size[0], t.size[1]);
     let grow = c.intro(1.2);
-    let water = 4.0 + 1.2 * (c.time * 0.7).sin();
+    let water = 4.0 + 1.2 * (c.ambient_time() * 0.7).sin();
     let at = |gx: usize, gy: usize| -> [f32; 3] {
         let i = gy * t.gw + gx;
         [gx as f32 / (t.gw - 1) as f32 * sx - sx * 0.5, sy * 0.5 - gy as f32 / (t.gh - 1) as f32 * sy, t.z[i] * grow]

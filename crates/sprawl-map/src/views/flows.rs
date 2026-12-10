@@ -128,7 +128,7 @@ pub fn flow(c: &Ctx, o: &mut Out) {
             ribbon(o, xs[0] + colw, y0, x1, y1, h, rgba(tcol(t), a));
             // beads running along it
             if h > 3.0 && lit {
-                let s = (c.time * 0.18 + hash01((t * 31 + i) as u64)).fract() * grow;
+                let s = (c.ambient_time() * 0.18 + hash01((t * 31 + i) as u64)).fract() * grow;
                 let e = s * s * (3.0 - 2.0 * s);
                 o.disc([xs[0] + colw + (xs[1] - xs[0] - colw) * s, y0 + (y1 - y0) * e + h * 0.5], 1.8, [1.0, 1.0, 1.0, 0.55]);
             }
@@ -152,7 +152,7 @@ pub fn flow(c: &Ctx, o: &mut Out) {
             let x1 = xs[1] + colw + (xs[2] - xs[1] - colw) * grow;
             ribbon(o, xs[1] + colw, y0, x1, y1, h, rgba(mix(fcol(i), risk_colour(r), 0.5), a));
             if h > 3.0 && lit {
-                let s = (c.time * 0.18 + hash01((i * 17 + r + 99) as u64)).fract() * grow;
+                let s = (c.ambient_time() * 0.18 + hash01((i * 17 + r + 99) as u64)).fract() * grow;
                 let e = s * s * (3.0 - 2.0 * s);
                 o.disc([xs[1] + colw + (xs[2] - xs[1] - colw) * s, y0 + (y1 - y0) * e + h * 0.5], 1.8, [1.0, 1.0, 1.0, 0.55]);
             }
@@ -221,7 +221,7 @@ pub fn strata(c: &Ctx, o: &mut Out) {
         let s = hash01(i as u64 * 7 + 3);
         3.0 * (x * (0.008 + 0.006 * s) + s * 9.0).sin() + 1.5 * (x * 0.031 + s * 3.0).sin()
     };
-    let drill = left + (right - left) * (0.5 + 0.35 * (c.time * 0.12).sin());
+    let drill = left + (right - left) * (0.5 + 0.35 * (c.ambient_time() * 0.12).sin());
     let grow = c.intro(1.0);
     let mut y = top;
     for (i, &n) in kids.iter().enumerate() {
@@ -256,7 +256,7 @@ pub fn strata(c: &Ctx, o: &mut Out) {
         y += h;
     }
     // the drill: a rig on the surface and a pipe down to where it has reached
-    let depth = top + (y - top) * (0.5 + 0.5 * (c.time * 0.2).sin()).powf(0.7);
+    let depth = top + (y - top) * (0.5 + 0.5 * (c.ambient_time() * 0.2).sin()).powf(0.7);
     o.rect(drill - 1.5, top - 18.0, 3.0, depth - top + 18.0, [0.85, 0.87, 0.92, 0.9]);
     o.tri([drill - 12.0, top - 2.0], [drill + 12.0, top - 2.0], [drill, top - 22.0], [0.85, 0.6, 0.25, 0.95]);
     o.rect(drill - 4.0, depth - 4.0, 8.0, 8.0, [1.0, 0.85, 0.4, 0.95]);
@@ -275,7 +275,7 @@ pub fn grove(c: &Ctx, o: &mut Out) {
     let mut placed: Vec<[f32; 2]> = Vec::new();
     while let Some((n, p, ang, len, w, d)) = stack.pop() {
         // sways in the wind, more towards the tips
-        let sway = 0.035 * d as f32 * (c.time * 1.1 + d as f32 * 0.7 + hash01(n as u64) * 3.0).sin();
+        let sway = 0.035 * d as f32 * (c.ambient_time() * 1.1 + d as f32 * 0.7 + hash01(n as u64) * 3.0).sin();
         let a = ang + sway;
         let reach = (grow * 6.0 - d as f32).clamp(0.0, 1.0);
         if reach <= 0.0 {
