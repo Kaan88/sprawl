@@ -55,8 +55,8 @@ impl Revision {
     }
 }
 
-/// A port window's history choice, captured before it enters the writer queue.
-#[derive(Clone, Copy)]
+/// A port window's history choice, captured at the control edit or menu action.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HistoryChoice {
     pub keep: bool,
     at: u128,
