@@ -225,11 +225,7 @@ impl Next {
             Outcome::Redraw => {}
             Outcome::Closed => return self.close_settings(cx),
             Outcome::Quit => {
-                // a Save made at the close prompt is applied too, before the window goes
-                let keys = self.settings_open.as_mut().map(|sp| std::mem::take(&mut sp.saved_on_close)).unwrap_or_default();
-                if !keys.is_empty() {
-                    self.take_saved(&crate::view_of(cx), &keys);
-                }
+                self.quit_saved(&crate::view_of(cx));
                 return self.quit(cx);
             }
             Outcome::Saved(keys) => {
@@ -252,7 +248,17 @@ impl Next {
                 }
             }
         }
+        self.watch_search_reads(cx);
         cx.request_redraw_all();
+    }
+
+    /// The page said Quit: a Save made at its close prompt is applied first, as any Save is
+    /// ([`take_saved`](Self::take_saved)), before the window goes.
+    pub(crate) fn quit_saved(&mut self, view: &View) {
+        let keys = self.settings_open.as_mut().map(|sp| std::mem::take(&mut sp.saved_on_close)).unwrap_or_default();
+        if !keys.is_empty() {
+            self.take_saved(view, &keys);
+        }
     }
 
     /// What the window takes of a Save of settings `keys`: their values in its own copy, and
@@ -268,6 +274,9 @@ impl Next {
         }
         apply_tuning(&saved);
         self.page.apply_saved(&saved, &stored);
+        if stored.iter().any(|key| matches!(*key, "searchDrivesOn" | "searchDrivesOff" | "snapshots" | "searchSnapshots")) {
+            self.search_settings_changed();
+        }
         // recent searches switched off in Settings go, as when the menu switches them off (the pinned stay):
         // here, once the Save has been written
         self.history_setting_saved(&saved, &stored);

@@ -22,8 +22,12 @@ pub fn max_hits() -> usize {
 /// first `shown` of all `total` in the sort order on screen (a sort orders every match before the
 /// cap is taken, so another sort lists others).
 pub fn capped_note(shown: usize, total: usize) -> String {
+    capped_note_in(shown, total, "on other drives")
+}
+
+pub(crate) fn capped_note_in(shown: usize, total: usize, where_: &str) -> String {
     if shown > 0 && total > shown {
-        format!("; showing the first {} of {} on other drives", thousands(shown as u64), thousands(total as u64))
+        format!("; showing the first {} of {} {where_}", thousands(shown as u64), thousands(total as u64))
     } else {
         String::new()
     }
@@ -509,10 +513,18 @@ pub fn scan_val(t: &sprawl_core::Tree, n: usize, by: SortBy, desc: bool) -> Sort
 /// The first `cap` of several sorted lists, merged in the same order (`desc`: biggest key
 /// first). Equal keys keep the list order.
 pub fn merge_capped<K: Ord>(lists: &[Vec<u32>], key: impl Fn(usize, u32) -> K, desc: bool, cap: usize) -> Vec<(usize, usize)> {
+    merge_capped_until(lists, key, desc, cap, || false).expect("never cancelled")
+}
+
+/// Merge sorted lists, checking for cancellation before each batch of rows.
+pub fn merge_capped_until<K: Ord>(lists: &[Vec<u32>], key: impl Fn(usize, u32) -> K, desc: bool, cap: usize, stop: impl Fn() -> bool) -> Option<Vec<(usize, usize)>> {
     let mut pos = vec![0usize; lists.len()];
     let mut heads: Vec<Option<K>> = lists.iter().enumerate().map(|(k, l)| l.first().map(|&id| key(k, id))).collect();
     let mut out = Vec::new();
     while out.len() < cap {
+        if out.len().is_multiple_of(4096) && stop() {
+            return None;
+        }
         let mut best: Option<usize> = None;
         for k in 0..lists.len() {
             let Some(h) = &heads[k] else { continue };
@@ -535,7 +547,7 @@ pub fn merge_capped<K: Ord>(lists: &[Vec<u32>], key: impl Fn(usize, u32) -> K, d
         pos[k] += 1;
         heads[k] = lists[k].get(pos[k]).map(|&id| key(k, id));
     }
-    out
+    Some(out)
 }
 
 /// Every slot's matches sorted, and the first MAX_HITS of them merged.

@@ -191,9 +191,7 @@ fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
             nodes(vec![
                 sort("Name", COL_NAME),
                 sort("Size", COL_SIZE),
-                // the Search table has no Items or Files column: on it they say so, as the
-                // WinUI front end's do (Allocated sorts it)
-                Item::new(Cmd::SortTitle("Allocated"), "Allocated"),
+                sort("Allocated", COL_ALLOC),
                 sort("Modified", COL_MODIFIED),
                 Item::new(Cmd::SortTitle("Items"), "Items"),
                 Item::new(Cmd::SortTitle("Files"), "Files"),

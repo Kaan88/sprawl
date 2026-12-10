@@ -2206,10 +2206,9 @@ mod tests {
     }
 
     /// Ten fixed drives at the smallest window: Search's drive rows come a page at a time, so its
-    /// group fits; they are shown fixed (this preview's Search reads no other drive), their pages
-    /// still turn, and a drive's switch is not written by Save.
+    /// group fits, their pages turn, and Save persists the selected fixed drives.
     #[test]
-    fn ten_drives_are_paged_shown_fixed_and_fit_the_smallest_window() {
+    fn ten_drives_are_paged_and_fit_the_smallest_window() {
         for scale in [1.0, 1.5] {
             let mut r = Rig::new(crate::page::MIN_SIZE, scale, true);
             r.page.draft.env.drives = (0..10).map(|i| (format!("{}:\\", (b'D' + i) as char), format!("Disk {i}"))).collect();
@@ -2219,17 +2218,16 @@ mod tests {
             let drives = |r: &mut Rig| r.page.find_shown(|b| Some(b.slots.iter().filter_map(|s| if let Slot::Drive(d) = s { Some(d.clone()) } else { None }).collect::<Vec<_>>())).unwrap();
             assert_eq!(drives(&mut r), ["D:\\", "E:\\", "F:\\", "G:\\"]);
             let why = r.page.find_shown(|b| b.slots.iter().position(|s| matches!(s, Slot::Drive(_))).and_then(|i| b.form.disabled_reason(i as u32 + 1).map(str::to_string)));
-            assert!(why.is_some_and(|w| w.starts_with("Not available here")));
+            assert!(why.is_none());
             let pages = r.page.find_shown(|b| b.slots.iter().position(|s| *s == Slot::Pages("searchDrivesOn"))).map(|i| i as u32 + 1).unwrap();
             let i = r.page.find_shown(|b| b.form.rows().iter().position(|row| row.id() == Some(pages))).unwrap();
             let next = r.page.find_shown(|b| Some(b.form.slot_rect(i, mdshared_ui::settings::Slot::Button))).unwrap();
             r.click(next);
             assert_eq!(drives(&mut r), ["H:\\", "I:\\", "J:\\", "K:\\"]);
             assert!(!r.page.scrolls());
-            // the draft's drive list (were it changed) is not saved
             r.page.draft.set("searchDrivesOn", "D:\\");
-            assert_eq!(r.page.save(), Outcome::Redraw, "nothing to save");
-            assert!(!std::fs::read_to_string(r.file()).unwrap().contains("searchDrives"));
+            assert_eq!(r.page.save(), Outcome::Saved(vec!["searchDrivesOn"]));
+            assert_eq!(sprawl_shell::settings::Settings::load_from(&r.file()).get("searchDrivesOn"), Some(r"D:\"));
         }
     }
 

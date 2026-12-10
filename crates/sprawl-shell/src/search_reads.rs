@@ -325,6 +325,12 @@ pub fn read_dates(tree: &Tree, hits: Vec<usize>, dates: ReadDates, cancel: &Atom
 
 /// The settled search's empty-results panel, including ways to widen the search.
 pub fn none_message(q: &str, has_scan: bool, drives: &[String], reads: &Reads, filter: Option<&str>) -> String {
+    none_message_with(q, has_scan, drives, reads, filter, true)
+}
+
+/// [`none_message`] for a front end that can (`add_drives`) or cannot yet add a drive with
+/// Search in: one that cannot does not offer it as a way to widen the search.
+pub fn none_message_with(q: &str, has_scan: bool, drives: &[String], reads: &Reads, filter: Option<&str>, add_drives: bool) -> String {
     // `dc:`/`da:` search only the scan on screen: naming other drives as searched would
     // say the dates had been checked there too
     let place = match (has_scan, drives.is_empty() || !places_searched(&reads.dates)) {
@@ -333,7 +339,7 @@ pub fn none_message(q: &str, has_scan: bool, drives: &[String], reads: &Reads, f
         _ => drives.join(", "),
     };
     let mut ways = vec!["check the words", "take a filter off (a lit button under the box, or its words in the box)"];
-    if drives.is_empty() && places_searched(&reads.dates) {
+    if add_drives && drives.is_empty() && places_searched(&reads.dates) {
         ways.push("add a drive with Search in");
     }
     let mut s = none_headline(q, &place, reads);
@@ -387,7 +393,7 @@ pub fn search_count(query: &str, reads: &Reads, scan: Option<(&Tree, &[usize])>,
             }
         }
     }
-    let found = Found { files, folders, bytes, others: (others.len(), total), reading: places.is_reading(), has_places: places.has_places(), filtered };
+    let found = Found { files, folders, bytes, others: (others.len(), total), includes_startup: false, reading: places.is_reading(), has_places: places.has_places(), filtered };
     count_words(reads, &found, size)
 }
 
@@ -400,6 +406,8 @@ pub struct Found {
     pub bytes: u64,
     /// Of other drives' and saved scans' matches: how many are listed, and how many there are.
     pub others: (usize, usize),
+    /// A folder supplied at startup is also part of the capped places.
+    pub includes_startup: bool,
     /// A drive or a saved scan is being read.
     pub reading: bool,
     /// There are other drives or saved scans to search.
@@ -422,7 +430,12 @@ pub fn count_words(reads: &Reads, found: &Found, size: impl Fn(u64) -> String) -
         (0, d) => format!("{} folder{}", thousands(d), if d == 1 { "" } else { "s" }),
         (f, d) => format!("{} file{} ({}), {} folder{}", thousands(f), if f == 1 { "" } else { "s" }, size(bytes), thousands(d), if d == 1 { "" } else { "s" }),
     };
-    s += &capped_note(found.others.0, found.others.1);
+    let (shown, total) = found.others;
+    s += &if found.includes_startup {
+        crate::search_places::capped_note_in(shown, total, "in the other places")
+    } else {
+        capped_note(shown, total)
+    };
     if found.filtered {
         s += "; the scan's part is the filtered view";
     }

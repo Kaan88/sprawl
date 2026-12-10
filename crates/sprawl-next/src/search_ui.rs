@@ -27,11 +27,49 @@ pub enum Saved {
     Keep,
 }
 
-/// Where the saved and recent searches are written: the disk in a window that keeps them, a
+/// Where the saved and recent searches are written: their file in a window that keeps them, a
 /// memory log (each state written) in a run that writes nothing.
 pub enum HistoryStore {
-    Disk,
+    Disk(std::path::PathBuf),
     Memory(Vec<History>),
+}
+
+impl HistoryStore {
+    /// The history as it is kept now in its file; None in memory, where the window's copy is it.
+    pub fn load(&self) -> Option<History> {
+        match self {
+            HistoryStore::Disk(path) => Some(sq::history_load_at(path)),
+            // the window's copy is the memory's history
+            HistoryStore::Memory(_) => None,
+        }
+    }
+
+    /// `change` made to the history as it is kept now (the file read again under its lock, so
+    /// what another window wrote meanwhile stays; in memory, `cache`) and kept: the history as
+    /// kept after, or why it could not be.
+    pub fn update(&mut self, cache: &History, change: impl FnOnce(&mut History)) -> Result<History, String> {
+        match self {
+            HistoryStore::Disk(path) => sq::history_update_at(path, change),
+            HistoryStore::Memory(log) => {
+                let mut h = cache.clone();
+                change(&mut h);
+                log.push(h.clone());
+                Ok(h)
+            }
+        }
+    }
+}
+
+/// The box's words read once per text ([`Page::parsed`](crate::page::Page::parsed)): what they
+/// were read from (the box's text, the words searched and what cannot be used), the query, the
+/// tip or what is wrong under the box, and the chips each word lights.
+pub struct Parsed {
+    pub text: String,
+    pub plain: String,
+    pub error: Option<String>,
+    pub query: sprawl_core::query::Query,
+    pub hint: (String, bool),
+    pub lit: [Option<String>; 6],
 }
 
 /// What a row of an open menu of the page does.
@@ -40,6 +78,7 @@ pub enum Pop {
     /// Option `.1` of chip `.0`.
     Chip(usize, usize),
     Saved(Saved),
+    Drive(String),
     /// A row that only informs.
     Nothing,
 }
@@ -54,7 +93,6 @@ pub enum Anchor {
 
 /// The wording of a command this build does not do, as the Settings page says it.
 pub const NOT_HERE_DELETE: &str = "Not available here: Delete from the results comes in a later step of the port.";
-pub const NOT_HERE_DATES: &str = "Not available here: dc: and da: read each match's own time from the disk, which this build does not do yet";
 /// What the greyed rows of a result's menu are waiting for.
 pub const NOT_HERE_ROWS: &str = "Not available here: Delete, Delete Permanently, Overwrite, Show in the Tree and Show on Treemap come in later steps of the port.";
 pub const NOT_HERE_MAP: &str = "Not available here: the map is not ported yet.";
@@ -62,6 +100,7 @@ pub const NOT_HERE_MAP: &str = "Not available here: the map is not ported yet.";
 /// The controls' state.
 #[derive(Default)]
 pub struct SearchUi {
+    pub strip_buttons: Vec<(Rect, String)>,
     /// The open menu (a chip's options, the saved and recent searches, or "Search in") and the
     /// button it hangs from.
     pub menu: Option<(Anchor, Menu<Pop>)>,
@@ -76,8 +115,9 @@ pub struct SearchUi {
     pub highlight: Option<usize>,
     /// Where the chips were drawn last, in order of [`CHIPS`].
     pub chips: Vec<Rect>,
-    /// The box's words parsed, for the highlight of each name: made once per text.
-    pub parsed: Option<(String, sprawl_core::query::Query)>,
+    /// The box's words read, made once per text, and how many times they were made.
+    pub parsed: std::cell::RefCell<Option<std::rc::Rc<Parsed>>>,
+    pub fills: std::cell::Cell<u64>,
     /// Where the Filter chip was drawn last, while the filter box holds a pattern.
     pub filter_chip: Option<Rect>,
     /// How far the help list is scrolled, and how many lines it had when drawn last.
@@ -189,30 +229,28 @@ pub fn scope_label(places: &[std::sync::Arc<Place>], reading: usize) -> String {
     }
 }
 
-/// The "Search in" menu: each place, ticked (they are all searched; the other drives' reads are
-/// not in this build, which the last row says).
-pub fn scope_menu(places: &[std::sync::Arc<Place>], reading: &[String], at: Rect, look: mdshared_ui::menu::Look) -> Menu<Pop> {
-    let mut items: Vec<Item<Pop>> = Vec::new();
-    for (i, p) in places.iter().enumerate() {
-        let name = if p.scan {
-            format!("This scan: {}", p.root.display())
-        } else {
-            match p.saved {
-                Some(t) => format!("{} (saved {})", p.root.display(), sprawl_shell::format::fmt_time(t)),
-                None => p.root.display().to_string(),
-            }
+/// The scope menu lists the fixed drives that can be added and the places already searched.
+pub fn scope_menu(places: &[std::sync::Arc<Place>], more: &sprawl_shell::search_places::Places, offer: &[String], at: Rect, look: mdshared_ui::menu::Look) -> Menu<Pop> {
+    let mut items = Vec::new();
+    if places.iter().any(|p| p.scan) {
+        items.push(Item::new(Pop::Nothing, "This scan: always searched").enabled(false));
+    }
+    for (i, d) in offer.iter().enumerate() {
+        let item = Item::new(Pop::Drive(d.clone()), format!("Also drive {}", d.trim_end_matches('\\')))
+            .checked(more.drives_on().contains(d));
+        items.push(if i == 0 && !items.is_empty() { item.sep() } else { item });
+    }
+    if offer.is_empty() {
+        items.push(Item::new(Pop::Nothing, "No other fixed drive to add").enabled(false));
+    }
+    for p in places.iter().filter(|p| !p.scan && (p.saved.is_some() || p.slot.is_none())) {
+        let root = p.root.display();
+        let label = match p.saved {
+            Some(t) => format!("{root} (saved {})", sprawl_shell::format::fmt_time(t)),
+            None => root.to_string(),
         };
-        let _ = i;
-        items.push(Item::new(Pop::Nothing, name).checked(true).enabled(false));
+        items.push(Item::new(Pop::Nothing, label).enabled(false));
     }
-    for (j, r) in reading.iter().enumerate() {
-        let _ = j;
-        items.push(Item::new(Pop::Nothing, format!("{r} (reading)")).enabled(false));
-    }
-    if items.is_empty() {
-        items.push(Item::new(Pop::Nothing, "Nothing to search yet").enabled(false));
-    }
-    items.push(Item::new(Pop::Nothing, "Not available here: other drives are not read in this preview").enabled(false).sep());
     Menu::new(items, at.right(), at.bottom() + 2.0, true).with_look(look)
 }
 

@@ -13,7 +13,7 @@
 //! to a disk.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -68,8 +68,6 @@ pub struct Place {
     pub scan: bool,
     /// The scan's own extensions, biggest first (at most 60), for what `ext:` suggests.
     pub exts: Vec<String>,
-    /// A drive read for Search ("D:\"), switched on in "Search in".
-    pub drive: Option<String>,
     /// For a drive or a saved scan: its slot among Search in's places (never reused).
     pub slot: Option<usize>,
     /// For the scan on screen: its tree and the node of each item.
@@ -98,21 +96,12 @@ impl Place {
             errors: p.errors,
             scan: false,
             exts: Vec::new(),
-            drive: p.drive.clone(),
             slot: Some(k),
             nodes: None,
         }
     }
 
-    /// This place as the shared search takes one (only its index, date and drive are read).
-    fn shared(&self) -> Arc<sp::Place> {
-        Arc::new(sp::Place { ix: self.ix.clone(), as_of: self.saved, read_at: SystemTime::UNIX_EPOCH, errors: self.errors, drive: self.drive.clone() })
-    }
 
-    /// A place whose root is read now (not a saved scan, not the scan on screen).
-    fn fresh(&self) -> bool {
-        !self.scan && self.saved.is_none()
-    }
 }
 
 /// A place still to be read: what to call it meanwhile, and how to read it.
@@ -127,22 +116,32 @@ pub struct Pending {
 pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
     let progress = sprawl_core::Progress::with_exclusions(skips);
     let tree = sprawl_core::scan_auto(folder, &progress).map_err(|e| e.to_string())?;
-    Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: false, exts: Vec::new(), drive: None, slot: None, nodes: None })
+    Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: false, exts: Vec::new(), slot: None, nodes: None })
 }
 
-/// The scan on screen as a place, read from its tree (the names, sizes and times a search needs,
-/// and the node of each item, for its allocated size and the `dc:`/`da:` reads).
+/// Index the visible scan, retaining the tree for allocated sizes and date reads.
 pub fn of_scan(tree: Arc<Tree>) -> Place {
-    let (ix, of) = CompactIndex::build_with_nodes(&tree);
-    let ix = Arc::new(ix);
-    let exts = extensions(&ix);
-    Place { ix, root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true, exts, drive: None, slot: None, nodes: Some(Nodes { tree, of }) }
+    of_scan_until(tree, || true).expect("never stopped")
 }
 
-/// The 60 extensions that hold the most bytes of `ix`, biggest first, lower case.
-fn extensions(ix: &CompactIndex) -> Vec<String> {
+/// Stop work on an index that was superseded while being built.
+pub fn of_scan_until(tree: Arc<Tree>, wanted: impl Fn() -> bool) -> Option<Place> {
+    let (ix, of) = CompactIndex::build_with_nodes(&tree);
+    if !wanted() {
+        return None;
+    }
+    let exts = extensions(&ix, &wanted)?;
+    Some(Place { ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true, exts, slot: None, nodes: Some(Nodes { tree, of }) })
+}
+
+/// The 60 extensions that hold the most bytes of `ix`, biggest first, lower case; None when
+/// `wanted` stopped saying so on the way.
+fn extensions(ix: &CompactIndex, wanted: &dyn Fn() -> bool) -> Option<Vec<String>> {
     let mut by: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     for id in 1..ix.len() as u32 {
+        if id.is_multiple_of(4096) && !wanted() {
+            return None;
+        }
         if ix.is_dir(id) {
             continue;
         }
@@ -153,7 +152,7 @@ fn extensions(ix: &CompactIndex) -> Vec<String> {
     }
     let mut all: Vec<(String, u64)> = by.into_iter().collect();
     all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    all.into_iter().take(60).map(|(e, _)| e).collect()
+    Some(all.into_iter().take(60).map(|(e, _)| e).collect())
 }
 
 /// The folders given on the command line, each to read. (Saved scans and other drives are
@@ -173,6 +172,8 @@ pub fn pending(folders: &[PathBuf]) -> Vec<Pending> {
 pub struct Hits {
     /// Which search it answers: the newest one asked for wins, older answers are dropped.
     pub gen: u64,
+    /// The generation of the places searched by the worker.
+    pub place_gen: u64,
     /// The words searched (the box's, without the `dc:` and `da:` words): the rows are the answer
     /// to these, and act only while the box still holds them.
     pub query: String,
@@ -191,6 +192,8 @@ pub struct Hits {
     /// When the cap kept fewer of the other places' matches than there are: how many it kept and
     /// how many there are.
     pub capped: Option<(u64, u64)>,
+    /// Items searched after scope and overlap filtering.
+    pub searched: u64,
     /// The first word the box could not understand, in the query's own words.
     pub error: Option<String>,
     /// What the `dc:`/`da:` reads said (with such a word): matches not read, not fully read,
@@ -206,7 +209,7 @@ impl Hits {
 
     /// Every match, those the cap left out included.
     pub fn matches(&self) -> u64 {
-        self.rows.len() as u64 + self.capped.map_or(0, |(shown, all)| all.saturating_sub(shown))
+        self.total() + self.capped.map_or(0, |(shown, all)| all.saturating_sub(shown))
     }
 
     /// The place and item of row `i` of the answer.
@@ -215,64 +218,82 @@ impl Hits {
     }
 }
 
-/// The scan on screen's root, in the lower case the overlap rules compare (none for a "Select
-/// Multiple" scan, as `search_places::current_root`).
-fn scan_root(places: &[Arc<Place>]) -> Option<String> {
-    places.iter().find(|p| p.scan).filter(|p| p.root.as_os_str() != sprawl_core::MULTIPLE).map(|p| sp::norm(&p.root))
+/// What tells a search that a newer one has begun: the search worker's flag. A search asks it
+/// between its steps (`at` names the step) and every 4096 items of a long one, and gives up when
+/// it says so.
+pub trait Stop {
+    /// The flag the index's own search polls.
+    fn flag(&self) -> &AtomicBool;
+    /// Whether to give up now, at step `at`.
+    fn stop(&self, at: &'static str) -> bool {
+        let _ = at;
+        self.flag().load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
-/// Whether place `k` is left out of a search because another place says what is there: a
-/// saved scan of the scan's folder, or of a folder round it or inside it (1.0.16's
-/// `forget_covered`, which Search in's places have done already), or a folder read now inside
-/// another one read now (a folder given at start on a drive switched on: the drive holds it).
-fn left_out(places: &[Arc<Place>], k: usize, cur: Option<&str>) -> bool {
+impl Stop for AtomicBool {
+    fn flag(&self) -> &AtomicBool {
+        self
+    }
+}
+
+/// A live scan owns its whole subtree, even if its filter left some items out. Saved scans
+/// that overlap a fresh read go as a whole. Of nested fresh reads (or nested saved scans),
+/// prefer the outer root, with the first place winning when the roots are the same.
+fn left_out(places: &[Arc<Place>], roots: &[String], k: usize, cur: Option<&str>) -> bool {
     let p = &places[k];
-    let r = sp::norm(&p.root);
-    if p.saved.is_some() && cur.is_some_and(|c| sp::within(c, &r) || sp::within(&r, c)) {
+    let root = &roots[k];
+    if cur.is_some_and(|c| sp::within(root, c) || (p.saved.is_some() && sp::within(c, root))) {
         return true;
     }
-    p.fresh() && places.iter().enumerate().any(|(j, o)| j != k && o.fresh() && sp::within(&r, &sp::norm(&o.root)) && (sp::norm(&o.root) != r || j < k))
+    places.iter().zip(roots).enumerate().any(|(j, (other, r))| {
+        j != k && !other.scan &&
+            if p.saved.is_some() && other.saved.is_none() {
+                sp::within(root, r) || sp::within(r, root)
+            } else {
+                p.saved.is_some() == other.saved.is_some() &&
+                    sp::within(root, r) && (root != r || j < k)
+            }
+    })
 }
 
-/// Sorts the ids of place `p`: by its allocated size when that is asked for and it has one (the
-/// scan on screen), else as its index sorts. Equal keys keep their order.
 fn sort_ids(p: &Place, ids: &mut [u32], (by, desc): (By, bool)) {
     if by == By::Allocated && p.nodes.is_some() {
         ids.sort_by(|&a, &b| {
-            let o = p.alloc(a).cmp(&p.alloc(b));
-            if desc {
-                o.reverse()
-            } else {
-                o
-            }
+            let order = p.alloc(a).cmp(&p.alloc(b));
+            if desc { order.reverse() } else { order }
         });
     } else {
         p.ix.sort(ids, by.compact(), desc);
     }
 }
 
-/// The key a row is merged by: the place's own sort key (the allocated size for the scan's rows
-/// by Allocated, which the others do not have: their size stands for it).
 fn key(p: &Place, id: u32, (by, desc): (By, bool)) -> SortVal {
-    match p.alloc(id).filter(|_| by == By::Allocated) {
-        Some(a) => SortVal::Num(a),
-        None => sp::compact_val(&p.ix, id, by.compact(), desc),
+    if by == By::Allocated {
+        SortVal::Num(p.alloc(id).unwrap_or_else(|| p.ix.size(id)))
+    } else {
+        sp::compact_val(&p.ix, id, by.compact(), desc)
     }
 }
 
-/// The matches of the scan on screen, `p`, whose created and last-opened times are inside the
-/// `dc:`/`da:` ranges, and what the reads said; `None` when `cancel` was set on the way. The
-/// times are read from each match's node path, as 1.0.16 reads them (`search_reads`).
-fn read_dates(p: &Place, ids: Vec<u32>, dates: ReadDates, cancel: &AtomicBool) -> Option<(Vec<u32>, Said)> {
-    let Some(n) = &p.nodes else { return Some((Vec::new(), Said::default())) };
-    let hits: Vec<usize> = ids.iter().map(|&id| n.of[id as usize] as usize).collect();
-    let (kept, said) = sprawl_shell::search_reads::read_dates(&n.tree, hits, dates, cancel);
+fn read_dates(p: &Place, ids: Vec<u32>, dates: ReadDates, cancel: &dyn Stop) -> Option<(Vec<u32>, Said)> {
+    let n = p.nodes.as_ref()?;
+    let mut nodes = Vec::with_capacity(ids.len());
+    for (i, &id) in ids.iter().enumerate() {
+        if i.is_multiple_of(4096) && cancel.stop("date nodes") {
+            return None;
+        }
+        nodes.push(n.of[id as usize] as usize);
+    }
+    let (kept, said) = sprawl_shell::search_reads::read_dates(&n.tree, nodes, dates, cancel.flag());
     let kept = kept?;
-    // the matches kept are in the order given: the ids are walked beside them
     let mut out = Vec::with_capacity(kept.len());
-    let mut next = kept.iter().peekable();
-    for id in ids {
-        if next.peek().is_some_and(|&&node| n.of[id as usize] as usize == node) {
+    let mut next = kept.into_iter().peekable();
+    for (i, id) in ids.into_iter().enumerate() {
+        if i.is_multiple_of(4096) && cancel.stop("date rows") {
+            return None;
+        }
+        if next.peek() == Some(&(n.of[id as usize] as usize)) {
             out.push(id);
             next.next();
         }
@@ -280,113 +301,104 @@ fn read_dates(p: &Place, ids: Vec<u32>, dates: ReadDates, cancel: &AtomicBool) -
     Some((out, said))
 }
 
-/// Searches every place for `text` and orders the matches. The scan on screen's matches are all
-/// listed, read for the `dc:`/`da:` words when there are any; with such a word nothing else is
-/// searched (`search_reads::places_searched`). The other places are searched with 1.0.16's
-/// shared code: what the scan covers left out (its filter's view says what is there), each
-/// sorted, and the first `searchMaxHits` of them merged; a saved scan that overlaps the scan is
-/// left out whole. `None` when `cancel` was set on the way (a newer search has started).
-pub fn search(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (By, bool), gen: u64, cancel: &AtomicBool) -> Option<Hits> {
+/// The visible scan's matches are uncapped. Other places use the shared overlap, ordering and
+/// cap rules. Date words only search the visible scan, using each match's own on-disk times.
+pub fn search(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (By, bool), gen: u64, cancel: &dyn Stop) -> Option<Hits> {
     let q = Query::parse(text);
     let mut hits = Hits { gen, query: text.to_string(), dates, places: places.to_vec(), ..Hits::default() };
-    if q.is_empty() {
-        return Some(hits);
+    if cancel.stop("start") {
+        return None;
     }
     if let Some(e) = q.errors().first() {
         hits.error = Some(e.clone());
         return Some(hits);
     }
-    let cur = scan_root(places);
+    if q.is_empty() {
+        return Some(hits);
+    }
+    let roots: Vec<_> = places.iter().map(|p| sp::norm(&p.root)).collect();
     let scan = places.iter().position(|p| p.scan);
-    let mut mine: Vec<u32> = Vec::new();
-    if let Some(k) = scan {
-        let p = &places[k];
-        mine = p.ix.search(&q, cancel)?;
+    let cur = scan.and_then(|k| sp::current_root(places[k].nodes.as_ref().map(|n| &*n.tree)));
+    let mut lists: Vec<Vec<u32>> = vec![Vec::new(); places.len()];
+    for (k, p) in places.iter().enumerate() {
+        if !p.scan && (!places_searched(&dates) || left_out(places, &roots, k, cur.as_deref())) {
+            continue;
+        }
+        let mut ids = p.ix.search(&q, cancel.flag())?;
+        if cancel.stop("overlap") {
+            return None;
+        }
+        let mut searched = p.items();
+        if let Some(range) = cur.as_deref().filter(|_| !p.scan).and_then(|c| sp::covered(&p.ix, c)) {
+            ids.retain(|id| !range.contains(id));
+            if cancel.stop("overlap") {
+                return None;
+            }
+            searched = searched.saturating_sub(range.len() as u64);
+        }
+        hits.searched += searched;
         if !dates.is_empty() {
-            let (kept, said) = read_dates(p, mine, dates, cancel)?;
-            mine = kept;
+            let (kept, said) = read_dates(p, ids, dates, cancel)?;
+            ids = kept;
             hits.said = Some(said);
         }
-        sort_ids(p, &mut mine, sort);
-    }
-    // the other places, by 1.0.16's shared search: never for `dc:`/`da:`, which read each
-    // match's own time and only the scan on screen can do that
-    let mut others: Vec<(usize, u32)> = Vec::new();
-    if places_searched(&dates) {
-        let ks: Vec<usize> = (0..places.len()).filter(|&k| Some(k) != scan).collect();
-        let slots: Vec<Option<Arc<sp::Place>>> = ks.iter().map(|&k| (!left_out(places, k, cur.as_deref())).then(|| places[k].shared())).collect();
-        let (_, shown, total) = sp::search_places(&slots, &[], cur.as_deref(), &q, (sort.0.compact(), sort.1), cancel)?;
-        others = shown.into_iter().map(|(s, id)| (ks[s], id as u32)).collect();
-        if others.len() < total {
-            hits.capped = Some((others.len() as u64, total as u64));
+        if cancel.stop("sort") {
+            return None;
         }
+        sort_ids(p, &mut ids, sort);
+        lists[k] = ids;
     }
-    if cancel.load(Ordering::Relaxed) {
+    let mine = scan.map(|k| std::mem::take(&mut lists[k])).unwrap_or_default();
+    let other_total: usize = lists.iter().map(Vec::len).sum();
+    let others = if other_total == 0 {
+        Vec::new()
+    } else {
+        sp::merge_capped_until(&lists, |k, id| key(&places[k], id, sort), sort.1, sp::max_hits(), || cancel.stop("merge"))?
+    };
+    if others.len() < other_total {
+        hits.capped = Some((others.len() as u64, other_total as u64));
+    }
+    if cancel.stop("rows") {
         return None;
     }
     hits.rows = match scan {
-        Some(k) if !others.is_empty() => {
-            // the scan's rows and the others' merged in the same order (a tie keeps the scan's first)
+        Some(k) if !mine.is_empty() && !others.is_empty() => {
             let lists = [mine, (0..others.len() as u32).collect()];
-            let merged = sp::merge_capped(&lists, |list, i| if list == 0 { key(&places[k], i, sort) } else { key(&places[others[i as usize].0], others[i as usize].1, sort) }, sort.1, usize::MAX);
-            merged.into_iter().map(|(list, i)| if list == 0 { (k as u32, i as u32) } else { (others[i].0 as u32, others[i].1) }).collect()
+            let merged = sp::merge_capped_until(&lists, |list, id| {
+                if list == 0 {
+                    key(&places[k], id, sort)
+                } else {
+                    let (place, item) = others[id as usize];
+                    key(&places[place], item as u32, sort)
+                }
+            }, sort.1, usize::MAX, || cancel.stop("merge"))?;
+            merged.into_iter().map(|(list, id)| {
+                let (place, item) = if list == 0 { (k, id) } else { others[id] };
+                (place as u32, item as u32)
+            }).collect()
         }
-        Some(k) => mine.into_iter().map(|id| (k as u32, id)).collect(),
-        None => others.into_iter().map(|(k, id)| (k as u32, id)).collect(),
+        Some(k) if !mine.is_empty() => mine.into_iter().map(|id| (k as u32, id)).collect(),
+        _ => others.into_iter().map(|(k, id)| (k as u32, id as u32)).collect(),
     };
-    count(&mut hits, cancel)?;
+    for (i, &(k, id)) in hits.rows.iter().enumerate() {
+        if i.is_multiple_of(4096) && cancel.stop("count") {
+            return None;
+        }
+        let ix = &places[k as usize].ix;
+        if ix.is_dir(id) {
+            hits.folders += 1;
+        } else {
+            hits.files += 1;
+            hits.bytes += ix.size(id);
+        }
+    }
     Some(hits)
 }
 
-/// The rows' files, folders and bytes counted; `None` when `cancel` was set on the way.
-fn count(hits: &mut Hits, cancel: &AtomicBool) -> Option<()> {
-    let (mut files, mut folders, mut bytes) = (0u64, 0u64, 0u64);
-    for (n, &(k, id)) in hits.rows.iter().enumerate() {
-        if n.is_multiple_of(4096) && cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        let ix = &hits.places[k as usize].ix;
-        if ix.is_dir(id) {
-            folders += 1;
-        } else {
-            files += 1;
-            bytes += ix.size(id);
-        }
-    }
-    (hits.files, hits.folders, hits.bytes) = (files, folders, bytes);
-    Some(())
-}
-
-/// The answer `hits` in another order, for a `dc:`/`da:` search, whose rows are all the scan's:
-/// sorted again rather than searched again, so the times are not read twice (1.0.16 sorts the
-/// scan's results again on a sort change). `None` when it is not such an answer.
-pub fn resort(hits: &Hits, sort: (By, bool), gen: u64) -> Option<Hits> {
-    let k = hits.places.iter().position(|p| p.scan)?;
-    if hits.dates.is_empty() || hits.rows.iter().any(|&(pk, _)| pk as usize != k) {
-        return None;
-    }
-    let mut ids: Vec<u32> = hits.rows.iter().map(|&(_, id)| id).collect();
-    sort_ids(&hits.places[k], &mut ids, sort);
-    Some(Hits {
-        gen,
-        query: hits.query.clone(),
-        dates: hits.dates,
-        places: hits.places.clone(),
-        rows: ids.into_iter().map(|id| (k as u32, id)).collect(),
-        files: hits.files,
-        folders: hits.folders,
-        bytes: hits.bytes,
-        capped: None,
-        error: hits.error.clone(),
-        said: hits.said.clone(),
-    })
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const NO_DATES: ReadDates = ReadDates { created: None, accessed: None };
 
     fn fixture(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("sprawl-next-find-{tag}-{}", std::process::id()));
@@ -404,11 +416,11 @@ mod tests {
         let place = Arc::new(scan(&dir, &[]).unwrap());
         assert_eq!(place.items(), 4);
         let cancel = AtomicBool::new(false);
-        let all = search(std::slice::from_ref(&place), "file:", NO_DATES, (By::Size, true), 7, &cancel).unwrap();
+        let all = search(std::slice::from_ref(&place), "file:", ReadDates::default(), (By::Size, true), 7, &cancel).unwrap();
         assert_eq!((all.gen, all.files, all.folders, all.bytes), (7, 3, 0, 5400));
         let names: Vec<String> = all.rows.iter().map(|&(_, id)| place.ix.name(id)).collect();
         assert_eq!(names, ["big.bin", "report.txt", "notes.md"]);
-        let some = search(std::slice::from_ref(&place), "ext:txt", NO_DATES, (By::Size, true), 8, &cancel).unwrap();
+        let some = search(std::slice::from_ref(&place), "ext:txt", ReadDates::default(), (By::Size, true), 8, &cancel).unwrap();
         assert_eq!((some.files, some.rows.len()), (1, 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -418,9 +430,9 @@ mod tests {
         let dir = fixture("two");
         let place = Arc::new(scan(&dir, &[]).unwrap());
         let cancel = AtomicBool::new(false);
-        let none = search(std::slice::from_ref(&place), "  ", NO_DATES, (By::Size, true), 1, &cancel).unwrap();
+        let none = search(std::slice::from_ref(&place), "  ", ReadDates::default(), (By::Size, true), 1, &cancel).unwrap();
         assert!(none.rows.is_empty() && none.error.is_none());
-        let bad = search(std::slice::from_ref(&place), "dm:2026-13", NO_DATES, (By::Size, true), 2, &cancel).unwrap();
+        let bad = search(std::slice::from_ref(&place), "dm:2026-13", ReadDates::default(), (By::Size, true), 2, &cancel).unwrap();
         assert!(bad.rows.is_empty() && bad.error.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -431,15 +443,91 @@ mod tests {
         std::fs::write(b.join("huge.bin"), vec![b'x'; 9000]).unwrap();
         let places = [Arc::new(scan(&a, &[]).unwrap()), Arc::new(scan(&b, &[]).unwrap())];
         let cancel = AtomicBool::new(false);
-        let hits = search(&places, "ext:bin", NO_DATES, (By::Size, true), 1, &cancel).unwrap();
+        let hits = search(&places, "ext:bin", ReadDates::default(), (By::Size, true), 1, &cancel).unwrap();
         let rows: Vec<(u32, String)> = hits.rows.iter().map(|&(k, id)| (k, places[k as usize].ix.name(id))).collect();
         assert_eq!(rows, [(1, "huge.bin".to_string()), (0, "big.bin".to_string()), (1, "big.bin".to_string())]);
-        let by_name = search(&places, "ext:bin", NO_DATES, (By::Name, false), 2, &cancel).unwrap();
+        let by_name = search(&places, "ext:bin", ReadDates::default(), (By::Name, false), 2, &cancel).unwrap();
         let names: Vec<String> = by_name.rows.iter().map(|&(k, id)| places[k as usize].ix.name(id)).collect();
         assert_eq!(names, ["big.bin", "big.bin", "huge.bin"]);
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(search(&places, "ext:bin", NO_DATES, (By::Size, true), 3, &cancel).is_none());
+        assert!(search(&places, "ext:bin", ReadDates::default(), (By::Size, true), 3, &cancel).is_none());
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// A stop that records the steps it was asked at, and says stop at `trip`.
+    struct Steps {
+        flag: AtomicBool,
+        seen: std::cell::RefCell<Vec<&'static str>>,
+        trip: Option<&'static str>,
+    }
+
+    impl Steps {
+        fn new(trip: Option<&'static str>) -> Steps {
+            Steps { flag: AtomicBool::new(false), seen: Default::default(), trip }
+        }
+    }
+
+    impl Stop for Steps {
+        fn flag(&self) -> &AtomicBool {
+            &self.flag
+        }
+        fn stop(&self, at: &'static str) -> bool {
+            self.seen.borrow_mut().push(at);
+            self.trip == Some(at)
+        }
+    }
+
+    #[test]
+    fn a_newer_search_stops_one_at_each_of_its_steps_and_the_scans_rows_are_not_merged_again() {
+        let dir = fixture("steps");
+        let place = Arc::new(scan(&dir, &[]).unwrap());
+        let all = Steps::new(None);
+        assert!(search(std::slice::from_ref(&place), "file:", ReadDates::default(), (By::Size, true), 1, &all).is_some());
+        let seen = all.seen.borrow().clone();
+        // after the overlap rules, while counting, before the sort, before the rows are made
+        for step in ["overlap", "count", "sort", "rows"] {
+            assert!(seen.contains(&step), "{step} in {seen:?}");
+            assert!(search(std::slice::from_ref(&place), "file:", ReadDates::default(), (By::Size, true), 1, &Steps::new(Some(step))).is_none(), "stopped at {step}");
+        }
+        // the scan on screen alone: its rows are in order already, and never merged again (a merge
+        // asks every 4096 rows)
+        let names: Vec<(String, u32, u64, bool)> = (0..5000).map(|i| (format!("f{i:05}.bin"), 0, 1 + i as u64, false)).collect();
+        let parts: Vec<(&str, usize, u64, bool)> = names.iter().map(|(n, p, s, d)| (n.as_str(), *p as usize, *s, *d)).collect();
+        let tree = crate::listing::tests::tree_of(&parts);
+        let live = Arc::new(of_scan(Arc::new(tree)));
+        let steps = Steps::new(None);
+        let hits = search(std::slice::from_ref(&live), "file:", ReadDates::default(), (By::Size, true), 2, &steps).unwrap();
+        assert_eq!(hits.rows.len(), 5000);
+        assert!(!steps.seen.borrow().contains(&"merge"), "{:?}", steps.seen.borrow().iter().filter(|s| **s == "merge").count());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reading_of_the_scan_overtaken_by_a_newer_one_stops_while_it_counts_the_extensions() {
+        let names: Vec<String> = (0..9000).map(|i| format!("f{i:05}.e{}", i % 7)).collect();
+        let parts: Vec<(&str, usize, u64, bool)> = names.iter().map(|n| (n.as_str(), 0, 3, false)).collect();
+        let tree = crate::listing::tests::tree_of(&parts);
+        assert!(of_scan_until(Arc::new(tree.clone()), || false).is_none(), "not wanted after the index is built");
+        // wanted when the index is built, then a newer reading is asked for while counting
+        let asked = std::cell::Cell::new(0);
+        let wanted = || {
+            asked.set(asked.get() + 1);
+            asked.get() < 3
+        };
+        assert!(of_scan_until(Arc::new(tree.clone()), wanted).is_none());
+        assert_eq!(of_scan_until(Arc::new(tree.clone()), || true).map(|p| p.exts.len()), Some(7));
+    }
+
+    #[test]
+    fn a_place_read_at_start_inside_the_scans_folder_is_left_out_whole() {
+        let dir = fixture("inside");
+        let live = Arc::new(of_scan(Arc::new(sprawl_core::scan_auto(&dir, &sprawl_core::Progress::new()).unwrap())));
+        let sub = Arc::new(scan(&dir.join("docs"), &[]).unwrap());
+        let hits = search(&[live.clone(), sub.clone()], "file:", ReadDates::default(), (By::Size, true), 1, &AtomicBool::new(false)).unwrap();
+        assert_eq!((hits.files, hits.rows.len()), (3, 3), "docs' two files once, from the scan");
+        assert_eq!(hits.searched, live.items(), "the folder inside it was not searched");
+        assert!(hits.rows.iter().all(|&(k, _)| k == 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

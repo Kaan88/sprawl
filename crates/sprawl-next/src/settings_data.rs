@@ -223,7 +223,7 @@ pub fn is_admin(key: &str) -> bool {
 pub fn not_wired(key: &str) -> bool {
     is_admin(key)
         || matches!(key, "aiWebLookup" | "communityFetch" | "oExplorer" | "ai" | "mcp" | "oAlwaysAdmin")
-        || matches!(key, "searchColumns" | "searchDrivesOn" | "startTab" | "afterScan" | "oTreemap")
+        || matches!(key, "searchColumns" | "startTab" | "afterScan" | "oTreemap")
 }
 
 /// Why a setting is fixed, in the words its row gives.
@@ -232,7 +232,6 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         k if is_admin(k) => "Set in Sprawl running as administrator",
         "oAlwaysAdmin" | "oExplorer" | "communityFetch" | "aiWebLookup" => "Not available here: change it in Sprawl",
         "searchColumns" => "Not available here: this preview's results keep their own columns",
-        "searchDrivesOn" => "Not available here: this preview's Search reads no other drive",
         "startTab" | "afterScan" | "oTreemap" => "Not available here: this preview does not act on it",
         _ => "Not available here",
     }
@@ -686,14 +685,12 @@ pub(crate) mod tests {
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
         d.set("searchDrivesOn", "D:\\");
         d.set("searchMaxHits", "123457");
-        assert_eq!(d.save().unwrap(), ["searchMaxHits"]);
+        assert_eq!(d.save().unwrap(), ["searchDrivesOn", "searchMaxHits"]);
         let saved = Settings::load_from(&file);
         assert_eq!(saved.get("searchMaxHits"), Some("123457"), "a typed number is kept as typed");
-        // the drives Search may read are not this preview's to write (its Search reads none):
-        // none of their keys is touched, so another window's Off list and the legacy switch stay
-        for k in stored_keys("searchDrivesOn") {
-            assert!(saved.get(k).is_none(), "{k}");
-        }
+        assert_eq!(saved.get("searchDrivesOn"), Some(r"D:\"));
+        assert_eq!(saved.get("searchDrivesOff"), Some(""));
+        assert_eq!(saved.bool("oSearchDrives"), Some(false));
         let _ = std::fs::remove_dir_all(root);
     }
 
