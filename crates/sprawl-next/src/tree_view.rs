@@ -19,6 +19,7 @@
 //! needs the Advisor's analysis: until a host gives [`TreeView::owner`] the column is empty).
 
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use mdshared_ui::gfx::{mix, Face, Painter, Rect};
@@ -33,7 +34,7 @@ use sprawl_shell::settings::Settings;
 use sprawl_shell::tables_logic::{self as logic, DEFAULT_SORTS, TREE};
 use sprawl_shell::tables_rows_logic as rows_logic;
 
-use crate::listing::{self, size, draw_card, draw_row_bg, geo, icon, panes, pct_cell, row_inks, vk, Grid, Headed, Hot, Picks, Reaction, RowNodes, Scan, Skin, Types, ROW_H};
+use crate::listing::{self, size, draw_card, draw_row_bg, geo, icon, panes, pct_cell, row_inks, vk, Grid, Headed, Hot, Picks, Reaction, RowNodes, Scan, Skin, Top, Types};
 
 /// The settings key of the tree's columns: widths, sort, order and the hidden ones, as the
 /// toolkit's table writes them. A key of this front end's own, so the WinUI front end's
@@ -142,12 +143,12 @@ impl TreeView {
         self.loaded.clear();
         self.child_stack.clear();
         self.picks = Picks::default();
-        self.grid.scroll = 0.0;
+        self.grid.reset_for_scan();
         if self.scan.is_some() {
             self.outline.set_children(None, [Node::branch(ROOT)]);
             self.outline.expand(&ROOT);
             self.fill();
-            self.picks.selected = Some(ROOT);
+            self.picks.select(Some(ROOT));
         }
     }
 
@@ -156,8 +157,14 @@ impl TreeView {
     }
 
     /// How the children are ordered now: the column and whether it runs biggest first.
+    #[cfg(test)]
     pub fn sort(&self) -> (usize, bool) {
         self.sort
+    }
+
+    /// How many rows are on screen.
+    pub fn row_count(&self) -> usize {
+        self.outline.visible().len()
     }
 
     /// The rows on screen, top to bottom: node and depth.
@@ -172,16 +179,26 @@ impl TreeView {
 
     // ------------------------------------------------------------------ the rows
 
+    /// How the outline takes node `c`: a folder with children opens, anything else is a leaf.
+    fn node_of(&self, c: usize) -> Node<usize> {
+        match &self.scan {
+            Some(scan) if scan.tree.nodes[c].is_dir && !scan.tree.nodes[c].children.is_empty() => Node::branch(c),
+            _ => Node::leaf(c),
+        }
+    }
+
     /// The children of `n` as the outline takes them, in the order of the sort.
     fn kids(&self, n: usize) -> Vec<Node<usize>> {
         let Some(scan) = &self.scan else { return Vec::new() };
         let t = &scan.tree;
         let mut kids = t.nodes[n].children.clone();
         kids.sort_by(|&a, &b| logic::cmp_children(t, &scan.alloc, self.sort, a, b));
-        kids.into_iter().map(|c| if t.nodes[c].is_dir && !t.nodes[c].children.is_empty() { Node::branch(c) } else { Node::leaf(c) }).collect()
+        kids.into_iter().map(|c| self.node_of(c)).collect()
     }
 
-    /// Gives every open folder that waits for its children the children it was opened for.
+    /// Gives every open folder that waits for its children the children it was opened for. (One
+    /// folder at a time: each hand-over makes the outline's rows again, which is what a single
+    /// click can afford; the jobs that touch many folders use [`rebuild`](Self::rebuild).)
     fn fill(&mut self) {
         loop {
             let wanted = self.outline.wanted();
@@ -194,20 +211,55 @@ impl TreeView {
                 self.loaded.insert(id);
             }
         }
+        self.picks.touch();
+    }
+
+    /// The outline made again in one pass, for a job that changes many folders (the toolkit's
+    /// outline flattens every row again after each change it is told of, so a change per folder
+    /// costs the rows on screen each time and Expand All on a big scan was quadratic).
+    ///
+    /// Every folder of `loaded` is given its children while only the root is a row (so each hand-over
+    /// flattens one row), then the folders of `open` are opened from the deepest up (a folder
+    /// opened under a closed one is kept for later and costs nothing), the root last: the rows
+    /// are flattened once, at the end. A folder keeps the order its children were in unless
+    /// `reorder` says they are sorted again.
+    fn rebuild(&mut self, open: &HashSet<usize>, loaded: &HashSet<usize>, reorder: bool) {
+        if self.scan.is_none() {
+            return;
+        }
+        let old = std::mem::take(&mut self.outline);
+        let mut o: Outline<usize> = Outline::new();
+        o.set_children(None, [Node::branch(ROOT)]);
+        let mut order = Vec::new();
+        let mut stack = vec![ROOT];
+        while let Some(id) = stack.pop() {
+            if !loaded.contains(&id) {
+                continue;
+            }
+            let kids = if !reorder && self.loaded.contains(&id) { old.children(Some(&id)).iter().map(|&c| self.node_of(c)).collect() } else { self.kids(id) };
+            stack.extend(kids.iter().rev().map(|k| *k.id()));
+            o.set_children(Some(&id), kids);
+            order.push(id);
+        }
+        for id in order.iter().rev() {
+            if open.contains(id) {
+                o.expand(id);
+            }
+        }
+        self.outline = o;
+        self.loaded = order.into_iter().collect();
+        self.fill();
     }
 
     /// The sort changed: every folder that has its children is given them again, in the new
-    /// order (one whose order is the same is left alone).
+    /// order.
     fn resort(&mut self) {
-        let ids: Vec<usize> = self.loaded.iter().copied().collect();
-        for id in ids {
-            let kids = self.kids(id);
-            let now: Vec<usize> = self.outline.children(Some(&id)).to_vec();
-            if now.len() != kids.len() || now.iter().zip(&kids).any(|(a, b)| a != b.id()) {
-                self.outline.set_children(Some(&id), kids);
-            }
+        if self.loaded.is_empty() {
+            return;
         }
-        self.fill();
+        let open: HashSet<usize> = self.outline.expanded().into_iter().collect();
+        let loaded = self.loaded.clone();
+        self.rebuild(&open, &loaded, true);
     }
 
     /// Sorts by column `c` as a click on its title does (`next_sort`): another column starts
@@ -255,7 +307,7 @@ impl TreeView {
 
     /// The row the keyboard is on, if the scan has one.
     pub fn selected(&self) -> Option<usize> {
-        self.picks.selected
+        self.picks.selected()
     }
 
     /// Opens every folder above `n`, makes `n` the only pick and scrolls to it (`reveal`).
@@ -268,11 +320,13 @@ impl TreeView {
             p = scan.tree.nodes[i].parent;
         }
         for id in above.into_iter().rev() {
-            self.outline.expand(&id);
-            self.fill();
+            // a folder that is open already costs nothing (each change flattens the rows)
+            if !self.outline.is_expanded(&id) {
+                self.outline.expand(&id);
+                self.fill();
+            }
         }
-        self.picks.marked.clear();
-        self.picks.selected = Some(n);
+        self.picks.pick_only(n);
         self.reveal(area);
     }
 
@@ -280,7 +334,7 @@ impl TreeView {
     /// False when the row is the root or there is none.
     pub fn select_parent(&mut self, area: Rect) -> bool {
         let Some(scan) = self.scan.clone() else { return false };
-        let Some(s) = self.picks.selected else { return false };
+        let Some(s) = self.picks.selected() else { return false };
         let Some(parent) = scan.tree.nodes[s].parent else { return false };
         self.child_stack.push(s);
         self.reveal_node(area, parent);
@@ -299,18 +353,30 @@ impl TreeView {
         }
     }
 
-    /// Opens `n` and everything under it (the row menu's Expand All, the number pad's `*`).
+    /// Opens `n` and everything under it (the row menu's Expand All, the number pad's `*`):
+    /// every folder below is given its children and opened, and the rows are flattened once.
     pub fn expand_all(&mut self, n: usize) {
-        // the folders below are not given their children until they open: open, fill, and open
-        // what arrived, until nothing new does
-        loop {
-            let before = self.outline.visible().len();
-            self.outline.expand_all(&n);
-            self.fill();
-            if self.outline.visible().len() == before {
-                break;
+        let Some(scan) = self.scan.clone() else { return };
+        let t = &scan.tree;
+        let mut open: HashSet<usize> = self.outline.expanded().into_iter().collect();
+        let mut loaded = self.loaded.clone();
+        let mut folders = Vec::new();
+        let mut stack = vec![n];
+        while let Some(x) = stack.pop() {
+            if t.nodes[x].is_dir && !t.nodes[x].children.is_empty() {
+                folders.push(x);
+                stack.extend(t.nodes[x].children.iter().copied());
             }
         }
+        // nothing to open: the rows are as they were
+        if folders.iter().all(|f| open.contains(f) && loaded.contains(f)) {
+            return;
+        }
+        for f in folders {
+            open.insert(f);
+            loaded.insert(f);
+        }
+        self.rebuild(&open, &loaded, false);
     }
 
     /// Opens every folder down to `depth` levels under the root (a picture's run uses it).
@@ -331,30 +397,35 @@ impl TreeView {
         }
     }
 
-    /// F4: every folder closed but the root, and the picks left are the rows still on screen.
+    /// F4: every folder closed but the root, which is open (`{ROOT}` in the WinUI front end), and
+    /// the picks left are the rows still on screen.
     pub fn collapse_all(&mut self) {
-        for id in self.outline.expanded() {
-            if id != ROOT {
-                self.outline.collapse(&id);
-            }
+        if self.scan.is_some() {
+            // a new outline over the root's children alone: closing folder by folder would
+            // flatten the rows after each one
+            self.outline = Outline::new();
+            self.loaded.clear();
+            self.outline.set_children(None, [Node::branch(ROOT)]);
+            self.outline.expand(&ROOT);
+            self.fill();
         }
         let shown: HashSet<usize> = self.outline.visible().iter().map(|r| r.id).collect();
-        self.picks.marked.retain(|n| shown.contains(n));
-        if self.picks.selected.is_some_and(|s| !shown.contains(&s)) {
-            self.picks.selected = Some(ROOT);
+        self.picks.retain_marks(|n| shown.contains(n));
+        if self.picks.selected().is_some_and(|s| !shown.contains(&s)) {
+            self.picks.select(Some(ROOT));
         }
     }
 
     /// The keyboard's row, or the first.
     fn key_row(&self) -> usize {
-        self.picks.selected.and_then(|n| self.outline.index_of(&n)).unwrap_or(0)
+        self.picks.selected().and_then(|n| self.outline.index_of(&n)).unwrap_or(0)
     }
 
     // ------------------------------------------------------------------ the footer
 
     pub fn footer_left(&self) -> String {
         match &self.scan {
-            Some(scan) => self.picks.footer(&OutlineRows(&self.outline), &scan.tree),
+            Some(scan) => self.picks.footer(&scan.tree),
             None => String::new(),
         }
     }
@@ -363,12 +434,41 @@ impl TreeView {
         self.scan.as_ref().map(|s| s.footer_right()).unwrap_or_default()
     }
 
-    /// What a command acts on: the top-most picked nodes, or the keyboard's row.
+    /// What a delete acts on: the top-most picked nodes, or the keyboard's row.
+    #[cfg(test)]
     pub fn targets(&self) -> Vec<usize> {
         match &self.scan {
-            Some(scan) => self.picks.targets(&OutlineRows(&self.outline), &scan.tree),
+            Some(scan) => self.picks.targets(&scan.tree),
             None => Vec::new(),
         }
+    }
+
+    /// The row a single-item command acts on: the one clicked or the keyboard is on.
+    pub fn primary(&self) -> Option<usize> {
+        self.picks.primary()
+    }
+
+    /// Every row picked, nested ones and the root included.
+    pub fn picked(&self) -> Vec<usize> {
+        self.picks.picked(&OutlineRows(&self.outline))
+    }
+
+    /// The top-most picked rows and their size (worked out once for the picks as they are).
+    pub fn top(&self) -> Rc<Top> {
+        match &self.scan {
+            Some(scan) => self.picks.top(&scan.tree),
+            None => Rc::new(Top { nodes: Vec::new(), size: 0 }),
+        }
+    }
+
+    /// Makes `n` the only pick with its folders above open, as Select Parent leaves a row (a
+    /// command from another tab acts on the row the user had there).
+    pub fn carry(&mut self, area: Rect, n: usize) -> bool {
+        if self.scan.as_ref().is_none_or(|s| n >= s.tree.nodes.len()) {
+            return false;
+        }
+        self.reveal_node(area, n);
+        true
     }
 
     // ------------------------------------------------------------------ drawing
@@ -383,9 +483,9 @@ impl TreeView {
         if t.nodes[n].is_compressed() { format!("{} \u{b7} compressed", t.nodes[n].name) } else { t.nodes[n].name.clone() }
     }
 
-    /// Draws the view in `area`: the tree on the left, the file types on the right. `bar_active`
-    /// lights the scroll bar the pointer is on. Only the rows on screen are worked on.
-    pub fn draw(&mut self, p: &mut Painter, skin: &Skin, area: Rect, bar_active: bool) {
+    /// Draws the view in `area`: the tree on the left, the file types on the right. `bars` says
+    /// which of the two scroll bars the pointer is on, to light it. Only the rows on screen are worked on.
+    pub fn draw(&mut self, p: &mut Painter, skin: &Skin, area: Rect, bars: (bool, bool)) {
         let (left, right) = panes(area);
         let g = geo(left);
         self.grid.layout(&g);
@@ -406,15 +506,11 @@ impl TreeView {
                     self.draw_row(p, skin, &scan, r, i, picked, cols);
                 }
             }
-            None => {
-                let text = "Nothing scanned yet.";
-                let w = p.measure(Face::Ui, 13.0, text).min(g.rows.w);
-                p.text(Face::Ui, 13.0, g.rows.x + (g.rows.w - w) / 2.0, g.rows.y + (g.rows.h / 3.0).max(ROW_H), text, skin.pal.faint, g.rows.w);
-            }
+            None => self.grid.draw_note(p, skin, g.rows),
         }
         p.restore(clip);
-        self.grid.draw_bar(p, skin, &g, count, bar_active);
-        self.types.draw(p, skin, self.scan.as_deref(), right, false);
+        self.grid.draw_bar(p, skin, &g, count, bars.0);
+        self.types.draw(p, skin, self.scan.as_deref(), right, bars.1);
     }
 
     /// The open menu of columns, over everything the host drew, in its window `w` by `h`.
@@ -597,7 +693,7 @@ impl TreeView {
     fn reveal(&mut self, area: Rect) {
         let (_, _, g) = self.rows_geo(area);
         let rows = self.grid.rows(g.rows, self.outline.visible().len());
-        if let Some(i) = self.picks.selected.and_then(|n| self.outline.index_of(&n)) {
+        if let Some(i) = self.picks.selected().and_then(|n| self.outline.index_of(&n)) {
             self.grid.scroll = rows.reveal(i);
         }
     }
@@ -610,7 +706,8 @@ impl TreeView {
 
     /// The menu key or Shift+F10: the row menu at the keyboard's row.
     pub fn menu_key(&mut self, area: Rect) -> Reaction {
-        let Some(n) = self.picks.selected.filter(|n| self.outline.index_of(n).is_some()) else { return Reaction::default() };
+        // with no row of the keyboard's on screen the first row is the one (`row_menu_by_key`)
+        let Some(n) = self.picks.selected().filter(|n| self.outline.index_of(n).is_some()).or_else(|| self.outline.visible().first().map(|r| r.id)) else { return Reaction::default() };
         self.picks.menu_on(n);
         self.reveal(area);
         let (_, _, g) = self.rows_geo(area);
@@ -640,13 +737,13 @@ impl TreeView {
                 return Reaction::redraw();
             }
             KeyName::Char('*') => {
-                if let Some(n) = self.picks.selected {
+                if let Some(n) = self.picks.selected() {
                     self.expand_all(n);
                     return Reaction::redraw();
                 }
                 return Reaction::default();
             }
-            KeyName::Escape if !self.picks.marked.is_empty() => {
+            KeyName::Escape if !self.picks.marked().is_empty() => {
                 self.picks.drop_marks();
                 return Reaction::redraw();
             }
@@ -683,14 +780,18 @@ impl TreeView {
                 37 if open => self.toggle(node),
                 37 => {
                     if let Some(parent) = n.parent {
-                        // Shift: the folder above joins the picks, covering the row left;
-                        // without it the picks went above
+                        // Shift: the row left and the folder above both join the picks (the folder
+                        // covers the row, which a delete counts once); without it the picks went
+                        // above (`shift_left_picks`)
                         if shift {
-                            self.picks.marked.insert(parent);
+                            if let Some(left) = self.picks.selected_listed(&OutlineRows(&self.outline)) {
+                                self.picks.mark(left);
+                            }
+                            self.picks.mark(parent);
                         } else {
-                            self.picks.marked.clear();
+                            self.picks.clear_marks();
                         }
-                        self.picks.selected = Some(parent);
+                        self.picks.select(Some(parent));
                         self.reveal(area);
                         return Reaction::redraw();
                     }
@@ -707,7 +808,7 @@ impl TreeView {
                 match hit {
                     Some(i) => {
                         if !rows_logic::type_find_keeps_picks(at, i) {
-                            self.picks.marked.clear();
+                            self.picks.clear_marks();
                         }
                         self.go(area, at, i, false, true);
                         return Reaction::redraw();
@@ -730,6 +831,7 @@ impl TreeView {
 mod tests {
     use super::*;
     use crate::listing::tests::tree_of;
+    use crate::listing::ROW_H;
     use mdshared_ui::host::KeyPress;
 
     const AREA: Rect = Rect { x: 0.0, y: 0.0, w: 1200.0, h: 400.0 };
@@ -760,7 +862,7 @@ mod tests {
         let v = view();
         // docs 510, media 400, c.txt 5
         assert_eq!(names(&v), ["fixture", " docs", " media", " c.txt"]);
-        assert_eq!(v.picks.selected, Some(ROOT));
+        assert_eq!(v.picks.selected(), Some(ROOT));
         assert_eq!(v.sort(), (2, true));
     }
 
@@ -822,22 +924,22 @@ mod tests {
         let (x, y) = at(1);
         v.grid.layout(&g);
         v.press(AREA, x, y, Button::Left, 1, Mods::default());
-        assert_eq!(v.picks.selected, Some(1));
+        assert_eq!(v.picks.selected(), Some(1));
         // Ctrl+click on media (row 5) joins it
         let (x, y) = at(5);
         v.press(AREA, x, y, Button::Left, 1, Mods { ctrl: true, ..Mods::default() });
-        assert_eq!(v.picks.marked.iter().copied().collect::<Vec<_>>(), [1, 5]);
+        assert_eq!(v.picks.marked().iter().copied().collect::<Vec<_>>(), [1, 5]);
         // Shift+click on row 8 picks the run from the keyboard's row (media) down
         let (x, y) = at(8);
         v.press(AREA, x, y, Button::Left, 1, Mods { shift: true, ..Mods::default() });
-        assert_eq!(v.picks.marked.iter().copied().collect::<Vec<_>>(), [5, 6, 7, 8]);
+        assert_eq!(v.picks.marked().iter().copied().collect::<Vec<_>>(), [5, 6, 7, 8]);
         assert!(v.footer_left().starts_with("2 picked"), "{}", v.footer_left());
         // Esc drops the picks
         key(&mut v, KeyName::Escape);
-        assert!(v.picks.marked.is_empty());
+        assert!(v.picks.marked().is_empty());
         // Ctrl+A picks every row on screen
         key_with(&mut v, KeyName::Char('a'), Mods { ctrl: true, ..Mods::default() });
-        assert_eq!(v.picks.marked.len(), 9);
+        assert_eq!(v.picks.marked().len(), 9);
         assert_eq!(v.targets(), [1, 5, 8]);
     }
 
@@ -851,23 +953,23 @@ mod tests {
         // row 1 (docs) is at depth 1: its chevron is at 8 + 16 .. 8 + 16 + 12
         v.press(AREA, g.rows.x + 8.0 + 16.0 + 5.0, y, Button::Left, 1, Mods { ctrl: true, ..Mods::default() });
         assert!(v.is_open(1), "Ctrl on the chevron opens it and picks nothing else");
-        assert!(v.picks.marked.is_empty());
+        assert!(v.picks.marked().is_empty());
         v.press(AREA, g.rows.x + 300.0, y, Button::Left, 2, Mods::default());
         assert!(!v.is_open(1));
-        assert_eq!(v.picks.selected, Some(1));
+        assert_eq!(v.picks.selected(), Some(1));
     }
 
     #[test]
     fn the_keys_move_open_and_close_as_the_winui_tree_view_does() {
         let mut v = view();
         key(&mut v, KeyName::Down);
-        assert_eq!(v.picks.selected, Some(1));
+        assert_eq!(v.picks.selected(), Some(1));
         key(&mut v, KeyName::Right);
         assert!(v.is_open(1));
         key(&mut v, KeyName::Right);
-        assert_eq!(v.picks.selected, Some(3), "Right on an open folder goes into it");
+        assert_eq!(v.picks.selected(), Some(3), "Right on an open folder goes into it");
         key(&mut v, KeyName::Left);
-        assert_eq!(v.picks.selected, Some(1), "Left on a closed one goes up");
+        assert_eq!(v.picks.selected(), Some(1), "Left on a closed one goes up");
         key(&mut v, KeyName::Left);
         assert!(!v.is_open(1));
         key(&mut v, KeyName::Enter);
@@ -875,16 +977,16 @@ mod tests {
         // Shift+Down picks the run
         key_with(&mut v, KeyName::Down, Mods { shift: true, ..Mods::default() });
         key_with(&mut v, KeyName::Down, Mods { shift: true, ..Mods::default() });
-        assert_eq!(v.picks.marked.iter().copied().collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(v.picks.marked().iter().copied().collect::<Vec<_>>(), [1, 2, 3]);
         key(&mut v, KeyName::Up);
-        assert!(v.picks.marked.is_empty());
+        assert!(v.picks.marked().is_empty());
         key(&mut v, KeyName::End);
-        assert_eq!(v.picks.selected, Some(8));
+        assert_eq!(v.picks.selected(), Some(8));
         key(&mut v, KeyName::Home);
-        assert_eq!(v.picks.selected, Some(ROOT));
+        assert_eq!(v.picks.selected(), Some(ROOT));
         // typing finds the next name that starts with it
         key(&mut v, KeyName::Char('m'));
-        assert_eq!(v.picks.selected, Some(5));
+        assert_eq!(v.picks.selected(), Some(5));
         // * opens everything under the row, F4 closes it all
         key(&mut v, KeyName::Home);
         key(&mut v, KeyName::Char('*'));
@@ -929,6 +1031,6 @@ mod tests {
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let mut bmp = mdshared_text::Bitmap::new(1200, 400);
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-        v.draw(&mut p, &Skin::new(true, false, false), AREA, false);
+        v.draw(&mut p, &Skin::new(true, false, false), AREA, (false, false));
     }
 }
