@@ -2959,7 +2959,12 @@ mod run_tests {
         held.clear();
         let plan = c.plan_run(ticks.into_iter().map(|(_, f)| f), &mut held, &t, &never, &clean::Spare::default(), false, |_| None, |_| None);
         assert!(plan.items().is_empty());
-        assert_eq!(held, ["missing: not cleaned, review the external command again", "failed: not cleaned, review the external command again"]);
+        if sprawl_core::is_elevated() {
+            // elevated (a CI runner is), the administrator check refuses npm before the review is asked
+            assert!(held.len() == 2 && held.iter().zip(["missing", "failed"]).all(|(h, t)| h.starts_with(&format!("{t}: not cleaned, not run as administrator: "))), "{held:?}");
+        } else {
+            assert_eq!(held, ["missing: not cleaned, review the external command again", "failed: not cleaned, review the external command again"]);
+        }
         // a compression: the refusal shown stays the one shown while the review is open
         let command = format!("{}xpress8k {}", sprawl_advisor::remedies::COMPRESS, sprawl_advisor::rules::ps_quote(&format!("{}\\*", packed.display())));
         let mut f = finding(&packed, Risk::Green, Remedy::Command, Action::Tool { command: command.clone() });
@@ -3018,9 +3023,15 @@ mod run_tests {
         assert_eq!(held, ["item: not cleaned, the external command wasn't shown as runnable in this review", "rule: not cleaned, the external command wasn't shown as runnable in this review"]);
         let mut held = Vec::new();
         let plan = c.plan_run(ticks.iter().cloned().map(|(_, f)| f), &mut held, &t, &never, &clean::Spare::default(), false, |_| None, |_| None);
-        assert_eq!(titles(plan.items()), ["good"]);
-        assert_eq!(plan.work[0].5.as_ref().map(|r| r.description()), Some(clean::ReviewedExternal::for_test(&good).description()));
-        assert_eq!(held, ["item: not cleaned, review the external command again", "rule: not cleaned, review the external command again"]);
+        if sprawl_core::is_elevated() {
+            // elevated (a CI runner is), the administrator check refuses npm before any receipt is read
+            assert!(plan.items().is_empty());
+            assert!(held.len() == 3 && held.iter().all(|h| h.contains(": not cleaned, not run as administrator: ")), "{held:?}");
+        } else {
+            assert_eq!(titles(plan.items()), ["good"]);
+            assert_eq!(plan.work[0].5.as_ref().map(|r| r.description()), Some(clean::ReviewedExternal::for_test(&good).description()));
+            assert_eq!(held, ["item: not cleaned, review the external command again", "rule: not cleaned, review the external command again"]);
+        }
         // the review closed: the receipt is still in hand, and no longer lets the item run
         c.close_review();
         let (picked, held) = c.shown_as_runnable(vec![(0, good)]);
