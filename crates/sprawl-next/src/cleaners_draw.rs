@@ -152,6 +152,8 @@ pub fn fit_pieces(measure: &mut dyn FnMut(&str) -> f32, pieces: &[Piece], room: 
 
 /// What a draw needs besides the page: the painter, the colours and the hits made so far.
 struct D<'a, 'p> {
+    #[cfg(test)]
+    rendered_sizes: Vec<(&'static str, String)>,
     p: &'a mut Painter<'p>,
     /// The rail's row height: 29, closer when the rail is short for its rows.
     rail_row: f32,
@@ -324,8 +326,9 @@ impl D<'_, '_> {
                 at += self.p.text(Face::Ui, 12.0, at, cy, sep, t.t3, room);
                 so_far += sep;
             }
-            at += self.p.text(Face::Ui, 12.0, at, cy, &piece.text, tone_colour(&t, piece.tone), (x + room - at).max(0.0) + 1.0);
-            so_far += &piece.text;
+            let text = crate::cleaners_page::piece_text(piece, i == 0);
+            at += self.p.text(Face::Ui, 12.0, at, cy, &text, tone_colour(&t, piece.tone), (x + room - at).max(0.0) + 1.0);
+            so_far += &text;
         }
         so_far
     }
@@ -404,7 +407,12 @@ pub fn draw(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
 fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     let pal = *f.pal;
     let t = tones(&pal, f.ink, f.high_contrast);
-    let mut d = D { p, pal, t, rail_row: RAIL_ROW, hc: f.high_contrast, hits: Vec::new(), hover: pg.hover.clone(), held: pg.held().cloned(), sel_top: None, subs: Vec::new() };
+    let mut d = D {
+        p, pal, t, rail_row: RAIL_ROW, hc: f.high_contrast, hits: Vec::new(), hover: pg.hover.clone(),
+        held: pg.held().cloned(), sel_top: None, subs: Vec::new(),
+        #[cfg(test)]
+        rendered_sizes: Vec::new(),
+    };
     let mut geo = Geo { gen: pg.report().map(|r| r.tree), ..Geo::default() };
 
     // the summary takes the legend's real height: a narrow window wraps it
@@ -443,6 +451,8 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
         field::draw(d.p, &gpal, goal, &mut pg.goal, look, f.view.caret_on && focused);
         d.hits.push((goal, Hit::Goal));
     }
+    #[cfg(test)]
+    { geo.rendered_sizes = std::mem::take(&mut d.rendered_sizes); }
     let D { p, hits, hover, held, sel_top, subs, .. } = d;
     geo.hits = hits;
     geo.sel_top = sel_top;
@@ -529,6 +539,15 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart]) {
         pg.frozen()
     };
     d.button_left_of(&mut at, cy, 28.0, "Check again", Some(glyph::RELOAD), Kind::Secondary, Hit::Check, why);
+    let (line, details) = pg.status();
+    let link = "Details";
+    let lw = if details.is_empty() { 0.0 } else { d.p.measure(Face::Ui, 12.0, link) };
+    let lx = at - 8.0 - lw;
+    if lw > 0.0 {
+        let hot = d.hover == Some(Hit::StatusDetails);
+        d.p.text(Face::Ui, 12.0, lx, cy, link, if hot { t.t0 } else { t.link }, lw + 1.0);
+        d.hits.push((Rect::new(lx - 2.0, cy - 10.0, lw + 4.0, 20.0), Hit::StatusDetails));
+    }
     let Some(_) = pg.report() else {
         let msg = match reading {
             Some(n) => format!("Reading the folders the cleaners look at... {} items", sprawl_shell::format::thousands(n)),
@@ -539,7 +558,7 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart]) {
                 None => "Press Check to read the folders the cleaners look at.".into(),
             },
         };
-        d.p.text(Face::Ui, 15.0, x, cy, &msg, t.t2, at - x - 12.0);
+        d.p.text(Face::Ui, 15.0, x, cy, &msg, t.t2, lx - x - 12.0);
         if reading.is_some() {
             let phase = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) % 1600) as f32 / 1600.0;
             let pal = d.pal;
@@ -549,25 +568,18 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart]) {
     };
     let (total, apps, estimated) = pg.total();
     let head = if total > 0 { total_size(total, estimated) } else { "Nothing to clean".into() };
+    #[cfg(test)]
+    d.rendered_sizes.push(("headline", head.clone()));
     let w = d.p.text(Face::Semibold, 20.0, x, cy, &head, t.t0, at - x);
     if total > 0 {
         let rest = format!("in {apps} {} caches, logs and crash reports", if apps == 1 { "application's" } else { "applications'" });
         d.p.text(Face::Ui, 15.0, x + w + 10.0, cy + 1.0, &rest, t.t2, (at - x - w - 10.0).max(0.0));
     }
     // the status line and its Details, right-aligned before Check again
-    let (line, details) = pg.status();
-    let link = "Details";
-    let lw = if details.is_empty() { 0.0 } else { d.p.measure(Face::Ui, 12.0, link) };
     let room = (at - 8.0 - lw - 10.0 - (x + w + 380.0)).max(60.0);
     let shown = d.p.elide(Face::Ui, 12.0, &line, room);
     let sw = d.p.measure(Face::Ui, 12.0, &shown);
-    let lx = at - 8.0 - lw;
     d.p.text(Face::Ui, 12.0, lx - (if lw > 0.0 { 8.0 } else { 0.0 }) - sw, cy, &shown, t.t3, sw + 1.0);
-    if lw > 0.0 {
-        let hot = d.hover == Some(Hit::StatusDetails);
-        d.p.text(Face::Ui, 12.0, lx, cy, link, if hot { t.t0 } else { t.link }, lw + 1.0);
-        d.hits.push((Rect::new(lx - 2.0, cy - 10.0, lw + 4.0, 20.0), Hit::StatusDetails));
-    }
     // the kinds, biggest first
     let pal = d.pal;
     let bar = Rect::new(x, r.y + 48.0, right - x, 12.0);
@@ -651,9 +663,14 @@ fn rail_draw(pg: &CleanersPage, d: &mut D, rail: Rect, geo: &mut Geo) {
     let (total, _, estimated) = pg.total();
     let all_n = if have { pg.rows.len().to_string() } else { String::new() };
     let all_s = if have { total_size(total, estimated) } else { String::new() };
+    #[cfg(test)]
+    d.rendered_sizes.push(("rail all", all_s.clone()));
     y = rail_row(pg, d, x, y, w, Entry::All, Mark::Icon(glyph::OUTLINE), "All", &all_n, &all_s);
     for (g, n, b, estimated) in pg.kinds() {
-        y = rail_row(pg, d, x, y, w, Entry::Kind(g), Mark::None, GROUPS[g], &n.to_string(), &total_size(b, estimated));
+        let value = total_size(b, estimated);
+        #[cfg(test)]
+        d.rendered_sizes.push(("rail kind", value.clone()));
+        y = rail_row(pg, d, x, y, w, Entry::Kind(g), Mark::None, GROUPS[g], &n.to_string(), &value);
     }
     // the privacy cleaners: shown only while Settings turns them on
     if pg.privacy_on {
@@ -732,7 +749,7 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
             let why = match pg.report() {
                 _ if pg.frozen().is_some() => pg.frozen(),
                 None => Some(WHY_NOT_READ),
-                Some(r) if sprawl_shell::cleaners_rows::usual_keys(r, &pg.memory, pg.cleanup.ticked()).is_empty() => Some(WHY_NO_USUAL),
+                Some(_) if pg.usual_keys().is_empty() => Some(WHY_NO_USUAL),
                 Some(_) => None,
             };
             d.button_left_of(&mut right, cy, 26.0, "Tick my usual ones", None, Kind::Secondary, Hit::Usual, why);
@@ -804,7 +821,10 @@ fn apps_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
         if c.group != last {
             last = c.group;
             if let Some(&(_, _, b, estimated)) = kinds.iter().find(|k| GROUPS[k.0] == c.group) {
-                y = kind_head(d, x, y, w, c.group, &total_size(b, estimated));
+                let value = total_size(b, estimated);
+                #[cfg(test)]
+                d.rendered_sizes.push(("group", value.clone()));
+                y = kind_head(d, x, y, w, c.group, &value);
             }
         }
         // the application's row: its chevron, tick, name, parts and size
@@ -1473,7 +1493,7 @@ fn status_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32) -> f
     y = title_line(d, x, y, w, "What was read for this list", "");
     for (label, text) in rows {
         y = details_lab(d, x, y, label);
-        y += d.para(Face::Ui, 12.5, x, y, w, &pg.shown_text(&text), t.t1);
+        y += d.p.paragraph_wrapped(Face::Ui, 12.5, x, y, w, &pg.shown_text(&text), t.t1, mdshared_ui::gfx::Wrap::Anywhere);
     }
     y
 }

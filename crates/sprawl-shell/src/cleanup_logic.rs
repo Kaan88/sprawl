@@ -742,6 +742,15 @@ pub fn machine_wide(f: &Finding) -> bool {
 
 /// Why a finding can't be ticked, or None when it can.
 pub fn untickable(f: &Finding, counted: bool) -> Option<&'static str> {
+    untickable_with(f, counted, || std::env::var_os("USERPROFILE").map(PathBuf::from))
+}
+
+/// Why a finding cannot be ticked for the supplied account.
+pub fn untickable_in(f: &Finding, counted: bool, home: Option<&Path>) -> Option<&'static str> {
+    untickable_with(f, counted, || home)
+}
+
+fn untickable_with<P: AsRef<Path>>(f: &Finding, counted: bool, home: impl FnOnce() -> Option<P>) -> Option<&'static str> {
     if !matches!(f.remedy, Remedy::Delete | Remedy::Command) || f.risk == Risk::Red {
         return Some("");
     }
@@ -752,7 +761,7 @@ pub fn untickable(f: &Finding, counted: bool) -> Option<&'static str> {
     // a tool's own clean-up acts on the account running it: only the user's own folders (a
     // compress acts on the files named, for every account alike)
     if matches!(action, Action::Tool { .. }) && !sprawl_advisor::remedies::is_compress(&action) && !machine_wide(f) {
-        let mine = std::env::var_os("USERPROFILE").is_some_and(|home| PathBuf::from(key(&f.path)).starts_with(PathBuf::from(home.to_string_lossy().to_lowercase())));
+        let mine = home().is_some_and(|home| PathBuf::from(key(&f.path)).starts_with(PathBuf::from(home.as_ref().to_string_lossy().to_lowercase())));
         if !mine {
             return Some("Another account's");
         }
@@ -856,7 +865,14 @@ pub fn counts_as_space(f: &Finding) -> bool {
 
 /// What "Tick the safe ones" may tick.
 pub fn safe_tick(f: &Finding, counted: bool) -> bool {
-    counts_as_space(f) && untickable(f, counted).is_none() && held_in_app(f).is_none() && f.risk == Risk::Green && !sprawl_advisor::remedies::compresses(f) && !sprawl_advisor::remedies::shrinks(f) && f.builtin && !f.heuristic() && !f.other_account() && !matches!(f.source, Source::Model(_)) && f.bytes >= 1 << 20
+    counts_as_space(f) && untickable(f, counted).is_none() && held_in_app(f).is_none()
+        && safe_tick_candidate(f) && !f.other_account()
+}
+
+/// The rule and size gates for a safe tick, without account or tool checks.
+pub fn safe_tick_candidate(f: &Finding) -> bool {
+    f.risk == Risk::Green && !sprawl_advisor::remedies::compresses(f) && !sprawl_advisor::remedies::shrinks(f)
+        && f.builtin && !f.heuristic() && !matches!(f.source, Source::Model(_)) && f.bytes >= 1 << 20
 }
 
 /// It needs administrator rights and this Sprawl doesn't have them: it can be ticked (for a
@@ -999,6 +1015,10 @@ impl Cleanup {
 
     /// The ticked findings of a report, in list order (index, finding).
     pub fn ticked_findings(&self, findings: &[Finding], counted: &[bool]) -> Vec<(usize, Finding)> {
+        self.ticked_findings_in(findings, |i| untickable(&findings[i], counted[i]).is_none())
+    }
+
+    pub fn ticked_findings_in(&self, findings: &[Finding], tickable: impl Fn(usize) -> bool) -> Vec<(usize, Finding)> {
         findings
             .iter()
             .enumerate()
@@ -1008,7 +1028,7 @@ impl Cleanup {
                     Some(one) => *one == k,
                     None => self.ticked.contains(&k),
                 };
-                chosen && untickable(f, counted[*i]).is_none()
+                chosen && tickable(*i)
             })
             .map(|(i, f)| (i, self.with_choices(f)))
             .collect()

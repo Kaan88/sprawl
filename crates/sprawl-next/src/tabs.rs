@@ -241,6 +241,10 @@ pub trait Body {
     /// What the window said (a command's answer), for a page that hides the footer to show.
     fn show_said(&mut self, _said: Option<&str>) {}
 
+    fn show_refusal(&mut self, reason: &str) {
+        self.show_said(Some(reason));
+    }
+
     /// A popup of the body's own (the columns' menu) is open: it takes every event first, and
     /// the window counts it among its popups.
     fn menu_open(&self) -> bool {
@@ -270,6 +274,10 @@ pub trait Body {
 
     fn redraw_timer(&self) -> Option<(&'static str, std::time::Instant)> {
         None
+    }
+
+    fn wake_timer(&mut self, _name: &str, _now: std::time::Instant) -> bool {
+        false
     }
 
     /// Finish pending memory writes on window close, within the host's time limit.

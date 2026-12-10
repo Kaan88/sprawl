@@ -102,8 +102,9 @@ impl LiveSources for Sealed {
 
     fn presence(&self, tree: &Tree, catalogue: &[sprawl_advisor::cleaners::CleanerDef], findings: &[Finding]) -> Vec<sprawl_advisor::cleaners::Presence> {
         crate::cleaners_logic::presences_in(tree, catalogue, findings, |tree, def, found| {
-            use sprawl_advisor::cleaners::{presence_in_scan, Presence};
-            if presence_in_scan(tree, def, found) { Presence::InScan } else { Presence::Absent }
+            // the packs as supplied (a picture's already expanded to its fixture)
+            use sprawl_advisor::cleaners::{fixture_presence, Presence};
+            if fixture_presence(tree, def, found) { Presence::InScan } else { Presence::Absent }
         })
     }
 
@@ -121,6 +122,8 @@ pub struct FixtureAnalysis {
     pub home: PathBuf,
     pub places: sprawl_advisor::privacy::Places,
     pub packs: Vec<RulePack>,
+    /// Whether owner tools are eligible in this fixture's selection UI.
+    pub owner_tools: bool,
 }
 
 pub fn analyse_fixture(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, fixture: &FixtureAnalysis) -> (Report, Arc<Facts>) {
@@ -190,7 +193,15 @@ fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, mea
     learned.mark_refills(&refill_observations);
     learned.apply(&mut findings);
     let quiet = findings.iter().filter(|f| learned.quiet_reason(f).is_some()).map(|f| crate::cleanup_logic::key(&f.path)).collect();
-    let catalogue = sprawl_advisor::cleaners::catalogue_with(&packs, privacy_on);
+    let catalogue = if let Some(fixture) = fixture {
+        let mut catalogue = sprawl_advisor::cleaners::catalogue(&packs);
+        if privacy_on {
+            catalogue.extend(sprawl_advisor::privacy::catalogue_for(&fixture.places));
+        }
+        catalogue
+    } else {
+        sprawl_advisor::cleaners::catalogue_with(&packs, privacy_on)
+    };
     // a community cleaner does nothing until the user turns it on, for the definition seen then
     let on: std::collections::HashSet<&str> = catalogue
         .iter()
@@ -218,8 +229,8 @@ fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, mea
     }
     let presence = match fixture {
         Some(_) => crate::cleaners_logic::presences_in(tree, &catalogue, &findings, |tree, def, found| {
-            use sprawl_advisor::cleaners::{presence_in_scan, Presence};
-            if presence_in_scan(tree, def, found) { Presence::InScan } else { Presence::Absent }
+            use sprawl_advisor::cleaners::{fixture_presence, Presence};
+            if fixture_presence(tree, def, found) { Presence::InScan } else { Presence::Absent }
         }),
         None => live.presence(tree, &catalogue, &findings),
     };
@@ -309,18 +320,31 @@ mod tests {
     fn fixture_analysis_uses_supplied_packs_and_presence_without_any_live_source() {
         let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sealed-report").unwrap();
         let home = dir.path().to_path_buf();
-        let present = home.join("Sample");
-        std::fs::create_dir(&present).unwrap();
-        let pack = RulePack::parse(&format!("[pack]\nname = 'fixture'\n[[cleaner]]\nid = 'fixture.present'\nname = 'Sample'\npresent = ['{}']\n[[cleaner.part]]\nid = 'cache'\ntitle = 'Cache'\nrisk = 'green'\npaths = ['{}\\Cache']\nwhy = 'fixture'\n", present.display(), present.display())).unwrap();
+        // A literal percent-delimited segment must stay part of a fixture path, even if
+        // the process also defines a variable by that name.
+        let present = home.join("Sample %APPDATA%");
+        let local = home.join("Local %APPDATA%");
+        let catalogue_cache = present.join("Cache");
+        let shape_cache = local.join(r"Uncatalogued\Cache");
+        let protected_cache = local.join(r"1Password\Cache");
+        for cache in [&catalogue_cache, &shape_cache, &protected_cache] {
+            std::fs::create_dir_all(cache).unwrap();
+            std::fs::File::create(cache.join("data")).unwrap().set_len(1 << 20).unwrap();
+        }
+        let pack = RulePack::parse(&format!("[pack]\nname = 'fixture'\n[[cleaner]]\nid = 'fixture.present'\nname = 'Sample'\npresent = ['{}']\n[[cleaner.part]]\nid = 'cache'\ntitle = 'Cache'\nrisk = 'green'\npaths = ['{}\\Cache', '{}']\nwhy = 'fixture'\n", present.display(), present.display(), protected_cache.display())).unwrap();
         let tree = Arc::new(sprawl_core::scan(&home, |_| {}).unwrap());
         let fixture = FixtureAnalysis {
             packs: vec![pack],
-            places: sprawl_advisor::privacy::Places { local: home.join("Local"), roaming: home.join("Roaming") },
+            owner_tools: false,
+            places: sprawl_advisor::privacy::Places { local, roaming: home.join("Roaming") },
             home,
         };
         let (report, _) = analyse_in(&tree, 1, &Memory::fresh(), true, 0, Some(&fixture), || false, &NoLiveSources);
         let i = report.catalogue.iter().position(|d| d.id == "fixture.present").unwrap();
         assert_eq!(report.presence[i], Presence::InScan);
         assert!(report.registry_counts.is_empty());
+        assert!(report.findings.iter().any(|f| f.path == catalogue_cache), "literal rule path");
+        assert!(report.findings.iter().any(|f| f.path == shape_cache), "literal shape root");
+        assert!(report.held.iter().any(|(f, _)| f.path == protected_cache), "protected in supplied LocalAppData");
     }
 }

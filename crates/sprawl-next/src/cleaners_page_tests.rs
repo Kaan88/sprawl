@@ -14,7 +14,11 @@ use std::sync::Mutex;
 
 /// This account's own folder (another account's would not be tickable).
 fn home() -> PathBuf {
-    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Users\Test"))
+    PathBuf::from(r"X:\SprawlFixture\Account")
+}
+
+fn places() -> sprawl_advisor::privacy::Places {
+    sprawl_advisor::privacy::Places { local: home().join(r"AppData\Local"), roaming: home().join(r"AppData\Roaming") }
 }
 
 fn finding_at(rule: &str, path: PathBuf, bytes: u64, risk: Risk) -> Finding {
@@ -58,7 +62,7 @@ const SLACK: &str = r"AppData\Roaming\Slack\Cache";
 /// Chrome's cache (amber), Discord's, and Slack's two: its cache, which the safety checks
 /// raised to orange, and its logs, in another account's folder (they can't be ticked).
 fn findings() -> Vec<Finding> {
-    let other = home().parent().map(|p| p.join("Someone Else")).unwrap_or_else(|| PathBuf::from(r"C:\Users\Someone Else"));
+    let other = PathBuf::from(r"X:\Users\Someone Else");
     let mut logs = finding_at("app.slack/logs", other.join(r"AppData\Roaming\Slack\logs"), 50 * MB, Risk::Green);
     logs.set_action(Action::Tool { command: "Remove-Item x".into() }, false);
     vec![
@@ -73,7 +77,7 @@ fn findings() -> Vec<Finding> {
 
 /// Chrome's cookies, as a privacy part of this account's browser.
 fn cookies() -> Finding {
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home().join(r"AppData\Local"));
+    let local = places().local;
     let id = sprawl_advisor::cleaners::part_rule_id("privacy.chrome", "cookies");
     let mut f = finding_at(&id, local.join(r"Google\Chrome\User Data\Default\Network\Cookies"), 2 * MB, Risk::Amber);
     f.title = "Cookies".into();
@@ -85,7 +89,7 @@ fn report_of(gen: u64, findings: Vec<Finding>, privacy: Vec<Finding>) -> Report 
     let found: HashSet<&str> = findings.iter().filter_map(|f| if let Source::Rule(id) = &f.source { Some(id.as_str()) } else { None }).collect();
     let presence = catalogue.iter().map(|d| if d.parts.iter().any(|p| found.contains(p.rule.as_str())) { Presence::InScan } else { Presence::Absent }).collect();
     let n = findings.len();
-    let privacy_rows = sprawl_shell::advisor_findings::privacy_rows(&privacy);
+    let privacy_rows = sprawl_shell::advisor_findings::fixture_privacy_rows(&privacy, &places());
     Report {
         facts: Arc::new(sprawl_advisor::facts::Facts::default()),
         tree: gen,
@@ -121,8 +125,15 @@ fn tree() -> Arc<Tree> {
     Arc::new(Tree { volumes: Vec::new(), root_path: home(), nodes: vec![Node { is_dir: true, ..Default::default() }], errors: 0, method: ScanMethod::Walk })
 }
 
+/// A read of `report` over `tree`, for the Advisor's tests (the shared ticks' other page).
+pub(crate) fn own_with(tree: Arc<Tree>, report: Report) -> Own {
+    let eligibility = TickEligibility::gather(&report, Some(&home()), |f| fixture_tool_held(f, false));
+    Own { tree, report, began: SystemTime::now(), roots: 0, unread: Vec::new(), derived: Derived::default(), eligibility }
+}
+
 fn own_of(report: Report) -> Own {
-    Own { tree: tree(), report, began: SystemTime::now(), roots: 3, unread: Vec::new(), derived: Derived::default() }
+    let eligibility = TickEligibility::gather(&report, Some(&home()), |f| fixture_tool_held(f, false));
+    Own { tree: tree(), report, began: SystemTime::now(), roots: 3, unread: Vec::new(), derived: Derived::default(), eligibility }
 }
 
 fn own(gen: u64) -> Own {
@@ -130,7 +141,7 @@ fn own(gen: u64) -> Own {
 }
 
 /// A page with a read taken, whose memory was read; it writes nothing (no sink).
-fn page() -> CleanersPage {
+pub(crate) fn page() -> CleanersPage {
     let mut pg = CleanersPage::new();
     pg.inline = true;
     pg.take(own(OWN_GEN + 1));
@@ -173,6 +184,30 @@ pub(crate) fn queued_saves_for_close() -> (CleanersPage, Saved) {
     pg.act(&Hit::PartTick("app.firefox/startup".into()));
     assert!(pg.saves.again);
     (pg, saved)
+}
+
+pub(crate) fn blocked_save_for_close() -> (CleanersPage, std::sync::mpsc::Sender<()>) {
+    let (release, blocked) = channel();
+    let blocked = Mutex::new(blocked);
+    let mut pg = saving_page(Arc::new(move |_, _| {
+        blocked.lock().unwrap().recv_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())
+    }));
+    pg.inline = false;
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    assert!(pg.saves.going.is_some());
+    (pg, release)
+}
+
+pub(crate) fn process_timer_page(now: Instant) -> (CleanersPage, Receiver<()>) {
+    let (sent, ran) = channel();
+    let mut pg = page().wired(None, None, Some(Arc::new(move || {
+        sent.send(()).unwrap();
+        Some(HashSet::new())
+    })));
+    pg.inline = false;
+    pg.visible = true;
+    pg.procs = Some((now, Some(HashSet::new())));
+    (pg, ran)
 }
 
 type Jobs = Arc<Mutex<Vec<Option<Memory>>>>;
@@ -236,6 +271,34 @@ fn the_rows_and_the_totals_are_the_reports() {
     let mut pg = pg;
     pg.act(&Hit::Rail(Entry::Kind(GROUPS.iter().position(|g| *g == "Chat").unwrap())));
     assert_eq!(pg.shown_rows(), vec![row(&pg, "app.discord"), row(&pg, "app.slack")]);
+}
+
+#[test]
+fn fixture_ticks_ignore_both_ambient_profile_values() {
+    const CHILD: &str = "SPRAWL_TEST_FIXTURE_TICK_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let mut firefox = findings().remove(0);
+        let account = PathBuf::from(r"X:\Users\FixtureAccount");
+        firefox.path = account.join(FF_CACHE);
+        let key = key(&firefox.path);
+        let report = report_of(OWN_GEN + 1, vec![firefox], Vec::new());
+        let mut pg = CleanersPage::new();
+        let mut own = own_of(report);
+        let fixture = FixtureAnalysis { home: account, places: places(), packs: Vec::new(), owner_tools: false };
+        own.eligibility = TickEligibility::for_report(&own.report, Some(&fixture));
+        pg.take(own);
+        assert_eq!(pg.safe().0, HashSet::from([key.clone()]));
+        pg.act(&Hit::AppTick("app.firefox".into()));
+        assert_eq!(pg.ticked_keys(), BTreeSet::from([key]));
+        assert_eq!(pg.ticked_sum().0, 1);
+        return;
+    }
+    for profile in [r"X:\Users\FixtureAccount", r"X:\Users\UnrelatedAccount"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cleaners_page::tests::fixture_ticks_ignore_both_ambient_profile_values"])
+            .env(CHILD, "1").env("USERPROFILE", profile).output().unwrap();
+        assert!(output.status.success(), "{profile}: {}", String::from_utf8_lossy(&output.stdout));
+    }
 }
 
 #[test]
@@ -536,6 +599,11 @@ fn drawn(pg: &mut CleanersPage, w: f32, h: f32, dark: bool) -> (Rect, Geo) {
 }
 
 fn drawn_with_focus(pg: &mut CleanersPage, w: f32, h: f32, dark: bool, focused: bool) -> (Rect, Geo) {
+    let (pane, geo, _) = painted(pg, w, h, dark, focused);
+    (pane, geo)
+}
+
+fn painted(pg: &mut CleanersPage, w: f32, h: f32, dark: bool, focused: bool) -> (Rect, Geo, mdshared_text::Bitmap) {
     let mut gfx = Gfx::new();
     let mut bmp = mdshared_text::Bitmap::new(w as u32, h as u32);
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
@@ -546,7 +614,7 @@ fn drawn_with_focus(pg: &mut CleanersPage, w: f32, h: f32, dark: bool, focused: 
     let mut pane = crate::page::lay(w, h, true).pane;
     pane.h = h - 10.0 - pane.y;
     crate::cleaners_draw::draw(pg, &mut p, pane, &f);
-    (pane, pg.geo.clone())
+    (pane, pg.geo.clone(), bmp)
 }
 
 fn hit_rect(geo: &Geo, h: &Hit) -> Option<Rect> {
@@ -819,18 +887,51 @@ fn a_read_that_came_back_while_the_tab_was_away_is_checked_for_age() {
 fn a_memory_that_couldnt_be_read_is_said_and_nothing_is_saved() {
     let (rd, _) = reader(|gen| Answer { memory: Some(Err("line 3: expected a table".into())), procs: None, own: Ok(own(gen)) });
     let (s, saved) = sink(false);
-    let mut pg = CleanersPage::with_policy(Policy::LIVE).wired(Some(rd), Some(s), None);
+    let mut pg = CleanersPage::new().wired(Some(rd), Some(s), None);
+    pg.memory_loaded = false;
     pg.inline = true;
     pg.start_read();
     pg.poll();
     let first = pg.bar_pieces().into_iter().next().unwrap();
-    assert_eq!(first, Piece::new(sprawl_shell::advisor_logic::memory_unreadable("line 3: expected a table"), true, Tone::Warn));
-    assert!(first.text.contains("won't write over it"), "saving is off, and said");
+    assert_eq!(first, Piece::new(MEMORY_READ_SUMMARY, true, Tone::Warn));
+    assert_eq!(pg.status().1[0], ("Advisor memory", "line 3: expected a table".into()));
     let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
     assert!(geo.bar_message.0.contains(&first.text), "{:?}", geo.bar_message);
     pg.act(&Hit::PartTick("app.discord/cache".into()));
     pg.poll();
     assert!(saved.lock().unwrap().is_empty());
+}
+
+#[test]
+fn synthetic_privacy_rows_use_fixture_paths_and_the_fixture_profile_name() {
+    let mut cookies = cookies();
+    assert_eq!(cookies.path, places().local.join(r"Google\Chrome\User Data\Default\Network\Cookies"));
+    cookies.path = places().local.join(r"Google\Chrome\User Data\Profile 23\Network\Cookies");
+    let report = report_of(OWN_GEN + 1, Vec::new(), vec![cookies]);
+    assert_eq!(report.privacy_rows.len(), 1);
+    assert_eq!(report.privacy_rows[0].label, "Chrome · Profile 23");
+}
+
+#[test]
+fn the_long_memory_error_leaves_the_list_reachable_and_details_scrollable() {
+    let mut pg = page();
+    let error = format!("line 37: {}\nexpected a table", "long-parser-token".repeat(300));
+    pg.memory_error = Some(error.clone());
+    let (pane, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!(geo.bar_message.0.contains(MEMORY_READ_SUMMARY) && geo.bar_message.1 < 65.0);
+    assert!(geo.list.y >= pane.y && geo.list.bottom() < pane.bottom() && geo.list.h >= 70.0, "{:?}", geo.list);
+    let app = Hit::AppTick("app.chrome".into());
+    assert!(hit_rect(&geo, &app).is_some(), "the list is still reachable");
+    let hit = hit_rect(&geo, &Hit::StatusDetails).unwrap();
+    press(&mut pg, hit);
+    release(&mut pg, hit);
+    let (_, details) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!(details.side_bar.is_some() && details.side_content > details.side.h);
+    assert_eq!(pg.status().1[0], ("Advisor memory", error));
+
+    pg.own = None;
+    let (_, no_report) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!(hit_rect(&no_report, &Hit::StatusDetails).is_some(), "details remain available after a failed read");
 }
 
 #[test]
@@ -888,6 +989,9 @@ fn a_pictures_read_reads_only_inside_its_fixture_and_shows_it_as_c() {
     assert!(own.report.privacy.iter().any(|f| f.path == profile.join(r"Network\Cookies")), "{:?}", own.report.privacy_held);
     assert_eq!(own.report.privacy_rows.len(), 1, "privacy rows use the supplied fixture locations");
     assert_eq!(own.report.privacy_rows[0].label, "Chrome · Default");
+    let chrome = own.report.catalogue.iter().position(|d| d.id == "privacy.chrome").unwrap();
+    assert_eq!(own.report.catalogue[chrome].present, [local.join(r"Google\Chrome\User Data").display().to_string()]);
+    assert_eq!(own.report.presence[chrome], Presence::InScan);
     // a fixture's own folder: a sibling whose name starts the same is outside it
     let twin = root.join("drive2");
     std::fs::create_dir_all(&twin).unwrap();
@@ -947,7 +1051,7 @@ fn saves_go_one_at_a_time_on_a_worker_merged_with_the_last_saved_and_failures_ar
     pg.act(&Hit::PartTick("app.discord/cache".into()));
     assert_eq!(pg.flush_saves(Duration::from_secs(5)).unwrap_err(), "Couldn't save what the Advisor remembers: the disk is full");
     assert_eq!(pg.save_error(), Some("the disk is full"));
-    assert!(pg.bar_pieces().iter().any(|p| p.keep && p.text == "Couldn't save what the advisor remembers: the disk is full"));
+    assert!(pg.bar_pieces().iter().any(|p| p.keep && p.text == MEMORY_SAVE_SUMMARY));
 }
 
 #[test]
@@ -1115,6 +1219,68 @@ fn estimated_sizes_say_up_to_wherever_they_are_shown() {
 }
 
 #[test]
+fn the_headline_rail_legend_and_group_draw_the_estimate_qualifier() {
+    let mut f = findings();
+    f[1].set_action(Action::Clear { days: 7 }, false);
+    let mut pg = page();
+    let (pane, _, exact) = painted(&mut pg, 900.0, 560.0, true, true);
+    pg.take(own_of(report_of(OWN_GEN + 2, f, Vec::new())));
+    let (_, geo, estimated) = painted(&mut pg, 900.0, 560.0, true, true);
+    let missing: Vec<_> = ["headline", "rail all", "rail kind", "group"].into_iter().filter(|surface| {
+        !geo.rendered_sizes.iter().any(|(where_, label)| where_ == surface && label.starts_with("up to "))
+    }).collect();
+    assert!(missing.is_empty(), "missing estimates at {missing:?}: {:?}", geo.rendered_sizes);
+    let stride = exact.pixels.len() / exact.height as usize;
+    let top = (pane.y as usize + 67) * stride;
+    let bottom = top + 16 * stride;
+    assert!(exact.pixels[top..bottom] != estimated.pixels[top..bottom],
+        "the estimated and exact sizes must paint different text in the legend");
+}
+
+#[test]
+fn full_paint_uses_the_fixture_owner_tool_eligibility() {
+    let mut f = findings().remove(0);
+    f.remedy = Remedy::Command;
+    f.set_action(Action::Tool { command: "sprawl-fixture-tool.exe /cache".into() }, true);
+    let chosen = key(&f.path);
+    let report = report_of(OWN_GEN + 1, vec![f], Vec::new());
+    let mut own = own_of(report);
+    let mut fixture = FixtureAnalysis { home: home(), places: places(), packs: Vec::new(), owner_tools: true };
+    let mut pg = CleanersPage::new();
+    own.eligibility = TickEligibility::for_report(&own.report, Some(&fixture));
+    pg.take(own);
+    let _ = painted(&mut pg, 900.0, 560.0, true, true);
+    assert_eq!(pg.safe().0, HashSet::from([chosen]));
+    assert_eq!(pg.app_state(&pg.rows[0]), Some(TickState::Unchecked));
+
+    let mut own = pg.own.take().unwrap();
+    fixture.owner_tools = false;
+    own.eligibility = TickEligibility::for_report(&own.report, Some(&fixture));
+    pg.take(own);
+    let _ = painted(&mut pg, 900.0, 560.0, false, true);
+    assert!(pg.safe().0.is_empty());
+    assert_eq!(pg.app_state(&pg.rows[0]), None);
+}
+
+#[test]
+fn a_thumb_drag_refuses_a_fresh_click_before_repaint() {
+    let mut pg = page();
+    for id in ["app.chrome", "app.firefox", "app.discord", "app.slack"] {
+        pg.act(&Hit::App(id.into()));
+    }
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    let tick = hit_rect(&geo, &Hit::AppTick("app.chrome".into())).unwrap();
+    let (track, thumb) = geo.list_bar.unwrap();
+    press(&mut pg, thumb);
+    pg.handle(&Event::PointerMove { x: track.cx(), y: track.bottom() - 1.0 });
+    release(&mut pg, track);
+    assert!(pg.list_scroll > 0.0);
+    press(&mut pg, tick);
+    release(&mut pg, tick);
+    assert!(pg.ticked_keys().is_empty());
+}
+
+#[test]
 fn mandatory_bar_text_wraps_and_the_goals_named_warning_tracks_the_ticks() {
     let mut pg = page();
     pg.goal.field_mut().set_text("20");
@@ -1124,11 +1290,58 @@ fn mandatory_bar_text_wraps_and_the_goals_named_warning_tracks_the_ticks() {
     pg.act(&Hit::Why(reason.clone()));
     let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
     assert!(geo.bar_message.1 > 20.0, "mandatory text has a full-width area");
-    assert!(geo.bar_message.0.contains(&amber) && geo.bar_message.0.contains(&reason));
+    assert!(geo.bar_message.0.to_lowercase().contains(&amber.to_lowercase()) && geo.bar_message.0.contains(&reason));
     pg.act(&Hit::Rail(Entry::All));
     assert_eq!(pg.goal_amber.as_deref(), Some(amber.as_str()));
     pg.act(&Hit::Untick);
     assert!(pg.goal_amber.is_none());
+}
+
+#[test]
+fn changing_rows_refuses_a_fresh_click_before_repaint() {
+    for change in [Hit::Rail(Entry::Kind(GROUPS.iter().position(|g| *g == "Chat").unwrap())), Hit::App("app.chrome".into())] {
+        let mut pg = page();
+        let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+        let tick = hit_rect(&geo, &Hit::AppTick("app.firefox".into())).unwrap();
+        let change = hit_rect(&geo, &change).unwrap();
+        press(&mut pg, change);
+        release(&mut pg, change);
+        press(&mut pg, tick);
+        release(&mut pg, tick);
+        assert!(pg.ticked_keys().is_empty());
+    }
+}
+
+#[test]
+fn the_save_worker_error_leaves_the_list_reachable_and_details_scrollable() {
+    let error = format!("line 37: {}\nexpected a table", "long-parser-token".repeat(300));
+    let returned = error.clone();
+    let mut pg = saving_page(Arc::new(move |_, _| Err(returned.clone())));
+    pg.inline = false;
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    assert!(pg.flush_saves(Duration::from_secs(5)).is_err());
+    let (pane, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!(geo.bar_message.0.contains("Couldn't save Advisor memory. See Details.") && geo.bar_message.1 < 65.0);
+    assert!(geo.list.y >= pane.y && geo.list.bottom() < pane.bottom() && geo.list.h >= 70.0);
+    assert!(hit_rect(&geo, &Hit::AppTick("app.chrome".into())).is_some());
+    let hit = hit_rect(&geo, &Hit::StatusDetails).unwrap();
+    press(&mut pg, hit);
+    release(&mut pg, hit);
+    let (_, details) = drawn(&mut pg, 900.0, 560.0, true);
+    assert!(details.side_bar.is_some() && details.side_content > details.side.h);
+    assert!(pg.status().1.contains(&("Saving Advisor memory", error)));
+}
+
+#[test]
+fn the_amber_warning_starts_the_bar_with_a_capital_and_keeps_the_goal_colon() {
+    let mut pg = page();
+    pg.goal.field_mut().set_text("20");
+    pg.act(&Hit::GoalTick);
+    let (fitted, _) = crate::cleaners_draw::fit_pieces(&mut |s| s.len() as f32, &pg.bar_pieces(), 0.0);
+    assert!(joined(&fitted).starts_with("Takes time to get back: "));
+    pg.goal_amber = None;
+    let (fitted, _) = crate::cleaners_draw::fit_pieces(&mut |s| s.len() as f32, &pg.bar_pieces(), 0.0);
+    assert_eq!(joined(&fitted), "Takes time to get back");
 }
 
 #[test]
@@ -1357,6 +1570,8 @@ fn preview_counts_on_a_fixture_and_deletes_nothing() {
     pg.picture = true;
     let mut own = own_of(report_of(OWN_GEN + 2, vec![finding_at("web.firefox-cache", cache.clone(), 4096, Risk::Green), finding_at("app.firefox/startup", fx.join(FF_START), 0, Risk::Green)], Vec::new()));
     own.tree = Arc::new(Tree { root_path: fx.clone(), ..(*tree()).clone() });
+    // the fixture is this read's account (its parts are the user's own there)
+    own.eligibility = TickEligibility::gather(&own.report, Some(&fx), |f| fixture_tool_held(f, false));
     pg.take(own);
     pg.act(&Hit::AppTick("app.firefox".into()));
     pg.act(&Hit::Preview);
@@ -1434,7 +1649,7 @@ fn the_first_reads_rules_are_those_of_the_memory_it_read() {
         m.rules_seen = 3;
         Answer { memory: Some(Ok(m)), procs: Some((Instant::now(), Some(HashSet::new()))), own: Ok(own(gen)) }
     });
-    let mut pg = CleanersPage::with_policy(Policy { persist: false, profile: true }).wired(Some(r), None, None);
+    let mut pg = CleanersPage::with_policy(Policy::SEALED).wired(Some(r), None, None).unread();
     pg.inline = true;
     pg.start_read();
     assert!(pg.poll() && pg.report().is_some());

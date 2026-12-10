@@ -23,13 +23,18 @@ impl Plan {
 /// Only findings with something to run count; `counted[i]` false means finding `i` is inside
 /// another one, and none is picked inside or around one already picked.
 pub fn plan(findings: &[Finding], counted: &[bool], need: u64) -> Plan {
+    plan_in(findings, counted, need, |i| findings[i].other_account())
+}
+
+/// Plan against the supplied account check.
+pub fn plan_in(findings: &[Finding], counted: &[bool], need: u64, other_account: impl Fn(usize) -> bool) -> Plan {
     let mut cand: Vec<usize> = (0..findings.len())
         .filter(|&i| counted.get(i).copied().unwrap_or(true))
         // only Sprawl's own rules: a local or AI-proposed rule's deletes are the user's call
         .filter(|&i| matches!(findings[i].remedy, Remedy::Delete | Remedy::Command) && findings[i].command.is_some() && findings[i].risk <= Risk::Amber && findings[i].builtin)
         // nor a guess by shape, nor anything in another account's profile, nor the build output
         // of a project the user is working on
-        .filter(|&i| !findings[i].heuristic() && !findings[i].other_account() && !findings[i].in_active_project())
+        .filter(|&i| !findings[i].heuristic() && !other_account(i) && !findings[i].in_active_project())
         // nor a privacy part: it frees almost nothing, and only the user ticks one
         .filter(|&i| !findings[i].privacy() && !matches!(findings[i].source, crate::Source::Model(_)))
         // Compression has an estimated gain, and a shrink an unknown one; neither belongs

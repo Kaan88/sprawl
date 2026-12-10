@@ -245,7 +245,7 @@ impl Next {
             Outcome::None | Outcome::Unused => return,
             Outcome::Redraw => {}
             Outcome::Closed => return self.close_settings(cx),
-            Outcome::Quit => return self.quit(cx),
+            Outcome::Quit => return self.quit_window(cx),
             Outcome::Saved(keys) => {
                 if let Some(mode) = self.take_saved(&crate::view_of(cx), &keys) {
                     self.set_mode(cx, mode);

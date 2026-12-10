@@ -284,12 +284,20 @@ pub fn unclaimed(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], min: u64) -
 }
 
 pub fn unclaimed_in(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], min: u64, roots: &[String]) -> Vec<(std::path::PathBuf, u64)> {
+    unclaimed_with(tree, catalogue, min, roots, crate::rules::expand)
+}
+
+pub fn unclaimed_fixture(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], min: u64, roots: &[String]) -> Vec<(std::path::PathBuf, u64)> {
+    unclaimed_with(tree, catalogue, min, roots, str::to_owned)
+}
+
+fn unclaimed_with(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], min: u64, roots: &[String], resolve: impl Fn(&str) -> String) -> Vec<(std::path::PathBuf, u64)> {
     // Windows' own and Sprawl's, and folders of installed programs rather than their data
     const SKIP: &[&str] = &["microsoft", "packages", "programs", "temp", "sprawl", "comms", "connecteddevicesplatform", "d3dscache", "crashdumps", "publishers", "virtualstore"];
     let claims: Vec<String> = catalogue
         .iter()
         .flat_map(|d| d.parts.iter().flat_map(|p| p.paths.iter()).chain(d.present.iter()))
-        .map(|p| crate::rules::expand(p).to_lowercase())
+        .map(|p| resolve(p).to_lowercase())
         .collect();
     let mut out = Vec::new();
     for root in roots {
@@ -530,14 +538,19 @@ fn is_profile(p: &std::path::Path) -> bool {
 }
 
 /// The scan contains an application path or a finding belonging to the cleaner.
-pub fn presence_in_scan(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool) -> bool {
+fn presence_in_scan(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool, pattern: fn(&str) -> crate::rules::Pattern) -> bool {
     found || (!def.present.is_empty() && !crate::rules::matching_nodes(tree,
-        &def.present.iter().map(|p| crate::rules::Pattern::new(p)).collect::<Vec<_>>()).is_empty())
+        &def.present.iter().map(|p| pattern(p)).collect::<Vec<_>>()).is_empty())
+}
+
+/// In a fixture, match paths as supplied without expanding variables from the process.
+pub fn fixture_presence(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool) -> bool {
+    presence_in_scan(tree, def, found, crate::rules::Pattern::expanded)
 }
 
 /// Check scan evidence, then look for built-in applications elsewhere on this PC.
 pub fn presence(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool) -> Presence {
-    if presence_in_scan(tree, def, found) {
+    if presence_in_scan(tree, def, found, crate::rules::Pattern::new) {
         return Presence::InScan;
     }
     // Imported and proposed text can describe scan evidence, never initiate filesystem
@@ -588,7 +601,9 @@ pub(crate) fn grouped(pack: &RulePack, rule: &str) -> bool {
 /// AppData that no rule or cleaner knows: "Other apps (found by shape)". Amber, never ticked by
 /// Sprawl, named after the application's folder. `seen`: lower-case paths already found.
 pub fn by_shape(tree: &sprawl_core::Tree, seen: &std::collections::HashSet<String>) -> Vec<crate::Finding> {
-    by_shape_in(tree, seen, &["%LOCALAPPDATA%".to_string(), "%APPDATA%".to_string()])
+    let roots: Vec<_> = ["%LOCALAPPDATA%", "%APPDATA%"].iter().map(|p| crate::rules::expand(p))
+        .filter(|p| !p.contains('%')).collect();
+    by_shape_in(tree, seen, &roots)
 }
 
 pub(crate) fn by_shape_in(tree: &sprawl_core::Tree, seen: &std::collections::HashSet<String>, roots: &[String]) -> Vec<crate::Finding> {
@@ -598,11 +613,8 @@ pub(crate) fn by_shape_in(tree: &sprawl_core::Tree, seen: &std::collections::Has
     let skip = ["temp", "microsoft", "packages", "crashdumps", "programs", "google", "mozilla", "bravesoftware", "nvidia", "amd", "d3dscache", "npm-cache", "pip", "yarn", "pnpm"];
     let mut pats = Vec::new();
     for base in roots {
-        if crate::rules::expand(base).contains('%') {
-            continue;
-        }
         for n in names {
-            pats.push(crate::rules::Pattern::new(&format!(r"{base}\*\{n}")));
+            pats.push(crate::rules::Pattern::expanded(&format!(r"{base}\*\{n}")));
         }
     }
     let mut out = Vec::new();

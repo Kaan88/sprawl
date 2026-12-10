@@ -65,6 +65,7 @@ impl fmt::Display for Rejection {
 /// Paths that must never be deleted or moved.
 pub struct Never {
     inventory_only: bool,
+    fixture: Option<FixturePlaces>,
     excluded: Vec<std::path::PathBuf>,
     patterns: Vec<(String, Pattern)>,
     user_data: Vec<Pattern>,
@@ -331,10 +332,10 @@ pub fn cache_carve_out_patterns() -> Vec<(&'static str, String)> {
 
 /// The carve-out `path` is exactly (the folder itself, not anything inside it), if any.
 pub fn cache_carve_out(path: &str) -> Option<&'static CacheCarveOut> {
-    cache_carve_out_in(path, CACHE_CARVE_OUTS)
+    cache_carve_out_in(path, CACHE_CARVE_OUTS, None)
 }
 
-fn cache_carve_out_in<'a>(path: &str, list: &'a [CacheCarveOut]) -> Option<&'a CacheCarveOut> {
+fn cache_carve_out_in<'a>(path: &str, list: &'a [CacheCarveOut], fixture: Option<&FixturePlaces>) -> Option<&'a CacheCarveOut> {
     // a plain local path only (`X:\...`): never a network or device path, which the never-list
     // reads in several ways to be on the safe side
     let b = path.as_bytes();
@@ -352,7 +353,10 @@ fn cache_carve_out_in<'a>(path: &str, list: &'a [CacheCarveOut]) -> Option<&'a C
         if !chromium_profile_name(profile) {
             continue;
         }
-        if let Some(c) = list.iter().find(|c| c.leaves.iter().any(|l| l.eq_ignore_ascii_case(leaf)) && c.user_data.iter().any(|u| Pattern::new(u).matches(&parent))) {
+        if let Some(c) = list.iter().find(|c| c.leaves.iter().any(|l| l.eq_ignore_ascii_case(leaf)) && c.user_data.iter().any(|u| match fixture {
+            Some(places) => places.patterns(u).any(|(_, p)| p.matches(&parent)),
+            None => Pattern::new(u).matches(&parent),
+        })) {
             return Some(c);
         }
     }
@@ -365,7 +369,7 @@ fn cache_carve_out_in<'a>(path: &str, list: &'a [CacheCarveOut]) -> Option<&'a C
 /// below (a browser's `User Data\**`, `AppData\Local\Microsoft\**`): never one found by its
 /// name (`Login Data`, `*.kdbx`, `Network\Cookies`), which no carve-out waives.
 fn cache_carve_out_applies(f: &Finding, path: &str, never: &Never, list: &[CacheCarveOut], home: Option<&std::path::Path>) -> bool {
-    let Some(c) = cache_carve_out_in(path, list) else { return false };
+    let Some(c) = cache_carve_out_in(path, list, never.fixture.as_ref()) else { return false };
     let part_of_cleaner = matches!(&f.source, crate::finding::Source::Rule(id) if id.len() > c.cleaner.len() + 1 && id.starts_with(c.cleaner) && id.as_bytes()[c.cleaner.len()] == b'/');
     let clears = matches!(f.action, Some(crate::finding::Action::Clear { .. })) && matches!(crate::clean::action(f), Some((crate::finding::Action::Clear { .. }, _)));
     let hits = never.all_hits(path);
@@ -440,21 +444,53 @@ fn drive_forms(path: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+struct FixturePlaces {
+    home: std::path::PathBuf,
+    app_data: crate::privacy::Places,
+}
+
+impl FixturePlaces {
+    fn patterns(&self, source: &str) -> impl Iterator<Item = (String, Pattern)> {
+        let mut resolved = true;
+        let expanded = crate::rules::expand_with(source, |name| {
+            let path = match name {
+                "USERPROFILE" => &self.home,
+                "LOCALAPPDATA" => &self.app_data.local,
+                "APPDATA" => &self.app_data.roaming,
+                _ => {
+                    resolved = false;
+                    return None;
+                }
+            };
+            Some(path.to_string_lossy().into_owned())
+        });
+        let relocated = [
+            (r"?:\Users\*\AppData\Local", &self.app_data.local),
+            (r"?:\Users\*\AppData\Roaming", &self.app_data.roaming),
+            (r"?:\Users\*", &self.home),
+        ].into_iter().find_map(|(prefix, path)| {
+            let tail = source.strip_prefix(prefix)?;
+            (tail.is_empty() || tail.starts_with('\\')).then(|| format!("{}{tail}", path.display()))
+        });
+        [resolved.then_some(expanded), relocated].into_iter().flatten()
+            .map(|path| { let pattern = Pattern::expanded(&path); (path, pattern) })
+    }
+}
+
 impl Never {
     pub fn default_list() -> Never {
         Self::from_locations(std::env::var("USERPROFILE").ok().as_deref(), personal_places())
     }
 
-    pub(crate) fn fixture(home: &std::path::Path) -> Never {
-        let mut never = Self::with_locations(home.to_str(), Ok(Vec::new()), Vec::new());
-        // The fixture itself can live under Documents. Only the fixture profile's own
-        // personal folders affect the reported risk.
-        never.user_data = USER_DATA.iter().filter_map(|p| p.strip_prefix(r"?:\Users\*\"))
-            .map(|tail| Pattern::new(&format!(r"{}\{tail}", home.display())))
+    pub(crate) fn fixture(home: &std::path::Path, places: &crate::privacy::Places) -> Never {
+        let fixture = FixturePlaces { home: home.to_path_buf(), app_data: places.clone() };
+        let patterns = NEVER.iter().flat_map(|p| fixture.patterns(p)).collect();
+        // Only the fixture profile's personal folders affect risk. The whole fixture
+        // may itself be stored inside a Documents folder.
+        let user_data = USER_DATA.iter().filter_map(|p| p.strip_prefix(r"?:\Users\*\"))
+            .map(|tail| Pattern::expanded(&format!(r"{}\{tail}", home.display())))
             .collect();
-        never.inventory_only = true;
-        never.incomplete = false;
-        never
+        Never { excluded: Vec::new(), patterns, user_data, user_roots: Vec::new(), incomplete: false, inventory_only: true, fixture: Some(fixture) }
     }
 
     /// A never-list made without reading anything (no known folders, no settings): the fixed
@@ -462,7 +498,7 @@ impl Never {
     /// restricted MCP client from the scan on screen.
     pub fn inert() -> Never {
         let patterns = NEVER.iter().map(|p| (p.to_string(), Pattern::new(p))).collect();
-        Never { excluded: Vec::new(), patterns, user_data: Vec::new(), user_roots: Vec::new(), incomplete: true, inventory_only: false }
+        Never { excluded: Vec::new(), patterns, user_data: Vec::new(), user_roots: Vec::new(), incomplete: true, inventory_only: false, fixture: None }
     }
 
     fn from_locations(home: Option<&str>, places: Result<Vec<String>, ()>) -> Never {
@@ -476,7 +512,7 @@ impl Never {
         user_paths.extend(places.unwrap_or_default().into_iter().map(|p| format!(r"{}\**", p.trim_end_matches('\\'))));
         let user_roots = user_paths.iter().map(|p| crate::rules::expand(p).trim_end_matches(r"\**").to_string())
             .filter(|p| !p.contains(['*', '?', '%']) && drive_forms(p).is_some()).collect();
-        Never { excluded, patterns, user_data: user_paths.iter().map(|p| Pattern::new(p)).collect(), user_roots, incomplete, inventory_only: false }
+        Never { excluded, patterns, user_data: user_paths.iter().map(|p| Pattern::new(p)).collect(), user_roots, incomplete, inventory_only: false, fixture: None }
     }
 
     fn projected(list: &[&str], home: Option<&str>) -> Vec<String> {
@@ -558,6 +594,9 @@ impl Never {
     /// A path that can't be read as a drive or network path counts as inside.
     pub fn in_app_data(&self, path: &str) -> bool {
         let Some(forms) = drive_forms(path) else { return true };
+        if let Some(places) = &self.fixture {
+            return APP_DATA.iter().flat_map(|p| places.patterns(p)).any(|(_, pat)| forms.iter().any(|f| pat.matches(f)));
+        }
         APP_DATA.iter().map(|p| Pattern::new(p)).any(|pat| forms.iter().any(|f| pat.matches(f)))
     }
 

@@ -56,8 +56,8 @@ use sprawl_advisor::{Finding, Risk, Source};
 use sprawl_core::{Progress, Tree};
 use sprawl_shell::advisor_report::{analyse, analyse_fixture, FixtureAnalysis, Report};
 use sprawl_shell::cleaners_logic::{status_parts, OwnFailed, UNCLAIMED_MAX, UNCLAIMED_MIN};
-use sprawl_shell::cleaners_rows::{self as rows, app_tick_takes, box_takes, cleaner_layout, own_failed_drops, ClRow, PartRow, OWN_GEN};
-use sprawl_shell::cleanup_logic::{enough_ticks, key, safe_ticks, still_tickable, untickable, Cleanup, SelectionContext};
+use sprawl_shell::cleaners_rows::{self as rows, app_tick_takes, cleaner_layout, own_failed_drops, ClRow, PartRow, OWN_GEN};
+use sprawl_shell::cleanup_logic::{key, safe_tick_candidate, untickable_in, Cleanup, SelectionContext};
 use sprawl_shell::settings::Settings;
 
 use crate::clean_flow::{self, Active, FlowState, Origin};
@@ -84,6 +84,9 @@ pub const WHY_FETCH_OFF: &str = "Community cleaners are turned off: turn them on
 pub const WHY_NOTHING_TICKED: &str = "Nothing is ticked: tick what should go first.";
 pub const WHY_COUNTING: &str = "Preview is counting what would go now.";
 pub const WHY_OFFLINE: &str = "Sprawl is set to stay offline: change it in Settings > AI and connections.";
+const MEMORY_SAVE_SUMMARY: &str = "Couldn't save Advisor memory. See Details.";
+const AMBER_WARNING: &str = "takes time to get back";
+const MEMORY_READ_SUMMARY: &str = "Couldn't read Advisor memory. Saving is off. See Details.";
 /// The timer of a text selection that scrolls at the edge of the goal box.
 pub const GOAL_TIMER: &str = "cleaners-goal";
 const PROCS_TIMER: &str = "cleaners-processes";
@@ -190,6 +193,55 @@ pub struct Own {
     /// What the page shows of this read that costs a walk or a file to work out, worked out
     /// once with it (on the read's worker), never on a draw.
     pub derived: Derived,
+    eligibility: Vec<TickEligibility>,
+}
+
+struct TickEligibility {
+    why_not: Option<&'static str>,
+    other_account: bool,
+    held: bool,
+    quiet: bool,
+}
+
+impl TickEligibility {
+    fn for_report(report: &Report, fixture: Option<&FixtureAnalysis>) -> Vec<Self> {
+        match fixture {
+            Some(f) => Self::gather(report, Some(&f.home), |finding| fixture_tool_held(finding, f.owner_tools)),
+            None => {
+                let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+                Self::gather(report, home.as_deref(), resolve_live_tool)
+            }
+        }
+    }
+
+    fn gather(report: &Report, home: Option<&Path>, held: impl Fn(&Finding) -> bool) -> Vec<Self> {
+        report.findings.iter().zip(&report.counted).map(|(f, &counted)| Self {
+            why_not: untickable_in(f, counted, home),
+            other_account: sprawl_advisor::finding::other_account(&f.path, home),
+            held: held(f),
+            quiet: report.quiet.contains(&key(&f.path)),
+        }).collect()
+    }
+
+    fn bulk(&self, f: &Finding) -> bool {
+        self.why_not.is_none() && !self.other_account && !self.held && !self.quiet && !f.privacy()
+    }
+}
+
+#[cfg(not(test))]
+fn resolve_live_tool(f: &Finding) -> bool {
+    sprawl_shell::cleanup_logic::held_in_app(f).is_some()
+}
+
+#[cfg(test)]
+fn resolve_live_tool(_: &Finding) -> bool {
+    panic!("Cleaners tried to probe the host's owner-tool eligibility");
+}
+
+fn fixture_tool_held(f: &Finding, owner_tools: bool) -> bool {
+    !owner_tools && sprawl_advisor::clean::action(f).is_some_and(|(action, admin)| {
+        admin || matches!(action, sprawl_advisor::finding::Action::Tool { .. })
+    })
 }
 
 /// What a read's report shows that is worked out once with it: the folders no cleaner knows,
@@ -212,7 +264,7 @@ impl Derived {
         let mut unclaimed = match fixture {
             Some(places) => {
                 let roots = [&places.local, &places.roaming].map(|p| p.to_string_lossy().into_owned());
-                sprawl_advisor::cleaners::unclaimed_in(tree, catalogue, UNCLAIMED_MIN, &roots)
+                sprawl_advisor::cleaners::unclaimed_fixture(tree, catalogue, UNCLAIMED_MIN, &roots)
             }
             None => sprawl_advisor::cleaners::unclaimed(tree, catalogue, UNCLAIMED_MIN),
         };
@@ -386,6 +438,8 @@ pub struct Geo {
     pub bar_message: (String, f32),
     #[cfg(test)]
     pub goal_has_keyboard: bool,
+    #[cfg(test)]
+    pub rendered_sizes: Vec<(&'static str, String)>,
 }
 
 pub struct CleanersPage {
@@ -468,6 +522,7 @@ pub struct CleanersPage {
     /// What the bar says of a press: why a button does nothing here, or what a goal ticked.
     pub note: Option<String>,
     note_required: bool,
+    note_first: bool,
     /// What the window said last (a command's answer): the footer's line, which this page has
     /// in its bar instead.
     pub window_note: Option<String>,
@@ -549,6 +604,7 @@ impl CleanersPage {
             goal_focused: false,
             note: None,
             note_required: false,
+            note_first: false,
             window_note: None,
             hover: None,
             armed: Armed::default(),
@@ -622,6 +678,8 @@ impl CleanersPage {
             return;
         }
         let Some(reader) = self.reader.clone() else { return };
+        #[cfg(test)]
+        assert!(!self.policy.profile, "a Cleaners test tried live root or exclusion discovery");
         self.own_failed = None;
         let mut roots = self.roots_all().0;
         self.own_count += 1;
@@ -649,6 +707,7 @@ impl CleanersPage {
             std::thread::spawn(work);
         }
         self.reading = Some(Reading { progress, rx, memory_rev: self.memory_rev, rules_gen: self.memory.rules_gen });
+        self.invalidate_hits();
         self.touch();
     }
 
@@ -824,7 +883,9 @@ impl CleanersPage {
         if self.cleanup.ticked_for() != Some(gen) {
             // ticks the user chose stay, for findings that are still there and can be ticked
             if !self.cleanup.auto() && self.cleanup.ticked_for().is_some() {
-                let kept = still_tickable(&r.findings, &r.counted, self.cleanup.ticked());
+                let kept = r.findings.iter().zip(&o.eligibility)
+                    .filter(|(_, e)| e.why_not.is_none()).map(|(f, _)| key(&f.path))
+                    .filter(|k| self.cleanup.ticked().contains(k)).collect();
                 self.cleanup.keep_ticks(kept, gen);
             } else {
                 self.cleanup.no_ticks(gen);
@@ -856,7 +917,7 @@ impl CleanersPage {
         if !self.usual_ticks {
             return;
         }
-        let keys = rows::remembered_keys(r, &self.rows, &self.memory);
+        let keys = rows::remembered_keys_in(r, &self.rows, &self.memory, |i| self.auto_takes(r, i));
         self.cleanup.tick_remembered(keys);
     }
 
@@ -923,6 +984,7 @@ impl CleanersPage {
             }
             Err(e) => self.saves.error = Some(e),
         }
+        self.invalidate_hits();
         if std::mem::take(&mut self.saves.again) {
             self.save_memory();
         }
@@ -1189,6 +1251,7 @@ impl CleanersPage {
     fn install_procs(&mut self, look: ProcessLook) {
         if self.procs.as_ref().is_none_or(|(at, _)| look.0 >= *at) {
             self.procs = Some(look);
+            self.invalidate_hits();
         }
     }
 
@@ -1246,11 +1309,31 @@ impl CleanersPage {
         self.report().is_some_and(|r| self.cleanup.ticked().contains(&key(&r.findings[i].path)))
     }
 
+    fn auto_takes(&self, r: &Report, i: usize) -> bool {
+        let f = &r.findings[i];
+        matches!(f.risk, Risk::Green | Risk::Amber) && self.own.as_ref().is_some_and(|o| o.eligibility[i].bulk(f))
+    }
+
+    pub fn usual_keys(&self) -> Vec<String> {
+        self.report().map_or_else(Vec::new, |r| rows::usual_keys_in(r, &self.memory, self.cleanup.ticked(), |i| self.auto_takes(r, i)))
+    }
+
+    fn tickable(&self, i: usize) -> bool {
+        self.own.as_ref().is_some_and(|o| o.eligibility[i].why_not.is_none())
+    }
+
+    fn ticked_findings(&self, r: &Report) -> Vec<(usize, Finding)> {
+        self.cleanup.ticked_findings_in(&r.findings, |i| self.tickable(i))
+    }
+
     /// The findings an application's tick takes: its safe and amber space parts (privacy parts
     /// are ticked one by one), what can be ticked, never another account's.
     pub fn app_takes(&self, c: &ClRow) -> Vec<usize> {
-        let Some(r) = self.report() else { return Vec::new() };
-        c.parts.iter().filter(|p| app_tick_takes(p)).flat_map(|p| p.tickable(r)).filter(|&i| box_takes(r, i)).collect()
+        let Some(o) = &self.own else { return Vec::new() };
+        c.parts.iter().filter(|p| app_tick_takes(p)).flat_map(|p| p.findings.iter().copied()).filter(|&i| {
+            let f = &o.report.findings[i];
+            f.risk <= Risk::Orange && o.eligibility[i].bulk(f)
+        }).collect()
     }
 
     /// An application's tick: none (nothing it can take), on, off, or mixed.
@@ -1276,15 +1359,14 @@ impl CleanersPage {
 
     /// A part's tick: None when it has nothing that can be ticked, else whether all of it is.
     pub fn part_state(&self, p: &PartRow) -> Option<bool> {
-        let r = self.report()?;
-        let t: Vec<usize> = p.tickable(r).collect();
+        let t: Vec<usize> = p.findings.iter().copied().filter(|&i| self.tickable(i)).collect();
         (!t.is_empty()).then(|| t.iter().all(|&i| self.is_ticked(i)))
     }
 
     /// Why a part with something in it can't be ticked.
     pub fn part_why_not(&self, p: &PartRow) -> Option<&'static str> {
-        let r = self.report()?;
-        p.findings.first().and_then(|&i| untickable(&r.findings[i], r.counted[i])).filter(|w| !w.is_empty())
+        let o = self.own.as_ref()?;
+        p.findings.first().and_then(|&i| o.eligibility[i].why_not).filter(|w| !w.is_empty())
     }
 
     /// A part's risk as its findings were checked (the safety checks raise a catalogue's risk:
@@ -1418,7 +1500,7 @@ impl CleanersPage {
                 seen.extend(p.findings.iter().copied());
             }
         }
-        n += self.cleanup.ticked_findings(&r.findings, &r.counted).iter().filter(|(i, _)| !seen.contains(i)).count();
+        n += self.ticked_findings(r).iter().filter(|(i, _)| !seen.contains(i)).count();
         let privacy = if self.privacy_on { self.cleanup.ticked_privacy(&r.privacy).len() } else { 0 };
         n + privacy
     }
@@ -1430,7 +1512,7 @@ impl CleanersPage {
     pub fn ticked_pieces(&self) -> Vec<Piece> {
         use sprawl_shell::cleanup_logic::Fate;
         let Some(r) = self.report() else { return Vec::new() };
-        let picked = self.cleanup.ticked_findings(&r.findings, &r.counted);
+        let picked = self.ticked_findings(r);
         let mut out = Vec::new();
         let mut fates: Vec<Fate> = picked.iter().map(|(_, f)| sprawl_shell::cleanup_logic::outcome(f, self.recycle_on)).collect();
         fates.sort_by_key(|f| *f as u8);
@@ -1456,7 +1538,7 @@ impl CleanersPage {
             out.push(match risk {
                 Risk::Green => Piece::new("comes back by itself", false, Tone::Quiet),
                 // what a goal ticked of it, named
-                Risk::Amber => Piece::new(self.goal_amber.clone().unwrap_or_else(|| "takes time to get back".into()), true, Tone::Warn),
+                Risk::Amber => Piece::new(self.goal_amber.clone().unwrap_or_else(|| AMBER_WARNING.into()), true, Tone::Warn),
                 Risk::Orange => Piece::new("your own files", true, Tone::Warn),
                 Risk::Red => Piece::new("never", true, Tone::Warn),
             });
@@ -1479,11 +1561,11 @@ impl CleanersPage {
     /// tick and the promise.
     pub fn bar_pieces(&self) -> Vec<Piece> {
         let mut out = Vec::new();
-        if let Some(e) = &self.memory_error {
-            out.push(Piece::new(sprawl_shell::advisor_logic::memory_unreadable(e), true, Tone::Warn));
+        if self.memory_error.is_some() {
+            out.push(Piece::new(MEMORY_READ_SUMMARY, true, Tone::Warn));
         }
-        if let Some(e) = self.save_error() {
-            out.push(Piece::new(format!("Couldn't save what the advisor remembers: {e}"), true, Tone::Warn));
+        if self.save_error().is_some() {
+            out.push(Piece::new(MEMORY_SAVE_SUMMARY, true, Tone::Warn));
         }
         let ticked = self.ticked_pieces();
         let note = match (&self.note, &self.window_note) {
@@ -1494,7 +1576,11 @@ impl CleanersPage {
         match note {
             Some(note) => {
                 out.extend(ticked.into_iter().filter(|p| p.keep));
-                out.push(note);
+                if self.note_first {
+                    out.insert(0, note);
+                } else {
+                    out.push(note);
+                }
             }
             None if !ticked.is_empty() => out.extend(ticked),
             None => {
@@ -1531,11 +1617,19 @@ impl CleanersPage {
 
     /// The status line under the total, and what its Details hold.
     pub fn status(&self) -> (String, Vec<(&'static str, String)>) {
-        let Some(o) = self.own.as_ref() else { return (String::new(), Vec::new()) };
-        let when = minutes_ago(o.began);
-        let out = self.roots.as_ref().map(|r| r.1.clone()).unwrap_or_default();
-        let drive = sprawl_shell::cleaners_logic::sys_drive();
-        status_parts(&when, o.roots, false, &o.unread, &out, &drive)
+        let (line, mut details) = self.own.as_ref().map_or_else(|| (String::new(), Vec::new()), |o| {
+            let when = minutes_ago(o.began);
+            let out = self.roots.as_ref().map(|r| r.1.as_slice()).unwrap_or_default();
+            let drive = if self.policy.profile { sprawl_shell::cleaners_logic::sys_drive() } else { "C:".into() };
+            status_parts(&when, o.roots, false, &o.unread, out, &drive)
+        });
+        if let Some(error) = &self.memory_error {
+            details.insert(0, ("Advisor memory", error.clone()));
+        }
+        if let Some(error) = self.save_error() {
+            details.insert(0, ("Saving Advisor memory", error.to_string()));
+        }
+        (line, details)
     }
 
     /// A text with paths in it as a picture shows it: the fixture's folder that stands for the
@@ -1580,7 +1674,7 @@ impl CleanersPage {
     #[allow(dead_code)] // the review's own words, for the review sheet of the Advisor step
     pub fn ticked_fates(&self) -> String {
         let Some(r) = self.report() else { return String::new() };
-        let picked = self.cleanup.ticked_findings(&r.findings, &r.counted);
+        let picked = self.ticked_findings(r);
         let privacy = if self.privacy_on { self.cleanup.ticked_privacy(&r.privacy).len() } else { 0 };
         let outcomes: Vec<sprawl_shell::cleanup_logic::Fate> = picked.iter().map(|(_, f)| sprawl_shell::cleanup_logic::outcome(f, self.recycle_on)).collect();
         sprawl_shell::cleanup_logic::lead_line(&outcomes, privacy)
@@ -1590,7 +1684,7 @@ impl CleanersPage {
     /// and what they take on disk now.
     pub fn ticked_sum(&self) -> (usize, usize, u64, bool, u64) {
         let Some(r) = self.report() else { return (0, 0, 0, false, 0) };
-        let picked = self.cleanup.ticked_findings(&r.findings, &r.counted);
+        let picked = self.ticked_findings(r);
         let privacy = if self.privacy_on { self.cleanup.ticked_privacy(&r.privacy).len() } else { 0 };
         let bytes = picked.iter().map(|(_, f)| self.cleanup.review_size(f).0).sum();
         let up_to = picked.iter().any(|(_, f)| self.cleanup.review_size(f).1);
@@ -1606,12 +1700,17 @@ impl CleanersPage {
 
     /// What "Tick the safe ones" ticks, what that frees, and whether that is "up to".
     pub fn safe(&self) -> (HashSet<String>, u64, bool) {
-        let Some(r) = self.report() else { return (HashSet::new(), 0, false) };
-        let safe = safe_ticks(&r.findings, &r.counted, &r.quiet);
-        let picked: Vec<&Finding> = r.findings.iter().zip(&r.counted).filter(|(f, c)| **c && safe.contains(&key(&f.path))).map(|(f, _)| f).collect();
-        let bytes = picked.iter().map(|f| self.cleanup.review_size(f).0).sum();
-        let up_to = picked.iter().any(|f| self.cleanup.review_size(f).1);
-        (safe, bytes, up_to)
+        let Some(o) = &self.own else { return (HashSet::new(), 0, false) };
+        let mut keys = HashSet::new();
+        let mut bytes = 0;
+        let mut up_to = false;
+        for (f, _) in o.report.findings.iter().zip(&o.eligibility).filter(|(f, e)| e.bulk(f) && safe_tick_candidate(f)) {
+            let (size, estimate) = self.cleanup.review_size(f);
+            bytes += size;
+            up_to |= estimate;
+            keys.insert(key(&f.path));
+        }
+        (keys, bytes, up_to)
     }
 
     /// The privacy rows of browsers (not Explorer's), and the Explorer lists' parts.
@@ -1654,8 +1753,10 @@ impl CleanersPage {
 
     /// A press taken (its release on the same thing): what it does. True when the page changed.
     pub fn act(&mut self, hit: &Hit) -> bool {
+        self.invalidate_hits();
         self.note = None;
         self.note_required = true;
+        self.note_first = false;
         // while a clean-up runs the plan is fixed: nothing changes the ticks, the remembered
         // choices or the read
         let changes = matches!(hit, Hit::AppTick(_) | Hit::PartTick(_) | Hit::PrivacyTick(_) | Hit::Usual | Hit::TickSafe | Hit::Untick | Hit::GoalTick | Hit::Goal | Hit::Check | Hit::KeepMore | Hit::Review | Hit::Preview);
@@ -1729,8 +1830,10 @@ impl CleanersPage {
                 self.cleanup.toggle_privacy(k);
             }
             Hit::Usual => {
-                let Some(r) = self.report() else { return false };
-                let keys = rows::usual_keys(r, &self.memory, self.cleanup.ticked());
+                if self.report().is_none() {
+                    return false;
+                }
+                let keys = self.usual_keys();
                 // nothing to tick: said, and nothing ticked or remembered
                 if keys.is_empty() {
                     self.note = Some(WHY_NO_USUAL.into());
@@ -1883,7 +1986,7 @@ impl CleanersPage {
     fn tick_part(&mut self, k: &str) -> bool {
         let Some(r) = self.report() else { return false };
         let Some((_, p)) = self.part_by_key(k) else { return false };
-        let keys: Vec<String> = p.tickable(r).map(|i| key(&r.findings[i].path)).collect();
+        let keys: Vec<String> = p.findings.iter().copied().filter(|&i| self.tickable(i)).map(|i| key(&r.findings[i].path)).collect();
         self.cleanup.tick_many(keys);
         self.remember_ticks();
         true
@@ -1898,12 +2001,17 @@ impl CleanersPage {
             self.note = Some("Type how many GB you need, like 20.".into());
             return;
         };
-        let Some(r) = self.own.as_ref().map(|o| &o.report) else { return };
+        let Some(o) = &self.own else { return };
+        let r = &o.report;
         self.note_required = false;
-        let (ticked, _) = enough_ticks(&r.findings, &r.counted, &r.quiet, need, rows::goal_may_pick);
+        let allowed: Vec<_> = r.findings.iter().zip(&r.counted).zip(&o.eligibility)
+            .map(|((f, &counted), e)| counted && !e.quiet && rows::goal_may_pick(f)).collect();
+        let plan = sprawl_advisor::plan::plan_in(&r.findings, &allowed, need, |i| o.eligibility[i].other_account);
+        let ticked = plan.picked.into_iter().filter(|&i| o.eligibility[i].bulk(&r.findings[i]))
+            .map(|i| key(&r.findings[i].path)).collect();
         self.cleanup.select_enough(ticked);
         let size = crate::listing::size;
-        let picked = self.cleanup.ticked_findings(&r.findings, &r.counted);
+        let picked = self.ticked_findings(r);
         let got: u64 = picked.iter().map(|(_, f)| self.cleanup.review_size(f).0).sum();
         let up_to = if picked.iter().any(|(_, f)| self.cleanup.review_size(f).1) { "up to " } else { "" };
         // what costs something to get back is named, so it isn't ticked unnoticed: a warning
@@ -1911,8 +2019,8 @@ impl CleanersPage {
         let amber: Vec<String> = picked.iter().filter(|(_, f)| f.risk == Risk::Amber).map(|(_, f)| f.title.clone()).collect();
         self.goal_amber = match amber.len() {
             0 => None,
-            1..=3 => Some(format!("takes time to get back: {}", amber.join(", "))),
-            n => Some(format!("takes time to get back: {} and {} more", amber[..3].join(", "), n - 3)),
+            1..=3 => Some(format!("{AMBER_WARNING}: {}", amber.join(", "))),
+            n => Some(format!("{AMBER_WARNING}: {} and {} more", amber[..3].join(", "), n - 3)),
         };
         self.note = Some(if got >= need {
             format!("Ticked {up_to}{} of findings for the {} you need.", size(got), size(need))
@@ -1957,6 +2065,13 @@ impl CleanersPage {
         self.geo.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h.clone())
     }
 
+    fn invalidate_hits(&mut self) {
+        self.armed.cancel();
+        self.hover = None;
+        self.geo.hits.clear();
+        self.geo.goal = Rect::default();
+    }
+
     /// An event: what it did.
     pub fn handle(&mut self, event: &Event) -> (bool, Option<Cursor>, bool) {
         match event {
@@ -1970,10 +2085,14 @@ impl CleanersPage {
                     };
                     if let Some((track, thumb)) = bar {
                         let off = mdshared_ui::scroll::offset_for_thumb(track, thumb.h, y - grab, content, view);
-                        match which {
-                            Hit::ListBar => self.list_scroll = off,
-                            Hit::RailBar => self.rail_scroll = off,
-                            _ => self.side_scroll = off,
+                        let scroll = match which {
+                            Hit::ListBar => &mut self.list_scroll,
+                            Hit::RailBar => &mut self.rail_scroll,
+                            _ => &mut self.side_scroll,
+                        };
+                        if *scroll != off {
+                            *scroll = off;
+                            self.invalidate_hits();
                         }
                         self.touch();
                         return (true, None, true);
@@ -2037,9 +2156,7 @@ impl CleanersPage {
                 (true, None, true)
             }
             Event::Wheel { dy, .. } => {
-                self.armed.cancel();
-                self.hover = None;
-                self.geo.hits.clear();
+                self.invalidate_hits();
                 let (x, y) = self.pointer;
                 let step = -dy;
                 if self.geo.side.contains(x, y) {
@@ -2091,6 +2208,14 @@ impl CleanersPage {
     }
 }
 
+pub fn piece_text(piece: &Piece, first: bool) -> std::borrow::Cow<'_, str> {
+    if first && piece.tone == Tone::Warn && piece.text.starts_with(AMBER_WARNING) {
+        format!("T{}", &piece.text[1..]).into()
+    } else {
+        piece.text.as_str().into()
+    }
+}
+
 /// Pieces joined as they read: after a sentence a space, else a middle dot.
 pub fn joined(pieces: &[Piece]) -> String {
     let mut s = String::new();
@@ -2098,7 +2223,7 @@ pub fn joined(pieces: &[Piece]) -> String {
         if !s.is_empty() {
             s += if s.ends_with('.') { " " } else { " \u{b7} " };
         }
-        s += &p.text;
+        s += &piece_text(p, s.is_empty());
     }
     s
 }
@@ -2244,19 +2369,18 @@ impl Fixture {
                 *p = self.expand(p);
             }
         }
-        FixtureAnalysis { home: self.home.clone(), places: self.places.clone(), packs: vec![pack] }
+        FixtureAnalysis { home: self.home.clone(), places: self.places.clone(), packs: vec![pack], owner_tools: false }
     }
 
     fn roots(&self, privacy: bool) -> Vec<PathBuf> {
         let FixtureAnalysis { packs, places, .. } = self.analysis();
-        let catalogue = sprawl_advisor::cleaners::catalogue_with(&packs, privacy);
+        let mut catalogue = sprawl_advisor::cleaners::catalogue(&packs);
+        if privacy {
+            catalogue.extend(sprawl_advisor::privacy::catalogue_for(&places));
+        }
         let mut roots = vec![places.local, places.roaming, self.home.join(r"AppData\LocalLow")];
         for pattern in catalogue.iter().flat_map(|d| &d.parts).flat_map(|p| &p.paths) {
-            let expanded = self.expand(pattern);
-            if expanded.contains('%') {
-                continue;
-            }
-            let path: PathBuf = Path::new(&expanded).components()
+            let path: PathBuf = Path::new(pattern).components()
                 .take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?'])).collect();
             if let Some(parent) = path.parent().filter(|p| Self::under(&self.dir.path, p) && *p != self.home) {
                 roots.push(parent.to_path_buf());
@@ -2302,7 +2426,8 @@ fn read_folders(roots: Vec<PathBuf>, memory: &Memory, privacy_on: bool, gen: u64
         return Err(OwnFailed::Unreadable);
     }
     let derived = Derived::of(&tree, &report.catalogue, memory, fixture.map(|f| &f.places));
-    Ok(Own { tree, report, began, roots: roots.len(), unread, derived })
+    let eligibility = TickEligibility::for_report(&report, fixture);
+    Ok(Own { tree, report, began, roots: roots.len(), unread, derived, eligibility })
 }
 
 /// "just now", "a minute ago", "5 minutes ago", "3 hours ago" (1.0.16's `cl_status`).
@@ -2566,6 +2691,7 @@ impl Body for CleanersPage {
 
     fn leave(&mut self) {
         self.hide();
+        self.geo = Geo::default();
         self.visible = false;
         self.goal_focused = false;
     }
@@ -2607,9 +2733,23 @@ impl Body for CleanersPage {
 
     fn show_said(&mut self, said: Option<&str>) {
         if self.window_note.as_deref() != said {
+            if self.note_first {
+                self.note = None;
+                self.note_first = false;
+            }
             self.window_note = said.map(str::to_string);
+            self.invalidate_hits();
             self.touch();
         }
+    }
+
+    fn show_refusal(&mut self, reason: &str) {
+        self.window_note = Some(reason.into());
+        self.note = Some(reason.into());
+        self.note_required = true;
+        self.note_first = true;
+        self.invalidate_hits();
+        self.touch();
     }
 
     fn count(&self) -> Option<u64> {
@@ -2621,7 +2761,7 @@ impl Body for CleanersPage {
     }
 
     fn menu_bounds(&self) -> Option<Rect> {
-        self.goal_input.menu_bounds()
+        self.goal_input.edit_menu_bounds()
     }
 
     fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
@@ -2651,13 +2791,17 @@ impl Body for CleanersPage {
         Some((PROCS_TIMER, self.procs.as_ref()?.0 + PROCS_FRESH))
     }
 
-    fn timer(&mut self, cx: &mut Cx<'_, crate::Msg>, name: &str) -> bool {
-        if name == PROCS_TIMER {
-            if self.visible && self.own.is_some() {
-                self.refresh_procs(cx.now());
-            }
-            return true;
+    fn wake_timer(&mut self, name: &str, now: Instant) -> bool {
+        if name != PROCS_TIMER {
+            return false;
         }
+        if self.visible && self.own.is_some() {
+            self.refresh_procs(now);
+        }
+        true
+    }
+
+    fn timer(&mut self, cx: &mut Cx<'_, crate::Msg>, name: &str) -> bool {
         self.goal_timer(name, |goal, input, rect| goal.on_timer(cx, input, rect, name))
     }
 

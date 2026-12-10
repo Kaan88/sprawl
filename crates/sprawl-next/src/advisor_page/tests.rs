@@ -199,7 +199,7 @@ fn the_cleaners_tabs_red_button_never_runs_the_advisors_review() {
     // the Cleaners page has a read of the very same tree and findings: without its guard, its
     // red button would get past the context gate to the next one
     cl.memory_error = Some("x".into());
-    cl.own = Some(crate::cleaners_page::Own { tree, report, began: SystemTime::now(), roots: 0, unread: Vec::new(), derived: Default::default() });
+    cl.own = Some(crate::cleaners_page::tests::own_with(tree, report));
     cl.flow_act(FlowHit::Run);
     assert_eq!(cl.flow.said.as_deref(), Some("The scan or cleanup actions changed. Review the current items and confirm again."));
     assert!(cl.cleanup.running().is_none());
@@ -964,7 +964,7 @@ fn a_cleaners_result_keeps_its_held_privacy_ticks_while_the_advisor_paints() {
         let mut cl = pg.cl.borrow_mut();
         let cl = &mut *cl;
         cl.privacy_on = true;
-        cl.own = Some(crate::cleaners_page::Own { tree: tree(), report: report(vec![], vec![pf.clone()]), began: SystemTime::now(), roots: 0, unread: Vec::new(), derived: Default::default() });
+        cl.own = Some(crate::cleaners_page::tests::own_with(tree(), report(vec![], vec![pf.clone()])));
         let o = cl.own.as_ref().unwrap();
         let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: true, bin_on: true };
         clean_flow::sync(&mut cl.cleanup, Some(&a));
