@@ -241,6 +241,11 @@ fn scan_target(command: &str, current: Option<PathBuf>, picked: Option<&String>)
     requested_scan(command, current, picked)
 }
 
+/// The status line once the filter box's view of the scan is on screen, the WinUI front end's.
+fn filter_note(pattern: &str, tree: &Tree) -> String {
+    format!("Filter \"{pattern}\": {} files, {}", thousands(tree.nodes[ROOT].files), size(tree.nodes[ROOT].size))
+}
+
 /// The menu bar's command for a key that is one of its shortcuts, and whether the key is the
 /// system repeating it. Each is the window's before a box's: the boxes' own editing keys are
 /// Ctrl+A, C, X, V, Z and Y, and the only shortcut among those as a box reads them (it does
@@ -515,10 +520,12 @@ impl Next {
                 self.page.tree = Some(Arc::new(tree));
                 self.page.filtered = None;
                 self.filtering = None;
+                // with text in the filter box the views wait for its view of the new scan,
+                // which is made right away; the whole scan is never shown under it
+                self.page.held = !self.page.filter.text().trim().is_empty();
                 self.set_title(cx, Some(&root));
                 self.tree_changed();
-                // a new scan starts unfiltered; the filter box is applied again right away
-                if !self.page.filter.text().trim().is_empty() {
+                if self.page.held {
                     self.apply_filter(true);
                 }
             }
@@ -552,30 +559,43 @@ impl Next {
         let pattern = self.page.filter.text().trim().to_string();
         let shown = self.page.filtered.as_ref().map(|(f, _)| f.as_str());
         match filter_step(&pattern, shown, self.filtering.as_deref(), again) {
+            FilterStep::Nothing if pattern.is_empty() => {
+                self.filtering = None;
+                // a new scan held for a filter the box no longer asks for: shown whole
+                if std::mem::take(&mut self.page.held) {
+                    self.tree_changed();
+                }
+            }
             FilterStep::Nothing => {
-                if pattern.is_empty() {
-                    self.filtering = None;
+                // the box asks again for the view on screen (typed on and back while another
+                // was made): the status line says what is shown
+                if let Some((f, t)) = self.page.filtered.as_ref().filter(|(f, _)| *f == pattern && self.filtering.is_none()) {
+                    self.page.header.status = filter_note(f, t);
                 }
             }
             FilterStep::Unfilter => {
                 self.filtering = None;
                 self.page.filtered = None;
+                self.page.held = false;
                 self.tree_changed();
             }
             FilterStep::Filter => {
-                let (Some(base), Some(proxy)) = (self.page.tree.clone(), self.proxy.clone()) else { return };
+                let Some(base) = self.page.tree.clone() else { return };
                 self.page.header.status = format!("Filtering by \"{pattern}\"...");
                 self.filtering = Some(pattern.clone());
-                std::thread::spawn(move || {
-                    let tree = sprawl_core::filter_tree(&base, &pattern);
-                    proxy.send(Msg::Filtered(pattern, base, tree));
-                });
+                if let Some(proxy) = self.proxy.clone() {
+                    std::thread::spawn(move || {
+                        let tree = sprawl_core::filter_tree(&base, &pattern);
+                        proxy.send(Msg::Filtered(pattern, base, tree));
+                    });
+                }
             }
         }
     }
 
-    /// A filtered view is ready: shown, unless the scan under it changed meanwhile (then it is
-    /// made again), and made again when the box was typed on while it was made.
+    /// A filtered view is ready. It goes on screen only when it is still what the box asks for
+    /// and of the scan on screen; else the one the box asks for now is made (the views keep
+    /// what they show meanwhile, and the status line says it is filtering).
     fn filtered(&mut self, pattern: String, base: Arc<Tree>, tree: Tree) {
         if self.filtering.as_deref() != Some(pattern.as_str()) {
             return;
@@ -584,13 +604,14 @@ impl Next {
         if !self.page.tree.as_ref().is_some_and(|t| Arc::ptr_eq(t, &base)) {
             return self.apply_filter(true);
         }
-        let (found, bytes) = (tree.nodes[ROOT].files, tree.nodes[ROOT].size);
-        self.page.header.status = format!("Filter \"{pattern}\": {} files, {}", thousands(found), size(bytes));
-        self.page.filtered = Some((pattern, Arc::new(tree)));
-        self.tree_changed();
-        if self.page.filter.text().trim() != self.page.filtered.as_ref().map_or("", |(f, _)| f.as_str()) {
-            self.apply_filter(false);
+        if self.page.filter.text().trim() != pattern {
+            // typed on while it was made: an older view is not put up
+            return self.apply_filter(false);
         }
+        self.page.header.status = filter_note(&pattern, &tree);
+        self.page.filtered = Some((pattern, Arc::new(tree)));
+        self.page.held = false;
+        self.tree_changed();
     }
 
     /// The scan Scan (or F5, or "scan this again") asks for: `command` as the WinUI front end
@@ -1177,7 +1198,7 @@ impl Next {
         let l = self.page.lay(view.w, view.h);
         let focused = view.active && !self.page.strip.is_active() && self.page.focus == Focus::Rows;
         let page = &mut self.page;
-        let tree = page.filtered.as_ref().map(|(_, t)| t.clone()).or_else(|| page.tree.clone());
+        let tree = page.shown_tree().cloned();
         let Some(body) = page.slots.get_mut(page.tab).and_then(|s| s.body()) else { return false };
         let f = Frame { view, pal: &page.pal, ink: &page.ink, high_contrast: page.high_contrast, icon_face: page.icon_face, tree: tree.as_ref(), focused };
         match body.event(cx, event, l.pane, &f) {
@@ -1962,7 +1983,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let tree = Arc::new(tree);
         if !a.filter.is_empty() {
             let filtered = sprawl_core::filter_tree(&tree, a.filter.trim());
-            page.header.status = format!("Filter \"{}\": {} files, {}", a.filter.trim(), thousands(filtered.nodes[ROOT].files), size(filtered.nodes[ROOT].size));
+            page.header.status = filter_note(a.filter.trim(), &filtered);
             page.filtered = Some((a.filter.trim().to_string(), Arc::new(filtered)));
         }
         page.tree = Some(tree);
@@ -2197,6 +2218,48 @@ mod tests {
         assert_eq!(window_shortcut(&key(KeyName::Char('f'), true, true)), Some((Cmd::Filter, false)));
         assert_eq!(window_shortcut(&key(KeyName::Escape, false, false)), None, "Esc is the page's");
         assert_eq!(window_shortcut(&Event::Text("c".into())), None);
+    }
+
+    #[test]
+    fn a_filter_view_goes_up_only_while_the_box_asks_for_it_and_a_new_scan_waits_for_its_own() {
+        let mut n = next();
+        let one = Arc::new(tree_of(&[("a.mp4", 0, 10, false), ("b.txt", 0, 20, false), ("c.mp4", 0, 40, false)]));
+        n.page.tree = Some(one.clone());
+        n.page.filter.field_mut().set_text("*.mp4");
+        n.apply_filter(false);
+        assert_eq!(n.filtering.as_deref(), Some("*.mp4"));
+        assert!(n.page.header.status.starts_with("Filtering by"));
+        // typed on while it was made (the box's wait not over yet): the older view is not put
+        // up, the new one is asked for
+        n.page.filter.field_mut().set_text("a.*");
+        n.filtered("*.mp4".into(), one.clone(), sprawl_core::filter_tree(&one, "*.mp4"));
+        assert!(n.page.filtered.is_none(), "not put up");
+        assert_eq!(n.filtering.as_deref(), Some("a.*"), "the box's own is being made");
+        assert!(n.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &one)), "the views keep what they showed");
+        n.filtered("a.*".into(), one.clone(), sprawl_core::filter_tree(&one, "a.*"));
+        assert_eq!(n.page.filtered.as_ref().map(|(f, _)| f.as_str()), Some("a.*"));
+        assert_eq!(n.page.header.status, "Filter \"a.*\": 1 files, ".to_string() + &size(10));
+        // a new scan with text in the box: nothing shown until its own view is made
+        let two = Arc::new(tree_of(&[("a.mp4", 0, 70, false), ("z.txt", 0, 5, false)]));
+        n.page.tree = Some(two.clone());
+        n.page.filtered = None;
+        n.page.held = true;
+        n.page.tree_changed();
+        n.apply_filter(true);
+        assert!(n.page.shown_tree().is_none(), "the whole new scan is not shown under the box");
+        assert!(n.page.header.status.starts_with("Filtering by"));
+        // a result made from the old scan is made again for the new one
+        n.filtering = Some("a.*".into());
+        n.filtered("a.*".into(), one.clone(), sprawl_core::filter_tree(&one, "a.*"));
+        assert!(n.page.shown_tree().is_none() && n.filtering.as_deref() == Some("a.*"));
+        n.filtered("a.*".into(), two.clone(), sprawl_core::filter_tree(&two, "a.*"));
+        assert_eq!(n.page.shown_tree().map(|t| t.nodes[ROOT].size), Some(70));
+        // the box emptied while a new scan waits: the whole scan is shown
+        n.page.held = true;
+        n.page.filtered = None;
+        n.page.filter.field_mut().set_text("");
+        n.apply_filter(false);
+        assert!(!n.page.held && n.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &two)));
     }
 
     /// A folder with `keep\a.bin` (100 bytes) and `skip\b.bin` (5000 bytes).

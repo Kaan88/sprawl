@@ -286,6 +286,10 @@ pub struct Page {
     /// pattern with it).
     pub tree: Option<Arc<Tree>>,
     pub filtered: Option<(String, Arc<Tree>)>,
+    /// A new scan came while the filter box has text: the views show nothing, and the status
+    /// line says it is filtering, until the box's view of the new scan is made. (The whole of
+    /// it is never shown under a box that asks for less.)
+    pub held: bool,
     /// The window's title: "[the scan's root]  -  Sprawl", or Sprawl alone.
     pub title: String,
 }
@@ -351,6 +355,7 @@ impl Page {
             row_menu: None,
             tree: None,
             filtered: None,
+            held: false,
             title: TITLE.into(),
         }
     }
@@ -420,8 +425,12 @@ impl Page {
         }
     }
 
-    /// The scan on screen as the views show it: the filter's view while a filter is on.
+    /// The scan on screen as the views show it: the filter's view while a filter is on, and
+    /// nothing while a new scan waits for the filter box's view of it ([`held`](Self::held)).
     pub fn shown_tree(&self) -> Option<&Arc<Tree>> {
+        if self.held {
+            return None;
+        }
         self.filtered.as_ref().map(|(_, t)| t).or(self.tree.as_ref())
     }
 
@@ -676,7 +685,7 @@ impl Page {
         (self.show_header, hd.status_line(Instant::now()), hd.ended, hd.drive.selected(), hd.drives.len(), hd.auto_scan).hash(&mut h);
         (hd.scanned.as_ref().map(|s| (s.root.clone(), s.bytes, s.files)), hd.selected.clone(), hd.space).hash(&mut h);
         (&self.title, self.filter.text(), self.focus == Focus::Filter, self.filter.clear_held(), self.counts).hash(&mut h);
-        (self.tree.as_ref().map(Arc::as_ptr), self.filtered.as_ref().map(|(f, _)| f.clone()), self.slots.get(self.tab).map(Slot::stamp)).hash(&mut h);
+        (self.tree.as_ref().map(Arc::as_ptr), self.filtered.as_ref().map(|(f, _)| f.clone()), self.held, self.slots.get(self.tab).map(Slot::stamp)).hash(&mut h);
         h.finish()
     }
 
@@ -753,10 +762,13 @@ impl Page {
         }
         if self.on_search() {
             self.paint_search(p, v, &l);
-        } else if let Some(slot) = self.slots.get_mut(self.tab) {
+        } else {
+            let shown = self.shown_tree().cloned();
             let focused = v.active && !self.strip.is_active() && self.focus == Focus::Rows;
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: self.filtered.as_ref().map(|(_, t)| t).or(self.tree.as_ref()), focused };
-            slot.paint(p, l.pane, &f, TABS[self.tab]);
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused };
+            if let Some(slot) = self.slots.get_mut(self.tab) {
+                slot.paint(p, l.pane, &f, TABS[self.tab]);
+            }
         }
 
         // the footer: what was said or picked at the left, what is on screen at the right
@@ -792,8 +804,9 @@ impl Page {
             menu.set_high_contrast(self.high_contrast);
             menu.draw(p, &mpal, v.w, v.h);
         }
+        let shown = self.shown_tree().cloned();
         if let Some(slot) = self.slots.get_mut(self.tab) {
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: self.filtered.as_ref().map(|(_, t)| t).or(self.tree.as_ref()), focused: false };
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false };
             slot.paint_menu(p, v.w, v.h, &f);
         }
         if let Some(m) = &mut self.row_menu {
