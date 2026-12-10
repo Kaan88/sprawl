@@ -103,8 +103,25 @@ const SHELL_MENU_WHAT: &str = "The Windows menu";
 /// The footer's tip after a folder walk, the WinUI front end's.
 const ADMIN_TIP: &str = "Tip: Options > Restart as Administrator reads the MFT directly, which is much faster on big drives.";
 
-/// File > Open CSV's dialog is open (one at a time).
-static CSV_DIALOG: AtomicBool = AtomicBool::new(false);
+/// One of Windows' dialogs that pick what to scan (Select Folder, Open CSV) is open: one at a
+/// time, whichever it is ([`DialogTurn`]).
+static DIALOG: AtomicBool = AtomicBool::new(false);
+
+/// The turn to open a dialog: taken while none is open (this window's own, or one of the
+/// toolkit's), given back when dropped, which the dialog's thread does when it closes.
+struct DialogTurn;
+
+impl DialogTurn {
+    fn take() -> Option<DialogTurn> {
+        (!platform::dialog_open() && !DIALOG.swap(true, Ordering::SeqCst)).then_some(DialogTurn)
+    }
+}
+
+impl Drop for DialogTurn {
+    fn drop(&mut self) {
+        DIALOG.store(false, Ordering::SeqCst);
+    }
+}
 
 /// What a worker thread tells the loop.
 pub(crate) enum Msg {
@@ -122,15 +139,16 @@ pub(crate) enum Msg {
     Scanned(u64, std::io::Result<Tree>),
     /// The filter box's view of the scan: its pattern, the tree it was made from, the result.
     Filtered(String, Arc<Tree>, Tree),
-    /// A folder (or a CSV file) was picked in Windows' dialog; None when it was cancelled.
-    Picked(Option<Source>),
+    /// A folder (or a CSV file) was picked in Windows' dialog opened for scan request `ask`
+    /// ([`Next::ask_scan`]); None when it was cancelled.
+    Picked(u64, Option<Source>),
     /// A line for the footer from a worker (a CSV export's result).
     Said(String),
     /// The free space of the volume `subject` is on, read on a worker: (total, free) bytes.
     Space(PathBuf, Option<(u64, u64)>),
-    /// "Scan here": the folder of the row it was asked on, worked out on a worker; None when
-    /// it is gone.
-    ScanHere(Option<PathBuf>),
+    /// "Scan here", scan request `ask`: the folder of the row it was asked on, worked out on a
+    /// worker; None when it is gone.
+    ScanHere(u64, Option<PathBuf>),
     /// A worker finished the scan the views show (nothing to carry: the views take it from
     /// their cache when they are drawn).
     Prepared,
@@ -209,6 +227,9 @@ struct Next {
     /// The newest scan started, and the one asked for while another was stopping.
     scan_gen: u64,
     pending: Option<Source>,
+    /// The newest scan request ([`ask_scan`](Self::ask_scan)): an answer worked out on a worker
+    /// for an older one (a folder looked up, a dialog) starts nothing.
+    scan_ask: u64,
     /// The filter pattern being made on a thread, if one is.
     filtering: Option<String>,
     /// The CSV export being written, if one is: one at a time, and waited for at close.
@@ -374,6 +395,7 @@ impl Next {
             drives_asked: false,
             scan_gen: 0,
             pending: None,
+            scan_ask: 0,
             filtering: None,
             export: None,
             writer: None,
@@ -581,8 +603,23 @@ impl Next {
         self.page.said = None;
     }
 
-    /// File > Stop Scan, Esc, and Stop: the scan reading is told to stop.
+    /// A scan is asked for: its request number. Whatever was asked before and is still being
+    /// worked out (a folder looked up for "Scan here", a dialog) is stale from now on.
+    fn ask_scan(&mut self) -> u64 {
+        self.scan_ask += 1;
+        self.scan_ask
+    }
+
+    /// Whether the answer to scan request `ask` may start a scan: no newer request, nor Stop,
+    /// came since it was asked.
+    fn scan_answer(&self, ask: u64) -> bool {
+        ask == self.scan_ask
+    }
+
+    /// File > Stop Scan, Esc, and Stop: the scan reading is told to stop, and a scan asked for
+    /// and still being worked out will not start.
     fn stop_scan(&mut self) {
+        self.ask_scan();
         self.pending = None;
         if let Some(job) = &self.page.header.job {
             job.progress.cancel();
@@ -722,6 +759,7 @@ impl Next {
     /// The scan Scan (or F5, or "scan this again") asks for: `command` as the WinUI front end
     /// names it.
     fn scan_command(&mut self, cx: &mut Cx<'_, Msg>, command: &str) {
+        self.ask_scan();
         let current = commands_logic::current_scan(self.page.tree.as_deref());
         let picked = self.page.header.picked_root();
         if let Some(path) = scan_target(command, current, picked.as_ref()) {
@@ -761,24 +799,9 @@ impl Next {
         match cmd {
             Cmd::Off => {}
             Cmd::ScanAgain => self.scan_command(cx, "mScan"),
-            Cmd::SelectFolder => {
-                let Some(proxy) = self.proxy.clone() else { return };
-                platform::pick_folder_async(None, move |p| {
-                    proxy.send(Msg::Picked(p.map(Source::Folder)));
-                });
-            }
-            Cmd::OpenCsv => {
-                // one file, as the WinUI front end's pick_csv: the toolkit's picker takes several
-                let Some(proxy) = self.proxy.clone() else { return };
-                if platform::dialog_open() || CSV_DIALOG.swap(true, Ordering::SeqCst) {
-                    return;
-                }
-                std::thread::spawn(move || {
-                    let file = rfd::FileDialog::new().add_filter("CSV files", &["csv"]).add_filter("All files", &["*"]).pick_file();
-                    CSV_DIALOG.store(false, Ordering::SeqCst);
-                    proxy.send(Msg::Picked(file.map(Source::Csv)));
-                });
-            }
+            Cmd::SelectFolder => self.pick_source(|| platform::pick_folder(None).map(Source::Folder)),
+            // one file, as the WinUI front end's pick_csv: the toolkit's picker takes several
+            Cmd::OpenCsv => self.pick_source(|| rfd::FileDialog::new().add_filter("CSV files", &["csv"]).add_filter("All files", &["*"]).pick_file().map(Source::Csv)),
             Cmd::StopScan => self.stop_scan(),
             Cmd::NewInstance => {
                 if let Ok(exe) = std::env::current_exe() {
@@ -909,6 +932,19 @@ impl Next {
         cx.request_redraw_all();
     }
 
+    /// Opens Windows' dialog `show` on a worker, for a scan request: what is picked is scanned
+    /// when it is still the newest request. Nothing while another such dialog is open.
+    fn pick_source(&mut self, show: impl FnOnce() -> Option<Source> + Send + 'static) {
+        let Some(proxy) = self.proxy.clone() else { return };
+        let Some(turn) = DialogTurn::take() else { return };
+        let ask = self.ask_scan();
+        std::thread::spawn(move || {
+            let picked = show();
+            drop(turn);
+            proxy.send(Msg::Picked(ask, picked));
+        });
+    }
+
     /// Runs a row of the row menu on what it was opened for.
     fn run_row(&mut self, cx: &mut Cx<'_, Msg>, cmd: RowCmd, target: Target) {
         self.page.said = None;
@@ -933,10 +969,12 @@ impl Next {
                 }
             }
             RowCmd::ScanHere => {
-                // the disk is asked on a worker; the scan starts when it answers
+                // the disk is asked on a worker; the scan starts when it answers, unless another
+                // was asked for or Stop pressed meanwhile
                 if let (Some(p), Some(proxy)) = (first, self.proxy.clone()) {
+                    let ask = self.ask_scan();
                     std::thread::spawn(move || {
-                        proxy.send(Msg::ScanHere(folder_to_scan(p)));
+                        proxy.send(Msg::ScanHere(ask, folder_to_scan(p)));
                     });
                 }
             }
@@ -1833,19 +1871,20 @@ impl App for Next {
             Msg::Drives(list, space) => self.page.header.set_drives(list, space),
             Msg::Scanned(gen, result) => self.scanned(cx, gen, result),
             Msg::Filtered(pattern, base, tree) => self.filtered(pattern, base, tree),
-            Msg::Picked(Some(source)) => self.start_scan(cx, source),
-            Msg::Picked(None) => return,
+            Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
+            Msg::Picked(..) => return,
             Msg::Said(text) => self.page.said = Some(text),
             Msg::Space(subject, space) => {
                 if !self.page.header.set_space(&subject, space) {
                     return;
                 }
             }
-            Msg::ScanHere(Some(folder)) => {
+            Msg::ScanHere(ask, _) if !self.scan_answer(ask) => return,
+            Msg::ScanHere(_, Some(folder)) => {
                 self.show_tab(cx, 0);
                 self.start_scan(cx, Source::Folder(folder));
             }
-            Msg::ScanHere(None) => self.page.said = Some("That folder is gone.".into()),
+            Msg::ScanHere(_, None) => self.page.said = Some("That folder is gone.".into()),
             Msg::Prepared => {}
         }
         cx.request_redraw_all();
@@ -2554,6 +2593,32 @@ mod tests {
         assert!(matches!(n.search_menu(1, true, true), Some(SearchMenu::Rows(_))));
         assert!(matches!(n.search_menu(1, false, false), Some(SearchMenu::Rows(ref t)) if t.picked == 1));
         assert_eq!(n.search_menu(9, true, false), None);
+    }
+
+    #[test]
+    fn an_answer_worked_out_on_a_worker_starts_a_scan_only_while_its_request_is_the_newest() {
+        let mut n = next();
+        // two "Scan here" lookups (or a dialog and a lookup) answering in reverse order: the
+        // newer starts its scan, the older one, arriving last, starts nothing
+        let older = n.ask_scan();
+        let newer = n.ask_scan();
+        assert!(n.scan_answer(newer));
+        assert!(!n.scan_answer(older));
+        // Stop pressed while one was being worked out: its answer starts nothing
+        let ask = n.ask_scan();
+        n.stop_scan();
+        assert!(!n.scan_answer(ask), "Stop came between the request and its answer");
+        // and one asked after the Stop is answered as usual
+        let ask = n.ask_scan();
+        assert!(n.scan_answer(ask));
+    }
+
+    #[test]
+    fn one_dialog_turn_serves_select_folder_and_open_csv() {
+        let turn = DialogTurn::take().expect("no dialog open");
+        assert!(DialogTurn::take().is_none(), "the other picker waits for the first to close");
+        drop(turn);
+        assert!(DialogTurn::take().is_some(), "given back when the dialog closed");
     }
 
     /// A folder with `keep\a.bin` (100 bytes) and `skip\b.bin` (5000 bytes).
