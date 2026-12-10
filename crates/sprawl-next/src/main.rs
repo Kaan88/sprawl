@@ -1776,7 +1776,12 @@ impl App for Next {
         }
         // the filter box, on every tab: it answers its own presses, keys, menu and input method
         let filter_focused = self.page.focus == Focus::Filter;
-        match self.page.filter.on_event(cx, &mut self.page.filter_input, l.filter, filter_focused, &event) {
+        let out = self.page.filter.on_event(cx, &mut self.page.filter_input, l.filter, filter_focused, &event);
+        if out != FieldOutcome::Unused {
+            // its caret, selection, input method or menu may have changed
+            self.page.touch();
+        }
+        match out {
             FieldOutcome::Unused => {}
             FieldOutcome::Focus => {
                 self.page.focus = Focus::Filter;
@@ -1794,7 +1799,11 @@ impl App for Next {
         if self.page.on_search() {
             // the search box: it answers its own presses, keys, menu and input method
             let focused = self.page.focus == Focus::Field;
-            match self.page.field.on_event(cx, &mut self.page.input, l.field, focused, &event) {
+            let out = self.page.field.on_event(cx, &mut self.page.input, l.field, focused, &event);
+            if out != FieldOutcome::Unused {
+                self.page.touch();
+            }
+            match out {
                 FieldOutcome::Unused => {}
                 FieldOutcome::Focus => {
                     self.page.focus = Focus::Field;
@@ -2098,8 +2107,12 @@ impl App for Next {
         }
         let (w, h) = cx.size();
         let l = self.page.lay(w, h);
-        self.page.filter.on_timer(cx, &mut self.page.filter_input, l.filter, name);
-        self.page.field.on_timer(cx, &mut self.page.input, l.field, name);
+        let filter = self.page.filter.on_timer(cx, &mut self.page.filter_input, l.filter, name);
+        let field = self.page.field.on_timer(cx, &mut self.page.input, l.field, name);
+        if filter != FieldOutcome::Unused || field != FieldOutcome::Unused {
+            // a drag's edge scroll moved a box's text
+            self.page.touch();
+        }
         let (mut vp, bars) = self.bars(l.rows);
         if self.bar.on_timer(cx, &mut vp, bars, name).scrolled {
             self.page.scroll = vp.offset.1 as f32;
@@ -2480,7 +2493,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         // as a right-click on the row's name would open it, the pointer then on its fourth row
         let Some(&row) = page.hits.rows.get(i) else { return Err(format!("no result {i}")) };
         if !page.picks.contains(&row) {
-            page.picks.clear();
+            page.clear_picks();
         }
         page.cursor = Some(i);
         page.focus = Focus::Rows;

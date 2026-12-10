@@ -292,6 +292,10 @@ pub struct Page {
     pub held: bool,
     /// The window's title: "[the scan's root]  -  Sprawl", or Sprawl alone.
     pub title: String,
+    /// The page's draw revision: counts the changes [`under_stamp`](Self::under_stamp) does not
+    /// read itself (which results are ticked, a box's caret, selection and input method, a
+    /// switch or unit changed), bumped by [`touch`](Self::touch).
+    rev: u64,
 }
 
 impl Page {
@@ -357,7 +361,13 @@ impl Page {
             filtered: None,
             held: false,
             title: TITLE.into(),
+            rev: 0,
         }
+    }
+
+    /// Something the drawing shows changed that the stamp does not read itself.
+    pub fn touch(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
     }
 
     /// The settings file was read (the window is made while it is, so the page opens with
@@ -379,6 +389,7 @@ impl Page {
         }
         self.strip.set_menu(1, menus::options(settings, ticks));
         self.strip.set_menu(2, menus::help(settings));
+        self.touch();
     }
 
     /// Options > Show > Header or File Types, or Scan as Soon as a Drive Is Picked, changed: the
@@ -394,6 +405,7 @@ impl Page {
         // settings writer, so nothing is staged here
         self.settings.remember(key, if on { "1" } else { "0" });
         self.options_menu();
+        self.touch();
     }
 
     /// Options > Sizes in: the unit is kept (`uDyn`, `uB`, `uKB`, `uMB`, `uGB`, `uTB`) and ticked.
@@ -401,6 +413,7 @@ impl Page {
         crate::listing::set_units(name);
         self.settings.remember("units", name);
         self.options_menu();
+        self.touch();
     }
 
     fn options_menu(&mut self) {
@@ -500,7 +513,7 @@ impl Page {
         self.searching = false;
         self.scroll = 0.0;
         self.cursor = None;
-        self.picks.clear();
+        self.clear_picks();
         // the results' rows had the keyboard and are gone: it goes back to the search box. Only
         // then: another tab's rows, or the filter box, keep it
         if self.hits.rows.is_empty() && self.on_search() && self.focus == Focus::Rows {
@@ -512,6 +525,7 @@ impl Page {
     /// Every tick taken off.
     pub fn clear_picks(&mut self) {
         self.picks.clear();
+        self.touch();
     }
 
     /// Ticks row `i`, or takes its tick off.
@@ -520,6 +534,7 @@ impl Page {
             if !self.picks.remove(&row) {
                 self.picks.insert(row);
             }
+            self.touch();
         }
     }
 
@@ -530,6 +545,7 @@ impl Page {
         } else {
             self.picks = self.hits.rows.iter().copied().collect();
         }
+        self.touch();
     }
 
     /// Moves the keyboard's row and scrolls it into view.
@@ -681,18 +697,20 @@ impl Page {
         // the keyboard, which takes the caret from the box)
         format!("{:?} {:?}", self.hover, self.armed.held()).hash(&mut h);
         (self.strip.access_visible(), self.strip.is_active(), self.field.clear_held()).hash(&mut h);
-        // the box, the answer and its ticks, the lines of text about them
-        (self.field.text(), self.hits.gen, self.hits.rows.len(), self.searching, self.picks.len(), &self.said).hash(&mut h);
-        // which results are ticked, not only how many: one tick moved to another row draws
-        // differently (a sum of each tick's own hash, so the set's order does not matter)
-        self.picks.iter().fold(0u64, |sum, pick| {
-            let mut one = std::collections::hash_map::DefaultHasher::new();
-            pick.hash(&mut one);
-            sum.wrapping_add(one.finish())
-        }).hash(&mut h);
+        // the page's draw revision: which results are ticked (one tick moved to another row draws
+        // differently), the boxes' input method, a switch; read here without going over them
+        self.rev.hash(&mut h);
+        // the units every size is written in (Search's, the views', the footer's), read from
+        // outside the page
+        (crate::listing::units(), sprawl_shell::format::DECIMAL.load(std::sync::atomic::Ordering::Relaxed)).hash(&mut h);
+        // the boxes, the answer and its ticks, the lines of text about them; a box's caret and
+        // selection
+        (self.field.text(), self.field.field().caret(), self.filter.field().caret(), self.hits.gen, self.hits.rows.len(), self.searching, self.picks.len(), &self.said).hash(&mut h);
         (self.places.len(), &self.reading, self.failed.len()).hash(&mut h);
-        // the table: widths, sort, order, hidden columns, an edge or a title being dragged
-        (self.table.to_setting(), self.table.dragging()).hash(&mut h);
+        // the table: widths, sort, order, hidden columns, an edge being dragged, a title being
+        // moved (where its picture and its mark are)
+        let moving = self.table.moving().map(|m| (m.column, m.ghost_x.to_bits(), m.mark_x.map(f32::to_bits)));
+        (self.table.to_setting(), self.table.dragging(), moving).hash(&mut h);
         // the window round the page: the cards, the title, the filter box, the tabs' pills,
         // the scan on screen and the tab's body
         let hd = &self.header;
@@ -1099,6 +1117,36 @@ mod tests {
         differs(&page, &v, "a scan on screen");
         page.header.status = "Scan stopped.".into();
         differs(&page, &v, "the status line");
+        // the units, on Search and on a tab with no page (its footer shows the scan's size)
+        page.set_units("uB");
+        differs(&page, &v, "the units on Search");
+        page.tab = 2;
+        differs(&page, &v, "a placeholder tab");
+        page.set_units("uKB");
+        differs(&page, &v, "the units under a placeholder");
+        page.tab = SEARCH_TAB;
+        differs(&page, &v, "Search again");
+        // a box's caret and selection
+        page.field.field_mut().select_all();
+        differs(&page, &v, "the box's selection");
+        // one tick moved to another row: as many ticks as before, drawn elsewhere
+        page.set_hits(Hits { gen: 2, rows: vec![(0, 1), (0, 2)], ..Hits::default() }, 2);
+        page.toggle_pick(0);
+        differs(&page, &v, "a tick");
+        page.toggle_pick(0);
+        page.toggle_pick(1);
+        assert_eq!(page.picks.len(), 1);
+        differs(&page, &v, "the tick on another row");
+        // a column's title being moved along the header
+        let l = lay(v.w, v.h, page.show_header);
+        page.table.layout(l.rows.w - 12.0);
+        let title = page.table.cell(l.header, page.table.index_of(COL_SIZE).unwrap());
+        assert!(page.table.press_movable(l.header, title.cx(), title.cy()).is_some());
+        page.table.drag_to(l.header, title.cx() + 60.0, title.cy());
+        assert!(page.table.moving().is_some());
+        differs(&page, &v, "a title picked up");
+        page.table.drag_to(l.header, title.cx() + 90.0, title.cy());
+        differs(&page, &v, "the title moved on");
     }
 
     #[test]
