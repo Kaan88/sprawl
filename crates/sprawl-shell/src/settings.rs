@@ -339,11 +339,23 @@ impl Settings {
     pub fn set(&mut self, key: &str, value: impl ToString) {
         let value = value.to_string();
         if self.get(key) != Some(&value) {
-            if LISTS.iter().any(|(list, _)| *list == key) && !self.bases.contains_key(key) {
-                self.bases.insert(key.to_string(), self.get(key).unwrap_or("").to_string());
-            }
-            self.values.insert(key.to_string(), value.clone());
-            self.pending.insert(key.to_string(), Some(value));
+            self.stage(key, value);
+        }
+    }
+
+    /// Stage an explicit write even when this snapshot already holds that value.
+    pub fn stage(&mut self, key: &str, value: String) {
+        if LISTS.iter().any(|(list, _)| *list == key) && !self.bases.contains_key(key) {
+            self.bases.insert(key.to_string(), self.get(key).unwrap_or("").to_string());
+        }
+        self.values.insert(key.to_string(), value.clone());
+        self.pending.insert(key.to_string(), Some(value));
+    }
+
+    /// For a retry of a list, merge against the preceding successful intent of this draft.
+    pub fn rebase_staged_list(&mut self, key: &str, previous: &str) {
+        if let Some(base) = self.bases.get_mut(key) {
+            previous.clone_into(base);
         }
     }
 

@@ -27,7 +27,7 @@ pub enum Saved {
     Keep,
 }
 
-/// Read the preference beside a disk history while holding the history lock.
+/// Read the stored preference beside a disk history.
 fn keeps_history_at(path: &std::path::Path) -> Result<bool, String> {
     let stored = sprawl_shell::settings::Settings::load_from(&path.with_file_name("settings.ini"));
     if let Some(why) = stored.unreadable() {
@@ -36,14 +36,12 @@ fn keeps_history_at(path: &std::path::Path) -> Result<bool, String> {
     Ok(sprawl_shell::search_logic::search_keeps_history(&stored))
 }
 
-/// Finish an opt-out if the stored preference still calls for it.
-pub fn clear_history_if_off(path: &std::path::Path) -> Result<History, String> {
-    sq::history_change_at(path, |h| {
-        if keeps_history_at(path)? || h.recent.is_empty() {
-            return Ok(false);
-        }
+/// Finish an opt-out if the stored preference still calls for it. None means history is on.
+pub fn clear_history_if_off(path: &std::path::Path) -> Result<Option<History>, String> {
+    sq::history_change_if_at(path, || keeps_history_at(path).map(|keep| !keep), |h| {
+        let had_recents = !h.recent.is_empty();
         h.recent.clear();
-        Ok(true)
+        Ok(had_recents)
     })
 }
 
@@ -60,6 +58,11 @@ impl HistoryStore {
             Self::Disk(path) => Some(path),
             Self::Memory(_) => None,
         }
+    }
+
+    pub fn keeps_history(&self, fallback: &sprawl_shell::settings::Settings) -> bool {
+        self.disk_path().and_then(|path| keeps_history_at(path).ok())
+            .unwrap_or_else(|| sprawl_shell::search_logic::search_keeps_history(fallback))
     }
 
     /// Decide whether to record the query while holding the history lock.

@@ -743,14 +743,26 @@ pub fn history_update_at(path: &Path, change: impl FnOnce(&mut History)) -> Resu
 
 /// Like [`history_update_at`], with a decision under the lock about whether to write.
 pub fn history_change_at(path: &Path, change: impl FnOnce(&mut History) -> Result<bool, String>) -> Result<History, String> {
+    history_change_if_at(path, || Ok(true), change).map(|h| h.expect("history was requested"))
+}
+
+/// Check whether the history is needed under its lock, before opening the file.
+pub fn history_change_if_at(
+    path: &Path,
+    wanted: impl FnOnce() -> Result<bool, String>,
+    change: impl FnOnce(&mut History) -> Result<bool, String>,
+) -> Result<Option<History>, String> {
     let _locked = crate::settings::SettingsLock::take(path).map_err(|e| format!("Couldn't save the recent searches: {e}"))?;
+    if !wanted()? {
+        return Ok(None);
+    }
     let mut h = match std::fs::read_to_string(path) {
         Ok(text) => History::parse(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => History::default(),
         Err(e) => return Err(format!("Couldn't read the recent searches ({e}), so this change wasn't saved.")),
     };
     if !change(&mut h)? || crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
-        return Ok(h);
+        return Ok(Some(h));
     }
     let written = if h.pinned.is_empty() && h.recent.is_empty() {
         // through its handle, never by name: a link there is left alone
@@ -758,7 +770,7 @@ pub fn history_change_at(path: &Path, change: impl FnOnce(&mut History) -> Resul
     } else {
         sprawl_advisor::write_local(path, h.to_text().as_bytes(), true)
     };
-    written.map(|()| h).map_err(|e| format!("Couldn't save the recent searches: {e}"))
+    written.map(|()| Some(h)).map_err(|e| format!("Couldn't save the recent searches: {e}"))
 }
 
 /// Write it (nothing in a screenshot run); an empty history removes the file.

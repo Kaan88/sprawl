@@ -18,7 +18,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sprawl_advisor::config::{AiConfig, Provider};
 use sprawl_shell::prefs::{self, Kind, Pref, Sec, PREFS};
@@ -105,13 +106,57 @@ pub struct Invalid {
 /// settings are written in their turn with the window's other writes, and the settings as
 /// written come back (a list another window changed meanwhile holds both windows' items), or
 /// why they were not.
-pub type Writer = Box<dyn FnMut(Settings, SaveAttempt) -> Result<Settings, String>>;
+pub type Writer = Box<dyn FnMut(Settings, SaveAttempt) -> Result<Settings, WriteError>>;
+
+pub enum WriteError {
+    Failed(String),
+    Waiting(String),
+}
+
+static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct SaveDraft {
+    // Values this draft asked to write successfully, before merging other windows' list edits.
+    written: Mutex<HashMap<&'static str, String>>,
+}
 
 /// Identifies the submitting draft and the values it asked this Save to write.
 pub struct SaveAttempt {
-    draft: Arc<()>,
-    sequence: u64,
+    draft: Arc<SaveDraft>,
+    pub sequence: u64,
     values: Vec<(&'static str, String)>,
+    retries: Vec<&'static str>,
+}
+
+impl SaveAttempt {
+    pub fn keys(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.values.iter().map(|&(key, _)| key)
+    }
+
+    pub fn write(&self, staged: &mut Settings, save: impl FnOnce(&mut Settings) -> std::io::Result<()>) -> std::io::Result<()> {
+        let mut previous = self.draft.written.lock().unwrap();
+        for &key in &self.retries {
+            for &stored in stored_keys(key) {
+                if let Some(base) = previous.get(stored) {
+                    staged.rebase_staged_list(stored, base);
+                }
+            }
+        }
+        let intent: Vec<_> = self.keys().flat_map(stored_keys).copied()
+            .filter(|key| staged.has_pending_key(key))
+            .map(|key| (key, staged.get(key).map(str::to_owned)))
+            .collect();
+        save(staged)?;
+        for (key, value) in intent {
+            if let Some(value) = value {
+                previous.insert(key, value);
+            } else {
+                previous.remove(key);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The draft, and what it was when the page opened.
@@ -125,9 +170,10 @@ pub struct Draft {
     pub writer: Option<Writer>,
     values: HashMap<&'static str, String>,
     orig: HashMap<&'static str, String>,
-    identity: Arc<()>,
+    identity: Arc<SaveDraft>,
     sequence: u64,
     saved_at: HashMap<&'static str, u64>,
+    outstanding: HashMap<&'static str, u64>,
 }
 
 /// The light or dark choice kept under `theme`.
@@ -258,7 +304,7 @@ impl Draft {
     /// [`snapshot`] of the store, which has nothing staged.
     pub fn new(settings: Settings, env: Env, store: Store) -> Draft {
         let values = Self::read(&settings, &env);
-        Draft { settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::new(()), sequence: 0, saved_at: HashMap::new() }
+        Draft { settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new() }
     }
 
     fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
@@ -295,7 +341,9 @@ impl Draft {
 
     /// The settings that differ from when the draft was made, in the settings' order.
     pub fn changed(&self) -> Vec<&'static Pref> {
-        wizard_logic::changed_preferences(&self.values, &self.orig, PREFS.iter().map(|p| (p.key, p))).into_iter().map(|(p, _)| p).collect()
+        PREFS.iter().filter(|p| p.key != "aiWebLookup" && self.values.get(p.key).is_some_and(|value| {
+            self.outstanding.contains_key(p.key) || self.orig.get(p.key) != Some(value)
+        })).collect()
     }
 
     /// Whether anything differs.
@@ -349,18 +397,37 @@ impl Draft {
                 Kind::Number(k, _) => s.set(p.key, wizard_logic::choice_number(&v, k.floor, k.max).unwrap_or(k.default)),
                 _ => {}
             });
+            if self.outstanding.contains_key(p.key) {
+                for &key in stored_keys(p.key) {
+                    if staged.has_pending_key(key) {
+                        continue;
+                    }
+                    match staged.get(key).map(str::to_owned) {
+                        Some(value) => staged.stage(key, value),
+                        None => staged.remove(key),
+                    }
+                }
+            }
         }
-        self.sequence += 1;
+        self.sequence = SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let attempt = SaveAttempt {
             draft: self.identity.clone(),
             sequence: self.sequence,
             values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).collect(),
+            retries: changed.iter().filter(|p| self.outstanding.contains_key(p.key)).map(|p| p.key).collect(),
         };
         let written = match (&self.store, self.writer.as_mut()) {
             (Store::Never, _) => return Err("This run does not save settings.".into()),
             // in its turn with the window's other writes (unstamped there, as every save of this
             // front end: the WinUI one's legacy migration still runs)
-            (_, Some(write)) => write(staged, attempt)?,
+            (_, Some(write)) => match write(staged, attempt) {
+                Ok(written) => written,
+                Err(WriteError::Failed(why)) => return Err(why),
+                Err(WriteError::Waiting(why)) => {
+                    self.outstanding.extend(changed.iter().map(|p| (p.key, self.sequence)));
+                    return Err(why);
+                }
+            },
             (Store::Real, None) => return Err("Couldn't save the settings: this window has no settings writer.".into()),
             (Store::File(path), None) => {
                 staged.save_to(path).map_err(|e| format!("Couldn't save the settings: {e}"))?;
@@ -371,7 +438,24 @@ impl Draft {
         self.values = Self::read(&self.settings, &self.env);
         self.orig = self.values.clone();
         self.saved_at.extend(changed.iter().map(|p| (p.key, self.sequence)));
+        for p in &changed {
+            self.outstanding.remove(p.key);
+        }
         Ok(changed.into_iter().map(|p| p.key).collect())
+    }
+
+    pub fn saved_at(&self, key: &str) -> u64 {
+        self.saved_at.get(key).copied().unwrap_or_default()
+    }
+
+    pub fn save_finished(&mut self, attempt: &SaveAttempt) {
+        if Arc::ptr_eq(&self.identity, &attempt.draft) {
+            for key in attempt.keys() {
+                if self.outstanding.get(key) == Some(&attempt.sequence) {
+                    self.outstanding.remove(key);
+                }
+            }
+        }
     }
 
     /// Apply a late completion to its own draft. Keep edits made after submission and
@@ -380,6 +464,7 @@ impl Draft {
         if !Arc::ptr_eq(&self.identity, &attempt.draft) {
             return None;
         }
+        self.save_finished(&attempt);
         let mut saved = Self::read(written, &self.env);
         let mut applied = false;
         for (key, submitted) in attempt.values {
