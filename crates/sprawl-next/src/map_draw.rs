@@ -571,39 +571,114 @@ fn listing_size(m: &MapView, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mdshared_text::Bitmap;
 
-    /// 1.0.16's `#38000000` ground is a black wash over the dark page and, turned around by its
-    /// light theme, a white one over the light page: the ground is darker than the dark page and
-    /// lighter than the light one, by the same 0x38 of 255.
+    const SLOT: Rect = Rect::new(20.0, 20.0, 520.0, 360.0);
+
+    fn map() -> MapView {
+        MapView::new(Default::default())
+    }
+
+    fn draw(background: Rgb, paint: impl FnOnce(&mut Painter)) -> Bitmap {
+        let mut bmp = Bitmap::new(560, 410);
+        bmp.clear(background);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0));
+        bmp
+    }
+
+    fn pixel(bmp: &Bitmap, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * bmp.width + x) * 4) as usize;
+        [bmp.pixels[i+2], bmp.pixels[i+1], bmp.pixels[i], bmp.pixels[i+3]]
+    }
+
+    fn opaque(c: Rgb) -> [u8; 4] {
+        [c[0], c[1], c[2], 255]
+    }
+
     #[test]
     fn the_ground_is_a_wash_turned_around_in_light() {
-        let sum = |c: Rgb| c.iter().map(|&v| v as u32).sum::<u32>();
-        let dark = crate::look::palette(true, false);
-        assert!(sum(ground(&dark)) < sum(dark.page), "{:?} over {:?}", ground(&dark), dark.page);
-        let light = crate::look::palette(false, false);
-        assert!(sum(ground(&light)) > sum(light.page), "{:?} over {:?}", ground(&light), light.page);
-        assert_eq!(ground(&light), mix(light.page, rgb(0xFFFFFF), 0x38 as f32 / 255.0));
+        let view = crate::page::View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
+        for (dark, wash) in [(true, rgb(0)), (false, rgb(0xFFFFFF))] {
+            let mut page = crate::page::Page::new(dark, false, &Default::default(), false);
+            page.tab = crate::page::TREE_TAB;
+            page.tree = Some(std::sync::Arc::new(crate::listing::tests::tree_of(&[])));
+            page.tree_changed();
+            let slot = page.map_slot(&view).unwrap();
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut bmp = Bitmap::new(view.w as u32, view.h as u32);
+            let expected = opaque(mix(page.pal.page, wash, 0x38 as f32 / 255.0));
+            for picture in [false, true] {
+                // The base is used before opening a layer. In picture mode a transparent
+                // captured frame must leave exactly the same ground underneath.
+                if picture {
+                    page.map.picture = Some((1, 1, vec![0; 4]));
+                }
+                // A ready fixture allows paint_map_picture to draw.
+                page.map.scan = Some(std::sync::Arc::new(crate::listing::Scan::from_tree(crate::listing::tests::tree_of(&[]))));
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                if picture {
+                    page.paint(&mut p, &view, None);
+                } else {
+                    page.paint_base(&mut p, &view, None);
+                }
+                assert_eq!(pixel(&bmp, slot.cx() as u32, slot.cy() as u32), expected);
+            }
+        }
     }
 
-    /// The History key's "unchanged" swatch is 1.0.16's: dark grey on the dark page, the light
-    /// grey its light theme turns it into on the light one.
     #[test]
     fn the_unchanged_swatch_is_turned_around_in_light() {
-        assert_eq!(unchanged_swatch(true), rgb(0x3A3F4C));
-        assert_eq!(unchanged_swatch(false), rgb(0xB3B8C5));
+        for (dark, swatch) in [(true, rgb(0x3A3F4C)), (false, rgb(0xB3B8C5))] {
+            let pal = crate::look::palette(dark, false);
+            let ink = crate::look::ink(dark);
+            let skin = Skin { pal: &pal, ink: &ink, high_contrast: false, icon_face: false };
+            let mut map = map();
+            map.hist = Some(sprawl_shell::history_logic::Hist::new(Vec::new(), 0));
+            let bmp = draw(pal.page, |p| map.paint_hist(p, &skin, SLOT));
+            let color = [swatch[2], swatch[1], swatch[0], 255];
+            assert!(bmp.pixels.as_chunks::<4>().0.contains(&color));
+        }
     }
 
-    /// The map key's box is 1.0.16's `#14161E` in dark and its light theme's `#E1E3EB` in
-    /// light, each under the palette's text, which must read on it.
     #[test]
     fn the_keys_box_is_turned_around_in_light_under_text_that_reads() {
-        let lum = |c: Rgb| c.iter().map(|&v| v as u32).sum::<u32>();
-        assert_eq!(key_ground(true), rgb(0x14161E));
-        assert_eq!(key_ground(false), rgb(0xE1E3EB));
-        for dark in [true, false] {
+        for (dark, fill) in [(true, rgb(0x14161E)), (false, rgb(0xE1E3EB))] {
             let pal = crate::look::palette(dark, false);
-            let (box_, text) = (lum(key_ground(dark)), lum(pal.text));
-            assert!(box_.abs_diff(text) > 300, "dark {dark}: the key's text {:?} on {:?}", pal.text, key_ground(dark));
+            let ink = crate::look::ink(dark);
+            let skin = Skin { pal: &pal, ink: &ink, high_contrast: false, icon_face: false };
+            let mut map = map();
+            map.set_paint(Paint::Risk);
+            for background in [ground(&pal), rgb(0x089356)] {
+                let bmp = draw(background, |p| map.paint_over(p, &skin, SLOT));
+                let actual = pixel(&bmp, 44, (SLOT.bottom() - 34.0) as u32);
+                let expected = opaque(mix(background, fill, 0xB3 as f32 / 255.0));
+                for (a, b) in actual.into_iter().zip(expected) {
+                    assert!(a.abs_diff(b) <= 1, "{actual:?} vs {expected:?}");
+                }
+                assert!(mdshared_ui::cover::contrast(pal.muted, [actual[0], actual[1], actual[2]]) > 4.5);
+                let note = [pal.muted[2], pal.muted[1], pal.muted[0], 255];
+                assert!(bmp.pixels.as_chunks::<4>().0.contains(&note));
+            }
         }
+    }
+
+    #[test]
+    fn high_contrast_key_uses_the_opaque_system_pair() {
+        let colors = mdshared_ui::tokens::SystemColors {
+            window: rgb(0x310033), window_text: rgb(0xECFF00),
+            highlight: rgb(0x00EEAA), highlight_text: rgb(0x240024),
+            hot_light: rgb(0x00FFFF), gray_text: rgb(0xA2A2A2),
+            button_face: rgb(0x3A3F4C), button_text: rgb(0xFFFFFF),
+        };
+        let pal = mdshared_ui::tokens::Tokens::from_system_colors(&colors).palette;
+        let ink = crate::look::ink(pal.dark);
+        let skin = Skin { pal: &pal, ink: &ink, high_contrast: true, icon_face: false };
+        let mut map = map();
+        map.set_paint(Paint::Risk);
+        let bmp = draw(rgb(0xFFFFFF), |p| map.paint_over(p, &skin, SLOT));
+        assert_eq!(pixel(&bmp, 44, (SLOT.bottom() - 34.0) as u32), opaque(colors.window));
+        let text = [colors.window_text[2], colors.window_text[1], colors.window_text[0], 255];
+        assert!(bmp.pixels.as_chunks::<4>().0.contains(&text));
     }
 }

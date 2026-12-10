@@ -2946,16 +2946,59 @@ mod tests {
     #[test]
     fn a_measuring_run_starts_on_tree_view_with_the_maps_frames_timed() {
         let mut n = next();
+        let mut settings = Settings::default();
+        settings.remember("oTreemap", "0");
+        assert_eq!(n.apply_startup_settings(&settings, Instant::now()), None);
         assert_eq!(n.page.tab, page::SEARCH_TAB);
-        assert_eq!(n.bench_begin(Instant::now()), None, "no measuring run, nothing moves");
-        assert_eq!(n.page.tab, page::SEARCH_TAB);
-        // the run's results folder (made by Bench::new), under the worktree's target
-        let out = Path::new(env!("CARGO_MANIFEST_DIR")).join(r"..\..\target\test-scratch\bench-begin");
-        n.bench = Some(Box::new(map_bench::Bench::new(PathBuf::from(r"C:\fixture\map"), out.clone())));
-        assert_eq!(n.bench_begin(Instant::now()), Some(PathBuf::from(r"C:\fixture\map")));
+        assert!(!n.page.map.shown);
+        let out = temp("bench-begin");
+        let folder = PathBuf::from(r"C:\fixture\map");
+        n.configure_benchmark(folder.clone(), out.path().to_path_buf());
+        assert_eq!(n.apply_startup_settings(&settings, Instant::now()), Some(folder));
         assert_eq!(n.page.tab, page::TREE_TAB);
+        assert!(n.page.map.shown);
         assert_eq!(n.page.map.times, Some(Vec::new()));
-        let _ = std::fs::remove_dir(out);
+    }
+
+    #[test]
+    fn measuring_refuses_profile_writes_and_does_not_open_real_history() {
+        let mut n = next();
+        let out = temp("bench-profile");
+        n.configure_benchmark(PathBuf::from(r"C:\fixture\map"), out.path().to_path_buf());
+        assert!(read_startup_preferences(true).is_none());
+        assert!(!n.saves);
+        assert!(n.page.map.history_base().is_none());
+        assert!(n.refuses_bench_command(Cmd::ExportCsv));
+        assert!(n.refuses_bench_command(Cmd::SaveMap));
+        assert!(!n.refuses_bench_command(Cmd::Exit));
+    }
+
+    pub(crate) fn history_fixture() -> sprawl_core::local::OwnedDir {
+        let base = temp("map-history");
+        let tree = tree_of(&[("one.bin", 0, 300, false), ("two.txt", 0, 600, false)]);
+        let taken = std::time::SystemTime::now() - Duration::from_secs(3600);
+        sprawl_advisor::history::prepare(&tree, taken, true).save(base.path(), 1 << 24).unwrap();
+        base
+    }
+
+    #[test]
+    fn map_history_fetches_with_the_applied_filter() {
+        let mut n = next();
+        let base = history_fixture();
+        let tree = Arc::new(tree_of(&[("one.bin", 0, 500, false)]));
+        n.page.filtered = Some(("*.bin".into(), tree));
+        n.page.tree_changed();
+        let m = &mut n.page.map;
+        m.history_source = map::HistorySource::Fixture(Some(base.path().to_path_buf()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.history_wake = Some(Arc::new(move || { let _ = tx.send(()); }));
+        assert!(m.hist_toggle(false).is_none());
+        m.hist_seek(0);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        m.hist_tick();
+        assert_eq!(m.hist.as_ref().unwrap().hist_view().0.unwrap()[0], 300);
+        m.hist_seek(1);
+        assert!(m.hist_text.info.starts_with(&format!("+{}", sprawl_shell::format::size(200))), "{}", m.hist_text.info);
     }
 
     #[test]

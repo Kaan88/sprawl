@@ -549,14 +549,268 @@ pub(crate) fn hover_redraw(changed: bool, page_hover: bool, room: Rect) -> Redra
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{listing::{Scan, tests::tree_of}, page::{Page, FILES_TAB}};
+    use std::sync::Arc;
+
+    const VIEW: View = View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
+
+    fn map_window(mode: Mode) -> (Next, Rect) {
+        let mut page = Page::new(true, false, &Default::default(), false);
+        let tree = Arc::new(tree_of(&[("folder", 0, 0, true), ("one.bin", 1, 500, false), ("two.txt", 0, 100, false)]));
+        page.tab = FILES_TAB;
+        page.tree = Some(tree.clone());
+        page.tree_changed();
+        page.map.set_mode(mode);
+        page.map.scene.animate = false;
+        page.map.scan = Some(Arc::new(Scan::from_arc(tree, (1, true))));
+        let slot = page.map_slot(&VIEW).unwrap();
+        for _ in 0..10 {
+            page.map.update_by(slot.w, slot.h, 0.05);
+        }
+        page.map.presented = Some(slot);
+        (Next::new(page, None, Vec::new(), true, None, Default::default()), slot)
+    }
+
+    fn pointer_on_tile(n: &Next, slot: Rect) -> (f32, f32) {
+        for y in (20..slot.h as i32 - 20).step_by(4) {
+            for x in (20..slot.w as i32 - 20).step_by(4) {
+                if n.page.map.node_at(x as f32, y as f32).is_some_and(|id| id > 0) {
+                    return (slot.x + x as f32, slot.y + y as f32);
+                }
+            }
+        }
+        panic!("fixture must have a pickable tile");
+    }
+
+    fn event(n: &mut Next, event: Event) -> (bool, Redraw) {
+        n.record_pointer(&event);
+        n.map_event(&VIEW, Instant::now(), &event)
+    }
 
     #[test]
     fn hovering_the_map_draws_its_room_again_not_the_window() {
-        let room = Rect::new(20.0, 540.0, 1320.0, 290.0);
-        assert_eq!(hover_redraw(true, false, room), Redraw::Room(room));
-        assert_eq!(hover_redraw(false, false, room), Redraw::Nothing);
-        // a row or a button hovered before the pointer came onto the map is drawn plain again
-        assert_eq!(hover_redraw(false, true, room), Redraw::All);
-        assert_eq!(hover_redraw(true, true, room), Redraw::All);
+        let (mut n, slot) = map_window(Mode::Map);
+        let (x, y) = pointer_on_tile(&n, slot);
+        let l = n.page.lay(VIEW.w, VIEW.h);
+        let room = Rect::new(l.map_bar.x, l.map_bar.y, l.map_bar.w, l.map_bar.h + l.map.h);
+        assert_eq!(event(&mut n, Event::PointerMove { x, y }), (true, Redraw::Room(room)));
+        assert!(n.page.map.tip.is_some());
+        assert_ne!(n.page.map.path_line, n.page.map.root_line());
+        event(&mut n, Event::PointerMove { x: slot.x + 1.0, y: slot.y + 1.0 });
+        assert_eq!(n.page.map.path_line, n.page.map.root_line());
+    }
+
+    #[test]
+    fn entering_the_map_clears_the_previous_bodys_hover() {
+        struct Hovered(std::rc::Rc<std::cell::Cell<bool>>);
+        impl crate::tabs::Body for Hovered {
+            fn paint(&mut self, _: &mut Painter, _: Rect, _: &crate::tabs::Frame) {}
+            fn pointer_leave(&mut self) -> bool { self.0.replace(false) }
+        }
+        let (mut n, slot) = map_window(Mode::Map);
+        let hovered = std::rc::Rc::new(std::cell::Cell::new(true));
+        n.page.slots[FILES_TAB] = crate::tabs::Slot::built(Hovered(hovered.clone()));
+        assert_eq!(event(&mut n, Event::PointerMove { x: slot.cx(), y: slot.cy() }), (true, Redraw::All));
+        assert!(!hovered.get());
+    }
+
+    #[test]
+    fn narrowing_the_tree_clears_galaxy_picks_before_any_draw() {
+        let (mut n, slot) = map_window(Mode::Galaxy);
+        let (x, y) = pointer_on_tile(&n, slot);
+        event(&mut n, Event::PointerMove { x, y });
+        assert!(n.page.map.tip.is_some_and(|tip| tip.0 > 0));
+        n.page.filtered = Some(("*.missing".into(), Arc::new(tree_of(&[]))));
+        n.page.tree_changed();
+        assert!(n.page.map.presented.is_none());
+        assert!(n.page.map.galaxy.hover.is_none());
+        assert!(n.page.map.labels.is_empty());
+        assert!(n.page.map.tip.is_none());
+        event(&mut n, Event::PointerMove { x, y });
+        assert_eq!(n.page.map.node_at(x - slot.x, y - slot.y), None);
+        assert_eq!(n.page.map.path_line, n.page.map.root_line());
+    }
+
+    #[test]
+    fn wheel_uses_the_last_move_over_the_slot() {
+        let (mut n, slot) = map_window(Mode::Galaxy);
+        let (mut expected, _) = map_window(Mode::Galaxy);
+        let (x, y) = (slot.cx() + 20.0, slot.cy());
+        event(&mut n, Event::PointerMove { x, y });
+        assert_eq!(event(&mut n, Event::Wheel { dx: 0.0, dy: 40.0, precise: false }), (true, Redraw::All));
+        expected.page.map.wheel_at(x - slot.x, y - slot.y, 120);
+        n.page.map.update_by(slot.w, slot.h, 0.05);
+        expected.page.map.update_by(slot.w, slot.h, 0.05);
+        assert_eq!(n.page.map.galaxy.vp, expected.page.map.galaxy.vp);
+    }
+
+    #[test]
+    fn a_left_drag_rotation_does_not_reveal_a_row() {
+        let (mut n, slot) = map_window(Mode::Galaxy);
+        let (x, y) = pointer_on_tile(&n, slot);
+        event(&mut n, Event::Press { x, y, button: Button::Left, clicks: 1 });
+        event(&mut n, Event::PointerMove { x: x + 10.0, y });
+        event(&mut n, Event::PointerMove { x, y });
+        assert!(event(&mut n, Event::Release { x, y, button: Button::Left }).0);
+        assert_eq!(n.page.tab, FILES_TAB);
+    }
+
+    #[test]
+    fn a_different_button_does_not_end_the_gesture() {
+        let (mut n, slot) = map_window(Mode::Galaxy);
+        let (x, y) = pointer_on_tile(&n, slot);
+        event(&mut n, Event::Press { x, y, button: Button::Left, clicks: 1 });
+        event(&mut n, Event::Release { x, y, button: Button::Right });
+        assert_eq!(n.page.map.held, Some(Button::Left));
+    }
+
+    #[test]
+    fn the_release_after_a_double_click_does_not_reveal_a_row() {
+        let (mut n, slot) = map_window(Mode::Galaxy);
+        let (x, y) = pointer_on_tile(&n, slot);
+        event(&mut n, Event::Press { x, y, button: Button::Left, clicks: 2 });
+        n.page.map.presented = Some(slot);
+        assert!(event(&mut n, Event::Release { x, y, button: Button::Left }).0);
+        assert_eq!(n.page.tab, FILES_TAB);
+        // An ordinary click at the same geometry switches from File View to Tree View.
+        assert!(n.page.map.node_at(x - slot.x, y - slot.y).is_some());
+        event(&mut n, Event::Press { x, y, button: Button::Left, clicks: 1 });
+        event(&mut n, Event::Release { x, y, button: Button::Left });
+        assert_eq!(n.page.tab, page::TREE_TAB);
+    }
+
+    #[test]
+    fn the_filters_open_edit_menu_reserves_map_input() {
+        let (mut n, slot) = map_window(Mode::Map);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let filter = n.page.lay(VIEW.w, VIEW.h).filter;
+        let area = n.page.filter.input_area(filter, 1.0);
+        n.page.filter_input.secondary_press(n.page.filter.field_mut(), &mut gfx, area, (filter.cx(), filter.cy()), Instant::now());
+        assert!(n.page.filter_input.menu_open());
+        assert_eq!(event(&mut n, Event::Press { x: slot.cx(), y: slot.cy(), button: Button::Left, clicks: 1 }), (false, Redraw::Nothing));
+        assert!(n.page.map.held.is_none());
+    }
+
+    #[test]
+    fn history_panel_background_does_not_pass_clicks_through() {
+        let (mut n, slot) = map_window(Mode::Map);
+        let (x, y) = pointer_on_tile(&n, slot);
+        n.page.map.hist = Some(sprawl_shell::history_logic::Hist::new(Vec::new(), n.page.map.gen));
+        n.page.map.hist_panel = Some(Rect::new(x - 10.0, y - 10.0, 30.0, 30.0));
+        event(&mut n, Event::Press { x, y, button: Button::Left, clicks: 1 });
+        assert!(n.page.map.held.is_none());
+        event(&mut n, Event::Release { x, y, button: Button::Left });
+        assert_eq!(n.page.tab, FILES_TAB);
+    }
+
+    #[test]
+    fn a_lost_press_cancels_the_map_bars_armed_control() {
+        let (mut n, _) = map_window(Mode::Map);
+        n.page.map.armed.press(MapHover::Bar(BarItem::History));
+        n.let_go_presses();
+        assert!(n.page.map.armed.held().is_none());
+    }
+
+    #[test]
+    fn a_layer_is_used_only_when_both_operations_succeed() {
+        assert_eq!(layer_show(true, || false), Show::Picture);
+        assert_eq!(layer_show(true, || true), Show::Layer);
+    }
+
+    #[test]
+    fn a_failed_attachment_skips_placement() {
+        assert_eq!(layer_show(false, || panic!("unattached layer must not be placed")), Show::Picture);
+    }
+
+    #[test]
+    fn menus_are_placed_before_the_blur_reaches_the_map() {
+        let (mut n, slot) = map_window(Mode::Map);
+        let y = slot.y - page::GLASS_REACH / 2.0;
+        let items = n.page.table.column_menu("Reset columns", |choice| choice);
+        n.page.col_menu = Some(mdshared_ui::menu::Menu::new(items, slot.x, y, false));
+        assert!(menu_needs_picture(n.page.menu_bounds(), slot), "unknown placement uses picture mode");
+        let mut bmp = mdshared_text::Bitmap::new(VIEW.w as u32, VIEW.h as u32);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        n.page.place_menus(&mut p, &VIEW);
+        assert!(n.page.col_menu.as_ref().unwrap().rect().w > 0.0);
+        let just_above = Rect::new(slot.x, slot.y - 16.0, 100.0, 10.0);
+        assert!(menu_needs_picture(Some(just_above), slot));
+        assert!(!menu_needs_picture(Some(Rect::new(slot.x, slot.y - 200.0, 100.0, 10.0)), slot));
+    }
+
+    #[test]
+    fn device_size_rounds_each_edge_at_fractional_dpi() {
+        let mut bmp = mdshared_text::Bitmap::new(1, 1);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let slot = Rect::new(21.0, 53.0, 101.0, 101.0);
+        for (scale, size) in [(1.25, 127), (1.75, 177)] {
+            let p = Painter::new(&mut bmp, &mut gfx, scale);
+            assert_eq!(device_size(&p, slot), (size, size));
+        }
+    }
+
+    #[test]
+    fn history_worker_and_animator_advance_playback_without_input() {
+        let (mut n, _) = map_window(Mode::Map);
+        let base = crate::tests::history_fixture();
+        let m = &mut n.page.map;
+        m.history_source = crate::map::HistorySource::Fixture(Some(base.path().to_path_buf()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.history_wake = Some(Arc::new(move || { let _ = tx.send(()); }));
+        assert!(m.hist_toggle(false).is_none());
+        m.hist_play();
+        let mut anim = mdshared_ui::anim::Animator::new();
+        for _ in 0..6 {
+            let now = Instant::now();
+            anim.begin_frame(now);
+            m.hist_tick();
+            let history = m.hist.as_ref().unwrap();
+            if !history.is_playing() {
+                assert_eq!(history.position(), 1);
+                assert_eq!(anim.end_frame(), None);
+                return;
+            }
+            wake_map(&mut anim, now, false, history.playback_deadline(), None);
+            match anim.end_frame() {
+                Some(at) => std::thread::sleep(at.saturating_duration_since(Instant::now())),
+                None => rx.recv_timeout(Duration::from_secs(2)).expect("snapshot worker must wake the loop"),
+            }
+        }
+        panic!("playback remained on the snapshot");
+    }
+
+    #[test]
+    fn a_settled_map_has_no_animator_deadline() {
+        let (mut n, slot) = map_window(Mode::Map);
+        let now = Instant::now();
+        let mut anim = mdshared_ui::anim::Animator::new();
+        anim.begin_frame(now);
+        let active = n.page.map.update_by(slot.w, slot.h, 0.016);
+        assert!(!active);
+        assert!(!wake_map(&mut anim, now, active, None, None));
+        assert_eq!(anim.end_frame(), None);
+    }
+
+    #[test]
+    fn camera_motion_schedules_frames_until_it_settles() {
+        let (mut n, slot) = map_window(Mode::Map);
+        n.page.map.scene.animate = true;
+        n.page.map.wheel_at(slot.w / 2.0, slot.h / 2.0, 120);
+        let mut now = Instant::now();
+        let mut anim = mdshared_ui::anim::Animator::new();
+        for frame in 0..300 {
+            anim.begin_frame(now);
+            let active = n.page.map.update_by(slot.w, slot.h, 0.016);
+            wake_map(&mut anim, now, active, None, None);
+            let due = anim.end_frame();
+            if !active {
+                assert!(frame > 0);
+                assert_eq!(due, None);
+                return;
+            }
+            now = due.expect("only the animator can schedule the next frame");
+        }
+        panic!("the camera did not settle");
     }
 }
