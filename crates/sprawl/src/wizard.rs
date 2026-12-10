@@ -1207,7 +1207,7 @@ impl State {
                     x += &format!(
                         r##"<Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/><StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" VerticalAlignment="Center"/>{}</StackPanel></Grid>"##,
                         ui::esc(&bk.title),
-                        ui::esc(&format!("{when} · {}", if bk.values == 1 { "1 value".to_string() } else { format!("{} values", bk.values) })),
+                        ui::esc(&format!("{when} · {}", sprawl_advisor::regclean::backup_label(bk))),
                         b(&format!("PfB_regBack{i}"), "Put back")
                     );
                 }
@@ -1424,17 +1424,17 @@ impl State {
                     None => self.prefs.note = Some("That backup is no longer there.".into()),
                     Some(bk) => match self.registry_put_back_refusal() {
                         Some(why) => self.prefs.note = Some(why),
-                        None => {
-                            let name = bk.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            let (title, values, part) = (bk.title.clone(), bk.values, bk.part.clone());
-                            self.ask(
-                                "Put registry values back?",
-                                &format!("Write back {values} {} to {title}? Values written since stay.", if values == 1 { "value" } else { "values" }),
-                                "Put back",
-                                false,
-                                move |s| s.registry_put_back(&name, &part, &title),
-                            );
-                        }
+                        // the question counts what its clean-up removed (an older Sprawl's
+                        // backup is named a full snapshot); one whose record never completed
+                        // isn't offered
+                        None => match sprawl_advisor::regclean::put_back_question(&bk) {
+                            Err(why) => self.prefs.note = Some(why),
+                            Ok(question) => {
+                                let name = bk.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                let (title, part) = (bk.title.clone(), bk.part.clone());
+                                self.ask("Put registry values back?", &question, "Put back", false, move |s| s.registry_put_back(&name, &part, &title));
+                            }
+                        },
                     },
                 }
             }
