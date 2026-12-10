@@ -8,54 +8,14 @@ use sprawl_core::ROOT;
 use crate::bindings::Microsoft::UI::Xaml::Controls::Primitives::Selector;
 use crate::bindings::Microsoft::UI::Xaml::Controls::{ColumnDefinition, RowDefinition};
 use crate::bindings::Microsoft::UI::Xaml::{FocusState, GridLength, GridUnitType, UIElement, Visibility};
-use crate::format::{file_type, stamp, user_dir};
+use crate::commands_logic::{self, admin_restart_refusal, requested_scan, ADMIN_ARGS_MAX, ANTIALIAS, SCAN_COMMANDS, SORT_PREFIX, SORT_REVERSE, TOGGLES, UNITS};
+use crate::format::{stamp, user_dir};
 use crate::state::{find, text, State, Units, View};
 
-/// Options menu switches that are remembered between runs.
-const TOGGLES: &[&str] = &["oAuto", "oHeader", "oTypes", "oTreemap", "oAlloc", "oNames", "oTilt", "oCushion", "oFree", "oMirror", "oPulses", "oAlwaysAdmin", "oUpdates"];
-const UNITS: &[&str] = &["uDyn", "uB", "uKB", "uMB", "uGB", "uTB"];
-/// Room for the arguments of a restart as administrator. Windows' whole command line stops at
-/// 32,767 characters, the program's own path included.
-/// Why Restart as Administrator has to wait, when it does: the restart ends this copy at
-/// once, and that must not be in the middle of something that changes files. A clean-up was
-/// held already; a Delete or Overwrite from the tree, an uncompress and a free-space wipe were
-/// not, and ended part way. A scan only reads, so it doesn't hold the restart (the restart is
-/// what a scan that couldn't read everything asks for).
-fn admin_restart_refusal(cleanup: bool, deleting: bool, uncompress: bool, wiping: bool) -> Option<&'static str> {
-    if cleanup {
-        Some("A clean-up is running: restart as administrator when it has finished.")
-    } else if wiping {
-        Some("A free-space wipe is running: restart as administrator when it has finished or been stopped.")
-    } else if deleting {
-        Some("A Delete is running: restart as administrator when it has finished.")
-    } else if uncompress {
-        Some("Compression is being undone: restart as administrator when it has finished.")
-    } else {
-        None
-    }
-}
-
-/// Review P3-13: the restart waits for every file operation, not only a clean-up.
-#[test]
-fn restart_as_administrator_waits_for_file_operations() {
-    assert_eq!(admin_restart_refusal(false, false, false, false), None, "idle, or only scanning");
-    for (k, what) in ["clean-up", "Delete", "undone", "wipe"].iter().enumerate() {
-        let why = admin_restart_refusal(k == 0, k == 1, k == 2, k == 3).unwrap();
-        assert!(why.contains(what) && why.contains("restart as administrator when"), "{why}");
-    }
-}
-
-const ADMIN_ARGS_MAX: usize = 30_000;
 /// Kept free inside that for ` --ticks-left <n>`, which is added after the last tick.
 const TICKS_LEFT_ROOM: usize = 32;
 use crate::state::Source;
 use crate::{dialogs, paint, win32};
-
-/// F5 repeats the displayed root; the button and auto-scan picker use the chosen drive.
-fn requested_scan(command: &str, current: Option<PathBuf>, selected: Option<&String>) -> Option<PathBuf> {
-    if command == "mScan" { current.or_else(|| selected.map(PathBuf::from)) }
-    else { selected.map(PathBuf::from) }
-}
 
 impl State {
     // ------------------------------------------------------------ commands
@@ -131,7 +91,7 @@ impl State {
     pub(crate) fn map_room(&self) {
         let map_on = crate::menubar::checked(&self.root, "oTreemap").unwrap_or(true);
         // in Search the map shows only on request (its Map button): the results take the room
-        let room = self.view != View::Advisor && (self.view != View::Search || self.search.map) && !self.welcome_page();
+        let room = commands_logic::map_room(self.view == View::Advisor, self.view == View::Search, self.search.map, || self.welcome_page());
         let shown = map_on && room;
         // the bar (the map's modes) stays when only the map is switched off, as before
         for (n, on) in [("MapBorder", shown), ("MapPath", map_on && room), ("MapBar", room)] {
@@ -222,9 +182,9 @@ impl State {
             }
             // F5, File > Scan and Scan again on the Scanned line: the folder on screen again (the
             // button scans what the box says)
-            "mScan" | "ScanButton" | "ScanSelectedDrive" | "ScanAgain" => {
+            s if SCAN_COMMANDS.contains(&s) => {
                 let idx = find::<Selector>(&self.root, "DriveBox").and_then(|c| c.SelectedIndex()).unwrap_or(0);
-                let current = self.tree.as_ref().filter(|t| t.method != sprawl_core::ScanMethod::Csv && t.nodes[ROOT].name != sprawl_core::MULTIPLE).map(|t| t.path_of(ROOT));
+                let current = commands_logic::current_scan(self.tree.as_deref());
                 let command = if name == "ScanAgain" { "mScan" } else { name };
                 if let Some(path) = requested_scan(command, current, self.drives.get(idx.max(0) as usize)) {
                     self.start_scan(path);
@@ -253,18 +213,9 @@ impl State {
                 }
             }
             // Options > Sort by: the table on screen, as a click on that header would
-            s if s.starts_with("mSort") => {
-                let title = match s {
-                    "mSortName" => "Name",
-                    "mSortSize" => "Size",
-                    "mSortAlloc" => "Allocated",
-                    "mSortModified" => "Modified",
-                    "mSortItems" => "Items",
-                    "mSortFiles" => "Files",
-                    "mSortFolder" => "Folder",
-                    _ => "",
-                };
-                let done = if s == "mSortReverse" { self.sort_reverse() } else { self.sort_by_title(title) };
+            s if s.starts_with(SORT_PREFIX) => {
+                let title = commands_logic::sort_title(s);
+                let done = if s == SORT_REVERSE { self.sort_reverse() } else { self.sort_by_title(title) };
                 if !done {
                     let tab = match self.view {
                         View::Tree => "Tree View",
@@ -272,7 +223,7 @@ impl State {
                         View::Search => "Search",
                         _ => "",
                     };
-                    let why = if tab.is_empty() { "Sort by sorts the list in Tree View, File View or Search.".to_string() } else { format!("{tab} has no {title} column to sort by.") };
+                    let why = commands_logic::sort_refusal(tab, title);
                     text(&self.root, "FootLeft", &why);
                 }
             }
@@ -384,14 +335,7 @@ impl State {
             }
             "mExpandAll" if has_tree => {
                 let t = self.tree.as_ref().unwrap();
-                let base = self.selected.unwrap_or(ROOT);
-                let mut stack = vec![base];
-                while let Some(n) = stack.pop() {
-                    if t.nodes[n].is_dir {
-                        self.expanded.insert(n);
-                        stack.extend(&t.nodes[n].children);
-                    }
-                }
+                commands_logic::expand_all(t, self.selected, &mut self.expanded);
                 self.refresh_rows();
             }
             "mParent" if has_tree => {
@@ -404,11 +348,7 @@ impl State {
             }
             "mZoomIn" if has_tree => {
                 let t = self.tree.as_ref().unwrap();
-                let mut n = self.selected.unwrap_or(ROOT);
-                if !t.nodes[n].is_dir {
-                    n = t.nodes[n].parent.unwrap_or(ROOT);
-                }
-                self.map_root = n;
+                self.map_root = commands_logic::map_folder(t, self.selected.unwrap_or(ROOT));
                 self.render_map();
             }
             "mZoomOut" if has_tree => {
@@ -428,7 +368,7 @@ impl State {
                 let count = self.menu_target_count();
                 let paths = if self.view == View::Search && !crate::search::can_open(count) { Vec::new() } else { self.menu_paths() };
                 if self.view == View::Search && !crate::search::can_open(count) {
-                    text(&self.root, "SearchInfo", &format!("{} results are picked. Open works on up to {} at a time; pick fewer.", count, crate::search::MAX_OPEN));
+                    text(&self.root, "SearchInfo", &commands_logic::open_limit_note(count, crate::search::MAX_OPEN));
                 } else if self.view == View::Search {
                     for p in paths {
                         self.search_open(&p);
@@ -445,7 +385,7 @@ impl State {
             "mMapHere" if has_tree => {
                 if let Some(n) = self.selected {
                     let t = self.tree.as_ref().unwrap();
-                    self.map_root = if t.nodes[n].is_dir { n } else { t.nodes[n].parent.unwrap_or(ROOT) };
+                    self.map_root = commands_logic::map_folder(t, n);
                     self.render_map();
                 }
             }
@@ -455,7 +395,7 @@ impl State {
                 // far too many to look at one by one: refused before any path is built or the disk read
                 let count = self.menu_target_count();
                 if count > crate::search_delete::MAX_PICKS {
-                    text(&self.root, "SearchInfo", &format!("{} results are picked. Show in Explorer opens a window for each folder, up to {} at a time; pick fewer.", count, crate::search::MAX_OPEN));
+                    text(&self.root, "SearchInfo", &commands_logic::explore_picks_limit_note(count, crate::search::MAX_OPEN));
                     return;
                 }
                 let picked = self.menu_paths();
@@ -463,7 +403,7 @@ impl State {
                 let (paths, gone, nowhere) = crate::search::nearest_existing(&picked, |p| p.exists());
                 let windows = crate::win32::reveal_windows(&paths, crate::search::MAX_OPEN);
                 if !crate::search::can_open(windows) {
-                    text(&self.root, "SearchInfo", &format!("{} results are picked, in more than {} folders: Show in Explorer opens a window for each folder. Sprawl opens up to {} at a time; pick fewer.", picked.len(), crate::search::MAX_OPEN, crate::search::MAX_OPEN));
+                    text(&self.root, "SearchInfo", &commands_logic::explore_folders_limit_note(picked.len(), crate::search::MAX_OPEN));
                     return;
                 }
                 if paths.len() > 1 {
@@ -500,28 +440,21 @@ impl State {
                 // any path is built: Ctrl+A may have picked millions of rows)
                 let count = self.menu_target_count();
                 if !crate::search::can_copy(count) {
-                    text(&self.root, "SearchInfo", &format!("{} results are picked. Copy Path copies up to {} at a time; pick fewer.", crate::format::thousands(count as u64), crate::format::thousands(crate::search::MAX_COPY as u64)));
+                    text(&self.root, "SearchInfo", &commands_logic::copy_limit_note(count, crate::search::MAX_COPY));
                     return;
                 }
                 let paths = self.menu_paths();
                 if paths.len() > 1 {
-                    let all: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                    let all = commands_logic::copy_paths(&paths);
                     win32::copy_text(self.hwnd, &all.join("\r\n"));
-                    text(&self.root, "SearchInfo", &format!("{} paths copied.", all.len()));
+                    text(&self.root, "SearchInfo", &commands_logic::paths_copied_note(all.len()));
                 } else if let Some(p) = paths.first() {
                     win32::copy_text(self.hwnd, &p.display().to_string());
                 }
             }
             "mCopyInfo" if has_tree => {
                 let t = self.tree.as_ref().unwrap();
-                let mut s = String::from("Name\tSize\tAllocated\tItems\tFiles\r\n");
-                for &(n, d) in &self.rows {
-                    if !self.scan_row(&(n, d)) {
-                        continue;
-                    }
-                    let node = &t.nodes[n];
-                    s += &format!("{}\t{}\t{}\t{}\t{}\r\n", t.path_of(n).display(), self.size(node.size), self.size(self.alloc[n]), node.items(), node.files);
-                }
+                let s = commands_logic::copy_info(t, &self.alloc, &self.rows, |r| self.scan_row(r), |n| self.size(n));
                 win32::copy_text(self.hwnd, &s);
                 text(&self.root, "FootLeft", "Copied the visible rows to the clipboard");
             }
@@ -547,17 +480,11 @@ impl State {
                     sprawl_core::export_csv(self.tree.as_ref().unwrap(), &mut w)?;
                     std::io::Write::flush(&mut w)
                 });
-                let msg = match res {
-                    Ok(()) => format!("Saved {}", path.display()),
-                    Err(e) => format!("Couldn't save: {e}"),
-                };
+                let msg = commands_logic::save_result(&path, res);
                 text(&self.root, "FootLeft", &msg);
             }
             "mExportTypes" if has_tree => {
-                let mut s = String::from("Extension,File Type,Percent,Size,Allocated,Files\r\n");
-                for e in &self.exts {
-                    s += &format!("\"{}\",\"{}\",{:.1},{},{},{}\r\n", e.ext, file_type(&e.ext), e.percent, e.size, e.alloc, e.files);
-                }
+                let s = commands_logic::export_types(&self.exts);
                 self.save_text("Sprawl file types", &s);
             }
             "mExit" => {
@@ -624,13 +551,8 @@ impl State {
                 }
                 self.render_map();
             }
-            "aaOff" | "aaLow" | "aaMedium" | "aaHigh" => {
-                self.map.aa = match name {
-                    "aaOff" => 1,
-                    "aaLow" => 2,
-                    "aaHigh" => 8,
-                    _ => 4,
-                };
+            a if ANTIALIAS.contains(&a) => {
+                self.map.aa = commands_logic::antialias_samples(name);
                 if let Some(g) = &mut self.map.gpu {
                     if let Err(e) = g.set_samples(self.map.aa) {
                         eprintln!("antialiasing: {e}");
@@ -768,7 +690,7 @@ impl State {
             let _ = crate::menubar::set_checked(&self.root, &u, true);
             self.command(&u);
         }
-        if let Some(a) = self.settings.get("aa").map(str::to_string).filter(|a| ["aaOff", "aaLow", "aaMedium", "aaHigh"].contains(&a.as_str())) {
+        if let Some(a) = self.settings.get("aa").map(str::to_string).filter(|a| ANTIALIAS.contains(&a.as_str())) {
             let _ = crate::menubar::set_checked(&self.root, &a, true);
             self.command(&a);
         }
@@ -809,10 +731,7 @@ impl State {
 
     pub(crate) fn save_text(&self, base: &str, s: &str) {
         let path = user_dir("Documents").join(format!("{base} {}.csv", stamp()));
-        let msg = match sprawl_advisor::write_local(&path, s.as_bytes(), false) {
-            Ok(()) => format!("Saved {}", path.display()),
-            Err(e) => format!("Couldn't save: {e}"),
-        };
+        let msg = commands_logic::save_result(&path, sprawl_advisor::write_local(&path, s.as_bytes(), false));
         text(&self.root, "FootLeft", &msg);
     }
 
@@ -2173,16 +2092,6 @@ mod tests {
         let none = std::collections::BTreeSet::new();
         assert_eq!(crate::search::scan_targets(&rows, &none, Some(4), Some(4)), [4]);
         assert!(crate::search::scan_targets(&rows, &none, selected_after_rescan(View::Files, Some(9), alive, up), Some(4)).is_empty());
-    }
-
-    #[test]
-    fn drive_picker_scans_selected_drive_while_f5_repeats_displayed_root() {
-        let old = PathBuf::from(r"D:\Old scan");
-        let chosen = String::from(r"C:\");
-        assert_eq!(requested_scan("ScanSelectedDrive", Some(old.clone()), Some(&chosen)), Some(PathBuf::from(&chosen)));
-        assert_eq!(requested_scan("ScanButton", Some(old.clone()), Some(&chosen)), Some(PathBuf::from(&chosen)));
-        assert_eq!(requested_scan("mScan", Some(old), Some(&chosen)), Some(PathBuf::from(r"D:\Old scan")));
-        assert_eq!(requested_scan("mScan", None, Some(&chosen)), Some(PathBuf::from(&chosen)));
     }
 
     #[test]

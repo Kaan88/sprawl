@@ -7,3 +7,6 @@ pub mod search_places;
 pub mod search_reads;
 pub mod history_logic;
 pub mod wizard_logic;
+pub mod commands_logic;
+pub mod tables_logic;
+pub mod tables_rows_logic;
