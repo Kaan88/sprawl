@@ -1403,7 +1403,7 @@ pub(crate) fn set_preview(part: &crate::privacy::PrivacyPart, files: &[PathBuf],
     for m in &members {
         let Ok(md) = std::fs::symlink_metadata(m) else { return Preview::default() };
         let new = since.is_some_and(|s| md.creation_time() as i64 > s || md.last_write_time() as i64 > s);
-        if md.is_dir() || attrs(&md) & REPARSE != 0 || spare.keeps(m) || new || has_link_above(m, places) {
+        if md.is_dir() || attrs(&md) & (REPARSE | crate::dupes::NOT_LOCAL) != 0 || spare.keeps(m) || new || has_link_above(m, places) {
             return Preview::default();
         }
         all.push((m.clone(), md.len()));
@@ -1426,7 +1426,7 @@ pub(crate) fn edit_preview(part: &crate::privacy::PrivacyPart, file: &Path, spar
     let Ok(md) = std::fs::symlink_metadata(file) else { return Preview::default() };
     let since = spare.since.map(filetime);
     let new = since.is_some_and(|s| md.creation_time() as i64 > s || md.last_write_time() as i64 > s);
-    if md.is_dir() || attrs(&md) & REPARSE != 0 || spare.keeps(file) || new || has_link_above(file, places) {
+    if md.is_dir() || attrs(&md) & (REPARSE | crate::dupes::NOT_LOCAL) != 0 || spare.keeps(file) || new || has_link_above(file, places) {
         return Preview::default();
     }
     let rows = crate::privacy::edit_rows(kind, file).unwrap_or(0);
@@ -1610,6 +1610,10 @@ pub(crate) fn set(
         };
         if info.attrs & (DIRECTORY | REPARSE) != 0 {
             return o.problem(m, format!("not a plain file; {whole}"));
+        }
+        // online-only, or offline: deleting it deletes it in the cloud too (as [`hold_plain`])
+        if info.attrs & crate::dupes::NOT_LOCAL != 0 {
+            return o.problem(m, format!("a cloud or offline file; {whole}"));
         }
         match win::final_path(&h) {
             Some(real) if same_path(&real, m) => {}
@@ -6947,6 +6951,26 @@ mod tests {
         assert_eq!((o.freed, o.files, o.problems.len()), (0, 0, 1), "the run refuses it: {:?}", o.problems);
         // a plain folder above: an item that can't be opened is still unknown
         assert_eq!(preview(&base.join("gone.bin"), &Action::Remove, &Spare::default(), 0), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 3 #5: a privacy part's set holds whole when one of its files is
+    /// cloud or offline (deleting it deletes it in the cloud too), as an edit's held file does,
+    /// and Preview counts nothing for it.
+    #[test]
+    fn a_privacy_set_with_a_cloud_or_offline_file_holds_whole() {
+        let (base, places) = crate::privacy::tests::fixture("offline-set");
+        let prof = places.local.join(r"Google\Chrome\User Data\Default");
+        let cookies = vec![prof.join(r"Network\Cookies")];
+        mark_offline(&prof.join(r"Network\Cookies-journal"));
+        let part = crate::privacy::part("privacy.chrome/cookies").unwrap();
+        assert_eq!(set_preview(part, &cookies, &Spare::default(), &places).files, 0, "Preview counts nothing");
+        let mut o = Outcome::default();
+        let now: std::collections::HashSet<String> = ["explorer.exe".to_string()].into();
+        set(part, &cookies, &Spare::default(), &AtomicBool::new(false), &places, Some(&now), &|_| Some(Vec::new()), &mut o, &mut |_| {});
+        assert!(prof.join(r"Network\Cookies").exists() && prof.join(r"Network\Cookies-journal").exists());
+        assert_eq!((o.files, o.freed), (0, 0), "{:?}", o.problems);
+        assert_eq!(o.problems, vec![format!("{}: a cloud or offline file; nothing in this set was deleted", prof.join(r"Network\Cookies-journal").display())]);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
