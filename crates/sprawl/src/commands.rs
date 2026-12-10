@@ -2305,7 +2305,7 @@ mod tests {
             AfterCheck::Ask(again) => again,
             _ => panic!("a re-check that would release it must ask again"),
         };
-        assert_eq!(again.readable_now, [dark.clone()], "the new question says it can be read now");
+        assert_eq!(again.readable_now, std::slice::from_ref(&dark), "the new question says it can be read now");
         assert!(surprise_warning(&again).contains("Sprawl can read it now. It'll be deleted too"), "{}", surprise_warning(&again));
         // a yes to that question, after another minute: the re-check sees what it saw
         match after_check(Ok(readable.clone()), Some(again.clone())) {
@@ -2314,7 +2314,7 @@ mod tests {
         }
         // unreadable again by then: asked again, and left
         match after_check(Ok(asked.clone()), Some(again)) {
-            AfterCheck::Ask(a) => assert_eq!(a.unseen, [dark.clone()]),
+            AfterCheck::Ask(a) => assert_eq!(a.unseen, std::slice::from_ref(&dark)),
             _ => panic!("a change: asked again"),
         }
         // still unreadable: the yes stands, and keeps it
@@ -2334,7 +2334,7 @@ mod tests {
         let (p, one) = (PathBuf::from(r"C:\t\P"), PathBuf::from(r"C:\t\P\one"));
         let found = Surprises { all_new: Some(vec![]), kept: vec![one.clone()], kept_count: 1, keeps: vec![one.clone()], kept_all: vec![one.clone()], kept_entries: vec![one.clone()], ..Default::default() };
         let take = take_of(&found);
-        assert_eq!(keeps_after(&[one.clone(), p.clone()], &take), [p.clone()], "the entry seen goes, the one added since keeps");
+        assert_eq!(keeps_after(&[one.clone(), p.clone()], &take), std::slice::from_ref(&p), "the entry seen goes, the one added since keeps");
         let spare = sprawl_advisor::clean::Spare { keep: keeps_after(&[one.clone(), p.clone()], &take), ..Default::default() };
         assert!(spare.keeps(&p.join("two")) && spare.keeps(&one), "P\\two stays, and so does P\\one under the new Keep");
         let again = Surprises { kept_entries: vec![one, p], ..found.clone() };

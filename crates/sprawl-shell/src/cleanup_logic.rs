@@ -1023,6 +1023,9 @@ impl CountJob {
     }
 }
 
+/// The saved memory file's time and size ([`sprawl_advisor::memory::saved_stamp`]).
+pub type SavedStamp = Option<(std::time::SystemTime, u64)>;
+
 /// The Keep list a run's worker would load now ([`sprawl_advisor::memory::refresh_keeps`]: the
 /// app's own list with what is saved, another window's Keeps included, each entry resolved as
 /// the worker resolves it). The counts are made with it, and [`Cleanup::set_keeps`] is given it:
@@ -1030,7 +1033,7 @@ impl CountJob {
 /// only when the app's own list, or the file's time or size, changed since the last read.
 #[derive(Default)]
 pub struct WorkerKeeps {
-    basis: Option<(Vec<PathBuf>, Option<(std::time::SystemTime, u64)>)>,
+    basis: Option<(Vec<PathBuf>, SavedStamp)>,
     list: Option<Result<Vec<PathBuf>, String>>,
 }
 
@@ -4386,7 +4389,7 @@ mod run_tests {
         let keeps = wk.now(Vec::new(), Some((t0, 1)), read).unwrap();
         count_all(&mut c, std::slice::from_ref(&g2), false, keeps.clone());
         c.set_keeps(&keeps);
-        assert_eq!(c.review_size(&g2, false).1, false, "counted with the worker's list");
+        assert!(!c.review_size(&g2, false).1, "counted with the worker's list");
         saved.borrow_mut().push(s2.join("data.bin"));
         let read = |l: &mut Vec<PathBuf>| { l.extend(saved.borrow().iter().cloned()); Ok(()) };
         let keeps = wk.now(Vec::new(), Some((t0 + Duration::from_secs(1), 2)), read).unwrap();

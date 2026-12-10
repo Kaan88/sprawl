@@ -6695,7 +6695,7 @@ pub(crate) mod tests {
         let inside = keep.join("app-1");
         let elsewhere = base.join("elsewhere");
         spare.keep = vec![keep.clone(), inside.clone(), elsewhere];
-        let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false)).unwrap();
+        let s = surprises(std::slice::from_ref(&base), &spare, 5, &AtomicBool::new(false)).unwrap();
         assert_eq!(s.kept_entries, [keep.clone(), inside]);
         spare.keep = vec![keep.clone()];
         let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false)).unwrap();
