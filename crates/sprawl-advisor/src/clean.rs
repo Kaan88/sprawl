@@ -1660,9 +1660,13 @@ pub(crate) fn hold_plain(p: &Path, spare: &Spare, own: &[PathBuf]) -> Result<Hel
 }
 
 /// Why the file at `p`, opened as `handle` with `info`, isn't one an edit takes
-/// ([`hold_plain`]): not a plain local file, a second name, not where its path says, or
-/// changed since the scan. The edit and its preview go by the same checks.
+/// ([`hold_plain`]): on the Keep list, not a plain local file, a second name, not where its
+/// path says, or changed since the scan. The edit and its preview go by the same checks, for
+/// the database and each of its side files alike.
 fn plain_refusal(p: &Path, handle: &win::Handle, info: &win::Info, spare: &Spare, own: &[PathBuf]) -> Result<(), String> {
+    if let Some(keep) = spare.kept_path(p) {
+        return Err(crate::memory::keep_reason(keep));
+    }
     if info.attrs & (DIRECTORY | REPARSE) != 0 || info.attrs & crate::dupes::NOT_LOCAL != 0 {
         return Err("not a plain local file".into());
     }

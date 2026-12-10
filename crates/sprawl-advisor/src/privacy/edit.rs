@@ -820,6 +820,12 @@ pub(crate) fn run(
             Err(e) => return o.problem(&side, format!("{e}; {whole}")),
         }
     }
+    // a kept side file holds the whole edit, before anything is copied or opened: the edit
+    // would hand it to SQLite, which may finish and remove a log
+    if let Some((side, keep)) = sides.iter().find_map(|s| spare.kept_path(s).map(|k| (s, k))) {
+        o.kept_chosen += 1;
+        return o.problem(side, format!("{}. {whole}", crate::memory::keep_reason(keep)));
+    }
     let exes: Vec<String> = part.browser().running.iter().map(|r| r.to_string()).collect();
     match crate::procs::any_running(&exes, now) {
         Some(false) => {}
@@ -1631,6 +1637,54 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         drop(c);
         assert_eq!(std::fs::read(backups.join("places.sqlite-wal")).unwrap(), wal_before, "the copy holds the log byte for byte");
         assert!(backups.join("places.sqlite-shm").exists(), "and the shared index");
+    }
+
+    /// Astra on PR 27, round 8 #2: a kept side file holds the whole edit. With
+    /// `places.sqlite-wal` on the Keep list (a log holding rows), nothing is copied, opened or
+    /// edited, the log is still there byte for byte, and Preview shows no rows.
+    #[test]
+    fn a_kept_side_file_holds_the_edit() {
+        let base = dir("keptwal");
+        let local = base.join("Local");
+        let places = Places { local: local.clone(), roaming: base.join("Roaming") };
+        let profile = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release");
+        let src = base.join("live");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        // rows in the file itself, and one more visit in a log nobody checkpointed
+        let live = src.join("places.sqlite");
+        drop(places_db(&live, 89));
+        let c = open(&live);
+        c.pragma_update(None, "journal_mode", "WAL").unwrap();
+        c.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        c.execute_batch("INSERT INTO moz_historyvisits (place_id, visit_date) VALUES (2, 999)").unwrap();
+        for sfx in ["", "-wal", "-shm"] {
+            std::fs::copy(src.join(format!("places.sqlite{sfx}")), profile.join(format!("places.sqlite{sfx}"))).unwrap();
+        }
+        drop(c);
+        let db = profile.join("places.sqlite");
+        let wal = profile.join("places.sqlite-wal");
+        let (wal_before, db_before) = (std::fs::read(&wal).unwrap(), std::fs::read(&db).unwrap());
+        assert!(!wal_before.is_empty(), "the log holds a row");
+        let part = crate::privacy::part("privacy.firefox/history").unwrap();
+        assert!(crate::clean::edit_preview(part, &db, &Spare::default(), &places).rows > 0, "not kept: Preview shows its rows");
+        let spare = Spare { keep: vec![wal.clone()], ..Default::default() };
+        let p = crate::clean::edit_preview(part, &db, &spare, &places);
+        assert_eq!((p.files, p.rows), (0, 0), "a kept log: Preview shows nothing would go");
+        // the edit itself, given the side files: refused before anything is copied
+        let backups = base.join("backups");
+        let sides = vec![wal.clone(), profile.join("places.sqlite-shm")];
+        let err = apply(Edit::FirefoxHistory, &db, &sides, &backups, "Firefox", &spare).unwrap_err();
+        assert!(err.contains("Keep"), "{err}");
+        assert!(!backups.exists(), "nothing was copied");
+        // and as `clean::run` reaches it: held at the first look, counted as kept
+        let mut o = crate::clean::Outcome::default();
+        let closed: HashSet<String> = ["explorer.exe".to_string()].into();
+        let nobody = |_: &[PathBuf]| Some(Vec::new());
+        run(part, &db, &spare, &AtomicBool::new(false), &places, Some(&closed), &nobody, &mut o, &mut |_| {});
+        assert_eq!((o.edited, o.kept_chosen), (None, 1), "{:?}", o.problems);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_before, "the log is still there, as it was");
+        assert_eq!(std::fs::read(&db).unwrap(), db_before, "the database too");
     }
 
     /// A corrupted page is refused on the read-only check, before any write handle is taken, and
