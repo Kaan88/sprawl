@@ -1176,6 +1176,7 @@ impl App for Next {
         sprawl_shell::format::DECIMAL.store(settings.bool("decimal") == Some(true), Ordering::Relaxed);
         self.page.apply_settings(&settings);
         self.mode = settings_host::saved_mode(&settings);
+        settings_host::apply_tuning(&settings);
         if self.mode != 0 {
             self.theme(cx, settings_host::dark_in(self.mode, self.page.dark));
         }
@@ -1217,6 +1218,7 @@ impl App for Next {
         // a press the window lost is let go of, everywhere, before anything else
         if press::is_lost(&event) {
             self.let_go(cx);
+            self.settings_lost(cx, &event);
             if event == Event::Focus(false) {
                 // Alt+Tab took the keyboard: the release of Alt never comes, and menus close
                 self.page.strip.close();
@@ -1416,7 +1418,7 @@ impl App for Next {
                     return;
                 };
                 match fired {
-                    Hover::Caption(WinButton::Close) => return self.quit(cx),
+                    Hover::Caption(WinButton::Close) => return self.close_window(cx),
                     Hover::Caption(WinButton::Max) => cx.toggle_maximize(),
                     Hover::Caption(WinButton::Min) => cx.minimize(),
                     Hover::Tab(i) => {
@@ -1506,7 +1508,7 @@ impl App for Next {
                 cx.request_redraw_all();
             }
             Event::Focus(true) => cx.request_redraw_all(),
-            Event::CloseRequested => self.quit(cx),
+            Event::CloseRequested => self.close_window(cx),
             _ => {}
         }
     }
@@ -1539,7 +1541,7 @@ impl App for Next {
             Msg::Drives(list, space) => {
                 self.page.header.set_drives(list, space);
                 if let Some(sp) = self.settings_open.as_mut() {
-                    sp.draft.env.drives = settings_host::fixed(&self.page);
+                    sp.set_drives(settings_host::fixed(&self.page));
                 }
             }
             Msg::Scanned(gen, result) => self.scanned(cx, gen, result),
@@ -1553,7 +1555,7 @@ impl App for Next {
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         match name {
-            "close" => return self.quit(cx),
+            "close" => return self.close_window(cx),
             "place" => {
                 if let Some(value) = self.place.capture(cx.now(), cx.window()).filter(|_| self.saves) {
                     save_setting(PLACE_KEY, value, false);
@@ -1600,7 +1602,7 @@ impl App for Next {
             // the Settings page fills the window under the title row
             let view = View { caret_on: active, bar_active: false, ..view };
             settings_host::paint(&self.page, sp, p, &view);
-            cx.set_ime_focus(None);
+            cx.set_ime_focus(sp.ime_rect());
             self.snap_button(cx, w);
             self.marks.drawn.get_or_insert_with(Instant::now);
             return;
@@ -1993,10 +1995,10 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
 /// [`settings_data::Env::demo`]'s: nothing of the user's is read or written.
 fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &mut Gfx, out: &std::path::Path) -> Result<(), String> {
     use settings_data::Env;
-    let id = if section.eq_ignore_ascii_case("treemap") { "map" } else { section };
+    let (id, shown) = settings_host::picture_section(section);
     let sec = sprawl_shell::prefs::Sec::by_id(id).ok_or_else(|| format!("no section {section}"))?;
     let at = sprawl_shell::prefs::Sec::ALL.iter().position(|s| *s == sec).unwrap_or(0);
-    let mut sp = settings_host::build(Settings::default(), Env::demo(), settings_host::store_for(false), at, page, page.dark);
+    let mut sp = settings_host::build(shown, Env::demo(), settings_host::store_for(false), at, page, page.dark);
     sp.group = a.group;
     if !a.find.is_empty() {
         sp.find_text(&a.find);

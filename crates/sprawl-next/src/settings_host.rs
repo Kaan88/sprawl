@@ -7,11 +7,13 @@
 //! Settings page exists, before then. What the page asks of the window comes back as an
 //! [`Outcome`], which [`Next::settings_outcome`] answers:
 //!
-//! - `Saved`: the page's saved settings become the window's (its menus' ticks, the units, the
-//!   header and the rest `Page::apply_settings` reads) and the light or dark is applied.
+//! - `Saved`: the keys the page saved become the window's, and only those (its menus' ticks, the
+//!   units, the header and the rest `Page::apply_settings` reads, the Search limits), and the
+//!   light or dark is applied.
 //! - `Mode`: the light or dark is shown at once; Cancel puts back the saved one.
-//! - `Copy`: the clipboard.
 //! - `Open`: Roaming or Local data in Explorer (a folder only is opened; nothing deletes).
+//! - `Quit`: the window closes. Every way of closing it comes through [`Next::close_window`],
+//!   which asks the page first: with changes not saved, the page asks to save, discard or stay.
 //!
 //! The store is chosen here: [`store_for`] gives the user's own file only to the real window;
 //! a picture or a timing run gets the store that never writes, and tests give their own file.
@@ -24,8 +26,8 @@ use mdshared_ui::host::{Button, Cx, Event};
 use sprawl_shell::settings::Settings;
 
 use crate::page::{caption, Hover, Page, View};
-use crate::settings_data::{Env, Store};
-use crate::settings_page::{Outcome, SettingsPage, SCROLL};
+use crate::settings_data::{self, Env, Store};
+use crate::settings_page::{Outcome, SettingsPage, FIND_TIMER, SCROLL};
 use crate::settings_rows::Act;
 use crate::{explorer, Msg, Next};
 use mdshared_ui::chrome::WinButton;
@@ -39,8 +41,11 @@ pub fn store_for(saves: bool) -> Store {
     if saves { Store::Real } else { Store::Never }
 }
 
-/// The page, built over `settings` for the window's look. `sec` is the section it opens on.
+/// The page, built for the window's look over the settings of `store` as they are now (with
+/// nothing staged: [`settings_data::snapshot`]; the store that never writes shows `settings`).
+/// `sec` is the section it opens on.
 pub fn build(settings: Settings, env: Env, store: Store, sec: usize, page: &Page, system_dark: bool) -> Box<SettingsPage> {
+    let settings = settings_data::snapshot(&store, &settings);
     let mut sp = SettingsPage::new(settings, env, store, sec);
     sp.icon_face = page.icon_face;
     sp.system_dark = system_dark;
@@ -48,14 +53,14 @@ pub fn build(settings: Settings, env: Env, store: Store, sec: usize, page: &Page
     Box::new(sp)
 }
 
-/// What the page shows of the system, from what the window already has: the fixed drives it
-/// read on its thread after the first frame. `real` fills the rest from the machine (a window);
-/// a picture uses [`Env::demo`] instead and never asks.
+/// What the page shows of the system, from what the window already has (the fixed drives it
+/// read on its thread after the first frame) and from the machine, read only: the AI provider,
+/// whether a key is saved for it, the five administrator permissions, Explorer's menu. A
+/// picture uses [`Env::demo`] instead and never asks.
 pub fn env_of(page: &Page) -> Env {
     let mut env = Env { drives: fixed(page), elevated: sprawl_core::is_elevated(), ..Env::default() };
-    if let Ok(exe) = std::env::current_exe() {
-        env.mcp = format!("claude mcp add sprawl -- \"{}\" --mcp", exe.display());
-    }
+    env.admin = settings_data::ADMIN.iter().map(|k| (*k, sprawl_shell::admin_store::get(k))).collect();
+    env.explorer = sprawl_shell::explorer_menu::installed();
     env.ai = sprawl_advisor::config::AiConfig::load();
     // read only: `has_key` would move a key kept under the app's old name
     env.has_key = sprawl_advisor::config::key_saved(env.ai.provider, &env.ai.base_url);
@@ -69,6 +74,7 @@ pub fn fixed(page: &Page) -> Vec<(String, String)> {
 
 /// The page drawn in the window under its title row.
 pub fn paint(page: &Page, sp: &mut SettingsPage, p: &mut Painter, v: &View) {
+    sp.high_contrast = page.high_contrast;
     p.fill(Rect::new(0.0, 0.0, v.w, v.h), sp.palette().page);
     page.paint_title(p, v);
     sp.draw(p, Rect::new(0.0, chrome::TITLE_H, v.w, v.h - chrome::TITLE_H), v.caret_on);
@@ -76,7 +82,50 @@ pub fn paint(page: &Page, sp: &mut SettingsPage, p: &mut Painter, v: &View) {
 
 /// The index of `THEME_CHOICES` saved in `s` (0, Like Windows, when none).
 pub fn saved_mode(s: &Settings) -> usize {
-    s.get("theme").and_then(|v| v.parse::<usize>().ok()).filter(|m| *m <= 2).unwrap_or(0)
+    settings_data::saved_mode(s)
+}
+
+/// The Advisor's and Search's limits (`sprawl_advisor::tuning`) as `s` keeps them, each held at
+/// its floor and ceiling: at start and after a Save, as the WinUI front end's `apply_settings`
+/// does. Search reads two of them (`find.rs`).
+pub fn apply_tuning(s: &Settings) {
+    for k in sprawl_advisor::tuning::ALL {
+        if let Some(v) = s.num(k.key).filter(|v| v.is_finite() && *v >= 0.0) {
+            sprawl_advisor::tuning::set(k, v as u64);
+        }
+    }
+}
+
+/// `s` with the keys of the settings in `saved` as `from` has them: what the window takes of a
+/// Save, and nothing else of the page's copy (another key, the results table's columns say,
+/// may have moved on in the window since the page opened).
+pub fn with_saved(s: &Settings, from: &Settings, saved: &[&'static str]) -> Settings {
+    let mut s = s.clone();
+    // TODO(merge with port/window): `Settings::remember`, so that the window's copy stages
+    // nothing; this branch's window never saves its copy
+    for k in saved.iter().flat_map(|k| settings_data::stored_keys(k)) {
+        match from.get(k) {
+            Some(v) => s.set(k, v),
+            None => s.remove(k),
+        }
+    }
+    s
+}
+
+/// A picture's section (`--settings <id>`): its id, and the settings shown. `treemap` is `map`;
+/// `<id>+folders` lists nine program folders (stand-ins), to see the list paged.
+pub fn picture_section(section: &str) -> (&str, Settings) {
+    let (id, folders) = match section.strip_suffix("+folders") {
+        Some(id) => (id, true),
+        None => (section, false),
+    };
+    let id = if id.eq_ignore_ascii_case("treemap") { "map" } else { id };
+    let mut s = Settings::default();
+    if folders {
+        let list: Vec<String> = (1..=9).map(|i| format!("D:\\Programs\\Suite {i}\\Applications and their tools")).collect();
+        s.set("programFolders", list.join(";"));
+    }
+    (id, s)
 }
 
 /// Whether the window is dark in `mode` when the system is `system`.
@@ -127,6 +176,7 @@ impl Next {
     fn close_settings(&mut self, cx: &mut Cx<'_, Msg>) {
         self.settings_open = None;
         cx.cancel_timer(SCROLL);
+        cx.cancel_timer(FIND_TIMER);
         if let Some(t) = self.title_before.take() {
             self.page.title = t;
         }
@@ -146,38 +196,45 @@ impl Next {
         }
     }
 
+    /// Closes the window: every way of closing it while Settings is open asks the page first
+    /// (the caption's Close, Alt+F4 and the taskbar's Close, a timed close), and a page with
+    /// changes not saved asks to save them, close without them, or stay.
+    pub(crate) fn close_window(&mut self, cx: &mut Cx<'_, Msg>) {
+        let out = match self.settings_open.as_mut() {
+            Some(sp) => sp.ask_close(),
+            None => Outcome::Quit,
+        };
+        self.settings_outcome(cx, out);
+    }
+
     /// What the page asked of the window.
     pub(crate) fn settings_outcome(&mut self, cx: &mut Cx<'_, Msg>, out: Outcome) {
         match out {
             Outcome::None | Outcome::Unused => return,
             Outcome::Redraw => {}
             Outcome::Closed => return self.close_settings(cx),
-            Outcome::Saved(_) => {
+            Outcome::Quit => return self.quit(cx),
+            Outcome::Saved(keys) => {
                 if let Some(sp) = self.settings_open.as_ref() {
-                    let saved = sp.draft.settings.clone();
+                    let saved = with_saved(&self.page.settings, &sp.draft.settings, &keys);
                     sprawl_shell::format::DECIMAL.store(saved.bool("decimal") == Some(true), std::sync::atomic::Ordering::Relaxed);
+                    apply_tuning(&saved);
                     self.page.apply_settings(&saved);
                     self.set_mode(cx, saved_mode(&saved));
                 }
             }
             Outcome::Mode(i) => self.set_mode(cx, i),
-            Outcome::Copy(text) => {
-                let said = if mdshared_ui::platform::set_clipboard_text(&text) { "Copied to the clipboard." } else { "Couldn't put that on the clipboard." };
-                if let Some(sp) = self.settings_open.as_mut() {
-                    sp.say(said, false);
-                }
-            }
             Outcome::Open(act) => {
                 let var = if act == Act::OpenLocal { "LOCALAPPDATA" } else { "APPDATA" };
                 let said = match folder(var) {
-                    Some(dir) => {
-                        let _ = std::process::Command::new(explorer()).arg(&dir).spawn();
-                        None
-                    }
-                    None => Some("That folder does not exist yet."),
+                    Some(dir) => match std::process::Command::new(explorer()).arg(&dir).spawn() {
+                        Ok(_) => None,
+                        Err(e) => Some(format!("Couldn't open Explorer: {e}")),
+                    },
+                    None => Some("That folder does not exist yet.".to_string()),
                 };
                 if let (Some(text), Some(sp)) = (said, self.settings_open.as_mut()) {
-                    sp.say(text, false);
+                    sp.say(&text, true);
                 }
             }
         }
@@ -192,6 +249,25 @@ impl Next {
         }
         let (w, _) = cx.size();
         match event {
+            // the system's light or dark and contrast, for the page's Like Windows (the window
+            // takes them too)
+            Event::Theme { dark } => {
+                if let Some(sp) = self.settings_open.as_mut() {
+                    sp.system_dark = *dark;
+                }
+                return false;
+            }
+            Event::Contrast(_) => {
+                let hc = cx.high_contrast();
+                if let Some(sp) = self.settings_open.as_mut() {
+                    sp.high_contrast = hc;
+                }
+                return false;
+            }
+            Event::CloseRequested => {
+                self.close_window(cx);
+                return true;
+            }
             Event::PointerMove { x, y } if *y < chrome::TITLE_H => {
                 let over = caption_at(w, *x, *y).map(Hover::Caption);
                 if over != self.page.hover {
@@ -215,7 +291,7 @@ impl Next {
             Event::Release { x, y, button: Button::Left } if self.page.armed.held().is_some() => {
                 let over = caption_at(w, *x, *y).map(Hover::Caption);
                 match self.page.armed.release(over.as_ref()) {
-                    Some(Hover::Caption(WinButton::Close)) => self.quit(cx),
+                    Some(Hover::Caption(WinButton::Close)) => self.close_window(cx),
                     Some(Hover::Caption(WinButton::Max)) => cx.toggle_maximize(),
                     Some(Hover::Caption(WinButton::Min)) => cx.minimize(),
                     _ => {}
@@ -236,12 +312,21 @@ impl Next {
         true
     }
 
-    /// A timer of the page's (its text selection scrolling at an edge).
+    /// A timer of the page's (its text selection scrolling at an edge, the Find box's own).
     pub(crate) fn settings_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
-        let Some(sp) = self.settings_open.as_mut().filter(|_| name == SCROLL) else { return false };
+        let Some(sp) = self.settings_open.as_mut().filter(|sp| sp.owns_timer(name)) else { return false };
         let out = sp.timer(cx, name);
         self.settings_outcome(cx, out);
         true
+    }
+
+    /// A press the window lost, or the keyboard gone to another window: the page lets go of
+    /// what it held (the window's own handling sees these first and keeps them).
+    pub(crate) fn settings_lost(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) {
+        if let Some(sp) = self.settings_open.as_mut() {
+            let out = sp.lost(cx, event);
+            self.settings_outcome(cx, out);
+        }
     }
 }
 
@@ -276,7 +361,7 @@ mod tests {
         // the picture's page has the store that never writes: Save says so, the draft is kept
         let mut sp = build(Settings::default(), Env::demo(), store_for(false), 0, &page, true);
         assert_eq!(sp.draft.store, Store::Never);
-        sp.draft.set("units", "uMB");
+        sp.draft.set("units", "3");
         assert_eq!(sp.save(), Outcome::Redraw);
         assert!(sp.note().is_some_and(|(_, bad)| bad), "Save is refused with a reason");
         assert!(sp.draft.dirty());
@@ -291,16 +376,57 @@ mod tests {
         std::fs::write(&ini, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
         let page = Page::new(true, false, &Settings::default(), false);
         let mut sp = build(Settings::load_from(&ini), Env::demo(), Store::File(ini.clone()), 0, &page, true);
-        sp.draft.set("units", "uMB");
-        let Outcome::Saved(keys) = sp.save() else { panic!("saved") };
-        assert!(keys.contains(&"units"));
-        let text = std::fs::read_to_string(&ini).unwrap();
-        assert!(text.contains("keepMe=1") && text.contains("units="));
-        // what the window then reads: its page applies the saved settings
+        // the draft keeps a choice as its place in the list: 3 is MB
+        sp.draft.set("units", "3");
+        assert_eq!(sp.save(), Outcome::Saved(vec!["units"]));
+        let mut lines: Vec<String> = std::fs::read_to_string(&ini).unwrap().lines().map(str::to_string).collect();
+        lines.sort();
+        assert_eq!(lines, ["keepMe=1", "settingsSchema=1", "units=uMB"]);
+        // what the window then reads: its page applies the saved key
         let mut page = page;
-        page.apply_settings(&sp.draft.settings);
-        assert_eq!(page.settings.get("units"), sp.draft.settings.get("units"));
-        let _ = root;
+        page.apply_settings(&with_saved(&page.settings, &sp.draft.settings, &["units"]));
+        assert_eq!(page.settings.get("units"), Some("uMB"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The window takes the keys a Save wrote, and only those: its own copy may have moved on
+    /// since the page opened (the results table's columns dragged meanwhile, say).
+    #[test]
+    fn a_save_puts_back_nothing_but_its_own_keys() {
+        let mut window = Settings::default();
+        window.set(crate::page::TABLE_KEY, "the layout now");
+        window.set("units", "uKB");
+        let mut page_copy = Settings::default();
+        page_copy.set(crate::page::TABLE_KEY, "the layout when Settings opened");
+        page_copy.set("units", "uKB");
+        page_copy.set("decimal", "1");
+        page_copy.set("searchDrivesOn", "D:\\");
+        page_copy.set("searchDrivesOff", "");
+        let after = with_saved(&window, &page_copy, &["decimal", "searchDrivesOn"]);
+        assert_eq!(after.get(crate::page::TABLE_KEY), Some("the layout now"));
+        assert_eq!((after.get("decimal"), after.get("searchDrivesOn"), after.get("searchDrivesOff")), (Some("1"), Some("D:\\"), Some("")));
+        // a key the save removed (Map animations back to Follow Windows) goes
+        window.set("animate", "1");
+        assert_eq!(with_saved(&window, &page_copy, &["animate"]).get("animate"), None);
+    }
+
+    #[test]
+    fn the_limits_are_taken_from_the_settings() {
+        use sprawl_advisor::tuning::{get, set, LATER_DAYS};
+        let before = get(&LATER_DAYS);
+        let mut s = Settings::default();
+        s.set("tuneLaterDays", "45");
+        apply_tuning(&s);
+        assert_eq!(get(&LATER_DAYS), 45);
+        set(&LATER_DAYS, before);
+    }
+
+    #[test]
+    fn a_picture_can_show_a_long_program_folder_list() {
+        let (id, s) = picture_section("scanning+folders");
+        assert_eq!(id, "scanning");
+        assert_eq!(s.get("programFolders").map(|v| v.split(';').count()), Some(9));
+        assert_eq!(picture_section("treemap").0, "map");
     }
 
     #[test]

@@ -12,14 +12,12 @@ use sprawl_shell::prefs::{self, Kind, Pref, Sec};
 use sprawl_shell::search_logic::{hidden_from, hidden_to};
 use sprawl_shell::wizard_logic;
 
-use crate::settings_data::{is_admin, not_wired, Draft};
+use crate::settings_data::{not_wired, not_wired_reason, typed, Draft, RECOVERY};
 
 /// What a button in a row does. `NotWired` ones are shown, as the mockup has them, and do
 /// nothing yet: the page says which function of the WinUI front end each one is waiting for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
-    /// Copies the line that adds Sprawl to the user's own Claude Code.
-    CopyMcp,
     /// Opens the folder holding the settings (Roaming), or the scan history and logs (Local).
     OpenRoaming,
     OpenLocal,
@@ -36,8 +34,11 @@ pub enum Slot {
     Drive(String),
     /// A column of the results table, by its place in `COL_KEYS`.
     Column(usize),
-    /// An entry of a list kept in the draft (`programFolders`), with its Remove button.
+    /// An entry of a list kept in the draft (`programFolders`), with its Remove button: its
+    /// place in the whole list.
     Item(&'static str, usize),
+    /// The row that pages a long list (`programFolders`): Previous and Next.
+    Pages,
     /// A button.
     Act(Act),
     /// An option of the Theme page, by its key: fixed, as the looks it picks are not drawn yet.
@@ -68,14 +69,26 @@ pub struct Built {
     pub first: Vec<u32>,
     /// Which heading, when only one group is in the form.
     pub only: Option<usize>,
+    /// The first row of each setting, a list's or a button's too (and `recovery`).
+    keys: Vec<(&'static str, u32)>,
+    /// The number rows typed in a box (their value is text).
+    typed: Vec<u32>,
+    /// The page's count of draft changes when this form last took the draft's values.
+    pub synced: u64,
     marks: Vec<(u32, Mark)>,
     group_help: Vec<(String, String)>,
 }
 
-/// The ids a row of `key` has, as they were built: for Find to put the keyboard on it.
 impl Built {
+    /// The first row of setting `key` (the button or the first row of a list built by its own
+    /// code), for Find to put the keyboard on it.
     pub fn id_of(&self, key: &str) -> Option<u32> {
-        self.slots.iter().position(|s| matches!(s, Slot::Pref(k) if *k == key)).map(|i| i as u32 + 1)
+        self.keys.iter().find(|(k, _)| *k == key).map(|(_, id)| *id).or_else(|| self.slots.iter().position(|s| matches!(s, Slot::Pref(k) if *k == key)).map(|i| i as u32 + 1))
+    }
+
+    /// The heading row `id` is under (an index of `headings`).
+    pub fn heading_of(&self, id: u32) -> usize {
+        self.first.iter().rposition(|f| *f <= id).unwrap_or(0)
     }
 
     /// The row of Theme option `key`.
@@ -104,15 +117,6 @@ fn help_of(p: &Pref) -> String {
     }
 }
 
-/// The step of a number's stepper: a hundredth of its default, to the nearest power of ten.
-fn step_of(k: &sprawl_advisor::tuning::Knob) -> i32 {
-    let mut step = 1i32;
-    while (step as u64) * 100 <= k.default {
-        step *= 10;
-    }
-    step
-}
-
 struct Rows<'a> {
     d: &'a Draft,
     rows: Vec<Row>,
@@ -123,6 +127,18 @@ struct Rows<'a> {
     group_help: Vec<(String, String)>,
     /// A heading was just pushed: the next row is the group's first.
     fresh: bool,
+    /// The setting whose first row comes next, and the first rows recorded.
+    key: Option<&'static str>,
+    keys: Vec<(&'static str, u32)>,
+    typed: Vec<u32>,
+    /// The page of a long list shown (`programFolders`).
+    list_page: usize,
+}
+
+impl<'a> Rows<'a> {
+    fn new(d: &'a Draft, list_page: usize) -> Rows<'a> {
+        Rows { d, rows: Vec::new(), slots: Vec::new(), marks: Vec::new(), headings: Vec::new(), first: Vec::new(), group_help: Vec::new(), fresh: false, key: None, keys: Vec::new(), typed: Vec::new(), list_page }
+    }
 }
 
 impl<'a> Rows<'a> {
@@ -139,6 +155,9 @@ impl<'a> Rows<'a> {
         self.rows.push(make(id));
         if std::mem::take(&mut self.fresh) {
             self.first.push(id);
+        }
+        if let Some(key) = self.key.take() {
+            self.keys.push((key, id));
         }
         id
     }
@@ -188,10 +207,19 @@ impl<'a> Rows<'a> {
         let label = label.as_str();
         let id = match &p.kind {
             Kind::Switch(_) => self.add(Slot::Pref(p.key), |id| Row::toggle(id, label, v == "1").help(help)),
+            // a wide range is typed, as the WinUI front end types every number, so that every
+            // value in it is reachable (Save says when the text is not one); a narrow one steps
+            // by one
+            Kind::Number(k, unit) if typed(k) => {
+                let label = format!("{label} ({unit})");
+                let id = self.add(Slot::Pref(p.key), |id| Row::text(id, label, v.clone()).placeholder(format!("{} to {}", k.floor, k.max)).help(help));
+                self.typed.push(id);
+                id
+            }
             Kind::Number(k, unit) => {
                 let (lo, hi) = (k.floor as i32, k.max.min(i32::MAX as u64) as i32);
                 let value = v.parse().unwrap_or(k.default as i32);
-                self.add(Slot::Pref(p.key), |id| Row::number(id, label, value, lo, hi).step(step_of(k)).unit(*unit).help(help))
+                self.add(Slot::Pref(p.key), |id| Row::number(id, label, value, lo, hi).unit(*unit).help(help))
             }
             Kind::Choice(items, _) => {
                 let id = self.add(Slot::Pref(p.key), |id| Row::choice(id, label, items, v.parse().unwrap_or(0)).help(help));
@@ -201,7 +229,7 @@ impl<'a> Rows<'a> {
             Kind::Text(ph) => self.add(Slot::Pref(p.key), |id| Row::text(id, label, v.clone()).placeholder(*ph).help(help)),
             Kind::Range(max, start) => {
                 let value = v.parse().unwrap_or(*start as i32);
-                let id = self.add(Slot::Pref(p.key), |id| Row::number(id, label, value, 0, *max as i32).unit("%").step(5));
+                let id = self.add(Slot::Pref(p.key), |id| Row::number(id, label, value, 0, *max as i32).unit("%"));
                 self.mark(id, Mark::Slider);
                 id
             }
@@ -227,10 +255,19 @@ impl<'a> Rows<'a> {
                 // checks the pick with `wizard_logic::checked_program_folder`.
                 let help = if paths.is_empty() { "Nothing added yet. Program Files is always checked." } else { "Program Files is always checked." };
                 self.action(Act::NotWired("PfB_progAdd: the folder dialog and checked_program_folder"), p.label, "Add folder\u{2026}", help);
-                for (i, path) in paths.iter().enumerate() {
+                // a page of them at a time, as the WinUI front end shows them (`page_range`)
+                let (range, pages) = wizard_logic::page_range(paths.len(), self.list_page);
+                for (i, path) in paths.iter().enumerate().skip(range.start).take(range.len()) {
                     let text = path.display().to_string();
                     let id = self.add(Slot::Item("programFolders", i), |id| Row::action(id, text, "Remove"));
                     self.mark(id, Mark::Controls(RowControls::new().button("Remove")));
+                }
+                if pages > 1 {
+                    let said = format!("Folders {} to {} of {}", range.start + 1, range.end, paths.len());
+                    let id = self.add(Slot::Pages, |id| Row::action(id, said, "Next"));
+                    let back = if range.start > 0 { "Previous" } else { "" };
+                    let next = if range.end < paths.len() { "Next" } else { "" };
+                    self.mark(id, Mark::Controls(RowControls::new().pill(back).pill_pressable(true).button(next)));
                 }
             }
             "searchDrivesOn" => {
@@ -312,13 +349,15 @@ impl<'a> Rows<'a> {
                 self.action(Act::NotWired("PfB_aiForget: forget the folder labels the AI gave"), "What the AI said about folders", "Forget what the AI said", &env.labels);
             }
             "mcp" => {
-                self.action(Act::CopyMcp, p.label, "Copy", &env.mcp);
+                // the line names the program that serves MCP; this preview has no `--mcp`
+                self.action(Act::NotWired("PfB_mcpCopy: this preview has no MCP server"), p.label, "Copy", "Sprawl's own Settings gives the line to add it");
             }
             "dataFolder" => {
                 self.header("Your data");
                 self.action(Act::OpenRoaming, "Settings, rules and what the Advisor remembers", "Open Roaming data", "%APPDATA%\\Sprawl");
                 self.action(Act::OpenLocal, "Scan history, logs and caches", "Open Local data", "%LOCALAPPDATA%\\Sprawl");
                 self.header("Recovery");
+                self.key = Some(RECOVERY);
                 // TODO(wizard.rs `PfB_resetAll`): the reset itself is `Draft::reset` over every
                 // setting (`reset_plan`), but it also resets the Theme page's picks, the AI
                 // provider and the administrator switches, which this page does not hold yet.
@@ -330,9 +369,10 @@ impl<'a> Rows<'a> {
     }
 }
 
-/// Every group of section `sec` as rows: a heading, then the rows of its settings.
-pub fn build(d: &Draft, sec: Sec, only: Option<usize>) -> Built {
-    let mut r = Rows { d, rows: Vec::new(), slots: Vec::new(), marks: Vec::new(), headings: Vec::new(), first: Vec::new(), group_help: Vec::new(), fresh: false };
+/// Every group of section `sec` as rows: a heading, then the rows of its settings. A long list
+/// shows its page `list_page`.
+pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Built {
+    let mut r = Rows::new(d, list_page);
     // the mockup lists the Treemap's Tile details before its Motion and 3D
     let mut groups: Vec<&(&str, &[&str])> = sec.groups().iter().collect();
     if sec == Sec::Map {
@@ -348,15 +388,27 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>) -> Built {
                 // the five permissions sit under the switch they depend on, after the warning
                 "adminShellMenu" => {
                     r.note("While Sprawl runs as administrator, also allow the five below. Each lets something else act with administrator rights.");
+                    r.key = Some(key);
                     r.pref(p);
                 }
+                // the web lookup shows once a provider is chosen (`wizard_provider_rows`)
                 "aiWebLookup" => {
-                    r.pref(p);
+                    if d.env.ai.provider != Provider::Off {
+                        r.key = Some(key);
+                        r.pref(p);
+                    }
                     r.note("AI is optional. The provider receives file and folder paths and may read small text files. It cannot approve a cleanup.");
                 }
-                _ if matches!(p.kind, Kind::Custom) => r.custom(p),
-                _ => r.pref(p),
+                _ if matches!(p.kind, Kind::Custom) => {
+                    r.key = Some(key);
+                    r.custom(p);
+                }
+                _ => {
+                    r.key = Some(key);
+                    r.pref(p);
+                }
             }
+            r.key = None;
         }
         match *name {
             "Keep list" => r.describe(name, "Add and Remove take effect at once, without Save."),
@@ -373,7 +425,7 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>) -> Built {
 /// the settings hold and are fixed (see `settings_theme`).
 pub fn build_theme(d: &Draft, g: usize) -> Built {
     use sprawl_shell::theme_options::{opt, THEME_GROUPS};
-    let mut r = Rows { d, rows: Vec::new(), slots: Vec::new(), marks: Vec::new(), headings: Vec::new(), first: Vec::new(), group_help: Vec::new(), fresh: false };
+    let mut r = Rows::new(d, 0);
     let (name, keys) = THEME_GROUPS[g];
     r.header(name);
     for key in keys {
@@ -392,7 +444,7 @@ use crate::settings_data::MODE_KEY as MODE;
 
 /// Makes the form: all of the rows, or only the group `only` (an index of the headings).
 fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
-    let Rows { rows, slots, marks, headings, first, group_help, .. } = r;
+    let Rows { rows, slots, marks, headings, first, group_help, keys, typed, .. } = r;
     let rows = match only {
         Some(g) if g < headings.len() => {
             let at = |h: usize| rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::Header(_))).nth(h).map(|(i, _)| i);
@@ -416,7 +468,7 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
         style.dropdown_width = Some(212.0);
     }
     form = form.style(style);
-    let mut b = Built { form, slots, headings, first, only, marks, group_help };
+    let mut b = Built { form, slots, headings, first, only, keys, typed, synced: 0, marks, group_help };
     b.apply();
     b.unfocus();
     b
@@ -477,17 +529,26 @@ impl Built {
                 continue;
             }
             let Slot::Pref(key) = slot else {
-                if let Slot::Act(Act::NotWired(why)) = slot {
+                match slot {
                     // the AI rows: shown as the draft of a provider that is saved by the AI step
-                    if why.starts_with("Wiz") {
+                    Slot::Act(Act::NotWired(why)) if why.starts_with("Wiz") => {
                         self.form.set_disabled(id, Some("Not wired in this preview yet".into()));
                     }
+                    Slot::Act(Act::NotWired(why)) if why.starts_with("PfB_mcpCopy") => {
+                        self.form.set_disabled(id, Some("Not available here: this preview has no MCP server".into()));
+                    }
+                    // the columns follow the setting they are kept in
+                    Slot::Column(_) if not_wired("searchColumns") => {
+                        self.form.set_disabled(id, Some(not_wired_reason("searchColumns").into()));
+                    }
+                    _ => {}
                 }
                 continue;
             };
             let Some(p) = prefs::get(key) else { continue };
             let v = d.get(key);
             let value = match &p.kind {
+                Kind::Number(..) if self.typed.contains(&id) => Some(Value::Text(v.to_string())),
                 Kind::Switch(_) => Some(Value::Bool(v == "1")),
                 Kind::Choice(..) => Some(Value::Choice(v.parse().unwrap_or(0))),
                 Kind::Number(..) | Kind::Range(..) => v.parse().ok().map(Value::Number),
@@ -497,10 +558,8 @@ impl Built {
             if let (true, Some(value)) = (values, value) {
                 self.form.set_value(id, value);
             }
-            let reason = if is_admin(key) && !d.env.elevated {
-                Some("Needs Sprawl running as administrator")
-            } else if not_wired(key) {
-                Some("Not wired in this preview yet")
+            let reason = if not_wired(key) {
+                Some(not_wired_reason(key))
             } else if offline && matches!(*key, "oUpdates" | "communityFetch" | "aiWebLookup") {
                 Some("Work offline is on")
             } else if *key == "alertDailyScan" && !(d.on("alertGrowth") && d.on("snapshots")) {
@@ -559,7 +618,13 @@ pub fn count(sec: Sec) -> usize {
     }
 }
 
-/// The keys a Reset of section `sec` stages the defaults of.
-pub fn reset_keys(sec: Sec) -> Vec<&'static str> {
-    sec.groups().iter().flat_map(|g| g.1.iter().copied()).collect()
+/// The keys a Reset of section `sec` stages the defaults of: of the group on screen when one
+/// group is (`only`, its heading), as the WinUI front end's Reset does, else of every group on
+/// screen.
+pub fn reset_keys(sec: Sec, only: Option<&str>) -> Vec<&'static str> {
+    let groups = sec.groups();
+    match only {
+        Some(name) => groups.iter().find(|g| g.0 == name).map_or_else(Vec::new, |g| g.1.to_vec()),
+        None => groups.iter().flat_map(|g| g.1.iter().copied()).collect(),
+    }
 }

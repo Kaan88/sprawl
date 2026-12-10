@@ -43,16 +43,29 @@ const COLUMN_GAP: f32 = 22.0;
 /// The room two columns need (two 420 px columns and the gap, as the toolkit's form).
 const WIDE: f32 = 862.0;
 const PREVIEW_H: f32 = 150.0;
+/// A preview narrower than this puts its controls under the sample, 120 px lower.
+const NARROW: f32 = 470.0;
 const PRESET_H: f32 = 137.0;
+
+/// The height of the preview's card at width `w`.
+fn preview_h(w: f32) -> f32 {
+    if w < NARROW { PREVIEW_H + 120.0 } else { PREVIEW_H }
+}
 
 /// What the page holds between one frame and the next.
 pub struct ThemeUi {
     /// The forms of Colour, Shape, Feel and Text and space, in that order.
     forms: Vec<Built>,
     /// Which of them the last frame drew, and where (so events reach only those).
-    shown: Vec<usize>,
+    shown: Vec<(usize, Rect)>,
+    /// The form a press went to, which has the pointer until the release.
+    owner: Option<usize>,
+    /// The form the keyboard is in: the one last pressed, or shown a setting by Find.
+    focus: Option<usize>,
     /// The field the preview draws (its placeholder is the one the mockup shows).
     field: FramedField,
+    /// Where the last frame's blocks ended, the lowest of them.
+    bottom: f32,
 }
 
 /// The lines `text` breaks into, none wider than `w` at `size`.
@@ -75,13 +88,56 @@ impl ThemeUi {
         let forms = (1..=4).map(|g| settings_rows::build_theme(d, g)).collect();
         let mut field = FramedField::new().with_placeholder("Search for a file");
         field.set_escape_clears(false);
-        ThemeUi { forms, shown: Vec::new(), field }
+        ThemeUi { forms, shown: Vec::new(), owner: None, focus: None, field, bottom: 0.0 }
     }
 
     /// Runs `f` on each form the last frame drew, until one answers.
     pub fn each<R>(&mut self, f: &mut impl FnMut(&mut Built) -> Option<R>) -> Option<R> {
-        let shown = self.shown.clone();
+        let shown: Vec<usize> = self.shown.iter().map(|s| s.0).collect();
         shown.into_iter().find_map(|i| self.forms.get_mut(i).and_then(&mut *f))
+    }
+
+    /// Where the last frame's blocks ended (the preview, the presets, the forms).
+    pub fn bottom(&self) -> f32 {
+        self.bottom
+    }
+
+    /// The forms the last frame drew.
+    pub fn shown(&self) -> Vec<usize> {
+        self.shown.iter().map(|s| s.0).collect()
+    }
+
+    /// Form `i` (an index of Colour, Shape, Feel and Text and space).
+    pub fn form_at(&mut self, i: usize) -> &mut Built {
+        &mut self.forms[i]
+    }
+
+    /// The form an event goes to: the one with a dropdown open (it hangs over the others),
+    /// else the one a press went to until its release, else the one under the pointer at `at`;
+    /// a key (`at` None) goes to the form the keyboard is in.
+    pub fn target(&self, at: Option<(f32, f32)>) -> Option<usize> {
+        let shown = |i: &usize| self.shown.iter().any(|s| s.0 == *i);
+        if let Some((i, _)) = self.shown.iter().find(|(i, _)| self.forms[*i].form.popup_open()) {
+            return Some(*i);
+        }
+        if let Some(i) = self.owner.filter(shown) {
+            return Some(i);
+        }
+        match at {
+            Some((x, y)) => self.shown.iter().find(|(_, r)| r.contains(x, y)).map(|s| s.0),
+            None => self.focus.filter(shown).or_else(|| self.shown.first().map(|s| s.0)),
+        }
+    }
+
+    /// A press went to form `i`: it has the pointer until the release, and the keyboard.
+    pub fn press(&mut self, i: usize) {
+        self.owner = Some(i);
+        self.focus = Some(i);
+    }
+
+    /// The button went up, or the press was lost.
+    pub fn release(&mut self) {
+        self.owner = None;
     }
 
     /// Brings the rows' disabled marks to what the draft allows.
@@ -91,11 +147,23 @@ impl ThemeUi {
         }
     }
 
-    /// Puts the keyboard on option `key`.
-    pub fn reveal(&mut self, key: &str) {
+    /// Brings the rows' values and marks to the draft, on the forms that have not taken its
+    /// changes since `edits`.
+    pub fn sync(&mut self, d: &Draft, edits: u64) {
         for b in &mut self.forms {
+            if b.synced != edits {
+                b.refresh(d, true);
+                b.synced = edits;
+            }
+        }
+    }
+
+    /// Puts the keyboard on option `key` (a key of the Theme page, `theme` for Light or dark).
+    pub fn reveal(&mut self, key: &str) {
+        for (i, b) in self.forms.iter_mut().enumerate() {
             if let Some(id) = b.id_of(key).or_else(|| b.look_id(key)) {
                 b.form.focus_row(id);
+                self.focus = Some(i);
             }
         }
     }
@@ -112,10 +180,7 @@ impl ThemeUi {
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, body: Rect, d: &Draft, group: usize, icon_face: bool, caret_on: bool) {
         let cw = ((body.w - COLUMN_GAP) / 2.0).floor();
-        let hs: Vec<f32> = (0..4).map(|i| self.height(p, i, cw.max(1.0))).collect();
-        let left = HEADING_H + PREVIEW_H + GAP + HEADING_H + PRESET_H + GAP + hs[2] + GAP + hs[3];
-        let right = hs[0] + GAP + hs[1];
-        let wide = body.w >= WIDE && left.max(right) <= body.h;
+        let wide = self.wide(p, body);
         self.shown.clear();
         if wide {
             let (a, b) = (Rect::new(body.x, body.y, cw, body.h), Rect::new(body.x + cw + COLUMN_GAP, body.y, cw, body.h));
@@ -125,31 +190,44 @@ impl ThemeUi {
             for i in [2, 3] {
                 y += self.form(p, pal, i, Rect::new(a.x, y, cw, body.bottom() - y), caret_on) + GAP;
             }
+            let left = y - GAP;
             let mut y = b.y;
             for i in [0, 1] {
                 y += self.form(p, pal, i, Rect::new(b.x, y, cw, body.bottom() - y), caret_on) + GAP;
             }
+            self.bottom = left.max(y - GAP);
             return;
         }
         // one group at a time, full width
         let w = body.w;
-        match group {
+        self.bottom = match group {
             0 => {
                 let used = self.preview(p, pal, ink, Rect::new(body.x, body.y, w, 0.0), icon_face, caret_on) + GAP;
-                self.presets(p, pal, ink, d, Rect::new(body.x, body.y + used, w, 0.0));
+                body.y + used + self.presets(p, pal, ink, d, Rect::new(body.x, body.y + used, w, 0.0))
             }
             g => {
                 let i = [0, 0, 1, 2, 3][g.min(4)];
-                self.form(p, pal, i, Rect::new(body.x, body.y, w, body.h), caret_on);
+                body.y + self.form(p, pal, i, Rect::new(body.x, body.y, w, body.h), caret_on)
             }
-        }
+        };
+    }
+
+    /// Whether every block fits `body` in two columns: the preview, the presets, Feel and Text
+    /// and space in the first, Colour and Shape in the second. The preview is measured as it
+    /// will be drawn there (taller in a narrow column).
+    pub fn wide(&mut self, p: &mut Painter, body: Rect) -> bool {
+        let cw = ((body.w - COLUMN_GAP) / 2.0).floor();
+        let hs: Vec<f32> = (0..4).map(|i| self.height(p, i, cw.max(1.0))).collect();
+        let left = HEADING_H + preview_h(cw) + GAP + HEADING_H + PRESET_H + GAP + hs[2] + GAP + hs[3];
+        let right = hs[0] + GAP + hs[1];
+        body.w >= WIDE && left.max(right) <= body.h
     }
 
     /// Draws form `i` where `r` says; the height its groups take.
     fn form(&mut self, p: &mut Painter, pal: &Palette, i: usize, r: Rect, caret_on: bool) -> f32 {
         let h = self.height(p, i, r.w);
         self.forms[i].form.draw(p, pal, r, caret_on);
-        self.shown.push(i);
+        self.shown.push((i, Rect::new(r.x, r.y, r.w, h.min(r.h))));
         h
     }
 
@@ -165,8 +243,8 @@ impl ThemeUi {
     /// The preview: the page's own controls drawn as they are now. Returns the height used.
     fn preview(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, r: Rect, icon_face: bool, caret_on: bool) -> f32 {
         Self::heading(p, pal, r, "Preview", "each pick shows at once on the whole window");
-        let narrow = r.w < 470.0;
-        let card = Rect::new(r.x, r.y + HEADING_H, r.w, if narrow { PREVIEW_H + 120.0 } else { PREVIEW_H });
+        let narrow = r.w < NARROW;
+        let card = Rect::new(r.x, r.y + HEADING_H, r.w, preview_h(r.w));
         p.frame(card, 8.0, ink.card, pal.line);
         let x = card.x + 14.0;
         let mut y = card.y + 14.0;

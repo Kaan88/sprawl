@@ -6,13 +6,22 @@
 //!
 //! The model is plain state: [`SettingsPage`] holds the draft and the forms; `draw` paints from
 //! it and the event methods change it, as the toolkit's docs/PORTING.md asks. What the host must
-//! do, it is told through [`Outcome`]: close the page, apply the saved settings, copy a line,
-//! open a folder. Nothing here writes a file except Save, through the draft's store.
+//! do, it is told through [`Outcome`]: close the page, apply the saved settings, open a folder,
+//! close the window. Nothing here writes a file except Save, through the draft's store.
 //!
 //! Fit. All of a section's groups are drawn when they fit the room under the header, in one
 //! column or two. When they do not (a small window), one group is drawn, the one picked in the
 //! rail, which then lists the section's groups under it; a group too tall for the window
 //! scrolls inside its card list as the toolkit's form does.
+//!
+//! One source of values. The forms are kept between frames (the whole section's, a group's,
+//! the Theme page's four), and each holds its rows' values. The draft is what they show: a
+//! change made in one form counts as an edit of the draft, and a form that has not taken the
+//! edits since it was last shown takes the draft's values before it is drawn again.
+//!
+//! Events. On the Theme page several forms are drawn at once: the pointer goes to the form it
+//! is over (or the one with a dropdown open, or the one a press went to until its release), the
+//! keyboard to the one last pressed.
 
 use std::collections::HashMap;
 
@@ -26,7 +35,7 @@ use mdshared_ui::gfx::Gfx;
 use mdshared_ui::host::{Button, Cx, Event};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::press::Armed;
-use mdshared_ui::settings::{Form, Outcome as FormOutcome, Value};
+use mdshared_ui::settings::{ControlPress, Form, Outcome as FormOutcome, Slot as CtlSlot, Value};
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use mdshared_ui::theme::Palette;
 use sprawl_shell::prefs::Sec;
@@ -48,6 +57,8 @@ const SUB_H: f32 = 27.0;
 const GAP: f32 = 2.0;
 /// The timer of a text selection that scrolls at the edge of its field.
 pub const SCROLL: &str = "settings-text-scroll";
+/// The timer of the Find box (its held keys and menu).
+pub const FIND_TIMER: &str = "settings-find";
 
 /// What the toolkit's shaped text selection needs of the window: its fonts, the time, the scale.
 struct Shaped<'a> {
@@ -70,10 +81,10 @@ pub enum Outcome {
     /// The light or dark pick changed in the draft (an index of `prefs::THEME_CHOICES`): the
     /// page shows it at once, and the host can show it on the whole window.
     Mode(usize),
-    /// Copy this text to the clipboard.
-    Copy(String),
     /// Open the settings' folder (Roaming) or the history's (Local).
     Open(Act),
+    /// Close the window: nothing is left unsaved that the user did not choose to leave.
+    Quit,
     /// A key the page does not use.
     Unused,
 }
@@ -89,6 +100,10 @@ enum Hit {
     Save,
     Result(usize),
     Folder,
+    /// The window is closing with changes not saved: save and close, close without them, stay.
+    CloseSave,
+    Discard,
+    Stay,
 }
 
 /// Who has the keyboard.
@@ -105,8 +120,8 @@ enum Shown {
     All,
     /// One group of the section, which was too much to show whole.
     One(usize),
-    /// The Theme page's blocks.
-    Theme,
+    /// The Theme page's blocks: all of them (true), or one group at a time.
+    Theme(bool),
 }
 
 /// What a draw laid out, for the events after it.
@@ -119,9 +134,23 @@ struct Geometry {
     reset: Rect,
     cancel: Rect,
     save: Rect,
+    close_save: Rect,
+    discard: Rect,
+    stay: Rect,
     folder: Rect,
     results: Vec<Rect>,
+    /// "No setting matches." was listed under the Find box.
+    no_match: bool,
     body: Rect,
+}
+
+/// A form's answer to an event, with what its rows stand for and which form it was.
+struct Routed {
+    o: FormOutcome,
+    slots: Vec<Slot>,
+    press: Option<ControlPress>,
+    /// The Theme page's form, by its index there (None: the section's one form).
+    which: Option<usize>,
 }
 
 pub struct SettingsPage {
@@ -149,6 +178,17 @@ pub struct SettingsPage {
     geo: Geometry,
     /// Where the pointer was last, for the wheel and the cursor.
     pointer: (f32, f32),
+    /// The page of the program folders shown.
+    list_page: usize,
+    /// How many edits the draft has had: a form that took fewer takes the draft's values
+    /// before it is shown.
+    edits: u64,
+    /// The setting Find went to, to put the keyboard on in the form the next frame shows.
+    reveal: Option<&'static str>,
+    /// The window is closing and the draft has changes: the bar asks what to do with them.
+    closing: bool,
+    /// Where the input method's window goes, as last drawn: by the box that has the keyboard.
+    ime: Option<Rect>,
 }
 
 /// The glyph of a section in Windows' icon font, and the toolkit's own when there is none.
@@ -169,9 +209,15 @@ fn icon_of(sec: Sec) -> (char, &'static str) {
     (c, stock)
 }
 
+/// Save is Ctrl+S alone: Ctrl+Shift+S is the window's shortcut that opens this page.
+fn is_save_key(key: &KeyName, mods: Mods) -> bool {
+    mods.ctrl && !mods.shift && !mods.alt && !mods.control && matches!(key, KeyName::Char('s' | 'S'))
+}
+
 impl SettingsPage {
     /// The page for `settings`, opened on `sec` (an index of `Sec::ALL`). `env` is what the page
-    /// shows that the settings file does not hold, `store` where Save writes.
+    /// shows that the settings file does not hold, `store` where Save writes. `settings` are
+    /// what Save writes over: a [`settings_data::snapshot`] of the store.
     pub fn new(settings: sprawl_shell::settings::Settings, env: Env, store: Store, sec: usize) -> SettingsPage {
         let mut find = FramedField::new().with_icon(glyph::SEARCH).with_placeholder("Find a setting (Ctrl+F)").with_undo();
         find.set_escape_clears(true);
@@ -184,7 +230,7 @@ impl SettingsPage {
             theme: None,
             shown: Shown::All,
             find,
-            input: FieldInput::new(),
+            input: FieldInput::new().timer_name(FIND_TIMER),
             hits: Vec::new(),
             pick: 0,
             focus: Focus::Page,
@@ -196,6 +242,11 @@ impl SettingsPage {
             armed: Armed::new(),
             geo: Geometry::default(),
             pointer: (-1.0, -1.0),
+            list_page: 0,
+            edits: 0,
+            reveal: None,
+            closing: false,
+            ime: None,
         }
     }
 
@@ -211,7 +262,17 @@ impl SettingsPage {
 
     /// Whether the groups are drawn all at once (the window had room), as of the last draw.
     pub fn shows_all(&self) -> bool {
-        !matches!(self.shown, Shown::One(_))
+        self.one_group().is_none()
+    }
+
+    /// The group shown alone, when the window shows one at a time (a section's, or the Theme
+    /// page's: 0 is the preview and the presets), as of the last draw.
+    fn one_group(&self) -> Option<usize> {
+        match self.shown {
+            Shown::One(g) => Some(g),
+            Shown::Theme(false) => Some(self.group.min(settings_theme::GROUP_NAMES.len() - 1)),
+            _ => None,
+        }
     }
 
     /// The line in the bar, and whether it is an error.
@@ -222,6 +283,17 @@ impl SettingsPage {
     /// The settings found for what the box holds.
     pub fn hits(&self) -> &[SettingsHit] {
         &self.hits
+    }
+
+    /// Whether the bar asks what to do with the changes before the window closes.
+    pub fn closing(&self) -> bool {
+        self.closing
+    }
+
+    /// Where the input method's window goes, as last drawn: by the text box that has the
+    /// keyboard (the Find box, or a text row), none while a menu is open or no box has it.
+    pub fn ime_rect(&self) -> Option<Rect> {
+        self.ime
     }
 
     /// The light or dark the page is in: the draft's pick, Like Windows being the system's.
@@ -238,7 +310,7 @@ impl SettingsPage {
         look::palette(self.dark(), self.high_contrast)
     }
 
-    /// Says something under the bar (an answer to Copy or Open), in the quiet or the warning ink.
+    /// Says something under the bar (an answer to Open), in the quiet or the warning ink.
     pub fn say(&mut self, text: &str, bad: bool) {
         self.note = Some((text.to_string(), bad));
     }
@@ -247,16 +319,27 @@ impl SettingsPage {
     pub fn open(&mut self, sec: usize) {
         self.sec = sec.min(Sec::ALL.len() - 1);
         self.group = 0;
+        self.list_page = 0;
         self.close_find();
     }
 
     /// Picks group `g` of the open section (the rail's second level).
     pub fn pick_group(&mut self, g: usize) {
         self.group = g;
+        self.list_page = 0;
         if let Some(id) = self.built_all().and_then(|b| b.first.get(g).copied()) {
             if let Some(b) = self.built[self.sec].as_mut() {
                 b.form.focus_row(id);
             }
+        }
+    }
+
+    /// The fixed drives came (they are read after the window's first frame): the forms that
+    /// list them are made again.
+    pub fn set_drives(&mut self, drives: Vec<(String, String)>) {
+        if self.draft.env.drives != drives {
+            self.draft.env.drives = drives;
+            self.remake();
         }
     }
 
@@ -275,35 +358,68 @@ impl SettingsPage {
 
     /// Makes the form of section `sec` (or of one group of it) when it has none yet.
     fn ensure(&mut self, sec: usize, only: Option<usize>) {
+        let edits = self.edits;
         if Sec::ALL[sec] == Sec::Theme {
             if self.theme.is_none() {
-                self.theme = Some(ThemeUi::new(&self.draft));
+                let mut t = ThemeUi::new(&self.draft);
+                t.sync(&self.draft, edits);
+                self.theme = Some(t);
             }
             return;
         }
+        let make = |d: &Draft, page: usize| {
+            let mut b = settings_rows::build(d, Sec::ALL[sec], only, page);
+            b.refresh(d, true);
+            b.synced = edits;
+            b
+        };
         match only {
             None => {
                 if self.built[sec].is_none() {
-                    let mut b = settings_rows::build(&self.draft, Sec::ALL[sec], None);
-                    b.refresh(&self.draft, true);
-                    self.built[sec] = Some(b);
+                    self.built[sec] = Some(make(&self.draft, self.list_page));
                 }
             }
             Some(g) => {
                 if !self.one.contains_key(&(sec, g)) {
-                    let mut b = settings_rows::build(&self.draft, Sec::ALL[sec], Some(g));
-                    b.refresh(&self.draft, true);
+                    let b = make(&self.draft, self.list_page);
                     self.one.insert((sec, g), b);
                 }
             }
         }
     }
 
-    /// The forms were made from an older draft (a list changed, Cancel, Reset): make them again.
+    /// The forms were made from an older draft (a list changed, Cancel, Reset, Save): make them
+    /// again.
     fn remake(&mut self) {
         self.built.iter_mut().for_each(|b| *b = None);
         self.one.clear();
         self.theme = None;
+    }
+
+    /// Brings the forms on screen to the draft's values when they have not taken its last edits
+    /// (made in another form of the page: the whole section's and a group's hold their own).
+    fn sync_shown(&mut self) {
+        let (edits, sec) = (self.edits, self.sec);
+        let d = &self.draft;
+        match self.shown {
+            Shown::All => {
+                if let Some(b) = self.built[sec].as_mut().filter(|b| b.synced != edits) {
+                    b.refresh(d, true);
+                    b.synced = edits;
+                }
+            }
+            Shown::One(g) => {
+                if let Some(b) = self.one.get_mut(&(sec, g)).filter(|b| b.synced != edits) {
+                    b.refresh(d, true);
+                    b.synced = edits;
+                }
+            }
+            Shown::Theme(_) => {
+                if let Some(t) = self.theme.as_mut() {
+                    t.sync(d, edits);
+                }
+            }
+        }
     }
 
     // ---- layout ----------------------------------------------------------------------------
@@ -336,20 +452,25 @@ impl SettingsPage {
         self.ensure(self.sec, None);
         let sec = self.sec;
         if self.is_theme() {
-            self.shown = Shown::Theme;
+            let wide = self.theme.as_mut().is_some_and(|t| t.wide(p, body));
+            self.shown = Shown::Theme(wide);
         } else {
+            self.shown = Shown::All;
+            self.sync_shown();
             let all_fit = {
                 let b = self.built[sec].as_mut().expect("built");
                 b.form.layout(p, body);
                 Self::fits(&b.form, body)
             };
-            if all_fit {
-                self.shown = Shown::All;
-            } else {
+            if !all_fit {
                 let g = self.group.min(self.built[sec].as_ref().map_or(0, |b| b.headings.len()).saturating_sub(1));
                 self.ensure(sec, Some(g));
                 self.shown = Shown::One(g);
             }
+        }
+        self.sync_shown();
+        if let Some(key) = self.reveal.take() {
+            self.reveal_in_shown(key);
         }
 
         // the main side: the header, the groups, the bar
@@ -357,12 +478,11 @@ impl SettingsPage {
         match self.shown {
             Shown::All => self.built[sec].as_mut().expect("built").form.draw(p, &pal, body, caret_on),
             Shown::One(g) => self.one.get_mut(&(sec, g)).expect("one").form.draw(p, &pal, body, caret_on),
-            Shown::Theme => {
-                let (dark, icon_face, draft) = (pal.dark, self.icon_face, &self.draft);
+            Shown::Theme(_) => {
+                let (icon_face, draft) = (self.icon_face, &self.draft);
                 if let Some(t) = self.theme.as_mut() {
                     t.draw(p, &pal, &ink, body, draft, self.group, icon_face, caret_on);
                 }
-                let _ = dark;
             }
         }
         self.draw_foot(p, &pal, foot, main);
@@ -371,6 +491,54 @@ impl SettingsPage {
         p.fill(Rect::new(rail.right() - 1.0, rail.y, 1.0, rail.h), pal.line);
         self.draw_rail(p, &pal, &ink, rail, caret_on);
         self.draw_results(p, &pal, &ink);
+        // the Find box's edit menu (right-click, Shift+F10) over everything
+        self.input.draw_menu(p, &pal, area);
+        self.ime = self.ime_place();
+    }
+
+    /// Where the input method's window goes now.
+    fn ime_place(&mut self) -> Option<Rect> {
+        match self.focus {
+            Focus::Find => (!self.input.menu_open()).then(|| self.find.text_rect(self.geo.find)),
+            Focus::Page => {
+                let b = self.target(None).map(|(b, _)| b)?;
+                if b.form.popup_open() {
+                    return None;
+                }
+                let id = b.form.focused_text_id()?;
+                let i = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+                Some(b.form.control_rect(i))
+            }
+        }
+    }
+
+    /// Puts the keyboard on setting `key` in the form on screen (Find went to it).
+    fn reveal_in_shown(&mut self, key: &str) {
+        match self.shown {
+            Shown::All => {
+                if let Some(b) = self.built[self.sec].as_mut() {
+                    if let Some(id) = b.id_of(key) {
+                        b.form.focus_row(id);
+                    }
+                }
+            }
+            Shown::One(g) => {
+                if let Some(b) = self.one.get_mut(&(self.sec, g)) {
+                    if let Some(id) = b.id_of(key) {
+                        b.form.focus_row(id);
+                    }
+                }
+            }
+            Shown::Theme(_) => {
+                if let Some(t) = self.theme.as_mut() {
+                    t.reveal(key);
+                }
+            }
+        }
+    }
+
+    fn reset_label(&self) -> &'static str {
+        if matches!(self.shown, Shown::One(_)) { "Reset this group\u{2026}" } else { "Reset this section\u{2026}" }
     }
 
     fn draw_head(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, head: Rect) {
@@ -385,10 +553,10 @@ impl SettingsPage {
         }
         let x = icon.right() + 12.0;
         // Reset sits at the right; the lines at the left may use the room up to it
+        let label = self.reset_label();
         let reset = if matches!(sec, Sec::Theme | Sec::Ai | Sec::Data) {
             Rect::default()
         } else {
-            let label = "Reset this section\u{2026}";
             let w = button::width(p, label, Kind::Secondary);
             Rect::new(head.right() - PAD - w, icon.y + 5.0, w, 28.0)
         };
@@ -402,7 +570,11 @@ impl SettingsPage {
                 let total = self.built[self.sec].as_ref().map_or(0, |b| b.headings.len());
                 format!("Group {} of {total}. This window shows one at a time.", g + 1)
             }
-            Shown::Theme => {
+            Shown::Theme(false) => {
+                let g = self.one_group().unwrap_or(0);
+                format!("Group {} of {}. Only Light or dark can be changed for now.", g + 1, settings_theme::GROUP_NAMES.len())
+            }
+            Shown::Theme(true) => {
                 let long = format!("{}. Only Light or dark can be changed for now: the looks of the rest are not drawn yet.", counts(settings_theme::GROUPS));
                 if p.measure(Face::Ui, 12.0, &long) <= room { long } else { format!("{}. Only Light or dark can be changed for now.", counts(settings_theme::GROUPS)) }
             }
@@ -411,7 +583,7 @@ impl SettingsPage {
         p.text(Face::Ui, 12.0, x, icon.y + 30.0, &sub, pal.faint, room);
         if reset.w > 0.0 {
             self.geo.reset = reset;
-            self.draw_button(p, pal, reset, "Reset this section\u{2026}", Kind::Secondary, Hit::Reset, false);
+            self.draw_button(p, pal, reset, label, Kind::Secondary, Hit::Reset, false);
         }
     }
 
@@ -424,26 +596,45 @@ impl SettingsPage {
     fn draw_foot(&mut self, p: &mut Painter, pal: &Palette, foot: Rect, main: Rect) {
         p.fill(Rect::new(foot.x, foot.y, foot.w, 1.0), pal.line);
         let _ = main;
-        let cancel = Rect::new(foot.x + PAD, foot.cy() - 16.0, 96.0, 32.0);
-        let save = Rect::new(foot.right() - PAD - 120.0, foot.cy() - 16.0, 120.0, 32.0);
-        self.geo.cancel = cancel;
-        self.geo.save = save;
-        self.draw_button(p, pal, cancel, "Cancel", Kind::Secondary, Hit::Cancel, false);
-        self.draw_button(p, pal, save, "Save", Kind::Primary, Hit::Save, false);
-        let (long, bad) = match &self.note {
-            Some((t, bad)) => (t.clone(), *bad),
-            None => ("Changes apply when you press Save. Lists that act at once say so.".to_string(), false),
+        let y = foot.cy() - 16.0;
+        let (left, right) = if self.closing {
+            // the window is closing: what to do with the changes, and the question
+            let stay = Rect::new(foot.x + PAD, y, 96.0, 32.0);
+            let save_w = button::width(p, "Save and close", Kind::Primary).max(120.0);
+            let close_save = Rect::new(foot.right() - PAD - save_w, y, save_w, 32.0);
+            let discard_w = button::width(p, "Close without saving", Kind::Secondary);
+            let discard = Rect::new(close_save.x - 8.0 - discard_w, y, discard_w, 32.0);
+            self.geo.stay = stay;
+            self.geo.close_save = close_save;
+            self.geo.discard = discard;
+            self.draw_button(p, pal, stay, "Stay", Kind::Secondary, Hit::Stay, false);
+            self.draw_button(p, pal, discard, "Close without saving", Kind::Secondary, Hit::Discard, false);
+            self.draw_button(p, pal, close_save, "Save and close", Kind::Primary, Hit::CloseSave, false);
+            (stay, discard)
+        } else {
+            let cancel = Rect::new(foot.x + PAD, y, 96.0, 32.0);
+            let save = Rect::new(foot.right() - PAD - 120.0, y, 120.0, 32.0);
+            self.geo.cancel = cancel;
+            self.geo.save = save;
+            self.draw_button(p, pal, cancel, "Cancel", Kind::Secondary, Hit::Cancel, false);
+            self.draw_button(p, pal, save, "Save", Kind::Primary, Hit::Save, false);
+            (cancel, save)
+        };
+        let (long, bad) = match (&self.note, self.closing) {
+            (_, true) => ("Sprawl is closing and some changes are not saved.".to_string(), true),
+            (Some((t, bad)), _) => (t.clone(), *bad),
+            (None, _) => ("Changes apply when you press Save. Lists that act at once say so.".to_string(), false),
         };
         // the line that fits: the short form of the standing one, or a note over two lines
-        let room = (save.x - cancel.right() - 28.0).max(0.0);
-        let text = if self.note.is_none() && p.measure(Face::Ui, 12.0, &long) > room { "Changes apply when you press Save.".to_string() } else { long };
+        let room = (right.x - left.right() - 28.0).max(0.0);
+        let text = if self.note.is_none() && !self.closing && p.measure(Face::Ui, 12.0, &long) > room { "Changes apply when you press Save.".to_string() } else { long };
         let lines = crate::settings_theme::wrap(p, Face::Ui, 12.0, room, &text);
         let ink = if bad { pal.warn } else { pal.muted };
         let n = lines.len().min(2);
         for (i, line) in lines.iter().take(2).enumerate() {
             let w = p.measure(Face::Ui, 12.0, line).min(room);
             let y = foot.cy() + (i as f32 - (n as f32 - 1.0) / 2.0) * 16.0;
-            p.text(Face::Ui, 12.0, save.x - 14.0 - w, y, line, ink, room);
+            p.text(Face::Ui, 12.0, right.x - 14.0 - w, y, line, ink, room);
         }
     }
 
@@ -474,7 +665,8 @@ impl SettingsPage {
             let row = Rect::new(rail.x + 14.0 - 4.0, y, w + 8.0, row_h);
             let open = i == self.sec;
             let hovered = self.hover == Some(Hit::Section(i));
-            if open && !matches!(self.shown, Shown::One(_)) {
+            let alone = self.one_group();
+            if open && alone.is_none() {
                 p.rbox(row, 6.0, ink.row);
                 p.rbox(Rect::new(row.x, row.y + 8.0, 3.0, row.h - 16.0), 1.5, pal.accent);
             } else if hovered {
@@ -487,7 +679,7 @@ impl SettingsPage {
             } else {
                 p.icon(stock, 16.0, ic.cx(), ic.cy(), pal.text);
             }
-            let face = if open && matches!(self.shown, Shown::One(_)) { Face::Semibold } else { Face::Ui };
+            let face = if open && alone.is_some() { Face::Semibold } else { Face::Ui };
             p.text(face, 13.5, ic.right() + 11.0, row.cy(), sec.title(), pal.text, row.w - 60.0);
             if !open {
                 p.icon(glyph::RIGHT, 10.0, row.right() - 14.0, row.cy(), pal.faint);
@@ -497,7 +689,7 @@ impl SettingsPage {
             if open {
                 for (g, name) in groups.iter().enumerate() {
                     let sub = Rect::new(row.x, y, row.w, sub_h);
-                    let on = matches!(self.shown, Shown::One(k) if k == g);
+                    let on = alone == Some(g);
                     if on {
                         p.rbox(sub, 6.0, pal.hover);
                     } else if self.hover == Some(Hit::Sub(g)) {
@@ -535,10 +727,24 @@ impl SettingsPage {
 
     fn draw_results(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink) {
         self.geo.results.clear();
-        if self.hits.is_empty() || self.focus != Focus::Find {
+        if self.focus != Focus::Find {
             return;
         }
         let find = self.geo.find;
+        if self.hits.is_empty() {
+            // something typed that names nothing says so, as the WinUI front end's list does
+            if self.find.text().trim().is_empty() {
+                return;
+            }
+            let said = "No setting matches.";
+            let w = (p.measure(Face::Ui, 13.0, said) + 40.0).max(300.0).min(self.geo.area.w - find.x - 8.0);
+            let card = Rect::new(find.x, find.bottom() + 4.0, w, 38.0);
+            p.shadow_with(card, 8.0, pal.dark, 0.35);
+            p.frame(card, 8.0, pal.popup, pal.popup_line);
+            p.text(Face::Ui, 13.0, card.x + 14.0, card.cy(), said, pal.muted, card.w - 28.0);
+            self.geo.no_match = true;
+            return;
+        }
         let longest = self.hits.iter().map(|h| p.measure(Face::Ui, 13.0, &h.3)).fold(0.0, f32::max);
         let w = (longest + 40.0).max(300.0).min(self.geo.area.w - find.x - 8.0);
         let card = Rect::new(find.x, find.bottom() + 4.0, w, 8.0 + 30.0 * self.hits.len() as f32);
@@ -556,36 +762,87 @@ impl SettingsPage {
 
     // ---- the forms an event goes to --------------------------------------------------------
 
-    /// Runs `f` on each form on screen with what it stands for.
-    fn each_form<R>(&mut self, mut f: impl FnMut(&mut Built) -> Option<R>) -> Option<R> {
+    /// The form an event goes to, and which of the Theme page's it is: the one form of a
+    /// section; on the Theme page the one `at` is over (a key's, `None`: the one with the
+    /// keyboard), see [`ThemeUi::target`].
+    fn target(&mut self, at: Option<(f32, f32)>) -> Option<(&mut Built, Option<usize>)> {
+        match self.shown {
+            Shown::All => self.built[self.sec].as_mut().map(|b| (b, None)),
+            Shown::One(g) => self.one.get_mut(&(self.sec, g)).map(|b| (b, None)),
+            Shown::Theme(_) => {
+                let t = self.theme.as_mut()?;
+                let i = t.target(at)?;
+                Some((t.form_at(i), Some(i)))
+            }
+        }
+    }
+
+    /// Gives an event to the form it goes to (`at` as for [`target`](Self::target)).
+    fn route(&mut self, at: Option<(f32, f32)>, f: impl FnOnce(&mut Built) -> FormOutcome) -> Option<Routed> {
+        let (b, which) = self.target(at)?;
+        let o = f(b);
+        Some(Routed { o, slots: b.slots.clone(), press: b.form.take_control_press(), which })
+    }
+
+    /// Runs `f` on each form on screen, until one answers.
+    fn find_shown<R>(&mut self, mut f: impl FnMut(&mut Built) -> Option<R>) -> Option<R> {
         match self.shown {
             Shown::All => self.built[self.sec].as_mut().and_then(&mut f),
             Shown::One(g) => self.one.get_mut(&(self.sec, g)).and_then(&mut f),
-            Shown::Theme => self.theme.as_mut().and_then(|t| t.each(&mut f)),
+            Shown::Theme(_) => self.theme.as_mut().and_then(|t| t.each(&mut f)),
         }
+    }
+
+    /// Runs `f` on every form on screen.
+    fn each_shown(&mut self, mut f: impl FnMut(&mut Built)) {
+        let _ = self.find_shown(|b| {
+            f(b);
+            None::<()>
+        });
     }
 
     /// Brings the shown forms' disabled marks to what the draft allows.
     fn refresh_shown(&mut self) {
+        let d = &self.draft;
         match self.shown {
             Shown::All => {
-                if let Some(mut b) = self.built[self.sec].take() {
-                    b.refresh(&self.draft, false);
-                    self.built[self.sec] = Some(b);
+                if let Some(b) = self.built[self.sec].as_mut() {
+                    b.refresh(d, false);
                 }
             }
             Shown::One(g) => {
-                if let Some(mut b) = self.one.remove(&(self.sec, g)) {
-                    b.refresh(&self.draft, false);
-                    self.one.insert((self.sec, g), b);
+                if let Some(b) = self.one.get_mut(&(self.sec, g)) {
+                    b.refresh(d, false);
                 }
             }
-            Shown::Theme => {
-                if let Some(mut t) = self.theme.take() {
-                    t.refresh(&self.draft);
-                    self.theme = Some(t);
+            Shown::Theme(_) => {
+                if let Some(t) = self.theme.as_mut() {
+                    t.refresh(d);
                 }
             }
+        }
+    }
+
+    /// The form a change came from has the draft's values: it made the last edit.
+    fn mark_synced(&mut self, which: Option<usize>) {
+        let edits = self.edits;
+        match (self.shown, which) {
+            (Shown::All, _) => {
+                if let Some(b) = self.built[self.sec].as_mut() {
+                    b.synced = edits;
+                }
+            }
+            (Shown::One(g), _) => {
+                if let Some(b) = self.one.get_mut(&(self.sec, g)) {
+                    b.synced = edits;
+                }
+            }
+            (Shown::Theme(_), Some(i)) => {
+                if let Some(t) = self.theme.as_mut() {
+                    t.form_at(i).synced = edits;
+                }
+            }
+            (Shown::Theme(_), None) => {}
         }
     }
 
@@ -601,11 +858,19 @@ impl SettingsPage {
         if g.back.contains(x, y) {
             return Some(Hit::Back);
         }
-        if g.cancel.contains(x, y) {
-            return Some(Hit::Cancel);
-        }
-        if g.save.contains(x, y) {
-            return Some(Hit::Save);
+        if self.closing {
+            for (r, hit) in [(g.stay, Hit::Stay), (g.discard, Hit::Discard), (g.close_save, Hit::CloseSave)] {
+                if r.contains(x, y) {
+                    return Some(hit);
+                }
+            }
+        } else {
+            if g.cancel.contains(x, y) {
+                return Some(Hit::Cancel);
+            }
+            if g.save.contains(x, y) {
+                return Some(Hit::Save);
+            }
         }
         if g.reset.w > 0.0 && g.reset.contains(x, y) {
             return Some(Hit::Reset);
@@ -626,16 +891,22 @@ impl SettingsPage {
         let hit = self.hit_at(x, y);
         let mut redraw = std::mem::replace(&mut self.hover, hit) != hit;
         let mut out = Outcome::None;
-        let moved = self.each_form(|b| {
-            let o = match shaped.as_mut() {
-                Some(s) => b.form.pointer_motion((x, y), mods, s.now, s.gfx),
-                None => b.form.pointer(x, y),
-            };
-            Some((o != FormOutcome::None, o, b.slots.clone()))
+        // on the Theme page the forms the pointer is not over lose their hover
+        if let (Shown::Theme(_), Some(t)) = (self.shown, self.theme.as_mut()) {
+            let to = t.target(Some((x, y)));
+            for i in t.shown() {
+                if Some(i) != to {
+                    redraw |= t.form_at(i).form.pointer(-1.0, -1.0) != FormOutcome::None;
+                }
+            }
+        }
+        let moved = self.route(Some((x, y)), |b| match shaped.as_mut() {
+            Some(s) => b.form.pointer_motion((x, y), mods, s.now, s.gfx),
+            None => b.form.pointer(x, y),
         });
-        if let Some((changed, o, slots)) = moved {
-            redraw |= changed;
-            out = self.after(o, &slots);
+        if let Some(r) = moved {
+            redraw |= r.o != FormOutcome::None;
+            out = self.after(r);
         }
         if out == Outcome::None && redraw { Outcome::Redraw } else { out }
     }
@@ -643,9 +914,8 @@ impl SettingsPage {
     /// The pointer left the window.
     pub fn pointer_leave(&mut self) -> Outcome {
         let had = self.hover.take().is_some();
-        let _ = self.each_form(|b| {
+        self.each_shown(|b| {
             b.form.pointer(-1.0, -1.0);
-            None::<()>
         });
         if had { Outcome::Redraw } else { Outcome::None }
     }
@@ -669,15 +939,17 @@ impl SettingsPage {
         }
         self.focus = Focus::Page;
         let clicks = clicks.min(3) as u8;
-        let pressed = self.each_form(|b| {
-            let o = match shaped.as_mut() {
-                Some(s) => b.form.pointer_press((x, y), mods, clicks, s.now, s.gfx, s.scale),
-                None => b.form.press(x, y, mods, clicks),
-            };
-            Some((o, b.slots.clone()))
+        let pressed = self.route(Some((x, y)), |b| match shaped.as_mut() {
+            Some(s) => b.form.pointer_press((x, y), mods, clicks, s.now, s.gfx, s.scale),
+            None => b.form.press(x, y, mods, clicks),
         });
         match pressed {
-            Some((o, slots)) => self.after(o, &slots),
+            Some(r) => {
+                if let (Some(i), Some(t)) = (r.which, self.theme.as_mut()) {
+                    t.press(i);
+                }
+                self.after(r)
+            }
             None => Outcome::None,
         }
     }
@@ -692,34 +964,39 @@ impl SettingsPage {
         if let Some(hit) = self.armed.release(over.as_ref()) {
             return self.hit_done(hit);
         }
-        let released = self.each_form(|b| {
-            let o = match shaped.as_mut() {
-                Some(s) => b.form.pointer_release((x, y), s.now, s.gfx),
-                None => b.form.release(x, y),
-            };
-            Some((o, b.slots.clone()))
+        let released = self.route(Some((x, y)), |b| match shaped.as_mut() {
+            Some(s) => b.form.pointer_release((x, y), s.now, s.gfx),
+            None => b.form.release(x, y),
         });
+        if let Some(t) = self.theme.as_mut() {
+            t.release();
+        }
         match released {
-            Some((o, slots)) => self.after(o, &slots),
+            Some(r) => self.after(r),
             None => Outcome::None,
         }
     }
 
-    /// A press the window lost.
+    /// A press the window lost (the keyboard went to another window, the press was taken).
     pub fn cancel_press(&mut self) -> Outcome {
         let was = self.armed.cancel();
-        let _ = self.each_form(|b| {
-            b.form.cancel();
+        let mut changed = false;
+        self.each_shown(|b| {
+            changed |= b.form.cancel() != FormOutcome::None;
             b.form.cancel_text_pointer();
-            None::<()>
         });
-        if was { Outcome::Redraw } else { Outcome::None }
+        if let Some(t) = self.theme.as_mut() {
+            t.release();
+        }
+        if was || changed { Outcome::Redraw } else { Outcome::None }
     }
 
-    /// The wheel over the page, `dy` positive up.
+    /// The wheel over the page, `dy` as the host gives it: positive when the content should
+    /// move down (the wheel turned away from the user, to go up).
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> Outcome {
-        let moved = self.each_form(|b| b.form.wheel(x, y, dy).then_some(()));
-        if moved.is_some() { Outcome::Redraw } else { Outcome::None }
+        // the form's wheel takes `dy` positive towards the end
+        let moved = self.target(Some((x, y))).is_some_and(|(b, _)| b.form.wheel(x, y, -dy));
+        if moved { Outcome::Redraw } else { Outcome::None }
     }
 
     fn hit_done(&mut self, hit: Hit) -> Outcome {
@@ -741,34 +1018,59 @@ impl SettingsPage {
             }
             Hit::Sub(g) => {
                 self.pick_group(g);
-                self.group = g;
                 Outcome::Redraw
             }
             Hit::Result(i) => self.go(i),
             Hit::Folder => Outcome::Open(Act::OpenRoaming),
+            Hit::CloseSave => {
+                self.closing = false;
+                match self.save() {
+                    Outcome::Saved(_) => Outcome::Quit,
+                    // not saved: the bar says why, and the window stays
+                    other => other,
+                }
+            }
+            Hit::Discard => Outcome::Quit,
+            Hit::Stay => self.stay(),
         }
+    }
+
+    /// The window was asked to close (its Close button, Alt+F4, the taskbar): with nothing
+    /// changed it closes; with changes the bar asks to save them, close without them, or stay.
+    pub fn ask_close(&mut self) -> Outcome {
+        if !self.draft.dirty() {
+            return Outcome::Quit;
+        }
+        self.closing = true;
+        self.note = None;
+        Outcome::Redraw
+    }
+
+    /// Stay: the window does not close, and the draft is as it was.
+    fn stay(&mut self) -> Outcome {
+        self.closing = false;
+        Outcome::Redraw
     }
 
     /// A key. `typed` is the text it produced.
     pub fn key(&mut self, key: &KeyName, mods: Mods, typed: Option<&str>) -> Outcome {
+        if self.closing && *key == KeyName::Escape {
+            return self.stay();
+        }
         if mods.ctrl && matches!(key, KeyName::Char('f' | 'F')) {
             self.focus = Focus::Find;
             self.find.field_mut().select_all();
             return Outcome::Redraw;
         }
-        if mods.ctrl && matches!(key, KeyName::Char('s' | 'S')) {
+        if is_save_key(key, mods) {
             return self.save();
         }
         if self.focus == Focus::Find {
             return self.find_key(key);
         }
-        let result = self.each_form(|b| {
-            let o = b.form.key(key, mods, typed);
-            Some((o, b.slots.clone()))
-        });
-        match result {
-            Some((FormOutcome::Unused, _)) | None => Outcome::Unused,
-            Some((o, slots)) => self.after(o, &slots),
+        match self.route(None, |b| b.form.key(key, mods, typed)) {
+            Some(Routed { o: FormOutcome::Unused, .. }) | None => Outcome::Unused,
+            Some(r) => self.after(r),
         }
     }
 
@@ -840,10 +1142,9 @@ impl SettingsPage {
             // text an input method committed, and what it is composing
             Event::Text(text) if self.focus == Focus::Page => self.key(&KeyName::Char('\0'), Mods::default(), Some(text)),
             Event::Preedit(pre) if self.focus == Focus::Page => {
-                let _ = self.each_form(|b| {
+                if let Some((b, _)) = self.target(None) {
                     b.form.set_preedit(pre.clone());
-                    None::<()>
-                });
+                }
                 Outcome::Redraw
             }
             Event::PressLost { .. } | Event::Focus(false) | Event::Scale(_) => self.cancel_press(),
@@ -853,13 +1154,25 @@ impl SettingsPage {
         out
     }
 
+    /// A press the window lost, or the keyboard gone to another window: everything held is let
+    /// go of (the host sees these before any other event, so they come here on their own).
+    pub fn lost<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event) -> Outcome {
+        if self.focus == Focus::Find {
+            let find = self.geo.find;
+            let _ = self.find.on_event(cx, &mut self.input, find, true, event);
+        }
+        let out = self.cancel_press();
+        self.wake(cx);
+        out
+    }
+
     /// What the form needs of the window after an event: the cursor over what the pointer is
     /// on, the timer of a text selection scrolling at an edge, the input method's place.
     fn wake<M: 'static>(&mut self, cx: &mut Cx<'_, M>) {
         let (x, y) = self.pointer;
-        let cursor = if self.hit_at(x, y).is_some() { None } else { self.each_form(|b| b.form.pointer_cursor_at(x, y)) };
+        let cursor = if self.hit_at(x, y).is_some() { None } else { self.target(Some((x, y))).and_then(|(b, _)| b.form.pointer_cursor_at(x, y)) };
         cx.set_cursor(cursor.unwrap_or_default());
-        let deadline = self.each_form(|b| b.form.text_scroll_deadline());
+        let deadline = self.find_shown(|b| b.form.text_scroll_deadline());
         match deadline {
             Some(at) => cx.timer_at(SCROLL, at),
             None => {
@@ -868,13 +1181,24 @@ impl SettingsPage {
         }
     }
 
-    /// A timer the page asked for fired.
+    /// Whether `name` is a timer of the page's.
+    pub fn owns_timer(&self, name: &str) -> bool {
+        name == SCROLL || name == self.input.timer()
+    }
+
+    /// A timer the page asked for fired: a text selection scrolling at an edge, or the Find
+    /// box's own.
     pub fn timer<M: 'static>(&mut self, cx: &mut Cx<'_, M>, name: &str) -> Outcome {
+        if name == self.input.timer() {
+            let find = self.geo.find;
+            let out = self.find.on_timer(cx, &mut self.input, find, name);
+            return if out.redraw() { Outcome::Redraw } else { Outcome::None };
+        }
         if name != SCROLL {
             return Outcome::None;
         }
         let now = cx.now();
-        let moved = cx.gfx().and_then(|gfx| self.each_form(|b| b.form.tick_text_scroll(now, gfx).then_some(())));
+        let moved = cx.gfx().and_then(|gfx| self.find_shown(|b| b.form.tick_text_scroll(now, gfx).then_some(())));
         self.wake(cx);
         if moved.is_some() { Outcome::Redraw } else { Outcome::None }
     }
@@ -900,40 +1224,48 @@ impl SettingsPage {
         self.find.field_mut().set_text("");
     }
 
-    /// Goes to hit `i`: opens its section and puts the keyboard on its row.
+    /// Goes to hit `i`: opens its section and group, and the keyboard goes to its row in the
+    /// form the next frame shows (the whole section's, or the group's in a small window).
     pub fn go(&mut self, i: usize) -> Outcome {
         let Some((sec, group, key, _)) = self.hits.get(i).cloned() else { return Outcome::None };
         self.close_find();
         self.open(sec);
         self.group = group;
         self.ensure(sec, None);
-        if self.is_theme() {
-            if let Some(t) = self.theme.as_mut() {
-                t.reveal(key);
-            }
-        } else if let Some(b) = self.built[sec].as_mut() {
-            if let Some(id) = b.id_of(key).or_else(|| b.first.get(group).copied()) {
-                b.form.focus_row(id);
-            }
-            // a window that shows one group at a time must show the one the setting is in
-            let name = settings_data::groups(Sec::ALL[sec]).get(group).map_or("", |g| g.0);
-            if let Some(g) = b.headings.iter().position(|h| h == name) {
-                self.group = g;
+        if !self.is_theme() {
+            if let Some(b) = self.built[sec].as_ref() {
+                // the group is the heading the row is under (a section whose headings are not
+                // its groups, Data, or in another order, the Treemap)
+                match b.id_of(key) {
+                    Some(id) => self.group = b.heading_of(id),
+                    None => {
+                        let name = settings_data::groups(Sec::ALL[sec]).get(group).map_or("", |g| g.0);
+                        if let Some(g) = b.headings.iter().position(|h| h == name) {
+                            self.group = g;
+                        }
+                    }
+                }
             }
         }
+        self.reveal = Some(key);
         Outcome::Redraw
     }
 
     // ---- what a form's answer means --------------------------------------------------------
 
-    fn after(&mut self, o: FormOutcome, slots: &[Slot]) -> Outcome {
+    fn after(&mut self, r: Routed) -> Outcome {
+        let Routed { o, slots, press, which } = r;
         match o {
             FormOutcome::None => Outcome::None,
             FormOutcome::Redraw => Outcome::Redraw,
             FormOutcome::Unused => Outcome::Unused,
             FormOutcome::Closed => Outcome::Unused,
-            FormOutcome::Changed { id, value } => self.changed(slots.get(id as usize - 1), value),
-            FormOutcome::Action(id) => self.pressed(slots.get(id as usize - 1)),
+            FormOutcome::Changed { id, value } => {
+                let out = self.changed(slots.get(id as usize - 1), value);
+                self.mark_synced(which);
+                out
+            }
+            FormOutcome::Action(id) => self.pressed(slots.get(id as usize - 1), press),
         }
     }
 
@@ -950,14 +1282,15 @@ impl SettingsPage {
         match slot {
             Slot::Pref(key) => {
                 self.draft.set(key, text);
+                self.edits += 1;
                 if *key == MODE_KEY {
                     out = Outcome::Mode(self.draft.index(MODE_KEY));
                 }
             }
             Slot::Drive(_) | Slot::Column(_) => {
-                if let (Some((key, v)), Value::Bool(on)) = (settings_rows::list_after(&self.draft, slot, matches!(value, Value::Bool(true))), &value) {
-                    let _ = on;
+                if let Some((key, v)) = settings_rows::list_after(&self.draft, slot, matches!(value, Value::Bool(true))) {
                     self.draft.set(key, v);
+                    self.edits += 1;
                 }
             }
             _ => {}
@@ -967,7 +1300,7 @@ impl SettingsPage {
         out
     }
 
-    fn pressed(&mut self, slot: Option<&Slot>) -> Outcome {
+    fn pressed(&mut self, slot: Option<&Slot>, press: Option<ControlPress>) -> Outcome {
         let Some(slot) = slot else { return Outcome::Redraw };
         match slot {
             Slot::Item(key, i) => {
@@ -975,12 +1308,27 @@ impl SettingsPage {
                 if *i < paths.len() {
                     let removed = paths.remove(*i);
                     self.draft.set("programFolders", sprawl_advisor::program_folders::value(&paths));
+                    self.edits += 1;
+                    // the last page may have gone with it
+                    let (_, pages) = sprawl_shell::wizard_logic::page_range(paths.len(), self.list_page);
+                    self.list_page = self.list_page.min(pages - 1);
                     self.note = Some((format!("{} removed. Press Save to keep that.", removed.display()), false));
                     self.remake();
                 }
                 Outcome::Redraw
             }
-            Slot::Act(Act::CopyMcp) => Outcome::Copy(self.draft.env.mcp.clone()),
+            Slot::Pages => {
+                // the pill is Previous, the button Next
+                if press.is_some_and(|p| p.slot == CtlSlot::Pill) {
+                    self.list_page = self.list_page.saturating_sub(1);
+                } else {
+                    let n = sprawl_advisor::program_folders::parse(self.draft.get("programFolders")).map_or(0, |p| p.len());
+                    let (_, pages) = sprawl_shell::wizard_logic::page_range(n, self.list_page);
+                    self.list_page = (self.list_page + 1).min(pages.saturating_sub(1));
+                }
+                self.remake();
+                Outcome::Redraw
+            }
             Slot::Act(a @ (Act::OpenRoaming | Act::OpenLocal)) => Outcome::Open(*a),
             Slot::Act(Act::NotWired(why)) => {
                 self.note = Some((format!("Not wired in this preview yet: {why}."), false));
@@ -1006,11 +1354,13 @@ impl SettingsPage {
     }
 
     /// Save: the changed settings are written through the store. A setting that cannot be saved
-    /// is shown, in its group, with why; the draft is kept.
+    /// is shown, in its group, with why; the draft is kept. After a save the forms show the
+    /// settings as written (a list another window changed meanwhile holds both windows' items).
     pub fn save(&mut self) -> Outcome {
         if let Some(bad) = self.draft.invalid() {
             self.open(bad.sec);
             self.group = bad.group;
+            self.reveal = Some(bad.key);
             self.note = Some((bad.message, true));
             return Outcome::Redraw;
         }
@@ -1020,6 +1370,7 @@ impl SettingsPage {
                 Outcome::Redraw
             }
             Ok(keys) => {
+                self.remake();
                 self.note = Some((format!("Saved {} {}.", keys.len(), if keys.len() == 1 { "setting" } else { "settings" }), false));
                 Outcome::Saved(keys)
             }
@@ -1030,13 +1381,21 @@ impl SettingsPage {
         }
     }
 
-    /// Reset this section: the defaults of every setting in it are staged in the draft.
+    /// Reset: the defaults of the settings on screen are staged in the draft: every group of the
+    /// section when all are shown, the one group when the window shows one, as the WinUI front
+    /// end's Reset this section resets the group it shows.
     pub fn reset_section(&mut self) -> Outcome {
         let sec = self.section_of();
-        let keys = settings_rows::reset_keys(sec);
+        let only = match self.shown {
+            Shown::One(g) => self.built[self.sec].as_ref().and_then(|b| b.headings.get(g).cloned()),
+            _ => None,
+        };
+        let keys = settings_rows::reset_keys(sec, only.as_deref());
         self.draft.reset(&keys);
+        self.edits += 1;
         self.remake();
-        self.note = Some((format!("{} is back to its defaults. Press Save to keep that.", sec.title()), false));
+        let what = only.unwrap_or_else(|| sec.title().to_string());
+        self.note = Some((format!("{what} is back to its defaults. Press Save to keep that."), false));
         Outcome::Redraw
     }
 
@@ -1060,13 +1419,17 @@ impl SettingsPage {
         self.geo.rail.iter().find(|(_, h)| *h == Hit::Sub(g)).map(|(r, _)| *r).unwrap_or_default()
     }
 
-    /// The rectangle of the button that does `what` (`save`, `cancel`, `reset`, `back`), as last drawn.
+    /// The rectangle of the button that does `what` (`save`, `cancel`, `reset`, `back`, and
+    /// while closing `stay`, `discard`, `close-save`), as last drawn.
     pub fn button_rect(&self, what: &str) -> Rect {
         match what {
             "save" => self.geo.save,
             "cancel" => self.geo.cancel,
             "reset" => self.geo.reset,
             "back" => self.geo.back,
+            "stay" => self.geo.stay,
+            "discard" => self.geo.discard,
+            "close-save" => self.geo.close_save,
             _ => Rect::default(),
         }
     }
@@ -1075,12 +1438,12 @@ impl SettingsPage {
     /// forms on screen scroll.
     pub fn scrolls(&mut self) -> bool {
         let body = self.geo.body;
-        self.each_form(|b| (!Self::fits(&b.form, body)).then_some(())).is_some()
+        self.find_shown(|b| (!Self::fits(&b.form, body)).then_some(())).is_some()
     }
 
     /// The form of the key `key` is in, for tests: its rectangle as last drawn.
     pub fn row_rect(&mut self, key: &str) -> Option<Rect> {
-        self.each_form(|b| {
+        self.find_shown(|b| {
             let id = b.id_of(key)?;
             b.form.rows().iter().position(|r| r.id() == Some(id)).map(|i| b.form.rect_of_row(i))
         })
@@ -1088,9 +1451,12 @@ impl SettingsPage {
 
     /// Where the page's shown rows end, the lowest bottom of any, as last drawn.
     pub fn content_bottom(&mut self) -> f32 {
-        self.each_form(|b| Some((0..b.form.rows().len()).map(|i| b.form.rect_of_row(i).bottom()).fold(0.0, f32::max))).unwrap_or(0.0)
+        let mut bottom = 0.0f32;
+        self.each_shown(|b| {
+            bottom = (0..b.form.rows().len()).map(|i| b.form.rect_of_row(i).bottom()).fold(bottom, f32::max);
+        });
+        bottom
     }
-
 }
 
 #[cfg(test)]
@@ -1121,8 +1487,15 @@ mod tests {
             Rig { page, gfx, size, scale, root: Some(root) }
         }
 
+        /// The window under its title row, as the window draws the page.
         fn area(&self) -> Rect {
-            Rect::new(0.0, 32.0, self.size.0, self.size.1 - 32.0)
+            let title = mdshared_ui::chrome::TITLE_H;
+            Rect::new(0.0, title, self.size.0, self.size.1 - title)
+        }
+
+        fn file(&self) -> std::path::PathBuf {
+            let Store::File(file) = self.page.draft.store.clone() else { unreachable!() };
+            file
         }
 
         fn draw(&mut self) {
@@ -1182,17 +1555,19 @@ mod tests {
     #[test]
     fn at_the_smallest_window_every_group_of_every_section_is_shown_without_a_scrollbar() {
         let size = crate::page::MIN_SIZE;
-        let mut r = Rig::new(size, 1.0, true);
         let mut too_tall = Vec::new();
-        for (i, sec) in Sec::ALL.iter().enumerate() {
-            r.page.open(i);
-            r.draw();
-            let groups = r.page.group_names().len();
-            for g in 0..groups {
-                r.page.group = g;
+        for scale in [1.0, 1.5] {
+            let mut r = Rig::new(size, scale, true);
+            for (i, sec) in Sec::ALL.iter().enumerate() {
+                r.page.open(i);
                 r.draw();
-                if r.page.scrolls() {
-                    too_tall.push(format!("{sec:?} group {g}"));
+                let groups = r.page.group_names().len();
+                for g in 0..groups {
+                    r.page.group = g;
+                    r.draw();
+                    if r.page.scrolls() {
+                        too_tall.push(format!("{sec:?} group {g} at {scale}"));
+                    }
                 }
             }
         }
@@ -1273,12 +1648,35 @@ mod tests {
     #[test]
     fn reset_this_section_stages_its_defaults_and_save_keeps_them() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
-        r.page.draft.set("oHeader", "0");
-        r.page.draft.set("decimal", "1");
+        std::fs::write(r.file(), "settingsSchema=1\r\noHeader=0\r\ndecimal=1\r\n").unwrap();
+        r.page = SettingsPage::new(Settings::load_from(&r.file()), Env::demo(), Store::File(r.file()), 0);
         open(&mut r, Sec::General);
+        assert_eq!((r.page.value("oHeader"), r.page.value("decimal")), ("0", "1"));
         let reset = r.page.button_rect("reset");
         r.click(reset);
         assert_eq!((r.page.value("oHeader"), r.page.value("decimal")), ("1", "0"));
+        assert!(!std::fs::read_to_string(r.file()).unwrap().contains("decimal=0"), "staged, not written");
+        let save = r.page.button_rect("save");
+        assert_eq!(r.click(save), Outcome::Saved(vec!["decimal", "oHeader"]));
+        let text = std::fs::read_to_string(r.file()).unwrap();
+        assert!(text.contains("oHeader=1") && text.contains("decimal=0"), "{text}");
+    }
+
+    /// In a window that shows one group at a time, Reset resets that group, as the WinUI front
+    /// end's Reset this section does (Astra R04).
+    #[test]
+    fn reset_in_a_small_window_resets_the_group_on_screen_only() {
+        let mut r = Rig::new(crate::page::MIN_SIZE, 1.0, true);
+        r.page.draft.set("recycleOwn", "0");
+        r.page.draft.set("tuneLaterDays", "45");
+        open(&mut r, Sec::Cleaning);
+        assert!(!r.page.shows_all() && r.page.group() == 0);
+        assert!(r.page.row_rect("recycleOwn").is_some(), "Cleanup choices is on screen");
+        let reset = r.page.button_rect("reset");
+        r.click(reset);
+        assert_eq!(r.page.value("recycleOwn"), "1", "the group on screen is reset");
+        assert_eq!(r.page.value("tuneLaterDays"), "45", "Advisor rules, not on screen, is not");
+        assert!(r.page.note().is_some_and(|(t, _)| t.starts_with("Cleanup choices is back")));
     }
 
     #[test]
@@ -1306,24 +1704,46 @@ mod tests {
         assert_eq!(r.page.focus, Focus::Find);
     }
 
+    /// The Theme page draws four forms side by side: a click goes to the form it lands on, so
+    /// Light or dark (in Colour, not the first form drawn) opens and takes a pick.
     #[test]
-    fn the_light_or_dark_pick_shows_at_once_and_the_other_looks_are_fixed() {
+    fn the_light_or_dark_pick_is_made_on_the_wide_theme_page_and_shows_at_once() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
         open(&mut r, Sec::Theme);
         assert!(r.page.dark());
-        r.page.draft.set("theme", "1");
+        assert_eq!(r.page.theme.as_ref().unwrap().shown().len(), 4, "the wide layout: all four forms");
+        // the Mode dropdown, clicked: its menu opens
+        let at = r.page.row_rect(MODE_KEY).expect("Light or dark is on screen");
+        let control = {
+            let t = r.page.theme.as_mut().unwrap();
+            t.each(&mut |b: &mut Built| {
+                let id = b.id_of(MODE_KEY)?;
+                let i = b.form.rows().iter().position(|row| row.id() == Some(id))?;
+                Some(b.form.control_rect(i))
+            })
+            .unwrap()
+        };
+        assert!(at.contains(control.cx(), control.cy()));
+        r.click(control);
+        let open_in = r.page.theme.as_mut().unwrap().each(&mut |b: &mut Built| (b.id_of(MODE_KEY).is_some() && b.form.popup_open()).then_some(()));
+        assert!(open_in.is_some(), "the menu of Light or dark is open");
+        // Down to Light, Enter: the draft and the page take it at once
+        assert_eq!(r.page.key(&KeyName::Down, Mods::default(), None), Outcome::Redraw);
+        let out = r.page.key(&KeyName::Enter, Mods::default(), None);
+        assert_eq!(out, Outcome::Mode(1));
+        assert_eq!(r.page.draft.get(MODE_KEY), "1");
         assert!(!r.page.dark(), "Light is the page's own pick");
-        r.page.draft.set("theme", "0");
+        r.page.draft.set(MODE_KEY, "0");
         r.page.system_dark = false;
         assert!(!r.page.dark(), "Like Windows follows the system");
+        r.page.draft.set(MODE_KEY, "1");
+        r.draw();
         // an option other than Light or dark takes no click
-        let t = r.page.theme.as_mut().unwrap();
-        let corners = t.each(&mut |b: &mut Built| b.look_id("corners").map(|id| (b.form.disabled_reason(id).map(str::to_string), b.form.rect_of_row(b.form.rows().iter().position(|r| r.id() == Some(id)).unwrap())))).unwrap();
+        let corners = r.page.theme.as_mut().unwrap().each(&mut |b: &mut Built| b.look_id("corners").map(|id| (b.form.disabled_reason(id).map(str::to_string), b.form.control_rect(b.form.rows().iter().position(|r| r.id() == Some(id)).unwrap())))).unwrap();
         assert!(corners.0.is_some(), "Corners is fixed, with its reason");
-        let before = r.page.draft.get("theme").to_string();
-        r.click(Rect::new(corners.1.right() - 60.0, corners.1.y + 4.0, 40.0, 20.0));
-        assert_eq!(r.page.draft.get("theme"), before);
-        assert!(!r.page.draft.dirty());
+        r.click(corners.1);
+        assert!(r.page.theme.as_mut().unwrap().each(&mut |b: &mut Built| b.form.popup_open().then_some(())).is_none(), "no menu opened");
+        assert_eq!(r.page.draft.changed().iter().map(|p| p.key).collect::<Vec<_>>(), [MODE_KEY]);
     }
 
     #[test]
@@ -1334,18 +1754,20 @@ mod tests {
         open(&mut r, Sec::Scanning);
         // the first button of the list's rows is a Remove
         let rows = r.page.built[r.page.section()].as_ref().unwrap();
-        let first = rows.slots.iter().position(|s| matches!(s, Slot::Item(..))).map(|i| i as u32 + 1);
-        if let Some(id) = first {
-            let i = rows.form.rows().iter().position(|r| r.id() == Some(id)).unwrap();
-            let at = rows.form.slot_rect(i, mdshared_ui::settings::Slot::Button);
-            r.click(at);
-            assert!(!r.page.draft.get("programFolders").starts_with("C:\\Windows;"), "the first folder is gone from the draft");
-            assert!(r.page.draft.dirty());
-        }
+        let id = rows.slots.iter().position(|s| matches!(s, Slot::Item(..))).map(|i| i as u32 + 1).expect("the list has rows");
+        let i = rows.form.rows().iter().position(|r| r.id() == Some(id)).unwrap();
+        let at = rows.form.slot_rect(i, mdshared_ui::settings::Slot::Button);
+        assert!(at.w > 0.0, "its Remove button is drawn");
+        r.click(at);
+        assert_eq!(r.page.draft.get("programFolders"), "C:\\Windows\\System32", "the first folder is gone from the draft");
+        assert!(r.page.draft.dirty());
+        assert!(!std::fs::read_to_string(r.file()).unwrap().contains("programFolders"), "and only from the draft");
         // Add folder is not wired: pressing it says so and changes nothing
-        let out = r.page.pressed(Some(&Slot::Act(Act::NotWired("PfB_progAdd"))));
+        let draft = r.page.draft.get("programFolders").to_string();
+        let out = r.page.pressed(Some(&Slot::Act(Act::NotWired("PfB_progAdd"))), None);
         assert_eq!(out, Outcome::Redraw);
         assert!(r.page.note().is_some_and(|(t, _)| t.contains("Not wired")));
+        assert_eq!(r.page.draft.get("programFolders"), draft);
     }
 
     #[test]
@@ -1356,5 +1778,259 @@ mod tests {
         assert_eq!(page.save(), Outcome::Redraw);
         assert!(page.note().is_some_and(|(_, bad)| bad));
         assert!(page.draft.dirty(), "the draft is kept");
+    }
+
+    /// Closing the window with a change not saved asks: Stay keeps the page, Close without
+    /// saving leaves the file alone, Save and close writes the change.
+    #[test]
+    fn closing_the_window_with_changes_asks_to_save_discard_or_stay() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::General);
+        assert_eq!(r.page.ask_close(), Outcome::Quit, "nothing changed: the window closes");
+        r.toggle("decimal");
+        assert_eq!(r.page.ask_close(), Outcome::Redraw);
+        assert!(r.page.closing());
+        r.draw();
+        // Stay, by its button and by Escape
+        let stay = r.page.button_rect("stay");
+        assert_eq!(r.click(stay), Outcome::Redraw);
+        assert!(!r.page.closing() && r.page.draft.dirty());
+        r.page.ask_close();
+        assert_eq!(r.page.key(&KeyName::Escape, Mods::default(), None), Outcome::Redraw);
+        assert!(!r.page.closing());
+        // Close without saving: the window closes and nothing is written
+        r.page.ask_close();
+        r.draw();
+        let discard = r.page.button_rect("discard");
+        assert_eq!(r.click(discard), Outcome::Quit);
+        assert!(!std::fs::read_to_string(r.file()).unwrap().contains("decimal"));
+        // Save and close: written, then the window closes
+        r.page.ask_close();
+        r.draw();
+        let save = r.page.button_rect("close-save");
+        assert_eq!(r.click(save), Outcome::Quit);
+        assert!(std::fs::read_to_string(r.file()).unwrap().contains("decimal=1"));
+        // a change that cannot be saved stays open, with why
+        r.page.draft.set("tuneLaterDays", "9999");
+        r.page.ask_close();
+        r.draw();
+        let save = r.page.button_rect("close-save");
+        assert_eq!(r.click(save), Outcome::Redraw);
+        assert!(!r.page.closing() && r.page.note().is_some_and(|(_, bad)| bad));
+    }
+
+    /// Ctrl+S saves; Ctrl+Shift+S is the window's shortcut that opens Settings, and does
+    /// nothing while it is open.
+    #[test]
+    fn ctrl_shift_s_while_open_does_not_save() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::General);
+        r.toggle("decimal");
+        let shift = Mods { ctrl: true, shift: true, ..Mods::default() };
+        assert_eq!(r.page.key(&KeyName::Char('S'), shift, None), Outcome::Unused);
+        assert!(r.page.draft.dirty());
+        assert!(!std::fs::read_to_string(r.file()).unwrap().contains("decimal"));
+        let alt = Mods { ctrl: true, alt: true, ..Mods::default() };
+        assert_ne!(r.page.key(&KeyName::Char('s'), alt, None), Outcome::Saved(vec!["decimal"]));
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        assert_eq!(r.page.key(&KeyName::Char('s'), ctrl, None), Outcome::Saved(vec!["decimal"]));
+    }
+
+    /// A change made in the one-group form of a small window shows in the whole section's form
+    /// when the window grows, and the other way.
+    #[test]
+    fn a_change_shows_in_the_other_layout_after_a_resize() {
+        let mut r = Rig::new(crate::page::MIN_SIZE, 1.0, true);
+        open(&mut r, Sec::Cleaning);
+        assert!(!r.page.shows_all());
+        // the wide form exists already, made before the edit
+        assert!(r.page.built[r.page.section()].is_some());
+        r.toggle("recycleOwn");
+        assert_eq!(r.page.value("recycleOwn"), "0");
+        let shown = |r: &mut Rig| {
+            let id = r.page.find_shown(|b| b.id_of("recycleOwn")).unwrap();
+            r.page.find_shown(|b| b.form.value(id))
+        };
+        r.size = (1360.0, 860.0);
+        r.draw();
+        assert!(r.page.shows_all());
+        assert_eq!(shown(&mut r), Some(Value::Bool(false)), "the wide form shows the edit");
+        r.toggle("recycleOwn");
+        r.size = crate::page::MIN_SIZE;
+        r.draw();
+        assert!(!r.page.shows_all());
+        assert_eq!(shown(&mut r), Some(Value::Bool(true)), "and the small one the wide one's");
+        // a setting another depends on: its row's enabled state follows too
+        open(&mut r, Sec::History);
+        r.page.draft.set("alertGrowth", "1");
+        r.page.edits += 1;
+        r.page.draft.set("snapshots", "1");
+        r.page.edits += 1;
+        r.size = (1360.0, 860.0);
+        r.draw();
+        let reason = r.page.find_shown(|b| b.id_of("alertDailyScan").map(|id| b.form.disabled_reason(id).map(str::to_string)));
+        assert_eq!(reason, Some(None), "Also read my user folder is allowed now");
+    }
+
+    /// Find through its box: Ctrl+F gives it the keyboard, a word that names no setting says
+    /// so, and Enter on a hit goes to the setting's row in the form on screen.
+    #[test]
+    fn find_through_the_box_says_when_nothing_matches_and_goes_to_the_row_on_screen() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::General);
+        r.page.key(&KeyName::Char('f'), Mods { ctrl: true, ..Mods::default() }, None);
+        assert_eq!(r.page.focus, Focus::Find);
+        r.page.find_text("zzzz");
+        r.draw();
+        assert!(r.page.hits().is_empty() && r.page.geo.no_match, "No setting matches. is listed");
+        assert!(r.page.ime_rect().is_some(), "the input method goes by the box");
+        // a list built by its own code: the keyboard goes to its own row, not its group's first
+        r.page.find_text("program folders");
+        assert_eq!(r.page.hits()[0].2, "programFolders");
+        r.page.key(&KeyName::Enter, Mods::default(), None);
+        r.draw();
+        let at = r.page.built[r.page.section()].as_ref().unwrap();
+        assert_eq!(at.form.focus_id(), at.id_of("programFolders"));
+        assert_ne!(at.id_of("programFolders"), at.id_of("scanExclude"));
+        // Light or dark, on the Theme page
+        r.page.find_text("light or dark");
+        r.page.key(&KeyName::Enter, Mods::default(), None);
+        r.draw();
+        assert_eq!(Sec::ALL[r.page.section()], Sec::Theme);
+        let focused = r.page.theme.as_mut().unwrap().each(&mut |b: &mut Built| b.id_of(MODE_KEY).map(|id| b.form.focus_id() == Some(id)));
+        assert_eq!(focused, Some(true));
+        // in a window that shows one group, the group's own form gets the keyboard
+        let mut small = Rig::new(crate::page::MIN_SIZE, 1.0, true);
+        small.draw();
+        small.page.find_text("not now");
+        assert_eq!(small.page.hits()[0].2, "tuneLaterDays");
+        small.page.key(&KeyName::Enter, Mods::default(), None);
+        small.draw();
+        assert!(!small.page.shows_all());
+        let g = small.page.group();
+        let one = &small.page.one[&(small.page.section(), g)];
+        assert_eq!(one.form.focus_id(), one.id_of("tuneLaterDays"), "the group on screen has it");
+        assert!(one.headings[g] == "Advisor rules");
+        // Restore preference defaults is found, in Data's Recovery
+        small.page.find_text("restore preference");
+        small.page.key(&KeyName::Enter, Mods::default(), None);
+        small.draw();
+        assert_eq!(Sec::ALL[small.page.section()], Sec::Data);
+    }
+
+    /// The host's wheel is positive when the content should move down (the wheel turned up);
+    /// a turn towards the user scrolls a tall form towards its end.
+    #[test]
+    fn the_wheel_scrolls_a_form_the_way_it_turns() {
+        let mut r = Rig::new((900.0, 420.0), 1.0, true);
+        open(&mut r, Sec::Scanning);
+        r.page.group = 2;
+        r.draw();
+        assert!(r.page.scrolls(), "Administrator permissions does not fit 420 px");
+        let body = r.page.geo.body;
+        let scroll = |r: &mut Rig| r.page.find_shown(|b| Some(b.form.scroll())).unwrap();
+        assert_eq!(scroll(&mut r), 0.0);
+        assert_eq!(r.page.wheel(body.cx(), body.cy(), -60.0), Outcome::Redraw);
+        assert!(scroll(&mut r) > 0.0, "towards the end");
+        r.page.wheel(body.cx(), body.cy(), 600.0);
+        assert_eq!(scroll(&mut r), 0.0, "and back to the top");
+    }
+
+    #[test]
+    fn drives_that_come_after_the_page_opened_are_listed() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page.draft.env.drives.clear();
+        open(&mut r, Sec::Search);
+        let drives = |r: &mut Rig| r.page.find_shown(|b| Some(b.slots.iter().filter(|s| matches!(s, Slot::Drive(_))).count())).unwrap();
+        assert_eq!(drives(&mut r), 0);
+        r.page.set_drives(vec![("F:\\".into(), "Media".into())]);
+        r.draw();
+        assert_eq!(drives(&mut r), 1);
+    }
+
+    /// A wide range is typed (every value reachable, as in the WinUI front end); a narrow one
+    /// and the map's sliders step by one.
+    #[test]
+    fn numbers_are_typed_or_stepped_by_one() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::Cleaning);
+        let id = r.page.find_shown(|b| b.id_of("tunePartMinKb")).unwrap();
+        let value = r.page.find_shown(|b| b.form.value(id));
+        assert_eq!(value, Some(Value::Text("1024".into())), "typed: a text row");
+        // a value typed between the old steps is kept as typed
+        r.page.draft.set("tunePartMinKb", "1500");
+        let save = r.page.button_rect("save");
+        r.click(save);
+        assert!(std::fs::read_to_string(r.file()).unwrap().contains("tunePartMinKb=1500"));
+        // a narrow one steps by one
+        let later = r.page.find_shown(|b| b.id_of("tuneLaterDays")).unwrap();
+        let i = r.page.find_shown(|b| b.form.rows().iter().position(|row| row.id() == Some(later))).unwrap();
+        let plus = r.page.find_shown(|b| Some(b.form.stepper_parts(i).2)).unwrap();
+        r.click(plus);
+        assert_eq!(r.page.value("tuneLaterDays"), "31");
+        open(&mut r, Sec::Map);
+        let tilt = r.page.find_shown(|b| b.id_of("tilt")).unwrap();
+        let row = r.page.find_shown(|b| b.form.rows().iter().find(|row| row.id() == Some(tilt)).cloned()).unwrap();
+        assert!(matches!(row, mdshared_ui::settings::Row::Number { step: 1, .. }), "{row:?}");
+    }
+
+    /// The settings this page shows and does not change are disabled with their reason: MCP's
+    /// Copy (this preview serves no MCP), the AI's web lookup hidden with no provider.
+    #[test]
+    fn what_the_preview_cannot_do_is_shown_so() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::Ai);
+        let mcp = r.page.find_shown(|b| b.id_of("mcp").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
+        assert!(mcp.is_some_and(|why| why.contains("no MCP")));
+        assert!(r.page.row_rect("aiWebLookup").is_some(), "a provider is chosen in the demo");
+        let mut env = Env::demo();
+        env.ai.provider = sprawl_advisor::config::Provider::Off;
+        r.page = SettingsPage::new(Settings::default(), env, Store::Never, 0);
+        open(&mut r, Sec::Ai);
+        assert!(r.page.row_rect("aiWebLookup").is_none(), "hidden with no provider, as in the WinUI front end");
+        open(&mut r, Sec::General);
+        for key in ["startTab", "afterScan", "oTreemap"] {
+            let why = r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
+            assert!(why.is_some_and(|w| w.starts_with("Not available here")), "{key}");
+        }
+    }
+
+    /// A long list of program folders is shown a page at a time, and the pages turn.
+    #[test]
+    fn a_long_program_folder_list_is_paged_and_fits_the_smallest_window() {
+        let folders: Vec<String> = (1..=9).map(|i| format!("D:\\Programs\\Suite {i}\\Applications and their tools")).collect();
+        for scale in [1.0, 1.5] {
+            let mut r = Rig::new(crate::page::MIN_SIZE, scale, true);
+            r.page.draft.set("programFolders", folders.join(";"));
+            r.page.remake();
+            open(&mut r, Sec::Scanning);
+            assert!(!r.page.scrolls(), "the Folders group fits ({scale})");
+            let items = |r: &mut Rig| r.page.find_shown(|b| Some(b.slots.iter().filter_map(|s| if let Slot::Item(_, i) = s { Some(*i) } else { None }).collect::<Vec<_>>())).unwrap();
+            assert_eq!(items(&mut r), [0, 1, 2, 3]);
+            let pages = r.page.find_shown(|b| b.slots.iter().position(|s| *s == Slot::Pages)).map(|i| i as u32 + 1).unwrap();
+            let i = r.page.find_shown(|b| b.form.rows().iter().position(|row| row.id() == Some(pages))).unwrap();
+            let next = r.page.find_shown(|b| Some(b.form.slot_rect(i, mdshared_ui::settings::Slot::Button))).unwrap();
+            r.click(next);
+            assert_eq!(items(&mut r), [4, 5, 6, 7]);
+            assert!(!r.page.scrolls());
+        }
+    }
+
+    /// The Theme page picks the layout its preview fits: at 1200 px the columns would be too
+    /// narrow for the preview's side by side controls, so one group is shown at a time.
+    #[test]
+    fn the_theme_page_fits_at_every_width() {
+        for (size, scale) in [((1360.0, 860.0), 1.0), ((1200.0, 860.0), 1.0), ((1200.0, 860.0), 1.5), (crate::page::MIN_SIZE, 1.5)] {
+            let mut r = Rig::new(size, scale, true);
+            open(&mut r, Sec::Theme);
+            for g in 0..settings_theme::GROUP_NAMES.len() {
+                r.page.group = g;
+                r.draw();
+                let body = r.page.geo.body;
+                let bottom = r.page.theme.as_ref().unwrap().bottom();
+                assert!(bottom <= body.bottom() + 0.5, "{size:?} at {scale}, group {g}: {bottom} of {}", body.bottom());
+                assert!(r.page.content_bottom() <= body.bottom() + 0.5);
+            }
+        }
     }
 }

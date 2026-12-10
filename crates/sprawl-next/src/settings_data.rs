@@ -4,8 +4,13 @@
 //! Sprawl holds a draft: every change is in `values` and nothing is written until Save, which
 //! stages the changed settings through the shared code (`sprawl_shell::wizard_logic::stage_pref`,
 //! as the WinUI front end's `wizard_finish` does) and writes them through Sprawl's own settings
-//! code, which keeps every other line. Where the file is, or that none is written at all, is the
-//! page's [`Store`]: a picture or a test never has the user's own.
+//! code, which writes those keys only and keeps every other key as the file has it. Where the
+//! file is, or that none is written at all, is the page's [`Store`]: a picture or a test never
+//! has the user's own.
+//!
+//! The draft's settings are a snapshot with nothing staged ([`snapshot`]): a Save writes the
+//! keys changed in the draft and nothing another copy of the settings had waiting, and a Save
+//! with nothing changed writes nothing at all.
 //!
 //! No drawing here, and nothing of the toolkit: the page ([`crate::settings_page`]) builds its rows
 //! from this and reads the draft back.
@@ -47,16 +52,19 @@ pub struct Env {
     /// The AI request log's size, and how many folder labels the AI gave.
     pub log: String,
     pub labels: String,
-    /// Sprawl runs as administrator: the five permissions can be changed.
+    /// Sprawl runs as administrator.
     pub elevated: bool,
+    /// The five permissions as their store (HKLM, `sprawl_shell::admin_store`) holds them, read
+    /// when the page opened; empty when they were not read (a picture: shown off).
+    pub admin: Vec<(&'static str, bool)>,
+    /// "Scan with Sprawl" is in Explorer's menu now (read, never changed here).
+    pub explorer: bool,
     /// Community cleaners are fetched.
     pub community: bool,
     /// The AI provider as saved.
     pub ai: AiConfig,
     /// A key is saved for the provider.
     pub has_key: bool,
-    /// The line that adds Sprawl to the user's own Claude Code.
-    pub mcp: String,
 }
 
 impl Env {
@@ -71,10 +79,11 @@ impl Env {
             log: "214 KiB".into(),
             labels: "31 folder labels".into(),
             elevated: false,
+            admin: Vec::new(),
+            explorer: false,
             community: false,
             ai: AiConfig { provider: Provider::ClaudeCode, model: "claude-sonnet".into(), ..AiConfig::default() },
             has_key: false,
-            mcp: "claude mcp add sprawl -- sprawl.exe --mcp".into(),
         }
     }
 }
@@ -101,6 +110,48 @@ pub struct Draft {
 /// The light or dark choice kept under `theme`.
 pub const MODE_KEY: &str = "theme";
 
+/// The index of `THEME_CHOICES` saved in `s`: 0, Like Windows, when there is none or it is not
+/// one of the three (as the window reads it at start).
+pub fn saved_mode(s: &Settings) -> usize {
+    s.get(MODE_KEY).and_then(|v| v.parse::<usize>().ok()).filter(|m| *m < prefs::THEME_CHOICES.len()).unwrap_or(0)
+}
+
+/// What Save may write over: the settings of `store` as the file holds them now, with nothing
+/// staged. A copy kept by the window may have writes of its own waiting; a draft made from it
+/// would write them again with its own Save. The store that never writes keeps `fallback`.
+pub fn snapshot(store: &Store, fallback: &Settings) -> Settings {
+    match store {
+        Store::Real => Settings::load(),
+        Store::File(path) => Settings::load_from(path),
+        Store::Never => fallback.clone(),
+    }
+}
+
+/// The keys of the settings file a change of setting `key` writes (`stage_pref`).
+pub fn stored_keys(key: &'static str) -> &'static [&'static str] {
+    match key {
+        "searchColumns" => &["searchColsHidden"],
+        "searchDrivesOn" => &["searchDrivesOn", "searchDrivesOff", "oSearchDrives"],
+        "units" => &["units"],
+        "aa" => &["aa"],
+        "animate" => &["animate"],
+        "lift" => &["lift"],
+        "cushion" => &["cushion"],
+        "tilt" => &["tilt"],
+        "snapshot_cap_mb" => &["snapshot_cap_mb"],
+        _ => match PREFS.iter().find(|p| p.key == key) {
+            Some(p) => std::slice::from_ref(&p.key),
+            None => &[],
+        },
+    }
+}
+
+/// A number typed in a box rather than stepped: one whose range is too wide for a stepper's
+/// single steps (the WinUI front end types every number).
+pub fn typed(k: &sprawl_advisor::tuning::Knob) -> bool {
+    k.max.saturating_sub(k.floor) > 1000
+}
+
 fn on(b: bool) -> String {
     if b { "1" } else { "0" }.to_string()
 }
@@ -119,7 +170,7 @@ pub fn initial(settings: &Settings, env: &Env, p: &Pref) -> Option<String> {
         "tilt" => settings.num("tilt").map_or(55.0, |v| v / 0.008).round().to_string(),
         "aiWebLookup" => on(env.ai.web_lookup),
         "afterScan" => num("afterScan", 0.0, 1.0),
-        "theme" => num("theme", 0.0, (prefs::THEME_CHOICES.len() - 1) as f64),
+        "theme" => saved_mode(settings).to_string(),
         "alertFreeGb" | "alertGrowGb" => num(p.key, 1.0, 3.0),
         "startTab" => num("startTab", 0.0, (prefs::OPEN_ON.len() - 1) as f64),
         "snapshot_cap_mb" => {
@@ -129,9 +180,9 @@ pub fn initial(settings: &Settings, env: &Env, p: &Pref) -> Option<String> {
         "uninstaller" | "scanExclude" | "programFolders" | "searchDrivesOn" => settings.get(p.key).unwrap_or("").to_string(),
         "searchColumns" => settings.get("searchColsHidden").unwrap_or("").to_string(),
         "communityFetch" => on(env.community),
-        // the administrator switches live in a store only an administrator can write; the new
-        // front end does not read it yet, so they show off
-        k if is_admin(k) => "0".to_string(),
+        "oExplorer" => on(env.explorer),
+        // the five live in a store only an administrator can write: as it was read
+        k if is_admin(k) => on(env.admin.iter().any(|(a, v)| *a == k && *v)),
         _ => match &p.kind {
             Kind::Number(knob, _) => knob.clamp(settings.num(p.key).map_or(knob.default, |v| v as u64)).to_string(),
             Kind::Switch(d) => on(settings.bool(p.key).unwrap_or(*d)),
@@ -140,23 +191,51 @@ pub fn initial(settings: &Settings, env: &Env, p: &Pref) -> Option<String> {
     })
 }
 
-/// The five permissions and Always run as administrator: kept in the administrator-only store.
+/// The five permissions: kept in the store only an administrator can write
+/// (`sprawl_shell::admin_store`), not in the settings file. (Always run as administrator is an
+/// ordinary setting of the file.)
+pub const ADMIN: [&str; 5] = ["adminShellMenu", "adminHandOff", "adminClaudeCode", "adminUserTools", "adminMcpDisk"];
+
 pub fn is_admin(key: &str) -> bool {
-    matches!(key, "oAlwaysAdmin" | "adminShellMenu" | "adminHandOff" | "adminClaudeCode" | "adminUserTools" | "adminMcpDisk")
+    ADMIN.contains(&key)
 }
 
-/// Settings the draft holds but Save does not write: they are staged by other code in the WinUI
-/// front end (the AI step, the Advisor's memory, Explorer's menu, the administrator store), none
-/// of which the page is wired to yet. The page shows them fixed.
+/// Settings the draft holds but Save does not write, shown fixed with their saved state:
+/// - staged by other code in the WinUI front end, which the page is not wired to: the AI step,
+///   the Advisor's memory, Explorer's menu, the administrator store;
+/// - Always run as administrator, which has the next start ask to elevate: left to Sprawl;
+/// - what the preview would save and not act on, where it has the thing they change: the
+///   results table's columns (it keeps its own), recent searches (it keeps none, so turning
+///   them off would clear nothing), where it opens, what a scan ends on, and the map (it has
+///   none).
 pub fn not_wired(key: &str) -> bool {
-    is_admin(key) || matches!(key, "aiWebLookup" | "communityFetch" | "oExplorer" | "ai" | "mcp")
+    is_admin(key)
+        || matches!(key, "aiWebLookup" | "communityFetch" | "oExplorer" | "ai" | "mcp" | "oAlwaysAdmin")
+        || matches!(key, "searchColumns" | "searchHistory" | "startTab" | "afterScan" | "oTreemap")
+}
+
+/// Why a setting is fixed, in the words its row gives.
+pub fn not_wired_reason(key: &str) -> &'static str {
+    match key {
+        k if is_admin(k) => "Set in Sprawl running as administrator",
+        "oAlwaysAdmin" | "oExplorer" | "communityFetch" | "aiWebLookup" => "Not available here: change it in Sprawl",
+        "searchColumns" => "Not available here: this preview's results keep their own columns",
+        "searchHistory" => "Not available here: this preview keeps no recent searches",
+        "startTab" | "afterScan" | "oTreemap" => "Not available here: this preview does not act on it",
+        _ => "Not wired in this preview yet",
+    }
 }
 
 impl Draft {
-    /// A draft of `settings`, as they are now.
+    /// A draft of `settings`, as they are now. They are what Save writes over: give a
+    /// [`snapshot`] of the store, which has nothing staged.
     pub fn new(settings: Settings, env: Env, store: Store) -> Draft {
-        let values: HashMap<&'static str, String> = PREFS.iter().filter_map(|p| Some((p.key, initial(&settings, &env, p)?))).collect();
+        let values = Self::read(&settings, &env);
         Draft { settings, env, store, orig: values.clone(), values }
+    }
+
+    fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
+        PREFS.iter().filter_map(|p| Some((p.key, initial(settings, env, p)?))).collect()
     }
 
     pub fn get(&self, key: &str) -> &str {
@@ -208,13 +287,18 @@ impl Draft {
     }
 
     /// Save: the changed settings staged into a copy of the settings and written through the
-    /// store; on success the copy is what the settings are and the draft is the new baseline.
-    /// Returns the keys written, or why nothing was (the draft is kept).
+    /// store; nothing at all when no setting changed. On success the copy, as written (a list
+    /// another window changed meanwhile holds both windows' items), is what the settings are,
+    /// and the draft is read again from it: that is the new baseline. Returns the settings
+    /// written, or why nothing was (the draft is kept).
     pub fn save(&mut self) -> Result<Vec<&'static str>, String> {
         if let Some(bad) = self.invalid() {
             return Err(bad.message);
         }
         let changed: Vec<&'static Pref> = self.changed().into_iter().filter(|p| !not_wired(p.key)).collect();
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut staged = self.settings.clone();
         for p in &changed {
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
@@ -231,14 +315,17 @@ impl Draft {
             Store::Never => return Err("This run does not save settings.".into()),
         }
         self.settings = staged;
+        self.values = Self::read(&self.settings, &self.env);
         self.orig = self.values.clone();
         Ok(changed.into_iter().map(|p| p.key).collect())
     }
 
     /// Reset: the defaults of `keys` (those on screen) staged in the draft, as the WinUI front end's
-    /// `reset_draft` does. The administrator switches only when elevated.
+    /// `reset_draft` does. The administrator switches only when elevated; the settings shown
+    /// fixed not at all (their rows would show a value Save does not write).
     pub fn reset(&mut self, keys: &[&'static str]) {
-        let plan = wizard_logic::reset_plan("section", keys, is_admin);
+        let keys: Vec<&'static str> = keys.iter().copied().filter(|k| !not_wired(k)).collect();
+        let plan = wizard_logic::reset_plan("section", &keys, is_admin);
         let elevated = self.env.elevated;
         let prefs = PREFS.iter().map(|p| (p.key, p));
         wizard_logic::reset_draft(&mut self.values, plan.keys, elevated, prefs, is_admin, |p| p.default_value());
@@ -256,9 +343,19 @@ impl Draft {
 }
 
 /// The section (an index of `Sec::ALL`) and group (an index of its groups) holding setting `key`.
+/// Light or dark is `theme` in the settings and `mode` among the Theme page's options; Restore
+/// preference defaults (`recovery`) is in the group of the data folders.
 pub fn place(key: &str) -> Option<(usize, usize)> {
+    let key = match key {
+        MODE_KEY => "mode",
+        RECOVERY => "dataFolder",
+        k => k,
+    };
     Sec::ALL.iter().enumerate().find_map(|(si, s)| groups(*s).iter().position(|g| g.1.contains(&key)).map(|gi| (si, gi)))
 }
+
+/// Find's name for Restore preference defaults, which is a button of the Data section.
+pub const RECOVERY: &str = "recovery";
 
 /// A section's groups as the page shows them: Sprawl's, and for Theme the presets and the options.
 pub fn groups(sec: Sec) -> &'static [SettingGroup] {
@@ -276,12 +373,38 @@ pub fn find(query: &str) -> Vec<SettingsHit> {
             rows.push((si, p.key, p.label, p.help, p.sec.title(), p.sec.groups()));
         }
     }
+    if let Some(data) = Sec::ALL.iter().position(|s| *s == Sec::Data) {
+        // the button's own group, for Find: Data has one group, with the folders and this
+        const DATA: &[SettingGroup] = &[("Data and recovery", &["dataFolder", RECOVERY])];
+        rows.push((data, RECOVERY, "Restore preference defaults", "Recovery: put every preference back to its default. Keeps scan history, the keep list and what the Advisor remembers.", Sec::Data.title(), DATA));
+    }
     let theme = Sec::ALL.iter().position(|s| *s == Sec::Theme).unwrap_or(1);
     rows.push((theme, "preset", "Preset", "Sprawl, Windows, Midnight, Paper or Custom: a set of picks for every option below", Sec::Theme.title(), THEME_GROUPS));
-    for o in OPTS.iter() {
-        rows.push((theme, o.key, o.label, "", Sec::Theme.title(), THEME_GROUPS));
+    for (o, help) in OPTS.iter().zip(theme_helps()) {
+        rows.push((theme, o.key, o.label, help.as_str(), Sec::Theme.title(), THEME_GROUPS));
     }
-    wizard_logic::find_settings(query, rows)
+    // Light or dark is found as `mode`, its option, and is the setting `theme`
+    let mut hits = wizard_logic::find_settings(query, rows);
+    for h in &mut hits {
+        if h.2 == "mode" {
+            h.2 = MODE_KEY;
+        }
+    }
+    hits
+}
+
+/// What Find reads as the help of each Theme option: its choices' words (Mica finds
+/// Backdrop), and for Light or dark the help of its setting as well.
+fn theme_helps() -> &'static [String] {
+    static HELPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    HELPS.get_or_init(|| {
+        OPTS.iter()
+            .map(|o| {
+                let words = o.choices.iter().map(|c| c.1).collect::<Vec<_>>().join(", ");
+                if o.key == "mode" { format!("{} {words}", prefs::get(MODE_KEY).map_or("", |p| p.help)) } else { words }
+            })
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -328,7 +451,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn save_writes_the_changed_settings_through_the_store_and_keeps_every_other_line() {
+    fn save_writes_the_changed_settings_through_the_store_and_keeps_every_other_key() {
         let (root, file) = scratch("save");
         std::fs::write(&file, "keepMe=yes\r\nsettingsSchema=1\r\ndecimal=0\r\n").unwrap();
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
@@ -342,11 +465,14 @@ pub(crate) mod tests {
         assert_eq!(saved, ["decimal", "lift", "theme", "tuneLaterDays", "units"]);
         assert!(!d.dirty(), "what was saved is the new baseline");
         let text = std::fs::read_to_string(&file).unwrap();
-        for line in ["keepMe=yes", "decimal=1", "units=uGB", "tuneLaterDays=45", "theme=2"] {
-            assert!(text.lines().any(|l| l == line), "{line} in {text}");
-        }
+        // every line of the file: the keys it had, the five written, and nothing else
+        let mut lines: Vec<&str> = text.lines().filter(|l| !l.starts_with("lift=")).collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["decimal=1", "keepMe=yes", "settingsSchema=1", "theme=2", "tuneLaterDays=45", "units=uGB"], "{text}");
         // the map's strength is kept as the fraction the shared code gives (a float, 1.2 about)
-        assert!(text.lines().any(|l| l.starts_with("lift=1.1") || l.starts_with("lift=1.2")), "{text}");
+        assert_eq!(text.lines().filter(|l| l.starts_with("lift=")).count(), 1, "{text}");
+        let lift: f64 = text.lines().find_map(|l| l.strip_prefix("lift=")).unwrap().parse().unwrap();
+        assert!((lift - 1.2).abs() < 1e-4, "{text}");
         // what a second window reads back is the draft
         let again = Draft::new(Settings::load_from(&file), Env::demo(), Store::Never);
         assert_eq!((again.get("decimal"), again.get("units"), again.get("lift"), again.get("tuneLaterDays")), ("1", "4", "120", "45"));
@@ -393,13 +519,118 @@ pub(crate) mod tests {
         d.set("decimal", "1");
         d.set("tuneLaterDays", "45");
         d.set("oAlwaysAdmin", "1");
-        d.reset(&["decimal", "oAlwaysAdmin"]);
+        d.set("adminHandOff", "1");
+        d.env.elevated = true;
+        d.reset(&["decimal", "oAlwaysAdmin", "adminHandOff"]);
         assert_eq!(d.get("decimal"), "0");
         assert_eq!(d.get("tuneLaterDays"), "45", "another group is left alone");
-        assert_eq!(d.get("oAlwaysAdmin"), "1", "an administrator switch is reset only when elevated");
-        d.env.elevated = true;
-        d.reset(&["oAlwaysAdmin"]);
-        assert_eq!(d.get("oAlwaysAdmin"), "0");
+        // a setting shown fixed keeps the value it shows, even elevated
+        assert_eq!((d.get("oAlwaysAdmin"), d.get("adminHandOff")), ("1", "1"));
+    }
+
+    /// The settings a window holds may have writes waiting (a menu's tick, the table's columns):
+    /// the page's draft starts from the file as it is, so its Save writes only its own changes,
+    /// and a Save with none writes nothing at all.
+    #[test]
+    fn an_empty_save_after_a_menu_change_writes_nothing() {
+        let (root, file) = scratch("empty-save");
+        std::fs::write(&file, "settingsSchema=1\r\nunits=uMB\r\n").unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let store = Store::File(file.clone());
+        // the window's copy: Options > Sizes in changed, its write still to come
+        let mut window = Settings::load_from(&file);
+        window.set("units", "uGB");
+        window.set("nextSearchColumns", "old layout");
+        let mut d = Draft::new(snapshot(&store, &window), Env::demo(), store.clone());
+        assert_eq!(d.get("units"), "3", "the file's unit");
+        assert_eq!(d.save().unwrap(), Vec::<&str>::new());
+        assert_eq!(std::fs::read(&file).unwrap(), before, "nothing was written");
+        // and a change writes that change only
+        d.set("decimal", "1");
+        assert_eq!(d.save().unwrap(), ["decimal"]);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("units=uMB") && text.contains("decimal=1") && !text.contains("nextSearchColumns"), "{text}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Two windows' drafts change one list: each Save keeps the other's items (the shared
+    /// writer merges them), and after a Save the draft is the list as written, so its next Save
+    /// does not put its own older list back.
+    #[test]
+    fn two_drafts_then_a_second_save_keep_both_windows_list_items() {
+        let (root, file) = scratch("two-drafts");
+        std::fs::write(&file, "settingsSchema=1\r\nscanExclude=D:\\Old\r\n").unwrap();
+        let store = Store::File(file.clone());
+        let open = || Draft::new(snapshot(&store, &Settings::default()), Env::demo(), store.clone());
+        let (mut one, mut two) = (open(), open());
+        one.set("scanExclude", "D:\\Old;D:\\One");
+        two.set("scanExclude", "D:\\Old;D:\\Two");
+        one.save().unwrap();
+        two.save().unwrap();
+        let disk = || Settings::load_from(&file).get("scanExclude").unwrap_or("").to_string();
+        assert_eq!(disk(), "D:\\Old;D:\\One;D:\\Two");
+        assert_eq!(two.get("scanExclude"), disk(), "the draft is the list as written");
+        assert!(!two.dirty());
+        // second saves of other settings leave the merged list alone
+        two.set("decimal", "1");
+        assert_eq!(two.save().unwrap(), ["decimal"]);
+        one.set("units", "4");
+        assert_eq!(one.save().unwrap(), ["units"]);
+        assert_eq!(disk(), "D:\\Old;D:\\One;D:\\Two");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A Save that cannot write keeps the draft, and the same draft saves once the file can be
+    /// read again.
+    #[test]
+    fn a_failed_write_keeps_the_draft_and_a_retry_saves_it() {
+        let (root, file) = scratch("retry");
+        std::fs::write(&file, "settingsSchema=1\r\nthis line is not a setting\r\n").unwrap();
+        let store = Store::File(file.clone());
+        let mut d = Draft::new(snapshot(&store, &Settings::default()), Env::demo(), store);
+        d.set("decimal", "1");
+        let why = d.save().unwrap_err();
+        assert!(why.starts_with("Couldn't save the settings"), "{why}");
+        assert!(d.dirty() && d.get("decimal") == "1", "the draft is kept");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("this line is not a setting"), "the file is left as it was");
+        std::fs::write(&file, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
+        assert_eq!(d.save().unwrap(), ["decimal"]);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("decimal=1") && text.contains("keepMe=1"), "{text}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_state_is_shown_for_the_settings_this_page_does_not_change() {
+        let mut s = Settings::default();
+        s.set("oAlwaysAdmin", "1");
+        s.set("theme", "9");
+        let mut env = Env::demo();
+        env.admin = vec![("adminClaudeCode", true), ("adminShellMenu", false)];
+        env.explorer = true;
+        let d = Draft::new(s, env, Store::Never);
+        assert_eq!((d.get("oAlwaysAdmin"), d.get("adminClaudeCode"), d.get("adminShellMenu"), d.get("oExplorer")), ("1", "1", "0", "1"));
+        // a light or dark the window does not know is Like Windows, as the window reads it
+        assert_eq!(d.get("theme"), "0");
+        assert_eq!(saved_mode(&d.settings), 0);
+        for k in ["oAlwaysAdmin", "adminClaudeCode", "oExplorer", "searchColumns", "searchHistory", "startTab", "afterScan", "oTreemap"] {
+            assert!(not_wired(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn a_save_writes_the_keys_the_shared_code_stages() {
+        let (root, file) = scratch("stored");
+        let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
+        d.set("searchDrivesOn", "D:\\");
+        d.set("searchMaxHits", "123457");
+        assert_eq!(d.save().unwrap(), ["searchDrivesOn", "searchMaxHits"]);
+        let saved = Settings::load_from(&file);
+        for k in stored_keys("searchDrivesOn").iter().chain(stored_keys("searchMaxHits")) {
+            assert!(saved.get(k).is_some(), "{k}");
+        }
+        assert_eq!(saved.get("searchMaxHits"), Some("123457"), "a typed number is kept as typed");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -412,8 +643,15 @@ pub(crate) mod tests {
         assert_eq!(THEME_GROUPS[hits[0].1].0, "Shape");
         assert!(find("   ").is_empty());
         assert!(find("zzzzzz").is_empty());
+        // Light or dark is the setting `theme`; an option is found by its choices' words; the
+        // Restore button by its name
+        assert_eq!(find("light or dark")[0].2, MODE_KEY);
+        assert_eq!(find("personalisation")[0].2, MODE_KEY, "its setting's help");
+        assert_eq!(find("mica")[0].2, "backdrop");
+        let restore = find("restore preference defaults");
+        assert_eq!((restore[0].2, Sec::ALL[restore[0].0]), (RECOVERY, Sec::Data));
         // every setting a hit can name is on a page
-        for q in ["a", "e", "size", "ai", "days"] {
+        for q in ["a", "e", "size", "ai", "days", "dark", "recovery"] {
             for (s, g, key, _) in find(q) {
                 assert_eq!(place(key), Some((s, g)), "{key}");
             }
