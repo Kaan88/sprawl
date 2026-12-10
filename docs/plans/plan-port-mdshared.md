@@ -156,6 +156,10 @@ the red button's wording are today's and don't change.
    pane with Details and Ask the AI, the bar with its three steps, the review as a sheet, the
    running and result states. **Everything from the review sheet to the result goes through the
    safety gate**, and the outside review sees the clean-up dialogs again.
+   From the reviews of pull request 14: `plan_run` checks no consent, so the new glue must keep
+   `cleanup_start`'s gates in their order (own-files and privacy consent, elevated-tool admin
+   check, Keep refresh) before it plans, or take consent into `plan_run`; and `Cleanup`'s
+   `running`, `done` and `measured` are still public fields, to be put behind setters then.
 
 ## Part 5: the rest, the comparison and the release
 
