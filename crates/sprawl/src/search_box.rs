@@ -2,32 +2,14 @@
 //! understand), the "?" help and the empty state, built from [`crate::search_query`]. Every
 //! control here writes into the box or reads from it; the box always holds the real query.
 
-use sprawl_core::query::Query;
-
 use crate::bindings::Microsoft::UI::Xaml::Controls::Primitives::{ButtonBase, FlyoutBase};
 use crate::bindings::Microsoft::UI::Xaml::Controls::{Border, TextBox};
 use crate::menu::{Item, Row};
 use crate::bindings::Microsoft::UI::Xaml::{FocusState, FrameworkElement, UIElement, Visibility};
+use crate::search_logic::{clear_recent_searches, filter_chip, saved_searches, search_hint, search_keeps_history, search_note};
 use crate::search_query as sq;
 use crate::state::{find, keep, load, text, with, State, View};
 use crate::ui;
-
-/// The hint line when nothing is wrong.
-const TIP: &str = "Enter goes to the results: Enter there opens, Ctrl+Enter shows it in the tree, Esc comes back here.   ? lists everything the box understands.";
-
-/// The Filter chip's words, from the Filter box (`typed`): what it holds is applied, or is a
-/// moment from being applied; a cleared box means the filtered view is about to go.
-fn filter_chip(typed: &str) -> Option<String> {
-    let f = typed.trim();
-    (!f.is_empty()).then(|| format!("Filter: {f}   \u{2715}"))
-}
-
-#[test]
-fn the_filter_chip_follows_the_filter_box() {
-    assert_eq!(filter_chip("*.log").as_deref(), Some("Filter: *.log   \u{2715}"));
-    assert_eq!(filter_chip(""), None, "cleared: the view is about to go");
-    assert_eq!(filter_chip("  "), None);
-}
 
 /// The help list as XAML: each example a button named `{prefix}{line}_{example}`.
 fn help_xaml(prefix: &str, intro: (&str, &str)) -> String {
@@ -339,24 +321,10 @@ impl State {
     /// because a scan that finishes under the Search tab changes the answer without a keystroke
     /// (times-14).
     pub(crate) fn search_hint_state(&mut self) {
-        let q = Query::parse(&self.search.reads.plain);
-        let mut errors: Vec<String> = q.errors().to_vec();
-        if let Some(e) = &self.search.reads.error {
-            errors.push(e.clone());
-        }
-        // dupe: is a name match, and Delete sits beside the list it makes (Astra R07)
-        let names_only = Query::words(&self.search.reads.plain).iter().any(|w| w.key == sprawl_core::query::WordKey::Dupe && !w.not);
-        let hint = if errors.is_empty() && names_only {
-            "Same name: the names match (any case); contents are not compared, so these may not be copies.".to_string()
-        } else if errors.is_empty() {
-            TIP.to_string()
-        } else {
-            let n = errors.len();
-            format!("{} {}: {}", if n == 1 { "This word" } else { "These words" }, "can't be understood, so nothing is searched", errors.join("   ·   "))
-        };
+        let (hint, has_errors) = search_hint(&self.search.reads);
         text(&self.root, "SearchHint", &hint);
         if let Ok(t) = find::<crate::bindings::Microsoft::UI::Xaml::Controls::TextBlock>(&self.root, "SearchHint") {
-            let colour = if errors.is_empty() { crate::tokens::refer("text3") } else { crate::tokens::refer("warn") };
+            let colour = if !has_errors { crate::tokens::refer("text3") } else { crate::tokens::refer("warn") };
             if let Ok(b) = load::<crate::bindings::Microsoft::UI::Xaml::Media::Brush>(&format!(r##"<SolidColorBrush {} Color="{colour}"/>"##, ui::NS)) {
                 let _ = t.SetForeground(&b);
             }
@@ -365,7 +333,7 @@ impl State {
 
     /// Keep a history of searches (on unless switched off).
     fn search_keeps_history(&self) -> bool {
-        self.settings.bool("searchHistory") != Some(false)
+        search_keeps_history(&self.settings)
     }
 
     pub(crate) fn search_history_changed(&mut self) {
@@ -377,22 +345,15 @@ impl State {
     }
 
     pub(crate) fn clear_recent_searches(&mut self) {
-        if crate::settings::read_only() { return; }
-        let h = self.search.history.get_or_insert_with(sq::history_load);
-        h.recent.clear();
-        sq::history_save(h);
-        self.search_saved_state();
+        if clear_recent_searches(&mut self.search.history) {
+            self.search_saved_state();
+        }
     }
 
     /// A search was used (Enter to the results, a result opened or shown in the tree): it
     /// goes first among the recent ones, unless the history is off.
     pub(crate) fn search_note(&mut self) {
-        if !self.search_keeps_history() || !Query::parse(&self.search.reads.plain).errors().is_empty() || self.search.reads.error.is_some() {
-            return;
-        }
-        let h = self.search.history.get_or_insert_with(sq::history_load);
-        if h.note(&self.search.query) {
-            sq::history_save(h);
+        if search_note(self.search_keeps_history(), &self.search.reads, &self.search.query, &mut self.search.history) {
             self.search_saved_state();
         }
     }
@@ -405,11 +366,7 @@ impl State {
         }
         let Ok(host) = find::<Border>(&self.root, "SearchSaved") else { return };
         let keep_on = self.search_keeps_history();
-        let mut h = self.search.history.get_or_insert_with(sq::history_load).clone();
-        if !keep_on { h.recent.clear(); }
-        let q = self.search.query.trim().to_string();
-        let pinned = h.is_pinned(&q);
-        let shape = format!("{}|{}|{}|{keep_on}", h.to_text(), q.is_empty(), pinned);
+        let (h, q, pinned, shape) = saved_searches(self.search.history.get_or_insert_with(sq::history_load), &self.search.query, keep_on);
         if shape == self.search.saved_shape {
             return;
         }

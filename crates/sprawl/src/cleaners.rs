@@ -151,15 +151,8 @@ const OWN_GEN: u64 = 1 << 62;
 /// What a failed own read drops besides the report: the ticks, a review and a single pick made
 /// in an earlier own read. A scan's ticks stay.
 fn own_failed_drops(c: &mut crate::cleanup::Cleanup) {
-    if c.ticked_for.is_some_and(|g| g >= OWN_GEN) {
-        c.ticked.clear();
-        c.ticked_for = None;
-        c.review = false;
-        c.single = None;
-        c.privacy_ticked.clear();
-        c.privacy_ok = false;
-        c.ai_ticked.clear();
-        c.own_ok = false;
+    if c.ticked_for().is_some_and(|g| g >= OWN_GEN) {
+        c.forget_ticks();
     }
 }
 
@@ -841,17 +834,11 @@ impl State {
                 let Some(c) = rows.get(i) else { return };
                 let keys: Vec<String> = c.parts.iter().filter(|p| app_tick_takes(p)).flat_map(|p| p.tickable(r).filter(|&k| box_takes(r, k)).map(|k| key(&r.findings[k].path))).collect();
                 // partly ticked: the first press unticks the app, as a box that shows a mark
-                let any = c.parts.iter().flat_map(|p| p.findings.iter()).any(|&k| self.advisor.cleanup.ticked.contains(&key(&r.findings[k].path)));
-                let all = !keys.is_empty() && keys.iter().all(|k| self.advisor.cleanup.ticked.contains(k));
+                let any = c.parts.iter().flat_map(|p| p.findings.iter()).any(|&k| self.advisor.cleanup.ticked().contains(&key(&r.findings[k].path)));
+                let all = !keys.is_empty() && keys.iter().all(|k| self.advisor.cleanup.ticked().contains(k));
                 if any && !all {
                     let mine: Vec<String> = c.parts.iter().flat_map(|p| p.findings.iter()).map(|&k| key(&r.findings[k].path)).collect();
-                    for k in mine {
-                        self.advisor.cleanup.ticked.remove(&k);
-                    }
-                    let c = &mut self.advisor.cleanup;
-                    c.single = None;
-                    c.own_ok = false;
-                    c.auto = false;
+                    self.advisor.cleanup.untick_many(mine);
                 } else {
                     self.cleanup_tick_many(keys);
                 }
@@ -1014,11 +1001,7 @@ impl State {
             return None;
         }
         let now = self.advisor.cl.procs.as_ref().and_then(|(_, s)| s.as_ref());
-        match sprawl_advisor::procs::any_running(&d.running, now) {
-            Some(true) => Some((d.name.clone(), p.closed)),
-            None if p.closed == Closed::Must => Some((d.name.clone(), Closed::Must)),
-            _ => None,
-        }
+        open_as(sprawl_advisor::procs::any_running(&d.running, now), p.closed).map(|c| (d.name.clone(), c))
     }
 
     /// For a part that must have its application closed: the application and its programs, to
@@ -1042,7 +1025,7 @@ impl State {
             .filter(|(i, f)| auto_takes(r, *i) && matches!(&f.source, Source::Rule(id) if usual.contains(id)
                 && sprawl_advisor::cleaners::selection_fingerprint(&r.catalogue, id).is_some_and(|fp| self.advisor.memory.usual_definitions.get(id) == Some(&fp))))
             .map(|(_, f)| key(&f.path))
-            .filter(|k| !self.advisor.cleanup.ticked.contains(k))
+            .filter(|k| !self.advisor.cleanup.ticked().contains(k))
             .collect()
     }
 
@@ -1247,7 +1230,7 @@ impl State {
             s += &format!("## {} ({})\n", c.name, crate::format::size(total));
             for p in parts {
                 let (bytes, counted) = self.part_true(r, p);
-                let ticked = p.findings.iter().any(|&i| self.advisor.cleanup.ticked.contains(&key(&r.findings[i].path)));
+                let ticked = p.findings.iter().any(|&i| self.advisor.cleanup.ticked().contains(&key(&r.findings[i].path)));
                 let kind = if p.info {
                     " [tip: Sprawl doesn't clean it]".to_string()
                 } else if p.class == Class::Privacy {
@@ -1405,7 +1388,7 @@ impl State {
             return x;
         }
         let running = self.advisor.cleanup.running.is_some();
-        let ticked = |i: usize| self.advisor.cleanup.ticked.contains(&key(&r.findings[i].path));
+        let ticked = |i: usize| self.advisor.cleanup.ticked().contains(&key(&r.findings[i].path));
         let mut part_no = 0usize;
         let mut last_group = "";
         for (ci, c) in rows.iter().enumerate() {
@@ -1498,7 +1481,7 @@ impl State {
     fn tab_part_row(&self, r: &Report, c: &ClRow, p: &PartRow, n: usize, running: bool) -> String {
         let bytes = p.bytes(r);
         let tickable: Vec<usize> = p.tickable(r).collect();
-        let all_ticked = !tickable.is_empty() && tickable.iter().all(|&i| self.advisor.cleanup.ticked.contains(&key(&r.findings[i].path)));
+        let all_ticked = !tickable.is_empty() && tickable.iter().all(|&i| self.advisor.cleanup.ticked().contains(&key(&r.findings[i].path)));
         let why_not = p.findings.first().and_then(|&i| untickable(&r.findings[i], r.counted[i])).filter(|w| !w.is_empty());
         let tick = if !tickable.is_empty() {
             format!(
@@ -1849,8 +1832,7 @@ impl State {
                     && sprawl_advisor::cleaners::selection_fingerprint(&r.catalogue, &p.key).is_some_and(|fp| self.advisor.memory.cleaner_tick_definitions.get(&p.key) == Some(&fp)))
                     .flat_map(|p| p.tickable(r).filter(|&i| auto_takes(r, i)).map(|i| key(&r.findings[i].path))).collect()
             };
-            self.advisor.cleanup.ticked.extend(keys);
-            self.advisor.cleanup.own_ok = false;
+            self.advisor.cleanup.tick_remembered(keys);
             return;
         }
         if !changed {
@@ -1859,7 +1841,7 @@ impl State {
         let r = self.advice().unwrap();
         let rows = self.cleaner_layout(r);
         // the parts of this report as ticked now; remembered parts not here stay remembered
-        let ticked = &self.advisor.cleanup.ticked;
+        let ticked = self.advisor.cleanup.ticked();
         let here: HashSet<&str> = rows.iter().flat_map(|c| c.parts.iter()).filter(|p| p.tickable(r).next().is_some()).map(|p| p.key.as_str()).collect();
         let mut now: Vec<String> = self.advisor.memory.cleaner_ticks.iter().filter(|k| !here.contains(k.as_str())).cloned().collect();
         now.extend(
@@ -1927,7 +1909,7 @@ impl State {
             return x;
         }
         let running = self.advisor.cleanup.running.is_some();
-        let ticked = |i: usize| self.advisor.cleanup.ticked.contains(&key(&r.findings[i].path));
+        let ticked = |i: usize| self.advisor.cleanup.ticked().contains(&key(&r.findings[i].path));
         x += r##"<StackPanel Spacing="2" Margin="10,0,0,0">"##;
         for &(ci, b) in apps.iter().take(GROUP_APPS) {
             let c = &rows[ci];
@@ -2030,7 +2012,7 @@ impl State {
                     Source::Rule(id) => sprawl_advisor::regclean::part(id),
                     _ => None,
                 };
-                let ticked = self.advisor.cleanup.privacy_ticked.contains(&key(&f.path));
+                let ticked = self.advisor.cleanup.privacy_ticked().contains(&key(&f.path));
                 // not the space labels ("your own files"): what it is, and whether it can go now
                 let mut sub = match reg {
                     Some(p) => {
@@ -2114,6 +2096,32 @@ pub(crate) fn part_lens(t: &sprawl_core::Tree, nodes: Vec<usize>) -> Vec<u8> {
     v
 }
 
+/// What an application counts as for a part that wants it `closed`, given whether its programs
+/// are running (`None`: Windows couldn't say): open as `closed` when running, open as `Must`
+/// when that can't be told and the part must have it closed, otherwise not open.
+fn open_as(running: Option<bool>, closed: Closed) -> Option<Closed> {
+    match running {
+        Some(true) => Some(closed),
+        None if closed == Closed::Must => Some(Closed::Must),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod open_as_tests {
+    use sprawl_advisor::cleaners::Closed;
+
+    #[test]
+    fn an_app_that_cant_be_told_counts_as_open_only_for_a_part_that_must_have_it_closed() {
+        assert_eq!(super::open_as(None, Closed::Must), Some(Closed::Must));
+        assert_eq!(super::open_as(None, Closed::Warn), None);
+        assert_eq!(super::open_as(Some(true), Closed::Must), Some(Closed::Must));
+        assert_eq!(super::open_as(Some(true), Closed::Warn), Some(Closed::Warn));
+        assert_eq!(super::open_as(Some(false), Closed::Must), None);
+        assert_eq!(super::open_as(Some(false), Closed::Warn), None);
+    }
+}
+
 #[cfg(test)]
 mod own_failed_tests {
     #[test]
@@ -2141,18 +2149,18 @@ mod own_failed_tests {
     #[test]
     fn a_failed_read_drops_the_old_reads_ticks_only() {
         let mut c = crate::cleanup::Cleanup::default();
-        c.ticked.insert("c:/x".into());
-        c.ticked_for = Some(OWN_GEN + 3);
+        c.no_ticks(OWN_GEN + 3);
+        c.toggle("c:/x".into());
         c.begin_review();
-        c.privacy_ticked.insert("c:/y".into());
+        c.toggle_privacy("c:/y".into());
         own_failed_drops(&mut c);
-        assert!(c.ticked.is_empty() && c.ticked_for.is_none() && !c.review && c.privacy_ticked.is_empty());
+        assert!(c.ticked().is_empty() && c.ticked_for().is_none() && !c.is_reviewing() && c.privacy_ticked().is_empty());
         // a scan's ticks aren't the tab's own read's
         let mut c = crate::cleanup::Cleanup::default();
-        c.ticked.insert("c:/x".into());
-        c.ticked_for = Some(7);
+        c.no_ticks(7);
+        c.toggle("c:/x".into());
         own_failed_drops(&mut c);
-        assert_eq!(c.ticked.len(), 1);
+        assert_eq!(c.ticked().len(), 1);
     }
 
     #[test]

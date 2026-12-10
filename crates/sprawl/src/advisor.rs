@@ -1188,11 +1188,7 @@ impl State {
                             .collect()
                     })
                     .unwrap_or_default();
-                let c = &mut self.advisor.cleanup;
-                c.ticked.extend(keys);
-                c.single = None;
-                c.own_ok = false;
-                c.auto = false;
+                self.advisor.cleanup.tick_more(keys);
                 self.advisor.cl.user_ticked = true;
             }
             "AdvRun" => {
@@ -1202,9 +1198,7 @@ impl State {
                 // the review, for this finding alone, where the review is drawn
                 self.advisor.section = Section::Findings;
                 let Some(k) = self.advisor.open.and_then(|i| self.advice().and_then(|r| r.findings.get(i))).map(|f| crate::cleanup::key(&f.path)) else { return };
-                self.advisor.cleanup.single = Some(k);
-                self.advisor.cleanup.begin_review();
-                self.advisor.cleanup.own_ok = false;
+                self.advisor.cleanup.review_one(k);
                 self.cleanup_measure();
             }
             "AdvClean" => {
@@ -1214,24 +1208,17 @@ impl State {
                 if self.owed_before_cleaning() {
                     return;
                 }
-                self.advisor.cleanup.single = None;
-                self.advisor.cleanup.begin_review();
-                self.advisor.cleanup.own_ok = false;
-                self.advisor.cleanup.privacy_ok = false;
+                self.advisor.cleanup.review_ticks();
                 // the browsers: as they are now
                 self.cleaner_procs(true);
                 self.cleanup_measure();
             }
-            "AdvReviewBack" => {
-                self.advisor.cleanup.review = false;
-                self.advisor.cleanup.single = None;
-            }
-            "AdvOwnOk" => self.advisor.cleanup.own_ok = !self.advisor.cleanup.own_ok,
+            "AdvReviewBack" => self.advisor.cleanup.leave_review(),
+            "AdvOwnOk" => self.advisor.cleanup.toggle_own_ok(),
             "AdvCleanNow" => return self.cleanup_start(),
             "AdvCleanStop" => {
                 if let Some(r) = &mut self.advisor.cleanup.running {
-                    r.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    r.stop_at.get_or_insert_with(std::time::Instant::now);
+                    r.request_stop();
                 }
                 return;
             }
@@ -1268,11 +1255,7 @@ impl State {
                 self.show_ticks();
             }
             "AdvSelNone" => {
-                self.advisor.cleanup.ticked.clear();
-                self.advisor.cleanup.privacy_ticked.clear();
-                self.advisor.cleanup.privacy_ok = false;
-                self.advisor.cleanup.single = None;
-                self.advisor.cleanup.own_ok = false;
+                self.advisor.cleanup.untick_all();
             }
             "AdvGoalOptions" => {
                 self.read_goal();
@@ -1300,15 +1283,7 @@ impl State {
                     (crate::cleanup::untickable(f, r.counted.get(i).copied().unwrap_or(false)).is_none()
                         && crate::cleanup::held_in_app(f).is_none()).then(|| crate::cleanup::key(&f.path))
                 }).collect()).unwrap_or_default();
-                let c = &mut self.advisor.cleanup;
-                c.ticked = keys;
-                c.ai_ticked.clear();
-                c.privacy_ticked.clear();
-                c.privacy_ok = false;
-                c.own_ok = false;
-                c.single = None;
-                c.auto = false;
-                c.review = false;
+                self.advisor.cleanup.tick_goal(keys);
                 self.show_ticks();
                 self.adv_say(if option.moves.is_empty() {
                     "This option is ticked. Check the items, then open Clean up for the usual review. Nothing has run."
@@ -1353,16 +1328,13 @@ impl State {
             "AdvSecFindings" => self.advisor.section = Section::Findings,
             "AdvSecCleaners" => self.advisor.section = Section::Cleaners,
             "AdvClCheck" => self.cleaner_procs(true),
-            "AdvPrivOk" => self.advisor.cleanup.privacy_ok = !self.advisor.cleanup.privacy_ok,
+            "AdvPrivOk" => self.advisor.cleanup.toggle_privacy_ok(),
             // a privacy set held because its browser was open: the review again, browsers read now
             "AdvPvAgain" => {
                 self.advisor.cleanup.done = None;
                 self.cleaner_procs(true);
                 if !self.ticked_privacy().is_empty() {
-                    self.advisor.cleanup.single = None;
-                    self.advisor.cleanup.begin_review();
-                    self.advisor.cleanup.own_ok = false;
-                    self.advisor.cleanup.privacy_ok = false;
+                    self.advisor.cleanup.review_ticks();
                 }
             }
             "AdvClPrev" => self.preview_start(),
@@ -1401,7 +1373,7 @@ impl State {
                 if self.hist.is_none() {
                     self.hist_toggle();
                 }
-                if self.hist.as_ref().is_some_and(|h| !h.playing) {
+                if self.hist.as_ref().is_some_and(|h| !h.is_playing()) {
                     self.hist_play();
                 }
                 return;
@@ -1768,7 +1740,7 @@ impl State {
             self.paint_tabs();
         }
         // which programs are open, for the cleaners' parts and the review
-        if self.advisor.section == Section::Cleaners || self.advisor.cleanup.review {
+        if self.advisor.section == Section::Cleaners || self.advisor.cleanup.is_reviewing() {
             self.cleaner_procs(false);
         }
         // Keep what was typed in the goal and question boxes across the redraw.
@@ -1822,7 +1794,7 @@ impl State {
         // the foot, pinned under the list. While a clean-up is reviewed, runs or has just run it
         // is loaded whole every time: what the user confirms is never a patched view
         let c = &self.advisor.cleanup;
-        let in_place = !(c.review || c.running.is_some() || c.done.is_some());
+        let in_place = !(c.is_reviewing() || c.running.is_some() || c.done.is_some());
         let foot = match find::<Border>(&self.root, "AdvFoot") {
             Ok(b) => {
                 let xaml = self.advisor_foot_xaml();
@@ -2015,7 +1987,7 @@ impl State {
                     name,
                     Box::new(move || {
                         with(|s| {
-                            let on = s.advice().and_then(|r| r.findings.get(i)).is_some_and(|f| s.advisor.cleanup.ticked.contains(&crate::cleanup::key(&f.path)));
+                            let on = s.advice().and_then(|r| r.findings.get(i)).is_some_and(|f| s.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)));
                             if on {
                                 s.cleanup_toggle(i);
                             } else {
@@ -2049,7 +2021,7 @@ impl State {
                             with(|s| {
                                 let (Some(k), Some(f)) = (k, s.advice().and_then(|r| r.findings.get(i)).cloned()) else { return };
                                 let Some(choice) = sprawl_advisor::remedies::COMPRESS_CHOICES.get(k) else { return };
-                                s.advisor.cleanup.algs.insert(crate::cleanup::key(&f.path), choice.0.to_string());
+                                s.advisor.cleanup.set_alg(crate::cleanup::key(&f.path), choice.0.to_string());
                                 s.advisor.rerender = true;
                             });
                         }) {
@@ -2233,7 +2205,7 @@ impl State {
                     }
                     format!(
                         r##"<CheckBox x:Name="AdvAiT{i}" MinWidth="0" Padding="0" VerticalAlignment="Top" IsChecked="{}" IsEnabled="{}" AutomationProperties.Name="Clean up {}"/>"##,
-                        if self.advisor.cleanup.ticked.contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
+                        if self.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
                         if running { "False" } else { "True" },
                         ui::esc(&f.title)
                     )
@@ -3271,7 +3243,7 @@ impl State {
         let mut t = String::from("# Findings the user can tick (safe and amber only)\n");
         for &i in ids.iter().take(80) {
             let f = &r.findings[i];
-            let ticked = if self.advisor.cleanup.ticked.contains(&crate::cleanup::key(&f.path)) { " (ticked)" } else { "" };
+            let ticked = if self.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)) { " (ticked)" } else { "" };
             t += &format!("- {} [{:?}]: {}: {} [id: finding/{i}]{ticked}\n", f.title, f.risk, crate::format::size(f.bytes), f.path.display());
         }
         t += "If the user wants to know what to clean, call suggest_ticks with the finding ids you recommend, and say why in the answer.";
@@ -3312,7 +3284,7 @@ impl State {
             let f = &r.findings[i];
             x += &format!(
                 r##"<Grid ColumnSpacing="6"><Grid.ColumnDefinitions><ColumnDefinition Width="32"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><CheckBox x:Name="AdvSgT{i}" MinWidth="0" Padding="0" VerticalAlignment="Top" IsChecked="{}" IsEnabled="{}" AutomationProperties.Name="Tick {}"/><TextBlock Grid.Column="1" TextWrapping="Wrap" FontSize="{{$fs12}}"><Run Text="{}"/><Run Text="   {} · {}" Foreground="{{$text3}}"/></TextBlock></Grid>"##,
-                if self.advisor.cleanup.ticked.contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
+                if self.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
                 if running { "False" } else { "True" },
                 ui::esc(&f.title),
                 ui::esc(&f.title),
@@ -3336,14 +3308,7 @@ impl State {
         let Some(r) = self.advice() else { return };
         let ok = self.fn_suggested(r).0;
         let keys: Vec<String> = ids.iter().filter(|i| ok.contains(i)).map(|&i| crate::cleanup::key(&r.findings[i].path)).collect();
-        let c = &mut self.advisor.cleanup;
-        for k in keys {
-            c.ticked.insert(k.clone());
-            c.ai_ticked.insert(k);
-        }
-        c.single = None;
-        c.own_ok = false;
-        c.auto = false;
+        self.advisor.cleanup.tick_from_ai(keys);
         self.advisor.cl.user_ticked = true;
     }
 
@@ -4041,7 +4006,7 @@ impl State {
         let tick = match crate::cleanup::untickable(f, r.counted[i]) {
             None => format!(
                 r##"<CheckBox x:Name="AdvT{i}" MinWidth="0" Padding="0" VerticalAlignment="Center" IsChecked="{}" IsEnabled="{}" AutomationProperties.Name="Clean up {}"/>"##,
-                if self.advisor.cleanup.ticked.contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
+                if self.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
                 if self.advisor.cleanup.running.is_some() { "False" } else { "True" },
                 ui::esc(&f.title)
             ),
@@ -4054,7 +4019,7 @@ impl State {
             Some("") => String::new(),
             Some(why) => format!(r##"<FontIcon Glyph="&#xE72E;" FontSize="{{$fs13}}" Foreground="{{$label}}" VerticalAlignment="Center" ToolTipService.ToolTip="Can't be ticked: {0}" AutomationProperties.Name="Can't be ticked: {0}"/>"##, ui::esc(why)),
         };
-        let armed = self.advisor.cleanup.armed.as_deref() == Some(crate::cleanup::key(&f.path).as_str()) && crate::cleanup::second_try(f, r.counted[i]);
+        let armed = self.advisor.cleanup.armed() == Some(crate::cleanup::key(&f.path).as_str()) && crate::cleanup::second_try(f, r.counted[i]);
         // the box sits beside the item's own line: the warning or the details opening below
         // it don't move it (a second row)
         x += &format!(r##"<Grid {ns} ColumnSpacing="6"><Grid.ColumnDefinitions><ColumnDefinition Width="40"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>{tick}<StackPanel Grid.Column="1">"##);
@@ -4090,7 +4055,7 @@ impl State {
 </Grid></Button></Grid>"##,
             bg = if open {
                 crate::tokens::refer("rowopen")
-            } else if self.advisor.cleanup.ai_ticked.contains(&crate::cleanup::key(&f.path)) && self.advisor.cleanup.ticked.contains(&crate::cleanup::key(&f.path)) {
+            } else if self.advisor.cleanup.ai_ticked().contains(&crate::cleanup::key(&f.path)) && self.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)) {
                 // ticked on the AI's suggestion, not touched since (R9)
                 crate::tokens::refer("aichip")
             } else {
