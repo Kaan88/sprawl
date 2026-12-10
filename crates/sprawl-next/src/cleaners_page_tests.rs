@@ -431,6 +431,20 @@ fn tick_the_safe_ones_untick_all_and_a_goal_tick_exactly_what_1_0_16_ticks() {
 }
 
 #[test]
+fn a_goal_chooses_the_smaller_eligible_cache_over_a_held_tool() {
+    let mut held = finding("app.chrome/cache", CHROME, 2 << 30, Risk::Green);
+    held.remedy = Remedy::Command;
+    held.set_action(Action::Tool { command: "sprawl-fixture-owner.exe /cache".into() }, false);
+    let eligible = finding("app.discord/cache", DISCORD, 1 << 30, Risk::Green);
+    let mut pg = CleanersPage::new();
+    pg.take(own_of(report_of(OWN_GEN + 1, vec![held, eligible], Vec::new())));
+    pg.goal.field_mut().set_text("1");
+    assert!(pg.act(&Hit::GoalTick));
+    assert_eq!(pg.ticked_keys(), keys(&[DISCORD]));
+    assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Ticked ")));
+}
+
+#[test]
 fn review_and_preview_say_they_are_not_available_and_nothing_is_cleaned() {
     let mut pg = page();
     pg.act(&Hit::AppTick("app.firefox".into()));
@@ -1106,6 +1120,48 @@ fn every_unavailable_control_says_why() {
     pg.act(&Hit::Rail(Entry::Browsers));
     let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
     assert!(geo.subs.iter().any(|(k, s)| k == "held" && s == "Cookies: Chrome is open"), "{:?}", geo.subs);
+}
+
+#[test]
+fn a_process_refresh_keeps_a_press_when_its_row_is_unchanged() {
+    for (names, expect_tick) in [(&[][..], true), (&["sprawl-fixture-unrelated.exe"][..], true), (&["chrome.exe"][..], false)] {
+        let next = names.iter().map(|name| name.to_string()).collect::<HashSet<_>>();
+        let mut pg = page().wired(None, None, Some(Arc::new(move || Some(next.clone()))));
+        pg.procs = Some((Instant::now() - PROCS_FRESH, Some(HashSet::new())));
+        pg.act(&Hit::App("app.chrome".into()));
+        let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+        let tick = hit_rect(&geo, &Hit::PartTick("app.chrome/cache".into())).unwrap();
+        press(&mut pg, tick);
+        pg.refresh_procs(Instant::now());
+        assert!(pg.poll_procs());
+        release(&mut pg, tick);
+        assert_eq!(pg.ticked_keys().contains(&key(&home().join(CHROME))), expect_tick, "{names:?}");
+    }
+}
+
+#[test]
+fn a_save_result_keeps_a_press_when_its_visible_status_is_unchanged() {
+    for (before, after, show_details, expect_tick) in [
+        (None, None, false, true),
+        (Some("old"), Some("old"), true, true),
+        (Some("old"), Some("new"), false, true),
+        (Some("old"), Some("new"), true, false),
+        (None, Some("new"), false, false),
+        (Some("old"), None, false, false),
+    ] {
+        let mut pg = saving_page(Arc::new(move |_, _| after.map_or(Ok(()), |reason| Err(reason.to_string()))));
+        pg.saves.error = before.map(str::to_owned);
+        if show_details {
+            pg.act(&Hit::StatusDetails);
+        }
+        pg.save_memory();
+        let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+        let tick = hit_rect(&geo, &Hit::AppTick("app.chrome".into())).unwrap();
+        press(&mut pg, tick);
+        assert!(pg.poll_saves());
+        release(&mut pg, tick);
+        assert_eq!(pg.ticked_keys().contains(&key(&home().join(CHROME))), expect_tick, "{before:?}, {after:?}, {show_details}");
+    }
 }
 
 #[test]
