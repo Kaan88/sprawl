@@ -2775,7 +2775,11 @@ impl Next {
                 RowCmd::Open => paths.collect(),
                 RowCmd::Explore => {
                     let mut seen = std::collections::HashSet::new();
-                    paths.filter(|p| seen.insert(p.path_key())).take(MAX_OPEN).collect()
+                    // Keep later origins of these paths, even after reaching the window limit.
+                    paths.filter(|p| {
+                        let key = p.path_key();
+                        seen.contains(&key) || (seen.len() < MAX_OPEN && seen.insert(key))
+                    }).collect()
                 }
                 _ => paths.take(1).collect(),
             }
@@ -7630,6 +7634,52 @@ mod tests {
         });
         assert_eq!(result, Err(ROW_DRIVE_CHANGED.into()));
         assert!(!invoked.get());
+    }
+
+    #[test]
+    fn reveal_checks_all_selected_origins_in_either_sort_order() {
+        let (mut n, answers) = dispatching();
+        let mut csv = tree_of(&[(r"D:\Work", 0, 0, true), ("report.pdf", 1, 1, false)]);
+        csv.root_path = sprawl_core::MULTIPLE.into();
+        csv.method = sprawl_core::ScanMethod::Csv;
+        let mut csv = find::of_scan(Arc::new(csv));
+        csv.volume = Some(disk_stamp(1));
+        let mut current = tree_of(&[
+            ("report.pdf", 0, 20, false), ("1.pdf", 0, 2, false), ("2.pdf", 0, 3, false),
+            ("3.pdf", 0, 4, false), ("4.pdf", 0, 5, false), ("5.pdf", 0, 6, false),
+            ("6.pdf", 0, 7, false), ("7.pdf", 0, 8, false), ("8.pdf", 0, 9, false),
+            ("9.pdf", 0, 10, false), ("10.pdf", 0, 11, false),
+        ]);
+        current.root_path = r"D:\Work".into();
+        let mut current = find::of_scan(Arc::new(current));
+        current.scan = false;
+        current.volume = Some(disk_stamp(2));
+        n.page.places.extend([Arc::new(csv), Arc::new(current)]);
+        n.set_box("ext:pdf", 7);
+        let report = Path::new(r"D:\Work\report.pdf");
+        for (first_serial, last_serial, expected) in [(2, 1, (2..=10).rev().collect::<Vec<_>>()), (1, 2, (1..=9).collect())] {
+            assert!(answer(&mut n, &answers));
+            assert_eq!(n.page.hits.rows.len(), 12);
+            for (row, serial) in [(n.page.hits.rows[0], first_serial), (*n.page.hits.rows.last().unwrap(), last_serial)] {
+                let (place, id) = n.page.hits.item(row).unwrap();
+                assert_eq!(place.ix.path_of(id), report);
+                assert_eq!(place.volume, Some(disk_stamp(serial)));
+            }
+            n.page.toggle_all();
+            let Some(SearchMenu::Rows(target)) = n.search_menu(0, false, false) else { panic!("row menu") };
+            let (shortcut, _) = n.shortcut(&key(KeyName::Char('e'), true, false)).unwrap();
+            let expected: Vec<_> = expected.iter().map(|i| report.with_file_name(format!("{i}.pdf"))).collect();
+            for action in [n.resolve_row(RowCmd::Explore, target), n.resolve_file_row(shortcut)] {
+                let RowRun::Explore(rows) = action else { panic!("Reveal action") };
+                let mut revealed = Vec::new();
+                let note = explore_rows_with(&rows, |_| Some(disk_stamp(2)), |path| revealed.push(path.to_owned()));
+                assert!(!revealed.iter().any(|p| p == report), "the stale origin must block Reveal in either sort order");
+                assert_eq!(note.as_deref(), Some(ROW_DRIVE_CHANGED));
+                assert_eq!(revealed, expected, "only the other paths among the first ten distinct paths are revealed");
+            }
+            n.page.sort_reverse();
+            n.search();
+        }
     }
 
     #[test]
