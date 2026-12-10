@@ -24,7 +24,7 @@
 //!
 //! The model is plain state ([`page::Page`]); `draw` paints from it and `event` changes it, as
 //! the toolkit's docs/PORTING.md asks. Workers (a scan, reading a place, one search, the filter,
-//! the drives, a settings save, a CSV export, a dialog) reach the loop only through the host's
+//! the drives, the settings writer, a CSV export, a dialog) reach the loop only through the host's
 //! proxy. Nothing runs before the first frame but reading the settings file: the drives are
 //! asked for once that frame is on screen, and a scan starts only when asked.
 //!
@@ -193,23 +193,80 @@ struct Next {
     filtering: Option<String>,
     /// The CSV export being written, if one is: one at a time, and waited for at close.
     export: Option<std::thread::JoinHandle<()>>,
+    /// The thread that writes the settings, once one was written.
+    writer: Option<SettingsWriter>,
 }
 
-/// Writes one setting into Sprawl's settings file on another thread, through Sprawl's own
-/// settings code: the file is read again under its lock and only this key changes. A file that
-/// cannot be read is left alone. `wait` holds the caller until it is written (at close).
-fn save_setting(key: &'static str, value: String, wait: bool) {
-    let job = std::thread::spawn(move || {
-        let mut s = Settings::load();
-        if s.unreadable().is_none() {
-            s.set(key, value);
-            let _ = s.save();
-        }
-    });
-    if wait {
-        let _ = job.join();
+/// A request to the settings writer.
+enum SettingsJob {
+    Set(&'static str, String),
+    /// Answer on this once everything asked for before is written.
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// The one thread that writes this window's settings, in the order they were asked for. What
+/// has queued up while it wrote is written together, a key's newest value winning, through
+/// `save`; what `save` says went wrong goes to `report` (the footer).
+struct SettingsWriter {
+    tx: std::sync::mpsc::Sender<SettingsJob>,
+}
+
+impl SettingsWriter {
+    fn spawn(mut save: impl FnMut(&[(&'static str, String)]) -> Result<(), String> + Send + 'static, report: impl Fn(String) + Send + 'static) -> SettingsWriter {
+        let (tx, rx) = std::sync::mpsc::channel::<SettingsJob>();
+        std::thread::spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let (mut batch, mut done): (Vec<(&'static str, String)>, Vec<std::sync::mpsc::Sender<()>>) = (Vec::new(), Vec::new());
+                for job in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+                    match job {
+                        SettingsJob::Set(key, value) => match batch.iter_mut().find(|(k, _)| *k == key) {
+                            Some(kept) => kept.1 = value,
+                            None => batch.push((key, value)),
+                        },
+                        SettingsJob::Flush(answer) => done.push(answer),
+                    }
+                }
+                if !batch.is_empty() {
+                    if let Err(why) = save(&batch) {
+                        report(why);
+                    }
+                }
+                for answer in done {
+                    let _ = answer.send(());
+                }
+            }
+        });
+        SettingsWriter { tx }
+    }
+
+    /// `key` is to be `value`.
+    fn set(&self, key: &'static str, value: String) {
+        let _ = self.tx.send(SettingsJob::Set(key, value));
+    }
+
+    /// Waits until everything asked for before is written, at most `most`; false if it was not.
+    fn flush(&self, most: Duration) -> bool {
+        let (answer, done) = std::sync::mpsc::channel();
+        self.tx.send(SettingsJob::Flush(answer)).is_ok() && done.recv_timeout(most).is_ok()
     }
 }
+
+/// The settings writer's `save`: the keys written into Sprawl's settings file through Sprawl's
+/// own settings code, which reads the file again under its lock and changes only these keys.
+/// A file that cannot be read is left alone, and said so.
+fn save_settings_file(batch: &[(&'static str, String)]) -> Result<(), String> {
+    let mut s = Settings::load();
+    if let Some(why) = s.unreadable() {
+        return Err(format!("Settings couldn't be read ({why}), so this change wasn't saved."));
+    }
+    for (key, value) in batch {
+        s.set(key, value.clone());
+    }
+    s.save().map_err(|e| format!("Couldn't save the settings: {e}"))
+}
+
+/// How long closing waits for the settings to be written (the file's lock waits up to 3 s).
+const SETTINGS_FLUSH: Duration = Duration::from_secs(5);
 
 /// Writes `tree` in WizTree's CSV format into a new file in `dir`, named as the WinUI front end
 /// names its export ("Sprawl export <stamp>.csv"). An existing file is never opened for writing:
@@ -297,6 +354,7 @@ impl Next {
             pending: None,
             filtering: None,
             export: None,
+            writer: None,
         }
     }
 
@@ -398,9 +456,26 @@ impl Next {
     }
 
     /// The results table's columns changed (a width, the sort, the order, a hidden one): saved.
-    fn save_table(&self) {
-        if self.saves {
-            save_setting(page::TABLE_KEY, self.page.table.to_setting(), false);
+    fn save_table(&mut self) {
+        self.write_setting(page::TABLE_KEY, self.page.table.to_setting());
+    }
+
+    /// Writes `key` into the settings file, through the window's one writer (made the first time
+    /// it is needed). Nothing in a timing run.
+    fn write_setting(&mut self, key: &'static str, value: String) {
+        if !self.saves {
+            return;
+        }
+        if self.writer.is_none() {
+            let proxy = self.proxy.clone();
+            self.writer = Some(SettingsWriter::spawn(save_settings_file, move |why| {
+                if let Some(proxy) = &proxy {
+                    proxy.send(Msg::Said(why));
+                }
+            }));
+        }
+        if let Some(w) = &self.writer {
+            w.set(key, value);
         }
     }
 
@@ -410,7 +485,11 @@ impl Next {
             job.progress.cancel();
         }
         if let Some(value) = self.place.capture_now(cx.window()).filter(|_| self.saves) {
-            save_setting(PLACE_KEY, value, true);
+            self.write_setting(PLACE_KEY, value);
+        }
+        // every setting asked for is written before the window goes
+        if let Some(w) = &self.writer {
+            w.flush(SETTINGS_FLUSH);
         }
         // a CSV export being written is finished, not cut off
         if let Some(export) = self.export.take() {
@@ -647,9 +726,7 @@ impl Next {
     /// A switch of the Options menu turned over: kept, saved, and the window drawn for it.
     fn switch(&mut self, key: &'static str, on: bool) {
         self.page.set_switch(key, on);
-        if self.saves {
-            save_setting(key, if on { "1" } else { "0" }.into(), false);
-        }
+        self.write_setting(key, if on { "1" } else { "0" }.into());
     }
 
     /// Runs a command of the menu bar (or its shortcut).
@@ -784,9 +861,7 @@ impl Next {
             }
             Cmd::Units(name) => {
                 self.page.set_units(name);
-                if self.saves {
-                    save_setting("units", name.into(), false);
-                }
+                self.write_setting("units", name.into());
             }
             Cmd::Tab(i) => self.show_tab(cx, i),
         }
@@ -1178,9 +1253,7 @@ impl Next {
     /// Keeps a setting of this front end's own: in the page's copy, and in the file.
     fn keep(&mut self, key: &'static str, line: String) {
         self.page.settings.set(key, line.clone());
-        if self.saves {
-            save_setting(key, line, false);
-        }
+        self.write_setting(key, line);
     }
 
     /// Gives the shown body's open popup (the columns' menu) an event; true when it took it.
@@ -1661,7 +1734,7 @@ impl App for Next {
             "close" => return self.quit(cx),
             "place" => {
                 if let Some(value) = self.place.capture(cx.now(), cx.window()).filter(|_| self.saves) {
-                    save_setting(PLACE_KEY, value, false);
+                    self.write_setting(PLACE_KEY, value);
                 }
                 return;
             }
@@ -2260,6 +2333,48 @@ mod tests {
         n.page.filter.field_mut().set_text("");
         n.apply_filter(false);
         assert!(!n.page.held && n.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &two)));
+    }
+
+    #[test]
+    fn settings_are_written_by_one_writer_in_order_the_newest_value_winning_and_flushed() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+        // the file as the writer leaves it, and each write it made; nothing of the user's
+        let file: Arc<Mutex<BTreeMap<&'static str, String>>> = Arc::default();
+        let writes: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (f, w, s) = (file.clone(), writes.clone(), said.clone());
+        let writer = SettingsWriter::spawn(
+            move |batch| {
+                // a slow disk: what is asked for meanwhile queues up behind this write
+                std::thread::sleep(Duration::from_millis(30));
+                w.lock().unwrap().push(batch.len());
+                if batch.iter().any(|(k, _)| *k == "bad") {
+                    return Err("Couldn't save the settings: denied".into());
+                }
+                f.lock().unwrap().extend(batch.iter().cloned());
+                Ok(())
+            },
+            move |why| s.lock().unwrap().push(why),
+        );
+        for v in 0..20 {
+            writer.set("nextWindow", format!("place {v}"));
+            writer.set(page::TABLE_KEY, format!("columns {v}"));
+        }
+        writer.set("units", "uGB".into());
+        assert!(writer.flush(Duration::from_secs(5)), "flushed at close");
+        let file_now = file.lock().unwrap().clone();
+        assert_eq!(file_now.get("nextWindow").map(String::as_str), Some("place 19"), "the newest value wins");
+        assert_eq!(file_now.get(page::TABLE_KEY).map(String::as_str), Some("columns 19"));
+        assert_eq!(file_now.get("units").map(String::as_str), Some("uGB"));
+        assert!(writes.lock().unwrap().len() < 41, "what queued up was written together: {:?}", writes.lock().unwrap());
+        writer.set("bad", "1".into());
+        assert!(writer.flush(Duration::from_secs(5)));
+        assert_eq!(*said.lock().unwrap(), ["Couldn't save the settings: denied"], "an error is said, not dropped");
+        // a timing run writes nothing, and makes no writer
+        let mut n = next();
+        n.write_setting("units", "uGB".into());
+        assert!(n.writer.is_none());
     }
 
     /// A folder with `keep\a.bin` (100 bytes) and `skip\b.bin` (5000 bytes).
