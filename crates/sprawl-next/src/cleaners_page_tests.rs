@@ -1145,6 +1145,30 @@ fn a_process_refresh_keeps_a_press_when_its_row_is_unchanged() {
 }
 
 #[test]
+fn a_process_refresh_keeps_a_discord_press_when_chrome_is_hidden() {
+    let chat = GROUPS.iter().position(|name| *name == "Chat").unwrap();
+    for chrome_details in [false, true] {
+        let mut pg = page().wired(None, None, Some(Arc::new(|| Some(HashSet::from(["chrome.exe".into()])))));
+        pg.procs = Some((Instant::now() - PROCS_FRESH, Some(HashSet::new())));
+        pg.act(&Hit::App("app.chrome".into()));
+        if chrome_details {
+            pg.act(&Hit::Part("app.chrome/cache".into()));
+        }
+        pg.act(&Hit::Rail(Entry::Kind(chat)));
+        pg.act(&Hit::App("app.discord".into()));
+        let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+        assert!(hit_rect(&geo, &Hit::App("app.chrome".into())).is_none());
+        let tick = hit_rect(&geo, &Hit::PartTick("app.discord/cache".into())).unwrap();
+        press(&mut pg, tick);
+        pg.refresh_procs(Instant::now());
+        assert!(pg.poll_procs());
+        release(&mut pg, tick);
+        let expected = if chrome_details { BTreeSet::new() } else { keys(&[DISCORD]) };
+        assert_eq!(pg.ticked_keys(), expected, "Chrome Details shown: {chrome_details}");
+    }
+}
+
+#[test]
 fn a_save_result_keeps_a_press_when_its_visible_status_is_unchanged() {
     for (before, after, show_details, expect_tick) in [
         (None, None, false, true),
