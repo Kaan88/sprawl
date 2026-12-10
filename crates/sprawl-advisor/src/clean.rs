@@ -1267,16 +1267,19 @@ pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_b
     // the path as the run spells it; a spelling the run refuses counts nothing
     let Ok(lexical) = sprawl_core::local::lexical(path) else { return Some(out) };
     let path = lexical.as_path();
+    // what the run refuses before it opens the item counts nothing, checked first as the run
+    // checks it ([`tree`]): a whole drive, a folder above that is a link, a reparse point,
+    // cloud or offline, or leads elsewhere, an odd name, a kept path. Only then is the item
+    // opened: one that can't be is unknown.
+    let Some(parent) = path.parent() else { return Some(out) };
+    if sprawl_core::local::directory(parent).is_err() || odd_name(path) || spare.keeps(path) {
+        return Some(out);
+    }
     let (h, top) = win::open_attrs(path).ok()?;
-    // what the run refuses before it looks inside counts nothing: a whole drive, a folder above
-    // that is a link, a reparse point, cloud or offline, or leads elsewhere, and a path that no
-    // longer leads where it says ([`tree`])
-    let refused = match path.parent() {
-        None => true,
-        Some(parent) => sprawl_core::local::directory(parent).is_err() || !win::final_path(&h).is_some_and(|real| same_path(&real, path)),
-    };
+    // ...and once it is open, a path that no longer leads where it says
+    let refused = !win::final_path(&h).is_some_and(|real| same_path(&real, path));
     drop(h);
-    if refused || odd_name(path) || never().path_hit(path).is_some() || spare.keeps(path) || new(path, &top) {
+    if refused || never().path_hit(path).is_some() || new(path, &top) {
         return Some(out);
     }
     let plain_dir = |i: &win::Info| i.attrs & DIRECTORY != 0 && i.attrs & REPARSE == 0;
@@ -6923,6 +6926,27 @@ mod tests {
         let mut took = o.took_paths.clone();
         took.sort();
         assert_eq!((o.took_new, took), (2, vec![base.join("new.bin"), base.join("went")]), "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 3 #4: Preview checks the folders above the item before it opens
+    /// the item, as the run does: an item that can't be opened below a folder the run refuses
+    /// (here, one marked offline) counts nothing, rather than being unknown.
+    #[test]
+    fn preview_checks_the_folders_above_before_the_item() {
+        let base = crate::fixtures::dir("sprawl-preview-parent");
+        let cloud = base.join("cloud");
+        std::fs::create_dir(&cloud).unwrap();
+        mark_offline(&cloud);
+        let gone = cloud.join("gone.bin");
+        assert!(win::open_attrs(&gone).is_err());
+        for action in [Action::Remove, Action::Clear { days: 1 }, Action::Match { pattern: "*.bin".into() }] {
+            assert_eq!(preview(&gone, &action, &Spare::default(), 0), Some(Preview::default()), "{action:?}");
+        }
+        let o = run(&gone, &Action::Remove, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        assert_eq!((o.freed, o.files, o.problems.len()), (0, 0, 1), "the run refuses it: {:?}", o.problems);
+        // a plain folder above: an item that can't be opened is still unknown
+        assert_eq!(preview(&base.join("gone.bin"), &Action::Remove, &Spare::default(), 0), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
