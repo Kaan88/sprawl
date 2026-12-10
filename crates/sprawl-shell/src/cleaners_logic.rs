@@ -40,7 +40,7 @@ pub enum OwnFailed {
 /// administrator rights would help.
 /// Below this window width the Cleaners tab folds the AI's column (the list, the details and
 /// the AI need about 1,150 view pixels side by side).
-pub const CL_AI_ROOM: f64 = 1180.0;
+const CL_AI_ROOM: f64 = 1180.0;
 
 pub fn cl_narrow(win_w: f64) -> bool {
     win_w > 0.0 && win_w < CL_AI_ROOM
