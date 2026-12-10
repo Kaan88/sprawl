@@ -469,10 +469,11 @@ fn apply(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browser: &str,
 /// into nor removed.
 #[allow(clippy::too_many_arguments)]
 fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browser: &str, spare: &Spare, guard: &dyn Fn() -> Result<(), String>, notes: &mut Vec<String>) -> Result<u64, String> {
-    let held = crate::clean::hold_plain(db, spare)?;
+    let own: Vec<PathBuf> = std::iter::once(db.to_path_buf()).chain(sides.iter().cloned()).collect();
+    let held = crate::clean::hold_plain(db, spare, &own)?;
     let mut held_sides = Vec::new();
     for s in sides {
-        match crate::clean::hold_plain(s, spare) {
+        match crate::clean::hold_plain(s, spare, &own) {
             Ok(h) => held_sides.push((s.clone(), h)),
             Err(e) => return Err(format!("{}: {e}", s.display())),
         }
@@ -1670,5 +1671,66 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert_eq!(std::fs::read(backups.join("formhistory.sqlite-wal")).unwrap(), b"a wal");
         assert_eq!(std::fs::read(backups.join("formhistory.sqlite-shm")).unwrap(), b"an shm");
 
+    }
+
+    /// Astra on PR 27, round 5 #2: two privacy parts in one profile, on a scan with no ids for
+    /// them, both stay whichever runs first (deleting or editing one moves the folder's times),
+    /// and Preview, given the same plan, counts nothing for either. Alone in the plan, each goes.
+    #[test]
+    fn two_privacy_parts_in_one_folder_both_stay_in_either_order() {
+        let base = dir("crowd");
+        let local = base.join("Local");
+        let places = Places { local: local.clone(), roaming: base.join("Roaming") };
+        let profile = local.join(r"Google\Chrome\User Data\Default");
+        let history = crate::privacy::part("privacy.chrome/history").unwrap();
+        let autofill = crate::privacy::part("privacy.chrome/autofill").unwrap();
+        let files: Vec<PathBuf> = ["History", "Visited Links", "Top Sites", "Shortcuts"].iter().map(|f| profile.join(f)).collect();
+        let web = profile.join("Web Data");
+        let make = || {
+            let _ = std::fs::remove_dir_all(&local);
+            std::fs::create_dir_all(&profile).unwrap();
+            for f in &files {
+                std::fs::write(f, b"12345").unwrap();
+            }
+            drop(web_data_db(&web));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let seen: crate::clean::Seen = std::sync::Arc::new(|_p: &Path| crate::clean::SeenAt::Unknown);
+        let spare = |roots: Vec<PathBuf>| Spare { since: Some(std::time::SystemTime::now()), seen: Some(seen.clone()), plan_roots: Some(std::sync::Arc::new(roots)), ..Default::default() };
+        let closed: HashSet<String> = ["explorer.exe".to_string()].into();
+        let nobody = |_: &[PathBuf]| Some(Vec::new());
+        let set = |spare: &Spare| {
+            let mut o = Outcome::default();
+            crate::clean::set(history, &files, spare, &AtomicBool::new(false), &places, Some(&closed), &nobody, &mut o, &mut |_| {});
+            o
+        };
+        let edit = |spare: &Spare| apply(Edit::ChromiumAutofill, &web, &[], &base.join("backups"), "Chrome", spare);
+        let both = || vec![files[0].clone(), web.clone()];
+        for edit_first in [true, false] {
+            make();
+            let plan = spare(both());
+            assert_eq!(crate::clean::set_preview(history, &files, &plan, &places).files, 0, "Preview of the set");
+            assert_eq!(crate::clean::edit_preview(autofill, &web, &plan, &places).files, 0, "Preview of the edit");
+            let (o, e) = if edit_first {
+                let e = edit(&plan);
+                (set(&plan), e)
+            } else {
+                let o = set(&plan);
+                (o, edit(&plan))
+            };
+            assert!(files.iter().all(|f| f.exists()) && o.files == 0, "edit first: {edit_first}: the set stays: {:?}", o.problems);
+            assert!(e.as_ref().is_err_and(|e| e.contains("changed since the scan")), "edit first: {edit_first}: the edit stays: {e:?}");
+            assert_eq!(count(&open(&web), "SELECT COUNT(*) FROM autofill"), 3);
+        }
+        // alone in the plan, each goes, and Preview says so
+        make();
+        let alone = spare(vec![files[0].clone()]);
+        assert_eq!(crate::clean::set_preview(history, &files, &alone, &places).files, 4);
+        let o = set(&alone);
+        assert!(o.files == 4 && files.iter().all(|f| !f.exists()), "{:?}", o.problems);
+        make();
+        let alone = spare(vec![web.clone()]);
+        assert_eq!(crate::clean::edit_preview(autofill, &web, &alone, &places).rows, 3);
+        assert_eq!(edit(&alone), Ok(3));
     }
 }

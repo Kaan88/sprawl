@@ -678,6 +678,21 @@ impl Spare {
     pub(crate) fn plan_crowded(&self, p: &Path) -> bool {
         self.plan_roots.as_ref().is_some_and(|roots| plan_crowded(roots, p))
     }
+
+    /// [`Spare::is_new`] for one of a privacy part's files, `own` being all of them (a set and
+    /// its side files, or a database and its side files): one the scan can't tell for sure
+    /// stays when another item of the plan, not one of `own`, is in its folder, as an item a
+    /// clean-up walks does ([`plan_crowded`]). Deleting or editing a part's files moves its
+    /// folder's times, so without this, of two parts in one profile, whichever ran first went.
+    pub(crate) fn is_new_part(&self, p: &Path, info: &win::Info, own: &[PathBuf]) -> bool {
+        let crowded = || {
+            self.plan_roots.as_ref().is_some_and(|roots| {
+                let others: Vec<PathBuf> = roots.iter().filter(|r| !own.iter().any(|o| same_path(o, r))).cloned().collect();
+                plan_crowded(&others, p)
+            })
+        };
+        self.is_new_in(p, info, Some(&|| crowded() || self.folder_changed_now(p)))
+    }
 }
 
 /// Another of a plan's items `roots` is in the folder `p` is in (names compared ignoring case,
@@ -1461,6 +1476,10 @@ pub(crate) fn set_preview(part: &crate::privacy::PrivacyPart, files: &[PathBuf],
         if md.is_dir() || attrs(&md) & (REPARSE | crate::dupes::NOT_LOCAL) != 0 || spare.keeps(m) || new || has_link_above(m, places) {
             return Preview::default();
         }
+        // and new by the run's own test: its id, its folder, the plan's other items beside it
+        if win::open_attrs(m).map_or(true, |(_, i)| spare.is_new_part(m, &i, &members)) {
+            return Preview::default();
+        }
         all.push((m.clone(), md.len()));
     }
     all.sort_by(|a, b| b.1.cmp(&a.1));
@@ -1484,11 +1503,26 @@ pub(crate) fn edit_preview(part: &crate::privacy::PrivacyPart, file: &Path, spar
     if md.is_dir() || attrs(&md) & (REPARSE | crate::dupes::NOT_LOCAL) != 0 || spare.keeps(file) || new || has_link_above(file, places) {
         return Preview::default();
     }
+    // and new by the run's own test ([`hold_plain`]), its side files with it
+    let own = edit_files(file);
+    if own.iter().any(|f| win::open_attrs(f).map_or(true, |(_, i)| spare.is_new_part(f, &i, &own))) {
+        return Preview::default();
+    }
     let rows = crate::privacy::edit_rows(kind, file).unwrap_or(0);
     if rows == 0 {
         return Preview::default();
     }
     Preview { bytes: 0, files: 1, logical: md.len(), biggest: vec![(file.to_path_buf(), md.len())], rows }
+}
+
+/// An edited database and the side files it has now: what an edit holds ([`hold_plain`]).
+fn edit_files(db: &Path) -> Vec<PathBuf> {
+    let sides = crate::privacy::SIDE_FILES.iter().map(|sfx| {
+        let mut s = db.as_os_str().to_os_string();
+        s.push(sfx);
+        PathBuf::from(s)
+    });
+    std::iter::once(db.to_path_buf()).chain(sides.filter(|s| std::fs::symlink_metadata(s).is_ok())).collect()
 }
 
 /// A folder between this account's AppData and `p` is a junction or link (or `p` isn't below
@@ -1572,7 +1606,9 @@ fn fill<R: std::io::Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> std::io::Result
 /// another name (a hard link) or one changed since the scan is refused, and while it is held
 /// nobody can rename, replace or remove it (nor a folder above it). Used before a database is
 /// copied and edited, and for its side files while they are copied.
-pub(crate) fn hold_plain(p: &Path, spare: &Spare) -> Result<HeldFile, String> {
+///
+/// `own`: the edit's files, the database and its side files ([`Spare::is_new_part`]).
+pub(crate) fn hold_plain(p: &Path, spare: &Spare, own: &[PathBuf]) -> Result<HeldFile, String> {
     if let Err(e) = sprawl_core::local::lexical(p) {
         return Err(format!("{e}"));
     }
@@ -1587,7 +1623,7 @@ pub(crate) fn hold_plain(p: &Path, spare: &Spare) -> Result<HeldFile, String> {
         Some(real) if same_path(&real, p) => {}
         _ => return Err("it doesn't lead where its path says".into()),
     }
-    if spare.is_new(p, &info) {
+    if spare.is_new_part(p, &info, own) {
         return Err("it changed since the scan; scan again".into());
     }
     Ok(HeldFile { handle, size: info.size })
@@ -1674,7 +1710,7 @@ pub(crate) fn set(
             Some(real) if same_path(&real, m) => {}
             _ => return o.problem(m, format!("doesn't lead where its path says; {whole}")),
         }
-        if spare.is_new(m, &info) {
+        if spare.is_new_part(m, &info, &members) {
             o.kept_new += 1;
             return o.problem(m, format!("changed since the scan; scan again; {whole}"));
         }
