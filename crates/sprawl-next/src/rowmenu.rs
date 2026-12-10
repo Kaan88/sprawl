@@ -13,7 +13,7 @@
 //! `sprawl_shell::shellmenu`; nothing here runs a verb of its own that changes a file. The three
 //! deletes are shown and wired to nothing until they go through the safety gate.
 
-use std::path::PathBuf;
+use crate::row_action::RowPath;
 
 use mdshared_ui::gfx::{Painter, Rect, Rgb};
 use mdshared_ui::glyph;
@@ -61,7 +61,7 @@ pub struct Target {
     /// The rows' full paths, in the order on screen: the row pressed, or every picked row when
     /// the row pressed is one of them. Empty on Search, whose results are [`search`](Self::search)'s
     /// rows, resolved once a command and its limit are known.
-    pub paths: Vec<PathBuf>,
+    pub paths: Vec<RowPath>,
     /// How many rows are picked, which the Windows menu is refused for when it is more than
     /// one: the results' rows on Search (two rows of one file are two), the top-most picked rows
     /// from a view (whose `paths` is the primary row alone).
@@ -199,7 +199,7 @@ mod tests {
     use super::*;
 
     fn target(surface: Surface, n: usize) -> Target {
-        Target { surface, paths: (0..n).map(|i| PathBuf::from(format!(r"X:\f{i}"))).collect(), picked: n, on_scan: false, search: None }
+        Target { surface, paths: (0..n).map(|i| RowPath::new(format!(r"X:\f{i}").into(), None)).collect(), picked: n, on_scan: false, search: None }
     }
 
     fn texts(rows: &[Row]) -> Vec<&str> {

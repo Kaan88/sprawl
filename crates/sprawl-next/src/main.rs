@@ -56,6 +56,7 @@ pub(crate) mod listing;
 pub(crate) mod look;
 pub(crate) mod menus;
 pub(crate) mod page;
+mod row_action;
 pub(crate) mod rowmenu;
 pub(crate) mod search_ui;
 pub(crate) mod tabs;
@@ -107,6 +108,7 @@ use sprawl_shell::{search_places, search_query, search_reads};
 use header::{Job, Scanned};
 use menus::Cmd;
 use page::{caption, Focus, Hover, Page, View};
+use row_action::{RowPath, RowUse, with_verified};
 use rowmenu::{RowCmd, RowMenu, Surface, Target};
 use tabs::{Done, Frame, Picture, Took, ViewCmd};
 
@@ -241,8 +243,8 @@ pub(crate) enum Msg {
     /// number `asked`: (total, free) bytes.
     Space(PathBuf, u64, Option<(u64, u64)>),
     /// "Scan here", scan request `ask`: the folder of the row it was asked on, worked out on a
-    /// worker; None when it is gone.
-    ScanHere(u64, Option<PathBuf>),
+    /// worker; an error when it changed or is gone.
+    ScanHere(u64, Result<RowPath, String>),
     /// A worker finished the scan the views show (nothing to carry: the views take it from
     /// their cache when they are drawn).
     Prepared,
@@ -301,10 +303,10 @@ enum RowRun {
     /// Search's Open: each result opened.
     Open(Vec<RowPath>),
     /// A view's Open: its row opened.
-    OpenOne(PathBuf),
-    Explore(Vec<PathBuf>),
-    ScanHere(PathBuf),
-    CommandPrompt(PathBuf),
+    OpenOne(RowPath),
+    Explore(Vec<RowPath>),
+    ScanHere(RowPath),
+    CommandPrompt(RowPath),
     Copy(Vec<PathBuf>),
     /// A command of a view's body, on tab `.0`.
     View(usize, ViewCmd),
@@ -336,6 +338,7 @@ enum SearchMenu {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Source {
     Folder(PathBuf),
+    RowFolder(RowPath),
     Csv(PathBuf),
 }
 
@@ -863,6 +866,17 @@ fn scan_folder(path: &Path, progress: &Progress) -> std::io::Result<Tree> {
 }
 
 fn scan_reader(source: Source, skips: impl FnOnce() -> Vec<PathBuf> + Send, shown: Arc<Progress>, swap: impl FnOnce(Arc<Progress>) + Send) -> impl FnOnce() -> std::io::Result<Tree> + Send {
+    scan_reader_with(source, skips, shown, swap, drives::volume_stamp, scan_folder)
+}
+
+fn scan_reader_with(
+    source: Source,
+    skips: impl FnOnce() -> Vec<PathBuf> + Send,
+    shown: Arc<Progress>,
+    swap: impl FnOnce(Arc<Progress>) + Send,
+    probe: impl FnMut(&Path) -> Option<drives::VolumeStamp> + Send,
+    scan: impl FnOnce(&Path, &Progress) -> std::io::Result<Tree> + Send,
+) -> impl FnOnce() -> std::io::Result<Tree> + Send {
     move || {
         let skips = skips();
         let stopped = || std::io::Error::new(std::io::ErrorKind::Interrupted, "stopped");
@@ -880,7 +894,8 @@ fn scan_reader(source: Source, skips: impl FnOnce() -> Vec<PathBuf> + Send, show
             own
         };
         match &source {
-            Source::Folder(p) => scan_folder(p, &progress),
+            Source::Folder(p) => scan(p, &progress),
+            Source::RowFolder(row) => with_verified(row, &[], RowUse::Verified, probe, |p, _| scan(p, &progress)).map_err(std::io::Error::other)?,
             Source::Csv(p) => sprawl_core::load_csv(p, &progress),
         }
     }
@@ -1987,12 +2002,13 @@ impl Next {
         let gen = self.scan_gen;
         let subject = match &source {
             Source::Folder(p) | Source::Csv(p) => p.clone(),
+            Source::RowFolder(row) => row.named_path().to_path_buf(),
         };
         // the folders Settings > Scanning says to skip, read as the WinUI front end's
         // start_scan reads them, each time a scan starts: on the worker, before the walk
         let progress = Progress::new();
         let swapping = proxy.clone();
-        let volume_path = match &source { Source::Folder(path) => Some(path.clone()), Source::Csv(_) => None };
+        let volume_path = (!matches!(source, Source::Csv(_))).then(|| subject.clone());
         let read = scan_reader(source, sprawl_advisor::exclusions::configured, progress.clone(), move |own| {
             swapping.send(Msg::Skipping(gen, own));
         });
@@ -2424,10 +2440,10 @@ impl Next {
         }
     }
 
-    /// The paths a File menu command acts on: on the Search page the picked results (or the
+    /// The paths File > Copy Path copies: on the Search page the picked results (or the
     /// keyboard's row), at most `most`; on another tab its view's primary row alone, as the
     /// WinUI front end's `menu_paths` and `menu_primary_path` take `selected_path` off Search.
-    fn command_paths(&self, most: usize) -> Vec<PathBuf> {
+    fn copy_command_paths(&self, most: usize) -> Vec<PathBuf> {
         if self.page.on_search() {
             self.page.target_paths(most)
         } else {
@@ -2435,12 +2451,45 @@ impl Next {
         }
     }
 
+    fn view_row_path(&self, path: PathBuf) -> RowPath {
+        RowPath::new(path, self.scan_volume.clone())
+    }
+
+    fn view_target(&self, surface: Surface, paths: Vec<PathBuf>, picked: usize, on_scan: bool) -> Target {
+        let paths = paths.into_iter().map(|path| self.view_row_path(path)).collect();
+        Target { surface, paths, picked, on_scan, search: None }
+    }
+
+    fn view_windows_action(&self, path: PathBuf, on_scan: bool, picked: usize) -> RowRun {
+        RowRun::Windows { path: self.view_row_path(path), on_scan, picked }
+    }
+
+    fn resolve_file_row(&mut self, cmd: Cmd) -> RowRun {
+        let row_cmd = match cmd {
+            Cmd::Explore => RowCmd::Explore,
+            Cmd::CommandPrompt => RowCmd::CommandPrompt,
+            _ => unreachable!("only row actions from the File menu"),
+        };
+        if self.page.on_search() {
+            if let Some(target) = self.open_targets() {
+                return self.resolve_row(row_cmd, target);
+            }
+        } else if let Some(path) = self.page.slots.get(self.page.tab).and_then(|s| s.primary_path()) {
+            let surface = if self.page.tab == page::FILES_TAB { Surface::Files } else { Surface::Tree };
+            let target = self.view_target(surface, vec![path], 1, true);
+            return self.resolve_row(row_cmd, target);
+        }
+        let action = if cmd == Cmd::Explore { "Explore Folder" } else { "Command Prompt Here" };
+        self.page.said = Some(format!("{action}: pick {} first.", self.row_word()));
+        RowRun::Nothing
+    }
+
     fn file_copy_path(&mut self, copy: impl FnOnce(&[PathBuf]) -> String) {
         let rows = self.page.target_row_count();
         let note = if !sprawl_shell::search_logic::can_copy(rows) {
             commands_logic::copy_limit_note(rows, sprawl_shell::search_logic::MAX_COPY)
         } else {
-            let paths = self.command_paths(sprawl_shell::search_logic::MAX_COPY);
+            let paths = self.copy_command_paths(sprawl_shell::search_logic::MAX_COPY);
             if paths.is_empty() {
                 format!("Copy Path: pick {} first.", self.row_word())
             } else {
@@ -2496,20 +2545,10 @@ impl Next {
                 self.page.field.field_mut().select_all();
             }
             Cmd::Filter => self.focus_filter(cx.now()),
-            Cmd::Explore => {
-                // as the WinUI front end: every picked result, up to ten windows
-                let paths = self.command_paths(MAX_OPEN);
-                if paths.is_empty() {
-                    self.page.said = Some(format!("Explore Folder: pick {} first.", self.row_word()));
-                }
-                for p in paths {
-                    platform::reveal_in_file_manager(&p);
-                }
+            Cmd::Explore | Cmd::CommandPrompt => {
+                let action = self.resolve_file_row(cmd);
+                self.run_row_action(cx, action);
             }
-            Cmd::CommandPrompt => match self.command_paths(1).pop() {
-                Some(p) => command_prompt(p),
-                None => self.page.said = Some(format!("Command Prompt Here: pick {} first.", self.row_word())),
-            },
             Cmd::CopyPath => self.file_copy_path(copy_paths),
             Cmd::ExportCsv => {
                 // WizTree's format, so the file loads back here or in WizTree; as the WinUI
@@ -2711,98 +2750,86 @@ impl Next {
     /// takes at most ten results, counted as rows, and notes the search as the WinUI front end does.
     fn resolve_row(&mut self, cmd: RowCmd, target: Target) -> RowRun {
         self.page.said = None;
-        let (paths, rows) = match &target.search {
-            Some(s) => {
-                let same = (s.gen, s.place_gen) == (self.page.hits.gen, self.page.place_gen);
-                if !same || !self.page.live() {
-                    self.page.said = Some("The results changed since that menu was opened, so nothing was done.".into());
-                    return RowRun::Nothing;
-                }
-                if cmd == RowCmd::CopyPath && !sprawl_shell::search_logic::can_copy(s.rows.len()) {
+        let paths = if let Some(s) = &target.search {
+            let same = (s.gen, s.place_gen) == (self.page.hits.gen, self.page.place_gen);
+            if !same || !self.page.live() {
+                self.page.said = Some("The results changed since that menu was opened, so nothing was done.".into());
+                return RowRun::Nothing;
+            }
+            if cmd == RowCmd::CopyPath {
+                if !sprawl_shell::search_logic::can_copy(s.rows.len()) {
                     self.page.said = Some(commands_logic::copy_limit_note(s.rows.len(), sprawl_shell::search_logic::MAX_COPY));
                     return RowRun::Nothing;
                 }
-                let most = match cmd {
-                    RowCmd::Open | RowCmd::Explore => MAX_OPEN,
-                    RowCmd::CopyPath => sprawl_shell::search_logic::MAX_COPY,
-                    _ => 1,
-                };
-                if cmd == RowCmd::Open && s.rows.len() > MAX_OPEN {
-                    self.page.said = Some(commands_logic::open_limit_note(s.rows.len(), MAX_OPEN));
-                    return RowRun::Nothing;
-                }
-                if cmd == RowCmd::Open {
-                    let paths: Vec<_> = s.rows.iter().filter_map(|&row| self.search_row_path(row)).collect();
-                    if paths.is_empty() { return RowRun::Nothing; }
-                    self.note_search();
-                    return RowRun::Open(paths);
-                }
-                if cmd == RowCmd::Windows {
-                    return s.rows.first().and_then(|&row| self.search_row_path(row)).map_or(RowRun::Nothing, |path| {
-                        RowRun::Windows { path, on_scan: target.on_scan, picked: s.rows.len() }
-                    });
-                }
-                (self.page.paths_of(&s.rows, most), s.rows.len())
+                let paths = self.page.paths_of(&s.rows, sprawl_shell::search_logic::MAX_COPY);
+                return if paths.is_empty() { RowRun::Nothing } else { RowRun::Copy(paths) };
             }
-            None => (target.paths.clone(), target.picked),
+            if cmd == RowCmd::Open && s.rows.len() > MAX_OPEN {
+                self.page.said = Some(commands_logic::open_limit_note(s.rows.len(), MAX_OPEN));
+                return RowRun::Nothing;
+            }
+            let paths = s.rows.iter().filter_map(|&row| self.search_row_path(row));
+            match cmd {
+                RowCmd::Open => paths.collect(),
+                RowCmd::Explore => {
+                    let mut seen = std::collections::HashSet::new();
+                    paths.filter(|p| seen.insert(p.path_key())).take(MAX_OPEN).collect()
+                }
+                _ => paths.take(1).collect(),
+            }
+        } else {
+            target.paths
         };
-        let first = paths.first().cloned();
-        match (cmd, first) {
-            (RowCmd::Off, _) => RowRun::Nothing,
-            // Tree View's: the row menu was opened on it, with the row it was opened on as the
-            // keyboard's row
-            (RowCmd::ExpandAll, _) => RowRun::View(page::TREE_TAB, ViewCmd::ExpandAll),
-            (RowCmd::CopyInfo, _) => RowRun::View(if target.surface == Surface::Files { page::FILES_TAB } else { page::TREE_TAB }, ViewCmd::CopyInfo),
-            (_, None) => RowRun::Nothing,
-            (RowCmd::Open, Some(p)) => RowRun::OpenOne(p),
-            (RowCmd::Explore, Some(_)) => RowRun::Explore(paths.into_iter().take(MAX_OPEN).collect()),
-            (RowCmd::ScanHere, Some(p)) => RowRun::ScanHere(p),
-            (RowCmd::CommandPrompt, Some(p)) => RowRun::CommandPrompt(p),
-            (RowCmd::CopyPath, Some(_)) => RowRun::Copy(paths),
-            (RowCmd::Windows, Some(p)) => RowRun::Windows { path: RowPath { path: p, volume: None }, on_scan: target.on_scan, picked: rows },
+        match cmd {
+            RowCmd::Off => RowRun::Nothing,
+            RowCmd::ExpandAll => RowRun::View(page::TREE_TAB, ViewCmd::ExpandAll),
+            RowCmd::CopyInfo => RowRun::View(if target.surface == Surface::Files { page::FILES_TAB } else { page::TREE_TAB }, ViewCmd::CopyInfo),
+            _ if paths.is_empty() => RowRun::Nothing,
+            RowCmd::CopyPath => RowRun::Copy(paths.iter().map(|p| p.named_path().to_path_buf()).collect()),
+            RowCmd::Open if target.search.is_some() => {
+                self.note_search();
+                RowRun::Open(paths)
+            }
+            RowCmd::Open => RowRun::OpenOne(paths.into_iter().next().unwrap()),
+            RowCmd::Explore => RowRun::Explore(paths),
+            RowCmd::ScanHere => RowRun::ScanHere(paths.into_iter().next().unwrap()),
+            RowCmd::CommandPrompt => RowRun::CommandPrompt(paths.into_iter().next().unwrap()),
+            RowCmd::Windows => RowRun::Windows { path: paths.into_iter().next().unwrap(), on_scan: target.on_scan, picked: target.picked },
         }
     }
 
-    /// Keeps the path and the volume it was read from together until the action runs.
     fn search_row_path(&self, row: (u32, u32)) -> Option<RowPath> {
         let (place, id) = self.page.hits.item(row)?;
-        Some(RowPath { path: place.ix.path_of(id), volume: place.volume.clone() })
+        Some(RowPath::new(place.ix.path_of(id), place.volume.clone()))
     }
 
-    /// Runs a row of the row menu on what it was opened for.
     fn run_row(&mut self, cx: &mut Cx<'_, Msg>, cmd: RowCmd, target: Target) {
-        let search = target.surface == Surface::Search;
-        match self.resolve_row(cmd, target) {
+        let action = self.resolve_row(cmd, target);
+        self.run_row_action(cx, action);
+        cx.request_redraw_all();
+    }
+
+    fn run_row_action(&mut self, cx: &mut Cx<'_, Msg>, action: RowRun) {
+        match action {
             RowRun::Nothing => {}
             RowRun::Open(paths) => self.open_paths(paths),
-            RowRun::OpenOne(p) => {
-                let _ = std::process::Command::new(explorer()).arg(p).spawn();
+            RowRun::OpenOne(row) => self.open_paths(vec![row]),
+            RowRun::Explore(rows) => {
+                self.page.said = explore_rows_with(&rows, drives::volume_stamp, |path| { platform::reveal_in_file_manager(path); });
             }
-            RowRun::Explore(paths) => {
-                for p in &paths {
-                    platform::reveal_in_file_manager(p);
-                }
-            }
-            RowRun::ScanHere(p) => {
-                // the disk is asked on a worker; the scan starts when it answers, unless another
-                // was asked for or Stop pressed meanwhile
+            RowRun::ScanHere(row) => {
                 if let Some(proxy) = self.proxy.clone() {
                     let ask = self.ask_scan();
                     std::thread::spawn(move || {
-                        proxy.send(Msg::ScanHere(ask, folder_to_scan(p)));
+                        proxy.send(Msg::ScanHere(ask, row.scan_folder_with(drives::volume_stamp, folder_to_scan)));
                     });
                 }
             }
-            RowRun::CommandPrompt(p) => command_prompt(p),
+            RowRun::CommandPrompt(row) => self.command_prompt(row),
             RowRun::Copy(paths) => self.page.said = Some(copy_paths(&paths)),
-            RowRun::View(tab, v) => {
-                self.view_command(&view_of(cx), tab, v);
-            }
-            RowRun::Windows { path, on_scan, picked } => {
-                self.windows_menu(cx, &path.path, on_scan, picked, search.then_some(&path));
-            }
+            RowRun::View(tab, v) => { self.view_command(&view_of(cx), tab, v); }
+            RowRun::Windows { path, on_scan, picked } => self.windows_menu(cx, &path, on_scan, picked),
         }
-        cx.request_redraw_all();
     }
 
     /// Why the Windows menu is refused for `path` (`picked` rows, `on_scan`: of the scan on
@@ -2824,8 +2851,8 @@ impl Next {
     /// "Windows menu...": Explorer's own menu for one row, at the pointer. What it does is not
     /// checked by Sprawl; refused as [`windows_refusal`](Self::windows_refusal) says, and as
     /// administrator unless allowed.
-    fn windows_menu(&mut self, cx: &mut Cx<'_, Msg>, path: &Path, on_scan: bool, picked: usize, row: Option<&RowPath>) {
-        if let Some(why) = self.windows_refusal(path, on_scan, picked) {
+    fn windows_menu(&mut self, cx: &mut Cx<'_, Msg>, row: &RowPath, on_scan: bool, picked: usize) {
+        if let Some(why) = self.windows_refusal(row.named_path(), on_scan, picked) {
             self.page.said = Some(why);
             return;
         }
@@ -2834,13 +2861,9 @@ impl Next {
         // the menu runs its own loop until it closes: no press of this window is held after it
         self.let_go(cx);
         let shift = self.mods.shift;
-        let shown = if let Some(row) = row {
-            row.show_windows_with(drives::volume_stamp, |path, recheck| {
-                shellmenu::show_with_recheck(owner, path, allowed, SHELL_MENU_WHAT, || shift, recheck)
-            })
-        } else {
-            shellmenu::show(owner, path, allowed, SHELL_MENU_WHAT, || shift)
-        };
+        let shown = row.show_windows_with(drives::volume_stamp, |path, recheck| {
+            shellmenu::show_with_recheck(owner, path, allowed, SHELL_MENU_WHAT, || shift, recheck)
+        });
         match shown {
             Ok(Shown::Closed) => {}
             Ok(Shown::Ran(verb)) => {
@@ -3292,12 +3315,13 @@ impl Next {
             }
             Took::RowMenu { surface, paths, picked, on_scan, x, y, by_key } => {
                 self.page.focus = Focus::Rows;
-                self.open_row_menu(Target { surface, paths, picked, on_scan, search: None }, x, y, by_key);
+                self.open_row_menu(self.view_target(surface, paths, picked, on_scan), x, y, by_key);
                 cx.request_redraw_all();
                 true
             }
             Took::WindowsMenu { path, on_scan, picked } => {
-                self.windows_menu(cx, &path, on_scan, picked, None);
+                let action = self.view_windows_action(path, on_scan, picked);
+                self.run_row_action(cx, action);
                 cx.request_redraw_all();
                 true
             }
@@ -3336,6 +3360,18 @@ impl Next {
         });
     }
 
+    /// Start a console in the row's folder. The worker checks the drive when it runs.
+    fn command_prompt(&self, row: RowPath) {
+        let Some(proxy) = self.proxy.clone() else { return };
+        std::thread::spawn(move || {
+            let result = command_prompt_with(&row, drives::volume_stamp, Path::is_dir, |folder| {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("cmd.exe").arg("/K").current_dir(folder).creation_flags(0x10).spawn();
+            });
+            if let Err(why) = result { proxy.send(Msg::Said(why)); }
+        });
+    }
+
     /// The free space of `subject`'s volume, asked on a worker (the disk may be asleep or a
     /// share slow to answer); the facts card shows it if it still names `subject` then.
     fn measure_space(&mut self, subject: PathBuf) -> SearchEffect {
@@ -3356,85 +3392,75 @@ impl Next {
     }
 }
 
-#[derive(Debug, PartialEq)]
-struct RowPath {
-    path: PathBuf,
-    volume: Option<drives::VolumeStamp>,
-}
-
-const ROW_DRIVE_CHANGED: &str = "The drive has changed. Scan it again before acting on this row.";
-const ROW_VOLUME_UNRECORDED: &str = "This row has no recorded volume identity. Scan its drive first.";
-
-impl RowPath {
-    fn verify(&self, mut probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>) -> Result<(), String> {
-        if self.volume.as_ref().is_some_and(|recorded| {
-            recorded.identity.is_none() || probe(&self.path).as_ref() != Some(recorded)
-        }) {
-            return Err(ROW_DRIVE_CHANGED.into());
-        }
-        Ok(())
-    }
-
-    fn show_windows_with(
-        &self,
-        mut probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
-        show: impl FnOnce(&Path, &mut dyn FnMut() -> Result<(), String>) -> Result<Shown, String>,
-    ) -> Result<Shown, String> {
-        if self.volume.as_ref().is_none_or(|stamp| stamp.identity.is_none()) {
-            return Err(ROW_VOLUME_UNRECORDED.into());
-        }
-        let mut check = || self.verify(&mut probe);
-        check()?;
-        show(&self.path, &mut check)
-    }
-}
-
 /// Open each distinct path at most once, checking every selected row that supplies it.
 fn open_rows_with(
     rows: &[RowPath],
-    mut probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
+    probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
     mut is_folder: impl FnMut(&Path) -> Option<bool>,
     mut launch: impl FnMut(&Path),
 ) -> Option<String> {
+    for_distinct_rows(rows, MAX_OPEN, RowUse::Open, probe, |path, recheck| Ok(Some(match is_folder(path) {
+        Some(folder) => {
+            recheck()?;
+            launch(path);
+            format!("{} {}", if folder { "Opened" } else { "Opening" }, path.display())
+        }
+        None => format!("{} isn't there any more. Scan again to update the results.", path.display()),
+    })))
+}
+
+fn explore_rows_with(
+    rows: &[RowPath],
+    probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
+    mut reveal: impl FnMut(&Path),
+) -> Option<String> {
+    for_distinct_rows(rows, MAX_OPEN, RowUse::Verified, probe, |path, _| {
+        reveal(path);
+        Ok(None)
+    })
+}
+
+fn command_prompt_with(
+    row: &RowPath,
+    probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
+    is_dir: impl FnOnce(&Path) -> bool,
+    launch: impl FnOnce(&Path),
+) -> Result<(), String> {
+    with_verified(row, &[], RowUse::Verified, probe, |path, recheck| {
+        let folder = if is_dir(path) { path } else { path.parent().unwrap_or(path) };
+        recheck()?;
+        launch(folder);
+        Ok(())
+    })?
+}
+
+fn for_distinct_rows(
+    rows: &[RowPath],
+    most: usize,
+    use_: RowUse,
+    mut probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
+    mut action: impl FnMut(&Path, &mut dyn FnMut() -> Result<(), String>) -> Result<Option<String>, String>,
+) -> Option<String> {
     let mut said = None;
     let mut refused = None;
-    let mut opened = std::collections::HashSet::new();
-    for row in rows {
-        let key = row.path.to_string_lossy().to_lowercase();
-        if !opened.insert(key.clone()) { continue; }
-        let folder = is_folder(&row.path);
-        let check = rows.iter().filter(|r| r.path.to_string_lossy().to_lowercase() == key)
-            .try_for_each(|r| r.verify(&mut probe));
-        if let Err(why) = check {
-            refused = Some(why);
-        } else if let Some(folder) = folder {
-            launch(&row.path);
-            said = Some(format!("{} {}", if folder { "Opened" } else { "Opening" }, row.path.display()));
-        } else {
-            said = Some(format!("{} isn't there any more. Scan again to update the results.", row.path.display()));
+    let mut seen = std::collections::HashSet::new();
+    for (i, row) in rows.iter().enumerate() {
+        let key = row.path_key();
+        if !seen.insert(key.clone()) { continue; }
+        let duplicates: Vec<_> = rows[i + 1..].iter().filter(|r| r.path_key() == key).collect();
+        match with_verified(row, &duplicates, use_, &mut probe, &mut action).and_then(|note| note) {
+            Ok(note) => said = note,
+            Err(why) => refused = Some(why),
         }
+        if seen.len() == most { break; }
     }
     refused.or(said)
 }
 
-/// The folder "Scan here" reads for the row at `p`: the row itself when it is a folder, else its
-/// own folder. None when that is gone.
-fn folder_to_scan(p: PathBuf) -> Option<PathBuf> {
-    let folder = if p.is_dir() { p } else { p.parent().map(Path::to_path_buf).unwrap_or(p) };
-    folder.exists().then_some(folder)
-}
-
-/// A command prompt in `p`'s folder (a file's own folder), in a console of its own. On a
-/// worker: whether `p` is a folder is asked of the disk.
-fn command_prompt(mut p: PathBuf) {
-    std::thread::spawn(move || {
-        if !p.is_dir() {
-            p.pop();
-        }
-        use std::os::windows::process::CommandExt;
-        // CREATE_NEW_CONSOLE: this program has none to share
-        let _ = std::process::Command::new("cmd.exe").arg("/K").current_dir(p).creation_flags(0x10).spawn();
-    });
+/// The folder "Scan here" reads for this row, or None when it is gone.
+fn folder_to_scan(path: &Path) -> Option<PathBuf> {
+    let folder = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+    folder.exists().then(|| folder.to_path_buf())
 }
 
 /// `paths` on the clipboard, one a line; what the footer says about it.
@@ -3877,11 +3903,11 @@ impl App for Next {
                 Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
                 Msg::Picked(..) => return,
                 Msg::ScanHere(ask, _) if !self.scan_answer(ask) => return,
-                Msg::ScanHere(_, Some(folder)) => {
+                Msg::ScanHere(_, Ok(folder)) => {
                     self.show_tab(cx, 0);
-                    self.start_scan(cx, Source::Folder(folder));
+                    self.start_scan(cx, Source::RowFolder(folder));
                 }
-                Msg::ScanHere(_, None) => self.page.said = Some("That folder is gone.".into()),
+                Msg::ScanHere(_, Err(why)) => self.page.said = Some(why),
                 _ => unreachable!("handled by dispatch_search_message"),
             }
         }
@@ -4471,6 +4497,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         page.focus = Focus::Rows;
     }
     if let Some(Took::RowMenu { surface, paths, picked, on_scan, x, y, .. }) = view_row_menu {
+        let paths = paths.into_iter().map(|path| RowPath::new(path, None)).collect();
         let mut m = RowMenu::new(Target { surface, paths, picked, on_scan, search: None }, x, y, page::menu_look(), page.icon_face, true);
         for _ in 0..4 {
             m.menu.step(true);
@@ -4589,6 +4616,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use crate::row_action::{ROW_DRIVE_CHANGED, ROW_VOLUME_UNRECORDED};
     use super::*;
     use crate::listing::tests::tree_of;
     use std::cell::RefCell;
@@ -4679,14 +4707,14 @@ mod tests {
         n.page.slots[page::TREE_TAB] = tabs::Slot::built(OnRow(Some(row.clone())));
         n.page.slots[page::FILES_TAB] = tabs::Slot::built(OnRow(None));
         n.page.tab = page::TREE_TAB;
-        assert_eq!(n.command_paths(MAX_OPEN), std::slice::from_ref(&row));
-        assert_eq!(n.command_paths(1), [row]);
+        assert_eq!(n.copy_command_paths(MAX_OPEN), std::slice::from_ref(&row));
+        assert_eq!(n.copy_command_paths(1), [row]);
         n.page.tab = page::FILES_TAB;
-        assert!(n.command_paths(MAX_OPEN).is_empty(), "no row, nothing");
+        assert!(n.copy_command_paths(MAX_OPEN).is_empty(), "no row, nothing");
         n.page.tab = 2;
-        assert!(n.command_paths(MAX_OPEN).is_empty(), "a tab with no page");
+        assert!(n.copy_command_paths(MAX_OPEN).is_empty(), "a tab with no page");
         n.page.tab = page::SEARCH_TAB;
-        assert!(n.command_paths(MAX_OPEN).is_empty(), "Search's own: no result picked");
+        assert!(n.copy_command_paths(MAX_OPEN).is_empty(), "Search's own: no result picked");
     }
 
     fn key(name: KeyName, ctrl: bool, shift: bool) -> Event {
@@ -5137,10 +5165,10 @@ mod tests {
     fn scan_here_reads_a_rows_folder_or_a_files_own_and_nothing_that_is_gone() {
         let dir = two_folders();
         let keep = dir.path().join("keep");
-        assert_eq!(folder_to_scan(keep.clone()), Some(keep.clone()));
-        assert_eq!(folder_to_scan(keep.join("keep.bin")), Some(keep.clone()));
-        assert_eq!(folder_to_scan(dir.path().join("gone").join("x.bin")), None);
-        let row = RowPath { path: dir.path().join("gone"), volume: None };
+        assert_eq!(folder_to_scan(&keep), Some(keep.clone()));
+        assert_eq!(folder_to_scan(&keep.join("keep.bin")), Some(keep.clone()));
+        assert_eq!(folder_to_scan(&dir.path().join("gone").join("x.bin")), None);
+        let row = RowPath::new(dir.path().join("gone"), None);
         let said = open_rows_with(&[row], |_| None, |p| std::fs::metadata(p).ok().map(|m| m.is_dir()), |_| panic!("gone"));
         assert!(said.unwrap().contains("isn't there any more"));
     }
@@ -6409,7 +6437,7 @@ mod tests {
         assert!(n.page.row_menu.is_none(), "a new search closes a menu on the old rows");
         // the old rows stay shown, say "Searching..." whatever their totals were, and act on nothing
         assert_eq!(n.page.count_line(), ("Searching...".to_string(), false));
-        assert!(!n.page.actionable() && n.page.target_paths(10).is_empty() && n.command_paths(10).is_empty());
+        assert!(!n.page.actionable() && n.page.target_paths(10).is_empty() && n.copy_command_paths(10).is_empty());
         assert!(n.search_menu(0, false, false).is_none(), "no row menu on rows of an older search");
         assert!(n.open_targets().is_none());
         assert_eq!(n.resolve_row(RowCmd::CopyPath, stale.clone()), RowRun::Nothing, "the menu's command, chosen late, does nothing");
@@ -6479,7 +6507,7 @@ mod tests {
                 n.tree_changed();
             }
             assert!(n.page.row_menu.is_none(), "{change}: the menu closed");
-            assert!(!n.page.actionable() && n.page.target_paths(10).is_empty() && n.command_paths(10).is_empty(), "{change}: nothing acts");
+            assert!(!n.page.actionable() && n.page.target_paths(10).is_empty() && n.copy_command_paths(10).is_empty(), "{change}: nothing acts");
             assert!(n.search_menu(b, false, false).is_none() && n.open_targets().is_none());
             assert_eq!(n.resolve_row(RowCmd::CopyPath, stale.clone()), RowRun::Nothing);
             assert_eq!(n.page.count_line().0, "Searching...");
@@ -7455,6 +7483,73 @@ mod tests {
         }
     }
 
+    fn refuses_swapped_row_action(action: RowRun) {
+        let probe = |_: &Path| Some(disk_stamp(2));
+        let note = match action {
+            RowRun::Open(rows) => open_rows_with(&rows, probe, |_| panic!("stale metadata"), |_| panic!("stale Open")),
+            RowRun::OpenOne(row) => open_rows_with(&[row], probe, |_| panic!("stale metadata"), |_| panic!("stale Open One")),
+            RowRun::Explore(rows) => explore_rows_with(&rows, probe, |_| panic!("stale reveal")),
+            RowRun::CommandPrompt(row) => command_prompt_with(&row, probe, |_| panic!("stale folder"), |_| panic!("stale prompt")).err(),
+            RowRun::ScanHere(row) => row.scan_folder_with(probe, |_| panic!("stale scan folder")).err(),
+            RowRun::Windows { path, .. } => path.show_windows_with(probe, |_, _| panic!("stale shell menu")).err(),
+            other => panic!("expected a row action, got {other:?}"),
+        };
+        assert_eq!(note.as_deref(), Some(ROW_DRIVE_CHANGED));
+    }
+
+    #[test]
+    fn all_search_row_menu_routes_refuse_a_swapped_drive() {
+        let mut n = stamped_search();
+        for cmd in [RowCmd::Open, RowCmd::Explore, RowCmd::CommandPrompt, RowCmd::ScanHere, RowCmd::Windows] {
+            let Some(SearchMenu::Rows(target)) = n.search_menu(0, false, false) else { panic!("row menu") };
+            refuses_swapped_row_action(n.resolve_row(cmd, target));
+        }
+        let target = n.open_targets().unwrap();
+        refuses_swapped_row_action(n.resolve_row(RowCmd::Open, target));
+        let Some(SearchMenu::Windows(target)) = n.search_menu(0, true, false) else { panic!("shift menu") };
+        refuses_swapped_row_action(n.resolve_row(RowCmd::Windows, target));
+        let target = n.open_targets().unwrap();
+        assert_eq!(n.resolve_row(RowCmd::CopyPath, target), RowRun::Copy(vec![PathBuf::from(r"D:\Work\report.pdf")]));
+    }
+
+    #[test]
+    fn view_rows_and_file_menu_shortcuts_refuse_a_swapped_drive() {
+        let mut n = stamped_search();
+        for on_search in [true, false] {
+            if !on_search {
+                n.page.tab = page::TREE_TAB;
+                n.scan_volume = Some(disk_stamp(1));
+                n.page.slots[page::TREE_TAB] = tabs::Slot::built(OnRow(Some(r"D:\Work\report.pdf".into())));
+                for cmd in [RowCmd::Open, RowCmd::Explore, RowCmd::CommandPrompt, RowCmd::Windows] {
+                    let target = n.view_target(Surface::Tree, vec![r"D:\Work\report.pdf".into()], 1, true);
+                    refuses_swapped_row_action(n.resolve_row(cmd, target));
+                }
+            }
+            if !on_search {
+                refuses_swapped_row_action(n.view_windows_action(PathBuf::from(r"D:\Work\report.pdf"), true, 1));
+            }
+            for (cmd, key) in [(Cmd::Explore, 'e'), (Cmd::CommandPrompt, 'p')] {
+                refuses_swapped_row_action(n.resolve_file_row(cmd));
+                let event = self::key(KeyName::Char(key), true, false);
+                let (shortcut, _) = n.shortcut(&event).unwrap();
+                assert_eq!(shortcut, cmd);
+                refuses_swapped_row_action(n.resolve_file_row(shortcut));
+            }
+        }
+    }
+
+    #[test]
+    fn scan_this_folder_checks_again_on_the_deferred_worker() {
+        let mut n = stamped_search();
+        let target = n.open_targets().unwrap();
+        let RowRun::ScanHere(row) = n.resolve_row(RowCmd::ScanHere, target) else { panic!("scan here") };
+        let folder = row.scan_folder_with(|_| Some(disk_stamp(1)), |path| path.parent().map(Path::to_path_buf)).unwrap();
+        assert_eq!(folder.named_path(), Path::new(r"D:\Work"));
+        let scan = scan_reader_with(Source::RowFolder(folder), Vec::new, Progress::new(), |_| {},
+            |_| Some(disk_stamp(2)), |_, _| panic!("deferred scan touched the replacement"));
+        assert_eq!(std::thread::spawn(scan).join().unwrap().err().unwrap().to_string(), ROW_DRIVE_CHANGED);
+    }
+
     #[test]
     fn a_fixed_swap_before_discovery_refuses_open_and_shift_right_click() {
         let mut n = stamped_search();
@@ -7505,14 +7600,14 @@ mod tests {
     fn an_unstamped_duplicate_does_not_bypass_the_stamped_rows_open_check() {
         let mut n = stamped_search();
         let (mut open, _) = search_actions(&mut n);
-        open.insert(0, RowPath { path: open[0].path.clone(), volume: None });
+        open.insert(0, RowPath::new(open[0].named_path().to_path_buf(), None));
         let said = open_rows_with(&open, |_| Some(disk_stamp(2)), |_| Some(false), |_| panic!("stale duplicate"));
         assert_eq!(said.as_deref(), Some(ROW_DRIVE_CHANGED));
     }
 
     #[test]
     fn an_unstamped_result_can_open_an_existing_path_but_cannot_show_shell_verbs() {
-        let row = RowPath { path: PathBuf::from(r"D:\Work\saved.pdf"), volume: None };
+        let row = RowPath::new(PathBuf::from(r"D:\Work\saved.pdf"), None);
         let opened = std::cell::Cell::new(false);
         let said = open_rows_with(std::slice::from_ref(&row), |_| panic!("no recorded drive"),
             |_| Some(false), |_| opened.set(true));
@@ -7540,13 +7635,13 @@ mod tests {
         let Some(SearchMenu::Rows(t)) = n.search_menu(i_live, false, false) else { panic!("rows") };
         assert!(t.on_scan);
         let RowRun::Windows { path, on_scan, picked } = n.resolve_row(RowCmd::Windows, t) else { panic!("the Windows menu") };
-        assert_eq!((path.path, on_scan, picked), (live.path().join("one.bin"), true, 1));
+        assert_eq!((path.named_path(), on_scan, picked), (live.path().join("one.bin").as_path(), true, 1));
         // so a running scan refuses it for the scan's rows, not for another place's
         n.page.header.job = Some(Job { subject: live.path().to_path_buf(), progress: Progress::new(), started: Instant::now() });
         assert!(n.windows_refusal(&live.path().join("one.bin"), on_scan, 1).is_some_and(|w| w.contains("scan is running")));
         let Some(SearchMenu::Rows(t)) = n.search_menu(i_other, false, false) else { panic!("rows") };
         let RowRun::Windows { path, on_scan, .. } = n.resolve_row(RowCmd::Windows, t) else { panic!("the Windows menu") };
-        assert!(!on_scan && n.windows_refusal(&path.path, on_scan, 1).is_none());
+        assert!(!on_scan && n.windows_refusal(path.named_path(), on_scan, 1).is_none());
         n.page.header.job = None;
         // both picked: not all of the scan, and two rows
         n.page.toggle_all();
@@ -7561,7 +7656,7 @@ mod tests {
         n.page.row_menu = None;
         n.page.clear_picks();
         let Some(SearchMenu::Rows(t)) = n.search_menu(i_live, false, false) else { panic!("rows") };
-        assert_eq!(n.resolve_row(RowCmd::Open, t), RowRun::Open(vec![RowPath { path: live.path().join("one.bin"), volume: None }]));
+        assert_eq!(n.resolve_row(RowCmd::Open, t), RowRun::Open(vec![RowPath::new(live.path().join("one.bin"), None)]));
         let search_ui::HistoryStore::Memory(log) = &n.history_store else { unreachable!() };
         assert_eq!(log.last().map(|h| h.recent.clone()), Some(vec![".bin".to_string()]));
     }
@@ -7632,7 +7727,7 @@ mod tests {
         assert_eq!((n.page.ui.help_scroll, n.page.scroll), (75.0, 0.0));
         // the File menu's commands and the header's tick do not reach the hidden rows
         n.page.cursor = Some(0);
-        assert!(n.command_paths(10).is_empty(), "no path from a hidden row");
+        assert!(n.copy_command_paths(10).is_empty(), "no path from a hidden row");
         paint_once(&mut n);
         let tick = n.page.table.cell(l.header, 0);
         n.press_header(&l, tick.cx(), tick.cy());
