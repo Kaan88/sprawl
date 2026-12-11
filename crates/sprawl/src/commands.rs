@@ -1524,14 +1524,15 @@ fn after_check(found: Result<sprawl_advisor::clean::Surprises, String>, prior: O
     // folder kept or unreadable now) stays promised. A re-check that reads some asks again,
     // naming them (`readable_now`, up to RELEASES_SHOWN; the rest stay promised, and the
     // question says so); a re-check that sees what the question saw doesn't ask again.
-    use sprawl_advisor::clean::{ascii_key, RELEASES_SHOWN};
-    // still unseen is a protection (folded); read is a grant: the very path, exactly as the
-    // question had it, or it stays promised
-    let now: std::collections::HashSet<String> = found.unseen.iter().map(|p| ascii_key(p)).collect();
+    use sprawl_advisor::clean::RELEASES_SHOWN;
+    // every promise is carried by its exact path: one found unseen again under another spelling
+    // doesn't stand in for it; read is a grant: the very path, exactly as the question had it,
+    // or it stays promised
+    let now: std::collections::HashSet<&std::path::Path> = found.unseen.iter().map(PathBuf::as_path).collect();
     let read: std::collections::HashSet<&std::path::Path> = found.readable.iter().map(PathBuf::as_path).collect();
     let (mut named, mut more, mut still) = (Vec::new(), 0u64, Vec::new());
     for p in &prior.unseen {
-        if now.contains(&ascii_key(p)) {
+        if now.contains(p.as_path()) {
             continue;
         }
         let read_now = read.contains(p.as_path());
@@ -1544,6 +1545,12 @@ fn after_check(found: Result<sprawl_advisor::clean::Surprises, String>, prior: O
     }
     found.unseen.extend(still);
     (found.readable_now, found.readable_more) = (named, more);
+    // the Keep entries an earlier question promised not to go past stay promised, whatever the
+    // list says now (another window may have taken one off it), until a question that names
+    // one is answered yes
+    let carried: Vec<PathBuf> = prior.keeps_unshown.iter().filter(|k| !found.keeps_unshown.contains(k) && !found.keeps.contains(k)).cloned().collect();
+    found.keeps_unshown.extend(carried);
+    found.keeps_more = found.keeps_unshown.len() as u64;
     // asked again only when there is more than the question said; the yes stands then, and
     // takes what that question showed
     if found.readable_now.is_empty() && !found_more(&prior, &found) {
@@ -2535,6 +2542,40 @@ mod tests {
             AfterCheck::Go(t) => assert!(t.unseen.contains(&private)),
             _ => panic!("nothing seen, nothing released: the yes stands"),
         }
+    }
+
+    /// Astra on PR 27, round 11 #3: a new question keeps every earlier promise, by exact path,
+    /// until a yes to a question that names it. 21 Keep entries (the 21st not gone past), the
+    /// 21st taken off the list in another window, and an unrelated change asks again: what it
+    /// kept still stays. And `A`, promised, through three questions where `a` turns up.
+    #[test]
+    fn a_new_question_keeps_every_earlier_promise() {
+        use sprawl_advisor::clean::{Surprises, KEEPS_SHOWN};
+        let kept: Vec<PathBuf> = (0..=KEEPS_SHOWN).map(|i| PathBuf::from(format!(r"C:\t\k{i:02}"))).collect();
+        let first = Surprises { all_new: Some(vec![]), kept_count: kept.len() as u64, kept_all: kept.clone(), keeps: kept[..KEEPS_SHOWN].to_vec(), keeps_more: 1, keeps_unshown: kept[KEEPS_SHOWN..].to_vec(), ..Default::default() };
+        // the re-check: the 21st entry is gone from the list, and something new turned up
+        let last = &kept[KEEPS_SHOWN];
+        let found = Surprises { all_new: Some(vec![PathBuf::from(r"C:\t\new")]), new_count: 1, kept_count: KEEPS_SHOWN as u64, kept_all: kept[..KEEPS_SHOWN].to_vec(), keeps: kept[..KEEPS_SHOWN].to_vec(), ..Default::default() };
+        let again = match after_check(Ok(found), Some(first)) {
+            AfterCheck::Ask(a) => a,
+            _ => panic!("something new: asked again"),
+        };
+        let spare = sprawl_advisor::clean::Spare { keep: keeps_after(&kept[..KEEPS_SHOWN], &take_of(&again)), ..Default::default() };
+        assert!(spare.keeps(&last.join("a.txt")), "still promised: {:?}", again.keeps_unshown);
+        // `A` promised; a re-check finds `a` unseen instead (and something new); another reads `a`
+        let (upper, lower) = (PathBuf::from(r"C:\t\A"), PathBuf::from(r"C:\t\a"));
+        let q1 = Surprises { all_new: Some(vec![]), unseen: vec![upper.clone()], ..Default::default() };
+        let q2 = match after_check(Ok(Surprises { all_new: Some(vec![PathBuf::from(r"C:\t\n1")]), unseen: vec![lower.clone()], ..Default::default() }), Some(q1)) {
+            AfterCheck::Ask(a) => a,
+            _ => panic!("asked again"),
+        };
+        assert!(q2.unseen.contains(&upper), "carried as itself: {:?}", q2.unseen);
+        let q3 = match after_check(Ok(Surprises { all_new: Some(vec![PathBuf::from(r"C:\t\n1"), PathBuf::from(r"C:\t\n2")]), readable: vec![lower.clone()], ..Default::default() }), Some(q2)) {
+            AfterCheck::Ask(a) => a,
+            _ => panic!("asked again"),
+        };
+        assert!(q3.unseen.contains(&upper) && q3.readable_now.iter().all(|r| r != &upper), "still promised: {q3:?}");
+        assert!(keeps_after(&[], &take_of(&q3)).contains(&upper));
     }
 
     /// Astra on PR 27, round 10 #6: what grants permission matches exactly as the question
