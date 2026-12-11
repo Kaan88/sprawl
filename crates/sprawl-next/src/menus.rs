@@ -2,17 +2,16 @@
 //! front end's (`crates/sprawl/src/ui.rs`, as listed in docs/port/inventory-commands.md on
 //! the branch `port/inventories`). Only the bar's titles have access keys, as there.
 //!
-//! A row whose page or panel is not built yet, or that would delete, rename, move, shrink,
-//! update or elevate, is there and greyed: it carries [`Cmd::Off`] and can never be chosen.
+//! A row whose page or panel is not built yet, or that would delete, rename, move, shrink
+//! or elevate, is there and greyed: it carries [`Cmd::Off`] and can never be chosen.
 //! Each such row says why in a comment beside it. Ticks show what the settings file says (or
 //! the setting's default); the two switches this build has (Show > Header and Scan as Soon as
-//! a Drive Is Picked) change them.
+//! a Drive Is Picked) change them. "Add Scan with Sprawl to Explorer" is ticked when the entry
+//! is in the registry (the window reads it at start, after moving the old name's entry over).
 //!
 //! The closed-menu shortcuts and the F1 card use the same bindings as the command rows.
 //!
-//! Deliberately not here: what a command does (the application's, in `main.rs`), and the
-//! tick of "Add Scan with Sprawl to Explorer", which the WinUI front end reads from the
-//! registry: it is shown unticked.
+//! Deliberately not here: what a command does (the application's, in `main.rs`).
 
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::menu::Item;
@@ -59,6 +58,10 @@ pub enum Cmd {
     Tweaks,
     About,
     Shortcuts,
+    /// Help, Check for Updates: a look at GitHub now, whatever the switch says.
+    CheckUpdates,
+    /// Help, Check for Updates Automatically: the switch (`oUpdates`) turned over.
+    UpdatesAuto,
     /// Options, Show, Header (Ctrl+H): the three cards on or off.
     ShowHeader,
     /// Options, Sort by: the results table's column with this id.
@@ -76,6 +79,8 @@ pub enum Cmd {
     Units(&'static str),
     /// Options, Scan as Soon as a Drive Is Picked.
     AutoScan,
+    /// Options, Add "Scan with Sprawl" to Explorer: the entry added or removed.
+    ExplorerMenu,
     /// Ctrl+1, 2, 3 and 5: a tab (no menu row has these, as in the WinUI front end).
     Tab(usize),
     /// Options, Show, Map (F9), and Options, Map's switches: the setting's key (`oTreemap`,
@@ -119,12 +124,14 @@ pub struct Ticks {
     pub header: bool,
     pub auto_scan: bool,
     pub types: bool,
+    /// "Scan with Sprawl" is in Explorer's menu (not a setting: the registry has it).
+    pub explorer: bool,
 }
 
 impl Ticks {
-    /// As the settings file has them, or their defaults (all on).
-    pub fn from(s: &Settings) -> Ticks {
-        Ticks { header: s.bool("oHeader").unwrap_or(true), auto_scan: s.bool("oAuto").unwrap_or(true), types: s.bool("oTypes").unwrap_or(true) }
+    /// As the settings file has them, or their defaults (all on); `explorer` as the registry has it.
+    pub fn from(s: &Settings, explorer: bool) -> Ticks {
+        Ticks { header: s.bool("oHeader").unwrap_or(true), auto_scan: s.bool("oAuto").unwrap_or(true), types: s.bool("oTypes").unwrap_or(true), explorer }
     }
 }
 
@@ -229,9 +236,7 @@ fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
         // elevation: wired to nothing in the window step
         Node::new(off("Restart as Administrator", "").checked(false).sep()),
         Node::new(tick("Always Run as Administrator", "", "oAlwaysAdmin", false)),
-        // writes Explorer's menu keys in the registry; that code is still the WinUI front
-        // end's (dialogs.rs): Part 5
-        Node::new(off("Add \"Scan with Sprawl\" to Explorer", "").checked(false)),
+        Node::new(on(Cmd::ExplorerMenu, "Add \"Scan with Sprawl\" to Explorer", "").checked(t.explorer)),
         // the setup wizard: Part 4, with Settings
         Node::new(off("Setup Wizard...", "").checked(false).sep()),
     ]
@@ -244,9 +249,8 @@ pub fn help(s: &Settings) -> TopMenu<Cmd> {
 fn help_nodes(s: &Settings) -> Vec<Node<Cmd>> {
     nodes(vec![
         on(Cmd::Shortcuts, "Keyboard Shortcuts", "F1").checked(false),
-        // updates: wired to nothing in the window step
-        off("Check for Updates", "").checked(false),
-        off("Check for Updates Automatically", "").checked(s.bool("oUpdates").unwrap_or(true)),
+        on(Cmd::CheckUpdates, "Check for Updates", "").checked(false),
+        on(Cmd::UpdatesAuto, "Check for Updates Automatically", "").checked(s.bool("oUpdates").unwrap_or(true)),
         on(Cmd::About, "About Sprawl", "").checked(false).sep(),
     ])
 }
@@ -311,7 +315,7 @@ fn bindings() -> &'static [Shortcut] {
             add(&mut out, cmd, hint, label);
         }
         let s = Settings::default();
-        for menu in [file_nodes(), options_nodes(&s, Ticks::from(&s)), help_nodes(&s)] {
+        for menu in [file_nodes(), options_nodes(&s, Ticks::from(&s, false)), help_nodes(&s)] {
             visit(&mut out, &menu);
         }
         add(&mut out, Cmd::Tweaks, TWEAKS_HINT, "Open Treemap settings");
@@ -355,9 +359,26 @@ mod tests {
     #[test]
     fn the_three_menus_have_the_winui_front_ends_titles_and_none_is_empty() {
         let s = Settings::default();
-        let menus = [file(), options(&s, Ticks::from(&s)), help(&s)];
+        let menus = [file(), options(&s, Ticks::from(&s, false)), help(&s)];
         assert_eq!(menus.iter().map(|m| m.title()).collect::<Vec<_>>(), ["&File", "&Options", "&Help"]);
         assert!(menus.iter().all(|m| !m.is_empty()));
+    }
+
+    #[test]
+    fn help_has_both_update_rows_on_and_the_switch_ticks_as_the_setting_stands() {
+        for (value, ticked) in [(None, true), (Some("1"), true), (Some("0"), false)] {
+            let mut s = Settings::default();
+            if let Some(v) = value {
+                s.remember("oUpdates", v);
+            }
+            let help = help_nodes(&s);
+            let find = |label: &str| help.iter().map(|n| &n.item).find(|i| i.label == label).unwrap_or_else(|| panic!("{label}"));
+            let (check, auto) = (find("Check for Updates"), find("Check for Updates Automatically"));
+            assert!(check.enabled && auto.enabled);
+            assert_eq!((check.id, auto.id), (Cmd::CheckUpdates, Cmd::UpdatesAuto));
+            assert_eq!(auto.checked, ticked, "{value:?}");
+            assert!(check.hint.is_empty() && auto.hint.is_empty(), "no shortcut, as in the WinUI front end");
+        }
     }
 
     #[test]
@@ -371,7 +392,7 @@ mod tests {
     #[test]
     fn every_shortcut_a_working_row_shows_is_a_key_that_runs_it() {
         let s = Settings::default();
-        let menus = [file_nodes(), options_nodes(&s, Ticks::from(&s)), help_nodes(&s)];
+        let menus = [file_nodes(), options_nodes(&s, Ticks::from(&s, false)), help_nodes(&s)];
         let key = |hint: &str| -> (KeyName, Mods) {
             let mut m = Mods::default();
             let mut name = None;
@@ -412,12 +433,14 @@ mod tests {
     #[test]
     fn the_switches_tick_as_they_stand() {
         let s = Settings::default();
-        for (header, auto_scan) in [(true, true), (false, false), (true, false)] {
-            let o = options_nodes(&s, Ticks { header, auto_scan, types: true });
+        for (header, auto_scan, explorer) in [(true, true, true), (false, false, false), (true, false, false), (false, true, true)] {
+            let o = options_nodes(&s, Ticks { header, auto_scan, types: true, explorer });
             let shown = &o[1].children[0].item;
             let auto = o.iter().map(|n| &n.item).find(|i| i.label.starts_with("Scan as Soon")).unwrap();
-            assert!(shown.enabled && auto.enabled);
-            assert_eq!((shown.checked, auto.checked), (header, auto_scan));
+            let menu = o.iter().map(|n| &n.item).find(|i| i.label == "Add \"Scan with Sprawl\" to Explorer").unwrap();
+            assert!(shown.enabled && auto.enabled && menu.enabled);
+            assert_eq!((shown.checked, auto.checked, menu.checked), (header, auto_scan, explorer));
+            assert_eq!(menu.id, Cmd::ExplorerMenu);
         }
     }
 }

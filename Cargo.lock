@@ -2764,9 +2764,11 @@ dependencies = [
 name = "sprawl-shell"
 version = "1.0.16"
 dependencies = [
+ "ed25519-dalek",
  "serde_json",
  "sprawl-advisor",
  "sprawl-core",
+ "sprawl-install",
  "windows",
 ]
 

@@ -136,11 +136,11 @@ pub enum Anchor {
     Scope,
 }
 
-/// What the greyed rows of a result's menu are waiting for.
-pub const NOT_HERE_ROWS: &str = "Not available here: Overwrite and delete comes in a later step of the port.";
+/// What the greyed rows of a result's menu are waiting for (Overwrite).
+pub const NOT_HERE_ROWS: &str = sprawl_shell::later::SEARCH_ROWS;
 /// A Delete of Search's results from other drives or saved scans (1.0.16's `search_delete.rs`):
-/// its own route, with its own checks, comes in a later step of the port; nothing is deleted.
-pub const NOT_HERE_OTHER_DELETE: &str = "Not available here: deleting results from other drives or saved scans comes in a later step of the port. Nothing was deleted.";
+/// its own route, with its own checks, returns in 2.1; nothing is deleted.
+pub const NOT_HERE_OTHER_DELETE: &str = sprawl_shell::later::OTHER_PLACE_DELETE;
 
 /// The controls' state.
 #[derive(Default)]

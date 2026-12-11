@@ -16,7 +16,6 @@ use mdshared_ui::glyph;
 use mdshared_ui::scroll;
 use mdshared_ui::segments::{self, Segment};
 use mdshared_ui::theme::Palette;
-use sprawl_advisor::config::Provider;
 use sprawl_advisor::{Remedy, Source};
 use sprawl_shell::advisor_findings::{risk_label, risk_words_for};
 use sprawl_shell::cleanup_logic::{goes_to_bin, key, outcome, Fate};
@@ -710,7 +709,6 @@ fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row, group: Gr
 /// The pane's head: Details and Ask the AI, and the AI's provider. `live`: its tabs take presses
 /// (not while a clean-up runs or its result shows, when the pane is the flow's).
 fn side_head(pg: &AdvisorPage, k: &mut K, side: Rect, live: bool) {
-    let t = k.t;
     let old = k.p.clip(side);
     let head_cy = side.y + HEAD_H / 2.0;
     let segs = [Segment::new("Details"), Segment::new("Ask the AI").with_icon(glyph::SPARK)];
@@ -726,11 +724,6 @@ fn side_head(pg: &AdvisorPage, k: &mut K, side: Rect, live: bool) {
     if let (Some(a), Some(b), true) = (rects.first(), rects.get(1), live) {
         k.hits.push((*a, Hit::PaneDetails));
         k.hits.push((*b, Hit::PaneAsk));
-    }
-    // who answers the AI, as read with the report (never read on a draw)
-    let provider = pg.ai;
-    if provider != Provider::Off {
-        k.p.text_right(Face::Ui, 12.0, side.right() - 12.0, head_cy, provider.label(), t.t3);
     }
     k.hline(side.x, side.y + HEAD_H - 1.0, side.w);
     k.p.restore(old);
@@ -882,7 +875,6 @@ fn details(pg: &AdvisorPage, k: &mut K, x: f32, mut y: f32, w: f32, f: &sprawl_a
     if f.command.is_some() && why.is_none() {
         k.button_right_of(&mut left, y + 15.0, 28.0, if pg.show_command { "Hide the command" } else { "Show the command" }, Some(glyph::CODE), Kind::Subtle, Hit::ShowCommand, false);
     }
-    k.button_right_of(&mut left, y + 15.0, 28.0, "Ask the AI about this", Some(glyph::SPARK), Kind::Subtle, Hit::AskAbout, false);
     y + 30.0
 }
 

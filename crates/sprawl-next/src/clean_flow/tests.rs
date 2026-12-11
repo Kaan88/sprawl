@@ -921,7 +921,7 @@ fn a_database_edit_runs_only_as_the_drawn_sheet_showed_it() {
     assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &world, true), Opened::Review);
     b.c.toggle_privacy_ok();
     let held = held_at_press(&mut b, &world);
-    assert!(held.iter().any(|h| h == unshown), "opened again, not drawn yet: {held:?}");
+    assert!(held.iter().any(|h| h == unshown), "opened again, before it is drawn: {held:?}");
 }
 
 /// PR 27 round 10 in the port: a database whose browser didn't close cleanly is held with that

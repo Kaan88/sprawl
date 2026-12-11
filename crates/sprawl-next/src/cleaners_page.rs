@@ -50,7 +50,6 @@ use mdshared_ui::keys::KeyName;
 use mdshared_ui::press::Armed;
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use sprawl_advisor::cleaners::{Class, Presence, GROUPS};
-use sprawl_advisor::config::Provider;
 use sprawl_advisor::memory::Memory;
 use sprawl_advisor::{Finding, Risk, Source};
 use sprawl_core::{Progress, Tree};
@@ -70,22 +69,15 @@ pub const USUAL_TICKS_KEY: &str = "clUsualTicks";
 const FRESH_SECS: u64 = 300;
 /// How long a look at the programs running stays good (1.0.16's `cleaner_procs`).
 const PROCS_FRESH: Duration = Duration::from_secs(3);
-/// What the bar says for a button whose step is not built yet (the Settings page's wording).
 /// What the Preview says when its numbers aren't what a run frees now ([`CleanersPage::preview_stale`]).
 pub const PREVIEW_STALE: &str = "The ticks or a setting changed since: preview again for these numbers.";
-pub const NOT_HERE_AI: &str = "Not available here: this preview does not ask the AI.";
-pub const NOT_HERE_SETTING: &str = "Not available here: change it in Sprawl's Settings.";
-pub const NOT_HERE_FETCH: &str = "Not available here: this preview does not fetch them.";
-pub const NOT_HERE_APPROVE: &str = "Not available here: this preview does not change your rules.";
 /// Why a control can't be used now: what a press on it says.
 pub const WHY_NOT_READ: &str = "Nothing is listed yet: wait for the read of the folders the cleaners look at.";
 pub const WHY_BUSY: &str = "The folders the cleaners look at are being read now.";
 pub const WHY_NO_USUAL: &str = "None of your usual ones is here to tick, or they are all ticked already.";
-pub const WHY_FETCH_OFF: &str = "Community cleaners are turned off: turn them on in Settings > AI and connections.";
 /// Review and Preview with nothing ticked, and Preview while it counts.
 pub const WHY_NOTHING_TICKED: &str = "Nothing is ticked: tick what should go first.";
 pub const WHY_COUNTING: &str = "Preview is counting what would go now.";
-pub const WHY_OFFLINE: &str = "Sprawl is set to stay offline: change it in Settings > AI and connections.";
 const MEMORY_SAVE_SUMMARY: &str = "Couldn't save Advisor memory. See Details.";
 const AMBER_WARNING: &str = "takes time to get back";
 const MEMORY_READ_SUMMARY: &str = "Couldn't read Advisor memory. Saving is off. See Details.";
@@ -156,17 +148,11 @@ pub enum Hit {
     GoalTick,
     Preview,
     Review,
-    AskTab,
     KeepMore,
     Definition,
     Files,
     Explorer,
-    AskPart,
-    Fetch,
-    CommunitySwitch,
     LeftOut,
-    Approve,
-    AskUnknown,
     /// The list's scroll bar, the details pane's and the rail's.
     ListBar,
     SideBar,
@@ -175,6 +161,9 @@ pub enum Hit {
     Flow(FlowHit),
     /// Preview's Close.
     PreviewClose,
+    /// The details pane's two tabs: Details, and Ask the AI (which says it returns in 2.1).
+    PaneDetails,
+    PaneAsk,
 }
 
 impl From<FlowHit> for Hit {
@@ -251,7 +240,7 @@ fn fixture_tool_held(f: &Finding, owner_tools: bool) -> bool {
 }
 
 /// What a read's report shows that is worked out once with it: the folders no cleaner knows,
-/// what the AI's proposed cleaners match now, who answers the AI, and the community cleaners'
+/// what the AI's proposed cleaners match now, and the community cleaners'
 /// fetch.
 #[derive(Clone, Debug, Default)]
 pub struct Derived {
@@ -259,12 +248,11 @@ pub struct Derived {
     /// By the proposed cleaner's id: how many parts and bytes it matches now (None: it can't be
     /// matched against this read).
     pub proposals: HashMap<String, Option<(usize, u64)>>,
-    pub ai: Provider,
     pub community: sprawl_advisor::community::Status,
 }
 
 impl Derived {
-    /// Worked out for `tree` and `catalogue`, with `memory`'s proposals; the AI's config and the
+    /// Worked out for `tree` and `catalogue`, with `memory`'s proposals; the
     /// community's status come from the live profile only.
     pub fn of(tree: &Tree, catalogue: &[sprawl_advisor::cleaners::CleanerDef], memory: &Memory, fixture: Option<&sprawl_advisor::privacy::Places>) -> Derived {
         let mut unclaimed = match fixture {
@@ -276,8 +264,8 @@ impl Derived {
         };
         unclaimed.truncate(UNCLAIMED_MAX);
         let proposals = memory.cleaner_proposals.iter().map(|p| (p.cleaner.id.clone(), sprawl_advisor::cleaners::match_now(tree, &p.cleaner).ok())).collect();
-        let (ai, community) = if fixture.is_none() { (sprawl_advisor::config::AiConfig::load().provider, sprawl_advisor::community::status()) } else { (Provider::Off, Default::default()) };
-        Derived { unclaimed, proposals, ai, community }
+        let community = if fixture.is_none() { sprawl_advisor::community::status() } else { Default::default() };
+        Derived { unclaimed, proposals, community }
     }
 }
 
@@ -532,6 +520,8 @@ pub struct CleanersPage {
     pub left_shown: bool,
     pub list_scroll: f32,
     pub side_scroll: f32,
+    /// The pane's Ask the AI tab is on show.
+    pub ask: bool,
     pub rail_scroll: f32,
     /// The summary's height (and the legend's width it was laid out for) held while a clean-up
     /// runs or its result shows: a read made under the result (at the run's end, after a Put
@@ -629,6 +619,7 @@ impl CleanersPage {
             left_shown: false,
             list_scroll: 0.0,
             side_scroll: 0.0,
+            ask: false,
             rail_scroll: 0.0,
             summary_held: None,
             reveal: false,
@@ -1916,6 +1907,10 @@ impl CleanersPage {
     /// click sequence is swallowed (`flow.rows_moved`, follow-up 2 to PR 24).
     pub fn act(&mut self, hit: &Hit) -> bool {
         let above = self.around_result();
+        // picking a part or a privacy row brings its details back
+        if matches!(hit, Hit::Part(..) | Hit::Privacy(_)) {
+            self.ask = false;
+        }
         let changed = self.act_now(hit);
         let now = self.around_result();
         if above.is_some() && now.is_some() && above != now {
@@ -2048,6 +2043,8 @@ impl CleanersPage {
                     self.preview_start();
                 }
             }
+            Hit::PaneDetails => self.ask = false,
+            Hit::PaneAsk => self.ask = true,
             Hit::PreviewClose => {
                 self.preview = None;
                 if self.sel == Some(Sel::Preview) {
@@ -2060,10 +2057,6 @@ impl CleanersPage {
                 }
             }
             Hit::Flow(h) => self.flow_act(h),
-            Hit::AskTab | Hit::AskPart | Hit::AskUnknown => self.note = Some(NOT_HERE_AI.into()),
-            Hit::Fetch => self.note = Some(NOT_HERE_FETCH.into()),
-            Hit::CommunitySwitch => self.note = Some(NOT_HERE_SETTING.into()),
-            Hit::Approve => self.note = Some(NOT_HERE_APPROVE.into()),
             Hit::LeftOut => self.left_shown = !self.left_shown,
             Hit::KeepMore => self.keep_more(),
             Hit::Definition => {
@@ -2754,6 +2747,9 @@ impl CleanersPage {
                     if what == "privacy-sel" {
                         self.reveal = true;
                     }
+                }
+                "ask" => {
+                    self.act(&Hit::PaneAsk);
                 }
                 "safe" => {
                     self.act(&Hit::TickSafe);
