@@ -1065,7 +1065,7 @@ pub const RECOVERY: &str = "recovery";
 /// What Restore preference defaults leaves as it is ([`Draft::restore_all`]).
 macro_rules! recovery_help {
     () => {
-        "Keeps scan history, saved searches, the Keep list, program folders, the AI provider and what the Advisor remembers."
+        "Keeps scan history, saved searches, program folders and what the Advisor remembers."
     };
 }
 
