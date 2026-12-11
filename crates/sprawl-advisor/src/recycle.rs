@@ -24,8 +24,10 @@ pub struct Bin {
 }
 
 impl Bin {
-    #[cfg(test)]
-    pub(crate) fn new(dir: PathBuf, drive: String, room: u64) -> Result<Self, String> {
+    /// A bin at `dir` (a test's own folder): for this crate's tests, and a front end's with
+    /// feature `test-support`, so no test sends anything to the real Recycle Bin.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(dir: PathBuf, drive: String, room: u64) -> Result<Self, String> {
         let pinned = sprawl_core::local::directory(&dir).map_err(|e| format!("Recycle Bin path isn't a stable plain local folder: {e}"))?;
         Ok(Self { dir: pinned.path.clone(), drive, room, pinned: std::sync::Arc::new(pinned) })
     }
