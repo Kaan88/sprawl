@@ -135,6 +135,7 @@ impl Cleanup {
         self.reviewed_tools.get_mut().clear();
         self.reviewed_compressions.get_mut().clear();
         self.reviewed_edits.get_mut().clear();
+        self.drawn_edits.get_mut().clear();
         self.review = true;
     }
 
@@ -145,6 +146,7 @@ impl Cleanup {
         self.reviewed_tools.get_mut().clear();
         self.reviewed_compressions.get_mut().clear();
         self.reviewed_edits.get_mut().clear();
+        self.drawn_edits.get_mut().clear();
         self.confirmation_selection = None;
         self.measuring = None;
     }
@@ -161,6 +163,7 @@ impl Cleanup {
         self.reviewed_tools.get_mut().clear();
         self.reviewed_compressions.get_mut().clear();
         self.reviewed_edits.get_mut().clear();
+        self.drawn_edits.get_mut().clear();
         self.confirmation_selection = Some(next);
         true
     }
@@ -179,6 +182,7 @@ impl Cleanup {
             self.armed = None;
             self.measuring = None;
             self.reviewed_edits.get_mut().clear();
+            self.drawn_edits.get_mut().clear();
             self.gen += 1;
             return had;
         }
@@ -196,6 +200,7 @@ impl Cleanup {
         self.measuring = None;
         // what a confirmation showed was for the report it was on
         self.reviewed_edits.get_mut().clear();
+        self.drawn_edits.get_mut().clear();
         self.gen += 1;
         self.context = next;
         true
@@ -3751,6 +3756,11 @@ mod run_tests {
         c.note_edit_review(&f, Some(&clean::Preview { files: 1, rows: 26, biggest: vec![(db.clone(), 1)], ..Default::default() }));
         c.shown_edit_reviews();
         assert_eq!(c.edit_ceiling(&f), Ok(26));
+        // round 12 #5: a draw made before the review began again isn't published by a later show
+        c.note_edit_review(&f, Some(&clean::Preview { files: 1, rows: 26, biggest: vec![(db.clone(), 1)], ..Default::default() }));
+        c.begin_review();
+        c.shown_edit_reviews();
+        assert!(c.edit_ceiling(&f).is_err(), "the earlier review's draw went with it");
     }
 
     /// What each refresh of the Keep list does, in turn: fails, or finds a new Keep.
