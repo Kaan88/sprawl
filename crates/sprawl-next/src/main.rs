@@ -2503,7 +2503,8 @@ impl Next {
     /// off, the window closed).
     fn watch_sync(&mut self) {
         let want = self.page.tree.as_ref()
-            .filter(|t| t.method != sprawl_core::ScanMethod::Csv && self.page.header.job.is_none())
+            // the map-measuring run has no use for it, and nothing in it may change meanwhile
+            .filter(|t| t.method != sprawl_core::ScanMethod::Csv && self.page.header.job.is_none() && self.bench.is_none())
             .filter(|_| self.page.settings.bool("oPulses").unwrap_or(true))
             .map(|t| (t.path_of(ROOT), self.page.scan_id));
         if self.watching.as_ref().map(|(r, id, _)| (r.clone(), *id)) == want {
@@ -5122,7 +5123,7 @@ impl Next {
     /// menu, the drive picker's list, a Search menu): the boxes do not have the keyboard meanwhile.
     fn popup_open(&self) -> bool {
         let p = &self.page;
-        p.help_card.is_some() || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
+        p.help_card.is_some() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
     }
 
     /// The box that has the keyboard and takes typing: the search box on its page, or the filter
