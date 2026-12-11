@@ -677,9 +677,11 @@ impl Spare {
         never().all_hits(&s).into_iter().any(crate::safety::found_by_name) && !(self.was_warned(p) && !never().in_app_data(&s))
     }
 
-    /// `p`, or a folder above it, is one of the items the Delete's warning named.
+    /// `p`, or a folder above it, is one of the items the Delete's warning named, matched name
+    /// by name exactly as named: a grant, so another spelling (`a\vault.kdbx` for a named `A`)
+    /// isn't covered. A folder named covers what is inside it, in its own spelling.
     pub fn was_warned(&self, p: &Path) -> bool {
-        self.warned.as_ref().is_some_and(|w| w.iter().any(|w| within_ascii(p, w)))
+        self.warned.as_ref().is_some_and(|w| w.iter().any(|w| p.starts_with(w)))
     }
 
     /// `p` itself is one of the items the Delete's warning named, exactly as it named it: a
@@ -5951,9 +5953,14 @@ pub(crate) mod tests {
         assert!(prof.join("Default").join("Network").join("Cookies").exists() && prof.join("disk.vhdx").exists());
         assert!(prof.join("Default").join("Login Data").exists(), "a profile's Login Data, by its folder's name");
         assert!(!prof.join("a.txt").exists());
-        // warned about one of them only (in another case): the other stays
+        // warned about another spelling of one (round 12 #3: a grant matches exactly): all stay
         make();
-        let only_disk = Spare { warned: Some(warned_set([PathBuf::from(prof.join("DISK.vhdx").to_string_lossy().to_string())])), ..Default::default() };
+        let other_case = Spare { warned: Some(warned_set([prof.join("DISK.vhdx")])), ..Default::default() };
+        let o = run(&prof, &Action::Remove, &other_case, &AtomicBool::new(false), &mut |_| {});
+        assert_eq!(o.kept_protected, 3, "{:?}", o.problems);
+        assert!(prof.join("disk.vhdx").exists(), "a warning for DISK.vhdx doesn't grant disk.vhdx");
+        // warned about one of them, as named: the others stay
+        let only_disk = Spare { warned: Some(warned_set([prof.join("disk.vhdx")])), ..Default::default() };
         let o = run(&prof, &Action::Remove, &only_disk, &AtomicBool::new(false), &mut |_| {});
         assert_eq!(o.kept_protected, 2, "{:?}", o.problems);
         assert!(!prof.join("disk.vhdx").exists() && prof.join("Default").join("Network").join("Cookies").exists());
@@ -6856,6 +6863,22 @@ pub(crate) mod tests {
         spare.warned = Some(warned_set([tb.clone(), tb.join("A.kdbx")]));
         run(&tb, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
         assert!(lower.exists(), "another spelling isn't granted");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 12 #3: name grants match exactly. An unchanged `a.kdbx` beside a
+    /// granted `A.kdbx` stays; a grant for the folder `A` covers `A\vault.kdbx`, not
+    /// `a\vault.kdbx`.
+    #[test]
+    fn name_grants_match_exactly() {
+        let base = repo_dir("grant-exact");
+        std::fs::write(base.join("a.kdbx"), b"v").unwrap();
+        let spare = Spare { warned: Some(warned_set([base.join("A.kdbx")])), ..Default::default() };
+        let o = run(&base, &Action::Clear { days: 0 }, &spare, &AtomicBool::new(false), &mut |_| {});
+        assert!(base.join("a.kdbx").exists(), "{:?}", o.problems);
+        let folder = Spare { warned: Some(warned_set([base.join("A")])), ..Default::default() };
+        assert!(folder.was_warned(&base.join("A").join("vault.kdbx")));
+        assert!(!folder.was_warned(&base.join("a").join("vault.kdbx")));
         let _ = std::fs::remove_dir_all(&base);
     }
 
