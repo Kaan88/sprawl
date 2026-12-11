@@ -7,7 +7,7 @@ Moved here on 2026-12-11 from a session scratch file so it survives. Items were 
 These need a person at the PC (UAC prompts, Explorer, a real update). Some need a release build and a published 2.0 release.
 
 - HAND CHECK before release: delete preview-build (rounds 3-6) registry backups on test machines.
-- Batch 18 checklist: restore --from-setup de-elevation (1.0.16 updater runs Setup elevated; the app reopens elevated until then). Batch 22: wire oUpdates.
+- `--from-setup` de-elevation: done in code (`main.rs` `installed_copy_steps` calls `lifecycle::drop_admin_after_setup`); still needs the hand check after a real Setup-driven update (the copy Setup starts must reopen as the user). `oUpdates` is wired (batch 22).
 - Hand checks (owed after merge): 18a right-click folder+drive; 18b restart from Tree and Advisor with ticks, Always Run decline, HKLM AdminSwitches; 22b VM: 1.0.16 all-users via Setup, per-user swap + recovery folder gone, Inno /CLOSEAPPLICATIONS vs hidden window, elevated hand-off.
 - All-users install (PR 49): needs a RELEASE build and a 2.0 release (before 2.0 ships, the latest release is WinUI 1.0.16). From a per-user copy, Options > Restart as Administrator > Install for all users. Expect UAC, Setup installs to Program Files, new copy opens as the user and removes the per-user copy.
 
@@ -81,3 +81,11 @@ Still needs hands:
   - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.
   - The cleanup receipt log's lines have no singular ("freed 1 bytes, 1 files", "left 1 items ...": `cleanup_logic.rs` ~3164-3215). Use `format::plural`.
   - `commands_logic::paths_copied_note` is used nowhere: remove it.
+- PR 53 (batch 24) reviews, for 2.1:
+  - The full review of the whole port, moved to 2.1 by the owner.
+  - Check that the files inside Setup (its embedded payload) are the same bytes as the standalone `sprawl.exe` and DLL the manifest lists (`sprawl-release build` hashes the standalone copies only).
+  - A per-user copy that has `sprawl.exe` but no bootstrap DLL stops the other Sprawl windows before `recovery::prepare` finds the DLL missing and refuses: check the folder first.
+  - Explorer verbs ("Scan with Sprawl") registered by preview builds still point at `sprawl-next.exe`; nothing refreshes them to `sprawl.exe`.
+  - The VC++ runtime: the port is built without `crt-static`; check on the clean-VM hand check that it starts without the redistributable, or link it statically.
+  - `tools/fetch-pkg.ps1` reuses an extracted package folder that is already there, even a damaged one: check it (or its hash) before reusing.
+  - The Restore test pins the 14 Theme options that return in 2.1; once they are live, drop them from `settings_theme::UNAVAILABLE` and Restore resets them again.

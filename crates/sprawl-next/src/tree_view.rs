@@ -13,10 +13,10 @@
 //!
 //! Deliberately not here: rename in place, delete, move and every other change to a file, and
 //! the row menu itself (the host opens it where [`Reaction::row_menu`] says).
-//! TODO(port): F2 rename (`search_rename` / the Tree View row rename of the WinUI front end's
-//! `commands.rs`), Delete and Shift+Delete (`State::delete` in `commands.rs`), the row menu's
-//! commands (`menu.rs`), and the Owner column's data (`State::owner_of` in `advisor.rs`, which
-//! needs the Advisor's analysis: until a host gives [`TreeView::owner`] the column is empty).
+//! Delete, Shift+Delete and the row menu's commands are the host's (`deleting`, `row_action`).
+//! 1.0.16 renamed only Search's results (F2, back in 2.1), never a Tree View row.
+//! TODO(port): the Owner column's data (`State::owner_of` in the WinUI front end's `advisor.rs`,
+//! which needs the Advisor's analysis: until a host gives [`TreeView::owner`] the column is empty).
 
 use std::collections::HashSet;
 use std::rc::Rc;

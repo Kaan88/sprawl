@@ -44,21 +44,25 @@
 //! are read on workers so the window can draw while those reads run.
 //!
 //! What it writes: settings of its own in Sprawl's settings file (the window's place
-//! `nextWindow`, the results table's columns `nextSearchColumns`) and the two switches it
+//! `nextWindow`, the columns of Search, Tree View and File View `nextSearchColumns`,
+//! `nextTreeColumns`, `nextFileColumns`) and the two switches it
 //! shares with the WinUI front end (`oHeader`, `oAuto`), through Sprawl's own settings code,
 //! which keeps every other line; a CSV export when asked; and, on its Save, the Settings page's
 //! keys, through the page's draft's store. A `--screenshot`, `--time-first-paint` or `--seconds`
 //! run writes no settings (pictures of Settings use the store that never writes), and a
 //! `--screenshot` or `--seconds` with no value is refused rather than opening a window that would.
 //!
-//! What deletes: only the clean-up the Advisor and Cleaners share (`clean_flow`), started by the
-//! review sheet's red button after 1.0.16's gates, and the Advisor's Uncompress and the result's
-//! Put back, which undo a compress or a registry part; each after its own question. A clean-up
-//! that runs keeps the window awake, brings the scan up to date when it ends, and a close is
-//! asked about first (stopped after the item in hand, then the window closes).
+//! What deletes: the clean-up the Advisor and Cleaners share (`clean_flow`), started by the
+//! review sheet's red button after 1.0.16's gates; the manual Delete of rows of the scan on
+//! screen (`deleting`, 1.0.16's checks through `sprawl_shell::manual_delete`); and the
+//! Advisor's Uncompress and the result's Put back, which undo a compress or a registry part;
+//! each after its own question. A clean-up that runs keeps the window awake, brings the scan up
+//! to date when it ends, and a close is asked about first (stopped after the item in hand, then
+//! the window closes). Updates (`updates`, `update_steps`) replace the program's own files, as
+//! 1.0.16's did.
 //!
-//! Deliberately not here: the Delete and Move commands, a wipe, updates, elevation (those menu
-//! rows are greyed), and the map.
+//! Deliberately not here, until 2.1: the wipes (Overwrite and delete, Wipe free space), the setup
+//! wizard, the AI and MCP, the alerts, and Search's rename (F2). Their menu rows are greyed.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 

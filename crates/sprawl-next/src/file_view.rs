@@ -9,8 +9,9 @@
 //!
 //! Deliberately not here: rename in place, delete, move and every other change to a file, and
 //! the row menu itself (the host opens it where [`Reaction::row_menu`] says).
-//! TODO(port): F2 rename, Delete and Shift+Delete (`State::delete` in the WinUI front end's
-//! `commands.rs`), Ctrl+C of the picked files, and the row menu's commands (`menu.rs`).
+//! Delete, Shift+Delete and the row menu's commands are the host's (`deleting`, `row_action`).
+//! 1.0.16 renamed only Search's results (F2, back in 2.1), never a File View row.
+//! TODO(port): Ctrl+C of the picked files.
 
 use std::rc::Rc;
 use std::sync::Arc;
