@@ -1985,6 +1985,12 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
         o.kept(keep);
         return;
     }
+    // protected by its name, as anything inside it would be: only the warning's own exceptions
+    // go, on either route (to the bin or for good)
+    if spare.protects(path) {
+        o.kept_protected += 1;
+        return;
+    }
     let ft = spare.since.map(filetime);
     // the folder it is in, met before anything here changes it (see RunCtx)
     let parent_now = || win::open_attrs(parent).ok().map(|(_, i)| i.newest);
@@ -6794,6 +6800,34 @@ pub(crate) mod tests {
         let s = surprises_watching(std::slice::from_ref(&base), &kept, 5, &stop, &watch).unwrap();
         assert_eq!(s.readable, [file], "inside a kept folder: never reached, not readable");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 11 #1: a selected item's own name is protected as anything inside
+    /// it would be. 25 picked disk images, the warning naming 20: those go, the other five
+    /// stay, to the bin and for good alike.
+    #[test]
+    fn a_selected_items_own_name_is_protected() {
+        for to_bin in [false, true] {
+            let base = repo_dir(if to_bin { "own-name-bin" } else { "own-name" });
+            let disks: Vec<PathBuf> = (0..25).map(|i| base.join(format!("disk{i:02}.vhdx"))).collect();
+            for d in &disks {
+                std::fs::write(d, b"x").unwrap();
+            }
+            let spare = Spare { warned: Some(warned_set(disks[..20].iter().cloned())), ..Default::default() };
+            let mut bin = test_bin(&base, u64::MAX);
+            let mut protected = 0;
+            for d in &disks {
+                let o = run_ctx(d, &Action::Remove, &spare, to_bin.then_some(&mut bin), &AtomicBool::new(false), &mut RunCtx::hand_picked(), &mut |_| {});
+                protected += o.kept_protected;
+            }
+            assert!(disks[..20].iter().all(|d| !d.exists()), "to the bin: {to_bin}: the named ones go");
+            assert!(disks[20..].iter().all(|d| d.exists()), "to the bin: {to_bin}: the five not named stay");
+            assert_eq!(protected, 5, "to the bin: {to_bin}");
+            if to_bin {
+                assert_eq!(in_bin(&base).len(), 20);
+            }
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     /// Astra on PR 27, round 10 #6: a watched path is noted as read only as the very path
