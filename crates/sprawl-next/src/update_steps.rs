@@ -150,9 +150,10 @@ impl Next {
         self.saves && self.profile && !self.time && self.bench.is_none()
     }
 
-    /// A scan, a clean-up or another file operation runs: no update starts or goes in.
+    /// A scan, a clean-up, a manual Delete (or its check) or another file operation runs: no
+    /// update starts or goes in.
     fn update_busy(&self) -> bool {
-        self.page.header.job.is_some() || self.page.slots.iter().any(|s| s.file_op_running())
+        self.page.header.job.is_some() || self.page.slots.iter().any(|s| s.file_op_running()) || self.page.deleting.card()
     }
 
     /// The bar's line under the notes (1.0.16's `UpdateStatus`): a failure or refusal, in
