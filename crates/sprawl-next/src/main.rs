@@ -7409,11 +7409,8 @@ mod tests {
         assert!(n.draft_writer().is_none());
     }
 
-    /// The results table's columns changed (a column resized, one hidden from its menu) and kept
-    /// through `save_table`; a Settings Save of an unrelated setting then leaves the table as
-    /// it is.
     thread_local! {
-        /// What this test's window handed to `program_folders` (see `folders_loaded`).
+        // What this test's window handed to `program_folders` (see `folders_loaded`).
         static FOLDERS_LOADED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
@@ -7459,6 +7456,9 @@ mod tests {
         assert_eq!(n.writer.as_ref().unwrap().flush(Duration::from_secs(5)), Ok(()));
     }
 
+    /// The results table's columns changed (a column resized, one hidden from its menu) and kept
+    /// through `save_table`; a Settings Save of an unrelated setting then leaves the table as
+    /// it is.
     #[test]
     fn a_table_change_then_an_unrelated_settings_save_keeps_the_table_as_it_is() {
         let dir = temp("table-save");
