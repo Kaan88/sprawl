@@ -488,6 +488,7 @@ pub(crate) const TOKENS: &[Token] = &[
 // ---------------------------------------------------------------- the options, as values
 
 /// A colour token's `#AARRGGBB` as a number.
+#[cfg(test)]
 fn argb(s: &str) -> Option<u32> {
     u32::from_str_radix(s.strip_prefix('#')?, 16).ok()
 }
@@ -505,7 +506,9 @@ pub(crate) fn lighter(six: &str) -> String {
     format!("#{:02X}{:02X}{:02X}", at(16), at(8), at(0))
 }
 
-use sprawl_shell::theme_colours::{self, channel, chroma, ratio};
+use sprawl_shell::theme_colours::{self, channel};
+#[cfg(test)]
+use sprawl_shell::theme_colours::{chroma, ratio};
 
 #[allow(dead_code)] // The Theme page will read the names; until it exists, the tests are the only caller.
 impl Accent {
@@ -941,6 +944,7 @@ impl Look {
 
 /// The card of a surfaces family before the accent is mixed in (Tinted starts from Ink's): the
 /// colour the accent's strength is measured against.
+#[cfg(test)]
 fn plain_card(surfaces: Surfaces, light: bool) -> u32 {
     theme_colours::plain_card(surfaces.name(), light)
 }
