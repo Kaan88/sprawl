@@ -904,7 +904,7 @@ fn an_unclean_database_is_held_with_its_reason_on_the_sheet_and_at_the_press() {
     let held = held_at_press(&mut b, &world);
     // the reason carried on after the comma, lower case: "...not cleaned, the browser didn't..."
     let said = format!("history: not cleaned, t{}", &UNCLEAN[1..]);
-    assert!(UNCLEAN.starts_with("The browser") && held.iter().any(|h| *h == said), "{held:?}");
+    assert!(UNCLEAN.starts_with("The browser") && held.contains(&said), "{held:?}");
 }
 
 /// PR 27 rounds 9 and 12 in the port: the sheet names a database's side files with their
