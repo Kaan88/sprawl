@@ -1698,7 +1698,7 @@ impl Page {
                 if slot.hides_footer() {
                     slot.show_said(self.said.as_deref());
                 }
-                slot.paint(p, l.pane, &f, TABS[self.tab]);
+                slot.paint(p, l.pane, &f);
             }
         }
 

@@ -19,7 +19,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::theme::Palette;
 use sprawl_core::Tree;
@@ -532,8 +532,6 @@ pub enum Slot {
     Search,
     /// A body built in its own file: Tree View and File View are pointed here when they merge.
     Built(Box<dyn Body>),
-    /// No page yet: the pane names the tab.
-    Placeholder,
 }
 
 #[allow(dead_code)]
@@ -564,20 +562,14 @@ impl Slot {
         }
     }
 
-    /// Draws the pane's room (not the Search page's: the page draws that). `tab` names the
-    /// tab, for the placeholder's line.
-    pub fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame, tab: &str) {
+    /// Draws the pane's room (not the Search page's: the page draws that).
+    pub fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
         match self {
             Slot::Search => {}
             Slot::Built(body) => {
                 let old = p.clip(pane);
                 body.paint(p, pane, f);
                 p.restore(old);
-            }
-            Slot::Placeholder => {
-                let text = format!("{tab}: {}", sprawl_shell::later::SOON);
-                let w = p.measure(Face::Ui, 14.0, &text).min(pane.w);
-                p.text(Face::Ui, 14.0, pane.x + (pane.w - w) / 2.0, pane.y + pane.h / 3.0, &text, f.pal.faint, pane.w);
             }
         }
     }
