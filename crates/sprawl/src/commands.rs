@@ -1525,18 +1525,20 @@ fn after_check(found: Result<sprawl_advisor::clean::Surprises, String>, prior: O
     // naming them (`readable_now`, up to RELEASES_SHOWN; the rest stay promised, and the
     // question says so); a re-check that sees what the question saw doesn't ask again.
     use sprawl_advisor::clean::{ascii_key, RELEASES_SHOWN};
+    // still unseen is a protection (folded); read is a grant: the very path, exactly as the
+    // question had it, or it stays promised
     let now: std::collections::HashSet<String> = found.unseen.iter().map(|p| ascii_key(p)).collect();
-    let read: std::collections::HashSet<String> = found.readable.iter().map(|p| ascii_key(p)).collect();
+    let read: std::collections::HashSet<&std::path::Path> = found.readable.iter().map(PathBuf::as_path).collect();
     let (mut named, mut more, mut still) = (Vec::new(), 0u64, Vec::new());
     for p in &prior.unseen {
-        let k = ascii_key(p);
-        if now.contains(&k) {
+        if now.contains(&ascii_key(p)) {
             continue;
         }
-        if read.contains(&k) && named.len() < RELEASES_SHOWN {
+        let read_now = read.contains(p.as_path());
+        if read_now && named.len() < RELEASES_SHOWN {
             named.push(p.clone());
         } else {
-            more += u64::from(read.contains(&k));
+            more += u64::from(read_now);
             still.push(p.clone());
         }
     }
@@ -1568,15 +1570,16 @@ fn found_more(before: &sprawl_advisor::clean::Surprises, now: &sprawl_advisor::c
 }
 
 /// The Keep list for a Delete that took `take`: the entries the question went past
-/// (`take.waived`, the check's own entries, matched with ASCII letters folded as NTFS does)
-/// are dropped; every other keeps, one added after the question too, even where it covers an
+/// (`take.waived`, the check's own entries, matched exactly as the question showed them: an
+/// entry that differs even in case keeps, as a case-sensitive folder would need) are dropped;
+/// every other keeps, one added after the question too, even where it covers an
 /// item the question listed. What the check couldn't see keeps too: a yes takes new items, and
 /// the question couldn't list any in there. So do the Keep entries past those the question
 /// listed (`take.keeps_unshown`), even if another window has taken one off the list since.
 pub(crate) fn keeps_after(kept: &[PathBuf], take: &Take) -> Vec<PathBuf> {
-    use sprawl_advisor::clean::ascii_key;
-    let waived: std::collections::HashSet<String> = take.waived.iter().map(|w| ascii_key(w)).collect();
-    let mut out: Vec<PathBuf> = kept.iter().filter(|k| !waived.contains(&ascii_key(k))).cloned().collect();
+    // a grant: exact, never folded
+    let waived: std::collections::HashSet<&std::path::Path> = take.waived.iter().map(PathBuf::as_path).collect();
+    let mut out: Vec<PathBuf> = kept.iter().filter(|k| !waived.contains(k.as_path())).cloned().collect();
     out.extend(take.unseen.iter().cloned());
     out.extend(take.keeps_unshown.iter().cloned());
     out
@@ -2381,13 +2384,13 @@ mod tests {
     }
 
     /// The worker's Keep list: the entries the check found for the kept items the question
-    /// listed go, whatever their case; others keep.
+    /// listed go, exactly as listed; others keep, one that differs only in case too.
     #[test]
     fn the_keeps_shown_are_dropped_and_no_others() {
         let waived = vec![PathBuf::from(r"C:\Build\Target\Keep"), PathBuf::from(r"C:\Build"), PathBuf::from(r"C:\Build\Target\Keep\deep")];
         let take = Take { kept: vec![PathBuf::from(r"C:\Build\Target\Keep")], waived, ..Default::default() };
         let kept = [PathBuf::from(r"c:\build\target\keep"), PathBuf::from(r"C:\Build"), PathBuf::from(r"C:\Build\Target\Keep\deep"), PathBuf::from(r"C:\Build\Target\Keeper"), PathBuf::from(r"D:\Other")];
-        assert_eq!(keeps_after(&kept, &take), [PathBuf::from(r"C:\Build\Target\Keeper"), PathBuf::from(r"D:\Other")]);
+        assert_eq!(keeps_after(&kept, &take), [PathBuf::from(r"c:\build\target\keep"), PathBuf::from(r"C:\Build\Target\Keeper"), PathBuf::from(r"D:\Other")]);
         assert_eq!(keeps_after(&kept, &Take::default()), kept);
         // ASCII folding only: a look-alike (a Kelvin sign for the K) is another name
         let kelvin = Take { kept: vec![PathBuf::from("C:\\\u{212A}eep")], waived: vec![PathBuf::from("C:\\\u{212A}eep")], ..Default::default() };
@@ -2517,6 +2520,29 @@ mod tests {
         match after_check(Ok(Surprises { all_new: Some(vec![]), ..Default::default() }), Some(asked)) {
             AfterCheck::Go(t) => assert!(t.unseen.contains(&private)),
             _ => panic!("nothing seen, nothing released: the yes stands"),
+        }
+    }
+
+    /// Astra on PR 27, round 10 #6: what grants permission matches exactly as the question
+    /// showed it. A Keep on `A` waived, a Keep on `a` (another item in a case-sensitive folder,
+    /// or added since) holds; a watched `A` the re-check didn't open, while it opened `a`,
+    /// stays promised. What protects stays folded: a Keep on `a` still keeps `A`.
+    #[test]
+    fn a_grant_matches_exactly_as_shown() {
+        use sprawl_advisor::clean::Surprises;
+        let (upper, lower) = (PathBuf::from(r"C:\t\A"), PathBuf::from(r"C:\t\a"));
+        let take = Take { kept: vec![upper.clone()], waived: vec![upper.clone()], ..Default::default() };
+        let keep = keeps_after(&[upper.clone(), lower.clone()], &take);
+        assert_eq!(keep, std::slice::from_ref(&lower), "the waived entry goes; the other spelling holds");
+        let spare = sprawl_advisor::clean::Spare { keep, ..Default::default() };
+        assert!(spare.keeps(&lower) && spare.keeps(&upper), "and protects as the Keep list always did");
+        // the question promised to leave `A`; the re-check opened `a`, not `A`
+        let asked = Surprises { all_new: Some(vec![]), unseen: vec![upper.clone()], ..Default::default() };
+        let found = Surprises { all_new: Some(vec![]), readable: vec![lower.clone()], ..Default::default() };
+        match after_check(Ok(found), Some(asked)) {
+            AfterCheck::Go(t) => assert!(t.unseen.contains(&upper) && keeps_after(&[], &t).contains(&upper), "still promised: {t:?}"),
+            AfterCheck::Ask(a) => panic!("nothing released, nothing new: no question ({:?})", a.readable_now),
+            AfterCheck::Refused(w) => panic!("{w}"),
         }
     }
 

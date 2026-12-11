@@ -418,10 +418,12 @@ pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBo
 
 /// [`surprises`], noting which of `watch` (what an earlier question couldn't read) it opened or
 /// listed itself ([`Surprises::readable`]). One it never reached (inside a kept folder, or one
-/// it couldn't read) isn't noted.
+/// it couldn't read) isn't noted. A path is noted only as the very one watched, matched
+/// exactly: noting it releases it, so another spelling (`a` for a watched `A`, another item in
+/// a case-sensitive folder) isn't it.
 pub fn surprises_watching(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBool, watch: &[PathBuf]) -> Result<Surprises, String> {
-    let watch: std::collections::HashSet<String> = watch.iter().map(|p| ascii_key(p)).collect();
-    let watched = |p: &Path| !watch.is_empty() && watch.contains(&ascii_key(p));
+    let watch: std::collections::HashSet<&Path> = watch.iter().map(PathBuf::as_path).collect();
+    let watched = |p: &Path| !watch.is_empty() && watch.contains(p);
     let mut s = Surprises { all_new: Some(Vec::new()), ..Default::default() };
     // cloud placeholders seen as they are, as the Delete will see them ([`run_ctx`])
     let _shown = win::expose_placeholders()?;
@@ -6791,6 +6793,21 @@ pub(crate) mod tests {
         let kept = Spare { keep: vec![p.clone()], ..Default::default() };
         let s = surprises_watching(std::slice::from_ref(&base), &kept, 5, &stop, &watch).unwrap();
         assert_eq!(s.readable, [file], "inside a kept folder: never reached, not readable");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 10 #6: a watched path is noted as read only as the very path
+    /// watched. Watching `A` while the folder holds `a`: the check opened `a`, not `A`.
+    #[test]
+    fn a_watched_path_is_matched_exactly() {
+        let base = repo_dir("watch-exact");
+        let lower = base.join("a");
+        std::fs::write(&lower, b"a").unwrap();
+        let stop = AtomicBool::new(false);
+        let s = surprises_watching(std::slice::from_ref(&base), &Spare::default(), 5, &stop, &[base.join("A")]).unwrap();
+        assert!(s.readable.is_empty(), "another spelling isn't the path watched: {:?}", s.readable);
+        let s = surprises_watching(std::slice::from_ref(&base), &Spare::default(), 5, &stop, std::slice::from_ref(&lower)).unwrap();
+        assert_eq!(s.readable, [lower], "the very path is");
         let _ = std::fs::remove_dir_all(&base);
     }
 
