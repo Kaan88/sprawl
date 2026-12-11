@@ -78,6 +78,8 @@ enum Mark {
     Value,
     /// Disabled, with this line in the place of its help.
     Disabled(String),
+    /// A note that wraps into its card as one block (the toolkit's paragraph).
+    Paragraph,
 }
 
 /// A section's form, and what its rows stand for.
@@ -98,9 +100,6 @@ pub struct Built {
     pub synced: u64,
     marks: Vec<(u32, Mark)>,
     group_help: Vec<(String, String)>,
-    /// Each note's text and the rows it is shown in (one line each), for the page to flow it
-    /// into lines that fit its card (`SettingsPage::fit_notes`).
-    pub notes: Vec<(String, Vec<u32>)>,
 }
 
 impl Built {
@@ -166,7 +165,6 @@ struct Rows<'a> {
     headings: Vec<String>,
     first: Vec<u32>,
     group_help: Vec<(String, String)>,
-    notes: Vec<(String, Vec<u32>)>,
     /// A heading was just pushed: the next row is the group's first.
     fresh: bool,
     /// The setting whose first row comes next, and the first rows recorded.
@@ -179,7 +177,7 @@ struct Rows<'a> {
 
 impl<'a> Rows<'a> {
     fn new(d: &'a Draft, list_page: usize) -> Rows<'a> {
-        Rows { d, rows: Vec::new(), slots: Vec::new(), marks: Vec::new(), headings: Vec::new(), first: Vec::new(), group_help: Vec::new(), notes: Vec::new(), fresh: false, key: None, keys: Vec::new(), typed: Vec::new(), list_page }
+        Rows { d, rows: Vec::new(), slots: Vec::new(), marks: Vec::new(), headings: Vec::new(), first: Vec::new(), group_help: Vec::new(), fresh: false, key: None, keys: Vec::new(), typed: Vec::new(), list_page }
     }
 }
 
@@ -212,21 +210,20 @@ impl<'a> Rows<'a> {
         self.group_help.push((heading.to_string(), text.to_string()));
     }
 
-    /// A line of plain information: one row for each sentence until the page has drawn it, then
-    /// the lines that fit its card ([`Draft::note_lines`]).
+    /// A line of plain information: one row for each sentence, as a note is one line.
     fn note(&mut self, text: &str) {
-        let d = self.d;
-        let lines: Vec<String> = match d.note_lines.get(text) {
-            Some(lines) => lines.clone(),
-            None => text.split_inclusive(". ").map(|s| s.trim().to_string()).collect(),
-        };
-        let mut ids = Vec::new();
-        for line in lines {
-            let id = self.add(Slot::Plain, |id| Row::toggle(id, line, false));
+        for sentence in text.split_inclusive(". ") {
+            let id = self.add(Slot::Plain, |id| Row::toggle(id, sentence.trim(), false));
             self.mark(id, Mark::Note);
-            ids.push(id);
         }
-        self.notes.push((text.to_string(), ids));
+    }
+
+    /// Plain information under the row before it, as one block that wraps into its card (a
+    /// `\n` starts a line): the toolkit's paragraph, with no line above it or inside it.
+    fn paragraph(&mut self, text: &str) -> u32 {
+        let id = self.add(Slot::Plain, |id| Row::toggle(id, text, false));
+        self.mark(id, Mark::Paragraph);
+        id
     }
 
     /// A button row: the label, a button at the right, perhaps a line under the label.
@@ -400,22 +397,33 @@ impl<'a> Rows<'a> {
                 } else {
                     wizard_logic::history_disk_summary(&disk.summary(), crate::listing::size)
                 };
-                if disk.clearing() {
-                    let id = self.action(Act::HistoryClear, p.label, "Clearing\u{2026}", "");
-                    self.mark(id, Mark::Disabled(summary));
-                } else if disk.can_clear() {
-                    self.action(Act::HistoryClear, p.label, if disk.armed { "Press again to delete them all" } else { "Clear" }, &summary);
+                // the label and what History holds under it stay put in every state; at the right,
+                // Clear, or while a worker runs what it is doing (no button: nothing to press)
+                let working = if disk.clearing() {
+                    Some("Clearing\u{2026}")
+                } else if disk.arming() {
+                    Some("Counting\u{2026}")
                 } else {
-                    let id = self.add(Slot::Plain, |id| Row::text(id, p.label, summary));
+                    None
+                };
+                if let Some(working) = working {
+                    let id = self.action(Act::HistoryClear, p.label, "", &summary);
+                    self.mark(id, Mark::Controls(RowControls::new().pill(working).pill_pressable(false)));
+                } else if disk.can_clear() || disk.armed() {
+                    self.action(Act::HistoryClear, p.label, if disk.armed() { "Press again to delete them all" } else { "Clear" }, &summary);
+                } else {
+                    let id = self.add(Slot::Plain, |id| Row::text(id, p.label, "").help(summary));
                     self.mark(id, Mark::Value);
                 }
-                // under it, 1.0.16's help; once Clear is pressed, what the next press deletes; once
-                // it cleared, what it did
-                match (&disk.note, disk.armed, &disk.counted) {
-                    (_, true, Some(Ok(counted))) => self.note(&sprawl_shell::history_disk::confirm_note(counted, crate::listing::size)),
-                    (Some(note), _, _) => self.note(note),
-                    _ => self.note(p.help),
+                // under it, one block: 1.0.16's help always; once Clear is pressed, what the next
+                // press deletes; once it cleared, what it did
+                let mut text = p.help.to_string();
+                match (&disk.note, disk.armed(), &disk.counted) {
+                    (_, true, Some(Ok(counted))) => text += &format!("\n{}", sprawl_shell::history_disk::confirm_note(counted, crate::listing::size)),
+                    (Some(note), _, _) => text += &format!("\n{note}"),
+                    _ => {}
                 }
+                self.paragraph(&text);
             }
             "ai" => {
                 let ai = &env.ai;
@@ -540,7 +548,7 @@ use crate::settings_data::MODE_KEY as MODE;
 
 /// Makes the form: all of the rows, or only the group `only` (an index of the headings).
 fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
-    let Rows { rows, slots, marks, headings, first, group_help, keys, typed, notes, .. } = r;
+    let Rows { rows, slots, marks, headings, first, group_help, keys, typed, .. } = r;
     let rows = match only {
         Some(g) if g < headings.len() => {
             let at = |h: usize| rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::Header(_))).nth(h).map(|(i, _)| i);
@@ -564,7 +572,7 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
         style.dropdown_width = Some(212.0);
     }
     form = form.style(style);
-    let mut b = Built { form, slots, headings, first, only, keys, typed, synced: 0, marks, group_help, notes };
+    let mut b = Built { form, slots, headings, first, only, keys, typed, synced: 0, marks, group_help };
     b.apply();
     b.unfocus();
     b
@@ -612,6 +620,9 @@ impl Built {
                 }
                 Mark::Disabled(why) => {
                     f.set_disabled(*id, Some(why.clone()));
+                }
+                Mark::Paragraph => {
+                    f.show_as_paragraph(*id);
                 }
             }
         }

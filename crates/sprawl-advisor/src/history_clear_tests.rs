@@ -153,6 +153,7 @@ fn a_clear_deletes_what_its_count_showed_while_another_window_saves_and_reads() 
     });
     // c's two go; a's three stay, as the new delta is built on them; the two new ones stay
     assert_eq!((cleared.deleted, cleared.newer, cleared.left), (2, 2, 5), "{cleared:?}");
+    assert_eq!(cleared.held, 3, "a's three counted snapshots are kept for the new delta built on them, not 'in use'");
     let kept = list(&base);
     assert_eq!(kept.len(), 5);
     assert!(kept.iter().all(|e| e.root != Path::new(&c)), "the counted folder nothing hangs on is cleared");
@@ -221,12 +222,14 @@ fn a_clear_that_cannot_mark_itself_deletes_nothing() {
     let (dir, base) = scratch("clear-unmarked");
     let a = dir.join("a").display().to_string();
     prepare(&round(&a, 0), ago(600), false).save(&base, u64::MAX).unwrap();
-    // a folder where the mark goes: the mark can't replace it
+    // a folder with something in it where the mark goes: the mark can't replace it
     fs::create_dir_all(base.join(CLEARED_MARK)).unwrap();
+    fs::write(base.join(CLEARED_MARK).join("someone's.txt"), b"keep").unwrap();
     let counted = count(&base).unwrap();
     assert_eq!(counted.to_clear, 1);
-    assert!(clear_counted(&base, &counted).is_err());
+    assert!(clear_counted(&base, &counted).is_err_and(|e| e.to_string().contains("nothing was deleted")));
     assert_eq!(list(&base).len(), 1, "nothing deleted");
+    assert!(base.join(CLEARED_MARK).join("someone's.txt").exists(), "and nothing of the folder");
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -243,5 +246,256 @@ fn a_mark_from_the_future_does_not_stop_history() {
     fs::write(base.join(CLEARED_MARK), nanos(SystemTime::now()).to_string()).unwrap();
     assert!(prepare(&round(&a, 1), ago(5), false).save(&base, u64::MAX).is_err_and(|e| cleared_meanwhile(&e)));
     assert_eq!(list(&base).len(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn junction(at: &Path, to: &Path) {
+    let made = std::process::Command::new(crate::clean::system_dir().unwrap().join("cmd.exe"))
+        .args(["/C", "mklink", "/J"]).arg(at).arg(to).output().unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+/// What sits where the mark goes but isn't a mark Sprawl wrote (a folder, a link, a file too
+/// big to be one) is no mark: History goes on saving. A Clear replaces an empty folder or a link
+/// (the link itself, never what it points to) with its mark.
+#[test]
+fn a_mark_that_is_not_a_small_plain_file_does_not_stop_history() {
+    let (dir, base) = scratch("bad-mark");
+    let a = dir.join("a").display().to_string();
+    prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
+    let mark = base.join(CLEARED_MARK);
+    let target = dir.join("pointed-at");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("keep.txt"), b"keep").unwrap();
+    let shapes: [(&str, &dyn Fn()); 4] = [
+        ("an empty folder", &|| fs::create_dir(&mark).unwrap()),
+        ("a folder with a file in it", &|| { fs::create_dir(&mark).unwrap(); fs::write(mark.join("x"), b"x").unwrap(); }),
+        ("a junction", &|| junction(&mark, &target)),
+        ("a file too big to be a mark", &|| fs::write(&mark, vec![b'9'; 100]).unwrap()),
+    ];
+    for (i, (shape, make)) in shapes.iter().enumerate() {
+        make();
+        prepare(&round(&a, i as u64 + 1), ago(800 - 60 * i as u64), false).save(&base, u64::MAX)
+            .unwrap_or_else(|e| panic!("a save with {shape} at the mark: {e}"));
+        if *shape == "a folder with a file in it" {
+            fs::remove_dir_all(&mark).unwrap();
+        } else if *shape == "a file too big to be a mark" {
+            // a Clear replaces it with its own mark
+            let counted = count(&base).unwrap();
+            assert_eq!(clear_counted(&base, &counted).unwrap().deleted, counted.to_clear, "{shape}");
+            assert!(read_mark(&mark).unwrap().is_some());
+            fs::remove_file(&mark).unwrap();
+        } else {
+            // a Clear takes it away (the link itself) and marks
+            prepare(&round(&a, 9), ago(100), false).save(&base, u64::MAX).unwrap();
+            let counted = count(&base).unwrap();
+            let cleared = clear_counted(&base, &counted).unwrap();
+            assert_eq!(cleared.deleted, counted.to_clear, "{shape}: {cleared:?}");
+            assert!(fs::symlink_metadata(&mark).unwrap().is_file() && read_mark(&mark).unwrap().is_some(), "{shape}: marked");
+            fs::remove_file(&mark).unwrap();
+        }
+    }
+    assert!(target.join("keep.txt").exists(), "nothing through the junction");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A mark in use for a moment (being written) is read again: the save goes through.
+#[test]
+fn a_mark_in_use_for_a_moment_is_read_again() {
+    let (dir, base) = scratch("busy-mark");
+    let a = dir.join("a").display().to_string();
+    prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
+    let mark = base.join(CLEARED_MARK);
+    fs::write(&mark, nanos(SystemTime::now() - Duration::from_secs(600)).to_string()).unwrap();
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&mark).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        drop(held);
+    });
+    prepare(&round(&a, 1), ago(60), false).save(&base, u64::MAX).unwrap();
+    release.join().unwrap();
+    assert_eq!(list(&base).len(), 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A damaged mark is read by the time it was written: a scan accepted before turned away, one
+/// after saved.
+#[test]
+fn a_damaged_mark_is_read_by_when_it_was_written() {
+    let (dir, base) = scratch("damaged-mark");
+    let a = dir.join("a").display().to_string();
+    prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
+    fs::write(base.join(CLEARED_MARK), b"not a number").unwrap();
+    assert!(prepare(&round(&a, 1), ago(30), false).save(&base, u64::MAX).is_err_and(|e| cleared_meanwhile(&e)), "accepted before it was written");
+    std::thread::sleep(Duration::from_millis(30));
+    prepare(&round(&a, 2), SystemTime::now(), false).save(&base, u64::MAX).unwrap();
+    assert_eq!(list(&base).len(), 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Between the count and the clear a snapshot was rewritten in place (thinning writes a delta
+/// whole): the clear doesn't take it for the one counted. It keeps it, and the counted base it is
+/// built on. A Clear that deleted nothing leaves no mark: a scan accepted just before it is
+/// still saved.
+#[test]
+fn a_snapshot_rewritten_since_the_count_is_kept_and_a_clear_of_nothing_leaves_no_mark() {
+    let (dir, base) = scratch("rewritten");
+    let a = dir.join("a").display().to_string();
+    prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
+    prepare(&round(&a, 1), ago(800), false).save(&base, u64::MAX).unwrap();
+    let counted = count(&base).unwrap();
+    assert_eq!(counted.to_clear, 2);
+    let delta = list(&base).into_iter().find(|e| e.delta).expect("the second is a delta");
+    // rewritten whole: the same bytes, a new file
+    let bytes = fs::read(&delta.file).unwrap();
+    fs::remove_file(&delta.file).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&delta.file, &bytes).unwrap();
+    let accepted = SystemTime::now();
+    let cleared = clear_counted(&base, &counted).unwrap();
+    assert_eq!((cleared.deleted, cleared.newer, cleared.held, cleared.left), (0, 1, 1, 2), "{cleared:?}");
+    assert_eq!(list(&base).len(), 2);
+    assert!(!base.join(CLEARED_MARK).exists(), "nothing deleted: no mark");
+    prepare(&round(&a, 2), accepted - Duration::from_secs(1), false).save(&base, u64::MAX).unwrap();
+    assert_eq!(list(&base).len(), 3, "a scan accepted before a Clear of nothing is saved");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A Clear whose every deletion is refused (all in use) leaves the mark as it found it.
+#[test]
+fn a_clear_whose_deletions_all_fail_leaves_the_mark_as_it_was() {
+    let (dir, base) = scratch("all-refused");
+    let a = dir.join("a").display().to_string();
+    prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
+    let earlier = nanos(SystemTime::now() - Duration::from_secs(3600)).to_string();
+    fs::write(base.join(CLEARED_MARK), &earlier).unwrap();
+    let counted = count(&base).unwrap();
+    let e = list(&base).pop().unwrap();
+    let open = fs::OpenOptions::new().read(true).share_mode(1).open(&e.file).unwrap();
+    let cleared = clear_counted(&base, &counted).unwrap();
+    drop(open);
+    assert_eq!((cleared.deleted, cleared.left), (0, 1), "{cleared:?}");
+    assert_eq!(fs::read_to_string(base.join(CLEARED_MARK)).unwrap(), earlier, "the mark as it was");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A snapshot that couldn't be read when History was counted (in use) is still one the count
+/// showed: Clear deletes it once it can.
+#[test]
+fn a_snapshot_unreadable_at_the_count_is_cleared() {
+    let (dir, base) = scratch("unreadable-count");
+    let a = dir.join("a").display().to_string();
+    prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
+    let e = list(&base).pop().unwrap();
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&e.file).unwrap();
+    let counted = count(&base).unwrap();
+    drop(held);
+    assert_eq!((counted.to_clear, counted.unreadable), (1, 1), "{counted:?}");
+    let cleared = clear_counted(&base, &counted).unwrap();
+    assert_eq!((cleared.deleted, cleared.newer), (1, 0), "{cleared:?}");
+    assert!(list(&base).is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The mark's staging file left by a Clear that stopped half way is swept once it is a day old;
+/// one of today, and any other file, stays.
+#[test]
+fn a_clear_sweeps_the_marks_old_staging_file() {
+    let (dir, base) = scratch("mark-staging");
+    let a = dir.join("a").display().to_string();
+    prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
+    let old = base.join("0123abcd-4567-89ef.tmp");
+    let new = base.join("89abcdef-0123-4567.tmp");
+    let other = base.join("notes.tmp");
+    for f in [&old, &new, &other] {
+        fs::write(f, b"x").unwrap();
+    }
+    for f in [&old, &other] {
+        fs::OpenOptions::new().write(true).open(f).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3 * DAY)).unwrap();
+    }
+    clear_counted(&base, &count(&base).unwrap()).unwrap();
+    assert!(!old.exists(), "swept");
+    assert!(new.exists() && other.exists(), "not a day old, or not a staging file");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A scan whose time is when it started (an MCP scan) is decided by when it finished: a Clear
+/// while it ran doesn't turn it away.
+#[test]
+fn a_scan_is_judged_by_when_it_was_accepted() {
+    let (dir, base) = scratch("accepted");
+    let a = dir.join("a").display().to_string();
+    let started = ago(120);
+    fs::create_dir_all(&base).unwrap();
+    fs::write(base.join(CLEARED_MARK), nanos(SystemTime::now() - Duration::from_secs(60)).to_string()).unwrap();
+    assert!(prepare(&round(&a, 0), started, false).save(&base, u64::MAX).is_err_and(|e| cleared_meanwhile(&e)), "by its start");
+    prepare(&round(&a, 0), started, false).accepted_at(SystemTime::now()).save(&base, u64::MAX).unwrap();
+    assert_eq!(list(&base).len(), 1);
+    assert_eq!(list(&base)[0].taken, started, "the snapshot keeps the scan's own time");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Read again under the lock, only a settings file read whole that says off is off.
+#[test]
+fn only_a_settings_file_that_says_off_switches_a_save_off() {
+    let on = Retention::parse(|k| (k == "snapshots").then_some("1"));
+    let off = Retention::parse(|_| None);
+    let busy = || Err(io::Error::from_raw_os_error(32));
+    assert!(Retention::still_on(|| Ok(on)));
+    assert!(!Retention::still_on(|| Ok(off)));
+    assert!(Retention::still_on(busy), "can't be read: the save keeps its policy");
+    let tries = Cell::new(0);
+    assert!(!Retention::still_on(|| { tries.set(tries.get() + 1); if tries.get() == 1 { busy() } else { Ok(off) } }), "read again a moment later");
+}
+
+/// The 8.3 short spelling of `p`, when the volume has short names (else `p` as it is).
+fn short_form(p: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut out = vec![0u16; 1024];
+    // SAFETY: both buffers are valid for the lengths given.
+    let n = unsafe { windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(wide.as_ptr(), out.as_mut_ptr(), out.len() as u32) } as usize;
+    if n == 0 || n >= out.len() { return p.to_path_buf(); }
+    PathBuf::from(std::ffi::OsString::from_wide(&out[..n]))
+}
+
+/// A count made through one spelling of the snapshots folder and a Clear through another (its
+/// case changed, a `\\?\` prefix, the 8.3 short name a CI runner's TEMP has) see the same
+/// snapshots: the Clear deletes what was counted.
+#[test]
+fn a_clear_matches_its_count_whichever_spelling_the_folder_was_given_in() {
+    let (dir, base) = scratch("spelling-of-the-snapshots-folder");
+    let a = dir.join("a").display().to_string();
+    let mut spellings: Vec<(String, PathBuf)> = vec![
+        ("lower case".into(), PathBuf::from(base.display().to_string().to_lowercase())),
+        ("upper case".into(), PathBuf::from(base.display().to_string().to_uppercase())),
+        ("a \\\\?\\ prefix".into(), PathBuf::from(format!(r"\\?\{}", base.display()))),
+    ];
+    for i in 0..3 {
+        prepare(&round(&a, i), ago(900 - 60 * i), false).save(&base, u64::MAX).unwrap();
+    }
+    let short = short_form(&base);
+    if short != base {
+        spellings.push(("the 8.3 short name".into(), short));
+    } else {
+        eprintln!("this volume has no 8.3 names: the short spelling is not tried here");
+    }
+    let unmark = || { let _ = fs::remove_file(base.join(CLEARED_MARK)); };
+    for (what, spelling) in &spellings {
+        unmark();
+        prepare(&round(&a, 7), ago(300), false).save(&base, u64::MAX).unwrap();
+        let counted = count(&base).unwrap();
+        assert!(counted.to_clear > 0);
+        let cleared = clear_counted(spelling, &counted).unwrap();
+        assert_eq!((cleared.deleted, cleared.newer), (counted.to_clear, 0), "{what}: {}", spelling.display());
+        assert!(list(&base).is_empty(), "{what}");
+        // and the other way round: counted through it, cleared through the folder as made
+        unmark();
+        prepare(&round(&a, 8), ago(200), false).save(spelling, u64::MAX).unwrap();
+        let counted = count(spelling).unwrap();
+        assert!(counted.shown_files().iter().all(|f| f.starts_with(&counted.shown_files()[0].parent().unwrap())));
+        let cleared = clear_counted(&base, &counted).unwrap();
+        assert_eq!((cleared.deleted, cleared.newer), (counted.to_clear, 0), "{what}, the other way: {cleared:?}");
+    }
     fs::remove_dir_all(dir).unwrap();
 }

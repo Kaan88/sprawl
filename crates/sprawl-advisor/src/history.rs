@@ -70,12 +70,34 @@ impl Retention {
         Self { enabled, cap_mb, full_per_root }
     }
 
+    /// The saved policy; History off when the settings can't be read.
     pub fn load() -> Self {
-        let path = std::env::var_os("APPDATA").map(PathBuf::from);
-        let text = path.and_then(|p| sprawl_core::local::read_checked(&p, &["Sprawl"], "settings.ini", 1 << 20).ok().flatten())
-            .and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
-        Self::parse(|key| text.trim_start_matches('\u{feff}').lines().rev().filter_map(|l| l.split_once('='))
-            .find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim()))
+        Self::read().unwrap_or_else(|_| Self::parse(|_| None))
+    }
+
+    /// The saved policy, or why the settings file couldn't be read now (in use while it is
+    /// replaced, say). A settings file that isn't there is History off, as Sprawl's defaults
+    /// have it.
+    pub fn read() -> io::Result<Self> {
+        let Some(path) = std::env::var_os("APPDATA").map(PathBuf::from) else { return Ok(Self::parse(|_| None)) };
+        let bytes = sprawl_core::local::read_checked(&path, &["Sprawl"], "settings.ini", 1 << 20)?.unwrap_or_default();
+        let text = String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "settings.ini isn't UTF-8"))?;
+        Ok(Self::parse(|key| text.trim_start_matches('\u{feff}').lines().rev().filter_map(|l| l.split_once('='))
+            .find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim())))
+    }
+
+    /// Whether History is still on, read again for a save about to publish: only a settings
+    /// file read whole that says off is off. One that can't be read (twice, a moment apart)
+    /// leaves the save to the policy it was started with: a scan is never dropped because the
+    /// settings were being written as it finished.
+    pub fn still_on(read: impl Fn() -> io::Result<Self>) -> bool {
+        match read().or_else(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            read()
+        }) {
+            Ok(policy) => policy.enabled,
+            Err(_) => true,
+        }
     }
 }
 
@@ -231,6 +253,9 @@ pub struct Pending {
     pub size: u64,
     pub root: PathBuf,
     pub taken: SystemTime,
+    /// When the scan was finished and accepted: a Clear History made after it turns the save
+    /// away ([`cleared_since`]). The scan's time unless [`accepted_at`](Self::accepted_at) says.
+    accepted: SystemTime,
     /// The folders-only tree, kept so [`Pending::save`] can diff it against the previous
     /// snapshot on its thread.
     folders: Tree,
@@ -244,7 +269,7 @@ pub fn prepare(tree: &Tree, taken: SystemTime, full: bool) -> Pending {
     let folders = snapshot::folders_only(tree);
     let folders_body = snapshot::encode_ordered(&folders, taken);
     let full = full.then(|| snapshot::encode(tree, taken));
-    Pending { size: tree.nodes[sprawl_core::ROOT].size, root: tree.root_path.clone(), taken, folders, folders_body, full }
+    Pending { size: tree.nodes[sprawl_core::ROOT].size, root: tree.root_path.clone(), taken, accepted: taken, folders, folders_body, full }
 }
 
 /// A successful publication or pruning pass can leave History over its cap.
@@ -272,6 +297,13 @@ impl RetentionReport {
 }
 
 impl Pending {
+    /// The scan was finished at `at` (a scan whose time is when it started, as the MCP scan's
+    /// is): a Clear History before then does not turn its save away; one after it does.
+    pub fn accepted_at(mut self, at: SystemTime) -> Pending {
+        self.accepted = at.max(self.taken);
+        self
+    }
+
     /// Write into `base` and apply the retention policy with a total cap.
     pub fn save(self, base: &Path, cap_bytes: u64) -> io::Result<RetentionReport> {
         self.save_bounded(base, cap_bytes, crate::tuning::get(&crate::tuning::KEEP_FULL) as usize)
@@ -285,11 +317,12 @@ impl Pending {
         // History may be switched off (in this window's Settings or another's) while the
         // snapshot is encoded and staged: the saved switch is read again under the store lock,
         // just before anything is published
-        self.save_retained_gated(base, policy, stop, &|| Retention::load().enabled)
+        self.save_retained_gated(base, policy, stop, &|| Retention::still_on(Retention::read))
     }
 
     /// [`save_retained`](Self::save_retained), with the saved switch read again by `still_on`
-    /// under the store lock: the caller's own way of reading the policy it passed.
+    /// under the store lock: the caller's own way of reading the policy it passed (see
+    /// [`Retention::still_on`]: a read that fails is not "off").
     pub fn save_retained_while(self, base: &Path, policy: Retention, still_on: &dyn Fn() -> bool) -> io::Result<RetentionReport> {
         self.save_retained_gated(base, policy, &|| false, still_on)
     }
@@ -379,7 +412,7 @@ impl Pending {
         check()?;
         // Under the lock, so no Clear and no switch-off can come between these and the publish.
         gate()?;
-        if cleared_since(&base.path, self.taken)? { return Err(io::Error::other(ClearedMeanwhile)); }
+        if cleared_since(&base.path, self.accepted)? { return Err(io::Error::other(ClearedMeanwhile)); }
         if !root_exists()? {
             write_atomic_until(dir, "root.txt", false, check, |f| f.write_all(self.root.to_string_lossy().as_bytes()))?;
         }
@@ -962,21 +995,28 @@ const STAGING_STALE: Duration = Duration::from_secs(DAY);
 /// process stages outside the lock, and its file is minutes old at most), each opened as
 /// itself and removed through that handle. Under the store lock, as all of trimming is.
 fn sweep_staging(base: &sprawl_core::local::Directory, now: SystemTime) {
-    use std::os::windows::fs::MetadataExt;
     let Ok(dirs) = fs::read_dir(&base.path) else { return };
+    // the snapshots folder's own: the Clear mark's staging file
+    sweep_staging_in(&base.path, now);
     for d in dirs.flatten() {
         if !d.file_type().is_ok_and(|t| t.is_dir()) { continue; }
         let Ok(held) = sprawl_core::local::directory(&d.path()) else { continue };
-        let Ok(files) = fs::read_dir(&held.path) else { continue };
-        for f in files.flatten() {
-            if !f.file_name().to_str().is_some_and(staging_name) { continue; }
-            let Ok(file) = fs::OpenOptions::new().access_mode(0x0001_0080).share_mode(1 | 2 | 4).custom_flags(0x0020_0000 | 0x0010_0000).open(f.path()) else { continue };
-            let Ok(meta) = file.metadata() else { continue };
-            let plain = meta.is_file() && meta.file_attributes() & (0x400 | 0x1000 | 0x0004_0000 | 0x0040_0000) == 0;
-            let stale = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= STAGING_STALE);
-            if plain && stale {
-                let _ = delete(&file);
-            }
+        sweep_staging_in(&held.path, now);
+    }
+}
+
+/// Deletes the stale staging files directly in `dir` (never in a folder under it).
+fn sweep_staging_in(dir: &Path, now: SystemTime) {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(files) = fs::read_dir(dir) else { return };
+    for f in files.flatten() {
+        if !f.file_name().to_str().is_some_and(staging_name) { continue; }
+        let Ok(file) = fs::OpenOptions::new().access_mode(0x0001_0080).share_mode(1 | 2 | 4).custom_flags(0x0020_0000 | 0x0010_0000).open(f.path()) else { continue };
+        let Ok(meta) = file.metadata() else { continue };
+        let plain = meta.is_file() && meta.file_attributes() & (0x400 | 0x1000 | 0x0004_0000 | 0x0040_0000) == 0;
+        let stale = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= STAGING_STALE);
+        if plain && stale {
+            let _ = delete(&file);
         }
     }
 }
@@ -1049,9 +1089,29 @@ impl Counted {
     /// `e` is one of the snapshots counted, still as it was then: the same file of the same
     /// root, and, if it could be opened then, the same file by identity, size and time. A
     /// snapshot saved since, or rewritten since (thinning writes a delta whole), is not.
+    /// Whichever spelling the snapshots folder was given in for the count and for the clear
+    /// (case, a `\\?\` prefix, a short 8.3 name), the same file and root match: paths are
+    /// compared by [`path_key`].
     fn shows(&self, e: &Entry) -> bool {
-        self.shown.iter().any(|s| s.file == e.file && root_id(&s.root).is_some() && root_id(&s.root) == root_id(&e.root)
+        let root = |r: &Path| root_id(r).map(|id| path_key(Path::new(&id)));
+        self.shown.iter().any(|s| path_key(&s.file) == path_key(&e.file) && root(&s.root).is_some() && root(&s.root) == root(&e.root)
             && s.seen.as_ref().is_none_or(|(identity, bytes, modified)| *identity == e.identity && *bytes == e.bytes && *modified == e.modified))
+    }
+}
+
+/// A path as Windows matches it: no `\\?\` prefix, backslashes, no trailing one, any case. The
+/// store's listings give canonical long names; only their case can differ with the spelling
+/// the caller gave the snapshots folder in.
+fn path_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.trim_end_matches('\\').to_lowercase()
+}
+
+impl Counted {
+    #[cfg(test)]
+    pub(crate) fn shown_files(&self) -> Vec<PathBuf> {
+        self.shown.iter().map(|s| s.file.clone()).collect()
     }
 }
 
@@ -1107,13 +1167,15 @@ pub fn clear(base: &Path) -> io::Result<(usize, usize)> {
 #[derive(Debug, Default, PartialEq)]
 pub struct Cleared {
     pub deleted: usize,
-    /// Snapshots still there, those of `unknown` and `newer` included.
+    /// Snapshots still there, those of `unknown`, `newer` and `held` included.
     pub left: usize,
     /// The folders History can't tell the scanned root of, each with how many snapshot files
     /// it holds: left for the user to look at, and named so they can.
     pub unknown: Vec<(PathBuf, usize)>,
     /// Snapshots the count Clear was asked on didn't show (saved or rewritten since): kept.
     pub newer: usize,
+    /// Of those it did show, the ones a kept newer one is built on: kept with it.
+    pub held: usize,
 }
 
 /// [`clear`], with the folders it left alone.
@@ -1135,20 +1197,59 @@ fn clear_with(base: &Path, shown: &dyn Fn(&Entry) -> bool) -> io::Result<Cleared
         Some(32 | 33) => io::Error::new(io::ErrorKind::WouldBlock, "History is busy; try again shortly."),
         _ => e,
     })?;
+    sweep_staging(&base, SystemTime::now());
     let check = || Ok(());
     let (rows, unknown) = inventory(&base, &check)?;
     let total = rows.len() + unknown.iter().map(|(_, n)| n).sum::<usize>();
-    let Ok(entries) = rows.into_iter().map(|f| f.entry).collect::<io::Result<Vec<_>>>() else { return Ok(Cleared { deleted: 0, left: total, unknown, newer: 0 }); };
+    let Ok(entries) = rows.into_iter().map(|f| f.entry).collect::<io::Result<Vec<_>>>() else {
+        return Ok(Cleared { deleted: 0, left: total, unknown, newer: 0, held: 0 });
+    };
     let remove: Vec<PathBuf> = entries.iter().filter(|e| shown(e)).map(|e| e.file.clone()).collect();
     let newer = entries.len() - remove.len();
-    // A save of a scan taken before now that is still on its way publishes nothing after
-    // this ([`cleared_since`]); marked before the first deletion, or nothing is deleted.
-    mark_cleared(&base.path)?;
+    let held = held_for_newer(&entries, &remove, &check)?;
+    // A save of a scan accepted before now that is still on its way publishes nothing after
+    // this ([`cleared_since`]): the mark goes down right before the first deletion, or nothing
+    // is deleted. A Clear that deletes nothing (nothing counted, or every deletion refused)
+    // leaves the mark as it was.
+    let before = mark_now(&base.path);
+    let marked = std::cell::Cell::new(false);
+    let unmarked = std::cell::RefCell::new(None);
     let plan = Plan { remove, promote: Vec::new() };
-    let deleted = apply_with(&entries, &plan, &check, promote, remove_entry_checked)?.0.unwrap_or(0);
-    // and again, for a scan taken while this ran (the first mark holds if this one fails)
-    let _ = mark_cleared(&base.path);
-    Ok(Cleared { deleted, left: total - deleted, unknown, newer })
+    let deleted = apply_with(&entries, &plan, &check, promote, |e, check| {
+        if !marked.get() {
+            if let Err(err) = mark_cleared(&base.path) {
+                let why = io::Error::new(err.kind(), format!("History couldn't mark itself cleared, so nothing was deleted: {err}"));
+                *unmarked.borrow_mut() = Some(why);
+                return Err(io::Error::other("not marked"));
+            }
+            marked.set(true);
+        }
+        remove_entry_checked(e, check)
+    })?.0.unwrap_or(0);
+    if let Some(err) = unmarked.into_inner() {
+        return Err(err);
+    }
+    if deleted == 0 {
+        if marked.get() { unmark(&base.path, before); }
+    } else {
+        // and again, for a scan accepted while this ran (the first mark holds if this one fails)
+        let _ = mark_cleared(&base.path);
+    }
+    Ok(Cleared { deleted, left: total - deleted, unknown, newer, held })
+}
+
+/// Of the snapshots a Clear is to delete (`remove`), how many a kept one (saved since the count)
+/// is built on: they stay with it.
+fn held_for_newer(entries: &[Entry], remove: &[PathBuf], check: &dyn Fn() -> io::Result<()>) -> io::Result<usize> {
+    let doomed: HashSet<&Path> = remove.iter().map(PathBuf::as_path).collect();
+    let bases = index_bases(entries, check)?;
+    let mut held: HashSet<&Path> = HashSet::new();
+    for e in entries.iter().filter(|e| !doomed.contains(e.file.as_path())) {
+        if let Some(links) = walk_bases(e, |cur| indexed_base(&bases, cur), check)? {
+            held.extend(links.iter().skip(1).map(|b| b.file.as_path()).filter(|f| doomed.contains(f)));
+        }
+    }
+    Ok(held.len())
 }
 
 /// The file in the snapshots folder that says when History was last cleared: nanoseconds since
@@ -1161,25 +1262,95 @@ fn nanos(t: SystemTime) -> u128 {
 
 fn mark_cleared(base: &Path) -> io::Result<()> {
     let at = nanos(SystemTime::now());
+    let path = base.join(CLEARED_MARK);
+    // a bad mark (a folder, a link) is taken away where it can be, so a Clear can mark again: an
+    // empty folder or the link itself, never what a link points to or a folder with anything in it
+    if let Ok(m) = fs::symlink_metadata(&path) {
+        if m.file_type().is_symlink() || is_reparse(&m) {
+            let _ = fs::remove_dir(&path).or_else(|_| fs::remove_file(&path));
+        } else if m.is_dir() {
+            let _ = fs::remove_dir(&path);
+        }
+    }
     write_atomic_until(base, CLEARED_MARK, true, &|| Ok(()), |file| write!(file, "{at}"))
 }
 
-/// History was cleared after a scan taken at `taken`: its save, still on its way when the user
-/// was told History was cleared, must not publish. A mark ahead of the clock (the clock was set
-/// back since) says nothing of this scan; a mark whose text is damaged is read by the time it
-/// was written.
-fn cleared_since(base: &Path, taken: SystemTime) -> io::Result<bool> {
-    let mut file = match sprawl_core::local::file(&base.join(CLEARED_MARK), 64) {
+fn is_reparse(m: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    m.file_attributes() & 0x400 != 0
+}
+
+/// The mark as it is now, to put back when a Clear deleted nothing: its text, or None when there
+/// was no mark (or only one that isn't a mark).
+fn mark_now(base: &Path) -> Option<Vec<u8>> {
+    let mut file = sprawl_core::local::file(&base.join(CLEARED_MARK), 64).ok()?;
+    let mut bytes = Vec::new();
+    file.file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// A Clear that deleted nothing leaves the mark as it found it: no scan is turned away by a
+/// Clear that cleared nothing.
+fn unmark(base: &Path, before: Option<Vec<u8>>) {
+    let path = base.join(CLEARED_MARK);
+    let _ = match before {
+        Some(bytes) => write_atomic_until(base, CLEARED_MARK, true, &|| Ok(()), |file| file.write_all(&bytes)),
+        None => fs::remove_file(&path),
+    };
+}
+
+/// The mark's time: None when there is none, or when what is there isn't a mark (a folder, a
+/// link, a cloud file, more than 64 bytes): that is said in the log and History goes on. An
+/// error only while it is in use (sharing), for the caller to try again.
+fn read_mark(path: &Path) -> io::Result<Option<u128>> {
+    let not_a_mark = |why: &dyn std::fmt::Display| {
+        eprintln!("History: {} isn't a mark Sprawl wrote ({why}); it is ignored.", path.display());
+        Ok(None)
+    };
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => return Err(e),
+        Err(e) => return not_a_mark(&e),
+        Ok(m) if !m.is_file() || is_reparse(&m) || m.len() > 64 => return not_a_mark(&"not a small plain file"),
+        Ok(_) => {}
+    }
+    let mut file = match sprawl_core::local::file(path, 64) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => return Err(e),
+        Err(e) => return not_a_mark(&e),
     };
     let mut text = String::new();
-    let at = match file.file.read_to_string(&mut text).ok().and_then(|_| text.trim().parse::<u128>().ok()) {
+    Ok(Some(match file.file.read_to_string(&mut text).ok().and_then(|_| text.trim().parse::<u128>().ok()) {
         Some(at) => at,
-        None => nanos(file.file.metadata()?.modified()?),
+        // damaged text: the time it was written
+        None => match file.file.metadata().and_then(|m| m.modified()) {
+            Ok(t) => nanos(t),
+            Err(e) => return not_a_mark(&e),
+        },
+    }))
+}
+
+/// History was cleared after a scan accepted at `accepted`: its save, still on its way when the
+/// user was told History was cleared, must not publish. A mark ahead of the clock (the clock was
+/// set back since) says nothing of this scan; a mark whose text is damaged is read by the time it
+/// was written; what isn't a mark is no mark. In use: tried again for a moment, then the save
+/// fails this once (the next one reads it again).
+fn cleared_since(base: &Path, accepted: SystemTime) -> io::Result<bool> {
+    let path = base.join(CLEARED_MARK);
+    let mut tries = 0;
+    let at = loop {
+        match read_mark(&path) {
+            Ok(at) => break at,
+            Err(e) if tries < 20 => {
+                let _ = e;
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
     };
-    Ok(nanos(taken) <= at && at <= nanos(SystemTime::now()))
+    Ok(at.is_some_and(|at| nanos(accepted) <= at && at <= nanos(SystemTime::now())))
 }
 
 /// The save published nothing: History is switched off ([`is_off`]).

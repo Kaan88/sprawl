@@ -580,7 +580,7 @@ impl State {
         self.prefs.page.begin_draft(&draft);
         self.prefs.draft = draft;
         self.prefs.note = None;
-        self.prefs.history_disk.armed = false;
+        self.prefs.history_disk.disarm();
         if !self.prefs.history_disk.busy() { self.prefs.history_disk.counted = None; }
         self.prefs.registry_backups = None;
         self.theme_begin();
@@ -903,7 +903,7 @@ impl State {
         self.prefs_harvest();
         self.prefs.page.select_group(group);
         self.prefs.note = None;
-        self.prefs.history_disk.armed = false;
+        self.prefs.history_disk.disarm();
         self.prefs_render();
         if let Ok(host) = find::<Border>(&self.root, "PfGroupHost") {
             if let Ok(group) = host.Child().and_then(|p| p.cast::<FrameworkElement>()).and_then(|p| find::<UIElement>(&p, "PfGroup")) {
@@ -1117,8 +1117,10 @@ impl State {
                 let summary = wizard_logic::history_disk_summary(&disk.summary(), |bytes| self.size(bytes));
                 let clear = if disk.clearing() {
                     r#"<Button x:Name="PfB_histClear" Content="Clearing..." IsEnabled="False"/>"#.into()
+                } else if disk.arming() {
+                    r#"<Button x:Name="PfB_histClear" Content="Counting..." IsEnabled="False"/>"#.into()
                 } else if disk.can_clear() {
-                    b("PfB_histClear", if disk.armed { "Press again to delete them all" } else { "Clear" })
+                    b("PfB_histClear", if disk.armed() { "Press again to delete them all" } else { "Clear" })
                 } else { String::new() };
                 x += &format!(
                     r##"<StackPanel Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" VerticalAlignment="Center"/>{}</StackPanel>"##,
@@ -1219,11 +1221,11 @@ impl State {
 
     /// A button inside a page.
     pub(crate) fn prefs_button(&mut self, name: &str) {
-        if name == "PfB_histClear" && !self.prefs.history_disk.can_clear() { return; }
+        if name == "PfB_histClear" && !self.prefs.history_disk.can_clear() && !self.prefs.history_disk.armed() { return; }
         self.prefs_harvest();
         self.prefs.note = None;
         if name != "PfB_histClear" {
-            self.prefs.history_disk.armed = false;
+            self.prefs.history_disk.disarm();
         }
         match name {
             n if n.starts_with("Tm") => self.theme_button(n),
@@ -1298,7 +1300,10 @@ impl State {
             }
             // the first press arms; the second clears what the count on screen showed
             "PfB_histClear" => {
-                self.prefs.history_disk.press(sprawl_advisor::history::base_dir(), || {});
+                // the first press counts again and arms on that count; a second press within the
+                // double-click time of arming is the same click and is ignored
+                let gap = sprawl_shell::history_disk::double_click_gap();
+                self.prefs.history_disk.press(sprawl_advisor::history::base_dir(), std::time::Instant::now(), gap, false, || {});
             }
             "PfB_progAdd" => {
                 if let Some(picked) = crate::dialogs::pick_setting_folder(self.hwnd, "Select a program folder") {
@@ -1637,7 +1642,7 @@ impl State {
             n if n.starts_with("PfSec") => {
                 self.prefs_harvest();
                 self.prefs.note = None;
-                self.prefs.history_disk.armed = false;
+                self.prefs.history_disk.disarm();
                 self.prefs.page.select(n[5..].parse().unwrap_or(0), 0);
                 self.wizard_show();
             }

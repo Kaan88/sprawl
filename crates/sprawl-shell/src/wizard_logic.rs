@@ -133,15 +133,22 @@ pub fn clear_note(cleared: std::io::Result<sprawl_advisor::history::Cleared>) ->
         return note;
     }
     let unknown: usize = c.unknown.iter().map(|(_, n)| n).sum();
-    if c.left > unknown + c.newer {
-        note += &format!(" Could not clear {}: in use, or needed by one that is. Try again when no scan is running.", c.left - unknown - c.newer);
+    let in_use = c.left.saturating_sub(unknown + c.newer + c.held);
+    if in_use > 0 {
+        note += &format!(" Could not clear {in_use}: in use, or needed by one that is. Try again when no scan is running.");
     }
-    // saved (or rewritten by thinning) after the count the confirmation showed: never deleted
+    // saved (or rewritten by thinning) after the count the confirmation showed, and the counted
+    // ones they are built on: never deleted
     if c.newer > 0 {
+        let snapshots = |n: usize| if n == 1 { "1 snapshot".to_string() } else { format!("{n} snapshots") };
+        let built_on = match c.held {
+            0 => String::new(),
+            n => format!(" and {} they are built on", snapshots(n)),
+        };
         note += &format!(
-            " Kept {} saved after History was counted; press Clear again for {}.",
-            if c.newer == 1 { "1 snapshot".to_string() } else { format!("{} snapshots", c.newer) },
-            if c.newer == 1 { "it" } else { "them" },
+            " Kept {} saved after History was counted{built_on}; press Clear again for {}.",
+            snapshots(c.newer),
+            if c.newer + c.held == 1 { "it" } else { "them" },
         );
     }
     if unknown > 0 {
@@ -162,20 +169,23 @@ pub fn clear_note(cleared: std::io::Result<sprawl_advisor::history::Cleared>) ->
 #[test]
 fn clear_history_names_what_it_left() {
     use sprawl_advisor::history::Cleared;
-    assert_eq!(clear_note(Ok(Cleared { deleted: 12, left: 0, unknown: Vec::new(), newer: 0 })), "Deleted 12 snapshots of History.");
-    let busy = clear_note(Ok(Cleared { deleted: 1, left: 3, unknown: Vec::new(), newer: 0 }));
+    assert_eq!(clear_note(Ok(Cleared { deleted: 12, left: 0, unknown: Vec::new(), newer: 0, held: 0 })), "Deleted 12 snapshots of History.");
+    let busy = clear_note(Ok(Cleared { deleted: 1, left: 3, unknown: Vec::new(), newer: 0, held: 0 }));
     assert_eq!(busy, "Deleted 1 snapshots of History. Could not clear 3: in use, or needed by one that is. Try again when no scan is running.");
     let folder = std::path::PathBuf::from(r"C:\Users\me\AppData\Local\Sprawl\history\0123456789abcdef");
-    let stray = clear_note(Ok(Cleared { deleted: 4, left: 2, unknown: vec![(folder.clone(), 2)], newer: 0 }));
+    let stray = clear_note(Ok(Cleared { deleted: 4, left: 2, unknown: vec![(folder.clone(), 2)], newer: 0, held: 0 }));
     assert!(stray.starts_with("Deleted 4 snapshots of History. Left alone: 2 snapshot files in ") && stray.contains(&folder.display().to_string()), "{stray}");
     assert!(!stray.contains("Could not clear"), "nothing else was left: {stray}");
-    let both = clear_note(Ok(Cleared { deleted: 0, left: 5, unknown: vec![(folder.clone(), 1)], newer: 0 }));
+    let both = clear_note(Ok(Cleared { deleted: 0, left: 5, unknown: vec![(folder.clone(), 1)], newer: 0, held: 0 }));
     assert!(both.contains("Could not clear 4:") && both.contains("Left alone: 1 snapshot file in "), "{both}");
     // the port's Clear deletes what its count showed: one saved since is kept, and said
-    let newer = clear_note(Ok(Cleared { deleted: 3, left: 2, unknown: Vec::new(), newer: 2 }));
+    let newer = clear_note(Ok(Cleared { deleted: 3, left: 2, unknown: Vec::new(), newer: 2, held: 0 }));
     assert_eq!(newer, "Deleted 3 snapshots of History. Kept 2 snapshots saved after History was counted; press Clear again for them.");
-    let all = clear_note(Ok(Cleared { deleted: 0, left: 4, unknown: vec![(folder, 1)], newer: 1 }));
+    let all = clear_note(Ok(Cleared { deleted: 0, left: 4, unknown: vec![(folder, 1)], newer: 1, held: 0 }));
     assert!(all.contains("Could not clear 2:") && all.contains("Kept 1 snapshot saved after") && all.contains("Left alone: 1 snapshot file"), "{all}");
+    // a counted snapshot a newer one is built on is kept with it, never "in use"
+    let held = clear_note(Ok(Cleared { deleted: 2, left: 3, unknown: Vec::new(), newer: 1, held: 2 }));
+    assert_eq!(held, "Deleted 2 snapshots of History. Kept 1 snapshot saved after History was counted and 2 snapshots they are built on; press Clear again for them.");
     assert!(clear_note(Err(std::io::Error::other("History is busy; try again shortly."))).starts_with("No snapshots were cleared: History is busy"));
 }
 

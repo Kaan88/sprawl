@@ -507,7 +507,9 @@ impl ScanState {
                     w.saving.store(true, Ordering::Relaxed);
                     // folders only (Fable AI review P3-10): small, and the first to go when History is over
                     // its cap, so a scan the AI asked for doesn't push out the user's own snapshots
-                    let prepared = crate::history::prepare(&tree, taken, false);
+                    // a Clear History made while the scan ran is before it was accepted: the
+                    // finish time decides, as the app's own scans do
+                    let prepared = crate::history::prepare(&tree, taken, false).accepted_at(SystemTime::now());
                     w.check()?;
                     match prepared.save_retained_until(&base, policy, &|| w.limit().is_some() || w.cancel.stopped()) {
                         Ok(report) => {

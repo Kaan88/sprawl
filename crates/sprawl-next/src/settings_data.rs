@@ -18,12 +18,13 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sprawl_advisor::config::{AiConfig, Provider};
 use sprawl_advisor::history::Counted;
-use sprawl_shell::history_disk::HistoryDisk;
+use sprawl_shell::history_disk::{HistoryDisk, Job, Worker};
 use sprawl_shell::prefs::{self, Kind, Pref, Sec, PREFS};
 use sprawl_shell::settings::{HistoryChoice, Settings};
 use sprawl_shell::theme_options::{self, Opt, Picks, OPTS, THEME_GROUPS};
@@ -210,13 +211,9 @@ pub struct Draft {
     /// Settings > History > History on disk: the count and Clear's two presses (shared with
     /// the WinUI front end). Not a setting: Clear acts at once, on a worker.
     pub history: HistoryLink,
-    /// A line of plain information too wide for its card, as the lines that fit it (measured
-    /// when the page was drawn: `SettingsPage::fit_notes`).
-    pub note_lines: HashMap<String, Vec<String>>,
 }
 
 /// Where History on disk counts and clears, and how its worker tells the window it is done.
-#[derive(Default)]
 pub struct HistoryLink {
     pub disk: HistoryDisk,
     /// The snapshots folder (`history::base_dir`); None in a picture or a timed run, which
@@ -224,8 +221,25 @@ pub struct HistoryLink {
     pub base: Option<PathBuf>,
     /// Runs on the worker when its result is in: the window polls the page.
     pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// The workers started (a window waits for a clear before it closes).
-    pub jobs: Vec<std::thread::JoinHandle<()>>,
+    /// The Clear workers started: the window waits for them before it closes (not for a count).
+    pub clears: Vec<std::thread::JoinHandle<()>>,
+    /// The count workers started, kept apart so a slow count is never taken for a clear.
+    pub counts: Vec<std::thread::JoinHandle<()>>,
+    /// A second press this soon after Clear armed is the same click: Windows' double-click time.
+    pub gap: Duration,
+}
+
+impl Default for HistoryLink {
+    fn default() -> HistoryLink {
+        HistoryLink {
+            disk: HistoryDisk::default(),
+            base: None,
+            wake: None,
+            clears: Vec::new(),
+            counts: Vec::new(),
+            gap: sprawl_shell::history_disk::double_click_gap(),
+        }
+    }
 }
 
 impl HistoryLink {
@@ -238,28 +252,36 @@ impl HistoryLink {
         }
     }
 
+    fn keep(&mut self, worker: Option<Worker>) {
+        self.clears.retain(|j| !j.is_finished());
+        self.counts.retain(|j| !j.is_finished());
+        match worker {
+            Some(Worker { job: Job::Clear, handle }) => self.clears.push(handle),
+            Some(Worker { handle, .. }) => self.counts.push(handle),
+            None => {}
+        }
+    }
+
     /// Counts History when the row is shown and nothing was counted yet.
     pub fn count_if_needed(&mut self) {
         if self.base.is_some() && self.disk.counted.is_none() && !self.disk.busy() {
             let wake = self.wake();
-            if let Some(job) = self.disk.count(self.base.clone(), wake) {
-                self.jobs.push(job);
-            }
+            let worker = self.disk.count(self.base.clone(), wake);
+            self.keep(worker);
         }
     }
 
-    /// A press of Clear: arms, or clears what the count showed ([`HistoryDisk::press`]). With no
-    /// snapshots folder (a picture) the second press says so and deletes nothing.
-    pub fn press(&mut self) -> Option<String> {
-        if self.base.is_none() && self.disk.armed {
-            self.disk.armed = false;
-            return Some("Not available here: this preview has no snapshots folder.".into());
+    /// A press of Clear (`repeat`: a held key's repeat): counts again and arms, or clears what
+    /// that count showed ([`HistoryDisk::press`]). With no snapshots folder (a picture, a timed
+    /// run) it is refused at once, as 1.0.16's screenshot mode refuses it, and says so.
+    pub fn press(&mut self, repeat: bool) -> Option<String> {
+        if self.base.is_none() {
+            self.disk.disarm();
+            return (!repeat).then(|| "Not available here: this preview has no snapshots folder.".into());
         }
         let wake = self.wake();
-        if let Some(job) = self.disk.press(self.base.clone(), wake) {
-            self.jobs.retain(|j| !j.is_finished());
-            self.jobs.push(job);
-        }
+        let worker = self.disk.press(self.base.clone(), Instant::now(), self.gap, repeat, wake);
+        self.keep(worker);
         None
     }
 }
@@ -419,7 +441,6 @@ impl Draft {
             settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None,
             looks_orig: looks.clone(), looks, custom_orig: custom.clone(), custom,
             history,
-            note_lines: HashMap::new(),
         }
     }
 

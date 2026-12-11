@@ -529,6 +529,8 @@ struct Next {
     snapshot_wait: Duration,
     /// The Clear History workers of Settings pages since left: the close waits for them too.
     history_clears: Vec<std::thread::JoinHandle<()>>,
+    /// How long the close waits for them, after the saves' wait: a deadline of its own.
+    clear_wait: Duration,
     /// What Settings' History on disk worker calls when it is done (the window's proxy).
     history_disk_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The thread that writes the settings, once one was written.
@@ -1178,6 +1180,7 @@ impl Next {
             snapshot_saves: Vec::new(),
             snapshot_wait: EXPORT_WAIT,
             history_clears: Vec::new(),
+            clear_wait: EXPORT_WAIT,
             history_disk_wake: None,
             writer: None,
             settings_applied: Default::default(),
@@ -2215,8 +2218,9 @@ impl Next {
             .all(|job| finished_within(job, until.saturating_duration_since(Instant::now())));
         // a Clear History still deleting: its store keeps every chain readable if it is cut off
         self.keep_history_clears();
+        let clear_until = Instant::now() + self.clear_wait;
         let clear_done = std::mem::take(&mut self.history_clears).iter()
-            .all(|job| finished_within(job, until.saturating_duration_since(Instant::now())));
+            .all(|job| finished_within(job, clear_until.saturating_duration_since(Instant::now())));
         let cleared = (!clear_done).then(|| "Clear History was still deleting snapshots; some may be left.".to_string());
         let memory = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|slot| slot.body())
             .and_then(|body| body.flush_memory(memory_limit).err());
@@ -2227,7 +2231,8 @@ impl Next {
     /// The Settings page's History on disk workers, kept by the window (the page may go first).
     pub(crate) fn keep_history_clears(&mut self) {
         if let Some(sp) = self.settings_open.as_mut() {
-            self.history_clears.extend(std::mem::take(&mut sp.draft.history.jobs));
+            // a count is not waited for: it deletes nothing
+            self.history_clears.extend(std::mem::take(&mut sp.draft.history.clears));
         }
         self.history_clears.retain(|j| !j.is_finished());
     }
@@ -6973,6 +6978,40 @@ mod tests {
         done.send(()).unwrap();
         assert_eq!(n.finish_quit(SETTINGS_FLUSH), None);
         release.send(()).unwrap();
+    }
+
+    /// A Clear History still running at the close is waited for on a deadline of its own (a
+    /// save that used up its wait does not shorten it), and said when it didn't finish; a count
+    /// (which deletes nothing) is never waited for or taken for a clear.
+    #[test]
+    fn closing_waits_for_a_clear_on_its_own_deadline_and_never_for_a_count() {
+        use std::sync::mpsc::channel;
+        let mut n = next();
+        n.snapshot_wait = Duration::from_millis(40);
+        n.clear_wait = Duration::from_secs(5);
+        let (release_save, save_waits) = channel::<()>();
+        n.snapshot_saves.push(std::thread::spawn(move || { let _ = save_waits.recv(); }));
+        // the clear ends after the saves' deadline, inside its own
+        n.history_clears.push(std::thread::spawn(|| std::thread::sleep(Duration::from_millis(150))));
+        assert_eq!(n.finish_quit(SETTINGS_FLUSH).as_deref(), Some("History was still saving the last scan; it may not have been kept."));
+        release_save.send(()).unwrap();
+        // one that runs past its own wait is said
+        n.clear_wait = Duration::from_millis(40);
+        let (release_clear, clear_waits) = channel::<()>();
+        n.history_clears.push(std::thread::spawn(move || { let _ = clear_waits.recv(); }));
+        assert_eq!(n.finish_quit(SETTINGS_FLUSH).as_deref(), Some("Clear History was still deleting snapshots; some may be left."));
+        release_clear.send(()).unwrap();
+        // a slow count on the open Settings page is not waited for, and nothing is said
+        let file = std::env::temp_dir().join(format!("sprawl-next-close-count-{}.ini", std::process::id()));
+        let mut sp = settings_host::build(n.page.settings.clone(), settings_data::Env::demo(), settings_data::Store::File(file), 0, &n.page, true);
+        let (release_count, count_waits) = channel::<()>();
+        sp.draft.history.counts.push(std::thread::spawn(move || { let _ = count_waits.recv(); }));
+        n.settings_open = Some(sp);
+        n.clear_wait = Duration::from_secs(5);
+        let started = Instant::now();
+        assert_eq!(n.finish_quit(SETTINGS_FLUSH), None);
+        assert!(started.elapsed() < Duration::from_secs(2), "the count was not waited for");
+        release_count.send(()).unwrap();
     }
 
     #[test]

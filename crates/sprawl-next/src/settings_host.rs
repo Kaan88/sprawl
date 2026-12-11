@@ -195,19 +195,18 @@ pub fn picture_history(sp: &mut SettingsPage, step: &str) {
     let folders = || ["C:\\Work", "D:\\Photos", "E:\\Archive", "D:\\Music"].iter().map(PathBuf::from).collect::<Vec<_>>();
     let disk = &mut sp.draft.history.disk;
     match step {
-        "armed" => disk.armed = true,
-        "armed-left" => {
-            *disk = HistoryDisk::showing(Some(Counted::stand_in(35, 380 << 20, folders(), vec![(stray, 3)])));
-            disk.armed = true;
-        }
+        "armed" => *disk = HistoryDisk::picture_armed(Counted::stand_in(38, 412 << 20, folders(), Vec::new())),
+        "armed-left" => *disk = HistoryDisk::picture_armed(Counted::stand_in(35, 380 << 20, folders(), vec![(stray, 3)])),
         "clearing" => *disk = HistoryDisk::picture_clearing(Counted::stand_in(38, 412 << 20, folders(), Vec::new())),
         "cleared" => {
             *disk = HistoryDisk::showing(Some(Counted::default()));
-            disk.note = Some(sprawl_shell::wizard_logic::clear_note(Ok(Cleared { deleted: 38, left: 0, unknown: Vec::new(), newer: 0 })));
+            disk.note = Some(sprawl_shell::wizard_logic::clear_note(Ok(Cleared { deleted: 38, left: 0, unknown: Vec::new(), newer: 0, held: 0 })));
         }
         "left" => {
-            *disk = HistoryDisk::showing(Some(Counted::stand_in(2, 24 << 20, vec![PathBuf::from("D:\\Photos")], vec![(stray.clone(), 2)])));
-            disk.note = Some(sprawl_shell::wizard_logic::clear_note(Ok(Cleared { deleted: 35, left: 4, unknown: vec![(stray, 2)], newer: 1 })));
+            // every kind of leftover at once: in use, saved since with a base it needs, and in a
+            // folder History can't place (the longest note, with a whole path)
+            *disk = HistoryDisk::showing(Some(Counted::stand_in(4, 24 << 20, vec![PathBuf::from("D:\\Photos")], vec![(stray.clone(), 2)])));
+            disk.note = Some(sprawl_shell::wizard_logic::clear_note(Ok(Cleared { deleted: 35, left: 6, unknown: vec![(stray, 2)], newer: 1, held: 1 })));
         }
         "empty" => *disk = HistoryDisk::showing(Some(Counted::default())),
         _ => {}

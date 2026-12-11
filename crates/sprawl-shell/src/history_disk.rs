@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use sprawl_advisor::history::{self, Counted};
 
@@ -19,16 +20,45 @@ pub struct Update {
     pub note: Option<String>,
 }
 
+/// What a worker does: counts History, counts it for a first press of Clear (which arms when the
+/// count comes back), or clears and counts again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job {
+    Count,
+    Arm,
+    Clear,
+}
+
+/// A worker started, and what it does (a window waits for a clear before it closes, not for a
+/// count).
+pub struct Worker {
+    pub job: Job,
+    pub handle: JoinHandle<()>,
+}
+
+/// How long after Clear is armed a second press is taken as the same click (a double-click) and
+/// ignored: Windows' double-click time.
+pub fn double_click_gap() -> Duration {
+    // SAFETY: no preconditions.
+    let ms = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    Duration::from_millis(if ms == 0 { 500 } else { u64::from(ms) })
+}
+
 /// The row's state: the last count, the worker counting or clearing, what the last Clear said,
 /// and whether Clear was pressed once.
 #[derive(Default)]
 pub struct HistoryDisk {
     /// None until a count came back; the reason when History couldn't be read.
     pub counted: Option<Result<Counted, String>>,
-    job: Option<(bool, Receiver<Update>)>,
+    job: Option<(Job, Receiver<Update>)>,
     pub note: Option<String>,
-    /// Clear was pressed once: the next press clears what `counted` shows.
-    pub armed: bool,
+    /// Clear was pressed once and the count it asked for came back: the next press clears what
+    /// `counted` shows.
+    armed: bool,
+    /// When it was armed: a press sooner than the double-click time after is ignored.
+    armed_at: Option<Instant>,
+    /// The first press's count is on its way and nothing pressed since: it arms when it comes.
+    arm_wanted: bool,
 }
 
 impl HistoryDisk {
@@ -41,7 +71,13 @@ impl HistoryDisk {
     #[doc(hidden)]
     pub fn picture_clearing(counted: Counted) -> HistoryDisk {
         let (_, rx) = mpsc::channel();
-        HistoryDisk { counted: Some(Ok(counted)), job: Some((true, rx)), ..Default::default() }
+        HistoryDisk { counted: Some(Ok(counted)), job: Some((Job::Clear, rx)), ..Default::default() }
+    }
+
+    /// The row with Clear pressed once on `counted`, for a picture.
+    #[doc(hidden)]
+    pub fn picture_armed(counted: Counted) -> HistoryDisk {
+        HistoryDisk { counted: Some(Ok(counted)), armed: true, ..Default::default() }
     }
 
     /// What the row says (1.0.16's numbers): snapshots, bytes, of them in use now. The files
@@ -60,7 +96,27 @@ impl HistoryDisk {
     }
 
     pub fn clearing(&self) -> bool {
-        self.job.as_ref().is_some_and(|(clearing, _)| *clearing)
+        self.job.as_ref().is_some_and(|(job, _)| *job == Job::Clear)
+    }
+
+    /// The first press's count is on its way.
+    pub fn arming(&self) -> bool {
+        self.job.as_ref().is_some_and(|(job, _)| *job == Job::Arm) && self.arm_wanted
+    }
+
+    /// Clear was pressed once: "Press again to delete them all".
+    pub fn armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Anything else was pressed: the first press is forgotten, and a count it asked for no
+    /// longer arms. True when there was one to forget.
+    pub fn disarm(&mut self) -> bool {
+        let was = self.armed || self.arm_wanted;
+        self.armed = false;
+        self.armed_at = None;
+        self.arm_wanted = false;
+        was
     }
 
     /// A worker is counting or clearing.
@@ -71,27 +127,41 @@ impl HistoryDisk {
     /// Counts History (the snapshots folder `base`; none: nothing to count) on a worker. `wake`
     /// runs on the worker once [`poll`](Self::poll) can take the result. Nothing starts while
     /// another worker runs.
-    pub fn count(&mut self, base: Option<PathBuf>, wake: impl FnOnce() + Send + 'static) -> Option<JoinHandle<()>> {
-        self.start_with(false, wake, move || work(base.as_deref(), None))
+    pub fn count(&mut self, base: Option<PathBuf>, wake: impl FnOnce() + Send + 'static) -> Option<Worker> {
+        self.start_with(Job::Count, wake, move || work(base.as_deref(), None))
     }
 
-    /// A press of Clear: the first arms it, the second clears what the count shows, on a
-    /// worker, and counts again. A press when Clear can't be pressed does nothing. The worker,
-    /// when one started (a window waits for it before it closes).
-    pub fn press(&mut self, base: Option<PathBuf>, wake: impl FnOnce() + Send + 'static) -> Option<JoinHandle<()>> {
+    /// A press of Clear at `at` (`repeat`: a held key's repeat). The first counts History again
+    /// and arms when that count comes back, so what the confirmation says (and the second press
+    /// deletes) is current. The second clears what that count showed, on a worker, and counts
+    /// again; one sooner than `gap` after it armed (the second click of a double-click) is
+    /// ignored, and so is a key's repeat and a press when Clear can't be pressed. The worker,
+    /// when one started.
+    pub fn press(&mut self, base: Option<PathBuf>, at: Instant, gap: Duration, repeat: bool, wake: impl FnOnce() + Send + 'static) -> Option<Worker> {
+        if repeat {
+            return None;
+        }
+        if self.armed {
+            if self.armed_at.is_some_and(|armed| at.saturating_duration_since(armed) < gap) {
+                return None;
+            }
+            if self.job.is_some() {
+                return None;
+            }
+            self.armed = false;
+            self.armed_at = None;
+            let Some(Ok(counted)) = self.counted.clone() else { return None };
+            return self.start_with(Job::Clear, wake, move || work(base.as_deref(), Some(&counted)));
+        }
         if !self.can_clear() {
             return None;
         }
-        if !self.armed {
-            self.armed = true;
-            return None;
-        }
-        self.armed = false;
-        let Some(Ok(counted)) = self.counted.clone() else { return None };
-        self.start_with(true, wake, move || work(base.as_deref(), Some(&counted)))
+        let worker = self.start_with(Job::Arm, wake, move || work(base.as_deref(), None));
+        self.arm_wanted = worker.is_some();
+        worker
     }
 
-    pub(crate) fn start_with(&mut self, clear: bool, wake: impl FnOnce() + Send + 'static, work: impl FnOnce() -> Update + Send + 'static) -> Option<JoinHandle<()>> {
+    pub(crate) fn start_with(&mut self, job: Job, wake: impl FnOnce() + Send + 'static, work: impl FnOnce() -> Update + Send + 'static) -> Option<Worker> {
         if self.job.is_some() {
             return None;
         }
@@ -101,14 +171,14 @@ impl HistoryDisk {
             wake();
         }) {
             Ok(handle) => {
-                self.job = Some((clear, rx));
-                if clear {
+                self.job = Some((job, rx));
+                if job != Job::Count {
                     self.note = None;
                 }
-                Some(handle)
+                Some(Worker { job, handle })
             }
             Err(e) => {
-                if clear {
+                if job == Job::Clear {
                     self.note = Some(format!("Couldn't start clearing History: {e}"));
                 } else {
                     self.counted = Some(Err(format!("Couldn't read History: {e}")));
@@ -118,9 +188,11 @@ impl HistoryDisk {
         }
     }
 
-    /// Takes the worker's result when it is in: true when the row changed.
+    /// Takes the worker's result when it is in: true when the row changed. The first press's
+    /// count arms Clear when it shows a snapshot and nothing else was pressed meanwhile.
     pub fn poll(&mut self) -> bool {
-        let Some((clear, rx)) = &self.job else { return false };
+        let Some((job, rx)) = &self.job else { return false };
+        let job = *job;
         match rx.try_recv() {
             Ok(update) => {
                 self.counted = Some(update.counted);
@@ -129,10 +201,14 @@ impl HistoryDisk {
                 }
             }
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) if *clear => self.note = Some("The History clear worker stopped before reporting a result.".into()),
+            Err(TryRecvError::Disconnected) if job == Job::Clear => self.note = Some("The History clear worker stopped before reporting a result.".into()),
             Err(TryRecvError::Disconnected) => self.counted = Some(Err("The History count couldn't be read.".into())),
         }
         self.job = None;
+        if job == Job::Arm && std::mem::take(&mut self.arm_wanted) && matches!(&self.counted, Some(Ok(c)) if c.snapshots > 0) {
+            self.armed = true;
+            self.armed_at = Some(Instant::now());
+        }
         true
     }
 }
@@ -185,7 +261,8 @@ fn folders(list: &[PathBuf]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+
+    const GAP: Duration = Duration::from_millis(500);
 
     #[test]
     fn history_clear_stays_disabled_until_its_worker_posts_the_result() {
@@ -193,7 +270,7 @@ mod tests {
         assert!(disk.can_clear());
         let (started, entered) = mpsc::channel();
         let (release, resume) = mpsc::channel::<()>();
-        disk.start_with(true, || {}, move || {
+        disk.start_with(Job::Clear, || {}, move || {
             started.send(()).unwrap();
             resume.recv_timeout(Duration::from_secs(5)).unwrap();
             Update { counted: Ok(Counted::stand_in(3, 300, vec![PathBuf::from(r"D:\Data")], Vec::new())), note: Some("Deleted 1 snapshot. Could not clear 3.".into()) }
@@ -201,8 +278,8 @@ mod tests {
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(disk.clearing() && !disk.can_clear() && !disk.poll());
         assert_eq!(disk.summary().unwrap().unwrap(), (4, 400, 0));
-        assert!(disk.start_with(true, || {}, || unreachable!("a clear is already running")).is_none());
-        assert!(disk.press(None, || {}).is_none(), "a press while it runs does nothing");
+        assert!(disk.start_with(Job::Clear, || {}, || unreachable!("a clear is already running")).is_none());
+        assert!(disk.press(None, Instant::now(), GAP, false, || {}).is_none(), "a press while it runs does nothing");
         release.send(()).unwrap();
         let until = Instant::now() + Duration::from_secs(2);
         while !disk.poll() {
@@ -214,51 +291,112 @@ mod tests {
         assert!(disk.note.as_deref().unwrap().contains("Could not clear 3"));
     }
 
-    /// Two presses: the first arms, the second clears what the count showed; a count of nothing
-    /// can't be cleared.
-    #[test]
-    fn clear_asks_twice_and_a_stand_in_count_deletes_nothing() {
-        let mut disk = HistoryDisk { counted: Some(Ok(Counted::default())), ..Default::default() };
-        assert!(!disk.can_clear() && disk.press(None, || {}).is_none() && !disk.armed, "nothing to clear");
-        disk.counted = Some(Ok(Counted::stand_in(2, 20, vec![PathBuf::from(r"D:\Data")], Vec::new())));
-        assert!(disk.press(None, || {}).is_none() && disk.armed, "the first press arms");
-        let (woke, waked) = mpsc::channel();
-        let job = disk.press(None, move || woke.send(()).unwrap()).expect("the second press clears");
-        assert!(!disk.armed && disk.clearing());
-        job.join().unwrap();
-        waked.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(disk.poll());
-        // no snapshots folder: nothing deleted, nothing counted
-        assert_eq!(disk.note.as_deref(), Some("Deleted 0 snapshots of History."));
-        assert_eq!(disk.summary().unwrap().unwrap(), (0, 0, 0));
+    /// A store of its own in a temporary folder, and a way to save a scan of folder `name` into it.
+    struct Store {
+        dir: sprawl_core::local::OwnedDir,
+        base: PathBuf,
     }
 
-    /// On a real store in a temporary folder: the second press clears what the count showed,
-    /// keeps what another window saved after it, says so, and counts again.
+    impl Store {
+        fn new(tag: &str) -> Store {
+            let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), tag).unwrap();
+            let base = dir.path().join("snapshots");
+            Store { dir, base }
+        }
+
+        fn save(&self, name: &str, ago: u64) {
+            let data = self.dir.path().join(name);
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("a.bin"), name.as_bytes()).unwrap();
+            let tree = sprawl_core::scan(&data, |_| {}).unwrap();
+            history::prepare(&tree, std::time::SystemTime::now() - Duration::from_secs(ago), false).save(&self.base, u64::MAX).unwrap();
+        }
+    }
+
+    /// The worker, waited for, and its result taken in.
+    fn done(disk: &mut HistoryDisk, worker: Option<Worker>) -> Job {
+        let worker = worker.expect("a worker started");
+        worker.handle.join().unwrap();
+        assert!(disk.poll());
+        worker.job
+    }
+
+    /// The first press counts History again and arms on that count, so the confirmation and the
+    /// second press see what was saved since the section was opened; the second press clears it
+    /// and counts again. A count with nothing in it can't be cleared.
+    #[test]
+    fn the_first_press_counts_again_and_the_second_clears_that_count() {
+        let store = Store::new("history-disk-arm");
+        store.save("a", 300);
+        let mut disk = HistoryDisk::default();
+        let count = disk.count(Some(store.base.clone()), || {});
+        assert_eq!(done(&mut disk, count), Job::Count);
+        assert_eq!(disk.summary().unwrap().unwrap().0, 1);
+        // another window saves a scan after the section counted
+        store.save("b", 200);
+        let first = disk.press(Some(store.base.clone()), Instant::now(), GAP, false, || {});
+        assert!(disk.arming() && !disk.armed(), "not armed until its count is back");
+        assert_eq!(done(&mut disk, first), Job::Arm);
+        assert!(disk.armed() && !disk.arming());
+        let Some(Ok(counted)) = &disk.counted else { unreachable!() };
+        assert_eq!(counted.to_clear, 2, "the confirmation's count is current");
+        let second = disk.press(Some(store.base.clone()), Instant::now() + GAP, GAP, false, || {});
+        assert_eq!(done(&mut disk, second), Job::Clear);
+        assert_eq!(disk.note.as_deref(), Some("Deleted 2 snapshots of History."));
+        assert_eq!(disk.summary().unwrap().unwrap(), (0, 0, 0), "counted again");
+        assert!(!disk.can_clear() && disk.press(Some(store.base.clone()), Instant::now(), GAP, false, || {}).is_none(), "nothing to clear");
+        assert!(history::list(&store.base).is_empty());
+    }
+
+    /// The second click of a double-click, and a held key's repeat, never clear: only a press
+    /// at least the double-click time after Clear armed does.
+    #[test]
+    fn a_double_click_or_a_held_key_does_not_clear() {
+        let store = Store::new("history-disk-double");
+        store.save("a", 300);
+        let mut disk = HistoryDisk::showing(Some(history::count(&store.base).unwrap()));
+        let first = disk.press(Some(store.base.clone()), Instant::now(), GAP, false, || {});
+        done(&mut disk, first);
+        assert!(disk.armed());
+        let at = Instant::now();
+        assert!(disk.press(Some(store.base.clone()), at, GAP, false, || {}).is_none(), "the double-click's second click");
+        assert!(disk.press(Some(store.base.clone()), at + GAP / 2, GAP, false, || {}).is_none());
+        assert!(disk.press(Some(store.base.clone()), at + GAP * 4, GAP, true, || {}).is_none(), "a held key's repeat");
+        assert!(disk.armed() && history::list(&store.base).len() == 1, "still armed, nothing deleted");
+        let second = disk.press(Some(store.base.clone()), at + GAP, GAP, false, || {});
+        assert_eq!(done(&mut disk, second), Job::Clear);
+        assert!(history::list(&store.base).is_empty());
+    }
+
+    /// Anything pressed while the first press's count is on its way: it doesn't arm.
+    #[test]
+    fn a_press_elsewhere_while_the_first_press_counts_forgets_it() {
+        let store = Store::new("history-disk-forget");
+        store.save("a", 300);
+        let mut disk = HistoryDisk::showing(Some(history::count(&store.base).unwrap()));
+        let first = disk.press(Some(store.base.clone()), Instant::now(), GAP, false, || {});
+        assert!(disk.disarm(), "there was a first press to forget");
+        done(&mut disk, first);
+        assert!(!disk.armed() && !disk.disarm());
+        assert_eq!(history::list(&store.base).len(), 1);
+    }
+
+    /// On a real store: the second press clears what the arming count showed, keeps what another
+    /// window saved after it, says so, and counts again.
     #[test]
     fn the_second_press_clears_what_the_count_showed_and_counts_again() {
-        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "history-disk").unwrap();
-        let scan = |name: &str| {
-            let data = dir.path().join(name);
-            std::fs::create_dir_all(&data).unwrap();
-            std::fs::write(data.join("a.bin"), b"data").unwrap();
-            sprawl_core::scan(&data, |_| {}).unwrap()
-        };
-        let base = dir.path().join("snapshots");
-        let now = std::time::SystemTime::now();
-        history::prepare(&scan("a"), now - Duration::from_secs(120), false).save(&base, u64::MAX).unwrap();
-        let mut disk = HistoryDisk::default();
-        disk.count(Some(base.clone()), || {}).unwrap().join().unwrap();
-        assert!(disk.poll());
-        assert_eq!(disk.summary().unwrap().unwrap().0, 1);
+        let store = Store::new("history-disk");
+        store.save("a", 120);
+        let mut disk = HistoryDisk::showing(Some(history::count(&store.base).unwrap()));
+        let first = disk.press(Some(store.base.clone()), Instant::now(), GAP, false, || {});
+        done(&mut disk, first);
         // another window saves a scan after this count
-        history::prepare(&scan("b"), now - Duration::from_secs(60), false).save(&base, u64::MAX).unwrap();
-        assert!(disk.press(Some(base.clone()), || {}).is_none() && disk.armed);
-        disk.press(Some(base.clone()), || {}).unwrap().join().unwrap();
-        assert!(disk.poll());
+        store.save("b", 60);
+        let second = disk.press(Some(store.base.clone()), Instant::now() + GAP, GAP, false, || {});
+        done(&mut disk, second);
         assert_eq!(disk.note.as_deref(), Some("Deleted 1 snapshots of History. Kept 1 snapshot saved after History was counted; press Clear again for it."));
         assert_eq!(disk.summary().unwrap().unwrap().0, 1, "counted again: the one kept");
-        assert_eq!(history::list(&base).len(), 1);
+        assert_eq!(history::list(&store.base).len(), 1);
     }
 
     #[test]

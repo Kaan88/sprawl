@@ -28,21 +28,26 @@ impl ScanSnapshot {
     pub fn spawn(self, warn: impl FnOnce(String) + Send + 'static) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             let Some(base) = history::base_dir() else { return };
-            if let Some(said) = self.write(&base, history::Retention::load) {
+            if let Some(said) = self.write(&base, history::Retention::read) {
                 warn(said);
             }
         })
     }
 
-    /// `load_policy` is asked before the save and again under the store's lock, just before
+    /// `read_policy` is asked before the save and again under the store's lock, just before
     /// it publishes: History switched off meanwhile (here or in another window) saves nothing.
-    fn write(self, base: &Path, load_policy: impl Fn() -> history::Retention) -> Option<String> {
+    /// Under the lock only a settings file read whole that says off is off: one that can't be
+    /// read for a moment (being replaced) keeps the save ([`history::Retention::still_on`]).
+    fn write(self, base: &Path, read_policy: impl Fn() -> std::io::Result<history::Retention>) -> Option<String> {
         let pending = history::prepare(&self.tree, self.taken, true);
         drop(self.tree);
-        let policy = load_policy();
+        let policy = read_policy().or_else(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            read_policy()
+        }).unwrap_or_else(|_| history::Retention::parse(|_| None));
         if !policy.enabled { return None; }
         // The store lock has been released when the result is formatted.
-        match pending.save_retained_while(base, policy, &|| load_policy().enabled) {
+        match pending.save_retained_while(base, policy, &|| history::Retention::still_on(&read_policy)) {
             Ok(report) => {
                 // the log has the full path; the footer's words have the file's name only
                 if let Some(line) = report.log_line() { eprintln!("snapshot: {line}"); }
@@ -538,7 +543,7 @@ mod tests {
         assert!(ScanSnapshot::new(&scan, taken, false).is_none());
         let pending = ScanSnapshot::new(&scan, taken, true).unwrap();
         let off = history::Retention::parse(|_| None);
-        assert!(pending.write(&base, || off).is_none());
+        assert!(pending.write(&base, || Ok(off)).is_none());
         assert!(!base.exists());
         Arc::make_mut(&mut scan).method = sprawl_core::ScanMethod::Csv;
         assert!(ScanSnapshot::new(&scan, taken, true).is_none());
@@ -561,16 +566,29 @@ mod tests {
         let reads = std::cell::Cell::new(0);
         let switched = || {
             reads.set(reads.get() + 1);
-            if reads.get() == 1 { on } else { off }
+            Ok(if reads.get() == 1 { on } else { off })
         };
         assert_eq!(ScanSnapshot::new(&scan, SystemTime::now(), true).unwrap().write(&base, switched), None);
         assert_eq!(reads.get(), 2, "read again under the lock");
         assert!(history::list(&base).is_empty(), "nothing published");
+        // a settings file that can't be read under the lock (being replaced) is not "off": the
+        // scan is saved on the policy it started with
+        let reads = std::cell::Cell::new(0);
+        let busy = || {
+            reads.set(reads.get() + 1);
+            if reads.get() == 1 { Ok(on) } else { Err(std::io::Error::from_raw_os_error(32)) }
+        };
+        assert_eq!(ScanSnapshot::new(&scan, SystemTime::now() - Duration::from_secs(200), true).unwrap().write(&base, busy), None);
+        assert_eq!(reads.get(), 3, "read again under the lock, and once more a moment later");
+        assert_eq!(history::list(&base).len(), 2, "saved: its folders-only and whole snapshots");
+        assert_eq!(history::clear_report(&base).unwrap().deleted, 2);
+        // (that clear's mark would turn away the scan below, taken before it)
+        std::fs::remove_file(base.join(".cleared")).unwrap();
         // saved, then a scan from before a Clear History comes in late
         let before = SystemTime::now() - Duration::from_secs(30);
-        assert_eq!(ScanSnapshot::new(&scan, before - Duration::from_secs(60), true).unwrap().write(&base, || on), None);
+        assert_eq!(ScanSnapshot::new(&scan, before - Duration::from_secs(60), true).unwrap().write(&base, || Ok(on)), None);
         assert_eq!(history::clear_report(&base).unwrap().deleted, 2, "its folders-only and whole snapshots");
-        let late = ScanSnapshot::new(&scan, before, true).unwrap().write(&base, || on);
+        let late = ScanSnapshot::new(&scan, before, true).unwrap().write(&base, || Ok(on));
         assert_eq!(late.as_deref(), Some("History was cleared after this scan was made, so the scan wasn't added to it."));
         assert!(history::list(&base).is_empty());
     }
@@ -600,7 +618,7 @@ mod tests {
                 let (ready, base) = (&ready, &base);
                 scope.spawn(move || {
                     ready.wait();
-                    assert!(snapshot.write(base, || policy).is_none());
+                    assert!(snapshot.write(base, || Ok(policy)).is_none());
                 })
             });
             for job in jobs { job.join().unwrap(); }
@@ -614,7 +632,7 @@ mod tests {
         assert_eq!(sizes(true), [17, 31]);
         assert_eq!(sizes(false), [17, 31]);
         for (seconds, size) in [(1, 47), (2, 79)] {
-            assert!(snapshot(size, taken + Duration::from_secs(seconds)).write(&base, || policy).is_none());
+            assert!(snapshot(size, taken + Duration::from_secs(seconds)).write(&base, || Ok(policy)).is_none());
         }
         assert_eq!(sizes(true), [47, 79]);
         assert_eq!(sizes(false), [17, 31, 47, 79]);
@@ -627,7 +645,7 @@ mod tests {
         std::fs::write(&base, b"keep").unwrap();
         let policy = history::Retention::parse(|key| (key == "snapshots").then_some("1"));
         let pending = ScanSnapshot::new(&Arc::new(tree()), SystemTime::now(), true).unwrap();
-        let warning = pending.write(&base, || policy).unwrap();
+        let warning = pending.write(&base, || Ok(policy)).unwrap();
         assert!(warning.starts_with("History couldn't save this scan: "));
         assert_eq!(std::fs::read(&base).unwrap(), b"keep");
     }
@@ -676,7 +694,7 @@ mod tests {
             let tree = Arc::new(history::load(e).unwrap());
             let taken = if e.taken == first { first } else { second };
             let snapshot = ScanSnapshot::new(&tree, taken, true).unwrap();
-            assert!(snapshot.write(&current, || policy).is_none());
+            assert!(snapshot.write(&current, || Ok(policy)).is_none());
         }
         let saved = history::list(&current);
         assert_eq!(saved.len(), 4);
