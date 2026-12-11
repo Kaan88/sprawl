@@ -470,6 +470,8 @@ struct Next {
     /// The Settings page while it is open (built when opened, dropped when left), the title the
     /// window had, and the light or dark pick in force (an index of `THEME_CHOICES`).
     settings_open: Option<Box<settings_page::SettingsPage>>,
+    /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
+    theme_io: settings_host::ThemeIo,
     title_before: Option<String>,
     mode: usize,
     /// The newest scan started, and the one asked for while another was stopping.
@@ -1097,6 +1099,7 @@ impl Next {
             #[cfg(test)]
             drive_fixtures: Default::default(),
             settings_open: None,
+            theme_io: settings_host::ThemeIo::SYSTEM,
             title_before: None,
             mode: 0,
             scan_gen: 0,
@@ -2015,6 +2018,13 @@ impl Next {
             self.page.ui.help_scroll = to;
         } else {
             self.page.scroll = to;
+        }
+    }
+
+    /// Windows said its colours or theme changed: its accent palette is read again.
+    fn accent_changed(&mut self) {
+        if look::refresh_windows_palette() {
+            self.page.refresh_colors();
         }
     }
 
@@ -4598,8 +4608,17 @@ impl Next {
                 }
                 cx.request_redraw_all();
             }
-            Event::Theme { dark } => self.theme(cx, dark),
+            Event::Theme { dark } => {
+                self.accent_changed();
+                self.theme(cx, dark)
+            }
+            Event::Focus(true) if look::refresh_windows_palette() => {
+                // the accent was changed in Windows' own Settings while this window was behind
+                self.page.refresh_colors();
+                cx.request_redraw_all();
+            }
             Event::Contrast(_) => {
+                self.accent_changed();
                 let hc = cx.high_contrast();
                 self.page.set_theme(self.page.dark, hc);
                 cx.request_redraw_all();
@@ -5111,6 +5130,10 @@ pub(crate) struct Args {
     map_times: Option<(PathBuf, PathBuf)>,
     /// Pictures only: the Cleaners page's steps (`--cleaners <step>`, repeatable).
     cleaners: Vec<String>,
+    /// Pictures only: a copied theme's line pasted into the Settings page's draft (`--look`).
+    look: Option<String>,
+    /// Pictures only: the Settings option whose dropdown is open (`--open <key>`).
+    open: Option<String>,
     /// Pictures only: the Advisor page's steps (`--advisor <step>`, repeatable).
     advisor: Vec<String>,
 }
@@ -5195,6 +5218,8 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
                 a.map_times = Some((folder, out));
             }
             Some("--cleaners") => a.cleaners.push(text()),
+            Some("--look") => a.look = Some(text()),
+            Some("--open") => a.open = Some(text()),
             Some("--advisor") => a.advisor.push(text()),
             _ => a.folders.push(PathBuf::from(x)),
         }
@@ -5237,6 +5262,13 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     page.map.history_source = map::HistorySource::Fixture(a.history_root.clone());
     if let Some(section) = &a.settings {
         return settings_picture(a, section, &mut page, &mut gfx, out);
+    }
+    // a copied theme's line (`--look`): the colours the page is drawn in, as a pasted theme gives them
+    if let Some((picks, mode)) = a.look.as_deref().and_then(sprawl_shell::theme_options::parse_line) {
+        page.set_looks(picks);
+        if let Some(m) = mode.filter(|m| *m != 0) {
+            page.set_theme(m == 2, false);
+        }
     }
     if a.about {
         page.tab = page::ABOUT_TAB;
@@ -5464,6 +5496,10 @@ pub(crate) fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &m
     if !a.find.is_empty() {
         sp.find_text(&a.find);
     }
+    if let Some(line) = &a.look {
+        sp.paste_theme(Some(line));
+        page.set_looks(sp.draft.picks().clone());
+    }
     page.title = settings_host::TITLE.into();
     let (w, h) = a.size;
     let view = View { w, h, active: true, maximized: false, caret_on: true, bar_active: false };
@@ -5471,6 +5507,12 @@ pub(crate) fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &m
     let mut p = Painter::new(&mut bmp, gfx, a.scale);
     // drawn once so every part knows its place, then the picture
     for _ in 0..2 {
+        settings_host::paint(page, &mut sp, &mut p, &view);
+    }
+    if let Some(key) = &a.open {
+        if !sp.open_dropdown(key) {
+            return Err(format!("no dropdown {key} on the page shown"));
+        }
         settings_host::paint(page, &mut sp, &mut p, &view);
     }
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
@@ -8384,6 +8426,82 @@ mod tests {
         assert_eq!(Settings::load_from(&file).get("units"), Some("uGB"));
         assert_eq!(n.page.settings.get("units"), Some("uGB"));
         assert_eq!(listing::units(), 4);
+    }
+
+    thread_local! {
+        /// What the fake clipboard holds and what the fake colour dialog was asked and answers.
+        static CLIPBOARD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        static DIALOG_ASKED: std::cell::RefCell<Vec<(isize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static DIALOG_GIVES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The Theme page's clipboard and colour dialog, never the system's.
+    fn fake_theme_io() -> settings_host::ThemeIo {
+        settings_host::ThemeIo {
+            copy: |t| { CLIPBOARD.with(|c| *c.borrow_mut() = Some(t.to_string())); true },
+            paste: || CLIPBOARD.with(|c| c.borrow().clone()),
+            colour: |owner, from| { DIALOG_ASKED.with(|a| a.borrow_mut().push((owner, from))); DIALOG_GIVES.with(|g| g.get()) },
+        }
+    }
+
+    #[test]
+    fn the_theme_buttons_reach_the_clipboard_and_the_colour_dialog_only_through_the_seam() {
+        let (mut n, _dir, file, _inbox) = writing_window("theme-io", None);
+        n.theme_io = fake_theme_io();
+        n.settings_open = Some(settings_over(&mut n, &file));
+        // Copy theme: the page's line is on the clipboard and the bar says so
+        let line = n.settings_open.as_ref().unwrap().draft.theme_line();
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::CopyTheme(line.clone()), 7), settings_page::Outcome::Redraw);
+        assert_eq!(CLIPBOARD.with(|c| c.borrow().clone()), Some(line));
+        assert_eq!(n.settings_open.as_ref().unwrap().note(), Some((sprawl_shell::theme_options::NOTE_COPIED, false)));
+        // Paste theme: what the clipboard holds, taken as a theme
+        CLIPBOARD.with(|c| *c.borrow_mut() = Some("accent=violet;surfaces=slate;mode=dark".into()));
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::PasteTheme, 7), settings_page::Outcome::Mode(2));
+        let draft = &n.settings_open.as_ref().unwrap().draft;
+        assert_eq!((draft.picks().name("accent"), draft.picks().name("surfaces"), draft.get(settings_data::MODE_KEY)), ("violet", "slate", "2"));
+        // text that is no theme changes nothing
+        CLIPBOARD.with(|c| *c.borrow_mut() = Some("not a theme".into()));
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::PasteTheme, 7), settings_page::Outcome::Redraw);
+        assert_eq!(n.settings_open.as_ref().unwrap().draft.picks().name("accent"), "violet");
+        // the colour dialog: asked with the window and the colour it starts at; cancelled, nothing changes
+        DIALOG_GIVES.with(|g| g.set(None));
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::PickColour(0x0078D4), 9), settings_page::Outcome::Redraw);
+        assert_eq!(n.settings_open.as_ref().unwrap().draft.picks().name("accent"), "violet");
+        DIALOG_GIVES.with(|g| g.set(Some(0x12AB9F)));
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::PickColour(0x0078D4), 9), settings_page::Outcome::Redraw);
+        assert_eq!(n.settings_open.as_ref().unwrap().draft.picks().name("accent"), "#12ab9f");
+        assert_eq!(DIALOG_ASKED.with(|a| a.borrow().clone()), [(9, 0x0078D4), (9, 0x0078D4)]);
+        // none of it reached the user's settings: the draft holds it until Save
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("look."));
+    }
+
+    /// A theme picked in Settings shows on the whole window at once, Cancel takes it back, and a
+    /// Save keeps it in the window's own copy of the settings.
+    #[test]
+    fn a_theme_pick_shows_on_the_window_cancel_takes_it_back_and_save_keeps_it() {
+        let (mut n, _dir, file, _inbox) = writing_window("theme-live", None);
+        let own = n.page.pal;
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.pick_look("surfaces", 3);
+        sp.draft.set_accent_colour(0x12AB9F);
+        n.settings_open = Some(sp);
+        n.page.set_looks(n.settings_open.as_ref().unwrap().draft.picks().clone());
+        assert_eq!(n.page.pal.page, mdshared_ui::gfx::rgb(0x000000));
+        assert_ne!(n.page.pal.accent, own.accent);
+        // Cancel: the saved look is back
+        n.page.set_looks(sprawl_shell::theme_options::Picks::from_settings(|k| n.page.settings.get(k)));
+        assert_eq!(n.page.pal, own);
+        // Save: the window's copy holds the keys and its palette is made from them
+        let sp = n.settings_open.as_mut().unwrap();
+        let out = sp.save();
+        assert_eq!(out, settings_page::Outcome::Saved(vec!["look"]));
+        n.route_settings_outcome(&WINDOW, out, |n, effect| {
+            assert_eq!(effect, settings_page::Outcome::Mode(0));
+            assert_eq!(n.page.settings.get("look.surfaces"), Some("black"));
+            assert_eq!(n.page.settings.get("look.accent"), Some("#12ab9f"));
+            assert_eq!(n.page.looks.name("surfaces"), "black");
+            assert_eq!(n.page.pal.page, mdshared_ui::gfx::rgb(0x000000));
+        });
     }
 
     #[test]

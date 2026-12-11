@@ -51,6 +51,25 @@ fn section_index(section: Sec) -> usize {
 }
 
 /// The window's title while Settings is open.
+/// What the Theme page asks of the system, behind a seam so that no test touches the real
+/// clipboard or opens the colour dialog: put the line on the text clipboard, read it, and show
+/// the Windows colour dialog (owner window, starting colour `0xRRGGBB`; None when cancelled).
+#[derive(Clone, Copy)]
+pub struct ThemeIo {
+    pub copy: fn(&str) -> bool,
+    pub paste: fn() -> Option<String>,
+    pub colour: fn(isize, u32) -> Option<u32>,
+}
+
+impl ThemeIo {
+    /// The system's own.
+    pub const SYSTEM: ThemeIo = ThemeIo {
+        copy: mdshared_ui::platform::set_clipboard_text,
+        paste: mdshared_ui::platform::clipboard_text,
+        colour: sprawl_shell::theme_colours::pick_colour,
+    };
+}
+
 pub const TITLE: &str = "Settings  -  Sprawl";
 /// What a press on Settings says while a review sheet is open.
 pub const SETTINGS_OVER_REVIEW: &str = "Close the review first (Back): Settings can change what it shows.";
@@ -233,6 +252,7 @@ impl Next {
         }
         let root = self.page.tree.as_ref().map(|t| t.root_path.clone());
         self.set_title(cx, root.as_deref());
+        self.page.set_looks(sprawl_shell::theme_options::Picks::from_settings(|k| self.page.settings.get(k)));
         self.set_mode(cx, saved_mode(&self.page.settings));
         cx.request_redraw_all();
     }
@@ -284,6 +304,15 @@ impl Next {
             Outcome::Quit => return self.quit_window(cx),
             Outcome::Saved(_) => unreachable!("handled by route_settings_outcome"),
             Outcome::Mode(i) => self.set_mode(cx, i),
+            Outcome::CopyTheme(_) | Outcome::PasteTheme | Outcome::PickColour(_) => {
+                if matches!(out, Outcome::PickColour(_)) {
+                    // the dialog runs its own loop until it closes: no press of this window is held after it
+                    self.let_go(cx);
+                }
+                let owner = crate::winicon::hwnd(cx.window()).unwrap_or(0);
+                let next = self.theme_io_effect(out, owner);
+                return self.settings_effect(cx, next);
+            }
             Outcome::Open(act) => {
                 let var = if act == Act::OpenLocal { "LOCALAPPDATA" } else { "APPDATA" };
                 let said = match folder(var) {
@@ -298,8 +327,33 @@ impl Next {
                 }
             }
         }
+        // the picks tried on the page show on the whole window (Cancel takes them back)
+        if let Some(picks) = self.settings_open.as_ref().map(|sp| sp.draft.picks().clone()) {
+            self.page.set_looks(picks);
+        }
         self.watch_search_reads(cx);
         cx.request_redraw_all();
+    }
+
+    /// What the Theme page asked of the system, done through [`ThemeIo`]: Copy theme puts the line
+    /// on the clipboard, Paste theme gives the page the clipboard's text, and the colour dialog's
+    /// colour (with `owner` as its window) is the custom accent. What the page does next.
+    pub(crate) fn theme_io_effect(&mut self, out: Outcome, owner: isize) -> Outcome {
+        let io = self.theme_io;
+        let Some(sp) = self.settings_open.as_mut() else { return Outcome::None };
+        match out {
+            Outcome::CopyTheme(line) => {
+                let ok = (io.copy)(&line);
+                sp.say(if ok { sprawl_shell::theme_options::NOTE_COPIED } else { "Couldn't put the theme on the clipboard." }, !ok);
+                Outcome::Redraw
+            }
+            Outcome::PasteTheme => sp.paste_theme((io.paste)().as_deref()),
+            Outcome::PickColour(from) => match (io.colour)(owner, from) {
+                Some(rgb) => sp.set_accent_colour(rgb),
+                None => Outcome::Redraw,
+            },
+            other => other,
+        }
     }
 
     /// The page said Quit: a Save made at its close prompt is applied first, as any Save is
