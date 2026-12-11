@@ -1,0 +1,285 @@
+//! What `build` checks: that the program it ships is the port at this version, that the
+//! bootstrap DLL is the one 1.0.16 shipped, and, once everything is written and signed, that the
+//! release folder is one 1.0.16's updater takes (`accepted`).
+//!
+//! 1.0.16's updater is the floor every 2.x release has to meet: it is what users on 1.0.16 run
+//! to get 2.0. Its rules are in `sprawl_install::manifest` (unchanged since 1.0.16) and in
+//! 1.0.16's `crates/sprawl/src/update.rs` (`check`, `stage`, `fetch_setup`), which moved
+//! unchanged to `sprawl_shell::update_logic::offer` and `sprawl_shell::update_apply`.
+//! `accept_tests.rs` runs those functions themselves on what this tool writes.
+
+use std::path::{Path, PathBuf};
+
+use sprawl_install::{newer, setup_name, sha256_hex, verify, Manifest, FILES, MANIFEST, SIGNATURE};
+
+/// The program every installed copy runs: 1.0.16's `verify` and `check_staged` want this exact,
+/// lowercase name in the list, Setup installs it, and the shortcut, "Scan with Sprawl" and the
+/// scheduled task start it.
+pub const PROGRAM: &str = "sprawl.exe";
+
+/// The package whose program is released (the port), as its version block's `InternalName`
+/// says (`crates/sprawl-next/build.rs`). WinUI's says `sprawl`.
+pub const PORT_PACKAGE: &str = "sprawl-next";
+
+/// The Windows App Runtime's bootstrap DLL. The port doesn't load it, but it stays in every
+/// release: `sprawl_install::FILES` names it, so a per-user copy's swap (1.0.16's and 2.0's
+/// alike) pins it in the program's folder before it changes anything and records it in the
+/// recovery copy, and fails if it isn't there.
+pub const BOOTSTRAP: &str = "Microsoft.WindowsAppRuntime.Bootstrap.dll";
+
+/// Where `tools/setup.ps1` puts it (the Windows App SDK Foundation 1.8 package; the same
+/// version as `crates/sprawl/build.rs`), from the repository root.
+pub const BOOTSTRAP_SOURCE: &str = r"sdk\microsoft.windowsappsdk.foundation-1.8.260803002\x\runtimes\win-x64\native\Microsoft.WindowsAppRuntime.Bootstrap.dll";
+
+/// The DLL 1.0.16 shipped (its `sprawl-update.json`): 2.0 ships the very same file, so a copy
+/// updated by swap keeps byte for byte what it had.
+pub const BOOTSTRAP_SHA256: &str = "280275d5c4d509e85e394ff99bfb271fb0d6426718b1fa0913dce5888f847d14";
+pub const BOOTSTRAP_SIZE: u64 = 399_712;
+
+/// The most 1.0.16 downloads of one file (`fetch`'s `512 << 20`), of the manifest (`1 << 20`)
+/// and of its signature (`4 << 10`).
+pub const FILE_MAX: u64 = 512 << 20;
+pub const MANIFEST_MAX: u64 = 1 << 20;
+pub const SIGNATURE_MAX: u64 = 4 << 10;
+
+/// GitHub's answer about the release, which carries the release text, may be at most 4 MB to
+/// 1.0.16 (`get_json`). The text is `notes.md`; held to 1 MiB here leaves room for the rest.
+pub const NOTES_MAX: u64 = 1 << 20;
+
+/// The version the release must be newer than.
+pub const FLOOR: &str = "1.0.16";
+
+/// The value of `key` in a program's version block (`StringFileInfo`, UTF-16), if it has one.
+/// Each entry is the key, its NUL, at most one WORD of padding, then the value and its NUL.
+pub fn version_value(exe: &[u8], key: &str) -> Option<String> {
+    let needle: Vec<u8> = key.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let word = |i: usize| exe.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let mut from = 0;
+    while let Some(at) = exe.get(from..)?.windows(needle.len()).position(|w| w == needle.as_slice()) {
+        let mut i = from + at + needle.len();
+        if word(i) == Some(0) {
+            i += 2;
+        }
+        let mut units = Vec::new();
+        while let Some(u) = word(i) {
+            if u == 0 || units.len() > 260 {
+                break;
+            }
+            units.push(u);
+            i += 2;
+        }
+        if word(i) == Some(0) && !units.is_empty() {
+            return String::from_utf16(&units).ok();
+        }
+        from += at + 1;
+    }
+    None
+}
+
+/// The port's `sprawl.exe` at version `v`: a Windows program whose version block says
+/// `sprawl.exe`, the port's package and `v`, and that doesn't start the Windows App Runtime
+/// (WinUI's program does: `MddBootstrapInitialize`).
+pub fn check_program(exe: &[u8], v: &str) -> Result<(), String> {
+    if !exe.starts_with(b"MZ") {
+        return Err(format!("{PROGRAM} is not a Windows program"));
+    }
+    let said = |key: &str| version_value(exe, key);
+    let Some(name) = said("OriginalFilename") else {
+        return Err(format!("{PROGRAM} has no version block (built without the Windows SDK's rc.exe?): it would have no icon or version, and can't be checked"));
+    };
+    if name != PROGRAM {
+        return Err(format!("{PROGRAM}'s version block says it is {name}, not {PROGRAM}"));
+    }
+    match said("InternalName") {
+        Some(n) if n == PORT_PACKAGE => {}
+        other => return Err(format!("{PROGRAM} is not the port's program (its version block says {other:?}, not {PORT_PACKAGE:?}): build it with -p {PORT_PACKAGE}")),
+    }
+    for key in ["FileVersion", "ProductVersion"] {
+        let got = said(key);
+        if got.as_deref() != Some(v) {
+            return Err(format!("{PROGRAM}'s {key} is {got:?}, not this release's {v}: build it again from this tree"));
+        }
+    }
+    if exe.windows(22).any(|w| w == b"MddBootstrapInitialize") {
+        return Err(format!("{PROGRAM} starts the Windows App Runtime: it is the WinUI front end, not the port"));
+    }
+    Ok(())
+}
+
+/// The bootstrap DLL is the one 1.0.16 shipped.
+pub fn check_bootstrap(dll: &[u8]) -> Result<(), String> {
+    if dll.len() as u64 != BOOTSTRAP_SIZE || sha256_hex(dll) != BOOTSTRAP_SHA256 {
+        return Err(format!("{BOOTSTRAP} is not the one 1.0.16 shipped (SHA-256 {BOOTSTRAP_SHA256}); run tools\\setup.ps1 for the Windows App SDK 1.8 packages"));
+    }
+    Ok(())
+}
+
+/// Where `build` takes each of `FILES` from: the program from cargo's `release` folder, the DLL
+/// from `sdk\` under the repository `root`.
+pub fn source(name: &str, release: &Path, root: &Path) -> Result<PathBuf, String> {
+    match name {
+        PROGRAM => Ok(release.join(PROGRAM)),
+        BOOTSTRAP => Ok(root.join(BOOTSTRAP_SOURCE)),
+        other => Err(format!("this tool doesn't know where {other} comes from (sprawl_install::FILES changed?)")),
+    }
+}
+
+/// `check_program` or `check_bootstrap`, by name.
+pub fn check_file(name: &str, bytes: &[u8], v: &str) -> Result<(), String> {
+    match name {
+        PROGRAM => check_program(bytes, v),
+        BOOTSTRAP => check_bootstrap(bytes),
+        other => Err(format!("this tool can't check {other}")),
+    }
+}
+
+fn read_at_most(p: &Path, max: u64) -> Result<Vec<u8>, String> {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let len = std::fs::metadata(p).map_err(|e| format!("the release has no {name} ({e})"))?.len();
+    if len > max {
+        return Err(format!("{name} is {len} bytes; 1.0.16 takes at most {max}"));
+    }
+    std::fs::read(p).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Whether the release in `out` (version `v`, uploaded as `assets`) is one 1.0.16's updater
+/// takes, by its rules (1.0.16's `check`, `stage` and `fetch_setup`), with the signature checked
+/// by its own `verify` against `keys`:
+///
+/// - the manifest at most 1 MiB and its signature at most 4 KiB, both among the assets, signed;
+/// - the manifest's version is `v` (the tag, without its `v`), and newer than 1.0.16;
+/// - every listed file, `sprawl.exe` (exactly) and every one of `FILES` among them, is an asset
+///   whose size and lowercase SHA-256 match, at most 512 MiB;
+/// - the Setup entry is there, named `Sprawl-Setup-<v>.exe`, and its asset matches the same way;
+/// - the release text leaves GitHub's answer well under 4 MB.
+///
+/// That the release is published as the latest, and not a draft or a prerelease, is
+/// `publish`'s: `gh release create` without `--draft` or `--prerelease`.
+pub fn accepted(out: &Path, v: &str, keys: &[[u8; 32]], assets: &[PathBuf]) -> Result<Manifest, String> {
+    let asset = |name: &str| -> Result<PathBuf, String> {
+        assets.iter().find(|p| p.file_name().is_some_and(|n| n == name)).cloned().ok_or(format!("the release has no {name}"))
+    };
+    let manifest = read_at_most(&asset(MANIFEST)?, MANIFEST_MAX)?;
+    let sig = read_at_most(&asset(SIGNATURE)?, SIGNATURE_MAX)?;
+    let m = verify(&manifest, &sig, keys)?;
+    if m.version != v {
+        return Err(format!("the release says {v} but its files say {}", m.version));
+    }
+    if !newer(&m.version, FLOOR) {
+        return Err(format!("{} is not newer than {FLOOR}, so 1.0.16 would never offer it", m.version));
+    }
+    if !m.files.iter().any(|f| f.name == PROGRAM) {
+        return Err(format!("the update has no {PROGRAM}"));
+    }
+    for name in FILES {
+        if !m.files.iter().any(|f| f.name == name) {
+            return Err(format!("the update lists no {name}: a per-user copy's swap needs it"));
+        }
+    }
+    let setup = m.setup.clone().ok_or("this release has no Setup Sprawl can check: every copy installed for all users would refuse it")?;
+    if setup.name != setup_name(v) {
+        return Err(format!("the release's Setup is {}, not {}", setup.name, setup_name(v)));
+    }
+    for f in m.files.iter().chain([&setup]) {
+        let bytes = read_at_most(&asset(&f.name)?, FILE_MAX)?;
+        if bytes.len() as u64 != f.size || sha256_hex(&bytes) != f.sha256 {
+            return Err(format!("{} doesn't match its entry (size {} and SHA-256 {}, which 1.0.16 compares as lowercase text)", f.name, f.size, f.sha256));
+        }
+    }
+    let notes = std::fs::metadata(out.join(crate::NOTES_FILE)).map_err(|e| format!("{}: {e}", crate::NOTES_FILE))?.len();
+    if notes > NOTES_MAX {
+        return Err(format!("{} is {notes} bytes, too long for the release text", crate::NOTES_FILE));
+    }
+    Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A version block's string entry as rc.exe writes it: lengths, type, the key and its NUL,
+    /// padding to a DWORD, the value and its NUL.
+    fn entry(key: &str, value: &str) -> Vec<u8> {
+        let wide = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
+        let mut b = vec![0u8; 6];
+        b.extend(wide(key));
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        b.extend(wide(value));
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        b
+    }
+
+    fn program(pairs: &[(&str, &str)]) -> Vec<u8> {
+        let mut exe = b"MZ\x90\0 a program's code and data".to_vec();
+        while exe.len() % 4 != 0 {
+            exe.push(0);
+        }
+        for (k, v) in pairs {
+            exe.extend(entry(k, v));
+        }
+        exe
+    }
+
+    fn port(v: &str) -> Vec<u8> {
+        program(&[("FileDescription", "Sprawl disk space analyser"), ("FileVersion", v), ("ProductVersion", v), ("InternalName", PORT_PACKAGE), ("OriginalFilename", PROGRAM)])
+    }
+
+    #[test]
+    fn a_version_block_is_read_with_and_without_padding() {
+        // "FileVersion" ends off a DWORD (padding follows); "ProductVersion" ends on one (none)
+        let exe = program(&[("FileVersion", "2.0.0"), ("ProductVersion", "2.0.0"), ("InternalName", "sprawl-next")]);
+        assert_eq!(version_value(&exe, "FileVersion").as_deref(), Some("2.0.0"));
+        assert_eq!(version_value(&exe, "ProductVersion").as_deref(), Some("2.0.0"));
+        assert_eq!(version_value(&exe, "InternalName").as_deref(), Some("sprawl-next"));
+        assert_eq!(version_value(&exe, "OriginalFilename"), None);
+        // a key that only appears as text elsewhere, with no value after it, is passed over
+        let mut two = "FileVersion".encode_utf16().chain([0, 0, 0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        two.extend(&exe);
+        assert_eq!(version_value(&two, "FileVersion").as_deref(), Some("2.0.0"));
+    }
+
+    #[test]
+    fn only_the_ports_program_at_this_version_is_shipped() {
+        assert_eq!(check_program(&port("2.0.0"), "2.0.0"), Ok(()));
+        // another version
+        assert!(check_program(&port("1.0.16"), "2.0.0").unwrap_err().contains("FileVersion"));
+        // WinUI's program, as crates/sprawl/build.rs writes its block
+        let winui = program(&[("FileVersion", "2.0.0"), ("ProductVersion", "2.0.0"), ("InternalName", "sprawl"), ("OriginalFilename", "sprawl-winui.exe")]);
+        assert!(check_program(&winui, "2.0.0").is_err());
+        let renamed = program(&[("FileVersion", "2.0.0"), ("ProductVersion", "2.0.0"), ("InternalName", "sprawl"), ("OriginalFilename", PROGRAM)]);
+        assert!(check_program(&renamed, "2.0.0").unwrap_err().contains("not the port"));
+        // the port's block, but WinUI's start-up in it
+        let mut mixed = port("2.0.0");
+        mixed.extend(b"MddBootstrapInitialize");
+        assert!(check_program(&mixed, "2.0.0").unwrap_err().contains("WinUI"));
+        // no version block at all (no rc.exe), or not a program
+        assert!(check_program(b"MZ just code", "2.0.0").unwrap_err().contains("no version block"));
+        assert!(check_program(&port("2.0.0")[2..], "2.0.0").is_err());
+    }
+
+    #[test]
+    fn only_1_0_16s_bootstrap_dll_is_shipped() {
+        assert!(check_bootstrap(b"another dll").is_err());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        match std::fs::read(root.join(BOOTSTRAP_SOURCE)) {
+            Ok(dll) => assert_eq!(check_bootstrap(&dll), Ok(())),
+            Err(_) => eprintln!("no sdk\\ folder (tools\\setup.ps1); the real DLL was not checked"),
+        }
+    }
+
+    #[test]
+    fn every_released_file_has_a_source_and_a_check() {
+        let (release, root) = (Path::new("target/dist/release"), Path::new("repo"));
+        for name in FILES {
+            assert!(source(name, release, root).is_ok(), "{name}");
+            assert!(check_file(name, b"", "2.0.0").is_err(), "{name}");
+        }
+        assert_eq!(source(PROGRAM, release, root).unwrap(), release.join("sprawl.exe"));
+        assert!(source("other.dll", release, root).is_err());
+        assert!(FILES.contains(&PROGRAM) && FILES.contains(&BOOTSTRAP));
+    }
+}

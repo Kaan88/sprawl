@@ -4,7 +4,7 @@
 //! ```text
 //! target\release\sprawl-release keygen    once: make the signing key (kept outside the repo)
 //! target\release\sprawl-release keygen backup   once: the backup key, to keep offline
-//! target\release\sprawl-release build     build Sprawl and its installer, sign, put it all in dist\v<version>
+//! target\release\sprawl-release build     build Sprawl (the port, as sprawl.exe) and its installer, sign, put it all in dist\v<version>
 //! target\release\sprawl-release publish   create the GitHub release from dist\v<version> (needs gh)
 //! ```
 //!
@@ -16,12 +16,19 @@
 //! The signing key is `%USERPROFILE%\.sprawl-release\signing.key` (hex). Its public half must be
 //! `sprawl_install::PUBLIC_KEY`, or `build` refuses: a release signed with another key would be
 //! refused by every installed copy.
+//!
+//! Since 2.0 the program is the port (`crates/sprawl-next`, built as `sprawl.exe`). Every release
+//! must still be one 1.0.16's updater takes (`check::accepted`): `build` checks that last.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ed25519_dalek::{Signer, SigningKey};
 use sprawl_install::{sha256_hex, FileEntry, Manifest, FILES, MANIFEST, PUBLIC_KEY, REPO, SIGNATURE};
+
+mod check;
+#[cfg(test)]
+mod accept_tests;
 
 fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("sprawl-release: {msg}");
@@ -260,6 +267,28 @@ fn dist(v: &str) -> PathBuf {
     Path::new("dist").join(format!("v{v}"))
 }
 
+/// The manifest's entry for a file of `bytes`: its size and lowercase SHA-256.
+fn entry(name: &str, bytes: &[u8]) -> FileEntry {
+    FileEntry { name: name.to_string(), sha256: sha256_hex(bytes), size: bytes.len() as u64 }
+}
+
+/// The signed list of release `v`, written into `out`: `files` (the program's files, already in
+/// `out`) and the Setup at `setup`, signed with `key` and checked against `keys` the way an
+/// installed copy checks it. Returns the manifest's bytes.
+fn write_manifest(out: &Path, v: &str, files: Vec<FileEntry>, setup: &Path, key: &SigningKey, keys: &[[u8; 32]]) -> Result<Vec<u8>, String> {
+    // Setup is signed with the program's files: a copy installed for all users updates by
+    // running it, after checking it against this list
+    let setup_bytes = std::fs::read(setup).map_err(|e| format!("{}: {e}", setup.display()))?;
+    let setup_entry = entry(&sprawl_install::setup_name(v), &setup_bytes);
+    let manifest = serde_json::to_vec_pretty(&Manifest { version: v.to_string(), files, setup: Some(setup_entry) }).map_err(|e| e.to_string())?;
+    let sig = hex(&key.sign(&manifest).to_bytes());
+    // check it the way an installed copy will
+    sprawl_install::verify(&manifest, sig.as_bytes(), keys)?;
+    std::fs::write(out.join(MANIFEST), &manifest).map_err(|e| e.to_string())?;
+    std::fs::write(out.join(SIGNATURE), &sig).map_err(|e| e.to_string())?;
+    Ok(manifest)
+}
+
 fn build() {
     let v = version();
     let notes = notes(&v);
@@ -285,20 +314,20 @@ fn build() {
     // on disposable data, in release mode, before anything is built or signed.
     run(Command::new("cargo").args(["test", "--release", "-p", "sprawl-core", "--test", "speed_guard", "--", "--ignored"]));
     // one cargo at a time
-    run(Command::new("cargo").args(["build", "--release", "-p", "sprawl", "--target-dir", "target/dist"]).env("CARGO_ENCODED_RUSTFLAGS", &flags));
+    // the port's program (sprawl.exe), not WinUI's (sprawl-winui.exe, never released again)
+    run(Command::new("cargo").args(["build", "--release", "-p", check::PORT_PACKAGE, "--bin", "sprawl", "--target-dir", "target/dist"]).env("CARGO_ENCODED_RUSTFLAGS", &flags));
     let out = dist(&v);
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).unwrap_or_else(|e| fail(e));
     let release = Path::new("target").join("dist").join("release");
     let mut files = Vec::new();
     for name in FILES {
-        let bytes = std::fs::read(release.join(name)).unwrap_or_else(|e| fail(format!("{name}: {e}")));
-        // built without sdk\ (tools\setup.ps1), the program has no Windows App Runtime start-up
-        // and doesn't open at all: the amended 0.3.2 went out like that once
-        if name.ends_with(".exe") && !bytes.windows(22).any(|w| w == b"MddBootstrapInitialize") {
-            fail(format!("{name} was built without the Windows App SDK (no sdk\\ folder?): it would not start. Run tools\\setup.ps1, then `cargo clean --target-dir target/dist` and build again."));
-        }
-        files.push(FileEntry { name: name.to_string(), sha256: sha256_hex(&bytes), size: bytes.len() as u64 });
+        // the program from the build, the bootstrap DLL from sdk\ (tools\setup.ps1); each
+        // checked: the port at this version, and the DLL 1.0.16 shipped
+        let from = check::source(name, &release, &root).unwrap_or_else(|e| fail(e));
+        let bytes = std::fs::read(&from).unwrap_or_else(|e| fail(format!("{name} ({}): {e}", from.display())));
+        check::check_file(name, &bytes, &v).unwrap_or_else(|e| fail(e));
+        files.push(entry(name, &bytes));
         std::fs::write(out.join(name), &bytes).unwrap_or_else(|e| fail(e));
     }
     // the installer: Inno Setup 6 (what GitHub's runners have) (installer/sprawl.iss), from the same files
@@ -319,20 +348,13 @@ fn build() {
     }
     // a copy next to the builds, for trying it out
     let _ = std::fs::copy(&setup, Path::new("target").join(format!("Sprawl-Setup-{v}.exe")));
-    // Setup is signed with the program's files: a copy installed for all users updates by
-    // running it, after checking it against this list
-    let setup_bytes = std::fs::read(&setup).unwrap_or_else(|e| fail(e));
-    let setup_entry = FileEntry { name: sprawl_install::setup_name(&v), sha256: sha256_hex(&setup_bytes), size: setup_bytes.len() as u64 };
-    let manifest = serde_json::to_vec_pretty(&Manifest { version: v.clone(), files, setup: Some(setup_entry) }).unwrap();
-    let sig = hex(&key.sign(&manifest).to_bytes());
-    // check it the way an installed copy will
-    sprawl_install::verify(&manifest, sig.as_bytes(), &sprawl_install::PUBLIC_KEYS).unwrap_or_else(|e| fail(e));
-    std::fs::write(out.join(MANIFEST), &manifest).unwrap_or_else(|e| fail(e));
-    std::fs::write(out.join(SIGNATURE), &sig).unwrap_or_else(|e| fail(e));
+    write_manifest(&out, &v, files, &setup, &key, &sprawl_install::PUBLIC_KEYS).unwrap_or_else(|e| fail(e));
     // hub.txt: what the Hub launcher reads to find this release (tools/write-hub-txt.ps1)
     // the full notes go first: hub.txt names them, and they are uploaded with it
     std::fs::write(out.join(NOTES_FILE), notes_for_file(&notes)).unwrap_or_else(|e| fail(e));
     write_hub_txt(shell, &Path::new("tools").join("write-hub-txt.ps1"), &out, &v, &one_line(&notes), NOTES_FILE, &setup).unwrap_or_else(|e| fail(e));
+    // last: the whole folder, as 1.0.16's updater will take it from the release
+    check::accepted(&out, &v, &sprawl_install::PUBLIC_KEYS, &release_assets(&out, &v)).unwrap_or_else(|e| fail(format!("1.0.16 would refuse this release: {e}")));
     std::fs::write(out.join(COMMIT), &commit).unwrap_or_else(|e| fail(e));
     println!("Sprawl {v} is ready in {} (commit {commit})", out.display());
 }

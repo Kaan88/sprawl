@@ -2758,7 +2758,9 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
  "serde_json",
+ "sprawl-core",
  "sprawl-install",
+ "sprawl-shell",
 ]
 
 [[package]]
