@@ -33,3 +33,4 @@ pub mod tree_edit;
 pub mod help;
 pub mod explorer;
 pub mod jobs;
+pub mod update_logic;
