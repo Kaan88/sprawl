@@ -2414,10 +2414,10 @@ impl Next {
         // as 1.0.16's `apply_settings`: the old name's entry moved over, then the tick read
         (self.explorer_menu.migrate)();
         self.page.set_explorer_menu((self.explorer_menu.installed)());
-        // "Always run as administrator" is on but this copy may not elevate: say why at start
-        // (1.0.16 then offers to install for all users, which comes with the installed-copy batch)
+        // "Always run as administrator" is on but this copy may not elevate: why, and the offer to
+        // install for all users, at start (1.0.16's `ADMIN_REFUSED`)
         if settings.bool("oAlwaysAdmin") == Some(true) && !(self.elevate.is_elevated)() && !(self.elevate.may_elevate)() {
-            self.page.said = Some(sprawl_shell::elevate::WHY_NOT_ELEVATED.into());
+            self.show_help_card(help::Content::AllUsers);
         }
         if self.bench.is_some() {
             return self.bench_begin(now).map(Source::Folder);
@@ -3331,8 +3331,8 @@ impl Next {
         };
         match sprawl_shell::elevate::route((self.elevate.is_elevated)(), (self.elevate.may_elevate)()) {
             sprawl_shell::elevate::Route::Already => self.page.said = Some(sprawl_shell::elevate::ALREADY.into()),
-            // 1.0.16 then offers to install for all users: that offer comes with the installed-copy batch
-            sprawl_shell::elevate::Route::NotAllowed => self.refuse(sprawl_shell::elevate::WHY_NOT_ELEVATED),
+            // why, and 1.0.16's offer to install for all users (its install greyed for now)
+            sprawl_shell::elevate::Route::NotAllowed => self.show_help_card(help::Content::AllUsers),
             sprawl_shell::elevate::Route::Launch => {
                 if (self.elevate.launch)(owner, &args) {
                     return true;
@@ -5665,6 +5665,10 @@ pub(crate) struct Args {
     /// <path>`) and how many it could not (`--ticks-left <n>`); and the copy "Always run as
     /// administrator" started (`--elevated-restart`), which never restarts again.
     advisor_restart: bool,
+    /// Started by Setup when it finished (`--from-setup`): an elevated start opens again as the
+    /// user. Pictures only: the "Install Sprawl for all users?" card open (`--all-users`).
+    from_setup: bool,
+    all_users: bool,
     ticks: Vec<PathBuf>,
     ticks_left: usize,
     elevated_restart: bool,
@@ -5780,6 +5784,8 @@ fn args_from(it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, Strin
             Some(sprawl_shell::elevate::TICK_ARG) => a.ticks.extend(it.next().map(PathBuf::from)),
             Some(sprawl_shell::elevate::TICKS_LEFT_ARG) => a.ticks_left = text().parse().unwrap_or(0),
             Some(sprawl_shell::elevate::ELEVATED_RESTART_ARG) => a.elevated_restart = true,
+            Some(sprawl_install::lifecycle::FROM_SETUP_ARG) => a.from_setup = true,
+            Some("--all-users") => a.all_users = true,
             Some("--seconds") => a.seconds = Some(text().parse().map_err(|_| "--seconds needs the number of seconds to stay open".to_string())?),
             Some("--screenshot") => {
                 let out = it.next().filter(|v| !v.to_string_lossy().starts_with("--"));
@@ -6190,6 +6196,8 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     }
     if a.shortcuts {
         page.help_card = Some(help::Card::new(help::Content::Shortcuts));
+    } else if a.all_users {
+        page.help_card = Some(help::Card::new(help::Content::AllUsers));
     } else if a.coverage {
         let filter = page.filtered.as_ref().map_or("", |(pattern, _)| pattern.as_str());
         let rows = page.header.coverage_rows(filter).ok_or("--coverage needs --scan <folder>")?;
@@ -6265,6 +6273,46 @@ fn startup_settings(policy: cleaners_page::Policy, load: impl FnOnce() -> Settin
 /// elevated and allowed to be, and no hand-off or earlier restart (`elevated_restart`) on the
 /// command line, the elevated copy is started with this copy's arguments. True when it started.
 /// (Removing a per-user copy first, as 1.0.16 does, comes with the installed-copy batch.)
+/// The machine for the installed copy's start steps (`sprawl_install::lifecycle`), with
+/// "Scan with Sprawl" through its shared code.
+fn machine() -> sprawl_install::lifecycle::Machine {
+    sprawl_install::lifecycle::Machine { explorer_menu_installed: sprawl_shell::explorer_menu::installed, set_explorer_menu: sprawl_shell::explorer_menu::set }
+}
+
+/// 1.0.16's routes that never open a window, before anything else: Settings > Apps'
+/// `--uninstall [/S]` (the shared uninstall), `--migrate-alert-task` (nothing), and the helper
+/// `--remove-per-user` an elevated copy starts as the user. Some(code) when this run ends here.
+fn install_route(given: &[String], helper: impl FnOnce(bool), uninstall: impl FnOnce(bool)) -> Option<i32> {
+    let shot = given.iter().any(|x| x == "--screenshot");
+    match sprawl_install::lifecycle::route(given, shot) {
+        sprawl_install::lifecycle::Route::Open => None,
+        sprawl_install::lifecycle::Route::MigrateAlertTask => Some(0),
+        sprawl_install::lifecycle::Route::Uninstall { quiet } => {
+            uninstall(quiet);
+            Some(0)
+        }
+        sprawl_install::lifecycle::Route::RemovePerUser => {
+            helper(shot);
+            Some(0)
+        }
+    }
+}
+
+/// The installed copy's steps before the window, as 1.0.16's `launch` ran them (a real run
+/// only): the per-user copy opens the copy in Program Files instead; after Setup an elevated
+/// start opens again as the user (unless "Always run as administrator" is on); and, from Program
+/// Files, the per-user copy is removed. True when this copy ends here.
+fn installed_copy_steps(sys: &mut impl sprawl_install::lifecycle::System, given: &[std::ffi::OsString], from_setup: bool, always_admin: impl FnOnce() -> bool) -> bool {
+    if sprawl_install::lifecycle::redirect_to_all_users(sys, false, false, given) {
+        return true;
+    }
+    // the setting is read only for a start Setup made
+    if from_setup && sprawl_install::lifecycle::drop_admin_after_setup(sys, false, true, always_admin()) {
+        return true;
+    }
+    false
+}
+
 fn always_admin_restart_first(elevated_restart: bool) -> bool {
     let given: Vec<String> = std::env::args_os().skip(1).map(|x| x.to_string_lossy().into_owned()).collect();
     let hand_off = given.iter().any(|x| x == "--resume-update" || x == "--remove-per-user");
@@ -6276,12 +6324,23 @@ fn always_admin_restart_first(elevated_restart: bool) -> bool {
         return false;
     }
     let Some(line) = sprawl_shell::elevate::always_admin_args(&given) else { return false };
+    // installed for all users now: the per-user copy is removed by this copy, as the user, before
+    // the restart (the elevated copy may run as another administrator account, whose profile
+    // doesn't hold it)
+    sprawl_install::lifecycle::remove_per_user_before_restart(&mut machine());
     sprawl_shell::elevate::restart_elevated_apart(line)
 }
 
 fn main() {
     let main = Instant::now();
     clock::born();
+    let given: Vec<String> = std::env::args_os().skip(1).map(|x| x.to_string_lossy().into_owned()).collect();
+    let helper = |shot| {
+        sprawl_install::lifecycle::remove_per_user_helper(&mut machine(), shot);
+    };
+    if let Some(code) = install_route(&given, helper, sprawl_install::setup::uninstall) {
+        std::process::exit(code);
+    }
     let a = match args() {
         Ok(a) => a,
         Err(why) => {
@@ -6305,6 +6364,15 @@ fn main() {
     // administrator rights. Never for a timed run, nor a copy that restart started.
     if policy.profile && always_admin_restart_first(a.elevated_restart) {
         std::process::exit(0);
+    }
+    if policy.profile {
+        let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        if installed_copy_steps(&mut machine(), &given, a.from_setup, || Settings::load().bool("oAlwaysAdmin") == Some(true)) {
+            std::process::exit(0);
+        }
+        // from Program Files: the per-user copy goes, as the user, on a thread of its own (its
+        // uninstaller is waited for up to a minute, which 1.0.16 did before its window)
+        std::thread::spawn(|| sprawl_install::lifecycle::remove_per_user_at_start(&mut machine(), false));
     }
     // The settings (one small file) are read on another thread while the window is made: the
     // window's place, the table's columns and the menus' ticks need them before the first

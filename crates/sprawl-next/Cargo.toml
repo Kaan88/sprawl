@@ -25,6 +25,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Wind
 sprawl-core = { path = "../sprawl-core" }
 sprawl-advisor = { path = "../sprawl-advisor" }
 sprawl-shell = { path = "../sprawl-shell" }
+# the installed copy's start: Setup's hand-off, the per-user copy, Settings > Apps' Uninstall
+sprawl-install = { path = "../sprawl-install" }
 sprawl-map = { path = "../sprawl-map" }
 # The map's swap chain is handed to the toolkit's composition layer (a DirectComposition visual).
 windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Globalization"] }
