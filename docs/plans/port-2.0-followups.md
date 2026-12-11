@@ -29,9 +29,17 @@ Done on `port/release-2.0` (batch 24). The requirements came from PR 45's body a
 Still needs hands:
 
 - [ ] The hand checks above (18a, 18b, 22b on a VM, PR 49's all-users install).
-- [ ] The publish: set the CHANGELOG date if it isn't 2026-12-11, `tools\setup.ps1` on the release machine, `sprawl-release build`, `cargo test -p sprawl-release -- --ignored`, `sprawl-release publish` (published, not a draft or prerelease, so `releases/latest` returns it).
+- [x] The publish: Sprawl 2.0.0 was published on 2026-12-11 from `main` at `ab0a29a` (latest, not a draft or prerelease). All 28 `sprawl-release` tests, `--ignored` included, passed unelevated on that build first.
 - [ ] A live update test once 2.0.0 is published: 1.0.16 for all users (Setup) and per user (swap, then `.sprawl-recovery` gone at the next start) to 2.0.0, and 2.0.0's own Check for Updates.
 - [ ] README's screenshots (`docs/screenshots`) are of 1.0: take 2.0's.
+
+## Performance reports on 2.0.0 (owner, 2026-12-11, to verify)
+
+Measure 2.0.0 against 1.0.16 on the same scan before changing anything.
+
+- [ ] The Advisor and Cleaners seem to take longer to finish. Measure each one's analysis time.
+- [ ] While any task with a progress bar runs, or while deleting, the rest of the app feels sluggish. Measure frame times and input lag during a running job, and check whether that work holds the window's thread.
+- [ ] Lists such as the Advisor's feel low-fps when scrolled. Measure the frame rate while scrolling a long list.
 
 ## Follow-ups and notes (mostly 2.1)
 
