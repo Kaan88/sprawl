@@ -288,6 +288,12 @@ impl Pending {
         self.save_retained_gated(base, policy, stop, &|| Retention::load().enabled)
     }
 
+    /// [`save_retained`](Self::save_retained), with the saved switch read again by `still_on`
+    /// under the store lock: the caller's own way of reading the policy it passed.
+    pub fn save_retained_while(self, base: &Path, policy: Retention, still_on: &dyn Fn() -> bool) -> io::Result<RetentionReport> {
+        self.save_retained_gated(base, policy, &|| false, still_on)
+    }
+
     /// [`save_retained_until`](Self::save_retained_until) with the saved switch read by `on`.
     fn save_retained_gated(self, base: &Path, policy: Retention, stop: &dyn Fn() -> bool, on: &dyn Fn() -> bool) -> io::Result<RetentionReport> {
         if !policy.enabled { return Err(io::Error::other(Off)); }

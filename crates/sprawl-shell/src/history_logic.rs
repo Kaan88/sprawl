@@ -34,18 +34,25 @@ impl ScanSnapshot {
         })
     }
 
-    fn write(self, base: &Path, load_policy: impl FnOnce() -> history::Retention) -> Option<String> {
+    /// `load_policy` is asked before the save and again under the store's lock, just before
+    /// it publishes: History switched off meanwhile (here or in another window) saves nothing.
+    fn write(self, base: &Path, load_policy: impl Fn() -> history::Retention) -> Option<String> {
         let pending = history::prepare(&self.tree, self.taken, true);
         drop(self.tree);
         let policy = load_policy();
         if !policy.enabled { return None; }
         // The store lock has been released when the result is formatted.
-        match pending.save_retained(base, policy) {
+        match pending.save_retained_while(base, policy, &|| load_policy().enabled) {
             Ok(report) => {
                 // the log has the full path; the footer's words have the file's name only
                 if let Some(line) = report.log_line() { eprintln!("snapshot: {line}"); }
                 report.warning()
             }
+            // switched off while it was saved (the store reads the switch again under its
+            // lock): as a scan made with History off, nothing to say
+            Err(e) if history::is_off(&e) => None,
+            // History was cleared after this scan was made: the clear said it was all gone
+            Err(e) if history::cleared_meanwhile(&e) => Some(format!("{e}.")),
             Err(e) => {
                 let said = format!("History couldn't save this scan: {e}");
                 eprintln!("snapshot: {said}");
@@ -538,6 +545,34 @@ mod tests {
         Arc::make_mut(&mut scan).method = sprawl_core::ScanMethod::Walk;
         Arc::make_mut(&mut scan).nodes[0].name = sprawl_core::MULTIPLE.into();
         assert!(ScanSnapshot::new(&scan, taken, true).is_none());
+    }
+
+    /// History switched off after the writer read the policy, before it published: nothing is
+    /// saved and nothing is said, as for a scan made with History off. A scan taken before a
+    /// Clear History says it wasn't added.
+    #[test]
+    fn a_writer_saves_nothing_when_history_is_switched_off_or_cleared_on_its_way() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "history-writer-late").unwrap();
+        let base = dir.path().join("Sprawl").join("snapshots");
+        let on = history::Retention::parse(|key| (key == "snapshots").then_some("1"));
+        let off = history::Retention::parse(|_| None);
+        let scan = Arc::new(tree());
+        // the first read (before the save) is on, the second (under the store lock) off
+        let reads = std::cell::Cell::new(0);
+        let switched = || {
+            reads.set(reads.get() + 1);
+            if reads.get() == 1 { on } else { off }
+        };
+        assert_eq!(ScanSnapshot::new(&scan, SystemTime::now(), true).unwrap().write(&base, switched), None);
+        assert_eq!(reads.get(), 2, "read again under the lock");
+        assert!(history::list(&base).is_empty(), "nothing published");
+        // saved, then a scan from before a Clear History comes in late
+        let before = SystemTime::now() - Duration::from_secs(30);
+        assert_eq!(ScanSnapshot::new(&scan, before - Duration::from_secs(60), true).unwrap().write(&base, || on), None);
+        assert_eq!(history::clear_report(&base).unwrap().deleted, 2, "its folders-only and whole snapshots");
+        let late = ScanSnapshot::new(&scan, before, true).unwrap().write(&base, || on);
+        assert_eq!(late.as_deref(), Some("History was cleared after this scan was made, so the scan wasn't added to it."));
+        assert!(history::list(&base).is_empty());
     }
 
     #[test]

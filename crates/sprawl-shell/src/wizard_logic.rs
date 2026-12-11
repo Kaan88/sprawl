@@ -133,8 +133,16 @@ pub fn clear_note(cleared: std::io::Result<sprawl_advisor::history::Cleared>) ->
         return note;
     }
     let unknown: usize = c.unknown.iter().map(|(_, n)| n).sum();
-    if c.left > unknown {
-        note += &format!(" Could not clear {}: in use, or needed by one that is. Try again when no scan is running.", c.left - unknown);
+    if c.left > unknown + c.newer {
+        note += &format!(" Could not clear {}: in use, or needed by one that is. Try again when no scan is running.", c.left - unknown - c.newer);
+    }
+    // saved (or rewritten by thinning) after the count the confirmation showed: never deleted
+    if c.newer > 0 {
+        note += &format!(
+            " Kept {} saved after History was counted; press Clear again for {}.",
+            if c.newer == 1 { "1 snapshot".to_string() } else { format!("{} snapshots", c.newer) },
+            if c.newer == 1 { "it" } else { "them" },
+        );
     }
     if unknown > 0 {
         let folders: Vec<String> = c.unknown.iter().map(|(p, _)| p.display().to_string()).collect();
@@ -154,15 +162,20 @@ pub fn clear_note(cleared: std::io::Result<sprawl_advisor::history::Cleared>) ->
 #[test]
 fn clear_history_names_what_it_left() {
     use sprawl_advisor::history::Cleared;
-    assert_eq!(clear_note(Ok(Cleared { deleted: 12, left: 0, unknown: Vec::new() })), "Deleted 12 snapshots of History.");
-    let busy = clear_note(Ok(Cleared { deleted: 1, left: 3, unknown: Vec::new() }));
+    assert_eq!(clear_note(Ok(Cleared { deleted: 12, left: 0, unknown: Vec::new(), newer: 0 })), "Deleted 12 snapshots of History.");
+    let busy = clear_note(Ok(Cleared { deleted: 1, left: 3, unknown: Vec::new(), newer: 0 }));
     assert_eq!(busy, "Deleted 1 snapshots of History. Could not clear 3: in use, or needed by one that is. Try again when no scan is running.");
     let folder = std::path::PathBuf::from(r"C:\Users\me\AppData\Local\Sprawl\history\0123456789abcdef");
-    let stray = clear_note(Ok(Cleared { deleted: 4, left: 2, unknown: vec![(folder.clone(), 2)] }));
+    let stray = clear_note(Ok(Cleared { deleted: 4, left: 2, unknown: vec![(folder.clone(), 2)], newer: 0 }));
     assert!(stray.starts_with("Deleted 4 snapshots of History. Left alone: 2 snapshot files in ") && stray.contains(&folder.display().to_string()), "{stray}");
     assert!(!stray.contains("Could not clear"), "nothing else was left: {stray}");
-    let both = clear_note(Ok(Cleared { deleted: 0, left: 5, unknown: vec![(folder, 1)] }));
+    let both = clear_note(Ok(Cleared { deleted: 0, left: 5, unknown: vec![(folder.clone(), 1)], newer: 0 }));
     assert!(both.contains("Could not clear 4:") && both.contains("Left alone: 1 snapshot file in "), "{both}");
+    // the port's Clear deletes what its count showed: one saved since is kept, and said
+    let newer = clear_note(Ok(Cleared { deleted: 3, left: 2, unknown: Vec::new(), newer: 2 }));
+    assert_eq!(newer, "Deleted 3 snapshots of History. Kept 2 snapshots saved after History was counted; press Clear again for them.");
+    let all = clear_note(Ok(Cleared { deleted: 0, left: 4, unknown: vec![(folder, 1)], newer: 1 }));
+    assert!(all.contains("Could not clear 2:") && all.contains("Kept 1 snapshot saved after") && all.contains("Left alone: 1 snapshot file"), "{all}");
     assert!(clear_note(Err(std::io::Error::other("History is busy; try again shortly."))).starts_with("No snapshots were cleared: History is busy"));
 }
 

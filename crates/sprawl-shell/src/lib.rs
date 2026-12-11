@@ -9,6 +9,7 @@ pub mod search_logic;
 pub mod search_places;
 pub mod search_reads;
 pub mod history_logic;
+pub mod history_disk;
 pub mod wizard_logic;
 pub mod prefs;
 pub mod theme_options;
