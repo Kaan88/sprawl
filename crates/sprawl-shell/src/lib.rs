@@ -23,3 +23,4 @@ pub mod cleanup_logic;
 pub mod wiping_logic;
 pub mod advisor_report;
 pub mod cleaners_rows;
+pub mod explorer;

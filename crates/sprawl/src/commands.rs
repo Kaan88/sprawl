@@ -394,7 +394,7 @@ impl State {
                 // each folder; up to the same limit, since each is a window of its own
                 // far too many to look at one by one: refused before any path is built or the disk read
                 let count = self.menu_target_count();
-                if count > crate::search_delete::MAX_PICKS {
+                if count > sprawl_shell::search_logic::MAX_EXPLORE_PICKS {
                     text(&self.root, "SearchInfo", &commands_logic::explore_picks_limit_note(count, crate::search::MAX_OPEN));
                     return;
                 }
