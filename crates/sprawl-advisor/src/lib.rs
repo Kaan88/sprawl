@@ -476,7 +476,10 @@ pub(crate) fn advise_report_in(tree: &Tree, packs: &[RulePack], facts: &facts::F
     }
     let never = safety::Never::default_list();
     if let Some(places) = places {
-        checked_privacy(&mut out, tree, &never, places, home, privacy::find_in(tree, places));
+        let (found, held) = privacy::find_all_in(tree, places);
+        checked_privacy(&mut out, tree, &never, places, home, found);
+        // held before any check (a browser that didn't close cleanly), each with why
+        out.privacy_held.extend(held.into_iter().map(|(f, why)| (f, safety::Rejection::Privacy(why))));
     }
     // The fixed registry lists are separate from privacy findings in the scanned files.
     out.privacy.extend(regclean::find_in(reg_root));

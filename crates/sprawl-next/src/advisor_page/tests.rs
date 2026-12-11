@@ -490,7 +490,8 @@ fn start_empty_run(pg: &AdvisorPage) {
     let mut cl = pg.cl.borrow_mut();
     let t = tree();
     let spare = sprawl_advisor::clean::Spare::default();
-    let plan = cl.cleanup.plan_run(std::iter::empty(), &mut Vec::new(), &t, &sprawl_advisor::safety::Never::default_list(), &spare, true, |_| None, |_| None);
+    let sel = cl.cleanup.selection(true);
+    let plan = cl.cleanup.plan_run(std::iter::empty(), &mut Vec::new(), &t, &sprawl_advisor::safety::Never::default_list(), &spare, &sel, |_| None, |_| None);
     assert!(plan.items().is_empty());
     cl.cleanup.started(Running::start(plan, Vec::new(), spare));
 }
@@ -1069,6 +1070,15 @@ fn clean_up_just_this_is_bound_to_the_findings_identity() {
 fn a_report_made_while_another_tab_shows_waits_until_the_advisor_shows() {
     let mut pg = page(vec![cache()]);
     reviewed(&mut pg);
+    // the review's count of the whole delete (PR 27: "up to" until counted) ends first: its end
+    // is a redraw of its own
+    for _ in 0..500 {
+        pg.background_poll();
+        if !pg.cl.borrow().cleanup.is_measuring() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     pg.visible = false;
     let rules = pg.cl.borrow().memory.rules_gen;
     arrives(&mut pg, (None, Some(report(vec![green("other")], vec![])), rules));
@@ -1625,8 +1635,8 @@ fn a_draw_works_out_the_groups_figures_only_when_the_ticks_or_sizes_changed() {
     assert_eq!(pg.group_state(safe), Some(TickState::Mixed));
     // the members a group's tick carries are the report's, not made again for each draw
     assert!(Rc::ptr_eq(&pg.group_members(safe), &pg.group_members(safe)) && pg.group_members(safe).len() == 200);
-    // a size measured: the same
-    pg.cl.borrow_mut().cleanup.insert_measured(k(&pg, 1), 7);
+    // the counts changed (forgotten for a new report's): the same
+    pg.cl.borrow_mut().cleanup.clear_counts();
     drawn(&mut pg, 900.0, 560.0, true);
     assert_eq!(pg.memo_made(), made + 2);
     // only the rows in view are drawn, and only they are looked at
@@ -1677,4 +1687,141 @@ fn the_advisors_ask_the_ai_pane_says_the_ai_returns_in_2_1() {
     drawn(&mut pg, 1360.0, 860.0, true);
     pg.act(&Hit::PaneDetails);
     assert!(!pg.ask);
+}
+
+/// A page over `names`, each a folder of the counted scan (4096 bytes each), with a test's world
+/// (no Keep list of the machine's), the Recycle Bin setting off: the fixture, the page, the
+/// findings.
+fn counted_page(tag: &str, names: &[&str]) -> (std::path::PathBuf, AdvisorPage, Vec<Finding>) {
+    let (dir, scanned, items) = crate::clean_flow::tests::counted_scan(tag, names);
+    let found: Vec<Finding> = items.iter().map(|p| {
+        let mut f = green("x");
+        f.path = p.clone();
+        f.title = p.file_name().unwrap().to_string_lossy().into_owned();
+        f
+    }).collect();
+    let mut pg = page(found.clone());
+    pg.whole = Some(scanned.clone());
+    pg.analysed = Some(scanned);
+    {
+        let mut cl = pg.cl.borrow_mut();
+        cl.recycle_on = false;
+        cl.test_world = Some(Rc::new(crate::clean_flow::tests::Fake::default()));
+    }
+    (dir, pg, found)
+}
+
+/// What `f` shows on the Advisor now.
+fn figure(pg: &AdvisorPage, f: &Finding) -> (u64, bool) {
+    pg.cl.borrow().cleanup.review_size(f, false)
+}
+
+/// Round 2 on PR 36 (item 2): a count owed while one goes, with the ticks bound to the Advisor's
+/// report, is made for it: kept owed while no report is on show (a filter over the scan), and
+/// made on the window's next draw or event (not only on a worker's wake); what was ticked
+/// meanwhile is counted then.
+#[test]
+fn a_count_owed_for_the_advisors_report_is_kept_and_made_on_its_next_draw() {
+    // in folders of their own: neither bears on what the other takes (each count holds when the
+    // other is ticked)
+    let (dir, mut pg, f) = counted_page("owed", &["p\\a", "q\\b"]);
+    // drawn once: the ticks bound to the report (a picture's page: nothing counted by itself),
+    // then a window's page (it counts)
+    pg.bind_shown();
+    pg.picture = false;
+    pg.act(&Hit::Tick(k(&pg, 0)));
+    let measure = |pg: &AdvisorPage| {
+        let world = pg.world();
+        let cl = pg.cl.clone();
+        let mut cl = cl.borrow_mut();
+        let cl = &mut *cl;
+        let a = pg.active_with(cl.recycle_on).unwrap();
+        clean_flow::measure(&mut cl.cleanup, &a, &cl.memory, &*world);
+    };
+    measure(&pg);
+    assert!(pg.cl.borrow().cleanup.is_measuring());
+    // b ticked while a is counted, and its count asked for: owed
+    pg.act(&Hit::Tick(k(&pg, 1)));
+    measure(&pg);
+    // a filter comes on: no report on show; the first count ends, and what is owed stays owed
+    pg.blocked = Some(WHY_FILTER);
+    for _ in 0..1000 {
+        pg.background_poll();
+        if !pg.cl.borrow().cleanup.is_measuring() && pg.cl.borrow().flow.recount_owed {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(pg.cl.borrow().flow.recount_owed, "owed while there is no report to make it for");
+    assert_eq!(figure(&pg, &f[0]), (4096, false));
+    assert!(figure(&pg, &f[1]).1, "not counted yet");
+    // the filter goes: the next draw makes it
+    pg.blocked = None;
+    let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
+    let view = crate::page::View { w: 900.0, h: 560.0, active: true, maximized: false, caret_on: false, bar_active: false };
+    let whole = pg.whole.clone();
+    let fr = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: whole.as_ref(), focused: true, whole: whole.as_ref(), began: pg.began, scan_id: 0, scanning: false, filtered: false };
+    pg.settle_shown(&fr);
+    assert!(!pg.cl.borrow().flow.recount_owed && pg.cl.borrow().cleanup.is_measuring(), "made on the draw");
+    for _ in 0..1000 {
+        pg.cl.borrow_mut().poll_flow();
+        if !pg.cl.borrow().cleanup.is_measuring() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(figure(&pg, &f[1]), (4096, false), "counted by the owed count");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Round 3 on PR 36 (C): a picture's run reads nothing of the disk for its figures: a count owed
+/// for its report isn't made, and is let go.
+#[test]
+fn a_pictures_advisor_makes_no_owed_count() {
+    let (dir, mut pg, _) = counted_page("owed-picture", &["a"]);
+    pg.bind_shown();
+    pg.act(&Hit::Tick(k(&pg, 0)));
+    pg.cl.borrow_mut().flow.recount_owed = true;
+    pg.background_poll();
+    assert!(!pg.cl.borrow().flow.recount_owed && !pg.cl.borrow().cleanup.is_measuring());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Round 2 on PR 36 (item 1): the Advisor counts its report's "up to" items when it binds the
+/// ticks to it. Round 3 (A): bound back to it after a visit to the Cleaners tab (whose read took
+/// the ticks), its counts come back with it, with no count. A picture's page counts nothing.
+#[test]
+fn the_advisor_takes_its_counts_back_when_its_ticks_come_back_from_cleaners() {
+    let (dir, mut pg, f) = counted_page("rebind", &["a"]);
+    let settle = |pg: &mut AdvisorPage| {
+        for _ in 0..1000 {
+            pg.cl.borrow_mut().poll_flow();
+            if !pg.cl.borrow().cleanup.is_measuring() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the count didn't end");
+    };
+    // a picture's page: nothing counted
+    pg.ticks_owed = true;
+    pg.bind_shown();
+    assert!(!pg.cl.borrow().cleanup.is_measuring() && figure(&pg, &f[0]).1);
+    // a window's page: counted as the ticks are bound to the report
+    pg.picture = false;
+    pg.ticks_owed = true;
+    pg.bind_shown();
+    assert!(pg.cl.borrow().cleanup.is_measuring());
+    settle(&mut pg);
+    assert_eq!(figure(&pg, &f[0]), (4096, false));
+    // the Cleaners tab's read took the ticks: its own figures show meanwhile
+    let other = tree();
+    pg.cl.borrow_mut().cleanup.bind(Some(sprawl_shell::cleanup_logic::SelectionContext::new(&other, vec![], vec![], vec![])));
+    assert!(figure(&pg, &f[0]).1);
+    // the Advisor draws again: bound back to its report, its counts come back with it (round 3:
+    // the same exact figure in this very frame, and no count)
+    pg.bind_shown();
+    assert_eq!(figure(&pg, &f[0]), (4096, false), "the same figure in the same frame");
+    assert!(!pg.cl.borrow().cleanup.is_measuring(), "nothing counted again");
+    let _ = std::fs::remove_dir_all(&dir);
 }

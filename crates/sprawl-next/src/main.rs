@@ -880,7 +880,7 @@ impl SettingsWriter {
                     staged.set("lastTab", tab);
                 }
                 attempt.write(&mut staged, save)
-            }).map(|()| staged).map_err(|e| format!("Couldn't save the settings: {e}"));
+            }).map(|()| staged).map_err(|e| settings_save_failed(&e));
             let scope = (written.is_ok() && scope_changed).then(|| revision.fetch_add(1, Ordering::SeqCst) + 1);
             let mut failed = None;
             if let (Ok(s), Some(keep)) = (&written, requested_keep) {
@@ -933,7 +933,8 @@ fn save_settings_with(batch: &[(&'static str, String)], history: Option<HistoryC
     if let Some(why) = s.unreadable() {
         return Err(format!("Settings couldn't be read ({why}), so this change wasn't saved."));
     }
-    // a file the readers would refuse is never written (the WinUI front end's saves do not ask)
+    // a file the readers would refuse is never written (every copy's save checks, the WinUI
+    // front end's too: asking changes nothing)
     s.check_writes();
     for (key, value) in batch {
         s.set(key, value.clone());
@@ -941,8 +942,14 @@ fn save_settings_with(batch: &[(&'static str, String)], history: Option<HistoryC
     if let Some(choice) = history {
         s.stage_search_history(choice);
     }
-    save(&mut s).map_err(|e| format!("Couldn't save the settings: {e}"))?;
+    save(&mut s).map_err(|e| settings_save_failed(&e))?;
     Ok(s)
+}
+
+/// What a failed settings save says: its checks' refusal as it is (a sentence of its own),
+/// anything else after "Couldn't save the settings".
+fn settings_save_failed(e: &std::io::Error) -> String {
+    sprawl_shell::settings::save_error_words("Couldn't save the settings", e)
 }
 
 /// How long a Save waits for the writer before reporting that it is still in flight.
@@ -5115,6 +5122,9 @@ impl App for Next {
         views_body::wake_with(move || {
             proxy.send(Msg::Prepared);
         });
+        // a count of what the "up to" items would free wakes it too: its figures are taken in
+        // on the wake (the Advisor's poll), not at the next press or move
+        sprawl_shell::cleanup_logic::wake_counts_with(views_body::wake);
         winicon::set(cx.window());
         self.marks.step("window icon set");
         // the map's device and shaders are made on a thread of their own meanwhile
@@ -6947,6 +6957,18 @@ mod tests {
         // what the save says went wrong is the footer's line
         let failed = save_settings_with(&batch, None, Settings::default(), |_| Err(std::io::Error::other("denied")));
         assert_eq!(failed.err().as_deref(), Some("Couldn't save the settings: denied"));
+    }
+
+    /// A save its own checks refuse (a file bigger than Sprawl reads back) says the check's
+    /// sentence as it is, not wrapped in "Couldn't save the settings: ...".
+    #[test]
+    fn a_save_the_checks_refuse_says_why_in_its_own_sentence() {
+        let dir = temp("settings-refused");
+        let p = dir.path().join("Sprawl").join("settings.ini");
+        let batch = [("nextWindow", "x".repeat(2 << 20))];
+        let failed = save_settings_with(&batch, None, Settings::default(), |s| s.save_unstamped_to(&p));
+        assert_eq!(failed.err().as_deref(), Some("The settings would be bigger than the 1 MiB Sprawl can read, so they weren't saved."));
+        assert!(!p.exists(), "nothing written");
     }
 
     #[test]

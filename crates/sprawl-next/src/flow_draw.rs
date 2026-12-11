@@ -498,9 +498,35 @@ pub fn privacy_note(p: &crate::clean_flow::PrivacyRow) -> Option<String> {
         Some(1) => Some("1 value would be removed, after it is copied to a backup.".to_string()),
         Some(n) => Some(format!("{n} values would be removed, after they are copied to a backup.")),
         None if p.held && p.registry => Some("Its values couldn't be read now: it will be held back.".to_string()),
-        None if p.held => Some("Its files couldn't be read now: it will be held back.".to_string()),
+        // held with a plain reason (a browser that didn't close cleanly): said as it is
+        None if p.held => Some(match &p.held_why {
+            Some(why) => format!("{why}. It will be held back."),
+            None => "Its files couldn't be read now: it will be held back.".to_string(),
+        }),
         None => None,
     }
+}
+
+/// A line under a privacy part's files: a sentence, or a path (drawn as the files' own lines
+/// are, whole and broken only where it must be).
+#[derive(Clone, Debug, PartialEq)]
+pub enum More {
+    Words(String),
+    Path(String),
+}
+
+/// What a privacy part's row says under its files: the line naming a database's side files,
+/// each side file with its length, and how many rows would go (PR 27's confirmation).
+pub fn privacy_more(p: &crate::clean_flow::PrivacyRow) -> Vec<More> {
+    let mut out = Vec::new();
+    if !p.held && !p.sides.is_empty() {
+        out.push(More::Words(sprawl_shell::cleanup_logic::side_files_words(p.sides.len())));
+        out.extend(p.sides.iter().map(|(path, b)| More::Path(format!("{} ({})", path.display(), size(*b)))));
+    }
+    if p.rows > 0 && !p.held {
+        out.push(More::Words(format!("{}, in one transaction: all of them or none. The file may not get smaller.", sprawl_advisor::privacy::rows_words(p.rows))));
+    }
+    out
 }
 
 /// Where the sheet was drawn: the view that scrolls (everything between the title and
@@ -563,7 +589,7 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
     let y0 = inner.y + 10.0 - scroll_y;
     let mut y = y0;
     // free space now and after: what the bin holds is freed only once it is emptied
-    let gone: u64 = r.picked.iter().filter(|(_, f)| !sprawl_shell::cleanup_logic::goes_to_bin(f, bin_on)).map(|(_, f)| c.review_size(f).0).sum();
+    let gone: u64 = r.picked.iter().filter(|(_, f)| !sprawl_shell::cleanup_logic::goes_to_bin(f, bin_on)).map(|(_, f)| c.review_size(f, bin_on).0).sum();
     let binned: u64 = r.bytes.saturating_sub(gone);
     if let Some((total, free_now)) = free.filter(|_| !r.picked.is_empty()) {
         let now_t = format!("Free on {drive} now ");
@@ -641,6 +667,13 @@ pub fn sheet<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, r
         k.p.text(Face::Ui, 12.0, right - 4.0 - pw, fy, promise, t.t3, pw + 1.0);
     }
     k.p.restore(old);
+    // what this sheet shows of each database edit is what a yes runs, now that it is drawn:
+    // shown with rows, those rows are its ceiling; shown as held back, it stays (WinUI notes
+    // them as its confirmation is built and publishes them once it is on screen)
+    for (f, preview) in &r.edits {
+        c.note_edit_review(f, preview.as_ref());
+    }
+    c.shown_edit_reviews();
     geo
 }
 
@@ -754,8 +787,16 @@ fn below_list<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, x: f32, w: f
                 let fh = if draw { k.fitted(Face::Ui, 12.0, x + 26.0, y, w - 36.0, 16.0, &line, t.t3) } else { k.fitted_h(Face::Ui, 12.0, w - 36.0, 16.0, &line) };
                 y += fh + 1.0;
             }
-            if p.rows > 0 {
-                inner(k, &mut y, 12.0, 16.0, &format!("At least {} row{} would go, in one transaction. The file may not get smaller.", p.rows, if p.rows == 1 { "" } else { "s" }), t.t3);
+            // a database's side files, each by name (a path as the files above), and its rows
+            // (an "up to" ceiling)
+            for line in privacy_more(p) {
+                match line {
+                    More::Words(text) => inner(k, &mut y, 12.0, 16.0, &text, t.t3),
+                    More::Path(line) => {
+                        let fh = if draw { k.fitted(Face::Ui, 12.0, x + 26.0, y, w - 36.0, 16.0, &line, t.t3) } else { k.fitted_h(Face::Ui, 12.0, w - 36.0, 16.0, &line) };
+                        y += fh + 1.0;
+                    }
+                }
             }
         }
         inner(k, &mut y, 12.0, 0.0, sprawl_advisor::privacy::DELETED_NOTE, t.t3);
