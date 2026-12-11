@@ -7550,6 +7550,51 @@ mod tests {
         assert_eq!((disk.recent, disk.pinned), (vec!["after the clear".to_string()], vec!["pinned one".to_string()]));
     }
 
+    /// The Treemap section's settings, saved, reach the map at once, as 1.0.16's Save applies
+    /// them: a switch as its menu command does (and Options ticks it), a tuning read again. After
+    /// Restore preference defaults and Save, the map and the menu agree, and the menu's next
+    /// press switches from there.
+    #[test]
+    fn the_treemaps_settings_saved_apply_to_the_map_and_its_menu_at_once() {
+        let dir = temp("settings-map");
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"keepMe=1\r\noTilt=0\r\n", false).unwrap();
+        let mut start = Settings::default();
+        start.remember("oTilt", "0");
+        let mut n = Next::new(Page::new(true, false, &start, false), None, Vec::new(), true, None, Marks::default());
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        assert!(!n.page.map.scene.tilt_on);
+        let palette = sprawl_map::paint::palette();
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("palette", "2");
+        sp.draft.set("oNames", "0");
+        sp.draft.set("lift", "150");
+        let out = sp.save();
+        assert!(matches!(out, settings_page::Outcome::Saved(_)), "{:?}", sp.note());
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, out, |_, _| {});
+        assert_eq!(sprawl_map::paint::palette(), 2);
+        assert!(!n.page.map.show_labels);
+        assert!((n.page.map.scene.lift_scale - 1.5).abs() < 1e-6);
+        // Restore preference defaults, then Save: the map and the menus' ticks agree
+        let mut sp = settings_over(&mut n, &file);
+        let _ = sp.restore_defaults();
+        let out = sp.save();
+        assert!(matches!(out, settings_page::Outcome::Saved(_)), "{:?}", sp.note());
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, out, |_, _| {});
+        sprawl_map::paint::set_palette(palette);
+        assert!(n.page.map.scene.tilt_on && n.page.map.show_labels);
+        assert!((n.page.map.scene.lift_scale - 1.0).abs() < 1e-6);
+        assert_eq!((n.page.settings.bool("oTilt"), n.page.settings.bool("oNames")), (Some(true), Some(true)), "Options ticks them");
+        // the menu's first press after it switches 3D off
+        n.settings_open = None;
+        n.map_command(crate::menus::Cmd::MapSwitch("oTilt"));
+        assert!(!n.page.map.scene.tilt_on);
+        assert_eq!(n.page.settings.bool("oTilt"), Some(false));
+    }
+
     /// Settings > General > Show treemap, saved, shows or hides the map as Options > Show > Map
     /// (F9) does, and Options ticks it.
     #[test]

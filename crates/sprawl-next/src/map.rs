@@ -389,6 +389,19 @@ impl MapView {
         self.drawn_once = false;
     }
 
+    /// The map's tunings a Settings Save wrote (`palette`, `lift`, `cushion`, `tilt`, `animate`),
+    /// read from `s` as [`apply_settings`](Self::apply_settings) reads them, and drawn again (1.0.16's
+    /// `pref_apply`). The view, its colour switch and Show treemap are left as they are.
+    pub fn apply_tunings(&mut self, s: &Settings) {
+        self.scene.lift_scale = s.num("lift").unwrap_or(1.0) as f32;
+        self.cushion_strength = s.num("cushion").unwrap_or(1.0) as f32;
+        self.scene.cushion = if s.bool("oCushion").unwrap_or(true) { self.cushion_strength } else { 0.0 };
+        self.scene.tilt_amount = s.num("tilt").unwrap_or(0.44) as f32;
+        self.scene.animate = s.bool("animate").unwrap_or_else(|| !mdshared_ui::platform::motion_reduced());
+        sprawl_map::paint::set_palette(s.num("palette").unwrap_or(0.0) as usize);
+        self.render();
+    }
+
     /// One of Options > Map's switches changed (`oTilt`, `oNames`, `oAlloc`, `oCushion`,
     /// `oFree`, `oMirror`) or antialiasing (`aaOff` ... `aaHigh`), as the WinUI front end's
     /// command does.

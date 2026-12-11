@@ -638,10 +638,19 @@ impl Next {
                 self.view_command(view, tab, crate::tabs::ViewCmd::Layout);
             }
         }
-        // Show treemap, as Options > Show > Map (F9) does it: 1.0.16's Save runs the menu's own
-        // command for a menu setting (`pref_apply`)
-        if stored.contains(&"oTreemap") {
-            self.page.map.switch("oTreemap", saved.bool("oTreemap").unwrap_or(true));
+        // the map's settings, as 1.0.16's Save applies them (`pref_apply`): Show treemap and
+        // Options > Map's switches as their menu commands do, smoothing as its menu does, and the
+        // tunings read again; the view, its colours and the rest stay as they are on screen
+        for (key, on) in [("oTreemap", true), ("oTilt", true), ("oNames", true), ("oCushion", true), ("oMirror", true), ("oFree", false), ("oAlloc", false)] {
+            if stored.contains(&key) {
+                self.page.map.switch(key, saved.bool(key).unwrap_or(on));
+            }
+        }
+        if stored.contains(&"aa") {
+            self.page.map.switch(saved.get("aa").unwrap_or("aaMedium"), true);
+        }
+        if stored.iter().any(|key| matches!(*key, "palette" | "lift" | "cushion" | "tilt" | "animate")) {
+            self.page.map.apply_tunings(&saved);
         }
         Some(saved_mode(&saved))
     }
