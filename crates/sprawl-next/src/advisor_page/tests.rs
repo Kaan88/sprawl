@@ -244,6 +244,7 @@ fn what_comes_without_a_press_moves_no_put_back() {
             drawn_at(&mut pg, 1360.0, 860.0, 1.0);
             if put_back_rects(&pg) != before {
                 moved.push((above.is_some(), what));
+                continue;
             }
             assert_eq!(pg.note.as_deref(), above, "{what}: the note above the rows stays as it was");
             let below = pg.note_below.clone().unwrap_or_default();

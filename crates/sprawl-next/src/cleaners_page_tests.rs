@@ -1874,22 +1874,26 @@ fn what_the_window_says_moves_no_put_back_under_a_result() {
             pg.cleanup.set_done(Some(done));
             if what.ends_with("under the rows") {
                 pg.show_refusal("Preparing Tree View. Try again in a moment.");
-                assert!(pg.note_below.is_some() && pg.note.is_none(), "{what}: said under the rows");
+                if pg.note_below.is_none() || pg.note.is_some() {
+                    moved.push((scale, "a refusal under a result went above its rows"));
+                    continue;
+                }
             }
             let (_, geo) = drawn_at(&mut pg, 1360.0, 860.0, scale);
             let before = put_back_rects(&geo);
             assert_eq!(before.len(), 3);
             if what == "a refusal comes" {
                 pg.show_refusal("Preparing Tree View. Try again in a moment.");
-                assert_eq!(pg.note_below.as_deref(), Some("Preparing Tree View. Try again in a moment."));
             } else {
                 pg.show_said(Some("Copied the path."));
-                assert!(pg.note_below.is_none(), "{what}");
             }
             let (_, geo) = drawn_at(&mut pg, 1360.0, 860.0, scale);
             if put_back_rects(&geo) != before {
                 moved.push((scale, what));
+                continue;
             }
+            let below = if what == "a refusal comes" { Some("Preparing Tree View. Try again in a moment.") } else { None };
+            assert_eq!(pg.note_below.as_deref(), below, "{what}");
         }
     }
     assert!(moved.is_empty(), "a Put back moved when {moved:?}");
