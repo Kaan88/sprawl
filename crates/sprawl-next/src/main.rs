@@ -5984,7 +5984,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
         let whole = page.tree.clone();
         let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began: page.began, scan_id: page.scan_id, scanning: false, filtered: page.filter_on() };
-        let pic = Picture { advisor: a.advisor.clone(), ..Picture::default() };
+        let pic = Picture { advisor: a.advisor.clone(), history: a.history_root.clone(), ..Picture::default() };
         if let Some(body) = page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()) {
             body.picture(&pic, l.pane, &f)?;
         }

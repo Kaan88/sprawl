@@ -1585,6 +1585,27 @@ mod tests {
     }
 
     #[test]
+    fn the_growth_colour_lights_what_grew_once_the_growth_arrives_and_not_before() {
+        use sprawl_map::views::Paint;
+        let (mut n, _) = map_window(Mode::Map);
+        let (tree, mut r) = advised(&n);
+        n.page.map.set_paint(Paint::Growth);
+        n.page.map.set_advice(Some((&tree, &r)));
+        assert!(n.page.map.paint_lens().is_none(), "no growth read yet: nothing is lit");
+        // the growth arrives into the report on show: the inputs are made again
+        r.growth = Some(sprawl_advisor::growth::Growth { grew: vec![sprawl_advisor::growth::Grower { node: 2, delta: 1 << 30, moved: 0, why: vec![] }], ..Default::default() });
+        n.page.map.set_advice(Some((&tree, &r)));
+        let lens = n.page.map.paint_lens().expect("Growth lights what grew");
+        assert!(lens[2] >= 10 && lens[0] == 0);
+        assert!(Arc::ptr_eq(&lens, &n.page.map.paint_lens().unwrap()), "the same lens each frame, or the map would redraw forever");
+        n.page.map.set_paint(Paint::Risk);
+        assert!(!Arc::ptr_eq(&n.page.map.paint_lens().unwrap(), &lens));
+        n.page.map.live = Some(sprawl_map::tiles::LiveMap::default());
+        n.page.map.set_paint(Paint::Growth);
+        assert!(n.page.map.paint_lens().is_none(), "not over a scan's live picture");
+    }
+
+    #[test]
     fn the_risk_colour_lights_what_the_advisor_found_for_this_tree_only() {
         use sprawl_map::views::Paint;
         let (mut n, _) = map_window(Mode::Map);
