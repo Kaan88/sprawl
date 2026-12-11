@@ -6,7 +6,7 @@ Read-only audit by a GPT-6.2 Sol worker of `v1.0.16` against `port/next-preview`
 |---|---|
 | 1 | building (Sol, `port/port-help-nav`) |
 | 2 | not started |
-| 3 | building (Sol, `port/port-search-nav`) |
+| 3 | PR 29, in review |
 | 4 | PR 28, in review |
 | 5 | not started |
 | 6 | not started |
