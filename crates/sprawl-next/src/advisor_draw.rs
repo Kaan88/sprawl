@@ -39,6 +39,7 @@ type K<'a, 'p> = Kit<'a, 'p, Hit>;
 /// content or of the window's size is brought back before anything is hit: the page is then
 /// drawn again over the window's card.
 pub fn draw(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
+    pg.note_after_result();
     draw_once(pg, p, pane, f);
     let geo = &pg.geo;
     let clamp = |off: &mut f32, content: f32, view: f32| {
@@ -105,7 +106,7 @@ fn draw_once(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
     } else if let Some(d) = cl.cleanup.done() {
         side_head(pg, &mut k, side, false);
         let old = k.p.clip(view);
-        let c = flow_draw::done_pane(&mut k, view, d, &cl.flow.lines, cl.flow.started_at, cl.flow.ended_at, said, pg.side_scroll);
+        let c = flow_draw::done_pane(&mut k, view, d, &cl.flow.lines, cl.flow.started_at, cl.flow.ended_at, said, pg.note_below.as_deref(), pg.side_scroll);
         k.p.restore(old);
         flow_draw::done_bar(&mut k, bar, d, cl.flow.free_after);
         Some(c)

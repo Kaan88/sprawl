@@ -153,6 +153,8 @@ pub fn fit_pieces(measure: &mut dyn FnMut(&str) -> f32, pieces: &[Piece], room: 
 struct D<'a, 'p> {
     #[cfg(test)]
     rendered_sizes: Vec<(&'static str, String)>,
+    #[cfg(test)]
+    legend: Vec<Rect>,
     p: &'a mut Painter<'p>,
     /// The rail's row height: 29, closer when the rail is short for its rows.
     rail_row: f32,
@@ -411,6 +413,8 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
         held: pg.held().cloned(), sel_top: None, subs: Vec::new(),
         #[cfg(test)]
         rendered_sizes: Vec::new(),
+        #[cfg(test)]
+        legend: Vec::new(),
     };
     let mut geo = Geo { gen: pg.report().map(|r| r.tree), ..Geo::default() };
 
@@ -438,7 +442,7 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     let side = Rect::new(body.right() - SIDE_W.min(body.w * 0.34), body.y, SIDE_W.min(body.w * 0.34), body.h);
     let list = Rect::new(rail.right(), body.y, (side.x - rail.right()).max(0.0), body.h);
 
-    summary_bar(pg, &mut d, summary, &parts);
+    summary_bar(pg, &mut d, summary, &parts, flow_busy);
     d.hline(pane.x + 1.0, summary.bottom() - 1.0, pane.w - 2.0);
     rail_draw(pg, &mut d, rail, &mut geo);
     d.vline(rail.right() - 1.0, rail.y, rail.h);
@@ -459,7 +463,10 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
         d.hits.push((goal, Hit::Goal));
     }
     #[cfg(test)]
-    { geo.rendered_sizes = std::mem::take(&mut d.rendered_sizes); }
+    {
+        geo.rendered_sizes = std::mem::take(&mut d.rendered_sizes);
+        geo.legend = std::mem::take(&mut d.legend);
+    }
     let D { p, hits, hover, held, sel_top, subs, .. } = d;
     geo.hits = hits;
     geo.sel_top = sel_top;
@@ -482,7 +489,7 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
             Some(c)
         } else if let Some(done) = pg.cleanup.done() {
             let old = k.p.clip(view);
-            let c = crate::flow_draw::done_pane(&mut k, view, done, &pg.flow.lines, pg.flow.started_at, pg.flow.ended_at, said, pg.side_scroll);
+            let c = crate::flow_draw::done_pane(&mut k, view, done, &pg.flow.lines, pg.flow.started_at, pg.flow.ended_at, said, pg.note_below.as_deref(), pg.side_scroll);
             k.p.restore(old);
             crate::flow_draw::done_bar(&mut k, bar, done, pg.flow.free_after);
             Some(c)
@@ -530,7 +537,9 @@ fn total_size(bytes: u64, estimated: bool) -> String {
 
 // ---- the summary -------------------------------------------------------------------------
 
-fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart]) {
+/// The summary in `r`: the headline, the status line, the kinds' bar and its legend. `held`:
+/// `r` is the height held under a clean-up's run or result (`summary_held`).
+fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart], held: bool) {
     let x = r.x + 16.0;
     let right = r.right() - 16.0;
     let cy = r.y + 26.0;
@@ -592,10 +601,16 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart]) {
     let bar = Rect::new(x, r.y + 48.0, right - x, 12.0);
     stackbar::draw_with(d.p, &pal, bar, parts, &StackLook::default().high_contrast(d.hc).track(t.line));
     let mut legend = stackbar::legend(d.p, Rect::new(x, r.y + 67.0, right - x, 16.0), None, parts);
-    // a summary held under a clean-up's result shows the legend's lines that fit, whole
-    for item in legend.items.iter_mut().filter(|i| i.bottom() > r.bottom() - 11.0 + 0.5) {
-        *item = Rect::default();
+    // a summary held under a clean-up's result shows the legend's lines that fit, whole; one
+    // that isn't held is as tall as its legend, and every line draws (a snapped line at a
+    // fractional scale may end a hair past the unsnapped height: never cut for that)
+    if held {
+        for item in legend.items.iter_mut().filter(|i| i.bottom() > r.bottom() - 11.0 + 0.5) {
+            *item = Rect::default();
+        }
     }
+    #[cfg(test)]
+    { d.legend = legend.items.clone(); }
     stackbar::draw_legend(d.p, &pal, &legend, None, parts, d.hc);
 }
 
