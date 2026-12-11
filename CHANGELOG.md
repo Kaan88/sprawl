@@ -3,7 +3,43 @@
 Each release of Sprawl is listed here, newest first. The section for a version is what the
 in-app updater shows.
 
-## Unreleased
+## 2.0.0 — 2026-12-11
+
+Sprawl 2.0 is a new window on the same scanning and cleaning engine, with a redesigned Search, Tree View, File View, map, Advisor, Cleaners and Settings, and it no longer needs the Windows App Runtime.
+
+The scheduled low-space and folder-growth alerts and the MCP server for Claude Code and Codex stop working in 2.0 and come back in 2.1. If you rely on them, you can stay on 1.0.16 until then.
+
+Your settings, Keep list, scan history, the Advisor's memory and your backups are kept. Sprawl doesn't remove the Windows App Runtime, because other programs may use it.
+
+### Works as in 1.0
+
+- Delete from the Tree, File View, Search and the map, with 1.0.16's checks. Sprawl first looks at what is in there now. The question names what changed since the scan, what is on your Keep list and what Sprawl protects. If the question was open for more than a minute, Sprawl checks again before deleting.
+- Restart as Administrator and Always Run as Administrator.
+- "Scan with Sprawl" in Explorer's menu.
+- Put back of registry backups, in Settings.
+- Updates: Check for Updates, and updating itself or through Setup.
+
+### Coming back in Sprawl 2.1
+
+These were in 1.0 and are not in 2.0 yet. Most of their buttons, menu items and settings are greyed; a few, such as Search's column switches and F2, are not there at all. Your settings for them are kept.
+
+- The AI features, and MCP for Claude Code and Codex.
+- The setup wizard.
+- 14 of the 21 Theme options.
+- Overwrite and delete, and Wipe free space.
+- Low-space and folder-growth alerts. 1.0's scheduled check still runs, and does nothing until 2.1.
+- Community cleaner downloads.
+- Handing an application to an uninstaller program.
+- Adding program folders in Settings > Scanning. The folders already listed are kept, and you can remove them.
+- In Search: Rename (F2), and Delete of results from other drives or saved scans.
+- The column switches in Settings > Search. Right-click the titles of Search's results to show or hide columns.
+
+### Works differently
+
+- The window's size and place, and the columns of Search, Tree View and File View, are saved apart from 1.0's, so they start fresh once.
+- Restore preference defaults leaves the settings of the features coming back in 2.1 as they are.
+
+### Fixed
 
 - Settings: when two Sprawl windows together would save more than 100 folders to skip, or a settings file too big to read back, the save is refused and says why. Before, it was written, and scans then skipped every drive.
 

@@ -27,6 +27,49 @@ pub(crate) fn current() -> &'static str {
     logic::current()
 }
 
+/// Whether this copy may change the folder it runs from (its recovery copy, its stage, its
+/// program files): only when it runs as `sprawl.exe`. Since 2.0 this front end is the
+/// reference build, `sprawl-winui.exe`, and the `sprawl.exe` beside it, with its recovery copy
+/// and stage, is the port's: never this copy's to clear or swap. An all-users copy still updates
+/// through Setup, which changes nothing here itself.
+fn owns_its_folder(exe: Option<&std::path::Path>) -> Result<(), String> {
+    exe.map_or(Err("this program's path is unknown".into()), apply::swappable)
+}
+
+/// What the start's clean-up may clear: the program's folder only when this copy `owns` it
+/// ([`owns_its_folder`]), and the Setup downloads under `%LOCALAPPDATA%\Sprawl` either way.
+fn startup_cleanup_folders(owns: bool, program_dir: Option<PathBuf>, setup_parent: Option<PathBuf>) -> (Option<PathBuf>, Option<PathBuf>) {
+    (program_dir.filter(|_| owns), setup_parent)
+}
+
+#[test]
+fn the_reference_build_leaves_the_ports_folder_alone() {
+    use std::path::Path;
+    assert!(owns_its_folder(Some(Path::new(r"C:\Program Files\Sprawl\sprawl.exe"))).is_ok());
+    assert!(owns_its_folder(Some(Path::new(r"D:\work\target\debug\SPRAWL.EXE"))).is_ok());
+    assert!(owns_its_folder(Some(Path::new(r"D:\work\target\debug\sprawl-winui.exe"))).is_err());
+    assert!(owns_its_folder(None).is_err());
+    // each place this copy would clear or swap its folder asks first: the start's clean-up, the
+    // per-user Update and restart, and the swap itself
+    let all = include_str!("update.rs");
+    // the code after these tests (which name what they look for)
+    let src = &all[all.find("\nenum Msg {").unwrap()..];
+    let at = |s: &str| src.find(s).unwrap_or_else(|| panic!("no {s}"));
+    let guard = "owns_its_folder(std::env::current_exe().ok().as_deref())";
+    assert_eq!(src.matches(guard).count(), 3, "the guard in update_poll, UpdateNow and update_swap");
+    let first = at(guard);
+    assert!(first < at("apply::startup_cleanup(dir.as_deref(), downloads.as_deref())"), "before the start's clean-up");
+    // the reference build still clears its own Setup downloads, not the folder
+    let (dir, parent) = (PathBuf::from(r"D:\work\target\debug"), PathBuf::from(r"C:\Users\x\AppData\Local\Sprawl"));
+    assert_eq!(startup_cleanup_folders(false, Some(dir.clone()), Some(parent.clone())), (None, Some(parent.clone())));
+    assert_eq!(startup_cleanup_folders(true, Some(dir.clone()), Some(parent.clone())), (Some(dir), Some(parent)));
+    let second = first + 1 + src[first + 1..].find(guard).unwrap();
+    assert!(second < at("let others = sprawl_install::processes::count_other_instances()"), "before the per-user swap");
+    assert!(second > at("return self.start_setup(a);"), "after Setup's path, which an all-users copy may take");
+    let third = second + 1 + src[second + 1..].find(guard).unwrap();
+    assert!(third > at("fn update_swap(") && third < at("let installed = apply::install("), "in the swap, before anything changes");
+}
+
 #[test]
 fn the_first_check_waits_for_the_wizard() {
     assert!(!auto_allowed(false));
@@ -150,8 +193,11 @@ impl State {
     pub(crate) fn update_poll(&mut self) {
         if !self.update.started {
             self.update.started = true;
+            // only a copy that runs as sprawl.exe clears its folder (the reference build's is the
+            // port's); every copy clears its own old Setup downloads
+            let (dir, downloads) = startup_cleanup_folders(owns_its_folder(std::env::current_exe().ok().as_deref()).is_ok(), apply::program_dir(), apply::setup_parent());
             if !crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) && self.shot.is_none() && sprawl_install::setup::per_user_only().is_ok() {
-            apply::startup_cleanup(apply::program_dir().as_deref(), apply::setup_parent().as_deref());
+            apply::startup_cleanup(dir.as_deref(), downloads.as_deref());
             }
             // every start looks (a release since yesterday's look is offered at once)
             self.update.schedule.start(std::time::Instant::now());
@@ -311,6 +357,8 @@ impl State {
                 if sprawl_install::machine::is_protected_copy() {
                     return self.start_setup(a);
                 }
+                // a per-user swap only as sprawl.exe: the reference build never swaps the port
+                if let Err(e) = owns_its_folder(std::env::current_exe().ok().as_deref()) { text(&self.root, "UpdateStatus", &e); return; }
                 // the other Sprawl processes are closed for the swap: asked first, since one
                 // may be mid clean-up or serving an AI app
                 let others = sprawl_install::processes::count_other_instances().unwrap_or(0);
@@ -450,6 +498,7 @@ impl State {
             text(&s.root, "UpdateStatus", &msg);
         };
         if let Err(e) = apply::may_install(version, current()) { return fail(self, e); }
+        if let Err(e) = owns_its_folder(std::env::current_exe().ok().as_deref()) { return fail(self, e); }
         if crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) || self.shot.is_some() { return fail(self, apply::DISABLED.into()); }
         if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() {
             return fail(self, apply::BUSY_SWAP.into());

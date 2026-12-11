@@ -1431,9 +1431,11 @@ impl SettingsPage {
         Outcome::Redraw
     }
 
-    /// Back to Sprawl's own: its picks, Like Windows, and no set of the user's own.
+    /// Back to Sprawl's own (and the Theme section's Reset): every pick Sprawl's own, the 2.1
+    /// options too, Like Windows, and no set of the user's own, as 1.0.16's `theme_reset`. Only
+    /// Restore preference defaults keeps the 2.1 options ([`settings_data::Draft::restore_theme`]).
     pub fn back_to_own(&mut self) -> Outcome {
-        self.draft.reset_theme();
+        self.draft.back_to_own();
         self.looks_changed();
         self.note = Some((sprawl_shell::theme_options::NOTE_BACK.into(), false));
         Outcome::Mode(self.draft.index(MODE_KEY))
@@ -2555,6 +2557,48 @@ mod tests {
         // Cancel keeps the preferences
         let _ = r.page.cancel();
         assert_eq!(r.page.value("adminShellMenu"), "1");
+    }
+
+    /// Back to Sprawl's own and the Theme section's Reset are a full reset: a 2.1 option set to
+    /// something else goes back too, and Sprawl's preset is the one lit.
+    #[test]
+    fn back_to_sprawls_own_resets_the_2_1_theme_options_too() {
+        let own = sprawl_shell::theme_options::Picks::default();
+        for reset in [SettingsPage::back_to_own as fn(&mut SettingsPage) -> Outcome, SettingsPage::reset_section] {
+            let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+            std::fs::write(r.file(), "settingsSchema=1\r\nlook.corners=pills\r\n").unwrap();
+            r.page = SettingsPage::new(Settings::load_from(&r.file()), Env::demo(), Store::File(r.file()), 0);
+            open(&mut r, Sec::Theme);
+            assert_ne!(r.page.draft.preset(), 0, "pills: not Sprawl's own");
+            assert_eq!(reset(&mut r.page), Outcome::Mode(0));
+            assert_eq!(r.page.draft.picks().name("corners"), own.name("corners"));
+            assert_eq!(*r.page.draft.picks(), own);
+            assert_eq!(r.page.draft.preset(), 0, "Sprawl's preset lit");
+        }
+    }
+
+    /// The 14 Theme options that return in 2.1 keep their saved picks through Restore preference
+    /// defaults, and Save leaves them as they were; the live options, light or dark and the
+    /// user's own set go back to Sprawl's own.
+    #[test]
+    fn restore_keeps_the_theme_options_that_return_in_2_1() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        std::fs::write(r.file(), "settingsSchema=1\r\nlook.corners=pills\r\nlook.density=roomy\r\nlook.accent=sunset\r\nlook.surfaces=black\r\ntheme=2\r\n").unwrap();
+        r.page = SettingsPage::new(Settings::load_from(&r.file()), Env::demo(), Store::File(r.file()), 0);
+        let own = sprawl_shell::theme_options::Picks::default();
+        // a 2.1 option changed in the draft too: Restore takes the saved pick, not the draft's
+        assert!(r.page.draft.pick_look("motion", 2));
+        assert_eq!(r.page.restore_defaults(), Outcome::Mode(0));
+        let picks = r.page.draft.picks().clone();
+        for (k, _) in crate::settings_theme::UNAVAILABLE {
+            let saved = match k { "corners" => "pills", "density" => "roomy", k => own.name(k) };
+            assert_eq!(picks.name(k), saved, "{k}: returns in 2.1, kept as saved");
+        }
+        assert_eq!((picks.name("accent"), picks.name("surfaces")), (own.name("accent"), own.name("surfaces")), "live: back to Sprawl's own");
+        let Outcome::Saved(_) = r.page.save() else { panic!("saved: {:?}", r.page.note()) };
+        let saved = Settings::load_from(&r.file());
+        assert_eq!((saved.get("look.corners"), saved.get("look.density")), (Some("pills"), Some("roomy")), "written as they were");
+        assert_eq!(saved.get("look.accent"), Some(own.name("accent")));
     }
 
     /// Clear recent searches now asks the window to clear them, and shows what it did: the

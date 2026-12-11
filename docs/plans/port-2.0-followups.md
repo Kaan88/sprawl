@@ -7,15 +7,31 @@ Moved here on 2026-12-11 from a session scratch file so it survives. Items were 
 These need a person at the PC (UAC prompts, Explorer, a real update). Some need a release build and a published 2.0 release.
 
 - HAND CHECK before release: delete preview-build (rounds 3-6) registry backups on test machines.
-- Batch 18 checklist: restore --from-setup de-elevation (1.0.16 updater runs Setup elevated; the app reopens elevated until then). Batch 22: wire oUpdates.
+- `--from-setup` de-elevation: done in code (`main.rs` `installed_copy_steps` calls `lifecycle::drop_admin_after_setup`); still needs the hand check after a real Setup-driven update (the copy Setup starts must reopen as the user). `oUpdates` is wired (batch 22).
 - Hand checks (owed after merge): 18a right-click folder+drive; 18b restart from Tree and Advisor with ticks, Always Run decline, HKLM AdminSwitches; 22b VM: 1.0.16 all-users via Setup, per-user swap + recovery folder gone, Inno /CLOSEAPPLICATIONS vs hidden window, elevated hand-off.
 - All-users install (PR 49): needs a RELEASE build and a 2.0 release (before 2.0 ships, the latest release is WinUI 1.0.16). From a per-user copy, Options > Restart as Administrator > Install for all users. Expect UAC, Setup installs to Program Files, new copy opens as the user and removes the per-user copy.
 
 ## Release checks (batch 24)
 
-- Batch 24: release requirements for 1.0.16 updater to accept 2.0 are in PR 45 body.
-- Batch 24 release checklist: also see PR 45 comment "Review round 1" (lowercase sha256, exact sprawl.exe, published latest non-prerelease, size limits, Setup AppId/CloseApplications/{autopf}, sprawl-release builds port as sprawl.exe, keep DLL).
-- Also: PR 45 body (release files the 1.0.16 updater accepts: `sprawl.exe`, the manifest `setup` entry, lowercase SHA-256).
+Done on `port/release-2.0` (batch 24). The requirements came from PR 45's body and its "Review round 1" comment; each was checked against 1.0.16's code (`crates/sprawl/src/update.rs` at `v1.0.16`, `sprawl-install`).
+
+- [x] The port's program is `sprawl.exe` (`crates/sprawl-next`, `[[bin]] name = "sprawl"`); WinUI's is `sprawl-winui.exe`, still built and tested. `default-members` has both.
+- [x] `sprawl-release build` builds `-p sprawl-next --bin sprawl`. The `MddBootstrapInitialize` check is replaced by `check::check_program`: the version block says `sprawl.exe`, `InternalName` `sprawl-next`, and the release version; no WinUI start-up in it.
+- [x] Bootstrap DLL kept in the manifest, the assets and Setup, taken from `sdk\` and pinned to the file 1.0.16 shipped (SHA-256 `280275d5...`). Needed because `sprawl_install::FILES` names it: a per-user swap (1.0.16's or 2.0's) pins it before changing anything and records it in the recovery copy.
+- [x] Lowercase SHA-256, `sprawl.exe` exactly, the `setup` entry and asset, manifest at most 1 MiB, `.sig` at most 4 KiB, files at most 512 MiB, version newer than 1.0.16 and equal to the tag: `check::accepted`, the last step of `build`.
+- [x] 1.0.16's acceptance as a test: `crates/sprawl-release/src/accept_tests.rs` runs `verify`, `offer` (1.0.16's `check`), `fetch_setup`, `stage`, `preflight` and `swap_in` on a release the tool writes; `sprawl_install_is_1_0_16s_own_code` compares that crate with the `v1.0.16` tag. After a real build: `cargo test -p sprawl-release -- --ignored`.
+- [x] Setup keeps `AppId=Sprawl` (`Sprawl_is1`), `CloseApplications=yes`, `{autopf}\Sprawl` and the `[Run]` entries (`setup_keeps_what_1_0_16_counts_on`); the App Runtime sentence is gone from its welcome page (Setup never installed it; nothing removes it).
+- [x] Version 2.0.0; `newer("2.0.0", "1.0.16")`. CHANGELOG `## 2.0.0` section; README describes 2.0.
+- [x] CI: `cargo test --workspace` and `clippy --workspace` already covered the port, WinUI and the release tool. Round 2 added two steps: fetching only the `v1.0.16` tag (for the drift tests) and a "Coverage note" that says in the run's summary what the elevated runner can't exercise.
+- [x] Round 3 (PR 53 re-check): Back to Sprawl's own is a full Theme reset again (only Restore keeps the 2.1 options); a program-folders Save remakes the Advisor's report; WinUI's reference build still clears its own Setup downloads; `build` clears `dist\v<version>` first; only "not found" counts as gone; two cargo programs named `sprawl` are refused; `verify_release` checks hub.txt and notes.md; `publish` passes `--latest`; the acceptance tests name the step that refused.
+- [x] Round 2 (PR 53 reviews): `publish` re-checks `dist` (`check::verify_release`); `build` works in `target\release-staging` and moves the release into `dist` only when every check passed; the program's path comes from cargo's JSON; `check_program` reads the PE header (x64); CI fetches the `v1.0.16` tag and notes what its elevated runner can't cover; WinUI (`sprawl-winui.exe`) never clears or swaps the port's folder; the port loads `programFolders`; Restore keeps the 2.1 Theme options.
+
+Still needs hands:
+
+- [ ] The hand checks above (18a, 18b, 22b on a VM, PR 49's all-users install).
+- [ ] The publish: set the CHANGELOG date if it isn't 2026-12-11, `tools\setup.ps1` on the release machine, `sprawl-release build`, `cargo test -p sprawl-release -- --ignored`, `sprawl-release publish` (published, not a draft or prerelease, so `releases/latest` returns it).
+- [ ] A live update test once 2.0.0 is published: 1.0.16 for all users (Setup) and per user (swap, then `.sprawl-recovery` gone at the next start) to 2.0.0, and 2.0.0's own Check for Updates.
+- [ ] README's screenshots (`docs/screenshots`) are of 1.0: take 2.0's.
 
 ## Follow-ups and notes (mostly 2.1)
 
@@ -67,3 +83,17 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
   - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.
   - The cleanup receipt log's lines have no singular ("freed 1 bytes, 1 files", "left 1 items ...": `cleanup_logic.rs` ~3164-3215). Use `format::plural`.
   - `commands_logic::paths_copied_note` is used nowhere: remove it.
+- PR 53 (batch 24) reviews, for 2.1:
+  - The full review of the whole port, moved to 2.1 by the owner.
+  - Check that the files inside Setup (its embedded payload) are the same bytes as the standalone `sprawl.exe` and DLL the manifest lists (`sprawl-release build` hashes the standalone copies only).
+  - A per-user copy that has `sprawl.exe` but no bootstrap DLL stops the other Sprawl windows before `recovery::prepare` finds the DLL missing and refuses: check the folder first.
+  - Explorer verbs ("Scan with Sprawl") registered by preview builds still point at `sprawl-next.exe`; nothing refreshes them to `sprawl.exe`.
+  - The VC++ runtime: the port is built without `crt-static`; check on the clean-VM hand check that it starts without the redistributable, or link it statically.
+  - `tools/fetch-pkg.ps1` reuses an extracted package folder that is already there, even a damaged one: check it (or its hash) before reusing.
+  - The Restore test pins the 14 Theme options that return in 2.1; once they are live, drop them from `settings_theme::UNAVAILABLE` and Restore resets them again.
+- PR 53 round 3, for 2.1 (release tool):
+  - A private publication snapshot: copy `dist\v<version>` somewhere only the tool writes, check that copy, and upload from it, so the uploaded bytes are the checked bytes even if `dist` changes during `publish`.
+  - A lock on `build` and `publish`, and a staging folder unique to each build (`target\release-staging\v<version>` is shared by two runs at once).
+  - A release receipt tying the commit to the manifest's digest (today `commit.txt` holds the commit alone).
+  - `check_program`: parse the PE resource directory and import table properly, instead of searching the bytes for the version strings and `MddBootstrapInitialize`.
+  - Tests: give the clean-up log its own folder in tests (a seam over `cleanup_logic`'s log directory), so no test can write or prune the real `%LOCALAPPDATA%\Sprawl\Cleanup logs`.

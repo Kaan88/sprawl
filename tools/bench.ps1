@@ -42,7 +42,8 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path $PSScriptRoot -Parent
-if (-not $Exe) { $Exe = Join-Path $repo "target\alt\release\sprawl.exe" }
+# the WinUI front end (its SPRAWL_TIMING log), built as sprawl-winui.exe since 2.0
+if (-not $Exe) { $Exe = Join-Path $repo "target\alt\release\sprawl-winui.exe" }
 if (-not (Test-Path $Exe)) { throw "no exe at ${Exe}: build it with CARGO_TARGET_DIR=target/alt cargo build --release -p sprawl" }
 $Exe = (Resolve-Path $Exe).Path
 $benchDir = Join-Path $repo "target\bench"

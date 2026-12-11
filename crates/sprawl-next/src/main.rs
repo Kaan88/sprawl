@@ -9,11 +9,11 @@
 //! --seconds or --time-first-paint the folders are Search's places instead, read and not scanned.
 //!
 //! ```text
-//! sprawl-next [<folder>...]                    open the window and scan the folders (together)
-//! sprawl-next --query <text> [<folder>...]     open Search, with the folders as places
-//! sprawl-next --time-first-paint [<folder>...] prints the time from the process's creation to
+//! sprawl      [<folder>...]                    open the window and scan the folders (together)
+//! sprawl      --query <text> [<folder>...]     open Search, with the folders as places
+//! sprawl      --time-first-paint [<folder>...] prints the time from the process's creation to
 //!                                              the first frame on screen, and exits
-//! sprawl-next --screenshot <out.png> [<folder>...] [--query <text>] [--dark | --light]
+//! sprawl      --screenshot <out.png> [<folder>...] [--query <text>] [--dark | --light]
 //!             [--scale <n>] [--size <w>x<h>] [--tab <n>] [--menu <title>[:<downs>]] [--search-map]
 //!             [--by-pointer] [--columns-menu] [--hide <column>] [--scan <folder>]
 //!             [--filter <text>] [--no-header] [--drive-list] [--row-menu <row>]
@@ -29,7 +29,7 @@
 //!             [--cleaners <step>...]           (with --tab 3: see CleanersPage::picture_steps)
 //!             [--advisor <step>...]            (with --tab 2: see AdvisorPage::picture_steps)
 //!                                              draws the window into a picture, with no window
-//! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run,
+//! sprawl      --seconds <n>                    closes itself after n seconds (a smoke run,
 //!                                              which writes no settings)
 //! ```
 //!
@@ -44,21 +44,25 @@
 //! are read on workers so the window can draw while those reads run.
 //!
 //! What it writes: settings of its own in Sprawl's settings file (the window's place
-//! `nextWindow`, the results table's columns `nextSearchColumns`) and the two switches it
+//! `nextWindow`, the columns of Search, Tree View and File View `nextSearchColumns`,
+//! `nextTreeColumns`, `nextFileColumns`) and the two switches it
 //! shares with the WinUI front end (`oHeader`, `oAuto`), through Sprawl's own settings code,
 //! which keeps every other line; a CSV export when asked; and, on its Save, the Settings page's
 //! keys, through the page's draft's store. A `--screenshot`, `--time-first-paint` or `--seconds`
 //! run writes no settings (pictures of Settings use the store that never writes), and a
 //! `--screenshot` or `--seconds` with no value is refused rather than opening a window that would.
 //!
-//! What deletes: only the clean-up the Advisor and Cleaners share (`clean_flow`), started by the
-//! review sheet's red button after 1.0.16's gates, and the Advisor's Uncompress and the result's
-//! Put back, which undo a compress or a registry part; each after its own question. A clean-up
-//! that runs keeps the window awake, brings the scan up to date when it ends, and a close is
-//! asked about first (stopped after the item in hand, then the window closes).
+//! What deletes: the clean-up the Advisor and Cleaners share (`clean_flow`), started by the
+//! review sheet's red button after 1.0.16's gates; the manual Delete of rows of the scan on
+//! screen (`deleting`, 1.0.16's checks through `sprawl_shell::manual_delete`); and the
+//! Advisor's Uncompress and the result's Put back, which undo a compress or a registry part;
+//! each after its own question. A clean-up that runs keeps the window awake, brings the scan up
+//! to date when it ends, and a close is asked about first (stopped after the item in hand, then
+//! the window closes). Updates (`updates`, `update_steps`) replace the program's own files, as
+//! 1.0.16's did.
 //!
-//! Deliberately not here: the Delete and Move commands, a wipe, updates, elevation (those menu
-//! rows are greyed), and the map.
+//! Deliberately not here, until 2.1: the wipes (Overwrite and delete, Wipe free space), the setup
+//! wizard, the AI and MCP, the alerts, and Search's rename (F2). Their menu rows are greyed.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -475,6 +479,9 @@ struct Next {
     /// The settings file being read, on a thread started first thing in `main` so the read
     /// runs beside the making of the window; taken when the window exists.
     settings: Option<std::thread::JoinHandle<Settings>>,
+    /// Loads the program folders the Advisor's compression rule reads
+    /// (`sprawl_advisor::program_folders::load`; a test's recorder in tests).
+    program_folders: fn(&str),
     query_given: bool,
     /// The folders given on the command line, read once the window exists.
     folders: Vec<PathBuf>,
@@ -1228,6 +1235,7 @@ impl Next {
             delete_file_op: false,
             proxy: None,
             settings,
+            program_folders: sprawl_advisor::program_folders::load,
             folders,
             query_given: false,
             gen: 0,
@@ -4805,6 +4813,9 @@ trait PageDrawHost {
 impl Next {
     fn start(&mut self, now: Instant, finish: impl FnOnce(&mut Self, Settings, Option<Source>)) {
         let settings = self.settings.take().and_then(|reading| reading.join().ok()).unwrap_or_default();
+        // once, before any rule runs (a scan may start next): the compression rule reads this
+        // snapshot of the program folders, never the file (1.0.16's `main`)
+        settings_host::apply_program_folders(&settings, self.program_folders);
         let startup_scan = self.apply_startup_settings(&settings, now);
         finish(self, settings, startup_scan);
     }
@@ -6462,8 +6473,8 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     if a.update_offer {
         let (status, warn) = update_picture_status(a.update_state.as_deref())?;
         let mut bar = update_bar::UpdateBar::new(
-            "2.0.0",
-            sprawl_shell::update_logic::offer_title("2.0.0"),
+            "2.0.1",
+            sprawl_shell::update_logic::offer_title("2.0.1"),
             sprawl_shell::update_logic::offer_sub(sprawl_shell::update_logic::current()),
             sprawl_shell::update_logic::plain(UPDATE_OFFER_NOTES),
             String::new(),
@@ -6688,13 +6699,13 @@ fn main() {
     let a = match args() {
         Ok(a) => a,
         Err(why) => {
-            eprintln!("sprawl-next: {why}");
+            eprintln!("sprawl: {why}");
             std::process::exit(2);
         }
     };
     if let Some(out) = &a.shot {
         if let Err(e) = screenshot(&a, out) {
-            eprintln!("sprawl-next: {e}");
+            eprintln!("sprawl: {e}");
             std::process::exit(1);
         }
         return;
@@ -6767,7 +6778,7 @@ fn main() {
         let _ = removal.join();
     }
     if let Err(e) = run {
-        eprintln!("sprawl-next: {e}");
+        eprintln!("sprawl: {e}");
         std::process::exit(1);
     }
 }
@@ -7396,6 +7407,60 @@ mod tests {
         // a run that writes no settings gives the page no writer
         n.saves = false;
         assert!(n.draft_writer().is_none());
+    }
+
+    thread_local! {
+        // What this test's window handed to `program_folders` (see `folders_loaded`).
+        static FOLDERS_LOADED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn folders_loaded(text: &str) {
+        FOLDERS_LOADED.with(|l| l.borrow_mut().push(text.to_string()));
+    }
+
+    /// 1.0.16 loads the program folders the compression rule reads once at start, before any
+    /// rule runs, and again after a Save that changed them; the port did neither.
+    #[test]
+    fn the_program_folders_are_loaded_at_start_and_after_a_save_that_changes_them() {
+        let mut n = next();
+        n.program_folders = folders_loaded;
+        let mut settings = Settings::default();
+        settings.remember("programFolders", r"D:\Games\Library");
+        n.settings = Some(std::thread::spawn(move || settings));
+        n.start(Instant::now(), |_, _, _| {
+            FOLDERS_LOADED.with(|l| assert_eq!(*l.borrow(), [r"D:\Games\Library"], "loaded before the start's scan can begin"));
+        });
+        FOLDERS_LOADED.with(|l| l.borrow_mut().clear());
+        let dir = temp("program-folders-save");
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"programFolders=D:\\Games\\Library; E:\\Steam\r\n", false).unwrap();
+        let mut n = Next::new(Page::new(true, false, &Settings::load_from(&file), false), None, Vec::new(), true, None, Marks::default());
+        n.program_folders = folders_loaded;
+        // the Advisor's report, which holds the clean-ups' shared state
+        let shared = Rc::new(RefCell::new(cleaners_page::CleanersPage::with_policy(cleaners_page::Policy::SEALED)));
+        n.page.slots[2] = tabs::Slot::built(crate::advisor_page::AdvisorPage::new(shared.clone()));
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(crate::advisor_page::CleanersTab(shared.clone()));
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        // a Save of something else leaves them as they are
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("oHeader", "0");
+        let out = sp.save();
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, out, |_, _| {});
+        FOLDERS_LOADED.with(|l| assert!(l.borrow().is_empty(), "{:?}", l.borrow()));
+        assert!(!shared.borrow().flow.remake_advisor, "the report stands");
+        // E:\Steam removed from Settings > Scanning's list (its Remove leaves the rest), then
+        // Save: the list is loaded as saved, and the Advisor's report is made again
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("programFolders", r"D:\Games\Library");
+        let out = sp.save();
+        assert_eq!(out, settings_page::Outcome::Saved(vec!["programFolders"]));
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, out, |_, _| {});
+        FOLDERS_LOADED.with(|l| assert_eq!(*l.borrow(), [r"D:\Games\Library"]));
+        assert!(shared.borrow().flow.remake_advisor, "made again with the new list");
+        assert_eq!(n.writer.as_ref().unwrap().flush(Duration::from_secs(5)), Ok(()));
     }
 
     /// The results table's columns changed (a column resized, one hidden from its menu) and kept

@@ -148,6 +148,13 @@ pub fn apply_tuning(s: &Settings) {
     }
 }
 
+/// The program folders the Advisor's compression rule reads (`sprawl_advisor::program_folders`),
+/// as `s` keeps them, through `load`: at start, before any rule runs, and after a Save that
+/// changed them (an Add or a Remove in Settings > Scanning), as 1.0.16's `main` and its Save did.
+pub fn apply_program_folders(s: &Settings, load: fn(&str)) {
+    load(s.get(sprawl_advisor::program_folders::SETTING).unwrap_or(""));
+}
+
 /// `s` with the keys of the settings in `saved` as `from` has them: what the window takes of a
 /// Save, and nothing else of the page's copy (another key, the results table's columns say,
 /// may have moved on in the window since the page opened).
@@ -629,6 +636,11 @@ impl Next {
             sprawl_shell::format::DECIMAL.store(saved.bool("decimal") == Some(true), std::sync::atomic::Ordering::Relaxed);
         }
         apply_tuning(&saved);
+        if stored.contains(&sprawl_advisor::program_folders::SETTING) {
+            apply_program_folders(&saved, self.program_folders);
+            // the report was made with the old list (1.0.16 ran the Advisor again)
+            let _ = self.page.slots.iter_mut().any(|s| s.program_folders_changed());
+        }
         self.page.apply_saved(&saved, &stored);
         if stored.iter().any(|key| matches!(*key, "searchDrivesOn" | "searchDrivesOff" | "snapshots" | "searchSnapshots")) {
             self.search_settings_changed();

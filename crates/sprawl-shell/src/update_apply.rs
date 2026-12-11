@@ -100,9 +100,9 @@ pub fn others_question(others: usize) -> (&'static str, String, &'static str) {
 pub const PROGRAM: &str = "sprawl.exe";
 
 /// Whether the copy running as `exe` may update itself by a swap: only a `sprawl.exe` (any
-/// case). A copy running under another name (a preview's `sprawl-next.exe` beside a
-/// `sprawl.exe`) would replace a `sprawl.exe` it never stopped and then start its own, unchanged
-/// file again.
+/// case). A copy running under another name (the 1.0 reference build's `sprawl-winui.exe`, or an
+/// old preview's `sprawl-next.exe`, beside a `sprawl.exe`) would replace a `sprawl.exe` it never
+/// stopped and then start its own, unchanged file again.
 pub fn swappable(exe: &Path) -> Result<(), String> {
     let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if name.eq_ignore_ascii_case(PROGRAM) {

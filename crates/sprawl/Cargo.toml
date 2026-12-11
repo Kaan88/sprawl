@@ -4,8 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Sprawl: WinUI 3 (Windows App SDK 1.8) desktop front end."
+description = "Sprawl 1.0: the WinUI 3 (Windows App SDK 1.8) desktop front end, kept as the behaviour reference."
 build = "build.rs"
+
+# Deprecated since 2.0 and never released again: kept building and tested as the behaviour
+# reference. Its program is sprawl-winui.exe; sprawl.exe is the port's (crates/sprawl-next).
+[[bin]]
+name = "sprawl-winui"
+path = "src/main.rs"
 
 [dependencies]
 sprawl-core = { path = "../sprawl-core" }

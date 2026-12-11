@@ -2974,6 +2974,13 @@ impl Body for CleanersTab {
         Some(self.0.borrow_mut().settings_put_back(offer, busy))
     }
 
+    /// The Advisor's report (and an analysis in flight) was made with the old program folders:
+    /// the Advisor makes it again when it next shows, cancelling the one in flight.
+    fn program_folders_changed(&mut self) -> bool {
+        self.0.borrow_mut().flow.remake_advisor = true;
+        true
+    }
+
     fn kept_paths(&self) -> Option<Vec<PathBuf>> {
         Some(self.0.borrow().memory.kept_paths())
     }
