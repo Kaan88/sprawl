@@ -41,4 +41,5 @@ pub mod jobs;
 pub mod reg_backups;
 pub mod update_logic;
 pub mod update_apply;
+pub mod crash_log;
 pub mod remembered;
