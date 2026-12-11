@@ -76,7 +76,8 @@ BEGIN
       VALUE "ProductName", "Sprawl"
       VALUE "FileVersion", "{v}"
       VALUE "ProductVersion", "{v}"
-      VALUE "OriginalFilename", "sprawl.exe"
+      VALUE "InternalName", "sprawl"
+      VALUE "OriginalFilename", "sprawl-winui.exe"
     END
   END
   BLOCK "VarFileInfo"

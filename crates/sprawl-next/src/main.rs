@@ -9,11 +9,11 @@
 //! --seconds or --time-first-paint the folders are Search's places instead, read and not scanned.
 //!
 //! ```text
-//! sprawl-next [<folder>...]                    open the window and scan the folders (together)
-//! sprawl-next --query <text> [<folder>...]     open Search, with the folders as places
-//! sprawl-next --time-first-paint [<folder>...] prints the time from the process's creation to
+//! sprawl      [<folder>...]                    open the window and scan the folders (together)
+//! sprawl      --query <text> [<folder>...]     open Search, with the folders as places
+//! sprawl      --time-first-paint [<folder>...] prints the time from the process's creation to
 //!                                              the first frame on screen, and exits
-//! sprawl-next --screenshot <out.png> [<folder>...] [--query <text>] [--dark | --light]
+//! sprawl      --screenshot <out.png> [<folder>...] [--query <text>] [--dark | --light]
 //!             [--scale <n>] [--size <w>x<h>] [--tab <n>] [--menu <title>[:<downs>]] [--search-map]
 //!             [--by-pointer] [--columns-menu] [--hide <column>] [--scan <folder>]
 //!             [--filter <text>] [--no-header] [--drive-list] [--row-menu <row>]
@@ -29,7 +29,7 @@
 //!             [--cleaners <step>...]           (with --tab 3: see CleanersPage::picture_steps)
 //!             [--advisor <step>...]            (with --tab 2: see AdvisorPage::picture_steps)
 //!                                              draws the window into a picture, with no window
-//! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run,
+//! sprawl      --seconds <n>                    closes itself after n seconds (a smoke run,
 //!                                              which writes no settings)
 //! ```
 //!
@@ -6688,13 +6688,13 @@ fn main() {
     let a = match args() {
         Ok(a) => a,
         Err(why) => {
-            eprintln!("sprawl-next: {why}");
+            eprintln!("sprawl: {why}");
             std::process::exit(2);
         }
     };
     if let Some(out) = &a.shot {
         if let Err(e) = screenshot(&a, out) {
-            eprintln!("sprawl-next: {e}");
+            eprintln!("sprawl: {e}");
             std::process::exit(1);
         }
         return;
@@ -6767,7 +6767,7 @@ fn main() {
         let _ = removal.join();
     }
     if let Err(e) = run {
-        eprintln!("sprawl-next: {e}");
+        eprintln!("sprawl: {e}");
         std::process::exit(1);
     }
 }

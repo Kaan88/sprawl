@@ -1,7 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/sprawl-core", "crates/sprawl-advisor", "crates/sprawl-install", "crates/sprawl-shell", "crates/sprawl-map", "crates/sprawl", "crates/sprawl-next", "crates/sprawl-release", "crates/bindgen"]
-default-members = ["crates/sprawl-core", "crates/sprawl-advisor", "crates/sprawl-install", "crates/sprawl-shell", "crates/sprawl-map", "crates/sprawl"]
+# Plain `cargo build` / `cargo test` cover both front ends: the port (sprawl-next, the program
+# released as sprawl.exe) and WinUI (sprawl, kept as the behaviour reference, built as
+# sprawl-winui.exe). The release tool and the bindings generator are built by name.
+default-members = ["crates/sprawl-core", "crates/sprawl-advisor", "crates/sprawl-install", "crates/sprawl-shell", "crates/sprawl-map", "crates/sprawl", "crates/sprawl-next"]
 
 [workspace.package]
 edition = "2021"

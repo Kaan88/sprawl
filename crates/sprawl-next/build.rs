@@ -1,6 +1,12 @@
 //! Build script: embeds the app icon (resource 1) and a version block, so Explorer, the taskbar
 //! and the file's Properties show them, as `crates/sprawl/build.rs` does for the WinUI front
-//! end. Without the Windows SDK's rc.exe the program builds with no icon and a warning.
+//! end. Without the Windows SDK's rc.exe the program builds with no icon and a warning (and
+//! `sprawl-release build` refuses it).
+//!
+//! The version block is also how `sprawl-release` knows the program it ships is this one, at
+//! this version: `OriginalFilename` is `sprawl.exe` (the name every installed copy runs),
+//! `InternalName` is this package's name (WinUI's says `sprawl`), and `FileVersion` and
+//! `ProductVersion` are the workspace version.
 
 use std::env;
 use std::fs;
@@ -25,11 +31,12 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "FileDescription", "Sprawl disk space analyser (preview of the port)"
+      VALUE "FileDescription", "Sprawl disk space analyser"
       VALUE "ProductName", "Sprawl"
       VALUE "FileVersion", "{v}"
       VALUE "ProductVersion", "{v}"
-      VALUE "OriginalFilename", "sprawl-next.exe"
+      VALUE "InternalName", "{name}"
+      VALUE "OriginalFilename", "sprawl.exe"
     END
   END
   BLOCK "VarFileInfo"
@@ -40,6 +47,7 @@ END
 "#,
         ico = ico.display().to_string().replace('\\', "\\\\"),
         common = common_controls_manifest().display().to_string().replace('\\', "\\\\"),
+        name = env::var("CARGO_PKG_NAME").unwrap_or_default(),
     );
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("sprawl-next.rc");
     fs::write(&out, rc).expect("write sprawl-next.rc");
