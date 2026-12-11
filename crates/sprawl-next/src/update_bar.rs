@@ -192,6 +192,7 @@ impl UpdateBar {
     /// Draws the bar in the corner of `window`, its bottom above `foot`.
     /// `top` and `bottom` are the room it may use: above the footer and, where the map shows,
     /// above the map's room (a map under the bar would be a read-back picture).
+    #[allow(clippy::too_many_arguments)]
     pub fn paint(&mut self, p: &mut Painter, window: Rect, top: f32, bottom: f32, pal: &Palette, ink: &Ink, high_contrast: bool) {
         let width = WIDTH.min(window.w - 2.0 * RIGHT).max(120.0);
         let inner_w = width - 2.0 * PAD_X;
