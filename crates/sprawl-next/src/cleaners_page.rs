@@ -2151,6 +2151,11 @@ impl CleanersPage {
                     return (false, None, true);
                 }
                 let h = self.hit_at(*x, *y);
+                // the rest of a Put back's pointer sequence, decided at the press
+                if matches!(h, Some(Hit::Flow(FlowHit::RegBack(_)))) && self.flow.put_back_press(*clicks, Instant::now()) {
+                    self.armed.cancel();
+                    return (false, None, true);
+                }
                 self.goal_focused = h == Some(Hit::Goal);
                 if let Some(which @ (Hit::ListBar | Hit::SideBar | Hit::RailBar)) = &h {
                     let bar = match which {

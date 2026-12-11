@@ -23,6 +23,7 @@ use windows_core::Interface;
 
 use crate::bindings::Microsoft::UI::Xaml::Controls::{Border, TextBox};
 use crate::bindings::Microsoft::UI::Xaml::Controls::Primitives::ButtonBase;
+use crate::bindings::Microsoft::UI::Xaml::Input::PointerEventHandler;
 use crate::bindings::Microsoft::UI::Xaml::UIElement;
 use crate::state::{find, keep, with, State, View};
 use crate::{ui, win32};
@@ -196,6 +197,12 @@ pub(crate) struct Advisor {
     pub(crate) close_after_wipe: bool,
     /// Close when the running clean-up has stopped (after the item in hand).
     pub(crate) close_after_cleanup: bool,
+    /// When a Put back last acted (wrote, or said why not): what it says, and a selection tray
+    /// that comes back with the findings it read again, move the result under the pointer.
+    pub(crate) put_back_at: Option<std::time::Instant>,
+    /// The last press on a Put back button, decided at the press: the record it was on, and
+    /// whether its Click may act ([`Advisor::reg_pressed`]).
+    pub(crate) reg_press: Option<(RegId, bool)>,
 }
 
 /// A registry record's identity on the result, as its Put back button was wired to it: its
@@ -208,6 +215,27 @@ impl Advisor {
     pub(crate) fn reg_back_target(&self, id: &RegId) -> Option<sprawl_advisor::regclean::Done> {
         let d = self.cleanup.done()?;
         d.registry.iter().find(|r| r.backup == id.0 && r.part == id.1 && !d.put_back(r)).cloned()
+    }
+
+    /// A press on the Put back button of `id` at `now` (seen with handledEventsToo, before the
+    /// Button takes it): its Click is ignored when the press started within `sequence` (the
+    /// double-click time) of a Put back that acted. WinUI raises Click on release, so the
+    /// decision is made here, at the press.
+    pub(crate) fn reg_pressed(&mut self, id: &RegId, now: std::time::Instant, sequence: std::time::Duration) {
+        let ok = !self.put_back_at.is_some_and(|t| now.saturating_duration_since(t) < sequence);
+        self.reg_press = Some((id.clone(), ok));
+    }
+
+    /// The Click of `id`'s Put back at `now`: the record it acts on, none when its press was
+    /// swallowed ([`reg_pressed`](Self::reg_pressed)) or the record is gone or put back. One that
+    /// acts starts a new pointer sequence to swallow. A Click with no press (the keyboard) acts.
+    pub(crate) fn reg_click(&mut self, id: &RegId, now: std::time::Instant) -> Option<sprawl_advisor::regclean::Done> {
+        if matches!(self.reg_press.take(), Some((p, false)) if p == *id) {
+            return None;
+        }
+        let rec = self.reg_back_target(id)?;
+        self.put_back_at = Some(now);
+        Some(rec)
     }
 
     /// A Put back of `rec` wrote: its row stays where it is, its button replaced by a plain
@@ -1802,6 +1830,18 @@ impl State {
                 // bound to the record the row shows, by its backup and part, not its place
                 "AdvRegBack" if i < reg_count => {
                     let Some(id) = self.advisor.cleanup.done().and_then(|d| d.registry.get(i).filter(|r| !d.put_back(r))).map(|r| (r.backup.clone(), r.part.clone())) else { continue };
+                    // the press, seen before the Button handles it: Click comes on release, and
+                    // whether it may act is decided here
+                    if let Some(el) = piece.find::<UIElement>(name) {
+                        let pressed = id.clone();
+                        let handler = PointerEventHandler::new(move |_, _| {
+                            with(|s| s.registry_pressed(&pressed));
+                            Ok(())
+                        });
+                        if let (Ok(ev), Ok(h)) = (UIElement::PointerPressedEvent(), handler.cast::<windows_core::IInspectable>()) {
+                            let _ = el.AddHandler(&ev, &h, true);
+                        }
+                    }
                     click(
                         name,
                         Box::new(move || {
@@ -2156,11 +2196,17 @@ impl State {
         self.render_advisor();
     }
 
+    /// A press on the Put back button of `id` ([`Advisor::reg_pressed`]).
+    pub(crate) fn registry_pressed(&mut self, id: &RegId) {
+        let sequence = std::time::Duration::from_millis(crate::win32::double_click_ms());
+        self.advisor.reg_pressed(id, std::time::Instant::now(), sequence);
+    }
+
     /// Put the `i`th registry part's values back from the backup the clean-up wrote, and say
     /// what was put back.
     pub(crate) fn registry_restore(&mut self, id: &RegId) {
         if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
-        let Some(rec) = self.advisor.reg_back_target(id) else { return };
+        let Some(rec) = self.advisor.reg_click(id, std::time::Instant::now()) else { return };
         // bound to the record the row shows: one that grew since writes nothing
         match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part), &rec.record) {
             // nothing written: the part keeps its row and its Put back
@@ -4196,6 +4242,37 @@ mod reg_back_tests {
     /// button: the next part's button stays at its own place, and the put-back part's place
     /// takes no click (WinUI raises Click on release, so a double-click whose second release
     /// comes late would otherwise put back the next part).
+    /// Round 8 #1: WinUI raises Click on release, so a Put back decides at the press. After a
+    /// Put back acts, the selection tray can come back with the findings read again and move the
+    /// result up, putting the next part's button under the pointer: a press there that starts
+    /// within the double-click time puts nothing back, even when released after it; a fresh
+    /// press after that time does, and so does a Click with no press (the keyboard).
+    #[test]
+    fn a_put_back_decides_at_the_press_though_the_tray_moves_the_result() {
+        use std::time::{Duration, Instant};
+        let mut a = super::Advisor::default();
+        a.cleanup.set_done(Some(crate::cleanup_logic::Done { registry: vec![rec("first"), rec("second"), rec("third")], ..Default::default() }));
+        let id = |n: &str| -> super::RegId { (PathBuf::from(format!("{n}.json")), format!("registry.{n}")) };
+        let dbl = Duration::from_millis(500);
+        let t0 = Instant::now();
+        // the first part's Put back: pressed, clicked on release, it acts
+        a.reg_pressed(&id("first"), t0, dbl);
+        let r = a.reg_click(&id("first"), t0 + Duration::from_millis(80)).expect("the first press acts");
+        a.reg_wrote(&r);
+        // the tray came back and moved the result up: the double-click's second press lands on
+        // the second part's button
+        a.reg_pressed(&id("second"), t0 + Duration::from_millis(200), dbl);
+        assert!(a.reg_click(&id("second"), t0 + Duration::from_millis(260)).is_none(), "the second press puts nothing back");
+        // a press started inside the double-click time, released (clicked) after it
+        a.reg_pressed(&id("second"), t0 + Duration::from_millis(560), dbl);
+        assert!(a.reg_click(&id("second"), t0 + Duration::from_millis(900)).is_none(), "decided at the press");
+        // a fresh press after that time acts
+        a.reg_pressed(&id("second"), t0 + Duration::from_millis(1000), dbl);
+        assert_eq!(a.reg_click(&id("second"), t0 + Duration::from_millis(1050)).map(|r| r.part), Some("registry.second".to_string()));
+        // the keyboard (a Click with no press) acts, at any time
+        assert_eq!(a.reg_click(&id("third"), t0 + Duration::from_millis(1100)).map(|r| r.part), Some("registry.third".to_string()));
+    }
+
     #[test]
     fn put_back_keeps_its_row_and_nothing_moves_under_the_pointer() {
         let mut a = super::Advisor::default();

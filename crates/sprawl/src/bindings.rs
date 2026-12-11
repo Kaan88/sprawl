@@ -7406,6 +7406,27 @@ pub mod Microsoft {
                         ))
                     }
                 }
+                pub fn AddHandler<P0, P1>(
+                    &self,
+                    routedevent: P0,
+                    handler: P1,
+                    handledeventstoo: bool,
+                ) -> windows_core::Result<()>
+                where
+                    P0: windows_core::Param<RoutedEvent>,
+                    P1: windows_core::Param<windows_core::IInspectable>,
+                {
+                    let this = &windows_core::Interface::cast::<IUIElement>(self)?;
+                    unsafe {
+                        (windows_core::Interface::vtable(this).AddHandler)(
+                            windows_core::Interface::as_raw(this),
+                            routedevent.param().abi(),
+                            handler.param().abi(),
+                            handledeventstoo,
+                        )
+                        .ok()
+                    }
+                }
                 pub fn TransformToVisual<P0>(
                     &self,
                     visual: P0,
@@ -7870,6 +7891,21 @@ pub mod Microsoft {
                     -> windows_core::HRESULT,
             }
             windows_core::imp::define_interface!(
+                IRoutedEvent,
+                IRoutedEvent_Vtbl,
+                0xb2b432bc_efca_575e_9d2a_703f8b9c380f
+            );
+            impl windows_core::RuntimeType for IRoutedEvent {
+                const SIGNATURE: windows_core::imp::ConstBuffer =
+                    windows_core::imp::ConstBuffer::for_interface::<Self>();
+                const NAME: windows_core::imp::ConstBuffer =
+                    windows_core::imp::ConstBuffer::from_slice(b"Microsoft.UI.Xaml.IRoutedEvent");
+            }
+            #[repr(C)]
+            pub struct IRoutedEvent_Vtbl {
+                pub base__: windows_core::IInspectable_Vtbl,
+            }
+            windows_core::imp::define_interface!(
                 IRoutedEventArgs,
                 IRoutedEventArgs_Vtbl,
                 0x0908c407_1c7d_5de3_9c50_d971c62ec8ec
@@ -8253,7 +8289,12 @@ pub mod Microsoft {
                 CapturePointer: usize,
                 ReleasePointerCapture: usize,
                 ReleasePointerCaptures: usize,
-                AddHandler: usize,
+                pub AddHandler: unsafe extern "system" fn(
+                    *mut core::ffi::c_void,
+                    *mut core::ffi::c_void,
+                    *mut core::ffi::c_void,
+                    bool,
+                ) -> windows_core::HRESULT,
                 RemoveHandler: usize,
                 pub TransformToVisual: unsafe extern "system" fn(
                     *mut core::ffi::c_void,
@@ -8275,6 +8316,31 @@ pub mod Microsoft {
                     FocusState,
                     *mut bool,
                 ) -> windows_core::HRESULT,
+            }
+            windows_core::imp::define_interface!(
+                IUIElementStatics,
+                IUIElementStatics_Vtbl,
+                0xd2921d87_3584_5e22_8a3a_c2c78dab4f6e
+            );
+            impl windows_core::RuntimeType for IUIElementStatics {
+                const SIGNATURE: windows_core::imp::ConstBuffer =
+                    windows_core::imp::ConstBuffer::for_interface::<Self>();
+                const NAME: windows_core::imp::ConstBuffer =
+                    windows_core::imp::ConstBuffer::from_slice(
+                        b"Microsoft.UI.Xaml.IUIElementStatics",
+                    );
+            }
+            #[repr(C)]
+            pub struct IUIElementStatics_Vtbl {
+                pub base__: windows_core::IInspectable_Vtbl,
+                KeyDownEvent: usize,
+                KeyUpEvent: usize,
+                PointerEnteredEvent: usize,
+                pub PointerPressedEvent: unsafe extern "system" fn(
+                    *mut core::ffi::c_void,
+                    *mut *mut core::ffi::c_void,
+                )
+                    -> windows_core::HRESULT,
             }
             windows_core::imp::define_interface!(
                 IVisualState,
@@ -8664,6 +8730,27 @@ pub mod Microsoft {
                     windows_collections::BufferedIterator::new(self.First().unwrap())
                 }
             }
+            #[repr(transparent)]
+            #[derive(Clone, Debug, Eq, PartialEq)]
+            pub struct RoutedEvent(windows_core::IUnknown);
+            windows_core::imp::interface_hierarchy!(
+                RoutedEvent,
+                windows_core::IUnknown,
+                windows_core::IInspectable
+            );
+            impl windows_core::RuntimeType for RoutedEvent {
+                const SIGNATURE: windows_core::imp::ConstBuffer =
+                    windows_core::imp::ConstBuffer::for_class::<Self, IRoutedEvent>();
+            }
+            unsafe impl windows_core::Interface for RoutedEvent {
+                type Vtable = <IRoutedEvent as windows_core::Interface>::Vtable;
+                const IID: windows_core::GUID = <IRoutedEvent as windows_core::Interface>::IID;
+            }
+            impl windows_core::RuntimeName for RoutedEvent {
+                const NAME: &'static str = "Microsoft.UI.Xaml.RoutedEvent";
+            }
+            unsafe impl Send for RoutedEvent {}
+            unsafe impl Sync for RoutedEvent {}
             #[repr(transparent)]
             #[derive(Clone, Debug, Eq, PartialEq)]
             pub struct RoutedEventArgs(windows_core::IUnknown);
@@ -9465,6 +9552,26 @@ pub mod Microsoft {
                         ))
                     }
                 }
+                pub fn AddHandler<P0, P1>(
+                    &self,
+                    routedevent: P0,
+                    handler: P1,
+                    handledeventstoo: bool,
+                ) -> windows_core::Result<()>
+                where
+                    P0: windows_core::Param<RoutedEvent>,
+                    P1: windows_core::Param<windows_core::IInspectable>,
+                {
+                    unsafe {
+                        (windows_core::Interface::vtable(self).AddHandler)(
+                            windows_core::Interface::as_raw(self),
+                            routedevent.param().abi(),
+                            handler.param().abi(),
+                            handledeventstoo,
+                        )
+                        .ok()
+                    }
+                }
                 pub fn TransformToVisual<P0>(
                     &self,
                     visual: P0,
@@ -9501,7 +9608,26 @@ pub mod Microsoft {
                         .map(|| result__)
                     }
                 }
-
+                pub fn PointerPressedEvent() -> windows_core::Result<RoutedEvent> {
+                    Self::IUIElementStatics(|this| unsafe {
+                        let mut result__ = core::mem::zeroed();
+                        (windows_core::Interface::vtable(this).PointerPressedEvent)(
+                            windows_core::Interface::as_raw(this),
+                            &mut result__,
+                        )
+                        .and_then(|| windows_core::imp::Type::from_abi(result__))
+                    })
+                }
+                fn IUIElementStatics<
+                    R,
+                    F: FnOnce(&IUIElementStatics) -> windows_core::Result<R>,
+                >(
+                    callback: F,
+                ) -> windows_core::Result<R> {
+                    static SHARED: windows_core::imp::FactoryCache<UIElement, IUIElementStatics> =
+                        windows_core::imp::FactoryCache::new();
+                    SHARED.call(callback)
+                }
             }
             impl windows_core::RuntimeType for UIElement {
                 const SIGNATURE: windows_core::imp::ConstBuffer =
@@ -11461,6 +11587,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -12719,6 +12866,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -13894,6 +14062,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -14890,6 +15079,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(
@@ -16130,6 +16340,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -17227,6 +17458,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -18288,6 +18540,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(
@@ -19467,6 +19740,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(
@@ -20848,6 +21142,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -21832,6 +22147,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -22802,6 +23138,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(
@@ -25255,6 +25612,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -26225,6 +26603,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(
@@ -27321,6 +27720,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(
@@ -28680,6 +29100,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -29754,6 +30195,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(
@@ -30877,6 +31339,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -31970,6 +32453,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -32936,6 +33440,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(
@@ -34070,6 +34595,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(
@@ -35238,6 +35784,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(
@@ -36527,6 +37094,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -37733,6 +38321,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -38727,6 +39336,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(
@@ -39882,6 +40512,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(
@@ -41139,6 +41790,27 @@ pub mod Microsoft {
                             ))
                         }
                     }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
+                        }
+                    }
                     pub fn TransformToVisual<P0>(
                         &self,
                         visual: P0,
@@ -42277,6 +42949,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(
@@ -43896,6 +44589,28 @@ pub mod Microsoft {
                                     token__,
                                     windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                                 ))
+                            }
+                        }
+                        pub fn AddHandler<P0, P1>(
+                            &self,
+                            routedevent: P0,
+                            handler: P1,
+                            handledeventstoo: bool,
+                        ) -> windows_core::Result<()>
+                        where
+                            P0: windows_core::Param<super::super::RoutedEvent>,
+                            P1: windows_core::Param<windows_core::IInspectable>,
+                        {
+                            let this =
+                                &windows_core::Interface::cast::<super::super::IUIElement>(self)?;
+                            unsafe {
+                                (windows_core::Interface::vtable(this).AddHandler)(
+                                    windows_core::Interface::as_raw(this),
+                                    routedevent.param().abi(),
+                                    handler.param().abi(),
+                                    handledeventstoo,
+                                )
+                                .ok()
                             }
                         }
                         pub fn TransformToVisual<P0>(
@@ -45895,6 +46610,28 @@ pub mod Microsoft {
                                 ))
                             }
                         }
+                        pub fn AddHandler<P0, P1>(
+                            &self,
+                            routedevent: P0,
+                            handler: P1,
+                            handledeventstoo: bool,
+                        ) -> windows_core::Result<()>
+                        where
+                            P0: windows_core::Param<super::super::RoutedEvent>,
+                            P1: windows_core::Param<windows_core::IInspectable>,
+                        {
+                            let this =
+                                &windows_core::Interface::cast::<super::super::IUIElement>(self)?;
+                            unsafe {
+                                (windows_core::Interface::vtable(this).AddHandler)(
+                                    windows_core::Interface::as_raw(this),
+                                    routedevent.param().abi(),
+                                    handler.param().abi(),
+                                    handledeventstoo,
+                                )
+                                .ok()
+                            }
+                        }
                         pub fn TransformToVisual<P0>(
                             &self,
                             visual: P0,
@@ -47130,6 +47867,28 @@ pub mod Microsoft {
                                     token__,
                                     windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                                 ))
+                            }
+                        }
+                        pub fn AddHandler<P0, P1>(
+                            &self,
+                            routedevent: P0,
+                            handler: P1,
+                            handledeventstoo: bool,
+                        ) -> windows_core::Result<()>
+                        where
+                            P0: windows_core::Param<super::super::RoutedEvent>,
+                            P1: windows_core::Param<windows_core::IInspectable>,
+                        {
+                            let this =
+                                &windows_core::Interface::cast::<super::super::IUIElement>(self)?;
+                            unsafe {
+                                (windows_core::Interface::vtable(this).AddHandler)(
+                                    windows_core::Interface::as_raw(this),
+                                    routedevent.param().abi(),
+                                    handler.param().abi(),
+                                    handledeventstoo,
+                                )
+                                .ok()
                             }
                         }
                         pub fn TransformToVisual<P0>(
@@ -48530,6 +49289,28 @@ pub mod Microsoft {
                                 ))
                             }
                         }
+                        pub fn AddHandler<P0, P1>(
+                            &self,
+                            routedevent: P0,
+                            handler: P1,
+                            handledeventstoo: bool,
+                        ) -> windows_core::Result<()>
+                        where
+                            P0: windows_core::Param<super::super::RoutedEvent>,
+                            P1: windows_core::Param<windows_core::IInspectable>,
+                        {
+                            let this =
+                                &windows_core::Interface::cast::<super::super::IUIElement>(self)?;
+                            unsafe {
+                                (windows_core::Interface::vtable(this).AddHandler)(
+                                    windows_core::Interface::as_raw(this),
+                                    routedevent.param().abi(),
+                                    handler.param().abi(),
+                                    handledeventstoo,
+                                )
+                                .ok()
+                            }
+                        }
                         pub fn TransformToVisual<P0>(
                             &self,
                             visual: P0,
@@ -49860,6 +50641,28 @@ pub mod Microsoft {
                                     token__,
                                     windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                                 ))
+                            }
+                        }
+                        pub fn AddHandler<P0, P1>(
+                            &self,
+                            routedevent: P0,
+                            handler: P1,
+                            handledeventstoo: bool,
+                        ) -> windows_core::Result<()>
+                        where
+                            P0: windows_core::Param<super::super::RoutedEvent>,
+                            P1: windows_core::Param<windows_core::IInspectable>,
+                        {
+                            let this =
+                                &windows_core::Interface::cast::<super::super::IUIElement>(self)?;
+                            unsafe {
+                                (windows_core::Interface::vtable(this).AddHandler)(
+                                    windows_core::Interface::as_raw(this),
+                                    routedevent.param().abi(),
+                                    handler.param().abi(),
+                                    handledeventstoo,
+                                )
+                                .ok()
                             }
                         }
                         pub fn TransformToVisual<P0>(
@@ -53842,6 +54645,27 @@ pub mod Microsoft {
                                 token__,
                                 windows_core::Interface::vtable(this).RemovePreviewKeyUp,
                             ))
+                        }
+                    }
+                    pub fn AddHandler<P0, P1>(
+                        &self,
+                        routedevent: P0,
+                        handler: P1,
+                        handledeventstoo: bool,
+                    ) -> windows_core::Result<()>
+                    where
+                        P0: windows_core::Param<super::RoutedEvent>,
+                        P1: windows_core::Param<windows_core::IInspectable>,
+                    {
+                        let this = &windows_core::Interface::cast::<super::IUIElement>(self)?;
+                        unsafe {
+                            (windows_core::Interface::vtable(this).AddHandler)(
+                                windows_core::Interface::as_raw(this),
+                                routedevent.param().abi(),
+                                handler.param().abi(),
+                                handledeventstoo,
+                            )
+                            .ok()
                         }
                     }
                     pub fn TransformToVisual<P0>(

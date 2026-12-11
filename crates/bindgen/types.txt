@@ -99,6 +99,10 @@ Microsoft.UI.Xaml.FrameworkElement::Height
 Microsoft.UI.Xaml.FrameworkElement::Margin
 Microsoft.UI.Xaml.UIElement::Opacity
 Microsoft.UI.Xaml.UIElement::PointerPressed
+# a press seen even when a Button handles it (Put back decides at the press)
+Microsoft.UI.Xaml.UIElement::AddHandler
+Microsoft.UI.Xaml.UIElement::PointerPressedEvent
+Microsoft.UI.Xaml.RoutedEvent
 Microsoft.UI.Xaml.UIElement::PointerReleased
 Microsoft.UI.Xaml.UIElement::PointerWheelChanged
 Microsoft.UI.Xaml.UIElement::RightTapped

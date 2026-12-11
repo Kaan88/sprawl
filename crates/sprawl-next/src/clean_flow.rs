@@ -818,6 +818,9 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
             // on nothing (its row shows no button)
             let Some(rec) = c.done().and_then(|d| d.registry.iter().find(|r| reg_id(r) == id && !d.put_back(r))).cloned() else { return out };
             let restore = flow.restore_with.unwrap_or(sprawl_advisor::regclean::restore);
+            // whatever it says goes above the rows and moves them: the rest of this pointer
+            // sequence puts nothing back
+            flow.put_back_at = Some(Instant::now());
             // bound to the record this row shows: a record that grew since writes nothing
             flow.said = Some(match restore(&rec.backup, Some(&rec.part), &rec.record) {
                 // nothing written: the part keeps its row and its Put back, and nothing was
@@ -1026,6 +1029,10 @@ pub struct FlowState {
     /// A row action (Put back, the Advisor's Forget) changed the rows under the pointer: the
     /// rest of its click sequence is swallowed ([`row_press`](Self::row_press)).
     pub rows_moved: bool,
+    /// When a Put back last acted (wrote, or said why not): what it says above the rows moves
+    /// them, so the rest of its pointer sequence is swallowed by every Put back button
+    /// ([`put_back_press`](Self::put_back_press)).
+    pub put_back_at: Option<Instant>,
     /// Put back's restore: [`sprawl_advisor::regclean::restore`], a test's stand-in in a test
     /// (a test never writes the registry).
     pub restore_with: Option<Restore>,
@@ -1068,6 +1075,19 @@ impl FlowState {
     /// A left press on a page (outside the sheet), `clicks` its click count: true when it is
     /// swallowed, being the rest of a click sequence whose press changed the rows (one press,
     /// one row action). A single click ends the sequence.
+    /// A left press at `now` on a Put back button, `clicks` its click count: true when it is
+    /// swallowed with its release, decided at the press: one that starts within the double-click
+    /// time of a Put back that acted, or the second click of a sequence after one. A single
+    /// click after that time ends it and acts.
+    pub fn put_back_press(&mut self, clicks: u32, now: Instant) -> bool {
+        let Some(at) = self.put_back_at else { return false };
+        if clicks >= 2 || now.saturating_duration_since(at) < mdshared_ui::platform::double_click_time() {
+            return true;
+        }
+        self.put_back_at = None;
+        false
+    }
+
     pub fn row_press(&mut self, clicks: u32) -> bool {
         if clicks < 2 {
             self.rows_moved = false;

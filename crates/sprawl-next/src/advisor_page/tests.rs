@@ -102,6 +102,74 @@ fn drawn(pg: &mut AdvisorPage, w: f32, h: f32, dark: bool) -> Rect {
     pane
 }
 
+/// [`drawn`] at `scale` (the window's DPI scale), light.
+fn drawn_at(pg: &mut AdvisorPage, w: f32, h: f32, scale: f32) {
+    let mut gfx = Gfx::new();
+    let mut bmp = mdshared_text::Bitmap::new((w * scale) as u32, (h * scale) as u32);
+    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+    let (pal, ink) = (crate::look::palette(false, false), crate::look::ink(false));
+    let view = crate::page::View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
+    let mut pane = crate::page::lay(w, h, true, crate::page::MapRoom::None).pane;
+    pane.h = h - 10.0 - pane.y;
+    crate::advisor_draw::draw(pg, &mut p, pane, &f);
+}
+
+/// The Put back's pointer sequence ends: its time is moved past the double-click time (a test
+/// doesn't wait for it).
+fn put_back_window_over(pg: &AdvisorPage) {
+    let past = Instant::now() - mdshared_ui::platform::double_click_time() - std::time::Duration::from_millis(50);
+    pg.cl.borrow_mut().flow.put_back_at = Some(past);
+}
+
+/// Which of [`three_parts`] were put back.
+fn put_back_parts(pg: &AdvisorPage, ids: &[u64]) -> Vec<bool> {
+    let cl = pg.cl.borrow();
+    let d = cl.cleanup.done().unwrap();
+    ids.iter().map(|id| d.registry.iter().find(|r| clean_flow::reg_id(r) == *id).is_some_and(|r| d.put_back(r))).collect()
+}
+
+/// Round 8 #1: what a Put back says is drawn above the rows and moves them, so the first
+/// part's button comes under the pointer after a Put back on the second (no message showing
+/// before). The rest of that pointer sequence is swallowed at the press, at scales 1 and 1.5:
+/// the double-click's second press, and a press started inside the double-click time (and
+/// released after it), put nothing back; a fresh press after that time does.
+#[test]
+fn a_put_back_swallows_the_rest_of_its_pointer_sequence_though_the_rows_move() {
+    for scale in [1.0, 1.5] {
+        let mut pg = page(vec![]);
+        let (done, ids) = three_parts();
+        pg.cl.borrow_mut().cleanup.set_done(Some(done));
+        pg.cl.borrow_mut().flow.restore_with = Some(restored_ok);
+        RESTORED.with(|r| r.set(0));
+        assert!(pg.cl.borrow().flow.said.is_none(), "no message before the first press");
+        drawn_at(&mut pg, 1360.0, 860.0, scale);
+        let r = hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+        press_at(&mut pg, r, 1);
+        release_at(&mut pg, r);
+        assert_eq!((restored(), put_back_parts(&pg, &ids)), (1, vec![false, true, false]), "x{scale}");
+        drawn_at(&mut pg, 1360.0, 860.0, scale);
+        assert_eq!(pg.hit_at(r.cx(), r.cy()), Some(Hit::Flow(FlowHit::RegBack(ids[0]))), "x{scale}: the message moved the first part's button under the pointer");
+        // the double-click's second press
+        press_at(&mut pg, r, 2);
+        release_at(&mut pg, r);
+        assert_eq!((restored(), put_back_parts(&pg, &ids)), (1, vec![false, true, false]), "x{scale}: the second press puts nothing back");
+        // a press started inside the double-click time, released after it
+        press_at(&mut pg, r, 1);
+        put_back_window_over(&pg);
+        release_at(&mut pg, r);
+        assert_eq!(restored(), 1, "x{scale}: decided at the press");
+        // a press the toolkit counts as a second click, though the time is over
+        press_at(&mut pg, r, 2);
+        release_at(&mut pg, r);
+        assert_eq!(restored(), 1, "x{scale}: a second click is the same sequence");
+        // a fresh press after that time acts
+        press_at(&mut pg, r, 1);
+        release_at(&mut pg, r);
+        assert_eq!((restored(), put_back_parts(&pg, &ids)), (2, vec![true, true, false]), "x{scale}");
+    }
+}
+
 fn hit_rect(pg: &AdvisorPage, h: &Hit) -> Option<Rect> {
     pg.geo.hits.iter().rev().find(|(_, x)| x == h).map(|(r, _)| *r)
 }
@@ -1028,7 +1096,8 @@ fn put_back_keeps_its_row_so_nothing_moves_under_the_pointer() {
         release_at(&mut pg, r);
         assert_eq!((restored(), pg.cl.borrow().cleanup.done().unwrap().registry.len()), (1, 3));
     }
-    // the next part's own button puts it back
+    // the next part's own button, pressed after the double-click time, puts it back
+    put_back_window_over(&pg);
     press_at(&mut pg, next, 1);
     release_at(&mut pg, next);
     assert_eq!(restored(), 2);

@@ -36,7 +36,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use mdshared_ui::controls::checkbox::State as TickState;
 use mdshared_ui::controls::field::FramedField;
@@ -1640,6 +1640,12 @@ impl AdvisorPage {
                     return (false, None, true);
                 }
                 let h = self.hit_at(*x, *y);
+                // the rest of a Put back's pointer sequence, decided at the press: what it said
+                // moved the rows, so another part's button may be under the pointer
+                if matches!(h, Some(Hit::Flow(FlowHit::RegBack(_)))) && self.cl.borrow_mut().flow.put_back_press(*clicks, Instant::now()) {
+                    self.armed.cancel();
+                    return (false, None, true);
+                }
                 self.goal_focused = h == Some(Hit::Goal) && self.cl.borrow().cleanup.running().is_none();
                 // a scroll bar's thumb, the sheet's included, is dragged
                 let bar = match &h {
