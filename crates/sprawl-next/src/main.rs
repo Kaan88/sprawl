@@ -1504,6 +1504,8 @@ impl Next {
         let owner = winicon::hwnd(cx.window());
         let mut ask = |title: &str, text: &str, button: &str| advisor_page::ask_dialog(owner, title, text, button);
         if self.page.slots.iter_mut().any(|s| s.hold_close(&mut ask)) {
+            // what a body that kept the window open says goes in the footer, whatever tab is on
+            self.take_said();
             cx.request_redraw_all();
             return;
         }
@@ -1567,10 +1569,28 @@ impl Next {
             }
             close |= b.close;
         }
+        // a close a body called off (an Uncompress that failed meanwhile): said whichever tab
+        // is shown
+        if self.take_said() {
+            close = false;
+        }
         if !rescans.is_empty() {
             self.apply_rescans(&rescans);
         }
         close
+    }
+
+    /// What the bodies ask the window to say ([`tabs::Body::take_said`]), in the footer, which
+    /// every tab shows. True when one said something.
+    fn take_said(&mut self) -> bool {
+        let mut said = false;
+        for slot in &mut self.page.slots {
+            if let Some(s) = slot.take_said() {
+                self.page.said = Some(s);
+                said = true;
+            }
+        }
+        said
     }
 
     /// After a clean-up: each path it took as it is now (read again, or None when gone) goes
@@ -7085,6 +7105,26 @@ mod tests {
         assert_eq!(n.page.tab, page::FILES_TAB);
         assert_eq!(n.page.said.as_deref(), Some(preparing_note(page::TREE_TAB).as_str()));
         assert_eq!(body(&mut n, page::TREE_TAB).primary_node(), None, "Tree View was not moved");
+    }
+
+    /// A body that calls a close off once, saying why (an Advisor whose Uncompress failed).
+    struct CalledOff(Option<String>);
+    impl tabs::Body for CalledOff {
+        fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
+        fn take_said(&mut self) -> Option<String> {
+            self.0.take()
+        }
+    }
+
+    /// Round 6 #8: what a body says when it calls a close off reaches the window's footer
+    /// whichever tab is shown.
+    #[test]
+    fn a_close_a_body_called_off_is_said_whichever_tab_is_shown() {
+        let mut n = next();
+        n.page.tab = page::SEARCH_TAB;
+        n.page.slots[page::FILES_TAB] = tabs::Slot::built(CalledOff(Some("Uncompress didn't finish: the drive is full.".into())));
+        assert!(!n.take_background());
+        assert_eq!(n.page.said.as_deref(), Some("Uncompress didn't finish: the drive is full."));
     }
 
     /// A body that counts the presses it was told to let go of.

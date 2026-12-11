@@ -375,6 +375,9 @@ fn an_uncompress_that_fails_while_the_close_waits_is_shown_first() {
     assert!(!pg.background_poll().close, "the window stays open with the failure");
     let note = pg.note.clone().unwrap_or_default();
     assert!(note.starts_with("Uncompress didn't finish: the drive is full") && note.ends_with(STAYED_OPEN_AFTER_UNCOMPRESS), "{note}");
+    // round 6 #8: the window says it too, whichever tab is shown (taken once)
+    assert_eq!(pg.take_said().as_deref(), Some(note.as_str()));
+    assert_eq!(pg.take_said(), None);
     assert!(!pg.background_poll().close, "and doesn't close by itself later");
     assert!(!pg.hold_close(&mut cancel), "the next close closes");
     // failed just before the close, its answer not yet taken in: the close shows it and stays

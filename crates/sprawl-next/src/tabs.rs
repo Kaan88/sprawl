@@ -328,6 +328,12 @@ pub trait Body {
         false
     }
 
+    /// What the body asks the window to say in its footer, whichever tab is shown (taken once):
+    /// a close it called off, and why.
+    fn take_said(&mut self) -> Option<String> {
+        None
+    }
+
     /// A clean-up or another file operation (an uncompress) of the body's runs: the window
     /// starts no scan and opens no Windows menu meanwhile.
     fn file_op_running(&self) -> bool {
@@ -525,6 +531,14 @@ impl Slot {
         match self {
             Slot::Built(b) => b.sheet_open(),
             _ => false,
+        }
+    }
+
+    /// The slot's [`Body::take_said`].
+    pub fn take_said(&mut self) -> Option<String> {
+        match self {
+            Slot::Built(b) => b.take_said(),
+            _ => None,
         }
     }
 

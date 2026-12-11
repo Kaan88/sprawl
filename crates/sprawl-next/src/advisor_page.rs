@@ -414,6 +414,8 @@ pub struct AdvisorPage {
     /// The window was asked to close while an uncompress ran: it closes once that has ended,
     /// been taken in and its save queued.
     close_after_uncompress: bool,
+    /// A close this page called off, and why, for the window to say whichever tab is shown.
+    window_said: Option<String>,
     /// A picture's run: a running clean-up as the bar and the pane show one (never a real run).
     pub demo_run: Option<RunView>,
     /// The tab the window is asked to open (Application caches opens Cleaners).
@@ -488,6 +490,7 @@ impl AdvisorPage {
             rev: 0,
             close_after: false,
             close_after_uncompress: false,
+            window_said: None,
             demo_run: None,
             want_tab: None,
             ticks_owed: false,
@@ -1424,8 +1427,16 @@ impl AdvisorPage {
     fn stay_open_after_failed_uncompress(&mut self) {
         self.close_after_uncompress = false;
         let why = self.note.take().unwrap_or_default();
-        self.note = Some(format!("{why} {STAYED_OPEN_AFTER_UNCOMPRESS}").trim_start().to_string());
+        let note = format!("{why} {STAYED_OPEN_AFTER_UNCOMPRESS}").trim_start().to_string();
+        // said by the window too, whichever tab is shown
+        self.window_said = Some(note.clone());
+        self.note = Some(note);
         self.touch();
+    }
+
+    /// What the window says in its footer for this page, taken once ([`Body::take_said`]).
+    pub fn take_said(&mut self) -> Option<String> {
+        self.window_said.take()
     }
 
     /// The picked finding's path ("Show in Explorer").
@@ -2061,6 +2072,10 @@ impl Body for AdvisorPage {
 
     fn background(&mut self) -> Background {
         self.background_poll()
+    }
+
+    fn take_said(&mut self) -> Option<String> {
+        AdvisorPage::take_said(self)
     }
 
     fn hold_close(&mut self, ask: &mut dyn FnMut(&str, &str, &str) -> bool) -> bool {
