@@ -90,6 +90,7 @@ pub fn prepare(page: &mut Page, s: &MapShot, view: &View, scale: f32, folder: Op
         }
         page.map.hist_seek(pos);
     }
+    page.map.scene.lens = page.search_map_lens().map(|lens| (lens, true));
     // three seconds of frames at 60 a second, the pointer put down a third of the way in
     let steps = 180;
     for i in 0..steps {

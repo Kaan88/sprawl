@@ -115,6 +115,11 @@ pub fn map_room(advisor: bool, search: bool, search_map: bool, welcome_page: imp
     !advisor && (!search || search_map) && !welcome_page()
 }
 
+/// The map takes less room below Search results in a short window.
+pub fn map_share(search: bool, height: f64) -> f64 {
+    if search && height > 0.0 && height < 800.0 { 0.6 } else { 1.25 }
+}
+
 pub fn expand_all(t: &Tree, selected: Option<usize>, expanded: &mut HashSet<usize>) {
     let base = selected.unwrap_or(ROOT);
     let mut stack = vec![base];

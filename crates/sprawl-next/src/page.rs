@@ -229,7 +229,7 @@ pub struct Lay {
 /// What of the map a tab shows under its pane.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MapRoom {
-    /// No map (the Advisor, Cleaners and Search; Tree View and File View before any scan).
+    /// No map or map bar.
     None,
     /// The map's bar alone (Options > Show > Map off).
     Bar,
@@ -242,10 +242,10 @@ pub enum MapRoom {
 /// (1.5 to 1.25), with the map's bar between them.
 #[cfg(test)]
 pub fn lay(w: f32, h: f32, show_header: bool, room: MapRoom) -> Lay {
-    lay_strip(w, h, show_header, room, STRIP_LEAST)
+    lay_strip(w, h, show_header, room, STRIP_LEAST, false)
 }
 
-fn lay_strip(w: f32, h: f32, show_header: bool, room: MapRoom, strip_h: f32) -> Lay {
+fn lay_strip(w: f32, h: f32, show_header: bool, room: MapRoom, strip_h: f32, search: bool) -> Lay {
     let title = Rect::new(0.0, 0.0, w, chrome::TITLE_H);
     let menu = Rect::new(0.0, title.bottom(), w, menu_strip::HEIGHT);
     let cards = Rect::new(0.0, menu.bottom(), w, if show_header { header::ROW_H } else { 0.0 });
@@ -259,7 +259,8 @@ fn lay_strip(w: f32, h: f32, show_header: bool, room: MapRoom, strip_h: f32) -> 
         MapRoom::Bar => ((all - crate::map::BAR_H).max(0.0), 0.0),
         MapRoom::Map => {
             let rest = (all + 2.0 - crate::map::BAR_H).max(0.0);
-            let pane_h = (rest * 1.5 / (1.5 + crate::map::SHARE)).round();
+            let share = sprawl_shell::commands_logic::map_share(search, h as f64) as f32;
+            let pane_h = (rest * 1.5 / (1.5 + share)).round();
             (pane_h, rest - pane_h)
         }
     };
@@ -464,6 +465,8 @@ pub struct Page {
     pub title: String,
     /// The map under the pane (its bar, the 3D frame and what is drawn over it).
     pub map: crate::map::MapView,
+    pub search_map: bool,
+    search_lens: Option<Arc<Vec<u8>>>,
     /// The page's draw revision: counts the changes [`under_stamp`](Self::under_stamp) does not
     /// read itself (which results are ticked, a box's caret, selection and input method, a
     /// switch or unit changed), bumped by [`touch`](Self::touch).
@@ -560,6 +563,8 @@ impl Page {
             held: false,
             title: TITLE.into(),
             map,
+            search_map: false,
+            search_lens: None,
             rev: 0,
         }
     }
@@ -676,7 +681,7 @@ impl Page {
 
     /// Where everything is now, for a window `w` by `h`.
     pub fn lay(&self, w: f32, h: f32) -> Lay {
-        let mut l = lay_strip(w, h, self.show_header, self.map_room(), self.strip_h);
+        let mut l = lay_strip(w, h, self.show_header, self.map_room(), self.strip_h, self.on_search());
         // Cleaners has a bar of its own and takes the room otherwise reserved for the footer.
         if self.slots.get(self.tab).is_some_and(|s| s.hides_footer()) {
             l.pane.h = (h - 10.0 - l.pane.y).max(0.0);
@@ -685,13 +690,13 @@ impl Page {
         l
     }
 
-    /// What of the map the tab shows (1.0.16's `map_room`): none on the Advisor and Cleaners,
-    /// nor on Search (whose own Map button is not in the port yet), nor on Tree View and File
-    /// View before anything is scanned or scanning (1.0.16's welcome page is there); the bar
-    /// alone while Options > Show > Map is off.
+    /// The Map button requests the Search map. Options > Show > Map still controls its tiles.
     pub fn map_room(&self) -> MapRoom {
         let views = self.tab == TREE_TAB || self.tab == FILES_TAB;
-        if !views || (self.tree.is_none() && self.header.job.is_none()) {
+        let search = self.on_search();
+        if !sprawl_shell::commands_logic::map_room(!views && !search, search, self.search_map, ||
+            views && self.tree.is_none() && self.header.job.is_none())
+        {
             return MapRoom::None;
         }
         if self.map.shown {
@@ -706,6 +711,7 @@ impl Page {
     /// of the places the old tree was one of.
     pub fn tree_changed(&mut self) {
         self.row_menu = None;
+        self.search_lens = None;
         let shown = self.shown_tree().cloned();
         self.map.tree_changed(shown.as_ref(), self.header.job.is_some());
         self.map.filter = self.filtered.as_ref().map(|(filter, _)| filter.clone()).unwrap_or_default();
@@ -794,6 +800,15 @@ impl Page {
             self.ui.reads.decided = said.decided;
         }
         self.hits = hits;
+        self.search_lens = self.shown_tree().and_then(|tree| {
+            let mut matches = self.hits.rows.iter().filter_map(|&row| self.search_node(row));
+            let first = matches.next()?;
+            let mut lens = vec![0; tree.nodes.len()];
+            for n in std::iter::once(first).chain(matches) {
+                lens[n] = sprawl_shell::search_logic::LENS_MATCH;
+            }
+            Some(Arc::new(lens))
+        });
         self.date_reading = false;
         self.dated_wait = false;
         self.last_press = None;
@@ -908,12 +923,35 @@ impl Page {
     /// of one file are two), whether all are of the scan on screen, and the answer they are of.
     /// Their paths are made when a command is chosen and its limit is known.
     pub fn search_target(&self, rows: Vec<(u32, u32)>) -> crate::rowmenu::Target {
+        let primary = self.cursor.and_then(|i| self.hits.rows.get(i)).copied();
         crate::rowmenu::Target {
             surface: Surface::Search,
             paths: Vec::new(),
             picked: rows.len(),
             on_scan: self.rows_on_scan(&rows),
-            search: Some(crate::rowmenu::SearchRows { rows, gen: self.hits.gen, place_gen: self.place_gen }),
+            tile: None,
+            search: Some(crate::rowmenu::SearchRows {
+                rows, primary, primary_on_scan: primary.is_some_and(|row| self.search_node(row).is_some()),
+                gen: self.hits.gen, place_gen: self.place_gen,
+            }),
+        }
+    }
+
+    /// An index ID identifies a node only when its tree is still on screen.
+    pub fn search_node(&self, row: (u32, u32)) -> Option<usize> {
+        let (place, id) = self.hits.item(row)?;
+        let nodes = place.nodes.as_ref()?;
+        if !place.scan || !Arc::ptr_eq(&nodes.tree, self.shown_tree()?) {
+            return None;
+        }
+        Some(*nodes.of.get(id as usize)? as usize)
+    }
+
+    pub fn search_map_lens(&self) -> Option<Arc<Vec<u8>>> {
+        if self.on_search() && self.search_map && self.header.job.is_none() {
+            self.search_lens.clone()
+        } else {
+            None
         }
     }
 
@@ -1621,7 +1659,9 @@ impl Page {
         }
         if let Some(m) = &mut self.row_menu {
             let danger = if pal.dark && !self.high_contrast { mdshared_ui::infobar::DARK_ERROR_INK } else { pal.danger };
-            m.draw(p, &mpal, v.w, v.h, self.high_contrast, danger);
+            // Keep the other-place command explanations visible while their menu is open.
+            let bottom = if m.target.is_other_place() { l.foot.y } else { v.h };
+            m.draw(p, &mpal, v.w, bottom, self.high_contrast, danger);
         }
         // The bar's menu is placed and kept from the bar's top down: it hangs flush under its
         // title and is joined to it as a tab (the strip's joined mode), and one too tall for
@@ -1641,7 +1681,7 @@ impl Page {
             self.icon(p, icon::SEARCH, glyph::SEARCH, 15.0, r, pal.muted);
         }
         // the buttons at the box's side and the row's right end: "?" and the saved searches
-        // work; Map and Delete are shown as the WinUI front end places them, off
+        // work; Delete stays disabled until its port batch.
         let blook = |this: &Page, h: Hover, disabled: bool, open: bool| button::Look {
             hovered: this.hover == Some(h) && !disabled,
             pressed: this.armed.shows_pressed(&h, this.hover.as_ref()) && !disabled,
@@ -1669,8 +1709,8 @@ impl Page {
         p.text(Face::Ui, 13.0, l.count.x, l.count.cy(), count, if bad { pal.warn } else { pal.muted }, l.count.w);
         let look = blook(self, Hover::UseFilter, false, false);
         button::draw(p, &pal, l.use_filter, "Use as filter", Kind::Secondary, look);
-        let off = blook(self, Hover::MapBtn, true, false);
-        self.icon_word(p, l.map_button, icon::MAP, glyph::TREEMAP, "Map", off);
+        let look = blook(self, Hover::MapBtn, false, self.search_map);
+        self.icon_word(p, l.map_button, icon::MAP, glyph::TREEMAP, "Map", look);
         let off = blook(self, Hover::DeleteBtn, true, false);
         self.icon_word(p, l.delete, icon::DELETE, glyph::DELETE, "Delete", off);
 
@@ -2145,7 +2185,7 @@ mod tests {
     fn a_row_menu_closes_when_the_rows_it_was_opened_on_are_replaced() {
         use crate::rowmenu::Target;
         let mut page = page();
-        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![crate::row_action::RowPath::new(r"C:\old".into(), None)], picked: 1, on_scan: surface != Surface::Search, search: None }, 10.0, 10.0, menu_look(), false, true));
+        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![crate::row_action::RowPath::new(r"C:\old".into(), None)], picked: 1, on_scan: surface != Surface::Search, search: None, tile: None }, 10.0, 10.0, menu_look(), false, true));
         for surface in [Surface::Tree, Surface::Files] {
             page.row_menu = menu(surface);
             page.set_hits(Hits { gen: 1, ..Hits::default() }, 1);

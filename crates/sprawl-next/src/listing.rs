@@ -914,7 +914,7 @@ fn types_table(mode: u8) -> Table {
         Column::new(T_TYPE, "File Type", 120.0).min(90.0).flex(1.0),
         Column::new(T_PERCENT, "Percent", 96.0).min(80.0).align(Align::Center),
         Column::new(T_SIZE, "Size", 80.0).min(64.0).align(Align::Right),
-        Column::new(T_ALLOC, "Allocated", 80.0).min(64.0).align(Align::Right),
+        Column::new(T_ALLOC, "Allocated", 100.0).min(96.0).align(Align::Right),
         Column::new(T_FILES, "Files", 70.0).min(50.0).align(Align::Right),
     ]);
     // the columns a narrow pane leaves out, as `ext_cols_of` does
