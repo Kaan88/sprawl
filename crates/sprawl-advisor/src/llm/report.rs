@@ -29,9 +29,19 @@ thread_local! {
     pub(crate) static UNEXPLAINED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// [`unexplained`] for a sealed analysis (a picture's, a timed run's): the never-list without
+/// the scanning exclusions from Settings.
+pub fn unexplained_sealed(tree: &Tree, facts: &Facts, found: &[Finding], labels: &[Label]) -> Vec<usize> {
+    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+    unexplained_never(tree, facts, found, 100 << 20, home.as_deref(), labels, &crate::safety::Never::sealed())
+}
+
 fn unexplained_in(tree: &Tree, facts: &Facts, found: &[Finding], min: u64, home: Option<&std::path::Path>, labels: &[Label]) -> Vec<usize> {
+    unexplained_never(tree, facts, found, min, home, labels, &crate::safety::Never::default_list())
+}
+
+fn unexplained_never(tree: &Tree, facts: &Facts, found: &[Finding], min: u64, home: Option<&std::path::Path>, labels: &[Label], never: &crate::safety::Never) -> Vec<usize> {
     if tree.method == sprawl_core::ScanMethod::Csv { return Vec::new(); }
-    let never = crate::safety::Never::default_list();
     if !never.complete() { return Vec::new(); }
     let named = crate::memory::Named::new(labels);
     let mut stack = vec![(ROOT, 0)];

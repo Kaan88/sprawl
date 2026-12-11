@@ -249,8 +249,16 @@ pub fn find(tree: &Tree, facts: &Facts, seen: &HashSet<String>) -> Vec<Finding> 
     find_in(tree, facts, &roots(), seen, SystemTime::now())
 }
 
+/// [`find`] with the analysis's own never-list (a sealed analysis's has no exclusions read).
+pub(crate) fn find_under(tree: &Tree, facts: &Facts, seen: &HashSet<String>, never: &crate::safety::Never) -> Vec<Finding> {
+    find_never(tree, facts, &roots(), seen, SystemTime::now(), never)
+}
+
 pub(crate) fn find_in(tree: &Tree, facts: &Facts, roots: &[PathBuf], seen: &HashSet<String>, now: SystemTime) -> Vec<Finding> {
-    let never = crate::safety::Never::default_list();
+    find_never(tree, facts, roots, seen, now, &crate::safety::Never::default_list())
+}
+
+fn find_never(tree: &Tree, facts: &Facts, roots: &[PathBuf], seen: &HashSet<String>, now: SystemTime, never: &crate::safety::Never) -> Vec<Finding> {
     let names = app_names(facts);
     // the user's thresholds (Settings > Advisor), never below their floors
     let idle_days = crate::tuning::get(&crate::tuning::LEFTOVER_IDLE_DAYS);

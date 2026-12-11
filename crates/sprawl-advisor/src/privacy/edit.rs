@@ -200,10 +200,57 @@ fn has_table(conn: &Connection, table: &str) -> Result<bool, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Every table a Firefox history edit deletes from or updates (whether or not this database has
+/// it).
+const FIREFOX_HISTORY_TABLES: &[&str] = &[
+    "moz_historyvisits",
+    "moz_places",
+    "moz_historyvisits_extra",
+    "moz_annos",
+    "moz_inputhistory",
+    "moz_places_extra",
+    "moz_places_metadata",
+    "moz_places_metadata_search_queries",
+    "moz_newtab_shortcuts_interaction",
+    "moz_origins",
+    "moz_meta",
+];
+
+/// The tables a Firefox form history edit deletes from.
+const FIREFOX_FORMS_TABLES: &[&str] = &["moz_formhistory"];
+
+/// The table a Chromium autofill edit deletes from.
+const CHROMIUM_AUTOFILL_TABLES: &[&str] = &["autofill"];
+
+/// A trigger kept in the database file itself (`sqlite_master`) on one of `tables`: its name
+/// and table, or None. Firefox makes its own triggers TEMP, on its own connection, so none is
+/// kept in the file; one that is was put there by something else, and an edit would set it
+/// off, running writes Sprawl never counted or checked.
+fn persistent_trigger(conn: &Connection, tables: &[&str]) -> Result<Option<(String, String)>, String> {
+    let mut stmt = conn.prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+    for row in rows {
+        let (name, table) = row.map_err(|e| e.to_string())?;
+        if tables.iter().any(|t| t.eq_ignore_ascii_case(&table)) {
+            return Ok(Some((name, table)));
+        }
+    }
+    Ok(None)
+}
+
 impl Schema {
     /// The format Sprawl expects, or the message "this version of <browser> ..." (`browser` is
     /// empty while measuring for the review, when no message is shown).
     fn check(conn: &Connection, kind: Edit, browser: &str) -> Result<Schema, String> {
+        // a trigger Sprawl doesn't know, on a table the edit touches: not edited at all
+        let touched = match kind {
+            Edit::FirefoxHistory => FIREFOX_HISTORY_TABLES,
+            Edit::FirefoxForms => FIREFOX_FORMS_TABLES,
+            Edit::ChromiumAutofill => CHROMIUM_AUTOFILL_TABLES,
+        };
+        if let Some((name, table)) = persistent_trigger(conn, touched).map_err(|_| unknown(browser))? {
+            return Err(format!("the database has a trigger Sprawl doesn't know (\"{name}\" on {table}): the edit would set it off, so nothing was changed"));
+        }
         let wrong = || unknown(browser);
         let need = |table: &str, cols: &[&str]| -> Result<(), String> {
             let got = columns(conn, table).map_err(|_| wrong())?;
@@ -376,7 +423,15 @@ impl Schema {
 
     fn count_sql(&self, kind: Edit) -> Vec<String> {
         match kind {
-            Edit::FirefoxHistory => self.history_ops().into_iter().map(|(_, c)| c).collect(),
+            Edit::FirefoxHistory => {
+                let mut v: Vec<String> = self.history_ops().into_iter().map(|(_, c)| c).collect();
+                // the cached origin sums go too: rows taken out like any other, so the review
+                // counts them and the run's ceiling holds them
+                if self.has_meta {
+                    v.push(format!("SELECT COUNT(*) FROM moz_meta WHERE key LIKE '{META_SUMS}'"));
+                }
+                v
+            }
             Edit::FirefoxForms => vec!["SELECT COUNT(*) FROM moz_formhistory".to_string()],
             Edit::ChromiumAutofill => vec!["SELECT COUNT(*) FROM autofill".to_string()],
         }
@@ -415,7 +470,7 @@ impl Schema {
                 }
                 // the cached origin frecency sums are rebuilt from the pages that are left
                 if self.has_meta {
-                    v.push(("DELETE FROM moz_meta WHERE key LIKE 'origin_%frecency%'".to_string(), false));
+                    v.push((format!("DELETE FROM moz_meta WHERE key LIKE '{META_SUMS}'"), true));
                 }
                 v
             }
@@ -424,6 +479,9 @@ impl Schema {
         }
     }
 }
+
+/// The keys of Firefox's cached origin frecency sums in `moz_meta` (rebuilt from the pages left).
+const META_SUMS: &str = "origin_%frecency%";
 
 fn integrity(conn: &Connection) -> Result<(), String> {
     passes(conn, "integrity_check", "the database")
@@ -469,7 +527,7 @@ fn side_path(p: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 fn apply(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browser: &str, spare: &Spare) -> Result<u64, String> {
     let mut notes = Vec::new();
-    apply_guarded(kind, db, sides, folder, browser, spare, &|| Ok(()), &mut notes)
+    apply_guarded(kind, db, sides, folder, None, browser, spare, &|| Ok(()), &mut notes)
 }
 
 /// [`apply`], with `guard` run once the transaction is open and again just before it is
@@ -479,7 +537,7 @@ fn apply(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browser: &str,
 /// is made new: one that is already there is somebody's earlier copy, and it is neither written
 /// into nor removed.
 #[allow(clippy::too_many_arguments)]
-fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browser: &str, spare: &Spare, guard: &dyn Fn() -> Result<(), String>, notes: &mut Vec<String>) -> Result<u64, String> {
+fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, max_rows: Option<u64>, browser: &str, spare: &Spare, guard: &dyn Fn() -> Result<(), String>, notes: &mut Vec<String>) -> Result<u64, String> {
     let held = crate::clean::hold_plain(db, spare)?;
     let mut held_sides = Vec::new();
     for s in sides {
@@ -515,7 +573,7 @@ fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browse
     }
     // the side files are copied and released: SQLite opens them itself, by path, from here on
     drop(held_sides);
-    match edit_database(kind, db, browser, guard) {
+    match edit_database(kind, db, max_rows, browser, guard) {
         Ok(0) => {
             // nothing was edited: a copy of it would only push a real one out
             if let Some(n) = remove_copy(part_dir, folder) {
@@ -553,7 +611,7 @@ fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browse
 /// database Sprawl refuses is never opened for writing. The read-write open that follows may
 /// finish a write-ahead log or a journal the browser left behind after a crash: that is SQLite
 /// recovering the browser's own file, before any statement of Sprawl's runs.
-fn edit_database(kind: Edit, db: &Path, browser: &str, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
+fn edit_database(kind: Edit, db: &Path, max_rows: Option<u64>, browser: &str, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
     {
         let ro = open_read(db).map_err(|e| format!("the database couldn't be read ({e})"))?;
         integrity(&ro)?;
@@ -563,18 +621,29 @@ fn edit_database(kind: Edit, db: &Path, browser: &str, guard: &dyn Fn() -> Resul
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|e| format!("the database couldn't be opened for writing ({e})"))?;
     // from here the file is open for writing: a failure says what that may have left
-    edit_open(conn, kind, browser, guard).map_err(|e| format!("{e}; {ROLLED_BACK}"))
+    edit_open(conn, kind, max_rows, browser, guard).map_err(|e| format!("{e}; {ROLLED_BACK}"))
 }
 
-/// The read-write half of [`edit_database`].
-fn edit_open(mut conn: Connection, kind: Edit, browser: &str, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
+/// The read-write half of [`edit_database`]. `max_rows`: the rows the review that confirmed
+/// the run showed, when it is bound to one: an edit that would take out more (rows written
+/// since, or kept in a log the review's read left alone) is rolled back whole.
+fn edit_open(conn: Connection, kind: Edit, max_rows: Option<u64>, browser: &str, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
+    edit_open_with(conn, kind, max_rows, browser, guard, &|_| {})
+}
+
+/// [`edit_open`], with `before_tx` run on the connection just before the transaction begins
+/// (a test's change made by someone else in between).
+fn edit_open_with(mut conn: Connection, kind: Edit, max_rows: Option<u64>, browser: &str, guard: &dyn Fn() -> Result<(), String>, before_tx: &dyn Fn(&Connection)) -> Result<u64, String> {
     conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
     // every row keyed to a page that goes is removed by a statement of its own below, and each
     // one is counted; SQLite's own cascades would take some of them silently, so they are off
     conn.execute_batch("PRAGMA foreign_keys = OFF").map_err(|e| format!("the database couldn't be prepared ({e})"))?;
-    let schema = Schema::check(&conn, kind, browser)?;
+    before_tx(&conn);
     // one transaction for every delete: any failure rolls all of it back
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| format!("the edit couldn't be started ({e})"))?;
+    // the format and the triggers checked last inside the transaction, its write lock held: no
+    // one changes them between this check and the deletes
+    let schema = Schema::check(&tx, kind, browser)?;
     // broken links already in the database are its own (the browser repairs them): refuse before
     // anything of Sprawl's is written, and don't blame the edit for them
     match foreign_key_orphan(&tx) {
@@ -596,6 +665,10 @@ fn edit_open(mut conn: Connection, kind: Edit, browser: &str, guard: &dyn Fn() -
         // nothing was taken out: drop the transaction, so a run with nothing to do keeps none of
         // its own changes (a copy of a database nothing changed is not worth keeping either)
         return Ok(0);
+    }
+    // more than the review showed: the transaction is dropped, nothing of it is kept
+    if let Some(shown) = max_rows.filter(|&m| rows > m) {
+        return Err(format!("it holds more rows to take out than the review showed ({rows} now, {shown} shown), so nothing was changed. Review it again"));
     }
     // the write connection can see a log the read-only check could not: check what was written
     quick(&tx)?;
@@ -794,6 +867,7 @@ fn utc_parts(secs: u64) -> Option<[i64; 6]> {
 pub(crate) fn run(
     part: &PrivacyPart,
     file: &Path,
+    max_rows: Option<u64>,
     spare: &Spare,
     stop: &AtomicBool,
     places: &Places,
@@ -873,7 +947,7 @@ pub(crate) fn run(
         }
         Ok(())
     };
-    match apply_guarded(kind, file, &sides, &folder, browser, spare, &guard, &mut o.notes) {
+    match apply_guarded(kind, file, &sides, &folder, max_rows, browser, spare, &guard, &mut o.notes) {
         Ok(rows) => {
             o.edited = Some(rows);
             if rows > 0 {
@@ -1029,7 +1103,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let before = std::fs::read(&db_path).unwrap();
         let backups = base.join("backups").join("privacy.firefox-history").join(stamp().unwrap());
         let rows = apply(Edit::FirefoxHistory, &db_path, &[], &backups, "Firefox", &Spare::default()).unwrap();
-        assert_eq!(rows, 23, "7 visits, 3 pages, and the rows keyed to them");
+        assert_eq!(rows, 26, "7 visits, 3 pages, the rows keyed to them, and Firefox's 3 cached origin sums");
         let c = open(&db_path);
         assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_historyvisits"), 0);
         let left: Vec<i64> = { let mut s = c.prepare("SELECT id FROM moz_places ORDER BY id").unwrap(); s.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect() };
@@ -1172,8 +1246,10 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let db_path = base.join("places.sqlite");
         {
             let c = places_db(&db_path, 89);
-            // the last statement (on moz_origins) fails after the visits and pages have gone
-            c.execute_batch("CREATE TRIGGER stop_origins BEFORE DELETE ON moz_origins BEGIN SELECT RAISE(ABORT, 'no'); END;").unwrap();
+            // a statement after the deletes fails, once the visits and pages have gone: the
+            // kept pages can't all be marked for a new ranking under a unique index (no
+            // trigger: one on a table the edit touches is refused before anything runs)
+            c.execute_batch("UPDATE moz_places SET recalc_frecency = id + 10; CREATE UNIQUE INDEX one_recalc ON moz_places (recalc_frecency);").unwrap();
         }
         let err = apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap_err();
         assert!(err.contains("rolled back"), "{err}");
@@ -1184,6 +1260,58 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_annos"), 3);
         assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_origins"), 4);
 
+    }
+
+    /// Round 6 #5: the last format and trigger check runs inside the edit's own transaction: a
+    /// trigger added after the read-only check, just before the transaction begins, is still
+    /// caught, and nothing is deleted. Chrome's `autofill` is checked too.
+    #[test]
+    fn a_trigger_added_just_before_the_transaction_is_caught_inside_it() {
+        let base = dir("trigger-late");
+        let db_path = base.join("places.sqlite");
+        drop(places_db(&db_path, 89));
+        let conn = Connection::open(&db_path).unwrap();
+        let late = |c: &Connection| c.execute_batch("CREATE TRIGGER late AFTER DELETE ON moz_meta BEGIN DELETE FROM moz_bookmarks; END;").unwrap();
+        let err = edit_open_with(conn, Edit::FirefoxHistory, None, "Firefox", &|| Ok(()), &late).unwrap_err();
+        assert!(err.contains("trigger Sprawl doesn't know (\"late\" on moz_meta)"), "{err}");
+        let c = open(&db_path);
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_bookmarks"), 2, "the bookmarks stay");
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_historyvisits"), 7, "nothing was deleted");
+        // Chrome's autofill: a trigger on the table it empties holds it
+        let web = base.join("Web Data");
+        { let c = web_data_db(&web); c.execute_batch("CREATE TRIGGER planted AFTER DELETE ON autofill BEGIN DELETE FROM credit_cards; END;").unwrap(); }
+        let before = std::fs::read(&web).unwrap();
+        assert!(apply(Edit::ChromiumAutofill, &web, &[], &base.join("bk-web"), "Chrome", &Spare::default()).unwrap_err().contains("trigger Sprawl doesn't know (\"planted\" on autofill)"));
+        assert_eq!(std::fs::read(&web).unwrap(), before, "the database is unchanged");
+    }
+
+    /// Round 5 #3: a trigger kept in the file on a table the edit touches (Firefox keeps none:
+    /// its own are TEMP) is refused before the edit, and the database is left byte for byte;
+    /// the review doesn't offer it either. One on a table the edit never touches is fine.
+    #[test]
+    fn a_persistent_trigger_on_a_table_the_edit_touches_holds_it() {
+        let base = dir("trigger");
+        let db_path = base.join("places.sqlite");
+        {
+            let c = places_db(&db_path, 89);
+            // a delete from moz_meta would quietly empty the bookmarks
+            c.execute_batch("CREATE TRIGGER planted AFTER DELETE ON moz_meta BEGIN DELETE FROM moz_bookmarks; END;").unwrap();
+        }
+        let before = std::fs::read(&db_path).unwrap();
+        let err = apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap_err();
+        assert!(err.contains("trigger Sprawl doesn't know (\"planted\" on moz_meta)") && err.contains("nothing was changed"), "{err}");
+        assert_eq!(std::fs::read(&db_path).unwrap(), before, "the database is unchanged");
+        assert_eq!(rows(Edit::FirefoxHistory, &db_path), None, "not offered in the review");
+        // form history: the same
+        let forms = base.join("formhistory.sqlite");
+        { let c = forms_db(&forms); c.execute_batch("CREATE TRIGGER planted BEFORE DELETE ON moz_formhistory BEGIN SELECT 1; END;").unwrap(); }
+        let before = std::fs::read(&forms).unwrap();
+        assert!(apply(Edit::FirefoxForms, &forms, &[], &base.join("bk-forms"), "Firefox", &Spare::default()).unwrap_err().contains("trigger Sprawl doesn't know"));
+        assert_eq!(std::fs::read(&forms).unwrap(), before);
+        // on a table no statement touches: edited as usual
+        let other = base.join("other.sqlite");
+        { let c = places_db(&other, 89); c.execute_batch("CREATE TRIGGER elsewhere AFTER INSERT ON moz_keywords BEGIN SELECT 1; END;").unwrap(); }
+        assert_eq!(apply(Edit::FirefoxHistory, &other, &[], &base.join("bk-other"), "Firefox", &Spare::default()).unwrap(), 26);
     }
 
     /// A file with another name (a hard link) is refused, and one that changed since the scan.
@@ -1229,7 +1357,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let nobody = |_: &[PathBuf]| Some(Vec::new());
         let stop = AtomicBool::new(false);
         let mut progress = |_| {};
-        run(part, &db_path, &Spare::default(), &stop, &places, Some(&open), &nobody, &mut o, &mut progress);
+        run(part, &db_path, None, &Spare::default(), &stop, &places, Some(&open), &nobody, &mut o, &mut progress);
         assert!(o.problems[0].contains("Chrome is open"), "{:?}", o.problems);
         assert_eq!(std::fs::read(&db_path).unwrap(), before);
         // a folder above it swapped for a junction
@@ -1240,7 +1368,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         if ok {
             let mut o = crate::clean::Outcome::default();
             let closed: HashSet<String> = ["explorer.exe".to_string()].into();
-            run(part, &db_path, &Spare::default(), &stop, &places, Some(&closed), &nobody, &mut o, &mut progress);
+            run(part, &db_path, None, &Spare::default(), &stop, &places, Some(&closed), &nobody, &mut o, &mut progress);
             assert!(o.problems[0].contains("junction or link"), "{:?}", o.problems);
             assert_eq!(std::fs::read(&db_path).unwrap(), before);
             let _ = std::fs::remove_dir(&profile);
@@ -1256,11 +1384,11 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let db_path = base.join("places.sqlite");
         places_db(&db_path, 89);
         let before = std::fs::read(&db_path).unwrap();
-        assert_eq!(rows(Edit::FirefoxHistory, &db_path), Some(23));
+        assert_eq!(rows(Edit::FirefoxHistory, &db_path), Some(26));
         assert_eq!(std::fs::read(&db_path).unwrap(), before, "measuring wrote nothing");
         assert_eq!(rows(Edit::FirefoxHistory, &base.join("missing.sqlite")), None);
         // and it agrees with the edit
-        assert_eq!(apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap(), 23);
+        assert_eq!(apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap(), 26);
 
     }
 
@@ -1275,7 +1403,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
             c.pragma_update(None, "journal_mode", "WAL").unwrap();
         }
         let rows = apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap();
-        assert_eq!(rows, 23);
+        assert_eq!(rows, 26);
         let c = open(&db_path);
         assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_historyvisits"), 0);
         assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_places"), 2);
@@ -1294,7 +1422,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         }
         let names = |p: &Path| { let mut v: Vec<String> = std::fs::read_dir(p).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(); v.sort(); v };
         let before = names(&base);
-        assert_eq!(rows(Edit::FirefoxHistory, &db_path), Some(23), "the main file is read");
+        assert_eq!(rows(Edit::FirefoxHistory, &db_path), Some(26), "the main file is read");
         assert_eq!(names(&base), before, "nothing was made beside it");
 
     }
@@ -1313,11 +1441,11 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let f = found.iter().find(|f| f.title == "Firefox: Browsing history (default-release)").expect("the history part");
         assert_eq!(f.bytes, 0, "a privacy edit is never counted as space");
         assert!(
-            matches!(&f.action, Some(crate::finding::Action::Edit { part, file, rows }) if part == "privacy.firefox/history" && file == &db && *rows == 23),
+            matches!(&f.action, Some(crate::finding::Action::Edit { part, file, rows }) if part == "privacy.firefox/history" && file == &db && *rows == 26),
             "{:?}",
             f.action
         );
-        assert!(f.evidence.iter().any(|e| e.contains("At least 23 rows would go")), "{:?}", f.evidence);
+        assert!(f.evidence.iter().any(|e| e.contains("At least 26 rows would go")), "{:?}", f.evidence);
         // the fixture's other databases aren't readable as their formats, so their parts aren't offered
         assert!(!found.iter().any(|f| f.title.contains("Form history") || f.title.contains("Autofill")), "{found:?}");
         // the safety check takes it, with no space claimed
@@ -1331,7 +1459,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert!(crate::safety::check_in(&bad, &tree, &never, crate::safety::CACHE_CARVE_OUTS, home, Some(&places)).is_err());
         // the review's preview: the database, its size and the rows, never bytes to free
         let preview = crate::clean::edit_preview(crate::privacy::part("privacy.firefox/history").unwrap(), &db, &crate::clean::Spare::default(), &places);
-        assert_eq!((preview.bytes, preview.files, preview.rows), (0, 1, 23));
+        assert_eq!((preview.bytes, preview.files, preview.rows), (0, 1, 26));
         assert_eq!(preview.biggest[0].0, db);
 
     }
@@ -1423,11 +1551,31 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
             *held.borrow_mut() = Some(std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&stuck).unwrap());
             Err::<(), String>("Firefox started while the database was being edited".into())
         };
-        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &folder, "Firefox", &Spare::default(), &guard, &mut notes).unwrap_err();
+        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &folder, None, "Firefox", &Spare::default(), &guard, &mut notes).unwrap_err();
         assert!(err.contains("started"), "{err}");
         assert!(err.ends_with(ROLLED_BACK), "it says what an edit that had begun leaves: {err}");
         assert!(notes.iter().any(|n| n.contains("couldn't be removed")), "{notes:?}");
         drop(held);
+    }
+
+    /// Bound to the review that confirmed the run, an edit that would take out more rows than
+    /// it showed (rows written since, or kept in a log its read left alone) changes nothing and
+    /// keeps no copy; the same number goes as before.
+    #[test]
+    fn more_rows_than_the_review_showed_change_nothing() {
+        let base = dir("shown-rows");
+        let db_path = base.join("places.sqlite");
+        places_db(&db_path, 89);
+        assert_eq!(rows(Edit::FirefoxHistory, &db_path), Some(26), "what the review's read counts, the cached origin sums included");
+        let before = std::fs::read(&db_path).unwrap();
+        let folder = base.join("backups").join(stamp().unwrap());
+        let mut notes = Vec::new();
+        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &folder, Some(25), "Firefox", &Spare::default(), &|| Ok(()), &mut notes).unwrap_err();
+        assert!(err.contains("more rows to take out than the review showed (26 now, 25 shown)") && err.ends_with(ROLLED_BACK), "{err}");
+        assert_eq!(std::fs::read(&db_path).unwrap(), before, "not a row changed");
+        assert!(!folder.exists(), "no copy kept");
+        let folder = base.join("backups").join(stamp().unwrap() + "-2");
+        assert_eq!(apply_guarded(Edit::FirefoxHistory, &db_path, &[], &folder, Some(26), "Firefox", &Spare::default(), &|| Ok(()), &mut notes), Ok(26));
     }
 
     /// The copy's folder is made new. One already there (a clock put back to an earlier time) is
@@ -1557,7 +1705,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let now = stamp().unwrap();
         let mut notes = Vec::new();
         let ok = || Ok::<(), String>(());
-        assert_eq!(apply_guarded(Edit::FirefoxForms, &db_path, &[], &part_dir.join(&now), "Firefox", &Spare::default(), &ok, &mut notes).unwrap(), 2);
+        assert_eq!(apply_guarded(Edit::FirefoxForms, &db_path, &[], &part_dir.join(&now), None, "Firefox", &Spare::default(), &ok, &mut notes).unwrap(), 2);
         assert!(part_dir.join(&half).exists(), "the unmarked copy stayed");
         assert!(!part_dir.join(&stale).exists(), "the one past 30 days went");
         assert!(notes.is_empty(), "{notes:?}");
@@ -1580,7 +1728,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         };
         let first = base.join("copy1");
         let mut notes = Vec::new();
-        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &first, "Firefox", &Spare::default(), &started, &mut notes).unwrap_err();
+        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &first, None, "Firefox", &Spare::default(), &started, &mut notes).unwrap_err();
         assert!(err.contains("started"), "{err}");
         assert_eq!(std::fs::read(&db_path).unwrap(), before, "nothing was written");
         assert!(!first.exists(), "the copy of the failed try is gone");
@@ -1592,7 +1740,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         };
         let second = base.join("copy2");
         let mut notes = Vec::new();
-        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &second, "Firefox", &Spare::default(), &late, &mut notes).unwrap_err();
+        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &second, None, "Firefox", &Spare::default(), &late, &mut notes).unwrap_err();
         assert!(err.contains("started"), "{err}");
         assert!(!second.exists(), "the copy of the failed try is gone");
         let c = open(&db_path);

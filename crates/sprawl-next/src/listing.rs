@@ -918,7 +918,7 @@ fn types_table(mode: u8) -> Table {
         Column::new(T_TYPE, "File Type", 120.0).min(90.0).flex(1.0),
         Column::new(T_PERCENT, "Percent", 96.0).min(80.0).align(Align::Center),
         Column::new(T_SIZE, "Size", 80.0).min(64.0).align(Align::Right),
-        Column::new(T_ALLOC, "Allocated", 80.0).min(64.0).align(Align::Right),
+        Column::new(T_ALLOC, "Allocated", 100.0).min(96.0).align(Align::Right),
         Column::new(T_FILES, "Files", 70.0).min(50.0).align(Align::Right),
     ]);
     // the columns a narrow pane leaves out, as `ext_cols_of` does
@@ -975,8 +975,16 @@ impl Types {
         self.table.set_sort(Some(Sort { column: self.sort.0 as u32, descending: self.sort.1 }));
     }
 
+    pub fn set_sort(&mut self, sort: (usize, bool)) {
+        let sort = logic::ext_sort_for(self.mode, sort);
+        if sort != self.sort {
+            self.sort = sort;
+            self.sorted();
+        }
+    }
+
     /// Which columns a pane `width` wide shows (`ext_mode_for`), and the table made for them.
-    fn fit(&mut self, width: f32) {
+    pub(crate) fn fit(&mut self, width: f32) {
         let mode = logic::ext_mode_for(f64::from(width));
         if mode != self.mode {
             self.mode = mode;
@@ -1075,10 +1083,8 @@ impl Types {
         if !card.contains(x, y) {
             return false;
         }
-        if self.table.hit(g.header, x, y).is_some() {
-            if self.table.press(g.header, x, y).is_some() {
-                self.header_down = true;
-            }
+        if self.table.press_movable(g.header, x, y).is_some() {
+            self.header_down = true;
             return true;
         }
         if let Some(i) = self.row_rows(&g).row_at(g.rows, x, y) {
@@ -1100,7 +1106,11 @@ impl Types {
             _ => return true,
         };
         let c = self.table.columns().get(k).map_or(0, |c| c.id as usize);
-        self.sort = logic::next_sort(c, EXTS[c].key(), self.sort);
+        let key = EXTS[c].key();
+        if key == logic::Key::None {
+            return true;
+        }
+        self.sort = logic::next_sort(c, key, self.sort);
         self.sorted();
         true
     }

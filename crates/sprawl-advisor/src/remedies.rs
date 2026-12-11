@@ -880,6 +880,9 @@ pub fn compact(tree: &Tree) -> Vec<Finding> {
 
 /// As [`compact`], but also observes the caller's cancellation or earlier deadline.
 pub(crate) fn compact_until(tree: &Tree, stop: impl Fn() -> bool + Send + Clone + 'static) -> Vec<Finding> {
+    if !crate::live::may("compression probe") {
+        return Vec::new();
+    }
     let until = Instant::now() + Duration::from_secs(25);
     let stop = move || Instant::now() >= until || stop();
     let watch = std::cell::OnceCell::new();

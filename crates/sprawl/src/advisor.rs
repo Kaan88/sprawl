@@ -196,6 +196,84 @@ pub(crate) struct Advisor {
     pub(crate) close_after_wipe: bool,
     /// Close when the running clean-up has stopped (after the item in hand).
     pub(crate) close_after_cleanup: bool,
+    /// When a Put back last acted: when its Click was handled, and its input's own time
+    /// (`GetMessageTime`). A second guard: nothing moves under a Put back ([`bar_under_result`],
+    /// the result's layout), and a press within the double-click time of one does nothing.
+    ///
+    /// [`bar_under_result`]: crate::cleanup::bar_under_result
+    pub(crate) put_back_at: Option<(std::time::Instant, u32)>,
+}
+
+/// Whether a key-down on a Put back button is ignored: a repeat of a key held down
+/// (`KeyStatus.WasKeyDown`), so a held Enter puts back one part at most.
+pub(crate) fn reg_key_ignored(was_key_down: bool) -> bool {
+    was_key_down
+}
+
+/// A registry record's identity on the result, as its Put back button was wired to it: its
+/// backup file and its part (never its place in the list).
+pub(crate) type RegId = (PathBuf, String);
+
+impl Advisor {
+    /// The record a Put back button wired to `id` acts on now: found by its backup and part, at
+    /// whatever place it has; none when it is gone or was put back already.
+    pub(crate) fn reg_back_target(&self, id: &RegId) -> Option<sprawl_advisor::regclean::Done> {
+        let d = self.cleanup.done()?;
+        d.registry.iter().find(|r| r.backup == id.0 && r.part == id.1 && !d.put_back(r)).cloned()
+    }
+
+    /// The Click of `id`'s Put back (raised at the press, `ClickMode="Press"`), handled at `now`
+    /// for input of time `input` (ms, `GetMessageTime`): the record it acts on. None when the
+    /// record is gone or put back, or when the press came within `sequence` (the double-click
+    /// time) of a Put back that acted, by the input's own time or by when it was handled (a
+    /// press handled late still counts by when it was made; either one holds it). One that acts
+    /// starts a new sequence.
+    pub(crate) fn reg_click(&mut self, id: &RegId, now: std::time::Instant, input: u32, sequence: std::time::Duration) -> Option<sprawl_advisor::regclean::Done> {
+        let within = self.put_back_at.is_some_and(|(at, at_input)| {
+            // a press timed before the last one (a clock that went back) counts as within
+            now.saturating_duration_since(at) < sequence || i64::from(input.wrapping_sub(at_input) as i32) < sequence.as_millis() as i64
+        });
+        if within {
+            return None;
+        }
+        let rec = self.reg_back_target(id)?;
+        self.put_back_at = Some((now, input));
+        Some(rec)
+    }
+
+    /// A Put back of `rec` wrote `r`: the part is done only when nothing it could put back
+    /// stayed; one that left some values (written over since) keeps its button, and its words
+    /// say what stayed.
+    pub(crate) fn reg_restored(&mut self, rec: &sprawl_advisor::regclean::Done, r: &sprawl_advisor::regclean::Restored) {
+        if r.finished() {
+            self.reg_wrote(rec);
+        } else {
+            self.reg_kept(rec);
+        }
+    }
+
+    /// A Put back of `rec` left its button (it wrote some, nothing, or failed): the keyboard
+    /// stays on that part's own button, loaded again.
+    pub(crate) fn reg_kept(&mut self, rec: &sprawl_advisor::regclean::Done) {
+        if let Some(i) = self.cleanup.done().and_then(|d| d.registry.iter().position(|r| r.backup == rec.backup && r.part == rec.part)) {
+            self.focus_after = Some(format!("AdvRegBack{i}"));
+        }
+    }
+
+    /// A Put back of `rec` wrote: its row stays where it is, its button replaced by a plain
+    /// line, so no other part's button moves under the pointer (WinUI raises Click on release:
+    /// a double-click's second press would otherwise put back the next part).
+    ///
+    /// The keyboard goes to the done line (a stop that does nothing on Enter): the button it was
+    /// on is gone, and a held Enter must not land on the next part's Put back.
+    pub(crate) fn reg_wrote(&mut self, rec: &sprawl_advisor::regclean::Done) {
+        if let Some(d) = self.cleanup.done_mut() {
+            d.mark_put_back(rec);
+            if let Some(i) = d.registry.iter().position(|r| r.backup == rec.backup && r.part == rec.part) {
+                self.focus_after = Some(format!("AdvRegDone{i}"));
+            }
+        }
+    }
 }
 
 impl Advisor {
@@ -640,7 +718,7 @@ impl State {
             return;
         }
         let (Some(t), Some(r)) = (self.tree.as_ref(), self.advisor.report.as_ref()) else { return self.advisor_start() };
-        if self.full_tree.is_some() || self.advisor.cleanup.running.is_some() {
+        if self.full_tree.is_some() || self.advisor.cleanup.running().is_some() {
             return self.advisor_start();
         }
         // a file is read through its folder (it may have shrunk, not gone), unless that is
@@ -1030,16 +1108,16 @@ impl State {
             "AdvOwnOk" => self.advisor.cleanup.toggle_own_ok(),
             "AdvCleanNow" => return self.cleanup_start(),
             "AdvCleanStop" => {
-                if let Some(r) = &mut self.advisor.cleanup.running {
+                if let Some(r) = self.advisor.cleanup.running_mut() {
                     r.request_stop();
                 }
                 return;
             }
-            "AdvCleanedOk" => self.advisor.cleanup.done = None,
+            "AdvCleanedOk" => self.advisor.cleanup.set_done(None),
             // this run's own log (one file per run: it opens at this run, not at the oldest);
             // a log that is gone or a Notepad that won't start is said, not ignored (Astra R11)
             "AdvCleanLog" => {
-                let log = self.advisor.cleanup.done.as_ref().and_then(|d| d.log.clone()).and_then(Result::ok);
+                let log = self.advisor.cleanup.done().and_then(|d| d.log.clone()).and_then(Result::ok);
                 let said = match log {
                     Some(p) if p.is_file() => match crate::cleanup::open_log(&p) {
                         Ok(()) => None,
@@ -1054,13 +1132,13 @@ impl State {
                 return;
             }
             "AdvCleanCopy" => {
-                let summary = self.advisor.cleanup.done.as_ref().map(|d| d.summary.clone()).unwrap_or_default();
+                let summary = self.advisor.cleanup.done().map(|d| d.summary.clone()).unwrap_or_default();
                 let ok = !summary.is_empty() && crate::win32::copy_text(self.hwnd, &summary);
                 crate::state::text(&self.root, "FootLeft", if ok { "Copied what the clean-up removed." } else { "Couldn't copy the summary." });
                 return;
             }
             "AdvCleanMore" => {
-                self.advisor.cleanup.done = None;
+                self.advisor.cleanup.set_done(None);
                 self.show_ai();
             }
             "AdvSelSafe" => {
@@ -1144,7 +1222,7 @@ impl State {
             "AdvPrivOk" => self.advisor.cleanup.toggle_privacy_ok(),
             // a privacy set held because its browser was open: the review again, browsers read now
             "AdvPvAgain" => {
-                self.advisor.cleanup.done = None;
+                self.advisor.cleanup.set_done(None);
                 self.cleaner_procs(true);
                 if !self.ticked_privacy().is_empty() {
                     self.advisor.cleanup.review_ticks();
@@ -1607,7 +1685,7 @@ impl State {
         // the foot, pinned under the list. While a clean-up is reviewed, runs or has just run it
         // is loaded whole every time: what the user confirms is never a patched view
         let c = &self.advisor.cleanup;
-        let in_place = !(c.is_reviewing() || c.running.is_some() || c.done.is_some());
+        let in_place = !(c.is_reviewing() || c.running().is_some() || c.done().is_some());
         let foot = match find::<Border>(&self.root, "AdvFoot") {
             Ok(b) => {
                 let xaml = self.advisor_foot_xaml();
@@ -1698,7 +1776,7 @@ impl State {
         let count = self.advice().map_or(0, |r| r.findings.len());
         let cl = self.cleaner_counts();
         let m = &self.advisor.memory;
-        let reg_count = self.advisor.cleanup.done.as_ref().map_or(0, |d| d.registry.len());
+        let reg_count = self.advisor.cleanup.done().map_or(0, |d| d.registry.len());
         let counts = [
             ("AdvUndo", self.advice().map_or(0, |r| r.kept.len())),
             ("AdvApprove", m.proposals.len()),
@@ -1777,12 +1855,29 @@ impl State {
                     )
                 }
                 // a registry part's values, put back from the backup the clean-up wrote
-                "AdvRegBack" if i < reg_count => click(
-                    name,
-                    Box::new(move || {
-                        with(|s| s.registry_restore(i));
-                    }),
-                ),
+                // bound to the record the row shows, by its backup and part, not its place
+                "AdvRegBack" if i < reg_count => {
+                    let Some(id) = self.advisor.cleanup.done().and_then(|d| d.registry.get(i).filter(|r| !d.put_back(r))).map(|r| (r.backup.clone(), r.part.clone())) else { continue };
+                    if let Some(el) = piece.find::<UIElement>(name) {
+                        // a key held down: its repeats press nothing (Enter held on one part's
+                        // Put back never reaches the next part's)
+                        if let Ok(t) = el.PreviewKeyDown(|_, e| {
+                            if let Some(e) = e.as_ref() {
+                                if reg_key_ignored(e.KeyStatus().is_ok_and(|k| k.WasKeyDown)) {
+                                    let _ = e.SetHandled(true);
+                                }
+                            }
+                        }) {
+                            keep(t);
+                        }
+                    }
+                    click(
+                        name,
+                        Box::new(move || {
+                            with(|s| s.registry_restore(&id));
+                        }),
+                    )
+                }
                 // R7c: a row Sprawl doesn't tick: the first click says why, the second ticks it
                 "AdvU" if i < count => click(
                     name,
@@ -2006,7 +2101,7 @@ impl State {
         if mine.is_empty() {
             return String::new();
         }
-        let running = self.advisor.cleanup.running.is_some();
+        let running = self.advisor.cleanup.running().is_some();
         let mut x = format!(r##"<Border Padding="12,10" CornerRadius="{{$rc7}}" Background="{{$surface2}}"><StackPanel Spacing="6"><TextBlock Text="What the AI found ({})" FontSize="{{$fs13}}" FontWeight="SemiBold"/>"##, mine.len());
         let mut safe = 0;
         for &i in &mine {
@@ -2049,7 +2144,7 @@ impl State {
         if list.is_empty() {
             return r##"<TextBlock Text="Nothing compressed by Sprawl." Foreground="{$text2}"/>"##.into();
         }
-        let busy = self.advisor.file_op() || self.advisor.cleanup.running.is_some();
+        let busy = self.advisor.file_op() || self.advisor.cleanup.running().is_some();
         let mut x = String::from(r##"<TextBlock Text="Folders Sprawl compressed. An update writes new files uncompressed: when the folder is offered again in Findings, compress it again. Uncompress puts every file back as it was; it needs the space it saved free on the drive." TextWrapping="Wrap" FontSize="{$fs12}" Foreground="{$text3}"/>"##);
         for (i, c) in list.iter().enumerate().rev() {
             let gone = std::fs::symlink_metadata(&c.path).is_err();
@@ -2078,7 +2173,7 @@ impl State {
 
     /// Uncompress the `i`th folder Sprawl compressed, after a question (it needs the space back).
     pub(crate) fn uncompress_ask(&mut self, i: usize) {
-        if self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
+        if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
         let Some(c) = self.advisor.memory.compressed.get(i).cloned() else { return };
         let path = std::path::PathBuf::from(&c.path);
         let pf = |v: &str| std::env::var_os(v).is_some_and(|d| sprawl_advisor::finding::within(&path, std::path::Path::new(&d)));
@@ -2095,7 +2190,7 @@ impl State {
     }
 
     fn uncompress_start(&mut self, record: sprawl_advisor::memory::Compressed, reviewed: sprawl_advisor::remedies::ReviewedUndo) {
-        if self.advisor.file_op() || self.advisor.cleanup.running.is_some() || self.job.is_some() || self.update.applying
+        if self.advisor.file_op() || self.advisor.cleanup.running().is_some() || self.job.is_some() || self.update.applying
             || crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -2132,18 +2227,26 @@ impl State {
 
     /// Put the `i`th registry part's values back from the backup the clean-up wrote, and say
     /// what was put back.
-    pub(crate) fn registry_restore(&mut self, i: usize) {
-        if self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
-        let Some(rec) = self.advisor.cleanup.done.as_ref().and_then(|d| d.registry.get(i)).cloned() else { return };
-        match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part)) {
-            Ok(n) => {
-                if let Some(d) = &mut self.advisor.cleanup.done {
-                    d.registry.remove(i);
-                }
-                self.refresh_registry_advice();
-                self.adv_say(&format!("Put back {n} {} in {}. Values written since stay.", if n == 1 { "value" } else { "values" }, rec.title));
+    pub(crate) fn registry_restore(&mut self, id: &RegId) {
+        if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
+        let sequence = std::time::Duration::from_millis(crate::win32::double_click_ms());
+        let Some(rec) = self.advisor.reg_click(id, std::time::Instant::now(), crate::win32::message_time(), sequence) else { return };
+        // bound to the record the row shows: one that grew since writes nothing
+        match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part), &rec.record) {
+            // nothing written: the part keeps its row and its Put back
+            Ok(r) if r.wrote_nothing() => {
+                self.advisor.reg_kept(&rec);
+                self.adv_say(&r.words(&rec.title));
             }
-            Err(e) => self.adv_say(&format!("The backup couldn't be put back: {e}")),
+            Ok(r) => {
+                self.advisor.reg_restored(&rec, &r);
+                self.refresh_registry_advice();
+                self.adv_say(&r.words(&rec.title));
+            }
+            Err(e) => {
+                self.advisor.reg_kept(&rec);
+                self.adv_say(&format!("The backup couldn't be put back: {e}"));
+            }
         }
         self.render_advisor();
     }
@@ -3079,7 +3182,7 @@ impl State {
     fn fn_suggest_card(&self, r: &Report) -> String {
         let Some((_, why)) = &self.advisor.fn_suggest else { return String::new() };
         let (ok, left) = self.fn_suggested(r);
-        let running = self.advisor.cleanup.running.is_some();
+        let running = self.advisor.cleanup.running().is_some();
         let bytes: u64 = ok.iter().map(|&i| r.findings[i].bytes).sum();
         let mut x = String::from(r##"<Border Padding="12,10" CornerRadius="{$rc7}" Background="{$aiwash}" BorderBrush="{$ailine}" BorderThickness="1"><StackPanel Spacing="6">"##);
         x += &format!(r##"<TextBlock Text="The AI suggests ticking {} ({})" FontSize="{{$fs13}}" FontWeight="SemiBold" TextWrapping="Wrap"/>"##, ok.len(), self.size(bytes));
@@ -3813,13 +3916,13 @@ impl State {
             None => format!(
                 r##"<CheckBox x:Name="AdvT{i}" MinWidth="0" Padding="0" VerticalAlignment="Center" IsChecked="{}" IsEnabled="{}" AutomationProperties.Name="Clean up {}"/>"##,
                 if self.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
-                if self.advisor.cleanup.running.is_some() { "False" } else { "True" },
+                if self.advisor.cleanup.running().is_some() { "False" } else { "True" },
                 ui::esc(&f.title)
             ),
             // R7c: not ticked for the user, but theirs to tick on a second click
             Some(_) if crate::cleanup::second_try(f, r.counted[i]) => format!(
                 r##"<CheckBox x:Name="AdvU{i}" MinWidth="0" Padding="0" VerticalAlignment="Center" IsChecked="False" Opacity="0.6" IsEnabled="{}" ToolTipService.ToolTip="Not ticked for you. Click twice to tick it anyway" AutomationProperties.Name="Tick {} anyway (click twice)"/>"##,
-                if self.advisor.cleanup.running.is_some() { "False" } else { "True" },
+                if self.advisor.cleanup.running().is_some() { "False" } else { "True" },
                 ui::esc(&f.title)
             ),
             Some("") => String::new(),
@@ -4000,7 +4103,7 @@ impl State {
         }
         x += r##"<StackPanel Orientation="Horizontal" Spacing="6">"##;
         if f.command.is_some() {
-            if crate::cleanup::untickable(f, r.counted[i]).is_none() && self.advisor.cleanup.running.is_none() {
+            if crate::cleanup::untickable(f, r.counted[i]).is_none() && self.advisor.cleanup.running().is_none() {
                 let run = if sprawl_advisor::remedies::compresses(f) { "Compress this..." } else { "Clean up just this..." };
                 x += &format!(r##"<Button x:Name="AdvRun" Content="{run}" Padding="10,3" FontSize="{{$fs12}}" CornerRadius="{{$rc5}}" Background="{{$accentchip}}"/>"##);
             }
@@ -4154,6 +4257,136 @@ mod script_tests {
 }
 
 
+
+#[cfg(test)]
+mod reg_back_tests {
+    use sprawl_advisor::regclean::{BackupRecord, Done};
+    use std::path::PathBuf;
+
+    fn rec(n: &str) -> Done {
+        Done { part: format!("registry.{n}"), title: n.into(), removed: 1, backup: PathBuf::from(format!("{n}.json")), record: BackupRecord::Removed(vec![0]) }
+    }
+
+    /// Round 6 #2 and round 7 #1: WinUI's result-row Put back acts on the record its button was
+    /// wired to, by its backup and part. A part put back keeps its row where it is, with no
+    /// button: the next part's button stays at its own place, and the put-back part's place
+    /// takes no click (WinUI raises Click on release, so a double-click whose second release
+    /// comes late would otherwise put back the next part).
+    /// Round 9 #2/#3: the Put back buttons click at the press (`ClickMode="Press"`), and the
+    /// Click decides: a press within the double-click time of a Put back that acted does
+    /// nothing, by the input's own time even when it is handled late, or by when it was handled;
+    /// a fresh press after that time acts, keyboard or pointer alike.
+    #[test]
+    fn a_put_back_clicks_at_the_press_and_a_press_within_the_time_does_nothing() {
+        use std::time::{Duration, Instant};
+        let mut a = super::Advisor::default();
+        a.cleanup.set_done(Some(crate::cleanup_logic::Done { registry: vec![rec("first"), rec("second"), rec("third")], ..Default::default() }));
+        let id = |n: &str| -> super::RegId { (PathBuf::from(format!("{n}.json")), format!("registry.{n}")) };
+        let dbl = Duration::from_millis(500);
+        let t0 = Instant::now();
+        let m0: u32 = u32::MAX - 100; // the tick clock wraps between the two presses
+        let r = a.reg_click(&id("first"), t0, m0, dbl).expect("the first press acts");
+        a.reg_wrote(&r);
+        // the double-click's second press, handled at once
+        assert!(a.reg_click(&id("second"), t0 + Duration::from_millis(200), m0.wrapping_add(200), dbl).is_none(), "the second press puts nothing back");
+        // the second press made 300 ms later but handled 900 ms later (the UI thread was busy)
+        assert!(a.reg_click(&id("second"), t0 + Duration::from_millis(900), m0.wrapping_add(300), dbl).is_none(), "by the press's own time");
+        // a press timed before the one that acted (a clock that went back): held
+        assert!(a.reg_click(&id("second"), t0 + Duration::from_millis(1000), m0.wrapping_sub(5), dbl).is_none());
+        // a fresh press after that time acts
+        assert_eq!(a.reg_click(&id("second"), t0 + Duration::from_millis(1000), m0.wrapping_add(1000), dbl).map(|r| r.part), Some("registry.second".to_string()));
+        // a press handled within the time of that one, whatever its own time says: held
+        assert!(a.reg_click(&id("third"), t0 + Duration::from_millis(1100), m0.wrapping_add(9000), dbl).is_none());
+        let xaml = crate::cleanup::registry_rows(a.cleanup.done().unwrap());
+        assert!(xaml.contains(r#"x:Name="AdvRegBack2" Content="Put back" ClickMode="Press""#), "{xaml}");
+    }
+
+    /// Round 9 #1 (WinUI's half): nothing moves under a Put back, for each outcome. The foot is
+    /// pinned to the bottom, so only what is under a Put back button can move it: the
+    /// selection tray is held back while a result shows, the free-space line (read at each
+    /// render) is above the rows, and under them is only what the result itself holds. For
+    /// every outcome the rows and what is under them are the same XAML but the acted row's
+    /// button, which a done line of the button's size replaces when it wrote everything.
+    #[test]
+    fn nothing_under_the_put_back_rows_changes_with_any_outcome() {
+        assert!(!crate::cleanup::bar_under_result(true) && crate::cleanup::bar_under_result(false), "no tray under a result");
+        let partial = sprawl_advisor::regclean::Restored { written: 1, conflicts: vec!["K\\a".into()], ..Default::default() };
+        let all = sprawl_advisor::regclean::Restored { written: 1, ..Default::default() };
+        let nothing = sprawl_advisor::regclean::Restored::default();
+        for (what, outcome) in [("wrote", Some(&all)), ("partial", Some(&partial)), ("nothing", Some(&nothing)), ("failed", None)] {
+            let mut a = super::Advisor::default();
+            a.cleanup.set_done(Some(crate::cleanup_logic::Done {
+                registry: vec![rec("first"), rec("second"), rec("third")],
+                problems: vec!["x: in use".into()],
+                privacy_open: vec!["Chrome".into()],
+                ..Default::default()
+            }));
+            let under = |a: &super::Advisor| {
+                let d = a.cleanup.done().unwrap();
+                (crate::cleanup::registry_rows(d).split("<Grid ColumnSpacing=").map(String::from).collect::<Vec<_>>(), crate::cleanup::result_tail(d))
+            };
+            let (rows, tail) = under(&a);
+            let acted = rec("second");
+            match outcome {
+                Some(r) if !r.wrote_nothing() => a.reg_restored(&acted, r),
+                _ => a.reg_kept(&acted),
+            }
+            let (rows_after, tail_after) = under(&a);
+            assert_eq!(tail_after, tail, "{what}: nothing under the rows changes");
+            assert_eq!(rows_after.len(), rows.len(), "{what}");
+            for (i, (b, f)) in rows.iter().zip(&rows_after).enumerate() {
+                if i == 2 && what == "wrote" {
+                    assert!(f.contains("AdvRegDone1") && f.contains(r#"<Button Content="Put back" Opacity="0""#), "{what}: the done line keeps the button's size");
+                    assert_eq!(b.split("<StackPanel").next(), f.split("<StackPanel").next(), "{what}: the row's text is the same");
+                } else {
+                    assert_eq!(b, f, "{what}: row {i} is the same");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn put_back_keeps_its_row_and_nothing_moves_under_the_pointer() {
+        let mut a = super::Advisor::default();
+        a.cleanup.set_done(Some(crate::cleanup_logic::Done { registry: vec![rec("first"), rec("second")], ..Default::default() }));
+        let first: super::RegId = (PathBuf::from("first.json"), "registry.first".into());
+        let second: super::RegId = (PathBuf::from("second.json"), "registry.second".into());
+        let before = crate::cleanup::registry_rows(a.cleanup.done().unwrap());
+        assert!(before.contains(r#"x:Name="AdvRegBack0""#) && before.contains(r#"x:Name="AdvRegBack1""#));
+        assert_eq!(a.reg_back_target(&first).map(|r| r.part), Some("registry.first".to_string()));
+        // the first part's Put back wrote
+        let r = a.reg_back_target(&first).unwrap();
+        a.reg_wrote(&r);
+        let d = a.cleanup.done().unwrap();
+        assert_eq!(d.registry.len(), 2, "the row stays");
+        let after = crate::cleanup::registry_rows(d);
+        // the rows are where they were: the same count, the second part's button at its own place
+        assert_eq!(after.matches("<Grid ColumnSpacing=").count(), before.matches("<Grid ColumnSpacing=").count());
+        assert!(!after.contains(r#"x:Name="AdvRegBack0""#), "the put-back row has no button to click");
+        assert!(after.contains(r#"x:Name="AdvRegBack1""#), "the next part's button is at its own place");
+        let first_row = after.split("<Grid ColumnSpacing=").nth(1).unwrap();
+        assert!(first_row.contains(r#"IsHitTestVisible="False""#) && first_row.contains(r#"Text="Put back""#));
+        // a click that reaches the first part's place acts on nothing, at any time
+        assert!(a.reg_back_target(&first).is_none());
+        assert_eq!(a.reg_back_target(&second).map(|r| r.part), Some("registry.second".to_string()));
+        // round 8 (Fable): the keyboard goes to the done line, a stop that does nothing on Enter
+        assert_eq!(a.focus_after.as_deref(), Some("AdvRegDone0"));
+        assert!(first_row.contains(r#"<ContentControl x:Name="AdvRegDone0" IsTabStop="True""#), "{first_row}");
+        // a key held down on a Put back: its repeats are ignored, the first press isn't
+        assert!(super::reg_key_ignored(true) && !super::reg_key_ignored(false));
+        // round 8 (Fable): a Put back that wrote some values and left others is not done
+        let partial = sprawl_advisor::regclean::Restored { written: 1, conflicts: vec!["K\\a".into()], ..Default::default() };
+        a.focus_after = None;
+        a.reg_restored(&rec("second"), &partial);
+        assert!(a.reg_back_target(&second).is_some(), "its button stays");
+        // round 9 #4: the keyboard stays on that part's own button
+        assert_eq!(a.focus_after.as_deref(), Some("AdvRegBack1"));
+        assert!(crate::cleanup::registry_rows(a.cleanup.done().unwrap()).contains(r#"x:Name="AdvRegBack1""#));
+        // a part that is gone acts on nothing, never on the next
+        a.cleanup.done_mut().unwrap().registry.remove(1);
+        assert!(a.reg_back_target(&second).is_none());
+    }
+}
 
 #[cfg(test)]
 mod memory_tests {

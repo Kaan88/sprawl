@@ -66,7 +66,7 @@ impl fmt::Display for Rejection {
 pub struct Never {
     inventory_only: bool,
     fixture: Option<FixturePlaces>,
-    excluded: Vec<std::path::PathBuf>,
+    pub(crate) excluded: Vec<std::path::PathBuf>,
     patterns: Vec<(String, Pattern)>,
     user_data: Vec<Pattern>,
     user_roots: Vec<String>,
@@ -476,7 +476,15 @@ impl FixturePlaces {
 
 impl Never {
     pub fn default_list() -> Never {
-        Self::from_locations(std::env::var("USERPROFILE").ok().as_deref(), personal_places())
+        Self::from_locations(std::env::var("USERPROFILE").ok().as_deref(), known_places())
+    }
+
+    /// A sealed analysis's list (a picture's, a timed run's), which reads nothing of the
+    /// machine and runs nothing: the fixed patterns and the profile's own folders by their
+    /// usual places, with no scanning exclusions from Settings, no known-folder lookup, and no
+    /// on-disk check of a finding (inventory only).
+    pub(crate) fn sealed() -> Never {
+        Never { inventory_only: true, ..Self::with_locations(std::env::var("USERPROFILE").ok().as_deref(), Ok(Vec::new()), Vec::new()) }
     }
 
     pub(crate) fn fixture(drive: &std::path::Path, home: &std::path::Path, places: &crate::privacy::Places) -> Never {
@@ -534,7 +542,7 @@ impl Never {
     /// The protected paths and redirected personal folders; exclusions are checked
     /// separately. The known-folder query doesn't open or create the folders.
     pub(crate) fn for_compression(home: Option<&str>) -> Never {
-        Self::with_locations(home, personal_places(), Vec::new())
+        Self::with_locations(home, known_places(), Vec::new())
     }
 
     #[cfg(test)]
@@ -679,6 +687,21 @@ impl Never {
 
 /// Read current redirected paths without creating or verifying any folder (including UNC).
 /// IDs and flags: https://learn.microsoft.com/windows/win32/shell/knownfolderid
+/// The user's known folders (Documents, Desktop and the rest), from Windows: a read of this
+/// machine ([`crate::live`]).
+fn known_places() -> Result<Vec<String>, ()> {
+    if !crate::live::may("known folders") {
+        return Ok(Vec::new());
+    }
+    personal_places()
+}
+
+/// `path` is not on disk now: a read of this machine, never made by an inventory's checks (a
+/// sealed analysis's, a fixture's).
+fn gone_from_disk(never: &Never, path: &std::path::Path) -> bool {
+    !never.inventory_only && crate::live::may("on-disk checks") && std::fs::symlink_metadata(path).is_err()
+}
+
 #[cfg(test)]
 fn personal_places() -> Result<Vec<String>, ()> { Ok(Vec::new()) }
 
@@ -1024,7 +1047,7 @@ pub(crate) fn check_in(f: &Finding, tree: &Tree, never: &Never, carve_outs: &[Ca
         return Err(Rejection::Privacy("a privacy part is only ever a set of its own files, or one of its databases edited in place".into()));
     }
     let n = find_path(tree, &f.path).ok_or(Rejection::NotInTree)?;
-    if !never.inventory_only && std::fs::symlink_metadata(&f.path).is_err() {
+    if gone_from_disk(never, &f.path) {
         return Err(Rejection::Missing);
     }
     let actual = tree.nodes[n].size;
@@ -1205,7 +1228,7 @@ fn check_link(f: &Finding, tree: &Tree, never: &Never, keep: &std::path::Path, c
         if nodes.contains(&n) {
             return refuse(format!("{} is named twice", file.display()));
         }
-        if !never.inventory_only && std::fs::symlink_metadata(file).is_err() {
+        if gone_from_disk(never, file) {
             return Err(Rejection::Missing);
         }
         if n == sprawl_core::ROOT {
@@ -1276,7 +1299,7 @@ fn check_set(f: &Finding, tree: &Tree, never: &Never, part_id: &str, files: &[st
         if nodes.contains(&n) {
             return refuse(format!("{} is named twice", file.display()));
         }
-        if !never.inventory_only && std::fs::symlink_metadata(file).is_err() {
+        if gone_from_disk(never, file) {
             return Err(Rejection::Missing);
         }
         nodes.push(n);
@@ -1357,7 +1380,7 @@ fn check_edit(f: &Finding, tree: &Tree, never: &Never, part_id: &str, file: &std
         return refuse(format!("{} is not the database this part edits", file.display()));
     }
     let n = find_path(tree, file).ok_or(Rejection::NotInTree)?;
-    if !never.inventory_only && std::fs::symlink_metadata(file).is_err() {
+    if gone_from_disk(never, file) {
         return Err(Rejection::Missing);
     }
     if n == sprawl_core::ROOT {

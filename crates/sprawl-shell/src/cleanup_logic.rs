@@ -18,6 +18,10 @@ use sprawl_core::Tree;
 pub struct Cleanup {
     context: Option<SelectionContext>,
     confirmation_selection: Option<(HashSet<String>, HashSet<String>, Option<String>)>,
+    /// What else the consents were given under besides the ticks (the port's front end: how
+    /// the review deletes, the privacy setting), as [`Cleanup::sync_confirmation_terms`] was
+    /// last told. Unused by the WinUI front end.
+    confirmation_terms: Option<u64>,
     /// Ticked findings, by lower-case path.
     ticked: HashSet<String>,
     /// The compression the user picked for a compress item (B1), by lower-case path.
@@ -39,11 +43,13 @@ pub struct Cleanup {
     auto: bool,
     /// The review is for this one finding (its row's Clean up...), not for the ticks.
     single: Option<String>,
-    pub running: Option<Running>,
+    /// The clean-up running now: set only by [`Cleanup::started`], read through
+    /// [`Cleanup::running`], ended by [`Cleanup::take_running`].
+    running: Option<Running>,
     /// The last clean-up's result, shown until dismissed.
-    pub done: Option<Done>,
+    done: Option<Done>,
     /// What a pattern or keep-days item would free now, counted when the review opens (by path key).
-    pub measured: std::collections::HashMap<String, u64>,
+    measured: std::collections::HashMap<String, u64>,
     measuring: Option<Receiver<(String, u64)>>,
     /// Ticked privacy parts (Report::privacy), by lower-case path: only ever by the user, one by
     /// one. A set that went is unticked; one held back stays ticked for "Check again".
@@ -112,6 +118,23 @@ impl Cleanup {
         self.reviewed_compressions.get_mut().clear();
         self.confirmation_selection = Some(next);
         true
+    }
+
+    /// The port's front end: what else the review shows and the consents cover besides the
+    /// ticks (how each item is deleted, to the Recycle Bin or for good; the privacy setting),
+    /// as one fingerprint. When it changes the consents and the review's receipts go, as when the
+    /// ticks change, and true is returned; the first fingerprint told takes nothing away.
+    pub fn sync_confirmation_terms(&mut self, terms: u64) -> bool {
+        match self.confirmation_terms.replace(terms) {
+            Some(old) if old != terms => {
+                self.own_ok = false;
+                self.privacy_ok = false;
+                self.reviewed_tools.get_mut().clear();
+                self.reviewed_compressions.get_mut().clear();
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn bind(&mut self, next: Option<SelectionContext>) -> bool {
@@ -202,6 +225,54 @@ impl Cleanup {
     /// Ticked privacy parts, by lower-case path.
     pub fn privacy_ticked(&self) -> &HashSet<String> {
         &self.privacy_ticked
+    }
+
+    /// The clean-up running now, if any.
+    pub fn running(&self) -> Option<&Running> {
+        self.running.as_ref()
+    }
+
+    /// The clean-up running now, to poll it or ask it to stop.
+    pub fn running_mut(&mut self) -> Option<&mut Running> {
+        self.running.as_mut()
+    }
+
+    /// The last clean-up's result, shown until dismissed.
+    pub fn done(&self) -> Option<&Done> {
+        self.done.as_ref()
+    }
+
+    /// The last clean-up's result, to change what it shows (a registry part put back).
+    pub fn done_mut(&mut self) -> Option<&mut Done> {
+        self.done.as_mut()
+    }
+
+    /// What a pattern or keep-days item would free now, by path key.
+    pub fn measured(&self) -> &std::collections::HashMap<String, u64> {
+        &self.measured
+    }
+}
+
+/// The run, its result and the counts, changed: each step as the front end took it.
+impl Cleanup {
+    /// The run is over: it is taken out, for its tally (nothing runs after this).
+    pub fn take_running(&mut self) -> Option<Running> {
+        self.running.take()
+    }
+
+    /// The result to show (a run's tally, or one made by hand), or None when it is dismissed.
+    pub fn set_done(&mut self, done: Option<Done>) {
+        self.done = done;
+    }
+
+    /// What `key`'s item would free now, as counted (a Preview's count).
+    pub fn insert_measured(&mut self, key: String, bytes: u64) {
+        self.measured.insert(key, bytes);
+    }
+
+    /// The counts of what items would free are forgotten (a new report).
+    pub fn clear_measured(&mut self) {
+        self.measured.clear();
     }
 }
 
@@ -448,6 +519,12 @@ pub struct Done {
     /// Registry parts that went, with the backup each can be put back from.
     pub registry_items: usize,
     pub registry: Vec<sprawl_advisor::regclean::Done>,
+    /// The registry parts put back from this result (by backup and part): each keeps its row,
+    /// its button replaced by a plain line, so nothing moves under the pointer.
+    pub registry_put_back: Vec<(PathBuf, String)>,
+    /// What each Put back of this result said, in order: shown under the registry rows, where
+    /// it only ever adds below them, so no Put back button moves.
+    pub registry_said: Vec<String>,
     pub privacy_open: Vec<String>,
     /// The folders holding the copies of databases edited in this run.
     pub edit_backups: Vec<PathBuf>,
@@ -878,8 +955,16 @@ pub type ReviewSplit = (Vec<(usize, Finding)>, Vec<(Finding, String)>);
 
 /// One item of a run as its worker takes it: the path, what is done to it, the application
 /// that must be closed (with its programs), whether it goes to the Recycle Bin, whether it is
-/// a privacy set, and the external command or the compression exactly as the review showed it.
-type Work = (PathBuf, Action, Option<(String, Vec<String>)>, bool, bool, Option<clean::ReviewedExternal>, Option<sprawl_advisor::remedies::ReviewedCompression>);
+/// a privacy set, the external command or the compression exactly as the review showed it, and
+/// for a privacy part what its review showed of it ([`PlannedRun::bind_privacy`]; None: unbound,
+/// as in 1.0.16).
+type Work = (PathBuf, Action, Option<(String, Vec<String>)>, bool, bool, Option<clean::ReviewedExternal>, Option<sprawl_advisor::remedies::ReviewedCompression>, Option<clean::Shown>);
+
+/// A privacy part's work: flagged so, or one that edits, deletes a browser's set or removes
+/// registry values, whatever its flag says.
+fn privacy_work(w: &Work) -> bool {
+    w.4 || matches!(w.1, Action::Set { .. } | Action::Edit { .. } | Action::Reg { .. })
+}
 
 /// A run as [`Cleanup::plan_run`] made it: each piece of work with its row, in the order they
 /// run. Only `plan_run` makes one and only [`Running::start`] takes it, so no work or row is
@@ -893,6 +978,30 @@ impl PlannedRun {
     /// The rows, one per piece of work, in the order they run.
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+
+    /// Binds every privacy part of the run to what the review that confirmed it showed of it
+    /// (`shown`, by the part's path key): its worker holds the part whole when what it finds
+    /// differs, and a privacy part `shown` doesn't hold runs nothing ([`clean::Shown::Missing`]).
+    /// The binding travels with each piece of work: nothing of it outlives this run. The port's
+    /// clean-up calls it; 1.0.16's front end never does, and runs as it always has.
+    pub fn bind_privacy(&mut self, shown: &std::collections::HashMap<String, clean::Shown>) {
+        for w in &mut self.work {
+            if privacy_work(w) {
+                w.7 = Some(shown.get(&key(&w.0)).cloned().unwrap_or(clean::Shown::Missing));
+            }
+        }
+    }
+
+    /// The first privacy part of the run bound to nothing its review showed (by its flag or by
+    /// what it does: a browser set, a database edit, a registry part), if any.
+    pub fn unbound(&self) -> Option<&Path> {
+        self.work.iter().find(|w| privacy_work(w) && w.7.is_none()).map(|w| w.0.as_path())
+    }
+
+    /// What each piece of work is bound to, in the order they run ([`bind_privacy`](Self::bind_privacy)).
+    pub fn shown(&self) -> Vec<Option<&clean::Shown>> {
+        self.work.iter().map(|w| w.7.as_ref()).collect()
     }
 }
 
@@ -1258,7 +1367,7 @@ impl Cleanup {
                 continue;
             }
             let recycle = goes_to_bin(&f, bin_on);
-            work.push((f.path.clone(), action, gate, recycle, f.privacy(), reviewed, compression));
+            work.push((f.path.clone(), action, gate, recycle, f.privacy(), reviewed, compression, None));
             items.push(Item {
                 path: f.path.clone(),
                 title: f.title.clone(),
@@ -1325,6 +1434,7 @@ trait Effects: Send + 'static {
         action: &Action,
         reviewed: Option<&clean::ReviewedExternal>,
         compression: Option<&sprawl_advisor::remedies::ReviewedCompression>,
+        shown: Option<&clean::Shown>,
         spare: &clean::Spare,
         bin: Option<&mut Result<sprawl_advisor::recycle::Bin, String>>,
         stop: &AtomicBool,
@@ -1355,6 +1465,7 @@ impl Effects for Live {
         action: &Action,
         reviewed: Option<&clean::ReviewedExternal>,
         compression: Option<&sprawl_advisor::remedies::ReviewedCompression>,
+        shown: Option<&clean::Shown>,
         spare: &clean::Spare,
         bin: Option<&mut Result<sprawl_advisor::recycle::Bin, String>>,
         stop: &AtomicBool,
@@ -1366,7 +1477,7 @@ impl Effects for Live {
         } else if let Some(receipt) = compression {
             clean::run_reviewed_compression(path, receipt, spare, stop, progress, batch)
         } else {
-            clean::run_with(path, action, spare, bin, stop, progress)
+            clean::run_shown(path, action, spare, bin, stop, shown, progress)
         }
     }
 }
@@ -1376,6 +1487,20 @@ impl Running {
     /// that didn't pass the checks again.
     pub fn start(plan: PlannedRun, held: Vec<String>, spare: clean::Spare) -> Running {
         Running::start_with(plan, held, spare, Live)
+    }
+
+    /// The port's start: only a run whose every privacy part is bound to what its review showed
+    /// ([`PlannedRun::bind_privacy`]). One that isn't: nothing starts, and its path comes back.
+    /// (1.0.16's front end runs unbound, through [`start`](Self::start).)
+    pub fn start_bound(plan: PlannedRun, held: Vec<String>, spare: clean::Spare) -> Result<Running, PathBuf> {
+        Running::start_bound_with(plan, held, spare, Live)
+    }
+
+    fn start_bound_with(plan: PlannedRun, held: Vec<String>, spare: clean::Spare, fx: impl Effects) -> Result<Running, PathBuf> {
+        if let Some(p) = plan.unbound() {
+            return Err(p.to_path_buf());
+        }
+        Ok(Running::start_with(plan, held, spare, fx))
     }
 
     /// [`Running::start`] with the worker's effects given.
@@ -1388,7 +1513,7 @@ impl Running {
             // each volume's Recycle Bin, found once; what this run sends counts against its room
             let mut bins: std::collections::HashMap<String, Result<sprawl_advisor::recycle::Bin, String>> = Default::default();
             let mut compression_batch = sprawl_advisor::remedies::CompressionBatch::default();
-            for (i, (path, action, gate, recycle, privacy, reviewed, compression)) in work.into_iter().enumerate() {
+            for (i, (path, action, gate, recycle, privacy, reviewed, compression, shown)) in work.into_iter().enumerate() {
                 if stop2.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1440,7 +1565,7 @@ impl Running {
                         let _ = tx.send(Msg::Progress(i, freed));
                     }
                 };
-                let mut out = fx.execute(&path, &action, reviewed.as_ref(), compression.as_ref(), &spare, bin, &stop2, &mut progress, &mut compression_batch);
+                let mut out = fx.execute(&path, &action, reviewed.as_ref(), compression.as_ref(), shown.as_ref(), &spare, bin, &stop2, &mut progress, &mut compression_batch);
                 if out.tool_unconfirmed {
                     // Do not measure a still-running command as finished or continue the batch.
                     let _ = tx.send(Msg::Finished(i, out, None));
@@ -1558,7 +1683,8 @@ impl Running {
                     let browser = it.rule.as_deref().and_then(sprawl_advisor::privacy::part).map(|p| p.browser().short);
                     // a registry part went when its values did; it has its backup to put back
                     let reg_went = o.registry.as_ref().is_some_and(|r| r.removed > 0) && o.problems.is_empty();
-                    if let Some(reg) = &o.registry {
+                    // Put back is offered only for a part whose record of what went was written
+                    if let Some(reg) = o.registry.as_ref().filter(|r| r.put_back_offered()) {
                         done.registry.push(reg.clone());
                     }
                     // the copy is there whatever else was said about the item
@@ -1686,6 +1812,18 @@ impl Running {
 }
 
 impl Done {
+    /// Whether registry part `r` of this result was put back (its row shows no button).
+    pub fn put_back(&self, r: &sprawl_advisor::regclean::Done) -> bool {
+        self.registry_put_back.iter().any(|(b, p)| *b == r.backup && *p == r.part)
+    }
+
+    /// Registry part `r` was put back: its row stays where it is, without its button.
+    pub fn mark_put_back(&mut self, r: &sprawl_advisor::regclean::Done) {
+        if !self.put_back(r) {
+            self.registry_put_back.push((r.backup.clone(), r.part.clone()));
+        }
+    }
+
     /// The run did something and left nothing to warn of.
     pub fn fine(&self) -> bool {
         let d = self;
@@ -3110,7 +3248,12 @@ mod run_tests {
         calls: Arc<Mutex<Vec<String>>>,
         /// What each execution was handed: the item, its action, the receipts, the Keep list.
         execs: Arc<Mutex<Vec<String>>>,
+        /// And what its review showed of it.
+        shown: ShownSeen,
     }
+
+    /// Each execution's item and what its review showed of it.
+    type ShownSeen = Arc<Mutex<Vec<(String, Option<clean::Shown>)>>>;
 
     fn name(p: &Path) -> String {
         p.file_name().unwrap().to_string_lossy().into_owned()
@@ -3156,6 +3299,7 @@ mod run_tests {
             action: &Action,
             reviewed: Option<&clean::ReviewedExternal>,
             compression: Option<&sprawl_advisor::remedies::ReviewedCompression>,
+            shown: Option<&clean::Shown>,
             spare: &clean::Spare,
             _bin: Option<&mut Result<sprawl_advisor::recycle::Bin, String>>,
             stop: &AtomicBool,
@@ -3171,6 +3315,7 @@ mod run_tests {
                 compression.map(|c| c.matches(path, command)),
                 spare.keep.iter().map(|k| name(k)).collect::<Vec<_>>(),
             ));
+            self.shown.lock().unwrap().push((n.clone(), shown.cloned()));
             match n.as_str() {
                 // a tool whose end couldn't be confirmed: it may still be running
                 "unconfirmed" => Outcome { tool_unconfirmed: true, problems: vec!["the tool's end couldn't be confirmed".into()], ..Outcome::default() },
@@ -3198,7 +3343,7 @@ mod run_tests {
             let p = folder(dir, n);
             let gate = matches!(*n, "app" | "both").then(|| ("Editor".to_string(), vec!["editor.exe".to_string()]));
             let privacy = matches!(*n, "privacy" | "both");
-            work.push((p.clone(), Action::Remove, gate, false, privacy, None, None));
+            work.push((p.clone(), Action::Remove, gate, false, privacy, None, None, None));
             items.push(Item { privacy, ..row(&p, Fate::Gone) });
         }
         PlannedRun { work, items }
@@ -3247,6 +3392,48 @@ mod run_tests {
         assert!(matches!(&it[5].state, ItemState::Done(o) if o.freed == 100 && succeeded(o)));
         // the application, the setting and the Keep list are asked in the order of the checks
         assert_eq!(*fake.calls.lock().unwrap(), ["keeps", "run first", "open app", "privacy", "keeps", "keeps", "keeps", "run last"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A privacy part's work carries what its review showed of it to the worker, which hands it
+    /// to the executor; a privacy part the review didn't hold is bound to nothing it can run
+    /// ("missing"); the rest run unbound, as an unbound run (1.0.16's) runs every part.
+    #[test]
+    fn what_a_review_showed_of_a_privacy_part_travels_with_its_work() {
+        let dir = fixture("shown");
+        let fake = Fake { privacy_on: true, ..Fake::default() };
+        let mut plan = planned(&dir, &["first", "privacy", "both"]);
+        assert!(plan.shown().iter().all(Option::is_none), "unbound, as 1.0.16's");
+        let files = clean::Shown::Files(vec![dir.join("privacy").join("Cookies")]);
+        plan.bind_privacy(&[(key(&dir.join("privacy")), files.clone())].into_iter().collect());
+        assert_eq!(plan.shown(), [None, Some(&files), Some(&clean::Shown::Missing)]);
+        let mut run = Running::start_with(plan, vec![], clean::Spare::default(), fake.clone());
+        finish(&mut run);
+        assert_eq!(*fake.shown.lock().unwrap(), [("first".to_string(), None), ("privacy".to_string(), Some(files))], "both: its application open, never run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A work item that edits, deletes a set or removes registry values is bound by what it does,
+    /// whatever its privacy flag says; the port's start refuses a run with a privacy part bound
+    /// to nothing, and nothing runs.
+    #[test]
+    fn a_privacy_action_is_bound_by_what_it_does_and_never_starts_unbound() {
+        let dir = fixture("unbound");
+        let p = folder(&dir, "reg");
+        let mk = || PlannedRun { work: vec![(p.clone(), Action::Reg { part: "registry.explorer/runmru".into() }, None, false, false, None, None, None)], items: vec![row(&p, Fate::Gone)] };
+        // bound by its action, flag or not
+        let mut plan = mk();
+        plan.bind_privacy(&Default::default());
+        assert_eq!(plan.shown(), [Some(&clean::Shown::Missing)]);
+        assert!(plan.unbound().is_none());
+        // never bound: the port's start refuses it, nothing runs
+        let fake = Fake::default();
+        match Running::start_bound_with(mk(), vec![], clean::Spare::default(), fake.clone()) {
+            Err(at) => assert_eq!(at, p),
+            Ok(_) => panic!("an unbound registry part started"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(fake.ran().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3314,9 +3501,9 @@ mod run_tests {
         let compression = sprawl_advisor::remedies::ReviewedCompression::for_test(&packed.path, &packed_cmd);
         let plain = folder(&dir, "plain");
         let work = vec![
-            (tool.path.clone(), Action::Tool { command: command.into() }, None, false, false, Some(receipt), None),
-            (packed.path.clone(), Action::Tool { command: packed_cmd.clone() }, None, false, false, None, Some(compression)),
-            (plain.clone(), Action::Remove, None, false, false, None, None),
+            (tool.path.clone(), Action::Tool { command: command.into() }, None, false, false, Some(receipt), None, None),
+            (packed.path.clone(), Action::Tool { command: packed_cmd.clone() }, None, false, false, None, Some(compression), None),
+            (plain.clone(), Action::Remove, None, false, false, None, None, None),
         ];
         let items = vec![row(&tool.path, Fate::Tool), row(&packed.path, Fate::Compress), row(&plain, Fate::Gone)];
         let mut run = Running::start_with(PlannedRun { work, items }, vec![], clean::Spare::default(), fake.clone());
@@ -3383,6 +3570,26 @@ mod run_tests {
         assert_eq!(ticked, [key(&held)].into());
         assert_eq!(done.privacy_items, 1);
         assert_eq!(done.problems, ["held: Privacy cleaners are off or their setting couldn't be read."]);
+    }
+
+    /// Round 5 #9: a registry part whose record of what went failed is not offered Put back on
+    /// the result (the restore would refuse it anyway); one whose record was written is.
+    #[test]
+    fn put_back_is_not_offered_for_a_part_whose_record_failed() {
+        use sprawl_advisor::regclean::{BackupRecord, Done as RegDone};
+        let dir = PathBuf::from(r"C:\Fixture");
+        let rule = Some("registry.explorer/runmru".to_string());
+        let items = vec![Item { privacy: true, rule: rule.clone(), ..row(&dir.join("failed"), Fate::Gone) }, Item { privacy: true, rule, ..row(&dir.join("noted"), Fate::Gone) }];
+        let (mut run, tx) = by_hand(items, vec![]);
+        let reg = |name: &str, record: BackupRecord| RegDone { part: "registry.explorer/runmru".into(), title: "Run box history".into(), removed: 2, backup: dir.join(name), record };
+        let failed = Outcome { registry: Some(reg("failed.json", BackupRecord::Pending)), problems: vec!["which values went couldn't be noted with the backup (full), so Put back won't use it".into()], ..Outcome::default() };
+        let noted = Outcome { registry: Some(reg("noted.json", BackupRecord::Removed(vec![0, 1]))), ..Outcome::default() };
+        for m in [Msg::Start(0), Msg::Finished(0, failed, None), Msg::Start(1), Msg::Finished(1, noted, None), Msg::End] {
+            tx.send(m).unwrap();
+        }
+        assert!(run.poll().ended);
+        let done = run.tally_with(&mut HashSet::new(), &mut sprawl_advisor::memory::Memory::default(), |_, _, _| (String::new(), Err("not saved in a test".into())));
+        assert_eq!(done.registry.iter().map(|r| r.backup.clone()).collect::<Vec<_>>(), [dir.join("noted.json")]);
     }
 
     /// A run made by hand, fed through its channel by the test.

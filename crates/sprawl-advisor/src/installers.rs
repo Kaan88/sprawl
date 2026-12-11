@@ -23,9 +23,19 @@ pub fn find(tree: &Tree, facts: &Facts, min: u64) -> Vec<Finding> {
     find_with(tree, facts, min, home.as_deref(), native::installed)
 }
 
-fn find_with(tree: &Tree, facts: &Facts, min: u64, home: Option<&Path>, mut read: impl FnMut(&Path) -> Option<Installed>) -> Vec<Finding> {
-    let never = crate::safety::Never::default_list();
-    if !never.complete() || tree.method == sprawl_core::ScanMethod::Csv {
+/// [`find`] with the analysis's own never-list (a sealed analysis's has no exclusions read).
+pub(crate) fn find_under(tree: &Tree, facts: &Facts, min: u64, never: &crate::safety::Never) -> Vec<Finding> {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    find_never(tree, facts, min, home.as_deref(), native::installed, never)
+}
+
+fn find_with(tree: &Tree, facts: &Facts, min: u64, home: Option<&Path>, read: impl FnMut(&Path) -> Option<Installed>) -> Vec<Finding> {
+    find_never(tree, facts, min, home, read, &crate::safety::Never::default_list())
+}
+
+fn find_never(tree: &Tree, facts: &Facts, min: u64, home: Option<&Path>, mut read: impl FnMut(&Path) -> Option<Installed>, never: &crate::safety::Never) -> Vec<Finding> {
+    // each package and its sources are read from disk
+    if !crate::live::may("installer packages") || !never.complete() || tree.method == sprawl_core::ScanMethod::Csv {
         return Vec::new();
     }
     let mut stack = vec![ROOT];
