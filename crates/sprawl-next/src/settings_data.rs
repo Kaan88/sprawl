@@ -942,7 +942,7 @@ impl Draft {
 
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): the defaults of every setting staged
     /// in the draft, the administrator switches only when elevated, and the Theme page back to
-    /// Sprawl's own. The settings that return in 2.1 ([`not_wired`]: the alerts, community
+    /// Sprawl's own but for its options that return in 2.1 ([`Draft::reset_theme`]). The settings that return in 2.1 ([`not_wired`]: the alerts, community
     /// cleaners, the uninstaller, Search's columns, the AI's web lookup, three administrator
     /// switches) keep their saved values, as Save never writes them. Save writes them; Cancel keeps the preferences. What is not a preference
     /// stays: scan history, saved searches, the Keep list, program folders, what the Advisor
