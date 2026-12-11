@@ -142,6 +142,12 @@ impl Watcher {
         self.dropped.swap(0, Ordering::SeqCst)
     }
 
+    /// For tests of the window's side: pretends `n` changes did not fit the queue.
+    #[doc(hidden)]
+    pub fn add_dropped(&self, n: u64) {
+        self.dropped.fetch_add(n, Ordering::SeqCst);
+    }
+
     /// Whether the thread has ended (it ends on a failed read, such as the folder going away).
     pub fn ended(&self) -> bool {
         self.thread.as_ref().is_none_or(|t| t.is_finished())

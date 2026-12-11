@@ -571,6 +571,12 @@ enum ActivityOut {
 /// each file or folder changed, however often it changed meanwhile).
 const CHANGES_EVERY: Duration = Duration::from_millis(100);
 
+/// When the changes are taken again: after a pause if the last taking hit its cap (more may
+/// wait), never otherwise (the next batch's wake asks).
+fn changes_rearm(more: bool, now: Instant) -> Option<Instant> {
+    more.then(|| now + CHANGES_EVERY)
+}
+
 /// A request to the settings writer.
 enum SettingsJob {
     Set(&'static str, String),
@@ -2670,10 +2676,8 @@ impl Next {
         let Some((root, _, w)) = &self.watching else { return false };
         let (seen, more) = sprawl_shell::watch::drain_more(&w.rx);
         let root = root.clone();
-        // a backlog is taken again soon, not when the folder next changes; what did not fit the
-        // watcher's queue is counted only
+        // what did not fit the watcher's queue is counted only, and only below
         let lost = w.dropped();
-        self.changes += lost;
         // what Sprawl's own clean-ups are deleting aren't changes from outside
         for tab in [page::ADVISOR_TAB, page::CLEANERS_TAB] {
             if let Some(body) = self.page.slots.get_mut(tab).and_then(|s| s.body()) {
@@ -2684,6 +2688,11 @@ impl Next {
         }
         let running = self.running().cleanup.is_some();
         self.own_deletes.retain(running, now);
+        // an overflow cannot be told from Sprawl's own deletes (a clean-up of thousands of files),
+        // so it is counted only when none are pending, and let go otherwise
+        if !running && self.own_deletes.is_empty() {
+            self.changes += lost;
+        }
         let seen = self.own_deletes.from_outside(&root, seen);
         if seen.is_empty() || self.page.map.live.is_some() {
             return more;
@@ -5166,9 +5175,9 @@ impl App for Next {
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         if name == "changes" {
             self.changes_asked.store(false, Ordering::SeqCst);
-            if self.drain_changes(cx.now()) {
-                // the cap was reached: the rest of the backlog is taken after the next pause
-                cx.timer_at("changes", cx.now() + CHANGES_EVERY);
+            let more = self.drain_changes(cx.now());
+            if let Some(at) = changes_rearm(more, cx.now()) {
+                cx.timer_at("changes", at);
             }
             cx.request_redraw_all();
             return;

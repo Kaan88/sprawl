@@ -389,9 +389,13 @@ fn a_backlog_is_taken_again_until_it_is_empty_without_another_change() {
         takings += 1;
         assert!(takings < 20, "the backlog must empty");
     }
+    // a taking that says "more" hit the 401-path cap, so more than that many paths were kept
     assert!(takings >= 1, "more than one taking was needed for 1200 files");
-    assert!(n.changes >= 1000, "{}", n.changes);
+    assert!(n.watching.as_ref().unwrap().2.rx.try_recv().is_err(), "the queue is empty");
     assert!(!n.drain_changes(Instant::now()), "and then nothing waits");
+    let now = Instant::now();
+    assert_eq!(changes_rearm(true, now), Some(now + CHANGES_EVERY));
+    assert_eq!(changes_rearm(false, now), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -445,4 +449,39 @@ fn what_the_tabs_hand_over_about_own_deletes_is_let_go_when_nothing_is_watched()
     assert!(taken.get() >= 1, "taken from the tab even though nothing is watched");
     assert!(n.own_deletes.is_empty(), "and not kept");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_overflow_while_own_deletes_are_pending_is_not_counted() {
+    let (mut n, dir) = watched("overflow");
+    n.watch_sync();
+    // own deletes pending (a clean-up of many files): what overflowed the queue could be them
+    n.own_deletes.add([dir.join("sub").display().to_string()], Instant::now());
+    n.watching.as_ref().unwrap().2.add_dropped(5000);
+    n.drain_changes(Instant::now());
+    assert_eq!(n.changes, 0, "an overflow of unknown paths is let go while Sprawl is deleting");
+    // a clean-up still running, with its list empty, is the same
+    n.own_deletes = Default::default();
+    n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(Running);
+    n.watching.as_ref().unwrap().2.add_dropped(5000);
+    n.drain_changes(Instant::now());
+    assert_eq!(n.changes, 0);
+    n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(Idle);
+    // nothing of Sprawl's own: the overflow is changes from outside, counted
+    n.watching.as_ref().unwrap().2.add_dropped(5000);
+    n.drain_changes(Instant::now());
+    assert_eq!(n.changes, 5000);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct Running;
+impl tabs::Body for Running {
+    fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
+    fn jobs(&self, r: &mut sprawl_shell::jobs::Running) {
+        r.cleanup = Some("TabCleaners");
+    }
+}
+struct Idle;
+impl tabs::Body for Idle {
+    fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
 }
