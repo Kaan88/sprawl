@@ -2522,6 +2522,54 @@ mod tests {
         assert_eq!(r.page.edits, 0, "showing the rows changes nothing");
     }
 
+    /// The AI and the community are 2.1's: every control for them is fixed with the shared note
+    /// (the provider rows, the web lookup, the request log, what the AI said about folders, the
+    /// community switch and its interval), and no row anywhere tells the user to change a
+    /// setting "in Sprawl", which was the WinUI front end's.
+    #[test]
+    fn ai_and_community_controls_say_they_return_in_2_1_and_no_row_sends_you_to_sprawl() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+        open(&mut r, Sec::Ai);
+        let why = r.page.find_shown(|b| b.id_of("aiWebLookup").map(|id| b.form.disabled_reason(id).map(str::to_string)));
+        assert_eq!(why, Some(Some(sprawl_shell::later::AI.to_string())), "aiWebLookup");
+        for key in ["communityFetch", "tuneCommunityDays"] {
+            let why = r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string)));
+            assert_eq!(why, Some(Some(sprawl_shell::later::COMMUNITY.to_string())), "{key}");
+        }
+        // the actions: the provider's rows, the log's Open and Clear, and Forget
+        let acts = r.page.find_shown(|b| {
+            let mut got = Vec::new();
+            for (i, slot) in b.slots.iter().enumerate() {
+                if let Slot::Act(Act::NotWired(what)) = slot {
+                    let ai = what.starts_with("Wiz") || ["PfB_logOpen", "PfB_logClear", "PfB_aiForget"].iter().any(|k| what.starts_with(k));
+                    if ai {
+                        got.push((what.to_string(), b.form.disabled_reason(i as u32 + 1).map(str::to_string)));
+                    }
+                }
+            }
+            Some(got)
+        }).unwrap();
+        assert!(acts.len() >= 5, "{acts:?}");
+        for (what, why) in &acts {
+            assert_eq!(why.as_deref(), Some(sprawl_shell::later::AI), "{what}");
+        }
+        // nowhere is the user sent to "Sprawl" to change a setting
+        for sec in Sec::ALL {
+            for env in [Env::demo(), Env::default()] {
+                r.page = SettingsPage::new(Settings::default(), env, Store::Never, 0);
+                open(&mut r, sec);
+                let reasons = r.page.find_shown(|b| Some((1..=b.slots.len() as u32).filter_map(|id| b.form.disabled_reason(id).map(str::to_string)).collect::<Vec<_>>())).unwrap();
+                for why in reasons {
+                    assert!(!why.contains("in Sprawl") || why.contains("Sprawl 2."), "{sec:?}: {why}");
+                }
+            }
+        }
+        for p in sprawl_shell::prefs::PREFS {
+            assert!(!crate::settings_data::not_wired_reason(p.key).contains("change it in Sprawl"), "{}", p.key);
+        }
+    }
+
     /// A long list of program folders is shown a page at a time, and the pages turn.
     #[test]
     fn a_long_program_folder_list_is_paged_and_fits_the_smallest_window() {
@@ -2595,7 +2643,7 @@ mod tests {
         assert!(!shown.iter().any(|l| l.starts_with("Nothing yet") || l.starts_with("No backups yet")), "{shown:?}");
         open(&mut r, Sec::Ai);
         let why = r.page.find_shown(|b| b.id_of("communityFetch").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
-        assert!(why.is_some_and(|w| w.contains("does not read it")));
+        assert_eq!(why.as_deref(), Some(sprawl_shell::later::COMMUNITY));
         // with the lists read (the stand-ins), they are shown as they are
         r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);

@@ -21,17 +21,15 @@ use mdshared_ui::controls::stackbar::{self, Part as BarPart, StackLook};
 use mdshared_ui::gfx::{mix, rgb, Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
 use mdshared_ui::scroll;
-use mdshared_ui::segments::{self, Segment};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::toggle::{self, Toggle};
 use sprawl_advisor::cleaners::{Class, Closed, GROUPS};
-use sprawl_advisor::config::Provider;
 use sprawl_advisor::{Risk, Source};
 use sprawl_shell::cleaners_logic::{OwnFailed, PV_HELD, PV_NONE, PV_SUB};
 use sprawl_shell::cleanup_logic::key;
 
 use crate::cleaners_page::{is_registry_row, joined, CleanersPage, Entry, Geo, Hit, Piece, Sel, TagTone, Tone};
-use crate::cleaners_page::{WHY_BUSY, WHY_COUNTING, WHY_NOTHING_TICKED, WHY_FETCH_OFF, WHY_NOT_READ, WHY_NO_USUAL, WHY_OFFLINE};
+use crate::cleaners_page::{WHY_BUSY, WHY_COUNTING, WHY_NOTHING_TICKED, WHY_NOT_READ, WHY_NO_USUAL};
 use crate::listing::size;
 use crate::look::Ink;
 use crate::tabs::{Body, Frame};
@@ -780,16 +778,6 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
             };
             d.button_left_of(&mut right, cy, 26.0, "Tick my usual ones", None, Kind::Secondary, Hit::Usual, why);
         }
-        Entry::Community => {
-            let why = if pg.memory.community_off {
-                Some(WHY_FETCH_OFF)
-            } else if sprawl_advisor::offline() {
-                Some(WHY_OFFLINE)
-            } else {
-                None
-            };
-            d.button_left_of(&mut right, cy, 26.0, "Fetch now", None, Kind::Secondary, Hit::Fetch, why);
-        }
         _ => {}
     }
     let top = list_head(d, list, &title, right);
@@ -1093,14 +1081,14 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     let off = pg.memory.community_off;
     let st = &pg.derived().community;
     let days = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::COMMUNITY_DAYS);
-    // 1.0.16's line about where they come from
+    // what is held, and that fetching more waits for 2.1
     let line = if off {
-        "Off: winapp2.ini and BleachBit's cleaners are neither fetched nor shown.".to_string()
+        format!("Off: winapp2.ini and BleachBit's cleaners are neither shown nor fetched. {}", sprawl_shell::later::COMMUNITY)
     } else if st.fetched == 0 {
-        format!("Community cleaners are fetched from GitHub every {days} days when due.")
+        sprawl_shell::later::COMMUNITY.to_string()
     } else {
         let srcs: Vec<String> = st.sources.iter().map(|s| format!("{}: {} cleaners ({})", s.name, s.imported, s.licence)).collect();
-        format!("{}. Fetched {}. Each is checked like your own rules, at least amber, and does nothing until you turn it on.", srcs.join(", "), sprawl_shell::format::fmt_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(st.fetched)))
+        format!("{}. Fetched {}. Each is checked like your own rules, at least amber, and does nothing until you turn it on. {}", srcs.join(", "), sprawl_shell::format::fmt_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(st.fetched)), sprawl_shell::later::COMMUNITY)
     };
     let h = d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, &line, t.t2);
     y += h + 20.0;
@@ -1109,16 +1097,14 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
         y += h + 6.0;
     }
     d.hline(view.x, y - 1.0, view.w);
-    // the switch, as Settings has it
-    let r = setting_row(d, view, y, "Fetch community cleaners", "Also in Settings > AI and connections > Offline and downloads");
+    // the switch and the interval, as Settings has them: fixed, with the saved values, until 2.1
+    let r = setting_row(d, view, y, "Fetch community cleaners", sprawl_shell::later::COMMUNITY);
     let sw = Rect::new(r.right() - 12.0 - toggle::TOGGLE_W, r.cy() - toggle::TOGGLE_H / 2.0, toggle::TOGGLE_W, toggle::TOGGLE_H);
     let pal = d.pal;
-    let hovered = d.hover == Some(Hit::CommunitySwitch);
-    toggle::draw_toggle(d.p, &pal, sw, &Toggle::new(!off), toggle::Look { hovered, pressed: false, focused: false, disabled: false });
-    d.hits.push((sw, Hit::CommunitySwitch));
+    toggle::draw_toggle(d.p, &pal, sw, &Toggle::new(!off), toggle::Look { hovered: false, pressed: false, focused: false, disabled: true });
     y = r.bottom();
-    let r = setting_row(d, view, y, "Fetch every", "");
-    d.p.text_right(Face::Ui, 13.0, r.right() - 12.0, r.cy(), &format!("{days} days"), t.t1);
+    let r = setting_row(d, view, y, "Fetch every", sprawl_shell::later::COMMUNITY);
+    d.p.text_right(Face::Ui, 13.0, r.right() - 12.0, r.cy(), &format!("{days} days"), t.t3);
     y = r.bottom();
     let left: usize = st.sources.iter().map(|s| s.left_out.len()).sum();
     if left > 0 && !off {
@@ -1141,8 +1127,8 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
 fn proposed_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     let t = d.t;
     let m = &pg.memory;
-    let intro = "Approved cleaners join your own rules and show in Cleaners. Their parts are at least amber, never run as administrator, and nothing is cleaned until you tick it, review it and confirm.";
-    y += 10.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, intro, t.t2) + 10.0;
+    let intro = format!("{} Approving and dismissing the cleaners it proposed waits for then.", sprawl_shell::later::AI);
+    y += 10.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, &intro, t.t2) + 10.0;
     d.hline(view.x, y - 1.0, view.w);
     if m.cleaner_proposals.is_empty() {
         return empty_line(d, view, y, "The AI has proposed no cleaner.");
@@ -1156,11 +1142,7 @@ fn proposed_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
             _ => "Can't be matched against this read".to_string(),
         };
         let r = Rect::new(view.x, y, view.w, 40.0);
-        // the buttons first, at the right: the text takes the room left of them
-        let mut right = r.right() - 12.0;
-        d.button_left_of(&mut right, r.cy(), 26.0, "Dismiss", None, Kind::Secondary, Hit::Approve, None);
-        d.button_left_of(&mut right, r.cy(), 26.0, "Approve", None, Kind::Secondary, Hit::Approve, None);
-        let room = (right - 8.0 - (r.x + 12.0)).max(0.0);
+        let room = (r.right() - 12.0 - 8.0 - (r.x + 12.0)).max(0.0);
         let nw = d.p.text(Face::Semibold, 13.0, r.x + 12.0, r.cy(), &c.name, t.t0, room * 0.5);
         d.p.text(Face::Ui, 12.0, r.x + 24.0 + nw, r.cy(), &now, t.t3, (room - nw - 12.0).max(0.0));
         y = r.bottom();
@@ -1180,13 +1162,8 @@ fn proposed_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
 fn unknown_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     let t = d.t;
     let list = pg.unclaimed();
-    let ai = pg.derived().ai != Provider::Off;
-    let intro = if ai {
-        "Big folders of programs in your AppData that no cleaner knows. The AI can look inside them in one go and propose cleaners; a second opinion checks each one, and you approve it before it is used."
-    } else {
-        "Big folders of programs in your AppData that no cleaner knows. With AI set up, it can look inside and propose a cleaner for you to approve."
-    };
-    y += 10.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, intro, t.t2) + 10.0;
+    let intro = format!("Big folders of programs in your AppData that no cleaner knows. Proposing a cleaner for one needs the AI. {}", sprawl_shell::later::AI);
+    y += 10.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, &intro, t.t2) + 10.0;
     d.hline(view.x, y - 1.0, view.w);
     if list.is_empty() {
         return empty_line(d, view, y, "Every big folder in your AppData has a cleaner, or none was read yet.");
@@ -1198,12 +1175,6 @@ fn unknown_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
         d.hline(r.x, r.bottom() - 1.0, r.w);
         y = r.bottom();
     }
-    if ai {
-        let label = if list.len() == 1 { "Ask the AI to look".to_string() } else { format!("Ask the AI about all {}", list.len()) };
-        let (mut left, mut top) = (view.x + 12.0, y + 8.0);
-        d.button_flow(&mut left, &mut top, view.x + 12.0, view.right() - 12.0, 28.0, &label, Some(glyph::SPARK), Kind::Secondary, Hit::AskUnknown);
-        y = top + 28.0 + 8.0;
-    }
     y
 }
 
@@ -1212,21 +1183,10 @@ fn unknown_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
 fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo) {
     let t = d.t;
     let old = d.p.clip(side);
-    // the pane's head: Details and Ask the AI, and who answers
+    // the pane's head: Details (Ask the AI has no tab here until 2.1)
     let head_cy = side.y + HEAD_H / 2.0;
-    let segs = [Segment::new("Details"), Segment::new("Ask the AI").with_icon(glyph::SPARK)];
-    let sw = segments::bar_width_with(d.p, &segs);
-    let sr = Rect::new(side.x + 12.0, head_cy - segments::SEGMENT_H / 2.0, sw, segments::SEGMENT_H);
-    let hovered = if d.hover == Some(Hit::AskTab) { Some(1) } else { None };
     let pal = d.pal;
-    let rects = segments::draw_selector_with(d.p, &pal, sr, &segs, Some(0), hovered);
-    if let Some(ask) = rects.get(1) {
-        d.hits.push((*ask, Hit::AskTab));
-    }
-    let provider = pg.derived().ai;
-    if provider != Provider::Off {
-        d.p.text_right(Face::Ui, 12.0, side.right() - 12.0, head_cy, provider.label(), t.t3);
-    }
+    d.p.text(Face::Semibold, 14.0, side.x + 14.0, head_cy, "Details", t.t0, (side.w - 28.0).max(0.0));
     d.hline(side.x, side.y + HEAD_H - 1.0, side.w);
     let view = Rect::new(side.x + 1.0, side.y + HEAD_H, side.w - 1.0, (side.h - HEAD_H).max(0.0));
     geo.side = view;
@@ -1449,11 +1409,6 @@ fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sp
         any = true;
     }
     y = if any { top + 30.0 + 6.0 } else { y + 4.0 };
-    let ask = "Ask the AI: what happens if I clean this?";
-    let ask = if d.button_w(ask, Some(glyph::SPARK), Kind::Subtle) <= w { ask } else { "Ask the AI about this part" };
-    let (mut left, mut top) = (x, y);
-    d.button_flow(&mut left, &mut top, x, x + w, 26.0, ask, Some(glyph::SPARK), Kind::Subtle, Hit::AskPart);
-    y = top + 30.0;
     if showing_files && bytes > 0 {
         y = biggest_files(pg, d, x, y + 6.0, w, p);
     }

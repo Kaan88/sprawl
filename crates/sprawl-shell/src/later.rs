@@ -12,6 +12,13 @@ macro_rules! returns_in {
 /// Under every alert row in Settings: the drive and folder-growth alerts, and what they read.
 pub const ALERTS: &str = returns_in!("Alerts", "return");
 
+/// Everywhere the AI shows: its provider, Ask the AI, Find more with AI, the request log, what
+/// it said about folders, and the rules it proposes.
+pub const AI: &str = returns_in!("AI", "returns");
+
+/// The community cleaners: fetching them, and how often.
+pub const COMMUNITY: &str = returns_in!("Community downloads", "return");
+
 /// On the MCP copy buttons, and the error `--mcp` answers every request with.
 pub const MCP: &str = returns_in!("MCP", "returns");
 
@@ -26,6 +33,8 @@ mod tests {
     fn both_notes_name_the_same_release_in_the_same_words() {
         assert_eq!(ALERTS, "Alerts return in Sprawl 2.1.");
         assert_eq!(MCP, "MCP returns in Sprawl 2.1.");
+        assert_eq!(AI, "AI returns in Sprawl 2.1.");
+        assert_eq!(COMMUNITY, "Community downloads return in Sprawl 2.1.");
         assert!(ALERTS_KEPT.starts_with(ALERTS));
     }
 }

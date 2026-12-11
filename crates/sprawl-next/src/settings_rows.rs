@@ -475,9 +475,8 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
         }
         match *name {
             // the buttons act at once in Sprawl; here they do nothing, and say so
-            "Keep list" => r.describe(name, "Not available here: in Sprawl, Add and Remove take effect at once."),
-            "Privacy and backups" => r.describe(name, "Not available here: in Sprawl, Put back takes effect at once."),
-            "Logs and integrations" => r.describe(name, "Not available here: in Sprawl, Clear and Forget take effect at once."),
+            "Keep list" => r.describe(name, "Add and Remove are not available yet."),
+            "Privacy and backups" => r.describe(name, "Put back is not available yet."),
             _ => {}
         }
     }
@@ -598,8 +597,8 @@ impl Built {
             let Slot::Pref(key) = slot else {
                 match slot {
                     // the AI rows: shown as the draft of a provider that is saved by the AI step
-                    Slot::Act(Act::NotWired(why)) if why.starts_with("Wiz") => {
-                        self.form.set_disabled(id, Some("Not available here: change it in Sprawl".into()));
+                    Slot::Act(Act::NotWired(why)) if why.starts_with("Wiz") || matches!(why.split(':').next(), Some("PfB_logOpen" | "PfB_logClear" | "PfB_aiForget")) => {
+                        self.form.set_disabled(id, Some(sprawl_shell::later::AI.into()));
                     }
                     Slot::Act(Act::NotWired(why)) if why.starts_with("PfB_mcpCopy") => {
                         self.form.set_disabled(id, Some(sprawl_shell::later::MCP.into()));
@@ -628,9 +627,7 @@ impl Built {
             if let (true, Some(value)) = (values, value) {
                 self.form.set_value(id, value);
             }
-            let reason = if *key == "communityFetch" && d.env.community.is_none() {
-                Some("Not available here: this preview does not read it")
-            } else if not_wired(key) {
+            let reason = if not_wired(key) {
                 Some(not_wired_reason(key))
             } else if offline && matches!(*key, "oUpdates" | "communityFetch" | "aiWebLookup") {
                 Some("Work offline is on")
