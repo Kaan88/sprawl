@@ -1274,8 +1274,7 @@ impl State {
                     notes.push(format!("{}: not deleted, {why}", path.display()));
                     continue;
                 }
-                let key = sprawl_advisor::clean::ascii_key(&path);
-                let take_root_replaced = take.replaced.iter().find(|r| sprawl_advisor::clean::ascii_key(&r.path) == key).map(|r| (r.id, r.volume));
+                let take_root_replaced = replaced_root(&take, &path);
                 let spare = Spare { since: Some(since), keep, seen: seen.clone(), warned: warned.clone(), take_new: take.new, take_root_replaced, asked: asked.clone(), plan_roots: None };
                 let mut bin = (!permanent).then(|| sprawl_advisor::recycle::bin_for(&path));
                 let outcome = clean::run_ctx(&path, &Action::Remove, &spare, bin.as_mut(), &stop, &mut ctx, &mut |n| {
@@ -1562,11 +1561,15 @@ fn after_check(found: Result<sprawl_advisor::clean::Surprises, String>, prior: O
 
 /// A later check found something the earlier question didn't say. When either found too many
 /// items to compare by path, it counts as more: the question is asked again.
+///
+/// Paths are compared exactly: `a` found after the question named `A` is something the
+/// question didn't say (another item, in a case-sensitive folder), so it asks again.
 fn found_more(before: &sprawl_advisor::clean::Surprises, now: &sprawl_advisor::clean::Surprises) -> bool {
-    use sprawl_advisor::clean::ascii_key;
     let (Some(a), Some(b)) = (&before.all_new, &now.all_new) else { return true };
-    let set = |v: &[PathBuf]| v.iter().map(|p| ascii_key(p)).collect::<std::collections::HashSet<_>>();
-    let more = |was: &std::collections::HashSet<String>, is: &[PathBuf]| is.iter().any(|p| !was.contains(&ascii_key(p)));
+    fn set(v: &[PathBuf]) -> std::collections::HashSet<&std::path::Path> {
+        v.iter().map(PathBuf::as_path).collect()
+    }
+    let more = |was: &std::collections::HashSet<&std::path::Path>, is: &[PathBuf]| is.iter().any(|p| !was.contains(p.as_path()));
     more(&set(a), b)
         || more(&set(&before.kept_all), &now.kept_all)
         || more(&set(&before.keeps), &now.keeps)
@@ -1574,6 +1577,13 @@ fn found_more(before: &sprawl_advisor::clean::Surprises, now: &sprawl_advisor::c
         || now.replaced.iter().any(|r| !before.replaced.contains(r))
         || more(&set(&before.warn_more), &now.warn_more)
         || more(&set(&before.unseen), &now.unseen)
+}
+
+/// The item the question said is at `path` instead of the one scanned, which a yes takes there
+/// (its id and volume, which the walker matches too): only for the very path the question
+/// named, exactly. Another spelling (`a` for `A`) isn't it, even a hard link to the same file.
+fn replaced_root(take: &Take, path: &std::path::Path) -> Option<(u64, Option<u64>)> {
+    take.replaced.iter().find(|r| r.path == path).map(|r| (r.id, r.volume))
 }
 
 /// The Keep list for a Delete that took `take`: the entries the question went past
@@ -2542,6 +2552,22 @@ mod tests {
             AfterCheck::Go(t) => assert!(t.unseen.contains(&private)),
             _ => panic!("nothing seen, nothing released: the yes stands"),
         }
+    }
+
+    /// Astra on PR 27, round 11 #6: the last folded comparisons are exact. A changed `a` after
+    /// the question named `A` asks again; and the item the question said replaced `A` is taken
+    /// at `A` only, never at `a` (a hard link there to the same file has its id and volume).
+    #[test]
+    fn a_question_about_a_is_not_about_lower_a() {
+        use sprawl_advisor::clean::{Replaced, Surprises};
+        let (upper, lower) = (PathBuf::from(r"C:\t\A"), PathBuf::from(r"C:\t\a"));
+        let asked = Surprises { all_new: Some(vec![upper.clone()]), new_count: 1, new: vec![upper.clone()], ..Default::default() };
+        let now = Surprises { all_new: Some(vec![lower.clone()]), new_count: 1, new: vec![lower.clone()], ..Default::default() };
+        assert!(found_more(&asked, &now), "another spelling is something the question didn't say");
+        assert!(matches!(after_check(Ok(now), Some(asked)), AfterCheck::Ask(_)));
+        let take = Take { replaced: vec![Replaced { path: upper.clone(), id: 7, volume: Some(1) }], ..Default::default() };
+        assert_eq!(replaced_root(&take, &upper), Some((7, Some(1))));
+        assert_eq!(replaced_root(&take, &lower), None, "not the path the question named");
     }
 
     /// Astra on PR 27, round 11 #3: a new question keeps every earlier promise, by exact path,
