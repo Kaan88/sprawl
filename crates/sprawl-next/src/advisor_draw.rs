@@ -42,6 +42,10 @@ type K<'a, 'p> = Kit<'a, 'p, Hit>;
 pub fn draw(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
     pg.note_after_result();
     draw_once(pg, p, pane, f);
+    if let Some(open) = pg.open_after_draw.take() {
+        pg.act(&open);
+        draw_once(pg, p, pane, f);
+    }
     let geo = &pg.geo;
     let clamp = |off: &mut f32, content: f32, view: f32| {
         let most = (content - view).max(0.0);
@@ -64,6 +68,7 @@ pub fn draw(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
 }
 
 fn draw_once(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
+    pg.sync_dropdowns();
     let pal = *f.pal;
     let t = tones(&pal, f.ink, f.high_contrast);
     let mut k = Kit { p, pal, t, hc: f.high_contrast, hits: Vec::new(), hover: pg.hover.clone(), held: pg.held().cloned() };
@@ -79,7 +84,7 @@ fn draw_once(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
     let cl = cl.borrow();
     let running = cl.cleanup.running().map(RunView::of).or_else(|| pg.demo_run.clone());
     let done = cl.cleanup.done().is_some();
-    summary_bar(pg, &mut k, summary, done);
+    summary_bar(pg, &mut k, summary, done, &mut geo);
     k.hline(pane.x + 1.0, summary.bottom() - 1.0, pane.w - 2.0);
     rail_draw(pg, &mut k, rail, &mut geo);
     k.vline(rail.right() - 1.0, rail.y, rail.h);
@@ -149,6 +154,10 @@ fn draw_once(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
     }
     geo.hits = k.hits;
     drop(cl);
+    // an open list follows its field (the window was resized under it)
+    pg.sort_dd.set_field(geo.sort_field);
+    pg.show_dd.set_field(geo.show_field);
+    pg.more_dd.set_field(geo.more_field);
     pg.geo = geo;
 }
 
@@ -167,7 +176,7 @@ fn drive(pg: &AdvisorPage) -> String {
 
 // ---- the summary -----------------------------------------------------------------------------
 
-fn summary_bar(pg: &AdvisorPage, k: &mut K, r: Rect, done: bool) {
+fn summary_bar(pg: &AdvisorPage, k: &mut K, r: Rect, done: bool, geo: &mut Geo) {
     let t = k.t;
     let x = r.x + 16.0;
     let right = r.right() - 16.0;
@@ -187,6 +196,8 @@ fn summary_bar(pg: &AdvisorPage, k: &mut K, r: Rect, done: bool) {
     if let Some(why) = why.filter(|_| pg.whole.is_some()) {
         k.hits.push((cr, Hit::Why(why.into())));
     }
+    // More: Find duplicate files and Compare options, beside Check again
+    at -= crate::advisor_more_draw::more(pg, k, at, cy, geo);
     if let Some(why) = pg.blocked {
         k.p.text(Face::Ui, 15.0, x, cy, why, t.t2, at - x - 12.0);
         return;
@@ -388,7 +399,12 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
         Entry::Growth => "Growth",
         Entry::Remembered => "Remembered",
     };
-    k.p.text(Face::Semibold, 14.0, list.x + 12.0, list.y + HEAD_H / 2.0, title, t.t0, list.w - 24.0);
+    // the findings' lists have Sort, Show and More in their header, where the title was
+    if matches!(pg.entry, Entry::All | Entry::Group(_)) && pg.report.is_some() && pg.blocked.is_none() {
+        crate::advisor_more_draw::head(pg, k, Rect::new(list.x, list.y, list.w, HEAD_H), geo);
+    } else {
+        k.p.text(Face::Semibold, 14.0, list.x + 12.0, list.y + HEAD_H / 2.0, title, t.t0, list.w - 24.0);
+    }
     k.hline(list.x, list.y + HEAD_H - 1.0, list.w);
     let top = list.y + HEAD_H;
     let view = Rect::new(list.x, top, list.w, (list.bottom() - top).max(0.0));
@@ -423,7 +439,7 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
         }
         let findings_list = matches!(pg.entry, Entry::All | Entry::Group(_));
         if findings_list {
-            y = crate::advisor_more_draw::controls(pg, k, view, y);
+            y = crate::advisor_more_draw::notes(pg, k, view, y);
         }
         // "Compressed" shows the folders Sprawl compressed in place of the findings
         let sections = if pg.only == Only::Compressed && findings_list { Vec::new() } else { pg.shown_sections() };

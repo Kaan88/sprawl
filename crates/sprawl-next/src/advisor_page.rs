@@ -47,6 +47,7 @@ use std::time::{Instant, SystemTime};
 use mdshared_ui::controls::checkbox::State as TickState;
 use mdshared_ui::controls::field::FramedField;
 use mdshared_ui::cursor::Cursor;
+use mdshared_ui::dropdown::{Dropdown, Outcome as DdOutcome};
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::host::{Button, Cx, Event};
 use mdshared_ui::keys::KeyName;
@@ -209,9 +210,13 @@ pub enum Hit {
     Untick,
     Goal,
     GoalTick,
-    /// Sort and Show: how the list is ordered and which findings it has.
+    /// Sort and Show: how the list is ordered and which findings it has (a choice made in their
+    /// dropdowns); the dropdowns' fields, and the More menu's.
     Sort(Sort),
     Show(Only),
+    SortMenu,
+    ShowMenu,
+    MoreMenu,
     /// A row Sprawl doesn't tick, by its key: the first press says why, the second ticks it.
     TickAnyway(String),
     /// "Compare options": the alternative plans for the goal in the box; Hide closes them; a
@@ -267,6 +272,10 @@ pub struct Geo {
     pub rail_content: f32,
     pub rail_bar: Option<(Rect, Rect)>,
     pub goal: Rect,
+    /// The list header's three dropdowns (Sort, Show, More), as laid out.
+    pub sort_field: Rect,
+    pub show_field: Rect,
+    pub more_field: Rect,
     pub sheet_list: Rect,
     pub sheet_content: f32,
     pub sheet_bar: Option<(Rect, Rect)>,
@@ -432,6 +441,14 @@ pub struct AdvisorPage {
     pub folded: HashSet<Group>,
     pub sort: Sort,
     pub only: Only,
+    /// The header's labelled dropdowns: Sort, Show and More (the two actions). Their lists open
+    /// over the page and take every event while open.
+    pub sort_dd: Dropdown<Sort>,
+    pub show_dd: Dropdown<Only>,
+    pub more_dd: Dropdown<MoreAct>,
+    /// What the dropdowns' options were made for (the number of compressed folders, a search
+    /// running), to make them again when it changes.
+    dd_made: (usize, bool),
     /// "Compare options" is on show for the goal in `goal_compared` (what the box said when it was
     /// pressed: a goal that changed since is said so, never shown as compared).
     pub goal_options: bool,
@@ -443,6 +460,8 @@ pub struct AdvisorPage {
     pub dupes_limits: fn() -> (u64, u64),
     /// A picture's History folder (a picture reads no profile: `--history-root`).
     pub picture_history: Option<PathBuf>,
+    /// A picture's `open:` step: the dropdown to open once the page has been laid out.
+    pub(crate) open_after_draw: Option<Hit>,
     /// The duplicate search running, what it says, and what the last one found.
     pub dupes: Option<DupeRun>,
     pub dupes_note: Option<String>,
@@ -548,11 +567,16 @@ impl AdvisorPage {
             folded: [Group::Build].into_iter().collect(),
             sort: Sort::default(),
             only: Only::default(),
+            sort_dd: sort_dropdown(Sort::default()),
+            show_dd: show_dropdown(Only::default(), 0),
+            more_dd: more_dropdown(false),
+            dd_made: (0, false),
             goal_options: false,
             goal_compared: String::new(),
             plans: RefCell::new(None),
             destinations: sprawl_shell::advisor_follow::fixed_destinations,
             picture_history: None,
+            open_after_draw: None,
             dupes_limits: || (sprawl_advisor::tuning::get(&sprawl_advisor::tuning::DUPES_MIN_MB) << 20, sprawl_advisor::tuning::get(&sprawl_advisor::tuning::DUPES_BUDGET_GB) << 30),
             dupes: None,
             dupes_note: None,
@@ -1301,6 +1325,7 @@ impl AdvisorPage {
                     self.rebuild_list();
                 }
             }
+            Hit::SortMenu | Hit::ShowMenu | Hit::MoreMenu => self.open_dropdown(hit),
             Hit::TickAnyway(k) => self.tick_anyway(&k),
             Hit::CompareOptions => self.compare_options(),
             Hit::GoalHide => self.goal_options = false,
@@ -1826,6 +1851,10 @@ impl AdvisorPage {
 
     /// An event: what it did (changed, cursor, taken).
     pub fn handle(&mut self, event: &Event) -> (bool, Option<Cursor>, bool) {
+        // an open dropdown list takes every event, whatever is under the pointer
+        if let Some(took) = self.dropdown_event(event) {
+            return took;
+        }
         // the review sheet takes the wheel and the keys while it is open; its presses are hits
         if self.sheet_open() {
             match event {
@@ -2094,6 +2123,15 @@ impl AdvisorPage {
                 // the space a whole drive's scan can't see, worked out for C:\ as if the scan
                 // were of it (a picture scans a fixture folder)
                 "unseen" => self.read_unseen_now(),
+                // a dropdown's list open, as a press on its field leaves it (after the layout)
+                "open" => {
+                    self.open_after_draw = Some(match arg {
+                        "sort" => Hit::SortMenu,
+                        "show" => Hit::ShowMenu,
+                        "more" => Hit::MoreMenu,
+                        other => return Err(format!("no dropdown {other}")),
+                    });
+                }
                 "fold" => {
                     let g = group(arg)?;
                     self.act(&Hit::Fold(g));
@@ -2347,6 +2385,9 @@ impl Body for AdvisorPage {
     }
 
     fn hide(&mut self) {
+        self.sort_dd.close();
+        self.show_dd.close();
+        self.more_dd.close();
         self.armed.cancel();
         self.press_sheet = None;
         self.drag = None;
@@ -2403,6 +2444,21 @@ impl Body for AdvisorPage {
 
     fn show_growth(&mut self) {
         self.act(&Hit::Rail(Entry::Growth));
+    }
+
+    fn menu_open(&self) -> bool {
+        self.dropdown_open()
+    }
+
+    fn menu_bounds(&self) -> Option<Rect> {
+        self.dropdown_bounds()
+    }
+
+    fn paint_menu(&mut self, p: &mut Painter, w: f32, h: f32, f: &Frame) {
+        let (pal, area) = (*f.pal, Rect::new(0.0, 0.0, w, h));
+        mdshared_ui::dropdown::draw_dropdown_menu(p, &pal, &mut self.sort_dd, area);
+        mdshared_ui::dropdown::draw_dropdown_menu(p, &pal, &mut self.show_dd, area);
+        mdshared_ui::dropdown::draw_dropdown_menu(p, &pal, &mut self.more_dd, area);
     }
 
     fn take_said(&mut self) -> Option<String> {
@@ -2553,7 +2609,7 @@ impl Body for CleanersTab {
 }
 
 mod more;
-pub use more::{DupeRun, Extra, Extras, PlansMemo, GOAL_CHANGED};
+pub use more::{more_dropdown, show_dropdown, sort_dropdown, DupeRun, Extra, Extras, MoreAct, PlansMemo, GOAL_CHANGED};
 
 #[cfg(test)]
 pub(crate) mod tests;

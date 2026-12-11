@@ -1669,13 +1669,29 @@ fn sort_orders_each_group_and_show_chooses_what_it_has_without_changing_the_scan
     assert_eq!(pg.totals(), totals);
     pg.act(&Hit::Show(Only::All));
     assert_eq!(rows_of(&pg, Group::Safe), ["gA", "gB"]);
-    // the choices are drawn and take presses where they are drawn
+    // the choices are labelled dropdowns in the header: a press on Sort's field opens its list
+    // over the page, Down and Enter choose Owner (the order is Recommended, Size, Risk, Owner)
     drawn(&mut pg, 900.0, 760.0, true);
-    let chip = hit_rect(&pg, &Hit::Sort(Sort::Owner)).expect("Sort's chips are drawn");
-    press_at(&mut pg, chip, 1);
-    release_at(&mut pg, chip);
+    let field = hit_rect(&pg, &Hit::SortMenu).expect("Sort's dropdown is drawn");
+    press_at(&mut pg, field, 1);
+    release_at(&mut pg, field);
+    assert!(pg.sort_dd.is_open() && Body::menu_open(&pg));
+    for name in [KeyName::Down, KeyName::Down, KeyName::Down, KeyName::Enter] {
+        pg.handle(&Event::Key(mdshared_ui::host::KeyPress { name: Some(name), mods: Default::default(), text: None, repeat: false }));
+    }
+    assert!(!pg.sort_dd.is_open());
     assert_eq!(pg.sort, Sort::Owner);
     assert_eq!(rows_of(&pg, Group::Safe), ["gB", "gA"]);
+    // an open list takes the press outside it: it closes, and nothing under it is pressed
+    let before = ticked(&pg);
+    drawn(&mut pg, 900.0, 760.0, true);
+    let field = hit_rect(&pg, &Hit::SortMenu).unwrap();
+    press_at(&mut pg, field, 1);
+    release_at(&mut pg, field);
+    assert!(pg.sort_dd.is_open());
+    let row = pg.geo.list.cx();
+    pg.handle(&Event::Press { x: row, y: pg.geo.list.y + 60.0, button: Button::Left, clicks: 1 });
+    assert!(!pg.sort_dd.is_open() && ticked(&pg) == before);
 }
 
 #[test]
@@ -2138,25 +2154,99 @@ fn the_details_offer_show_in_tree_and_the_growth_links_ask_for_the_map() {
 }
 
 #[test]
-fn the_controls_stay_inside_the_list_at_every_size_and_scale() {
-    let mut a = green("a");
-    a.bytes = 600 << 20;
+fn the_controls_take_one_line_and_two_rows_show_under_them_at_the_smallest_window() {
+    // a list long enough to scroll, with Compressed offered and the plans and a search note open
+    let many: Vec<Finding> = (0..8).map(|i| green(&format!("cache{i}"))).collect();
     for (w, h, scale) in [(900.0, 560.0, 1.0), (900.0, 560.0, 1.5), (1100.0, 760.0, 1.0), (1100.0, 760.0, 1.5)] {
-        let mut pg = page(vec![a.clone(), green("b")]);
-        pg.destinations = |_| Vec::new();
+        let mut pg = page(many.clone());
         pg.cl.borrow_mut().memory.compressed.push(Compressed { path: r"C:\x".into(), alg: "lzx".into(), when: 1, size: 10, saved: 4, partial: false });
-        pg.goal.field_mut().set_text("1");
-        pg.act(&Hit::CompareOptions);
-        pg.dupes_note = Some("1 sets of duplicates: 1.1 MiB in copies beyond one of each (stopped early: there may be more).".into());
         drawn_at(&mut pg, w, h, scale);
         let list = pg.geo.list;
-        for (r, hit) in &pg.geo.hits {
-            if matches!(hit, Hit::Sort(_) | Hit::Show(_) | Hit::FindDupes | Hit::CompareOptions | Hit::GoalHide | Hit::GoalOption(_)) {
-                assert!(r.x >= list.x - 0.5 && r.right() <= list.right() + 0.5, "{w}x{h}@{scale}: {hit:?} {r:?} is cut at the list {list:?}");
-            }
-        }
-        for hit in [Hit::Sort(Sort::Owner), Hit::Show(Only::Compressed), Hit::FindDupes, Hit::CompareOptions] {
-            assert!(hit_rect(&pg, &hit).is_some(), "{w}x{h}@{scale}: {hit:?} is drawn");
+        let (sort, show, more) = (pg.geo.sort_field, pg.geo.show_field, pg.geo.more_field);
+        // one line: Sort and Show level in the list's header, not overlapping, inside it; More
+        // (the two actions) beside Check again in the summary
+        assert!(sort.w > 0.0 && show.w >= 40.0 && more.w > 0.0, "{w}x{h}@{scale}: Sort, Show and More are drawn");
+        assert!((sort.cy() - show.cy()).abs() < 0.5, "{w}x{h}@{scale}: one line");
+        assert!(sort.right() <= show.x && sort.x >= list.x && show.right() <= list.right() + 0.5, "{w}x{h}@{scale}: {sort:?} {show:?} in {list:?}");
+        assert!(sort.bottom() <= list.y && show.bottom() <= list.y, "{w}x{h}@{scale}: in the header, above the rows");
+        // the longest choices together (Recommended, Can clean now): neither field is cut short
+        pg.act(&Hit::Show(Only::Runnable));
+        drawn_at(&mut pg, w, h, scale);
+        let (sort2, show2) = (pg.geo.sort_field, pg.geo.show_field);
+        assert!(sort2.right() <= show2.x && show2.right() <= pg.geo.list.right() + 0.5 && show2.w >= 110.0, "{w}x{h}@{scale}: {sort2:?} {show2:?}");
+        pg.act(&Hit::Show(Only::All));
+        drawn_at(&mut pg, w, h, scale);
+        let check = hit_rect(&pg, &Hit::Check).expect("Check again");
+        assert!(more.right() <= check.x && more.x > 0.0 && (more.cy() - check.cy()).abs() < 1.0, "{w}x{h}@{scale}: More beside Check again");
+        // the rows under them: two whole rows are in view without scrolling
+        let whole = pg.geo.hits.iter().filter(|(r, h)| matches!(h, Hit::Row(_)) && r.y >= list.y - 0.5 && r.bottom() <= list.bottom() + 0.5).count();
+        assert!(whole >= 2, "{w}x{h}@{scale}: {whole} whole rows in view of {list:?}");
+    }
+}
+
+#[test]
+fn the_dropdowns_lists_open_whole_inside_the_window_and_the_more_menu_runs_its_actions() {
+    let mut pg = page(vec![green("a"), green("b")]);
+    pg.destinations = |_| Vec::new();
+    for (w, h) in [(900.0f32, 560.0f32), (1100.0, 760.0)] {
+        for hit in [Hit::SortMenu, Hit::ShowMenu, Hit::MoreMenu] {
+            drawn(&mut pg, w, h, true);
+            pg.act(&hit);
+            assert!(pg.dropdown_open());
+            // drawn as the window draws it: over everything, in the window
+            let mut gfx = Gfx::new();
+            let mut bmp = mdshared_text::Bitmap::new(w as u32, h as u32);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let (pal, ink) = (crate::look::palette(true, false), crate::look::ink(true));
+            let view = crate::page::View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
+            let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
+            Body::paint_menu(&mut pg, &mut p, w, h, &f);
+            let b = Body::menu_bounds(&pg).expect("the open list has bounds");
+            assert!(b.x >= -0.5 && b.y >= -0.5 && b.right() <= w + 0.5 && b.bottom() <= h + 0.5, "{w}x{h} {hit:?}: {b:?} is cut at the window");
+            assert!(b.w > 0.0 && b.h > 0.0);
+            pg.handle(&Event::Key(mdshared_ui::host::KeyPress { name: Some(KeyName::Escape), mods: Default::default(), text: None, repeat: false }));
+            assert!(!pg.dropdown_open(), "Escape closes it");
         }
     }
+    // More > Compare options runs the comparison (Down, Enter: the second action)
+    drawn(&mut pg, 1100.0, 760.0, true);
+    pg.act(&Hit::MoreMenu);
+    for name in [KeyName::Down, KeyName::Down, KeyName::Enter] {
+        pg.handle(&Event::Key(mdshared_ui::host::KeyPress { name: Some(name), mods: Default::default(), text: None, repeat: false }));
+    }
+    assert!(pg.goal_options, "{:?}", pg.note);
+    // and its first action starts the search, the same list then offering Stop
+    pg.goal_options = false;
+    let s = dupes_scratch();
+    let mut on = page_on(&s, vec![green("keep")]);
+    on.picture = false;
+    on.dupes_limits = || (1 << 20, 1 << 30);
+    drawn(&mut on, 1100.0, 760.0, true);
+    on.act(&Hit::MoreMenu);
+    for name in [KeyName::Down, KeyName::Enter] {
+        on.handle(&Event::Key(mdshared_ui::host::KeyPress { name: Some(name), mods: Default::default(), text: None, repeat: false }));
+    }
+    // (Down from the placeholder lands on the first action)
+    assert!(on.dupes.is_some(), "Find duplicate files ran");
+    drawn(&mut on, 1100.0, 760.0, true);
+    assert!(hit_rect(&on, &Hit::StopDupes).is_some(), "while it runs the list offers Stop");
+    assert_eq!(on.more_dd.options()[0].1, "Stop looking for duplicates");
+    on.act(&Hit::StopDupes);
+    assert!(on.dupes.as_ref().unwrap().stop.load(Ordering::Relaxed));
+    wait_for_dupes(&mut on);
+}
+
+#[test]
+fn a_pick_in_a_dropdown_swallows_the_second_press_of_a_double_click() {
+    let mut pg = page(vec![green("a"), green("b")]);
+    drawn(&mut pg, 1100.0, 760.0, true);
+    pg.act(&Hit::ShowMenu);
+    for name in [KeyName::Down, KeyName::Enter] {
+        pg.handle(&Event::Key(mdshared_ui::host::KeyPress { name: Some(name), mods: Default::default(), text: None, repeat: false }));
+    }
+    assert_eq!(pg.only, Only::Runnable);
+    drawn(&mut pg, 1100.0, 760.0, true);
+    let tick = hit_rect(&pg, &Hit::Tick(k(&pg, 0))).expect("a tick");
+    pg.handle(&Event::Press { x: tick.cx(), y: tick.cy(), button: Button::Left, clicks: 2 });
+    assert!(pg.held().is_none(), "the rest of the double-click that chose lands on nothing");
 }

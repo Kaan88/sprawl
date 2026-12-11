@@ -4,112 +4,101 @@
 //! never from what a press did, so a press moves nothing above the pointer.
 
 use mdshared_ui::controls::button::Kind;
-use mdshared_ui::gfx::{mix, Face, Rect};
-use sprawl_shell::advisor_logic::{Only, Sort};
+use mdshared_ui::gfx::{Face, Rect};
 
-use crate::advisor_page::{AdvisorPage, Hit};
+use crate::advisor_page::{AdvisorPage, Geo, Hit};
 use crate::kit::Kit;
 use crate::listing::size;
 
 type K<'a, 'p> = Kit<'a, 'p, Hit>;
 
-const CHIP_H: f32 = 22.0;
-const LABEL_W: f32 = 38.0;
+const FIELD_H: f32 = 28.0;
+/// A dropdown's room beyond its text: the field's padding and its arrow.
+const FIELD_PAD: f32 = 40.0;
 
-/// One chip of a row of choices: the pill, lit when it is the choice.
-fn chip(k: &mut K, r: Rect, label: &str, on: bool, hit: Hit) {
-    let (t, hover) = (k.t, k.hover.as_ref() == Some(&hit));
-    let accent = k.pal.accent;
-    if on {
-        let fill = mix(k.pal.pane, accent, 0.2);
-        k.p.rbox(r, r.h / 2.0, fill);
-        k.p.outline(r, r.h / 2.0, accent);
-    } else {
-        if hover {
-            let h = k.pal.hover;
-            k.p.rbox(r, r.h / 2.0, h);
-        }
-        k.p.outline(r, r.h / 2.0, t.line);
-    }
-    k.p.text(if on { Face::Semibold } else { Face::Ui }, 12.5, r.x + 11.0, r.cy(), label, if on { t.t0 } else { t.t2 }, r.w);
-    k.hits.push((r, hit));
-}
-
-/// A named row of chips, wrapped to the room: the row's height.
-fn chips(k: &mut K, view: Rect, y: f32, name: &str, items: &[(String, bool, Hit)]) -> f32 {
-    let x0 = view.x + 12.0 + LABEL_W;
-    let right = view.right() - 12.0;
-    let t3 = k.t.t3;
-    k.p.text(Face::Ui, 12.0, view.x + 12.0, y + CHIP_H / 2.0, name, t3, LABEL_W);
-    let (mut x, mut row) = (x0, 0.0f32);
-    for (label, on, hit) in items {
-        let w = k.p.measure(if *on { Face::Semibold } else { Face::Ui }, 12.5, label) + 22.0;
-        if x + w > right && x > x0 {
-            x = x0;
-            row += CHIP_H + 4.0;
-        }
-        chip(k, Rect::new(x, y + row, w, CHIP_H), label, *on, hit.clone());
-        x += w + 6.0;
-    }
-    row + CHIP_H + 4.0
-}
-
-/// The controls at the top of the list: Sort and Show, Find duplicate files (and what it says),
-/// Compare options with its plans. The next y.
-pub fn controls(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32) -> f32 {
+/// The list header's controls, on one line: "Sort" and its dropdown, "Show" and its dropdown.
+/// Sort keeps the room its longest option needs and Show takes what is left, its text cut
+/// short in a narrow list; the lists open whole. Where each field is goes to `geo` (the lists
+/// are placed by it).
+pub fn head(pg: &AdvisorPage, k: &mut K, head: Rect, geo: &mut Geo) {
     let t = k.t;
-    y += 6.0;
-    let r = pg.report.as_ref();
-    let compressed = pg.cl.borrow().memory.compressed.len();
-    // nothing found, nothing compressed: no Sort or Show for an empty list
-    let any = r.is_some_and(|r| !r.findings.is_empty()) || compressed > 0 || pg.only == Only::Compressed;
-    if any {
-        let sorts = [("Recommended", Sort::Recommended), ("Size", Sort::Size), ("Risk", Sort::Risk), ("Owner", Sort::Owner)];
-        let items: Vec<_> = sorts.iter().map(|&(l, s)| (l.to_string(), pg.sort == s, Hit::Sort(s))).collect();
-        y += chips(k, view, y, "Sort", &items);
-        let mut shows = vec![("All".to_string(), Only::All), ("Can clean now".into(), Only::Runnable), ("My own files".into(), Only::Decide)];
-        // only once Sprawl has compressed something
-        if compressed > 0 || pg.only == Only::Compressed {
-            shows.push((format!("Compressed ({compressed})"), Only::Compressed));
-        }
-        let items: Vec<_> = shows.into_iter().map(|(l, o)| (l, pg.only == o, Hit::Show(o))).collect();
-        y += chips(k, view, y, "Show", &items);
+    let (x0, right) = (head.x + 12.0, head.right() - 12.0);
+    let top = head.cy() - FIELD_H / 2.0;
+    let usable = pg.report.is_some() && pg.blocked.is_none();
+    let (sort_lab, show_lab) = (k.p.measure(Face::Ui, 12.0, "Sort"), k.p.measure(Face::Ui, 12.0, "Show"));
+    let sort_w = k.p.measure(Face::Ui, 13.0, pg.sort_dd.selected_label()) + FIELD_PAD;
+    let show_natural = k.p.measure(Face::Ui, 13.0, pg.show_dd.selected_label()) + FIELD_PAD;
+    // the words Sort and Show beside their fields, unless the two fields as they are need the
+    // room: a field says what it is (Recommended, Can clean now) and is never cut for a label
+    let labelled = x0 + sort_lab + 5.0 + sort_w + 10.0 + show_lab + 5.0 + show_natural <= right;
+    let (sort_x, show_lab_x) = if labelled { (x0 + sort_lab + 5.0, x0 + sort_lab + 5.0 + sort_w + 10.0) } else { (x0, 0.0) };
+    let show_x = if labelled { show_lab_x + show_lab + 5.0 } else { sort_x + sort_w + 8.0 };
+    let show_w = show_natural.min((right - show_x).max(48.0));
+    if labelled {
+        k.p.text(Face::Ui, 12.0, x0, head.cy(), "Sort", t.t3, sort_lab + 1.0);
+        k.p.text(Face::Ui, 12.0, show_lab_x, head.cy(), "Show", t.t3, show_lab + 1.0);
     }
-    // the duplicate search, and the plans for a goal
-    let x0 = view.x + 12.0;
-    let right = view.right() - 12.0;
-    let mut x = x0;
-    let find_label = if pg.dupes.is_some() { "Stop" } else { "Find duplicate files" };
-    let find_hit = if pg.dupes.is_some() { Hit::StopDupes } else { Hit::FindDupes };
-    let fw = k.button_w(find_label, None, Kind::Secondary);
-    let cw = k.button_w("Compare options", None, Kind::Secondary);
-    let find = Rect::new(x, y, fw, 26.0);
-    k.button(find, find_label, None, Kind::Secondary, find_hit, r.is_none() || pg.blocked.is_some() || pg.analysing());
-    x += fw + 8.0;
-    if x + cw > right {
-        x = x0;
-        y += 26.0 + 4.0;
+    let pal = k.pal;
+    let sort = Rect::new(sort_x, top, sort_w, FIELD_H);
+    let show = Rect::new(show_x, top, show_w, FIELD_H);
+    let look = |k: &K, hit: &Hit| mdshared_ui::dropdown::Look { hovered: k.hover.as_ref() == Some(hit), focused: false, disabled: !usable };
+    let l = look(k, &Hit::SortMenu);
+    mdshared_ui::dropdown::draw_dropdown(k.p, &pal, sort, &pg.sort_dd, l);
+    let l = look(k, &Hit::ShowMenu);
+    mdshared_ui::dropdown::draw_dropdown(k.p, &pal, show, &pg.show_dd, l);
+    if usable {
+        k.hits.push((sort, Hit::SortMenu));
+        k.hits.push((show, Hit::ShowMenu));
     }
-    k.button(Rect::new(x, y, cw, 26.0), "Compare options", None, Kind::Secondary, Hit::CompareOptions, r.is_none());
-    y += 26.0 + 6.0;
-    // what the search says: its progress, then what it found. The slot keeps two lines once it
-    // has been used, so the rows under it don't move when it changes.
-    let said = match (&pg.dupes, &pg.dupes_note) {
-        (Some(d), _) => Some(d.status.clone()),
-        (None, Some(n)) => Some(n.clone()),
-        _ => None,
-    };
-    if let Some(text) = said {
-        let w = view.w - 24.0;
-        let h = k.p.paragraph_height(Face::Ui, 12.0, w, &text).max(2.0 * 17.0);
-        k.para(Face::Ui, 12.0, x0, y, w, &text, t.t3);
-        y += h + 6.0;
+    (geo.sort_field, geo.show_field) = (sort, show);
+}
+
+/// The More dropdown (Find duplicate files, Compare options), in the summary beside Check
+/// again: its field is `at` (right edge `right`), the room going to the left of it. The room it
+/// takes.
+pub fn more(pg: &AdvisorPage, k: &mut K, right: f32, cy: f32, geo: &mut Geo) -> f32 {
+    let w = k.p.measure(Face::Ui, 13.0, "More") + FIELD_PAD;
+    let at = Rect::new(right - w, cy - FIELD_H / 2.0, w, FIELD_H);
+    let usable = pg.report.is_some() && pg.blocked.is_none();
+    let look = mdshared_ui::dropdown::Look { hovered: k.hover.as_ref() == Some(&Hit::MoreMenu), focused: false, disabled: !usable };
+    let pal = k.pal;
+    mdshared_ui::dropdown::draw_dropdown(k.p, &pal, at, &pg.more_dd, look);
+    if usable {
+        k.hits.push((at, Hit::MoreMenu));
+    }
+    geo.more_field = at;
+    w + 8.0
+}
+
+/// What the duplicate search says (its progress with a Stop, then what it found) and the plans
+/// for a goal, at the top of the list's rows. The next y.
+pub fn notes(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32) -> f32 {
+    let t = k.t;
+    let start = y;
+    let (x0, w) = (view.x + 12.0, view.w - 24.0);
+    y += 8.0;
+    if let Some(d) = &pg.dupes {
+        let bw = k.button_w("Stop", None, Kind::Secondary);
+        let room = (w - bw - 8.0).max(40.0);
+        let h = k.p.paragraph_height(Face::Ui, 12.0, room, &d.status).max(26.0);
+        k.button(Rect::new(x0, y + (h - 26.0) / 2.0, bw, 26.0), "Stop", None, Kind::Secondary, Hit::StopDupes, false);
+        k.para(Face::Ui, 12.0, x0 + bw + 8.0, y + (h - 17.0).min(5.0).max(0.0), room, &d.status, t.t3);
+        y += h + 8.0;
+    } else if let Some(n) = &pg.dupes_note {
+        let h = k.p.paragraph_height(Face::Ui, 12.0, w, n);
+        k.para(Face::Ui, 12.0, x0, y, w, n, t.t3);
+        y += h + 8.0;
     }
     if pg.goal_options {
         y = options_card(pg, k, view, y);
     }
-    k.hline(view.x, y, view.w);
-    y + 1.0
+    if y > start + 8.0 {
+        k.hline(view.x, y, view.w);
+        y += 1.0;
+    } else {
+        y = start;
+    }
+    y
 }
 
 /// The plans that would free the goal that was compared, as alternatives (1.0.16's words).

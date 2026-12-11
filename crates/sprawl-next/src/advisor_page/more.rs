@@ -8,6 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use mdshared_ui::dropdown::{Dropdown, Outcome as DdOutcome};
 use sprawl_advisor::dupes::Dupes;
 use sprawl_advisor::goal::{Kind as GoalKind, OptionPlan};
 use sprawl_advisor::growth::Growth;
@@ -25,6 +26,37 @@ pub const GOAL_CHANGED_PICK: &str = "The goal changed. Compare options again bef
 pub const GOAL_TYPE: &str = "Type how many GB you need, like 20.";
 pub const OPTION_TICKED: &str = "This option is ticked. Check the items, then open Review for the usual review. Nothing has run.";
 pub const OPTION_TICKED_MOVES: &str = "The cleanup part is ticked. Move the listed games separately in Steam > Settings > Storage; check free space there before moving. Nothing has run.";
+
+/// What the More dropdown offers: the two actions that used to be buttons in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoreAct {
+    /// Find duplicate files, or Stop while the search runs.
+    Duplicates,
+    CompareOptions,
+}
+
+/// Sort's dropdown: 1.0.16's four orders, `sort` chosen.
+pub fn sort_dropdown(sort: Sort) -> Dropdown<Sort> {
+    let all = [(Sort::Recommended, "Recommended"), (Sort::Size, "Size"), (Sort::Risk, "Risk"), (Sort::Owner, "Owner")];
+    Dropdown::new(all, all.iter().position(|(s, _)| *s == sort).unwrap_or(0))
+}
+
+/// Show's dropdown: All, Can clean now, My own files, and Compressed (n) only once Sprawl has
+/// compressed something (or while it is chosen).
+pub fn show_dropdown(only: Only, compressed: usize) -> Dropdown<Only> {
+    let mut all = vec![(Only::All, "All".to_string()), (Only::Runnable, "Can clean now".into()), (Only::Decide, "My own files".into())];
+    if compressed > 0 || only == Only::Compressed {
+        all.push((Only::Compressed, format!("Compressed ({compressed})")));
+    }
+    let at = all.iter().position(|(o, _)| *o == only).unwrap_or(0);
+    Dropdown::new(all, at)
+}
+
+/// The More dropdown: no choice is ever kept (its field says More), so a pick runs.
+pub fn more_dropdown(searching: bool) -> Dropdown<MoreAct> {
+    let find = if searching { "Stop looking for duplicates" } else { "Find duplicate files" };
+    Dropdown::new([(MoreAct::Duplicates, find), (MoreAct::CompareOptions, "Compare options")], 0).with_placeholder("More")
+}
 
 /// A duplicate search running: its worker's messages, what it says meanwhile and the report it
 /// was started for. The stop is set when this is dropped (a new report, a new scan, the window
@@ -74,6 +106,127 @@ pub struct PlansMemo {
 }
 
 impl AdvisorPage {
+    // ---- the header's dropdowns --------------------------------------------------------------
+
+    /// The dropdowns' options as the page is now (not while a list is open: it would change
+    /// under the pointer).
+    pub fn sync_dropdowns(&mut self) {
+        let made = (self.cl.borrow().memory.compressed.len(), self.dupes.is_some());
+        if self.dropdown_open() {
+            return;
+        }
+        let want_sort = self.sort_dd.selected_value().copied() != Some(self.sort);
+        if want_sort {
+            self.sort_dd = sort_dropdown(self.sort);
+        }
+        if made != self.dd_made || self.show_dd.selected_value().copied() != Some(self.only) {
+            self.show_dd = show_dropdown(self.only, made.0);
+            self.more_dd = more_dropdown(made.1);
+            self.dd_made = made;
+        }
+    }
+
+    /// A dropdown's list is open.
+    pub fn dropdown_open(&self) -> bool {
+        self.sort_dd.is_open() || self.show_dd.is_open() || self.more_dd.is_open()
+    }
+
+    /// The open list's bounds, for the window's frosted copy.
+    pub fn dropdown_bounds(&self) -> Option<Rect> {
+        let m = self.sort_dd.menu().or(self.show_dd.menu()).or(self.more_dd.menu())?;
+        Some(if m.rect().w > 0.0 { m.drawn_bounds() } else { Rect::default() })
+    }
+
+    /// A press on a dropdown's field (its release on it): its list opens, the others close.
+    pub(super) fn open_dropdown(&mut self, hit: &Hit) {
+        self.sort_dd.close();
+        self.show_dd.close();
+        self.more_dd.close();
+        self.hover = None;
+        match hit {
+            Hit::SortMenu => {
+                self.sort_dd.open_menu(self.geo.sort_field);
+            }
+            Hit::ShowMenu => {
+                self.show_dd.open_menu(self.geo.show_field);
+            }
+            _ => {
+                self.more_dd.open_menu(self.geo.more_field);
+            }
+        }
+    }
+
+    /// An event for the open list, if one is open: the list takes it all (a press outside
+    /// closes it and is used up, a release on a row chooses it). None when no list is open.
+    pub(super) fn dropdown_event(&mut self, event: &Event) -> Option<(bool, Option<Cursor>, bool)> {
+        if !self.dropdown_open() {
+            return None;
+        }
+        let (sort_f, show_f, more_f) = (self.geo.sort_field, self.geo.show_field, self.geo.more_field);
+        // the one open
+        macro_rules! route {
+            ($dd:expr, $field:expr) => {{
+                let dd = &mut $dd;
+                match event {
+                    Event::PointerMove { x, y } => {
+                        self.pointer = (*x, *y);
+                        return Some((dd.pointer(*x, *y), Some(Cursor::Default), true));
+                    }
+                    Event::Press { x, y, .. } => dd.press($field, *x, *y),
+                    Event::Release { x, y, button: Button::Left } => dd.release($field, *x, *y),
+                    Event::Wheel { dy, .. } => {
+                        let (x, y) = self.pointer;
+                        return Some((dd.wheel(x, y, *dy), None, true));
+                    }
+                    Event::Key(k) => match &k.name {
+                        Some(name) => dd.key($field, name, k.mods),
+                        None => return Some((false, None, true)),
+                    },
+                    _ => return Some((false, None, true)),
+                }
+            }};
+        }
+        let (kind, out) = if self.sort_dd.is_open() {
+            (0, route!(self.sort_dd, sort_f))
+        } else if self.show_dd.is_open() {
+            (1, route!(self.show_dd, show_f))
+        } else {
+            (2, route!(self.more_dd, more_f))
+        };
+        if let DdOutcome::Changed(i) = out {
+            // the list under the pointer is about to change: a double-click's second press
+            // lands on nothing
+            self.cl.borrow_mut().flow.rows_moved = true;
+            match kind {
+                0 => {
+                    if let Some(&s) = self.sort_dd.value(i) {
+                        self.act(&Hit::Sort(s));
+                    }
+                }
+                1 => {
+                    if let Some(&o) = self.show_dd.value(i) {
+                        self.act(&Hit::Show(o));
+                    }
+                }
+                _ => {
+                    let what = self.more_dd.value(i).copied();
+                    self.more_dd = more_dropdown(self.dupes.is_some());
+                    match what {
+                        Some(MoreAct::Duplicates) => {
+                            self.act(&if self.dupes.is_some() { Hit::StopDupes } else { Hit::FindDupes });
+                        }
+                        Some(MoreAct::CompareOptions) => {
+                            self.act(&Hit::CompareOptions);
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        self.touch();
+        Some((true, None, true))
+    }
+
     // ---- Sort and Show ---------------------------------------------------------------------
 
     /// The groups' rows made again for the Sort and Show choices (and a changed report). What was
