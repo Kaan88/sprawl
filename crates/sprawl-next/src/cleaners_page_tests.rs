@@ -157,7 +157,7 @@ fn sink(fail: bool) -> (Sink, Saved) {
     (
         Arc::new(move |mine: &Memory, base: &Memory| {
             s.lock().unwrap().push((mine.clone(), base.clone()));
-            if fail { Err("the disk is full".into()) } else { Ok(()) }
+            if fail { Err("the disk is full".into()) } else { Ok(mine.clone()) }
         }),
         saved,
     )
@@ -177,7 +177,7 @@ pub(crate) fn queued_saves_for_close() -> (CleanersPage, Saved) {
     let writes = saved.clone();
     let mut pg = saving_page(Arc::new(move |mine, base| {
         writes.lock().unwrap().push((mine.clone(), base.clone()));
-        if mine.cleaner_ticks.len() > 1 { Err("test failure".into()) } else { Ok(()) }
+        if mine.cleaner_ticks.len() > 1 { Err("test failure".into()) } else { Ok(mine.clone()) }
     }));
     pg.inline = false;
     pg.act(&Hit::PartTick("app.discord/cache".into()));
@@ -190,7 +190,7 @@ pub(crate) fn blocked_save_for_close() -> (CleanersPage, std::sync::mpsc::Sender
     let (release, blocked) = channel();
     let blocked = Mutex::new(blocked);
     let mut pg = saving_page(Arc::new(move |_, _| {
-        blocked.lock().unwrap().recv_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())
+        blocked.lock().unwrap().recv_timeout(Duration::from_secs(5)).map_err(|e| e.to_string()).map(|()| Memory::fresh())
     }));
     pg.inline = false;
     pg.act(&Hit::PartTick("app.discord/cache".into()));
@@ -1274,7 +1274,7 @@ fn a_save_result_keeps_a_press_when_its_visible_status_is_unchanged() {
         (None, Some("new"), false, false),
         (Some("old"), None, false, false),
     ] {
-        let mut pg = saving_page(Arc::new(move |_, _| after.map_or(Ok(()), |reason| Err(reason.to_string()))));
+        let mut pg = saving_page(Arc::new(move |mine, _| after.map_or(Ok(mine.clone()), |reason| Err(reason.to_string()))));
         pg.saves.error = before.map(str::to_owned);
         if show_details {
             pg.act(&Hit::StatusDetails);

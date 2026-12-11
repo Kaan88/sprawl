@@ -68,6 +68,7 @@ mod activity;
 mod activity_tests;
 mod advisor_draw;
 mod advisor_more_draw;
+mod advisor_remembered_draw;
 mod advisor_page;
 mod clean_flow;
 mod cleaners_draw;

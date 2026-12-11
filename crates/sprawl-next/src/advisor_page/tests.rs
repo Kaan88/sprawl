@@ -584,7 +584,7 @@ pub(crate) fn closing_with_saves_in_flight() -> (AdvisorPage, CleanersTab, crate
     let sink: crate::cleaners_page::Sink = Arc::new(move |mine: &Memory, base: &Memory| {
         std::thread::sleep(Duration::from_millis(300));
         writes.lock().unwrap().push((mine.clone(), base.clone()));
-        Ok(())
+        Ok(mine.clone())
     });
     // a window's policy, with nothing wired to read: its memory is the one handed to it below
     let mut cl = CleanersPage::with_policy(Policy { persist: true, profile: true }).wired(None, Some(sink), None);
@@ -618,7 +618,7 @@ fn closing_waits_for_a_running_uncompress() {
     let writes = saved.clone();
     let sink: crate::cleaners_page::Sink = Arc::new(move |mine: &Memory, base: &Memory| {
         writes.lock().unwrap().push((mine.clone(), base.clone()));
-        Ok(())
+        Ok(mine.clone())
     });
     let mut cl = CleanersPage::with_policy(Policy { persist: true, profile: true }).wired(None, Some(sink), None);
     let c = Compressed { path: r"C:\sprawl-test-nowhere\compressed".into(), alg: "xpress8k".into(), when: 0, saved: 1 << 20, size: 2 << 20, partial: false };
@@ -694,7 +694,7 @@ fn closing_takes_in_an_uncompress_that_ended_and_waits_for_its_save() {
     let sink: crate::cleaners_page::Sink = Arc::new(move |mine: &Memory, base: &Memory| {
         std::thread::sleep(Duration::from_millis(200));
         writes.lock().unwrap().push((mine.clone(), base.clone()));
-        Ok(())
+        Ok(mine.clone())
     });
     let mut cl = CleanersPage::with_policy(Policy { persist: true, profile: true }).wired(None, Some(sink), None);
     let c = Compressed { path: r"C:\sprawl-test-nowhere\compressed".into(), alg: "xpress8k".into(), when: 0, saved: 1 << 20, size: 2 << 20, partial: false };
