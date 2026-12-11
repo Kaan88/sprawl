@@ -3543,6 +3543,21 @@ impl ShrinkSignals {
     }
 }
 
+/// The limit a tool had, in words: days from two days, hours from an hour, else whole minutes
+/// or seconds, with "1 hour" and not "1 hours".
+fn limit_words(secs: u64) -> String {
+    let (n, unit) = if secs >= 48 * 3600 {
+        (secs / 86_400, "day")
+    } else if secs >= 3600 {
+        (secs / 3600, "hour")
+    } else if secs >= 60 && secs % 60 == 0 {
+        (secs / 60, "minute")
+    } else {
+        (secs.max(1), "second")
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
 fn finish_tool(command: &str, o: &mut Outcome, limit: Duration, end: tool_job::End, keep: Vec<u8>, cut: bool) -> Option<String> {
     use tool_job::Status;
     let path = Path::new(command);
@@ -3558,8 +3573,7 @@ fn finish_tool(command: &str, o: &mut Outcome, limit: Duration, end: tool_job::E
         .map(|l| crate::llm::clip(l.to_string(), 200)).collect();
     o.output = lines[lines.len().saturating_sub(12)..].to_vec();
     if o.timed_out {
-        let secs = limit.as_secs();
-        let allowed = if secs >= 48 * 3600 { format!("{} days", secs / 86_400) } else { format!("{} hours", (secs / 3600).max(1)) };
+        let allowed = limit_words(limit.as_secs());
         let ended = if end.unconfirmed { "; Windows hasn't confirmed it ended" } else { " and was ended" };
         o.problem(path, format!("ran past the {allowed} Sprawl allows{ended}"));
     }
@@ -3572,6 +3586,15 @@ fn finish_tool(command: &str, o: &mut Outcome, limit: Duration, end: tool_job::E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tools_limit_is_said_as_it_was_with_singular_and_plural() {
+        for (secs, words) in [(1, "1 second"), (30, "30 seconds"), (60, "1 minute"), (300, "5 minutes"), (90, "90 seconds"), (3599, "3599 seconds"),
+            (3600, "1 hour"), (7200, "2 hours"), (5400, "1 hour"), (47 * 3600, "47 hours"), (48 * 3600, "2 days"), (72 * 3600, "3 days")] {
+            assert_eq!(limit_words(secs), words, "{secs}");
+        }
+    }
+
     use crate::rules::ps_quote;
     use crate::{Remedy, Risk, Source};
 
@@ -4729,6 +4752,16 @@ mod tests {
         assert!(output.is_none());
         assert_eq!(o.output, ["only-on-stderr"]);
         assert!(o.problems.iter().any(|p| p.contains("ended with code 17")), "{:?}", o.problems);
+    }
+
+    #[test]
+    fn a_tool_that_ran_past_its_limit_is_told_the_real_limit() {
+        for (limit, said) in [(30, "30 seconds"), (3600, "1 hour"), (7200, "2 hours")] {
+            let mut o = Outcome::default();
+            let end = tool_job::End { status: tool_job::Status::TimedOut, problems: vec![], truncated: false, unconfirmed: false, interrupted: false };
+            finish_tool("fixture", &mut o, Duration::from_secs(limit), end, Vec::new(), false);
+            assert!(o.problems.iter().any(|p| p.contains(&format!("ran past the {said} Sprawl allows and was ended"))), "{limit}: {:?}", o.problems);
+        }
     }
 
     #[test]
