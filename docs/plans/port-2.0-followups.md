@@ -1,0 +1,62 @@
+# Sprawl 2.0 port: hand checks and follow-ups
+
+Moved here on 2026-12-11 from a session scratch file so it survives. Items were written as they came up during the port and some may be stale; check each against the code before acting on it.
+
+## Hand checks owed before release
+
+These need a person at the PC (UAC prompts, Explorer, a real update). Some need a release build and a published 2.0 release.
+
+- HAND CHECK before release: delete preview-build (rounds 3-6) registry backups on test machines.
+- Batch 18 checklist: restore --from-setup de-elevation (1.0.16 updater runs Setup elevated; the app reopens elevated until then). Batch 22: wire oUpdates.
+- Hand checks (owed after merge): 18a right-click folder+drive; 18b restart from Tree and Advisor with ticks, Always Run decline, HKLM AdminSwitches; 22b VM: 1.0.16 all-users via Setup, per-user swap + recovery folder gone, Inno /CLOSEAPPLICATIONS vs hidden window, elevated hand-off.
+- All-users install (PR 49): needs a RELEASE build and a 2.0 release (before 2.0 ships, the latest release is WinUI 1.0.16). From a per-user copy, Options > Restart as Administrator > Install for all users. Expect UAC, Setup installs to Program Files, new copy opens as the user and removes the per-user copy.
+
+## Release checks (batch 24)
+
+- Batch 24: release requirements for 1.0.16 updater to accept 2.0 are in PR 45 body.
+- Batch 24 release checklist: also see PR 45 comment "Review round 1" (lowercase sha256, exact sprawl.exe, published latest non-prerelease, size limits, Setup AppId/CloseApplications/{autopf}, sprawl-release builds port as sprawl.exe, keep DLL).
+- Also: PR 45 body (release files the 1.0.16 updater accepts: `sprawl.exe`, the manifest `setup` entry, lowercase SHA-256).
+
+## Follow-ups and notes (mostly 2.1)
+
+- Toolkit: on Apple Silicon a settled animated filled selector may not draw like the static one (342's old test). Find the differing pixels. (land/341-347 changed the test to compare within each path.)
+- Sprawl 25: headless map tests bypass outer App callbacks/native routing; default page reads reduced-motion; CI runs WinUI tests that spawn cmd/children without CREATE_NO_WINDOW.
+- Sprawl 26: dc: test reader reads real exclusions; fixture walks query backing volume; --seconds picker check.
+- Sprawl 27 -> port: clean_flow.rs Spare literal needs plan_roots: None once port/base reaches port-advisor-page; port per-item clean::preview judges items alone.
+- Sprawl 27 r5 -> port (when port/base reaches the port's shell): review_size/measured_now take bin_on; Cleanup::measure gone (measure_to); PrevItem.counted; port count producers (clean_flow.rs:134/335-343, cleaners_page.rs:1215) -> count_plan(bin_on).job(f).preview(...); promotion calls tick_promoted; hold_plain takes the part's files; wof::Done.refused.
+- Sprawl 26: native InvokeCommand use of invoke_checked untested end to end. Junction redirect (D:\Work -> E:\Work) not taken: same file.
+- Sprawl 27: flaky external_tool::stopped_nvm_fixture_waits_for_native_child_before_releasing_settings (~1/6 at base and head).
+- Sprawl 24: 18 regclean tests write HKCU\Software\SprawlTest-*; move to in-memory KeyIo.
+- Sprawl 26: date reads (dc:) should carry scan identity, unverifiable -> unknown; startup folder unknown identity dropped by inventory; route tests use test-side RowRun dispatcher.
+- Sprawl 27 WinUI-only display (out of scope, WinUI deprecated): Advisor headline/subtotals, Tick enough, AI suggestion, Cleaners tab/app totals, Preview card sum, registry confirmation cached count.
+- Sprawl 27 r8 follow-ups: WinUI finding row uses report-wide coverage (port rows need covered_by_ticked); item 8 caller-only second read escapes test.
+- Sprawl 26 merge: Ctrl+E/Ctrl+P with no row under a Cleaners note sets page.said instead of self.refuse (old note stays); restore refuse at main.rs ~2567.
+- Sprawl flaky: sprawl-advisor timing tests stopped_nvm_fixture_waits_for_native_child_before_releasing_settings and a_stalled_gui_permission_gate_releases_the_pipe_and_grants_no_late_access (2/7 runs).
+- Sprawl footer: "1 items searched" plural (seen in batch 4 pictures; base code).
+- Sprawl 24 follow-ups (r6 reviews): Cleaners note covers close-cancel reason (cleaners_page.rs:1604); round-5 records lack part + record-only backups not in retention (regclean.rs:1302,1514); test dispatching Msg::Prepared via host; stray Shortcuts-journal holds with no reason named.
+- Sprawl port footer still says "Preview of the port: the map, Advisor and Cleaners come next" and Settings "Show treemap: not available here" though the map is in (seen in batch 1 pictures).
+- Sprawl flaky?: sprawl-advisor history::concurrent_same_second_saves_keep_every_snapshot hit "Local metadata is busy" under load (27 r11 run), 3/3 alone.
+- Sprawl PR 29 follow-up: Show in Explorer groups windows by parent spelling (D:\Work + D:\WORK\one.txt -> two windows); cross-volume alias first in pick order refuses a valid file.
+- Sprawl PR 30 follow-up: last-tab across two windows: a Settings draft (staged.set sees lastTab in its opening snapshot) or the Search-scope edit can acknowledge a tab revision it never wrote; stage lastTab explicitly in draft, batch and Search-scope writes (main.rs:769, 828, 674; settings.rs:447).
+- Sprawl 27 follow-ups (r12 reviews): live check sorts picked roots by tail rule only (clean.rs:440,469) - use root decision on root iteration (owner may want it); changed scan-warned vault inside a waived Keep folder not named as changed (clean.rs:446); test a link at a side-file name; check Keep list lacks unnamed/named_more (wording); Cleaners Preview card lacks Preview::sides; Preview uses path_hit vs run root_protected; side file appearing after confirmation not named.
+- Sprawl 24 follow-ups (r9 reviews): WinUI foot taller than window pushes rows on AdvMsg (send Put back words to FootLeft/row, cap foot in ScrollViewer); WinUI AdvRun opens review_one under a shown result (close result when a review opens); bar_under_result call site untested; GetMessageTime non-advancing could refuse Put back forever (bound the went-back rule); registry_said grows unbounded; stale clipboard note above rows.
+- Sprawl 31 follow-ups (r2 Opus review): network drive cards refuse (no identity; PR 28 scan_stamp should fix); network roots dedup by exact spelling only (local.rs:82-90); Welcome reloads on every inventory even hidden (main.rs:1232, wakes HDDs); recent folders on removable drives dropped; no Restart as administrator row on Welcome; mapped rows in combined scan refuse Open; same folder twice -> one-child [Multiple]; compact header "Drives: -" for combined; Previous/More buttons not pictured.
+- Sprawl batch 7 (Clear History): a save in flight can publish after History is turned off or cleared; store should re-check enabled under .save.lock.
+- Sprawl 28: Ctrl+C check-before-OpenClipboard order held by review only (no test pins it vs GlobalAlloc).
+- Sprawl tests: sprawl-next tests write to the real profile when APPDATA/LOCALAPPDATA are not overridden (empty "(stopped)" Cleanup logs in %LOCALAPPDATA%\Sprawl\Cleanup logs at 03:38 and 07:10 on 2026-12-11; same root as the 3 "privacy on" failures). Fix: test harness sets both to a temp folder once (e.g. a shared test init), so a builder forgetting cannot touch the profile.
+- Sprawl flaky?: sprawl-next history_walk::history_sequence_walk failed once in a full parallel run (history_walk.rs:192), passed alone (81 s) - PR 32 r2.
+- Sprawl test isolation note: three sprawl-advisor never-list tests (builtin_parts_are_outside_the_never_list, hand_edited_packs_are_checked_at_load, packs_imports_and_models_cannot_make_privacy_parts_or_carve_outs) fail when LOCALAPPDATA is under Temp (never-list matches ?:\Users\*\AppData\Local); a default temp profile for tests must use a fake Users\x\AppData\Local path under temp.
+- Sprawl 24: Advisor and Cleaners pages' own "Show in Explorer" for a finding is a plain /select, launch with no drive re-check (read-only).
+- Sprawl flaky?: sprawl-advisor mcp::tests::a_stalled_gui_permission_gate_releases_the_pipe_and_grants_no_late_access Timeout at mcp.rs:1161 on CI (PR 31 run 48714722805, code untouched by 31).
+- Sprawl: F1 card lacks a row for Search Ctrl+C (copy results as files): PR 28 base-merge report claimed Action::CopyFiles in table_keys.rs but it is handled only in search_key (KeyName::Char(c)); add it to the single list (fix in the post-24 follow-up PR).
+- Sprawl CI: run 48713364258 (PR 32) had 5 sprawl-advisor external-tool tests time out on a slow runner (1573 s run); the limit is monotonic (tool_job.rs Instant), but the message rounds a short test limit up to "1 hours" (clean.rs finish_tool) - say the real limit when under an hour; consider longer test limits for CI.
+- PR 34 (24 follow-ups): Put back message cap drops the oldest line regardless of part; keep one line per part (replace that part's earlier line).
+- WinUI Put back: a press queued behind a UI stall of 10 s or more is not held (PUT_BACK_LATE bound); accepted.
+- PR 34: a multi-line Uncompress error is split at its last line in the box/footer (advisor_page.rs stay-open path); cosmetic.
+- PR 34: the Cleaners box under a result grows by one line per distinct alternating refusal until a press; skip any line it already holds.
+- Rings centre label cuts the root path (e.g. "C:\Use") with no ellipsis, touching the inner ring at 1.5x (pre-existing, seen in PR 35 pictures).
+- Activity pill at 900 px: spinner only, no tooltip (port has no tooltips); faint spinner still frame in light 1x.
+- Clear History leaves last.txt: covered_by_recent then skips saving a subfolder scan within a day of a cleared drive scan (pre-existing, from PR 37 review).
+- Flaky CI test: sprawl-advisor mcp::tests::a_stalled_gui_permission_gate_releases_the_pipe_and_grants_no_late_access waits 2 s for `ready` (mcp.rs:1161); timed out on a slow runner (PR 35 CI 48726577643). Widen it.
+- 2.1: a running manual Delete does not show in the activity pill (1.0.16 did not list it either).
+- Settings backups paging: the "Next" button stops short of the other buttons' right edge (PR 47 paging; fixed with PR 37's pin round if done there).
