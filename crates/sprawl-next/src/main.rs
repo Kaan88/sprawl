@@ -2293,7 +2293,9 @@ impl Next {
                 }
                 match result {
                     Ok(place) if place.volume.as_ref().is_some_and(|stamp| {
-                        (self.inventory_at.is_some() || self.local_inventory.contains_key(&stamp.root)) && !stamp.matches(&self.local_inventory)
+                        stamp.network.is_none()
+                            && (self.inventory_at.is_some() || self.local_inventory.contains_key(&stamp.root))
+                            && !stamp.matches(&self.local_inventory)
                     }) => {
                         self.page.failed.push((label, "The drive changed while reading this folder.".into()));
                     }
@@ -3349,13 +3351,6 @@ impl Next {
             let nodes = place.nodes.as_ref().filter(|n| place.scan && Arc::ptr_eq(&n.tree, tree))?;
             nodes.of.get(id as usize).map(|&node| node as usize)
         });
-        let count = rows.clone().count();
-        if !sprawl_shell::search_logic::can_copy(count) {
-            let count = sprawl_shell::format::thousands(count as u64);
-            let limit = sprawl_shell::format::thousands(sprawl_shell::search_logic::MAX_COPY as u64);
-            self.page.said = Some(format!("{count} rows to copy. Narrow Search to {limit} on-scan results or fewer."));
-            return;
-        }
         let text = commands_logic::copy_info(tree, rows, listing::size);
         self.page.said = Some(if copy(&text) {
             "Copied the visible rows to the clipboard".into()
@@ -8612,7 +8607,7 @@ mod tests {
         let mapping = |target: &str| drives::VolumeStamp {
             root: r"Z:\".into(), identity: None, network: Some(target.encode_utf16().collect()),
         };
-        let first = mapping(r"\\host\original");
+        let first = mapping(r"\\host\original\team");
         let other = mapping(r"\\host\replacement");
         let folder = Path::new(r"Z:\Work");
         let tree = || Ok(fixture_tree(r"Z:\Work", "report.pdf"));
@@ -8638,7 +8633,7 @@ mod tests {
 
         n.search_copy_files(|_| Some(first.clone()), |paths, recheck| {
             recheck()?;
-            assert_eq!(paths, [PathBuf::from(r"Z:\Work\report.pdf")]);
+            assert_eq!(paths, [PathBuf::from(r"\\host\original\team\Work\report.pdf")]);
             Ok(true)
         });
         assert!(n.page.said.as_deref().unwrap().contains("Paste in Explorer"));
@@ -8647,6 +8642,30 @@ mod tests {
         n.page.hits.places[0] = Arc::new(find::of_scan(n.page.tree.clone().unwrap()));
         n.search_copy_files(|_| Some(first.clone()), |_, _| panic!("published a drive with no scan-time identity"));
         assert_eq!(n.page.said.as_deref(), Some(ROW_VOLUME_UNRECORDED));
+    }
+
+    #[test]
+    fn mapped_startup_place_survives_an_early_local_drive_inventory() {
+        let (mut n, answers) = dispatching();
+        n.dispatch_search_message(&WINDOW, Msg::Drives(Instant::now(), fixture_inventory(&[(r"D:\", 1)]), None), |_| {});
+        assert!(n.inventory_at.is_some());
+        let stamp = drives::VolumeStamp {
+            root: r"Z:\".into(), identity: None, network: Some(r"\\host\share".encode_utf16().collect()),
+        };
+        let mut place = find::of_scan(Arc::new(fixture_tree(r"Z:\Startup", "report.pdf")));
+        place.scan = false;
+        place.volume = Some(stamp.clone());
+        n.dispatch_search_message(&WINDOW, Msg::Place("mapped startup".into(), Ok(place)), |_| {});
+        assert!(n.page.failed.is_empty());
+        n.set_box("ext:pdf", 7);
+        assert!(answer(&mut n, &answers));
+        n.page.cursor = Some(0);
+        n.search_copy_files(|_| Some(stamp.clone()), |paths, check| {
+            check()?;
+            assert_eq!(paths, [PathBuf::from(r"\\host\share\Startup\report.pdf")]);
+            Ok(true)
+        });
+        assert!(n.page.said.as_deref().unwrap().contains("Paste in Explorer"));
     }
 
     #[test]
@@ -8667,12 +8686,17 @@ mod tests {
     }
 
     #[test]
-    fn search_copy_info_caps_on_scan_rows_before_formatting_paths() {
+    fn search_copy_info_includes_listed_rows_beyond_the_file_copy_limit() {
         let mut n = stamped_search();
         n.page.tree = n.page.hits.places[0].nodes.as_ref().map(|n| n.tree.clone());
-        n.page.hits.rows = vec![n.page.hits.rows[0]; sprawl_shell::search_logic::MAX_COPY + 1];
-        n.copy_info(&WINDOW, |_| panic!("the oversized report reached the clipboard"));
-        assert_eq!(n.page.said.as_deref(), Some("100,001 rows to copy. Narrow Search to 100,000 on-scan results or fewer."));
+        let count = sprawl_shell::search_logic::MAX_COPY + 1;
+        n.page.hits.rows = vec![n.page.hits.rows[0]; count];
+        n.copy_info(&WINDOW, |text| {
+            assert_eq!(text.lines().skip(1).count(), count);
+            assert!(text.lines().last().unwrap().starts_with("D:\\Work\\report.pdf\t"));
+            true
+        });
+        assert_eq!(n.page.said.as_deref(), Some("Copied the visible rows to the clipboard"));
     }
 
     #[test]

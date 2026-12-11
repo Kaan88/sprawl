@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use sprawl_shell::{clipboard::copy_search_paths, drives::{drive_root, VolumeStamp}, shellmenu::Shown};
@@ -101,8 +103,12 @@ pub(crate) fn copy_rows_with(
         if current.as_ref() != Some(expected) {
             return Err(ROW_DRIVE_CHANGED.into());
         }
-        if seen.insert(row.path.as_os_str().to_os_string()) {
-            paths.push(row.path);
+        let path = match &expected.network {
+            Some(target) => mapped_copy_path(&row.path, target)?,
+            None => row.path,
+        };
+        if seen.insert(path.as_os_str().to_os_string()) {
+            paths.push(path);
         }
     }
     copy_search_paths(&paths, |paths| copy(paths, &mut || {
@@ -113,6 +119,29 @@ pub(crate) fn copy_rows_with(
         }
         Ok(())
     }))
+}
+
+/// Build the Explorer path from the verified mapping and the components below its drive root.
+fn mapped_copy_path(path: &Path, target: &[u16]) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    let unresolved = "Sprawl couldn't resolve a path on its mapped drive. Scan the folder again.";
+    let absolute;
+    let path = if path.is_absolute() {
+        path
+    } else {
+        absolute = std::path::absolute(path).map_err(|_| unresolved)?;
+        &absolute
+    };
+    let mut unc = target.to_vec();
+    for part in path.components().skip(2) {
+        let Component::Normal(name) = part else { return Err(unresolved.into()) };
+        if unc.last() != Some(&u16::from(b'\\')) {
+            unc.push(u16::from(b'\\'));
+        }
+        unc.extend(name.encode_wide());
+    }
+    Ok(OsString::from_wide(&unc).into())
 }
 
 #[cfg(test)]

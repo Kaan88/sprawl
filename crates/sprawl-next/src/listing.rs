@@ -934,7 +934,6 @@ pub struct Types {
     mode: u8,
     pub scroll: f32,
     pub sort: (usize, bool),
-    preferred_sort: (usize, bool),
     pub rows: Vec<ExtRow>,
     /// The type picked (its extension, as the scan names it), if any.
     pub selected: Option<String>,
@@ -944,7 +943,7 @@ pub struct Types {
 
 impl Types {
     pub fn new(scan: Option<&Scan>) -> Types {
-        let mut t = Types { table: types_table(0), mode: 0, scroll: 0.0, sort: DEFAULT_SORTS.exts, preferred_sort: DEFAULT_SORTS.exts, rows: Vec::new(), selected: None, hot: None, header_down: false };
+        let mut t = Types { table: types_table(0), mode: 0, scroll: 0.0, sort: DEFAULT_SORTS.exts, rows: Vec::new(), selected: None, hot: None, header_down: false };
         t.set_scan(scan);
         t
     }
@@ -972,25 +971,20 @@ impl Types {
         self.table.set_sort(Some(Sort { column: self.sort.0 as u32, descending: self.sort.1 }));
     }
 
-    pub fn preferred_sort(&self) -> (usize, bool) {
-        self.preferred_sort
-    }
-
     pub fn set_sort(&mut self, sort: (usize, bool)) {
-        if sort != self.preferred_sort {
-            self.preferred_sort = sort;
+        let sort = logic::ext_sort_for(self.mode, sort);
+        if sort != self.sort {
             self.sort = sort;
             self.sorted();
         }
     }
 
     /// Which columns a pane `width` wide shows (`ext_mode_for`), and the table made for them.
-    fn fit(&mut self, width: f32) {
+    pub(crate) fn fit(&mut self, width: f32) {
         let mode = logic::ext_mode_for(f64::from(width));
         if mode != self.mode {
             self.mode = mode;
             self.table = types_table(mode);
-            self.sort = self.preferred_sort;
             self.sorted();
         }
     }
@@ -1108,8 +1102,11 @@ impl Types {
             _ => return true,
         };
         let c = self.table.columns().get(k).map_or(0, |c| c.id as usize);
-        self.sort = logic::next_sort(c, EXTS[c].key(), self.sort);
-        self.preferred_sort = self.sort;
+        let key = EXTS[c].key();
+        if key == logic::Key::None {
+            return true;
+        }
+        self.sort = logic::next_sort(c, key, self.sort);
         self.sorted();
         true
     }

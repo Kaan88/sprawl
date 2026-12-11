@@ -32,7 +32,7 @@ pub fn copy_search_paths(
     copy: impl FnOnce(&[PathBuf]) -> Result<bool, String>,
 ) -> Result<(usize, bool), String> {
     if paths.iter().any(|p| p.as_os_str().encode_wide().any(|unit| unit == 0xfffd)) {
-        return Err("A file name contains the replacement character (�). Sprawl couldn't confirm its original name, so nothing was copied.".into());
+        return Err("Nothing was copied. Sprawl couldn't verify a name shown with �. Deselect results with � in their path and try again.".into());
     }
     Ok((paths.len(), !paths.is_empty() && copy(paths)?))
 }
@@ -78,38 +78,37 @@ pub fn copy_files(owner: isize, paths: &[PathBuf]) -> bool {
 
 /// Recheck the sources once the clipboard payload is ready to publish.
 pub fn copy_files_checked(owner: isize, paths: &[PathBuf], check: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
-    write_files(paths, check, |bytes| write_hdrop(owner, bytes))
+    write_files(paths, check, || unsafe { OpenClipboard(owner) != 0 })
 }
 
-fn write_files(paths: &[PathBuf], check: impl FnOnce() -> Result<(), String>, write: impl FnOnce(&[u8]) -> bool) -> Result<bool, String> {
+fn write_files(paths: &[PathBuf], check: impl FnOnce() -> Result<(), String>, open: impl FnOnce() -> bool) -> Result<bool, String> {
     let Some(bytes) = hdrop_bytes(paths) else { return Ok(false) };
-    check()?;
-    Ok(write(&bytes))
-}
-
-fn write_hdrop(owner: isize, bytes: &[u8]) -> bool {
     unsafe {
         let mem = GlobalAlloc(0x0002 | 0x0040, bytes.len()); // GMEM_MOVEABLE | GMEM_ZEROINIT
         if mem == 0 {
-            return false;
+            return Ok(false);
         }
         let dst = GlobalLock(mem);
         if dst.is_null() {
             GlobalFree(mem);
-            return false;
+            return Ok(false);
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
         GlobalUnlock(mem);
-        if OpenClipboard(owner) == 0 {
+        if let Err(why) = check() {
             GlobalFree(mem);
-            return false;
+            return Err(why);
+        }
+        if !open() {
+            GlobalFree(mem);
+            return Ok(false);
         }
         let ok = EmptyClipboard() != 0 && SetClipboardData(15, mem) != 0; // CF_HDROP
         if !ok {
             GlobalFree(mem);
         }
         CloseClipboard();
-        ok
+        Ok(ok)
     }
 }
 
@@ -142,7 +141,23 @@ fn search_file_copy_caps_before_resolving_paths() {
 #[test]
 fn an_interior_nul_refuses_the_entire_drop_list_before_writing() {
     let paths = [r"C:\good.txt".into(), "C:\\bad\0name.txt".into()];
-    assert_eq!(write_files(&paths, || panic!("invalid payload was prepared"), |_| panic!("the clipboard writer was reached")), Ok(false));
+    assert_eq!(write_files(&paths, || panic!("invalid payload was prepared"), || panic!("the clipboard open was reached")), Ok(false));
+}
+
+#[test]
+fn the_writer_checks_again_before_opening_the_clipboard() {
+    let paths = [r"C:\good.txt".into()];
+    let checked = std::cell::Cell::new(false);
+    assert_eq!(write_files(&paths, || {
+        checked.set(true);
+        Ok(())
+    }, || {
+        assert!(checked.get(), "the writer opened before checking");
+        false
+    }), Ok(false));
+    assert_eq!(write_files(&paths, || Err("Drive changed".into()), || {
+        panic!("refusal reached OpenClipboard")
+    }), Err("Drive changed".into()));
 }
 
 #[test]
@@ -151,5 +166,5 @@ fn a_replacement_character_refuses_the_entire_search_copy() {
     let note = copy_search_files(paths.len(), || copy_search_paths(&paths, |_| {
         panic!("a path with a lossy name reached the clipboard")
     }));
-    assert!(note.contains("couldn't confirm its original name"));
+    assert_eq!(note, "Nothing was copied. Sprawl couldn't verify a name shown with �. Deselect results with � in their path and try again.");
 }
