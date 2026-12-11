@@ -21,6 +21,7 @@ fn from_wide(buf: &[u16]) -> String {
 extern "system" {
     fn GetLogicalDrives() -> u32;
     fn GetDriveTypeW(root: *const u16) -> u32;
+    fn QueryDosDeviceW(device: *const u16, target: *mut u16, max: u32) -> u32;
     fn GetVolumeInformationW(root: *const u16, name: *mut u16, name_len: u32, serial: *mut u32, max: *mut u32, flags: *mut u32, fs: *mut u16, fs_len: u32) -> i32;
     fn GetDiskFreeSpaceExW(root: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
 }
@@ -38,9 +39,72 @@ pub fn picker_name(d: &Drive) -> String {
     format!("[{}] {}", d.root.trim_end_matches('\\'), d.label)
 }
 
+/// The volume serial and current DOS mapping of a local drive.
+type VolumeIdentity = (u32, String);
+pub type LocalVolumes = std::collections::BTreeMap<String, Option<VolumeIdentity>>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VolumeStamp {
+    pub root: String,
+    pub identity: Option<VolumeIdentity>,
+}
+
+impl VolumeStamp {
+    pub fn matches(&self, local: &LocalVolumes) -> bool {
+        self.identity.is_some() && local.get(&self.root) == Some(&self.identity)
+    }
+}
+
+/// The normalized drive-letter root, even if the drive is currently unavailable.
+pub fn drive_root(path: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    let path = std::path::absolute(path).ok()?;
+    let Component::Prefix(prefix) = path.components().next()? else { return None };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else { return None };
+    Some(format!("{}:\\", char::from(letter.to_ascii_uppercase())))
+}
+
+/// Identity of the local drive letter used by a live reading.
+pub fn volume_stamp(path: &Path) -> Option<VolumeStamp> {
+    volume_stamp_with(path, |name| unsafe { GetDriveTypeW(name.as_ptr()) }, |root, name| {
+        let mut serial = 0;
+        let ok = unsafe { GetVolumeInformationW(name.as_ptr(), std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+        (ok != 0).then(|| identity(root, serial)).flatten()
+    })
+}
+
+fn local_drive(kind: u32) -> bool {
+    matches!(kind, 2 | 3 | 5 | 6)
+}
+
+fn volume_stamp_with(path: &Path, kind: impl FnOnce(&[u16]) -> u32, identify: impl FnOnce(&str, &[u16]) -> Option<VolumeIdentity>) -> Option<VolumeStamp> {
+    let root = drive_root(path)?;
+    let name = wide(&root);
+    if !local_drive(kind(&name)) { return None; }
+    let identity = identify(&root, &name);
+    Some(VolumeStamp { root, identity })
+}
+
+fn identity(root: &str, serial: u32) -> Option<VolumeIdentity> {
+    let letter = wide(root.trim_end_matches('\\'));
+    let mut device = [0u16; 1024];
+    let mapped = unsafe { QueryDosDeviceW(letter.as_ptr(), device.as_mut_ptr(), device.len() as u32) };
+    (mapped != 0).then(|| (serial, from_wide(&device)))
+}
+
+pub struct DriveInventory {
+    pub drives: Vec<Drive>,
+    pub local: LocalVolumes,
+}
+
 pub fn drives() -> Vec<Drive> {
+    inventory().drives
+}
+
+pub fn inventory() -> DriveInventory {
     let mask = unsafe { GetLogicalDrives() };
     let mut out = Vec::new();
+    let mut local = LocalVolumes::new();
     for i in 0..26u32 {
         if mask & (1 << i) == 0 {
             continue;
@@ -50,8 +114,9 @@ pub fn drives() -> Vec<Drive> {
         let w = wide(&root);
         let kind = unsafe { GetDriveTypeW(w.as_ptr()) };
         let mut name = [0u16; 261];
+        let mut serial = 0;
         let ok = unsafe {
-            GetVolumeInformationW(w.as_ptr(), name.as_mut_ptr(), 261, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            GetVolumeInformationW(w.as_ptr(), name.as_mut_ptr(), 261, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0)
         };
         let mut label = if ok != 0 { from_wide(&name) } else { String::new() };
         if label.is_empty() {
@@ -63,9 +128,12 @@ pub fn drives() -> Vec<Drive> {
             }
             .to_string();
         }
+        if local_drive(kind) {
+            local.insert(root.clone(), (ok != 0).then(|| identity(&root, serial)).flatten());
+        }
         out.push(Drive { root, label, kind });
     }
-    out
+    DriveInventory { drives: out, local }
 }
 
 /// The fixed drives' roots (`C:\` style), by kind alone: nothing else is asked of any drive.
@@ -90,6 +158,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_volume_probes_include_removable_optical_and_ram_drives() {
+        let path = Path::new(r"d:\Work");
+        for kind in [2, 3, 5, 6] {
+            let stamp = volume_stamp_with(path, |_| kind, |root, _| Some((7, root.into()))).unwrap();
+            assert_eq!(stamp.root, r"D:\");
+            assert_eq!(stamp.identity, Some((7, r"D:\".into())));
+        }
+        for kind in [0, 1, 4] {
+            assert!(volume_stamp_with(path, |_| kind, |_, _| panic!("no local volume to identify")).is_none());
+        }
+    }
+
+    #[test]
+    fn tests_that_contact_windows_volumes_are_opt_in() {
+        let listed = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--list", "--ignored"]).output().unwrap();
+        assert!(listed.status.success());
+        let listed = String::from_utf8(listed.stdout).unwrap();
+        assert!(listed.contains("the_pc_has_drives_and_each_is_named_as_the_picker_says_it: test"));
+        assert!(listed.contains("a_volume_that_is_not_there_gives_no_numbers: test"));
+    }
+
+    #[test]
+    #[ignore = "opt-in test of this Windows machine’s drive inventory"]
     fn the_pc_has_drives_and_each_is_named_as_the_picker_says_it() {
         let all = drives();
         assert!(!all.is_empty(), "a Windows PC has at least one drive");
@@ -101,6 +193,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "opt-in test of Windows volume queries"]
     fn a_volume_that_is_not_there_gives_no_numbers() {
         assert_eq!(disk_space(Path::new(r"?:\no-such-volume")), None);
     }

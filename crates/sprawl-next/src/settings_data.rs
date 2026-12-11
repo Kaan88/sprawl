@@ -268,7 +268,12 @@ pub fn initial(settings: &Settings, env: &Env, p: &Pref) -> Option<String> {
             let cap = settings.num("snapshot_cap_mb").unwrap_or(1024.0) as u32;
             prefs::CAPS_MB.iter().position(|&c| c == cap).unwrap_or(1).to_string()
         }
-        "uninstaller" | "scanExclude" | "programFolders" | "searchDrivesOn" => settings.get(p.key).unwrap_or("").to_string(),
+        "uninstaller" | "scanExclude" | "programFolders" => settings.get(p.key).unwrap_or("").to_string(),
+        "searchDrivesOn" if !settings.legacy_search_drives() => settings.get(p.key).unwrap_or("").to_string(),
+        "searchDrivesOn" => {
+            let fixed: Vec<_> = env.drives.iter().map(|(root, _)| root.clone()).collect();
+            settings.search_drive_lists(&fixed).0.into_iter().collect::<Vec<_>>().join(",")
+        }
         "searchColumns" => settings.get("searchColsHidden").unwrap_or("").to_string(),
         "communityFetch" => on(env.community == Some(true)),
         "oExplorer" => on(env.explorer),
@@ -302,7 +307,7 @@ pub fn is_admin(key: &str) -> bool {
 pub fn not_wired(key: &str) -> bool {
     is_admin(key)
         || matches!(key, "aiWebLookup" | "communityFetch" | "oExplorer" | "ai" | "mcp" | "oAlwaysAdmin")
-        || matches!(key, "searchColumns" | "searchDrivesOn" | "startTab" | "afterScan" | "oTreemap")
+        || matches!(key, "searchColumns" | "startTab" | "afterScan" | "oTreemap")
 }
 
 /// Why a setting is fixed, in the words its row gives.
@@ -311,7 +316,6 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         k if is_admin(k) => "Set in Sprawl running as administrator",
         "oAlwaysAdmin" | "oExplorer" | "communityFetch" | "aiWebLookup" => "Not available here: change it in Sprawl",
         "searchColumns" => "Not available here: this preview's results keep their own columns",
-        "searchDrivesOn" => "Not available here: this preview's Search reads no other drive",
         "startTab" | "afterScan" | "oTreemap" => "Not available here: this preview does not act on it",
         _ => "Not available here",
     }
@@ -327,6 +331,17 @@ impl Draft {
 
     fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
         PREFS.iter().filter_map(|p| Some((p.key, initial(settings, env, p)?))).collect()
+    }
+
+    pub fn set_drives(&mut self, drives: Vec<(String, String)>) {
+        self.env.drives = drives;
+        let key = "searchDrivesOn";
+        if self.values.get(key) == self.orig.get(key) && self.settings.legacy_search_drives() {
+            let roots: Vec<_> = self.env.drives.iter().map(|(root, _)| root.clone()).collect();
+            let on = self.settings.search_drive_lists(&roots).0.into_iter().collect::<Vec<_>>().join(",");
+            self.values.insert(key, on.clone());
+            self.orig.insert(key, on);
+        }
     }
 
     pub fn get(&self, key: &str) -> &str {
@@ -420,6 +435,11 @@ impl Draft {
         for p in changed.iter().filter(|p| p.key != "searchHistory") {
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
             let v = self.get(p.key).to_string();
+            if p.key == "searchDrivesOn" {
+                let fixed = self.env.drives.iter().map(|(root, _)| root.clone()).collect();
+                staged.stage_search_drives(&self.orig[p.key], v, fixed);
+                continue;
+            }
             wizard_logic::stage_pref(&mut staged, p.key, &v, choices, |s| match p.kind {
                 Kind::Switch(_) => s.set_bool(p.key, v == "1"),
                 Kind::Number(k, _) => s.set(p.key, wizard_logic::choice_number(&v, k.floor, k.max).unwrap_or(k.default)),
@@ -900,14 +920,12 @@ pub(crate) mod tests {
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
         d.set("searchDrivesOn", "D:\\");
         d.set("searchMaxHits", "123457");
-        assert_eq!(d.save().unwrap(), ["searchMaxHits"]);
+        assert_eq!(d.save().unwrap(), ["searchDrivesOn", "searchMaxHits"]);
         let saved = Settings::load_from(&file);
         assert_eq!(saved.get("searchMaxHits"), Some("123457"), "a typed number is kept as typed");
-        // the drives Search may read are not this preview's to write (its Search reads none):
-        // none of their keys is touched, so another window's Off list and the legacy switch stay
-        for k in stored_keys("searchDrivesOn") {
-            assert!(saved.get(k).is_none(), "{k}");
-        }
+        assert_eq!(saved.get("searchDrivesOn"), Some(r"D:\"));
+        assert_eq!(saved.get("searchDrivesOff"), Some(""));
+        assert_eq!(saved.bool("oSearchDrives"), Some(false));
         let _ = std::fs::remove_dir_all(root);
     }
 

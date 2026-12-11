@@ -618,7 +618,7 @@ mod tests {
         let mut tree = Tree { volumes: Vec::new(), root_path: PathBuf::from(&root), nodes, errors: 0, method: Default::default() };
         tree.compute_totals();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-        let place = |read_at| crate::search_more::Place { ix: std::sync::Arc::new(sprawl_core::compact::CompactIndex::build(&tree)), as_of: None, read_at, errors: 0, drive: Some("D:\\".into()) };
+        let place = |read_at| crate::search_more::Place { volume: None, ix: std::sync::Arc::new(sprawl_core::compact::CompactIndex::build(&tree)), as_of: None, read_at, errors: 0, drive: Some("D:\\".into()) };
         let p = place(later);
         // (the index keeps its items in its own order: look the folders up by name)
         let id = |name: &str| (0..p.ix.len() as u32).find(|&i| p.ix.name(i) == name).unwrap() as usize;
@@ -687,7 +687,7 @@ mod tests {
         let t = Temp::new("big");
         let root = t.0.display().to_string();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-        let place = |ix| crate::search_more::Place { ix, as_of: None, read_at: later, errors: 0, drive: Some("D:\\".into()) };
+        let place = |ix| crate::search_more::Place { volume: None, ix, as_of: None, read_at: later, errors: 0, drive: Some("D:\\".into()) };
         // 200,000 items in one folder and none protected
         let mut items = vec![("big".to_string(), true, 0)];
         items.extend((0..200_000).map(|i| (format!("file{i}.dat"), false, 1)));

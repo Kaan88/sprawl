@@ -33,7 +33,7 @@ use crate::page::{caption, Hover, Page, View};
 use crate::settings_data::{self, Env, Store};
 use crate::settings_page::{Outcome, SettingsPage, FIND_TIMER, SCROLL};
 use crate::settings_rows::Act;
-use crate::{explorer, Msg, Next};
+use super::{explorer, Msg, Next};
 use mdshared_ui::chrome::WinButton;
 
 /// The window's title while Settings is open.
@@ -258,6 +258,7 @@ impl Next {
                 }
             }
         }
+        self.watch_search_reads(cx);
         cx.request_redraw_all();
     }
 
@@ -278,14 +279,21 @@ impl Next {
         let sp = self.settings_open.as_ref()?;
         let written = sp.draft.settings.clone();
         self.settings_applied.extend(keys.iter().map(|&key| (key, sp.draft.saved_at(key))));
+        if keys.contains(&"searchDrivesOn") {
+            self.scope_applied = self.scope_revision();
+        }
         self.apply_saved_settings(view, &written, keys)
     }
 
-    pub(crate) fn late_settings_saved(&mut self, view: &View, attempt: settings_data::SaveAttempt, written: &Settings) -> Option<usize> {
+    pub(crate) fn late_settings_saved(&mut self, view: &View, attempt: settings_data::SaveAttempt, written: &Settings, scope: Option<u64>) -> Option<usize> {
         let sequence = attempt.sequence;
+        let scope_current = scope.is_some() && self.scope_revision() == scope;
         let keys: Vec<_> = attempt.keys().filter(|&key| {
-            self.settings_applied.get(key).is_none_or(|&applied| applied < sequence)
+            (key != "searchDrivesOn" || scope_current) && self.settings_applied.get(key).is_none_or(|&applied| applied < sequence)
         }).collect();
+        if keys.contains(&"searchDrivesOn") {
+            self.scope_applied = scope;
+        }
         let theme = keys.contains(&settings_data::MODE_KEY);
         if let Some(sp) = self.settings_open.as_mut() {
             sp.late_saved(attempt, written, theme);
@@ -308,6 +316,9 @@ impl Next {
         }
         apply_tuning(&saved);
         self.page.apply_saved(&saved, &stored);
+        if stored.iter().any(|key| matches!(*key, "searchDrivesOn" | "searchDrivesOff" | "snapshots" | "searchSnapshots")) {
+            self.search_settings_changed();
+        }
         if stored.contains(&"oTypes") {
             for tab in [crate::page::TREE_TAB, crate::page::FILES_TAB] {
                 self.view_command(view, tab, crate::tabs::ViewCmd::Layout);

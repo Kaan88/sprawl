@@ -62,6 +62,11 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM, _id: 
 /// without it, naming the switch as `allow_name` does. `shift`: whether Shift is held, which adds
 /// the extended verbs, as in Explorer; asked just before Explorer's menu is filled.
 pub fn show(owner: isize, path: &Path, allowed: bool, allow_name: &str, shift: impl FnOnce() -> bool) -> Result<Shown, String> {
+    show_with_recheck(owner, path, allowed, allow_name, shift, || Ok(()))
+}
+
+/// Show a menu for a checked target, checking again before display and before running its verb.
+pub fn show_with_recheck(owner: isize, path: &Path, allowed: bool, allow_name: &str, shift: impl FnOnce() -> bool, mut recheck: impl FnMut() -> Result<(), String>) -> Result<Shown, String> {
     // an elevation Windows can't confirm counts as elevated
     if sprawl_core::elevation().unwrap_or(true) && !allowed {
         return Err(format!("Not as administrator. You can allow it in Settings > Scanning ({allow_name})."));
@@ -88,6 +93,10 @@ pub fn show(owner: isize, path: &Path, allowed: bool, allow_name: &str, shift: i
                 let _ = DestroyMenu(menu);
                 return Err(q.to_string());
             }
+            if let Err(why) = recheck() {
+                let _ = DestroyMenu(menu);
+                return Err(why);
+            }
             OPEN.with(|o| *o.borrow_mut() = Some((cm.cast::<IContextMenu3>().ok(), cm.cast::<IContextMenu2>().ok())));
             let _ = SetWindowSubclass(hwnd, Some(menu_proc), 0x5345_4C4C, 0);
             let mut pt = POINT::default();
@@ -110,7 +119,9 @@ pub fn show(owner: isize, path: &Path, allowed: bool, allow_name: &str, shift: i
                     ptInvoke: pt,
                     ..Default::default()
                 };
-                cm.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO).map(|_| Shown::Ran(verb)).map_err(|e| e.to_string())
+                invoke_checked(recheck, || {
+                    cm.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO).map(|_| Shown::Ran(verb)).map_err(|e| e.to_string())
+                })
             } else {
                 Ok(Shown::Closed)
             };
@@ -121,6 +132,22 @@ pub fn show(owner: isize, path: &Path, allowed: bool, allow_name: &str, shift: i
         CoTaskMemFree(Some(pidl as *const _));
         r
     }
+}
+
+fn invoke_checked(recheck: impl FnOnce() -> Result<(), String>, invoke: impl FnOnce() -> Result<Shown, String>) -> Result<Shown, String> {
+    recheck().and_then(|()| invoke())
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_recheck_never_invokes_the_chosen_shell_verb() {
+    let invoked = std::cell::Cell::new(false);
+    let result = invoke_checked(|| Err("drive changed".into()), || {
+        invoked.set(true);
+        Ok(Shown::Ran("fixture".into()))
+    });
+    assert_eq!(result, Err("drive changed".into()));
+    assert!(!invoked.get());
 }
 
 /// The verb of menu item `off` ("delete", "rename"...), when it has one.

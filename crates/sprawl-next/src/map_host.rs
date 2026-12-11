@@ -509,10 +509,14 @@ impl Next {
 
     /// The views' row menu for node `n`, at `(x, y)`: the tile's menu acts on the tile alone.
     fn map_row_menu(&mut self, n: usize, x: f32, y: f32) {
-        let Some(t) = self.page.map.tree() else { return };
-        let path = t.path_of(n);
-        let target = Target { surface: Surface::Tree, paths: vec![path], picked: 1, on_scan: true, search: None };
-        self.open_row_menu(target, x, y, false);
+        if let Some(target) = self.map_row_target(n) {
+            self.open_row_menu(target, x, y, false);
+        }
+    }
+
+    fn map_row_target(&self, n: usize) -> Option<Target> {
+        let tree = self.page.map.tree()?;
+        Some(self.view_target(Surface::Tree, vec![tree.path_of(n)], 1, true))
     }
 
     /// The menu bar's map commands: Options > Show > Map and Options > Map's switches, File >
@@ -1007,6 +1011,24 @@ mod tests {
         n.page.map.update_by(slot.w, slot.h, 0.05);
         expected.page.map.update_by(slot.w, slot.h, 0.05);
         assert_eq!(n.page.map.galaxy.vp, expected.page.map.galaxy.vp);
+    }
+
+    #[test]
+    fn a_map_tile_captures_its_scan_identity_for_external_row_actions() {
+        use crate::{RowRun, RowCmd, explore_rows_with, row_action::ROW_DRIVE_CHANGED};
+        use sprawl_shell::drives::{VolumeStamp, drive_root};
+
+        let (mut n, _) = map_window(Mode::Galaxy);
+        let path = n.page.map.tree().unwrap().path_of(2);
+        let root = drive_root(&path).unwrap();
+        let disk = |serial| VolumeStamp { root: root.clone(), identity: Some((serial, "fixture".into())) };
+        n.scan_volume = Some(disk(1));
+        let target = n.map_row_target(2).unwrap();
+        n.scan_volume = Some(disk(2));
+        let RowRun::Explore(rows) = n.resolve_row(RowCmd::Explore, target.clone()) else { panic!("Show in Explorer") };
+        let note = explore_rows_with(&rows, |_| Some(disk(2)), |_| panic!("replacement disk"));
+        assert_eq!(note.as_deref(), Some(ROW_DRIVE_CHANGED));
+        assert_eq!(n.resolve_row(RowCmd::MapHere, target), RowRun::MapHere(path));
     }
 
     #[test]
