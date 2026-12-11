@@ -222,6 +222,21 @@ pub trait Body {
         None
     }
 
+    /// The Advisor's report and the tree it was made from, for the map's Risk and Owner colours.
+    fn map_advice(&self) -> Option<(&Arc<Tree>, &sprawl_shell::advisor_report::Report)> {
+        None
+    }
+
+    /// The paths of the clean-ups this body started since the last call, with when each began:
+    /// the window does not pulse the map for the folder changes they make.
+    fn take_own_deletes(&mut self) -> Vec<(Vec<String>, std::time::Instant)> {
+        Vec::new()
+    }
+
+    /// What this body has running, for the activity pill: it sets what runs and leaves the rest
+    /// as it is. Reads and changes nothing.
+    fn jobs(&self, _running: &mut sprawl_shell::jobs::Running) {}
+
     /// A command from another tab acts on this body's tree with the row the user had there: node
     /// `node` becomes the row this body is on, its folders opened. `redraw` when it did;
     /// `preparing` when this body's rows are not made yet; `refused` when it has no such thing.
@@ -511,6 +526,13 @@ impl Slot {
     pub fn show_said(&mut self, said: Option<&str>) {
         if let Slot::Built(b) = self {
             b.show_said(said);
+        }
+    }
+
+    /// The slot's [`Body::jobs`].
+    pub fn jobs(&self, running: &mut sprawl_shell::jobs::Running) {
+        if let Slot::Built(b) = self {
+            b.jobs(running);
         }
     }
 

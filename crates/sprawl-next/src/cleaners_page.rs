@@ -491,6 +491,9 @@ pub struct CleanersPage {
     saves: Saves,
     pub own: Option<Own>,
     reading: Option<Reading>,
+    /// The paths each clean-up started took, until the window has them (it does not count the
+    /// folder changes they make as changes from outside).
+    pub own_started: Vec<(Vec<String>, std::time::Instant)>,
     pub own_failed: Option<OwnFailed>,
     own_count: u64,
     /// The folders the cleaners look at, and the large ones the quick read leaves out.
@@ -602,6 +605,7 @@ impl CleanersPage {
             saves: Saves { sink, ..Saves::default() },
             own: None,
             reading: None,
+            own_started: Vec::new(),
             own_failed: None,
             own_count: 0,
             roots: None,
@@ -665,6 +669,16 @@ impl CleanersPage {
     /// The report on show.
     pub fn report(&self) -> Option<&Report> {
         self.own.as_ref().map(|o| &o.report)
+    }
+
+    /// What this page has running, for the activity pill: its read of the cleaners' folders, the
+    /// preview's count, and a clean-up (of the tab whose report it is for).
+    pub fn jobs_of(&self, r: &mut sprawl_shell::jobs::Running) {
+        r.cleaners_read |= self.reading.is_some();
+        r.preview |= matches!(self.preview, Some(sprawl_shell::cleaners_logic::PreviewRun::Counting(_)));
+        if self.cleanup.running().is_some() {
+            r.cleanup = Some(if self.flow.origin == Some(Origin::Cleaners) { "TabCleaners" } else { "TabAdvisor" });
+        }
     }
 
     /// The read is going on: how many items it has read so far.
@@ -1216,12 +1230,13 @@ impl CleanersPage {
         let world = self.world();
         let a = self.own.as_ref().map(|o| Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on });
         let hold = clean_flow::Hold { memory: &mut self.memory, memory_error: self.memory_error.as_deref(), recycle_on: self.recycle_on, procs: &mut self.procs, busy: busy || self.flow.file_op, memory_changed: &mut changed };
-        let out = clean_flow::act(&mut self.cleanup, &mut self.flow, h, a.as_ref(), hold, &*world);
+        let mut out = clean_flow::act(&mut self.cleanup, &mut self.flow, h, a.as_ref(), hold, &*world);
         if out.save_memory {
             self.save_memory();
         }
         if out.started {
             self.preview = None;
+            self.own_started.push((std::mem::take(&mut out.own), std::time::Instant::now()));
             crate::advisor_page::keep_awake_while_running();
         }
         if out.again && self.reading.is_none() && !self.picture {
@@ -2767,6 +2782,14 @@ impl CleanersPage {
 }
 
 impl Body for CleanersPage {
+    fn take_own_deletes(&mut self) -> Vec<(Vec<String>, std::time::Instant)> {
+        std::mem::take(&mut self.own_started)
+    }
+
+    fn jobs(&self, running: &mut sprawl_shell::jobs::Running) {
+        self.jobs_of(running);
+    }
+
     fn flush_memory(&mut self, limit: Duration) -> Result<(), String> {
         self.flush_saves(limit)
     }

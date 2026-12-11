@@ -7860,7 +7860,8 @@ pub(crate) mod tests {
     /// asks before each folder it lists, and once told to stop counts nothing.
     #[test]
     fn a_preview_told_to_stop_ends_between_folders() {
-        let base = std::env::temp_dir().join(format!("sprawl-preview-stop-{}-{}", std::process::id(), SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()));
+        // by its long path (a runner's TEMP can be a short 8.3 form, which the walk refuses)
+        let base = crate::fixtures::dir("sprawl-preview-stop");
         for d in ["a", "b", "c", "a\\x", "b\\y"] {
             std::fs::create_dir_all(base.join(d)).unwrap();
             std::fs::write(base.join(d).join("f.bin"), b"12345").unwrap();

@@ -886,6 +886,9 @@ pub struct Acted {
     pub again: bool,
     /// The clean-up started: the page keeps the window awake while it runs.
     pub started: bool,
+    /// The paths the started run takes (lower case): the window does not count the folder
+    /// changes they make as changes from outside.
+    pub own: Vec<String>,
 }
 
 /// A press on the review sheet, the run's bar or the result (1.0.16's AdvReviewBack, AdvOwnOk,
@@ -913,6 +916,7 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
                     flow.started();
                     flow.said = s.said;
                     out.started = true;
+                    out.own = s.paths;
                 }
                 Err(why) => {
                     out.again = why == Refusal::Owed;
