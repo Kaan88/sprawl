@@ -1056,7 +1056,7 @@ impl Next {
             return Some(Hover::Tab(i));
         }
         if self.page.welcome_shown() && l.pane.contains(x, y) {
-            return self.page.welcome.target(x, y).map(Hover::Welcome);
+            return self.page.welcome.target(l.pane, x, y).map(Hover::Welcome);
         }
         if !self.page.on_search() {
             return self.page.filter.clear_rect(l.filter).is_some_and(|r| r.contains(x, y)).then_some(Hover::FilterClear);
@@ -4076,7 +4076,7 @@ impl Next {
                     Hover::Rescan => self.scan_command(cx, "ScanAgain"),
                     Hover::Welcome(welcome::Action::Folder) => self.run(cx, Cmd::SelectFolder),
                     Hover::Welcome(action @ (welcome::Action::Earlier | welcome::Action::More)) => {
-                        self.page.welcome.scroll(action == welcome::Action::More);
+                        self.page.welcome.scroll(l.pane, action == welcome::Action::More);
                         self.page.hover = None;
                     }
                     Hover::Welcome(action) => {
@@ -4094,7 +4094,7 @@ impl Next {
                 cx.request_redraw_all();
             }
             Event::Wheel { dy, .. } if self.page.welcome_shown() && l.pane.contains(self.pointer.0, self.pointer.1) => {
-                if dy != 0.0 && self.page.welcome.scroll(dy < 0.0) {
+                if dy != 0.0 && self.page.welcome.scroll(l.pane, dy < 0.0) {
                     self.page.armed.cancel();
                     self.page.hover = None;
                     cx.request_redraw_all();
@@ -4651,6 +4651,15 @@ pub(crate) struct Args {
     cleaners: Vec<String>,
 }
 
+impl Args {
+    fn search_picture(&self) -> bool {
+        self.scan.is_some() || !self.query.is_empty() || self.help || self.suggest || self.chip_menu.is_some()
+            || self.saved_menu || self.scope_menu || !self.scope_drives.is_empty() || self.reading_dates
+            || !self.recent.is_empty() || !self.pinned.is_empty() || self.columns_menu || self.row_menu.is_some()
+            || !self.hide.is_empty() || self.drive_list
+    }
+}
+
 /// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
 /// `--seconds` with no number, would otherwise open a window that writes the user's settings.
 fn args() -> Result<Args, String> {
@@ -4772,7 +4781,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     }
     if let Some(tab) = a.tab {
         page.tab = tab;
-    } else if a.welcome_fixture || (a.query.is_empty() && a.scan.is_none() && !a.help && !a.saved_menu && !a.scope_menu && a.chip_menu.is_none()) {
+    } else if a.welcome_fixture || !a.search_picture() {
         page.tab = page::TREE_TAB;
     }
     if a.welcome_fixture {

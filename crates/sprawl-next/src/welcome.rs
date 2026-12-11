@@ -38,6 +38,7 @@ pub struct Welcome {
     pub drives: Vec<DriveCard>,
     pub recent: Vec<facts::Recent>,
     hits: Vec<(Action, Rect)>,
+    pane: Option<Rect>,
     first: usize,
 }
 
@@ -71,7 +72,10 @@ impl Welcome {
         }
     }
 
-    pub fn target(&self, x: f32, y: f32) -> Option<Action> {
+    pub fn target(&self, pane: Rect, x: f32, y: f32) -> Option<Action> {
+        if self.pane != Some(pane) {
+            return None;
+        }
         self.hits.iter().find(|(_, r)| r.contains(x, y)).map(|(a, _)| *a)
     }
 
@@ -83,7 +87,10 @@ impl Welcome {
         }
     }
 
-    pub fn scroll(&mut self, forward: bool) -> bool {
+    pub fn scroll(&mut self, pane: Rect, forward: bool) -> bool {
+        if self.pane != Some(pane) {
+            return false;
+        }
         let button = if forward { Action::More } else { Action::Earlier };
         if !self.hits.iter().any(|(a, _)| *a == button) {
             return false;
@@ -95,6 +102,7 @@ impl Welcome {
 
     pub fn paint(&mut self, p: &mut Painter, pane: Rect, pal: &Palette, ink: &Ink, hover: Option<Hover>, pressed: Option<Hover>) {
         self.hits.clear();
+        self.pane = Some(pane);
         let left = pane.x + PAD;
         let width = (pane.w - 2.0 * PAD).min(1100.0);
         let top = pane.y + if pane.h < 350.0 { 12.0 } else { 22.0 };

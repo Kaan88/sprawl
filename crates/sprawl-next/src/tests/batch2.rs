@@ -13,6 +13,10 @@ fn positional_and_picker_paths_share_one_scan_and_one_combined_header() {
     std::fs::write(skip.join("ignored.txt"), b"ignored").unwrap();
 
     let positional = args_from([one.as_os_str().to_owned(), two.as_os_str().to_owned()].into_iter()).unwrap();
+    assert!(!positional.search_picture());
+    for flag in ["--help-list", "--columns-menu", "--drive-list"] {
+        assert!(args_from([flag.into()].into_iter()).unwrap().search_picture());
+    }
     let source = Source::from_picks(positional.folders).unwrap();
     assert_eq!(source, Source::Folders(vec![one.clone(), two.clone()]));
     assert_eq!(Source::from_picks(Vec::new()), None);
@@ -59,6 +63,7 @@ fn welcome_replaces_only_empty_tree_and_file_views_and_dispatches_card_paths() {
         let y = pane.y + 110.0;
         let card = n.target(w, h, pane.x + 40.0, y);
         assert_eq!(card, Some(Hover::Welcome(welcome::Action::Drive(0))));
+        assert_eq!(n.target(w + 100.0, h, pane.x + 40.0, y), None, "a resize needs a new card layout before clicks");
         let Some(Hover::Welcome(action)) = card else { unreachable!() };
         assert_eq!(n.page.welcome.path(action).as_deref(), Some(Path::new(r"C:\")));
         assert_eq!(n.target(w, h, pane.x + 560.0, y), Some(Hover::Welcome(welcome::Action::Folder)));
