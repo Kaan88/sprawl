@@ -449,7 +449,7 @@ pub(crate) fn launch() -> windows_core::Result<()> {
         let restart = a.advisor && first.is_some();
         // dev: a screenshot run reads no settings; SPRAWL_START_TAB=n stands for "Open Sprawl on"
         let choice = s.settings.num("startTab").or_else(|| s.shot.as_ref().and(std::env::var("SPRAWL_START_TAB").ok()).and_then(|v| v.parse().ok()));
-        let tab = look::start_tab(look::start_choice(choice), s.settings.get("lastTab"), first.is_some(), restart);
+        let tab = sprawl_shell::navigation::start_tab(sprawl_shell::navigation::start_choice(choice), s.settings.get("lastTab"), first.is_some(), restart);
         if restart {
             // ticks only become ticks for findings of the new report; the review still asks
             s.advisor.cleanup.carry_over(a.ticks.iter().take(500).map(|p| crate::cleanup::key(p)).collect(), a.ticks_left);
