@@ -346,6 +346,7 @@ impl SettingsPage {
 
     /// Opens section `sec`, with its first group.
     pub fn open(&mut self, sec: usize) {
+        self.disarm();
         self.sec = sec.min(Sec::ALL.len() - 1);
         self.group = 0;
         self.first_page();
@@ -354,6 +355,7 @@ impl SettingsPage {
 
     /// Picks group `g` of the open section (the rail's second level).
     pub fn pick_group(&mut self, g: usize) {
+        self.disarm();
         self.group = g;
         self.first_page();
         if let Some(id) = self.built_all().and_then(|b| b.first.get(g).copied()) {
@@ -407,6 +409,10 @@ impl SettingsPage {
             }
             return;
         }
+        // History on disk is counted, on a worker, when its section is first made
+        if Sec::ALL[sec] == Sec::History {
+            self.draft.history.count_if_needed();
+        }
         let make = |d: &Draft, page: usize| {
             let mut b = settings_rows::build(d, Sec::ALL[sec], only, page);
             b.refresh(d, true);
@@ -426,6 +432,25 @@ impl SettingsPage {
                 }
             }
         }
+    }
+
+    /// Clear History's first press is forgotten (another press, another section or group), as
+    /// 1.0.16 forgets it.
+    fn disarm(&mut self) {
+        if std::mem::take(&mut self.draft.history.disk.armed) {
+            self.remake();
+        }
+    }
+
+    /// History on disk's worker is done: true when the page shows something new (the count, or
+    /// what the clear said).
+    pub fn history_poll(&mut self) -> bool {
+        let changed = self.draft.history.disk.poll();
+        if changed {
+            self.draft.history.jobs.retain(|j| !j.is_finished());
+            self.remake();
+        }
+        changed
     }
 
     /// The forms were made from an older draft (a list changed, Cancel, Reset, Save): make them
@@ -1429,6 +1454,7 @@ impl SettingsPage {
     fn changed(&mut self, slot: Option<&Slot>, value: Value) -> Outcome {
         let Some(slot) = slot else { return Outcome::Redraw };
         self.note = None;
+        self.disarm();
         let text = match &value {
             Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
             Value::Choice(i) => i.to_string(),
@@ -1474,6 +1500,10 @@ impl SettingsPage {
 
     fn pressed(&mut self, slot: Option<&Slot>, press: Option<ControlPress>) -> Outcome {
         let Some(slot) = slot else { return Outcome::Redraw };
+        // Clear History is armed by its first press only until anything else is pressed
+        if *slot != Slot::Act(Act::HistoryClear) {
+            self.disarm();
+        }
         match slot {
             Slot::Item(key, i) => {
                 let mut paths = sprawl_advisor::program_folders::parse(self.draft.get(key)).unwrap_or_default();
@@ -1505,6 +1535,16 @@ impl SettingsPage {
                 Outcome::Redraw
             }
             Slot::Act(a @ (Act::OpenRoaming | Act::OpenLocal)) => Outcome::Open(*a),
+            Slot::Act(Act::HistoryClear) => {
+                self.note = None;
+                if let Some(said) = self.draft.history.press() {
+                    self.note = Some((said, false));
+                }
+                // the button's words change (and the confirmation shows): the keyboard stays on it
+                self.remake();
+                self.reveal = Some("historyDisk");
+                Outcome::Redraw
+            }
             Slot::Act(Act::NotWired(why)) => {
                 self.note = Some((format!("Not available here: {why}."), false));
                 Outcome::Redraw
@@ -1736,6 +1776,95 @@ mod tests {
     fn open(r: &mut Rig, sec: Sec) {
         r.page.open(Sec::ALL.iter().position(|s| *s == sec).unwrap());
         r.draw();
+    }
+
+    /// History on disk's row as the form has it: the button's words (none for a row with no
+    /// button) and the lines under it, to the next heading.
+    fn history_row(p: &mut SettingsPage) -> (Option<String>, Vec<String>) {
+        use mdshared_ui::settings::Row;
+        let b = p.built_all().expect("the History section is made");
+        let rows = b.form.rows();
+        let at = rows.iter().position(|r| match r {
+            Row::Action { label, .. } | Row::Text { label, .. } => label == "History on disk",
+            _ => false,
+        }).expect("the History on disk row");
+        let button = match &rows[at] {
+            Row::Action { button, .. } => Some(button.clone()),
+            _ => None,
+        };
+        let lines = rows[at + 1..].iter().take_while(|r| !matches!(r, Row::Header(_)))
+            .filter_map(|r| match r { Row::Toggle { label, .. } => Some(label.clone()), _ => None }).collect();
+        (button, lines)
+    }
+
+    /// The page's History on disk worker, waited for and taken in.
+    fn history_done(r: &mut Rig) {
+        for job in std::mem::take(&mut r.page.draft.history.jobs) {
+            job.join().unwrap();
+        }
+        assert!(r.page.history_poll());
+        r.draw();
+    }
+
+    /// Settings > History > History on disk on a snapshots folder of the test's own: counted
+    /// when the section opens, Clear asks twice (anything else pressed in between forgets the
+    /// first press), the confirmation says what goes, and the second press deletes those
+    /// snapshots, says so, and counts again.
+    #[test]
+    fn clear_history_asks_twice_says_what_goes_and_clears_it() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        let root = r.root.clone().unwrap();
+        let base = root.join("Local").join("Sprawl").join("snapshots");
+        let now = std::time::SystemTime::now();
+        for (i, name) in ["a", "b"].iter().enumerate() {
+            let data = root.join(name);
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("f.bin"), b"data").unwrap();
+            let tree = sprawl_core::scan(&data, |_| {}).unwrap();
+            sprawl_advisor::history::prepare(&tree, now - std::time::Duration::from_secs(600 - 60 * i as u64), false).save(&base, u64::MAX).unwrap();
+        }
+        r.page.draft.history = crate::settings_data::HistoryLink { base: Some(base.clone()), ..Default::default() };
+        open(&mut r, Sec::History);
+        assert_eq!(history_row(&mut r.page).0, None, "no button while History is being counted");
+        history_done(&mut r);
+        assert_eq!(history_row(&mut r.page), (Some("Clear".to_string()), Vec::new()));
+        // the first press arms it and says what goes; another press forgets it
+        let row = r.page.row_rect("historyDisk").unwrap();
+        let button = Rect::new(row.right() - 60.0, row.y, 40.0, row.h);
+        r.click(button);
+        let (said, lines) = history_row(&mut r.page);
+        assert_eq!(said.as_deref(), Some("Press again to delete them all"));
+        let folders = format!("{} and {}", root.join("a").display(), root.join("b").display());
+        assert!(lines.len() == 1 && lines[0].starts_with("Deletes 2 snapshots (") && lines[0].ends_with(&format!("): the History of {folders}.")), "{lines:?}");
+        assert!(r.page.draft.history.jobs.is_empty() && base.read_dir().unwrap().count() > 2, "nothing deleted on the first press");
+        r.toggle("snapshots");
+        assert_eq!(history_row(&mut r.page), (Some("Clear".to_string()), Vec::new()), "forgotten");
+        // twice: cleared, said, and counted again
+        let row = r.page.row_rect("historyDisk").unwrap();
+        let button = Rect::new(row.right() - 60.0, row.y, 40.0, row.h);
+        r.click(button);
+        r.click(button);
+        assert_eq!(history_row(&mut r.page).0.as_deref(), Some("Clearing\u{2026}"));
+        history_done(&mut r);
+        assert!(sprawl_advisor::history::list(&base).is_empty());
+        let (said, lines) = history_row(&mut r.page);
+        assert_eq!(said, None, "nothing left to clear");
+        assert_eq!(lines, vec!["Deleted 2 snapshots of History.".to_string()]);
+    }
+
+    /// A picture's page has no snapshots folder: its stand-in count shows Clear, and the second
+    /// press says it isn't available here and deletes nothing.
+    #[test]
+    fn a_pictures_clear_history_deletes_nothing() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, false);
+        open(&mut r, Sec::History);
+        assert_eq!(history_row(&mut r.page).0.as_deref(), Some("Clear"));
+        assert!(r.page.draft.history.jobs.is_empty(), "nothing to count");
+        r.page.pressed(Some(&Slot::Act(Act::HistoryClear)), None);
+        assert_eq!(history_row(&mut r.page).0.as_deref(), Some("Press again to delete them all"));
+        r.page.pressed(Some(&Slot::Act(Act::HistoryClear)), None);
+        assert!(r.page.draft.history.jobs.is_empty() && !r.page.draft.history.disk.armed);
+        assert_eq!(r.page.note.as_ref().map(|n| n.0.as_str()), Some("Not available here: this preview has no snapshots folder."));
     }
 
     #[test]

@@ -34,6 +34,9 @@ pub enum Act {
     /// Opens the folder holding the settings (Roaming), or the scan history and logs (Local).
     OpenRoaming,
     OpenLocal,
+    /// History on disk's Clear: the first press arms it, the second clears what the count
+    /// showed (`sprawl_shell::history_disk`).
+    HistoryClear,
     /// Nothing yet; the text is the WinUI function that does it.
     NotWired(&'static str),
 }
@@ -71,6 +74,10 @@ enum Mark {
     Controls(RowControls),
     Suffix(FieldSuffix),
     Describe(String),
+    /// A text row drawn as its label and its value, with no field.
+    Value,
+    /// Disabled, with this line in the place of its help.
+    Disabled(String),
 }
 
 /// A section's form, and what its rows stand for.
@@ -371,10 +378,30 @@ impl<'a> Rows<'a> {
                 self.action(Act::NotWired("PfB_browserBackups: open the browser backup folder"), "Browser database backups", "Open browser backup folder", "");
             }
             "historyDisk" => {
-                let said = env.history.clone().unwrap_or_else(|| NOT_READ.into());
-                // TODO(wizard.rs `PfB_histClear`, HistoryDiskUpdate): Clear deletes every saved
-                // snapshot and asks twice; it goes through the safety gate when it is built.
-                self.action(Act::NotWired("PfB_histClear: sprawl_advisor::history clear, with its second press"), p.label, "Clear\u{2026}", &said);
+                // 1.0.16's row (wizard.rs `historyDisk`): what History holds, and Clear, which
+                // asks twice; the second press clears what the count on screen showed
+                let h = &d.history;
+                let disk = &h.disk;
+                let summary = if h.base.is_none() && disk.counted.is_none() {
+                    NOT_READ.to_string()
+                } else {
+                    wizard_logic::history_disk_summary(&disk.summary(), crate::listing::size)
+                };
+                if disk.clearing() {
+                    let id = self.action(Act::HistoryClear, p.label, "Clearing\u{2026}", "");
+                    self.mark(id, Mark::Disabled(summary));
+                } else if disk.can_clear() {
+                    self.action(Act::HistoryClear, p.label, if disk.armed { "Press again to delete them all" } else { "Clear" }, &summary);
+                } else {
+                    let id = self.add(Slot::Plain, |id| Row::text(id, p.label, summary));
+                    self.mark(id, Mark::Value);
+                }
+                if let (true, Some(Ok(counted))) = (disk.armed, &disk.counted) {
+                    self.note(&sprawl_shell::history_disk::confirm_note(counted, crate::listing::size));
+                }
+                if let Some(note) = &disk.note {
+                    self.note(note);
+                }
             }
             "ai" => {
                 let ai = &env.ai;
@@ -565,6 +592,12 @@ impl Built {
                 }
                 Mark::Describe(t) => {
                     f.describe_action(*id, t.clone());
+                }
+                Mark::Value => {
+                    f.show_as_value(*id);
+                }
+                Mark::Disabled(why) => {
+                    f.set_disabled(*id, Some(why.clone()));
                 }
             }
         }

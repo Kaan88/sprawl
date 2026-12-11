@@ -172,6 +172,48 @@ pub fn picture_section(section: &str) -> (&str, Settings, Env) {
     (id, s, env)
 }
 
+/// A picture's History on disk step, after the section's id (`history+armed`): the id without
+/// it, and the step.
+pub fn history_step(section: &str) -> (&str, Option<&str>) {
+    for step in HISTORY_STEPS {
+        if let Some(id) = section.strip_suffix(&format!("+{step}")) {
+            return (id, Some(step));
+        }
+    }
+    (section, None)
+}
+
+/// History on disk as a picture shows it: Clear pressed once (`armed`, `armed-left` with files
+/// Clear leaves alone), clearing, what a clear said (`cleared`, `left`), nothing saved (`empty`).
+/// Stand-ins only: the picture's page has no snapshots folder, and nothing runs.
+pub const HISTORY_STEPS: [&str; 6] = ["armed-left", "armed", "clearing", "cleared", "left", "empty"];
+
+pub fn picture_history(sp: &mut SettingsPage, step: &str) {
+    use sprawl_advisor::history::{Cleared, Counted};
+    use sprawl_shell::history_disk::HistoryDisk;
+    let stray = PathBuf::from(r"C:\Users\Example\AppData\Local\Sprawl\snapshots\0123456789abcdef");
+    let folders = || ["C:\\Work", "D:\\Photos", "E:\\Archive", "D:\\Music"].iter().map(PathBuf::from).collect::<Vec<_>>();
+    let disk = &mut sp.draft.history.disk;
+    match step {
+        "armed" => disk.armed = true,
+        "armed-left" => {
+            *disk = HistoryDisk::showing(Some(Counted::stand_in(35, 380 << 20, folders(), vec![(stray, 3)])));
+            disk.armed = true;
+        }
+        "clearing" => *disk = HistoryDisk::picture_clearing(Counted::stand_in(38, 412 << 20, folders(), Vec::new())),
+        "cleared" => {
+            *disk = HistoryDisk::showing(Some(Counted::default()));
+            disk.note = Some(sprawl_shell::wizard_logic::clear_note(Ok(Cleared { deleted: 38, left: 0, unknown: Vec::new(), newer: 0 })));
+        }
+        "left" => {
+            *disk = HistoryDisk::showing(Some(Counted::stand_in(2, 24 << 20, vec![PathBuf::from("D:\\Photos")], vec![(stray.clone(), 2)])));
+            disk.note = Some(sprawl_shell::wizard_logic::clear_note(Ok(Cleared { deleted: 35, left: 4, unknown: vec![(stray, 2)], newer: 1 })));
+        }
+        "empty" => *disk = HistoryDisk::showing(Some(Counted::default())),
+        _ => {}
+    }
+}
+
 /// Whether the window is dark in `mode` when the system is `system`.
 pub fn dark_in(mode: usize, system: bool) -> bool {
     match mode {
@@ -232,6 +274,12 @@ impl Next {
         let mut sp = build(self.page.settings.clone(), env, store_for(self.saves), sec, &self.page, system_dark);
         // Save writes through the window's one settings writer, after what the menus asked for
         sp.draft.writer = self.draft_writer();
+        // History on disk counts and clears the window's own History (never in a picture or a
+        // timed run: those show `Env::history`, and never count or clear)
+        if self.saves {
+            sp.draft.history.base = sprawl_advisor::history::base_dir();
+            sp.draft.history.wake = self.history_disk_wake.clone();
+        }
         self.settings_open = Some(sp);
         self.title_before = Some(std::mem::replace(&mut self.page.title, TITLE.into()));
         true
@@ -244,6 +292,8 @@ impl Next {
 
     /// Back or Cancel: the page is dropped, the saved light or dark and the title come back.
     fn close_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+        // a Clear History still running goes on; the window waits for it at its close
+        self.keep_history_clears();
         self.settings_open = None;
         cx.cancel_timer(SCROLL);
         cx.cancel_timer(FIND_TIMER);

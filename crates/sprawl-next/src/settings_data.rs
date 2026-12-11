@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sprawl_advisor::config::{AiConfig, Provider};
+use sprawl_advisor::history::Counted;
+use sprawl_shell::history_disk::HistoryDisk;
 use sprawl_shell::prefs::{self, Kind, Pref, Sec, PREFS};
 use sprawl_shell::settings::{HistoryChoice, Settings};
 use sprawl_shell::theme_options::{self, Opt, Picks, OPTS, THEME_GROUPS};
@@ -52,8 +54,10 @@ pub struct Env {
     pub backups: Option<Vec<String>>,
     /// How many recent searches are kept.
     pub recent: Option<usize>,
-    /// What the saved scans take, said in words.
-    pub history: Option<String>,
+    /// What History holds, for a picture or a test that has no snapshots folder: a stand-in
+    /// count (`Counted::stand_in`), which no Clear can match. The window counts its own
+    /// ([`Draft::history`]).
+    pub history: Option<Counted>,
     /// The AI request log's size, and how many folder labels the AI gave.
     pub log: String,
     pub labels: String,
@@ -80,7 +84,7 @@ impl Env {
             kept: Some(vec!["D:\\Photos".into(), "C:\\Work\\Tax".into()]),
             backups: Some(vec!["Explorer recent lists  \u{b7}  2 Dec 2026  \u{b7}  41 values".into()]),
             recent: Some(12),
-            history: Some("38 snapshots, 412 MiB".into()),
+            history: Some(Counted::stand_in(38, 412 << 20, vec![PathBuf::from("C:\\Work"), PathBuf::from("D:\\Photos"), PathBuf::from("E:\\Archive")], Vec::new())),
             log: "214 KiB".into(),
             labels: "31 folder labels".into(),
             elevated: false,
@@ -203,6 +207,58 @@ pub struct Draft {
     looks_orig: Picks,
     custom: Option<(Picks, usize)>,
     custom_orig: Option<(Picks, usize)>,
+    /// Settings > History > History on disk: the count and Clear's two presses (shared with
+    /// the WinUI front end). Not a setting: Clear acts at once, on a worker.
+    pub history: HistoryLink,
+}
+
+/// Where History on disk counts and clears, and how its worker tells the window it is done.
+#[derive(Default)]
+pub struct HistoryLink {
+    pub disk: HistoryDisk,
+    /// The snapshots folder (`history::base_dir`); None in a picture or a timed run, which
+    /// show [`Env::history`] and never count or clear.
+    pub base: Option<PathBuf>,
+    /// Runs on the worker when its result is in: the window polls the page.
+    pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The workers started (a window waits for a clear before it closes).
+    pub jobs: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl HistoryLink {
+    fn wake(&self) -> impl FnOnce() + Send + 'static {
+        let wake = self.wake.clone();
+        move || {
+            if let Some(w) = wake {
+                w();
+            }
+        }
+    }
+
+    /// Counts History when the row is shown and nothing was counted yet.
+    pub fn count_if_needed(&mut self) {
+        if self.base.is_some() && self.disk.counted.is_none() && !self.disk.busy() {
+            let wake = self.wake();
+            if let Some(job) = self.disk.count(self.base.clone(), wake) {
+                self.jobs.push(job);
+            }
+        }
+    }
+
+    /// A press of Clear: arms, or clears what the count showed ([`HistoryDisk::press`]). With no
+    /// snapshots folder (a picture) the second press says so and deletes nothing.
+    pub fn press(&mut self) -> Option<String> {
+        if self.base.is_none() && self.disk.armed {
+            self.disk.armed = false;
+            return Some("Not available here: this preview has no snapshots folder.".into());
+        }
+        let wake = self.wake();
+        if let Some(job) = self.disk.press(self.base.clone(), wake) {
+            self.jobs.retain(|j| !j.is_finished());
+            self.jobs.push(job);
+        }
+        None
+    }
 }
 
 /// The pseudo-setting a Save of the Theme page's picks is named by: the `look.<option>` keys of
@@ -355,9 +411,11 @@ impl Draft {
         let values = Self::read(&settings, &env);
         let looks = Picks::from_settings(|k| settings.get(k));
         let custom = read_custom(&settings);
+        let history = HistoryLink { disk: HistoryDisk::showing(env.history.clone()), ..Default::default() };
         Draft {
             settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None,
             looks_orig: looks.clone(), looks, custom_orig: custom.clone(), custom,
+            history,
         }
     }
 

@@ -277,6 +277,8 @@ pub(crate) enum Msg {
     /// their cache when they are drawn).
     Prepared,
     HistoryReady,
+    /// Settings' History on disk worker is done (a count, or a clear and the count after it).
+    HistoryDisk,
     /// What the History writer said, and the generation of the scan it saved.
     SnapshotWarning(u64, String),
 }
@@ -502,6 +504,10 @@ struct Next {
     snapshot_saves: Vec<std::thread::JoinHandle<()>>,
     /// How long the close waits for them.
     snapshot_wait: Duration,
+    /// The Clear History workers of Settings pages since left: the close waits for them too.
+    history_clears: Vec<std::thread::JoinHandle<()>>,
+    /// What Settings' History on disk worker calls when it is done (the window's proxy).
+    history_disk_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The thread that writes the settings, once one was written.
     writer: Option<SettingsWriter>,
     settings_applied: std::collections::HashMap<&'static str, u64>,
@@ -1120,6 +1126,8 @@ impl Next {
             export: None,
             snapshot_saves: Vec::new(),
             snapshot_wait: EXPORT_WAIT,
+            history_clears: Vec::new(),
+            history_disk_wake: None,
             writer: None,
             settings_applied: Default::default(),
             map_dt: Instant::now(),
@@ -2146,10 +2154,23 @@ impl Next {
         // all against the one deadline: once it has passed, the rest are only looked at
         let save_done = std::mem::take(&mut self.snapshot_saves).iter()
             .all(|job| finished_within(job, until.saturating_duration_since(Instant::now())));
+        // a Clear History still deleting: its store keeps every chain readable if it is cut off
+        self.keep_history_clears();
+        let clear_done = std::mem::take(&mut self.history_clears).iter()
+            .all(|job| finished_within(job, until.saturating_duration_since(Instant::now())));
+        let cleared = (!clear_done).then(|| "Clear History was still deleting snapshots; some may be left.".to_string());
         let memory = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|slot| slot.body())
             .and_then(|body| body.flush_memory(memory_limit).err());
-        let lines: Vec<_> = [close_note(flushed, export_done, save_done), memory].into_iter().flatten().collect();
+        let lines: Vec<_> = [close_note(flushed, export_done, save_done), cleared, memory].into_iter().flatten().collect();
         (!lines.is_empty()).then(|| lines.join("\n\n"))
+    }
+
+    /// The Settings page's History on disk workers, kept by the window (the page may go first).
+    pub(crate) fn keep_history_clears(&mut self) {
+        if let Some(sp) = self.settings_open.as_mut() {
+            self.history_clears.extend(std::mem::take(&mut sp.draft.history.jobs));
+        }
+        self.history_clears.retain(|j| !j.is_finished());
     }
 
     /// `why` while a clean-up or an uncompress runs (no scan starts, no Windows menu opens),
@@ -2683,6 +2704,11 @@ impl Next {
                 return Some(Msg::Prepared);
             }
             Msg::HistoryReady => {}
+            Msg::HistoryDisk => {
+                if let Some(sp) = self.settings_open.as_mut() {
+                    sp.history_poll();
+                }
+            }
             other => return Some(other),
         }
         None
@@ -4639,6 +4665,8 @@ impl App for Next {
         self.post = Some(Poster::Host(cx.proxy()));
         let proxy = cx.proxy();
         self.page.map.history_wake = Some(Arc::new(move || { proxy.send(Msg::HistoryReady); }));
+        let proxy = cx.proxy();
+        self.history_disk_wake = Some(Arc::new(move || { proxy.send(Msg::HistoryDisk); }));
         // the views' scans are made on workers, which wake the window when one is ready
         let proxy = cx.proxy();
         views_body::wake_with(move || {
@@ -5488,10 +5516,14 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
 /// [`settings_data::Env::demo`]'s (ten drives with `<section>+drives`): nothing of the user's is
 /// read or written.
 pub(crate) fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &mut Gfx, out: &std::path::Path) -> Result<(), String> {
-    let (id, shown, env) = settings_host::picture_section(section);
+    let (plain, history) = settings_host::history_step(section);
+    let (id, shown, env) = settings_host::picture_section(plain);
     let sec = sprawl_shell::prefs::Sec::by_id(id).ok_or_else(|| format!("no section {section}"))?;
     let at = sprawl_shell::prefs::Sec::ALL.iter().position(|s| *s == sec).unwrap_or(0);
     let mut sp = settings_host::build(shown, env, settings_host::store_for(false), at, page, page.dark);
+    if let Some(step) = history {
+        settings_host::picture_history(&mut sp, step);
+    }
     sp.group = a.group;
     if !a.find.is_empty() {
         sp.find_text(&a.find);

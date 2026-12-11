@@ -32,6 +32,18 @@ pub struct HistoryDisk {
 }
 
 impl HistoryDisk {
+    /// The row showing `counted` (a picture's stand-in), with nothing running.
+    pub fn showing(counted: Option<Counted>) -> HistoryDisk {
+        HistoryDisk { counted: counted.map(Ok), ..Default::default() }
+    }
+
+    /// The row as it is while a Clear runs, for a picture: nothing runs, and nothing is polled.
+    #[doc(hidden)]
+    pub fn picture_clearing(counted: Counted) -> HistoryDisk {
+        let (_, rx) = mpsc::channel();
+        HistoryDisk { counted: Some(Ok(counted)), job: Some((true, rx)), ..Default::default() }
+    }
+
     /// What the row says (1.0.16's numbers): snapshots, bytes, of them unreadable now.
     pub fn summary(&self) -> Option<HistoryDiskSummary> {
         self.counted.as_ref().map(|c| c.as_ref().map(|c| (c.snapshots, c.bytes, c.unreadable)).map_err(Clone::clone))
