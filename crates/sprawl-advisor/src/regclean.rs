@@ -2640,7 +2640,9 @@ mod tests {
 
     /// A backup that names a key outside the fixed list is refused whole, before anything is
     /// written; so is a subkey under a part that keeps none; and so is a file not in Sprawl's
-    /// list of backups it wrote.
+    /// list of backups it wrote. Each is refused in the test's form (no part expected, the
+    /// record shown as a snapshot) and in the form Put back calls it (Fable on PR 24: the part
+    /// the row names, and the row's record of what went).
     #[test]
     fn restore_refuses_a_key_outside_the_list() {
         let root = test_root();
@@ -2657,12 +2659,20 @@ mod tests {
         // each refusal below is the one it is about. The same payload unchanged is taken
         remember_done(&dir.0, "good.json", &bytes, part.id, 1, &[0]);
         assert!(restore_plan(&dir.0.join("good.json"), Some(part.id), &BackupRecord::Removed(vec![0])).is_ok(), "a crafted backup passes the record check");
+        // refused in both forms: what each said, the test's form first
+        let refused = |path: &Path| -> [String; 2] {
+            [
+                restore_in(path, &root, None, &BackupRecord::Snapshot).unwrap_err(),
+                restore_in(path, &root, Some(part.id), &BackupRecord::Removed(vec![0])).unwrap_err(),
+            ]
+        };
         let mut backup: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(backup["version"], serde_json::json!(BACKUP_VERSION));
         backup["values"][0]["key"] = serde_json::json!(r"Software\Microsoft\Windows\CurrentVersion\Run");
         remember_done(&dir.0, "bad.json", &serde_json::to_vec(&backup).unwrap(), part.id, 1, &[0]);
-        let err = restore_in(&dir.0.join("bad.json"), &root, None, &BackupRecord::Snapshot).unwrap_err();
-        assert!(err.contains("not one of the fixed keys") && err.contains("nothing was put back"), "{err}");
+        for err in refused(&dir.0.join("bad.json")) {
+            assert!(err.contains("not one of the fixed keys") && err.contains("nothing was put back"), "{err}");
+        }
         // the fixed key is still empty: the refused file wrote nothing anywhere
         assert!(read_all(part, &root).unwrap().is_empty());
 
@@ -2671,23 +2681,27 @@ mod tests {
         let mut backup: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         backup["values"][0]["key"] = serde_json::json!(format!(r"{}\sub", part.key));
         remember_done(&dir.0, "bad2.json", &serde_json::to_vec(&backup).unwrap(), part.id, 1, &[0]);
-        let err = restore_in(&dir.0.join("bad2.json"), &root, None, &BackupRecord::Snapshot).unwrap_err();
-        assert!(err.contains("not one of the fixed keys") && err.contains("nothing was put back"), "{err}");
+        for err in refused(&dir.0.join("bad2.json")) {
+            assert!(err.contains("not one of the fixed keys") && err.contains("nothing was put back"), "{err}");
+        }
         assert!(read_all(part, &root).unwrap().is_empty());
 
         // a part Sprawl doesn't know
         let mut backup: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         backup["part"] = serde_json::json!("registry.explorer/passwords");
         remember_done(&dir.0, "bad3.json", &serde_json::to_vec(&backup).unwrap(), "registry.explorer/passwords", 1, &[0]);
-        let err = restore_in(&dir.0.join("bad3.json"), &root, None, &BackupRecord::Snapshot).unwrap_err();
-        assert!(err.contains("is not a registry part Sprawl knows"), "{err}");
+        for err in refused(&dir.0.join("bad3.json")) {
+            assert!(err.contains("is not a registry part Sprawl knows"), "{err}");
+        }
         assert!(read_all(part, &root).unwrap().is_empty());
 
         // a file of the backup shape that Sprawl never wrote
         let planted = dir.0.join(format!("{PREFIX}0000000001-cc.json"));
         crate::write_local(&planted, &bytes, false).unwrap();
-        let err = restore_in(&planted, &root, None, &BackupRecord::Snapshot).unwrap_err();
-        assert!(err.contains("not one of the backups Sprawl wrote"), "{err}");
+        for err in refused(&planted) {
+            assert!(err.contains("not one of the backups Sprawl wrote"), "{err}");
+        }
+        assert!(read_all(part, &root).unwrap().is_empty());
     }
 
     /// A backup changed after it was written is refused, and a planted file of the shape is not
