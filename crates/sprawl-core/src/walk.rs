@@ -905,8 +905,13 @@ mod tests {
         assert_eq!(tree.nodes[ROOT].files, 1);
         assert!(!tree.nodes.iter().any(|n| n.name == "skip" || n.name == "secret"));
         assert_eq!(walk(&excluded, &p).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        let many = crate::scan_many(&[dir.clone(), dir.join("skip-other")], &Progress::with_exclusions(&[excluded])).unwrap();
-        assert_eq!(many.nodes[ROOT].size, 14);
+        let p = Progress::with_exclusions(std::slice::from_ref(&excluded));
+        let many = crate::scan_many_inventory(&[dir.clone(), dir.join("skip-other")], &p).unwrap();
+        // The second pick is inside the first. The non-excluded file still appears only once.
+        assert_eq!((many.nodes[ROOT].size, many.nodes[ROOT].files), (7, 1));
+        let p = Progress::with_exclusions(std::slice::from_ref(&excluded));
+        let error = crate::scan_many_inventory(&[dir.clone(), excluded], &p).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         fs::remove_dir_all(dir).unwrap();
     }
 
