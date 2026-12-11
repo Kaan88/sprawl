@@ -698,6 +698,13 @@ impl Page {
         self.coverage_card = self.header.coverage_rows(filter).map(crate::coverage_card::Card::new);
     }
 
+    /// The filter box has the keyboard; a focused Welcome card lets go of it, whichever way the
+    /// box was reached (its menu command, a click, the shortcut).
+    pub fn focus_filter_box(&mut self) {
+        self.focus = Focus::Filter;
+        self.welcome.focused = None;
+    }
+
     pub fn welcome_shown(&self) -> bool {
         matches!(self.tab, TREE_TAB | FILES_TAB) && self.tree.is_none() && self.header.job.is_none()
     }

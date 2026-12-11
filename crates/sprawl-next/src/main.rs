@@ -2941,7 +2941,7 @@ impl Next {
         if self.page.on_search() {
             self.show_tab_at(now, page::FILES_TAB);
         }
-        self.page.focus = Focus::Filter;
+        self.page.focus_filter_box();
         self.page.filter.field_mut().select_all();
     }
 
@@ -3965,6 +3965,14 @@ impl Next {
         }
     }
 
+    /// The Welcome cards' keys (Tab, Enter, Space); the filter box has them while it has the keyboard.
+    fn welcome_key(&mut self, pane: Rect, key: &mdshared_ui::host::KeyPress) -> Option<welcome::KeyAction> {
+        if self.page.focus == Focus::Filter {
+            return None;
+        }
+        self.page.welcome.key(pane, key)
+    }
+
     fn window_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         let (w, h) = cx.size();
         let l = self.page.lay(w, h);
@@ -4018,7 +4026,7 @@ impl Next {
         }
         if let Event::Key(key) = &event {
             if self.page.welcome_shown() {
-                if let Some(action) = self.page.welcome.key(l.pane, key) {
+                if let Some(action) = self.welcome_key(l.pane, key) {
                     self.page.focus = Focus::Rows;
                     if let welcome::KeyAction::Activate(action) = action { self.activate_welcome(cx, l.pane, action); }
                     cx.request_redraw_all();
@@ -4036,8 +4044,7 @@ impl Next {
         match out {
             FieldOutcome::Unused => {}
             FieldOutcome::Focus => {
-                self.page.focus = Focus::Filter;
-                self.page.welcome.focused = None;
+                self.page.focus_filter_box();
                 cx.request_redraw_all();
                 return;
             }
@@ -5097,7 +5104,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         page.ui.suggest = search_query::suggest(page.field.text(), caret, &page.suggest_exts()).filter(|_| a.suggest);
     }
     if a.focus_filter {
-        page.focus = Focus::Filter;
+        page.focus_filter_box();
     }
     let (w, h) = a.size;
     let view = View { w, h, active: true, maximized: false, caret_on: true, bar_active: false };

@@ -324,6 +324,38 @@ fn welcome_tabbing_and_activation_follow_the_painted_card_order() {
 }
 
 #[test]
+fn a_focused_welcome_card_does_not_take_the_keys_of_the_filter_box() {
+    let mut n = next();
+    n.page.tab = page::TREE_TAB;
+    n.page.welcome = welcome::fixture();
+    let (w, h) = page::MIN_SIZE;
+    let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
+    let mut bmp = mdshared_text::Bitmap::new(w as u32, h as u32);
+    let mut gfx = Gfx::new();
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+    n.page.paint(&mut painter, &view, None);
+    let pane = n.page.lay(w, h).pane;
+    let key = |name| mdshared_ui::host::KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat: false };
+
+    assert!(n.welcome_key(pane, &key(KeyName::Tab)).is_some());
+    assert!(n.welcome_key(pane, &key(KeyName::Tab)).is_some());
+    assert_eq!(n.page.welcome.focused, Some(welcome::Action::Drive(1)));
+    // Ctrl+Shift+F: the card lets go, and Space and Enter are the box's
+    n.focus_filter(Instant::now());
+    assert_eq!(n.page.focus, Focus::Filter);
+    assert_eq!(n.page.welcome.focused, None, "the box has the keyboard, not the card");
+    for k in [KeyName::Space, KeyName::Enter] {
+        assert!(n.welcome_key(pane, &key(k)).is_none());
+    }
+    // a card still focused while the box has the keyboard (any other route) is not activated either
+    n.page.welcome.focused = Some(welcome::Action::Drive(0));
+    for k in [KeyName::Space, KeyName::Enter, KeyName::Tab] {
+        assert!(n.welcome_key(pane, &key(k)).is_none());
+    }
+    assert_eq!(n.page.welcome.focused, Some(welcome::Action::Drive(0)));
+}
+
+#[test]
 fn combined_details_opens_the_same_coverage_after_a_wide_to_compact_resize() {
     let mut n = next();
     n.page.tab = page::TREE_TAB;
