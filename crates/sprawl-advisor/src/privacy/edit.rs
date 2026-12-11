@@ -219,6 +219,9 @@ const FIREFOX_HISTORY_TABLES: &[&str] = &[
 /// The tables a Firefox form history edit deletes from.
 const FIREFOX_FORMS_TABLES: &[&str] = &["moz_formhistory"];
 
+/// The table a Chromium autofill edit deletes from.
+const CHROMIUM_AUTOFILL_TABLES: &[&str] = &["autofill"];
+
 /// A trigger kept in the database file itself (`sqlite_master`) on one of `tables`: its name
 /// and table, or None. Firefox makes its own triggers TEMP, on its own connection, so none is
 /// kept in the file; one that is was put there by something else, and an edit would set it
@@ -243,7 +246,7 @@ impl Schema {
         let touched = match kind {
             Edit::FirefoxHistory => FIREFOX_HISTORY_TABLES,
             Edit::FirefoxForms => FIREFOX_FORMS_TABLES,
-            Edit::ChromiumAutofill => &[],
+            Edit::ChromiumAutofill => CHROMIUM_AUTOFILL_TABLES,
         };
         if let Some((name, table)) = persistent_trigger(conn, touched).map_err(|_| unknown(browser))? {
             return Err(format!("the database has a trigger Sprawl doesn't know (\"{name}\" on {table}): the edit would set it off, so nothing was changed"));
@@ -624,14 +627,23 @@ fn edit_database(kind: Edit, db: &Path, max_rows: Option<u64>, browser: &str, gu
 /// The read-write half of [`edit_database`]. `max_rows`: the rows the review that confirmed
 /// the run showed, when it is bound to one: an edit that would take out more (rows written
 /// since, or kept in a log the review's read left alone) is rolled back whole.
-fn edit_open(mut conn: Connection, kind: Edit, max_rows: Option<u64>, browser: &str, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
+fn edit_open(conn: Connection, kind: Edit, max_rows: Option<u64>, browser: &str, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
+    edit_open_with(conn, kind, max_rows, browser, guard, &|_| {})
+}
+
+/// [`edit_open`], with `before_tx` run on the connection just before the transaction begins
+/// (a test's change made by someone else in between).
+fn edit_open_with(mut conn: Connection, kind: Edit, max_rows: Option<u64>, browser: &str, guard: &dyn Fn() -> Result<(), String>, before_tx: &dyn Fn(&Connection)) -> Result<u64, String> {
     conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
     // every row keyed to a page that goes is removed by a statement of its own below, and each
     // one is counted; SQLite's own cascades would take some of them silently, so they are off
     conn.execute_batch("PRAGMA foreign_keys = OFF").map_err(|e| format!("the database couldn't be prepared ({e})"))?;
-    let schema = Schema::check(&conn, kind, browser)?;
+    before_tx(&conn);
     // one transaction for every delete: any failure rolls all of it back
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| format!("the edit couldn't be started ({e})"))?;
+    // the format and the triggers checked last inside the transaction, its write lock held: no
+    // one changes them between this check and the deletes
+    let schema = Schema::check(&tx, kind, browser)?;
     // broken links already in the database are its own (the browser repairs them): refuse before
     // anything of Sprawl's is written, and don't blame the edit for them
     match foreign_key_orphan(&tx) {
@@ -1248,6 +1260,29 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_annos"), 3);
         assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_origins"), 4);
 
+    }
+
+    /// Round 6 #5: the last format and trigger check runs inside the edit's own transaction: a
+    /// trigger added after the read-only check, just before the transaction begins, is still
+    /// caught, and nothing is deleted. Chrome's `autofill` is checked too.
+    #[test]
+    fn a_trigger_added_just_before_the_transaction_is_caught_inside_it() {
+        let base = dir("trigger-late");
+        let db_path = base.join("places.sqlite");
+        drop(places_db(&db_path, 89));
+        let conn = Connection::open(&db_path).unwrap();
+        let late = |c: &Connection| c.execute_batch("CREATE TRIGGER late AFTER DELETE ON moz_meta BEGIN DELETE FROM moz_bookmarks; END;").unwrap();
+        let err = edit_open_with(conn, Edit::FirefoxHistory, None, "Firefox", &|| Ok(()), &late).unwrap_err();
+        assert!(err.contains("trigger Sprawl doesn't know (\"late\" on moz_meta)"), "{err}");
+        let c = open(&db_path);
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_bookmarks"), 2, "the bookmarks stay");
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_historyvisits"), 7, "nothing was deleted");
+        // Chrome's autofill: a trigger on the table it empties holds it
+        let web = base.join("Web Data");
+        { let c = web_data_db(&web); c.execute_batch("CREATE TRIGGER planted AFTER DELETE ON autofill BEGIN DELETE FROM credit_cards; END;").unwrap(); }
+        let before = std::fs::read(&web).unwrap();
+        assert!(apply(Edit::ChromiumAutofill, &web, &[], &base.join("bk-web"), "Chrome", &Spare::default()).unwrap_err().contains("trigger Sprawl doesn't know (\"planted\" on autofill)"));
+        assert_eq!(std::fs::read(&web).unwrap(), before, "the database is unchanged");
     }
 
     /// Round 5 #3: a trigger kept in the file on a table the edit touches (Firefox keeps none:
