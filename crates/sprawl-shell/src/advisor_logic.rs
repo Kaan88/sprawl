@@ -96,6 +96,41 @@ pub fn risk_hex(r: Risk) -> &'static str {
     }
 }
 
+/// For each finding of `all`: it counts, not being below another that would remove it too
+/// ([`inside_another`]). The one way a report's `counted` is made, whenever its findings change.
+pub fn counted_of(all: &[Finding]) -> Vec<bool> {
+    all.iter().map(|f| !inside_another(all, f)).collect()
+}
+
+/// Every path `f`'s action needs: its own; for a link run, the kept copy and every copy; for a
+/// privacy set, every file; for an edit, the database.
+pub fn paths_of(f: &Finding) -> Vec<std::path::PathBuf> {
+    let mut out = vec![f.path.clone()];
+    match &f.action {
+        Some(sprawl_advisor::clean::Action::Link { keep, copies }) => out.extend(std::iter::once(keep.clone()).chain(copies.iter().cloned())),
+        Some(sprawl_advisor::clean::Action::Set { files, .. }) => out.extend(files.iter().cloned()),
+        Some(sprawl_advisor::clean::Action::Edit { file, .. }) => out.push(file.clone()),
+        _ => {}
+    }
+    out
+}
+
+/// `f` is covered by a ticked item: another finding of `all` whose path `ticked` holds, with
+/// something to run, holds a path `f`'s action needs ([`paths_of`]; a link run's kept copy
+/// too). Running both would take the same files twice, or take what `f` needs from under it:
+/// `f` doesn't run. An item nobody ticked covers nothing.
+pub fn covered_by_ticked(all: &[Finding], f: &Finding, ticked: &std::collections::HashSet<String>) -> bool {
+    let own = f.path.to_string_lossy().to_lowercase();
+    let paths = paths_of(f);
+    all.iter()
+        .filter(|g| matches!(g.remedy, Remedy::Delete | Remedy::Command) && g.command.is_some())
+        .filter(|g| {
+            let k = g.path.to_string_lossy().to_lowercase();
+            k != own && ticked.contains(&k)
+        })
+        .any(|g| paths.iter().any(|p| sprawl_advisor::finding::within(p, &g.path)))
+}
+
 /// `f` is below another finding in `all` that would remove it too (one with something to run;
 /// an information finding above it doesn't count).
 pub fn inside_another(all: &[Finding], f: &Finding) -> bool {

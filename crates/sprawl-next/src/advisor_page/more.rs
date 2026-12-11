@@ -364,8 +364,9 @@ impl AdvisorPage {
         }
         let cl = self.cl.borrow();
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
-        let review = |f: &Finding| cl.cleanup.review_size(f).0;
-        let plans = Rc::new(follow::goal_plans(r, &tree.path_of(sprawl_core::ROOT), &cl.memory, home.as_deref(), &review, need, &|c| (self.destinations)(c)));
+        let (review, bin_on) = (|f: &Finding| cl.cleanup.review_size(f, cl.recycle_on).0, cl.recycle_on);
+        let figure = |picked: &[usize]| cl.cleanup.plan_figure(&picked.iter().map(|&i| &r.findings[i]).collect::<Vec<_>>(), bin_on);
+        let plans = Rc::new(follow::goal_plans(r, &tree.path_of(sprawl_core::ROOT), &cl.memory, home.as_deref(), &review, &figure, need, &|c| (self.destinations)(c)));
         *self.plans.borrow_mut() = Some(PlansMemo { key, plans: plans.clone() });
         Some((need, plans))
     }

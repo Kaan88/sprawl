@@ -150,7 +150,7 @@ fn options_card(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32) -> f32 {
             y += h + 4.0;
             for &i in option.findings.iter().take(6) {
                 let Some(f) = pg.report.as_ref().and_then(|r| r.findings.get(i)) else { continue };
-                let (bytes, est) = cl.cleanup.review_size(f);
+                let (bytes, est) = cl.cleanup.review_size(f, cl.recycle_on);
                 let line = format!("{}: {}{}", crate::advisor_draw::shown_text(pg, &f.title), if est { "up to " } else { "" }, size(bytes));
                 let h = lines(k, Face::Ui, 12.0, inner - 10.0, &line);
                 if draw {

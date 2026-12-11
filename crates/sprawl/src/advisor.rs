@@ -167,6 +167,8 @@ pub(crate) struct Advisor {
     /// Findings the user added to the plan themselves (lower-case paths): any risk but red.
     /// The ticks, the review and the clean-up running inside the Advisor.
     pub(crate) cleanup: crate::cleanup::Cleanup,
+    /// The Keep list a clean-up's worker would load: what counts are made with and held to.
+    pub(crate) worker_keeps: crate::cleanup::WorkerKeeps,
     /// What the Cleaners section has open.
     pub(crate) cl: crate::cleaners::ClState,
     /// The AI's suggestion of findings to tick (R9): their paths (lower case) and why. Kept by
@@ -1668,8 +1670,14 @@ impl State {
             Ok(b) => {
                 let xaml = self.advisor_foot_xaml();
                 match self.advisor.slot_foot.show(&b, &xaml, in_place) {
-                    Ok(s) => Some(s),
+                    Ok(s) => {
+                        // what the confirmation shows is on screen now: a yes runs that
+                        self.advisor.cleanup.shown_edit_reviews();
+                        Some(s)
+                    }
                     Err(e) => {
+                        // the review still on screen stays what a yes runs
+                        self.advisor.cleanup.unshown_edit_reviews();
                         eprintln!("advisor foot failed to load: {}", e.message());
                         // never silently: the old bar stays, and a press would look like it did nothing
                         crate::state::text(&self.root, "StatusText", &format!("Sprawl couldn't draw this part of the Advisor (a bug inside Sprawl: {}). Nothing was changed.", e.message()));
@@ -1683,7 +1691,10 @@ impl State {
                     }
                 }
             }
-            Err(_) => None,
+            Err(_) => {
+                self.advisor.cleanup.unshown_edit_reviews();
+                None
+            }
         };
         let whole = shown.whole;
         let pieces: Vec<crate::reconcile::Loaded> = shown.loaded.into_iter().chain(foot.into_iter().flat_map(|f| f.loaded)).collect();
@@ -2461,7 +2472,7 @@ impl State {
         let Some(need) = self.goal_bytes() else { return Vec::new() };
         let Some(tree) = self.active_tree() else { return Vec::new() };
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
-        sprawl_shell::advisor_follow::goal_plans(r, &tree.path_of(sprawl_core::ROOT), &self.advisor.memory, home.as_deref(), &|f| self.review_size(f).0, need, &sprawl_shell::advisor_follow::fixed_destinations)
+        sprawl_shell::advisor_follow::goal_plans(r, &tree.path_of(sprawl_core::ROOT), &self.advisor.memory, home.as_deref(), &|f| self.review_size(f).0, &|picked| self.advisor.cleanup.plan_figure(&picked.iter().map(|&i| &r.findings[i]).collect::<Vec<_>>(), self.recycle_on()), need, &sprawl_shell::advisor_follow::fixed_destinations)
     }
 
     fn goal_options_xaml(&self, r: &Report) -> String {
@@ -2618,6 +2629,8 @@ impl State {
             r.nodes.push(n);
             r.findings.push(f);
         }
+        // which rows another covers, made again for the findings as they are now
+        self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
         // what the model asked to remember, and its proposed rules (checked again here)
         let m = &mut self.advisor.memory;
         for p in &run.prefs {
@@ -2653,6 +2666,7 @@ impl State {
         let Some(t) = self.tree.clone() else { return };
         let Some(r) = self.advisor.report.as_mut().filter(|r| r.tree == gen) else { return };
         sprawl_shell::advisor_follow::append_findings(r, &t, &self.advisor.memory, list);
+        self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
         self.advisor.open = None;
         self.advisor.in_use = None;
     }
@@ -2665,6 +2679,7 @@ impl State {
         let Some(t) = self.tree.clone() else { return };
         let Some(r) = self.advisor.report.as_mut().filter(|r| r.tree == gen) else { return };
         sprawl_shell::advisor_follow::merge_growth(r, &t, &self.advisor.memory, std::time::SystemTime::now());
+        self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
     }
 
     /// Look for duplicate files of 50 MB or more, in the background (reads up to 40 GB).
@@ -2814,6 +2829,7 @@ impl State {
         r.findings.remove(i);
         r.nodes.remove(i);
         r.counted.remove(i);
+        self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
         r.kept.push((f, verdict));
         // the lens without it
         let mut lens = vec![0u8; t.nodes.len()];

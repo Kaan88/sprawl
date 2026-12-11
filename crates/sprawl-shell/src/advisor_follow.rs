@@ -49,7 +49,7 @@ pub fn compare(sort: Sort, learning: &sprawl_advisor::learning::Learning, a: &Fi
 /// it was), `destinations` the other fixed drives a game could move to from the scan's drive.
 /// The same gates as a tick apply: a finding held in an open application, not ticked here, or
 /// left out as quiet is not offered. These are alternatives: their totals are not added up.
-pub fn goal_plans(r: &Report, root: &Path, memory: &Memory, home: Option<&Path>, review: &dyn Fn(&Finding) -> u64, need: u64, destinations: &dyn Fn(char) -> Vec<(char, u64, u64)>) -> Vec<sprawl_advisor::goal::OptionPlan> {
+pub fn goal_plans(r: &Report, root: &Path, memory: &Memory, home: Option<&Path>, review: &dyn Fn(&Finding) -> u64, figure: &dyn Fn(&[usize]) -> (u64, bool), need: u64, destinations: &dyn Fn(char) -> Vec<(char, u64, u64)>) -> Vec<sprawl_advisor::goal::OptionPlan> {
     let text = root.to_string_lossy();
     let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
     let volume = text.chars().next().filter(|c| c.is_ascii_alphabetic() && text.get(1..2) == Some(":"));
@@ -78,7 +78,7 @@ pub fn goal_plans(r: &Report, root: &Path, memory: &Memory, home: Option<&Path>,
         .map(|(i, f)| r.counted.get(i).copied().unwrap_or(false) && !r.quiet.contains(&key(&f.path)) && untickable(f, true).is_none() && held_in_app(f).is_none())
         .collect();
     let drives = volume.map(destinations).unwrap_or_default();
-    sprawl_advisor::goal::options(&findings, &counted, &games, &drives, volume, need)
+    sprawl_advisor::goal::options(&findings, &counted, figure, &games, &drives, volume, need)
 }
 
 /// The drives a game could move to from `volume`: the other fixed drives, each counted once.
@@ -395,7 +395,7 @@ mod tests {
         let mut r = report(vec![a.clone(), b.clone(), quiet.clone()]);
         r.quiet.insert(key(&quiet.path));
         let mem = Memory::fresh();
-        let plans = goal_plans(&r, std::path::Path::new(r"C:\sprawl-follow-test-nowhere"), &mem, None, &|f| f.bytes, 1 << 30, &|_| Vec::new());
+        let plans = goal_plans(&r, std::path::Path::new(r"C:\sprawl-follow-test-nowhere"), &mem, None, &|f| f.bytes, &|p| (p.iter().map(|&i| r.findings[i].bytes).sum(), false), 1 << 30, &|_| Vec::new());
         assert!(!plans.is_empty());
         for p in &plans {
             assert!(!p.findings.contains(&2), "{:?}: a finding left out as quiet is never offered", p.kind);
@@ -409,7 +409,7 @@ mod tests {
         let mut other = finding("d", Risk::Green, 900 << 20);
         other.path = PathBuf::from(r"D:\elsewhere\d");
         let r2 = report(vec![other]);
-        let plans = goal_plans(&r2, std::path::Path::new(r"C:\"), &mem, None, &|f| f.bytes, 1 << 30, &|_| Vec::new());
+        let plans = goal_plans(&r2, std::path::Path::new(r"C:\"), &mem, None, &|f| f.bytes, &|p| (p.iter().map(|&i| r2.findings[i].bytes).sum(), false), 1 << 30, &|_| Vec::new());
         assert!(plans.iter().all(|p| p.findings.is_empty()), "the scan's drive only");
     }
 

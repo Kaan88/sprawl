@@ -77,16 +77,21 @@ fn drive(p: &std::path::Path) -> Option<char> {
 
 /// Ordered by cost: green cleanup, cleanup with rebuild/download cost, compression, moves.
 /// Alternatives are separate plans, not totals to add together. `volume` is the goal's drive.
-pub fn options(findings: &[Finding], counted: &[bool], games: &[Game], drives: &[(char, u64, u64)], volume: Option<char>, need: u64) -> Vec<OptionPlan> {
+/// `figure`: for a plan's picked findings (indexes into `findings`), what they free together and
+/// whether that is only an upper bound, from one look at that plan's own selection (the
+/// review's answer for those findings ticked together, not [`Finding::estimate`], nor the
+/// figures of whatever is ticked now). The option's bytes are that figure, and such a plan is
+/// "estimated". `findings`' own sizes only choose the picks.
+pub fn options(findings: &[Finding], counted: &[bool], figure: &dyn Fn(&[usize]) -> (u64, bool), games: &[Game], drives: &[(char, u64, u64)], volume: Option<char>, need: u64) -> Vec<OptionPlan> {
     if need == 0 { return Vec::new(); }
     let allowed: Vec<bool> = findings.iter().enumerate().map(|(i, f)| counted.get(i).copied().unwrap_or(true)
         && volume.is_none_or(|v| drive(&f.path) == Some(v.to_ascii_uppercase()))).collect();
     let green: Vec<bool> = allowed.iter().zip(findings).map(|(&ok, f)| ok && f.risk == Risk::Green).collect();
     let safe = crate::plan::plan(findings, &green, need);
     let all = crate::plan::plan(findings, &allowed, need);
-    let cleanup = |kind, title, cost, picked: Vec<usize>, bytes| OptionPlan {
-        kind, title, cost, estimated: picked.iter().any(|&i| findings[i].estimate()),
-        findings: picked, moves: Vec::new(), bytes,
+    let cleanup = |kind, title, cost, picked: Vec<usize>, _planned: u64| {
+        let (bytes, estimated) = figure(&picked);
+        OptionPlan { kind, title, cost, estimated, findings: picked, moves: Vec::new(), bytes }
     };
     let mut out = vec![cleanup(Kind::Green, "Caches and safe cleanup", "Regenerable files; caches can refill and the first start may be slower.", safe.picked, safe.bytes)];
     if all.picked != out[0].findings {
@@ -149,7 +154,7 @@ mod tests {
             f(r"D:\Cache", Risk::Green, 90 * GB), f(r"C:\Own", Risk::Orange, 100 * GB), compress];
         let game = |name: &str| Game { name: name.into(), path: format!(r"C:\Steam\steamapps\common\{name}").into(), bytes: 7 * GB, destination_need: 10 * GB };
         let gs = vec![game("A"), game("B"), game("A")];
-        let opts = options(&fs, &[true; 5], &gs, &[('C', 200 * GB, 0), ('D', 100 * GB, 20 * GB)], Some('C'), 25 * GB);
+        let opts = options(&fs, &[true; 5], &|p: &[usize]| (p.iter().map(|&i| fs[i].bytes).sum(), false), &gs, &[('C', 200 * GB, 0), ('D', 100 * GB, 20 * GB)], Some('C'), 25 * GB);
         assert_eq!(opts[0].bytes, 2 * GB);
         assert_eq!(opts[1].bytes, 5 * GB);
         assert_eq!(opts[2].bytes, 10 * GB);
@@ -158,14 +163,38 @@ mod tests {
         assert_eq!(moved.moves.len(), 1, "second move cannot consume the reserved 1 GB of headroom");
         assert_eq!(moved.bytes, 12 * GB, "source allocation, not logical size, is freed");
         assert_eq!(moved.moves[0].free_after, 10 * GB);
-        assert!(options(&fs, &[true; 5], &gs, &[], Some('C'), 0).is_empty());
-        assert!(options(&fs, &[true; 5], &gs, &[('D', 100 * GB, 50 * GB)], None, 100 * GB).iter().all(|p| p.moves.is_empty()));
+        assert!(options(&fs, &[true; 5], &|p: &[usize]| (p.iter().map(|&i| fs[i].bytes).sum(), false), &gs, &[], Some('C'), 0).is_empty());
+        assert!(options(&fs, &[true; 5], &|p: &[usize]| (p.iter().map(|&i| fs[i].bytes).sum(), false), &gs, &[('D', 100 * GB, 50 * GB)], None, 100 * GB).iter().all(|p| p.moves.is_empty()));
         // Cleaning a game's child and moving the same game cannot be added together.
         let fs = vec![f(r"C:\Steam\steamapps\common\A\cache", Risk::Green, GB)];
-        let opts = options(&fs, &[true], &[game("A")], &[('D', 100 * GB, 50 * GB)], Some('C'), 25 * GB);
+        let opts = options(&fs, &[true], &|p: &[usize]| (p.iter().map(|&i| fs[i].bytes).sum(), false), &[game("A")], &[('D', 100 * GB, 50 * GB)], Some('C'), 25 * GB);
         assert!(opts.iter().all(|p| p.moves.is_empty()));
         let drives = [('C', 100, 50), ('D', 100, 50), ('E', 100, 50), ('F', 100, 50), ('G', 100, 50)];
         let distinct = destinations_with('C', &drives, |c| match c { 'C' | 'D' => Some("source".into()), 'E' | 'F' => Some("other".into()), _ => None });
         assert_eq!(distinct, vec![('E', 100, 50)], "one capacity per distinct known destination volume");
+    }
+
+    /// Astra on PR 27, rounds 7 #8 and 8 #6: a goal option says "estimated" from the review's
+    /// own answer for its picks, asked of the option's own selection (the picks together): a
+    /// whole delete not yet counted is an upper bound too, though it isn't an estimate by its
+    /// action, and two picks each exact alone may not be exact together.
+    #[test]
+    fn an_option_keeps_the_reviews_up_to() {
+        let mut cache = f(r"C:\Cache\a", Risk::Green, 2 * GB);
+        cache.action = Some(Action::Remove);
+        assert!(!cache.estimate());
+        let mut sibling = cache.clone();
+        sibling.path = r"C:\Cache\b".into();
+        let fs = vec![cache, sibling];
+        assert!(options(&fs, &[true, true], &|_| (GB, true), &[], &[], Some('C'), GB)[0].estimated, "not counted yet: \"up to\"");
+        assert!(!options(&fs, &[true, true], &|_| (GB, false), &[], &[], Some('C'), GB)[0].estimated, "counted: exact");
+        // round 9 #6: the bytes come from the same call as the exactness, for the picks together
+        assert_eq!(options(&fs, &[true, true], &|p: &[usize]| (7 * p.len() as u64, false), &[], &[], Some('C'), GB)[0].bytes, 7);
+        // exact only alone: asked of the plan the option picks, both together
+        let alone = |picked: &[usize]| (0, picked.len() > 1);
+        let both = options(&fs, &[true, true], &alone, &[], &[], Some('C'), 3 * GB);
+        assert_eq!(both[0].findings.len(), 2);
+        assert!(both[0].estimated, "the two together: \"up to\"");
+        assert!(!options(&fs, &[true, true], &alone, &[], &[], Some('C'), GB)[0].estimated, "one alone: exact");
     }
 }
