@@ -389,6 +389,11 @@ impl SettingsPage {
 
     /// Opens section `sec`, with its first group.
     pub fn open(&mut self, sec: usize) {
+        // the Put back question stays over the section it was asked on (the window's shortcut
+        // to Treemap comes here too)
+        if self.asking.is_some() {
+            return;
+        }
         self.sec = sec.min(Sec::ALL.len() - 1);
         self.group = 0;
         self.first_page();
@@ -3104,8 +3109,15 @@ mod tests {
         // No closes it, and puts nothing back
         assert_eq!(press_at(&mut r, no, 1), Outcome::Redraw);
         assert!(r.page.asking().is_none());
-        // asked again: a press on its Put back as drawn hands the backup asked about to the window
+        // asked again: until this question is drawn, the last one's buttons are not its own
         r.page.ask_put_back(0, None);
+        assert_eq!(press_at(&mut r, yes, 1), Outcome::None, "a press where the last card's Put back was");
+        assert!(r.page.asking().is_some());
+        // nor does the window's shortcut change the section under it
+        let sec = r.page.section();
+        r.page.open(0);
+        assert_eq!(r.page.section(), sec);
+        // drawn: a press on its Put back hands the backup asked about to the window
         r.draw();
         let yes = r.page.button_rect("put-back");
         match press_at(&mut r, yes, 1) {

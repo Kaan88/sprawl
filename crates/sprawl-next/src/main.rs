@@ -11367,6 +11367,19 @@ mod tests {
         assert!(PUT_BACK_SEEN.with(|s| s.borrow().is_empty()), "nothing restored");
     }
 
+    /// The shared Cleaners page refuses on its own too: a sealed run's restores nothing, whoever
+    /// asks it.
+    #[test]
+    fn a_sealed_cleaners_page_puts_nothing_back_from_settings() {
+        let mut cl = cleaners_page::CleanersPage::with_policy(cleaners_page::Policy::SEALED);
+        cl.flow.restore_with = Some(put_back_seeing);
+        PUT_BACK_SEEN.with(|s| s.borrow_mut().clear());
+        let offer = sprawl_shell::reg_backups::offer(Some(&settings_data::demo_backups(1)), 0, None).unwrap();
+        let answer = cl.settings_put_back(&offer, None);
+        assert_eq!((answer.said.as_str(), answer.restored), (sprawl_shell::reg_backups::WRITES_NOTHING, None));
+        assert!(PUT_BACK_SEEN.with(|s| s.borrow().is_empty()) && !cl.flow.remake_advisor);
+    }
+
     /// The press is refused while a scan or another file operation runs (1.0.16's
     /// `registry_put_back_refusal`), and the answer is asked again: something that started while
     /// the question was open refuses it too, and nothing is restored.
