@@ -1,0 +1,352 @@
+//! What the Advisor remembers, as both front ends change it: Keep it, Not now and I still use
+//! this on a finding (1.0.16's `advisor_decide`), Undo of such a decision, Forget learning, the
+//! game-library preference, preferences and folder labels (`advisor_indexed`, `memory_cards`),
+//! and Settings' Keep list, whose Add and Remove act at once (`prefs_button`'s `PfB_keepAdd` and
+//! `PfB_unkeep`). The words are 1.0.16's.
+//!
+//! Only the memory and the report on show are changed here. Saving is the caller's: a Keep is
+//! saved at once ([`sprawl_advisor::memory::Memory::save_merged`]) before anything else may act
+//! on it, so a clean-up or a Delete that reads the Keep list from disk before its next item
+//! already finds it.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use sprawl_advisor::memory::{self, Memory, Verdict};
+use sprawl_advisor::{Finding, Remedy};
+use sprawl_core::Tree;
+
+use crate::advisor_report::Report;
+use crate::cleanup_logic::Cleanup;
+
+/// What "Keep it" says when it is pointed at (1.0.16's tool tips): a tip only hides that
+/// suggestion; anything else is never suggested or cleaned again, nor anything inside it.
+pub fn keep_tip(f: &Finding) -> &'static str {
+    if matches!(f.remedy, Remedy::Info | Remedy::Move) {
+        "Never show this suggestion again, and never clean it (what is inside may still be suggested)"
+    } else {
+        "Never suggest or clean this, or anything inside it"
+    }
+}
+pub const LATER_TIP: &str = "Hide it for 30 days";
+pub const STILL_USE_TIP: &str = "Keep this path and learn to rank this kind later; changes no safety rule";
+pub const LIBRARY_TIP: &str = "Stop recommending items under this library's common folder. They remain available under Not recommended again. Forget learning restores recommendations.";
+
+/// "Keep it", "Not now" (and "I still use this", which is a Keep) on finding `f`: remembered in
+/// `memory`, its kind skipped once more in what Sprawl learns. A Keep is of the checked long
+/// name of the item (it must exist and be local); a Keep of a tip (Info, Move) hides only that
+/// suggestion, the path itself still protected. Err: what to say, nothing changed.
+pub fn decide(memory: &mut Memory, f: &Finding, verdict: Verdict) -> Result<(), String> {
+    let path = if verdict == Verdict::Keep {
+        memory::keep_path(&f.path).map_err(|e| format!("Couldn't add this to the Keep list: {e}"))?
+    } else {
+        f.path.clone()
+    };
+    memory.learning.skip(f);
+    if verdict == Verdict::Keep && matches!(f.remedy, Remedy::Info | Remedy::Move) {
+        memory.keep_exact(&path, &f.title);
+    } else {
+        memory.decide(&path, &f.title, verdict);
+    }
+    Ok(())
+}
+
+/// The map's risk code of every node of `tree` inside a finding (the report's `lens`).
+pub fn lens_of(tree: &Tree, findings: &[Finding], nodes: &[Option<usize>]) -> Vec<u8> {
+    let mut lens = vec![0u8; tree.nodes.len()];
+    for (f, n) in findings.iter().zip(nodes) {
+        let Some(n) = *n else { continue };
+        let code = crate::advisor_logic::lens_code(f);
+        let mut stack = vec![n];
+        while let Some(k) = stack.pop() {
+            if k >= lens.len() {
+                continue;
+            }
+            lens[k] = lens[k].max(code);
+            stack.extend_from_slice(&tree.nodes[k].children);
+        }
+    }
+    lens
+}
+
+/// Finding `i` decided on: taken out of report `r` (made from `tree`) and listed among those
+/// hidden by the user's choices; the ticks of what it covered go, and the map's lens is made
+/// without it. The finding's index and everything after it move: a caller's open finding goes.
+pub fn drop_decided(r: &mut Report, i: usize, tree: &Tree, cleanup: &mut Cleanup, verdict: Verdict) -> Option<Finding> {
+    if i >= r.findings.len() {
+        return None;
+    }
+    let f = r.findings.remove(i);
+    r.nodes.remove(i);
+    r.counted.remove(i);
+    cleanup.findings_changed(&r.findings, &mut r.counted);
+    r.kept.push((f.clone(), verdict));
+    r.lens = Arc::new(lens_of(tree, &r.findings, &r.nodes));
+    Some(f)
+}
+
+/// Undo of a decision on `path` (a Keep or a Not now): the hiding decision goes, and the rules
+/// count as changed, so the finding is found again from scratch by the next check (on leaving
+/// Remembered) and comes back where it belongs. Nothing is ticked by it.
+pub fn undo(memory: &mut Memory, path: &Path) {
+    memory.undo_hiding(path);
+    memory.rules_changed();
+}
+pub const UNDONE: &str = "It comes back in Findings when you leave Remembered.";
+
+/// Forget learning (asked first, 1.0.16's words): cleanup and skip counts, fast-refill notes and
+/// game-library preferences go; decisions, labels and approved rules stay.
+pub const FORGET_LEARNING: (&str, &str, &str) = (
+    "Forget learned preferences?",
+    "This resets cleanup/skip statistics, fast-refill notes and game-library preferences. Keep and Not now decisions, folder labels and approved rules stay.",
+    "Forget learning",
+);
+pub fn forget_learning(memory: &mut Memory) {
+    memory.learning = Default::default();
+}
+
+/// Remembered's "Learned on this PC" card, when anything was learned.
+pub fn learned(memory: &Memory) -> Option<String> {
+    let l = &memory.learning;
+    if l.rules.is_empty() && l.cleaned.is_empty() && l.managed_libraries.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} rule histories, {} cleanup measurements, {} game-library preferences. This changes recommendations, never safety grades or permissions. Keep and Not now decisions are separate.",
+        l.rules.len(),
+        l.cleaned.len(),
+        l.managed_libraries.len()
+    ))
+}
+pub const LEARNED_TITLE: &str = "Learned on this PC";
+
+/// The fold over the findings hidden by the user's choices.
+pub fn hidden_line(n: usize, shown: bool) -> String {
+    format!("{n} hidden by your choices ({})", if shown { "hide" } else { "show" })
+}
+
+/// What a hidden finding's row says of why.
+pub fn verdict_word(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Keep => "kept",
+        Verdict::Later => "not now",
+        Verdict::Done => "done",
+    }
+}
+
+/// The fold over the preferences and folder labels.
+pub fn remembers_line(memory: &Memory, shown: bool) -> String {
+    format!("What the advisor remembers: {} preferences, {} folder labels ({})", memory.prefs.len(), memory.labels.len(), if shown { "hide" } else { "show" })
+}
+pub const PREF_PLACEHOLDER: &str = "A preference, like: I still play my Steam games";
+/// A preference's or label's row: its words, and who gave it.
+pub fn pref_row(p: &memory::Pref) -> String {
+    format!("{}{}", p.text, if p.from == memory::From::Model { " (from the AI)" } else { "" })
+}
+pub fn label_row(l: &memory::Label) -> String {
+    format!("{}: {}{}", l.pattern, l.label, if l.from == memory::From::Model { " (from the AI)" } else { "" })
+}
+
+/// Remember (a preference typed by the user). Err: what to say.
+pub fn add_pref(memory: &mut Memory, text: &str) -> Result<(), String> {
+    memory.add_pref(text, memory::From::You).map_err(|e| format!("Not added: {e}."))
+}
+
+/// Forget preference `i`. True when there was one.
+pub fn forget_pref(memory: &mut Memory, i: usize) -> bool {
+    if i >= memory.prefs.len() {
+        return false;
+    }
+    memory.prefs.remove(i);
+    true
+}
+
+/// Forget label `i`: a label on one folder kept it off the unexplained list, so it is looked for
+/// again (the rules count as changed, as after an Undo). True when there was one.
+pub fn forget_label(memory: &mut Memory, i: usize) -> bool {
+    if i >= memory.labels.len() {
+        return false;
+    }
+    let gone = memory.labels.remove(i);
+    if !gone.pattern.contains(['*', '?']) {
+        memory.rules_changed();
+    }
+    true
+}
+
+/// The fold over what learning keeps out of automatic choices, under the findings.
+pub fn quiet_line(n: usize, shown: bool) -> String {
+    format!("Not recommended again: {n} ({})", if shown { "hide" } else { "show" })
+}
+pub const QUIET_NOTE: &str = "Refilled quickly or covered by a game-library preference. Automatic choices leave these out; Cleaners still works directly. Forget learning in Remembered restores recommendations.";
+/// The most rows that fold shows.
+pub const QUIET_SHOWN: usize = 100;
+
+/// Settings' Keep list, "Add": the typed path (quotes and spaces around it dropped) kept, by its
+/// checked long name, titled by its name. Ok: the path kept; Err: what to say, nothing changed.
+pub fn keep_typed(memory: &mut Memory, typed: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(typed.trim().trim_matches('"'));
+    match memory::keep_path(&path) {
+        Ok(path) => {
+            let title = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            memory.decide(&path, &title, Verdict::Keep);
+            Ok(path)
+        }
+        Err(e) => Err(format!("Use the full path of an existing local file or folder. Sprawl couldn't check it ({e}).")),
+    }
+}
+pub fn keep_added(path: &Path) -> String {
+    format!("Added {} to the Keep list.", path.display())
+}
+pub const KEEP_ADD_UNSAVED: &str = "Couldn't save the Keep list. Nothing was added.";
+pub const KEEP_REMOVE_UNSAVED: &str = "Couldn't save the Keep list. Nothing was removed.";
+pub const KEEP_EMPTY: &str = "Nothing yet. Keep on a finding adds it here.";
+pub const KEEP_PLACEHOLDER: &str = "A folder or file to keep, like D:\\Photos";
+pub const KEEP_AT_ONCE: &str = "Add and Remove take effect at once, without Save.";
+
+/// Settings' Keep list, "Remove" of `path` (as the row showed it): its Keep goes.
+pub fn unkeep(memory: &mut Memory, path: &Path) {
+    memory.undo(path);
+}
+
+/// What Remove says once the list is saved: removed, or, when the saved list (merged with
+/// another window's) still keeps it, that another window changed it.
+pub fn unkept(saved: &Memory, path: &Path) -> String {
+    let k = crate::cleanup_logic::key(path);
+    if saved.kept_paths().iter().any(|p| crate::cleanup_logic::key(p) == k) {
+        "Another window changed this Keep. Review the updated list before removing it.".into()
+    } else {
+        format!("{} removed from the Keep list.", path.display())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sprawl_advisor::{Risk, Source};
+
+    fn finding(path: &Path, remedy: Remedy) -> Finding {
+        Finding {
+            path: path.to_path_buf(),
+            owner: None,
+            bytes: 3 << 20,
+            risk: Risk::Green,
+            remedy,
+            command: None,
+            title: "Old cache".into(),
+            evidence: vec![],
+            confidence: 1.0,
+            source: Source::Rule("test.cache".into()),
+            allow_protected: false,
+            trusted: true,
+            builtin: true,
+            on_path: true,
+            action: None,
+            admin: false,
+            carved: Vec::new(),
+            gain: None,
+            forced_from: None,
+        }
+    }
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sprawl-remembered-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("cache").join("inner")).unwrap();
+        d
+    }
+
+    /// Keep it keeps the checked long name and all inside it; the kind is skipped once more.
+    #[test]
+    fn keep_keeps_the_checked_path_and_learns_a_skip() {
+        let d = temp("keep");
+        let f = finding(&d.join("cache"), Remedy::Delete);
+        let mut m = Memory::fresh();
+        decide(&mut m, &f, Verdict::Keep).unwrap();
+        let kept = m.kept_paths();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(crate::cleanup_logic::key(&kept[0]), crate::cleanup_logic::key(&memory::keep_path(&d.join("cache")).unwrap()));
+        assert!(m.hides(&d.join("cache").join("inner")).is_some(), "anything inside it too");
+        assert_eq!(m.learning.rules.get("test.cache").map(|c| c.skipped), Some(1));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A Keep of a path that isn't there, or isn't a plain local path, keeps nothing and says why.
+    #[test]
+    fn a_keep_of_a_missing_path_changes_nothing() {
+        let d = temp("missing");
+        let f = finding(&d.join("gone"), Remedy::Delete);
+        let mut m = Memory::fresh();
+        let e = decide(&mut m, &f, Verdict::Keep).unwrap_err();
+        assert!(e.starts_with("Couldn't add this to the Keep list: "), "{e}");
+        assert!(m.decisions.is_empty() && m.learning.rules.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A Keep of a tip hides that suggestion alone (exact), still protecting the path; Not now
+    /// hides it for 30 days and is no Keep.
+    #[test]
+    fn a_tips_keep_is_exact_and_not_now_is_no_keep() {
+        let d = temp("tip");
+        let mut m = Memory::fresh();
+        decide(&mut m, &finding(&d.join("cache"), Remedy::Move), Verdict::Keep).unwrap();
+        assert!(m.decisions[0].exact && m.kept_paths().len() == 1);
+        let mut m = Memory::fresh();
+        decide(&mut m, &finding(&d.join("cache"), Remedy::Delete), Verdict::Later).unwrap();
+        assert!(m.kept_paths().is_empty() && m.hides(&d.join("cache")).is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Undo takes the hiding decision away and owes a check; it ticks nothing.
+    #[test]
+    fn undo_owes_a_check() {
+        let d = temp("undo");
+        let mut m = Memory::fresh();
+        decide(&mut m, &finding(&d.join("cache"), Remedy::Delete), Verdict::Keep).unwrap();
+        let k = m.kept_paths()[0].clone();
+        assert!(!m.check_owed());
+        undo(&mut m, &k);
+        assert!(m.kept_paths().is_empty() && m.check_owed());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Settings' Add keeps the typed path (quoted or not); a bad one keeps nothing.
+    #[test]
+    fn settings_add_keeps_the_typed_path_and_remove_says_what_happened() {
+        let d = temp("typed");
+        let mut m = Memory::fresh();
+        let p = keep_typed(&mut m, &format!("  \"{}\" ", d.join("cache").display())).unwrap();
+        assert_eq!(m.kept_paths(), vec![p.clone()]);
+        assert_eq!(m.decisions[0].title, "cache");
+        assert!(keep_typed(&mut m, "relative\\path").unwrap_err().starts_with("Use the full path of an existing local file or folder."));
+        assert_eq!(m.kept_paths().len(), 1);
+        let mut after = m.clone();
+        unkeep(&mut after, &p);
+        assert!(after.kept_paths().is_empty());
+        assert_eq!(unkept(&after, &p), format!("{} removed from the Keep list.", p.display()));
+        assert!(unkept(&m, &p).starts_with("Another window changed this Keep."));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Forgetting a label on one folder owes a check; a wildcard one doesn't.
+    #[test]
+    fn forgetting_a_folder_label_owes_a_check() {
+        let mut m = Memory::fresh();
+        m.add_label("C:\\Data\\Old", "old work", memory::From::You).unwrap();
+        m.add_label("C:\\Users\\*\\Saved Games\\*.bak", "backups", memory::From::You).unwrap();
+        let wild = m.labels.iter().position(|l| l.pattern.contains('*')).unwrap();
+        assert!(forget_label(&mut m, wild) && !m.check_owed());
+        assert!(forget_label(&mut m, 0) && m.check_owed() && m.labels.is_empty());
+        assert!(!forget_label(&mut m, 0));
+    }
+
+    /// Remember a preference; Forget it; too short says so.
+    #[test]
+    fn preferences_are_added_and_forgotten() {
+        let mut m = Memory::fresh();
+        assert_eq!(add_pref(&mut m, "no"), Err("Not added: too short.".into()));
+        add_pref(&mut m, "I still play my Steam games").unwrap();
+        assert_eq!(pref_row(&m.prefs[0]), "I still play my Steam games");
+        assert!(forget_pref(&mut m, 0) && m.prefs.is_empty() && !forget_pref(&mut m, 0));
+    }
+}

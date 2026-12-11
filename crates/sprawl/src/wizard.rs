@@ -1403,18 +1403,15 @@ impl State {
             "PfB_keepAdd" => {
                 let fe = self.prefs.fe.clone();
                 let typed = fe.as_ref().and_then(|fe| find::<TextBox>(fe, "PfKeepPath").and_then(|t| t.Text()).ok()).map(|h| h.to_string_lossy()).unwrap_or_default();
-                let path = std::path::PathBuf::from(typed.trim().trim_matches('"'));
-                match sprawl_advisor::memory::keep_path(&path) {
+                self.advisor.memory_ready();
+                let before = self.advisor.memory.clone();
+                match sprawl_shell::remembered::keep_typed(&mut self.advisor.memory, &typed) {
                     Ok(path) => {
-                        self.advisor.memory_ready();
-                        let before = self.advisor.memory.clone();
-                        let title = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-                        self.advisor.memory.decide(&path, &title, sprawl_advisor::memory::Verdict::Keep);
-                        self.prefs.note = Some(if self.save_keep_edit(before) { format!("Added {} to the Keep list.", path.display()) } else {
-                            "Couldn't save the Keep list. Nothing was added.".into()
+                        self.prefs.note = Some(if self.save_keep_edit(before) { sprawl_shell::remembered::keep_added(&path) } else {
+                            sprawl_shell::remembered::KEEP_ADD_UNSAVED.into()
                         });
                     }
-                    Err(e) => self.prefs.note = Some(format!("Use the full path of an existing local file or folder. Sprawl couldn't check it ({e}).")),
+                    Err(e) => self.prefs.note = Some(e),
                 }
             }
             n if n.starts_with("PfB_regBack") => {
@@ -1446,13 +1443,11 @@ impl State {
                 self.advisor.memory_ready();
                 if let Some(p) = self.advisor.memory.kept_paths().get(i).cloned() {
                     let before = self.advisor.memory.clone();
-                    self.advisor.memory.undo(&p);
+                    sprawl_shell::remembered::unkeep(&mut self.advisor.memory, &p);
                     self.prefs.note = Some(if !self.save_keep_edit(before) {
-                        "Couldn't save the Keep list. Nothing was removed.".into()
-                    } else if self.advisor.memory.kept_paths().iter().any(|k| crate::cleanup::key(k) == crate::cleanup::key(&p)) {
-                        "Another window changed this Keep. Review the updated list before removing it.".into()
+                        sprawl_shell::remembered::KEEP_REMOVE_UNSAVED.into()
                     } else {
-                        format!("{} removed from the Keep list.", p.display())
+                        sprawl_shell::remembered::unkept(&self.advisor.memory, &p)
                     });
                 }
             }
