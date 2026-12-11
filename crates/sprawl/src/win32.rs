@@ -3,7 +3,6 @@
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
 
 use std::ffi::c_void;
-use std::path::{Path, PathBuf};
 
 pub type HWND = isize;
 
@@ -452,132 +451,7 @@ pub fn paste_text(owner: HWND) -> Option<String> {
     }
 }
 
-/// The Explorer command line that shows `path` selected: `/select,"C:\a b\c.txt"`.
-///
-/// Explorer parses this line itself rather than argv, and it splits the path at the first
-/// space unless the quotes start right after the comma. Rust's `arg` quotes the whole
-/// switch instead (`"/select,C:\a b\c.txt"`), which Explorer reads as far as
-/// `C:\a` — a path that isn't there — and then opens Documents.
-pub fn select_arg(path: &Path) -> String {
-    format!("/select,\"{}\"", path.display())
-}
-
-/// Show `path` in Explorer: a file is selected inside its folder, a folder opens itself.
-///
-/// The shell call takes the path as a wide string, so spaces, commas, `&`, `#` and
-/// non-ASCII names reach Explorer intact. (`SHOpenFolderAndSelectItems` given a folder's
-/// own pidl opens its *parent* with the folder selected, so a folder is opened as a path,
-/// which needs no `/select,` parsing at all.) `select_arg` is only the fallback.
-pub fn reveal(path: &Path) -> bool {
-    if path.is_dir() {
-        return explorer().arg(path).spawn().is_ok();
-    }
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
-    let w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    unsafe {
-        let pidl = ILCreateFromPathW(windows::core::PCWSTR(w.as_ptr()));
-        if !pidl.is_null() {
-            // a file's pidl as the folder: the item is selected in the folder holding it
-            let ok = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
-            ILFree(Some(pidl));
-            if ok {
-                return true;
-            }
-        }
-    }
-    use std::os::windows::process::CommandExt;
-    explorer().raw_arg(select_arg(path)).spawn().is_ok()
-}
-
-/// The Explorer windows [`reveal_all`] opens for `paths`: one for each folder picked, and one for
-/// each folder holding picked files (a folder picked and holding picked files is one window).
-/// Counting stops once it is past `limit` (the number returned is then `limit + 1`, "more than"),
-/// so a huge pick is not read from the disk path by path.
-pub fn reveal_windows(paths: &[PathBuf], limit: usize) -> usize {
-    windows_for(paths, |p| p.is_dir(), limit)
-}
-
-/// [`reveal_windows`] with the folder-or-not answer given by `is_dir`.
-fn windows_for(paths: &[PathBuf], is_dir: impl Fn(&Path) -> bool, limit: usize) -> usize {
-    use std::collections::BTreeSet;
-    let mut windows: BTreeSet<PathBuf> = BTreeSet::new();
-    for p in paths {
-        if is_dir(p) {
-            windows.insert(p.clone());
-        } else if let Some(parent) = p.parent() {
-            windows.insert(parent.to_path_buf());
-        }
-        if windows.len() > limit {
-            break;
-        }
-    }
-    windows.len()
-}
-
-/// Show every path in `paths` in Explorer: the files of one folder are selected together, in one
-/// window, and each folder picked is opened. At most `max_windows` windows; false, opening
-/// nothing, when that would take more. True when Explorer was started for at least one.
-pub fn reveal_all(paths: &[PathBuf], max_windows: usize) -> bool {
-    use std::collections::BTreeMap;
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
-    // each path is asked of the disk once: for the count and for the grouping below
-    let dirs: std::collections::HashMap<&Path, bool> = paths.iter().map(|p| (p.as_path(), p.is_dir())).collect();
-    let is_dir = |p: &Path| dirs.get(p).copied().unwrap_or(false);
-    if windows_for(paths, is_dir, max_windows) > max_windows {
-        return false;
-    }
-    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(std::iter::once(0)).collect() };
-    let mut by_parent: BTreeMap<PathBuf, Vec<&Path>> = BTreeMap::new();
-    let mut folders = Vec::new();
-    for p in paths {
-        match p.parent() {
-            Some(parent) if !is_dir(p) => by_parent.entry(parent.to_path_buf()).or_default().push(p),
-            _ => folders.push(p),
-        }
-    }
-    let mut ok = false;
-    for (parent, items) in &by_parent {
-        let w = wide(parent);
-        let holds: Vec<_> = items
-            .iter()
-            .filter_map(|p| {
-                let wi = wide(p);
-                let pidl = unsafe { ILCreateFromPathW(windows::core::PCWSTR(wi.as_ptr())) };
-                (!pidl.is_null()).then_some(pidl as *const _)
-            })
-            .collect();
-        let mut shown = false;
-        unsafe {
-            let folder = ILCreateFromPathW(windows::core::PCWSTR(w.as_ptr()));
-            if !folder.is_null() && !holds.is_empty() {
-                shown = SHOpenFolderAndSelectItems(folder, Some(&holds), 0).is_ok();
-            }
-            if !folder.is_null() {
-                ILFree(Some(folder));
-            }
-            for p in &holds {
-                ILFree(Some(*p));
-            }
-        }
-        // a pidl Explorer would not take: the first item, the way one item is shown
-        ok |= shown || reveal(items[0]);
-    }
-    for f in folders {
-        // a picked folder whose files were shown together above is already open
-        if by_parent.contains_key(f) {
-            continue;
-        }
-        ok |= explorer().arg(f).spawn().is_ok();
-    }
-    ok
-}
-
-fn explorer() -> std::process::Command {
-    let exe = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("explorer.exe")).unwrap_or_else(|| PathBuf::from("explorer.exe"));
-    std::process::Command::new(exe)
-}
+pub use sprawl_shell::explorer::{reveal, reveal_all, reveal_windows};
 
 /// Take the window off the screen and the taskbar; the program goes on.
 pub fn hide(h: HWND) {
@@ -944,69 +818,6 @@ pub fn set_app_icon(h: HWND) {
             if icon != 0 {
                 SendMessageW(h, WM_SETICON, which, icon);
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{reveal_windows, select_arg, windows_for};
-    use std::path::Path;
-
-    fn unquoted(arg: &str) -> &str {
-        arg.strip_prefix("/select,\"").and_then(|a| a.strip_suffix('"')).expect("the switch, then one quoted path")
-    }
-
-    #[test]
-    fn the_windows_reveal_all_opens_are_counted() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let base = std::env::temp_dir().join(format!("sprawl-reveal-{}-{nanos}", std::process::id()));
-        let (a, b) = (base.join("a"), base.join("b"));
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        let (a1, a2, b1) = (a.join("one.txt"), a.join("two.txt"), b.join("three.txt"));
-        for f in [&a1, &a2, &b1] {
-            std::fs::write(f, b"x").unwrap();
-        }
-        let p = |f: &Path| f.to_path_buf();
-        // one folder's files: one window; two folders: two
-        assert_eq!(reveal_windows(&[p(&a1), p(&a2)], 10), 1);
-        assert_eq!(reveal_windows(&[p(&a1), p(&b1)], 10), 2);
-        // a picked folder is a window of its own; with its picked files shown in it, one
-        assert_eq!(reveal_windows(&[p(&a), p(&b1)], 10), 2);
-        assert_eq!(reveal_windows(&[p(&a), p(&a1)], 10), 1);
-        assert_eq!(reveal_windows(&[], 10), 0);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// A huge pick is not asked of the disk path by path: counting stops once past the limit.
-    #[test]
-    fn counting_windows_stops_past_the_limit() {
-        let paths: Vec<std::path::PathBuf> = (0..1000).map(|i| std::path::PathBuf::from(format!(r"Z:/d{i}/file.txt"))).collect();
-        let asked = std::cell::Cell::new(0usize);
-        let n = windows_for(&paths, |_| { asked.set(asked.get() + 1); false }, 10);
-        assert_eq!(n, 11, "more than the limit, no more exact than that");
-        assert_eq!(asked.get(), 11, "the rest were never read");
-        assert_eq!(windows_for(&paths[..3], |_| false, 10), 3);
-    }
-
-    #[test]
-    fn select_arg_quotes_the_path_after_the_comma() {
-        // the reported case: the old `arg(format!("/select,{}", …))` let Rust quote the
-        // whole switch, and Explorer stopped at "Downloads" and opened Documents
-        let p = Path::new(r"C:\Users\Someone\Downloads Archive\Old Files\Scripts and tools\tray tool.py");
-        let arg = select_arg(p);
-        assert_eq!(arg, r#"/select,"C:\Users\Someone\Downloads Archive\Old Files\Scripts and tools\tray tool.py""#);
-        assert_eq!(unquoted(&arg), p.display().to_string());
-        assert!(!arg.contains("\"/select"), "the switch itself is never quoted");
-    }
-
-    #[test]
-    fn select_arg_keeps_commas_ampersands_hashes_and_unicode_inside_the_quotes() {
-        for p in [r"C:\a, b\c, d.txt", r"C:\x&y\a & b #1.txt", r"C:\Ölçüm\şğü ı İ.txt", r"C:\plain\file.py", r"C:\"] {
-            let arg = select_arg(Path::new(p));
-            assert_eq!(arg, format!("/select,\"{p}\""));
-            assert_eq!(unquoted(&arg), p);
         }
     }
 }

@@ -42,6 +42,8 @@ pub enum RowCmd {
     ExpandAll,
     /// Copy Name and Size: the rows on screen of the table, with their sizes, on the clipboard.
     CopyInfo,
+    /// Show in the Tree: reveal the current scan's row.
+    InTree,
     /// Show on Treemap: the map's root becomes the row's folder.
     MapHere,
 }
@@ -81,6 +83,8 @@ pub struct Target {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchRows {
     pub rows: Vec<(u32, u32)>,
+    pub primary: Option<(u32, u32)>,
+    pub primary_on_scan: bool,
     pub gen: u64,
     pub place_gen: u64,
 }
@@ -117,11 +121,10 @@ fn row(cmd: RowCmd, text: &'static str, code: char, stock: &'static str, enabled
 /// elevated, or the user allowed the Windows menu as administrator (Settings > Scanning).
 fn rows(target: &Target, windows_allowed: bool) -> Vec<Row> {
     let search = target.surface == Surface::Search;
+    let primary_on_scan = target.search.as_ref().map_or(target.on_scan, |s| s.primary_on_scan);
     let mut out = vec![row(RowCmd::Open, "Open", '\u{E8E5}', glyph::OPEN, true)];
     if search {
-        // the tree: Tree View, Part 3 step 2 (port/views); and only a result of the scan on
-        // screen is in it
-        out.push(row(RowCmd::Off, "Show in the Tree (Ctrl+Enter)", '\u{E8A9}', glyph::OUTLINE, false));
+        out.push(row(RowCmd::InTree, "Show in the Tree (Ctrl+Enter)", '\u{E8A9}', glyph::OUTLINE, primary_on_scan));
     }
     out.push(row(RowCmd::Explore, "Show in Explorer", '\u{EC50}', glyph::FOLDER_OPEN, true));
     if search {
@@ -129,8 +132,7 @@ fn rows(target: &Target, windows_allowed: bool) -> Vec<Row> {
     }
     out.push(row(RowCmd::CommandPrompt, "Command Prompt Here", '\u{E756}', glyph::KEYBOARD, true));
     out.push(row(RowCmd::CopyPath, "Copy Path", '\u{E8C8}', glyph::COPY, true));
-    // a result of Search is no node of the map's tree
-    out.push(Row { sep: true, ..row(if search { RowCmd::Off } else { RowCmd::MapHere }, "Show on Treemap", '\u{E80A}', glyph::TREEMAP, !search) });
+    out.push(Row { sep: true, ..row(RowCmd::MapHere, "Show on Treemap", '\u{E80A}', glyph::TREEMAP, !search || primary_on_scan) });
     // folds the tree: only Tree View has folds (a list of files, or of results, has none)
     out.push(row(RowCmd::ExpandAll, "Expand All", '\u{E8A9}', glyph::OUTLINE, target.surface == Surface::Tree));
     // copies the rows on screen of Tree View or File View; Search's results are not those

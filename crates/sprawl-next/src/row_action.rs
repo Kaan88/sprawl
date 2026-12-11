@@ -31,6 +31,15 @@ impl RowPath {
         self.path.to_string_lossy().to_lowercase()
     }
 
+    /// A derived path keeps the row's recorded volume.
+    pub(crate) fn at(&self, path: &Path) -> Self {
+        Self::new(path.to_path_buf(), self.volume.clone())
+    }
+
+    pub(crate) fn verify(&self, probe: impl FnMut(&Path) -> Option<VolumeStamp>) -> Result<(), String> {
+        with_verified(self, &[], RowUse::Verified, probe, |_, _| ())
+    }
+
     pub(crate) fn scan_folder_with(
         &self,
         probe: impl FnMut(&Path) -> Option<VolumeStamp>,

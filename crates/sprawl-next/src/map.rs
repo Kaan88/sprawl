@@ -50,7 +50,6 @@ pub const ITEM_H: f32 = 26.0;
 pub const CORNER: f32 = 8.0;
 /// The share of the room under the tabs the map takes beside the pane's 1.5 (1.0.16's rows:
 /// 1.5* and 1.25*).
-pub const SHARE: f32 = 1.25;
 
 /// An item of the map bar.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -644,7 +643,6 @@ impl MapView {
         }
         self.scene.selected = self.selected;
         self.scene.highlight_ext = None;
-        self.scene.lens = None;
         self.scene.shrink = None;
         // A selected folder lights up its whole block on the map.
         if self.live.is_none() {

@@ -73,6 +73,23 @@ pub fn volume_stamp(path: &Path) -> Option<VolumeStamp> {
     })
 }
 
+/// A live stamp only if the path resolves to the volume mounted at its drive letter.
+/// Compare Windows volume GUIDs to catch junctions and mounted folders on another disk.
+pub fn resolved_volume_stamp(path: &Path) -> Option<VolumeStamp> {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_READ_ATTRIBUTES};
+
+    let root = drive_root(path)?;
+    let mut options = OpenOptions::new();
+    options.access_mode(FILE_READ_ATTRIBUTES.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_NO_RECALL.0);
+    let drive = sprawl_core::local::volume_path(&options.open(&root).ok()?).ok()?;
+    let target = sprawl_core::local::volume_path(&options.open(path).ok()?).ok()?;
+    if drive.components().next()? != target.components().next()? {
+        return None;
+    }
+    volume_stamp(path)
+}
+
 fn local_drive(kind: u32) -> bool {
     matches!(kind, 2 | 3 | 5 | 6)
 }
@@ -168,6 +185,19 @@ mod tests {
         for kind in [0, 1, 4] {
             assert!(volume_stamp_with(path, |_| kind, |_, _| panic!("no local volume to identify")).is_none());
         }
+    }
+
+    #[test]
+    fn an_existing_local_path_resolves_to_its_recorded_drive() {
+        let folder = std::env::temp_dir();
+        let path = folder.join(format!("sprawl-volume-stamp-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let stamp = volume_stamp(&path);
+        let resolved = resolved_volume_stamp(&path);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+        assert!(stamp.as_ref().is_some_and(|s| s.identity.is_some()));
+        assert_eq!(resolved, stamp);
     }
 
     #[test]

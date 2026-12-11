@@ -138,8 +138,7 @@ pub enum Anchor {
 /// The wording of a command this build does not do, as the Settings page says it.
 pub const NOT_HERE_DELETE: &str = "Not available here: Delete from the results comes in a later step of the port.";
 /// What the greyed rows of a result's menu are waiting for.
-pub const NOT_HERE_ROWS: &str = "Not available here: Delete, Delete Permanently, Overwrite, Show in the Tree and Show on Treemap come in later steps of the port.";
-pub const NOT_HERE_MAP: &str = "Not available here: the map is not ported yet.";
+pub const NOT_HERE_ROWS: &str = "Not available here: Delete, Delete Permanently and Overwrite come in later steps of the port.";
 
 /// The controls' state.
 #[derive(Default)]

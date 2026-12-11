@@ -11,7 +11,7 @@
 //! sprawl-next --time-first-paint [<folder>...] prints the time from the process's creation to
 //!                                              the first frame on screen, and exits
 //! sprawl-next --screenshot <out.png> [<folder>...] [--query <text>] [--dark | --light]
-//!             [--scale <n>] [--size <w>x<h>] [--tab <n>] [--menu <title>[:<downs>]]
+//!             [--scale <n>] [--size <w>x<h>] [--tab <n>] [--menu <title>[:<downs>]] [--search-map]
 //!             [--by-pointer] [--columns-menu] [--hide <column>] [--scan <folder>]
 //!             [--filter <text>] [--no-header] [--drive-list] [--row-menu <row>]
 //!             [--pick <row>] [--focus filter]
@@ -66,6 +66,7 @@ mod map_shot;
 pub(crate) mod menus;
 pub(crate) mod page;
 mod row_action;
+mod search_explorer;
 pub(crate) mod rowmenu;
 pub(crate) mod search_ui;
 pub(crate) mod tabs;
@@ -85,6 +86,8 @@ pub(crate) mod settings_theme;
 mod winicon;
 
 use std::path::{Path, PathBuf};
+use sprawl_shell::search_logic::{MAX_EXPLORE_PICKS, MAX_OPEN};
+use search_explorer::explore_rows_with;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -128,8 +131,6 @@ const PLACE_KEY: &str = "nextWindow";
 const TAB_SLIDE: Duration = Duration::from_millis(400);
 /// How long the filter box waits after a keystroke before it filters.
 const FILTER_WAIT: Duration = Duration::from_millis(250);
-/// At most this many results open (Open) or show in Explorer at once, as the WinUI front end's.
-const MAX_OPEN: usize = 10;
 /// The Windows menu's switch as administrator, and its name (the WinUI front end's admin.rs).
 const SHELL_MENU_KEY: &str = "adminShellMenu";
 const SHELL_MENU_WHAT: &str = "The Windows menu";
@@ -321,7 +322,8 @@ enum RowRun {
     /// A command of a view's body, on tab `.0`.
     View(usize, ViewCmd),
     Windows { path: RowPath, on_scan: bool, picked: usize },
-    MapHere(PathBuf),
+    MapHere(usize),
+    RevealTree(usize),
 }
 
 /// What the window does after a key on the Search page.
@@ -334,6 +336,8 @@ enum KeyAct {
     Menu,
     /// Open the results.
     Open,
+    /// Reveal the focused result in Tree View or Explorer.
+    Reveal,
 }
 
 /// What a secondary press on a Search result opens ([`Next::search_menu`]).
@@ -404,6 +408,7 @@ struct Next {
     saves: bool,
     /// When the tab was last changed: the line under the tabs slides for a moment after.
     tab_moved: Option<Instant>,
+    pending_tree_reveal: Option<(Arc<Tree>, usize)>,
     /// The caret's blink time, read from the system at start.
     blink: Option<Duration>,
     /// Where the pointer was last, for the wheel and the menus.
@@ -944,6 +949,7 @@ impl Next {
             place: Saver::new(),
             saves: !time && seconds.is_none(),
             tab_moved: None,
+            pending_tree_reveal: None,
             blink: None,
             pointer: (-1.0, -1.0),
             mods: Mods::default(),
@@ -1703,7 +1709,10 @@ impl Next {
                 self.page.ui.menu = Some((search_ui::Anchor::Saved, search_ui::saved_menu(&h, &text, keep_on, l.recent, page::menu_look())));
             }
             Hover::UseFilter => self.use_as_filter(now),
-            Hover::MapBtn => self.page.said = Some(search_ui::NOT_HERE_MAP.into()),
+            Hover::MapBtn => {
+                self.page.search_map = !self.page.search_map;
+                self.page.said = None;
+            }
             Hover::DeleteBtn => self.page.said = Some(search_ui::NOT_HERE_DELETE.into()),
             Hover::Scope => {
                 self.open_scope_menu(l.scope, discover_search_drives);
@@ -2013,6 +2022,7 @@ impl Next {
             if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
                 body.leave();
             }
+            self.pending_tree_reveal = None;
             self.page.tab = i;
             self.page.col_menu = None;
             self.page.row_menu = None;
@@ -2325,7 +2335,8 @@ impl Next {
             Msg::Filtered(pattern, base, tree) => self.filtered(pattern, base, tree),
             Msg::Said(note) => self.worker_note(note),
             Msg::Space(subject, asked, space) => { self.page.header.set_space(&subject, asked, space); }
-            Msg::Prepared | Msg::HistoryReady => {}
+            Msg::Prepared => self.finish_tree_reveal(view),
+            Msg::HistoryReady => {}
             other => return Some(other),
         }
         None
@@ -2748,8 +2759,7 @@ impl Next {
             (Focus::Rows, KeyName::PageDown) => self.page.nav(l.rows, Nav::PageDown),
             (Focus::Rows, KeyName::Home) => self.page.nav(l.rows, Nav::Home),
             (Focus::Rows, KeyName::End) => self.page.nav(l.rows, Nav::End),
-            // Enter on the results opens them; Ctrl+Enter (show in the tree) is not here yet
-            (Focus::Rows, KeyName::Enter) if !repeat && mods.ctrl => self.page.said = Some("Not available here: showing a result in Tree View.".into()),
+            (Focus::Rows, KeyName::Enter) if !repeat && mods.ctrl => return KeyAct::Reveal,
             (Focus::Rows, KeyName::Enter) if !repeat => return KeyAct::Open,
             (Focus::Rows, KeyName::Space) if !repeat => {
                 // picks only on rows that are the answer to act on
@@ -2831,6 +2841,18 @@ impl Next {
         }
     }
 
+    fn resolve_search_reveal(&mut self) -> RowRun {
+        self.page.said = None;
+        if !self.page.live() { return RowRun::Nothing; }
+        let Some(&row) = self.page.cursor.and_then(|i| self.page.hits.rows.get(i)) else { return RowRun::Nothing };
+        if let Some(node) = self.page.search_node(row) {
+            self.note_search();
+            RowRun::RevealTree(node)
+        } else {
+            self.search_row_path(row).map_or(RowRun::Nothing, |path| RowRun::Explore(vec![path]))
+        }
+    }
+
     /// What a chosen row of the row menu comes to on what it was opened for: the paths it acts
     /// on, made now that the command and its limit are known, or nothing (said why). A menu on
     /// Search results acts only while their answer is the one on screen and to be acted on; Open
@@ -2841,6 +2863,14 @@ impl Next {
             let same = (s.gen, s.place_gen) == (self.page.hits.gen, self.page.place_gen);
             if !same || !self.page.live() {
                 self.page.said = Some("The results changed since that menu was opened, so nothing was done.".into());
+                return RowRun::Nothing;
+            }
+            if matches!(cmd, RowCmd::InTree | RowCmd::MapHere) {
+                let Some(node) = s.primary.and_then(|row| self.page.search_node(row)) else { return RowRun::Nothing };
+                return self.node_navigation(cmd, node);
+            }
+            if cmd == RowCmd::Explore && s.rows.len() > MAX_EXPLORE_PICKS {
+                self.page.said = Some(commands_logic::explore_picks_limit_note(s.rows.len(), MAX_OPEN));
                 return RowRun::Nothing;
             }
             if cmd == RowCmd::CopyPath {
@@ -2857,15 +2887,7 @@ impl Next {
             }
             let paths = s.rows.iter().filter_map(|&row| self.search_row_path(row));
             match cmd {
-                RowCmd::Open => paths.collect(),
-                RowCmd::Explore => {
-                    let mut seen = std::collections::HashSet::new();
-                    // Keep later origins of these paths, even after reaching the window limit.
-                    paths.filter(|p| {
-                        let key = p.path_key();
-                        seen.contains(&key) || (seen.len() < MAX_OPEN && seen.insert(key))
-                    }).collect()
-                }
+                RowCmd::Open | RowCmd::Explore => paths.collect(),
                 _ => paths.take(1).collect(),
             }
         } else {
@@ -2886,8 +2908,19 @@ impl Next {
             RowCmd::ScanHere => RowRun::ScanHere(paths.into_iter().next().unwrap()),
             RowCmd::CommandPrompt => RowRun::CommandPrompt(paths.into_iter().next().unwrap()),
             RowCmd::Windows => RowRun::Windows { path: paths.into_iter().next().unwrap(), on_scan: target.on_scan, picked: target.picked },
-            RowCmd::MapHere if target.surface != Surface::Search => RowRun::MapHere(paths[0].named_path().to_path_buf()),
-            RowCmd::MapHere => RowRun::Nothing,
+            RowCmd::InTree | RowCmd::MapHere => {
+                let node = self.page.map.tree().and_then(|tree| sprawl_advisor::find_path(tree, paths[0].named_path()));
+                node.map_or(RowRun::Nothing, |n| self.node_navigation(cmd, n))
+            }
+        }
+    }
+
+    fn node_navigation(&mut self, cmd: RowCmd, node: usize) -> RowRun {
+        if cmd == RowCmd::InTree {
+            self.note_search();
+            RowRun::RevealTree(node)
+        } else {
+            RowRun::MapHere(node)
         }
     }
 
@@ -2912,11 +2945,7 @@ impl Next {
             RowRun::Nothing => {}
             RowRun::Open(paths) => self.open_paths(paths),
             RowRun::OpenOne(row) => self.open_paths(vec![row]),
-            RowRun::Explore(rows) => {
-                if let Some(why) = explore_rows_with(&rows, drives::volume_stamp, |path| { platform::reveal_in_file_manager(path); }) {
-                    self.refuse(why);
-                }
-            }
+            RowRun::Explore(rows) => self.explore_paths(rows),
             RowRun::ScanHere(row) => {
                 if let Some(proxy) = self.proxy.clone() {
                     let ask = self.ask_scan();
@@ -2929,12 +2958,8 @@ impl Next {
             RowRun::Copy(paths) => self.page.said = Some(copy_paths(&paths)),
             RowRun::View(tab, v) => { self.view_command(&view_of(cx), tab, v); }
             RowRun::Windows { path, on_scan, picked } => self.windows_menu(cx, &path, on_scan, picked),
-            RowRun::MapHere(path) => {
-                let node = self.page.map.tree().and_then(|tree| sprawl_advisor::find_path(tree, &path));
-                if let Some(node) = node {
-                    self.page.map.show_here(node);
-                }
-            }
+            RowRun::MapHere(node) => { self.page.map.show_here(node); }
+            RowRun::RevealTree(node) => self.map_reveal(&view_of(cx), cx.now(), node),
         }
     }
 
@@ -3356,6 +3381,22 @@ impl Next {
         }
     }
 
+    fn reveal_tree_node(&mut self, view: &View, node: usize) {
+        self.pending_tree_reveal = None;
+        if self.carry_row(view, node).preparing {
+            self.pending_tree_reveal = self.page.shown_tree().cloned().map(|tree| (tree, node));
+        }
+        self.page.focus = Focus::Rows;
+    }
+
+    fn finish_tree_reveal(&mut self, view: &View) {
+        if let Some((tree, node)) = self.pending_tree_reveal.take() {
+            if self.page.shown_tree().is_some_and(|shown| Arc::ptr_eq(shown, &tree)) {
+                self.reveal_tree_node(view, node);
+            }
+        }
+    }
+
     /// Node `node` (the row the user had on another tab) becomes the row Tree View is on: what
     /// Tree View's body made of it ([`tabs::Body::carry`]).
     fn carry_row(&mut self, view: &View, node: usize) -> Done {
@@ -3565,6 +3606,23 @@ impl Next {
         });
     }
 
+    fn explore_paths(&mut self, rows: Vec<RowPath>) {
+        if self.bench.is_some() {
+            self.refuse("That command is unavailable during --map-times.");
+            return;
+        }
+        let Some(proxy) = self.proxy.clone() else { return };
+        std::thread::spawn(move || {
+            if let Some(note) = explore_rows_with(&rows, drives::volume_stamp,
+                |p| std::fs::metadata(p).ok().map(|m| m.is_dir()),
+                drives::resolved_volume_stamp,
+                |window, check| sprawl_shell::explorer::reveal_window_with(window, check),
+            ) {
+                proxy.send(Msg::Said(note));
+            }
+        });
+    }
+
     /// Start a console in the row's folder. The worker checks the drive when it runs.
     fn command_prompt(&self, row: RowPath) {
         let Some(proxy) = self.proxy.clone() else { return };
@@ -3612,17 +3670,6 @@ fn open_rows_with(
         launch(path).map_err(|err| format!("Couldn't open {}: {err}", path.display()))?;
         Ok(Some(format!("{} {}", if folder { "Opened" } else { "Opening" }, path.display())))
     })
-}
-
-fn explore_rows_with(
-    rows: &[RowPath],
-    probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
-    mut reveal: impl FnMut(&Path),
-) -> Option<String> {
-    for_distinct_rows(rows, MAX_OPEN, RowUse::Verified, probe, |path, _| {
-        reveal(path);
-        Ok(None)
-    }).and_then(Result::err)
 }
 
 fn command_prompt_with(
@@ -4061,6 +4108,10 @@ impl Next {
                     KeyAct::Done => {}
                     KeyAct::Menu => return self.menu_key(cx, &l),
                     KeyAct::Open => self.open_search_rows(cx),
+                    KeyAct::Reveal => {
+                        let action = self.resolve_search_reveal();
+                        self.run_row_action(cx, action);
+                    }
                 }
                 cx.request_redraw_all();
             }
@@ -4553,6 +4604,7 @@ pub(crate) struct Args {
     /// Pictures of the map (`--map <view>`, `--paint <colour>`, `--hover <x>,<y>`, `--history
     /// <n>`, `--map-menu more|paint`, `--scanning`), on Tree View or File View over `--scan`.
     map: map_shot::MapShot,
+    search_map: bool,
     history_root: Option<PathBuf>,
     /// `--map-times <folder> <out-dir>`: the map's measuring run in the window.
     map_times: Option<(PathBuf, PathBuf)>,
@@ -4624,6 +4676,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--group") => a.group = text().parse().unwrap_or(0),
             Some("--find") => a.find = text(),
             Some("--map") => a.map.view = Some(text()),
+            Some("--search-map") => a.search_map = true,
             Some("--paint") => a.map.paint = Some(text()),
             Some("--hover") => a.map.hover = text().split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))),
             Some("--history") => a.map.history = text().parse().ok(),
@@ -4682,6 +4735,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         page.tab = tab;
     }
     page.show_header = !a.no_header;
+    page.search_map = a.search_map;
     if page.on_search() {
         for title in &a.hide {
             let k = page.table.columns().iter().position(|c| c.title.eq_ignore_ascii_case(title)).ok_or_else(|| format!("no column {title}"))?;
@@ -4808,7 +4862,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     if page.map_slot(&view).is_some() {
         map_shot::prepare(&mut page, &a.map, &view, a.scale, a.scan.as_deref())?;
     } else if a.map.wanted() {
-        return Err("the map is on Tree View and File View over a scan: --tab 0 --scan <folder>".into());
+        return Err("the map needs --scan <folder> and either --tab 0, --tab 1, or --search-map".into());
     }
     let l = page.lay(w, h);
     // a tab with a view in it: set up as the flags ask, over its own layout (drawn above)
@@ -5688,13 +5742,8 @@ mod tests {
         assert!(n.page.ui.help && n.page.help_shown());
         n.fire_search(Instant::now(), Hover::Help, &l);
         assert!(!n.page.ui.help);
-        // Delete and Map are shown and say so; nothing else happens
-        for (hover, word) in [(Hover::DeleteBtn, "Delete"), (Hover::MapBtn, "map")] {
-            n.page.said = None;
-            n.fire_search(Instant::now(), hover, &l);
-            let said = n.page.said.clone().unwrap_or_default();
-            assert!(said.starts_with("Not available here") && said.contains(word), "{said}");
-        }
+        n.fire_search(Instant::now(), Hover::DeleteBtn, &l);
+        assert_eq!(n.page.said.as_deref(), Some(search_ui::NOT_HERE_DELETE));
         // Use as filter: one pattern goes to the filter box and File View comes up; a search that
         // is more than a pattern says why not
         type_in(&mut n, "report 2024");
@@ -7996,6 +8045,99 @@ mod tests {
         n
     }
 
+    #[test]
+    fn on_scan_search_navigation_reveals_the_primary_row_and_expands_its_ancestors() {
+        let (mut n, answers) = dispatching();
+        let tree = fixture();
+        let (cache, _) = with_views(&mut n, &tree, true);
+        n.page.places.push(Arc::new(find::of_scan(tree)));
+        n.set_box("ext:bin", 7);
+        assert!(answer(&mut n, &answers));
+        let i = n.page.hits.rows.iter().position(|&row| n.page.search_node(row) == Some(4)).unwrap();
+        let target = n.search_menu(i, false, false).unwrap();
+        let SearchMenu::Rows(target) = target else { panic!("row menu") };
+        let menu = RowMenu::new(target.clone(), 0.0, 0.0, page::menu_look(), false, true);
+        assert!(menu.menu.items.iter().any(|row| row.id == RowCmd::InTree && row.enabled));
+        assert_eq!(n.resolve_row(RowCmd::InTree, target), RowRun::RevealTree(4));
+        let layout = n.page.lay(WINDOW.w, WINDOW.h);
+        assert_eq!(n.search_key(KeyName::Enter, Mods { ctrl: true, ..Mods::default() }, false, &layout), KeyAct::Reveal);
+        let RowRun::RevealTree(node) = n.resolve_search_reveal() else { panic!("Tree View reveal") };
+        n.map_reveal(&WINDOW, Instant::now(), node);
+        assert_eq!(n.page.tab, page::TREE_TAB);
+        cache.borrow_mut().run_queued();
+        n.finish_tree_reveal(&WINDOW);
+        assert_eq!(body(&mut n, page::TREE_TAB).primary_node(), Some(4));
+        let (rows, _) = n.body_command(&WINDOW, page::TREE_TAB, ViewCmd::CopyInfo).unwrap().copy.unwrap();
+        assert!(rows.contains("sub") && rows.contains("big.bin"), "{rows}");
+    }
+
+    #[test]
+    fn another_places_ctrl_enter_explores_the_focused_row_and_disables_scan_navigation() {
+        let (mut n, answers) = dispatching();
+        let mut other = find::of_scan(Arc::new(fixture_tree(r"D:\Work", "report.pdf")));
+        other.scan = false;
+        other.volume = Some(disk_stamp(1));
+        let mut more = find::of_scan(Arc::new(fixture_tree(r"D:\More", "larger.pdf")));
+        more.scan = false;
+        more.volume = Some(disk_stamp(1));
+        n.page.places.extend([Arc::new(other), Arc::new(more)]);
+        n.set_box("ext:pdf", 7);
+        assert!(answer(&mut n, &answers));
+        n.page.toggle_all();
+        let i = n.page.hits.rows.iter().position(|&row| name_of(&n, row) == "report.pdf").unwrap();
+        let Some(SearchMenu::Rows(target)) = n.search_menu(i, false, false) else { panic!("row menu") };
+        assert_eq!(target.picked, 2);
+        let menu = RowMenu::new(target.clone(), 0.0, 0.0, page::menu_look(), false, true);
+        for cmd in [RowCmd::InTree, RowCmd::MapHere] {
+            assert!(menu.menu.items.iter().any(|row| row.id == cmd && !row.enabled));
+            assert_eq!(n.resolve_row(cmd, target.clone()), RowRun::Nothing);
+        }
+        let action = n.resolve_search_reveal();
+        assert_eq!(action, RowRun::Explore(vec![RowPath::new(r"D:\Work\report.pdf".into(), Some(disk_stamp(1)))]));
+        refuses_swapped_row_action(action);
+        n.set_box("different", 9);
+        assert_eq!(n.resolve_search_reveal(), RowRun::Nothing);
+    }
+
+    #[test]
+    fn search_map_toggle_lights_matches_and_map_here_uses_the_primary_result() {
+        let (mut n, answers) = dispatching();
+        let tree = fixture();
+        with_views(&mut n, &tree, true);
+        n.page.places.push(Arc::new(find::of_scan(tree)));
+        n.set_box("ext:bin", 7);
+        assert!(answer(&mut n, &answers));
+        let Some(SearchMenu::Rows(target)) = n.search_menu(0, false, false) else { panic!("row menu") };
+        let menu = RowMenu::new(target.clone(), 0.0, 0.0, page::menu_look(), false, true);
+        assert!(menu.menu.items.iter().any(|row| row.id == RowCmd::MapHere && row.enabled));
+        let RowRun::MapHere(node) = n.resolve_row(RowCmd::MapHere, target) else { panic!("map result") };
+        assert!(n.page.map.show_here(node));
+        assert_eq!(n.page.map.root, 3, "the file’s folder");
+        assert_eq!(n.page.map_room(), page::MapRoom::None, "Show on Treemap preserves the Map toggle");
+        let layout = n.page.lay(WINDOW.w, 700.0);
+        n.fire_search(Instant::now(), Hover::MapBtn, &layout);
+        assert_eq!(n.page.map_room(), page::MapRoom::Map);
+        let lens = n.page.search_map_lens().unwrap();
+        assert_eq!(lens[4], sprawl_shell::search_logic::LENS_MATCH);
+        assert_eq!(lens[2], 0);
+        assert!(n.page.lay(WINDOW.w, 700.0).rows.h > n.page.lay(WINDOW.w, 700.0).map.h);
+        n.page.map.shown = false;
+        assert_eq!(n.page.map_room(), page::MapRoom::Bar);
+        n.fire_search(Instant::now(), Hover::MapBtn, &layout);
+        assert_eq!(n.page.map_room(), page::MapRoom::None);
+        assert!(n.page.search_map_lens().is_none());
+    }
+
+    #[test]
+    fn search_refuses_too_many_explorer_picks_before_resolving_any_path() {
+        let mut n = stamped_search();
+        let mut target = n.open_targets().unwrap();
+        let count = MAX_EXPLORE_PICKS + 1;
+        target.search.as_mut().unwrap().rows = vec![(0, u32::MAX); count];
+        assert_eq!(n.resolve_row(RowCmd::Explore, target), RowRun::Nothing);
+        assert_eq!(n.page.said, Some(commands_logic::explore_picks_limit_note(count, MAX_OPEN)));
+    }
+
     fn search_actions(n: &mut Next) -> (Vec<RowPath>, RowPath) {
         let t = n.open_targets().unwrap();
         let RowRun::Open(open) = n.resolve_row(RowCmd::Open, t) else { panic!("Open") };
@@ -8028,7 +8170,8 @@ mod tests {
         let note = match action {
             RowRun::Open(rows) => open_rows_with(&rows, probe, |_| panic!("stale metadata"), |_| panic!("stale Open")).and_then(Result::err),
             RowRun::OpenOne(row) => open_rows_with(&[row], probe, |_| panic!("stale metadata"), |_| panic!("stale Open One")).and_then(Result::err),
-            RowRun::Explore(rows) => explore_rows_with(&rows, probe, |_| panic!("stale reveal")),
+            RowRun::Explore(rows) => explore_rows_with(&rows, probe, |_| panic!("stale metadata"),
+                |_| panic!("stale resolution"), |_, _| panic!("stale reveal")).and_then(Result::err),
             RowRun::CommandPrompt(row) => command_prompt_with(&row, probe, |_| panic!("stale folder"), |_| panic!("stale prompt")).err(),
             RowRun::ScanHere(row) => row.scan_folder_with(probe, |_| panic!("stale scan folder")).err(),
             RowRun::Windows { path, .. } => path.show_windows_with(probe, |_, _| panic!("stale shell menu")).err(),
@@ -8191,7 +8334,7 @@ mod tests {
         n.page.places.extend([Arc::new(csv), Arc::new(current)]);
         n.set_box("ext:pdf", 7);
         let report = Path::new(r"D:\Work\report.pdf");
-        for (first_serial, last_serial, expected) in [(2, 1, (2..=10).rev().collect::<Vec<_>>()), (1, 2, (1..=9).collect())] {
+        for (first_serial, last_serial) in [(2, 1), (1, 2)] {
             assert!(answer(&mut n, &answers));
             assert_eq!(n.page.hits.rows.len(), 12);
             for (row, serial) in [(n.page.hits.rows[0], first_serial), (*n.page.hits.rows.last().unwrap(), last_serial)] {
@@ -8202,14 +8345,21 @@ mod tests {
             n.page.toggle_all();
             let Some(SearchMenu::Rows(target)) = n.search_menu(0, false, false) else { panic!("row menu") };
             let (shortcut, _) = n.shortcut(&key(KeyName::Char('e'), true, false)).unwrap();
-            let expected: Vec<_> = expected.iter().map(|i| report.with_file_name(format!("{i}.pdf"))).collect();
+            let expected: std::collections::HashSet<_> = (1..=10).map(|i| report.with_file_name(format!("{i}.pdf"))).collect();
             for action in [n.resolve_row(RowCmd::Explore, target), n.resolve_file_row(shortcut)] {
                 let RowRun::Explore(rows) = action else { panic!("Reveal action") };
-                let mut revealed = Vec::new();
-                let note = explore_rows_with(&rows, |_| Some(disk_stamp(2)), |path| revealed.push(path.to_owned()));
-                assert!(!revealed.iter().any(|p| p == report), "the stale origin must block Reveal in either sort order");
-                assert_eq!(note.as_deref(), Some(ROW_DRIVE_CHANGED));
-                assert_eq!(revealed, expected, "only the other paths among the first ten distinct paths are revealed");
+                let mut revealed = std::collections::HashSet::new();
+                let note = explore_rows_with(&rows, |_| Some(disk_stamp(2)), |_| Some(false),
+                    |_| Some(disk_stamp(2)), |window, check| {
+                        check(&window.folder)?;
+                        for file in &window.files {
+                            check(file)?;
+                            revealed.insert(file.clone());
+                        }
+                        Ok(true)
+                    });
+                assert_eq!(note, Some(Err(ROW_DRIVE_CHANGED.into())));
+                assert_eq!(revealed, expected, "a stale origin blocks its path in either order");
             }
             n.page.sort_reverse();
             n.search();
