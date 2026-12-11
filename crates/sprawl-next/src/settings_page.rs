@@ -44,7 +44,7 @@ use sprawl_shell::wizard_logic::SettingsHit;
 use crate::look::{self, Ink};
 use crate::settings_data::{self, Draft, Env, Store, MODE_KEY};
 use crate::settings_rows::{self, Act, Built, Slot};
-use crate::settings_theme::{self, ThemeUi};
+use crate::settings_theme::{self, ThemeHit, ThemeUi};
 
 /// The rail's width, and the room beside the groups.
 pub const RAIL_W: f32 = 262.0;
@@ -83,6 +83,14 @@ pub enum Outcome {
     Mode(usize),
     /// Open the settings' folder (Roaming) or the history's (Local).
     Open(Act),
+    /// Copy theme: put this line on the clipboard (the window does, then [`SettingsPage::say`]s).
+    CopyTheme(String),
+    /// Paste theme: the window reads the clipboard and gives its text to
+    /// [`SettingsPage::paste_theme`] (None: it had none).
+    PasteTheme,
+    /// The Windows colour dialog is wanted, starting at this colour (`0xRRGGBB`): the window
+    /// shows it and gives the colour to [`SettingsPage::set_accent_colour`] if one was chosen.
+    PickColour(u32),
     /// Close the window: nothing is left unsaved that the user did not choose to leave.
     Quit,
     /// A key the page does not use.
@@ -104,6 +112,8 @@ enum Hit {
     CloseSave,
     Discard,
     Stay,
+    /// A preset's picture, or Copy theme, Paste theme, Back to Sprawl's own or the custom colour.
+    Theme(ThemeHit),
 }
 
 /// Who has the keyboard.
@@ -321,7 +331,12 @@ impl SettingsPage {
 
     /// The palette the page is drawn with.
     pub fn palette(&self) -> Palette {
-        look::palette(self.dark(), self.high_contrast)
+        self.colors().0
+    }
+
+    /// The palette and Ink the page is drawn with: the draft's picks, shown at once.
+    pub fn colors(&self) -> (Palette, look::Ink) {
+        look::colors_in(self.draft.picks(), self.dark(), self.high_contrast)
     }
 
     /// Says something under the bar (an answer to Open), in the quiet or the warning ink.
@@ -467,8 +482,7 @@ impl SettingsPage {
 
     /// Draws the page in `area` (the window under its title row).
     pub fn draw(&mut self, p: &mut Painter, area: Rect, caret_on: bool) {
-        let pal = self.palette();
-        let ink = look::ink(pal.dark);
+        let (pal, ink) = self.colors();
         let (rail, head, body, foot, main) = Self::lay(area);
         p.fill(area, pal.page);
         self.geo = Geometry { area, body, ..Geometry::default() };
@@ -508,8 +522,13 @@ impl SettingsPage {
             Shown::One(g) => self.one.get_mut(&(sec, g)).expect("one").form.draw(p, &pal, body, caret_on),
             Shown::Theme(_) => {
                 let (icon_face, draft) = (self.icon_face, &self.draft);
+                let theme_hit = |h: Option<Hit>| match h {
+                    Some(Hit::Theme(t)) => Some(t),
+                    _ => None,
+                };
+                let pointer = settings_theme::Pointer { hover: theme_hit(self.hover), pressed: theme_hit(self.armed.held().copied()) };
                 if let Some(t) = self.theme.as_mut() {
-                    t.draw(p, &pal, &ink, body, draft, self.group, icon_face, caret_on);
+                    t.draw(p, &pal, &ink, body, draft, self.group, icon_face, caret_on, pointer);
                 }
             }
         }
@@ -555,6 +574,10 @@ impl SettingsPage {
     }
 
     fn reset_label(&self) -> &'static str {
+        // the Theme page's reset is its own: Sprawl's picks, Like Windows, no set of the user's own
+        if self.is_theme() {
+            return "Back to Sprawl's own";
+        }
         if matches!(self.shown, Shown::One(_)) { "Reset this group\u{2026}" } else { "Reset this section\u{2026}" }
     }
 
@@ -571,7 +594,7 @@ impl SettingsPage {
         let x = icon.right() + 12.0;
         // Reset sits at the right; the lines at the left may use the room up to it
         let label = self.reset_label();
-        let reset = if matches!(sec, Sec::Theme | Sec::Ai | Sec::Data) {
+        let reset = if matches!(sec, Sec::Ai | Sec::Data) {
             Rect::default()
         } else {
             let w = button::width(p, label, Kind::Secondary);
@@ -589,11 +612,12 @@ impl SettingsPage {
             }
             Shown::Theme(false) => {
                 let g = self.one_group().unwrap_or(0);
-                format!("Group {} of {}. Only Light or dark can be changed for now.", g + 1, settings_theme::GROUP_NAMES.len())
+                format!("Group {} of {}. {} of {} options are drawn here so far.", g + 1, settings_theme::GROUP_NAMES.len(), settings_theme::drawn_count(), sprawl_shell::theme_options::OPTS.len())
             }
             Shown::Theme(true) => {
-                let long = format!("{}. Only Light or dark can be changed for now: the looks of the rest are not drawn yet.", counts(settings_theme::GROUPS));
-                if p.measure(Face::Ui, 12.0, &long) <= room { long } else { format!("{}. Only Light or dark can be changed for now.", counts(settings_theme::GROUPS)) }
+                let (live, all) = (settings_theme::drawn_count(), sprawl_shell::theme_options::OPTS.len());
+                let long = format!("{}. {live} of {all} options are drawn here so far: the looks of the rest wait for the toolkit.", counts(settings_theme::GROUPS));
+                if p.measure(Face::Ui, 12.0, &long) <= room { long } else { format!("{}. {live} of {all} options are drawn so far.", counts(settings_theme::GROUPS)) }
             }
             Shown::All => format!("{}, all on this page", counts(self.built[self.sec].as_ref().map_or(0, |b| b.headings.len()))),
         };
@@ -730,7 +754,7 @@ impl SettingsPage {
         let link = Rect::new(foot.x + lead, foot.y + 18.0, (w - lead).max(0.0), 20.0);
         self.geo.folder = link;
         let hot = self.hover == Some(Hit::Folder);
-        p.text(Face::Ui, 12.0, link.x, foot.y + 28.0, "open its folder", if hot { pal.text } else { pal.accent }, link.w);
+        p.text(Face::Ui, 12.0, link.x, foot.y + 28.0, "open its folder", if hot { pal.text } else { ink.accent_text }, link.w);
     }
 
     /// The names the rail lists under the open section.
@@ -891,6 +915,11 @@ impl SettingsPage {
         }
         if g.reset.w > 0.0 && g.reset.contains(x, y) {
             return Some(Hit::Reset);
+        }
+        if let (true, Some(t)) = (self.is_theme(), self.theme.as_ref()) {
+            if let Some(h) = t.hit_at(x, y).filter(|_| g.body.contains(x, y)) {
+                return Some(Hit::Theme(h));
+            }
         }
         if g.folder.contains(x, y) {
             return Some(Hit::Folder);
@@ -1089,7 +1118,64 @@ impl SettingsPage {
             }
             Hit::Discard => Outcome::Quit,
             Hit::Stay => self.stay(),
+            Hit::Theme(ThemeHit::Preset(i)) => self.pick_preset(i),
+            Hit::Theme(ThemeHit::Copy) => self.copy_theme(),
+            Hit::Theme(ThemeHit::Paste) => Outcome::PasteTheme,
+            Hit::Theme(ThemeHit::Colour) => Outcome::PickColour(self.draft.picks().custom_accent().unwrap_or(0x0078D4)),
         }
+    }
+
+    // ---- the Theme page's buttons ------------------------------------------------------------
+
+    /// The draft's picks changed otherwise than by a form: the page shows them at once.
+    fn looks_changed(&mut self) {
+        self.edits += 1;
+        self.remake();
+    }
+
+    /// A preset's picture: the preset's picks (and its light or dark), or for Custom the user's own.
+    pub fn pick_preset(&mut self, i: usize) -> Outcome {
+        self.draft.apply_preset(i);
+        self.looks_changed();
+        self.note = None;
+        Outcome::Mode(self.draft.index(MODE_KEY))
+    }
+
+    /// Copy theme: the line the window puts on the clipboard.
+    pub fn copy_theme(&mut self) -> Outcome {
+        Outcome::CopyTheme(self.draft.theme_line())
+    }
+
+    /// Paste theme: `text` is what the clipboard held. Only the options and values this version
+    /// knows are taken; anything else changes nothing and the bar says so.
+    pub fn paste_theme(&mut self, text: Option<&str>) -> Outcome {
+        if text.is_some_and(|t| self.draft.paste_theme(t)) {
+            self.looks_changed();
+            self.note = Some((sprawl_shell::theme_options::NOTE_PASTED.into(), false));
+            return Outcome::Mode(self.draft.index(MODE_KEY));
+        }
+        self.note = Some((sprawl_shell::theme_options::NOTE_NOT_A_THEME.into(), false));
+        Outcome::Redraw
+    }
+
+    /// Back to Sprawl's own: its picks, Like Windows, and no set of the user's own.
+    pub fn back_to_own(&mut self) -> Outcome {
+        self.draft.reset_theme();
+        self.looks_changed();
+        self.note = Some((sprawl_shell::theme_options::NOTE_BACK.into(), false));
+        Outcome::Mode(self.draft.index(MODE_KEY))
+    }
+
+    /// The colour the dialog gave: the custom accent.
+    pub fn set_accent_colour(&mut self, rgb: u32) -> Outcome {
+        self.draft.set_accent_colour(rgb);
+        self.looks_changed();
+        Outcome::Redraw
+    }
+
+    /// Where Copy theme, Paste theme, Back to Sprawl's own or a preset's picture was drawn.
+    pub fn theme_rect(&self, hit: ThemeHit) -> Rect {
+        self.theme.as_ref().map(|t| t.rect_of(hit)).unwrap_or_default()
     }
 
     /// The window was asked to close (its Close button, Alt+F4, the taskbar): with nothing
@@ -1355,7 +1441,22 @@ impl SettingsPage {
                 self.draft.set(key, text);
                 self.edits += 1;
                 if *key == MODE_KEY {
+                    self.draft.mode_picked();
                     out = Outcome::Mode(self.draft.index(MODE_KEY));
+                }
+            }
+            Slot::Look(key) => {
+                let i: usize = text.parse().unwrap_or(0);
+                let custom = sprawl_shell::theme_options::opt(key).is_some_and(|o| *key == "accent" && o.choices.get(i).is_some_and(|c| c.0 == "custom"));
+                if custom {
+                    // the colour dialog decides: the pick is made when it gives a colour, and
+                    // the dropdown goes back to what is picked until then
+                    self.remake();
+                    return Outcome::PickColour(self.draft.picks().custom_accent().unwrap_or(0x0078D4));
+                }
+                if self.draft.pick_look(key, i) {
+                    self.edits += 1;
+                    self.remake();
                 }
             }
             Slot::Drive(_) | Slot::Column(_) => {
@@ -1468,6 +1569,9 @@ impl SettingsPage {
     /// section when all are shown, the one group when the window shows one, as the WinUI front
     /// end's Reset this section resets the group it shows.
     pub fn reset_section(&mut self) -> Outcome {
+        if self.is_theme() {
+            return self.back_to_own();
+        }
         let sec = self.section_of();
         let only = match self.shown {
             Shown::One(g) => self.built[self.sec].as_ref().and_then(|b| b.headings.get(g).cloned()),
@@ -1480,6 +1584,22 @@ impl SettingsPage {
         let what = only.unwrap_or_else(|| sec.title().to_string());
         self.note = Some((format!("{what} is back to its defaults. Press Save to keep that."), false));
         Outcome::Redraw
+    }
+
+    /// Opens the dropdown of setting or Theme option `key` as a click on it would (a picture's
+    /// step); false when it is not on screen. Light or dark is `mode`.
+    pub fn open_dropdown(&mut self, key: &str) -> bool {
+        let key = if key == "mode" { MODE_KEY } else { key };
+        let at = self.find_shown(|b| {
+            let id = b.id_of(key).or_else(|| b.look_id(key))?;
+            let i = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+            Some(b.form.control_rect(i))
+        });
+        let Some(at) = at else { return false };
+        self.pointer_move(at.cx(), at.cy());
+        self.press(at.cx(), at.cy(), Mods::default(), 1);
+        self.release(at.cx(), at.cy());
+        true
     }
 
     /// The row's value in the draft of the page, for tests and the host: a switch as `on`.
@@ -1827,6 +1947,248 @@ mod tests {
         r.click(corners.1);
         assert!(r.page.theme.as_mut().unwrap().each(&mut |b: &mut Built| b.form.popup_open().then_some(())).is_none(), "no menu opened");
         assert_eq!(r.page.draft.changed().iter().map(|p| p.key).collect::<Vec<_>>(), [MODE_KEY]);
+    }
+
+    /// Clicks the dropdown of Theme option `key`, moves down `downs` choices and presses Enter.
+    fn pick_look(r: &mut Rig, key: &str, downs: usize) -> Outcome {
+        let control = r
+            .page
+            .theme
+            .as_mut()
+            .unwrap()
+            .each(&mut |b: &mut Built| {
+                let id = b.look_id(key)?;
+                let i = b.form.rows().iter().position(|row| row.id() == Some(id))?;
+                Some(b.form.control_rect(i))
+            })
+            .expect("the option is on screen");
+        r.click(control);
+        for _ in 0..downs {
+            r.page.key(&KeyName::Down, Mods::default(), None);
+        }
+        let out = r.page.key(&KeyName::Enter, Mods::default(), None);
+        r.draw();
+        out
+    }
+
+    /// The options that make colours are live: the pick shows at once in the page's own colours,
+    /// and Save writes the keys the WinUI front end reads.
+    #[test]
+    fn a_colour_option_picked_shows_at_once_and_saves_as_a_look_key() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::Theme);
+        let was = r.page.palette();
+        // Surfaces: Tinted, Down to Black
+        assert_eq!(pick_look(&mut r, "surfaces", 1), Outcome::Redraw);
+        assert_eq!(r.page.draft.picks().name("surfaces"), "black");
+        let now = r.page.palette();
+        assert_eq!(now.page, mdshared_ui::gfx::rgb(0x000000), "a black page");
+        assert_ne!(now.page, was.page);
+        // Accent: Windows accent, Down to Azure
+        assert_eq!(pick_look(&mut r, "accent", 1), Outcome::Redraw);
+        assert_eq!(r.page.draft.picks().name("accent"), "azure");
+        assert_ne!(r.page.palette().accent, now.accent);
+        // the settings file holds nothing until Save
+        assert!(!std::fs::read_to_string(r.file()).unwrap().contains("look."));
+        let save = r.page.button_rect("save");
+        assert_eq!(r.click(save), Outcome::Saved(vec!["look"]));
+        let text = std::fs::read_to_string(r.file()).unwrap();
+        assert!(text.contains("look.surfaces=black") && text.contains("look.accent=azure") && text.contains("keepMe=1"), "{text}");
+        assert!(!text.contains("look.corners"), "an option that did not change is not written: {text}");
+        // a page opened again over the file shows the pick
+        let again = SettingsPage::new(Settings::load_from(&r.file()), Env::demo(), Store::File(r.file()), 0);
+        assert_eq!(again.draft.picks().name("surfaces"), "black");
+    }
+
+    /// The control of Theme option `key` as last drawn.
+    fn look_control(r: &mut Rig, key: &str) -> Rect {
+        r.page
+            .theme
+            .as_mut()
+            .unwrap()
+            .each(&mut |b: &mut Built| {
+                let id = if key == "mode" { b.id_of(MODE_KEY) } else { b.look_id(key) }?;
+                let i = b.form.rows().iter().position(|row| row.id() == Some(id))?;
+                Some(b.form.control_rect(i))
+            })
+            .expect("the option is on screen")
+    }
+
+    /// The page as drawn now, in a bitmap.
+    fn pixels(r: &mut Rig) -> mdshared_text::Bitmap {
+        let (w, h) = r.size;
+        let area = r.area();
+        let mut bmp = mdshared_text::Bitmap::new((w * r.scale) as u32, (h * r.scale) as u32);
+        let mut p = Painter::new(&mut bmp, &mut r.gfx, r.scale);
+        r.page.draw(&mut p, area, false);
+        bmp
+    }
+
+    fn pixel(bmp: &mdshared_text::Bitmap, x: f32, y: f32) -> [u8; 3] {
+        let i = (y as usize * bmp.width as usize + x as usize) * 4;
+        [bmp.pixels[i + 2], bmp.pixels[i + 1], bmp.pixels[i]]
+    }
+
+    /// A dropdown open in the Colour card hangs over the Shape card under it, whole and framed,
+    /// and the pointer's events go to it, not to the card below.
+    #[test]
+    fn a_dropdown_open_in_the_wide_layout_hangs_over_the_card_below_it() {
+        for key in ["folders", "surfaces", "risks"] {
+            let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+            open(&mut r, Sec::Theme);
+            let control = look_control(&mut r, key);
+            let shape = look_control(&mut r, "corners");
+            r.click(control);
+            let n = sprawl_shell::theme_options::opt(key).unwrap().choices.len();
+            let t = r.page.theme.as_ref().unwrap();
+            assert!(t.shown().len() == 4 && r.page.theme.as_ref().unwrap().shown().len() == 4);
+            let bmp = pixels(&mut r);
+            let popup = r.page.palette().popup;
+            // the list's right-hand end of every item, one at a time down the list, is the popup's
+            // own colour (the items are 28 px high from 4 px under the control), also where
+            // it is over the Shape card
+            let x = control.right() - 14.0;
+            let card = look::ink(true).card;
+            let card = r.page.colors().1.card.max(card).min(r.page.colors().1.card);
+            let mut over_shape = 0;
+            let mut on_popup = 0;
+            for k in 0..n {
+                let y = control.bottom() + 4.0 + 28.0 * (k as f32 + 0.5);
+                let at = pixel(&bmp, x, y);
+                assert_ne!(at, card, "{key}: item {k} at y {y} is not under the Shape card");
+                on_popup += usize::from(at == popup);
+                if y > shape.y - 6.0 {
+                    over_shape += 1;
+                }
+            }
+            assert!(on_popup >= n - 2, "{key}: the list is drawn on the popup ({on_popup} of {n} items)");
+            if key == "folders" {
+                assert!(over_shape > 0, "{key}: the list reaches over the Shape card");
+            }
+            // events: a press over the list, even over the Shape card, goes to the form that is open
+            let y = control.bottom() + 4.0 + 28.0 * (n as f32 - 0.5);
+            let to = r.page.theme.as_ref().unwrap().target(Some((x, y)));
+            let own = r.page.theme.as_ref().unwrap().target(Some((control.cx(), control.cy())));
+            assert!(to.is_some() && to == own, "{key}: a press on the last item goes to the open form");
+        }
+    }
+
+    /// Light or dark picked on the Theme page is part of the user's own set (Custom), as in the
+    /// WinUI front end: Custom comes back with the light page picked last.
+    #[test]
+    fn light_or_dark_picked_is_kept_in_the_users_own_set() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        std::fs::write(r.file(), "settingsSchema=1\r\ntheme=2\r\nlook.surfaces=slate\r\nlook.custom=surfaces=slate;mode=dark\r\n").unwrap();
+        r.page = SettingsPage::new(Settings::load_from(&r.file()), Env::demo(), Store::File(r.file()), 0);
+        open(&mut r, Sec::Theme);
+        assert_eq!(r.page.draft.custom().map(|c| c.1), Some(2));
+        // Light or dark: Dark, Up to Light
+        let mode = look_control(&mut r, "mode");
+        r.click(mode);
+        r.page.key(&KeyName::Up, Mods::default(), None);
+        assert_eq!(r.page.key(&KeyName::Enter, Mods::default(), None), Outcome::Mode(1));
+        r.draw();
+        assert_eq!(r.page.draft.custom().map(|c| (c.0.name("surfaces").to_string(), c.1)), Some(("slate".to_string(), 1)));
+        // Midnight, then Custom: slate and light again, and the Custom picture is a light one
+        let midnight = r.page.theme_rect(ThemeHit::Preset(2));
+        assert_eq!(r.click(midnight), Outcome::Mode(2));
+        let custom = r.page.theme_rect(ThemeHit::Preset(4));
+        assert_eq!(r.click(custom), Outcome::Mode(1));
+        assert_eq!((r.page.draft.picks().name("surfaces"), r.page.draft.get(MODE_KEY)), ("slate", "1"));
+        assert!(settings_theme::picture(&r.page.draft, 4, false).2, "the Custom picture is light");
+        // Save keeps it: look.custom says light
+        let save = r.page.button_rect("save");
+        r.click(save);
+        let text = std::fs::read_to_string(r.file()).unwrap();
+        assert!(text.contains("look.custom=") && text.contains("mode=light"), "{text}");
+    }
+
+    #[test]
+    fn an_option_whose_look_is_not_drawn_is_fixed_with_its_reason_and_the_rest_are_live() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::Theme);
+        for o in sprawl_shell::theme_options::OPTS.iter() {
+            let (reason, enabled) = r
+                .page
+                .theme
+                .as_mut()
+                .unwrap()
+                .each(&mut |b: &mut Built| {
+                    let id = if o.key == "mode" { b.id_of(MODE_KEY) } else { b.look_id(o.key) }?;
+                    Some((b.form.disabled_reason(id).map(str::to_string), b.form.focus_row(id)))
+                })
+                .unwrap_or_else(|| panic!("{} is on the page", o.key));
+            match settings_theme::unavailable(o.key) {
+                Some(why) => assert_eq!((reason.as_deref(), enabled), (Some(why), false), "{} is fixed", o.key),
+                None => assert_eq!(reason, None, "{} is live", o.key),
+            }
+        }
+        // 21 options: seven make colours, fourteen wait for the toolkit
+        assert_eq!((settings_theme::drawn_count(), settings_theme::UNAVAILABLE.len()), (7, 14));
+    }
+
+    #[test]
+    fn a_preset_picture_sets_its_picks_and_its_light_or_dark() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::Theme);
+        // Midnight: a black page, an iris accent, dark
+        let midnight = r.page.theme_rect(ThemeHit::Preset(2));
+        assert!(midnight.w > 0.0 && midnight.h > 0.0, "the picture is drawn");
+        assert_eq!(r.click(midnight), Outcome::Mode(2));
+        assert_eq!((r.page.draft.picks().name("surfaces"), r.page.draft.picks().name("accent"), r.page.draft.preset()), ("black", "iris", 2));
+        assert_eq!(r.page.palette().page, mdshared_ui::gfx::rgb(0x000000));
+        assert!(r.page.draft.dirty());
+        // Paper is light; the picture of the one picked is outlined (the preset the picks make)
+        let paper = r.page.theme_rect(ThemeHit::Preset(3));
+        assert_eq!(r.click(paper), Outcome::Mode(1));
+        assert_eq!((r.page.draft.get(MODE_KEY), r.page.draft.preset()), ("1", 3));
+        assert!(!r.page.dark());
+        // Back to Sprawl's own
+        let back = r.page.button_rect("reset");
+        assert!(back.w > 0.0, "the page's reset is Back to Sprawl's own");
+        assert_eq!(r.click(back), Outcome::Mode(0));
+        assert_eq!((r.page.draft.picks(), r.page.draft.preset(), r.page.note().map(|n| n.0)), (&sprawl_shell::theme_options::Picks::default(), 0, Some(sprawl_shell::theme_options::NOTE_BACK)));
+        assert!(!r.page.draft.dirty(), "Sprawl's own is what the settings held");
+    }
+
+    #[test]
+    fn copy_and_paste_theme_go_through_the_window_and_say_what_they_did() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::Theme);
+        let copy = r.page.theme_rect(ThemeHit::Copy);
+        assert_eq!(r.click(copy), Outcome::CopyTheme(r.page.draft.theme_line()));
+        let paste = r.page.theme_rect(ThemeHit::Paste);
+        assert_eq!(r.click(paste), Outcome::PasteTheme);
+        // the window gives the page the clipboard's text
+        assert_eq!(r.page.paste_theme(Some("accent=violet;surfaces=slate;mode=light")), Outcome::Mode(1));
+        assert_eq!((r.page.draft.picks().name("accent"), r.page.draft.picks().name("surfaces"), r.page.draft.get(MODE_KEY)), ("violet", "slate", "1"));
+        assert_eq!(r.page.note().map(|n| n.0), Some(sprawl_shell::theme_options::NOTE_PASTED));
+        // text that is not a theme, or no text at all, changes nothing
+        assert_eq!(r.page.paste_theme(Some("hello")), Outcome::Redraw);
+        assert_eq!(r.page.note().map(|n| n.0), Some(sprawl_shell::theme_options::NOTE_NOT_A_THEME));
+        assert_eq!(r.page.paste_theme(None), Outcome::Redraw);
+        assert_eq!(r.page.draft.picks().name("accent"), "violet");
+    }
+
+    #[test]
+    fn the_custom_colour_is_asked_of_the_windows_dialog_and_taken_only_when_it_gives_one() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::Theme);
+        // the button under the presets asks for the dialog, starting at Windows' blue
+        let button = r.page.theme_rect(ThemeHit::Colour);
+        assert!(button.w > 0.0, "the button is drawn");
+        assert_eq!(r.click(button), Outcome::PickColour(0x0078D4));
+        assert!(!r.page.draft.dirty(), "nothing is taken until the dialog gives a colour");
+        // the accent dropdown's Custom colour asks as well, and changes nothing yet
+        assert_eq!(pick_look(&mut r, "accent", 5), Outcome::PickColour(0x0078D4));
+        assert_eq!(r.page.draft.picks().name("accent"), "windows");
+        // a colour chosen: it is the accent, in the draft and on the page
+        assert_eq!(r.page.set_accent_colour(0x12AB9F), Outcome::Redraw);
+        r.draw();
+        assert_eq!(r.page.draft.picks().name("accent"), "#12ab9f");
+        assert_eq!(r.page.palette().accent, mdshared_ui::gfx::rgb(0x12AB9F));
+        // the dialog now starts at it
+        assert_eq!(pick_look(&mut r, "accent", 0), Outcome::Redraw, "the dropdown is open at Custom colour: Enter keeps it");
     }
 
     #[test]

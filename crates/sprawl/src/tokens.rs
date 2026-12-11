@@ -488,6 +488,7 @@ pub(crate) const TOKENS: &[Token] = &[
 // ---------------------------------------------------------------- the options, as values
 
 /// A colour token's `#AARRGGBB` as a number.
+#[cfg(test)]
 fn argb(s: &str) -> Option<u32> {
     u32::from_str_radix(s.strip_prefix('#')?, 16).ok()
 }
@@ -505,118 +506,28 @@ pub(crate) fn lighter(six: &str) -> String {
     format!("#{:02X}{:02X}{:02X}", at(16), at(8), at(0))
 }
 
-/// One channel of a colour: 16 red, 8 green, 0 blue.
-fn channel(c: u32, shift: u32) -> u32 {
-    c >> shift & 0xFF
-}
-
-/// A colour's WCAG relative luminance, from its red, green and blue (alpha ignored: every text
-/// colour this reads is opaque).
-fn luminance(c: u32) -> f64 {
-    let linear = |shift: u32| {
-        let v = channel(c, shift) as f64 / 255.0;
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
-}
-
-/// The contrast between two colours as WCAG writes it: 1 at the same colour, 21 at black and
-/// white.
-fn ratio(a: u32, b: u32) -> f64 {
-    let (a, b) = (luminance(a), luminance(b));
-    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
-    (hi + 0.05) / (lo + 0.05)
-}
-
-/// `a` moved `p` per cent of the way to `b`, channel by channel, keeping `a`'s alpha. Whole per
-/// cents on purpose: the selected row's 26 is the arithmetic the table has always used.
-fn mix(a: u32, b: u32, p: u32) -> u32 {
-    let at = |shift: u32| (channel(a, shift) * (100 - p) + channel(b, shift) * p + 50) / 100;
-    (a & 0xFF00_0000) | (at(16) << 16) | (at(8) << 8) | at(0)
-}
-
-/// A hairline's alpha multiplied, capped so a firmer line stays a line.
-fn firmer(c: u32, factor: f64, cap: u32) -> u32 {
-    let a = ((c >> 24) as f64 * factor).round().min(cap as f64) as u32;
-    (a << 24) | (c & 0x00FF_FFFF)
-}
-
-/// A colour's hue in degrees, and its saturation and lightness (0..1).
-fn hsl(c: u32) -> (f64, f64, f64) {
-    let (r, g, b) = (channel(c, 16) as f64 / 255.0, channel(c, 8) as f64 / 255.0, channel(c, 0) as f64 / 255.0);
-    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-    let l = (max + min) / 2.0;
-    let d = max - min;
-    if d == 0.0 {
-        return (0.0, 0.0, l);
-    }
-    let s = d / (1.0 - (2.0 * l - 1.0).abs());
-    let h = if max == r {
-        60.0 * ((g - b) / d).rem_euclid(6.0)
-    } else if max == g {
-        60.0 * ((b - r) / d + 2.0)
-    } else {
-        60.0 * ((r - g) / d + 4.0)
-    };
-    (h, s, l)
-}
-
-/// The colour a hue, saturation and lightness are drawn as, with `alpha`.
-fn from_hsl(h: f64, s: f64, l: f64, alpha: u32) -> u32 {
-    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let hp = h / 60.0;
-    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
-    let (r, g, b) = match hp as i32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    let at = |v: f64| ((v + l - c / 2.0) * 255.0).round().clamp(0.0, 255.0) as u32;
-    (alpha << 24) | (at(r) << 16) | (at(g) << 8) | at(b)
-}
+use sprawl_shell::theme_colours::{self, channel};
+#[cfg(test)]
+use sprawl_shell::theme_colours::{chroma, ratio};
 
 #[allow(dead_code)] // The Theme page will read the names; until it exists, the tests are the only caller.
 impl Accent {
-    /// The fill on the page: Windows' own accent (already the page's, read by
-    /// [`crate::look::windows_accent`]), or the preset's dark or light pair.
+    /// The fill on the page (`theme_colours::accent_fill`): Windows' own accent (already the
+    /// page's, read by [`crate::look::windows_accent`]), or the preset's dark or light pair.
     fn fill(self, light: bool, strength: Strength, card: u32) -> u32 {
-        let fill = self.plain_fill(light);
-        if strength == Strength::AsWindows {
-            return fill;
-        }
-        // Stronger: Windows' own takes the most vivid shade of its palette that still stands out
-        // from the card (3:1, as a control's edge must) with its text reading; a preset moves a step more saturated and further from
-        // the card (lighter on the dark page, darker on the light)
-        if self == Accent::Windows {
-            let shades = crate::look::palette_colours();
-            return stronger_shade(&shades, card).filter(|&c| chroma(c) >= chroma(fill)).unwrap_or(fill);
-        }
-        let (h, s, l) = hsl(fill);
-        let l = if light { (l - 0.08).max(0.15) } else { (l + 0.08).min(0.85) };
-        from_hsl(h, (s + 0.12).min(1.0), l, 0xFF)
+        theme_colours::accent_fill(&self.kv_name(), light, strength.name(), card, &windows(light))
     }
 
     /// The accent as it is given, with no strength.
     fn plain_fill(self, light: bool) -> u32 {
+        theme_colours::accent_fill(&self.kv_name(), light, "aswindows", 0, &windows(light))
+    }
+
+    /// The name or `#rrggbb` the shared colours take.
+    fn kv_name(self) -> String {
         match self {
-            // Windows' accent is written with six digits (the light page's rewrite leaves it
-            // alone), so it is given the opaque alpha a colour token carries.
-            Accent::Windows => {
-                let six = crate::look::windows_accent().fill.trim_start_matches('#').to_string();
-                u32::from_str_radix(&six, 16).map(|c| c | 0xFF00_0000).unwrap_or(0xFF00_78D4)
-            }
-            Accent::Azure => if light { 0xFF00_5FB8 } else { 0xFF60_CDFF },
-            Accent::Iris => if light { 0xFF4F_46E5 } else { 0xFFA5_B4FC },
-            Accent::Violet => if light { 0xFF7C_3AED } else { 0xFFC4_A5FF },
-            Accent::Sunset => if light { 0xFFC2_410C } else { 0xFFFF_B38A },
-            Accent::Custom(rgb) => 0xFF00_0000 | (rgb & 0x00FF_FFFF),
+            Accent::Custom(rgb) => format!("#{:06x}", rgb & 0x00FF_FFFF),
+            other => other.name().to_string(),
         }
     }
 
@@ -648,141 +559,6 @@ impl Accent {
         if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
         Some(Self::Custom(u32::from_str_radix(h, 16).ok()?))
     }
-}
-
-/// Black or white, whichever reads better on `fill`: the one rule every accent is held to, so
-/// no pick can make a button's text unreadable.
-fn on_accent(fill: u32) -> u32 {
-    if ratio(0xFF00_0000, fill) >= ratio(0xFFFF_FFFF, fill) {
-        0xFF00_0000
-    } else {
-        0xFFFF_FFFF
-    }
-}
-
-/// The accent as text on the page: `fill` when it already reaches 4.5:1 against the card,
-/// otherwise its HSL lightness stepped a little at a time towards the page's end (lighter on the
-/// dark page, darker on the light) until it does.
-fn accent_text(fill: u32, card: u32, light: bool) -> u32 {
-    reach(fill, card, light, 4.5)
-}
-
-/// The most vivid shade among `shades` that still reaches 3:1 against `card` while black or white
-/// text on it reaches 4.5:1, or None. The shade furthest from the card would be the palette's
-/// darkest on the light page and its palest on the dark one: further, but no stronger to the eye.
-fn stronger_shade(shades: &[u32], card: u32) -> Option<u32> {
-    shades.iter().copied().filter(|&c| ratio(on_accent(c), c) >= 4.5 && ratio(c, card) >= 3.0).max_by_key(|&c| chroma(c))
-}
-
-/// How vivid a colour is: its largest channel less its smallest.
-fn chroma(c: u32) -> u32 {
-    let ch = [(c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF];
-    ch.iter().max().unwrap_or(&0) - ch.iter().min().unwrap_or(&0)
-}
-
-/// `fill`, its HSL lightness stepped a little at a time towards the page's end until it reaches
-/// `least`:1 against `card`.
-fn reach(fill: u32, card: u32, light: bool, least: f64) -> u32 {
-    let (h, s, mut l) = hsl(fill);
-    let mut c = fill;
-    for _ in 0..=100 {
-        if ratio(c, card) >= least {
-            return c;
-        }
-        l = if light { (l - 0.01).max(0.0) } else { (l + 0.01).min(1.0) };
-        c = from_hsl(h, s, l, fill >> 24);
-    }
-    c
-}
-
-/// The colours a surfaces family writes down, before the ones derived from them: the page's
-/// ground, the card above it, a row inside the card and a popup over it, the hairlines, and the
-/// three text colours.
-#[derive(Clone, Copy)]
-struct Base {
-    ground: u32,
-    card: u32,
-    row: u32,
-    popup: u32,
-    line1: u32,
-    line2: u32,
-    text1: u32,
-    text2: u32,
-    text3: u32,
-}
-
-/// Ink, as the tokens have always written it.
-fn ink(light: bool) -> Base {
-    Base {
-        ground: if light { 0xFFE9_ECF4 } else { 0xFF11_131A },
-        card: if light { 0xFFF6_F7FC } else { 0xFF19_1C26 },
-        row: if light { 0xFFFF_FFFF } else { 0xFF21_2533 },
-        popup: if light { 0xFFFF_FFFF } else { 0xFF1E_2230 },
-        line1: if light { 0x261B_2A60 } else { 0x1FA0_B4FF },
-        line2: if light { 0x401B_2A60 } else { 0x33A0_B4FF },
-        text1: if light { 0xFF14_1824 } else { 0xFFEE_F1F8 },
-        text2: if light { 0xFF3A_4258 } else { 0xFFB9_C2D6 },
-        text3: if light { 0xFF5B_647A } else { 0xFF87_91A8 },
-    }
-}
-
-/// Neutral greys: hairlines are white on the dark page and black on the light one, and the text
-/// runs from #F2F2F2 to #9A9A9A (from #1A1A1A to #616161).
-fn graphite(light: bool) -> Base {
-    Base {
-        ground: if light { 0xFFF3_F3F3 } else { 0xFF1C_1C1C },
-        card: if light { 0xFFFB_FBFB } else { 0xFF26_2626 },
-        row: if light { 0xFFFF_FFFF } else { 0xFF2E_2E2E },
-        popup: if light { 0xFFFF_FFFF } else { 0xFF2B_2B2B },
-        line1: if light { 0x1A00_0000 } else { 0x1AFF_FFFF },
-        line2: if light { 0x2900_0000 } else { 0x2EFF_FFFF },
-        text1: if light { 0xFF1A_1A1A } else { 0xFFF2_F2F2 },
-        text2: if light { 0xFF40_4040 } else { 0xFFC5_C5C5 },
-        text3: if light { 0xFF61_6161 } else { 0xFF9A_9A9A },
-    }
-}
-
-/// A family's colours for the page, or None for Ink, whose values are the table's own.
-fn surfaces_base(surfaces: Surfaces, light: bool, accent: u32) -> Option<Base> {
-    Some(match surfaces {
-        Surfaces::Ink => return None,
-        Surfaces::Tinted => {
-            let b = ink(light);
-            Base {
-                ground: mix(b.ground, accent, 6),
-                card: mix(b.card, accent, 6),
-                row: mix(b.row, accent, 6),
-                popup: mix(b.popup, accent, 6),
-                ..b
-            }
-        }
-        Surfaces::Graphite => graphite(light),
-        Surfaces::Black => Base {
-            ground: if light { 0xFFFF_FFFF } else { 0xFF00_0000 },
-            card: if light { 0xFFFF_FFFF } else { 0xFF0D_0D0F },
-            row: if light { 0xFFF5_F6F8 } else { 0xFF16_161A },
-            popup: if light { 0xFFFF_FFFF } else { 0xFF14_1417 },
-            ..graphite(light)
-        },
-        Surfaces::Slate => Base {
-            ground: if light { 0xFFDD_E3EE } else { 0xFF1B_2030 },
-            card: if light { 0xFFED_F1F7 } else { 0xFF23_2A3D },
-            row: if light { 0xFFFF_FFFF } else { 0xFF2C_3449 },
-            popup: if light { 0xFFFF_FFFF } else { 0xFF28_3045 },
-            ..ink(light)
-        },
-        Surfaces::WarmGrey => Base {
-            ground: if light { 0xFFEF_ECE8 } else { 0xFF1A_1816 },
-            card: if light { 0xFFF8_F6F3 } else { 0xFF24_211E },
-            row: if light { 0xFFFF_FFFF } else { 0xFF2D_2A26 },
-            popup: if light { 0xFFFF_FFFF } else { 0xFF2A_2723 },
-            line1: if light { 0x243A_2A1A } else { 0x1FFF_F0E0 },
-            line2: if light { 0x3D3A_2A1A } else { 0x33FF_F0E0 },
-            text1: if light { 0xFF1F_1A15 } else { 0xFFF3_EEE8 },
-            text2: if light { 0xFF4A_4239 } else { 0xFFCF_C6BC },
-            text3: if light { 0xFF6E_655B } else { 0xFFA3_9A90 },
-        },
-    })
 }
 
 #[allow(dead_code)] // The Theme page will read these; until it exists, the tests are the only caller.
@@ -1168,52 +944,18 @@ impl Look {
 
 /// The card of a surfaces family before the accent is mixed in (Tinted starts from Ink's): the
 /// colour the accent's strength is measured against.
+#[cfg(test)]
 fn plain_card(surfaces: Surfaces, light: bool) -> u32 {
-    surfaces_base(surfaces, light, 0).map_or_else(|| ink(light).card, |b| if surfaces == Surfaces::Tinted { ink(light).card } else { b.card })
+    theme_colours::plain_card(surfaces.name(), light)
 }
 
-/// The colour-blind safe risks (Okabe and Ito: blue, orange, vermillion and reddish purple), each
-/// moved until its text reads on the card at 4.5:1 and its mark at 3:1. They replace the greens,
-/// ambers, oranges and reds of the cautions and the marks. The words never change; only colour.
-fn safe_risks(t: &mut HashMap<&'static str, String>, light: bool, card: u32) {
-    // the row is a step lighter than the card on the dark page and the other way on the light:
-    // each colour is moved against it too, so it reads on both
-    let row = colour(t, "row");
-    let fit = |c: u32, least: f64| reach(reach(c, card, light, least), row, light, least);
-    // the dark page starts from sky blue: the blue itself is too dark there to be moved far
-    let blue = if light { 0xFF00_72B2 } else { 0xFF56_B4E9 };
-    let (orange, vermillion, purple, failed) = (0xFFE6_9F00, 0xFFD5_5E00, 0xFFCC_79A7, 0xFFD5_3F00);
-    let wash = |c: u32, a: u32| (c & 0x00FF_FFFF) | (a << 24);
-    for (text, mark, line, tint, base) in [
-        ("good", "goodmark", "goodline", Some("goodwash"), blue),
-        ("warn", "warnmark", "warnline", Some("warnwash"), orange),
-        ("alert", "alertmark", "alertline", None, vermillion),
-    ] {
-        let fill = fit(base, 3.0);
-        t.insert(text, hex(fit(base, 4.5)));
-        t.insert(mark, hex(fill));
-        t.insert(line, hex(wash(fill, 0x55)));
-        if let Some(tint) = tint {
-            t.insert(tint, hex(wash(fill, 0x14)));
-        }
+/// Windows' accent for the page in use: its fill and the shades of its palette.
+fn windows(_light: bool) -> theme_colours::Windows {
+    let fill = crate::look::windows_accent().fill.trim_start_matches('#').to_string();
+    theme_colours::Windows {
+        fill: u32::from_str_radix(&fill, 16).map(|c| c | 0xFF00_0000).unwrap_or(0xFF00_78D4),
+        shades: crate::look::palette_colours(),
     }
-    // the quieter ones: the caution a step towards the page's own text
-    let text2 = colour(t, "text2");
-    for (quiet, from) in [("warnquiet", "warn"), ("alertquiet", "alert")] {
-        t.insert(quiet, hex(fit(mix(colour(t, from), text2, 35), 4.5)));
-    }
-    t.insert("fail", hex(fit(failed, 4.5)));
-    let (green, amber, orange_mark) = (t["goodmark"].clone(), t["warnmark"].clone(), t["alertmark"].clone());
-    t.insert("riskgreen", green);
-    t.insert("riskamber", amber);
-    t.insert("riskorange", orange_mark);
-    t.insert("riskred", hex(fit(purple, 3.0)));
-}
-
-/// A colour already in the table, for the values derived from it. A name that isn't there is a
-/// bug here, not a loading error on a page.
-fn colour(t: &HashMap<&'static str, String>, name: &str) -> u32 {
-    argb(&t[name]).unwrap_or(0)
 }
 
 /// The values for a look on a page: today's written values, then whatever its options change —
@@ -1221,82 +963,19 @@ fn colour(t: &HashMap<&'static str, String>, name: &str) -> u32 {
 /// from it), the folder icons and the corner radii.
 pub(crate) fn table(look: &Look, light: bool) -> HashMap<&'static str, String> {
     let mut t: HashMap<&'static str, String> = TOKENS.iter().map(|t| (t.name, if light { t.light } else { t.value }.to_string())).collect();
-    let fill = look.accent.fill(light, look.strength, plain_card(look.surfaces, light));
-
-    if let Some(b) = surfaces_base(look.surfaces, light, fill) {
-        let entries = [
-            ("ground", b.ground),
-            ("card", b.card),
-            ("row", b.row),
-            ("popup", b.popup),
-            // the floating panels sit on the popup's colour; an open row is a step above the row
-            ("panel", b.popup),
-            ("rowopen", mix(b.row, b.text1, 6)),
-            ("line1", b.line1),
-            ("line2", b.line2),
-            ("edge", b.line2),
-            // the brightest text, and the two between the written three
-            ("text0", if light { mix(b.text1, 0xFF00_0000, 40) } else { 0xFFFF_FFFF }),
-            ("text1", b.text1),
-            ("text2", b.text2),
-            ("text3", b.text3),
-            ("rest", b.text1),
-            ("label", mix(b.text2, b.text3, 50)),
-            ("faint", mix(b.text3, b.ground, 25)),
-        ];
-        for (name, c) in entries {
-            t.insert(name, hex(c));
-        }
-    }
-
-    if look.contrast == Contrast::Strong {
-        for name in ["line1", "line2", "edge"] {
-            t.insert(name, hex(firmer(colour(&t, name), 1.8, 0x66)));
-        }
-        let text2 = mix(colour(&t, "text2"), colour(&t, "text1"), 40);
-        let text3 = mix(colour(&t, "text3"), text2, 50);
-        let label = mix(colour(&t, "label"), text2, 40);
-        let faint = mix(colour(&t, "faint"), text2, 50);
-        t.insert("text2", hex(text2));
-        t.insert("text3", hex(text3));
-        t.insert("label", hex(label));
-        t.insert("faint", hex(faint));
-    }
-
-    // The selected row is the accent mixed a quarter into the card; a glyph on the accent is
-    // black or white, whichever reads; accent text on the page is the fill, moved until it reads.
-    let card = colour(&t, "card");
-    // Mica and Acrylic: the ground lets the desktop show a little (the cards stay opaque)
-    if look.backdrop != Backdrop::Solid {
-        let alpha = if light { 0xD9 } else { 0xCC };
-        t.insert("ground", hex(colour(&t, "ground") & 0x00FF_FFFF | alpha << 24));
-    }
-    if look.risks == Risks::Safe {
-        safe_risks(&mut t, light, card);
-    }
-    t.insert("accent", hex(fill));
-    t.insert("onaccent", hex(on_accent(fill)));
-    t.insert("accenttext", hex(accent_text(fill, card, light)));
-    t.insert("selected", hex(mix(card, fill, 26)));
-    // the focus ring is the accent at 32%
-    t.insert("ring", hex(fill & 0x00FF_FFFF | 0x5200_0000));
-    // Menus, dropdown lists and tooltips take a little of the page: on a light page the card's
-    // colour, and on either a touch of the accent, so each look's menus are its own instead of
-    // plain white or grey. Dialogs and floating panels keep the popup's own colour: a tint over
-    // a whole dialog reads as a different page.
-    let menu = mix(if light { card } else { colour(&t, "popup") }, fill, if light { 7 } else { 6 });
-    t.insert("menu", hex(menu));
-
-    match look.folders {
-        Folders::Classic => {}
-        Folders::Accent => {
-            let text = t["accenttext"].clone();
-            t.insert("folder", text);
-        }
-        Folders::Grey => {
-            let text = t["text3"].clone();
-            t.insert("folder", text);
-        }
+    // every colour the options make is `theme_colours`'s (the new front end draws with the same)
+    let accent = look.accent.kv_name();
+    let picks = theme_colours::ColourPicks {
+        accent: &accent,
+        strength: look.strength.name(),
+        surfaces: look.surfaces.name(),
+        contrast: look.contrast.name(),
+        backdrop: look.backdrop.name(),
+        risks: look.risks.name(),
+        folders: look.folders.name(),
+    };
+    for (name, c) in theme_colours::colours(&picks, light, &windows(light)) {
+        t.insert(name, hex(c));
     }
 
     for token in TOKENS {
@@ -1454,6 +1133,17 @@ fn expand_with(xaml: &str, table: &HashMap<&'static str, String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared colours start from Ink's written values: they are the table's.
+    #[test]
+    fn the_shared_colours_start_from_the_written_values() {
+        for light in [false, true] {
+            for (name, c) in theme_colours::ink_defaults(light) {
+                let token = TOKENS.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no token {name}"));
+                assert_eq!(argb(if light { token.light } else { token.value }), Some(c), "{name} light={light}");
+            }
+        }
+    }
 
     #[test]
     fn a_whole_attribute_value_is_the_only_token() {
