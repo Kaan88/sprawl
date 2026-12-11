@@ -208,7 +208,7 @@ pub static PREFS: &[Pref] = &[
     p("recentSearches", Sec::Search, "Recent searches", "Pinned searches are managed from the Saved and recent searches menu.", Kind::Custom),
     p("searchColumns", Sec::Search, "Search columns", "Name is always shown.", Kind::Custom),
     p("searchSnapshots", Sec::Search, "Saved scans Search may use", "Search also looks in the newest saved scans of History that nothing else covers.", Kind::Number(&tuning::SEARCH_SNAPSHOTS, "scans")),
-    p("searchMaxHits", Sec::Search, "Most results shown from other drives", "More takes more memory and time to sort.", Kind::Number(&tuning::SEARCH_MAX_HITS, "rows")),
+    p("searchMaxHits", Sec::Search, "Most results from other drives", "More takes more memory and time to sort.", Kind::Number(&tuning::SEARCH_MAX_HITS, "rows")),
     // Map and look
     p("palette", Sec::Map, "Colours", "The colours of the map and the file types.", Kind::Choice(&PALETTES, 0)),
     p("animate", Sec::Map, "Map animations", "Follow Windows uses its Animation effects preference.", Kind::Choice(&ANIMATE, 0)),
