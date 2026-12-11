@@ -184,9 +184,10 @@ pub fn history_step(section: &str) -> (&str, Option<&str>) {
 }
 
 /// History on disk as a picture shows it: Clear pressed once (`armed`, `armed-left` with files
-/// Clear leaves alone), clearing, what a clear said (`cleared`, `left`), nothing saved (`empty`).
+/// Clear leaves alone), clearing, what a clear said (`cleared`, `left`), nothing saved (`empty`),
+/// only files in a folder History can't place (`strays`).
 /// Stand-ins only: the picture's page has no snapshots folder, and nothing runs.
-pub const HISTORY_STEPS: [&str; 6] = ["armed-left", "armed", "clearing", "cleared", "left", "empty"];
+pub const HISTORY_STEPS: [&str; 7] = ["armed-left", "armed", "clearing", "cleared", "left", "empty", "strays"];
 
 pub fn picture_history(sp: &mut SettingsPage, step: &str) {
     use sprawl_advisor::history::{Cleared, Counted};
@@ -209,6 +210,8 @@ pub fn picture_history(sp: &mut SettingsPage, step: &str) {
             disk.note = Some(sprawl_shell::wizard_logic::clear_note(Ok(Cleared { deleted: 35, left: 6, unknown: vec![(stray, 2)], newer: 1, held: 1 })));
         }
         "empty" => *disk = HistoryDisk::showing(Some(Counted::default())),
+        // only files in a folder History can't place: no Clear, and where they are
+        "strays" => *disk = HistoryDisk::showing(Some(Counted::stand_in(0, 0, Vec::new(), vec![(stray, 2)]))),
         _ => {}
     }
 }

@@ -429,7 +429,10 @@ impl<'a> Rows<'a> {
                 match (&disk.note, disk.armed(), &disk.counted) {
                     (_, true, Some(Ok(counted))) => text += &format!("\n{}", sprawl_shell::history_disk::confirm_note(counted, crate::listing::size)),
                     (Some(note), _, _) => text += &format!("\n{note}"),
-                    _ => {}
+                    // no Clear: what History holds is only in folders it can't place
+                    _ => if let Some(note) = disk.only_unknown().and_then(wizard_logic::unknown_note) {
+                        text += &format!("\nNothing to clear: {note}");
+                    },
                 }
                 self.paragraph(&text);
             }

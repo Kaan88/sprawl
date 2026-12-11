@@ -90,9 +90,23 @@ impl HistoryDisk {
         }).map_err(Clone::clone))
     }
 
-    /// Clear can be pressed: a count is on screen with a snapshot in it, and no worker runs.
+    /// Clear can be pressed: a count is on screen with a snapshot Clear would delete in it (not
+    /// only files in folders History can't place), and no worker runs.
     pub fn can_clear(&self) -> bool {
-        self.job.is_none() && matches!(&self.counted, Some(Ok(c)) if c.snapshots > 0)
+        self.job.is_none() && self.has_to_clear()
+    }
+
+    fn has_to_clear(&self) -> bool {
+        matches!(&self.counted, Some(Ok(c)) if c.to_clear > 0)
+    }
+
+    /// Clear isn't offered because the count holds only files History can't place: what the
+    /// row says of them instead (None otherwise).
+    pub fn only_unknown(&self) -> Option<&[(PathBuf, usize)]> {
+        match &self.counted {
+            Some(Ok(c)) if c.to_clear == 0 && !c.unknown.is_empty() && !self.armed => Some(&c.unknown),
+            _ => None,
+        }
     }
 
     pub fn clearing(&self) -> bool {
@@ -205,7 +219,7 @@ impl HistoryDisk {
             Err(TryRecvError::Disconnected) => self.counted = Some(Err("The History count couldn't be read.".into())),
         }
         self.job = None;
-        if job == Job::Arm && std::mem::take(&mut self.arm_wanted) && matches!(&self.counted, Some(Ok(c)) if c.snapshots > 0) {
+        if job == Job::Arm && std::mem::take(&mut self.arm_wanted) && self.has_to_clear() {
             self.armed = true;
             self.armed_at = Some(Instant::now());
         }
@@ -348,6 +362,37 @@ mod tests {
         assert!(history::list(&store.base).is_empty());
     }
 
+    /// Files only in a folder History can't place: Clear isn't offered (it would delete none),
+    /// a first press's count that finds only those doesn't arm, and the row says where they are.
+    #[test]
+    fn only_files_history_cannot_place_offer_no_clear() {
+        let store = Store::new("history-disk-strays");
+        let stray = store.base.join("0123456789abcdef");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("root.txt"), store.dir.path().join("elsewhere").display().to_string()).unwrap();
+        std::fs::write(stray.join("1700000000.fo.dtsn"), b"whose?").unwrap();
+        let mut disk = HistoryDisk::default();
+        let count = disk.count(Some(store.base.clone()), || {});
+        assert_eq!(done(&mut disk, count), Job::Count);
+        assert_eq!(disk.summary().unwrap().unwrap().0, 1, "the file is counted");
+        assert!(!disk.can_clear(), "nothing Clear would delete");
+        assert_eq!(disk.only_unknown().map(<[_]>::len), Some(1));
+        assert!(disk.press(Some(store.base.clone()), Instant::now(), GAP, false, || {}).is_none(), "no press");
+        // a first press made while a real snapshot was there, whose count finds only the stray
+        store.save("a", 100);
+        let mut disk = HistoryDisk::default();
+        let count = disk.count(Some(store.base.clone()), || {});
+        done(&mut disk, count);
+        assert!(disk.can_clear());
+        for f in history::list(&store.base) {
+            std::fs::remove_file(&f.file).unwrap();
+        }
+        let first = disk.press(Some(store.base.clone()), Instant::now(), GAP, false, || {});
+        assert_eq!(done(&mut disk, first), Job::Arm);
+        assert!(!disk.armed() && !disk.can_clear(), "an arm count with nothing to clear doesn't arm");
+        assert!(disk.only_unknown().is_some());
+    }
+
     /// The second click of a double-click, and a held key's repeat, never clear: only a press
     /// at least the double-click time after Clear armed does.
     #[test]
@@ -394,7 +439,7 @@ mod tests {
         store.save("b", 60);
         let second = disk.press(Some(store.base.clone()), Instant::now() + GAP, GAP, false, || {});
         done(&mut disk, second);
-        assert_eq!(disk.note.as_deref(), Some("Deleted 1 snapshots of History. Kept 1 snapshot saved after History was counted; press Clear again for it."));
+        assert_eq!(disk.note.as_deref(), Some("Deleted 1 snapshots of History. Kept 1 snapshot saved or changed after History was counted; press Clear again for it."));
         assert_eq!(disk.summary().unwrap().unwrap().0, 1, "counted again: the one kept");
         assert_eq!(history::list(&store.base).len(), 1);
     }

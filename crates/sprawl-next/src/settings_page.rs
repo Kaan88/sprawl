@@ -1939,6 +1939,26 @@ mod tests {
         assert_eq!(row.text, format!("{HELP}\nDeleted 3 snapshots of History."));
     }
 
+    /// History holds only files in a folder it can't place: no Clear (it would delete none),
+    /// and the block says where they are.
+    #[test]
+    fn only_files_history_cannot_place_show_no_clear_and_say_where() {
+        let (mut r, root, base) = history_rig(&[]);
+        let stray = base.join("0123456789abcdef");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("root.txt"), root.join("elsewhere").display().to_string()).unwrap();
+        std::fs::write(stray.join("1700000000.fo.dtsn"), b"whose?").unwrap();
+        open(&mut r, Sec::History);
+        history_done(&mut r);
+        let row = history_row(&mut r.page);
+        assert_eq!(row.button, None, "nothing Clear would delete");
+        assert!(row.help.starts_with("1 snapshot"), "{}", row.help);
+        let (help, note) = row.text.split_once('\n').unwrap();
+        assert_eq!(help, HELP);
+        assert!(note.starts_with("Nothing to clear: 1 snapshot file in ") && note.contains("0123456789abcdef"), "{note}");
+        assert_eq!(row.under, 1, "one block under the row");
+    }
+
     /// Every press that 1.0.16 lets forget Clear's first press forgets it here: a setting, Save
     /// (its button and Ctrl+S), Reset, Cancel, Back, typing in Find, another section or group.
     #[test]
@@ -2044,7 +2064,7 @@ mod tests {
         r.draw();
         assert_eq!(history_row(&mut r.page).button.as_deref(), Some("Clear"), "not armed");
         assert!(r.page.draft.history.counts.is_empty() && r.page.draft.history.clears.is_empty() && !r.page.draft.history.disk.armed());
-        assert_eq!(r.page.note.as_ref().map(|n| n.0.as_str()), Some("Not available here: this preview has no snapshots folder."));
+        assert_eq!(r.page.note.as_ref().map(|n| n.0.as_str()), Some("Clear can't run: Sprawl has no snapshots folder here, so there is nothing to clear."));
     }
 
     #[test]

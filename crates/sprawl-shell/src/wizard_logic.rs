@@ -143,26 +143,37 @@ pub fn clear_note(cleared: std::io::Result<sprawl_advisor::history::Cleared>) ->
         let snapshots = |n: usize| if n == 1 { "1 snapshot".to_string() } else { format!("{n} snapshots") };
         let built_on = match c.held {
             0 => String::new(),
-            n => format!(" and {} they are built on", snapshots(n)),
+            n => format!(" and {} {} built on", snapshots(n), if c.newer == 1 { "it is" } else { "they are" }),
         };
         note += &format!(
-            " Kept {} saved after History was counted{built_on}; press Clear again for {}.",
+            " Kept {} saved or changed after History was counted{built_on}; press Clear again for {}.",
             snapshots(c.newer),
             if c.newer + c.held == 1 { "it" } else { "them" },
         );
     }
-    if unknown > 0 {
-        let folders: Vec<String> = c.unknown.iter().map(|(p, _)| p.display().to_string()).collect();
-        note += &format!(
-            " Left alone: {unknown} snapshot {} in {}, {} History can't tell the scanned folder of (root.txt is missing or names another folder). Delete {} yourself if {} only old snapshots.",
-            if unknown == 1 { "file" } else { "files" },
-            folders.join(" and "),
-            if folders.len() == 1 { "a folder" } else { "folders" },
-            if folders.len() == 1 { "it" } else { "them" },
-            if folders.len() == 1 { "it holds" } else { "they hold" },
-        );
+    if let Some(left) = unknown_note(&c.unknown) {
+        note += &format!(" Left alone: {left}");
     }
     note
+}
+
+/// The snapshot files in folders History can't tell the scanned folder of, and where they are:
+/// "2 snapshot files in C:\..., a folder History can't tell ... Delete it yourself if it holds
+/// only old snapshots." None when there are none. Clear never deletes them.
+pub fn unknown_note(unknown: &[(std::path::PathBuf, usize)]) -> Option<String> {
+    let files: usize = unknown.iter().map(|(_, n)| n).sum();
+    if files == 0 {
+        return None;
+    }
+    let folders: Vec<String> = unknown.iter().map(|(p, _)| p.display().to_string()).collect();
+    Some(format!(
+        "{files} snapshot {} in {}, {} History can't tell the scanned folder of (root.txt is missing or names another folder). Delete {} yourself if {} only old snapshots.",
+        if files == 1 { "file" } else { "files" },
+        folders.join(" and "),
+        if folders.len() == 1 { "a folder" } else { "folders" },
+        if folders.len() == 1 { "it" } else { "them" },
+        if folders.len() == 1 { "it holds" } else { "they hold" },
+    ))
 }
 
 /// Review round 2, R2-3: Clear History names the folder it left alone.
@@ -180,12 +191,14 @@ fn clear_history_names_what_it_left() {
     assert!(both.contains("Could not clear 4:") && both.contains("Left alone: 1 snapshot file in "), "{both}");
     // the port's Clear deletes what its count showed: one saved since is kept, and said
     let newer = clear_note(Ok(Cleared { deleted: 3, left: 2, unknown: Vec::new(), newer: 2, held: 0 }));
-    assert_eq!(newer, "Deleted 3 snapshots of History. Kept 2 snapshots saved after History was counted; press Clear again for them.");
+    assert_eq!(newer, "Deleted 3 snapshots of History. Kept 2 snapshots saved or changed after History was counted; press Clear again for them.");
     let all = clear_note(Ok(Cleared { deleted: 0, left: 4, unknown: vec![(folder, 1)], newer: 1, held: 0 }));
-    assert!(all.contains("Could not clear 2:") && all.contains("Kept 1 snapshot saved after") && all.contains("Left alone: 1 snapshot file"), "{all}");
+    assert!(all.contains("Could not clear 2:") && all.contains("Kept 1 snapshot saved or changed after") && all.contains("Left alone: 1 snapshot file"), "{all}");
     // a counted snapshot a newer one is built on is kept with it, never "in use"
     let held = clear_note(Ok(Cleared { deleted: 2, left: 3, unknown: Vec::new(), newer: 1, held: 2 }));
-    assert_eq!(held, "Deleted 2 snapshots of History. Kept 1 snapshot saved after History was counted and 2 snapshots they are built on; press Clear again for them.");
+    assert_eq!(held, "Deleted 2 snapshots of History. Kept 1 snapshot saved or changed after History was counted and 2 snapshots it is built on; press Clear again for them.");
+    let two = clear_note(Ok(Cleared { deleted: 2, left: 3, unknown: Vec::new(), newer: 2, held: 1 }));
+    assert_eq!(two, "Deleted 2 snapshots of History. Kept 2 snapshots saved or changed after History was counted and 1 snapshot they are built on; press Clear again for them.");
     assert!(clear_note(Err(std::io::Error::other("History is busy; try again shortly."))).starts_with("No snapshots were cleared: History is busy"));
 }
 

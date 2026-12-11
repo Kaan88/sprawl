@@ -329,7 +329,7 @@ impl HistoryLink {
     pub fn press(&mut self, repeat: bool) -> Option<String> {
         if self.base.is_none() {
             self.disk.disarm();
-            return (!repeat).then(|| "Not available here: this preview has no snapshots folder.".into());
+            return (!repeat).then(|| "Clear can't run: Sprawl has no snapshots folder here, so there is nothing to clear.".into());
         }
         let wake = self.wake();
         let worker = self.disk.press(self.base.clone(), Instant::now(), self.gap, repeat, wake);

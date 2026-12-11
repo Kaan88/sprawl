@@ -1126,7 +1126,11 @@ impl State {
                     r##"<StackPanel Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" VerticalAlignment="Center"/>{}</StackPanel>"##,
                     ui::esc(&summary), clear
                 );
-                if let Some(note) = &disk.note { x += &help(note); }
+                if let Some(note) = &disk.note {
+                    x += &help(note);
+                } else if let Some(note) = disk.only_unknown().and_then(wizard_logic::unknown_note) {
+                    x += &help(&format!("Nothing to clear: {note}"));
+                }
             }
             "registryBackups" => {
                 x += &help(p.help);
