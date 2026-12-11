@@ -2008,8 +2008,9 @@ impl Next {
         let flushed = self.writer.as_ref().map_or(Ok(()), |w| w.flush(SETTINGS_CLOSE_WAIT));
         let export_done = self.export.take().is_none_or(|export| finished_within(&export, EXPORT_WAIT));
         let until = Instant::now() + self.snapshot_wait;
+        // all against the one deadline: once it has passed, the rest are only looked at
         let save_done = std::mem::take(&mut self.snapshot_saves).iter()
-            .fold(true, |done, job| finished_within(job, until.saturating_duration_since(Instant::now())) && done);
+            .all(|job| finished_within(job, until.saturating_duration_since(Instant::now())));
         let memory = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|slot| slot.body())
             .and_then(|body| body.flush_memory(memory_limit).err());
         let lines: Vec<_> = [close_note(flushed, export_done, save_done), memory].into_iter().flatten().collect();
