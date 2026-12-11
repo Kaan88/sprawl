@@ -93,6 +93,9 @@ pub enum Cmd {
     ZoomOut,
     /// File, Save Treemap Image as .png file (Ctrl+S): the map's next frame, in Pictures.
     SaveMap,
+    /// File, Delete (to Recycle Bin) (Delete) and Delete (No undelete possible) (Shift+Delete,
+    /// `true`): the rows picked in Tree View, File View or Search, through the manual Delete.
+    Delete(bool),
 }
 
 /// The results table's column ids, shared with the page.
@@ -168,9 +171,9 @@ fn file_nodes() -> Vec<Node<Cmd>> {
         on(Cmd::Explore, "Explore Folder", "Ctrl+E").sep(),
         on(Cmd::CommandPrompt, "Command Prompt Here", "Ctrl+P"),
         on(Cmd::CopyPath, "Copy Path", "Ctrl+Shift+P"),
-        // deletes: wired to nothing until they go through the safety gate (plan, Part 3 step 5)
-        off("Delete (to Recycle Bin)", "Delete").sep(),
-        off("Delete (No undelete possible)", "Shift+Delete"),
+        // the manual Delete of the rows picked in Tree View, File View or Search (deleting.rs)
+        on(Cmd::Delete(false), "Delete (to Recycle Bin)", "Delete").sep(),
+        on(Cmd::Delete(true), "Delete (No undelete possible)", "Shift+Delete"),
         // overwrites a drive's free space: wired to nothing in the window step
         off("Wipe Free Space on the Selected Drive...", ""),
         on(Cmd::ExportCsv, "Export to .CSV file...", "Ctrl+Shift+E").sep(),
@@ -274,7 +277,9 @@ fn binding(hint: &str) -> Option<(KeyName, Mods)> {
         return None;
     }
     let (mods, key) = hint.rsplit_once('+').unwrap_or(("", hint));
-    let name = if let Some(n) = key.strip_prefix('F').filter(|n| !n.is_empty()) {
+    let name = if key == "Delete" {
+        KeyName::Delete
+    } else if let Some(n) = key.strip_prefix('F').filter(|n| !n.is_empty()) {
         KeyName::F(n.parse().ok()?)
     } else {
         KeyName::Char(key.as_bytes().first()?.to_ascii_lowercase() as char)
@@ -320,6 +325,12 @@ fn bindings() -> &'static [Shortcut] {
 
 pub fn shortcuts() -> impl Iterator<Item = (Cmd, &'static str, &'static str)> {
     bindings().iter().map(|row| (row.cmd, row.hint.as_str(), row.label.as_str()))
+}
+
+/// Every key the menus bind (for tests that press them all).
+#[cfg(test)]
+pub(crate) fn bound_keys() -> Vec<(KeyName, Mods)> {
+    bindings().iter().filter_map(|row| row.binding.clone()).collect()
 }
 
 pub fn shortcut(key: &KeyName, mods: Mods) -> Option<Cmd> {
@@ -390,6 +401,7 @@ mod tests {
                     "Ctrl" => m.ctrl = true,
                     "Shift" => m.shift = true,
                     "Alt" => m.alt = true,
+                    "Delete" => name = Some(KeyName::Delete),
                     f if f.len() > 1 && f.starts_with('F') => name = Some(KeyName::F(f[1..].parse().unwrap())),
                     c => name = Some(KeyName::Char(c.to_ascii_lowercase().chars().next().unwrap())),
                 }
@@ -408,7 +420,9 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 27, "base's 26 and Shift+F3");
+        assert_eq!(checked, 29, "base's 26, Shift+F3, and Delete and Shift+Delete");
+        assert_eq!(shortcut(&KeyName::Delete, Mods::default()), Some(Cmd::Delete(false)));
+        assert_eq!(shortcut(&KeyName::Delete, Mods { shift: true, ..Mods::default() }), Some(Cmd::Delete(true)));
         assert_eq!(shortcut(&KeyName::F(3), Mods::default()), Some(Cmd::SelectFolder));
         assert_eq!(shortcut(&KeyName::F(3), Mods { shift: true, ..Mods::default() }), Some(Cmd::SelectMultiple));
         assert_eq!(shortcut(&KeyName::F(3), Mods { ctrl: true, shift: true, ..Mods::default() }), None);

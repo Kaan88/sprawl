@@ -913,6 +913,11 @@ fn details(pg: &AdvisorPage, k: &mut K, x: f32, mut y: f32, w: f32, f: &sprawl_a
         };
         places.push((label.into(), None, Kind::Secondary, Hit::CleanOne, true));
     }
+    // a finding whose remedy doesn't run: Delete, through the tree's checks and question
+    // (1.0.16's "Delete...", to the Recycle Bin)
+    if why.is_none() && pg.direct_delete_target().is_some() {
+        places.push(("Delete\u{2026}".into(), Some(glyph::DELETE), Kind::Secondary, Hit::Delete, false));
+    }
     places.push(("Show in Explorer".into(), Some(glyph::OPEN), Kind::Secondary, Hit::Explorer, false));
     if node {
         places.push(("Show in Tree".into(), Some(glyph::OUTLINE), Kind::Secondary, Hit::ShowInTree, false));

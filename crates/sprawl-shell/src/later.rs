@@ -27,9 +27,12 @@ pub const AI: &str = returns_in!("AI", "returns");
 /// The community cleaners: fetching them, and how often.
 pub const COMMUNITY: &str = returns_in!("Community downloads", "return");
 
-/// The Delete, Delete Permanently and Overwrite rows of a Search result's menu: Delete is 2.0's,
-/// Overwrite is 2.1's.
-pub const SEARCH_ROWS: &str = concat!("Delete comes before 2.0 ships. ", returns_in!("Overwrite", "returns"));
+/// The greyed Overwrite row of a Search result's menu (its Delete and Delete Permanently work on
+/// the results of the scan on screen).
+pub const SEARCH_ROWS: &str = returns_in!("Overwrite", "returns");
+
+/// A Delete of Search's results from other drives or saved scans: refused, nothing deleted.
+pub const OTHER_PLACE_DELETE: &str = concat!(returns_in!("Deleting results from other drives or saved scans", "returns"), " Nothing was deleted.");
 
 /// The Theme options whose look is not drawn yet, and what the page says of the rest.
 pub const THEME: &str = returns_in!("This theme option", "returns");
@@ -39,7 +42,7 @@ pub const THEME_REST: &str = returns_in!("The other theme options", "return");
 pub const UNINSTALLER: &str = "Returns in Sprawl 2.1.";
 
 /// The one wording for what is not wired yet and belongs to 2.0 (the keep list's Add and Remove,
-/// registry Put back, administrator and Explorer, updates, manual Delete, and the rest of what
+/// registry Put back, administrator and Explorer, updates, and the rest of what
 /// Settings cannot act on yet). Short, so it fits under a label beside a text box.
 pub const SOON: &str = soon_text!();
 
@@ -68,7 +71,8 @@ mod tests {
         assert_eq!(AI, "AI returns in Sprawl 2.1.");
         assert_eq!(COMMUNITY, "Community downloads return in Sprawl 2.1.");
         assert!(ALERTS_KEPT.starts_with(ALERTS));
-        assert_eq!(SEARCH_ROWS, "Delete comes before 2.0 ships. Overwrite returns in Sprawl 2.1.");
+        assert_eq!(SEARCH_ROWS, "Overwrite returns in Sprawl 2.1.");
+        assert_eq!(OTHER_PLACE_DELETE, "Deleting results from other drives or saved scans returns in Sprawl 2.1. Nothing was deleted.");
         assert_eq!(THEME, "This theme option returns in Sprawl 2.1.");
         assert_eq!(UNINSTALLER, "Returns in Sprawl 2.1.");
         assert_eq!(SOON, "Comes before 2.0 ships.");
