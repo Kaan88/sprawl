@@ -29,13 +29,14 @@
 //!    Chromium's `lockfile`): if it started meanwhile, the edit is rolled back. No VACUUM (the
 //!    browser does its own), so the file may not get smaller.
 //!
-//! The read-write open may finish a write-ahead log or a journal the browser left behind after a
-//! crash, which is SQLite recovering the browser's own file before any statement of Sprawl's runs.
+//! A log or journal the browser left behind (a `-wal` or `-journal` with anything in it, or a
+//! `-shm` at all: [`unclean`]) holds the edit at the scan, in Preview, at the run's first look
+//! and again right before the read-write open, so SQLite never plays one back for Sprawl.
 //!
 //! The side files Sprawl held are released before SQLite opens them by path: the browser's own
-//! `-journal`/`-wal` are then SQLite's to read and finish, not Sprawl's to hold (residual risk:
-//! SQLite may complete a journal the browser left, and the browser-closed checks above are what
-//! keep that from mattering).
+//! (empty) `-journal`/`-wal` are then SQLite's, not Sprawl's to hold (residual risk: one written
+//! in the instant between the last look and the open, which the browser-closed checks above are
+//! what keep from mattering).
 //!
 //! Reading for the review ([`rows`]) opens the database read-only and immutable: even a
 //! read-only SQLite open of a WAL database makes a `-shm` and a `-wal` beside it, and Sprawl
@@ -127,17 +128,27 @@ pub(crate) fn rows(kind: Edit, db: &Path) -> Option<u64> {
     count_checked(&conn, kind)
 }
 
-/// Why a database with a log beside it is held, in the scan's list, Preview, the confirmation
-/// and the edit's own words.
+/// Why a database with a log or journal left beside it is held, in the scan's list, Preview,
+/// the confirmation and the edit's own words.
 pub const UNCLEAN: &str = "The browser didn't close cleanly: open and close it, then scan again";
 
-/// A write-ahead log beside `db` that may hold rows the file doesn't: one that isn't an empty
-/// plain file, or one that can't be looked at (anything but "not there" holds).
+/// Side files beside `db` that a browser which closed cleanly doesn't leave, and that may hold
+/// rows the file doesn't (or be played back over it): a write-ahead log that isn't an empty
+/// plain file, a rollback journal that isn't one, or a shared-memory index at all (with no log
+/// holding rows, it is a leftover). One that can't be looked at holds too.
 pub(crate) fn unclean(db: &Path) -> bool {
-    match std::fs::symlink_metadata(side_path(db, "-wal")) {
-        Ok(m) => m.len() > 0 || !m.is_file(),
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-    }
+    // Some(true): there, and not an empty plain file; Some(false): an empty plain file; None:
+    // not there. One that can't be looked at counts as there and not empty.
+    let side = |sfx: &str| match std::fs::symlink_metadata(side_path(db, sfx)) {
+        Ok(m) => Some(m.len() > 0 || !m.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(true),
+    };
+    let wal = side("-wal");
+    // a log with rows in it; a rollback journal with anything in it (a hot journal SQLite
+    // would play back on the first open for writing); or a shared-memory index left with no
+    // log holding rows beside it, which only a browser that didn't close leaves
+    wal == Some(true) || side("-journal") == Some(true) || side("-shm").is_some()
 }
 
 /// The writer's read-only checks on `conn`, then the count (None at the first "no").
@@ -648,6 +659,11 @@ fn edit_database(kind: Edit, db: &Path, browser: &str, ceiling: u64, guard: &dyn
         let ro = open_read(db).map_err(|e| format!("the database couldn't be read ({e})"))?;
         integrity(&ro)?;
         Schema::check(&ro, kind, browser)?;
+    }
+    // checked again right before the open for writing: a log or journal left since the edit
+    // began would be SQLite's to play back, holding rows no review counted
+    if unclean(db) {
+        return Err(UNCLEAN.to_string());
     }
     // an open that fails has read nothing and finished no log
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
@@ -1849,10 +1865,11 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_places"), 5);
     }
 
-    /// A database the browser was killed on: its log holds rows that never reached the file, and
-    /// the copy of it (with the log and the shared index) is read, edited and backed up whole.
+    /// A database the browser was killed on: its log holds rows that never reached the file.
+    /// The edit itself (past the run's own look) checks again right before the open for
+    /// writing, and holds it: nothing is played back, edited or kept as a copy.
     #[test]
-    fn a_live_write_ahead_log_is_read_and_backed_up() {
+    fn a_live_write_ahead_log_holds_the_edit() {
         let base = dir("livewal");
         let src = base.join("live");
         std::fs::create_dir_all(&src).unwrap();
@@ -1875,21 +1892,18 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         for sfx in ["", "-wal", "-shm"] {
             std::fs::copy(src.join(format!("places.sqlite{sfx}")), dst.join(format!("places.sqlite{sfx}"))).unwrap();
         }
-        let wal_before = std::fs::read(dst.join("places.sqlite-wal")).unwrap();
-        assert!(!wal_before.is_empty(), "the log holds the rows");
         drop(c);
+        let read = |sfx: &str| std::fs::read(dst.join(format!("places.sqlite{sfx}"))).unwrap();
+        let before: Vec<Vec<u8>> = ["", "-wal", "-shm"].iter().map(|s| read(s)).collect();
+        assert!(!before[1].is_empty(), "the log holds the rows");
         let copy_db = dst.join("places.sqlite");
         let sides = vec![dst.join("places.sqlite-wal"), dst.join("places.sqlite-shm")];
         let backups = base.join("backups");
-        let rows = apply(Edit::FirefoxHistory, &copy_db, &sides, &backups, "Firefox", &Spare::default()).unwrap();
-        assert_eq!(rows, 3, "the log's two visits and the one page it held");
-        let c = open(&copy_db);
-        assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_historyvisits"), 0, "the log's visits went");
-        let left: Vec<i64> = { let mut s = c.prepare("SELECT id FROM moz_places").unwrap(); s.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect() };
-        assert_eq!(left, [1], "the bookmarked page from the log stays");
-        drop(c);
-        assert_eq!(std::fs::read(backups.join("places.sqlite-wal")).unwrap(), wal_before, "the copy holds the log byte for byte");
-        assert!(backups.join("places.sqlite-shm").exists(), "and the shared index");
+        let err = apply(Edit::FirefoxHistory, &copy_db, &sides, &backups, "Firefox", &Spare::default()).unwrap_err();
+        assert!(err.contains(UNCLEAN), "{err}");
+        let after: Vec<Vec<u8>> = ["", "-wal", "-shm"].iter().map(|s| read(s)).collect();
+        assert!(after == before, "the database, its log and its index are byte for byte as they were");
+        assert!(!backups.exists(), "and no copy is kept");
     }
 
     /// Astra on PR 27, round 8 #2: a kept side file holds the whole edit. With
@@ -1965,6 +1979,54 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert_eq!(visits(), 8, "rolled back: every visit is still there");
         let mut notes = Vec::new();
         assert_eq!(apply_guarded(Edit::FirefoxHistory, &db, &[], &base.join("backups").join("b"), "Firefox", &Spare::default(), 27, &|| Ok(()), &mut notes), Ok(27), "with the ceiling the count showed, it goes");
+    }
+
+    /// Astra on PR 27, round 11 #7: leftover journal files hold the edit as a log does. A
+    /// rollback journal with anything in it, a shared-memory index alone, and one beside an
+    /// empty log: each is held at the scan, in Preview and in the edit (the run's look and the
+    /// edit's own, right before the open for writing), and every side file is byte for byte as
+    /// it was.
+    #[test]
+    fn leftover_journal_files_hold_the_edit() {
+        for (case, sides) in [("journal", &[("-journal", &b"a journal"[..])][..]), ("shm", &[("-shm", &b"an index"[..])][..]), ("shm-empty-wal", &[("-wal", &b""[..]), ("-shm", &b"an index"[..])][..])] {
+            let (base, places) = crate::privacy::tests::fixture(&format!("leftover-{case}"));
+            let profile = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release");
+            let db = profile.join("places.sqlite");
+            std::fs::remove_file(&db).unwrap();
+            drop(places_db(&db, 89));
+            let files: Vec<PathBuf> = sides.iter().map(|(sfx, bytes)| {
+                let p = side_path(&db, sfx);
+                std::fs::write(&p, bytes).unwrap();
+                p
+            }).collect();
+            let all = || -> Vec<Vec<u8>> { std::iter::once(&db).chain(&files).map(|p| std::fs::read(p).unwrap()).collect() };
+            let before = all();
+            assert!(unclean(&db), "{case}");
+            assert_eq!(rows(Edit::FirefoxHistory, &db), None, "{case}");
+            let tree = sprawl_core::scan(&base, |_| {}).unwrap();
+            let (_, held) = crate::privacy::find_all_in(&tree, &places);
+            assert!(held.iter().any(|(f, why)| f.title.starts_with("Firefox: Browsing history") && why == UNCLEAN), "{case}: held at the scan");
+            let part = crate::privacy::part("privacy.firefox/history").unwrap();
+            assert_eq!(crate::clean::edit_preview(part, &db, 26, &Spare::default(), &places).held.as_deref(), Some(UNCLEAN), "{case}");
+            let mut o = crate::clean::Outcome::default();
+            let closed: HashSet<String> = ["explorer.exe".to_string()].into();
+            let nobody = |_: &[PathBuf]| Some(Vec::new());
+            run(part, &db, u64::MAX, &Spare::default(), &AtomicBool::new(false), &places, Some(&closed), &nobody, &mut o, &mut |_| {});
+            assert!(o.edited.is_none() && o.problems.iter().any(|p| p.contains(UNCLEAN)), "{case}: {:?}", o.problems);
+            // and the edit's own look, right before the open for writing
+            let err = apply(Edit::FirefoxHistory, &db, &files, &base.join("backups"), "Firefox", &Spare::default()).unwrap_err();
+            assert!(err.contains(UNCLEAN), "{case}: {err}");
+            assert!(all() == before, "{case}: every file byte for byte as it was");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        // empty side files a clean close may leave don't hold it
+        let base = dir("clean-sides");
+        let db = base.join("places.sqlite");
+        drop(places_db(&db, 89));
+        std::fs::write(side_path(&db, "-journal"), b"").unwrap();
+        std::fs::write(side_path(&db, "-wal"), b"").unwrap();
+        assert!(!unclean(&db));
+        assert_eq!(rows(Edit::FirefoxHistory, &db), Some(26));
     }
 
     /// Fable and Astra on PR 27, round 9: no copy of the user's history is made for a count.
@@ -2066,19 +2128,20 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert!(!backups.exists(), "the failed try keeps no copy");
     }
 
-    /// The journal and write-ahead log of the database are copied with it.
+    /// The journal and write-ahead log of the database are copied with it (empty, as a browser
+    /// that closed cleanly may leave them; anything more holds the edit, [`unclean`]).
     #[test]
     fn the_side_files_are_copied_too() {
         let base = dir("sides");
         let db_path = base.join("formhistory.sqlite");
         forms_db(&db_path);
-        std::fs::write(format!("{}-wal", db_path.display()), b"a wal").unwrap();
-        std::fs::write(format!("{}-shm", db_path.display()), b"an shm").unwrap();
+        std::fs::write(format!("{}-wal", db_path.display()), b"").unwrap();
+        std::fs::write(format!("{}-journal", db_path.display()), b"").unwrap();
         let sides: Vec<PathBuf> = SIDE_FILES.iter().map(|s| PathBuf::from(format!("{}{s}", db_path.display()))).filter(|p| p.exists()).collect();
+        assert_eq!(sides.len(), 2);
         let backups = base.join("backups");
         apply(Edit::FirefoxForms, &db_path, &sides, &backups, "Firefox", &Spare::default()).unwrap();
-        assert_eq!(std::fs::read(backups.join("formhistory.sqlite-wal")).unwrap(), b"a wal");
-        assert_eq!(std::fs::read(backups.join("formhistory.sqlite-shm")).unwrap(), b"an shm");
+        assert!(backups.join("formhistory.sqlite-wal").exists() && backups.join("formhistory.sqlite-journal").exists());
 
     }
 
