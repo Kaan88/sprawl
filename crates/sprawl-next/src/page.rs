@@ -43,6 +43,7 @@ use sprawl_shell::settings::Settings;
 
 use crate::find::{By, Hits, Place};
 use crate::header::{self, Header};
+use sprawl_shell::theme_options::Picks;
 use crate::look::{self, Ink};
 use crate::menus::{self, Cmd, Ticks, COL_ALLOC, COL_FOLDER, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TICK};
 use crate::rowmenu::{RowMenu, Surface};
@@ -379,6 +380,8 @@ pub struct Page {
     pub high_contrast: bool,
     pub pal: Palette,
     pub ink: Ink,
+    /// The Theme page's choices in use (the settings' `look.<option>` keys): what `pal` and `ink` are made from.
+    pub looks: Picks,
     /// Windows' icon font is there: Sprawl's icons are drawn from it, else the toolkit's own.
     pub icon_face: bool,
     pub strip: MenuStrip<Cmd>,
@@ -510,12 +513,14 @@ impl Page {
         let mut map = crate::map::MapView::new(cache.clone());
         map.apply_settings(settings);
         strip.set_high_contrast(high_contrast);
-        let (pal, ink) = look::page_colors(dark, high_contrast);
+        let looks = Picks::from_settings(|k| settings.get(k));
+        let (pal, ink) = look::colors_in(&looks, dark, high_contrast);
         Page {
             dark,
             high_contrast,
             pal,
             ink,
+            looks,
             icon_face,
             strip,
             tab: SEARCH_TAB,
@@ -581,6 +586,8 @@ impl Page {
         self.show_header = ticks.header;
         self.header.auto_scan = ticks.auto_scan;
         self.settings = settings.clone();
+        self.looks = Picks::from_settings(|k| settings.get(k));
+        (self.pal, self.ink) = look::colors_in(&self.looks, self.dark, self.high_contrast);
         crate::listing::set_units(settings.get("units").unwrap_or("uDyn"));
         crate::listing::set_types_shown(ticks.types);
         self.map.apply_settings(settings);
@@ -620,6 +627,10 @@ impl Page {
             crate::listing::set_units(settings.get("units").unwrap_or("uDyn"));
         }
         self.settings = settings.clone();
+        if keys.iter().any(|k| k.starts_with("look.")) {
+            self.looks = Picks::from_settings(|k| settings.get(k));
+            (self.pal, self.ink) = look::colors_in(&self.looks, self.dark, self.high_contrast);
+        }
         if has(crate::tree_view::COLUMNS_KEY) || has(crate::file_view::COLUMNS_KEY) {
             for slot in &mut self.slots {
                 if let Some(body) = slot.body() {
@@ -732,8 +743,17 @@ impl Page {
     pub fn set_theme(&mut self, dark: bool, high_contrast: bool) {
         self.dark = dark;
         self.high_contrast = high_contrast;
-        (self.pal, self.ink) = look::page_colors(dark, high_contrast);
+        (self.pal, self.ink) = look::colors_in(&self.looks, dark, high_contrast);
         self.strip.set_high_contrast(high_contrast);
+    }
+
+    /// The Theme page's picks changed (tried in Settings, or put back by Cancel): the colours are
+    /// made again.
+    pub fn set_looks(&mut self, looks: Picks) {
+        if self.looks != looks {
+            self.looks = looks;
+            (self.pal, self.ink) = look::colors_in(&self.looks, self.dark, self.high_contrast);
+        }
     }
 
     /// The Search page is the one shown.

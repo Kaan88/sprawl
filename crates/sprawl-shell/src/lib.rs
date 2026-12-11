@@ -12,6 +12,7 @@ pub mod history_logic;
 pub mod wizard_logic;
 pub mod prefs;
 pub mod theme_options;
+pub mod theme_colours;
 pub mod commands_logic;
 pub mod tables_logic;
 pub mod tables_rows_logic;

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sprawl_advisor::config::{AiConfig, Provider};
 use sprawl_shell::prefs::{self, Kind, Pref, Sec, PREFS};
 use sprawl_shell::settings::{HistoryChoice, Settings};
-use sprawl_shell::theme_options::{self, Opt, OPTS, THEME_GROUPS};
+use sprawl_shell::theme_options::{self, Opt, Picks, OPTS, THEME_GROUPS};
 use sprawl_shell::wizard_logic::{self, PrefChoices, SettingGroup, SettingsHit};
 
 /// Where Save writes.
@@ -196,6 +196,32 @@ pub struct Draft {
     outstanding: HashMap<&'static str, u64>,
     /// The user's history edit, kept until the writer applies or refuses this choice.
     history_edit: Option<HistoryChoice>,
+    /// The Theme page's picks (the 20 options besides Light or dark), as the draft has them and as
+    /// the settings had them; and the user's own set (Custom), kept apart so that a preset tried
+    /// and left does not lose it.
+    looks: Picks,
+    looks_orig: Picks,
+    custom: Option<(Picks, usize)>,
+    custom_orig: Option<(Picks, usize)>,
+}
+
+/// The pseudo-setting a Save of the Theme page's picks is named by: the `look.<option>` keys of
+/// [`LOOK_STORED`] are what it writes.
+pub const LOOK_KEY: &str = "look";
+
+/// The keys of the settings file the Theme page's picks are kept in: one for each option and the
+/// user's own set.
+pub const LOOK_STORED: [&str; 21] = [
+    "look.accent", "look.surfaces", "look.contrast", "look.folders", "look.corners", "look.motion", "look.bars",
+    "look.smalltext", "look.ticks", "look.text", "look.backdrop", "look.strength", "look.risks", "look.chips",
+    "look.tabs", "look.controls", "look.selection", "look.press", "look.finish", "look.density", "look.custom",
+];
+
+/// The user's own set as the settings keep it (`look.custom`, a copied theme's line): the picks
+/// and the light or dark choice.
+pub fn read_custom(s: &Settings) -> Option<(Picks, usize)> {
+    let (picks, mode) = theme_options::parse_line(s.get("look.custom")?)?;
+    Some((picks, mode.unwrap_or(0)))
 }
 
 /// The light or dark choice kept under `theme`.
@@ -230,6 +256,7 @@ pub fn stored_keys(key: &'static str) -> &'static [&'static str] {
         "cushion" => &["cushion"],
         "tilt" => &["tilt"],
         "snapshot_cap_mb" => &["snapshot_cap_mb"],
+        LOOK_KEY => &LOOK_STORED,
         _ => match PREFS.iter().find(|p| p.key == key) {
             Some(p) => std::slice::from_ref(&p.key),
             None => &[],
@@ -326,7 +353,12 @@ impl Draft {
     /// [`snapshot`] of the store, which has nothing staged.
     pub fn new(settings: Settings, env: Env, store: Store) -> Draft {
         let values = Self::read(&settings, &env);
-        Draft { settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None }
+        let looks = Picks::from_settings(|k| settings.get(k));
+        let custom = read_custom(&settings);
+        Draft {
+            settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None,
+            looks_orig: looks.clone(), looks, custom_orig: custom.clone(), custom,
+        }
     }
 
     fn read(settings: &Settings, env: &Env) -> HashMap<&'static str, String> {
@@ -387,13 +419,20 @@ impl Draft {
 
     /// Whether anything differs.
     pub fn dirty(&self) -> bool {
-        !self.changed().is_empty()
+        !self.changed().is_empty() || self.look_dirty()
+    }
+
+    /// Whether the Theme page's picks (or the user's own set) differ from the settings'.
+    pub fn look_dirty(&self) -> bool {
+        self.looks != self.looks_orig || self.custom != self.custom_orig
     }
 
     /// Cancel: the draft is what it was.
     pub fn cancel(&mut self) {
         self.values = self.orig.clone();
         self.history_edit = None;
+        self.looks = self.looks_orig.clone();
+        self.custom = self.custom_orig.clone();
     }
 
     /// The first changed setting that cannot be saved, with where it is.
@@ -422,7 +461,8 @@ impl Draft {
             return Err(bad.message);
         }
         let changed: Vec<&'static Pref> = self.changed().into_iter().filter(|p| !not_wired(p.key)).collect();
-        if changed.is_empty() {
+        let looks = self.look_dirty();
+        if changed.is_empty() && !looks {
             return Ok(Vec::new());
         }
         let mut staged = self.settings.clone();
@@ -431,6 +471,9 @@ impl Draft {
         staged.check_writes();
         if let Some(choice) = self.history_edit {
             staged.stage_search_history(choice);
+        }
+        if looks {
+            self.stage_looks(&mut staged);
         }
         for p in changed.iter().filter(|p| p.key != "searchHistory") {
             let choices = PrefChoices { units: &prefs::UNIT_ITEMS, aa: &prefs::AA_ITEMS, caps: &prefs::CAPS_MB };
@@ -461,7 +504,7 @@ impl Draft {
         let attempt = SaveAttempt {
             draft: self.identity.clone(),
             sequence: self.sequence,
-            values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).collect(),
+            values: changed.iter().map(|p| (p.key, self.get(p.key).to_string())).chain(looks.then(|| (LOOK_KEY, theme_options::line(&self.looks, 0)))).collect(),
             retries: changed.iter().filter(|p| self.outstanding.contains_key(p.key)).map(|p| p.key).collect(),
             history: self.history_edit,
         };
@@ -486,12 +529,32 @@ impl Draft {
         self.settings = written;
         self.values = Self::read(&self.settings, &self.env);
         self.orig = self.values.clone();
+        self.looks = Picks::from_settings(|k| self.settings.get(k));
+        self.looks_orig = self.looks.clone();
+        self.custom = read_custom(&self.settings);
+        self.custom_orig = self.custom.clone();
         self.saved_at.extend(changed.iter().map(|p| (p.key, self.sequence)));
+        if looks {
+            self.saved_at.insert(LOOK_KEY, self.sequence);
+        }
         for p in &changed {
             self.outstanding.remove(p.key);
         }
         self.history_edit = None;
-        Ok(changed.into_iter().map(|p| p.key).collect())
+        Ok(changed.into_iter().map(|p| p.key).chain(looks.then_some(LOOK_KEY)).collect())
+    }
+
+    /// The picks that changed, and the user's own set if it did, put in the settings to write:
+    /// one `look.<option>` key each, as the WinUI front end's Save writes them.
+    fn stage_looks(&self, staged: &mut Settings) {
+        for k in theme_options::KV_ORDER {
+            if self.looks.name(k) != self.looks_orig.name(k) {
+                staged.set(&format!("look.{k}"), self.looks.name(k));
+            }
+        }
+        if self.custom != self.custom_orig {
+            staged.set("look.custom", self.custom.as_ref().map(|(p, m)| theme_options::line(p, *m)).unwrap_or_default());
+        }
     }
 
     pub fn saved_at(&self, key: &str) -> u64 {
@@ -588,12 +651,96 @@ impl Draft {
 
     /// The choice picked for Theme page option `o` (not `mode`), as the settings keep it.
     pub fn look(&self, o: &Opt) -> usize {
-        theme_options::index_of(o, self.settings.get(&format!("look.{}", o.key)))
+        self.looks.index(o)
     }
 
-    /// The preset the settings' look and the draft's light or dark make.
+    /// The picks the draft has.
+    pub fn picks(&self) -> &Picks {
+        &self.looks
+    }
+
+    /// The user's own set (Custom): its picks and light or dark choice.
+    pub fn custom(&self) -> Option<&(Picks, usize)> {
+        self.custom.as_ref()
+    }
+
+    /// The preset the draft's picks and light or dark make.
     pub fn preset(&self) -> usize {
-        theme_options::preset_of(|k| OPTS.iter().find(|o| o.key == k).map_or(0, |o| self.look(o)), self.index(MODE_KEY))
+        theme_options::which(&self.looks, self.index(MODE_KEY))
+    }
+
+    /// The user's own set is what is picked now: any pick of the page is it (Custom).
+    fn own(&mut self) {
+        self.custom = Some((self.looks.clone(), self.index(MODE_KEY)));
+    }
+
+    /// A dropdown's pick: option `key` set to choice `i`. Picking Custom colour keeps the colour
+    /// there is (the native picker changes it: [`set_accent_colour`](Self::set_accent_colour)).
+    /// False when nothing changed.
+    pub fn pick_look(&mut self, key: &str, i: usize) -> bool {
+        let Some(o) = theme_options::opt(key) else { return false };
+        if self.looks.index(o) == i {
+            return false;
+        }
+        self.looks = self.looks.with_pick(key, i);
+        self.own();
+        true
+    }
+
+    /// The custom accent colour (`0xRRGGBB`) picked in the colour dialog.
+    pub fn set_accent_colour(&mut self, rgb: u32) {
+        self.looks.set("accent", &format!("#{:06x}", rgb & 0x00FF_FFFF));
+        self.own();
+    }
+
+    /// A preset (an index of `PRESETS`): its picks, and its light or dark if it sets one. Custom
+    /// brings back the user's own set, or makes what is picked now it.
+    pub fn apply_preset(&mut self, i: usize) {
+        match theme_options::preset(i) {
+            Some((picks, mode)) => {
+                self.looks = picks;
+                if let Some(m) = mode {
+                    self.set(MODE_KEY, m.to_string());
+                }
+            }
+            None => match self.custom.clone() {
+                Some((picks, mode)) => {
+                    self.looks = picks;
+                    self.set(MODE_KEY, mode.to_string());
+                }
+                None => self.own(),
+            },
+        }
+    }
+
+    /// The theme as one line, for Copy theme: the same line the WinUI front end writes.
+    pub fn theme_line(&self) -> String {
+        theme_options::line(&self.looks, self.index(MODE_KEY))
+    }
+
+    /// Paste theme: only the options and values this version knows are taken, and the light or
+    /// dark if the line has it. False when the text is not a copied theme (nothing changed).
+    pub fn paste_theme(&mut self, text: &str) -> bool {
+        let Some((picks, mode)) = theme_options::parse_line(text.trim()) else { return false };
+        self.looks = picks;
+        if let Some(m) = mode {
+            self.set(MODE_KEY, m.to_string());
+        }
+        self.own();
+        true
+    }
+
+    /// Theme reset, the Theme part of Restore preference defaults: the same as Back to Sprawl's
+    /// own (the WinUI front end's `theme_reset`).
+    pub fn reset_theme(&mut self) {
+        self.back_to_own();
+    }
+
+    /// Back to Sprawl's own look: its picks, Like Windows, and no set of the user's own.
+    pub fn back_to_own(&mut self) {
+        self.looks = Picks::default();
+        self.set(MODE_KEY, "0");
+        self.custom = None;
     }
 }
 
@@ -912,6 +1059,80 @@ pub(crate) mod tests {
         for k in ["oAlwaysAdmin", "adminClaudeCode", "oExplorer", "searchColumns", "startTab", "afterScan", "oTreemap"] {
             assert!(not_wired(k), "{k}");
         }
+    }
+
+    /// The Theme page's picks are the draft's own: a pick, a preset, Paste theme and Back to
+    /// Sprawl's own are edits that Save writes as the WinUI front end's `look.<option>` keys
+    /// (the changed ones, and the user's own set), and Cancel throws away.
+    #[test]
+    fn the_theme_picks_are_draft_edits_saved_as_the_winui_keys() {
+        let (root, file) = scratch("looks");
+        std::fs::write(&file, "settingsSchema=1\r\nkeepMe=1\r\nlook.corners=pills\r\n").unwrap();
+        let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
+        assert!(!d.dirty() && !d.look_dirty());
+        assert_eq!(d.picks().name("corners"), "pills");
+        let surfaces = theme_options::opt("surfaces").unwrap();
+        assert!(d.pick_look("surfaces", 3));
+        assert!(!d.pick_look("surfaces", 3), "the same pick changes nothing");
+        assert_eq!((d.picks().name("surfaces"), d.look(surfaces), d.dirty()), ("black", 3, true));
+        d.set_accent_colour(0x12AB9F);
+        assert_eq!(d.picks().custom_accent(), Some(0x12AB9F));
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("look.surfaces"), "staged, not written");
+        let keys = d.save().unwrap();
+        assert_eq!(keys, [LOOK_KEY]);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("look.surfaces=black") && text.contains("look.accent=#12ab9f") && text.contains("keepMe=1"), "{text}");
+        assert!(!text.contains("look.strength") && !text.contains("look.risks"), "only what changed: {text}");
+        let (own, mode) = read_custom(&Settings::load_from(&file)).expect("the user's own set is kept");
+        assert_eq!((own.name("surfaces"), mode), ("black", 0));
+        assert!(!d.dirty(), "the draft is the new baseline");
+        // Cancel takes back what was picked since
+        d.pick_look("surfaces", 1);
+        assert!(d.dirty());
+        d.cancel();
+        assert_eq!((d.picks().name("surfaces"), d.dirty()), ("black", false));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn presets_paste_and_back_to_own_are_edits_and_custom_comes_back() {
+        let mut d = draft(Store::Never);
+        d.apply_preset(2);
+        assert_eq!((d.picks().name("surfaces"), d.picks().name("accent"), d.get(MODE_KEY), d.preset()), ("black", "iris", "2", 2));
+        // Custom with nothing of the user's own makes what is picked now it
+        d.apply_preset(4);
+        assert_eq!(d.preset(), 2, "still Midnight's picks");
+        assert!(d.custom().is_some());
+        // a pick is the user's own set; a preset tried and left does not lose it
+        d.pick_look("folders", 2);
+        assert_eq!(d.preset(), 4);
+        d.apply_preset(1);
+        assert_eq!((d.picks().name("surfaces"), d.preset()), ("graphite", 1));
+        d.apply_preset(4);
+        assert_eq!((d.picks().name("folders"), d.picks().name("surfaces"), d.get(MODE_KEY)), ("grey", "black", "2"));
+        // Paste theme: what Copy theme wrote comes back whole; outside text is not a theme
+        let line = d.theme_line();
+        d.back_to_own();
+        assert_eq!((d.picks(), d.get(MODE_KEY), d.custom()), (&Picks::default(), "0", None));
+        assert!(d.paste_theme(&format!("  {line}\r\n")));
+        assert_eq!((d.picks().name("folders"), d.get(MODE_KEY)), ("grey", "2"));
+        let before = d.picks().clone();
+        assert!(!d.paste_theme("hello world") && !d.paste_theme(&"accent=iris;".repeat(500)));
+        assert_eq!(d.picks(), &before, "nothing changed");
+        // Theme reset is the same as Back to Sprawl's own
+        d.reset_theme();
+        assert_eq!((d.picks(), d.get(MODE_KEY), d.custom()), (&Picks::default(), "0", None));
+    }
+
+    /// The line Copy theme writes is the WinUI front end's: the same order and names.
+    #[test]
+    fn copy_theme_writes_the_line_the_winui_front_end_does() {
+        let mut d = draft(Store::Never);
+        d.paste_theme("accent=#12ab9f;surfaces=slate;ticks=round;mode=dark");
+        assert_eq!(
+            d.theme_line(),
+            "accent=#12ab9f;surfaces=slate;contrast=normal;folders=classic;corners=six10;motion=subtle;bars=solid;smalltext=grey12;ticks=round;text=aswritten;backdrop=solid;strength=aswindows;risks=standard;chips=rect;tabs=underline;controls=outlined;selection=fill;press=liftsink;finish=flat;density=compact;mode=dark"
+        );
     }
 
     #[test]

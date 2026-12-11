@@ -74,23 +74,7 @@ fn palette() -> Option<[[u8; 3]; 7]> { None }
 
 #[cfg(not(test))]
 fn palette() -> Option<[[u8; 3]; 7]> {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
-    let mut buf = [0u8; 32];
-    let mut n = buf.len() as u32;
-    let r = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"),
-            &HSTRING::from("AccentPalette"),
-            RRF_RT_REG_BINARY,
-            None,
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut n),
-        )
-    };
-    (r == ERROR_SUCCESS && n >= 28).then(|| std::array::from_fn(|i| [buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2]]))
+    sprawl_shell::theme_colours::read_palette()
 }
 
 /// Windows' own blue, for a PC that gives no palette.

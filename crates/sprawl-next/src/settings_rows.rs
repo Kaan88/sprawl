@@ -54,7 +54,8 @@ pub enum Slot {
     Pages(&'static str),
     /// A button.
     Act(Act),
-    /// An option of the Theme page, by its key: fixed, as the looks it picks are not drawn yet.
+    /// An option of the Theme page, by its key: fixed when its look is not drawn yet
+    /// ([`crate::settings_theme::unavailable`]).
     Look(&'static str),
     /// A line of text or a heading's helper: nothing to change.
     Plain,
@@ -471,8 +472,8 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
 }
 
 /// The Theme page's group `g` (an index of `THEME_GROUPS`, 1 to 4) as a form of its own: its
-/// options as labelled dropdowns. Light or dark is the draft's `theme`; the others show the look
-/// the settings hold and are fixed (see `settings_theme`).
+/// options as labelled dropdowns. Light or dark is the draft's `theme`; the others are the
+/// draft's picks, the ones whose look is not drawn yet shown fixed (see `settings_theme`).
 pub fn build_theme(d: &Draft, g: usize) -> Built {
     use sprawl_shell::theme_options::{opt, THEME_GROUPS};
     let mut r = Rows::new(d, 0);
@@ -574,8 +575,11 @@ impl Built {
         let offline = d.on("offline");
         for (i, slot) in self.slots.clone().iter().enumerate() {
             let id = i as u32 + 1;
-            if let Slot::Look(_) = slot {
-                self.form.set_disabled(id, Some("Not drawn by the toolkit yet".into()));
+            if let Slot::Look(key) = slot {
+                if let (true, Some(o)) = (values, sprawl_shell::theme_options::opt(key)) {
+                    self.form.set_value(id, Value::Choice(d.look(o)));
+                }
+                self.form.set_disabled(id, crate::settings_theme::unavailable(key).map(String::from));
                 continue;
             }
             let Slot::Pref(key) = slot else {

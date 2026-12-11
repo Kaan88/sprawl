@@ -10,6 +10,8 @@
 use mdshared_ui::gfx::{mix, rgb, Rgb};
 use mdshared_ui::theme::{Palette, DARK, LIGHT};
 use mdshared_ui::tokens;
+use sprawl_shell::theme_colours::{self, Windows};
+use sprawl_shell::theme_options::Picks;
 
 /// The window's own ground, a card on it, and a row or field inside a card.
 #[derive(Clone, Copy)]
@@ -28,16 +30,24 @@ pub struct Ink {
     /// A link, and an icon that acts as one ("scan this again").
     pub link: Rgb,
     pub contrast_link: Option<Rgb>,
+    /// An open row (a step above a row).
+    pub rowopen: Rgb,
+    /// Good, an orange warning and a failure, as text and marks on the card.
+    pub good: Rgb,
+    pub alert: Rgb,
+    pub fail: Rgb,
+    /// The marks of the four risks, safest first (they change with Risk colours).
+    pub risks: [Rgb; 4],
 }
 
 /// The Ink surfaces the palette has no field for.
 pub fn ink(dark: bool) -> Ink {
     if dark {
         let card = rgb(0x191C26);
-        Ink { ground: rgb(0x11131A), card, row: rgb(0x212533), stripe: mix(card, rgb(0xFFFFFF), 0.022), edge: mix(card, rgb(0xA0B4FF), 0.22), text0: rgb(0xFFFFFF), wash: mix(card, rgb(0x93C5C9), 0.15), link: rgb(0x8FB4FF), contrast_link: None }
+        Ink { ground: rgb(0x11131A), card, row: rgb(0x212533), stripe: mix(card, rgb(0xFFFFFF), 0.022), edge: mix(card, rgb(0xA0B4FF), 0.22), text0: rgb(0xFFFFFF), wash: mix(card, rgb(0x93C5C9), 0.15), link: rgb(0x8FB4FF), contrast_link: None, rowopen: rgb(0x262B3B), good: rgb(0x4CC38A), alert: rgb(0xFF7A45), fail: rgb(0xFF6B6B), risks: [rgb(0x4CC38A), rgb(0xF5B342), rgb(0xFF7A45), rgb(0xE5484D)] }
     } else {
         let card = rgb(0xF6F7FC);
-        Ink { ground: rgb(0xE9ECF4), card, row: rgb(0xFFFFFF), stripe: mix(card, rgb(0x1B2A60), 0.025), edge: mix(card, rgb(0x1B2A60), 0.26), text0: rgb(0x0B0E16), wash: mix(card, rgb(0x2C7C84), 0.13), link: rgb(0x0040C2), contrast_link: None }
+        Ink { ground: rgb(0xE9ECF4), card, row: rgb(0xFFFFFF), stripe: mix(card, rgb(0x1B2A60), 0.025), edge: mix(card, rgb(0x1B2A60), 0.26), text0: rgb(0x0B0E16), wash: mix(card, rgb(0x2C7C84), 0.13), link: rgb(0x0040C2), contrast_link: None, rowopen: rgb(0xEEF1FA), good: rgb(0x2B8A5C), alert: rgb(0xC23700), fail: rgb(0xC20000), risks: [rgb(0x4CC38A), rgb(0xF5B342), rgb(0xFF7A45), rgb(0xE5484D)] }
     }
 }
 
@@ -135,4 +145,84 @@ pub fn palette(dark: bool, high_contrast: bool) -> Palette {
     // the selected row is the mockup's own blue, not a tint of the accent
     pal.on = if dark { rgb(0x1B3A5C) } else { rgb(0xC4DDF5) };
     pal
+}
+
+/// Windows' accent palette (Settings > Personalisation > Colours), lightest first, or None where
+/// there is none. A test never reads the machine's: it has Windows' own blue.
+#[cfg(not(test))]
+pub fn windows_palette() -> Option<[[u8; 3]; 7]> {
+    theme_colours::read_palette()
+}
+
+#[cfg(test)]
+pub fn windows_palette() -> Option<[[u8; 3]; 7]> {
+    None
+}
+
+/// The page's palette and Ink for `picks` in the dark or the light page, drawn from the colours
+/// the options make (`sprawl_shell::theme_colours`, the same the WinUI front end writes into its
+/// tokens). Under a Windows contrast theme the system's own colours are used, as for everything.
+pub fn colors_in(picks: &Picks, dark: bool, high_contrast: bool) -> (Palette, Ink) {
+    colors_with(picks, dark, high_contrast, windows_palette())
+}
+
+/// [`colors_in`] with the Windows accent palette given.
+pub fn colors_with(picks: &Picks, dark: bool, high_contrast: bool, windows: Option<[[u8; 3]; 7]>) -> (Palette, Ink) {
+    if high_contrast {
+        return page_colors(dark, true);
+    }
+    let light = !dark;
+    let t = theme_colours::colours(&picks.colour_picks(), light, &Windows::of(windows, light));
+    let c = |name: &str| rgb(t[name] & 0x00FF_FFFF);
+    let alpha = |name: &str| (t[name] >> 24) as f32 / 255.0;
+    let (card, ground) = (c("card"), c("ground"));
+    // the hairlines are the page's lines, faintly, over what they lie on
+    let over = |under: Rgb, name: &str| mix(under, c(name), alpha(name));
+    let line_wash = if dark { rgb(0xFFFFFF) } else { c("line1") };
+    let fill = t["accenttext"];
+    let accent = rgb(fill & 0x00FF_FFFF);
+    let base = if dark { DARK } else { LIGHT };
+    let warn = c("warn");
+    let mut pal = Palette {
+        page: ground,
+        title: ground,
+        bar: card,
+        pane: card,
+        text: c("text1"),
+        muted: c("text2"),
+        faint: c("text3"),
+        hover: mix(card, line_wash, if dark { 0.08 } else { 0.07 }),
+        press: mix(card, line_wash, if dark { 0.16 } else { 0.14 }),
+        line: over(card, "line1"),
+        field: if dark { ground } else { c("row") },
+        popup: c("popup"),
+        popup_line: over(c("popup"), "line2"),
+        folder: c("folder"),
+        thumb: c("text3"),
+        warn,
+        warn_bg: mix(card, warn, 0.08),
+        accent,
+        on_accent: rgb(theme_colours::on_accent(fill) & 0x00FF_FFFF),
+        on: c("selected"),
+        ..base
+    };
+    // the toolkit's own choice of the text selection, from the accent
+    pal.selection = tokens::accented(&Palette { accent: base.accent, ..pal }, accent).selection;
+    let ink = Ink {
+        ground,
+        card,
+        row: c("row"),
+        stripe: mix(card, line_wash, if dark { 0.022 } else { 0.025 }),
+        edge: over(card, "line2"),
+        text0: c("text0"),
+        wash: mix(card, c("accent"), if dark { 0.15 } else { 0.13 }),
+        link: if dark { rgb(0x8FB4FF) } else { rgb(0x0040C2) },
+        contrast_link: None,
+        rowopen: c("rowopen"),
+        good: c("good"),
+        alert: c("alert"),
+        fail: c("fail"),
+        risks: [c("riskgreen"), c("riskamber"), c("riskorange"), c("riskred")],
+    };
+    (pal, ink)
 }

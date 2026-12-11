@@ -2,40 +2,98 @@
 //! the presets as pictures, and all 21 options in the groups Colour, Shape, Feel and Text and
 //! space, each a labelled dropdown row in a card.
 //!
-//! What can be drawn. Light or dark is the one option the new front end draws today: the page
-//! takes the pick at once. Every other option, and the presets, would change looks the toolkit
-//! cannot draw yet (the plan's toolkit job 6: press feedback, control and chip shapes, tick
-//! boxes, bars, selection, finish, small text, text size, and the surfaces and accents the
-//! palette has one of). They are shown with the value the settings hold and fixed, each row
-//! saying why in one line, so that nothing changes that the page could not show.
+//! What can be drawn. The options that make colours (Light or dark, Accent and its strength,
+//! Surfaces, Contrast, Risk colours, Folder icons) are live: the page and the preview take the
+//! pick at once, and a Save writes the `look.<option>` keys the WinUI front end reads. The
+//! presets, Copy theme, Paste theme, Back to Sprawl's own and the Windows colour dialog work on
+//! all 21 options. The looks the toolkit cannot draw yet (see [`UNAVAILABLE`]: shapes, press
+//! feedback, bars, selection, text and space, the backdrop) are shown with the value picked,
+//! fixed, each row saying why in one line, so that nothing is imitated that the page could not
+//! draw.
 
 use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::controls::checkbox::{self, State as TickState};
 use mdshared_ui::controls::chip::{self, Chip};
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::controls::ChoiceLook;
-use mdshared_ui::gfx::{mix, rgb, Face, Painter, Rect, Rgb};
+use mdshared_ui::gfx::{rgb, Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
 use mdshared_ui::theme::Palette;
-use sprawl_shell::theme_options::{CUSTOM, PRESETS};
+use sprawl_shell::theme_options::PRESETS;
 
 use crate::look::Ink;
 use crate::settings_data::Draft;
 use crate::settings_rows::{self, Built};
+
+/// The options whose look this front end cannot draw yet, and why, as the row says it when the
+/// option is fixed. Everything else on the page is live.
+pub const UNAVAILABLE: [(&str, &str); 14] = [
+    ("backdrop", "Not drawn yet: Mica and Acrylic need the window's backdrop, which only a window can show"),
+    ("corners", "Not drawn yet: the toolkit has no corner sizes to choose from"),
+    ("chips", "Not drawn yet: chip shapes are in the toolkit's integration branch, not the version this build uses"),
+    ("tabs", "Not drawn yet: the toolkit's tab strip has an underline only"),
+    ("controls", "Not drawn yet: control shapes are in the toolkit's integration branch, not the version this build uses"),
+    ("ticks", "Not drawn yet: round tick boxes are in the toolkit's integration branch, not the version this build uses"),
+    ("bars", "Not drawn yet: the toolkit's bars have no gradient and no thin line at the foot of a cell"),
+    ("selection", "Not drawn yet: the toolkit's rows have no accent bar at the edge"),
+    ("press", "Not drawn yet: the toolkit has press feedback, but no control of this window uses it"),
+    ("motion", "Not drawn yet: it sets the press feedback's travel and time"),
+    ("finish", "Not drawn yet: the toolkit has no lit top edges or accent glow"),
+    ("smalltext", "Not drawn yet: the toolkit has no explanation text style"),
+    ("text", "Not drawn yet: the toolkit has no text size for a whole page"),
+    ("density", "Not drawn yet: the toolkit's tables take their row height from the page"),
+];
+
+/// How many of the page's options are live.
+pub fn drawn_count() -> usize {
+    sprawl_shell::theme_options::OPTS.len() - UNAVAILABLE.len()
+}
+
+/// Why option `key` is fixed (its look is not drawn yet), or None when it is live.
+pub fn unavailable(key: &str) -> Option<&'static str> {
+    UNAVAILABLE.iter().find(|(k, _)| *k == key).map(|(_, why)| *why)
+}
+
+/// What a press on the Preset block can land on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeHit {
+    /// A preset's picture, by its index of `PRESETS`.
+    Preset(usize),
+    Copy,
+    Paste,
+    /// Choose or edit the custom accent colour: the Windows colour dialog.
+    Colour,
+}
+
+/// What the page tells the block about the pointer, to draw its buttons lit and pressed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pointer {
+    pub hover: Option<ThemeHit>,
+    pub pressed: Option<ThemeHit>,
+}
 
 /// The groups the rail lists under Theme.
 pub const GROUP_NAMES: [&str; 5] = ["Preset", "Colour", "Shape", "Feel", "Text and space"];
 /// What the page's subtitle counts: Preview, Preset and the four option groups.
 pub const GROUPS: usize = 6;
 
-/// The pictures of the presets: the page, the accent, and whether the lines on it are dark.
-const PICTURES: [(Rgb, Rgb, bool); 5] = [
-    (rgb(0x11131A), rgb(0x93C5C9), false),
-    (rgb(0x202020), rgb(0x60CDFF), false),
-    (rgb(0x05060A), rgb(0x8B7CFF), false),
-    (rgb(0xF4F1EA), rgb(0xB5562B), true),
-    (rgb(0x1A2030), rgb(0xE8A33D), false),
-];
+/// The picture of preset `i`: the page and the accent it makes, and whether the lines on it are
+/// dark. A preset that sets no light or dark is shown in the one the page has; Custom is the
+/// user's own set, or what is picked now.
+fn picture(d: &Draft, i: usize, dark_now: bool) -> (Rgb, Rgb, bool) {
+    let now = d.index(crate::settings_data::MODE_KEY);
+    let (picks, mode) = match sprawl_shell::theme_options::preset(i) {
+        Some(set) => set,
+        None => d.custom().map(|(p, m)| (p.clone(), Some(*m))).unwrap_or_else(|| (d.picks().clone(), None)),
+    };
+    let dark = match mode.unwrap_or(now) {
+        1 => false,
+        2 => true,
+        _ => dark_now,
+    };
+    let (pal, _) = crate::look::colors_in(&picks, dark, false);
+    (pal.page, pal.accent, !dark)
+}
 
 const HEADING_H: f32 = 25.0;
 const GAP: f32 = 14.0;
@@ -66,6 +124,8 @@ pub struct ThemeUi {
     field: FramedField,
     /// Where the last frame's blocks ended, the lowest of them.
     bottom: f32,
+    /// What the last frame drew that a press can land on.
+    hits: Vec<(Rect, ThemeHit)>,
 }
 
 /// The lines `text` breaks into, none wider than `w` at `size`.
@@ -88,13 +148,27 @@ impl ThemeUi {
         let forms = (1..=4).map(|g| settings_rows::build_theme(d, g)).collect();
         let mut field = FramedField::new().with_placeholder("Search for a file");
         field.set_escape_clears(false);
-        ThemeUi { forms, shown: Vec::new(), owner: None, focus: None, field, bottom: 0.0 }
+        ThemeUi { forms, shown: Vec::new(), owner: None, focus: None, field, bottom: 0.0, hits: Vec::new() }
     }
 
     /// Runs `f` on each form the last frame drew, until one answers.
     pub fn each<R>(&mut self, f: &mut impl FnMut(&mut Built) -> Option<R>) -> Option<R> {
         let shown: Vec<usize> = self.shown.iter().map(|s| s.0).collect();
         shown.into_iter().find_map(|i| self.forms.get_mut(i).and_then(&mut *f))
+    }
+
+    /// What a press at `(x, y)` lands on in the preset block, as last drawn (nothing while a
+    /// dropdown hangs open: it is over the block).
+    pub fn hit_at(&self, x: f32, y: f32) -> Option<ThemeHit> {
+        if self.shown.iter().any(|(i, _)| self.forms[*i].form.popup_open()) {
+            return None;
+        }
+        self.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
+    }
+
+    /// Where `hit` was drawn, as last drawn.
+    pub fn rect_of(&self, hit: ThemeHit) -> Rect {
+        self.hits.iter().find(|(_, h)| *h == hit).map(|(r, _)| *r).unwrap_or_default()
     }
 
     /// Where the last frame's blocks ended (the preview, the presets, the forms).
@@ -184,7 +258,8 @@ impl ThemeUi {
     /// Draws the page's blocks in `body`: in two columns when there is room for them and for
     /// all, else the group `group` of the rail (0 is the preview and the presets).
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, body: Rect, d: &Draft, group: usize, icon_face: bool, caret_on: bool) {
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, body: Rect, d: &Draft, group: usize, icon_face: bool, caret_on: bool, pointer: Pointer) {
+        self.hits.clear();
         let cw = ((body.w - COLUMN_GAP) / 2.0).floor();
         let wide = self.wide(p, body);
         self.shown.clear();
@@ -192,7 +267,7 @@ impl ThemeUi {
             let (a, b) = (Rect::new(body.x, body.y, cw, body.h), Rect::new(body.x + cw + COLUMN_GAP, body.y, cw, body.h));
             let mut y = a.y;
             y += self.preview(p, pal, ink, Rect::new(a.x, y, cw, 0.0), icon_face, caret_on) + GAP;
-            y += self.presets(p, pal, ink, d, Rect::new(a.x, y, cw, 0.0)) + GAP;
+            y += self.presets(p, pal, ink, d, Rect::new(a.x, y, cw, 0.0), pointer) + GAP;
             for i in [2, 3] {
                 y += self.form(p, pal, i, Rect::new(a.x, y, cw, body.bottom() - y), caret_on) + GAP;
             }
@@ -209,7 +284,7 @@ impl ThemeUi {
         self.bottom = match group {
             0 => {
                 let used = self.preview(p, pal, ink, Rect::new(body.x, body.y, w, 0.0), icon_face, caret_on) + GAP;
-                body.y + used + self.presets(p, pal, ink, d, Rect::new(body.x, body.y + used, w, 0.0))
+                body.y + used + self.presets(p, pal, ink, d, Rect::new(body.x, body.y + used, w, 0.0), pointer)
             }
             g => {
                 let i = [0, 0, 1, 2, 3][g.min(4)];
@@ -290,7 +365,7 @@ impl ThemeUi {
         }
         y += chip::HEIGHT + 9.0;
         // the four risks and their words
-        let marks = if pal.dark { [rgb(0x4CC38A), rgb(0xF5B342), rgb(0xFF7A45), rgb(0xFF6B6B)] } else { [rgb(0x2B8A5C), rgb(0xB8780A), rgb(0xC23700), rgb(0xC20000)] };
+        let marks = ink.risks;
         let mut dx = x;
         for c in marks {
             p.rbox(Rect::new(dx, y + 3.0, 9.0, 9.0), 4.5, c);
@@ -326,23 +401,25 @@ impl ThemeUi {
     }
 
     /// The presets as pictures, and the three buttons under them. Returns the height used.
-    fn presets(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, d: &Draft, r: Rect) -> f32 {
-        Self::heading(p, pal, r, "Preset", "fixed until the looks they set can be drawn");
+    fn presets(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, d: &Draft, r: Rect, pointer: Pointer) -> f32 {
+        Self::heading(p, pal, r, "Preset", "sets every option; the looks not drawn yet are kept in it");
         let card = Rect::new(r.x, r.y + HEADING_H, r.w, PRESET_H);
         p.frame(card, 8.0, ink.card, pal.line);
         let current = d.preset();
         let inner = Rect::new(card.x + 14.0, card.y + 12.0, card.w - 28.0, 54.0);
         let each = (inner.w - 8.0 * (PRESETS.len() as f32 - 1.0)) / PRESETS.len() as f32;
         for (i, name) in PRESETS.iter().enumerate() {
-            let (ground, accent, dark_lines) = PICTURES[i];
+            let (ground, accent, dark_lines) = picture(d, i, pal.dark);
             let b = Rect::new(inner.x + i as f32 * (each + 8.0), inner.y, each, inner.h);
+            self.hits.push((Rect::new(b.x, b.y, b.w, b.h + 5.0 + 16.0), ThemeHit::Preset(i)));
             let on = i == current;
             p.rbox(b, 6.0, ground);
             if on {
                 p.outline(b, 6.0, pal.accent);
                 p.outline(b.inset(1.0), 5.0, pal.accent);
             } else {
-                p.outline(b, 6.0, pal.popup_line);
+                let hot = pointer.hover == Some(ThemeHit::Preset(i));
+                p.outline(b, 6.0, if hot { pal.accent } else { pal.popup_line });
             }
             let line = if dark_lines { rgb(0x3A3A3A) } else { rgb(0xE8E8E8) };
             p.rbox_a(Rect::new(b.x + 8.0, b.y + 8.0, b.w * 0.5 - 8.0, 5.0), 2.0, line, 0.8);
@@ -353,20 +430,28 @@ impl ThemeUi {
             let w = p.measure(face, 12.0, name).min(label.w);
             p.text(face, 12.0, label.cx() - w / 2.0, label.cy(), name, if on { ink.text0 } else { pal.muted }, label.w);
         }
-        let _ = CUSTOM;
-        // Copy theme, Paste theme and Back to Sprawl's own: fixed with the presets
+        // Copy theme, Paste theme and the custom accent (Back to Sprawl's own is the page's reset)
         let y = inner.bottom() + 5.0 + 16.0 + 10.0;
         let mut x = inner.x;
-        let off = button::Look { disabled: true, ..button::Look::default() };
-        for label in ["Copy theme", "Paste theme"] {
+        let look = |h: ThemeHit| button::Look { hovered: pointer.hover == Some(h), pressed: pointer.pressed == Some(h) && pointer.hover == Some(h), ..button::Look::default() };
+        for (label, h) in [("Copy theme", ThemeHit::Copy), ("Paste theme", ThemeHit::Paste)] {
             let r = Rect::new(x, y, button::width(p, label, Kind::Secondary), 28.0);
-            button::draw(p, pal, r, label, Kind::Secondary, off);
+            button::draw(p, pal, r, label, Kind::Secondary, look(h));
+            self.hits.push((r, h));
             x = r.right() + 6.0;
         }
-        let own = "Back to Sprawl's own";
-        let w = button::width(p, own, Kind::Subtle);
-        button::draw(p, pal, Rect::new(inner.right() - w, y, w, 28.0), own, Kind::Subtle, off);
-        let _ = mix(pal.page, pal.page, 0.0);
+        // the custom accent: any colour of the Windows colour dialog; its colour in the words when they fit
+        let room = inner.right() - x;
+        let caption = match d.picks().custom_accent() {
+            Some(rgb) => {
+                let long = format!("Edit custom colour (#{rgb:06X})\u{2026}");
+                if button::width(p, &long, Kind::Secondary) <= room { long } else { "Edit custom colour\u{2026}".to_string() }
+            }
+            None => "Choose custom colour\u{2026}".to_string(),
+        };
+        let r = Rect::new(x, y, button::width(p, &caption, Kind::Secondary).min(room), 28.0);
+        button::draw(p, pal, r, &caption, Kind::Secondary, look(ThemeHit::Colour));
+        self.hits.push((r, ThemeHit::Colour));
         HEADING_H + card.h
     }
 }

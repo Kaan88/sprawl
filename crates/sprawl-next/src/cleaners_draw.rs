@@ -69,9 +69,8 @@ pub struct Tones {
 }
 
 pub fn tones(pal: &Palette, ink: &Ink, high_contrast: bool) -> Tones {
-    let dark = pal.dark;
     let mut t = Tones {
-        rowopen: if dark { rgb(0x262B3B) } else { rgb(0xEEF1FA) },
+        rowopen: ink.rowopen,
         line: pal.line,
         edge: ink.edge,
         t0: ink.text0,
@@ -79,10 +78,10 @@ pub fn tones(pal: &Palette, ink: &Ink, high_contrast: bool) -> Tones {
         t2: pal.muted,
         t3: pal.faint,
         link: ink.link,
-        good: if dark { rgb(0x4CC38A) } else { rgb(0x2B8A5C) },
+        good: ink.good,
         warn: pal.warn,
-        alert: if dark { rgb(0xFF7A45) } else { rgb(0xC23700) },
-        fail: if dark { rgb(0xFF6B6B) } else { rgb(0xC20000) },
+        alert: ink.alert,
+        fail: ink.fail,
         privacy: rgb(0xB58CFF),
         sel: pal.on,
     };
