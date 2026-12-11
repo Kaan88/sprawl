@@ -130,6 +130,14 @@ pub enum Took {
     Map(MapAsk),
 }
 
+/// A change of the Advisor's Keep list asked for in Settings: Add of a typed path, Remove of a
+/// path as its row showed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeepEdit {
+    Add(String),
+    Remove(PathBuf),
+}
+
 /// What a Delete in a view takes (1.0.16's `delete` on Tree View's or File View's picks).
 #[derive(Debug, PartialEq, Eq)]
 pub enum DeleteRows {
@@ -435,6 +443,18 @@ pub trait Body {
     /// A text box of the body's has the keyboard: its frame (the window keeps its caret
     /// blinking there). None when none has.
     fn typing(&self) -> Option<Rect> {
+        None
+    }
+
+    /// The Advisor's Keep list, as the body's memory has it (read now when no read has): the
+    /// Cleaners tab's. None from a body that holds no memory, or when it can't be read.
+    fn keep_list(&mut self) -> Option<Vec<PathBuf>> {
+        None
+    }
+
+    /// A Keep list change from Settings, saved at once: what to say, and whether it was made.
+    /// None from a body that holds no memory.
+    fn keep_edit(&mut self, _edit: &KeepEdit) -> Option<(String, bool)> {
         None
     }
 

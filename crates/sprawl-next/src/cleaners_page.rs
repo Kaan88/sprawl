@@ -1214,18 +1214,20 @@ impl CleanersPage {
         }
     }
 
-    /// Settings' Keep list, Remove of `path` as its row showed it: what to say.
-    pub fn keep_remove(&mut self, path: &std::path::Path) -> String {
+    /// Settings' Keep list, Remove of `path` as its row showed it: (what to say, whether the
+    /// Keep is gone: not when the save failed, nor when another window's Keep of it was merged in).
+    pub fn keep_remove(&mut self, path: &std::path::Path) -> (String, bool) {
         if !self.memory_ready() {
-            return sprawl_shell::remembered::KEEP_REMOVE_UNSAVED.into();
+            return (sprawl_shell::remembered::KEEP_REMOVE_UNSAVED.into(), false);
         }
         let before = self.memory.clone();
         sprawl_shell::remembered::unkeep(&mut self.memory, path);
-        if self.save_keep_edit(before) {
-            sprawl_shell::remembered::unkept(&self.memory, path)
-        } else {
-            sprawl_shell::remembered::KEEP_REMOVE_UNSAVED.into()
+        if !self.save_keep_edit(before) {
+            return (sprawl_shell::remembered::KEEP_REMOVE_UNSAVED.into(), false);
         }
+        let k = key(path);
+        let gone = !self.memory.kept_paths().iter().any(|p| key(p) == k);
+        (sprawl_shell::remembered::unkept(&self.memory, path), gone)
     }
 
     // ---- the clean-up flow ---------------------------------------------------------------

@@ -50,8 +50,13 @@ pub enum Slot {
     /// An entry of a list kept in the draft (`programFolders`), with its Remove button: its
     /// place in the whole list.
     Item(&'static str, usize),
-    /// The row that pages a long list (`programFolders`, `searchDrivesOn`): Previous and Next.
+    /// The row that pages a long list (`programFolders`, `searchDrivesOn`, `neverTouch`):
+    /// Previous and Next.
     Pages(&'static str),
+    /// A Keep of the Advisor's Keep list, by its path as the row shows it (Remove takes it off
+    /// at once), and the row to type one to Add (at once).
+    KeepItem(String),
+    KeepAdd,
     /// A button.
     Act(Act),
     /// An option of the Theme page, by its key: fixed when its look is not drawn yet
@@ -350,20 +355,26 @@ impl<'a> Rows<'a> {
                 self.action(Act::NotWired("PfB_recentClear: clear the recent searches"), p.label, "Clear recent searches now", &said);
             }
             "neverTouch" => {
-                // Add and Remove act at once on the Advisor's memory, so they are left for the
-                // step that wires the Advisor in (`PfB_keepAdd`, `PfB_unkeep<i>`, memory::keep_path).
-                match &env.kept {
-                    None => self.note(sprawl_shell::later::SOON),
-                    Some(kept) if kept.is_empty() => self.note("Nothing yet. Keep on a finding adds it here."),
-                    Some(_) => {}
+                // Add and Remove act at once on the Advisor's memory, saved at once (1.0.16's
+                // `PfB_keepAdd` and `PfB_unkeep`): a Keep staged behind Save could let a
+                // clean-up take it meanwhile
+                let Some(kept) = env.kept.clone() else {
+                    self.note("Couldn't read the Keep list.");
+                    return;
+                };
+                if kept.is_empty() {
+                    self.note(sprawl_shell::remembered::KEEP_EMPTY);
                 }
-                for (i, path) in env.kept.clone().unwrap_or_default().into_iter().enumerate() {
-                    let id = self.add(Slot::Act(Act::NotWired("PfB_unkeep: memory.unkeep_path")), |id| Row::action(id, path, "Remove"));
-                    let _ = i;
+                // a page of them at a time, as the WinUI front end shows them (`page_range`)
+                let (range, pages) = wizard_logic::page_range(kept.len(), self.list_page);
+                for path in &kept[range.clone()] {
+                    let id = self.add(Slot::KeepItem(path.clone()), |id| Row::action(id, path.clone(), "Remove"));
                     self.mark(id, Mark::Controls(RowControls::new().button("Remove")));
                 }
-                let id = self.add(Slot::Act(Act::NotWired("PfB_keepAdd: memory::keep_path of the typed path")), |id| Row::text(id, "Keep another path", "").placeholder("A folder or file to keep"));
+                let id = self.add(Slot::KeepAdd, |id| Row::text(id, "Keep another path", "").placeholder(sprawl_shell::remembered::KEEP_PLACEHOLDER));
                 self.mark(id, Mark::Suffix(FieldSuffix::new().button("Add")));
+                self.note(sprawl_shell::remembered::KEEP_AT_ONCE);
+                self.pages("neverTouch", "Keeps", range, kept.len(), pages);
             }
             "registryBackups" => {
                 for (i, line) in env.backups.clone().unwrap_or_default().into_iter().enumerate() {

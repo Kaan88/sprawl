@@ -93,6 +93,10 @@ pub enum Outcome {
     PickColour(u32),
     /// Close the window: nothing is left unsaved that the user did not choose to leave.
     Quit,
+    /// The Keep list's Add (of the typed path) or Remove (of the row's path): the window saves
+    /// it at once and gives the page what it says and the list as it is now
+    /// ([`SettingsPage::keep_done`]).
+    Keep(crate::tabs::KeepEdit),
     /// A key the page does not use.
     Unused,
 }
@@ -344,6 +348,18 @@ impl SettingsPage {
     /// Says something under the bar (an answer to Open), in the quiet or the warning ink.
     pub fn say(&mut self, text: &str, bad: bool) {
         self.note = Some((text.to_string(), bad));
+    }
+
+    /// The window's answer to a Keep list edit ([`Outcome::Keep`]): what it says (`changed`:
+    /// the edit was made and saved; else it is said as a problem), and the Keep list as it is
+    /// now (None: it couldn't be read). The rows are made again (the typed path goes with them).
+    pub fn keep_done(&mut self, said: &str, changed: bool, kept: Option<Vec<String>>) {
+        self.draft.env.kept = kept;
+        let n = self.draft.env.kept.as_ref().map_or(0, Vec::len);
+        let (_, pages) = sprawl_shell::wizard_logic::page_range(n, self.list_page);
+        self.list_page = self.list_page.min(pages.saturating_sub(1));
+        self.note = Some((said.to_string(), !changed));
+        self.remake();
     }
 
     /// Opens section `sec`, with its first group.
@@ -1429,6 +1445,15 @@ impl SettingsPage {
                 self.mark_synced(which);
                 out
             }
+            FormOutcome::Action(id) if matches!(slots.get(id as usize - 1), Some(Slot::KeepAdd)) => {
+                // the path typed in the row, as the form has it
+                let typed = match self.find_shown(|b| b.form.value(id)) {
+                    Some(Value::Text(t)) => t,
+                    _ => String::new(),
+                };
+                self.note = None;
+                Outcome::Keep(crate::tabs::KeepEdit::Add(typed))
+            }
             FormOutcome::Action(id) => self.pressed(slots.get(id as usize - 1), press),
         }
     }
@@ -1503,6 +1528,7 @@ impl SettingsPage {
                 } else {
                     let n = match *list {
                         "searchDrivesOn" => self.draft.env.drives.len(),
+                        "neverTouch" => self.draft.env.kept.as_ref().map_or(0, Vec::len),
                         _ => sprawl_advisor::program_folders::parse(self.draft.get("programFolders")).map_or(0, |p| p.len()),
                     };
                     let (_, pages) = sprawl_shell::wizard_logic::page_range(n, self.list_page);
@@ -1512,6 +1538,10 @@ impl SettingsPage {
                 Outcome::Redraw
             }
             Slot::Act(a @ (Act::OpenRoaming | Act::OpenLocal)) => Outcome::Open(*a),
+            Slot::KeepItem(path) => {
+                self.note = None;
+                Outcome::Keep(crate::tabs::KeepEdit::Remove(std::path::PathBuf::from(path)))
+            }
             Slot::Act(Act::NotWired(why)) => {
                 let _ = why;
                 self.note = Some((sprawl_shell::later::SOON.into(), false));
@@ -2714,8 +2744,9 @@ mod tests {
         assert_eq!(r.page.value("lift"), dragged);
     }
 
-    /// What the window does not read (the keep list, the backups, Community cleaners) is said
-    /// to be not available here, never "Nothing yet" or Off as if it were known; the alerts and
+    /// What the window does not read (the backups, Community cleaners) is said to be not
+    /// available here, and a Keep list that couldn't be read says so, never "Nothing yet" or Off
+    /// as if it were known; the alerts and
     /// Search's saved scans say when they take effect.
     #[test]
     fn what_the_window_does_not_read_says_not_available_here() {
@@ -2727,7 +2758,8 @@ mod tests {
         r.page = SettingsPage::new(Settings::default(), Env::default(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);
         let shown = notes(&mut r.page);
-        assert!(shown.iter().filter(|l| *l == sprawl_shell::later::SOON).count() >= 2, "the keep list and the backups say so: {shown:?}");
+        assert!(shown.iter().any(|l| l == sprawl_shell::later::SOON), "the backups say so: {shown:?}");
+        assert!(shown.iter().any(|l| l == "Couldn't read the Keep list."), "a Keep list not read says so: {shown:?}");
         assert!(!shown.iter().any(|l| l.starts_with("Nothing yet") || l.starts_with("No backups yet")), "{shown:?}");
         open(&mut r, Sec::Ai);
         let why = r.page.find_shown(|b| b.id_of("communityFetch").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();

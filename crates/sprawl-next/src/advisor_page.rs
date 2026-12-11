@@ -2854,6 +2854,19 @@ impl Body for CleanersTab {
         self.0.borrow().reading().is_some()
     }
 
+    fn keep_list(&mut self) -> Option<Vec<PathBuf>> {
+        let mut cl = self.0.borrow_mut();
+        cl.memory_ready().then(|| cl.memory.kept_paths())
+    }
+
+    fn keep_edit(&mut self, edit: &crate::tabs::KeepEdit) -> Option<(String, bool)> {
+        let mut cl = self.0.borrow_mut();
+        Some(match edit {
+            crate::tabs::KeepEdit::Add(typed) => cl.keep_add(typed),
+            crate::tabs::KeepEdit::Remove(path) => cl.keep_remove(path),
+        })
+    }
+
     fn sheet_open(&self) -> bool {
         self.0.borrow().sheet_open()
     }
