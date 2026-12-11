@@ -344,6 +344,9 @@ mod tests {
             }
         }
         assert_eq!(checked, 25, "Ctrl+Shift+S, F5, F3, Shift+F3, Ctrl+O, N, F, Shift+F, E, P, Shift+P, Shift+E, H, F4, Shift+F4, F6, Shift+F6, F8 and Ctrl+Shift+C; the map's F9, Ctrl+Shift+T, Ctrl+Shift+N, F10, F11 and Ctrl+S");
+        assert_eq!(shortcut(&KeyName::F(3), Mods::default()), Some(Cmd::SelectFolder));
+        assert_eq!(shortcut(&KeyName::F(3), Mods { shift: true, ..Mods::default() }), Some(Cmd::SelectMultiple));
+        assert_eq!(shortcut(&KeyName::F(3), Mods { ctrl: true, shift: true, ..Mods::default() }), None);
         assert_eq!(shortcut(&KeyName::Char('5'), Mods { ctrl: true, ..Mods::default() }), Some(Cmd::Tab(3)), "Ctrl+5 is Cleaners, as in the WinUI front end");
         assert_eq!(shortcut(&KeyName::Char('4'), Mods { ctrl: true, ..Mods::default() }), None, "Ctrl+4 was the hidden About tab's");
     }
