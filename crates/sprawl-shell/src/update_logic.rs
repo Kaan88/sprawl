@@ -78,10 +78,13 @@ pub fn check(any: bool) -> Result<Option<Avail>, String> {
     offer(&rel, current(), any, &PUBLIC_KEYS, &mut |url, max| fetch(url, max))
 }
 
+/// How a release's files are fetched: a URL and the most bytes to take.
+pub type Fetcher<'a> = dyn FnMut(&str, usize) -> Result<Vec<u8>, String> + 'a;
+
 /// What release `rel` (GitHub's answer) offers someone on `current`: None when it is not newer
 /// (and not `any`), else the release once its manifest, fetched with `fetch`, verifies against
 /// `keys` and says the release's own version.
-pub fn offer(rel: &Value, current: &str, any: bool, keys: &[[u8; 32]], fetch: &mut dyn FnMut(&str, usize) -> Result<Vec<u8>, String>) -> Result<Option<Avail>, String> {
+pub fn offer(rel: &Value, current: &str, any: bool, keys: &[[u8; 32]], fetch: &mut Fetcher<'_>) -> Result<Option<Avail>, String> {
     let tag = rel["tag_name"].as_str().ok_or("the release has no version")?;
     let version = tag.trim_start_matches('v').to_string();
     if !newer(&version, current) && !(any && sprawl_install::parse_version(&version).is_some()) {
@@ -193,6 +196,11 @@ impl Schedule {
     pub fn next(&self) -> Option<Instant> {
         self.next
     }
+}
+
+/// Where releases are listed, for a message that sends the user there.
+pub fn releases_page() -> String {
+    format!("github.com/{REPO}/releases")
 }
 
 /// What the footer says while a look the user asked for runs.

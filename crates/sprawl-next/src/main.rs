@@ -83,6 +83,10 @@ mod map_draw;
 mod map_bench;
 mod map_host;
 mod map_shot;
+mod update_bar;
+mod updates;
+#[cfg(test)]
+mod updates_tests;
 pub(crate) mod menus;
 pub(crate) mod page;
 mod question;
@@ -294,6 +298,8 @@ pub(crate) enum Msg {
     Changed,
     /// What the History writer said, and the generation of the scan it saved.
     SnapshotWarning(u64, String),
+    /// A look for a newer release answered.
+    Update(updates::Answer),
 }
 
 /// The search worker's next job: it waits for one, and of those that came meanwhile takes only
@@ -482,6 +488,8 @@ struct Next {
     under_asked: bool,
     /// The drives have been asked for (once the first frame is on screen).
     drives_asked: bool,
+    /// Help > Check for Updates and the automatic look: its worker's state and what is offered.
+    updater: updates::Updater,
     drive_request_pending: bool,
     local_inventory: drives::LocalVolumes,
     /// Only a complete inventory makes an unlisted letter unavailable at this time.
@@ -1179,6 +1187,7 @@ impl Next {
             under: None,
             under_asked: false,
             drives_asked: false,
+            updater: updates::Updater::default(),
             drive_request_pending: false,
             local_inventory: Default::default(),
             inventory_at: None,
@@ -2109,6 +2118,9 @@ impl Next {
         p.map.cancel_gesture();
         if let Some(card) = &mut p.help_card {
             card.cancel_press();
+        }
+        if let Some(bar) = &mut p.update_bar {
+            bar.cancel_press();
         }
         self.pending_map_reveal = None;
         self.map_press_due = None;
@@ -3305,6 +3317,8 @@ impl Next {
         }
         match cmd {
             Cmd::Off | Cmd::About | Cmd::Shortcuts | Cmd::Settings | Cmd::Tweaks => {}
+            Cmd::CheckUpdates => self.update_look(true),
+            Cmd::UpdatesAuto => self.update_switch(),
             Cmd::ScanAgain => self.scan_command(cx, "mScan"),
             Cmd::SelectFolder | Cmd::SelectMultiple => {
                 if let Some(owner) = winicon::hwnd(cx.window()) {
@@ -4703,6 +4717,11 @@ impl Next {
                 }
             }
         }
+        // the update bar, when no popup is over it
+        if self.update_bar_event(&event) {
+            cx.request_redraw_all();
+            return;
+        }
         // the popups first: the list of what runs, the menus of columns and rows, the picker's
         // list, then the bar
         match self.activity_input(w, h, &event) {
@@ -5157,6 +5176,7 @@ impl App for Next {
                 }
                 Msg::Welcome(..) => return,
                 Msg::Prepared => self.background(cx),
+                Msg::Update(answer) => self.update_answer(answer),
                 Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
                 Msg::Picked(..) => return,
                 Msg::ScanHere(ask, folder) => {
@@ -5180,6 +5200,11 @@ impl App for Next {
             if let Some(at) = changes_rearm(more, cx.now()) {
                 cx.timer_at("changes", at);
             }
+            cx.request_redraw_all();
+            return;
+        }
+        if name == "update" {
+            self.update_tick(cx.now(), |at| cx.timer_at("update", at));
             cx.request_redraw_all();
             return;
         }
@@ -5303,6 +5328,7 @@ impl App for Next {
             cx.animating(r);
         }
         self.register_body_timer(|name, at| cx.timer_at(name, at));
+        self.update_tick(cx.now(), |at| cx.timer_at("update", at));
         if self.page.header.job.is_some() && self.page.show_header {
             // the bar runs and the count of items read goes up while a scan reads
             cx.animating(header::cards(l.cards).select);
@@ -5553,6 +5579,8 @@ pub(crate) struct Args {
     tab: Option<usize>,
     about: bool,
     shortcuts: bool,
+    /// `--update-offer`: the update bar, with release notes made up for the picture.
+    update_offer: bool,
     coverage: bool,
     menu: Option<(String, usize)>,
     /// Pictures only: the menu is opened by a press on its title, as the pointer opens it (no
@@ -5664,6 +5692,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             }
             Some("--about") => a.about = true,
             Some("--shortcuts") => a.shortcuts = true,
+            Some("--update-offer") => a.update_offer = true,
             Some("--coverage") => a.coverage = true,
             Some("--tab") => a.tab = text().parse().ok().filter(|t| *t < page::TABS.len()),
             Some("--menu") => {
@@ -5726,6 +5755,9 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
     }
     Ok(a)
 }
+
+/// The release notes the `--update-offer` picture shows (Markdown, as a release's body is).
+const UPDATE_OFFER_NOTES: &str = "## What's new\n- **Sprawl 2.0** runs on a new window toolkit\n- Search, Advisor and Cleaners keep their rules\n- Faster first paint\n- `Settings` has every section on one page\n\n## Fixes\n- The map keeps its place after a rescan\n- Cleaners lists what a clean-up would free before it runs\n- Recent searches stay on this PC";
 
 /// The jobs a picture shows in the activity pill: `scan=Games,filter,drives=E:;F:,cleanup=TabCleaners`.
 fn picture_running(spec: &str) -> Result<sprawl_shell::jobs::Running, String> {
@@ -6051,6 +6083,15 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
             m.menu.step(true);
         }
         page.row_menu = Some(m);
+    }
+    if a.update_offer {
+        page.update_bar = Some(update_bar::UpdateBar::new(
+            "2.0.0",
+            sprawl_shell::update_logic::offer_title("2.0.0"),
+            sprawl_shell::update_logic::offer_sub(sprawl_shell::update_logic::current()),
+            sprawl_shell::update_logic::plain(UPDATE_OFFER_NOTES),
+            update_bar::install_later(&sprawl_shell::update_logic::releases_page()),
+        ));
     }
     if a.shortcuts {
         page.help_card = Some(help::Card::new(help::Content::Shortcuts));

@@ -217,7 +217,24 @@ pub struct Scroll {
 }
 
 impl Scroll {
-    fn layout(&mut self, height: f32, visible: f32) {
+    /// The content's height and the part of it in view: for a scroll bar.
+    pub fn height(&self) -> f32 {
+        self.max + self.visible
+    }
+
+    pub fn visible(&self) -> f32 {
+        self.visible
+    }
+
+    pub fn top(&self) -> f32 {
+        self.top
+    }
+
+    pub fn set_top(&mut self, top: f32) {
+        self.top = top.clamp(0.0, self.max);
+    }
+
+    pub(crate) fn layout(&mut self, height: f32, visible: f32) {
         self.visible = visible;
         self.max = (height - visible).max(0.0);
         self.top = self.top.min(self.max);
