@@ -36,7 +36,8 @@ is removed.
 
 **Cleaners.** Each application with the parts it keeps that can go (caches, logs, crash dumps),
 in the manner of BleachBit. The tab reads only the folders the cleaners look at, so it works
-without a scan. Preview lists exactly what would go. Privacy cleaners (browser cookies and
+without a scan. Preview counts what the ticked parts would remove now, without removing
+anything; Review lists the items before a clean-up starts. Privacy cleaners (browser cookies and
 history, per profile) are off until you switch them on, and are never mixed with space cleaning.
 
 ![The Cleaners tab](docs/screenshots/cleaners.png)
@@ -55,9 +56,14 @@ against the scan like any other finding.
 ## How it keeps a clean-up safe
 
 - A never-list protects Windows, program installations, profiles, mail stores, password
-  managers, messengers and browser profiles. Sprawl won't delete them or a folder that holds them.
-- Every item is checked when it is found and again just before it goes. Anything created or
-  changed since the scan, and anything you chose to keep, is left alone.
+  managers, messengers and browser profiles. The Advisor's and Cleaners' clean-ups never delete
+  them or a folder that holds them.
+- In those clean-ups every item is checked when it is found and again just before it goes.
+  Anything created or changed since the scan, and anything you chose to keep, is left alone.
+- A Delete you pick by hand (in the Tree, File View, Search or the map) is yours to decide.
+  Sprawl first checks what is in there now; the question names what changed since the scan,
+  what is on your Keep list and what Sprawl protects by name, and a yes deletes those too.
+  Files another program has open, Windows' own folders and the other protected places stay.
 - Links are removed as links: what they point to is not touched.
 - Your own files go to the Recycle Bin (a setting, on by default). Caches are deleted, since in
   the bin they would free nothing.
@@ -67,8 +73,10 @@ against the scan like any other finding.
   that to you. Handing one to Windows' Installed apps, to Steam or to a program you choose
   ([how it works](docs/uninstaller-handoff.md)) returns in Sprawl 2.1.
 - Known limitations and open questions are listed in [the status page](docs/plans/status.md).
-- Nothing leaves your PC unless you turn it on: the AI, community cleaner definitions and the
-  daily update check each have a switch, and "Work offline" stops them all.
+- The AI and community cleaner downloads are off until you turn them on. The daily update check
+  is on by default: it sends only a request for the list of Sprawl's releases on GitHub. Turn it
+  off in Settings > AI and connections > Offline and downloads, or stop all three with "Work
+  offline".
 
 ## Install
 
@@ -79,18 +87,21 @@ Settings > Apps for uninstalling; Windows asks for administrator rights. Sprawl 
 the Windows App Runtime that 1.0 used. Setup doesn't remove it, since other programs may use it.
 
 Sprawl looks for a new version when it starts (and once a day while open) and asks before
-updating (Help > Check for Updates; Settings > Network turns the automatic check off). Updates
+updating (Help > Check for Updates; Help > Check for Updates Automatically, or Settings > AI and
+connections > Offline and downloads, turns the automatic check off). Updates
 are signed: a copy only takes a release whose file list carries Sprawl's Ed25519 signature, and
 only files that match it. A copy in Program Files updates by running the release's Setup,
 checked against that list first; Windows asks for administrator rights. A Sprawl running as
 administrator hands the update to a copy of itself started without them.
 
 A copy outside Program Files (Sprawl 1.0.4 and before installed per user) updates itself without
-administrator rights. Before replacing files, it closes other Sprawl processes from this exact
-installation under your Windows account, and keeps the complete previous program in
-`.sprawl-recovery` beside the installation. If such an update is interrupted, open `sprawl.exe`
-inside that folder, then reinstall with Sprawl Setup; keep the DLL beside it. The recovery copy
-is removed once a matching, complete version starts; unknown files in that folder are kept.
+administrator rights. It needs `Microsoft.WindowsAppRuntime.Bootstrap.dll` beside `sprawl.exe`:
+2.0 doesn't load it, but the update keeps it with the program, so a `sprawl.exe` copied out on
+its own can't update itself. Before replacing files, it closes other Sprawl processes from this
+exact installation under your Windows account, and keeps the complete previous program in a
+`.sprawl-recovery` folder inside the installation's folder. If such an update is interrupted,
+open `sprawl.exe` inside that folder, then reinstall with Sprawl Setup. The recovery copy is
+removed once a matching, complete version starts; unknown files in that folder are kept.
 
 ## Building
 
@@ -114,9 +125,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\setup.ps1   # once
 cargo test --workspace
 ```
 
-The tests delete nothing outside a temporary folder, call no AI provider and download nothing.
-Some still read or write Sprawl's settings folders, so point `APPDATA` and `LOCALAPPDATA` at a
-scratch folder when you run them.
+The tests delete nothing outside temporary folders, call no AI provider and download nothing,
+but some still touch your account. Unless `APPDATA` and `LOCALAPPDATA` point at a scratch
+folder, some read your real settings and write empty clean-up logs into
+`%LOCALAPPDATA%\Sprawl\Cleanup logs`; the registry-cleaning tests create and remove keys under
+`HKCU\Software\SprawlTest-*`. Point both variables at a scratch folder when you run them.
 
 `sprawl.exe --screenshot out.png [folder]` draws the window into a picture, with no window on
 screen, and exits: handy for checking the look without clicking around (the other options are
@@ -161,15 +174,19 @@ docs/               plans, audits, the uninstaller hand-off, screenshots
 
 ## Releasing
 
-1. Raise `version` in `Cargo.toml` (`[workspace.package]`) and add a `## <version>` section to
-   `CHANGELOG.md`. Commit and push.
-2. Build the release tool on its own, then let it build, sign and publish:
+1. Once per machine: `tools\setup.ps1` (the bootstrap DLL every release ships comes from
+   `sdk\`), Inno Setup 6, and the signing key (below).
+2. Raise `version` in `Cargo.toml` (`[workspace.package]`) and add a `## <version> — <date>`
+   section to `CHANGELOG.md`; its first line is the one-line note Hub shows. Commit and push:
+   `build` and `publish` both want a clean tree.
+3. Build the release tool on its own, then let it build and sign, check the result, and publish,
+   from a shell without administrator rights:
 
 ```powershell
 cargo build --release -p sprawl-release
 .\target\release\sprawl-release build     # scan-speed check, then builds Sprawl, signs, makes the installer with Inno Setup 6, fills dist\v<version>
-cargo test -p sprawl-release -- --ignored  # optional: 1.0.16's updater steps on dist\v<version>
-.\target\release\sprawl-release publish   # creates the GitHub release (needs gh)
+cargo test -p sprawl-release -- --ignored  # 1.0.16's updater steps on dist\v<version> (refuses to run elevated)
+.\target\release\sprawl-release publish   # checks dist\v<version> again, then creates the GitHub release (needs gh)
 ```
 
 `build` builds the app (`-p sprawl-next`, `sprawl.exe`) and checks that its version block names
@@ -193,8 +210,11 @@ in Windows PowerShell 5.1 or PowerShell 7, whichever is there.
 
 The signing key is `%USERPROFILE%\.sprawl-release\signing.key`, made once with
 `sprawl-release keygen`. It never goes in the repository. Its public half is `PUBLIC_KEY` in
-`crates/sprawl-install/src/lib.rs`; losing the key means installed copies can't take updates
-any more (they would need a new installer), so keep a copy somewhere safe.
+`crates/sprawl-install/src/lib.rs`. Installed copies also take a release signed with the backup
+key (`sprawl-release keygen backup`, `signing-backup.key`, kept offline; its public half is
+`BACKUP_KEY`), so a lost or leaked release key doesn't strand them. This tool signs only with the
+key that matches `PUBLIC_KEY`, so signing with the backup means changing that check first. Lose
+both keys and installed copies can't take updates any more (they would need a new installer).
 
 To try an update on a debug build that is already current, start it with
 `SPRAWL_PRETEND_VERSION=0.0.1`; it then sees the latest release as new. Production builds

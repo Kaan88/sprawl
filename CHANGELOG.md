@@ -7,6 +7,8 @@ in-app updater shows.
 
 Sprawl 2.0 is a new window on the same scanning and cleaning engine, with a redesigned Search, Tree View, File View, map, Advisor, Cleaners and Settings, and it no longer needs the Windows App Runtime.
 
+The scheduled low-space and folder-growth alerts and the MCP server for Claude Code and Codex stop working in 2.0 and come back in 2.1. If you rely on them, you can stay on 1.0.16 until then.
+
 Your settings, Keep list, scan history, the Advisor's memory and your backups are kept. Sprawl doesn't remove the Windows App Runtime, because other programs may use it.
 
 ### Works as in 1.0
@@ -19,7 +21,7 @@ Your settings, Keep list, scan history, the Advisor's memory and your backups ar
 
 ### Coming back in Sprawl 2.1
 
-These were in 1.0 and are not in 2.0 yet. Where they had a button, a menu item or a setting, it is greyed. Your settings for them are kept.
+These were in 1.0 and are not in 2.0 yet. Most of their buttons, menu items and settings are greyed; a few, such as Search's column switches and F2, are not there at all. Your settings for them are kept.
 
 - The AI features, and MCP for Claude Code and Codex.
 - The setup wizard.
@@ -34,7 +36,7 @@ These were in 1.0 and are not in 2.0 yet. Where they had a button, a menu item o
 
 ### Works differently
 
-- The window's size and place, and Search's columns, are saved apart from 1.0's, so they start fresh once.
+- The window's size and place, and the columns of Search, Tree View and File View, are saved apart from 1.0's, so they start fresh once.
 - Restore preference defaults leaves the settings of the features coming back in 2.1 as they are.
 
 ### Fixed

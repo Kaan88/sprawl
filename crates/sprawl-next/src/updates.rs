@@ -160,10 +160,11 @@ impl Next {
         self.page.settings.offline() || sprawl_advisor::offline()
     }
 
-    /// The automatic look may go out: the switch is on, not offline, and not a timing run. The
-    /// port has no setup wizard (it is 2.1's), so nothing holds the first look for one: the
-    /// shared schedule can hold for a wizard, and 2.1's wizard should restore the hold here
-    /// (pass its `wizard_done` to `first_look` and `release`, and to `auto_allowed`).
+    /// The automatic look may go out: the switch is on, not offline, and not a timing run. 2.0
+    /// looks from a fresh profile's first start on purpose (the owner's choice, 2026-12-11):
+    /// the port has no setup wizard (it is 2.1's), and nothing holds the first look for one. The
+    /// shared schedule can hold for a wizard, and 2.1's wizard may bring the hold back here (pass
+    /// its `wizard_done` to `first_look` and `release`, and to `auto_allowed`).
     pub(crate) fn update_auto(&self) -> bool {
         self.page.settings.bool("oUpdates").unwrap_or(true) && !self.update_offline() && self.profile && self.saves
     }
