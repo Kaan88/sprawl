@@ -67,6 +67,7 @@ mod activity;
 #[cfg(test)]
 mod activity_tests;
 mod advisor_draw;
+mod advisor_more_draw;
 mod advisor_page;
 mod clean_flow;
 mod cleaners_draw;
@@ -4351,6 +4352,11 @@ impl Next {
                 cx.request_redraw_all();
                 true
             }
+            Took::Map(ask) => {
+                self.map_ask(&view_of(cx), cx.now(), ask);
+                cx.request_redraw_all();
+                true
+            }
             Took::RowMenu { surface, paths, picked, on_scan, x, y, by_key } => {
                 self.page.focus = Focus::Rows;
                 self.open_row_menu(self.view_target(surface, paths, picked, on_scan), x, y, by_key);
@@ -6039,7 +6045,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
         let whole = page.tree.clone();
         let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began: page.began, scan_id: page.scan_id, scanning: false, filtered: page.filter_on() };
-        let pic = Picture { advisor: a.advisor.clone(), ..Picture::default() };
+        let pic = Picture { advisor: a.advisor.clone(), history: a.history_root.clone(), ..Picture::default() };
         if let Some(body) = page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()) {
             body.picture(&pic, l.pane, &f)?;
         }
@@ -6054,7 +6060,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     // a tab with a view in it: set up as the flags ask, over its own layout (drawn above)
     let mut view_row_menu = None;
     if !page.on_search() && page.slots.get(page.tab).is_some_and(|s| s.is_built()) {
-        let pic = Picture { expand: a.expand, picks: a.picks.clone(), run: a.run, sorts: a.sorts.clone(), show: a.show.clone(), hide: a.hide.clone(), ext: a.ext.clone(), columns_menu: a.columns_menu, row_menu: a.row_menu, cleaners: a.cleaners.clone(), advisor: a.advisor.clone() };
+        let pic = Picture { expand: a.expand, picks: a.picks.clone(), run: a.run, sorts: a.sorts.clone(), show: a.show.clone(), hide: a.hide.clone(), ext: a.ext.clone(), columns_menu: a.columns_menu, row_menu: a.row_menu, cleaners: a.cleaners.clone(), advisor: a.advisor.clone(), history: a.history_root.clone() };
         let tree = page.shown_tree().cloned();
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
         let whole = page.tree.clone();
