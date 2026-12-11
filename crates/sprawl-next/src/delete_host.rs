@@ -223,7 +223,7 @@ impl Next {
     /// An event on the sheet: the button it answers, if any. `double_click`: the system's
     /// double-click time (a press within it of the sheet's first drawing is not counted).
     pub(crate) fn delete_sheet_event(&mut self, event: &Event, now: Instant, double_click: std::time::Duration) -> Option<Btn> {
-        let Some(m) = self.page.deleting.modals.front_mut() else { return None };
+        let m = self.page.deleting.modals.front_mut()?;
         let two = matches!(m, Modal::Confirm { .. });
         let ui = m.ui();
         // the words' scroll bar first

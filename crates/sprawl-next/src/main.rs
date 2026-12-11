@@ -5376,6 +5376,9 @@ pub(crate) struct Args {
     open: Option<String>,
     /// Pictures only: the Advisor page's steps (`--advisor <step>`, repeatable).
     advisor: Vec<String>,
+    /// Pictures only: the manual Delete's card, question or message (`--delete <step>`; see
+    /// `Deleting::picture`).
+    delete: Option<String>,
 }
 
 impl Args {
@@ -5472,6 +5475,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--look") => a.look = Some(text()),
             Some("--open") => a.open = Some(text()),
             Some("--advisor") => a.advisor.push(text()),
+            Some("--delete") => a.delete = Some(text()),
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
@@ -5760,6 +5764,12 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let filter = page.filtered.as_ref().map_or("", |(pattern, _)| pattern.as_str());
         let rows = page.header.coverage_rows(filter).ok_or("--coverage needs --scan <folder>")?;
         page.help_card = Some(help::Card::new(help::Content::Coverage(rows)));
+    }
+    if let Some(step) = &a.delete {
+        let scene = crate::deleting::Scene { shown: page.shown_tree().cloned(), whole: page.tree.clone(), filtered: page.filter_on(), began: page.began, kept: Vec::new(), busy: None, scan_id: page.scan_id };
+        page.deleting.picture(&scene, step)?;
+        // the sheet is drawn once to lay itself out, then the picture
+        page.paint(&mut p, &view, None);
     }
     page.paint(&mut p, &view, None);
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))

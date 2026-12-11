@@ -50,6 +50,7 @@ pub struct CardUi {
 }
 
 /// Draws what the Delete has on screen: the card, then the sheet on top (over everything).
+#[allow(clippy::too_many_arguments)]
 pub fn paint(d: &mut Deleting, ui: &mut CardUi, bar: &BarPointer, p: &mut Painter, window: Rect, pal: &Palette, ink: &Ink, high_contrast: bool, now: Instant) {
     ui.card = Rect::default();
     ui.stop = Rect::default();

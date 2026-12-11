@@ -452,7 +452,7 @@ pub struct DeleteBasis {
     /// What the items hold, for the card's bar.
     pub total: u64,
     /// Run in the worker immediately before each item: `Some(why)` leaves that item alone.
-    pub precheck: Option<std::sync::Arc<dyn Fn(&std::path::Path) -> Option<String> + Send + Sync>>,
+    pub precheck: Option<Precheck>,
     /// Rows from other drives or saved scans: the paths are reported with `DelMsg::Touched`
     /// instead of being read back into the scan on screen.
     pub more: bool,
@@ -463,6 +463,9 @@ pub struct DeleteBasis {
     /// A Delete picked by hand and confirmed past [`surprise_warning`]: what goes too.
     pub take: Take,
 }
+
+/// [`DeleteBasis::precheck`]: run on each path just before it goes; `Some(why)` leaves it.
+pub type Precheck = std::sync::Arc<dyn Fn(&std::path::Path) -> Option<String> + Send + Sync>;
 
 /// What a hand-picked Delete takes that a Delete otherwise leaves alone, once the user said yes
 /// knowing it: anything new or changed since the scan inside the picked items (`new`, see
@@ -1309,7 +1312,7 @@ mod tests {
         let dark = PathBuf::from(r"C:\t\dark");
         let found = Surprises { all_new: Some(vec![]), unseen: vec![dark.clone()], ..Default::default() };
         let take = take_of(&found);
-        assert_eq!(take.unseen, [dark.clone()]);
+        assert_eq!(take.unseen, std::slice::from_ref(&dark));
         assert!(keeps_after(&[PathBuf::from(r"D:\k")], &take).contains(&dark));
         let before = Surprises { all_new: Some(vec![]), ..Default::default() };
         assert!(found_more(&before, &found), "more it couldn't see: asked again");

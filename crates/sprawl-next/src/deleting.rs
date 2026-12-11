@@ -207,7 +207,7 @@ pub enum Modal {
     Notice { title: String, text: String, ui: SheetUi },
     /// A Delete's question. `found`: what its check found (None: the Advisor's, asked at once);
     /// `checked`: when that check began.
-    Confirm { ask: Box<Ask>, found: Option<Surprises>, checked: Instant, text: String, danger: bool, ui: SheetUi },
+    Confirm { ask: Box<Ask>, found: Option<Box<Surprises>>, checked: Instant, text: String, danger: bool, ui: SheetUi },
 }
 
 impl Modal {
@@ -403,7 +403,7 @@ impl Deleting {
         }
         match found {
             // counted from when the check began: what it saw is that old
-            Some(found) if checked.elapsed() > md::RECHECK_AFTER => self.start_check(scene, *ask, Some(found)),
+            Some(found) if checked.elapsed() > md::RECHECK_AFTER => self.start_check(scene, *ask, Some(*found)),
             Some(found) => self.yes(scene, *ask, md::take_of(&found)),
             None => self.yes(scene, *ask, Take::default()),
         }
@@ -482,7 +482,7 @@ impl Deleting {
                             AfterCheck::Go(take) => self.yes(scene, c.ask, take),
                             AfterCheck::Ask(found) => {
                                 let (text, danger) = c.ask.q.shown(Some(&found));
-                                self.modals.push_back(Modal::Confirm { ask: Box::new(c.ask), found: Some(found), checked: c.started, text, danger, ui: SheetUi::new() });
+                                self.modals.push_back(Modal::Confirm { ask: Box::new(c.ask), found: Some(Box::new(found)), checked: c.started, text, danger, ui: SheetUi::new() });
                             }
                         }
                     }
@@ -565,6 +565,88 @@ impl Deleting {
             return Some((title, sub, share));
         }
         self.check.as_ref().map(|_| (md::CHECK_TITLE.to_string(), md::CHECK_SUB.to_string(), 0.0))
+    }
+}
+
+impl Deleting {
+    /// A picture's run (`--delete <step>`): the Delete's card, question or message as the window
+    /// shows it, made from the scan on screen without a check or a worker (a picture deletes
+    /// nothing). The question's words are the real ones for the scan's first items; `step` names
+    /// what its check found: `recycle`, `permanent` (three items), `new`, `kept`, `named` (the
+    /// name-protection warning), `unseen`, `replaced`; or `check`, `running`, `refused`, `left`,
+    /// `late`, `advisor`.
+    pub fn picture(&mut self, scene: &Scene, step: &str) -> Result<(), String> {
+        let t = scene.shown.clone().ok_or("--delete needs --scan <folder>")?;
+        let mut kids = t.nodes[ROOT].children.clone();
+        kids.sort_by_key(|&k| std::cmp::Reverse(t.nodes[k].size));
+        let first = *kids.first().ok_or("the scan is empty")?;
+        let path = t.path_of(first);
+        let some = |name: &str| path.join(name);
+        let mut found = Surprises { all_new: Some(Vec::new()), ..Surprises::default() };
+        let (permanent, picked, nodes) = match step {
+            "permanent" => (true, Picked::ByHand, kids.iter().copied().take(3).collect::<Vec<_>>()),
+            "advisor" => (false, Picked::Strict, vec![first]),
+            _ => (false, Picked::ByHand, vec![first]),
+        };
+        match step {
+            "recycle" | "permanent" | "advisor" | "named" => {}
+            "new" => {
+                found.new = (1..=6).map(|i| some(&format!("build-output-{i}.obj"))).collect();
+                found.new_count = 9;
+            }
+            "kept" => {
+                found.kept = vec![some("keep-this")];
+                found.kept_count = 1;
+                found.kept_all = found.kept.clone();
+                found.keeps = found.kept.clone();
+            }
+            "unseen" => found.unseen = vec![some("locked-by-another-user")],
+            "replaced" => found.replaced = vec![sprawl_advisor::clean::Replaced { path: path.clone(), id: 1, volume: None }],
+            "check" | "running" | "refused" | "left" | "late" => {}
+            other => return Err(format!("no Delete step {other}")),
+        }
+        let q = if nodes.len() == 1 { md::question_one(&t, first, permanent, picked, &self.size) } else { md::question_many(&t, &nodes, permanent, picked, &self.size) };
+        let mut q = q;
+        if step == "named" {
+            // the warning as a leftover browser profile outside AppData makes it
+            q.warning = format!("Careful: this looks like saved passwords, cookies, site storage, chat data, a password vault, mail, a wallet or a disk image:\n{}  (?:\\**\\Default\\Login Data)\n{}  (?:\\**\\Network\\Cookies)\n\nGo ahead only if you don't need it (a test or leftover browser profile, say). Sprawl would normally leave these alone.\n\n", some(r"Default\Login Data").display(), some(r"Default\Network\Cookies").display());
+            q.danger = true;
+        }
+        let ask = Ask { q, permanent, picked, tree: t.clone(), nodes: nodes.iter().map(|&n| (n, t.path_of(n))).collect(), single: nodes.len() == 1 };
+        match step {
+            "check" => {
+                let (_tx, rx) = mpsc::channel();
+                self.check = Some(Check { rx, stop: Arc::new(AtomicBool::new(false)), ask, prior: None, started: Instant::now() });
+            }
+            "running" => {
+                let (_tx, rx) = mpsc::channel();
+                let total: u64 = nodes.iter().map(|&n| t.nodes[n].size).sum::<u64>().max(1);
+                self.run = Some(Run { rx, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total, done: total * 2 / 5, scan_id: scene.scan_id });
+            }
+            "refused" => self.notice("Not deleted", &format!("{}\n\nis protected (it matches ?:\\Windows). Deleting it could break Windows, an app or your profile.", r"C:\Windows\System32")),
+            "left" => {
+                let notes = vec![
+                    format!("{}: in use by another program", some("app.log").display()),
+                    format!("{}: left alone: 2 items on your Keep list or in a folder skipped in Settings", path.display()),
+                ];
+                let (title, body) = md::end_message(Vec::new(), notes, "").unwrap_or_default();
+                self.notice(title, &body);
+            }
+            "late" => {
+                let late = md::late_text(&md::Late { count: 2, paths: vec![some("new-1.tmp"), some("new-2.tmp")], untracked: false });
+                let (title, body) = md::end_message(Vec::new(), Vec::new(), &late).unwrap_or_default();
+                self.notice(title, &body);
+            }
+            "advisor" => {
+                let (text, danger) = ask.q.shown(None);
+                self.modals.push_back(Modal::Confirm { ask: Box::new(ask), found: None, checked: Instant::now(), text, danger, ui: SheetUi::new() });
+            }
+            _ => {
+                let (text, danger) = ask.q.shown(Some(&found));
+                self.modals.push_back(Modal::Confirm { ask: Box::new(ask), found: Some(Box::new(found)), checked: Instant::now(), text, danger, ui: SheetUi::new() });
+            }
+        }
+        Ok(())
     }
 }
 
