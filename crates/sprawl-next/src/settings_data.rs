@@ -334,12 +334,19 @@ pub fn is_admin(key: &str) -> bool {
 pub fn not_wired(key: &str) -> bool {
     is_admin(key)
         || matches!(key, "aiWebLookup" | "communityFetch" | "oExplorer" | "ai" | "mcp" | "oAlwaysAdmin")
+        || is_alert(key)
         || matches!(key, "searchColumns" | "oTreemap")
+}
+
+/// The alert settings: held and shown, but nothing acts on them until Sprawl 2.1.
+pub fn is_alert(key: &str) -> bool {
+    matches!(key, "alertLow" | "alertFreeGb" | "alertGrowth" | "alertGrowGb" | "alertDailyScan")
 }
 
 /// Why a setting is fixed, in the words its row gives.
 pub fn not_wired_reason(key: &str) -> &'static str {
     match key {
+        k if is_alert(k) => sprawl_shell::later::ALERTS_KEPT,
         k if is_admin(k) => "Set in Sprawl running as administrator",
         "oAlwaysAdmin" | "oExplorer" | "communityFetch" | "aiWebLookup" => "Not available here: change it in Sprawl",
         "searchColumns" => "Not available here: this preview's results keep their own columns",

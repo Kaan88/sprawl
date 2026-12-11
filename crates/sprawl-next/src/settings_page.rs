@@ -2337,7 +2337,8 @@ mod tests {
         r.size = (1360.0, 860.0);
         r.draw();
         let reason = r.page.find_shown(|b| b.id_of("alertDailyScan").map(|id| b.form.disabled_reason(id).map(str::to_string)));
-        assert_eq!(reason, Some(None), "Also read my user folder is allowed now");
+        // alerts are held until 2.1: the row stays fixed whatever the settings it depends on
+        assert_eq!(reason, Some(Some(sprawl_shell::later::ALERTS_KEPT.to_string())), "Also read my user folder says alerts return in 2.1");
     }
 
     /// Find through its box: Ctrl+F gives it the keyboard, a word that names no setting says
@@ -2478,13 +2479,13 @@ mod tests {
     }
 
     /// The settings this page shows and does not change are disabled with their reason: MCP's
-    /// Copy (this preview serves no MCP), the AI's web lookup hidden with no provider.
+    /// Copy (MCP returns in 2.1), the AI's web lookup hidden with no provider.
     #[test]
     fn what_the_preview_cannot_do_is_shown_so() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
         open(&mut r, Sec::Ai);
         let mcp = r.page.find_shown(|b| b.id_of("mcp").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
-        assert!(mcp.is_some_and(|why| why.contains("no MCP")));
+        assert_eq!(mcp.as_deref(), Some(sprawl_shell::later::MCP));
         assert!(r.page.row_rect("aiWebLookup").is_some(), "a provider is chosen in the demo");
         let mut env = Env::demo();
         env.ai.provider = sprawl_advisor::config::Provider::Off;
@@ -2494,6 +2495,31 @@ mod tests {
         open(&mut r, Sec::General);
         let why = r.page.find_shown(|b| b.id_of("oTreemap").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
         assert!(why.is_some_and(|w| w.starts_with("Not available here")));
+    }
+
+    /// 2.0 has no alerts: every alert row is fixed with the note that they return in 2.1, and
+    /// what 1.0.16 saved for them is still what the rows hold.
+    #[test]
+    fn the_alert_rows_say_alerts_return_in_2_1_and_keep_their_saved_values() {
+        let mut stored = Settings::default();
+        stored.set("alertLow", "1");
+        stored.set("alertGrowth", "1");
+        stored.set("alertFreeGb", "2");
+        stored.set("alertGrowGb", "3");
+        stored.set("alertDailyScan", "1");
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page = SettingsPage::new(stored, Env::demo(), Store::Never, 0);
+        open(&mut r, Sec::History);
+        r.draw();
+        for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
+            let why = r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string)));
+            assert_eq!(why, Some(Some(sprawl_shell::later::ALERTS_KEPT.to_string())), "{key}");
+        }
+        assert_eq!(r.page.draft.get("alertLow"), "1");
+        assert_eq!(r.page.draft.get("alertFreeGb"), "2");
+        assert_eq!(r.page.draft.get("alertGrowGb"), "3");
+        assert_eq!(r.page.draft.get("alertDailyScan"), "1");
+        assert_eq!(r.page.edits, 0, "showing the rows changes nothing");
     }
 
     /// A long list of program folders is shown a page at a time, and the pages turn.

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 sprawl-core = { path = "../sprawl-core" }
 sprawl-advisor = { path = "../sprawl-advisor" }
+serde_json = "1"
 
 [dependencies.windows]
 version = "0.62"
@@ -25,4 +26,3 @@ features = [
 
 [dev-dependencies]
 sprawl-advisor = { path = "../sprawl-advisor", features = ["test-support"] }
-serde_json = "1"

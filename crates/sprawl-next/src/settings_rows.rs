@@ -130,11 +130,19 @@ fn help_of(p: &Pref) -> String {
         "snapshots" => "After each scan Sprawl saves a snapshot on this PC only.".into(),
         "snapshot_cap_mb" => "Checked at each save; newest scans are kept.".into(),
         "tuneKeepFull" => p.help.into(),
-        // the WinUI front end's Save also sets up (or removes) the scheduled check; this one
-        // saves the switch only, and Sprawl renews the task when it next starts
-        "alertLow" | "alertGrowth" => "Saved here; Sprawl sets up its scheduled check at its next start".into(),
-        "startTab" | "oAlwaysAdmin" | "alertDailyScan" | "offline" | "searchHistory" => first_sentence(p.help),
+        // 2.0 has no alerts: the saved choice stays, and the row says when they return
+        "alertLow" | "alertFreeGb" | "alertGrowth" | "alertGrowGb" | "alertDailyScan" => sprawl_shell::later::ALERTS_KEPT.into(),
+        "startTab" | "oAlwaysAdmin" | "offline" | "searchHistory" => first_sentence(p.help),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alert_rows_and_the_mcp_row_carry_the_2_1_note_under_them() {
+    let help = |key| help_of(sprawl_shell::prefs::PREFS.iter().find(|p| p.key == key).unwrap());
+    for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
+        assert_eq!(help(key), sprawl_shell::later::ALERTS_KEPT, "{key}");
     }
 }
 
@@ -400,8 +408,9 @@ impl<'a> Rows<'a> {
                 self.action(Act::NotWired("PfB_aiForget: forget the folder labels the AI gave"), "What the AI said about folders", "Forget what the AI said", &env.labels);
             }
             "mcp" => {
-                // the line names the program that serves MCP; this preview has no `--mcp`
-                self.action(Act::NotWired("PfB_mcpCopy: this preview has no MCP server"), p.label, "Copy", "Sprawl's own Settings gives the line to add it");
+                // `--mcp` answers an MCP client with the error that says when MCP returns, so there
+                // is no line to copy yet
+                self.action(Act::NotWired("PfB_mcpCopy: MCP returns in Sprawl 2.1"), p.label, "Copy", sprawl_shell::later::MCP);
             }
             "dataFolder" => {
                 self.header("Your data");
@@ -593,7 +602,7 @@ impl Built {
                         self.form.set_disabled(id, Some("Not available here: change it in Sprawl".into()));
                     }
                     Slot::Act(Act::NotWired(why)) if why.starts_with("PfB_mcpCopy") => {
-                        self.form.set_disabled(id, Some("Not available here: this preview has no MCP server".into()));
+                        self.form.set_disabled(id, Some(sprawl_shell::later::MCP.into()));
                     }
                     // the columns and the drives follow the setting they are kept in
                     Slot::Column(_) if not_wired("searchColumns") => {
