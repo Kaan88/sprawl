@@ -30,6 +30,10 @@ pub const WRITES_NOTHING: &str = "Screenshot mode cannot change or open profile 
 pub const OPEN_BROWSER_BACKUPS: &str = "Open browser backup folder";
 pub const NO_FOLDER_YET: &str = "That folder does not exist yet.";
 
+/// How many changed lists the port's Settings names in what a Put back says (the rest are
+/// counted), so that all of it fits the bar's three lines. 1.0.16 names every one.
+pub const LISTS_NAMED: usize = 3;
+
 /// What else is running when Put back is pressed, or answered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Busy {
@@ -104,14 +108,15 @@ pub struct Answer {
 /// The question answered Put back: refused when `busy` (something started while it was open)
 /// or with no backup folder (`dir`); otherwise the backup named by the offer, in `dir`, through
 /// `restore`, bound to the offer's part and to the record its question counted (a record that
-/// grew since writes nothing).
-pub fn put_back(dir: Option<&Path>, offer: &Offer, busy: Option<&str>, restore: Restore) -> Answer {
+/// grew since writes nothing). What it says names at most `lists` changed lists
+/// ([`Restored::words_naming`]; `usize::MAX`, every one, is 1.0.16's).
+pub fn put_back(dir: Option<&Path>, offer: &Offer, busy: Option<&str>, restore: Restore, lists: usize) -> Answer {
     if let Some(why) = busy {
         return Answer { said: why.into(), restored: None };
     }
     let Some(dir) = dir else { return Answer { said: NO_DATA_FOLDER.into(), restored: None } };
     match restore_named(dir, &offer.name, &offer.part, &offer.record, restore) {
-        Ok(r) => Answer { said: r.words(&offer.title), restored: Some(r) },
+        Ok(r) => Answer { said: r.words_naming(&offer.title, lists), restored: Some(r) },
         Err(e) => Answer { said: format!("The backup couldn't be put back: {e}"), restored: None },
     }
 }
@@ -197,14 +202,14 @@ mod tests {
         let o = offer(Some(&list), 0, None).unwrap();
         let dir = Path::new(r"C:\Fixture\Local\Sprawl\registry-backups");
         let busy = refusal(Busy { cleanup: true, ..Busy::default() });
-        assert_eq!(put_back(Some(dir), &o, busy, seeing), Answer { said: busy.unwrap().into(), restored: None });
-        assert_eq!(put_back(None, &o, None, seeing), Answer { said: NO_DATA_FOLDER.into(), restored: None });
+        assert_eq!(put_back(Some(dir), &o, busy, seeing, usize::MAX), Answer { said: busy.unwrap().into(), restored: None });
+        assert_eq!(put_back(None, &o, None, seeing, usize::MAX), Answer { said: NO_DATA_FOLDER.into(), restored: None });
         assert!(seen().is_empty(), "nothing was restored");
-        let a = put_back(Some(dir), &o, None, seeing);
+        let a = put_back(Some(dir), &o, None, seeing, usize::MAX);
         assert_eq!(a.said, "Put back 2 values in Typed paths in the address bar. Values written since stay.");
         assert_eq!(a.restored.map(|r| r.written), Some(2));
         assert_eq!(seen(), vec![(dir.join("sprawl-reg-1764633600-ab.json"), Some("registry.explorer/typedpaths".into()), BackupRecord::Removed(vec![1]))]);
-        let a = put_back(Some(dir), &o, None, refusing);
+        let a = put_back(Some(dir), &o, None, refusing, usize::MAX);
         assert_eq!(a, Answer { said: "The backup couldn't be put back: the key changed".into(), restored: None });
     }
 

@@ -1260,7 +1260,7 @@ impl CleanersPage {
         let restore = self.flow.restore_with.expect("a test gives Put back a stand-in restore");
         #[cfg(not(test))]
         let restore = self.flow.restore_with.unwrap_or(sprawl_advisor::regclean::restore);
-        let answer = reg_backups::put_back(sprawl_advisor::regclean::backup_dir().as_deref(), offer, None, restore);
+        let answer = reg_backups::put_back(sprawl_advisor::regclean::backup_dir().as_deref(), offer, None, restore, reg_backups::LISTS_NAMED);
         if answer.restored.is_some() {
             self.flow.remake_advisor = true;
             self.flow.remake_cleaners = true;

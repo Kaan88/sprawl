@@ -1468,7 +1468,7 @@ impl State {
         // a clean-up, scan or update may have started while the question was open
         let busy = self.registry_put_back_refusal();
         let dir = sprawl_advisor::regclean::backup_dir();
-        let answer = reg_backups::put_back(dir.as_deref(), offer, busy, sprawl_advisor::regclean::restore);
+        let answer = reg_backups::put_back(dir.as_deref(), offer, busy, sprawl_advisor::regclean::restore, usize::MAX);
         self.prefs.note = Some(answer.said);
         if answer.restored.is_some() {
             self.prefs.registry_backups = None;

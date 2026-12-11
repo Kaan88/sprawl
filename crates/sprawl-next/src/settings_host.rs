@@ -206,6 +206,15 @@ fn caption_at(w: f32, x: f32, y: f32) -> Option<WinButton> {
     [WinButton::Close, WinButton::Max, WinButton::Min].into_iter().find(|b| caption(w, *b).contains(x, y))
 }
 
+/// What "Open browser backup folder" says: nothing when `open` (Explorer) took the folder, why
+/// not otherwise: there is no such folder yet, or Explorer didn't start.
+pub fn browser_backups_said(folder: Result<PathBuf, &str>, open: impl FnOnce(&std::path::Path) -> std::io::Result<()>) -> Option<String> {
+    match folder {
+        Ok(dir) => open(&dir).err().map(|e| format!("Couldn't open Explorer: {e}")),
+        Err(why) => Some(why.to_string()),
+    }
+}
+
 fn folder(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).map(|a| PathBuf::from(a).join("Sprawl")).filter(|p| p.is_dir())
 }
@@ -345,8 +354,9 @@ impl Next {
             Some(why) => Answer { said: why.into(), restored: None },
             None => self.page.slots.iter_mut().find_map(|s| s.registry_put_back(offer, None)).unwrap_or(Answer { said: reg_backups::WRITES_NOTHING.into(), restored: None }),
         };
-        // the list read again, as 1.0.16 does, in a window that reads the user's own
-        let fresh = (answer.restored.is_some() && self.saves).then(sprawl_advisor::regclean::backups);
+        // the list read again when the restore ran, as 1.0.16 does (a run that reads none of the
+        // user's never gets here with a restore)
+        let fresh = answer.restored.is_some().then(self.read_backups);
         self.settings_open.as_mut().map_or(Outcome::None, |sp| sp.put_back_answered(answer, fresh))
     }
 
@@ -369,10 +379,7 @@ impl Next {
             }
             Outcome::AskPutBack(_) | Outcome::PutBack(_) => unreachable!("handled by route_settings_outcome"),
             Outcome::Open(Act::OpenBrowserBackups) => {
-                let said = match sprawl_shell::reg_backups::browser_backup_folder() {
-                    Ok(dir) => std::process::Command::new(explorer()).arg(&dir).spawn().err().map(|e| format!("Couldn't open Explorer: {e}")),
-                    Err(why) => Some(why.to_string()),
-                };
+                let said = browser_backups_said(sprawl_shell::reg_backups::browser_backup_folder(), |dir| std::process::Command::new(explorer()).arg(dir).spawn().map(|_| ()));
                 if let (Some(text), Some(sp)) = (said, self.settings_open.as_mut()) {
                     sp.say(&text, true);
                 }
@@ -697,6 +704,23 @@ mod tests {
         assert_eq!(picture_section("treemap").0, "map");
         let (id, _, env) = picture_section("search+drives");
         assert_eq!((id, env.drives.len()), ("search", 10));
+    }
+
+    /// "Open browser backup folder": no folder yet is said in 1.0.16's words, Explorer not
+    /// starting is said, and a folder Explorer took says nothing.
+    #[test]
+    fn the_browser_backup_folder_says_why_it_did_not_open() {
+        let never = |_: &std::path::Path| -> std::io::Result<()> { panic!("no folder: Explorer is not started") };
+        assert_eq!(browser_backups_said(Err(sprawl_shell::reg_backups::NO_FOLDER_YET), never).as_deref(), Some("That folder does not exist yet."));
+        let dir = PathBuf::from(r"C:\Fixture\Local\Sprawl\backups\privacy");
+        let mut opened = None;
+        assert_eq!(browser_backups_said(Ok(dir.clone()), |d| {
+            opened = Some(d.to_path_buf());
+            Ok(())
+        }), None);
+        assert_eq!(opened, Some(dir.clone()));
+        let failed = browser_backups_said(Ok(dir), |_| Err(std::io::Error::other("no explorer.exe")));
+        assert_eq!(failed.as_deref(), Some("Couldn't open Explorer: no explorer.exe"));
     }
 
     #[test]

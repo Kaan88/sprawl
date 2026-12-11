@@ -183,6 +183,8 @@ struct Geometry {
     /// "No setting matches." was listed under the Find box.
     no_match: bool,
     body: Rect,
+    /// The bar's note as last drawn: the lines drawn, and the lines it wrapped to.
+    foot_lines: (usize, usize),
     /// The Put back question as drawn: its generation, its card and its buttons.
     ask_gen: Option<u64>,
     ask_card: Rect,
@@ -756,6 +758,8 @@ impl SettingsPage {
         let ink = if bad { pal.warn } else { pal.muted };
         // three lines at most (what a Put back says of the values it left can take three)
         let n = lines.len().min(FOOT_LINES);
+        // what was drawn of the note, and all it wrapped to
+        self.geo.foot_lines = (n, lines.len());
         for (i, line) in lines.iter().take(FOOT_LINES).enumerate() {
             let w = p.measure(Face::Ui, 12.0, line).min(room);
             let y = foot.cy() + (i as f32 - (n as f32 - 1.0) / 2.0) * 16.0;
@@ -1383,6 +1387,18 @@ impl SettingsPage {
         Outcome::Redraw
     }
 
+    /// A key as the window gives it: a held key's repeats answer no question (the Enter that
+    /// opened one, held, neither says no nor puts back).
+    pub fn key_press(&mut self, k: &mdshared_ui::host::KeyPress) -> Outcome {
+        if k.repeat && self.asking.is_some() {
+            return Outcome::None;
+        }
+        match &k.name {
+            Some(name) => self.key(name, k.mods, k.text.as_deref()),
+            None => Outcome::Unused,
+        }
+    }
+
     /// A key. `typed` is the text it produced.
     pub fn key(&mut self, key: &KeyName, mods: Mods, typed: Option<&str>) -> Outcome {
         if self.asking.is_some() {
@@ -1475,10 +1491,7 @@ impl SettingsPage {
                 let (x, y) = self.pointer;
                 self.wheel(x, y, *dy)
             }
-            Event::Key(k) => match &k.name {
-                Some(name) => self.key(name, k.mods, k.text.as_deref()),
-                None => Outcome::Unused,
-            },
+            Event::Key(k) => self.key_press(k),
             // a question open takes no text
             Event::Text(_) | Event::Preedit(_) | Event::ImeDisabled if asking => Outcome::None,
             // text an input method committed, and what it is composing
@@ -3301,8 +3314,14 @@ mod tests {
         assert_eq!(r.page.key(&KeyName::Char('s'), Mods { ctrl: true, ..Mods::default() }, None), Outcome::None, "not even Save");
         assert_eq!(k(&mut r, KeyName::Escape), Outcome::Redraw);
         assert!(r.page.asking().is_none());
+        // a held key's repeats answer nothing: the Enter that opened it, held, nor one on Put back
         r.page.ask_put_back(0, None);
+        let held = |name| mdshared_ui::host::KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat: true };
+        assert_eq!(r.page.key_press(&held(KeyName::Enter)), Outcome::None);
+        assert!(r.page.asking().is_some(), "a repeat of the Enter that opened it says no nothing");
         k(&mut r, KeyName::Tab);
+        assert_eq!(r.page.key_press(&held(KeyName::Space)), Outcome::None);
+        assert!(r.page.asking().is_some());
         assert!(matches!(k(&mut r, KeyName::Space), Outcome::PutBack(_)));
         r.page.ask_put_back(0, None);
         assert_eq!(r.page.ask_close(), Outcome::Quit, "nothing changed: the window closes");
@@ -3324,7 +3343,14 @@ mod tests {
             let typed = Restored { written: 3, conflicts: (1..=9).map(|i| format!("TypedPaths\\url{i}")).collect(), not_removed: 2, ..Restored::default() };
             let typed = typed.words("Typed paths in the address bar");
             let lists = Restored { written: 4, lists_changed: [".txt", ".pdf", ".docx", ".xlsx", ".png", ".jpg", ".zip", "Folder", "RecentDocs"].iter().map(|k| format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs\{k}")).collect(), not_removed: 2, ..Restored::default() };
-            let lists = lists.words("Recent documents");
+            let lists = lists.words_naming("Recent documents", reg_backups::LISTS_NAMED);
+            // the worst the port can be told: values written over since come only in a key with no
+            // list order (TypedPaths: `typed`, with two-digit names here), a changed order only in
+            // the keyed parts, so the two never meet; many long list names on the longest title
+            let typed = Restored { written: 3, conflicts: (10..=19).map(|i| format!("TypedPaths\\url{i}")).collect(), not_removed: 12, ..Restored::default() }.words_naming("Typed paths in the address bar", reg_backups::LISTS_NAMED);
+            let worst = Restored { written: 3, lists_changed: (0..12).map(|i| format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\OpenSavePidlMRU\.extension-name-{i}")).collect(), not_removed: 12, ..Restored::default() };
+            let worst = worst.words_naming("Open and Save dialog recent folders", reg_backups::LISTS_NAMED);
+            assert!(worst.ends_with("so its Put back is still offered."));
             let done = Restored { written: 3, ..Restored::default() };
             r.page.put_back_answered(Answer { said: typed.clone(), restored: Some(done) }, Some(settings_data::demo_backups(1)));
             assert_eq!(r.page.note(), Some((typed.as_str(), false)));
@@ -3336,11 +3362,23 @@ mod tests {
             let (w, h) = r.size;
             let mut bmp = mdshared_text::Bitmap::new((w * scale) as u32, (h * scale) as u32);
             let mut p = Painter::new(&mut bmp, &mut r.gfx, scale);
-            for said in [&typed, &lists] {
+            for said in [&typed, &lists, &worst] {
                 let lines = crate::settings_theme::wrap(&mut p, Face::Ui, 12.0, room, said);
                 assert!(lines.len() <= FOOT_LINES, "scale {scale}: {lines:?}");
                 assert!(lines.iter().all(|l| p.measure(Face::Ui, 12.0, l) <= room));
             }
+            drop(p);
+            // as drawn: every line of the longest, in three
+            for said in [&typed, &lists, &worst] {
+                r.page.say(said, false);
+                r.draw();
+                let (drawn, wrapped) = r.page.geo.foot_lines;
+                assert_eq!(drawn, wrapped, "scale {scale}: every line is drawn: {said}");
+                assert!(drawn <= FOOT_LINES);
+            }
+            r.page.say(&typed, false);
+            r.draw();
+            assert_eq!(r.page.geo.foot_lines, (3, 3), "scale {scale}: the longest takes the three lines");
         }
     }
 

@@ -499,6 +499,9 @@ struct Next {
     drives_asked: bool,
     /// Help > Check for Updates and the automatic look: its worker's state and what is offered.
     updater: updates::Updater,
+    /// Settings' registry backups read again after a Put back restored (1.0.16 reads them
+    /// again): `regclean::backups`, a test's stand-in in a test.
+    read_backups: fn() -> Vec<sprawl_advisor::regclean::BackupInfo>,
     drive_request_pending: bool,
     local_inventory: drives::LocalVolumes,
     /// Only a complete inventory makes an unlisted letter unavailable at this time.
@@ -1212,6 +1215,7 @@ impl Next {
             under_asked: false,
             drives_asked: false,
             updater: updates::Updater::default(),
+            read_backups: sprawl_advisor::regclean::backups,
             drive_request_pending: false,
             local_inventory: Default::default(),
             inventory_at: None,
@@ -11581,6 +11585,7 @@ mod tests {
         let policy = if writes { cleaners_page::Policy { persist: true, profile: false } } else { cleaners_page::Policy::SEALED };
         let shared = Rc::new(RefCell::new(cleaners_page::CleanersPage::with_policy(policy)));
         shared.borrow_mut().flow.restore_with = Some(put_back_seeing);
+        n.read_backups = || settings_data::demo_backups(2);
         n.page.slots[2] = tabs::Slot::built(crate::advisor_page::AdvisorPage::new(shared.clone()));
         n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(crate::advisor_page::CleanersTab(shared.clone()));
         let env = || {
@@ -11647,6 +11652,7 @@ mod tests {
         route(&mut n, settings_page::Outcome::PutBack(offer));
         assert_eq!(put_back_note(&n).as_deref(), Some("Another file operation is running. Put back can wait until it ends."));
         assert!(PUT_BACK_SEEN.with(|s| s.borrow().is_empty()), "nothing restored");
+        assert_eq!(listed(&n), 6, "nothing ran: the list the page had stays");
         assert!(!shared.borrow().flow.remake_advisor && !shared.borrow().flow.remake_cleaners);
     }
 
@@ -11664,6 +11670,27 @@ mod tests {
         assert_eq!(seen, vec![(dir.join(first.path.file_name().unwrap()), Some(first.part.clone()), first.record.clone())]);
         assert_eq!(put_back_note(&n).as_deref(), Some("Put back 2 values in Typed paths in the address bar. Values written since stay."));
         assert!(shared.borrow().flow.remake_advisor && shared.borrow().flow.remake_cleaners);
+        assert_eq!(listed(&n), 2, "the restore ran: the list is the one read again");
+    }
+
+    /// What the window's Put back says names a few changed lists and counts the rest, so the
+    /// bar shows all of it, to its last sentence.
+    #[test]
+    fn settings_put_back_names_a_few_changed_lists() {
+        fn many_lists(_: &Path, _: Option<&str>, _: &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String> {
+            Ok(sprawl_advisor::regclean::Restored { written: 1, lists_changed: (0..9).map(|i| format!(r"Software\X\RecentDocs\.e{i}")).collect(), ..Default::default() })
+        }
+        let (mut n, shared) = put_back_window(true);
+        shared.borrow_mut().flow.restore_with = Some(many_lists);
+        let offer = sprawl_shell::reg_backups::offer(Some(&settings_data::demo_backups(1)), 0, None).unwrap();
+        route(&mut n, settings_page::Outcome::PutBack(offer));
+        let said = put_back_note(&n).unwrap();
+        assert!(said.contains("(.e0, .e1, .e2 and 6 more)."), "{said}");
+        assert!(said.ends_with("so its Put back is still offered."));
+    }
+
+    fn listed(n: &Next) -> usize {
+        n.settings_open.as_ref().and_then(|sp| sp.draft.env.backups.as_ref()).map_or(0, Vec::len)
     }
 
     #[test]
