@@ -275,18 +275,22 @@ pub fn run_pane<H: Clone + PartialEq>(k: &mut Kit<H>, area: Rect, run: &RunView,
 /// The pane after the clean-up: what was removed by what happened to it, what was left alone
 /// and why, and how to keep it from coming back (1.0.16's result card, whole), scrolled by
 /// `scroll` so Put back and Check again are always reachable. The content's height.
+///
+/// `said` shows above the rows (what a press said), `below` under the registry rows: what the
+/// page was told without a press while the result showed (an Uncompress that ended, a command
+/// the window refused), which must move no Put back.
 #[allow(clippy::too_many_arguments)] // drawing call: the result and where it is drawn
-pub fn done_pane<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, d: &Done, lines: &[ItemLine], started: Option<std::time::SystemTime>, ended: Option<std::time::SystemTime>, said: Option<&str>, scroll: f32) -> f32 {
+pub fn done_pane<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, d: &Done, lines: &[ItemLine], started: Option<std::time::SystemTime>, ended: Option<std::time::SystemTime>, said: Option<&str>, below: Option<&str>, scroll: f32) -> f32 {
     let first = k.hits.len();
     let y0 = area.y + 12.0 - scroll;
-    let y = done_pane_in(k, area, y0, d, lines, started, ended, said);
+    let y = done_pane_in(k, area, y0, d, lines, started, ended, said, below);
     // a button scrolled out of the pane takes no press
     k.clip_hits(first, area);
     y - y0 + 24.0
 }
 
 #[allow(clippy::too_many_arguments)] // drawing call: the result and where it is drawn
-fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, y0: f32, d: &Done, lines: &[ItemLine], started: Option<std::time::SystemTime>, ended: Option<std::time::SystemTime>, said: Option<&str>) -> f32 {
+fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect, y0: f32, d: &Done, lines: &[ItemLine], started: Option<std::time::SystemTime>, ended: Option<std::time::SystemTime>, said: Option<&str>, below: Option<&str>) -> f32 {
     let t = k.t;
     let (x, w) = (area.x + 14.0, area.w - 28.0);
     let mut y = said_line(k, x, y0, w, said);
@@ -389,6 +393,9 @@ fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect
         }
         y += 4.0;
     }
+    // what came without a press while the result showed: under the rows, so it appears and
+    // goes without moving a Put back (nothing under it takes a press)
+    y = said_line(k, x, y, w, below);
     if !d.output.is_empty() {
         let text = d.output.join("\n");
         let h = k.p.paragraph_height(Face::Mono, 12.0, w - 20.0, &text);
@@ -414,6 +421,18 @@ pub fn said_with(note: Option<&str>, said: Option<&str>) -> Option<String> {
         (Some(n), Some(s)) => Some(format!("{n}\n{s}")),
         (Some(n), None) => Some(n.to_string()),
         (None, s) => s.map(str::to_string),
+    }
+}
+
+/// The box under a result's rows, told `new` without a press while the result shows: `new` is
+/// added after what the box says (unless it says that last already), so the box never gets
+/// shorter. Shorter, it could pull the rows down under a resting pointer when the pane is
+/// scrolled to its end (round 2 of PR 34).
+pub fn below_with(old: Option<String>, new: &str) -> String {
+    match old {
+        Some(o) if o == new || o.ends_with(&format!("\n{new}")) => o,
+        Some(o) => format!("{o}\n{new}"),
+        None => new.to_string(),
     }
 }
 
