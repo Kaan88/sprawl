@@ -90,9 +90,12 @@ mod map_bench;
 mod map_host;
 mod map_shot;
 mod update_bar;
+mod update_steps;
 mod updates;
 #[cfg(test)]
 mod updates_tests;
+#[cfg(test)]
+mod update_steps_tests;
 pub(crate) mod menus;
 pub(crate) mod page;
 mod question;
@@ -2265,6 +2268,48 @@ impl Next {
     }
 
     /// Closes the window, the place it has now saved first. A scan still reading is stopped.
+    /// What an update step asked of the window: close it (the new Sprawl was started, or the
+    /// update handed to a copy without administrator rights), hide it while Setup runs (its
+    /// place and the settings kept first, as 1.0.16 keeps them), show it again when Setup
+    /// failed, or finish closing once Setup has started the new Sprawl. True when the window is
+    /// closing.
+    fn update_effect(&mut self, cx: &mut Cx<'_, Msg>, effect: update_steps::Effect) -> bool {
+        use update_steps::Effect;
+        match effect {
+            Effect::None => false,
+            Effect::Quit => {
+                self.quit_window(cx);
+                true
+            }
+            Effect::Hide => {
+                let place = self.saves.then(|| self.place.capture_now(cx.window())).flatten();
+                self.update_saves_before(&Effect::Hide, place);
+                cx.hide_window();
+                false
+            }
+            Effect::Show => {
+                cx.show_window();
+                false
+            }
+            Effect::Exit => {
+                // everything was kept when the window hid: Setup has started the new Sprawl, so
+                // this copy only exits (1.0.16 exits there), writing nothing over the new one's
+                self.update_saves_before(&Effect::Exit, None);
+                cx.exit();
+                true
+            }
+        }
+    }
+
+    /// What is kept before an update step's effect: before the window hides for Setup, every
+    /// save a close makes (its place, the settings, an export, history saves, the memory), as
+    /// 1.0.16 keeps them then; before the exit that follows a Setup that ended well, nothing.
+    pub(crate) fn update_saves_before(&mut self, effect: &update_steps::Effect, place: Option<String>) {
+        if *effect == update_steps::Effect::Hide {
+            self.quit(place, SETTINGS_FLUSH, |_| {});
+        }
+    }
+
     fn quit_window(&mut self, cx: &mut Cx<'_, Msg>) {
         // a clean-up running is asked about first, as the WinUI front end asks: stopped after
         // the item in hand, the window closes when it has (see `background`)
@@ -4815,7 +4860,11 @@ impl Next {
             return;
         }
         // the update bar, when no popup is over it
+        self.updater.owner = winicon::hwnd(cx.window());
         if self.update_bar_event(&event) {
+            if let Some(effect) = self.updater.pending.take() {
+                self.update_effect(cx, effect);
+            }
             cx.request_redraw_all();
             return;
         }
@@ -5281,7 +5330,13 @@ impl App for Next {
                 }
                 Msg::Welcome(..) => return,
                 Msg::Prepared => self.background(cx),
-                Msg::Update(answer) => self.update_answer(answer),
+                Msg::Update(answer) => {
+                    self.updater.owner = winicon::hwnd(cx.window());
+                    let effect = self.update_answer(answer);
+                    if self.update_effect(cx, effect) {
+                        return;
+                    }
+                }
                 Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
                 Msg::Picked(..) => return,
                 Msg::ScanHere(ask, folder) => {
@@ -5684,8 +5739,12 @@ pub(crate) struct Args {
     tab: Option<usize>,
     about: bool,
     shortcuts: bool,
-    /// `--update-offer`: the update bar, with release notes made up for the picture.
+    /// `--update-offer`: the update bar, with release notes made up for the picture;
+    /// `--update-state <downloading|setup|waiting|failed|setup-failed>`: what its line says.
     update_offer: bool,
+    update_state: Option<String>,
+    /// `--resume-update <version>`: an elevated copy handed this version over to install.
+    resume: Option<String>,
     coverage: bool,
     menu: Option<(String, usize)>,
     /// Pictures only: the menu is opened by a press on its title, as the pointer opens it (no
@@ -5801,6 +5860,8 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--about") => a.about = true,
             Some("--shortcuts") => a.shortcuts = true,
             Some("--update-offer") => a.update_offer = true,
+            Some("--update-state") => a.update_state = Some(text()),
+            Some(apply_arg) if apply_arg == sprawl_shell::update_apply::RESUME_ARG => a.resume = Some(text()),
             Some("--coverage") => a.coverage = true,
             Some("--tab") => a.tab = text().parse().ok().filter(|t| *t < page::TABS.len()),
             Some("--menu") => {
@@ -5868,6 +5929,21 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
 
 /// The release notes the `--update-offer` picture shows (Markdown, as a release's body is).
 const UPDATE_OFFER_NOTES: &str = "- **Sprawl 2.0** runs on a new window toolkit\n- Search, Advisor and Cleaners keep their rules\n- Faster first paint\n- `Settings` has every section on one page\n\n## Fixes\n- The map keeps its place after a rescan\n- Cleaners lists what a clean-up would free before it runs\n- Recent searches stay on this PC";
+
+/// What the update bar's line says in a picture of its state (1.0.16's words for each step), and
+/// whether it is a failure (the warning colour) rather than something under way.
+fn update_picture_status(state: Option<&str>) -> Result<(String, bool), String> {
+    use sprawl_shell::update_apply as apply;
+    Ok(match state {
+        None | Some("ready") => (String::new(), false),
+        Some("downloading") => ("Downloading 1 of 1: sprawl.exe (14.2 MB)".into(), false),
+        Some("setup") => ("Downloading Setup (9.6 MB)...".into(), false),
+        Some("waiting") => (apply::WAITING_FOR_ADMIN.into(), false),
+        Some("failed") => (apply::failed_words("sprawl.exe didn't download intact; nothing was changed"), true),
+        Some("setup-failed") => (apply::setup_failed_words(2), true),
+        Some(other) => return Err(format!("--update-state {other}: one of ready, downloading, setup, waiting, failed, setup-failed")),
+    })
+}
 
 /// The jobs a picture shows in the activity pill: `scan=Games,filter,drives=E:;F:,cleanup=TabCleaners`.
 fn picture_running(spec: &str) -> Result<sprawl_shell::jobs::Running, String> {
@@ -6195,13 +6271,16 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         page.row_menu = Some(m);
     }
     if a.update_offer {
-        page.update_bar = Some(update_bar::UpdateBar::new(
+        let (status, warn) = update_picture_status(a.update_state.as_deref())?;
+        let mut bar = update_bar::UpdateBar::new(
             "2.0.0",
             sprawl_shell::update_logic::offer_title("2.0.0"),
             sprawl_shell::update_logic::offer_sub(sprawl_shell::update_logic::current()),
             sprawl_shell::update_logic::plain(UPDATE_OFFER_NOTES),
-            update_bar::install_later(&sprawl_shell::update_logic::releases_page()),
-        ));
+            String::new(),
+        );
+        bar.set_status(&status, warn);
+        page.update_bar = Some(bar);
     }
     if a.shortcuts {
         page.help_card = Some(help::Card::new(help::Content::Shortcuts));
@@ -6349,6 +6428,12 @@ fn main() {
     }
     marks.step("page made");
     let mut app = Next::new(page, reading, a.folders, a.time, a.seconds, marks);
+    // an elevated copy handed its update over: taken only when this copy is not elevated
+    match sprawl_shell::update_apply::resume_request(a.resume, sprawl_core::elevation().ok(), sprawl_shell::update_logic::current()) {
+        Some(Ok(version)) => app.updater.resume = Some(version),
+        Some(Err(why)) => app.updater.resume_error = Some(why),
+        None => {}
+    }
     // the one window that may add, remove and move "Scan with Sprawl" (a timed run is sealed:
     // the shared code then touches nothing)
     app.explorer_menu = settings_data::MenuIo::SYSTEM;
