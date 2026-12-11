@@ -29,13 +29,9 @@ const BODY_SIZE: f32 = 13.0;
 const BODY_LINE: f32 = 18.0;
 
 /// The card's note (1.0.16's, the same during the check).
-fn card_note() -> &'static str {
-    sprawl_shell::manual_delete::CARD_NOTE
-}
-
-/// The card's place in a window `w` by `h`, its note measured with `p`.
-pub fn card_rect(p: &mut Painter, w: f32, h: f32) -> Rect {
-    let note = p.paragraph_height_wrapped(Face::Ui, 12.0, CARD_W - 28.0, card_note(), Wrap::Words);
+/// The card's place in a window `w` by `h`, its last line `note` measured with `p`.
+pub fn card_rect(p: &mut Painter, w: f32, h: f32, note: &str) -> Rect {
+    let note = p.paragraph_height_wrapped(Face::Ui, 12.0, CARD_W - 28.0, note, Wrap::Words);
     let height = 10.0 + 20.0 + 8.0 + 6.0 + 8.0 + 30.0 + 8.0 + note + 10.0;
     Rect::new(w - CARD_RIGHT - CARD_W, h - CARD_BOTTOM - height, CARD_W, height)
 }
@@ -55,7 +51,8 @@ pub fn paint(d: &mut Deleting, ui: &mut CardUi, bar: &BarPointer, p: &mut Painte
     ui.card = Rect::default();
     ui.stop = Rect::default();
     if let Some((title, sub, share)) = d.card_words() {
-        let r = card_rect(p, window.w, window.h);
+        let note = d.card_note();
+        let r = card_rect(p, window.w, window.h, note);
         ui.card = r;
         p.shadow(r, 8.0, pal.dark);
         p.frame(r, 8.0, pal.popup, ink.alert);
@@ -75,7 +72,7 @@ pub fn paint(d: &mut Deleting, ui: &mut CardUi, bar: &BarPointer, p: &mut Painte
         p.text(Face::Ui, 12.0, x, y + 15.0, &sub, pal.muted, (inner - stop_w - 12.0).max(1.0));
         button::draw(p, pal, ui.stop, "Stop", Kind::Secondary, button::Look { hovered: ui.hover, pressed: ui.hover && ui.armed, high_contrast, ..button::Look::default() });
         y += 30.0 + 8.0;
-        p.paragraph_wrapped(Face::Ui, 12.0, x, y, inner, card_note(), pal.muted, Wrap::Words);
+        p.paragraph_wrapped(Face::Ui, 12.0, x, y, inner, note, pal.muted, Wrap::Words);
     }
     let Some(m) = d.modals.front_mut() else { return };
     let (title, text, yes, danger) = match m {

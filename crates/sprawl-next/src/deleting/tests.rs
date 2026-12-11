@@ -350,6 +350,27 @@ fn a_busy_window_or_a_delete_in_hand_refuses() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The card says one thing about Stop: while the check runs, that Stop or Esc cancels it
+/// (under the bar), and while the Delete runs, that Stop ends it after the item in hand.
+#[test]
+fn the_cards_words_say_what_stop_does_now() {
+    let base = temp("cardwords");
+    let scene = scanned(&base, &["a.bin"]);
+    let hold = Arc::new(std::sync::Mutex::new(()));
+    let mut d = deleting(Fake { hold: Some(hold.clone()), ..Fake::default() });
+    d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
+    let (_, sub, _) = d.card_words().unwrap();
+    assert_eq!((sub.as_str(), d.card_note()), (md::CHECK_SUB, md::CHECK_NOTE));
+    assert!(!d.card_note().contains("Stop"), "the check's Stop is said once, under the bar");
+    settle(&mut d, &scene);
+    let held = hold.lock().unwrap();
+    click_yes(&mut d, &scene);
+    assert_eq!(d.card_note(), md::CARD_NOTE);
+    drop(held);
+    settle(&mut d, &scene);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Esc, Stop or another tab cancels the check: nothing is asked or deleted.
 #[test]
 fn a_cancelled_check_asks_nothing() {

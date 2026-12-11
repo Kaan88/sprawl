@@ -32,6 +32,8 @@ pub const CHECK_TITLE: &str = "Checking what is in there now...";
 pub const CHECK_SUB: &str = "Nothing is deleted yet. Stop or Esc cancels.";
 /// The card's last line while a Delete runs.
 pub const CARD_NOTE: &str = "You can keep using Sprawl meanwhile. Stop ends it after the item it is on.";
+/// The card's last line while the check runs (its Stop cancels: [`CHECK_SUB`] says so).
+pub const CHECK_NOTE: &str = "You can keep using Sprawl meanwhile.";
 /// The card's title once Stop was pressed during a Delete.
 pub const STOPPING: &str = "Stopping after the item it is on...";
 

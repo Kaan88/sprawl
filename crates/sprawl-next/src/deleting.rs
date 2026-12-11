@@ -576,6 +576,12 @@ impl Deleting {
         true
     }
 
+    /// The card's last line: what Stop does while a Delete runs; while the check runs its line
+    /// under the bar says that (Stop cancels), so only that Sprawl stays usable.
+    pub fn card_note(&self) -> &'static str {
+        if self.run.is_some() { md::CARD_NOTE } else { md::CHECK_NOTE }
+    }
+
     /// The card's words: its title, the line under the bar and the bar's share.
     pub fn card_words(&self) -> Option<(String, String, f64)> {
         if let Some(r) = &self.run {

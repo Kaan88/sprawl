@@ -151,6 +151,11 @@ impl Next {
     /// On the window's wakes: the check's answer and the Delete's progress and end; true when
     /// a Delete asked to stop for a close has stopped and the window is to close.
     pub(crate) fn delete_background(&mut self) -> bool {
+        // nothing in hand (most wakes): no scene is made (it copies the Keep list)
+        if !self.page.deleting.card() {
+            self.delete_settle();
+            return false;
+        }
         let scene = self.delete_scene();
         let polled = self.page.deleting.poll(&scene);
         self.delete_settle();
@@ -440,6 +445,38 @@ mod tests {
             _ => panic!("no question"),
         }
         assert!(base.join("d").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A body that counts how often the window reads its Keep list (each [`Scene`] made).
+    struct KeepReads(std::rc::Rc<std::cell::Cell<u32>>);
+
+    impl crate::tabs::Body for KeepReads {
+        fn paint(&mut self, _p: &mut mdshared_ui::gfx::Painter, _pane: mdshared_ui::gfx::Rect, _f: &crate::tabs::Frame) {}
+        fn kept_paths(&self) -> Option<Vec<PathBuf>> {
+            self.0.set(self.0.get() + 1);
+            Some(Vec::new())
+        }
+    }
+
+    /// The window's wakes make no Delete scene (a copy of the Keep list) while no check or
+    /// Delete is in hand; while one is, they do.
+    #[test]
+    fn idle_wakes_make_no_scene() {
+        let (mut n, base) = window("idle");
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        n.page.slots[page::CLEANERS_TAB] = crate::tabs::Slot::built(KeepReads(reads.clone()));
+        for _ in 0..3 {
+            assert!(!n.delete_background());
+        }
+        assert_eq!(reads.get(), 0, "idle: no scene");
+        n.page.cursor = Some(0);
+        n.delete_command(true);
+        assert!(n.page.deleting.checking());
+        let before = reads.get();
+        let _ = n.delete_background();
+        assert!(reads.get() > before, "a check in hand: the scene is made");
+        n.page.deleting.cancel_check();
         let _ = std::fs::remove_dir_all(&base);
     }
 
