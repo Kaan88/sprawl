@@ -1060,6 +1060,26 @@ fn a_count_sent_to_the_bin_is_exact_only_with_the_room_read_for_the_plan() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The merge's stricter rule in the port: what a sheet showed of a database edit was under the
+/// terms it was drawn with. A change of them with the review open (Settings' privacy switch, the
+/// ticks and the Recycle Bin setting as they were) drops the receipt with the consents; until
+/// the sheet is drawn again, nothing of the edit runs.
+#[test]
+fn a_change_of_terms_drops_the_drawn_sheets_receipt() {
+    privacy_off_on_disk();
+    let world = previewing(edit_preview());
+    let mut b = Bench::new(vec![], vec![edit_finding()]);
+    b.review_all_in(&world);
+    draw_sheet(&b);
+    assert_eq!(b.c.edit_ceiling(&edit_finding()), Ok(26));
+    // Settings' privacy switch changed: the press is refused as changed, the consents asked again
+    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    let mut changed = false;
+    let h = Hold { memory: &mut b.memory, memory_error: None, recycle_on: true, procs: &mut b.procs, busy: false, memory_changed: &mut changed };
+    assert_eq!(prepare(&mut b.c, Some(&a), h, &b.shown, &world).err(), Some(Refusal::Context));
+    assert!(b.c.edit_ceiling(&edit_finding()).is_err(), "the receipt went with the consents");
+}
+
 // ---- what names a target is never cut short, at the smallest window ----------------------
 
 /// The Advisor's pane at the smallest window (900 by 560), as the window lays it out.
