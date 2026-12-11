@@ -458,7 +458,14 @@ pub fn find(tree: &Tree) -> Vec<Finding> {
 }
 
 pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
+    find_all_in(tree, places).0
+}
+
+/// [`find_in`], and the parts held before any check, each with why: a database edit whose
+/// browser left a log beside it ([`edit::UNCLEAN`]), shown with no figure and no action.
+pub(crate) fn find_all_in(tree: &Tree, places: &Places) -> (Vec<Finding>, Vec<(Finding, String)>) {
     let mut out = Vec::new();
+    let mut held = Vec::new();
     for b in BROWSERS {
         let base = places.profiles(b);
         let Some(n) = crate::find_path(tree, &base) else { continue };
@@ -529,7 +536,14 @@ pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
                 }
                 let where_it_is = format!("Profile \"{shown}\", in {}", tree.path_of(prof).display());
                 let closed = format!("Only with {} closed: checked when you review it and again just before.", b.short);
+                let mut why_held: Option<&str> = None;
                 let (action, bytes, evidence) = match part.edit {
+                    // a log the browser left beside the database holds rows the file doesn't:
+                    // no figure is made, and the part is held with why, with no action
+                    Some(_) if edit::unclean(&files[0]) => {
+                        why_held = Some(edit::UNCLEAN);
+                        (None, 0, vec![part.cost.to_string(), part.why.to_string(), where_it_is, format!("{}: {}", edit::UNCLEAN, files[0].display()), closed, DELETED_NOTE.to_string()])
+                    }
                     // rows taken out of one database: measured read-only now, and never counted
                     // as space. A database Sprawl can't read, or has nothing to take out of, is
                     // not offered.
@@ -548,7 +562,7 @@ pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
                             closed,
                             DELETED_NOTE.to_string(),
                         ];
-                        (Action::Edit { part: part.rule_id(), file: files[0].clone(), rows }, 0, evidence)
+                        (Some(Action::Edit { part: part.rule_id(), file: files[0].clone(), rows }), 0, evidence)
                     }
                     None => {
                         let list: Vec<String> = members.iter().map(|(m, b)| format!("{m} ({})", sprawl_core::format_size(*b))).collect();
@@ -560,10 +574,10 @@ pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
                             closed,
                             DELETED_NOTE.to_string(),
                         ];
-                        (Action::Set { part: part.rule_id(), files: files.clone() }, bytes, evidence)
+                        (Some(Action::Set { part: part.rule_id(), files: files.clone() }), bytes, evidence)
                     }
                 };
-                out.push(Finding {
+                let f = Finding {
                     path: files[0].clone(),
                     owner: Some(b.name.into()),
                     bytes,
@@ -578,16 +592,20 @@ pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
                     trusted: true,
                     builtin: true,
                     on_path: true,
-                    action: Some(action),
+                    action,
                     admin: false,
                     carved: Vec::new(),
                     gain: None,
                     forced_from: None,
-                });
+                };
+                match why_held {
+                    Some(why) => held.push((f, why.to_string())),
+                    None => out.push(f),
+                }
             }
         }
     }
-    out
+    (out, held)
 }
 
 #[cfg(test)]

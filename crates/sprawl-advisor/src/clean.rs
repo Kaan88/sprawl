@@ -1331,6 +1331,10 @@ pub struct Preview {
     pub biggest: Vec<(PathBuf, u64)>,
     /// Rows a privacy part would take out of its database now (0 for every other action).
     pub rows: u64,
+    /// Why nothing would go, when it can be said plainly (a privacy edit held because the
+    /// browser left a log beside its database, [`crate::privacy::edit::UNCLEAN`]); None
+    /// otherwise.
+    pub held: Option<String>,
 }
 
 /// [`preview_to`] for a delete for good.
@@ -1564,7 +1568,7 @@ pub(crate) fn set_preview(part: &crate::privacy::PrivacyPart, files: &[PathBuf],
     }
     all.sort_by(|a, b| b.1.cmp(&a.1));
     let bytes = all.iter().map(|x| x.1).sum();
-    Preview { bytes, files: all.len() as u64, logical: bytes, biggest: all, rows: 0 }
+    Preview { bytes, files: all.len() as u64, logical: bytes, biggest: all, rows: 0, held: None }
 }
 
 /// What an edit of `part`'s one database would take out now, by the run's own tests other than
@@ -1596,13 +1600,18 @@ pub(crate) fn edit_preview(part: &crate::privacy::PrivacyPart, file: &Path, ceil
     if own.iter().any(|f| refused(f)) {
         return Preview::default();
     }
+    // a log the browser left holds rows no count can see: held, with why, and no figure (the
+    // scan's isn't carried over)
+    if crate::privacy::edit::unclean(file) {
+        return Preview { held: Some(crate::privacy::edit::UNCLEAN.to_string()), ..Preview::default() };
+    }
     // the rows shown are the ceiling the edit enforces (the review's, `ceiling`); more there now
     // than that, and the edit would roll back: none would go
     let now = crate::privacy::edit_rows(kind, file).unwrap_or(0);
     if now == 0 || now > ceiling {
         return Preview::default();
     }
-    Preview { bytes: 0, files: 1, logical: md.len(), biggest: vec![(file.to_path_buf(), md.len())], rows: ceiling }
+    Preview { bytes: 0, files: 1, logical: md.len(), biggest: vec![(file.to_path_buf(), md.len())], rows: ceiling, held: None }
 }
 
 /// An edited database and the side files it has now: what an edit holds ([`hold_plain`]).

@@ -855,6 +855,9 @@ impl State {
             );
             if reg.is_some() {
                 x += &format!(r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" TextWrapping="Wrap" Margin="16,0,0,0"/>"##, ui::esc(&if n == 1 { "1 value would be removed, after it is copied to a backup.".to_string() } else { format!("{n} values would be removed, after they are copied to a backup.") }));
+            } else if let Some(why) = preview.as_ref().and_then(|p| p.held.as_deref()) {
+                // held with a plain reason (a browser that didn't close cleanly): said as it is
+                x += &format!(r##"<TextBlock Text="{}. It will be held back." FontSize="{{$fs12}}" Foreground="{{$text3}}" Margin="16,0,0,0" TextWrapping="Wrap"/>"##, ui::esc(why));
             } else if files.is_empty() {
                 x += r##"<TextBlock Text="Its files couldn't be read now: it will be held back." FontSize="{$fs12}" Foreground="{$text3}" Margin="16,0,0,0"/>"##;
             }

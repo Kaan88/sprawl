@@ -391,12 +391,15 @@ pub(crate) fn advise_report_in(tree: &Tree, packs: &[RulePack], facts: &facts::F
     }
     let never = safety::Never::default_list();
     if let Some(places) = places {
-        for f in privacy::find_in(tree, places) {
+        let (found, held) = privacy::find_all_in(tree, places);
+        for f in found {
             match safety::check_in(&f, tree, &never, safety::CACHE_CARVE_OUTS, home, Some(places)) {
                 Ok(f) => out.privacy.push(f),
                 Err(r) => out.privacy_held.push((f, r)),
             }
         }
+        // held before any check (a browser that didn't close cleanly), each with why
+        out.privacy_held.extend(held.into_iter().map(|(f, why)| (f, safety::Rejection::Privacy(why))));
     }
     // the fixed registry lists: not files, so not checked against the tree; their own module
     // decides what may be read, written and put back
