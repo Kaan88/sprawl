@@ -38,5 +38,6 @@ pub mod explorer;
 pub mod later;
 pub mod legacy_args;
 pub mod jobs;
+pub mod reg_backups;
 pub mod update_logic;
 pub mod update_apply;
