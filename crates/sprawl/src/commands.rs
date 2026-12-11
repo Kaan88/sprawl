@@ -1449,7 +1449,9 @@ pub(crate) struct DeleteBasis {
 /// name-protected items the check found besides those the warning named (`warn_more`).
 /// `asked`: every new item the check counted, to tell later which went without being in the
 /// question (None: too many to keep). `unseen`: what the check couldn't open or list whole,
-/// which the Delete leaves as it is ([`keeps_after`]). Nothing for every other Delete.
+/// which the Delete leaves as it is ([`keeps_after`]). `keeps_unshown`: the Keep entries past
+/// those the question listed, which the Delete keeps whatever the Keep list says by then
+/// ([`keeps_after`]). Nothing for every other Delete.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Take {
     pub new: bool,
@@ -1459,6 +1461,7 @@ pub(crate) struct Take {
     pub warn_more: Vec<PathBuf>,
     pub asked: Option<Vec<PathBuf>>,
     pub unseen: Vec<PathBuf>,
+    pub keeps_unshown: Vec<PathBuf>,
 }
 
 /// What a hand-picked Delete's question is made of, kept while its check runs.
@@ -1492,7 +1495,7 @@ pub(crate) struct DeleteCheck {
 /// all it releases, the rest of what an earlier question promised staying in `unseen`). The one
 /// place a [`Take`] that takes anything is made.
 fn take_of(found: &sprawl_advisor::clean::Surprises) -> Take {
-    Take { new: true, kept: found.kept_all.clone(), waived: found.keeps.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone(), unseen: found.unseen.clone() }
+    Take { new: true, kept: found.kept_all.clone(), waived: found.keeps.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone(), unseen: found.unseen.clone(), keeps_unshown: found.keeps_unshown.clone() }
 }
 
 /// What follows a hand-picked Delete's check.
@@ -1568,12 +1571,14 @@ fn found_more(before: &sprawl_advisor::clean::Surprises, now: &sprawl_advisor::c
 /// (`take.waived`, the check's own entries, matched with ASCII letters folded as NTFS does)
 /// are dropped; every other keeps, one added after the question too, even where it covers an
 /// item the question listed. What the check couldn't see keeps too: a yes takes new items, and
-/// the question couldn't list any in there.
+/// the question couldn't list any in there. So do the Keep entries past those the question
+/// listed (`take.keeps_unshown`), even if another window has taken one off the list since.
 pub(crate) fn keeps_after(kept: &[PathBuf], take: &Take) -> Vec<PathBuf> {
     use sprawl_advisor::clean::ascii_key;
     let waived: std::collections::HashSet<String> = take.waived.iter().map(|w| ascii_key(w)).collect();
     let mut out: Vec<PathBuf> = kept.iter().filter(|k| !waived.contains(&ascii_key(k))).cloned().collect();
     out.extend(take.unseen.iter().cloned());
+    out.extend(take.keeps_unshown.iter().cloned());
     out
 }
 
@@ -1687,9 +1692,24 @@ pub(crate) fn surprise_warning(s: &sprawl_advisor::clean::Surprises) -> String {
         let (were, they) = if s.new_count == 1 { ("was", "It'll") } else { ("were", "They'll") };
         out.push_str(&format!("{} in here {were} created or changed after the scan, so not in what you see (a build or an app is probably still writing here). {they} be deleted too:\n{}\n", items(s.new_count), few(&s.new, s.new_count)));
     }
-    if s.kept_count > 0 {
+    if s.kept_count > 0 && s.keeps_unshown.is_empty() {
         let (is, they) = if s.kept_count == 1 { ("is", "It'll") } else { ("are", "They'll") };
         out.push_str(&format!("{} in here {is} on your Keep list, which Sprawl normally leaves alone. {they} be deleted too:\n{}\n", items(s.kept_count), few(&s.kept, s.kept_count)));
+    } else if s.kept_count > 0 {
+        // Keep entries past those listed aren't gone past: what they cover (or hold) stays, so
+        // only the rest is said to go
+        let covered = |k: &PathBuf| s.keeps_unshown.iter().any(|u| sprawl_advisor::clean::path_within(k, u) || sprawl_advisor::clean::path_within(u, k));
+        let going: Vec<PathBuf> = s.kept_all.iter().filter(|k| !covered(k)).cloned().collect();
+        let n = going.len() as u64;
+        if n > 0 {
+            let (is, they) = if n == 1 { ("is", "It'll") } else { ("are", "They'll") };
+            out.push_str(&format!("{} in here {is} on your Keep list, which Sprawl normally leaves alone. {they} be deleted too:\n{}\n", items(n), few(&going, n)));
+        }
+        let stay = s.kept_count.saturating_sub(n);
+        if stay > 0 {
+            let (stays, them) = if stay == 1 { ("stays", "it") } else { ("stay", "them") };
+            out.push_str(&format!("{} on your Keep list in here {stays}, whole or in part: Keep entries this question doesn't list cover {them}.\n\n", items(stay)));
+        }
     }
     // every Keep entry a yes goes past, by name: a yes waives these and no others
     if !s.keeps.is_empty() {
@@ -2430,6 +2450,28 @@ mod tests {
             AfterCheck::Go(t) => assert!(t.unseen.contains(&private)),
             _ => panic!("nothing seen, nothing released: the yes stands"),
         }
+    }
+
+    /// Astra and Fable on PR 27, round 9 (round 10 #4): Keep entries past the twenty the
+    /// question lists aren't gone past. They are carried by path into the yes, so what they
+    /// cover stays even if another window takes every entry off the list before the worker
+    /// starts; and the question says only the kept items that go will be deleted.
+    #[test]
+    fn keep_entries_past_those_shown_keep_what_they_cover() {
+        use sprawl_advisor::clean::{Surprises, KEEPS_SHOWN};
+        let kept: Vec<PathBuf> = (0..KEEPS_SHOWN + 5).map(|i| PathBuf::from(format!(r"C:\t\k{i:02}"))).collect();
+        let found = Surprises { all_new: Some(vec![]), kept: kept[..5].to_vec(), kept_count: kept.len() as u64, kept_all: kept.clone(), keeps: kept[..KEEPS_SHOWN].to_vec(), keeps_more: 5, keeps_unshown: kept[KEEPS_SHOWN..].to_vec(), ..Default::default() };
+        let take = take_of(&found);
+        // every entry taken off the list by another window before the worker starts
+        let spare = sprawl_advisor::clean::Spare { keep: keeps_after(&[], &take), ..Default::default() };
+        assert!(kept[KEEPS_SHOWN..].iter().all(|k| spare.keeps(&k.join("a.txt"))), "what the entries past those shown cover stays");
+        assert!(kept[..KEEPS_SHOWN].iter().all(|k| !spare.keeps(k)), "those the question listed are gone past");
+        let w = surprise_warning(&found);
+        assert!(w.contains("20 items in here are on your Keep list, which Sprawl normally leaves alone. They'll be deleted too:"), "{w}");
+        assert!(!w.contains("25 items") && w.contains("5 items on your Keep list in here stay, whole or in part"), "only what goes is said to go: {w}");
+        // twenty or fewer entries: every kept item goes, as before
+        let all = Surprises { keeps_more: 0, keeps_unshown: vec![], ..found };
+        assert!(surprise_warning(&all).contains("25 items in here are on your Keep list"));
     }
 
     /// Astra on PR 27, round 6 #1: what the check couldn't see goes into the yes, which keeps

@@ -357,6 +357,10 @@ pub struct Surprises {
     /// How many more such entries there are than `keeps` holds: they keep, and the question
     /// says so.
     pub keeps_more: u64,
+    /// Those `keeps_more` entries, by path: a yes doesn't go past them, and the Delete keeps
+    /// what they cover even if another window takes one off the Keep list before its worker
+    /// starts (the app adds them to what the Delete keeps).
+    pub keeps_unshown: Vec<PathBuf>,
     /// Every kept item's path (not only those shown): what the worker no longer keeps.
     pub kept_all: Vec<PathBuf>,
     /// Picked items that are not the items the scan saw at their paths.
@@ -483,9 +487,11 @@ pub fn surprises_watching(paths: &[PathBuf], spare: &Spare, shown: usize, stop: 
             s.readable.push(p.clone());
         }
     }
-    let entries: Vec<PathBuf> = spare.keep.iter().filter(|k| s.kept_all.iter().any(|p| within_ascii(p, k) || within_ascii(k, p))).cloned().collect();
-    s.keeps_more = entries.len().saturating_sub(KEEPS_SHOWN) as u64;
-    s.keeps = entries.into_iter().take(KEEPS_SHOWN).collect();
+    let mut entries: Vec<PathBuf> = spare.keep.iter().filter(|k| s.kept_all.iter().any(|p| within_ascii(p, k) || within_ascii(k, p))).cloned().collect();
+    // past the ones the question lists, each is carried by path: what it covers stays
+    s.keeps_unshown = entries.split_off(KEEPS_SHOWN.min(entries.len()));
+    s.keeps_more = s.keeps_unshown.len() as u64;
+    s.keeps = entries;
     Ok(s)
 }
 
@@ -6785,6 +6791,23 @@ pub(crate) mod tests {
         let kept = Spare { keep: vec![p.clone()], ..Default::default() };
         let s = surprises_watching(std::slice::from_ref(&base), &kept, 5, &stop, &watch).unwrap();
         assert_eq!(s.readable, [file], "inside a kept folder: never reached, not readable");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra and Fable on PR 27, round 9 (round 10 #4): Keep entries past the ones the question
+    /// lists are carried by path, not only counted, so the Delete can keep what they cover.
+    #[test]
+    fn keep_entries_past_those_shown_are_carried() {
+        let base = repo_dir("keeps-unshown");
+        let kept: Vec<PathBuf> = (0..KEEPS_SHOWN + 5).map(|i| base.join(format!("k{i:02}"))).collect();
+        for k in &kept {
+            std::fs::create_dir_all(k).unwrap();
+            std::fs::write(k.join("a.txt"), b"a").unwrap();
+        }
+        let spare = Spare { keep: kept.clone(), ..Default::default() };
+        let s = surprises(std::slice::from_ref(&base), &spare, 5, &AtomicBool::new(false)).unwrap();
+        assert_eq!((s.kept_count, s.keeps.as_slice(), s.keeps_more), (kept.len() as u64, &kept[..KEEPS_SHOWN], 5));
+        assert_eq!(s.keeps_unshown, kept[KEEPS_SHOWN..], "every entry past those shown, by path");
         let _ = std::fs::remove_dir_all(&base);
     }
 
