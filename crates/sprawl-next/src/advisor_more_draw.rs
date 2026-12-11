@@ -82,7 +82,7 @@ pub fn notes(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32) -> f32 {
         let room = (w - bw - 8.0).max(40.0);
         let h = k.p.paragraph_height(Face::Ui, 12.0, room, &d.status).max(26.0);
         k.button(Rect::new(x0, y + (h - 26.0) / 2.0, bw, 26.0), "Stop", None, Kind::Secondary, Hit::StopDupes, false);
-        k.para(Face::Ui, 12.0, x0 + bw + 8.0, y + (h - 17.0).min(5.0).max(0.0), room, &d.status, t.t3);
+        k.para(Face::Ui, 12.0, x0 + bw + 8.0, y + (h - 17.0).clamp(0.0, 5.0), room, &d.status, t.t3);
         y += h + 8.0;
     } else if let Some(n) = &pg.dupes_note {
         let h = k.p.paragraph_height(Face::Ui, 12.0, w, n);
