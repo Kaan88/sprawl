@@ -8,25 +8,25 @@ Read-only audit by a GPT-6.2 Sol worker of `v1.0.16` against `port/next-preview`
 | 2 | merged (PR 31, 5b23cd89) |
 | 3 | merged (PR 29, fadfe9e6) |
 | 4 | merged (PR 28, 26b25da0) |
-| 5 | PR 35, round 2 |
+| 5 | merged (PR 35, 1d15accc) |
 | 6 | merged (PR 32, a8ad5647) |
 | 7 | PR 37, in review |
-| 8 | building (`port/port-advisor-more`) |
-| 9 | part 1 merged (PR 33, 9bec49f6); part 2 after the toolkit pin moves |
-| 10 | not started |
+| 8 | PR 39, round 2 |
+| 9 | part 1 merged (PR 33, 9bec49f6); part 2 deferred to 2.1 |
+| 10 | deferred to 2.1 |
 | 11 | not started |
-| 12 | not started |
-| 13 | not started |
-| 14 | not started |
-| 15 | not started |
-| 16 | not started |
-| 17 | not started |
+| 12 | deferred to 2.1 |
+| 13 | building (`port/port-manual-delete`) |
+| 14 | deferred to 2.1 |
+| 15 | deferred to 2.1 |
+| 16 | deferred to 2.1 |
+| 17 | deferred to 2.1 |
 | 18 | not started |
 | 19 | not started |
-| 20 | not started |
-| 21 | not started |
+| 20 | 2.0: stand-in only (`--check` quiet); full feature 2.1 |
+| 21 | 2.0: stand-in only (`--mcp` says 2.1); full feature 2.1 |
 | 22 | not started |
-| 23 | not started |
+| 23 | deferred to 2.1 |
 | 24 | not started |
 
 # Sprawl 1.0.16 → `sprawl-next` parity inventory
@@ -159,3 +159,11 @@ Each bullet is one PR. The file mutation, registry, elevation, task-registration
 22. **Update discovery**, then **update application and recovery**. The first PR ends at the signed release offer. The second owns staging, Setup/swap, restart, rollback and compatibility with the existing installed version.
 23. **Provider setup**, **Advisor/Cleaners AI**, **community downloads**, and **rule approvals** in separate PRs. Add the log and preference-recovery actions after their underlying save paths are available. Keep **uninstaller handoff** in its own PR because it can launch user-configured code elevated.
 24. **Release packaging and Part 5 verification.** Complete 2.0 installer integration after the runtime paths are reviewed, then run the visual comparison, performance rerun and human checks the plan names. `docs/plans/plan-port-mdshared.md:164`–`:179`
+
+## 2.0 scope (user decision, 2026-12-11)
+
+2.0 ships what a 1.0.16 user relies on daily plus what 2.0 needs to install and update itself; niche and highest-risk features move to 2.1. 2.0 reaches users through 1.0.16's auto-updater, so every cut is something they had.
+
+- **In 2.0:** batches 1-8 and 11; 13 (manual Delete from Tree/File/map, with the Advisor's direct Delete); 18 (installed-copy migration and Setup handoff, Restart as Administrator and permissions, Explorer registration); 19 (registry Put back from Settings); 22 (update discovery, then update application and recovery); 24 (Part 5 checks and the installer).
+- **Stand-ins in 2.0:** 20, `--check` from 1.0.16's scheduled alert task exits quietly with no window, and the alert rows say they return in 2.1; 21, `--mcp` answers that MCP returns in 2.1 instead of opening a window. Every other 1.0.16 command-line flag the port doesn't handle yet is a quiet, documented no-op or a clear message.
+- **Deferred to 2.1:** 9 part 2 (the 14 greyed Theme options); 10 (setup wizard); 12 (Windows-menu rereads); 14 (other-place Search Delete); 15 (Search F2 rename); 16 (overwrite and delete); 17 (free-space wipe and its startup recovery); 23 (AI provider setup, Ask the AI, Find more, rule approvals, community downloads, uninstaller handoff); full 20 (alerts, growth scan, Task Scheduler) and 21 (MCP).

@@ -475,6 +475,12 @@ pub fn node_colours(t: &Tree, paint: Paint, risk: &[u8], growth: Option<&[u8]>, 
 }
 
 impl Views {
+    /// The colour and the reclaimable bytes the cache holds for `node`.
+    pub fn cached(&self, node: usize) -> Option<([f32; 3], u64)> {
+        let (_, _, _, colour, reclaim, _) = self.cache.as_ref()?;
+        Some((*colour.get(node)?, reclaim.get(node).copied().unwrap_or(0)))
+    }
+
     /// The colours, reclaim and risk are those of (tree generation, colour switch, report
     /// generation): nothing to work out again.
     pub fn cache_holds(&self, gen: u64, paint: Paint, report: Option<u64>) -> bool {
