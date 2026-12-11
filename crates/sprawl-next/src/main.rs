@@ -7433,9 +7433,13 @@ mod tests {
         FOLDERS_LOADED.with(|l| l.borrow_mut().clear());
         let dir = temp("program-folders-save");
         let file = dir.path().join("Sprawl").join("settings.ini");
-        sprawl_advisor::write_local(&file, b"programFolders=D:\\Games\\Library\r\n", false).unwrap();
+        sprawl_advisor::write_local(&file, b"programFolders=D:\\Games\\Library; E:\\Steam\r\n", false).unwrap();
         let mut n = Next::new(Page::new(true, false, &Settings::load_from(&file), false), None, Vec::new(), true, None, Marks::default());
         n.program_folders = folders_loaded;
+        // the Advisor's report, which holds the clean-ups' shared state
+        let shared = Rc::new(RefCell::new(cleaners_page::CleanersPage::with_policy(cleaners_page::Policy::SEALED)));
+        n.page.slots[2] = tabs::Slot::built(crate::advisor_page::AdvisorPage::new(shared.clone()));
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(crate::advisor_page::CleanersTab(shared.clone()));
         n.saves = true;
         n.writer = Some(writer_over(&file, None));
         // a Save of something else leaves them as they are
@@ -7445,14 +7449,17 @@ mod tests {
         n.settings_open = Some(sp);
         n.route_settings_outcome(&WINDOW, out, |_, _| {});
         FOLDERS_LOADED.with(|l| assert!(l.borrow().is_empty(), "{:?}", l.borrow()));
-        // a Save after one was removed (Settings > Scanning's list) loads the list as saved
+        assert!(!shared.borrow().flow.remake_advisor, "the report stands");
+        // E:\Steam removed from Settings > Scanning's list (its Remove leaves the rest), then
+        // Save: the list is loaded as saved, and the Advisor's report is made again
         let mut sp = settings_over(&mut n, &file);
-        sp.draft.set("programFolders", r"D:\Games\Library; E:\Steam");
+        sp.draft.set("programFolders", r"D:\Games\Library");
         let out = sp.save();
         assert_eq!(out, settings_page::Outcome::Saved(vec!["programFolders"]));
         n.settings_open = Some(sp);
         n.route_settings_outcome(&WINDOW, out, |_, _| {});
-        FOLDERS_LOADED.with(|l| assert_eq!(*l.borrow(), [r"D:\Games\Library; E:\Steam"]));
+        FOLDERS_LOADED.with(|l| assert_eq!(*l.borrow(), [r"D:\Games\Library"]));
+        assert!(shared.borrow().flow.remake_advisor, "made again with the new list");
         assert_eq!(n.writer.as_ref().unwrap().flush(Duration::from_secs(5)), Ok(()));
     }
 

@@ -456,6 +456,13 @@ pub trait Body {
         None
     }
 
+    /// A Save changed the program folders the compression rule reads: the body that holds the
+    /// Advisor's report has it made again (1.0.16 ran the Advisor again). True when it was this
+    /// body's.
+    fn program_folders_changed(&mut self) -> bool {
+        false
+    }
+
     /// The History panel's "Advisor > Growth" was pressed, and this body's tab is on show now: a
     /// body that has a Growth part shows it.
     fn show_growth(&mut self) {}
@@ -692,6 +699,14 @@ impl Slot {
         match self {
             Slot::Built(b) => b.registry_writes(),
             _ => None,
+        }
+    }
+
+    /// The slot's [`Body::program_folders_changed`].
+    pub fn program_folders_changed(&mut self) -> bool {
+        match self {
+            Slot::Built(b) => b.program_folders_changed(),
+            _ => false,
         }
     }
 

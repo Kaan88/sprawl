@@ -638,6 +638,8 @@ impl Next {
         apply_tuning(&saved);
         if stored.contains(&sprawl_advisor::program_folders::SETTING) {
             apply_program_folders(&saved, self.program_folders);
+            // the report was made with the old list (1.0.16 ran the Advisor again)
+            let _ = self.page.slots.iter_mut().any(|s| s.program_folders_changed());
         }
         self.page.apply_saved(&saved, &stored);
         if stored.iter().any(|key| matches!(*key, "searchDrivesOn" | "searchDrivesOff" | "snapshots" | "searchSnapshots")) {
