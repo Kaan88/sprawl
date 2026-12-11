@@ -3481,6 +3481,20 @@ impl Next {
         true
     }
 
+    /// An event for the card shown (help, shortcuts, coverage, the all-users offer), which takes
+    /// it: a dismissal closes the card, and the offer's Install for all users then runs (1.0.16's
+    /// `install_for_all_users`).
+    pub(crate) fn help_card_event(&mut self, event: &Event) {
+        let Some(card) = &mut self.page.help_card else { return };
+        if card.event(event) {
+            let install = card.install_chosen;
+            self.page.help_card = None;
+            if install {
+                self.install_for_all_users();
+            }
+        }
+    }
+
     fn show_help_card(&mut self, content: help::Content) {
         self.let_go_presses();
         self.page.hover = None;
@@ -4957,19 +4971,12 @@ impl Next {
         if self.settings_event(cx, &event) {
             return;
         }
-        if let Some(card) = &mut self.page.help_card {
+        if self.page.help_card.is_some() {
             match event {
                 Event::CloseRequested => return self.close_window(cx),
                 Event::Theme { .. } | Event::Contrast(_) | Event::Resize { .. } => {}
                 _ => {
-                    if card.event(&event) {
-                        let install = card.install_chosen;
-                        self.page.help_card = None;
-                        // the offer's Install for all users (1.0.16's `install_for_all_users`)
-                        if install {
-                            self.install_for_all_users();
-                        }
-                    }
+                    self.help_card_event(&event);
                     cx.request_redraw_all();
                     return;
                 }

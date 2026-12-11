@@ -340,7 +340,7 @@ impl Next {
                     }
                 }
             }
-            Answer::Found(_) | Answer::Latest | Answer::Failed(_) => Effect::None,
+            Answer::Found(_) | Answer::Latest | Answer::Failed(_) | Answer::ForAllUsers(_) => Effect::None,
         }
     }
 

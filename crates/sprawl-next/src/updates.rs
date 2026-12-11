@@ -26,6 +26,9 @@ pub(crate) enum Answer {
     Progress(String),
     /// The release's files are downloaded and checked, in the stage: swap them in.
     Staged(String, Staged),
+    /// The answer of "Install for all users"'s own look (the latest release, newer or not):
+    /// only this answer goes on to Setup, whatever `Updater::all_users` says.
+    ForAllUsers(Result<Option<Avail>, String>),
     /// The release's Setup is downloaded, checked and held: run it.
     SetupReady(HeldSetup),
     /// A download or check of applying failed: why.
@@ -56,8 +59,8 @@ pub(crate) struct Updater {
     /// The look for "Install for all users": the latest release, newer or not (1.0.16's
     /// `check(true)`). A test gives its own.
     pub(crate) look_all: Look,
-    /// "Install for all users" runs (1.0.16's `all_users`): its words go in the footer, and
-    /// what is found is installed at once, through Setup.
+    /// "Install for all users" runs (1.0.16's `all_users`): its words go in the footer. What
+    /// goes on to Setup is decided by the answer ([`Answer::ForAllUsers`]), never by this.
     pub(crate) all_users: bool,
     /// The instant the window's "update" timer was last set for.
     armed: Option<Instant>,
@@ -95,7 +98,17 @@ impl Default for Updater {
             manual: false,
             avail: None,
             look: Arc::new(|| logic::guarded(|| logic::check(false))),
-            look_all: Arc::new(|| logic::guarded(|| logic::check(true))),
+            look_all: Arc::new(|| {
+                // a test gives its own look: none goes online
+                #[cfg(test)]
+                {
+                    Err("a test never looks".to_string())
+                }
+                #[cfg(not(test))]
+                {
+                    logic::guarded(|| logic::check(true))
+                }
+            }),
             all_users: false,
             armed: None,
             applying: false,
@@ -128,6 +141,12 @@ pub(crate) const ALL_USERS_NONE: &str = "there is no release to install";
 /// Why "Install for all users" stopped, in 1.0.16's words.
 pub(crate) fn all_users_failed(why: &str) -> String {
     format!("Sprawl couldn't be installed for all users: {why}")
+}
+
+/// The latest release is older than this copy: Setup would put the older version in Program
+/// Files (it has no check of its own), so it is not run.
+pub(crate) fn all_users_older(latest: &str, current: &str) -> String {
+    format!("the latest release, {latest}, is older than this copy ({current}). Nothing was changed.")
 }
 
 /// The setting that holds the version the user skipped, and the count of daily looks that
@@ -247,42 +266,46 @@ impl Next {
         self.updater.running = true;
         self.page.said = Some(ALL_USERS_LOOKING.into());
         let look = self.updater.look_all.clone();
-        std::thread::spawn(move || {
-            post.send(Msg::Update(match look() {
-                Ok(Some(found)) => Answer::Found(found),
-                Ok(None) => Answer::Latest,
-                Err(why) => Answer::Failed(why),
-            }));
-        });
+        std::thread::spawn(move || post.send(Msg::Update(Answer::ForAllUsers(look()))));
+    }
+
+    /// "Install for all users"'s look answered: the release found goes in at once, through
+    /// Setup (`update_start_setup`, then `update_run_setup`), unless it is older than this copy.
+    fn all_users_answer(&mut self, found: Result<Option<Avail>, String>) -> Effect {
+        self.updater.running = false;
+        // a Check for Updates asked meanwhile is answered by this: nothing more to say
+        self.updater.manual = false;
+        let found = match found {
+            Ok(Some(f)) if sprawl_install::newer(logic::current(), &f.version) => Err(all_users_older(&f.version, logic::current())),
+            Ok(Some(f)) => Ok(f),
+            Ok(None) => Err(ALL_USERS_NONE.to_string()),
+            Err(why) => Err(why),
+        };
+        match found {
+            Ok(f) => {
+                self.updater.avail = Some(f.clone());
+                self.update_start_setup(f);
+            }
+            Err(why) => {
+                self.updater.all_users = false;
+                self.page.said = Some(all_users_failed(&why));
+            }
+        }
+        Effect::None
     }
 
     /// A look answered, or a step of applying did: what the window does next.
     pub(crate) fn update_answer(&mut self, answer: Answer) -> Effect {
         let answer = match answer {
+            Answer::ForAllUsers(found) => return self.all_users_answer(found),
             Answer::Found(_) | Answer::Latest | Answer::Failed(_) => answer,
             step => return self.update_step(step),
         };
         self.updater.running = false;
-        if self.updater.all_users {
-            // "Install for all users": what was found goes in at once, through Setup
-            self.updater.manual = false;
-            match answer {
-                Answer::Found(found) => {
-                    self.updater.avail = Some(found.clone());
-                    self.update_start_setup(found);
-                }
-                Answer::Latest => {
-                    self.updater.all_users = false;
-                    self.page.said = Some(all_users_failed(ALL_USERS_NONE));
-                }
-                Answer::Failed(why) => {
-                    self.updater.all_users = false;
-                    self.page.said = Some(all_users_failed(&why));
-                }
-                _ => {}
-            }
-            return Effect::None;
-        }
+        // an ordinary look's answer: no install for all users runs (none starts while a look is
+        // out, and no look starts while one runs), so a flag left set is cleared here and the
+        // update's words go back to its bar
+        self.updater.all_users = false;
         let manual = std::mem::take(&mut self.updater.manual);
         match answer {
             Answer::Found(found) => {
