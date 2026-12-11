@@ -255,7 +255,17 @@ pub struct RetentionReport {
 }
 
 impl RetentionReport {
+    /// The footer's words: the file's name only, and the cause last, because the footer clips
+    /// what does not fit and what was kept matters most. [`log_line`](Self::log_line) has the
+    /// full path.
     pub fn warning(&self) -> Option<String> {
+        let (file, err) = self.promotion_failure.as_ref()?;
+        let name = file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned());
+        Some(format!("History retention couldn't rewrite {name}; the snapshots it is built on were kept ({err})."))
+    }
+
+    /// The same failure with the file's full path, for the log.
+    pub fn log_line(&self) -> Option<String> {
         let (file, err) = self.promotion_failure.as_ref()?;
         Some(format!("History retention couldn't rewrite {} ({err}); the snapshots it is built on were kept.", file.display()))
     }
@@ -2329,6 +2339,11 @@ mod tests {
             }, |_, _| panic!("a corrupt chain must not delete anything")).unwrap();
             assert!(tried.get() && pruned.is_none(), "a corrupt chain must leave all snapshots alone");
             assert!(report.warning().unwrap().contains("injected failed promotion"));
+            let long = Path::new("C:\\Users\\someone\\AppData\\Local\\Sprawl\\snapshots\\v3-0123\\1800000000.18d04-0-18f010886314120c.full.dtsn");
+            let report = RetentionReport { promotion_failure: Some((long.to_path_buf(), io::Error::other("denied"))) };
+            let said = report.warning().unwrap();
+            assert!(said.contains("rewrite 1800000000.18d04-0-18f010886314120c.full.dtsn; the snapshots it is built on were kept (denied).") && !said.contains("AppData"), "{said}");
+            assert!(report.log_line().unwrap().contains("AppData"));
         }
     }
 

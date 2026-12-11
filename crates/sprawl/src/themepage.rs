@@ -749,6 +749,33 @@ mod tests {
         }
     }
 
+    /// The new front end's shared picks (`sprawl_shell::theme_options::Picks`) write and read the
+    /// line this front end's Copy theme writes, option for option, so a theme pastes either way;
+    /// and its presets are this front end's.
+    #[test]
+    fn the_shared_theme_line_is_the_one_copy_theme_writes() {
+        use sprawl_shell::theme_options as shared;
+        for kv in ["", "accent=violet;ticks=round;bars=gradient", "accent=#12ab9f;surfaces=slate;risks=safe", "press=pressin;text=125;density=roomy;backdrop=acrylic"] {
+            let look = Look::from_kv(kv);
+            for mode in 0..3 {
+                let text = line(&look, mode);
+                let (picks, got) = shared::parse_line(&text).expect("a line this front end wrote");
+                assert_eq!((picks.to_kv(), got), (look.to_kv(), Some(mode)), "{text}");
+                assert_eq!(shared::line(&picks, mode), text, "the same line back");
+                assert_eq!(parse_line(&text).map(|(l, m)| (l.to_kv(), m)), Some((look.to_kv(), Some(mode))));
+            }
+        }
+        for i in 0..CUSTOM {
+            let (picks, mode) = shared::preset(i).unwrap();
+            let (look, was) = preset(i).unwrap();
+            assert_eq!((picks.to_kv(), mode), (look.to_kv(), was), "preset {i}");
+        }
+        // what is not a theme is not one for either
+        for text in ["hello world", "accent=nothing;mode=never", "accent=custom"] {
+            assert_eq!((shared::parse_line(text), parse_line(text)), (None, None), "{text}");
+        }
+    }
+
     /// The new Settings page reads a kept look as this front end does: each option's choice
     /// (a custom accent's `#rrggbb` too, and words that name nothing) and the preset they make.
     #[test]
