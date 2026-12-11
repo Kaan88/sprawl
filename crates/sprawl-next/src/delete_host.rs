@@ -307,6 +307,171 @@ mod tests {
     use std::path::PathBuf;
     use std::time::SystemTime;
 
+    /// The test's effects for the window's Delete: no folders skipped, an empty Keep list read
+    /// under `hold` (the worker reads it before each item, so a Delete stays running while the
+    /// test holds it), no Recycle Bin.
+    struct Held(Arc<std::sync::Mutex<()>>);
+
+    impl md::Effects for Held {
+        fn exclusions(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn refresh_keeps(&self, _keep: &mut Vec<PathBuf>) -> Result<(), String> {
+            drop(self.0.lock());
+            Ok(())
+        }
+        fn bin_for(&self, _path: &Path) -> Result<sprawl_advisor::recycle::Bin, String> {
+            Err("the test has no Recycle Bin".into())
+        }
+    }
+
+    /// The Cleaners and Advisor tabs' shared page in its tab: the one whose `flow.file_op` the
+    /// Delete sets.
+    fn cleaners_tab(n: &mut Next) -> crate::advisor_page::Shared {
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(crate::cleaners_page::CleanersPage::new()));
+        n.page.slots[page::CLEANERS_TAB] = crate::tabs::Slot::built(crate::advisor_page::CleanersTab(shared.clone()));
+        shared
+    }
+
+    /// Polls the window's Delete until `done` (at most ten seconds).
+    fn until(n: &mut Next, mut done: impl FnMut(&Next) -> bool) {
+        let end = Instant::now() + std::time::Duration::from_secs(10);
+        while !done(n) {
+            let _ = n.delete_background();
+            assert!(Instant::now() < end, "the Delete never got there");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// A click on the drawn sheet's Yes, through the window's sheet events.
+    fn click_yes(n: &mut Next) {
+        let dc = std::time::Duration::from_millis(500);
+        let now = Instant::now();
+        let (x, y) = {
+            let ui = n.page.deleting.modals.front_mut().expect("a question is up").ui();
+            ui.yes = mdshared_ui::gfx::Rect::new(300.0, 400.0, 120.0, 32.0);
+            ui.no = mdshared_ui::gfx::Rect::new(430.0, 400.0, 74.0, 32.0);
+            ui.opened = Some(now - std::time::Duration::from_secs(2));
+            (ui.yes.cx(), ui.yes.cy())
+        };
+        assert_eq!(n.delete_sheet_event(&Event::Press { x, y, button: Button::Left, clicks: 1 }, now, dc), None);
+        let btn = n.delete_sheet_event(&Event::Release { x, y, button: Button::Left }, now, dc);
+        assert_eq!(btn, Some(Btn::Yes));
+        let scene = n.delete_scene();
+        n.page.deleting.answer(&scene, Btn::Yes);
+        n.delete_settle();
+    }
+
+    /// While a Delete runs, the Cleaners tab's shared page is told (its ticks frozen, no
+    /// clean-up starts), and the window refuses a scan and a Windows menu; all of it is let go
+    /// once the Delete has ended.
+    #[test]
+    fn a_running_delete_holds_the_cleaners_file_operation_flag() {
+        let (mut n, base) = window("fileop");
+        let hold = Arc::new(std::sync::Mutex::new(()));
+        n.page.deleting = crate::deleting::Deleting::with(Arc::new(Held(hold.clone())), Arc::new(|| {}));
+        let shared = cleaners_tab(&mut n);
+        n.page.cursor = Some(0);
+        n.delete_command(true);
+        until(&mut n, |n| n.page.deleting.modal());
+        assert!(!shared.borrow().flow.file_op, "nothing before the yes");
+        let held = hold.lock().unwrap();
+        click_yes(&mut n);
+        assert!(n.page.deleting.run.is_some());
+        assert!(shared.borrow().flow.file_op);
+        assert_eq!(shared.borrow().frozen(), Some(crate::advisor_page::WHY_FILE_OP), "no clean-up starts");
+        assert!(n.file_op_refusal(crate::advisor_page::WHY_SCAN_BUSY).is_some(), "no scan starts");
+        assert!(n.file_op_refusal(crate::advisor_page::WHY_MENU_BUSY).is_some(), "no Windows menu opens");
+        drop(held);
+        until(&mut n, |n| n.page.deleting.run.is_none());
+        assert!(!shared.borrow().flow.file_op && shared.borrow().frozen().is_none());
+        assert!(n.file_op_refusal(crate::advisor_page::WHY_SCAN_BUSY).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The window is busy for a Delete while a scan runs, a file operation runs, the cleaners'
+    /// folders are being read, or the run may write nothing; Search reading dates says so.
+    #[test]
+    fn the_scene_says_why_the_window_is_busy() {
+        let (mut n, base) = window("scene");
+        assert_eq!(n.delete_scene().busy, None);
+        // a scan
+        n.page.header.job = Some(crate::header::Job { subject: base.clone(), progress: sprawl_core::Progress::new(), started: Instant::now() });
+        assert_eq!(n.delete_scene().busy.as_deref(), Some(md::BUSY));
+        n.page.header.job = None;
+        // a run that writes nothing (a picture's, a timed one's)
+        n.saves = false;
+        assert_eq!(n.delete_scene().busy.as_deref(), Some(md::BUSY));
+        n.saves = true;
+        // a clean-up's or uncompress's file operation
+        let shared = cleaners_tab(&mut n);
+        shared.borrow_mut().flow.file_op = true;
+        assert_eq!(n.delete_scene().busy.as_deref(), Some(md::BUSY));
+        shared.borrow_mut().flow.file_op = false;
+        assert_eq!(n.delete_scene().busy, None);
+        // the cleaners' folders being read
+        let mut pg = crate::cleaners_page::CleanersPage::new().wired(Some(crate::cleaners_page::tests::ok_reader()), None, None);
+        pg.inline = true;
+        pg.start_read();
+        n.page.slots[page::CLEANERS_TAB] = crate::tabs::Slot::built(crate::advisor_page::CleanersTab(std::rc::Rc::new(std::cell::RefCell::new(pg))));
+        assert_eq!(n.delete_scene().busy.as_deref(), Some(md::BUSY));
+        cleaners_tab(&mut n);
+        // Search reading the results' dates
+        n.page.date_reading = true;
+        assert_eq!(n.delete_scene().busy.as_deref(), Some(md::READING_TIMES));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The Advisor's direct Delete through the window: asked at once, strictly, for the Recycle
+    /// Bin; a row that is no longer the finding's is refused.
+    #[test]
+    fn the_advisors_delete_through_the_window_is_asked_at_once() {
+        let (mut n, base) = window("advisor");
+        let tree = n.page.tree.clone().unwrap();
+        let d = sprawl_advisor::find_path(&tree, &base.join("d")).unwrap();
+        let a = sprawl_advisor::find_path(&tree, &base.join("a.bin")).unwrap();
+        n.delete_advisor(a, &base.join("d"));
+        assert!(matches!(n.page.deleting.modals.front(), Some(Modal::Notice { text, .. }) if text == md::ADVISOR_STALE));
+        n.page.deleting.modals.clear();
+        n.delete_advisor(d, &base.join("d"));
+        assert!(!n.page.deleting.checking(), "asked at once");
+        match n.page.deleting.modals.front() {
+            Some(Modal::Confirm { ask, .. }) => assert!(!ask.permanent && ask.picked == Picked::Strict),
+            _ => panic!("no question"),
+        }
+        assert!(base.join("d").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// With the Delete's sheet up, no key the menus bind is the window's (the Delete keys
+    /// among them), and no route starts another Delete under it.
+    #[test]
+    fn with_a_sheet_up_no_shortcut_or_route_starts_a_delete() {
+        let (mut n, base) = window("sheetkeys");
+        n.page.focus = crate::Focus::Rows;
+        let keys = crate::menus::bound_keys();
+        let press = |(name, mods): &(KeyName, mdshared_ui::keys::Mods)| Event::Key(mdshared_ui::host::KeyPress { name: Some(name.clone()), mods: *mods, text: None, repeat: false });
+        assert!(keys.iter().any(|k| n.shortcut(&press(k)).is_some_and(|(c, _)| matches!(c, crate::Cmd::Delete(_)))), "the Delete keys are bound");
+        n.page.deleting.notice("Not deleted", "why");
+        for k in &keys {
+            assert_eq!(n.shortcut(&press(k)), None, "{k:?} with the sheet up");
+        }
+        n.page.cursor = Some(0);
+        n.delete_command(true);
+        n.delete_search_rows(&[n.page.hits.rows[0]], false);
+        let two = n.page.hits.rows[..2].to_vec();
+        n.delete_search_rows(&two, false);
+        let tree = n.page.tree.clone().unwrap();
+        n.delete_tile(&MapTile { tree, node: 1 }, true);
+        // the Advisor's: of its finding, and of a row no longer the finding's (no refusal queued)
+        let at = |p: &str| sprawl_advisor::find_path(n.page.tree.as_ref().unwrap(), &base.join(p)).unwrap();
+        let (a, d) = (at("a.bin"), at("d"));
+        n.delete_advisor(a, &base.join("a.bin"));
+        n.delete_advisor(d, &base.join("a.bin"));
+        assert!(!n.page.deleting.checking() && n.page.deleting.modals.len() == 1, "nothing started or queued");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Search's results of the scan on screen: the keyboard's row is checked, then asked about.
     #[test]
     fn a_search_result_of_the_scan_goes_through_the_check() {

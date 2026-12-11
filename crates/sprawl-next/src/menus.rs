@@ -323,6 +323,12 @@ pub fn shortcuts() -> impl Iterator<Item = (Cmd, &'static str, &'static str)> {
     bindings().iter().map(|row| (row.cmd, row.hint.as_str(), row.label.as_str()))
 }
 
+/// Every key the menus bind (for tests that press them all).
+#[cfg(test)]
+pub(crate) fn bound_keys() -> Vec<(KeyName, Mods)> {
+    bindings().iter().filter_map(|row| row.binding.clone()).collect()
+}
+
 pub fn shortcut(key: &KeyName, mods: Mods) -> Option<Cmd> {
     bindings().iter().find_map(|row| {
         let (name, m) = row.binding.as_ref()?;

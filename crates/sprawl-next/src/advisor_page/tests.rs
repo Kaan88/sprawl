@@ -474,6 +474,38 @@ fn application_caches_open_the_cleaners_tab() {
     assert_eq!(pg.entry, Entry::All, "the Advisor's own list stays as it was");
 }
 
+/// The direct "Delete..." of a finding whose remedy doesn't run: a click on its button hands
+/// the window the finding's row and path (`Took::Delete`, which the window gives to
+/// `delete_advisor`); a finding with a runnable remedy has no such button, and the press
+/// asks nothing.
+#[test]
+fn the_direct_delete_button_hands_the_window_its_finding() {
+    // a finding with nothing to run (no command, no action)
+    let mut f = cache();
+    (f.command, f.action) = (None, None);
+    let mut pg = page(vec![f]);
+    pg.report.as_mut().unwrap().nodes[0] = Some(0);
+    let path = pg.report.as_ref().unwrap().findings[0].path.clone();
+    pg.sel = Some(Pick::Finding(k(&pg, 0)));
+    assert_eq!(pg.direct_delete_target(), Some((0, path.clone())), "no command: offered");
+    drawn(&mut pg, 1200.0, 800.0, false);
+    let r = hit_rect(&pg, &Hit::Delete).expect("the Delete... button is drawn");
+    assert_eq!(pg.handed_on(false), Took::Unused, "nothing before the click");
+    press_at(&mut pg, r, 1);
+    release_at(&mut pg, r);
+    assert_eq!(pg.handed_on(true), Took::Delete { node: 0, path });
+    assert_eq!(pg.handed_on(false), Took::Unused, "handed on once");
+    // a finding whose remedy runs: no button, and a press on where it was asks nothing
+    let mut pg = page(vec![cache()]);
+    pg.report.as_mut().unwrap().nodes[0] = Some(0);
+    pg.sel = Some(Pick::Finding(k(&pg, 0)));
+    assert!(pg.direct_delete_target().is_none());
+    drawn(&mut pg, 1200.0, 800.0, false);
+    assert!(hit_rect(&pg, &Hit::Delete).is_none());
+    pg.act(&Hit::Delete);
+    assert_eq!(pg.handed_on(true), Took::Used);
+}
+
 #[test]
 fn a_tip_has_no_tick() {
     let mut tip = finding("tip", Risk::Green, Action::Clear { days: 0 });

@@ -312,8 +312,12 @@ impl Deleting {
         md::node_refusal(t, n, path, named_ok, scene.filtered)
     }
 
-    /// Delete one node of the scan on screen (1.0.16's `delete_single`).
+    /// Delete one node of the scan on screen (1.0.16's `delete_single`). Nothing while a sheet
+    /// is up: it takes every event, and no Delete is asked for under it (here, for any route).
     pub fn one(&mut self, scene: &Scene, n: usize, permanent: bool, picked: Picked) {
+        if self.modal() {
+            return;
+        }
         let Some(t) = scene.shown.clone().filter(|t| n < t.nodes.len()) else { return };
         let path = t.path_of(n);
         if let Some(why) = self.refusal(scene, n, &path, picked == Picked::ByHand) {
@@ -327,6 +331,9 @@ impl Deleting {
 
     /// Delete several nodes of the scan on screen (1.0.16's `delete_nodes`).
     pub fn many(&mut self, scene: &Scene, nodes: Vec<usize>, permanent: bool, picked: Picked) {
+        if self.modal() {
+            return;
+        }
         let Some(t) = scene.shown.clone() else { return };
         if nodes.is_empty() || nodes.iter().any(|&n| n >= t.nodes.len()) {
             return;
@@ -348,6 +355,9 @@ impl Deleting {
     /// "AdvDelete"): the row must still be the finding's path in the scan on screen; then
     /// strictly, to the Recycle Bin.
     pub fn advisor(&mut self, scene: &Scene, n: usize, path: &std::path::Path) {
+        if self.modal() {
+            return;
+        }
         if scene.shown.as_ref().is_none_or(|t| md::advisor_stale(t, n, path)) {
             self.notice("Not deleted", md::ADVISOR_STALE);
             return;

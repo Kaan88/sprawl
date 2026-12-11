@@ -1035,7 +1035,9 @@ impl Next {
     /// The window's shortcut `event` is, unless a box's edit menu is open: the menu is a popup,
     /// and the keys are its own while it is (the boxes get the event next, in `event`).
     fn shortcut(&self, event: &Event) -> Option<(Cmd, bool)> {
-        if self.page.input.menu_open() || self.page.filter_input.menu_open() {
+        // a box's edit menu, or the manual Delete's sheet (which takes every event first): the
+        // keys are theirs
+        if self.page.input.menu_open() || self.page.filter_input.menu_open() || self.page.deleting.modal() {
             return None;
         }
         // Delete and Shift+Delete are a box's own editing keys while it has the keyboard: the

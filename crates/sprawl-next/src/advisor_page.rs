@@ -1980,6 +1980,18 @@ impl AdvisorPage {
     }
 
     /// Takes the tab the window is asked to open.
+    /// What the page hands the window after an event (`took`: the page used it): a tab to show,
+    /// the direct Delete a press on "Delete..." asked for, or only whether it was used.
+    pub fn handed_on(&mut self, took: bool) -> Took {
+        if let Some(tab) = self.take_tab() {
+            return Took::Tab(tab);
+        }
+        if let Some((node, path)) = self.want_delete.take() {
+            return Took::Delete { node, path };
+        }
+        if took { Took::Used } else { Took::Unused }
+    }
+
     pub fn take_tab(&mut self) -> Option<usize> {
         self.want_tab.take()
     }
@@ -2206,13 +2218,7 @@ impl Body for AdvisorPage {
         if changed {
             cx.request_redraw_all();
         }
-        if let Some(tab) = self.take_tab() {
-            return Took::Tab(tab);
-        }
-        if let Some((node, path)) = self.want_delete.take() {
-            return Took::Delete { node, path };
-        }
-        if took { Took::Used } else { Took::Unused }
+        self.handed_on(took)
     }
 
     fn leave(&mut self) {
