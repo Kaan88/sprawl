@@ -1553,7 +1553,12 @@ impl SettingsPage {
             }
             Ok(keys) => {
                 self.remake();
-                self.note = Some((format!("Saved {} {}.", keys.len(), if keys.len() == 1 { "setting" } else { "settings" }), false));
+                self.note = Some(if self.draft.unapplied.is_empty() {
+                    (format!("Saved {} {}.", keys.len(), if keys.len() == 1 { "setting" } else { "settings" }), false)
+                } else {
+                    // 1.0.16's words for what was saved but not applied
+                    (format!("Not all settings could be applied: {}.", self.draft.unapplied.join("; ")), true)
+                });
                 Outcome::Saved(keys)
             }
             Err(why) => {
@@ -2196,6 +2201,39 @@ mod tests {
         assert_eq!(r.page.palette().accent, mdshared_ui::gfx::rgb(0x12AB9F));
         // the dialog now starts at it
         assert_eq!(pick_look(&mut r, "accent", 0), Outcome::Redraw, "the dropdown is open at Custom colour: Enter keeps it");
+    }
+
+    /// "Add Scan with Sprawl to Explorer" is a live switch: Save adds the entry (through the
+    /// window's seam, a fake here) and nothing of it goes into the file; when it cannot be
+    /// changed the page says so in 1.0.16's words and the switch shows the registry's state.
+    #[test]
+    fn the_explorer_switch_is_live_and_save_changes_the_menu() {
+        use crate::settings_data::menu_fake;
+        for (dark, scale) in [(true, 1.0), (false, 1.5)] {
+            menu_fake::reset(false, true);
+            let mut r = Rig::new((1360.0, 860.0), scale, dark);
+            r.page.draft.env.menu = menu_fake::IO;
+            open(&mut r, Sec::Scanning);
+            let why = r.page.find_shown(|b| b.id_of("oExplorer").map(|id| b.form.disabled_reason(id).map(str::to_string)));
+            assert_eq!(why, Some(None), "the row is shown and not greyed");
+            let before = std::fs::read(r.file()).unwrap();
+            r.toggle("oExplorer");
+            assert_eq!(r.page.value("oExplorer"), "1");
+            assert!(menu_fake::calls().is_empty(), "nothing changes before Save");
+            let save = r.page.button_rect("save");
+            assert_eq!(r.click(save), Outcome::Saved(vec!["oExplorer"]));
+            assert_eq!(menu_fake::calls(), ["set true", "installed"]);
+            assert_eq!(r.page.note(), Some(("Saved 1 setting.", false)));
+            assert_eq!(std::fs::read(r.file()).unwrap(), before, "the settings file is not written");
+            // removing it fails: said, and the switch is back to what the registry has
+            menu_fake::works(false);
+            r.toggle("oExplorer");
+            assert_eq!(r.page.value("oExplorer"), "0");
+            assert_eq!(r.click(save), Outcome::Saved(vec!["oExplorer"]));
+            assert_eq!(r.page.note(), Some(("Not all settings could be applied: couldn't change Explorer's menu.", true)));
+            assert_eq!(r.page.value("oExplorer"), "1");
+            assert!(!r.page.draft.dirty());
+        }
     }
 
     #[test]

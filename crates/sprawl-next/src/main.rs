@@ -500,6 +500,9 @@ struct Next {
     settings_open: Option<Box<settings_page::SettingsPage>>,
     /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
     theme_io: settings_host::ThemeIo,
+    /// "Scan with Sprawl" in Explorer: the registry's only in the window `main` makes; every
+    /// other `Next` (tests, pictures) has the one that touches nothing.
+    explorer_menu: settings_data::MenuIo,
     title_before: Option<String>,
     mode: usize,
     /// The newest scan started, and the one asked for while another was stopping.
@@ -1192,6 +1195,7 @@ impl Next {
             drive_fixtures: Default::default(),
             settings_open: None,
             theme_io: settings_host::ThemeIo::SYSTEM,
+            explorer_menu: settings_data::MenuIo::NONE,
             title_before: None,
             mode: 0,
             scan_gen: 0,
@@ -2370,6 +2374,9 @@ impl Next {
 
     fn apply_startup_settings(&mut self, settings: &Settings, now: Instant) -> Option<Source> {
         self.page.apply_settings(settings);
+        // as 1.0.16's `apply_settings`: the old name's entry moved over, then the tick read
+        (self.explorer_menu.migrate)();
+        self.page.set_explorer_menu((self.explorer_menu.installed)());
         if self.bench.is_some() {
             return self.bench_begin(now).map(Source::Folder);
         }
@@ -3252,6 +3259,14 @@ impl Next {
         self.write_setting(key, if on { "1" } else { "0" }.into());
     }
 
+    /// Options > Add "Scan with Sprawl" to Explorer: the entry added or removed, and what 1.0.16
+    /// said of it in the footer. The tick is then what the registry has.
+    fn toggle_explorer_menu(&mut self) {
+        let on = !self.page.explorer_menu;
+        self.page.said = Some(explorer_menu_said((self.explorer_menu.set)(on), on).into());
+        self.page.set_explorer_menu((self.explorer_menu.installed)());
+    }
+
     fn choose_units(&mut self, name: &'static str) {
         self.page.set_units(name);
         self.write_setting("units", name.into());
@@ -3369,6 +3384,7 @@ impl Next {
                 let on = !self.page.header.auto_scan;
                 self.switch("oAuto", on);
             }
+            Cmd::ExplorerMenu => self.toggle_explorer_menu(),
             Cmd::Sort(_) | Cmd::Reverse | Cmd::SortTitle(_) => unreachable!("handled by dispatch_options"),
             Cmd::View(ViewCmd::CopyInfo) => self.copy_info(&view_of(cx), platform::set_clipboard_text),
             // folding and the parent are Tree View's, whichever tab is shown
@@ -5721,7 +5737,8 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--advised") => a.advised = true,
             Some("--activity") => a.activity = Some(picture_running(&text())?),
             Some("--activity-open") => a.activity_open = true,
-            _ => a.folders.push(PathBuf::from(x)),
+            // a folder or drive; Explorer's "Scan with Sprawl" gives a drive's root as `C:"`
+            _ => a.folders.push(PathBuf::from(sprawl_shell::explorer_menu::folder_arg(x))),
         }
     }
     Ok(a)
@@ -6103,6 +6120,16 @@ fn seal_diagnostic_profile() {
     sprawl_advisor::set_read_only(true);
 }
 
+/// What the footer says after Options > Add "Scan with Sprawl" to Explorer (1.0.16's words):
+/// whether it was `done`, and whether it was to add (`on`) or remove.
+fn explorer_menu_said(done: bool, on: bool) -> &'static str {
+    match (done, on) {
+        (true, true) => "Added \"Scan with Sprawl\" to the right-click menu of folders and drives.",
+        (true, false) => "Removed \"Scan with Sprawl\" from Explorer.",
+        (false, _) => "Couldn't change Explorer's menu.",
+    }
+}
+
 /// What File > Copy file and size info says on a tab with no table of the scan's files.
 const COPY_INFO_REFUSAL: &str = "Copy file and size info: open Tree View, File View or Search first.";
 
@@ -6150,6 +6177,9 @@ fn main() {
     }
     marks.step("page made");
     let mut app = Next::new(page, reading, a.folders, a.time, a.seconds, marks);
+    // the one window that may add, remove and move "Scan with Sprawl" (a timed run is sealed:
+    // the shared code then touches nothing)
+    app.explorer_menu = settings_data::MenuIo::SYSTEM;
     // Searched as soon as a place is read. An explicit empty query also opens Search.
     app.set_launch_query(a.query.as_deref());
     if let Some((folder, out)) = a.map_times {
@@ -6168,6 +6198,7 @@ fn main() {
 mod tests {
     use crate::row_action::{ROW_DRIVE_CHANGED, ROW_VOLUME_UNRECORDED};
     mod batch2;
+    mod explorer_menu;
     mod help_nav;
     mod history_walk;
     use super::*;
