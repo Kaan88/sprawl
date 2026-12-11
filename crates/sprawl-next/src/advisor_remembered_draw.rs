@@ -113,7 +113,7 @@ pub fn remembered(pg: &AdvisorPage, k: &mut K, view: Rect, mut y: f32, geo: &mut
     // what the AI proposed waits for the AI's return
     let proposed = m.proposals.len() + m.cleaner_proposals.len();
     if proposed > 0 {
-        y = words(k, view, y, &format!("{proposed} proposals from the AI wait here. {}", sprawl_shell::later::AI));
+        y = words(k, view, y, &rem::proposals_line(proposed));
         k.hline(view.x, y - 1.0, view.w);
     }
     // the preferences and folder labels, and the box to remember one

@@ -148,11 +148,16 @@ pub fn learned(memory: &Memory) -> Option<String> {
         return None;
     }
     Some(format!(
-        "{} rule histories, {} cleanup measurements, {} game-library preferences. This changes recommendations, never safety grades or permissions. Keep and Not now decisions are separate.",
-        l.rules.len(),
-        l.cleaned.len(),
-        l.managed_libraries.len()
+        "{}, {}, {}. This changes recommendations, never safety grades or permissions. Keep and Not now decisions are separate.",
+        counted(l.rules.len(), "rule history", "rule histories"),
+        counted(l.cleaned.len(), "cleanup measurement", "cleanup measurements"),
+        counted(l.managed_libraries.len(), "game-library preference", "game-library preferences")
     ))
+}
+
+/// `n` things, in the singular at 1 ("1 folder label", "2 folder labels").
+pub fn counted(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 pub const LEARNED_TITLE: &str = "Learned on this PC";
 
@@ -170,9 +175,20 @@ pub fn verdict_word(v: Verdict) -> &'static str {
     }
 }
 
+/// What the AI proposed (rules and cleaners to approve), which waits for the AI's return.
+pub fn proposals_line(n: usize) -> String {
+    let (what, wait) = if n == 1 { ("proposal", "waits") } else { ("proposals", "wait") };
+    format!("{n} {what} from the AI {wait} here. {}", crate::later::AI)
+}
+
 /// The fold over the preferences and folder labels.
 pub fn remembers_line(memory: &Memory, shown: bool) -> String {
-    format!("What the advisor remembers: {} preferences, {} folder labels ({})", memory.prefs.len(), memory.labels.len(), if shown { "hide" } else { "show" })
+    format!(
+        "What the advisor remembers: {}, {} ({})",
+        counted(memory.prefs.len(), "preference", "preferences"),
+        counted(memory.labels.len(), "folder label", "folder labels"),
+        if shown { "hide" } else { "show" }
+    )
 }
 pub const PREF_PLACEHOLDER: &str = "A preference, like: I still play my Steam games";
 /// A preference's or label's row: its words, and who gave it.
@@ -462,6 +478,22 @@ mod tests {
         c.tick_from_ai(keys.clone());
         drop_decided(&mut r, 0, &tree, &mut c, Verdict::Later).unwrap();
         assert_eq!(c.ai_ticked().iter().cloned().collect::<Vec<_>>(), vec![keys[1].clone()]);
+    }
+
+    /// The counts say one thing in the singular.
+    #[test]
+    fn one_of_a_kind_is_said_in_the_singular() {
+        let mut m = Memory::fresh();
+        m.learning.managed_libraries.push(PathBuf::from(r"D:\SteamLibrary\steamapps\common"));
+        let said = learned(&m).unwrap();
+        assert!(said.starts_with("0 rule histories, 0 cleanup measurements, 1 game-library preference."), "{said}");
+        add_pref(&mut m, "I still play my Steam games").unwrap();
+        assert_eq!(remembers_line(&m, false), "What the advisor remembers: 1 preference, 0 folder labels (show)");
+        m.add_label(r"C:\Data\Old", "old work", memory::From::You).unwrap();
+        m.add_label(r"C:\Data\Older", "older work", memory::From::You).unwrap();
+        assert_eq!(remembers_line(&m, true), "What the advisor remembers: 1 preference, 2 folder labels (hide)");
+        assert_eq!(proposals_line(1), format!("1 proposal from the AI waits here. {}", crate::later::AI));
+        assert_eq!(proposals_line(3), format!("3 proposals from the AI wait here. {}", crate::later::AI));
     }
 
     /// Remember a preference; Forget it; too short says so.
