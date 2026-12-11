@@ -465,6 +465,11 @@ pub struct Page {
     /// The row menu, while it is open.
     pub row_menu: Option<RowMenu>,
     pub help_card: Option<crate::help::Card>,
+    /// The manual Delete of the scan's rows: its check, question, messages and run
+    /// (`deleting.rs`), its card's buttons and its sheet's scroll bar as drawn.
+    pub deleting: crate::deleting::Deleting,
+    pub delete_card: crate::delete_draw::CardUi,
+    pub delete_bar: mdshared_ui::scroll::BarPointer,
     /// What a newer signed release says, while it is offered (Help > Check for Updates, or the
     /// automatic look).
     pub update_bar: Option<crate::update_bar::UpdateBar>,
@@ -559,6 +564,9 @@ impl Page {
             table,
             col_menu: None,
             help_card: None,
+            deleting: crate::deleting::Deleting::default(),
+            delete_card: crate::delete_draw::CardUi::default(),
+            delete_bar: mdshared_ui::scroll::BarPointer::new(),
             update_bar: None,
             about_scroll: crate::help::Scroll::default(),
             scroll: 0.0,
@@ -1792,6 +1800,8 @@ impl Page {
             _ => None,
         };
         self.activity.paint_list(p, &mpal, self.high_contrast, window, row);
+        // the manual Delete's card, and its question or message over everything
+        crate::delete_draw::paint(&mut self.deleting, &mut self.delete_card, &self.delete_bar, p, window, &pal, &ink, self.high_contrast, std::time::Instant::now());
     }
 
     /// The Search page inside the pane.
@@ -1805,7 +1815,7 @@ impl Page {
             self.icon(p, icon::SEARCH, glyph::SEARCH, 15.0, r, pal.muted);
         }
         // the buttons at the box's side and the row's right end: "?" and the saved searches
-        // work; Delete stays disabled until its port batch.
+        // work, and Delete is the manual Delete of the picked results (deleting.rs).
         let blook = |this: &Page, h: Hover, disabled: bool, open: bool| button::Look {
             hovered: this.hover == Some(h) && !disabled,
             pressed: this.armed.shows_pressed(&h, this.hover.as_ref()) && !disabled,
@@ -1835,8 +1845,8 @@ impl Page {
         button::draw(p, &pal, l.use_filter, "Use as filter", Kind::Secondary, look);
         let look = blook(self, Hover::MapBtn, false, self.search_map);
         self.icon_word(p, l.map_button, icon::MAP, glyph::TREEMAP, "Map", look);
-        let off = blook(self, Hover::DeleteBtn, true, false);
-        self.icon_word(p, l.delete, icon::DELETE, glyph::DELETE, "Delete", off);
+        let look = blook(self, Hover::DeleteBtn, false, false);
+        self.icon_word(p, l.delete, icon::DELETE, glyph::DELETE, "Delete", look);
 
         // the filter chips, lit from the words in the box (a lit chip ends in its cross and a
         // press takes its words out; an unlit one has an arrow and opens its options), the

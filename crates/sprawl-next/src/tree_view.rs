@@ -466,6 +466,28 @@ impl TreeView {
         }
     }
 
+    /// What a Delete takes here (1.0.16's `delete` in Tree View, through sprawl-shell's
+    /// `manual_delete::tree_pick`): several marked, or one marked with the keyboard elsewhere,
+    /// are the marks (and the keyboard's row when it is one of them and on screen), top-most;
+    /// else the keyboard's row, never the root.
+    pub fn delete_rows(&self) -> Option<(Arc<sprawl_core::Tree>, crate::tabs::DeleteRows)> {
+        use crate::tabs::DeleteRows;
+        use sprawl_shell::manual_delete::{tree_pick, TreePick};
+        let t = &self.scan.as_ref()?.tree;
+        let marked = self.picks.marked();
+        let rows = match tree_pick(marked, self.picks.selected()) {
+            TreePick::Nothing => DeleteRows::Nothing,
+            TreePick::One(n) if n < t.nodes.len() => DeleteRows::One(n),
+            TreePick::One(_) => DeleteRows::Nothing,
+            TreePick::Many => {
+                let mut all = marked.clone();
+                all.extend(sprawl_shell::search_logic::picked_selected(marked, self.picks.selected_listed(&OutlineRows(&self.outline))));
+                DeleteRows::Many(listing::topmost(t, &all, None).nodes)
+            }
+        };
+        Some((t.clone(), rows))
+    }
+
     /// Makes `n` the only pick with its folders above open, as Select Parent leaves a row (a
     /// command from another tab acts on the row the user had there).
     pub fn carry(&mut self, area: Rect, n: usize) -> bool {

@@ -137,7 +137,9 @@ impl Next {
         let m = &mut self.page.map;
         let busy = m.update(slot.w, slot.h, now);
         let updated = started.elapsed();
-        let covered = self.page.help_card.is_some() || menu_needs_picture(self.page.menu_bounds(), slot);
+        // the Delete's sheet covers everything, and its card the corner it is in
+        let delete_card = (self.page.deleting.card() && self.page.delete_card.card.w > 0.0).then_some(self.page.delete_card.card);
+        let covered = self.page.help_card.is_some() || self.page.deleting.modal() || menu_needs_picture(self.page.menu_bounds(), slot) || menu_needs_picture(delete_card, slot);
         let m = &mut self.page.map;
         let target = cx.map_layer(m);
         let mut layer = !covered && !cx.frosted() && !m.waiting() && target != MapLayer::Absent && m.layer_retry.ready();
