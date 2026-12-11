@@ -34,4 +34,4 @@ features = [
 
 [dev-dependencies]
 sprawl-advisor = { path = "../sprawl-advisor", features = ["test-support"] }
-ed25519-dalek = "2"
+ed25519-dalek = "3"
