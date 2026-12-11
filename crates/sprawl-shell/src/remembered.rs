@@ -73,8 +73,9 @@ pub fn lens_of(tree: &Tree, findings: &[Finding], nodes: &[Option<usize>]) -> Ve
 /// hidden by the user's choices; the map's lens is made without it. Its tick goes, and so does
 /// every tick on what the decision hides (inside a Keep of a whole folder): 1.0.16 left them in
 /// the ticks, where a later report that listed the same path again (after an Undo) would find
-/// it ticked without the user having ticked it again. The finding's index and everything after
-/// it move: a caller's open finding goes.
+/// it ticked without the user having ticked it again. Who chose the ticks left is as it was (a
+/// Keep on one of Sprawl's safe ticks leaves the rest Sprawl's, which a new report doesn't carry
+/// over). The finding's index and everything after it move: a caller's open finding goes.
 pub fn drop_decided(r: &mut Report, i: usize, tree: &Tree, cleanup: &mut Cleanup, verdict: Verdict) -> Option<Finding> {
     if i >= r.findings.len() {
         return None;
@@ -86,7 +87,7 @@ pub fn drop_decided(r: &mut Report, i: usize, tree: &Tree, cleanup: &mut Cleanup
     let whole = verdict == Verdict::Keep && !matches!(f.remedy, Remedy::Info | Remedy::Move);
     let gone: Vec<String> = cleanup.ticked().iter().filter(|t| **t == k || whole && t.strip_prefix(k.as_str()).is_some_and(|rest| rest.starts_with('\\'))).cloned().collect();
     if !gone.is_empty() {
-        cleanup.untick_many(gone);
+        cleanup.drop_ticks(gone);
     }
     cleanup.findings_changed(&r.findings, &mut r.counted);
     r.kept.push((f.clone(), verdict));
@@ -410,6 +411,31 @@ mod tests {
         c.tick_more(keys[..2].to_vec());
         drop_decided(&mut r, 0, &tree, &mut c, Verdict::Keep).unwrap();
         assert_eq!(c.ticked().iter().cloned().collect::<Vec<_>>(), vec![keys[1].clone()]);
+    }
+
+    /// A decision on one of Sprawl's own ticks (Tick the safe ones) takes that tick and leaves
+    /// the rest Sprawl's: a new report doesn't carry them over as the user's (1.0.16 starts it
+    /// with none). The AI's marks stay the AI's.
+    #[test]
+    fn a_decision_on_sprawls_ticks_leaves_the_rest_sprawls() {
+        let tree = Tree { root_path: PathBuf::from(r"C:\x"), nodes: vec![sprawl_core::Node { is_dir: true, ..Default::default() }], errors: 0, method: sprawl_core::ScanMethod::Walk, volumes: Vec::new() };
+        let (a, b) = (Path::new(r"C:\x\a"), Path::new(r"C:\x\b"));
+        let keys: Vec<String> = [a, b].iter().map(|p| crate::cleanup_logic::key(p)).collect();
+        for verdict in [Verdict::Keep, Verdict::Later] {
+            let mut r = report(vec![finding(a, Remedy::Delete), finding(b, Remedy::Delete)]);
+            let mut c = Cleanup::default();
+            c.select_safe(keys.iter().cloned().collect());
+            assert!(c.auto());
+            drop_decided(&mut r, 0, &tree, &mut c, verdict).unwrap();
+            assert!(c.auto(), "the tick left is still Sprawl's ({verdict:?})");
+            assert_eq!(c.ticked().iter().cloned().collect::<Vec<_>>(), vec![keys[1].clone()]);
+        }
+        // the AI's: its mark goes with its tick, the other's stays
+        let mut r = report(vec![finding(a, Remedy::Delete), finding(b, Remedy::Delete)]);
+        let mut c = Cleanup::default();
+        c.tick_from_ai(keys.clone());
+        drop_decided(&mut r, 0, &tree, &mut c, Verdict::Later).unwrap();
+        assert_eq!(c.ai_ticked().iter().cloned().collect::<Vec<_>>(), vec![keys[1].clone()]);
     }
 
     /// Remember a preference; Forget it; too short says so.

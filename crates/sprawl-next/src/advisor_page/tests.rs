@@ -2674,6 +2674,28 @@ fn a_keep_is_saved_before_the_finding_leaves_and_its_tick_goes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Tick the safe ones, then Keep one of them: the ticks left are still Sprawl's, so the next
+/// report starts with none (Sprawl never ticks a delete by itself), not with them carried over
+/// as if the user had ticked them.
+#[test]
+fn a_keep_on_one_of_sprawls_ticks_leaves_the_next_report_unticked() {
+    let d = kept_dir("auto", &["a", "b", "c"]);
+    let (sink, _) = recording(false);
+    let mut pg = deciding(vec![at(&d.join("a")), at(&d.join("b")), at(&d.join("c"))], sink);
+    pg.act(&Hit::TickSafe);
+    assert_eq!(ticked(&pg).len(), 3, "Sprawl's choice");
+    pg.act(&Hit::Row(Pick::Finding(k(&pg, 0))));
+    pg.act(&Hit::Keep);
+    assert_eq!(ticked(&pg).len(), 2);
+    assert!(pg.cl.borrow().cleanup.auto(), "the ticks left are still Sprawl's");
+    // a new report (a scan again) with the two left in it
+    let rules = pg.cl.borrow().memory.rules_gen;
+    arrives(&mut pg, (None, Some(report(vec![at(&d.join("b")), at(&d.join("c"))], vec![])), rules));
+    assert!(pg.poll_analysis());
+    assert!(ticked(&pg).is_empty(), "nothing ticked that the user didn't tick");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A Keep that can't be written changes nothing: the memory is as it was, the finding stays,
 /// and the page says why.
 #[test]
