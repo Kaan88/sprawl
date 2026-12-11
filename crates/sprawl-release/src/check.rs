@@ -203,11 +203,11 @@ mod tests {
         let wide = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
         let mut b = vec![0u8; 6];
         b.extend(wide(key));
-        while b.len() % 4 != 0 {
+        while !b.len().is_multiple_of(4) {
             b.push(0);
         }
         b.extend(wide(value));
-        while b.len() % 4 != 0 {
+        while !b.len().is_multiple_of(4) {
             b.push(0);
         }
         b
@@ -215,7 +215,7 @@ mod tests {
 
     fn program(pairs: &[(&str, &str)]) -> Vec<u8> {
         let mut exe = b"MZ\x90\0 a program's code and data".to_vec();
-        while exe.len() % 4 != 0 {
+        while !exe.len().is_multiple_of(4) {
             exe.push(0);
         }
         for (k, v) in pairs {
