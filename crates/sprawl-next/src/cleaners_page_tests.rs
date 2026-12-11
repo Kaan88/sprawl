@@ -1405,22 +1405,25 @@ fn counts_end(pg: &mut CleanersPage) {
 }
 
 /// Round 2 on PR 36 (item 1): the Cleaners tab counts its read as it arrives (WinUI's
-/// `cleanup_measure_report`), so a plain cache's figure is exact without a Preview or a review;
-/// the Advisor taking the shared ticks (and their counts) for its report, the tab bound to its
-/// read again counts it again. A picture's run counts nothing.
+/// `cleanup_measure_report`), so a plain cache's figure is exact without a Preview or a review.
+/// Round 3 (A): the Advisor taking the shared ticks for its report and giving them back, the tab
+/// shows the same exact figures in the very frame it is bound to its read again, and starts no
+/// count. A picture's run counts nothing.
 #[test]
-fn a_read_is_counted_as_it_arrives_and_again_when_its_ticks_come_back() {
+fn a_read_is_counted_as_it_arrives_and_its_counts_come_back_with_its_ticks() {
     let (fx, mut pg, f) = counted_page("arrives");
     assert!(!pg.total().2, "every part counted: exact");
-    assert_eq!(pg.cleanup.review_size(&f[3], false), (10000, false));
-    // the Advisor's report took the ticks: the counts went with them
+    let figures = |pg: &CleanersPage| (pg.total(), f.iter().map(|f| pg.cleanup.review_size(f, false)).collect::<Vec<_>>());
+    let before = figures(&pg);
+    assert_eq!(before.1[3], (10000, false));
+    // the Advisor's report took the ticks: its own figures show meanwhile
     let other = tree();
     pg.cleanup.bind(Some(SelectionContext::new(&other, vec![], vec![], vec![])));
     assert!(pg.cleanup.review_size(&f[3], false).1);
-    // the tab draws again: bound to its read, counted again
+    // the tab draws again: bound to its read, the same exact figures, and no count
     pg.sync_flow();
-    counts_end(&mut pg);
-    assert_eq!(pg.cleanup.review_size(&f[3], false), (10000, false), "counted again");
+    assert_eq!(figures(&pg), before, "the same figures in the same frame");
+    assert!(!pg.cleanup.is_measuring(), "nothing counted again");
     // a picture's page counts nothing as its read arrives
     let (fx2, scanned, f2) = counted_fixture("arrives-picture");
     let mut pic = CleanersPage::with_policy(Policy { persist: true, profile: false }).wired(None, None, None);
@@ -1430,6 +1433,71 @@ fn a_read_is_counted_as_it_arrives_and_again_when_its_ticks_come_back() {
     assert!(!pic.cleanup.is_measuring());
     let _ = std::fs::remove_dir_all(&fx);
     let _ = std::fs::remove_dir_all(&fx2);
+}
+
+/// Round 3 on PR 36 (A): bound to its read again when what its counts were made with changed
+/// meanwhile (a Keep saved while the Advisor had the ticks), the tab counts again, and the Keep
+/// list and the Recycle Bin's room are read by the count's worker: nothing of the disk is read
+/// on the window's thread by the switch.
+#[test]
+fn a_switch_back_that_must_count_reads_nothing_on_the_windows_thread() {
+    let (fx, mut pg, f) = counted_page_with("switch-reads", |_| {});
+    // Slack's cache (orange) goes to the Recycle Bin: its room is read for its count
+    pg.recycle_on = true;
+    let fake = std::rc::Rc::new(crate::clean_flow::tests::Fake::default());
+    pg.test_world = Some(fake.clone());
+    let ui = std::thread::current().id();
+    let room_reads_here = || sprawl_shell::cleanup_logic::TEST_ROOM_READS.lock().unwrap().iter().filter(|(p, t)| p.starts_with(&fx) && *t == ui).count();
+    let other = tree();
+    pg.cleanup.bind(Some(SelectionContext::new(&other, vec![], vec![], vec![])));
+    // a Keep saved meanwhile (as the poll would see it): the counts kept no longer hold
+    pg.cleanup.set_keeps(&[fx.join("kept meanwhile")]);
+    fake.reads.lock().unwrap().clear();
+    let rooms_before = room_reads_here();
+    pg.sync_flow();
+    assert!(pg.cleanup.is_measuring(), "counted again");
+    assert_eq!(room_reads_here(), rooms_before, "no room read on the window's thread");
+    assert!(!fake.reads.lock().unwrap().contains(&ui), "no Keep list read on the window's thread");
+    counts_end(&mut pg);
+    assert!(!fake.reads.lock().unwrap().is_empty(), "the worker read it");
+    assert!(sprawl_shell::cleanup_logic::TEST_ROOM_READS.lock().unwrap().iter().any(|(p, t)| p.starts_with(&fx) && *t != ui), "the worker read the room");
+    assert_eq!(room_reads_here(), rooms_before);
+    assert_eq!(pg.cleanup.review_size(&f[3], true), (10000, false), "exact with the list read now");
+    let _ = std::fs::remove_dir_all(&fx);
+}
+
+/// Round 3 on PR 36 (C): a picture's or a sealed run reads nothing of the disk for its figures:
+/// not as a review opens, and not for a count owed (left to the Advisor, which lets it go when
+/// it counts nothing either). A window's page counts at the review.
+#[test]
+fn a_picture_or_sealed_run_counts_nothing_at_a_review_or_for_an_owed_count() {
+    let (fx, scanned, f) = counted_fixture("gated");
+    for (what, picture, persist) in [("a picture's", true, true), ("a sealed run's", false, false), ("a window's", false, true)] {
+        let mut pg = CleanersPage::with_policy(Policy { persist, profile: false }).wired(None, None, None);
+        pg.inline = true;
+        pg.picture = picture;
+        pg.recycle_on = false;
+        pg.test_world = Some(std::rc::Rc::new(crate::clean_flow::tests::Fake::default()));
+        pg.take(page_over(&fx, &scanned, f.clone(), OWN_GEN + 2));
+        if pg.cleanup.is_measuring() {
+            counts_end(&mut pg);
+        }
+        pg.cleanup.clear_counts();
+        pg.act(&Hit::AppTick("app.discord".into()));
+        pg.act(&Hit::Review);
+        assert!(pg.sheet_open(), "{what}");
+        let counts = what == "a window's";
+        assert_eq!(pg.cleanup.is_measuring(), counts, "{what}: a count at the review");
+        if counts {
+            counts_end(&mut pg);
+            continue;
+        }
+        // a count owed: not made by this page's poll
+        pg.cleanup.owe_recount();
+        pg.poll_flow();
+        assert!(!pg.cleanup.is_measuring(), "{what}: no owed count made");
+    }
+    let _ = std::fs::remove_dir_all(&fx);
 }
 
 /// Round 2 on PR 36 (item 6): the bar counts the ticks as the run takes them. A ticked part the
@@ -1505,6 +1573,8 @@ fn a_count_owed_while_one_goes_is_made_by_this_tabs_poll() {
     pg.picture = true;
     pg.recycle_on = false;
     pg.take(page_over(&fx, &scanned, f.clone(), OWN_GEN + 2));
+    // a window's page from here (it counts; the read above was taken as a picture's, uncounted)
+    pg.picture = false;
     pg.test_world = Some(std::rc::Rc::new(crate::clean_flow::tests::Fake::default()));
     pg.act(&Hit::AppTick("app.discord".into()));
     pg.sync_flow();

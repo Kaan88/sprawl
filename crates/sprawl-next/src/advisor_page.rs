@@ -768,8 +768,15 @@ impl AdvisorPage {
     /// A count owed while the last one went ([`clean_flow::Polled::recount`]) that the Cleaners
     /// page's poll left to this report: made for it when the ticks are bound to it. With no
     /// report on show, or the ticks bound to another, it stays owed. True when it was made.
-    fn make_owed_count(&self, cl: &mut CleanersPage, world: &dyn clean_flow::World) -> bool {
+    /// `count`: this run counts ([`counts_live`](Self::counts_live), read before the page is
+    /// borrowed).
+    fn make_owed_count(&self, cl: &mut CleanersPage, world: &dyn clean_flow::World, count: bool) -> bool {
         if !cl.flow.recount_owed {
+            return false;
+        }
+        // a picture's or a sealed run reads nothing of the disk for its figures
+        if !count {
+            cl.flow.recount_owed = false;
             return false;
         }
         let Some(a) = self.active_with(cl.recycle_on) else { return false };
@@ -1278,6 +1285,7 @@ impl AdvisorPage {
     fn review(&mut self) {
         self.goal_focused = false;
         let world = self.world();
+        let count = self.counts_live();
         let opened = {
             let cl = self.cl.clone();
             let mut cl = cl.borrow_mut();
@@ -1287,7 +1295,7 @@ impl AdvisorPage {
             let Some(a) = self.active_with(cl.recycle_on) else { return };
             let cl = &mut *cl;
             clean_flow::sync(&mut cl.cleanup, Some(&a));
-            let opened = clean_flow::open_review(&mut cl.cleanup, &a, &cl.memory, &mut cl.procs, &*world);
+            let opened = clean_flow::open_review(&mut cl.cleanup, &a, &cl.memory, &mut cl.procs, &*world, count);
             if opened == clean_flow::Opened::Review {
                 let shown = clean_flow::privacy_shown(&cl.cleanup, &a, &cl.memory, &*world);
                 cl.flow.opened(Origin::Advisor, &a.tree.root_path, shown);
@@ -1315,6 +1323,7 @@ impl AdvisorPage {
             return;
         }
         let world = self.world();
+        let count = self.counts_live();
         let opened = {
             let cl = self.cl.clone();
             let mut cl = cl.borrow_mut();
@@ -1324,7 +1333,7 @@ impl AdvisorPage {
             let Some(a) = self.active_with(cl.recycle_on) else { return };
             let cl = &mut *cl;
             clean_flow::sync(&mut cl.cleanup, Some(&a));
-            let opened = clean_flow::open_one(&mut cl.cleanup, &a, &cl.memory, &k, &*world);
+            let opened = clean_flow::open_one(&mut cl.cleanup, &a, &cl.memory, &k, &*world, count);
             if opened == clean_flow::Opened::Review {
                 let shown = clean_flow::privacy_shown(&cl.cleanup, &a, &cl.memory, &*world);
                 cl.flow.opened(Origin::Advisor, &a.tree.root_path, shown);
@@ -1595,10 +1604,11 @@ impl AdvisorPage {
             }
         }
         let world = self.world();
+        let count = self.counts_live();
         let mut cl = self.cl.borrow_mut();
         b.redraw |= cl.poll_flow();
         // a count owed while the ticks are bound to the Advisor's report: made for it
-        b.redraw |= self.make_owed_count(&mut cl, &*world);
+        b.redraw |= self.make_owed_count(&mut cl, &*world, count);
         // what the clean-up changed, whichever page's poll took its end in, for the scan it ran on
         b.rescans = std::mem::take(&mut cl.flow.rescans);
         b.rescans_scan = cl.flow.run_scan;
@@ -2079,12 +2089,13 @@ impl AdvisorPage {
             changed = true;
         }
         let world = self.world();
+        let count = self.counts_live();
         let cl = self.cl.clone();
         let mut cl = cl.borrow_mut();
         changed |= cl.poll_flow();
         // a count owed for this report is made on the window's draws and events too, not only
         // on a worker's wake
-        changed | self.make_owed_count(&mut cl, &*world)
+        changed | self.make_owed_count(&mut cl, &*world, count)
     }
 }
 

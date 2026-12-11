@@ -34,12 +34,17 @@ pub(crate) struct Fake {
     pub(crate) full: RefCell<Option<sprawl_advisor::clean::Preview>>,
     /// The selections the privacy previews were read in, their Recycle Bin setting each.
     pub(crate) read_in: RefCell<Vec<bool>>,
+    /// For each privacy preview read: whether its selection had a Keep list to read it with.
+    pub(crate) keep_known: RefCell<Vec<bool>>,
     /// A registry part's values now (count, fingerprint).
     pub(crate) values: RefCell<Option<(usize, u64)>>,
     /// Kept on disk since (the Keep list read again finds them).
     pub(crate) kept: Vec<PathBuf>,
     /// The saved memory file's time and size, as the counts' Keep list looks at them.
     pub(crate) stamp: sprawl_shell::cleanup_logic::SavedStamp,
+    /// Each read of the Keep list, with the thread it was made on (a count's worker reads it,
+    /// never the window's thread).
+    pub(crate) reads: std::sync::Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>,
 }
 
 impl Default for Fake {
@@ -54,9 +59,11 @@ impl Default for Fake {
             preview: RefCell::new(Some(vec![(nowhere().join("Cookies"), 4096)])),
             full: RefCell::new(None),
             read_in: RefCell::new(Vec::new()),
+            keep_known: RefCell::new(Vec::new()),
             values: RefCell::new(Some((2, 0xA11CE))),
             kept: Vec::new(),
             stamp: None,
+            reads: Default::default(),
         }
     }
 }
@@ -83,8 +90,17 @@ impl World for Fake {
     }
     fn count_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
         // the same list, read for the counts (not one of the press's gates)
+        self.reads.lock().unwrap().push(std::thread::current().id());
         keep.extend(self.kept.iter().cloned());
         self.keeps.clone()
+    }
+    fn keeps_reader(&self) -> sprawl_shell::cleanup_logic::KeepsRead {
+        let (kept, keeps, reads) = (self.kept.clone(), self.keeps.clone(), self.reads.clone());
+        Box::new(move |keep: &mut Vec<PathBuf>| {
+            reads.lock().unwrap().push(std::thread::current().id());
+            keep.extend(kept);
+            keeps
+        })
     }
     fn saved_keeps(&self) -> sprawl_shell::cleanup_logic::SavedStamp {
         self.stamp
@@ -95,8 +111,9 @@ impl World for Fake {
     fn load_user_tools(&self) {
         self.asked.borrow_mut().push("tools");
     }
-    fn privacy_preview(&self, _f: &Finding, sel: &sprawl_shell::cleanup_logic::Selection, _spare: &sprawl_advisor::clean::Spare) -> Option<sprawl_advisor::clean::Preview> {
+    fn privacy_preview(&self, f: &Finding, sel: &sprawl_shell::cleanup_logic::Selection, _spare: &sprawl_advisor::clean::Spare) -> Option<sprawl_advisor::clean::Preview> {
         self.read_in.borrow_mut().push(sel.bin_on());
+        self.keep_known.borrow_mut().push(sel.job(f).is_some());
         if let Some(p) = self.full.borrow().clone() {
             return Some(p);
         }
@@ -227,7 +244,7 @@ impl Bench {
         }
         let a = Active { tree: &self.tree, report: &self.report, began: SystemTime::now(), privacy_on: self.report.privacy_on, bin_on: true };
         sync(&mut self.c, Some(&a));
-        let opened = open_review(&mut self.c, &a, &self.memory, &mut self.procs, world);
+        let opened = open_review(&mut self.c, &a, &self.memory, &mut self.procs, world, true);
         assert_eq!(opened, Opened::Review);
         self.shown = privacy_shown(&self.c, &a, &self.memory, world);
         let _ = review(&self.c, &a, &self.memory, true, self.procs.as_ref().map(|(_, p)| p), SystemTime::now(), &self.shown);
@@ -473,9 +490,9 @@ fn a_review_of_one_row_shows_only_that_row() {
     sync(&mut b.c, Some(&a));
     let k = key(&b.report.findings[0].path);
     // a key that isn't in the report opens nothing (a report made since can't swap the row)
-    assert_eq!(open_one(&mut b.c, &a, &b.memory, "c:\\elsewhere", &Fake::default()), Opened::Nothing);
+    assert_eq!(open_one(&mut b.c, &a, &b.memory, "c:\\elsewhere", &Fake::default(), true), Opened::Nothing);
     assert!(!b.c.is_reviewing());
-    assert_eq!(open_one(&mut b.c, &a, &b.memory, &k, &Fake::default()), Opened::Review);
+    assert_eq!(open_one(&mut b.c, &a, &b.memory, &k, &Fake::default(), true), Opened::Review);
     let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
     assert_eq!(r.picked.len(), 1);
     assert_eq!(r.picked[0].1.title, "cache");
@@ -620,10 +637,10 @@ fn the_administrator_switch_is_loaded_before_the_review_records_what_it_holds() 
     let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
     sync(&mut b.c, Some(&a));
     let fake = Fake::default();
-    assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &fake), Opened::Review);
+    assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &fake, true), Opened::Review);
     assert_eq!(*fake.asked.borrow(), ["tools"]);
     let fake = Fake::default();
-    assert_eq!(open_one(&mut b.c, &a, &b.memory, &keys[0], &fake), Opened::Review);
+    assert_eq!(open_one(&mut b.c, &a, &b.memory, &keys[0], &fake, true), Opened::Review);
     assert_eq!(*fake.asked.borrow(), ["tools"]);
 }
 
@@ -901,7 +918,7 @@ fn a_database_edit_runs_only_as_the_drawn_sheet_showed_it() {
     assert!(!held.iter().any(|h| h == unshown) && held.iter().any(|h| h.starts_with("history: not cleaned")), "drawn: past the receipt, to the checks run again: {held:?}");
     // the review opened again: the drawn sheet's receipt went with the old review
     let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: true, bin_on: true };
-    assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &world), Opened::Review);
+    assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &world, true), Opened::Review);
     b.c.toggle_privacy_ok();
     let held = held_at_press(&mut b, &world);
     assert!(held.iter().any(|h| h == unshown), "opened again, not drawn yet: {held:?}");
@@ -971,8 +988,13 @@ fn the_sheet_names_side_files_and_says_up_to_the_rows() {
 fn a_privacy_part_is_read_in_the_reviewed_selection() {
     let mut b = Bench::new(vec![], vec![edit_finding()]);
     let fake = Fake { keeps: Err("the Keep list couldn't be read".into()), ..previewing(edit_preview()) };
+    // the list as last known is readable; as the review opens it can't be read
+    b.c.set_keeps(&[]);
     b.review_all_in(&fake);
     assert_eq!(*fake.read_in.borrow(), [true], "read in the selection with the page's Recycle Bin setting");
+    assert_eq!(*fake.keep_known.borrow(), [false], "with the Keep list read as the review opens (unreadable: none), not the last one known");
+    // the review's count found the list unreadable too: taken in, no figure is exact
+    counted_all(&mut b, &mut WorkerKeeps::default(), &fake);
     // the app's own preview in a selection whose Keep list couldn't be read: nothing
     let sel = b.c.selection(true);
     let spare = sprawl_advisor::clean::Spare::default();
@@ -1022,6 +1044,32 @@ pub(crate) fn counted_scan(tag: &str, names: &[&str]) -> (PathBuf, Arc<Tree>, Ve
     age_dir(&dir, 30);
     let tree = Arc::new(sprawl_core::scan(&dir, |_| {}).unwrap());
     (dir, tree, items)
+}
+
+/// PR 36 round 3 (CI): an item named by its short 8.3 form isn't the path it leads to, so the
+/// run refuses it ("it doesn't lead where its path says") and its count is what the run would
+/// take of it: nothing. Named as Windows resolves it, it counts in full. (Where the volume keeps
+/// no short names there is no short form to try, and only the long form is checked.)
+#[test]
+fn a_short_form_path_counts_what_the_run_takes_of_it_nothing() {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
+    }
+    let (dir, _, items) = counted_scan("short-form", &["a long folder name"]);
+    let long = &items[0];
+    let whole = sprawl_advisor::clean::preview_to(long, &Action::Remove, &Default::default(), 0, false).unwrap();
+    assert_eq!(whole.bytes, 4096, "the long form counts in full");
+    let wide: Vec<u16> = long.as_os_str().encode_wide().chain([0]).collect();
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let short = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+    if n > 0 && short != *long {
+        let p = sprawl_advisor::clean::preview_to(&short, &Action::Remove, &Default::default(), 0, false).unwrap();
+        assert_eq!(p.bytes, 0, "{} isn't its final path: nothing", short.display());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every count going ends, polled as the page polls.
@@ -1347,7 +1395,12 @@ fn a_registry_parts_title_on_the_result_wraps_and_is_never_cut() {
 /// Where a fixture is made: `SPRAWL_FIXTURE_BASE` (the session's scratch folder), else the
 /// system's temporary folder. Never under Documents (where every file counts as the user's own).
 pub(crate) fn fixture_base() -> PathBuf {
-    std::env::var_os("SPRAWL_FIXTURE_BASE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+    let base = std::env::var_os("SPRAWL_FIXTURE_BASE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&base).unwrap();
+    // as Windows resolves it, long names and all: a runner's TEMP can be a short 8.3 form
+    // (C:\Users\RUNNER~1\...), and a path that isn't its own final path is refused by the run, so
+    // counted as nothing ([`a_short_form_path_counts_what_the_run_takes_of_it_nothing`])
+    resolved(&base)
 }
 
 /// `p` as Windows resolves it: its deepest folder that is there, through every link and short
@@ -1612,7 +1665,7 @@ fn child_stops_its_clean_up() {
     let (mut b, began) = child_bench();
     let a = Active { tree: &b.tree, report: &b.report, began, privacy_on: false, bin_on: false };
     sync(&mut b.c, Some(&a));
-    assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &Live { sealed: false }), Opened::Review);
+    assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &Live { sealed: false }, true), Opened::Review);
     let mut changed = false;
     let h = Hold { memory: &mut b.memory, memory_error: None, recycle_on: false, procs: &mut b.procs, busy: false, memory_changed: &mut changed };
     start(&mut b.c, Some(&a), h, &PrivacyShown::default(), &Live { sealed: false }).expect("every gate passes");
@@ -1653,7 +1706,7 @@ fn child_cleans_its_fixture() {
     let (mut b, began) = child_bench();
     let a = Active { tree: &b.tree, report: &b.report, began, privacy_on: false, bin_on: false };
     sync(&mut b.c, Some(&a));
-    assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &Live { sealed: false }), Opened::Review);
+    assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &Live { sealed: false }, true), Opened::Review);
     // the counts of the "up to" item come in
     for _ in 0..200 {
         if !b.c.is_measuring() {

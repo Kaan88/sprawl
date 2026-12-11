@@ -69,6 +69,9 @@ pub trait World {
     /// The saved memory file's time and size ([`sprawl_advisor::memory::saved_stamp`]): the
     /// saved Keep list is read again for the counts only when they changed.
     fn saved_keeps(&self) -> SavedStamp;
+    /// The read of the Keep list a count's worker makes, on that worker (never the window's
+    /// thread): what [`count_keeps`](Self::count_keeps) reads.
+    fn keeps_reader(&self) -> sprawl_shell::cleanup_logic::KeepsRead;
     /// The programs running now (None: Windows couldn't say).
     fn procs(&self) -> Option<HashSet<String>>;
     /// A privacy part as the executor's own preview reads it now, counted in the reviewed
@@ -151,6 +154,14 @@ impl World for Live {
         sprawl_advisor::memory::saved_stamp()
     }
 
+    fn keeps_reader(&self) -> sprawl_shell::cleanup_logic::KeepsRead {
+        // a sealed run reads none of the user's files for its figures
+        if self.sealed {
+            return Box::new(|_| Ok(()));
+        }
+        Box::new(sprawl_advisor::memory::refresh_keeps)
+    }
+
     fn procs(&self) -> Option<HashSet<String>> {
         sprawl_advisor::procs::running()
     }
@@ -226,7 +237,9 @@ impl PrivacyShown {
 /// set it: [`measure`] runs first) as WinUI's confirmation reads it.
 pub fn privacy_shown(c: &Cleanup, a: &Active, memory: &Memory, world: &dyn World) -> PrivacyShown {
     let sp = spare(a, memory);
-    let sel = c.selection(a.bin_on);
+    // in the reviewed selection, with the Keep list the run's worker would load, read now (as
+    // the review opens: the counts' worker reads its own); unreadable, nothing is read in it
+    let sel = c.selection(a.bin_on).with_keep(keeps_now(memory, world).ok());
     let mut parts = HashMap::new();
     for f in ticked_privacy(c, a) {
         let reg = match &f.source {
@@ -319,14 +332,20 @@ pub fn sync(c: &mut Cleanup, a: Option<&Active>) -> bool {
 /// `cleanup_context_sync_with`): the consent is checked with the very value the plan is made
 /// with ([`Cleanup::plan_run`] refuses a plan whose setting isn't the consented one).
 pub fn sync_with(c: &mut Cleanup, a: Option<&Active>, bin_on: bool) -> bool {
+    sync_bound(c, a, bin_on).0
+}
+
+/// [`sync_with`], and whether the ticks were bound to another report than they were (the
+/// report compared once).
+fn sync_bound(c: &mut Cleanup, a: Option<&Active>, bin_on: bool) -> (bool, bool) {
     let terms_changed = a.is_some_and(|a| c.sync_confirmation_terms(terms(a)));
     let unchanged = c.bound_to(a.map(|a| a.tree.clone()), a.map(|a| (&a.report.findings[..], &a.report.privacy[..], &a.report.catalogue[..])));
     if unchanged {
-        return c.sync_confirmation_selection(bin_on) | terms_changed;
+        return (c.sync_confirmation_selection(bin_on) | terms_changed, false);
     }
     let changed = c.bind(context(a));
     let selection_changed = c.sync_confirmation_selection(bin_on);
-    changed || selection_changed || terms_changed
+    (changed || selection_changed || terms_changed, changed)
 }
 
 /// What the review shows besides the ticks and the report, which the consents are given for:
@@ -398,56 +417,41 @@ pub fn remember_usual(a: &Active, memory: &mut Memory, picked: &[Finding]) -> bo
 /// The review opened: count what each item whose figure may differ from the scan's would free
 /// now, off the UI thread, in the selection the ticks make and where the run sends it (WinUI's
 /// `cleanup_measure` after PR 27). A count still going (maybe of another selection) owes one more,
-/// made once it ends ([`poll`]). The Keep list the worker would load, and the Recycle Bin's room
-/// for every drive the plan sends to, are read before any cached count is looked up, so one
-/// made with another list or another room isn't taken as current (and left "up to").
+/// made once it ends ([`poll`]). The count's worker reads the Keep list the run's worker would
+/// load, and the Recycle Bin's room for every drive the plan sends to, before it looks at what
+/// is counted already: one made with another list or another room is counted again (never left
+/// "up to"), and nothing of the disk is read on the window's thread.
 pub fn measure(c: &mut Cleanup, a: &Active, memory: &Memory, world: &dyn World) {
     if c.is_measuring() {
         c.owe_recount();
         return;
     }
-    let Some(spare) = counting_spare(c, a, memory, world) else { return };
     let plan: Vec<Finding> = ticked(c, a).into_iter().map(|(_, f)| f).collect();
-    c.read_plan_rooms(&plan, a.bin_on);
-    let todo: Vec<Finding> = plan.into_iter().filter(|f| !c.measured_now(f, a.bin_on)).collect();
-    c.measure_to(todo, spare, a.bin_on);
+    c.count_in_worker(plan.clone(), spare(a, memory), memory.kept_paths(), world.keeps_reader(), a.bin_on, Some(plan));
 }
 
-/// A new report: what each "up to" finding would free now (1.0.16's `cleanup_measure_report`).
+/// A new report: what each "up to" finding would free now (1.0.16's `cleanup_measure_report`),
+/// counted on a worker that reads the Keep list and the rooms itself.
 pub fn measure_report(c: &mut Cleanup, a: &Active, memory: &Memory, world: &dyn World) {
     c.clear_counts();
-    let all: Vec<Finding> = a.report.findings.iter().zip(&a.report.counted).filter(|(_, k)| **k).map(|(f, _)| f.clone()).collect();
-    let Some(spare) = counting_spare(c, a, memory, world) else { return };
-    c.measure_to(all, spare, a.bin_on);
+    c.count_in_worker(report_counted(a), spare(a, memory), memory.kept_paths(), world.keeps_reader(), a.bin_on, None);
 }
 
-/// What a count leaves, with the Keep list the run's worker would load now (another window's
-/// too), which the counts are then held to ([`Cleanup::set_keeps`]); None when it can't be read:
-/// nothing is counted and no figure is exact ([`Cleanup::keeps_unreadable`]).
-fn counting_spare(c: &mut Cleanup, a: &Active, memory: &Memory, world: &dyn World) -> Option<Spare> {
-    let mut spare = spare(a, memory);
-    match keeps_now(memory, world) {
-        Ok(keep) => {
-            c.set_keeps(&keep);
-            spare.keep = keep;
-            Some(spare)
-        }
-        Err(_) => {
-            c.keeps_unreadable();
-            None
-        }
-    }
+/// The report's findings that count as space (not inside another).
+fn report_counted(a: &Active) -> Vec<Finding> {
+    a.report.findings.iter().zip(&a.report.counted).filter(|(_, k)| **k).map(|(f, _)| f.clone()).collect()
 }
 
-/// [`sync`] for a page about to draw report `a`, and when that binds the ticks to it from another
-/// report (the other tab's read or report had them: their counts went with them), what each
-/// "up to" item would free counted again for this one, as for a new report. `count`: a live run;
+/// [`sync`] for a page about to draw report `a`. Bound to it from another report (the other
+/// tab's read or report had the ticks), the counts kept for it come back with it
+/// ([`Cleanup::bind`]), shown exact in this very frame where they still hold; only what doesn't
+/// hold is counted again, on a worker (nothing of the disk is read here). `count`: a live run;
 /// a picture's or a sealed run reads nothing of the disk.
 pub fn sync_counting(c: &mut Cleanup, a: &Active, memory: &Memory, world: &dyn World, count: bool) -> bool {
-    let rebinds = !bound(c, a);
-    let changed = sync(c, Some(a));
-    if rebinds && count {
-        measure_report(c, a, memory, world);
+    let (changed, rebound) = sync_bound(c, Some(a), a.bin_on);
+    if rebound && count {
+        let todo: Vec<Finding> = report_counted(a).into_iter().filter(|f| !c.measured_now(f, a.bin_on)).collect();
+        c.count_in_worker(todo, spare(a, memory), memory.kept_paths(), world.keeps_reader(), a.bin_on, None);
     }
     changed
 }
@@ -467,8 +471,9 @@ pub enum Opened {
 pub const OWED: &str = "Your rules changed since this list was made: checking again before cleaning. Review and clean up when it's done.";
 
 /// 1.0.16's "AdvClean": the review of the ticks, with the running programs read again and the
-/// "up to" items counted.
-pub fn open_review(c: &mut Cleanup, a: &Active, memory: &Memory, procs: &mut Seen, world: &dyn World) -> Opened {
+/// "up to" items counted (`count`: a live run; a picture's or a sealed run reads nothing of the
+/// disk for its figures).
+pub fn open_review(c: &mut Cleanup, a: &Active, memory: &Memory, procs: &mut Seen, world: &dyn World, count: bool) -> Opened {
     if ticked(c, a).is_empty() && ticked_privacy(c, a).is_empty() {
         return Opened::Nothing;
     }
@@ -480,12 +485,14 @@ pub fn open_review(c: &mut Cleanup, a: &Active, memory: &Memory, procs: &mut See
     c.review_ticks();
     // the browsers: as they are now
     *procs = Some((Instant::now(), world.procs()));
-    measure(c, a, memory, world);
+    if count {
+        measure(c, a, memory, world);
+    }
     Opened::Review
 }
 
 /// 1.0.16's "AdvRun": the review of one finding (its row's Clean up just this...).
-pub fn open_one(c: &mut Cleanup, a: &Active, memory: &Memory, k: &str, world: &dyn World) -> Opened {
+pub fn open_one(c: &mut Cleanup, a: &Active, memory: &Memory, k: &str, world: &dyn World, count: bool) -> Opened {
     if memory.check_owed() {
         return Opened::Owed;
     }
@@ -495,7 +502,9 @@ pub fn open_one(c: &mut Cleanup, a: &Active, memory: &Memory, k: &str, world: &d
     }
     world.load_user_tools();
     c.review_one(k.to_string());
-    measure(c, a, memory, world);
+    if count {
+        measure(c, a, memory, world);
+    }
     Opened::Review
 }
 
@@ -989,7 +998,8 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
                 // the review opened as Review opens it (the protected setting loaded first, the
                 // programs read, the "up to" items counted; rules owed make the report again)
                 if !ticked_privacy(c, a).is_empty() {
-                    match open_review(c, a, h.memory, h.procs, world) {
+                    // (a run that writes nothing reads nothing of the disk for its figures)
+                    match open_review(c, a, h.memory, h.procs, world, !world.read_only()) {
                         Opened::Review => {
                             let origin = flow.origin.unwrap_or(Origin::Cleaners);
                             let shown = privacy_shown(c, a, h.memory, world);

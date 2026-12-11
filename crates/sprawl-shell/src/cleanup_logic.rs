@@ -65,7 +65,11 @@ pub struct Cleanup {
     /// What an item would free now, counted by the run's own tests (by path key), with what it
     /// was counted in: shown as counted only while that is as it is now ([`Cleanup::counted`]).
     measured: std::collections::HashMap<String, Counted>,
-    measuring: Option<Receiver<(String, Counted)>>,
+    measuring: Option<Counting>,
+    /// What was counted for the reports the ticks were last bound to, by report, with the
+    /// generation it was counted at ([`Cleanup::bind`]): bound to one again, unchanged, its
+    /// counts are taken back rather than made again. A few at most.
+    remembered: Vec<(SelectionContext, u64, std::collections::HashMap<String, Counted>)>,
     /// A count was asked for while another was going ([`Cleanup::owe_recount`]).
     recount_owed: bool,
     /// See [`Cleanup::gen`].
@@ -112,6 +116,104 @@ struct BinPlan {
     plan: Vec<PathBuf>,
     bin_on: bool,
     drives: std::collections::HashMap<String, Vec<Finding>>,
+}
+
+/// How many reports' counts [`Cleanup::bind`] keeps ([`Cleanup::remembered`]).
+const REMEMBERED: usize = 4;
+
+/// A count going on its worker ([`Cleanup::count_in_worker`]): its answers, and the word that
+/// stops it. Replaced or dropped (another count, another report), it is told to stop: it ends
+/// between folders.
+struct Counting {
+    rx: Receiver<CountMsg>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// What a count's worker says ([`Cleanup::poll_measured`] takes it in).
+enum CountMsg {
+    /// Before any figure: the Keep list it read, the Recycle Bin's room it read on each drive,
+    /// and, for a review's plan, the plan the rooms were read for.
+    Read { keep: Vec<PathBuf>, rooms: std::collections::HashMap<String, u64>, plan: Option<BinPlan> },
+    /// The Keep list couldn't be read: nothing was counted, and no figure is exact.
+    KeepsUnreadable,
+    /// One finding's count, by its path key.
+    Counted(String, Counted),
+}
+
+/// What a count's worker reads before it counts: the Keep list a run's worker would load,
+/// added to the list it is given (the app's own). Err: it couldn't be read.
+pub type KeepsRead = Box<dyn FnOnce(&mut Vec<PathBuf>) -> Result<(), String> + Send>;
+
+/// A count, as its worker makes it ([`Cleanup::count_in_worker`]).
+struct CountWork {
+    /// What to count (each one whose figure may differ from the scan's).
+    work: Vec<Finding>,
+    /// A review's plan: the Recycle Bin's room is read for all of it, and recorded as read for
+    /// it (`keys`, sorted).
+    plan: Option<Vec<Finding>>,
+    keys: Vec<PathBuf>,
+    /// The selection the count was asked in; the Keep list and rooms the worker reads go in it.
+    base: Selection,
+    /// The counts in hand: one that still holds with what the worker read isn't made again.
+    cached: std::collections::HashMap<String, Counted>,
+    spare: clean::Spare,
+    own_keep: Vec<PathBuf>,
+    read: KeepsRead,
+    bin_on: bool,
+}
+
+impl CountWork {
+    /// The count, on its worker: the Keep list and the rooms read first (never on the window's
+    /// thread), then each finding not counted already in the selection they make; `stop`
+    /// asked before each finding and before each folder.
+    fn run(self, tx: &std::sync::mpsc::Sender<CountMsg>, stop: &AtomicBool) {
+        let halt = || stop.load(Ordering::SeqCst);
+        let mut keep = self.own_keep;
+        if (self.read)(&mut keep).is_err() {
+            let _ = tx.send(CountMsg::KeepsUnreadable);
+            return;
+        }
+        let mut rooms = std::collections::HashMap::new();
+        for f in self.plan.iter().flatten().chain(&self.work).filter(|f| goes_to_bin(f, self.bin_on)) {
+            if halt() {
+                return;
+            }
+            rooms.entry(drive_of(&f.path)).or_insert_with(|| bin_room(&f.path));
+        }
+        let plan = self.plan.as_ref().map(|plan| {
+            let mut drives: std::collections::HashMap<String, Vec<Finding>> = std::collections::HashMap::new();
+            for f in plan.iter().filter(|f| goes_to_bin(f, self.bin_on)) {
+                drives.entry(drive_of(&f.path)).or_default().push(f.clone());
+            }
+            BinPlan { plan: self.keys.clone(), bin_on: self.bin_on, drives }
+        });
+        let mut all = (*self.base.rooms).clone();
+        all.extend(rooms.clone());
+        let sel = Selection { keep: Some(Arc::new(keep.clone())), rooms: Arc::new(all), ..self.base };
+        if tx.send(CountMsg::Read { keep, rooms, plan }).is_err() {
+            return;
+        }
+        for f in &self.work {
+            if halt() {
+                return;
+            }
+            if self.cached.get(&key(&f.path)).is_some_and(|c| c.stamp == sel.stamp(f)) {
+                continue;
+            }
+            let Some(job) = sel.job(f) else { continue };
+            if let Some((_, counted)) = job.preview_until(&self.spare, 0, &halt) {
+                if tx.send(CountMsg::Counted(key(&job.path), counted)).is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 pub struct SelectionContext {
@@ -228,7 +330,15 @@ impl Cleanup {
         self.single = None;
         self.armed = None;
         self.ai_ticked.clear();
-        self.measured.clear();
+        // what was counted for the report left is kept with it ([`Cleanup::remembered`])
+        let counted = std::mem::take(&mut self.measured);
+        if let Some(old) = self.context.take() {
+            self.remembered.retain(|(c, _, _)| !c.same(&old));
+            self.remembered.push((old, self.gen, counted));
+            if self.remembered.len() > REMEMBERED {
+                self.remembered.remove(0);
+            }
+        }
         self.figures += 1;
         self.measuring = None;
         // what a confirmation showed was for the report it was on
@@ -236,6 +346,19 @@ impl Cleanup {
         self.drawn_edits.get_mut().clear();
         self.gen += 1;
         self.context = next;
+        // bound again to a report whose counts are kept, unchanged: they are taken back, each
+        // that held when it was left holding now in this generation. Each is shown exact only
+        // while what it was counted with (the Keep list, the room, the plan, where it goes) is
+        // as it is now ([`Cleanup::counted`]); the rest are counted again.
+        if let Some(i) = self.context.as_ref().and_then(|now| self.remembered.iter().position(|(c, _, _)| c.same(now))) {
+            let (_, gen, counted) = self.remembered.remove(i);
+            for (k, mut c) in counted {
+                if c.stamp.gen == gen {
+                    c.stamp.gen = self.gen;
+                    self.measured.insert(k, c);
+                }
+            }
+        }
         true
     }
 }
@@ -1068,6 +1191,9 @@ pub struct Stamp {
     /// Sent to the Recycle Bin: the room it had when read for the reviewed plan (None: not
     /// read).
     room: Option<u64>,
+    /// The Keep list it was counted with ([`Cleanup::set_keeps`]): one added since, here or in
+    /// another window, leaves more than was counted.
+    keep: Option<Arc<Vec<PathBuf>>>,
 }
 
 impl Selection {
@@ -1089,7 +1215,13 @@ impl Selection {
         context.dedup();
         let to_bin = goes_to_bin(f, self.bin_on);
         let room = if to_bin { self.rooms.get(&drive_of(&f.path)).copied() } else { None };
-        Stamp { gen: self.gen, action, context, to_bin, room }
+        Stamp { gen: self.gen, action, context, to_bin, room, keep: self.keep.clone() }
+    }
+
+    /// This selection with the Keep list `keep` as just read (None: it couldn't be read, and
+    /// nothing is counted or read in it).
+    pub fn with_keep(self, keep: Option<Vec<PathBuf>>) -> Selection {
+        Selection { keep: keep.map(Arc::new), ..self }
     }
 
     /// The count of `f` to make in this selection, on any thread; None when Sprawl doesn't
@@ -1140,8 +1272,15 @@ pub struct CountJob {
 #[cfg(any(test, feature = "test-support"))]
 pub static TEST_ROOMS: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
 
+/// Tests: each read of the Recycle Bin's room, with the thread it was made on (a count's worker
+/// reads it, never the window's thread).
+#[cfg(any(test, feature = "test-support"))]
+pub static TEST_ROOM_READS: std::sync::Mutex<Vec<(PathBuf, std::thread::ThreadId)>> = std::sync::Mutex::new(Vec::new());
+
 /// The room the Recycle Bin for `path` has now (0 where there is none).
 fn bin_room(path: &Path) -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    TEST_ROOM_READS.lock().unwrap().push((path.to_path_buf(), std::thread::current().id()));
     #[cfg(any(test, feature = "test-support"))]
     return TEST_ROOMS.lock().unwrap().iter().find(|(d, _)| path.starts_with(d)).map_or(u64::MAX, |r| r.1);
     #[cfg(not(any(test, feature = "test-support")))]
@@ -1181,8 +1320,13 @@ impl CountJob {
     pub fn preview(&self, spare: &clean::Spare, keep: usize) -> Option<(clean::Preview, Counted)> {
         // the selection's Keep list, whatever `spare` holds: a count made with another list
         // must not be kept as one of this selection's
+        self.preview_until(spare, keep, &|| false)
+    }
+
+    /// [`preview`](Self::preview), given up between folders once `stop` says so (None).
+    pub fn preview_until(&self, spare: &clean::Spare, keep: usize, stop: &dyn Fn() -> bool) -> Option<(clean::Preview, Counted)> {
         let spare = clean::Spare { plan_roots: Some(self.roots.clone()), keep: self.keep.to_vec(), ..spare.clone() };
-        let p = clean::preview_to(&self.path, &self.action, &spare, keep, self.stamp.to_bin)?;
+        let p = clean::preview_until(&self.path, &self.action, &spare, keep, self.stamp.to_bin, stop)?;
         let c = Counted { bytes: p.bytes, stamp: self.stamp.clone(), drive: drive_of(&self.path) };
         Some((p, c))
     }
@@ -1628,7 +1772,9 @@ impl Cleanup {
         if self.keeps != keeps || self.keeps_unknown {
             self.keeps = keeps.to_vec();
             self.keeps_unknown = false;
-            self.gen += 1;
+            // each count carries the list it was made with ([`Stamp`]): one made with another
+            // is no longer exact
+            self.figures += 1;
         }
     }
 
@@ -1636,7 +1782,7 @@ impl Cleanup {
     pub fn keeps_unreadable(&mut self) {
         if !self.keeps_unknown {
             self.keeps_unknown = true;
-            self.gen += 1;
+            self.figures += 1;
         }
     }
 
@@ -1652,26 +1798,34 @@ impl Cleanup {
 
     /// Count again, on a thread, what the run would free for each of `findings` whose figure
     /// may differ from the scan's ([`Cleanup::needs_count`]), in the selection as it is now
-    /// (`bin_on`, the setting), as the run counts it; the answers replace the earlier ones as
-    /// they come.
+    /// (`bin_on`, the setting), with the Keep list `spare` holds, as the run counts it; the
+    /// answers replace the earlier ones as they come.
     pub fn measure_to(&mut self, findings: Vec<Finding>, spare: clean::Spare, bin_on: bool) {
-        // counted with this Keep list, and the bin's room read again for them
-        self.set_keeps(&spare.keep);
-        self.read_bin_rooms(&findings, bin_on);
-        let sel = self.selection(bin_on);
-        let work: Vec<CountJob> = findings.iter().filter(|f| self.needs_count(f, bin_on)).filter_map(|f| sel.job(f)).collect();
-        if work.is_empty() {
+        let keep = spare.keep.clone();
+        self.count_in_worker(findings, spare, keep, Box::new(|_| Ok(())), bin_on, None);
+    }
+
+    /// Count, on a worker, what the run would free for each of `findings` whose figure may
+    /// differ from the scan's, in the selection as it is now (`bin_on`, the setting). The
+    /// worker reads what the counts are made with, never the window's thread: the Keep list
+    /// (`own_keep` with what `read` adds) and the Recycle Bin's room on each drive it sends
+    /// to; for a review, `plan`: the room for every drive the plan sends to, recorded as read
+    /// for it ([`Cleanup::read_plan_rooms`]). A count in hand that holds with what it read
+    /// isn't made again. A count still going is told to stop; nothing is started when there
+    /// is nothing to count or read.
+    pub fn count_in_worker(&mut self, findings: Vec<Finding>, spare: clean::Spare, own_keep: Vec<PathBuf>, read: KeepsRead, bin_on: bool, plan: Option<Vec<Finding>>) {
+        let work: Vec<Finding> = findings.into_iter().filter(|f| self.needs_count(f, bin_on)).collect();
+        if work.is_empty() && plan.is_none() {
             return;
         }
+        let mut keys = self.plan_keys();
+        keys.sort();
+        let job = CountWork { work, plan, keys, base: self.selection(bin_on), cached: self.measured.clone(), spare, own_keep, read, bin_on };
         let (tx, rx) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
         std::thread::spawn(move || {
-            for job in work {
-                if let Some((_, counted)) = job.preview(&spare, 0) {
-                    if tx.send((key(&job.path), counted)).is_err() {
-                        return;
-                    }
-                }
-            }
+            job.run(&tx, &flag);
             // over: the front end is woken to take the figures in (the end is seen once the
             // sender is gone)
             drop(tx);
@@ -1679,13 +1833,22 @@ impl Cleanup {
                 wake();
             }
         });
-        self.measuring = Some(rx);
+        // one still going is told to stop as it is replaced
+        self.measuring = Some(Counting { rx, stop });
     }
 
-    /// The answers of [`Cleanup::measure_to`] so far, taken in: None when no count is going,
-    /// else whether any came, and whether the count is over.
+    /// The word that stops the count going (tests: a replaced count is told to stop).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn counting_stop(&self) -> Option<Arc<AtomicBool>> {
+        self.measuring.as_ref().map(|c| c.stop.clone())
+    }
+
+    /// The answers of [`Cleanup::count_in_worker`] so far, taken in: None when no count is
+    /// going, else whether any came, and whether the count is over. What the worker read (the
+    /// Keep list, the rooms, the plan they were read for) is taken first: the counts are held
+    /// to it.
     pub fn poll_measured(&mut self) -> Option<(bool, bool)> {
-        let rx = self.measuring.as_ref()?;
+        let rx = &self.measuring.as_ref()?.rx;
         let mut got = Vec::new();
         let done = loop {
             match rx.try_recv() {
@@ -1698,9 +1861,26 @@ impl Cleanup {
             self.measuring = None;
         }
         let any = !got.is_empty();
-        for (k, c) in got {
-            self.measured.insert(k, c);
-            self.figures += 1;
+        for m in got {
+            match m {
+                CountMsg::Read { keep, rooms, plan } => {
+                    self.set_keeps(&keep);
+                    if !rooms.is_empty() {
+                        let mut all = (*self.bin_rooms).clone();
+                        all.extend(rooms);
+                        self.bin_rooms = Arc::new(all);
+                    }
+                    if let Some(plan) = plan {
+                        self.bin_plan = Some(plan);
+                    }
+                    self.figures += 1;
+                }
+                CountMsg::KeepsUnreadable => self.keeps_unreadable(),
+                CountMsg::Counted(k, c) => {
+                    self.measured.insert(k, c);
+                    self.figures += 1;
+                }
+            }
         }
         Some((any, done))
     }
@@ -5060,5 +5240,75 @@ mod run_tests {
         assert_eq!(not_cleaned("History", unclean), format!("History: not cleaned, the browser{}", &unclean["The browser".len()..]));
         assert_eq!(not_cleaned("History", "SQLite couldn't open it"), "History: not cleaned, SQLite couldn't open it");
         assert_eq!(not_cleaned("Cache", "its folder changed"), "Cache: not cleaned, its folder changed");
+    }
+
+    /// PR 36 round 3: a count replaced by another (a tab switched, a review opened again) is
+    /// told to stop, and a worker told to stop counts nothing more: it doesn't walk on.
+    #[test]
+    fn a_replaced_count_is_told_to_stop_and_counts_nothing_more() {
+        let dir = fixture("replaced");
+        let p = dir.join("a");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("data.bin"), b"12345").unwrap();
+        let f = finding(&p, Risk::Green, Remedy::Delete, Action::Remove);
+        let mut c = Cleanup::default();
+        c.toggle(key(&p));
+        c.measure_to(vec![f.clone()], clean::Spare::default(), false);
+        let first = c.counting_stop().unwrap();
+        assert!(!first.load(Ordering::SeqCst));
+        c.measure_to(vec![f.clone()], clean::Spare::default(), false);
+        assert!(first.load(Ordering::SeqCst), "the replaced count is told to stop");
+        // a worker told to stop counts nothing more
+        let work = |stopped: bool| {
+            let job = CountWork { work: vec![f.clone()], plan: None, keys: Vec::new(), base: c.selection(false), cached: Default::default(), spare: clean::Spare::default(), own_keep: Vec::new(), read: Box::new(|_| Ok(())), bin_on: false };
+            let (tx, rx) = channel();
+            job.run(&tx, &AtomicBool::new(stopped));
+            drop(tx);
+            rx.iter().filter(|m| matches!(m, CountMsg::Counted(..))).count()
+        };
+        assert_eq!(work(false), 1);
+        assert_eq!(work(true), 0, "told to stop: nothing counted");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PR 36 round 3: what was counted for a report comes back with it when the ticks are bound
+    /// to it again, unchanged: exact at once, with no count. Each count holds only while what it
+    /// was counted with is as it is now: a Keep added meanwhile makes it "up to".
+    #[test]
+    fn a_report_bound_again_takes_back_its_counts() {
+        let dir = fixture("bound-again");
+        let a = dir.join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("data.bin"), b"12345").unwrap();
+        let mut fa = finding(&a, Risk::Green, Remedy::Delete, Action::Remove);
+        fa.bytes = 5;
+        let known = Arc::new(sprawl_core::scan(&dir, |_| {}).unwrap());
+        let x = || SelectionContext::new(&known, vec![fa.clone()], vec![], vec![]);
+        let y = || SelectionContext::new(&known, vec![], vec![], vec![]);
+        let mut c = Cleanup::default();
+        c.bind(Some(x()));
+        c.toggle(key(&a));
+        c.measure_to(vec![fa.clone()], clean::Spare::default(), false);
+        let until = Instant::now() + Duration::from_secs(60);
+        while !matches!(c.poll_measured(), Some((_, true)) | None) {
+            assert!(Instant::now() < until, "the count never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(c.review_size(&fa, false), (5, false));
+        // bound to another report, then to this one again: its count is back, nothing counts
+        c.bind(Some(y()));
+        assert!(c.review_size(&fa, false).1);
+        c.toggle(key(&a));
+        c.bind(Some(x()));
+        assert_eq!(c.review_size(&fa, false), (5, false), "taken back: exact at once");
+        assert!(!c.is_measuring());
+        // a Keep added while another report had the ticks: the count is back, but not exact
+        c.bind(Some(y()));
+        c.set_keeps(&[a.join("data.bin")]);
+        c.toggle(key(&a));
+        c.bind(Some(x()));
+        assert_eq!(c.review_size(&fa, false), (5, true), "counted with another Keep list: up to");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

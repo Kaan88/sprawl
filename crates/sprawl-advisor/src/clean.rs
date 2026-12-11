@@ -1440,6 +1440,12 @@ pub fn preview(path: &Path, action: &Action, spare: &Spare, keep: usize) -> Opti
 /// several names is credited, as the walker credits it, once its last name here goes (the
 /// walker reads the count of names again as it opens each).
 pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_bin: bool) -> Option<Preview> {
+    preview_until(path, action, spare, keep, to_bin, &|| false)
+}
+
+/// [`preview_to`], given up (None: nothing counted) once `stop` says so: it is asked before
+/// each folder is listed, so a count no one waits for any more ends between folders.
+pub fn preview_until(path: &Path, action: &Action, spare: &Spare, keep: usize, to_bin: bool, stop: &dyn Fn() -> bool) -> Option<Preview> {
     if matches!(action, Action::Tool { .. } | Action::Link { .. } | Action::Reg { .. }) {
         return None;
     }
@@ -1546,6 +1552,9 @@ pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_b
     }
     // each item with its folder's crowd, as the run counts it ([`crowd`]): the root's leaves
     // out what Clear's first pick finds recent
+    if stop() {
+        return None;
+    }
     let kids = list(path).ok()?.0;
     let mut root_crowd = crowd(&kids, spare, pattern);
     let kids: Vec<PathBuf> = match cut {
@@ -1576,6 +1585,9 @@ pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_b
         }
         if plain_dir(&m) {
             if m.attrs & crate::dupes::NOT_LOCAL == 0 {
+                if stop() {
+                    return None;
+                }
                 let l = list(&k).map(|l| l.0).unwrap_or_default();
                 let n = crowd(&l, spare, pattern);
                 stack.extend(l.into_iter().map(|c| (c, n)));
@@ -7843,4 +7855,26 @@ pub(crate) mod tests {
         win::set_placeholder_mode(before);
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// PR 36 round 3: a count no one waits for any more ends between folders: [`preview_until`]
+    /// asks before each folder it lists, and once told to stop counts nothing.
+    #[test]
+    fn a_preview_told_to_stop_ends_between_folders() {
+        let base = std::env::temp_dir().join(format!("sprawl-preview-stop-{}-{}", std::process::id(), SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()));
+        for d in ["a", "b", "c", "a\\x", "b\\y"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+            std::fs::write(base.join(d).join("f.bin"), b"12345").unwrap();
+        }
+        let whole = preview_to(&base, &Action::Remove, &Spare::default(), 0, false).unwrap();
+        assert_eq!(whole.files, 5);
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 2
+        };
+        assert!(preview_until(&base, &Action::Remove, &Spare::default(), 0, false, &stop).is_none(), "told to stop: nothing counted");
+        assert_eq!(asked.get(), 3, "asked once per folder, and no folder listed after the answer");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }
