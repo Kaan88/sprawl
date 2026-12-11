@@ -109,7 +109,7 @@ impl State {
         }
         let n = t.nodes.len();
         // lens codes from the report: risk of each node, and the growth codes
-        let sprawl_shell::advisor_report::MapInputs { risk, reclaim, owners } = self.advice().map(|r| sprawl_shell::advisor_report::map_inputs(&t, r)).unwrap_or_default();
+        let sprawl_shell::advisor_report::MapInputs { risk, reclaim, owners, .. } = self.advice().map(|r| sprawl_shell::advisor_report::map_inputs(&t, r)).unwrap_or_default();
         let growth: Option<std::sync::Arc<Vec<u8>>> = self.advisor.growth_lens.as_ref().filter(|(g, l)| *g == self.tree_gen && l.len() == n).map(|(_, l)| l.clone());
         // the colours themselves: sprawl-map's, without a window
         let out = sprawl_map::views::node_colours(&t, paint, &risk, growth.as_ref().map(|g| g.as_slice()), &owners, &self.colours);

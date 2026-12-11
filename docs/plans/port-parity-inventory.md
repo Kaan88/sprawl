@@ -11,21 +11,21 @@ Read-only audit by a GPT-6.2 Sol worker of `v1.0.16` against `port/next-preview`
 | 5 | merged (PR 35, 1d15accc) |
 | 6 | merged (PR 32, a8ad5647) |
 | 7 | PR 37, in review |
-| 8 | PR 39, round 2 |
+| 8 | merged (PR 39, 4724e7a0) |
 | 9 | part 1 merged (PR 33, 9bec49f6); part 2 deferred to 2.1 |
 | 10 | deferred to 2.1 |
-| 11 | not started |
+| 11 | building (`port/port-keep-remembered`) |
 | 12 | deferred to 2.1 |
-| 13 | building (`port/port-manual-delete`) |
+| 13 | merged (PR 41, d3439464) |
 | 14 | deferred to 2.1 |
 | 15 | deferred to 2.1 |
 | 16 | deferred to 2.1 |
 | 17 | deferred to 2.1 |
-| 18 | not started |
-| 19 | not started |
-| 20 | 2.0: stand-in only (`--check` quiet); full feature 2.1 |
-| 21 | 2.0: stand-in only (`--mcp` says 2.1); full feature 2.1 |
-| 22 | not started |
+| 18 | 18a merged (PR 43, 4fec2191); 18b+18c PR 46, in review |
+| 19 | PR 47, in review |
+| 20 | stand-in merged (PR 40, e163877f): `--check` exits quietly; full feature 2.1 |
+| 21 | stand-in merged (PR 40, e163877f): `--mcp` says 2.1; full feature 2.1 |
+| 22 | 22a merged (PR 42, bb389a4e); 22b PR 45, round 2 |
 | 23 | deferred to 2.1 |
 | 24 | not started |
 

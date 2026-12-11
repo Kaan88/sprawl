@@ -14,37 +14,18 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
-use sprawl_advisor::llm::http;
 use sprawl_install::setup::{clean_stage, remove_old, swap_in, STAGE};
-use sprawl_install::{newer, verify, FileEntry, MANIFEST, PUBLIC_KEYS, REPO, SIGNATURE};
+use sprawl_install::{newer, REPO};
+// Looking for a release (the check, its signed list, when a look is due, its words) is shared
+// with the other front end: sprawl-shell's update_logic.
+use sprawl_shell::update_logic::{self as logic, auto_allowed, check, fetch, guarded, plain, Avail};
 
 use crate::bindings::Microsoft::UI::Xaml::{UIElement, Visibility};
 use crate::state::{find, text, State};
 
-/// This version. Only debug builds accept the update-test override; production's floor is
-/// always the compiled version, regardless of the process environment.
+/// This version (see `sprawl_shell::update_logic::current`).
 pub(crate) fn current() -> &'static str {
-    #[cfg(not(debug_assertions))]
-    { env!("CARGO_PKG_VERSION") }
-    #[cfg(debug_assertions)]
-    {
-    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    V.get_or_init(|| std::env::var("SPRAWL_PRETEND_VERSION").ok().filter(|v| sprawl_install::parse_version(v).is_some()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()))
-    }
-}
-
-#[cfg(all(test, not(debug_assertions)))]
-#[test]
-fn release_version_is_always_the_compiled_floor() {
-    assert_eq!(current(), env!("CARGO_PKG_VERSION"));
-}
-
-/// Whether the automatic update check may go out: only once the setup wizard has been
-/// finished or skipped, so the welcome's "nothing that sends data is on unless you choose it"
-/// holds until the user has seen the Network page (Astra R06). Help > Check for updates is
-/// the user's own choice and isn't held.
-fn auto_allowed(wizard_done: bool) -> bool {
-    wizard_done
+    logic::current()
 }
 
 #[test]
@@ -53,21 +34,7 @@ fn the_first_check_waits_for_the_wizard() {
     assert!(auto_allowed(true));
     // the first frame holds the check, and the wizard's end lets it go (update_poll)
     let src = include_str!("update.rs");
-    assert!(src.contains("self.update.held = true;") && src.contains("self.update.next = Some(std::time::Instant::now());"));
-}
-
-/// Where releases and their files may come from (a download redirects to GitHub's storage).
-/// The storage host has changed before, so any host under githubusercontent.com will do; the
-/// signature and the hashes are what make a file trusted, not where it came from.
-const HOSTS: [&str; 3] = ["api.github.com", "github.com", ".githubusercontent.com"];
-
-#[derive(Clone)]
-pub(crate) struct Avail {
-    pub(crate) version: String,
-    pub(crate) notes: String,
-    files: Vec<(FileEntry, String)>,
-    /// The release's Setup and where to get it, when its signed list has one.
-    setup: Option<(FileEntry, String)>,
+    assert!(src.contains("self.update.schedule.first_look(") && src.contains("self.update.schedule.release("));
 }
 
 enum Msg {
@@ -407,8 +374,8 @@ pub(crate) struct Updater {
     started: bool,
     /// Downloading or swapping: the buttons do nothing meanwhile.
     pub(crate) applying: bool,
-    /// When a Sprawl left open looks again (a day after the last look).
-    next: Option<std::time::Instant>,
+    /// When looks are due: at start, once the wizard lets them, and a day after the last.
+    schedule: logic::Schedule,
     /// Started by an elevated copy to install this version without administrator rights.
     /// Cleared by the first check's answer, whatever it is.
     pub(crate) resume: Option<String>,
@@ -419,9 +386,6 @@ pub(crate) struct Updater {
     all_users: bool,
     /// The user agreed to close the other Sprawl processes for this update.
     others_ok: bool,
-    /// The first start's automatic check waits for the setup wizard (whose Network page has
-    /// this switch) to be finished or skipped: nothing goes out before the user has seen it.
-    held: bool,
 }
 
 impl Updater {
@@ -462,55 +426,6 @@ fn hand_off_unelevated(version: &str) -> Result<(), String> {
         .map_err(|e| format!("could not start Sprawl without administrator rights ({e})"))
 }
 
-/// How often a Sprawl left open looks again.
-const AGAIN: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
-
-/// The API answer, through the same redirect rules as a download (a renamed repository answers
-/// with a redirect).
-fn get_json(url: &str) -> Result<serde_json::Value, String> {
-    let headers = [("Accept", "application/vnd.github+json".to_string()), ("User-Agent", format!("Sprawl/{}", current()))];
-    let body = http::download(url, &HOSTS, &headers, 4 << 20, Duration::from_secs(20))?;
-    serde_json::from_slice(&body).map_err(|e| e.to_string())
-}
-
-/// Run `f`, turning a panic into an error, so a worker can always answer.
-fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err("something went wrong inside Sprawl".into()))
-}
-
-fn fetch(url: &str, max: usize) -> Result<Vec<u8>, String> {
-    http::download(url, &HOSTS, &[("User-Agent", format!("Sprawl/{}", current()))], max, Duration::from_secs(120))
-}
-
-/// Ask GitHub for the latest release; if it's newer (or `any`), fetch and check its signed
-/// manifest.
-fn check(any: bool) -> Result<Option<Avail>, String> {
-    let rel = get_json(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
-    let tag = rel["tag_name"].as_str().ok_or("the release has no version")?;
-    let version = tag.trim_start_matches('v').to_string();
-    if !newer(&version, current()) && !(any && sprawl_install::parse_version(&version).is_some()) {
-        return Ok(None);
-    }
-    let assets: Vec<(String, String)> = rel["assets"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|x| Some((x["name"].as_str()?.to_string(), x["browser_download_url"].as_str()?.to_string()))).collect())
-        .unwrap_or_default();
-    let url = |name: &str| assets.iter().find(|(n, _)| n == name).map(|(_, u)| u.clone()).ok_or(format!("the release has no {name}"));
-    let manifest = fetch(&url(MANIFEST)?, 1 << 20)?;
-    let sig = fetch(&url(SIGNATURE)?, 4 << 10)?;
-    let m = verify(&manifest, &sig, &PUBLIC_KEYS)?;
-    if m.version != version {
-        return Err(format!("the release says {version} but its files say {}", m.version));
-    }
-    let files = m.files.into_iter().map(|f| url(&f.name).map(|u| (f, u))).collect::<Result<Vec<_>, _>>()?;
-    let setup = match m.setup {
-        Some(f) => Some((f.clone(), url(&f.name)?)),
-        None => None,
-    };
-    let notes = rel["body"].as_str().unwrap_or("").to_string();
-    Ok(Some(Avail { version, notes, files, setup }))
-}
-
 /// A downloaded file waiting to be swapped in: name, where it is, its expected SHA-256.
 type Staged = Vec<(String, PathBuf, String)>;
 
@@ -541,21 +456,6 @@ fn stage(a: &Avail, dir: &std::path::Path, progress: &dyn Fn(String)) -> Result<
         out.push((f.name.clone(), p, f.sha256.clone()));
     }
     Ok(out)
-}
-
-/// Plain text from the release notes (Markdown): bullets as dots, headings and emphasis bare.
-fn plain(md: &str) -> String {
-    md.lines()
-        .map(|l| {
-            let t = l.trim_end();
-            let t = t.trim_start_matches('#').trim_start();
-            let t = if let Some(r) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) { format!("\u{2022} {r}") } else { t.to_string() };
-            t.replace("**", "").replace('`', "")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
 }
 
 impl State {
@@ -613,7 +513,7 @@ impl State {
             clean_setup_downloads();
             }
             // every start looks (a release since yesterday's look is offered at once)
-            self.update.next = Some(std::time::Instant::now() + AGAIN);
+            self.update.schedule.start(std::time::Instant::now());
             if let Some(e) = self.update.resume_error.take() {
                 text(&self.root, "FootLeft", &e);
             }
@@ -623,20 +523,14 @@ impl State {
             if self.update.resume.is_some() && self.shot.is_none() && !crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
                 text(&self.root, "FootLeft", "Installing the update without administrator rights...");
                 self.update_check(true);
-            } else if self.update_auto() {
+            } else if self.update.schedule.first_look(self.update_auto(), self.settings.bool("wizard_done") == Some(true)) {
                 self.update_check(false);
-            } else if !auto_allowed(self.settings.bool("wizard_done") == Some(true)) {
-                self.update.held = true;
             }
         }
         // the wizard was finished or skipped: the first look happens now, if the switch is on
-        if self.update.held && auto_allowed(self.settings.bool("wizard_done") == Some(true)) {
-            self.update.held = false;
-            self.update.next = Some(std::time::Instant::now());
-        }
+        self.update.schedule.release(std::time::Instant::now(), self.settings.bool("wizard_done") == Some(true));
         // left open: a day later, unless a release is already offered or a check is running
-        if self.update.next.is_some_and(|t| std::time::Instant::now() >= t) && self.update.rx.is_none() && self.update.avail.is_none() {
-            self.update.next = Some(std::time::Instant::now() + AGAIN);
+        if self.update.schedule.due(std::time::Instant::now(), self.update.rx.is_none() && self.update.avail.is_none()) {
             if self.update_auto() {
                 self.update_check(false);
             }

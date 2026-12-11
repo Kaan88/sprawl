@@ -109,6 +109,9 @@ pub struct Done {
     pub stopped: bool,
     /// The first error seen, for the log.
     pub first_error: Option<String>,
+    /// No worker could start ([`compress_on`]'s setup failed on each), so no file was opened:
+    /// why.
+    pub refused: Option<String>,
 }
 
 /// Read `root` for [`compress`]. `check(path, is_dir)` is asked of every item: `Err` refuses
@@ -177,6 +180,17 @@ pub fn plan(root: &Path, check: &dyn Fn(&Path, bool) -> Result<bool, String>, st
 /// about every 100 ms with how much of [`Plan::bytes`] has been gone through. Stop ends it
 /// after the files being compressed at that moment.
 pub fn compress(plan: &Plan, alg: Alg, stop: &AtomicBool, progress: &mut dyn FnMut(u64)) -> Done {
+    compress_on(plan, alg, stop, &|| Ok(Box::new(())), progress)
+}
+
+/// What a worker of [`compress_on`] holds while it works, from its setup.
+pub type WorkerSetup<'a> = &'a (dyn Fn() -> Result<Box<dyn std::any::Any>, String> + Sync);
+
+/// [`compress`], with `setup` run on each worker thread before it opens anything; what it gives
+/// is held until the worker ends, and dropped on that thread. Err: that worker takes no file
+/// (the others take them); when none could start, no file is opened and [`Done::refused`]
+/// says why.
+pub fn compress_on(plan: &Plan, alg: Alg, stop: &AtomicBool, setup: WorkerSetup, progress: &mut dyn FnMut(u64)) -> Done {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8).min(plan.files.len().max(1));
     let next = AtomicUsize::new(0);
     let gone_through = AtomicU64::new(0);
@@ -186,6 +200,14 @@ pub fn compress(plan: &Plan, alg: Alg, stop: &AtomicBool, progress: &mut dyn FnM
             .map(|_| {
                 s.spawn(|| {
                     let mut d = Done::default();
+                    let _held = match setup() {
+                        Ok(h) => h,
+                        Err(why) => {
+                            d.refused = Some(why);
+                            finished.fetch_add(1, Ordering::Relaxed);
+                            return d;
+                        }
+                    };
                     loop {
                         if stop.load(Ordering::Relaxed) {
                             d.stopped = true;
@@ -229,6 +251,9 @@ pub fn compress(plan: &Plan, alg: Alg, stop: &AtomicBool, progress: &mut dyn FnM
     });
     progress(gone_through.load(Ordering::Relaxed));
     let mut out = Done::default();
+    if results.iter().all(|d| d.refused.is_some()) {
+        out.refused = results.iter().find_map(|d| d.refused.clone());
+    }
     for d in results {
         out.compressed += d.compressed;
         out.before += d.before;

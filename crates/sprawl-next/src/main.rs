@@ -62,15 +62,21 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod wording_tests;
 mod activity;
 #[cfg(test)]
 mod activity_tests;
 mod advisor_draw;
+mod advisor_more_draw;
 mod advisor_page;
 mod clean_flow;
 mod cleaners_draw;
 mod cleaners_page;
 mod clock;
+mod delete_draw;
+mod delete_host;
+mod deleting;
 pub(crate) mod file_view;
 pub(crate) mod find;
 mod flow_draw;
@@ -84,6 +90,10 @@ mod map_draw;
 mod map_bench;
 mod map_host;
 mod map_shot;
+mod update_bar;
+mod updates;
+#[cfg(test)]
+mod updates_tests;
 pub(crate) mod menus;
 pub(crate) mod page;
 mod question;
@@ -295,6 +305,8 @@ pub(crate) enum Msg {
     Changed,
     /// What the History writer said, and the generation of the scan it saved.
     SnapshotWarning(u64, String),
+    /// A look for a newer release answered.
+    Update(updates::Answer),
 }
 
 /// The search worker's next job: it waits for one, and of those that came meanwhile takes only
@@ -426,6 +438,8 @@ impl Marks {
 
 struct Next {
     page: Page,
+    /// The Cleaners tab was told a manual Delete runs (`delete_host::delete_settle`).
+    delete_file_op: bool,
     proxy: Option<Proxy<Msg>>,
     /// The settings file being read, on a thread started first thing in `main` so the read
     /// runs beside the making of the window; taken when the window exists.
@@ -483,6 +497,8 @@ struct Next {
     under_asked: bool,
     /// The drives have been asked for (once the first frame is on screen).
     drives_asked: bool,
+    /// Help > Check for Updates and the automatic look: its worker's state and what is offered.
+    updater: updates::Updater,
     drive_request_pending: bool,
     local_inventory: drives::LocalVolumes,
     /// Only a complete inventory makes an unlisted letter unavailable at this time.
@@ -501,6 +517,9 @@ struct Next {
     settings_open: Option<Box<settings_page::SettingsPage>>,
     /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
     theme_io: settings_host::ThemeIo,
+    /// "Scan with Sprawl" in Explorer: the registry's only in the window `main` makes; every
+    /// other `Next` (tests, pictures) has the one that touches nothing.
+    explorer_menu: settings_data::MenuIo,
     title_before: Option<String>,
     mode: usize,
     /// The newest scan started, and the one asked for while another was stopping.
@@ -868,7 +887,7 @@ impl SettingsWriter {
                     staged.set("lastTab", tab);
                 }
                 attempt.write(&mut staged, save)
-            }).map(|()| staged).map_err(|e| format!("Couldn't save the settings: {e}"));
+            }).map(|()| staged).map_err(|e| settings_save_failed(&e));
             let scope = (written.is_ok() && scope_changed).then(|| revision.fetch_add(1, Ordering::SeqCst) + 1);
             let mut failed = None;
             if let (Ok(s), Some(keep)) = (&written, requested_keep) {
@@ -921,7 +940,8 @@ fn save_settings_with(batch: &[(&'static str, String)], history: Option<HistoryC
     if let Some(why) = s.unreadable() {
         return Err(format!("Settings couldn't be read ({why}), so this change wasn't saved."));
     }
-    // a file the readers would refuse is never written (the WinUI front end's saves do not ask)
+    // a file the readers would refuse is never written (every copy's save checks, the WinUI
+    // front end's too: asking changes nothing)
     s.check_writes();
     for (key, value) in batch {
         s.set(key, value.clone());
@@ -929,8 +949,14 @@ fn save_settings_with(batch: &[(&'static str, String)], history: Option<HistoryC
     if let Some(choice) = history {
         s.stage_search_history(choice);
     }
-    save(&mut s).map_err(|e| format!("Couldn't save the settings: {e}"))?;
+    save(&mut s).map_err(|e| settings_save_failed(&e))?;
     Ok(s)
+}
+
+/// What a failed settings save says: its checks' refusal as it is (a sentence of its own),
+/// anything else after "Couldn't save the settings".
+fn settings_save_failed(e: &std::io::Error) -> String {
+    sprawl_shell::settings::save_error_words("Couldn't save the settings", e)
 }
 
 /// How long a Save waits for the writer before reporting that it is still in flight.
@@ -1024,10 +1050,14 @@ impl Next {
     /// The window's shortcut `event` is, unless a box's edit menu is open: the menu is a popup,
     /// and the keys are its own while it is (the boxes get the event next, in `event`).
     fn shortcut(&self, event: &Event) -> Option<(Cmd, bool)> {
-        if self.page.input.menu_open() || self.page.filter_input.menu_open() {
+        // a box's edit menu, or the manual Delete's sheet (which takes every event first): the
+        // keys are theirs
+        if self.page.input.menu_open() || self.page.filter_input.menu_open() || self.page.deleting.modal() {
             return None;
         }
-        window_shortcut(event)
+        // Delete and Shift+Delete are a box's own editing keys while it has the keyboard: the
+        // window's boxes, or the shown page's (the Cleaners and Advisor goal boxes)
+        window_shortcut(event).filter(|(cmd, _)| !matches!(cmd, Cmd::Delete(_)) || !(self.typing_box() || self.page_box_has_keyboard()))
     }
 }
 
@@ -1146,6 +1176,7 @@ impl Next {
     fn new(page: Page, settings: Option<std::thread::JoinHandle<Settings>>, folders: Vec<PathBuf>, time: bool, seconds: Option<u64>, marks: Marks) -> Next {
         Next {
             page,
+            delete_file_op: false,
             proxy: None,
             settings,
             folders,
@@ -1180,6 +1211,7 @@ impl Next {
             under: None,
             under_asked: false,
             drives_asked: false,
+            updater: updates::Updater::default(),
             drive_request_pending: false,
             local_inventory: Default::default(),
             inventory_at: None,
@@ -1193,6 +1225,7 @@ impl Next {
             drive_fixtures: Default::default(),
             settings_open: None,
             theme_io: settings_host::ThemeIo::SYSTEM,
+            explorer_menu: settings_data::MenuIo::NONE,
             title_before: None,
             mode: 0,
             scan_gen: 0,
@@ -1969,7 +2002,8 @@ impl Next {
                 self.page.search_map = !self.page.search_map;
                 self.page.said = None;
             }
-            Hover::DeleteBtn => self.page.said = Some(search_ui::NOT_HERE_DELETE.into()),
+            // the same Delete as the key and the menu (to the Recycle Bin), on the picked results
+            Hover::DeleteBtn => self.delete_command(false),
             Hover::Scope => {
                 self.open_scope_menu(l.scope, discover_search_drives);
             }
@@ -2111,6 +2145,14 @@ impl Next {
         if let Some(card) = &mut p.help_card {
             card.cancel_press();
         }
+        if let Some(m) = p.deleting.modals.front_mut() {
+            m.ui().armed = None;
+        }
+        p.delete_card.armed = false;
+        p.delete_bar.cancel();
+        if let Some(bar) = &mut p.update_bar {
+            bar.cancel_press();
+        }
         self.pending_map_reveal = None;
         self.map_press_due = None;
         self.header_down = false;
@@ -2230,6 +2272,11 @@ impl Next {
         // the question is modal to this window
         let owner = winicon::hwnd(cx.window());
         let mut ask = |title: &str, text: &str, button: &str| advisor_page::ask_dialog(owner, title, text, button);
+        // a manual Delete running is asked about the same way (1.0.16's `ask_close`)
+        if self.delete_hold_close(&mut ask) {
+            cx.request_redraw_all();
+            return;
+        }
         if self.page.slots.iter_mut().any(|s| s.hold_close(&mut ask)) {
             // what a body that kept the window open says goes in the footer, whatever tab is on
             self.take_said();
@@ -2293,7 +2340,8 @@ impl Next {
     /// for a close has stopped.
     fn take_background(&mut self) -> bool {
         let mut rescans = Vec::new();
-        let mut close = false;
+        // the manual Delete's check and run first (its rescans go in as it ends)
+        let mut close = self.delete_background();
         for slot in &mut self.page.slots {
             let b = slot.background();
             // what a clean-up changed goes into the scan it ran on only: one that replaced it
@@ -2371,6 +2419,9 @@ impl Next {
 
     fn apply_startup_settings(&mut self, settings: &Settings, now: Instant) -> Option<Source> {
         self.page.apply_settings(settings);
+        // as 1.0.16's `apply_settings`: the old name's entry moved over, then the tick read
+        (self.explorer_menu.migrate)();
+        self.page.set_explorer_menu((self.explorer_menu.installed)());
         if self.bench.is_some() {
             return self.bench_begin(now).map(Source::Folder);
         }
@@ -2403,6 +2454,8 @@ impl Next {
     /// [`show_tab`](Self::show_tab) at `now`.
     fn show_tab_at(&mut self, now: Instant, i: usize) {
         if i <= page::ABOUT_TAB && i != self.page.tab {
+            // a Delete's check before its question is for the picks of the tab left
+            self.delete_cancel_check();
             // the picks made on the tab go with it (a lost keyboard only lets go of presses)
             if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
                 body.leave();
@@ -3253,6 +3306,14 @@ impl Next {
         self.write_setting(key, if on { "1" } else { "0" }.into());
     }
 
+    /// Options > Add "Scan with Sprawl" to Explorer: the entry added or removed, and what 1.0.16
+    /// said of it in the footer. The tick is then what the registry has.
+    fn toggle_explorer_menu(&mut self) {
+        let on = !self.page.explorer_menu;
+        self.page.said = Some(explorer_menu_said((self.explorer_menu.set)(on), on).into());
+        self.page.set_explorer_menu((self.explorer_menu.installed)());
+    }
+
     fn choose_units(&mut self, name: &'static str) {
         self.page.set_units(name);
         self.write_setting("units", name.into());
@@ -3306,6 +3367,8 @@ impl Next {
         }
         match cmd {
             Cmd::Off | Cmd::About | Cmd::Shortcuts | Cmd::Settings | Cmd::Tweaks => {}
+            Cmd::CheckUpdates => self.update_look(true),
+            Cmd::UpdatesAuto => self.update_switch(),
             Cmd::ScanAgain => self.scan_command(cx, "mScan"),
             Cmd::SelectFolder | Cmd::SelectMultiple => {
                 if let Some(owner) = winicon::hwnd(cx.window()) {
@@ -3370,6 +3433,7 @@ impl Next {
                 let on = !self.page.header.auto_scan;
                 self.switch("oAuto", on);
             }
+            Cmd::ExplorerMenu => self.toggle_explorer_menu(),
             Cmd::Sort(_) | Cmd::Reverse | Cmd::SortTitle(_) => unreachable!("handled by dispatch_options"),
             Cmd::View(ViewCmd::CopyInfo) => self.copy_info(&view_of(cx), platform::set_clipboard_text),
             // folding and the parent are Tree View's, whichever tab is shown
@@ -3383,6 +3447,7 @@ impl Next {
             }
             Cmd::Units(name) => self.choose_units(name),
             Cmd::Tab(i) => self.show_tab(cx, i),
+            Cmd::Delete(permanent) => self.delete_command(permanent),
         }
         cx.request_redraw_all();
     }
@@ -3585,7 +3650,8 @@ impl Next {
             target.paths
         };
         match cmd {
-            RowCmd::Off => RowRun::Nothing,
+            // the deletes go through the manual Delete before this (`delete_row_menu`)
+            RowCmd::Off | RowCmd::Delete(_) => RowRun::Nothing,
             RowCmd::ExpandAll => RowRun::View(page::TREE_TAB, ViewCmd::ExpandAll),
             RowCmd::CopyInfo => RowRun::View(if target.surface == Surface::Files { page::FILES_TAB } else { page::TREE_TAB }, ViewCmd::CopyInfo),
             _ if paths.is_empty() => RowRun::Nothing,
@@ -3627,9 +3693,32 @@ impl Next {
             cx.request_redraw_all();
             return;
         }
+        if let RowCmd::Delete(permanent) = cmd {
+            self.delete_row_menu(permanent, target);
+            cx.request_redraw_all();
+            return;
+        }
         let action = self.resolve_row(cmd, target);
         self.run_row_action(cx, action);
         cx.request_redraw_all();
+    }
+
+    /// The row menu's Delete and Delete Permanently, on what the menu was opened on: a map tile
+    /// alone, Search's results while their answer is the one on screen, a view's picks.
+    fn delete_row_menu(&mut self, permanent: bool, target: Target) {
+        self.page.said = None;
+        if let Some(tile) = &target.tile {
+            return self.delete_tile(tile, permanent);
+        }
+        if let Some(s) = &target.search {
+            if (s.gen, s.place_gen) != (self.page.hits.gen, self.page.place_gen) || !self.page.live() {
+                self.page.said = Some("The results changed since that menu was opened, so nothing was done.".into());
+                return;
+            }
+            self.delete_search_rows(&s.rows, permanent);
+            return self.delete_settle();
+        }
+        self.delete_command(permanent);
     }
 
     fn run_row_action(&mut self, cx: &mut Cx<'_, Msg>, action: RowRun) {
@@ -4226,6 +4315,14 @@ impl Next {
         self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()).and_then(|b| b.typing())
     }
 
+    /// The shown tab's page has a text box with the keyboard, under the same conditions as
+    /// `body_box` (the page has the keyboard, no popup is open).
+    fn page_box_has_keyboard(&self) -> bool {
+        let p = &self.page;
+        !p.on_search() && !self.popup_open() && p.focus == Focus::Rows && !p.strip.is_active()
+            && p.slots.get(p.tab).and_then(|s| s.body_ref()).is_some_and(|b| b.box_has_keyboard())
+    }
+
     /// Where the input method's window goes for the shown page's box.
     fn body_ime(&mut self) -> Option<Rect> {
         self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()).and_then(|b| b.ime_rect())
@@ -4310,6 +4407,16 @@ impl Next {
             }
             Took::Tab(i) => {
                 self.show_tab(cx, i);
+                cx.request_redraw_all();
+                true
+            }
+            Took::Delete { node, path } => {
+                self.delete_advisor(node, &path);
+                cx.request_redraw_all();
+                true
+            }
+            Took::Map(ask) => {
+                self.map_ask(&view_of(cx), cx.now(), ask);
                 cx.request_redraw_all();
                 true
             }
@@ -4704,6 +4811,15 @@ impl Next {
                 }
             }
         }
+        // the manual Delete's question or message takes every event; its card, the presses on it
+        if self.delete_event(cx, &event) {
+            return;
+        }
+        // the update bar, when no popup is over it
+        if self.update_bar_event(&event) {
+            cx.request_redraw_all();
+            return;
+        }
         // the popups first: the list of what runs, the menus of columns and rows, the picker's
         // list, then the bar
         match self.activity_input(w, h, &event) {
@@ -4734,6 +4850,11 @@ impl Next {
             if !repeat {
                 self.run(cx, cmd);
             }
+            return;
+        }
+        // Esc cancels a Delete's check before its question (1.0.16's `stop_scan`)
+        if delete_host::is_escape(&event) && self.delete_cancel_check() {
+            cx.request_redraw_all();
             return;
         }
         if let Event::Key(key) = &event {
@@ -5079,6 +5200,9 @@ impl App for Next {
         views_body::wake_with(move || {
             proxy.send(Msg::Prepared);
         });
+        // a count of what the "up to" items would free wakes it too: its figures are taken in
+        // on the wake (the Advisor's poll), not at the next press or move
+        sprawl_shell::cleanup_logic::wake_counts_with(views_body::wake);
         winicon::set(cx.window());
         self.marks.step("window icon set");
         // the map's device and shaders are made on a thread of their own meanwhile
@@ -5158,6 +5282,7 @@ impl App for Next {
                 }
                 Msg::Welcome(..) => return,
                 Msg::Prepared => self.background(cx),
+                Msg::Update(answer) => self.update_answer(answer),
                 Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
                 Msg::Picked(..) => return,
                 Msg::ScanHere(ask, folder) => {
@@ -5181,6 +5306,11 @@ impl App for Next {
             if let Some(at) = changes_rearm(more, cx.now()) {
                 cx.timer_at("changes", at);
             }
+            cx.request_redraw_all();
+            return;
+        }
+        if name == "update" {
+            self.update_tick(cx.now(), |at| cx.timer_at("update", at));
             cx.request_redraw_all();
             return;
         }
@@ -5304,6 +5434,7 @@ impl App for Next {
             cx.animating(r);
         }
         self.register_body_timer(|name, at| cx.timer_at(name, at));
+        self.update_tick(cx.now(), |at| cx.timer_at("update", at));
         if self.page.header.job.is_some() && self.page.show_header {
             // the bar runs and the count of items read goes up while a scan reads
             cx.animating(header::cards(l.cards).select);
@@ -5414,7 +5545,7 @@ impl Next {
     /// menu, the drive picker's list, a Search menu): the boxes do not have the keyboard meanwhile.
     fn popup_open(&self) -> bool {
         let p = &self.page;
-        p.help_card.is_some() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
+        p.help_card.is_some() || p.deleting.modal() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
     }
 
     /// The box that has the keyboard and takes typing: the search box on its page, or the filter
@@ -5554,6 +5685,8 @@ pub(crate) struct Args {
     tab: Option<usize>,
     about: bool,
     shortcuts: bool,
+    /// `--update-offer`: the update bar, with release notes made up for the picture.
+    update_offer: bool,
     coverage: bool,
     menu: Option<(String, usize)>,
     /// Pictures only: the menu is opened by a press on its title, as the pointer opens it (no
@@ -5619,6 +5752,9 @@ pub(crate) struct Args {
     put_back: Option<String>,
     /// Pictures only: the Advisor page's steps (`--advisor <step>`, repeatable).
     advisor: Vec<String>,
+    /// Pictures only: the manual Delete's card, question or message (`--delete <step>`; see
+    /// `Deleting::picture`).
+    delete: Option<String>,
     /// Pictures only: the Advisor's report made on a tab that shows the map (`--advised`), so
     /// the Risk and Owner colours have a report to colour from.
     advised: bool,
@@ -5641,7 +5777,7 @@ impl Args {
 /// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
 /// `--seconds` with no number, would otherwise open a window that writes the user's settings.
 fn args() -> Result<Args, String> {
-    args_from(std::env::args_os().skip(1))
+    args_from(legacy_command_line().into_iter())
 }
 
 fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, String> {
@@ -5669,6 +5805,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             }
             Some("--about") => a.about = true,
             Some("--shortcuts") => a.shortcuts = true,
+            Some("--update-offer") => a.update_offer = true,
             Some("--coverage") => a.coverage = true,
             Some("--tab") => a.tab = text().parse().ok().filter(|t| *t < page::TABS.len()),
             Some("--menu") => {
@@ -5724,14 +5861,19 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--open") => a.open = Some(text()),
             Some("--put-back") => a.put_back = Some(text()),
             Some("--advisor") => a.advisor.push(text()),
+            Some("--delete") => a.delete = Some(text()),
             Some("--advised") => a.advised = true,
             Some("--activity") => a.activity = Some(picture_running(&text())?),
             Some("--activity-open") => a.activity_open = true,
-            _ => a.folders.push(PathBuf::from(x)),
+            // a folder or drive; Explorer's "Scan with Sprawl" gives a drive's root as `C:"`
+            _ => a.folders.push(PathBuf::from(sprawl_shell::explorer_menu::folder_arg(x))),
         }
     }
     Ok(a)
 }
+
+/// The release notes the `--update-offer` picture shows (Markdown, as a release's body is).
+const UPDATE_OFFER_NOTES: &str = "- **Sprawl 2.0** runs on a new window toolkit\n- Search, Advisor and Cleaners keep their rules\n- Faster first paint\n- `Settings` has every section on one page\n\n## Fixes\n- The map keeps its place after a rescan\n- Cleaners lists what a clean-up would free before it runs\n- Recent searches stay on this PC";
 
 /// The jobs a picture shows in the activity pill: `scan=Games,filter,drives=E:;F:,cleanup=TabCleaners`.
 fn picture_running(spec: &str) -> Result<sprawl_shell::jobs::Running, String> {
@@ -5984,7 +6126,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
         let whole = page.tree.clone();
         let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began: page.began, scan_id: page.scan_id, scanning: false, filtered: page.filter_on() };
-        let pic = Picture { advisor: a.advisor.clone(), ..Picture::default() };
+        let pic = Picture { advisor: a.advisor.clone(), history: a.history_root.clone(), ..Picture::default() };
         if let Some(body) = page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()) {
             body.picture(&pic, l.pane, &f)?;
         }
@@ -5999,7 +6141,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     // a tab with a view in it: set up as the flags ask, over its own layout (drawn above)
     let mut view_row_menu = None;
     if !page.on_search() && page.slots.get(page.tab).is_some_and(|s| s.is_built()) {
-        let pic = Picture { expand: a.expand, picks: a.picks.clone(), run: a.run, sorts: a.sorts.clone(), show: a.show.clone(), hide: a.hide.clone(), ext: a.ext.clone(), columns_menu: a.columns_menu, row_menu: a.row_menu, cleaners: a.cleaners.clone(), advisor: a.advisor.clone() };
+        let pic = Picture { expand: a.expand, picks: a.picks.clone(), run: a.run, sorts: a.sorts.clone(), show: a.show.clone(), hide: a.hide.clone(), ext: a.ext.clone(), columns_menu: a.columns_menu, row_menu: a.row_menu, cleaners: a.cleaners.clone(), advisor: a.advisor.clone(), history: a.history_root.clone() };
         let tree = page.shown_tree().cloned();
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
         let whole = page.tree.clone();
@@ -6058,12 +6200,27 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         }
         page.row_menu = Some(m);
     }
+    if a.update_offer {
+        page.update_bar = Some(update_bar::UpdateBar::new(
+            "2.0.0",
+            sprawl_shell::update_logic::offer_title("2.0.0"),
+            sprawl_shell::update_logic::offer_sub(sprawl_shell::update_logic::current()),
+            sprawl_shell::update_logic::plain(UPDATE_OFFER_NOTES),
+            update_bar::install_later(&sprawl_shell::update_logic::releases_page()),
+        ));
+    }
     if a.shortcuts {
         page.help_card = Some(help::Card::new(help::Content::Shortcuts));
     } else if a.coverage {
         let filter = page.filtered.as_ref().map_or("", |(pattern, _)| pattern.as_str());
         let rows = page.header.coverage_rows(filter).ok_or("--coverage needs --scan <folder>")?;
         page.help_card = Some(help::Card::new(help::Content::Coverage(rows)));
+    }
+    if let Some(step) = &a.delete {
+        let scene = crate::deleting::Scene { shown: page.shown_tree().cloned(), whole: page.tree.clone(), filtered: page.filter_on(), began: page.began, kept: Vec::new(), busy: None, scan_id: page.scan_id };
+        page.deleting.picture(&scene, step)?;
+        // the sheet is drawn once to lay itself out, then the picture
+        page.paint(&mut p, &view, None);
     }
     page.paint(&mut p, &view, None);
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
@@ -6139,6 +6296,16 @@ fn seal_diagnostic_profile() {
     sprawl_advisor::set_read_only(true);
 }
 
+/// What the footer says after Options > Add "Scan with Sprawl" to Explorer (1.0.16's words):
+/// whether it was `done`, and whether it was to add (`on`) or remove.
+fn explorer_menu_said(done: bool, on: bool) -> &'static str {
+    match (done, on) {
+        (true, true) => "Added \"Scan with Sprawl\" to the right-click menu of folders and drives.",
+        (true, false) => "Removed \"Scan with Sprawl\" from Explorer.",
+        (false, _) => "Couldn't change Explorer's menu.",
+    }
+}
+
 /// What File > Copy file and size info says on a tab with no table of the scan's files.
 const COPY_INFO_REFUSAL: &str = "Copy file and size info: open Tree View, File View or Search first.";
 
@@ -6149,6 +6316,38 @@ fn run_policy(a: &Args) -> cleaners_page::Policy {
 
 fn startup_settings(policy: cleaners_page::Policy, load: impl FnOnce() -> Settings + Send + 'static) -> Option<std::thread::JoinHandle<Settings>> {
     policy.profile.then(|| std::thread::spawn(load))
+}
+
+/// 1.0.16's command line, before anything else starts: the scheduled alert task's `--check`,
+/// an MCP client's `--mcp`, Windows' `--uninstall` and the hand-off flags never open a window
+/// (`sprawl_shell::legacy_args`). The flags that only start a window are dropped from what the
+/// normal parser sees.
+fn legacy_command_line() -> Vec<std::ffi::OsString> {
+    let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let route = sprawl_shell::legacy_args::route(&given);
+    let stdin = std::io::stdin();
+    // stdout is the MCP client's: only `--mcp` writes to it
+    if let Some(code) = sprawl_shell::legacy_args::run_headless(&route, stdin.lock(), std::io::stdout().lock()) {
+        if let sprawl_shell::legacy_args::Route::Uninstall { silent } = route {
+            eprintln!("sprawl-next: {}", sprawl_shell::legacy_args::UNINSTALL_NOTE);
+            if !silent {
+                legacy_note_box(sprawl_shell::legacy_args::UNINSTALL_NOTE);
+            }
+        }
+        std::process::exit(code);
+    }
+    match route {
+        sprawl_shell::legacy_args::Route::Open(rest) => rest,
+        _ => given,
+    }
+}
+
+/// A plain notice box (OK only), for the one legacy flag a person starts by clicking.
+fn legacy_note_box(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND};
+    let (t, c) = (question::wide(text), question::wide("Sprawl"));
+    // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; no owner window
+    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND) };
 }
 
 fn main() {
@@ -6186,6 +6385,9 @@ fn main() {
     }
     marks.step("page made");
     let mut app = Next::new(page, reading, a.folders, a.time, a.seconds, marks);
+    // the one window that may add, remove and move "Scan with Sprawl" (a timed run is sealed:
+    // the shared code then touches nothing)
+    app.explorer_menu = settings_data::MenuIo::SYSTEM;
     // Searched as soon as a place is read. An explicit empty query also opens Search.
     app.set_launch_query(a.query.as_deref());
     if let Some((folder, out)) = a.map_times {
@@ -6204,6 +6406,7 @@ fn main() {
 mod tests {
     use crate::row_action::{ROW_DRIVE_CHANGED, ROW_VOLUME_UNRECORDED};
     mod batch2;
+    mod explorer_menu;
     mod help_nav;
     mod history_walk;
     use super::*;
@@ -6879,6 +7082,18 @@ mod tests {
         assert_eq!(failed.err().as_deref(), Some("Couldn't save the settings: denied"));
     }
 
+    /// A save its own checks refuse (a file bigger than Sprawl reads back) says the check's
+    /// sentence as it is, not wrapped in "Couldn't save the settings: ...".
+    #[test]
+    fn a_save_the_checks_refuse_says_why_in_its_own_sentence() {
+        let dir = temp("settings-refused");
+        let p = dir.path().join("Sprawl").join("settings.ini");
+        let batch = [("nextWindow", "x".repeat(2 << 20))];
+        let failed = save_settings_with(&batch, None, Settings::default(), |s| s.save_unstamped_to(&p));
+        assert_eq!(failed.err().as_deref(), Some("The settings would be bigger than the 1 MiB Sprawl can read, so they weren't saved."));
+        assert!(!p.exists(), "nothing written");
+    }
+
     #[test]
     fn scan_here_reads_a_rows_folder_or_a_files_own_and_nothing_that_is_gone() {
         let dir = two_folders();
@@ -6952,7 +7167,7 @@ mod tests {
     }
 
     #[test]
-    fn the_buttons_of_the_row_do_what_the_winui_front_end_does_and_the_deletes_say_not_here() {
+    fn the_buttons_of_the_row_do_what_the_winui_front_end_does_and_delete_asks_for_picks() {
         let (mut n, _dir) = with_place("buttons");
         let l = n.page.lay(page::SIZE.0, page::SIZE.1);
         // "?" toggles the help list
@@ -6960,8 +7175,9 @@ mod tests {
         assert!(n.page.ui.help && n.page.help_shown());
         n.fire_search(Instant::now(), Hover::Help, &l);
         assert!(!n.page.ui.help);
+        // Delete with nothing picked says to pick first (1.0.16's `say_pick`)
         n.fire_search(Instant::now(), Hover::DeleteBtn, &l);
-        assert_eq!(n.page.said.as_deref(), Some(search_ui::NOT_HERE_DELETE));
+        assert_eq!(n.page.said.as_deref(), Some(sprawl_shell::manual_delete::pick_words(false).0));
         // Use as filter: one pattern goes to the filter box and File View comes up; a search that
         // is more than a pattern says why not
         type_in(&mut n, "report 2024");
@@ -10921,6 +11137,38 @@ mod tests {
         // a folder given at start, for Search
         let place = find::scan(dir.path(), &skips).unwrap();
         assert!(place.ix.len() > 1 && (0..place.ix.len() as u32).all(|id| place.ix.name(id) != "skip.bin"));
+    }
+
+    /// Delete and Shift+Delete are the Cleaners and Advisor goal boxes' own while one has the
+    /// keyboard: never the manual Delete's (1.0.16 took them from the window's boxes only).
+    #[test]
+    fn the_delete_key_is_a_page_goal_boxs_while_it_has_the_keyboard() {
+        let key = |shift: bool| Event::Key(mdshared_ui::host::KeyPress { name: Some(KeyName::Delete), mods: mdshared_ui::keys::Mods { shift, ..Default::default() }, text: None, repeat: false });
+        // the Cleaners goal box
+        let mut n = next();
+        let mut pg = cleaners(false);
+        let _ = cleaners_page::tests::draw_for(&mut pg, WINDOW.w, WINDOW.h);
+        pg.goal_focused = true;
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
+        n.show_tab_at(Instant::now(), page::CLEANERS_TAB);
+        assert_eq!(n.page.focus, Focus::Rows);
+        assert_eq!(n.shortcut(&key(false)), None, "the Cleaners goal box's own Delete");
+        assert_eq!(n.shortcut(&key(true)), None);
+        // the Advisor's "Free at least" box
+        let mut n = next();
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(cleaners_page::CleanersPage::new()));
+        let mut adv = crate::advisor_page::AdvisorPage::new(shared);
+        adv.goal_focused = true;
+        n.page.slots[page::ADVISOR_TAB] = tabs::Slot::built(adv);
+        n.show_tab_at(Instant::now(), page::ADVISOR_TAB);
+        assert_eq!(n.page.focus, Focus::Rows);
+        assert_eq!(n.shortcut(&key(false)), None, "the Advisor goal box's own Delete");
+        assert_eq!(n.shortcut(&key(true)), None);
+        // with the box let go, the keys are the window's again
+        let mut adv = crate::advisor_page::AdvisorPage::new(std::rc::Rc::new(std::cell::RefCell::new(cleaners_page::CleanersPage::new())));
+        adv.goal_focused = false;
+        n.page.slots[page::ADVISOR_TAB] = tabs::Slot::built(adv);
+        assert_eq!(n.shortcut(&key(false)), Some((Cmd::Delete(false), false)));
     }
 
     /// A Cleaners page of the tests' own, with a read taken (its reader answers on the

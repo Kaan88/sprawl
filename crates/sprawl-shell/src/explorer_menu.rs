@@ -1,28 +1,458 @@
-//! Whether "Scan with Sprawl" is in Explorer's right-click menu, read only: the key the WinUI
-//! front end writes for it (`dialogs::set_explorer_menu`, under the user's own classes) is
-//! there. The new front end's Settings page shows the switch as it is; it never adds or
-//! removes the menu.
+//! "Scan with Sprawl" in Explorer's right-click menu of folders and drives: whether it is there,
+//! adding and removing it, and moving the entry the app's old name (DiskTree) left over to the
+//! new name. Both front ends call this (the WinUI one's `dialogs.rs`, the new one's Options menu
+//! and Settings page), and it does what 1.0.16's `dialogs.rs` did, key for key.
+//!
+//! The keys are the user's own (`HKEY_CURRENT_USER\Software\Classes\...`): no administrator is
+//! needed, and an elevated copy run as another account writes that account's. Only these keys are
+//! written or deleted:
+//!
+//! - added: `Directory\shell\Sprawl` and `Drive\shell\Sprawl`, each with its default value
+//!   `Scan with Sprawl` and `Icon` = `"<exe>",0`, and under each a `command` key whose default
+//!   value is `"<exe>" "%V"` (`<exe>` is this program's own path);
+//! - removed: those two `Sprawl` keys, each with everything under it;
+//! - moved over at start: when `Directory\shell\DiskTree` is there, it and `Drive\shell\DiskTree`
+//!   are removed (with everything under them) and the two `Sprawl` keys are added.
+//!
+//! In a picture run (`settings::read_only`) nothing is read or written. Every step goes through a
+//! [`Hive`] so tests run against a fake one and never touch the registry.
 
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
-use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
+    REG_OPTION_NON_VOLATILE, REG_SZ,
+};
 
-/// The first of the WinUI front end's `MENU_KEYS`, which it reads for the same answer
-/// (`dialogs::explorer_menu_installed`).
-const MENU_KEY: &str = r"Software\Classes\Directory\shell\Sprawl";
+/// The two keys the entry is made of, under the user's own classes (1.0.16's `MENU_KEYS`).
+pub const MENU_KEYS: [&str; 2] = [r"Software\Classes\Directory\shell\Sprawl", r"Software\Classes\Drive\shell\Sprawl"];
 
-/// Whether the menu is installed for this account. Opens the key to read and closes it.
+/// The entry the app's old name left: the first is what says it is there.
+pub const OLD_KEYS: [&str; 2] = [r"Software\Classes\Directory\shell\DiskTree", r"Software\Classes\Drive\shell\DiskTree"];
+
+/// The menu's text (each key's default value).
+pub const TEXT: &str = "Scan with Sprawl";
+
+/// The `Icon` value: the program's first icon.
+pub fn icon_value(exe: &str) -> String {
+    format!("\"{exe}\",0")
+}
+
+/// The `command` key's default value: the program, then the folder or drive Explorer gives.
+pub fn command_line(exe: &str) -> String {
+    format!("\"{exe}\" \"%V\"")
+}
+
+/// What the registry is to this module: a tree of keys under one root (the user's own in
+/// [`CurrentUser`], a map in tests).
+pub trait Hive {
+    /// The key at `path` opens for reading (it is there).
+    fn exists(&mut self, path: &str) -> bool;
+    /// Creates the key at `path` (or opens it, when it is there) for writing and sets each value,
+    /// a string (`None` is the default value), in order. `None` when the key could not be
+    /// created or opened; otherwise whether every value was set. Every value is tried.
+    fn write(&mut self, path: &str, values: &[(Option<&str>, &str)]) -> Option<bool>;
+    /// Deletes the key at `path` with everything under it. What it answers is not asked, as
+    /// 1.0.16 did not ask (a key that is not there is nothing to remove).
+    fn delete_tree(&mut self, path: &str);
+}
+
+/// Adds (`on`) or removes the entry in `hive`; `exe` is the program's path (None when it could
+/// not be found: adding fails). True when it is done. Removing always says done, as in 1.0.16.
+/// Adding stops at the first key that could not be made (what was made before stays).
+pub fn set_in(hive: &mut impl Hive, on: bool, exe: Option<&str>) -> bool {
+    if !on {
+        for k in MENU_KEYS {
+            hive.delete_tree(k);
+        }
+        return true;
+    }
+    let Some(exe) = exe else { return false };
+    let mut ok = true;
+    for k in MENU_KEYS {
+        let Some(set) = hive.write(k, &[(None, TEXT), (Some("Icon"), &icon_value(exe))]) else { return false };
+        ok &= set;
+        let Some(set) = hive.write(&format!(r"{k}\command"), &[(None, &command_line(exe))]) else { return false };
+        ok &= set;
+    }
+    ok
+}
+
+/// Moves the old name's entry over: only when `Directory\shell\DiskTree` is there, both old keys
+/// are removed and the entry is added for `exe`. Nothing else is touched.
+pub fn migrate_in(hive: &mut impl Hive, exe: Option<&str>) {
+    if !hive.exists(OLD_KEYS[0]) {
+        return;
+    }
+    for k in OLD_KEYS {
+        hive.delete_tree(k);
+    }
+    set_in(hive, true, exe);
+}
+
+/// Whether the entry is there: its folder key opens (as 1.0.16 asks).
+pub fn installed_in(hive: &mut impl Hive) -> bool {
+    hive.exists(MENU_KEYS[0])
+}
+
+/// This program's own path, as 1.0.16 wrote it.
+fn this_exe() -> Option<String> {
+    std::env::current_exe().ok().map(|p| p.display().to_string())
+}
+
+/// Adds or removes the entry for this account (1.0.16's `set_explorer_menu`). False in a picture
+/// run, or when it could not be added.
+pub fn set(on: bool) -> bool {
+    if crate::settings::read_only() {
+        return false;
+    }
+    set_in(&mut CurrentUser, on, this_exe().as_deref())
+}
+
+/// The start's move of the old name's entry (1.0.16's `migrate_explorer_menu`), run once a start
+/// before the menu is ticked. Nothing in a picture run.
+pub fn migrate() {
+    if crate::settings::read_only() {
+        return;
+    }
+    migrate_in(&mut CurrentUser, this_exe().as_deref());
+}
+
+/// Whether the menu is installed for this account (1.0.16's `explorer_menu_installed`). False in a
+/// picture run.
 pub fn installed() -> bool {
     if crate::settings::read_only() {
         return false;
     }
-    let mut key = HKEY::default();
-    let r = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(MENU_KEY), None, KEY_READ, &mut key) };
-    if r != ERROR_SUCCESS {
-        return false;
+    installed_in(&mut CurrentUser)
+}
+
+/// The user's own keys (`HKEY_CURRENT_USER`), each opened for the one step and closed after.
+pub struct CurrentUser;
+
+fn set_value(key: HKEY, name: Option<&str>, value: &str) -> bool {
+    let data: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `data` is alive for the call; the byte view covers exactly its u16s
+    let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
+    let name = name.map(HSTRING::from);
+    let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
+    unsafe { RegSetValueExW(key, name, None, REG_SZ, Some(bytes)) == ERROR_SUCCESS }
+}
+
+impl Hive for CurrentUser {
+    fn exists(&mut self, path: &str) -> bool {
+        let mut key = HKEY::default();
+        let r = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, KEY_READ, &mut key) };
+        if r != ERROR_SUCCESS {
+            return false;
+        }
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        true
     }
-    unsafe {
-        let _ = RegCloseKey(key);
+
+    fn write(&mut self, path: &str, values: &[(Option<&str>, &str)]) -> Option<bool> {
+        let mut key = HKEY::default();
+        let r = unsafe {
+            RegCreateKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut key, None)
+        };
+        if r != ERROR_SUCCESS {
+            return None;
+        }
+        let mut ok = true;
+        for (name, value) in values {
+            ok &= set_value(key, *name, value);
+        }
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        Some(ok)
     }
-    true
+
+    fn delete_tree(&mut self, path: &str) {
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(path));
+        }
+    }
+}
+
+/// A folder Explorer gave through the entry's `"%V"`: a drive's is `C:\`, and quoted that reads
+/// back as `C:"` (the backslash before the closing quote makes it a quote, by Windows' own rules
+/// for splitting a command line). That one form is the drive's root again; any other argument is
+/// as given.
+pub fn folder_arg(arg: std::ffi::OsString) -> std::ffi::OsString {
+    match arg.to_str().map(str::as_bytes) {
+        Some([letter, b':', b'"']) if letter.is_ascii_alphabetic() => format!("{}:\\", *letter as char).into(),
+        _ => arg,
+    }
+}
+
+/// A registry in memory for tests: its keys (paths as given, matched without case, as the
+/// registry does), their values, and every step taken in order.
+#[cfg(test)]
+pub mod fake {
+    use super::Hive;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Step {
+        Open(String),
+        Write(String, Vec<(Option<String>, String)>),
+        Delete(String),
+    }
+
+    type Values = Vec<(Option<String>, String)>;
+    /// A key's values as a test gives them.
+    type Given<'a> = &'a [(Option<&'a str>, &'a str)];
+
+    #[derive(Default)]
+    pub struct FakeHive {
+        /// The keys there, each with its values (`None` is the default value).
+        pub keys: Vec<(String, Values)>,
+        pub steps: Vec<Step>,
+        /// Keys that cannot be created, and keys whose values cannot be set.
+        pub refuse_create: Vec<String>,
+        pub refuse_set: Vec<String>,
+    }
+
+    fn same(a: &str, b: &str) -> bool {
+        a.eq_ignore_ascii_case(b)
+    }
+
+    fn same_name(a: &Option<String>, b: Option<&str>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => same(a, b),
+            _ => false,
+        }
+    }
+
+    /// `path` is `root` or a key under it.
+    fn under(path: &str, root: &str) -> bool {
+        same(path, root) || path.get(..root.len()).is_some_and(|p| same(p, root)) && path.as_bytes().get(root.len()) == Some(&b'\\')
+    }
+
+    impl FakeHive {
+        /// A hive holding `keys` (each with its values) and every key above them.
+        pub fn with(keys: &[(&str, Given)]) -> FakeHive {
+            let mut h = FakeHive::default();
+            for (path, values) in keys {
+                h.make(path);
+                let at = h.at(path).unwrap();
+                h.keys[at].1 = values.iter().map(|(n, v)| (n.map(str::to_string), v.to_string())).collect();
+            }
+            h
+        }
+
+        fn at(&self, path: &str) -> Option<usize> {
+            self.keys.iter().position(|(k, _)| same(k, path))
+        }
+
+        /// The key and every key above it, as creating a key makes them.
+        fn make(&mut self, path: &str) {
+            let mut upto = String::new();
+            for part in path.split('\\') {
+                if !upto.is_empty() {
+                    upto.push('\\');
+                }
+                upto.push_str(part);
+                if self.at(&upto).is_none() {
+                    self.keys.push((upto.clone(), Vec::new()));
+                }
+            }
+        }
+
+        /// The value `name` of the key at `path`.
+        pub fn value(&self, path: &str, name: Option<&str>) -> Option<&str> {
+            let (_, values) = &self.keys[self.at(path)?];
+            values.iter().find(|(n, _)| same_name(n, name)).map(|(_, v)| v.as_str())
+        }
+
+        pub fn has(&self, path: &str) -> bool {
+            self.at(path).is_some()
+        }
+
+        /// Every key with its values, sorted, for comparing whole hives.
+        pub fn all(&self) -> Vec<(String, Values)> {
+            let mut all = self.keys.clone();
+            all.sort_by_key(|(k, _)| k.to_ascii_lowercase());
+            all
+        }
+    }
+
+    impl Hive for FakeHive {
+        fn exists(&mut self, path: &str) -> bool {
+            self.steps.push(Step::Open(path.to_string()));
+            self.has(path)
+        }
+
+        fn write(&mut self, path: &str, values: &[(Option<&str>, &str)]) -> Option<bool> {
+            self.steps.push(Step::Write(path.to_string(), values.iter().map(|(n, v)| (n.map(str::to_string), v.to_string())).collect()));
+            if self.refuse_create.iter().any(|k| same(k, path)) {
+                return None;
+            }
+            self.make(path);
+            if self.refuse_set.iter().any(|k| same(k, path)) {
+                return Some(false);
+            }
+            let at = self.at(path).unwrap();
+            for (name, value) in values {
+                let slot = &mut self.keys[at].1;
+                match slot.iter_mut().find(|(n, _)| same_name(n, *name)) {
+                    Some(v) => v.1 = value.to_string(),
+                    None => slot.push((name.map(str::to_string), value.to_string())),
+                }
+            }
+            Some(true)
+        }
+
+        fn delete_tree(&mut self, path: &str) {
+            self.steps.push(Step::Delete(path.to_string()));
+            self.keys.retain(|(k, _)| !under(k, path));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::{FakeHive, Step};
+    use super::*;
+
+    const EXE: &str = r"C:\Program Files\Sprawl\sprawl.exe";
+    const DIR: &str = r"Software\Classes\Directory\shell\Sprawl";
+    const DRIVE: &str = r"Software\Classes\Drive\shell\Sprawl";
+
+    /// Another program's entries and keys near Sprawl's, which nothing here may touch.
+    fn others() -> FakeHive {
+        FakeHive::with(&[
+            (r"Software\Classes\Directory\shell\Other", &[(None, "Other app")]),
+            (r"Software\Classes\Directory\shell\Other\command", &[(None, "other.exe %1")]),
+            (r"Software\Classes\Drive\shell\Other", &[(None, "Other app")]),
+            (r"Software\Classes\Directory\shell\SprawlPlus", &[(None, "Not ours")]),
+            (r"Software\Classes\Directory\Background\shell\Sprawl", &[(None, "Not this key")]),
+            (r"Software\Sprawl", &[(Some("x"), "y")]),
+        ])
+    }
+
+    fn write(path: &str, values: &[(Option<&str>, &str)]) -> Step {
+        Step::Write(path.into(), values.iter().map(|(n, v)| (n.map(str::to_string), v.to_string())).collect())
+    }
+
+    #[test]
+    fn adding_writes_exactly_the_four_keys_and_their_values_with_the_exe_quoted() {
+        let mut h = FakeHive::default();
+        assert!(set_in(&mut h, true, Some(EXE)));
+        let icon = r#""C:\Program Files\Sprawl\sprawl.exe",0"#;
+        let cmd = r#""C:\Program Files\Sprawl\sprawl.exe" "%V""#;
+        assert_eq!((icon_value(EXE).as_str(), command_line(EXE).as_str()), (icon, cmd));
+        assert_eq!(h.steps, vec![
+            write(DIR, &[(None, "Scan with Sprawl"), (Some("Icon"), icon)]),
+            write(&format!(r"{DIR}\command"), &[(None, cmd)]),
+            write(DRIVE, &[(None, "Scan with Sprawl"), (Some("Icon"), icon)]),
+            write(&format!(r"{DRIVE}\command"), &[(None, cmd)]),
+        ]);
+        assert_eq!(h.value(DIR, None), Some("Scan with Sprawl"));
+        assert_eq!(h.value(DRIVE, Some("Icon")), Some(icon));
+        assert_eq!(h.value(&format!(r"{DRIVE}\command"), None), Some(cmd));
+        assert!(installed_in(&mut h));
+    }
+
+    #[test]
+    fn removing_deletes_only_the_two_sprawl_keys_and_leaves_every_other_key() {
+        let mut h = others();
+        let before = h.all();
+        assert!(set_in(&mut h, true, Some(EXE)));
+        assert!(set_in(&mut h, false, None));
+        assert_eq!(h.steps[4..], [Step::Delete(DIR.into()), Step::Delete(DRIVE.into())]);
+        assert!(!h.has(DIR) && !h.has(&format!(r"{DIR}\command")) && !h.has(DRIVE) && !h.has(&format!(r"{DRIVE}\command")));
+        assert!(!installed_in(&mut h));
+        // the hive is as it was: every other key there still, with its values
+        assert_eq!(h.all(), before);
+        // from an empty hive, the keys above Sprawl's that the add made stay, as 1.0.16 left them
+        let mut h = FakeHive::default();
+        set_in(&mut h, true, Some(EXE));
+        set_in(&mut h, false, None);
+        let left: Vec<String> = h.all().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(left, [r"Software", r"Software\Classes", r"Software\Classes\Directory", r"Software\Classes\Directory\shell", r"Software\Classes\Drive", r"Software\Classes\Drive\shell"]);
+    }
+
+    #[test]
+    fn removing_when_nothing_is_there_says_done_and_changes_nothing() {
+        let mut h = others();
+        let before = h.all();
+        assert!(set_in(&mut h, false, Some(EXE)));
+        assert_eq!(h.steps, [Step::Delete(DIR.into()), Step::Delete(DRIVE.into())]);
+        assert_eq!(h.all(), before);
+    }
+
+    #[test]
+    fn adding_fails_without_the_exe_and_stops_at_a_key_it_cannot_make() {
+        let mut h = FakeHive::default();
+        assert!(!set_in(&mut h, true, None));
+        assert!(h.steps.is_empty(), "nothing written without the program's path");
+        // the drive's key cannot be made: false, and its command is not tried
+        let mut h = FakeHive { refuse_create: vec![DRIVE.into()], ..FakeHive::default() };
+        assert!(!set_in(&mut h, true, Some(EXE)));
+        assert_eq!(h.steps.len(), 3);
+        assert!(h.has(&format!(r"{DIR}\command")), "what was made before stays, as in 1.0.16");
+        // a value that cannot be set: false, and every key is still tried
+        let mut h = FakeHive { refuse_set: vec![DIR.into()], ..FakeHive::default() };
+        assert!(!set_in(&mut h, true, Some(EXE)));
+        assert_eq!(h.steps.len(), 4);
+    }
+
+    #[test]
+    fn nothing_of_the_old_name_opens_one_key_and_changes_nothing() {
+        let mut h = others();
+        let before = h.all();
+        migrate_in(&mut h, Some(EXE));
+        assert_eq!(h.steps, [Step::Open(OLD_KEYS[0].into())]);
+        assert_eq!(h.all(), before);
+        // only the drive's old key: left as it is (1.0.16 asks the folder's)
+        let mut h = FakeHive::with(&[(OLD_KEYS[1], &[(None, "Scan with DiskTree")])]);
+        migrate_in(&mut h, Some(EXE));
+        assert!(h.has(OLD_KEYS[1]) && !h.has(DIR));
+        assert_eq!(h.steps, [Step::Open(OLD_KEYS[0].into())]);
+    }
+
+    #[test]
+    fn the_entry_disktree_wrote_becomes_sprawl_s_and_nothing_else_changes() {
+        // DiskTree's own writer (before the rename): the same form under its name
+        let old = r"C:\Users\me\AppData\Local\DiskTree\disktree.exe";
+        let (icon, cmd) = (icon_value(old), command_line(old));
+        let mut h = others();
+        let before = h.all();
+        for k in OLD_KEYS {
+            h.write(k, &[(None, "Scan with DiskTree"), (Some("Icon"), &icon)]);
+            h.write(&format!(r"{k}\command"), &[(None, &cmd)]);
+        }
+        h.steps.clear();
+        migrate_in(&mut h, Some(EXE));
+        assert_eq!(h.steps[..3], [Step::Open(OLD_KEYS[0].into()), Step::Delete(OLD_KEYS[0].into()), Step::Delete(OLD_KEYS[1].into())]);
+        assert_eq!(h.steps[3..], [
+            write(DIR, &[(None, "Scan with Sprawl"), (Some("Icon"), &icon_value(EXE))]),
+            write(&format!(r"{DIR}\command"), &[(None, &command_line(EXE))]),
+            write(DRIVE, &[(None, "Scan with Sprawl"), (Some("Icon"), &icon_value(EXE))]),
+            write(&format!(r"{DRIVE}\command"), &[(None, &command_line(EXE))]),
+        ]);
+        // the hive is as it was, with Sprawl's four keys in place of DiskTree's
+        let mut sprawl = others();
+        set_in(&mut sprawl, true, Some(EXE));
+        assert_eq!(h.all(), sprawl.all());
+        assert!(before.iter().all(|key| h.all().contains(key)));
+        // a second start finds nothing to move
+        h.steps.clear();
+        migrate_in(&mut h, Some(EXE));
+        assert_eq!(h.steps, [Step::Open(OLD_KEYS[0].into())]);
+    }
+
+    #[test]
+    fn a_drive_root_from_explorer_reads_back_as_the_root() {
+        use std::ffi::OsString;
+        assert_eq!(folder_arg(OsString::from("C:\"")), OsString::from(r"C:\"));
+        assert_eq!(folder_arg(OsString::from("e:\"")), OsString::from(r"e:\"));
+        for same in [r"C:\", r"D:\Photos", "C:", "1:\"", "CD:\"", r#"D:\a""#, "--dark"] {
+            assert_eq!(folder_arg(OsString::from(same)), OsString::from(same));
+        }
+    }
 }

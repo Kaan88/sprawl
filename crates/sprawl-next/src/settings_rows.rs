@@ -16,7 +16,10 @@ use crate::settings_data::{not_wired, not_wired_reason, typed, Draft, OPEN_LOCAL
 
 /// What a row says of what this preview does not read (the keep list, the backups, what the
 /// saved scans take): never a count or a "Nothing yet" it does not know.
-const NOT_READ: &str = "Not available here";
+const NOT_READ: &str = sprawl_shell::later::SOON;
+
+/// The registry backups in a run that reads none of the user's data (a picture's, a timed run).
+pub const BACKUPS_NOT_READ: &str = "This run reads none of your data, so it lists no backups.";
 
 /// The results table's columns Settings > Search can hide, by their place in `COL_KEYS` less
 /// one (Name, the first, is always shown).
@@ -139,11 +142,19 @@ fn help_of(p: &Pref) -> String {
         "snapshots" => "After each scan Sprawl saves a snapshot on this PC only.".into(),
         "snapshot_cap_mb" => "Checked at each save; newest scans are kept.".into(),
         "tuneKeepFull" => p.help.into(),
-        // the WinUI front end's Save also sets up (or removes) the scheduled check; this one
-        // saves the switch only, and Sprawl renews the task when it next starts
-        "alertLow" | "alertGrowth" => "Saved here; Sprawl sets up its scheduled check at its next start".into(),
-        "startTab" | "oAlwaysAdmin" | "alertDailyScan" | "offline" | "searchHistory" => first_sentence(p.help),
+        // 2.0 has no alerts: the saved choice stays, and the row says when they return
+        "alertLow" | "alertFreeGb" | "alertGrowth" | "alertGrowGb" | "alertDailyScan" => sprawl_shell::later::ALERTS_KEPT.into(),
+        "startTab" | "oAlwaysAdmin" | "offline" | "searchHistory" => first_sentence(p.help),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alert_rows_and_the_mcp_row_carry_the_2_1_note_under_them() {
+    let help = |key| help_of(sprawl_shell::prefs::PREFS.iter().find(|p| p.key == key).unwrap());
+    for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
+        assert_eq!(help(key), sprawl_shell::later::ALERTS_KEPT, "{key}");
     }
 }
 
@@ -354,7 +365,7 @@ impl<'a> Rows<'a> {
                 // Add and Remove act at once on the Advisor's memory, so they are left for the
                 // step that wires the Advisor in (`PfB_keepAdd`, `PfB_unkeep<i>`, memory::keep_path).
                 match &env.kept {
-                    None => self.note("Not available here: this preview does not read the keep list."),
+                    None => self.note(sprawl_shell::later::SOON),
                     Some(kept) if kept.is_empty() => self.note("Nothing yet. Keep on a finding adds it here."),
                     Some(_) => {}
                 }
@@ -370,7 +381,7 @@ impl<'a> Rows<'a> {
                 use sprawl_shell::reg_backups;
                 let list = env.backups.as_deref().unwrap_or_default();
                 match &env.backups {
-                    None => self.note("Not available here: this preview does not read the backups."),
+                    None => self.note(BACKUPS_NOT_READ),
                     Some(b) if b.is_empty() => self.note(reg_backups::NONE_YET),
                     Some(_) => {}
                 }
@@ -424,8 +435,9 @@ impl<'a> Rows<'a> {
                 self.action(Act::NotWired("PfB_aiForget: forget the folder labels the AI gave"), "What the AI said about folders", "Forget what the AI said", &env.labels);
             }
             "mcp" => {
-                // the line names the program that serves MCP; this preview has no `--mcp`
-                self.action(Act::NotWired("PfB_mcpCopy: this preview has no MCP server"), p.label, "Copy", "Sprawl's own Settings gives the line to add it");
+                // `--mcp` answers an MCP client with the error that says when MCP returns, so there
+                // is no line to copy yet
+                self.action(Act::NotWired("PfB_mcpCopy: MCP returns in Sprawl 2.1"), p.label, "Copy", sprawl_shell::later::MCP);
             }
             "dataFolder" => {
                 self.header("Your data");
@@ -488,12 +500,9 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
             }
             r.key = None;
         }
-        match *name {
-            // the buttons act at once in Sprawl; here they do nothing, and say so
-            "Keep list" => r.describe(name, "Not available here: in Sprawl, Add and Remove take effect at once."),
-            "Privacy and backups" => r.describe(name, "Put back asks first, then takes effect at once."),
-            "Logs and integrations" => r.describe(name, "Not available here: in Sprawl, Clear and Forget take effect at once."),
-            _ => {}
+        // Put back acts at once (after its question), unlike the settings Save keeps
+        if *name == "Privacy and backups" {
+            r.describe(name, "Put back asks first, then takes effect at once.");
         }
     }
     finish(r, only, true, sec != Sec::Ai)
@@ -616,11 +625,15 @@ impl Built {
             let Slot::Pref(key) = slot else {
                 match slot {
                     // the AI rows: shown as the draft of a provider that is saved by the AI step
-                    Slot::Act(Act::NotWired(why)) if why.starts_with("Wiz") => {
-                        self.form.set_disabled(id, Some("Not available here: change it in Sprawl".into()));
+                    Slot::Act(Act::NotWired(why)) if why.starts_with("Wiz") || matches!(why.split(':').next(), Some("PfB_logOpen" | "PfB_logClear" | "PfB_aiForget")) => {
+                        self.form.set_disabled(id, Some(sprawl_shell::later::AI.into()));
                     }
                     Slot::Act(Act::NotWired(why)) if why.starts_with("PfB_mcpCopy") => {
-                        self.form.set_disabled(id, Some("Not available here: this preview has no MCP server".into()));
+                        self.form.set_disabled(id, Some(sprawl_shell::later::MCP.into()));
+                    }
+                    // every other button that is not wired yet belongs to 2.0
+                    Slot::Act(Act::NotWired(_)) => {
+                        self.form.set_disabled(id, Some(sprawl_shell::later::SOON.into()));
                     }
                     // the columns and the drives follow the setting they are kept in
                     Slot::Column(_) if not_wired("searchColumns") => {
@@ -646,9 +659,7 @@ impl Built {
             if let (true, Some(value)) = (values, value) {
                 self.form.set_value(id, value);
             }
-            let reason = if *key == "communityFetch" && d.env.community.is_none() {
-                Some("Not available here: this preview does not read it")
-            } else if not_wired(key) {
+            let reason = if not_wired(key) {
                 Some(not_wired_reason(key))
             } else if offline && matches!(*key, "oUpdates" | "communityFetch" | "aiWebLookup") {
                 Some("Work offline is on")
