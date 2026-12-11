@@ -267,6 +267,11 @@ impl Next {
             body.hide();
         }
         let mut env = env(&self.page);
+        // the Keep list as the Advisor's memory has it (read now, when no read has: 1.0.16's
+        // `memory_ready`); a picture's stand-ins stay
+        if env.kept.is_none() {
+            env.kept = self.keep_list();
+        }
         // Save writes the administrator permissions through the window's own store (the
         // system's only in the window `main` makes)
         env.admin_io = self.admin_io;
@@ -331,6 +336,10 @@ impl Next {
 
     pub(crate) fn route_settings_outcome(&mut self, view: &View, out: Outcome, effect: impl FnOnce(&mut Self, Outcome)) {
         let out = match out {
+            Outcome::Keep(edit) => {
+                self.settings_keep(&edit);
+                Outcome::Redraw
+            }
             Outcome::Quit => {
                 self.quit_saved(view);
                 Outcome::Quit
@@ -344,6 +353,27 @@ impl Next {
             other => other,
         };
         effect(self, out);
+    }
+
+    /// The Advisor's Keep list, from the Cleaners tab's memory, as Settings lists it.
+    fn keep_list(&mut self) -> Option<Vec<String>> {
+        let body = self.page.slots.get_mut(crate::page::CLEANERS_TAB).and_then(|s| s.body())?;
+        body.keep_list().map(|k| k.iter().map(|p| p.display().to_string()).collect())
+    }
+
+    /// Settings' Keep list Add or Remove: made and saved at once by the Cleaners tab's memory
+    /// (the Advisor's), then said on the page with the list as it is now.
+    pub(crate) fn settings_keep(&mut self, edit: &crate::tabs::KeepEdit) {
+        let answer = self.page.slots.get_mut(crate::page::CLEANERS_TAB).and_then(|s| s.body()).and_then(|b| b.keep_edit(edit));
+        let unsaved = match edit {
+            crate::tabs::KeepEdit::Add(_) => sprawl_shell::remembered::KEEP_ADD_UNSAVED,
+            crate::tabs::KeepEdit::Remove(_) => sprawl_shell::remembered::KEEP_REMOVE_UNSAVED,
+        };
+        let (said, changed) = answer.unwrap_or_else(|| (unsaved.to_string(), false));
+        let kept = self.keep_list();
+        if let Some(sp) = self.settings_open.as_mut() {
+            sp.keep_done(&said, changed, kept);
+        }
     }
 
     /// Why a registry backup is not put back now, if it isn't (1.0.16's read-only refusal, then
@@ -382,7 +412,7 @@ impl Next {
             Outcome::Redraw => {}
             Outcome::Closed => return self.close_settings(cx),
             Outcome::Quit => return self.quit_window(cx),
-            Outcome::Saved(_) => unreachable!("handled by route_settings_outcome"),
+            Outcome::Saved(_) | Outcome::Keep(_) => unreachable!("handled by route_settings_outcome"),
             Outcome::Mode(i) => self.set_mode(cx, i),
             Outcome::CopyTheme(_) | Outcome::PasteTheme | Outcome::PickColour(_) => {
                 if matches!(out, Outcome::PickColour(_)) {

@@ -138,6 +138,17 @@ fn draw_once(pg: &mut AdvisorPage, p: &mut Painter, pane: Rect, f: &Frame) {
         field::draw(k.p, &gpal, goal, &mut pg.goal, look, f.view.caret_on && pg.goal_focused);
         k.hits.push((goal, Hit::Goal));
     }
+    // Remembered's preference box, in the list, under its scroll
+    let pref = geo.pref;
+    if pref.w > 0.0 && pref.bottom() > geo.list.y && pref.y < geo.list.bottom() {
+        let old = k.p.clip(geo.list);
+        let look = field::Look { focused: pg.pref_focused, high_contrast: k.hc, ..field::Look::default() };
+        let gpal = Palette { field: f.ink.ground, ..pal };
+        field::draw(k.p, &gpal, pref, &mut pg.pref, look, f.view.caret_on && pg.pref_focused);
+        k.p.restore(old);
+    } else {
+        geo.pref = Rect::default();
+    }
     // the review, as a sheet over the page
     let sheet_open = cl.cleanup.is_reviewing() && cl.flow.origin == Some(crate::clean_flow::Origin::Advisor) && cl.cleanup.running().is_none();
     if sheet_open {
@@ -429,9 +440,9 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
             Entry::Group(Group::Know) => y = note(k, y, "Nothing to do here, or nothing safe to do. Listed so the space is accounted for."),
             Entry::Growth => y = crate::advisor_more_draw::growth(pg, k, view, y),
             Entry::Remembered => {
+                y = crate::advisor_remembered_draw::remembered(pg, k, view, y, geo);
                 y = note(k, y, crate::advisor_page::COMPRESSED_HEAD);
                 y = compressed_list(pg, k, view, y);
-                y = note(k, y, crate::advisor_page::NOT_HERE_REMEMBERED);
             }
             Entry::Caches => y = note(k, y, "Application caches are ticked on the Cleaners tab."),
             _ => {}
@@ -492,6 +503,10 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
                 k.hits.push((r, hit));
                 y = r.bottom();
             }
+        }
+        // what learning keeps out of automatic choices, under the findings
+        if pg.entry == Entry::All && pg.only != Only::Compressed {
+            y = crate::advisor_remembered_draw::quiet(pg, k, view, y);
         }
     }
     k.p.restore(inner);
@@ -661,7 +676,7 @@ fn pick_sums(c: &sprawl_shell::cleanup_logic::Cleanup, bin_on: bool, ticked: imp
     (picked.len(), bytes, up_to, gone)
 }
 
-fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row, group: Group) -> f32 {
+pub(crate) fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row, group: Group) -> f32 {
     #[cfg(test)]
     ROWS_DRAWN.with(|n| n.set(n.get() + 1));
     let t = k.t;
@@ -942,6 +957,10 @@ fn details(pg: &AdvisorPage, k: &mut K, x: f32, mut y: f32, w: f32, f: &sprawl_a
         if let (Some(why), true) = (frozen, gated) {
             k.hits.push((br, Hit::Why(why.into())));
         }
+    }
+    // the decisions on a finding (not on what the checks held back): a row of their own
+    if why.is_none() && idx.is_some() {
+        return crate::advisor_remembered_draw::decisions(pg, k, x, y + 30.0 + 8.0, w, f);
     }
     y + 30.0
 }

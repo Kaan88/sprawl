@@ -17,8 +17,14 @@
 //! page ([`Shared`]), whose [`Cleanup`](sprawl_shell::cleanup_logic::Cleanup) and memory are the
 //! only ones. From Review to the result it is the shared flow (`clean_flow`, `flow_draw`).
 //!
-//! Remembered shows the folders Sprawl compressed, with 1.0.16's Uncompress (the undo of a
-//! compress: asked first, then run on the folder the question named) and Forget.
+//! Remembered shows what the advisor remembers, as 1.0.16's does (`remembered.rs`): what it
+//! learned on this PC and Forget learning, the findings hidden by the user's choices with Undo,
+//! rule files not used, the preferences and folder labels with Remember and Forget, and the
+//! folders Sprawl compressed, with 1.0.16's Uncompress (the undo of a compress: asked first,
+//! then run on the folder the question named) and Forget. A finding's details have Keep it, Not
+//! now, I still use this and, under a Steam library, Manage this Steam library myself; a Keep is
+//! saved at once, before anything else can act. What learning keeps out of automatic choices
+//! is listed under the findings ("Not recommended again").
 //!
 //! Sort and Show choose the order and the kind of finding the list has (1.0.16's chips; the rail's
 //! counts and the summary stay the whole scan's). A row Sprawl doesn't tick is ticked on a second
@@ -28,9 +34,9 @@
 //! new report, a new scan and the window's close) and its findings join the list. Growth and
 //! the space the scan can't see are read after the report, off the UI thread.
 //!
-//! Deliberately not here: Ask the AI (its tab says it is not available here), the rest of
-//! Remembered (Keep it and Not now, rules, learning), Restart as administrator, the review's
-//! Scan again and the result's Find more with AI.
+//! Deliberately not here: Ask the AI (its tab says it is not available here) and what the AI
+//! proposes in Remembered (rules and cleaners to approve; the MCP line), Restart as
+//! administrator, the review's Scan again and the result's Find more with AI.
 //!
 //! Dropped (user, 2026-12-10): 1.0.16's "Save as a script instead...". An exported script can't
 //! be made as safe as Sprawl's own clean-up, so the port has no control or link for it.
@@ -73,7 +79,6 @@ pub type Shared = Rc<RefCell<CleanersPage>>;
 
 /// What the Ask the AI tab says, and the rail entries this step leaves out.
 pub const NOT_HERE_AI: &str = sprawl_shell::later::AI;
-pub const NOT_HERE_REMEMBERED: &str = sprawl_shell::soon!("Changing what you kept, the rules and what it learned here.");
 /// What Remembered says over the folders Sprawl compressed (1.0.16's words).
 pub const COMPRESSED_HEAD: &str = "Folders Sprawl compressed. An update writes new files uncompressed: when the folder is offered again in Findings, compress it again. Uncompress puts every file back as it was; it needs the space it saved free on the drive.";
 /// What the Not seen by the scan group says when the space isn't worked out (1.0.16 works it out
@@ -82,6 +87,8 @@ pub const UNSEEN_NOT_DRIVE: &str = "Worked out for a scan of a whole drive: the 
 pub const UNSEEN_WORKING: &str = "Working out what the scan can't see...";
 /// The timer of a text selection that scrolls at the edge of the goal box.
 pub const GOAL_TIMER: &str = "advisor-goal";
+/// The same for Remembered's preference box.
+pub const PREF_TIMER: &str = "advisor-pref";
 
 /// A group of the list: the kinds of finding 1.0.16's list has, as the redesign names them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -208,6 +215,26 @@ pub enum Hit {
     /// record's folder.
     Uncompress(String),
     Forget(String),
+    /// The details' Keep it, Not now, I still use this, and Manage this Steam library myself, on
+    /// the picked finding.
+    Keep,
+    Later,
+    StillUse,
+    ManageLibrary,
+    /// Remembered: Undo of a decision, by the hidden finding's key; Forget learning; the folds
+    /// over the hidden findings and over the preferences and labels; the preference box and its
+    /// Remember; Forget of a preference (by its place and words) or a label (by its place and
+    /// pattern).
+    Undo(String),
+    ForgetLearning,
+    KeptShow,
+    MemShow,
+    Pref,
+    PrefAdd,
+    ForgetPref(usize, String),
+    ForgetLabel(usize, String),
+    /// The findings' "Not recommended again" fold.
+    QuietShow,
     TickSafe,
     Untick,
     Goal,
@@ -274,6 +301,8 @@ pub struct Geo {
     pub rail_content: f32,
     pub rail_bar: Option<(Rect, Rect)>,
     pub goal: Rect,
+    /// Remembered's preference box, as laid out (in the list, under its scroll).
+    pub pref: Rect,
     /// The list header's three dropdowns (Sort, Show, More), as laid out.
     pub sort_field: Rect,
     pub show_field: Rect,
@@ -310,6 +339,10 @@ pub struct Cached {
     pub cache_apps: usize,
     /// Each group's members that can be ticked, by key.
     pub members: std::collections::HashMap<Group, Rc<Vec<String>>>,
+    /// What learning keeps out of automatic choices, as "Not recommended again" lists it (each
+    /// with its kind's group), and those of them a hand may tick.
+    pub quiet: Vec<(usize, Group)>,
+    pub quiet_tickable: HashSet<usize>,
     memo: RefCell<Memo>,
 }
 
@@ -483,6 +516,17 @@ pub struct AdvisorPage {
     pub goal: FramedField,
     goal_input: FieldInput,
     pub goal_focused: bool,
+    /// Remembered's preference box ("Remember"), and whether it has the keyboard.
+    pub pref: FramedField,
+    pref_input: FieldInput,
+    pub pref_focused: bool,
+    /// The folds open: the findings hidden by choices, what the advisor remembers, and what is
+    /// not recommended again.
+    pub show_kept: bool,
+    pub show_memory: bool,
+    pub show_quiet: bool,
+    /// The rules' count a check owed for changed rules was started for (1.0.16's `owed_tried`).
+    owed_tried: Option<u64>,
     /// What the bar says instead of its sizes: why a press did nothing, or what a goal ticked.
     pub note: Option<String>,
     /// What the page was told without a press while a clean-up's result showed (an Uncompress
@@ -596,6 +640,13 @@ impl AdvisorPage {
             goal: FramedField::new().with_placeholder(sprawl_shell::advisor_logic::GOAL_EXAMPLE),
             goal_input: FieldInput::new().timer_name(GOAL_TIMER),
             goal_focused: false,
+            pref: FramedField::new().with_placeholder(sprawl_shell::remembered::PREF_PLACEHOLDER),
+            pref_input: FieldInput::new().timer_name(PREF_TIMER),
+            pref_focused: false,
+            show_kept: false,
+            show_memory: false,
+            show_quiet: false,
+            owed_tried: None,
             note: None,
             note_below: None,
             note_below_for: 0,
@@ -842,8 +893,11 @@ impl AdvisorPage {
             let mut cl = cl.borrow_mut();
             let cl = &mut *cl;
             // a check of this report, begun with the rules as they are, settles what was owed
-            // (1.0.16 settles it only on a report made, and saves it)
-            if cl.memory.check_finished(rules_gen) && !world.read_only() {
+            // (1.0.16 settles it only on a report made, and saves it); what refilled quickly
+            // since it was cleaned is learned (1.0.16's `mark_refills`)
+            let refills = self.report.as_ref().map(|r| r.refill_observations.clone()).unwrap_or_default();
+            let learned = cl.memory_loaded() && cl.memory.learning.mark_refills(&refills);
+            if (cl.memory.check_finished(rules_gen) || learned) && !world.read_only() {
                 cl.save_memory_now();
             }
         }
@@ -853,6 +907,18 @@ impl AdvisorPage {
         }
         self.touch();
         true
+    }
+
+    /// The "Free at least" box takes the keyboard, and Remembered's preference box loses it.
+    fn focus_goal(&mut self) {
+        self.goal_focused = true;
+        self.pref_focused = false;
+    }
+
+    /// Remembered's preference box takes the keyboard, and the goal box loses it.
+    fn focus_pref(&mut self) {
+        self.pref_focused = true;
+        self.goal_focused = false;
     }
 
     /// A Cleaners run or its result is on show: the ticks are the Cleaners read's (its privacy
@@ -956,12 +1022,18 @@ impl AdvisorPage {
     /// What the cleaners found: shown and ticked on the Cleaners tab, not here (1.0.16's
     /// `cleaner_findings`).
     pub fn cache_findings(r: &Report) -> HashSet<usize> {
+        Self::cache_findings_with(r, false)
+    }
+
+    /// [`cache_findings`](Self::cache_findings), with those learning keeps out of automatic
+    /// choices too (`quiet_too`): a cleaner's part is ticked on the Cleaners tab, quiet or not.
+    fn cache_findings_with(r: &Report, quiet_too: bool) -> HashSet<usize> {
         sprawl_shell::cleaners_rows::cleaner_layout(r)
             .iter()
             .filter(|c| c.presence == sprawl_advisor::cleaners::Presence::InScan)
             .flat_map(|c| c.parts.iter().flat_map(|p| p.findings.iter().copied()))
             .filter(|&i| r.findings[i].group() == FGroup::Clean && !r.findings[i].in_active_project())
-            .filter(|&i| !r.quiet.contains(&key(&r.findings[i].path)))
+            .filter(|&i| quiet_too || !r.quiet.contains(&key(&r.findings[i].path)))
             .filter(|&i| untickable(&r.findings[i], r.counted[i]).is_none() && sprawl_shell::cleanup_logic::held_in_app(&r.findings[i]).is_none())
             .collect()
     }
@@ -971,11 +1043,15 @@ impl AdvisorPage {
         if !r.in_findings_list(i) || caches.contains(&i) {
             return None;
         }
-        let f = &r.findings[i];
+        Some(Self::kind_group(&r.findings[i]))
+    }
+
+    /// The group a finding of its kind is listed in.
+    fn kind_group(f: &Finding) -> Group {
         if f.in_active_project() {
-            return Some(Group::Build);
+            return Group::Build;
         }
-        Some(match f.group() {
+        match f.group() {
             FGroup::Leftover => Group::Left,
             FGroup::Clean if needs_admin(f) => Group::Admin,
             FGroup::Clean => match f.risk {
@@ -987,7 +1063,31 @@ impl AdvisorPage {
             FGroup::Yourself if matches!(f.remedy, Remedy::Uninstall | Remedy::Move) => Group::Uninstall,
             FGroup::Yourself => Group::Howto,
             FGroup::Know => Group::Know,
-        })
+        }
+    }
+
+    /// What learning keeps out of automatic choices ("Not recommended again", 1.0.16's
+    /// `show_quiet` list): the first [`QUIET_SHOWN`](sprawl_shell::remembered::QUIET_SHOWN) of
+    /// them, by their place in the report, each with the group its kind is listed in; and those
+    /// that can be ticked here by hand, as their group's rows can (never a cleaner's part: that is
+    /// the Cleaners tab's, quiet or not).
+    fn quiet_rows(r: &Report) -> (Vec<(usize, Group)>, HashSet<usize>) {
+        let parts = Self::cache_findings_with(r, true);
+        let mut shown = Vec::new();
+        let mut tickable = HashSet::new();
+        for (i, f) in r.findings.iter().enumerate() {
+            if !r.quiet.contains(&key(&f.path)) {
+                continue;
+            }
+            let g = Self::kind_group(f);
+            if shown.len() < sprawl_shell::remembered::QUIET_SHOWN {
+                shown.push((i, g));
+            }
+            if !parts.contains(&i) && g.tickable() && r.counted.get(i).is_some_and(|&c| untickable(f, c).is_none()) && !needs_admin(f) {
+                tickable.insert(i);
+            }
+        }
+        (shown, tickable)
     }
 
     /// What the page shows of report `r` that costs the whole report: worked out once, when the
@@ -1051,7 +1151,8 @@ impl AdvisorPage {
                 (s.group, Rc::new(keys))
             })
             .collect();
-        Cached { caches, sections: by, full, cache_apps, members, memo: RefCell::default() }
+        let (quiet, quiet_tickable) = Self::quiet_rows(r);
+        Cached { caches, sections: by, full, cache_apps, members, quiet, quiet_tickable, memo: RefCell::default() }
     }
 
     /// Every group with its rows (worked out with the report).
@@ -1085,7 +1186,7 @@ impl AdvisorPage {
 
     /// Finding `i` of the report on show can be ticked here (an index out of the report: no).
     pub fn tickable(&self, i: usize) -> bool {
-        self.report.as_ref().is_some_and(|r| Self::tickable_in(r, i, &self.cached.caches))
+        self.report.as_ref().is_some_and(|r| Self::tickable_in(r, i, &self.cached.caches) || self.cached.quiet_tickable.contains(&i))
     }
 
     /// Finding `i` of report `r` can be ticked here, `caches` the Cleaners tab's.
@@ -1280,7 +1381,9 @@ impl AdvisorPage {
     /// A press that changes the ticks or starts something: none does anything while a clean-up
     /// runs (the plan that runs is fixed; the ticks it leaves are its result's).
     fn changes_ticks(h: &Hit) -> bool {
-        matches!(h, Hit::Tick(_) | Hit::TickAnyway(_) | Hit::GroupTick(..) | Hit::TickSafe | Hit::Untick | Hit::GoalTick | Hit::GoalOption(_) | Hit::Goal | Hit::Check | Hit::CleanOne | Hit::Review)
+        matches!(h, Hit::Tick(_) | Hit::TickAnyway(_) | Hit::GroupTick(..) | Hit::TickSafe | Hit::Untick | Hit::GoalTick | Hit::GoalOption(_) | Hit::Goal | Hit::Check | Hit::CleanOne | Hit::Review
+            // a decision takes its finding and its ticks out of the report; an Undo brings it back
+            | Hit::Keep | Hit::Later | Hit::StillUse | Hit::ManageLibrary | Hit::Undo(_) | Hit::ForgetLearning)
     }
 
     /// What shows around a clean-up result's rows in the pane: above them (this page's note,
@@ -1360,10 +1463,26 @@ impl AdvisorPage {
             }
             Hit::PaneDetails => self.ask = false,
             Hit::PaneAsk => self.ask = true,
-            Hit::CleanOne => self.review_one(),
+            Hit::CleanOne => {
+                if !self.owed_before_cleaning() {
+                    self.review_one();
+                }
+            }
             Hit::ShowCommand => self.show_command = !self.show_command,
             Hit::Uncompress(path) => self.uncompress_ask(&path),
             Hit::Forget(path) => self.forget(&path),
+            Hit::Keep | Hit::StillUse => self.decide_picked(sprawl_advisor::memory::Verdict::Keep),
+            Hit::Later => self.decide_picked(sprawl_advisor::memory::Verdict::Later),
+            Hit::ManageLibrary => self.manage_library(),
+            Hit::Undo(k) => self.undo_kept(&k),
+            Hit::ForgetLearning => self.forget_learning(),
+            Hit::KeptShow => self.show_kept = !self.show_kept,
+            Hit::MemShow => self.show_memory = !self.show_memory,
+            Hit::QuietShow => self.show_quiet = !self.show_quiet,
+            Hit::Pref => self.focus_pref(),
+            Hit::PrefAdd => self.add_pref(),
+            Hit::ForgetPref(i, text) => self.forget_pref(i, &text),
+            Hit::ForgetLabel(i, pattern) => self.forget_label(i, &pattern),
             Hit::RestartAdmin => {
                 self.want_restart = true;
                 return false;
@@ -1413,8 +1532,12 @@ impl AdvisorPage {
             Hit::GrowthHistory => self.want_map = Some(crate::tabs::MapAsk::PlayHistory),
             Hit::GrowthTide => self.want_map = Some(crate::tabs::MapAsk::Tideline),
             Hit::GrowthPaint => self.want_map = Some(crate::tabs::MapAsk::PaintGrowth),
-            Hit::Goal => self.goal_focused = true,
-            Hit::Review => self.review(),
+            Hit::Goal => self.focus_goal(),
+            Hit::Review => {
+                if !self.owed_before_cleaning() {
+                    self.review();
+                }
+            }
             Hit::Flow(h) => self.flow_act(h),
             Hit::ListBar | Hit::SideBar | Hit::RailBar => return false,
         }
@@ -1992,7 +2115,7 @@ impl AdvisorPage {
                     }
                 }
                 let h = self.hit_at(*x, *y);
-                let cursor = if h == Some(Hit::Goal) { Some(Cursor::Text) } else { Some(Cursor::Default) };
+                let cursor = if matches!(h, Some(Hit::Goal | Hit::Pref)) { Some(Cursor::Text) } else { Some(Cursor::Default) };
                 let changed = h != self.hover;
                 self.hover = h;
                 (changed, cursor, true)
@@ -2013,6 +2136,7 @@ impl AdvisorPage {
                     return (false, None, true);
                 }
                 self.goal_focused = h == Some(Hit::Goal) && self.cl.borrow().cleanup.running().is_none();
+                self.pref_focused = h == Some(Hit::Pref);
                 // a scroll bar's thumb, the sheet's included, is dragged
                 let bar = match &h {
                     Some(Hit::ListBar) => self.geo.list_bar,
@@ -2072,6 +2196,16 @@ impl AdvisorPage {
             Event::Key(k) if self.goal_focused => {
                 if k.name == Some(KeyName::Enter) {
                     self.act(&Hit::GoalTick);
+                    return (true, None, true);
+                }
+                (false, None, false)
+            }
+            Event::Key(k) if self.pref_focused => {
+                // a held Enter adds once (its repeats are the box's, and do nothing)
+                if k.name == Some(KeyName::Enter) {
+                    if !k.repeat {
+                        self.act(&Hit::PrefAdd);
+                    }
                     return (true, None, true);
                 }
                 (false, None, false)
@@ -2240,6 +2374,49 @@ impl AdvisorPage {
                 }
                 "done" => demo_done(self),
                 "apps" => self.picture_apps(arg)?,
+                // Remembered's: a decision on the picked finding (a picture's memory is never
+                // written), the folds open, a preference or a label remembered, what learning
+                // keeps (`learned`), the nth listed row made one learning keeps out (`quiet:<n>`)
+                "keep" => {
+                    self.act(&Hit::Keep);
+                }
+                // the pane or the list scrolled to its end (the draw brings it back to the end)
+                "pane-end" => self.side_scroll = 100_000.0,
+                "list-end" => self.list_scroll = 100_000.0,
+                "later" => {
+                    self.act(&Hit::Later);
+                }
+                "kept" => {
+                    self.act(&Hit::KeptShow);
+                }
+                "memory" => {
+                    self.act(&Hit::MemShow);
+                }
+                "pref" => {
+                    self.pref.field_mut().set_text(arg);
+                    self.act(&Hit::PrefAdd);
+                }
+                "label" => {
+                    let (pattern, label) = arg.split_once('=').ok_or_else(|| format!("{s}: label:<pattern>=<label>"))?;
+                    self.cl.borrow_mut().memory.add_label(pattern, label, sprawl_advisor::memory::From::You)?;
+                }
+                "learned" => {
+                    let mut cl = self.cl.borrow_mut();
+                    let l = &mut cl.memory.learning;
+                    l.rules.insert("dev.npm-cache".into(), sprawl_advisor::learning::Counts { cleaned: 3, skipped: 0 });
+                    l.rules.insert("games.steam-shadercache".into(), sprawl_advisor::learning::Counts { cleaned: 0, skipped: 2 });
+                    l.managed_libraries.push(PathBuf::from(r"D:\SteamLibrary\steamapps\common"));
+                }
+                "quiet" => {
+                    let n: usize = arg.parse().map_err(|_| format!("{s}: a number"))?;
+                    let row = *rows(self).get(n).ok_or_else(|| format!("no row {n}"))?;
+                    let Some(Pick::Finding(k)) = self.pick_of(row) else { return Err(format!("row {n} is no finding")) };
+                    if let Some(r) = self.report.as_mut() {
+                        r.quiet.insert(k);
+                    }
+                    self.rebuild_list();
+                    self.show_quiet = true;
+                }
                 _ => return Err(format!("no Advisor step {s}")),
             }
         }
@@ -2450,6 +2627,7 @@ impl AdvisorPage {
             self.start_analysis();
             changed = true;
         }
+        changed |= self.recheck_if_owed();
         let world = self.world();
         let count = self.counts_live();
         let cl = self.cl.clone();
@@ -2492,7 +2670,7 @@ impl Body for AdvisorPage {
 
     fn box_has_keyboard(&self) -> bool {
         // its goal box draws its own caret (no `typing`), and takes the keys as `event` does
-        self.goal_focused && !self.sheet_open()
+        (self.goal_focused || self.pref_focused) && !self.sheet_open()
     }
 
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
@@ -2516,7 +2694,7 @@ impl Body for AdvisorPage {
             match self.goal.on_event(cx, &mut self.goal_input, goal, self.goal_focused, event) {
                 FieldOutcome::Unused => {}
                 FieldOutcome::Focus => {
-                    self.goal_focused = true;
+                    self.focus_goal();
                     self.touch();
                     cx.request_redraw_all();
                     return Took::Used;
@@ -2530,6 +2708,31 @@ impl Body for AdvisorPage {
         }
         if escape && self.goal_focused {
             self.goal_focused = false;
+            self.touch();
+            cx.request_redraw_all();
+            return Took::Used;
+        }
+        // Remembered's preference box likewise
+        let on_pref = matches!(event, Event::Press { x, y, .. } if self.geo.pref.contains(*x, *y));
+        if !self.sheet_open() && (self.pref_focused || on_pref) && !enter && !(escape && self.pref_focused) {
+            let pref = self.geo.pref;
+            match self.pref.on_event(cx, &mut self.pref_input, pref, self.pref_focused, event) {
+                FieldOutcome::Unused => {}
+                FieldOutcome::Focus => {
+                    self.focus_pref();
+                    self.touch();
+                    cx.request_redraw_all();
+                    return Took::Used;
+                }
+                _ => {
+                    self.touch();
+                    cx.request_redraw_all();
+                    return Took::Used;
+                }
+            }
+        }
+        if escape && self.pref_focused {
+            self.pref_focused = false;
             self.touch();
             cx.request_redraw_all();
             return Took::Used;
@@ -2548,6 +2751,7 @@ impl Body for AdvisorPage {
         self.hide();
         self.visible = false;
         self.goal_focused = false;
+        self.pref_focused = false;
     }
 
     fn hide(&mut self) {
@@ -2782,6 +2986,19 @@ impl Body for CleanersTab {
         self.0.borrow().reading().is_some()
     }
 
+    fn keep_list(&mut self) -> Option<Vec<PathBuf>> {
+        let mut cl = self.0.borrow_mut();
+        cl.memory_ready().then(|| cl.memory.kept_paths())
+    }
+
+    fn keep_edit(&mut self, edit: &crate::tabs::KeepEdit) -> Option<(String, bool)> {
+        let mut cl = self.0.borrow_mut();
+        Some(match edit {
+            crate::tabs::KeepEdit::Add(typed) => cl.keep_add(typed),
+            crate::tabs::KeepEdit::Remove(path) => cl.keep_remove(path),
+        })
+    }
+
     fn sheet_open(&self) -> bool {
         self.0.borrow().sheet_open()
     }
@@ -2820,6 +3037,7 @@ impl Body for CleanersTab {
 }
 
 mod more;
+mod remembered;
 pub use more::{more_dropdown, show_dropdown, sort_dropdown, DupeRun, Extra, Extras, MoreAct, PlansMemo, GOAL_CHANGED};
 
 #[cfg(test)]
