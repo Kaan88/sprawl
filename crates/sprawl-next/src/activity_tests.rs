@@ -126,10 +126,14 @@ fn the_list_opens_on_the_pill_and_a_row_opens_its_tab_and_nothing_else() {
     let (mut n, _) = busy();
     draw(&mut n);
     let pill = n.page.activity.pill;
-    // the pill's own press and release open the list
-    n.page.armed.press(Hover::Activity);
-    assert_eq!(n.page.armed.release(Some(&Hover::Activity)), Some(Hover::Activity));
-    n.page.activity.toggle();
+    // the pill's own press and release, found by where the pointer is, open the list
+    let (px, py) = (pill.cx(), pill.cy());
+    let t = n.target(W, H, px, py);
+    assert_eq!(t, Some(Hover::Activity));
+    n.page.armed.press(t.unwrap());
+    let fired = n.page.armed.release(n.target(W, H, px, py).as_ref());
+    assert_eq!(fired, Some(Hover::Activity));
+    n.fire_pill();
     assert!(n.page.activity.open);
     draw(&mut n);
     let listed: Vec<(&str, &str)> = n.page.activity.listed().iter().map(|j| (j.what.as_str(), j.tab)).collect();
@@ -159,9 +163,17 @@ fn a_press_away_from_the_list_or_escape_closes_it_and_a_press_that_slid_off_a_ro
     n.page.activity.toggle();
     draw(&mut n);
     let card = n.page.activity.bounds().unwrap();
-    // away from the card: closed, and the press goes on to what is under it
-    assert_eq!(n.activity_input(W, H, &press(card.x - 50.0, card.bottom() + 50.0)), ActivityOut::Unused);
+    // away from the card: closed, and the press goes no further (window_event forgets the click)
+    assert_eq!(n.activity_input(W, H, &press(card.x - 50.0, card.bottom() + 50.0)), ActivityOut::Swallowed);
     assert!(!n.page.activity.open);
+    // on a tab or a button too: it only dismisses, and nothing under it is armed
+    for target in [Hover::Tab(page::ADVISOR_TAB), Hover::Scan] {
+        n.page.activity.toggle();
+        draw(&mut n);
+        let (x, y) = (0..H as i32).step_by(2).find_map(|y| (0..W as i32).step_by(4).find_map(|x| (n.target(W, H, x as f32, y as f32) == Some(target) && !n.page.activity.card_holds(x as f32, y as f32)).then_some((x as f32, y as f32)))).expect("a place");
+        assert_eq!(n.activity_input(W, H, &press(x, y)), ActivityOut::Swallowed, "{target:?}");
+        assert!(!n.page.activity.open && n.page.armed.held().is_none(), "{target:?} did not act");
+    }
     // Escape
     n.page.activity.toggle();
     draw(&mut n);
@@ -360,4 +372,77 @@ fn the_pill_in_a_narrow_window_gives_way_and_none_is_drawn_where_it_cannot_fit()
         let tabs_right = n.page.tab_rects.iter().map(|r| r.right()).fold(0.0, f32::max);
         assert!(pill.w == 0.0 || (pill.x > tabs_right && pill.right() < l.filter.x), "{w}: {pill:?} against tabs to {tabs_right} and the box at {}", l.filter.x);
     }
+}
+
+#[test]
+fn a_backlog_is_taken_again_until_it_is_empty_without_another_change() {
+    let (mut n, dir) = watched("backlog");
+    n.watch_sync();
+    std::thread::sleep(Duration::from_millis(150));
+    for i in 0..1200 {
+        std::fs::write(dir.join(format!("b{i}.bin")), b"x").unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    // no more changes come: the takings go on while `drain_changes` says more waits
+    let mut takings = 0;
+    while n.drain_changes(Instant::now()) {
+        takings += 1;
+        assert!(takings < 20, "the backlog must empty");
+    }
+    assert!(takings >= 1, "more than one taking was needed for 1200 files");
+    assert!(n.changes >= 1000, "{}", n.changes);
+    assert!(!n.drain_changes(Instant::now()), "and then nothing waits");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_watcher_that_cannot_start_is_not_tried_again_for_the_same_scan() {
+    let (mut n, dir) = watched("failed");
+    // the folder is gone: the scan on screen has nothing to watch
+    std::fs::remove_dir_all(&dir).unwrap();
+    n.watch_sync();
+    assert!(n.watching.is_none());
+    assert_eq!(n.watch_failed, Some((dir.clone(), 1)));
+    // it comes back, but the same scan is not tried again at every paint
+    std::fs::create_dir_all(&dir).unwrap();
+    n.watch_sync();
+    assert!(n.watching.is_none(), "not retried for the same folder and scan");
+    // another scan of it is
+    n.page.scan_id = 2;
+    n.watch_sync();
+    assert!(n.watching.is_some() && n.watch_failed.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_combined_scan_has_no_folder_to_watch() {
+    let (mut n, dir) = watched("multiple");
+    let mut multi = (*n.page.tree.clone().unwrap()).clone();
+    multi.root_path = PathBuf::from(sprawl_core::MULTIPLE);
+    n.page.tree = Some(Arc::new(multi));
+    n.watch_sync();
+    assert!(n.watching.is_none() && n.watch_failed.is_none(), "not even tried");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn what_the_tabs_hand_over_about_own_deletes_is_let_go_when_nothing_is_watched() {
+    struct Cleaning(std::rc::Rc<std::cell::Cell<usize>>);
+    impl tabs::Body for Cleaning {
+        fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
+        fn take_own_deletes(&mut self) -> Vec<(Vec<String>, Instant)> {
+            self.0.set(self.0.get() + 1);
+            vec![(vec![r"D:\x".into()], Instant::now())]
+        }
+    }
+    let (mut n, dir) = watched("ownoff");
+    let taken = std::rc::Rc::new(std::cell::Cell::new(0));
+    n.page.slots[page::ADVISOR_TAB] = tabs::Slot::built(Cleaning(taken.clone()));
+    n.page.settings.remember("oPulses", "0");
+    n.own_deletes.add([r"D:\old"], Instant::now());
+    n.watch_sync();
+    assert!(n.watching.is_none());
+    assert!(taken.get() >= 1, "taken from the tab even though nothing is watched");
+    assert!(n.own_deletes.is_empty(), "and not kept");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -524,6 +524,9 @@ struct Next {
     changes: u64,
     changes_asked: Arc<AtomicBool>,
     changes_at: Option<Instant>,
+    /// The folder and scan a watcher could not be started for: not tried again until either
+    /// changes (a folder that cannot be opened stays so, and trying costs the window each frame).
+    watch_failed: Option<(PathBuf, u64)>,
     /// What Sprawl itself is deleting: not a change from outside.
     own_deletes: sprawl_shell::watch::Own,
     /// The Search sort asked for last (the search's number): a sort runs as a search here.
@@ -535,6 +538,9 @@ struct Next {
 enum ActivityOut {
     Unused,
     Used,
+    /// A press away from the list: it closed, and the press goes no further (the window forgets
+    /// the click, as it does for its menus).
+    Swallowed,
     Go(usize),
 }
 
@@ -1157,6 +1163,7 @@ impl Next {
             watching: None,
             changes: 0,
             changes_asked: Arc::new(AtomicBool::new(false)),
+            watch_failed: None,
             changes_at: None,
             own_deletes: Default::default(),
             sort_gen: None,
@@ -2540,15 +2547,21 @@ impl Next {
     fn watch_sync(&mut self) {
         let want = self.page.tree.as_ref()
             // the map-measuring run has no use for it, and nothing in it may change meanwhile
-            .filter(|t| t.method != sprawl_core::ScanMethod::Csv && self.page.header.job.is_none() && self.bench.is_none())
+            .filter(|_| self.page.header.job.is_none() && self.bench.is_none())
             .filter(|_| self.page.settings.bool("oPulses").unwrap_or(true))
-            .map(|t| (t.path_of(ROOT), self.page.scan_id));
-        if self.watching.as_ref().map(|(r, id, _)| (r.clone(), *id)) == want {
+            .and_then(|t| sprawl_shell::watch::watchable(t))
+            .map(|root| (root, self.page.scan_id));
+        if want.is_none() || self.watch_failed != want {
+            // a failure is forgotten once the scan or the folder is another
+            self.watch_failed = None;
+        }
+        if self.watching.as_ref().map(|(r, id, _)| (r.clone(), *id)) == want || (want.is_some() && want == self.watch_failed) {
+            self.drop_own_when_unwatched();
             return;
         }
         self.watching = None;
         self.changes = 0;
-        let Some((root, id)) = want else { return };
+        let Some((root, id)) = want else { return self.drop_own_when_unwatched() };
         let wake = self.post.clone().map(|post| {
             let asked = self.changes_asked.clone();
             Arc::new(move || {
@@ -2557,16 +2570,41 @@ impl Next {
                 }
             }) as sprawl_shell::watch::Wake
         });
-        self.watching = sprawl_shell::watch::Watcher::start_with(&root, wake).map(|w| (root, id, w));
+        self.watching = sprawl_shell::watch::Watcher::start_with(&root, wake).map(|w| (root.clone(), id, w));
+        if self.watching.is_none() {
+            self.watch_failed = Some((root, id));
+        }
+        self.drop_own_when_unwatched();
+    }
+
+    /// With nothing watched there are no changes to tell from Sprawl's own deletes, so what the
+    /// tabs hand over about them is let go (it would only pile up).
+    fn drop_own_when_unwatched(&mut self) {
+        if self.watching.is_some() {
+            return;
+        }
+        for tab in [page::ADVISOR_TAB, page::CLEANERS_TAB] {
+            if let Some(body) = self.page.slots.get_mut(tab).and_then(|s| s.body()) {
+                drop(body.take_own_deletes());
+            }
+        }
+        self.own_deletes = Default::default();
     }
 
     /// Pulses the map where files changed since the last taking, as 1.0.16's `drain_changes`:
     /// at most 400 different paths a time, none that Sprawl's own clean-up is deleting, none
     /// while the map shows a scan's live picture. The footer counts them.
-    fn drain_changes(&mut self, now: Instant) {
+    ///
+    /// True when more may still wait (the cap was reached): the caller takes again soon.
+    fn drain_changes(&mut self, now: Instant) -> bool {
         self.changes_at = Some(now);
-        let Some((root, _, w)) = &self.watching else { return };
-        let (root, seen) = (root.clone(), sprawl_shell::watch::drain(&w.rx));
+        let Some((root, _, w)) = &self.watching else { return false };
+        let (seen, more) = sprawl_shell::watch::drain_more(&w.rx);
+        let root = root.clone();
+        // a backlog is taken again soon, not when the folder next changes; what did not fit the
+        // watcher's queue is counted only
+        let lost = w.dropped();
+        self.changes += lost;
         // what Sprawl's own clean-ups are deleting aren't changes from outside
         for tab in [page::ADVISOR_TAB, page::CLEANERS_TAB] {
             if let Some(body) = self.page.slots.get_mut(tab).and_then(|s| s.body()) {
@@ -2579,15 +2617,16 @@ impl Next {
         self.own_deletes.retain(running, now);
         let seen = self.own_deletes.from_outside(&root, seen);
         if seen.is_empty() || self.page.map.live.is_some() {
-            return;
+            return more;
         }
-        let Some(tree) = self.page.map.tree().cloned() else { return };
+        let Some(tree) = self.page.map.tree().cloned() else { return more };
         for p in &seen {
             let n = sprawl_shell::watch::find(&tree, p);
             self.page.map.pulse(&tree, n);
         }
         self.changes += seen.len() as u64;
         self.page.said = Some(sprawl_shell::watch::changes_line(self.changes));
+        more
     }
 
     fn scanned(&mut self, gen: u64, answer: ScanAnswer, effect: &mut impl FnMut(SearchEffect)) {
@@ -4419,8 +4458,13 @@ impl Next {
         }
     }
 
+    /// The pill, pressed and let go on: opens (or closes) the list.
+    fn fire_pill(&mut self) {
+        self.page.activity.toggle();
+    }
+
     /// The open activity list is a popup: it takes the pointer over its card and the keys, and a
-    /// press away from it closes it and goes on to what is under it. The pill's own press and
+    /// press away from it closes it and goes no further. The pill's own press and
     /// release are the page's ([`Hover::Activity`]).
     fn activity_input(&mut self, w: f32, h: f32, event: &Event) -> ActivityOut {
         if !self.page.activity.open {
@@ -4448,7 +4492,7 @@ impl Next {
                 }
                 mdshared_ui::flyout::Outcome::Outside => {
                     self.page.activity.close();
-                    ActivityOut::Unused
+                    ActivityOut::Swallowed
                 }
                 _ => ActivityOut::Unused,
             },
@@ -4514,6 +4558,12 @@ impl Next {
         match self.activity_input(w, h, &event) {
             ActivityOut::Unused => {}
             ActivityOut::Used => {
+                cx.request_redraw_all();
+                return;
+            }
+            ActivityOut::Swallowed => {
+                // the press that closed the list is not also a press on what was under it
+                cx.forget_click();
                 cx.request_redraw_all();
                 return;
             }
@@ -4753,7 +4803,7 @@ impl Next {
                     Hover::Scan => self.scan_command(cx, "ScanButton"),
                     Hover::Rescan => self.scan_command(cx, "ScanAgain"),
                     Hover::Coverage => self.coverage_details(),
-                    Hover::Activity => self.page.activity.toggle(),
+                    Hover::Activity => self.fire_pill(),
                     Hover::ActivityRow(i) => self.activity_go(cx, i),
                     h @ (Hover::Chip(_) | Hover::FilterChip | Hover::Help | Hover::Recent | Hover::UseFilter | Hover::MapBtn | Hover::DeleteBtn | Hover::Scope | Hover::Example(_) | Hover::Suggest(_) | Hover::StripButton(_)) => {
                         self.fire_search(cx.now(), h, &l);
@@ -4949,7 +4999,10 @@ impl App for Next {
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         if name == "changes" {
             self.changes_asked.store(false, Ordering::SeqCst);
-            self.drain_changes(cx.now());
+            if self.drain_changes(cx.now()) {
+                // the cap was reached: the rest of the backlog is taken after the next pause
+                cx.timer_at("changes", cx.now() + CHANGES_EVERY);
+            }
             cx.request_redraw_all();
             return;
         }

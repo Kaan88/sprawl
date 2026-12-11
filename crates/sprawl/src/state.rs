@@ -570,10 +570,7 @@ impl State {
             return;
         }
         let Some(t) = &self.tree else { return };
-        if t.method == sprawl_core::ScanMethod::Csv {
-            return;
-        }
-        let root = t.path_of(ROOT);
+        let Some(root) = sprawl_shell::watch::watchable(t) else { return };
         self.watcher = crate::watch::Watcher::start(&root);
     }
 

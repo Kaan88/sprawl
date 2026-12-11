@@ -3,7 +3,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,8 +17,21 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::CancelIoEx;
 
+/// How many paths wait between the watcher's thread and the window. A longer flood (a build, an
+/// unpacking) is not kept: what does not fit is only counted ([`Watcher::dropped`]).
+pub const QUEUE: usize = 4096;
+
+/// The folder watcher. It owns the folder's handle for as long as it lives: the thread only
+/// reads with it, and [`Drop`] ends the thread first and closes the handle after, so the handle
+/// is never closed under a read nor cancelled after it was closed (and maybe reused).
 pub struct Watcher {
     handle: isize,
+    stop: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Set once the handle was closed (so a test can see that it was).
+    #[cfg(test)]
+    closed: Arc<AtomicBool>,
     /// Paths relative to the watched folder.
     pub rx: Receiver<PathBuf>,
 }
@@ -48,14 +62,18 @@ impl Watcher {
         }
         .ok()?;
         let raw = h.0 as isize;
-        let (tx, rx) = channel();
-        std::thread::Builder::new()
+        let (tx, rx) = sync_channel(QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let (stop2, dropped2) = (stop.clone(), dropped.clone());
+        let thread = std::thread::Builder::new()
             .name("watch".into())
             .spawn(move || {
                 let h = HANDLE(raw as *mut _);
                 // DWORD-aligned buffer for FILE_NOTIFY_INFORMATION records
                 let mut buf = vec![0u32; 16 * 1024];
-                loop {
+                // the handle is the Watcher's: this thread never closes it
+                while !stop2.load(Ordering::SeqCst) {
                     let mut got = 0u32;
                     let ok = unsafe {
                         ReadDirectoryChangesW(
@@ -90,11 +108,13 @@ impl Watcher {
                             break;
                         }
                         let name: Vec<u16> = bytes[start..start + len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                        if tx.send(PathBuf::from(String::from_utf16_lossy(&name))).is_err() {
-                            unsafe {
-                                let _ = CloseHandle(h);
+                        match tx.try_send(PathBuf::from(String::from_utf16_lossy(&name))) {
+                            Ok(()) => {}
+                            // a flood nobody has taken yet: counted, not kept (never blocks)
+                            Err(TrySendError::Full(_)) => {
+                                dropped2.fetch_add(1, Ordering::SeqCst);
                             }
-                            return;
+                            Err(TrySendError::Disconnected(_)) => return,
                         }
                         sent = true;
                         if next == 0 {
@@ -106,21 +126,58 @@ impl Watcher {
                         wake();
                     }
                 }
-                unsafe {
-                    let _ = CloseHandle(h);
-                }
-            })
-            .ok()?;
-        Some(Watcher { handle: raw, rx })
+            });
+        let Ok(thread) = thread else {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return None;
+        };
+        Some(Watcher { handle: raw, stop, dropped, thread: Some(thread), #[cfg(test)] closed: Arc::new(AtomicBool::new(false)), rx })
+    }
+
+    /// How many changes did not fit the queue since the last call (they are counted, and pulse
+    /// nothing more: the paths that fit already pulse the same places).
+    pub fn dropped(&self) -> u64 {
+        self.dropped.swap(0, Ordering::SeqCst)
+    }
+
+    /// Whether the thread has ended (it ends on a failed read, such as the folder going away).
+    pub fn ended(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
 }
 
+/// The longest `drop` waits for the thread before it lets the handle and the thread go: it
+/// never holds the window up for longer.
+const DROP_WAIT: Duration = Duration::from_secs(2);
+
 impl Drop for Watcher {
     fn drop(&mut self) {
-        // Wakes the thread out of ReadDirectoryChangesW; it closes the handle and ends.
-        unsafe {
-            let _ = CancelIoEx(HANDLE(self.handle as *mut _), None);
+        let h = HANDLE(self.handle as *mut _);
+        self.stop.store(true, Ordering::SeqCst);
+        let Some(thread) = self.thread.take() else { return };
+        // The handle is still ours (the thread never closes it), so CancelIoEx always ends the
+        // read the thread is blocked in. A cancel that comes just before the thread starts its
+        // next read finds nothing to cancel, so it is repeated until the thread, which looks at
+        // the stop flag before each read, is out.
+        let until = Instant::now() + DROP_WAIT;
+        while !thread.is_finished() && Instant::now() < until {
+            unsafe {
+                let _ = CancelIoEx(h, None);
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
+        if thread.is_finished() {
+            let _ = thread.join();
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            #[cfg(test)]
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        // else: stuck beyond reason. Closing a handle a read is still using is worse than holding
+        // the folder, so the handle is left open and the thread detached.
     }
 }
 
@@ -137,20 +194,34 @@ pub fn find(t: &sprawl_core::Tree, rel: &Path) -> usize {
     n
 }
 
+/// The folder to watch for the scan `t`, if it has one: not a CSV (paths of another machine) and
+/// not a combined scan ("Multiple" is no folder: opened, it would be the current folder's).
+pub fn watchable(t: &sprawl_core::Tree) -> Option<PathBuf> {
+    if t.method == sprawl_core::ScanMethod::Csv || t.root_path.as_os_str() == sprawl_core::MULTIPLE {
+        return None;
+    }
+    Some(t.path_of(sprawl_core::ROOT))
+}
+
 /// How many different paths one frame takes in: a flood (a build, an unpacking) is cut here, as
 /// the map pulses the same few folders anyway.
 pub const MAX_BATCH: usize = 400;
 
 /// The paths the watcher has sent since the last call, at most [`MAX_BATCH`] + 1 different ones.
 pub fn drain(rx: &Receiver<PathBuf>) -> HashSet<PathBuf> {
+    drain_more(rx).0
+}
+
+/// [`drain`], and whether the cap was reached, so more may wait: the caller takes again soon.
+pub fn drain_more(rx: &Receiver<PathBuf>) -> (HashSet<PathBuf>, bool) {
     let mut seen = HashSet::new();
     while let Ok(p) = rx.try_recv() {
         seen.insert(p);
         if seen.len() > MAX_BATCH {
-            break;
+            return (seen, true);
         }
     }
-    seen
+    (seen, false)
 }
 
 /// How long Sprawl's own deletes are told apart from changes made by others, unless the clean-up
@@ -165,7 +236,7 @@ pub struct Own(Vec<(String, Instant)>);
 impl Own {
     /// `paths` (full paths) are being deleted from `at`.
     pub fn add<S: AsRef<str>>(&mut self, paths: impl IntoIterator<Item = S>, at: Instant) {
-        self.0.extend(paths.into_iter().map(|p| (p.as_ref().trim_end_matches(['\\', '/']).to_lowercase(), at)));
+        self.0.extend(paths.into_iter().map(|p| (norm(p.as_ref()), at)));
     }
 
     /// Forgets what is older than two minutes, unless `running`: a clean-up still at work.
@@ -183,14 +254,25 @@ impl Own {
         if self.0.is_empty() {
             return seen;
         }
-        let base = root.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+        let base = norm(&root.to_string_lossy());
         seen.into_iter()
             .filter(|rel| {
-                let full = format!("{base}\\{}", rel.to_string_lossy().to_lowercase());
+                let full = norm(&format!("{base}\\{}", rel.to_string_lossy()));
                 !self.0.iter().any(|(o, _)| full == *o || full.strip_prefix(o.as_str()).is_some_and(|r| r.starts_with('\\')))
             })
             .collect()
     }
+}
+
+/// A path as it is compared: lower case, `\\` for `/`, without the `\\?\` (or `\\?\UNC\`) prefix
+/// or a trailing separator.
+fn norm(path: &str) -> String {
+    let p = path.replace('/', "\\").to_lowercase();
+    let p = match p.strip_prefix(r"\\?\unc\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => p.strip_prefix(r"\\?\").map_or(p.clone(), str::to_string),
+    };
+    p.trim_end_matches('\\').to_string()
 }
 
 /// The footer's line for `count` changes seen since the scan.
@@ -254,7 +336,7 @@ mod tests {
 
     #[test]
     fn a_flood_is_cut_at_four_hundred_different_paths() {
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::channel();
         for i in 0..1000 {
             tx.send(PathBuf::from(format!("f{}", i % 700))).unwrap();
         }
@@ -262,8 +344,107 @@ mod tests {
         assert_eq!(seen.len(), MAX_BATCH + 1);
         // the rest waits for the next frame
         assert!(rx.try_recv().is_ok());
-        let (_tx, empty) = channel::<PathBuf>();
+        let (_tx, empty) = std::sync::mpsc::channel::<PathBuf>();
         assert!(drain(&empty).is_empty());
+    }
+
+    #[test]
+    fn a_backlog_says_it_has_more_until_it_is_empty() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..1000 {
+            tx.send(PathBuf::from(format!("f{i}"))).unwrap();
+        }
+        let mut takings = 0;
+        let mut total = 0;
+        loop {
+            let (seen, more) = drain_more(&rx);
+            total += seen.len();
+            takings += 1;
+            if !more {
+                break;
+            }
+            assert!(takings < 10, "a backlog must empty");
+        }
+        assert_eq!(total, 1000);
+        assert!(takings >= 3, "{takings}");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_flood_nobody_takes_is_bounded_and_counted() {
+        let dir = std::env::temp_dir().join(format!("dt-watch-flood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = Watcher::start(&dir).expect("watch");
+        std::thread::sleep(Duration::from_millis(100));
+        for i in 0..(QUEUE + 1500) {
+            std::fs::write(dir.join(format!("f{i}.t")), b"").unwrap();
+        }
+        // wait until the thread has caught up with everything (kept or counted)
+        let mut kept = 0u64;
+        let mut lost = 0u64;
+        let mut quiet = 0;
+        while quiet < 15 {
+            std::thread::sleep(Duration::from_millis(100));
+            let d = w.dropped();
+            lost += d;
+            if d == 0 { quiet += 1 } else { quiet = 0 }
+        }
+        while w.rx.try_recv().is_ok() {
+            kept += 1;
+        }
+        assert!(kept <= QUEUE as u64, "the queue holds at most {QUEUE}: {kept}");
+        assert!(lost > 0, "what did not fit is counted");
+        drop(w);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dropping_ends_the_thread_and_lets_the_folder_go_at_once() {
+        for round in 0..20 {
+            let dir = std::env::temp_dir().join(format!("dt-watch-drop-{}-{round}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("a")).unwrap();
+            let w = Watcher::start(&dir).expect("watch");
+            // a drop at any moment, even before the first read began, ends it
+            if round % 2 == 1 {
+                std::thread::sleep(Duration::from_millis(round as u64));
+            }
+            let t = Instant::now();
+            let closed = w.closed.clone();
+            drop(w);
+            assert!(closed.load(Ordering::SeqCst), "the handle is closed by the drop, after the thread ended");
+            assert!(t.elapsed() < Duration::from_secs(1), "the drop waits for the read to end, not for a change");
+            let moved = dir.with_extension("moved");
+            let _ = std::fs::remove_dir_all(&moved);
+            std::fs::rename(&dir, &moved).expect("the folder is not held after the drop");
+            std::fs::remove_dir_all(&moved).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_folder_that_goes_away_ends_the_thread_and_the_drop_still_closes_once() {
+        let dir = std::env::temp_dir().join(format!("dt-watch-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = Watcher::start(&dir).expect("watch");
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::remove_dir_all(&dir).unwrap();
+        for _ in 0..100 {
+            if w.ended() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // a handle of its own for as long as the Watcher lives: a new one opened now is not it
+        let other = std::env::temp_dir().join(format!("dt-watch-gone2-{}", std::process::id()));
+        std::fs::create_dir_all(&other).unwrap();
+        let w2 = Watcher::start(&other).expect("watch");
+        drop(w);
+        std::fs::write(other.join("x.bin"), b"x").unwrap();
+        w2.rx.recv_timeout(Duration::from_secs(5)).expect("the second watcher is not cancelled by the first's drop");
+        drop(w2);
+        std::fs::remove_dir_all(&other).unwrap();
     }
 
     #[test]
@@ -281,6 +462,14 @@ mod tests {
         // nothing of its own: everything passes
         let seen: HashSet<PathBuf> = [PathBuf::from("a")].into();
         assert_eq!(Own::default().from_outside(root, seen.clone()), seen);
+        // `\\?\`, `\\?\UNC\` and `/` are the same place
+        let mut own = Own::default();
+        own.add([r"\\?\C:\Data\Cache", "//?/c:/data/b/", r"\\?\UNC\srv\share\x"], now);
+        let seen: HashSet<PathBuf> = [r"Cache\a", r"b", r"c"].iter().map(PathBuf::from).collect();
+        assert_eq!(own.from_outside(Path::new(r"C:\Data"), seen.clone()), [PathBuf::from("c")].into());
+        assert_eq!(own.from_outside(Path::new(r"\\?\c:\data"), seen), [PathBuf::from("c")].into());
+        let seen: HashSet<PathBuf> = [r"x\f", r"y"].iter().map(PathBuf::from).collect();
+        assert_eq!(own.from_outside(Path::new(r"\\srv\share"), seen), [PathBuf::from("y")].into());
         // two minutes on they are forgotten, unless the clean-up is still running
         own.retain(true, now + Duration::from_secs(600));
         assert!(!own.is_empty());
