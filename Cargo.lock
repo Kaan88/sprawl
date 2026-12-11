@@ -2767,6 +2767,7 @@ dependencies = [
  "serde_json",
  "sprawl-advisor",
  "sprawl-core",
+ "sprawl-install",
  "windows",
 ]
 
