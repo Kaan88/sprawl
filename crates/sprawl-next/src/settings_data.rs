@@ -210,6 +210,9 @@ pub struct Draft {
     /// Settings > History > History on disk: the count and Clear's two presses (shared with
     /// the WinUI front end). Not a setting: Clear acts at once, on a worker.
     pub history: HistoryLink,
+    /// A line of plain information too wide for its card, as the lines that fit it (measured
+    /// when the page was drawn: `SettingsPage::fit_notes`).
+    pub note_lines: HashMap<String, Vec<String>>,
 }
 
 /// Where History on disk counts and clears, and how its worker tells the window it is done.
@@ -416,6 +419,7 @@ impl Draft {
             settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None,
             looks_orig: looks.clone(), looks, custom_orig: custom.clone(), custom,
             history,
+            note_lines: HashMap::new(),
         }
     }
 

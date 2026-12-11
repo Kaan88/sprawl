@@ -98,6 +98,9 @@ pub struct Built {
     pub synced: u64,
     marks: Vec<(u32, Mark)>,
     group_help: Vec<(String, String)>,
+    /// Each note's text and the rows it is shown in (one line each), for the page to flow it
+    /// into lines that fit its card (`SettingsPage::fit_notes`).
+    pub notes: Vec<(String, Vec<u32>)>,
 }
 
 impl Built {
@@ -163,6 +166,7 @@ struct Rows<'a> {
     headings: Vec<String>,
     first: Vec<u32>,
     group_help: Vec<(String, String)>,
+    notes: Vec<(String, Vec<u32>)>,
     /// A heading was just pushed: the next row is the group's first.
     fresh: bool,
     /// The setting whose first row comes next, and the first rows recorded.
@@ -175,7 +179,7 @@ struct Rows<'a> {
 
 impl<'a> Rows<'a> {
     fn new(d: &'a Draft, list_page: usize) -> Rows<'a> {
-        Rows { d, rows: Vec::new(), slots: Vec::new(), marks: Vec::new(), headings: Vec::new(), first: Vec::new(), group_help: Vec::new(), fresh: false, key: None, keys: Vec::new(), typed: Vec::new(), list_page }
+        Rows { d, rows: Vec::new(), slots: Vec::new(), marks: Vec::new(), headings: Vec::new(), first: Vec::new(), group_help: Vec::new(), notes: Vec::new(), fresh: false, key: None, keys: Vec::new(), typed: Vec::new(), list_page }
     }
 }
 
@@ -208,12 +212,21 @@ impl<'a> Rows<'a> {
         self.group_help.push((heading.to_string(), text.to_string()));
     }
 
-    /// A line of plain information: one row for each sentence, as a note is one line.
+    /// A line of plain information: one row for each sentence until the page has drawn it, then
+    /// the lines that fit its card ([`Draft::note_lines`]).
     fn note(&mut self, text: &str) {
-        for sentence in text.split_inclusive(". ") {
-            let id = self.add(Slot::Plain, |id| Row::toggle(id, sentence.trim(), false));
+        let d = self.d;
+        let lines: Vec<String> = match d.note_lines.get(text) {
+            Some(lines) => lines.clone(),
+            None => text.split_inclusive(". ").map(|s| s.trim().to_string()).collect(),
+        };
+        let mut ids = Vec::new();
+        for line in lines {
+            let id = self.add(Slot::Plain, |id| Row::toggle(id, line, false));
             self.mark(id, Mark::Note);
+            ids.push(id);
         }
+        self.notes.push((text.to_string(), ids));
     }
 
     /// A button row: the label, a button at the right, perhaps a line under the label.
@@ -396,11 +409,12 @@ impl<'a> Rows<'a> {
                     let id = self.add(Slot::Plain, |id| Row::text(id, p.label, summary));
                     self.mark(id, Mark::Value);
                 }
-                if let (true, Some(Ok(counted))) = (disk.armed, &disk.counted) {
-                    self.note(&sprawl_shell::history_disk::confirm_note(counted, crate::listing::size));
-                }
-                if let Some(note) = &disk.note {
-                    self.note(note);
+                // under it, 1.0.16's help; once Clear is pressed, what the next press deletes; once
+                // it cleared, what it did
+                match (&disk.note, disk.armed, &disk.counted) {
+                    (_, true, Some(Ok(counted))) => self.note(&sprawl_shell::history_disk::confirm_note(counted, crate::listing::size)),
+                    (Some(note), _, _) => self.note(note),
+                    _ => self.note(p.help),
                 }
             }
             "ai" => {
@@ -526,7 +540,7 @@ use crate::settings_data::MODE_KEY as MODE;
 
 /// Makes the form: all of the rows, or only the group `only` (an index of the headings).
 fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
-    let Rows { rows, slots, marks, headings, first, group_help, keys, typed, .. } = r;
+    let Rows { rows, slots, marks, headings, first, group_help, keys, typed, notes, .. } = r;
     let rows = match only {
         Some(g) if g < headings.len() => {
             let at = |h: usize| rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::Header(_))).nth(h).map(|(i, _)| i);
@@ -550,7 +564,7 @@ fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
         style.dropdown_width = Some(212.0);
     }
     form = form.style(style);
-    let mut b = Built { form, slots, headings, first, only, keys, typed, synced: 0, marks, group_help };
+    let mut b = Built { form, slots, headings, first, only, keys, typed, synced: 0, marks, group_help, notes };
     b.apply();
     b.unfocus();
     b

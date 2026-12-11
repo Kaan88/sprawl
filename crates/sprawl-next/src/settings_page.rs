@@ -208,6 +208,70 @@ pub struct SettingsPage {
     held: bool,
 }
 
+/// `text` as lines at most `room` wide: its sentences and clauses (ended by `. ` or `; `) one
+/// after another on a line while they fit, a clause wider than a line broken between words, and
+/// a word wider than that (a long path) after a backslash, or anywhere.
+fn flow(p: &mut Painter, room: f32, text: &str) -> Vec<String> {
+    let fits = |p: &mut Painter, s: &str| p.measure(Face::Ui, 13.0, s) <= room;
+    let mut lines: Vec<String> = Vec::new();
+    for clause in text.split_inclusive(". ").flat_map(|s| s.split_inclusive("; ")).map(str::trim).filter(|c| !c.is_empty()) {
+        // a clause starts on the line before it when it fits there
+        if let Some(last) = lines.last_mut() {
+            let joined = format!("{last} {clause}");
+            if fits(p, &joined) {
+                *last = joined;
+                continue;
+            }
+        }
+        if fits(p, clause) {
+            lines.push(clause.to_string());
+        } else {
+            lines.extend(wrap_words(p, room, clause));
+        }
+    }
+    lines
+}
+
+/// `text` broken between words into lines at most `room` wide, a word wider than a line after
+/// a backslash, or anywhere.
+fn wrap_words(p: &mut Painter, room: f32, text: &str) -> Vec<String> {
+    let fits = |p: &mut Painter, s: &str| p.measure(Face::Ui, 13.0, s) <= room;
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        if let Some(last) = lines.last_mut() {
+            let joined = format!("{last} {word}");
+            if fits(p, &joined) {
+                *last = joined;
+                continue;
+            }
+        }
+        // the word on a line of its own, in pieces that fit
+        let mut piece = String::new();
+        let mut cut_at: Option<usize> = None;
+        for c in word.chars() {
+            piece.push(c);
+            if !fits(p, &piece) && piece.chars().count() > 1 {
+                let back = piece.pop().unwrap_or(c);
+                let rest = match cut_at.filter(|&at| at > 0 && at < piece.len()) {
+                    Some(at) => piece.split_off(at),
+                    None => String::new(),
+                };
+                lines.push(std::mem::take(&mut piece));
+                piece = rest;
+                piece.push(back);
+                cut_at = None;
+            }
+            if c == '\\' {
+                cut_at = Some(piece.len());
+            }
+        }
+        if !piece.is_empty() {
+            lines.push(piece);
+        }
+    }
+    lines
+}
+
 /// The glyph of a section in Windows' icon font, and the toolkit's own when there is none.
 fn icon_of(sec: Sec) -> (char, &'static str) {
     let code = sec.glyph().trim_start_matches("&#x").trim_end_matches(';');
@@ -499,6 +563,42 @@ impl SettingsPage {
     }
 
     /// Whether every row of `form`, laid out in `body`, ends inside it.
+    /// The notes of the form shown (the whole section's, or group `one`'s) flowed into the lines
+    /// that fit their card (`Draft::note_lines`), and the forms made again when a note's lines
+    /// change: a note row is one line, which the form would cut. True when it made them again.
+    fn fit_notes(&mut self, p: &mut Painter, body: Rect, one: Option<usize>) -> bool {
+        let sec = self.sec;
+        let Some(b) = (match one {
+            None => self.built[sec].as_mut(),
+            Some(g) => self.one.get_mut(&(sec, g)),
+        }) else { return false };
+        if b.notes.is_empty() {
+            return false;
+        }
+        b.form.layout(p, body);
+        let index: HashMap<u32, usize> = b.form.rows().iter().enumerate().filter_map(|(i, r)| Some((r.id()?, i))).collect();
+        let mut fitted = Vec::new();
+        for (text, ids) in &b.notes {
+            let rows: Vec<usize> = ids.iter().filter_map(|id| index.get(id).copied()).collect();
+            let Some(w) = rows.iter().map(|&i| b.form.rect_of_row(i).w).reduce(f32::min) else { continue };
+            // a note's text runs from the card's padding to the padding at its right
+            let lines = flow(p, (w - 30.0).max(80.0), text);
+            let shown: Vec<&str> = rows.iter().map(|&i| match &b.form.rows()[i] {
+                mdshared_ui::settings::Row::Toggle { label, .. } => label.as_str(),
+                _ => "",
+            }).collect();
+            if lines != shown {
+                fitted.push((text.clone(), lines));
+            }
+        }
+        if fitted.is_empty() {
+            return false;
+        }
+        self.draft.note_lines.extend(fitted);
+        self.remake();
+        true
+    }
+
     fn fits(form: &Form, body: Rect) -> bool {
         (0..form.rows().len()).all(|i| form.rect_of_row(i).bottom() <= body.bottom() + 0.5)
     }
@@ -521,6 +621,11 @@ impl SettingsPage {
         } else {
             self.shown = Shown::All;
             self.sync_shown();
+            // a line of plain information too long for its card is made again as lines that fit
+            if self.fit_notes(p, body, None) {
+                self.ensure(sec, None);
+                self.sync_shown();
+            }
             let all_fit = {
                 let b = self.built[sec].as_mut().expect("built");
                 b.form.layout(p, body);
@@ -530,6 +635,10 @@ impl SettingsPage {
                 let g = self.group.min(self.built[sec].as_ref().map_or(0, |b| b.headings.len()).saturating_sub(1));
                 self.ensure(sec, Some(g));
                 self.shown = Shown::One(g);
+                if self.fit_notes(p, body, Some(g)) {
+                    self.ensure(sec, None);
+                    self.ensure(sec, Some(g));
+                }
             }
         }
         self.sync_shown();
@@ -1827,7 +1936,8 @@ mod tests {
         open(&mut r, Sec::History);
         assert_eq!(history_row(&mut r.page).0, None, "no button while History is being counted");
         history_done(&mut r);
-        assert_eq!(history_row(&mut r.page), (Some("Clear".to_string()), Vec::new()));
+        let help = vec!["Clear deletes every saved snapshot;".to_string(), "scans you make later are kept again if history is on.".to_string()];
+        assert_eq!(history_row(&mut r.page), (Some("Clear".to_string()), help.clone()));
         // the first press arms it and says what goes; another press forgets it
         let row = r.page.row_rect("historyDisk").unwrap();
         let button = Rect::new(row.right() - 60.0, row.y, 40.0, row.h);
@@ -1835,10 +1945,13 @@ mod tests {
         let (said, lines) = history_row(&mut r.page);
         assert_eq!(said.as_deref(), Some("Press again to delete them all"));
         let folders = format!("{} and {}", root.join("a").display(), root.join("b").display());
-        assert!(lines.len() == 1 && lines[0].starts_with("Deletes 2 snapshots (") && lines[0].ends_with(&format!("): the History of {folders}.")), "{lines:?}");
+        // flowed into lines that fit the card (a long path broken after a backslash)
+        let squeezed = |t: &str| t.replace(' ', "");
+        let all = squeezed(&lines.join(""));
+        assert!(all.starts_with(&squeezed("Deletes 2 snapshots, ")) && all.ends_with(&squeezed(&format!("They are the History of {folders}."))), "{lines:?}");
         assert!(r.page.draft.history.jobs.is_empty() && base.read_dir().unwrap().count() > 2, "nothing deleted on the first press");
         r.toggle("snapshots");
-        assert_eq!(history_row(&mut r.page), (Some("Clear".to_string()), Vec::new()), "forgotten");
+        assert_eq!(history_row(&mut r.page), (Some("Clear".to_string()), help), "forgotten");
         // twice: cleared, said, and counted again
         let row = r.page.row_rect("historyDisk").unwrap();
         let button = Rect::new(row.right() - 60.0, row.y, 40.0, row.h);
@@ -1850,6 +1963,44 @@ mod tests {
         let (said, lines) = history_row(&mut r.page);
         assert_eq!(said, None, "nothing left to clear");
         assert_eq!(lines, vec!["Deleted 2 snapshots of History.".to_string()]);
+    }
+
+    /// Every state of History on disk at the first window size and the smallest, in both looks
+    /// and scales: no line of it is wider than its card (a note is flowed into lines that fit),
+    /// and the section needs no scrollbar. The one exception is a clear that left every kind of
+    /// snapshot behind (in use, saved since, and in a folder History can't place) at the
+    /// smallest window: its 1.0.16 words with a whole path take more lines than the group has.
+    #[test]
+    fn every_history_on_disk_state_fits_its_card_without_a_scrollbar() {
+        use mdshared_ui::settings::Row;
+        for (size, smallest) in [((1360.0, 860.0), false), (crate::page::MIN_SIZE, true)] {
+            for dark in [true, false] {
+                for scale in [1.0, 1.5] {
+                    for step in crate::settings_host::HISTORY_STEPS {
+                        let mut r = Rig::new(size, scale, dark);
+                        crate::settings_host::picture_history(&mut r.page, step);
+                        open(&mut r, Sec::History);
+                        r.draw();
+                        let mut gfx = Gfx::new();
+                        let mut bmp = mdshared_text::Bitmap::new(8, 8);
+                        let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                        r.page.each_shown(|b| {
+                            for (i, row) in b.form.rows().iter().enumerate() {
+                                let Row::Toggle { id, label, .. } = row else { continue };
+                                if b.slot(*id) != Some(&Slot::Plain) {
+                                    continue;
+                                }
+                                let room = b.form.rect_of_row(i).w - 28.0;
+                                assert!(p.measure(Face::Ui, 13.0, label) <= room, "{step} {size:?} {scale}: {label:?} is cut");
+                            }
+                        });
+                        if !(smallest && step == "left") {
+                            assert!(!r.page.scrolls(), "{step} {size:?} {dark} {scale} has a scrollbar");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A picture's page has no snapshots folder: its stand-in count shows Clear, and the second

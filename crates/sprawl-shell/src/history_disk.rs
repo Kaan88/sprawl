@@ -44,9 +44,14 @@ impl HistoryDisk {
         HistoryDisk { counted: Some(Ok(counted)), job: Some((true, rx)), ..Default::default() }
     }
 
-    /// What the row says (1.0.16's numbers): snapshots, bytes, of them unreadable now.
+    /// What the row says (1.0.16's numbers): snapshots, bytes, of them in use now. The files
+    /// of a folder History can't tell the root of are counted but are not in use: 1.0.16 said
+    /// they were; the confirmation names them instead ([`confirm_note`]).
     pub fn summary(&self) -> Option<HistoryDiskSummary> {
-        self.counted.as_ref().map(|c| c.as_ref().map(|c| (c.snapshots, c.bytes, c.unreadable)).map_err(Clone::clone))
+        self.counted.as_ref().map(|c| c.as_ref().map(|c| {
+            let strays: usize = c.unknown.iter().map(|(_, n)| n).sum();
+            (c.snapshots, c.bytes, c.unreadable.saturating_sub(strays))
+        }).map_err(Clone::clone))
     }
 
     /// Clear can be pressed: a count is on screen with a snapshot in it, and no worker runs.
@@ -145,18 +150,15 @@ pub fn work(base: Option<&Path>, clear: Option<&Counted>) -> Update {
 }
 
 /// What the second press deletes, said while Clear is armed: how many snapshots, their size,
-/// and whose History (the scanned folders, three named at most); and what it leaves.
+/// and whose History (the scanned folders, three named at most); and what it leaves. One
+/// sentence each, as Settings shows a sentence a line.
 pub fn confirm_note(c: &Counted, size: impl Fn(u64) -> String) -> String {
     let n = c.to_clear;
-    let mut note = format!(
-        "Deletes {} ({}): the History of {}.",
-        if n == 1 { "1 snapshot".to_string() } else { format!("{n} snapshots") },
-        size(c.to_clear_bytes),
-        folders(&c.folders),
-    );
-    if n == 0 {
-        note = "Deletes no snapshots.".into();
-    }
+    let mut note = match n {
+        0 => "Deletes no snapshots.".to_string(),
+        1 => format!("Deletes 1 snapshot, {}. It is the History of {}.", size(c.to_clear_bytes), folders(&c.folders)),
+        n => format!("Deletes {n} snapshots, {}. They are the History of {}.", size(c.to_clear_bytes), folders(&c.folders)),
+    };
     let unknown: usize = c.unknown.iter().map(|(_, n)| n).sum();
     if unknown > 0 {
         note += &format!(
@@ -263,12 +265,15 @@ mod tests {
     fn the_confirmation_says_what_goes_and_what_stays() {
         let size = |b: u64| format!("{b} B");
         let one = Counted::stand_in(1, 40, vec![PathBuf::from(r"D:\Data")], Vec::new());
-        assert_eq!(confirm_note(&one, size), r"Deletes 1 snapshot (40 B): the History of D:\Data.");
+        assert_eq!(confirm_note(&one, size), r"Deletes 1 snapshot, 40 B. It is the History of D:\Data.");
         let folders: Vec<PathBuf> = ["C:\\Work", "D:\\Data", "E:\\Photos", "F:\\Music", "G:\\Games"].iter().map(PathBuf::from).collect();
         let three = Counted::stand_in(38, 412, folders[..3].to_vec(), Vec::new());
-        assert_eq!(confirm_note(&three, size), r"Deletes 38 snapshots (412 B): the History of C:\Work, D:\Data and E:\Photos.");
+        assert_eq!(confirm_note(&three, size), r"Deletes 38 snapshots, 412 B. They are the History of C:\Work, D:\Data and E:\Photos.");
         let many = Counted::stand_in(9, 9, folders.clone(), vec![(PathBuf::from(r"C:\h\0123"), 2)]);
-        assert_eq!(confirm_note(&many, size), r"Deletes 9 snapshots (9 B): the History of C:\Work, D:\Data and 3 other folders. Leaves 2 snapshot files in a folder History can't tell the scanned folder of.");
+        assert_eq!(confirm_note(&many, size), r"Deletes 9 snapshots, 9 B. They are the History of C:\Work, D:\Data and 3 other folders. Leaves 2 snapshot files in a folder History can't tell the scanned folder of.");
+        // those files are counted, and not in use
+        let disk = HistoryDisk::showing(Some(many));
+        assert_eq!(disk.summary().unwrap().unwrap(), (11, 9, 0));
         let strays = Counted::stand_in(0, 0, Vec::new(), vec![(PathBuf::from(r"C:\h\0123"), 1)]);
         assert_eq!(confirm_note(&strays, size), "Deletes no snapshots. Leaves 1 snapshot file in a folder History can't tell the scanned folder of.");
     }
