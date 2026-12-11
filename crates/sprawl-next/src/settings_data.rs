@@ -551,6 +551,13 @@ pub fn not_wired(key: &str) -> bool {
         || key == "searchColumns"
 }
 
+/// Settings 2.0 does not show at all; their rows return in Sprawl 2.1. Search columns: the
+/// results table keeps its own columns, shown and hidden from its column menu (a right-click on
+/// its titles), and 1.0.16's `searchColsHidden` is left as it is.
+pub fn left_out(key: &str) -> bool {
+    key == "searchColumns"
+}
+
 /// The alert settings: held and shown, but nothing acts on them until Sprawl 2.1.
 pub fn is_alert(key: &str) -> bool {
     matches!(key, "alertLow" | "alertFreeGb" | "alertGrowth" | "alertGrowGb" | "alertDailyScan")
@@ -566,7 +573,6 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         "uninstaller" => sprawl_shell::later::UNINSTALLER,
         "ai" => sprawl_shell::later::AI,
         "mcp" => sprawl_shell::later::MCP,
-        "searchColumns" => sprawl_shell::later::SEARCH_COLUMNS,
         _ => RETURNS_IN_2_1,
     }
 }
@@ -936,7 +942,9 @@ impl Draft {
 
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): the defaults of every setting staged
     /// in the draft, the administrator switches only when elevated, and the Theme page back to
-    /// Sprawl's own. Save writes them; Cancel keeps the preferences. What is not a preference
+    /// Sprawl's own. The settings that return in 2.1 ([`not_wired`]: the alerts, community
+    /// cleaners, the uninstaller, Search's columns, the AI's web lookup, three administrator
+    /// switches) keep their saved values, as Save never writes them. Save writes them; Cancel keeps the preferences. What is not a preference
     /// stays: scan history, saved searches, the Keep list, program folders, what the Advisor
     /// remembers, and every key of the settings file this page does not know. The AI provider
     /// stays too: its rows return in 2.1, and Save does not write it.
@@ -1065,7 +1073,7 @@ pub const RECOVERY: &str = "recovery";
 /// What Restore preference defaults leaves as it is ([`Draft::restore_all`]).
 macro_rules! recovery_help {
     () => {
-        "Keeps scan history, saved searches, program folders and what the Advisor remembers."
+        "Keeps scan history, saved searches, the Keep list, program folders and the Advisor's memory."
     };
 }
 
@@ -1086,11 +1094,9 @@ pub fn groups(sec: Sec) -> &'static [SettingGroup] {
 pub fn find(query: &str) -> Vec<SettingsHit> {
     #[allow(clippy::type_complexity)]
     let mut rows: Vec<(usize, &'static str, &'static str, &'static str, &'static str, &'static [SettingGroup])> = Vec::new();
-    for p in PREFS.iter().filter(|p| p.sec != Sec::Theme) {
+    for p in PREFS.iter().filter(|p| p.sec != Sec::Theme && !left_out(p.key)) {
         if let Some(si) = Sec::ALL.iter().position(|s| *s == p.sec) {
-            // the rows the page makes of a list have their own words: the columns' switches
-            let help = if p.key == "searchColumns" { columns_help(p.help) } else { p.help };
-            rows.push((si, p.key, p.label, help, p.sec.title(), p.sec.groups()));
+            rows.push((si, p.key, p.label, p.help, p.sec.title(), p.sec.groups()));
         }
     }
     if let Some(data) = Sec::ALL.iter().position(|s| *s == Sec::Data) {
@@ -1113,16 +1119,6 @@ pub fn find(query: &str) -> Vec<SettingsHit> {
         }
     }
     hits
-}
-
-/// What Find reads as the help of Search columns: its own, and the words of the switches the
-/// page makes of it ("Show the Allocated column").
-fn columns_help(help: &'static str) -> &'static str {
-    static HELP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HELP.get_or_init(|| {
-        let rows: Vec<String> = crate::settings_rows::COLUMN_TITLES.iter().map(|t| crate::settings_rows::column_label(t)).collect();
-        format!("{help} {}", rows.join(", "))
-    })
 }
 
 /// What Find reads as the help of each Theme option: its choices' words (Mica finds
@@ -1574,7 +1570,6 @@ pub(crate) mod tests {
             assert!(!not_wired(k), "{k} is saved by this page");
         }
         assert_eq!(not_wired_reason("adminClaudeCode"), "Returns in Sprawl 2.1.");
-        assert_eq!(not_wired_reason("searchColumns"), sprawl_shell::later::SEARCH_COLUMNS);
         // every setting shown fixed says when it returns
         for p in PREFS.iter().filter(|p| not_wired(p.key)) {
             assert!(not_wired_reason(p.key).contains("Sprawl 2.1"), "{}", p.key);
@@ -1717,7 +1712,7 @@ pub(crate) mod tests {
         let restore = find("restore preference defaults");
         assert_eq!((restore[0].2, Sec::ALL[restore[0].0]), (RECOVERY, Sec::Data));
         // the rows a list is made into, and the Data section's buttons
-        assert_eq!(find("allocated column")[0].2, "searchColumns");
+        assert!(find("search columns").iter().all(|h| h.2 != "searchColumns"), "not shown in 2.0: not found");
         assert_eq!(find("open local data")[0].2, OPEN_LOCAL);
         assert_eq!(find("open roaming")[0].2, OPEN_ROAMING);
         // every setting a hit can name is on a page

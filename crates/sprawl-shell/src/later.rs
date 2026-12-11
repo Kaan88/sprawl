@@ -41,10 +41,6 @@ pub const PERMISSIONS: &str = "Returns in Sprawl 2.1.";
 /// listed are kept, and each can be removed.
 pub const PROGRAM_FOLDERS: &str = returns_in!("Adding program folders", "returns");
 
-/// Settings > Search's column switches. The results table's own column menu shows and hides
-/// them in 2.0 (a right-click on its titles).
-pub const SEARCH_COLUMNS: &str = concat!("Right-click a column title instead. ", returns_in!("This switch", "returns"));
-
 /// On the MCP copy buttons, and the error `--mcp` answers every request with.
 pub const MCP: &str = returns_in!("MCP", "returns");
 
@@ -67,7 +63,6 @@ mod tests {
         assert_eq!(THEME, "This theme option returns in Sprawl 2.1.");
         assert_eq!(UNINSTALLER, "Returns in Sprawl 2.1.");
         assert_eq!(PROGRAM_FOLDERS, "Adding program folders returns in Sprawl 2.1.");
-        assert_eq!(SEARCH_COLUMNS, "Right-click a column title instead. This switch returns in Sprawl 2.1.");
         assert_eq!(THEME_REST, "The other theme options return in Sprawl 2.1.");
     }
 }

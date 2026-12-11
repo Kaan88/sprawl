@@ -9,7 +9,6 @@
 use mdshared_ui::settings::{Form, FieldSuffix, Row, RowControls, Style, Value};
 use sprawl_advisor::config::Provider;
 use sprawl_shell::prefs::{self, Kind, Pref, Sec};
-use sprawl_shell::search_logic::{hidden_from, hidden_to};
 use sprawl_shell::wizard_logic;
 
 use crate::settings_data::{not_wired, not_wired_reason, typed, Draft, OPEN_LOCAL, OPEN_ROAMING, RECOVERY, RECOVERY_HELP};
@@ -20,15 +19,6 @@ pub const NOT_READ: &str = "This run reads none of your data.";
 
 /// The registry backups in a run that reads none of the user's data (a picture's, a timed run).
 pub const BACKUPS_NOT_READ: &str = "This run reads none of your data, so it lists no backups.";
-
-/// The results table's columns Settings > Search can hide, by their place in `COL_KEYS` less
-/// one (Name, the first, is always shown).
-pub const COLUMN_TITLES: [&str; 4] = ["Size", "Allocated", "Modified", "Folder"];
-
-/// The words of the row that shows or hides column `title`.
-pub fn column_label(title: &str) -> String {
-    format!("Show the {title} column")
-}
 
 /// What a button in a row does. `NotWired` ones are shown, as the mockup has them, and do
 /// nothing yet: the page says which function of the WinUI front end each one is waiting for.
@@ -72,8 +62,6 @@ pub enum Slot {
     Pref(&'static str),
     /// A fixed drive Search may read (its root, `D:\`).
     Drive(String),
-    /// A column of the results table, by its place in `COL_KEYS`.
-    Column(usize),
     /// An entry of a list kept in the draft (`programFolders`), with its Remove button: its
     /// place in the whole list.
     Item(&'static str, usize),
@@ -388,13 +376,6 @@ impl<'a> Rows<'a> {
                 }
                 self.pages("searchDrivesOn", "Drives", range, env.drives.len(), pages);
             }
-            "searchColumns" => {
-                let hidden = hidden_from(self.d.get("searchColumns"));
-                for (i, title) in COLUMN_TITLES.iter().enumerate() {
-                    let at = i + 1;
-                    self.add(Slot::Column(at), |id| Row::toggle(id, column_label(title), hidden & (1 << at) == 0));
-                }
-            }
             "recentSearches" => {
                 // 1.0.16's `PfB_recentClear`: the recent searches go, the pinned ones stay
                 let said = match env.recent {
@@ -556,7 +537,7 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
             r.header(name);
         }
         for key in *keys {
-            let Some(p) = prefs::get(key) else { continue };
+            let Some(p) = prefs::get(key).filter(|p| !crate::settings_data::left_out(p.key)) else { continue };
             match *key {
                 // the five permissions sit under the switch they depend on, after the warning
                 "adminShellMenu" => {
@@ -718,10 +699,6 @@ impl Built {
                     Slot::Act(Act::NotWired(why)) => {
                         self.form.set_disabled(id, Some(unwired_reason(why).into()));
                     }
-                    // the columns follow the setting they are kept in
-                    Slot::Column(_) if not_wired("searchColumns") => {
-                        self.form.set_disabled(id, Some(not_wired_reason("searchColumns").into()));
-                    }
                     _ => {}
                 }
                 continue;
@@ -756,49 +733,34 @@ impl Built {
         if !values {
             return;
         }
-        // the drives and the columns follow the lists the draft keeps
+        // the drives follow the list the draft keeps
         let on: Vec<String> = d.get("searchDrivesOn").split(',').map(|s| s.trim().to_lowercase()).collect();
-        let hidden = hidden_from(d.get("searchColumns"));
         for (i, slot) in self.slots.iter().enumerate() {
-            match slot {
-                Slot::Drive(root) => {
-                    self.form.set_value(i as u32 + 1, Value::Bool(on.contains(&root.to_lowercase())));
-                }
-                Slot::Column(at) => {
-                    self.form.set_value(i as u32 + 1, Value::Bool(hidden & (1 << at) == 0));
-                }
-                _ => {}
+            if let Slot::Drive(root) = slot {
+                self.form.set_value(i as u32 + 1, Value::Bool(on.contains(&root.to_lowercase())));
             }
         }
     }
 }
 
-/// The new `searchColumns` or `searchDrivesOn` value after `slot` was switched to `on`.
+/// The new `searchDrivesOn` value after `slot` was switched to `on`.
 pub fn list_after(d: &Draft, slot: &Slot, on: bool) -> Option<(&'static str, String)> {
     match slot {
         Slot::Drive(root) => {
             let changes = [(root, on)];
             Some(("searchDrivesOn", wizard_logic::search_drives_draft(Some(&d.get("searchDrivesOn").to_string()), changes)))
         }
-        Slot::Column(at) => {
-            let mut hidden = hidden_from(d.get("searchColumns"));
-            if on {
-                hidden &= !(1 << at);
-            } else {
-                hidden |= 1 << at;
-            }
-            Some(("searchColumns", hidden_to(hidden)))
-        }
         _ => None,
     }
 }
 
-/// How many settings section `sec` has: the ones the groups list, or the Theme page's options.
+/// How many settings section `sec` shows: the ones the groups list (less those 2.0 leaves out),
+/// or the Theme page's options.
 pub fn count(sec: Sec) -> usize {
     if sec == Sec::Theme {
         sprawl_shell::theme_options::OPTS.len()
     } else {
-        sec.groups().iter().map(|g| g.1.len()).sum()
+        sec.groups().iter().flat_map(|g| g.1.iter()).filter(|k| !crate::settings_data::left_out(k)).count()
     }
 }
 

@@ -67,7 +67,7 @@ pub const FIND_TIMER: &str = "settings-find";
 pub const RECENT_CLEARED: &str = "Recent searches cleared. Pinned searches stay.";
 /// What the bar says after Restore preference defaults (1.0.16's words, in this page's voice),
 /// and the sentence added when Sprawl is not elevated.
-pub const RESTORED: &str = "Every preference is back to its default. Press Save to keep that, or Cancel to keep your preferences.";
+pub const RESTORED: &str = "Your preferences are back to their defaults, apart from those that return in Sprawl 2.1. Press Save to keep that, or Cancel to keep them as they were.";
 pub const RESTORED_ADMIN: &str = " Administrator permissions are unchanged unless Sprawl runs as administrator.";
 
 /// What the toolkit's shaped text selection needs of the window: its fonts, the time, the scale.
@@ -1768,7 +1768,7 @@ impl SettingsPage {
                     self.remake();
                 }
             }
-            Slot::Drive(_) | Slot::Column(_) => {
+            Slot::Drive(_) => {
                 if let Some((key, v)) = settings_rows::list_after(&self.draft, slot, matches!(value, Value::Bool(true))) {
                     self.draft.set(key, v);
                     self.edits += 1;
@@ -2518,7 +2518,7 @@ mod tests {
     #[test]
     fn restore_preference_defaults_stages_every_default_and_save_keeps_the_rest() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
-        std::fs::write(r.file(), "settingsSchema=1\r\nkeepMe=1\r\noHeader=0\r\ndecimal=1\r\ntuneLaterDays=45\r\ntheme=2\r\noTreemap=0\r\nprogramFolders=D:\\Programs\r\n").unwrap();
+        std::fs::write(r.file(), "settingsSchema=1\r\nkeepMe=1\r\noHeader=0\r\ndecimal=1\r\ntuneLaterDays=45\r\ntheme=2\r\noTreemap=0\r\nprogramFolders=D:\\Programs\r\nalertLow=1\r\n").unwrap();
         let mut env = Env::demo();
         env.admin = vec![("adminShellMenu", true)];
         r.page = SettingsPage::new(Settings::load_from(&r.file()), env, Store::File(r.file()), 0);
@@ -2533,6 +2533,7 @@ mod tests {
         assert_eq!((v("oHeader"), v("decimal"), v("tuneLaterDays"), v("theme"), v("oTreemap")), ("1".into(), "0".into(), "30".into(), "0".into(), "1".into()));
         assert_eq!(v("programFolders"), "D:\\Programs", "not a preference");
         assert_eq!(v("adminShellMenu"), "1", "not elevated: unchanged");
+        assert_eq!(v("alertLow"), "1", "returns in 2.1: as saved, as the bar says");
         assert_eq!(*r.page.draft.picks(), sprawl_shell::theme_options::Picks::default());
         assert!(r.page.draft.custom().is_none());
         assert!(!std::fs::read_to_string(r.file()).unwrap().contains("decimal=0"), "staged, not written");
@@ -3255,14 +3256,20 @@ mod tests {
         open(&mut r, Sec::Ai);
         assert!(r.page.row_rect("aiWebLookup").is_none(), "hidden with no provider, as in the WinUI front end");
         // Show treemap is saved and acts (as Options > Show > Map); the Search columns' switches
-        // say where to show and hide them now
+        // are not shown in 2.0 (the results table's column menu shows and hides them), and
+        // Results keeps its other row
         open(&mut r, Sec::General);
         let why = r.page.find_shown(|b| b.id_of("oTreemap").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
         assert_eq!(why, None);
         open(&mut r, Sec::Search);
-        let reasons = r.page.find_shown(|b| Some(b.slots.iter().enumerate().filter(|(_, s)| matches!(s, Slot::Column(_))).map(|(i, _)| b.form.disabled_reason(i as u32 + 1).map(str::to_string)).collect::<Vec<_>>())).unwrap();
-        assert_eq!(reasons.len(), settings_rows::COLUMN_TITLES.len());
-        assert!(reasons.iter().all(|w| w.as_deref() == Some(sprawl_shell::later::SEARCH_COLUMNS)), "{reasons:?}");
+        assert!(r.page.row_rect("searchColumns").is_none());
+        assert!(r.page.row_rect("searchMaxHits").is_some());
+        let labels = r.page.find_shown(|b| Some(b.form.rows().iter().filter_map(|row| match row {
+            mdshared_ui::settings::Row::Toggle { label, .. } => Some(label.clone()),
+            _ => None,
+        }).collect::<Vec<_>>())).unwrap();
+        assert!(labels.iter().all(|l| !l.contains("column")), "{labels:?}");
+        assert_eq!(settings_rows::count(Sec::Search), 5);
     }
 
     /// 2.0 has no alerts: every alert row is fixed with the note that they return in 2.1, and
@@ -3695,7 +3702,8 @@ mod tests {
             open(&mut r, sec);
             assert_eq!(r.page.geo.chevrons, 0, "{sec:?}: no chevron in the wide rail");
         }
-        for sec in [Sec::History, Sec::Search, Sec::Theme] {
+        // (Search, without the column switches 2.0 leaves out, fits the smallest window whole)
+        for sec in [Sec::History, Sec::Cleaning, Sec::Theme] {
             let mut r = Rig::new(crate::page::MIN_SIZE, 1.0, true);
             open(&mut r, sec);
             // every other section but Data (one group) and AI-style single-group ones has one
