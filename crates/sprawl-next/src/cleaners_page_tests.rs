@@ -1692,6 +1692,86 @@ fn nothing_moves_under_a_put_back_on_this_tab_for_any_outcome() {
     }
 }
 
+/// [`findings`]' two kinds (Browsers, Chat) and Media and Games: four kinds.
+fn four_kinds() -> Vec<Finding> {
+    let mut f = findings();
+    f.push(finding("app.spotify/browser", r"AppData\Local\Spotify\Browser\Cache", 100 * MB, Risk::Green));
+    f.push(finding("app.steam/web", r"AppData\Local\Steam\htmlcache", 80 * MB, Risk::Green));
+    f
+}
+
+/// [`four_kinds`] and Developer tools: one kind more.
+fn five_kinds() -> Vec<Finding> {
+    let mut f = four_kinds();
+    f.push(finding("app.vscode/code-cache", r"AppData\Roaming\Code\Code Cache", 60 * MB, Risk::Green));
+    f
+}
+
+/// A writing page whose reads answer with what `next` holds when each read is made.
+fn page_reading(next: &Arc<Mutex<Result<Vec<Finding>, OwnFailed>>>) -> CleanersPage {
+    let n = next.clone();
+    let (rd, _) = reader(move |gen| {
+        let own = n.lock().unwrap().clone().map(|f| own_of(report_of(gen, f, Vec::new())));
+        Answer { memory: None, procs: Some((Instant::now(), Some(HashSet::new()))), own }
+    });
+    let mut pg = CleanersPage::with_policy(Policy { persist: true, profile: false }).wired(Some(rd), None, None);
+    pg.inline = true;
+    pg.start_read();
+    pg.poll();
+    pg
+}
+
+/// Round 10 #1: a Put back that wrote reads this tab again, and the new report can have a kind
+/// more, a kind fewer, or fail. At a width where the kinds' legend wraps differently for the
+/// two reports, the summary keeps its height while the result shows: every Put back left keeps
+/// its exact rectangle. The read is the real one (`poll_flow` makes it again, `poll` takes it);
+/// once the result is gone the summary takes the new report's own height.
+#[test]
+fn a_read_under_the_result_moves_no_put_back() {
+    // the four kinds' legend is one line here, the five kinds' two
+    const W: f32 = 660.0;
+    let cases: [(&str, Vec<Finding>, Result<Vec<Finding>, OwnFailed>); 3] = [
+        ("a kind more", four_kinds(), Ok(five_kinds())),
+        ("a kind fewer", five_kinds(), Ok(four_kinds())),
+        ("a failed read", five_kinds(), Err(OwnFailed::Unreadable)),
+    ];
+    let mut moved = Vec::new();
+    for (what, first, then) in cases {
+        let next = Arc::new(Mutex::new(Ok(first)));
+        let mut pg = page_reading(&next);
+        let kinds = pg.kinds().len();
+        let (_, geo) = drawn(&mut pg, W, 860.0, true);
+        let summary_before = geo.rail.y;
+        let (done, ids) = crate::advisor_page::tests::three_parts();
+        pg.cleanup.set_done(Some(done));
+        pg.flow.restore_with = Some(crate::advisor_page::tests::restored_ok);
+        let rects = |geo: &Geo| geo.hits.iter().filter_map(|(r, h)| match h { Hit::Flow(FlowHit::RegBack(id)) => Some((*id, *r)), _ => None }).collect::<Vec<_>>();
+        let (_, geo) = drawn(&mut pg, W, 860.0, true);
+        let before = rects(&geo);
+        assert_eq!(before.len(), 3, "{what}: three Put backs shown");
+        *next.lock().unwrap() = then;
+        let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+        press(&mut pg, r);
+        release(&mut pg, r);
+        assert!(pg.flow.remake_cleaners, "{what}: Put back wrote, so the tab reads again");
+        // the window's next frames: the read made again, then taken
+        pg.poll_flow();
+        pg.poll();
+        assert_ne!(pg.kinds().len(), kinds, "{what}: the new report is on show");
+        let (_, geo) = drawn(&mut pg, W, 860.0, true);
+        let kept: Vec<_> = before.iter().filter(|(id, _)| *id != ids[1]).copied().collect();
+        if rects(&geo) != kept {
+            moved.push(what);
+        }
+        // the result dismissed: the summary is the new report's own, which is not the old one's
+        pg.cleanup.set_done(None);
+        pg.poll_flow();
+        let (_, geo) = drawn(&mut pg, W, 860.0, true);
+        assert_ne!(geo.rail.y, summary_before, "{what}: at this width the legend wraps differently for the two reads");
+    }
+    assert!(moved.is_empty(), "a Put back moved after {moved:?}");
+}
+
 /// Round 9 #3 on this tab: the second guard. A part that left some values keeps its button
 /// under the pointer; the double-click's second press is swallowed at the press.
 #[test]

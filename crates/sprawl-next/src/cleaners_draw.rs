@@ -420,11 +420,19 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     let parts: Vec<BarPart> = kinds.iter().zip(&values).map(|(k, v)| BarPart::new(k.1 as f32, kind_colour(GROUPS[k.0]), GROUPS[k.0], v)).collect();
     let legend_w = pane.w - 32.0;
     let legend_h = if parts.is_empty() || pg.report().is_none() { 16.0 } else { stackbar::legend(d.p, Rect::new(0.0, 0.0, legend_w, 16.0), None, &parts).height };
-    let summary_h = SUMMARY_H.max(67.0 + legend_h + 11.0);
-    let summary = Rect::new(pane.x, pane.y, pane.w, summary_h);
-    let bar = Rect::new(pane.x, pane.bottom() - BAR_H, pane.w, BAR_H);
     // while a clean-up runs or its result shows, the bar and the pane are the flow's
     let flow_busy = pg.cleanup.running().is_some() || pg.cleanup.done().is_some();
+    // and the summary keeps the height it had at the flow's first draw: a read made under the
+    // result (at the run's end, after a Put back) can bring a kind more or one fewer, and the
+    // legend's wrap would move every button in the result. The legend shows the lines that
+    // fit; a new width lays it out again (the window moved everything anyway)
+    let summary_h = match pg.summary_held {
+        Some((w, h)) if flow_busy && w == legend_w => h,
+        _ => SUMMARY_H.max(67.0 + legend_h + 11.0),
+    };
+    pg.summary_held = flow_busy.then_some((legend_w, summary_h));
+    let summary = Rect::new(pane.x, pane.y, pane.w, summary_h);
+    let bar = Rect::new(pane.x, pane.bottom() - BAR_H, pane.w, BAR_H);
     let bar_top = if flow_busy { bar.y } else { shared_bar(pg, &mut d, bar, &mut geo) };
     let body = Rect::new(pane.x, summary.bottom(), pane.w, (bar_top - summary.bottom()).max(0.0));
     let rail = Rect::new(body.x, body.y, RAIL_W.min(body.w * 0.3), body.h);
@@ -584,7 +592,11 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart]) {
     let pal = d.pal;
     let bar = Rect::new(x, r.y + 48.0, right - x, 12.0);
     stackbar::draw_with(d.p, &pal, bar, parts, &StackLook::default().high_contrast(d.hc).track(t.line));
-    let legend = stackbar::legend(d.p, Rect::new(x, r.y + 67.0, right - x, 16.0), None, parts);
+    let mut legend = stackbar::legend(d.p, Rect::new(x, r.y + 67.0, right - x, 16.0), None, parts);
+    // a summary held under a clean-up's result shows the legend's lines that fit, whole
+    for item in legend.items.iter_mut().filter(|i| i.bottom() > r.bottom() - 11.0 + 0.5) {
+        *item = Rect::default();
+    }
     stackbar::draw_legend(d.p, &pal, &legend, None, parts, d.hc);
 }
 

@@ -517,6 +517,10 @@ pub struct CleanersPage {
     pub list_scroll: f32,
     pub side_scroll: f32,
     pub rail_scroll: f32,
+    /// The summary's height (and the legend's width it was laid out for) held while a clean-up
+    /// runs or its result shows: a read made under the result (at the run's end, after a Put
+    /// back) can change the kinds, and the legend's wrap must not move the result's buttons.
+    pub summary_held: Option<(f32, f32)>,
     /// The next draw scrolls the list to the part shown in the details (a picture's pick).
     pub reveal: bool,
     pub goal: FramedField,
@@ -601,6 +605,7 @@ impl CleanersPage {
             list_scroll: 0.0,
             side_scroll: 0.0,
             rail_scroll: 0.0,
+            summary_held: None,
             reveal: false,
             goal: FramedField::new().with_placeholder(sprawl_shell::advisor_logic::GOAL_EXAMPLE),
             goal_input: FieldInput::new().timer_name(GOAL_TIMER),
@@ -1187,7 +1192,12 @@ impl CleanersPage {
                 self.start_read();
             }
         }
-        // Put back wrote registry values back: this tab's read is made again
+        // a result dismissed (on either tab) lets the summary take its own height again
+        if self.cleanup.running().is_none() && self.cleanup.done().is_none() {
+            self.summary_held = None;
+        }
+        // Put back wrote registry values back: this tab's read is made again (the summary's
+        // height is held while the result shows, so its legend can't move the result)
         if std::mem::take(&mut self.flow.remake_cleaners) && !self.picture {
             self.read_again();
             return true;
