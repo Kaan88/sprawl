@@ -18,13 +18,15 @@ pub fn note(panic: &dyn Display, backtrace: &dyn Display) -> String {
     format!("{panic}\n{backtrace}\n")
 }
 
-/// Say the note on stderr, and keep it at `path`, replacing an earlier note. A failed write is
-/// let go: the process is already ending.
+/// Keep the note at `path`, replacing an earlier note, then say it on stderr. The file comes
+/// first, and neither step can panic (a panic inside the hook ends the process at once): a
+/// failed write, or a stderr that is gone (a closed pipe), is let go.
 pub fn record(note: &str, path: Option<&Path>) {
-    eprintln!("{note}");
+    use std::io::Write;
     if let Some(path) = path {
         let _ = sprawl_advisor::write_local(path, note.as_bytes(), true);
     }
+    let _ = writeln!(std::io::stderr(), "{note}");
 }
 
 /// Every panic from now on leaves its note.
@@ -91,7 +93,34 @@ mod tests {
         let log = std::fs::read_to_string(dir.join("Sprawl").join("crash.log")).expect("the panic's note was written");
         assert!(log.contains("panicked at") && log.contains("the child's panic, on purpose"), "{log}");
         assert!(log.contains("crash_log.rs"), "where it happened: {log}");
+        // the backtrace follows the message: its frames, numbered from 0
+        let (_, after) = log.split_once("the child's panic, on purpose").unwrap();
+        assert!(after.lines().any(|l| l.trim_start().starts_with("0: ")) && after.lines().filter(|l| !l.trim().is_empty()).count() > 1, "a backtrace after the message: {log}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("the child's panic, on purpose"), "said on stderr too");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// stderr closed (a pipe whose reader has gone): the note is still written, and the hook
+    /// itself never panics on the failed print.
+    #[test]
+    fn a_panic_with_stderr_gone_still_leaves_its_note() {
+        let dir = temp("no-stderr");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["crash_log::tests::a_child_that_panics", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("LOCALAPPDATA", &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // the reading end goes before the child prints anything there
+        drop(child.stderr.take());
+        let status = child.wait().unwrap();
+        // the test failed the ordinary way (libtest's 101): a panic inside the hook would have
+        // aborted the process instead
+        assert_eq!(status.code(), Some(101), "the hook did not panic on the closed stderr");
+        let log = std::fs::read_to_string(dir.join("Sprawl").join("crash.log")).expect("the note was written with stderr gone");
+        assert!(log.contains("the child's panic, on purpose"), "{log}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -753,11 +753,11 @@ mod migrate_tests {
     use super::migrate_old_folders_in;
     use std::path::{Path, PathBuf};
 
-    /// Two profile folders (Roaming, Local) of a temp folder of their own.
-    fn profile(tag: &str) -> (PathBuf, [PathBuf; 2]) {
+    /// Profile folders (Roaming, Local, and a third) of a temp folder of their own.
+    fn profile(tag: &str) -> (PathBuf, [PathBuf; 3]) {
         let dir = std::env::temp_dir().join(format!("sprawl-migrate-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let bases = [dir.join("Roaming"), dir.join("Local")];
+        let bases = [dir.join("Roaming"), dir.join("Local"), dir.join("Third")];
         for b in &bases {
             std::fs::create_dir_all(b).unwrap();
         }
@@ -775,7 +775,7 @@ mod migrate_tests {
 
     #[test]
     fn disktree_s_folders_become_sprawl_s_with_everything_in_them() {
-        let (dir, [roaming, local]) = profile("move");
+        let (dir, [roaming, local, _]) = profile("move");
         put(&roaming.join("DiskTree").join("settings.json"), "roaming settings");
         put(&local.join("DiskTree").join("history").join("C").join("1.snap"), "a scan");
         migrate_old_folders_in(&[roaming.clone(), local.clone()]);
@@ -790,23 +790,28 @@ mod migrate_tests {
 
     #[test]
     fn a_sprawl_folder_already_there_is_never_merged_or_overwritten() {
-        let (dir, [roaming, local]) = profile("kept");
+        let (dir, [roaming, local, third]) = profile("kept");
+        // a Sprawl folder with files in it
         put(&roaming.join("DiskTree").join("settings.json"), "old settings");
         put(&roaming.join("Sprawl").join("settings.json"), "new settings");
-        // even an empty Sprawl folder, or a file by that name, stops the move
+        // a file by that name, and an empty Sprawl folder (both of which a rename could replace)
         put(&local.join("DiskTree").join("a.txt"), "old");
         put(&local.join("Sprawl"), "a file");
-        migrate_old_folders_in(&[roaming.clone(), local.clone()]);
+        put(&third.join("DiskTree").join("b.txt"), "old too");
+        std::fs::create_dir(third.join("Sprawl")).unwrap();
+        migrate_old_folders_in(&[roaming.clone(), local.clone(), third.clone()]);
         assert_eq!(read(&roaming.join("Sprawl").join("settings.json")), "new settings");
         assert_eq!(read(&roaming.join("DiskTree").join("settings.json")), "old settings", "the old folder stays as it was");
         assert_eq!(read(&local.join("Sprawl")), "a file");
         assert_eq!(read(&local.join("DiskTree").join("a.txt")), "old");
+        assert!(std::fs::read_dir(third.join("Sprawl")).unwrap().next().is_none(), "the empty Sprawl folder stays empty");
+        assert_eq!(read(&third.join("DiskTree").join("b.txt")), "old too");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn only_a_plain_disktree_folder_moves_never_a_link_or_a_file() {
-        let (dir, [roaming, local]) = profile("link");
+        let (dir, [roaming, local, _]) = profile("link");
         // a junction at Roaming's DiskTree, to a folder elsewhere: left where it is
         let elsewhere = dir.join("elsewhere");
         put(&elsewhere.join("secret.txt"), "not Sprawl's");
