@@ -1339,11 +1339,10 @@ fn unlisted_member(part: &crate::privacy::PrivacyPart, members: &[PathBuf], plac
         // can't tell whether it is there: the set can't be known to be complete
         Err(e) => Err(format!("{}: {e}", p.display())),
     };
+    // every declared file and every side file of each, looked for on its own: an orphan
+    // `Shortcuts-wal` with no `Shortcuts` beside it holds the set too
     for rel in part.files {
         let file = m.profile.join(rel);
-        if !there(&file)? {
-            continue;
-        }
         let mut each = vec![file.clone()];
         each.extend(crate::privacy::SIDE_FILES.iter().map(|sfx| PathBuf::from(format!("{}{sfx}", file.display()))));
         for p in each {

@@ -969,6 +969,23 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Round 6 #6: each declared file and each of its side files is looked for on its own: an
+    /// orphan `Shortcuts-wal` (no `Shortcuts` beside it) holds the set, and the review doesn't
+    /// offer it.
+    #[test]
+    fn an_orphan_side_file_of_a_declared_file_holds_the_set() {
+        let (base, places) = fixture("shortcuts-wal");
+        let prof = places.local.join(r"Google\Chrome\User Data\Default");
+        std::fs::remove_file(prof.join("Shortcuts")).unwrap();
+        write(&prof.join("Shortcuts-wal"), 8);
+        let history = vec![prof.join("History"), prof.join("Visited Links"), prof.join("Top Sites")];
+        let o = run_set("privacy.chrome/history", &history, &Spare::default(), &places, Some(&none_running()), &nobody);
+        assert!(o.files == 0 && o.problems.iter().any(|p| p.contains("Shortcuts-wal") && p.contains("isn't among this set's files")), "{:?}", o.problems);
+        assert!(history.iter().all(|f| f.exists()));
+        assert_eq!(crate::clean::set_preview(part("privacy.chrome/history").unwrap(), &history, &Spare::default(), &places).files, 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Bound to the review that confirmed the run, a set whose files now are not the ones it
     /// showed (a log written since, one gone) is held whole; exactly those, it goes.
     #[test]
