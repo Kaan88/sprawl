@@ -15,7 +15,13 @@
 //!   difference from the WinUI front end: there a pick on the Theme page also becomes its
 //!   remembered Custom set (`theme_pick` in `themepage.rs`); here Save writes `theme` only, and
 //!   the remembered Custom set stays as it was.
-//! - `Open`: Roaming or Local data in Explorer (a folder only is opened; nothing deletes).
+//! - `Open`: Roaming or Local data, or the browser backup folder, in Explorer (a folder only is
+//!   opened; nothing deletes).
+//! - `AskPutBack` and `PutBack`: a registry backup's Put back, as 1.0.16's Settings does it
+//!   (`wizard.rs` `PfB_regBack`, `registry_put_back`): refused while a clean-up, another file
+//!   operation or a scan runs, and in a run that writes nothing, else asked on a card the page
+//!   draws; the answer Put back goes to the Cleaners tab's shared state, which restores through
+//!   the result's Put back's own restore ([`Next::settings_put_back`]).
 //! - `Quit`: the window closes. Every way of closing it comes through [`Next::close_window`],
 //!   which asks the page first: with changes not saved, the page asks to save, discard or stay.
 //!
@@ -103,6 +109,9 @@ pub fn env_of(page: &Page) -> Env {
     env.ai = sprawl_advisor::config::AiConfig::load();
     // read only: `has_key` would move a key kept under the app's old name
     env.has_key = sprawl_advisor::config::key_saved(env.ai.provider, &env.ai.base_url);
+    // the registry backups, read once here as 1.0.16 reads them when the page shows them (never
+    // in a run that reads none of the user's)
+    env.backups = (!crate::clean_flow::process_sealed()).then(sprawl_advisor::regclean::backups);
     env
 }
 
@@ -152,14 +161,21 @@ pub fn with_saved(s: &Settings, from: &Settings, saved: &[&'static str]) -> Sett
 
 /// A picture's section (`--settings <id>`): its id, the settings shown and what the page is
 /// told of the system ([`Env::demo`]'s stand-ins). `treemap` is `map`; `<id>+folders` lists nine
-/// program folders, `<id>+drives` ten fixed drives (stand-ins), to see the lists paged, and
-/// `<id>+elevated` the page as Sprawl running as administrator shows it.
+/// program folders, `<id>+drives` ten fixed drives, `<id>+backups` six registry backups
+/// (stand-ins), to see the lists paged, and `<id>+elevated` the page as Sprawl running as
+/// administrator shows it (either suffix may follow the other).
 pub fn picture_section(section: &str) -> (&str, Settings, Env) {
-    // `<id>+elevated`: as Sprawl running as administrator shows it (stand-ins: nothing is asked)
-    let (section, elevated) = match section.strip_suffix("+elevated") {
-        Some(id) => (id, true),
-        None => (section, false),
-    };
+    let (mut section, mut elevated, mut backups) = (section, false, false);
+    loop {
+        // `<id>+elevated`: as Sprawl running as administrator shows it (stand-ins: nothing is asked)
+        if let Some(id) = section.strip_suffix("+elevated") {
+            (section, elevated) = (id, true);
+        } else if let Some(id) = section.strip_suffix("+backups") {
+            (section, backups) = (id, true);
+        } else {
+            break;
+        }
+    }
     let (id, folders, drives) = match (section.strip_suffix("+folders"), section.strip_suffix("+drives")) {
         (Some(id), _) => (id, true, false),
         (_, Some(id)) => (id, false, true),
@@ -179,6 +195,9 @@ pub fn picture_section(section: &str) -> (&str, Settings, Env) {
     if drives {
         env.drives = (0..10u8).map(|i| (format!("{}:\\", (b'D' + i) as char), format!("Disk {}", i + 1))).collect();
     }
+    if backups {
+        env.backups = Some(settings_data::demo_backups(6));
+    }
     (id, s, env)
 }
 
@@ -197,6 +216,15 @@ fn caption_at(w: f32, x: f32, y: f32) -> Option<WinButton> {
         return None;
     }
     [WinButton::Close, WinButton::Max, WinButton::Min].into_iter().find(|b| caption(w, *b).contains(x, y))
+}
+
+/// What "Open browser backup folder" says: nothing when `open` (Explorer) took the folder, why
+/// not otherwise: there is no such folder yet, or Explorer didn't start.
+pub fn browser_backups_said(folder: Result<PathBuf, &str>, open: impl FnOnce(&std::path::Path) -> std::io::Result<()>) -> Option<String> {
+    match folder {
+        Ok(dir) => open(&dir).err().map(|e| format!("Couldn't open Explorer: {e}")),
+        Err(why) => Some(why.to_string()),
+    }
 }
 
 fn folder(var: &str) -> Option<PathBuf> {
@@ -308,9 +336,44 @@ impl Next {
                 Outcome::Quit
             }
             Outcome::Saved(keys) => self.take_saved(view, &keys).map_or(Outcome::Redraw, Outcome::Mode),
+            Outcome::AskPutBack(i) => {
+                let busy = self.put_back_refusal();
+                self.settings_open.as_mut().map_or(Outcome::None, |sp| sp.ask_put_back(i, busy))
+            }
+            Outcome::PutBack(offer) => self.settings_put_back(&offer),
             other => other,
         };
         effect(self, out);
+    }
+
+    /// Why a registry backup is not put back now, if it isn't (1.0.16's read-only refusal, then
+    /// `registry_put_back_refusal`): this run writes nothing, or a clean-up, another file
+    /// operation (an uncompress, a manual Delete), a scan, or an update being applied runs.
+    pub(crate) fn put_back_refusal(&self) -> Option<&'static str> {
+        use sprawl_shell::reg_backups::{self, Busy};
+        if !self.page.slots.iter().find_map(|s| s.registry_writes()).unwrap_or(false) {
+            return Some(reg_backups::WRITES_NOTHING);
+        }
+        let mut busy = self.page.slots.iter().map(|s| s.put_back_busy()).fold(Busy::default(), |a, b| Busy { cleanup: a.cleanup || b.cleanup, file_op: a.file_op || b.file_op, ..a });
+        busy.scan = self.page.header.job.is_some();
+        busy.update = self.updater.applying;
+        reg_backups::refusal(busy)
+    }
+
+    /// The Put back question answered Put back: what runs is asked again (something may have
+    /// started while it was open), then the Cleaners tab's shared state puts the backup back;
+    /// the page says what it did, with the list read again when the restore ran.
+    pub(crate) fn settings_put_back(&mut self, offer: &sprawl_shell::reg_backups::Offer) -> Outcome {
+        use sprawl_shell::reg_backups::{self, Answer};
+        let busy = self.put_back_refusal();
+        let answer = match busy {
+            Some(why) => Answer { said: why.into(), restored: None },
+            None => self.page.slots.iter_mut().find_map(|s| s.registry_put_back(offer, None)).unwrap_or(Answer { said: reg_backups::WRITES_NOTHING.into(), restored: None }),
+        };
+        // the list read again when the restore ran, as 1.0.16 does (a run that reads none of the
+        // user's never gets here with a restore)
+        let fresh = answer.restored.is_some().then(self.read_backups);
+        self.settings_open.as_mut().map_or(Outcome::None, |sp| sp.put_back_answered(answer, fresh))
     }
 
     fn settings_effect(&mut self, cx: &mut Cx<'_, Msg>, out: Outcome) {
@@ -329,6 +392,13 @@ impl Next {
                 let owner = crate::winicon::hwnd(cx.window()).unwrap_or(0);
                 let next = self.theme_io_effect(out, owner);
                 return self.settings_effect(cx, next);
+            }
+            Outcome::AskPutBack(_) | Outcome::PutBack(_) => unreachable!("handled by route_settings_outcome"),
+            Outcome::Open(Act::OpenBrowserBackups) => {
+                let said = browser_backups_said(sprawl_shell::reg_backups::browser_backup_folder(), |dir| std::process::Command::new(explorer()).arg(dir).spawn().map(|_| ()));
+                if let (Some(text), Some(sp)) = (said, self.settings_open.as_mut()) {
+                    sp.say(&text, true);
+                }
             }
             Outcome::Open(act) => {
                 let var = if act == Act::OpenLocal { "LOCALAPPDATA" } else { "APPDATA" };
@@ -656,6 +726,23 @@ mod tests {
         assert_eq!(picture_section("treemap").0, "map");
         let (id, _, env) = picture_section("search+drives");
         assert_eq!((id, env.drives.len()), ("search", 10));
+    }
+
+    /// "Open browser backup folder": no folder yet is said in 1.0.16's words, Explorer not
+    /// starting is said, and a folder Explorer took says nothing.
+    #[test]
+    fn the_browser_backup_folder_says_why_it_did_not_open() {
+        let never = |_: &std::path::Path| -> std::io::Result<()> { panic!("no folder: Explorer is not started") };
+        assert_eq!(browser_backups_said(Err(sprawl_shell::reg_backups::NO_FOLDER_YET), never).as_deref(), Some("That folder does not exist yet."));
+        let dir = PathBuf::from(r"C:\Fixture\Local\Sprawl\backups\privacy");
+        let mut opened = None;
+        assert_eq!(browser_backups_said(Ok(dir.clone()), |d| {
+            opened = Some(d.to_path_buf());
+            Ok(())
+        }), None);
+        assert_eq!(opened, Some(dir.clone()));
+        let failed = browser_backups_said(Ok(dir), |_| Err(std::io::Error::other("no explorer.exe")));
+        assert_eq!(failed.as_deref(), Some("Couldn't open Explorer: no explorer.exe"));
     }
 
     #[test]

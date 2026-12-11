@@ -39,6 +39,7 @@ use mdshared_ui::settings::{ControlPress, Form, Outcome as FormOutcome, Slot as 
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use mdshared_ui::theme::Palette;
 use sprawl_shell::prefs::Sec;
+use sprawl_shell::reg_backups::{self, Answer, Offer};
 use sprawl_shell::wizard_logic::SettingsHit;
 
 use crate::look::{self, Ink};
@@ -52,6 +53,8 @@ pub const PAD: f32 = 28.0;
 /// The header over the groups, and the bar under them.
 pub const HEAD_H: f32 = 68.0;
 pub const FOOT_H: f32 = 60.0;
+/// The most lines the bar's note takes.
+pub const FOOT_LINES: usize = 3;
 const ROW_H: f32 = 32.0;
 const SUB_H: f32 = 27.0;
 const GAP: f32 = 2.0;
@@ -91,6 +94,14 @@ pub enum Outcome {
     /// The Windows colour dialog is wanted, starting at this colour (`0xRRGGBB`): the window
     /// shows it and gives the colour to [`SettingsPage::set_accent_colour`] if one was chosen.
     PickColour(u32),
+    /// Put back was pressed on registry backup `i` of the page's list: the window says what
+    /// else runs ([`reg_backups::refusal`]) to [`SettingsPage::ask_put_back`], which asks the
+    /// question or says why not.
+    AskPutBack(usize),
+    /// The question was answered Put back, on its button as drawn: the window puts this backup
+    /// back ([`reg_backups::put_back`], with what runs now) and gives the answer to
+    /// [`SettingsPage::put_back_answered`].
+    PutBack(Offer),
     /// Close the window: nothing is left unsaved that the user did not choose to leave.
     Quit,
     /// A key the page does not use.
@@ -114,6 +125,24 @@ enum Hit {
     Stay,
     /// A preset's picture, or Copy theme, Paste theme, Back to Sprawl's own or the custom colour.
     Theme(ThemeHit),
+    /// The Put back question's buttons: Put back, and No.
+    AskYes,
+    AskNo,
+}
+
+/// The question before a registry Put back, as 1.0.16 asks it (`ask.rs`): a card over the page,
+/// No the safe answer (the keyboard starts on it; Esc and Enter on it say no), and a press
+/// outside the card does nothing.
+#[derive(Clone, Debug)]
+struct Asking {
+    offer: Offer,
+    /// The keyboard is on Put back.
+    on_yes: bool,
+    /// Which question this is: its buttons take a press only once this one was drawn.
+    gen: u64,
+    /// The rest of the click sequence that opened it (a double-click's second press) is
+    /// swallowed, until a single click.
+    swallow: bool,
 }
 
 /// Who has the keyboard.
@@ -154,6 +183,13 @@ struct Geometry {
     /// "No setting matches." was listed under the Find box.
     no_match: bool,
     body: Rect,
+    /// The bar's note as last drawn: the lines drawn, and the lines it wrapped to.
+    foot_lines: (usize, usize),
+    /// The Put back question as drawn: its generation, its card and its buttons.
+    ask_gen: Option<u64>,
+    ask_card: Rect,
+    ask_yes: Rect,
+    ask_no: Rect,
 }
 
 /// A form's answer to an event, with what its rows stand for and which form it was.
@@ -208,6 +244,11 @@ pub struct SettingsPage {
     /// A press went to a form and its release has not come: the form holds it (a slider's
     /// thumb, a text selection), and the pointer leaving the window does not move it.
     held: bool,
+    /// The Put back question, while it is open: nothing else on the page takes the pointer or
+    /// the keys.
+    asking: Option<Asking>,
+    /// How many questions were asked, for each one's generation.
+    asked: u64,
 }
 
 /// The glyph of a section in Windows' icon font, and the toolkit's own when there is none.
@@ -273,6 +314,8 @@ impl SettingsPage {
             saved_on_close: Vec::new(),
             ime: None,
             held: false,
+            asking: None,
+            asked: 0,
         }
     }
 
@@ -348,6 +391,11 @@ impl SettingsPage {
 
     /// Opens section `sec`, with its first group.
     pub fn open(&mut self, sec: usize) {
+        // the Put back question stays over the section it was asked on (the window's shortcut
+        // to Treemap comes here too)
+        if self.asking.is_some() {
+            return;
+        }
         self.sec = sec.min(Sec::ALL.len() - 1);
         self.group = 0;
         self.first_page();
@@ -542,7 +590,42 @@ impl SettingsPage {
         self.draw_results(p, &pal, &ink);
         // the Find box's edit menu (right-click, Shift+F10) over everything
         self.input.draw_menu(p, &pal, area);
-        self.ime = self.ime_place();
+        // the Put back question over all of it
+        self.draw_ask(p, &pal, area);
+        self.ime = if self.asking.is_some() { None } else { self.ime_place() };
+    }
+
+    /// The Put back question: the page dimmed, and a card with its title, its question and its
+    /// buttons, Put back and No, the keyboard's ring on the one it is on.
+    fn draw_ask(&mut self, p: &mut Painter, pal: &Palette, area: Rect) {
+        use mdshared_ui::overlay::{dialog_button_w, draw_dialog_card, DIALOG_FOOTER, DIALOG_PAD};
+        let Some(a) = self.asking.clone() else { return };
+        p.fill_a(area, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
+        // 1.0.16's card: at least 380 wide, at most 560
+        let cw = 520.0f32.min(area.w - 48.0).max(380.0f32.min(area.w));
+        let inner = cw - 2.0 * DIALOG_PAD;
+        let title_h = p.paragraph_height(Face::Semibold, 17.0, inner, reg_backups::QUESTION_TITLE);
+        let text_h = p.paragraph_height(Face::Ui, 13.0, inner, &a.offer.question);
+        let ch = DIALOG_PAD + title_h + 14.0 + text_h + DIALOG_PAD + DIALOG_FOOTER;
+        let card = Rect::new((area.x + (area.w - cw) / 2.0).round(), (area.y + (area.h - ch) / 2.0).max(area.y).round(), cw.round(), ch.round());
+        let footer = draw_dialog_card(p, pal, card);
+        let x = card.x + DIALOG_PAD;
+        let mut y = card.y + DIALOG_PAD;
+        y += p.paragraph(Face::Semibold, 17.0, x, y, inner, reg_backups::QUESTION_TITLE, pal.text) + 14.0;
+        p.paragraph(Face::Ui, 13.0, x, y, inner, &a.offer.question, pal.text);
+        let by = footer.y + (footer.h - 32.0) / 2.0;
+        let no_w = dialog_button_w(p, "No");
+        let yes_w = dialog_button_w(p, reg_backups::PUT_BACK);
+        let no = Rect::new(card.right() - DIALOG_PAD - no_w, by, no_w, 32.0);
+        let yes = Rect::new(no.x - 8.0 - yes_w, by, yes_w, 32.0);
+        for (r, label, kind, hit, focused) in [(yes, reg_backups::PUT_BACK, Kind::Primary, Hit::AskYes, a.on_yes), (no, "No", Kind::Secondary, Hit::AskNo, !a.on_yes)] {
+            let look = button::Look { hovered: self.hover == Some(hit), pressed: self.armed.shows_pressed(&hit, self.hover.as_ref()), focused, high_contrast: self.high_contrast, ..button::Look::default() };
+            button::draw(p, pal, r, label, kind, look);
+        }
+        self.geo.ask_gen = Some(a.gen);
+        self.geo.ask_card = card;
+        self.geo.ask_yes = yes;
+        self.geo.ask_no = no;
     }
 
     /// Where the input method's window goes now.
@@ -673,8 +756,11 @@ impl SettingsPage {
         let text = if self.note.is_none() && !self.closing && p.measure(Face::Ui, 12.0, &long) > room { "Changes apply when you press Save.".to_string() } else { long };
         let lines = crate::settings_theme::wrap(p, Face::Ui, 12.0, room, &text);
         let ink = if bad { pal.warn } else { pal.muted };
-        let n = lines.len().min(2);
-        for (i, line) in lines.iter().take(2).enumerate() {
+        // three lines at most (what a Put back says of the values it left can take three)
+        let n = lines.len().min(FOOT_LINES);
+        // what was drawn of the note, and all it wrapped to
+        self.geo.foot_lines = (n, lines.len());
+        for (i, line) in lines.iter().take(FOOT_LINES).enumerate() {
             let w = p.measure(Face::Ui, 12.0, line).min(room);
             let y = foot.cy() + (i as f32 - (n as f32 - 1.0) / 2.0) * 16.0;
             p.text(Face::Ui, 12.0, right.x - 14.0 - w, y, line, ink, room);
@@ -898,6 +984,13 @@ impl SettingsPage {
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
         let g = &self.geo;
+        if let Some(a) = &self.asking {
+            // only this question's buttons, once it was drawn; nothing under the card
+            if g.ask_gen != Some(a.gen) {
+                return None;
+            }
+            return [(g.ask_yes, Hit::AskYes), (g.ask_no, Hit::AskNo)].into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| h);
+        }
         if self.focus == Focus::Find {
             if let Some(i) = g.results.iter().position(|r| r.contains(x, y)) {
                 return Some(Hit::Result(i));
@@ -943,6 +1036,9 @@ impl SettingsPage {
     fn pointer_move_in(&mut self, x: f32, y: f32, mods: Mods, mut shaped: Option<Shaped<'_>>) -> Outcome {
         let hit = self.hit_at(x, y);
         let mut redraw = std::mem::replace(&mut self.hover, hit) != hit;
+        if self.asking.is_some() {
+            return if redraw { Outcome::Redraw } else { Outcome::None };
+        }
         let mut out = Outcome::None;
         // on the Theme page the forms the pointer is not over lose their hover
         if let (Shown::Theme(_), Some(t)) = (self.shown, self.theme.as_mut()) {
@@ -984,6 +1080,24 @@ impl SettingsPage {
     }
 
     fn press_in(&mut self, x: f32, y: f32, mods: Mods, clicks: u32, mut shaped: Option<Shaped<'_>>) -> Outcome {
+        if let Some(a) = self.asking.as_mut() {
+            // the rest of the click sequence that opened the question is swallowed; a single
+            // click ends it. A press on the card's buttons arms them, and nothing else is pressed
+            let swallowing = a.swallow;
+            if clicks < 2 {
+                a.swallow = false;
+            }
+            if clicks >= 2 && swallowing {
+                return Outcome::None;
+            }
+            return match self.hit_at(x, y) {
+                Some(hit) => {
+                    self.armed.press(hit);
+                    Outcome::Redraw
+                }
+                None => Outcome::None,
+            };
+        }
         if self.focus == Focus::Find && !self.geo.find.contains(x, y) && self.hit_at(x, y).is_none_or(|h| !matches!(h, Hit::Result(_))) {
             self.close_find();
         }
@@ -1023,6 +1137,9 @@ impl SettingsPage {
         let over = self.hit_at(x, y);
         if let Some(hit) = self.armed.release(over.as_ref()) {
             return self.hit_done(hit);
+        }
+        if self.asking.is_some() {
+            return Outcome::None;
         }
         let released = self.route(Some((x, y)), |b| match shaped.as_mut() {
             Some(s) => b.form.pointer_release((x, y), s.now, s.gfx),
@@ -1084,6 +1201,9 @@ impl SettingsPage {
     /// The wheel over the page, `dy` as the host gives it: positive when the content should
     /// move down (the wheel turned away from the user, to go up).
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> Outcome {
+        if self.asking.is_some() {
+            return Outcome::None;
+        }
         // the form's wheel takes `dy` positive towards the end
         let moved = self.target(Some((x, y))).is_some_and(|(b, _)| b.form.wheel(x, y, -dy));
         if moved { Outcome::Redraw } else { Outcome::None }
@@ -1129,6 +1249,69 @@ impl SettingsPage {
             Hit::Theme(ThemeHit::Copy) => self.copy_theme(),
             Hit::Theme(ThemeHit::Paste) => Outcome::PasteTheme,
             Hit::Theme(ThemeHit::Colour) => Outcome::PickColour(self.draft.picks().custom_accent().unwrap_or(0x0078D4)),
+            Hit::AskYes => self.answer(true),
+            Hit::AskNo => self.answer(false),
+        }
+    }
+
+    // ---- registry Put back -------------------------------------------------------------------
+
+    /// Put back pressed on backup `i` of the page's list, with `busy` what else runs now
+    /// ([`reg_backups::refusal`], or why this run writes nothing): the question, or the bar says
+    /// why not (the backup is not in the list, something runs, its record never completed).
+    pub fn ask_put_back(&mut self, i: usize, busy: Option<&str>) -> Outcome {
+        match reg_backups::offer(self.draft.env.backups.as_deref(), i, busy) {
+            Ok(offer) => {
+                self.asked += 1;
+                self.asking = Some(Asking { offer, on_yes: false, gen: self.asked, swallow: true });
+                self.hover = None;
+                self.armed.cancel();
+                self.focus = Focus::Page;
+            }
+            Err(why) => self.note = Some((why, true)),
+        }
+        Outcome::Redraw
+    }
+
+    /// The question's answer: Put back hands the backup asked about to the window; No closes it.
+    fn answer(&mut self, yes: bool) -> Outcome {
+        let Some(a) = self.asking.take() else { return Outcome::None };
+        self.hover = None;
+        if yes { Outcome::PutBack(a.offer) } else { Outcome::Redraw }
+    }
+
+    /// The question open: its words, for tests and pictures.
+    pub fn asking(&self) -> Option<&str> {
+        self.asking.as_ref().map(|a| a.offer.question.as_str())
+    }
+
+    /// What a Put back did: said in the bar, as a warning when nothing reached the registry. When
+    /// the restore ran, the list is `fresh` (read again, as 1.0.16 reads it again; None keeps
+    /// the one the page has) and its rows are made again.
+    pub fn put_back_answered(&mut self, answer: Answer, fresh: Option<Vec<sprawl_advisor::regclean::BackupInfo>>) -> Outcome {
+        self.note = Some((answer.said, answer.restored.is_none()));
+        if let (Some(_), Some(list)) = (answer.restored, fresh) {
+            self.draft.env.backups = Some(list);
+            self.remake();
+        }
+        Outcome::Redraw
+    }
+
+    /// A key while the question is open: Esc says no, Enter and Space answer the button the
+    /// keyboard is on (No at first), Tab and the arrows move between the two; nothing else.
+    fn ask_key(&mut self, key: &KeyName) -> Outcome {
+        let Some(a) = self.asking.as_mut() else { return Outcome::None };
+        match key {
+            KeyName::Escape => self.answer(false),
+            KeyName::Enter | KeyName::Space => {
+                let yes = a.on_yes;
+                self.answer(yes)
+            }
+            KeyName::Tab | KeyName::Left | KeyName::Right => {
+                a.on_yes = !a.on_yes;
+                Outcome::Redraw
+            }
+            _ => Outcome::None,
         }
     }
 
@@ -1188,6 +1371,8 @@ impl SettingsPage {
     /// The window was asked to close (its Close button, Alt+F4, the taskbar): with nothing
     /// changed it closes; with changes the bar asks to save them, close without them, or stay.
     pub fn ask_close(&mut self) -> Outcome {
+        // a Put back question open is answered No: nothing is put back on the way out
+        self.asking = None;
         if !self.draft.dirty() {
             return Outcome::Quit;
         }
@@ -1202,8 +1387,23 @@ impl SettingsPage {
         Outcome::Redraw
     }
 
+    /// A key as the window gives it: a held key's repeats answer no question (the Enter that
+    /// opened one, held, neither says no nor puts back).
+    pub fn key_press(&mut self, k: &mdshared_ui::host::KeyPress) -> Outcome {
+        if k.repeat && self.asking.is_some() {
+            return Outcome::None;
+        }
+        match &k.name {
+            Some(name) => self.key(name, k.mods, k.text.as_deref()),
+            None => Outcome::Unused,
+        }
+    }
+
     /// A key. `typed` is the text it produced.
     pub fn key(&mut self, key: &KeyName, mods: Mods, typed: Option<&str>) -> Outcome {
+        if self.asking.is_some() {
+            return self.ask_key(key);
+        }
         if self.closing && *key == KeyName::Escape {
             return self.stay();
         }
@@ -1251,8 +1451,9 @@ impl SettingsPage {
     pub fn event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, event: &Event) -> Outcome {
         // the Find box has its own events while it has the keyboard, and a press on it (of any
         // button: the first right-click opens its edit menu) when it has not
-        let on_box = matches!(event, Event::Press { x, y, .. } if self.geo.find.contains(*x, *y));
-        if self.focus == Focus::Find || on_box {
+        let asking = self.asking.is_some();
+        let on_box = !asking && matches!(event, Event::Press { x, y, .. } if self.geo.find.contains(*x, *y));
+        if (self.focus == Focus::Find && !asking) || on_box {
             let before = self.find.text().to_string();
             let find = self.geo.find;
             let focused = self.focus == Focus::Find;
@@ -1290,10 +1491,9 @@ impl SettingsPage {
                 let (x, y) = self.pointer;
                 self.wheel(x, y, *dy)
             }
-            Event::Key(k) => match &k.name {
-                Some(name) => self.key(name, k.mods, k.text.as_deref()),
-                None => Outcome::Unused,
-            },
+            Event::Key(k) => self.key_press(k),
+            // a question open takes no text
+            Event::Text(_) | Event::Preedit(_) | Event::ImeDisabled if asking => Outcome::None,
             // text an input method committed, and what it is composing
             Event::Text(text) if self.focus == Focus::Page => self.key(&KeyName::Char('\0'), Mods::default(), Some(text)),
             Event::Preedit(pre) if self.focus == Focus::Page => {
@@ -1503,6 +1703,7 @@ impl SettingsPage {
                 } else {
                     let n = match *list {
                         "searchDrivesOn" => self.draft.env.drives.len(),
+                        "registryBackups" => self.draft.env.backups.as_ref().map_or(0, Vec::len),
                         _ => sprawl_advisor::program_folders::parse(self.draft.get("programFolders")).map_or(0, |p| p.len()),
                     };
                     let (_, pages) = sprawl_shell::wizard_logic::page_range(n, self.list_page);
@@ -1511,7 +1712,8 @@ impl SettingsPage {
                 self.remake();
                 Outcome::Redraw
             }
-            Slot::Act(a @ (Act::OpenRoaming | Act::OpenLocal)) => Outcome::Open(*a),
+            Slot::Act(a @ (Act::OpenRoaming | Act::OpenLocal | Act::OpenBrowserBackups)) => Outcome::Open(*a),
+            Slot::Backup(i) => Outcome::AskPutBack(*i),
             Slot::Act(Act::NotWired(why)) => {
                 let _ = why;
                 self.note = Some((sprawl_shell::later::SOON.into(), false));
@@ -1646,6 +1848,9 @@ impl SettingsPage {
             "stay" => self.geo.stay,
             "discard" => self.geo.discard,
             "close-save" => self.geo.close_save,
+            "put-back" => self.geo.ask_yes,
+            "no" => self.geo.ask_no,
+            "ask-card" => self.geo.ask_card,
             _ => Rect::default(),
         }
     }
@@ -2758,7 +2963,8 @@ mod tests {
         r.page = SettingsPage::new(Settings::default(), Env::default(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);
         let shown = notes(&mut r.page);
-        assert!(shown.iter().filter(|l| *l == sprawl_shell::later::SOON).count() >= 2, "the keep list and the backups say so: {shown:?}");
+        assert!(shown.iter().any(|l| l == sprawl_shell::later::SOON), "the keep list says so: {shown:?}");
+        assert!(shown.iter().any(|l| l == settings_rows::BACKUPS_NOT_READ), "the backups say none were read: {shown:?}");
         assert!(!shown.iter().any(|l| l.starts_with("Nothing yet") || l.starts_with("No backups yet")), "{shown:?}");
         open(&mut r, Sec::Ai);
         let why = r.page.find_shown(|b| b.id_of("communityFetch").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
@@ -2766,7 +2972,7 @@ mod tests {
         // with the lists read (the stand-ins), they are shown as they are
         r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);
-        assert!(notes(&mut r.page).iter().all(|l| l != sprawl_shell::later::SOON));
+        assert!(notes(&mut r.page).iter().all(|l| l != sprawl_shell::later::SOON && l != settings_rows::BACKUPS_NOT_READ));
     }
 
     /// Ten fixed drives at the smallest window: Search's drive rows come a page at a time, so its
@@ -2992,5 +3198,214 @@ mod tests {
         r.size = wide;
         draw_once(&mut r);
         assert_eq!(r.page.geo.chevrons, 0);
+    }
+
+    // ---- registry backups --------------------------------------------------------------------
+
+    /// A page listing `n` stand-in registry backups (`demo_backups`), drawn on Cleaning.
+    fn backups_rig(n: usize, scale: f32, dark: bool) -> Rig {
+        let mut r = Rig::new((1360.0, 860.0), scale, dark);
+        r.page.draft.env.backups = Some(settings_data::demo_backups(n));
+        r.page.remake();
+        open(&mut r, Sec::Cleaning);
+        r
+    }
+
+    /// The slots of the rows on screen, in order.
+    fn shown_slots(page: &mut SettingsPage) -> Vec<Slot> {
+        page.find_shown(|b| Some(b.form.rows().iter().filter_map(|r| r.id()).map(|id| b.slot(id).cloned().unwrap()).collect())).unwrap()
+    }
+
+    /// The Put back button of backup `i` as drawn: None when its row has none on screen.
+    fn put_back_button(page: &mut SettingsPage, i: usize) -> Option<Rect> {
+        page.find_shown(|b| {
+            let id = b.slots.iter().position(|s| *s == Slot::Backup(i))? as u32 + 1;
+            let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+            Some(b.form.slot_rect(at, CtlSlot::Button)).filter(|r| r.w > 0.0)
+        })
+    }
+
+    fn press_at(r: &mut Rig, at: Rect, clicks: u32) -> Outcome {
+        r.page.pointer_move(at.cx(), at.cy());
+        r.page.press(at.cx(), at.cy(), Mods::default(), clicks);
+        r.page.release(at.cx(), at.cy())
+    }
+
+    /// 1.0.16's list: four at a time with Previous and Next, newest first, each with when it was
+    /// written and its values under its title, and Put back only where its record completed.
+    #[test]
+    fn registry_backups_are_listed_a_page_at_a_time_with_put_back_only_where_offered() {
+        let mut r = backups_rig(6, 1.0, true);
+        let on = |slots: &[Slot]| slots.iter().filter_map(|s| match s { Slot::Backup(i) => Some(*i), _ => None }).collect::<Vec<_>>();
+        let slots = shown_slots(&mut r.page);
+        assert_eq!(on(&slots), [0, 1, 3], "the third's record never completed: listed with nothing to press");
+        assert!(slots.contains(&Slot::Pages("registryBackups")) && slots.contains(&Slot::Act(Act::OpenBrowserBackups)));
+        assert!(put_back_button(&mut r.page, 0).is_some() && put_back_button(&mut r.page, 2).is_none());
+        let titles: Vec<String> = r.page.find_shown(|b| Some(b.form.rows().iter().filter_map(|row| match row {
+            mdshared_ui::settings::Row::Action { label, .. } | mdshared_ui::settings::Row::Text { label, .. } => Some(label.clone()),
+            _ => None,
+        }).collect())).unwrap();
+        assert!(titles.contains(&"Explorer search box history".to_string()), "the pending one is listed: {titles:?}");
+        assert!(!titles.contains(&"Open and Save dialog recent folders".to_string()), "the sixth is on the next page");
+        // the next page: the last two
+        let pages = r.page.find_shown(|b| {
+            let id = b.slots.iter().position(|s| *s == Slot::Pages("registryBackups"))? as u32 + 1;
+            let at = b.form.rows().iter().position(|row| row.id() == Some(id))?;
+            Some(b.form.slot_rect(at, CtlSlot::Button))
+        }).unwrap();
+        r.click(pages);
+        assert_eq!(on(&shown_slots(&mut r.page)), [4, 5]);
+        assert!(!r.page.scrolls(), "the list fits as the other lists do");
+        // no backups yet, and none read
+        let mut r = backups_rig(0, 1.0, true);
+        assert!(shown_slots(&mut r.page).iter().all(|s| !matches!(s, Slot::Backup(_))));
+        assert_eq!(r.page.find_shown(|b| b.id_of("registryBackups").and_then(|id| b.form.rows().iter().find(|row| row.id() == Some(id)).and_then(|row| match row { mdshared_ui::settings::Row::Toggle { label, .. } => Some(label.clone()), _ => None }))).as_deref(), Some("No backups yet."));
+    }
+
+    /// A press on Put back asks the window what runs; the question opens only for a backup the
+    /// page listed, while nothing runs, with a record that completed. Otherwise the bar says why.
+    #[test]
+    fn put_back_asks_the_question_or_says_why_not() {
+        let mut r = backups_rig(6, 1.0, true);
+        let b0 = put_back_button(&mut r.page, 0).unwrap();
+        assert_eq!(press_at(&mut r, b0, 1), Outcome::AskPutBack(0), "the press asks the window, and puts nothing back");
+        assert!(r.page.asking().is_none(), "the page waits for the window's answer");
+        let busy = reg_backups::refusal(reg_backups::Busy { scan: true, ..Default::default() });
+        r.page.ask_put_back(0, busy);
+        assert_eq!(r.page.note(), Some(("A scan is running. Put back can wait until it ends.", true)));
+        assert!(r.page.asking().is_none());
+        r.page.ask_put_back(2, None);
+        assert_eq!(r.page.note().map(|n| n.0), Some(sprawl_advisor::regclean::PENDING_WORDS));
+        r.page.ask_put_back(9, None);
+        assert_eq!(r.page.note().map(|n| n.0), Some(reg_backups::GONE));
+        assert!(r.page.asking().is_none());
+        r.page.ask_put_back(1, None);
+        assert!(r.page.asking().is_some_and(|q| q.starts_with("This backup is from an older Sprawl and is a full snapshot of Run box history")));
+    }
+
+    /// The question is a card over the page: only a press on its Put back as drawn answers it,
+    /// never the rest of the double-click that opened it, and nothing under it is reached.
+    #[test]
+    fn only_a_press_on_the_drawn_question_puts_back() {
+        let mut r = backups_rig(6, 1.0, true);
+        let save = r.page.button_rect("save");
+        r.page.ask_put_back(0, None);
+        // not drawn yet: its buttons are nowhere
+        assert_eq!(r.page.hit_at(save.cx(), save.cy()), None);
+        r.draw();
+        let (yes, no, card) = (r.page.button_rect("put-back"), r.page.button_rect("no"), r.page.button_rect("ask-card"));
+        assert!(yes.w > 0.0 && card.contains(yes.cx(), yes.cy()) && card.contains(no.cx(), no.cy()));
+        // the second press of the double-click that opened it is swallowed
+        assert_eq!(press_at(&mut r, yes, 2), Outcome::None);
+        assert!(r.page.asking().is_some());
+        // a press on the page under it does nothing: Save is not pressed, the form takes nothing
+        assert_eq!(press_at(&mut r, save, 1), Outcome::None);
+        assert_eq!(r.page.wheel(save.cx(), 400.0, -3.0), Outcome::None);
+        assert!(r.page.asking().is_some() && r.page.note().is_none());
+        // a press that leaves the button before it is let go does nothing
+        r.page.press(yes.cx(), yes.cy(), Mods::default(), 1);
+        assert_eq!(r.page.release(card.x + 4.0, card.y + 4.0), Outcome::None);
+        assert!(r.page.asking().is_some());
+        // No closes it, and puts nothing back
+        assert_eq!(press_at(&mut r, no, 1), Outcome::Redraw);
+        assert!(r.page.asking().is_none());
+        // asked again: until this question is drawn, the last one's buttons are not its own
+        r.page.ask_put_back(0, None);
+        assert_eq!(press_at(&mut r, yes, 1), Outcome::None, "a press where the last card's Put back was");
+        assert!(r.page.asking().is_some());
+        // nor does the window's shortcut change the section under it
+        let sec = r.page.section();
+        r.page.open(0);
+        assert_eq!(r.page.section(), sec);
+        // drawn: a press on its Put back hands the backup asked about to the window
+        r.draw();
+        let yes = r.page.button_rect("put-back");
+        match press_at(&mut r, yes, 1) {
+            Outcome::PutBack(o) => {
+                let first = &settings_data::demo_backups(1)[0];
+                assert_eq!(o.name, first.path.file_name().unwrap().to_string_lossy());
+                assert_eq!((o.part.as_str(), &o.record), (first.part.as_str(), &first.record));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(r.page.asking().is_none());
+    }
+
+    /// The keys, as 1.0.16's question takes them: No has the keyboard, Enter on it and Esc say
+    /// no; Tab to Put back and Enter puts back. A closing window answers No.
+    #[test]
+    fn the_question_starts_on_no() {
+        let mut r = backups_rig(6, 1.0, true);
+        let k = |r: &mut Rig, key: KeyName| r.page.key(&key, Mods::default(), None);
+        r.page.ask_put_back(0, None);
+        assert_eq!(k(&mut r, KeyName::Enter), Outcome::Redraw);
+        assert!(r.page.asking().is_none(), "Enter on No");
+        r.page.ask_put_back(0, None);
+        assert_eq!(k(&mut r, KeyName::Char('s')), Outcome::None, "nothing under the question takes a key");
+        assert_eq!(r.page.key(&KeyName::Char('s'), Mods { ctrl: true, ..Mods::default() }, None), Outcome::None, "not even Save");
+        assert_eq!(k(&mut r, KeyName::Escape), Outcome::Redraw);
+        assert!(r.page.asking().is_none());
+        // a held key's repeats answer nothing: the Enter that opened it, held, nor one on Put back
+        r.page.ask_put_back(0, None);
+        let held = |name| mdshared_ui::host::KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat: true };
+        assert_eq!(r.page.key_press(&held(KeyName::Enter)), Outcome::None);
+        assert!(r.page.asking().is_some(), "a repeat of the Enter that opened it says no nothing");
+        k(&mut r, KeyName::Tab);
+        assert_eq!(r.page.key_press(&held(KeyName::Space)), Outcome::None);
+        assert!(r.page.asking().is_some());
+        assert!(matches!(k(&mut r, KeyName::Space), Outcome::PutBack(_)));
+        r.page.ask_put_back(0, None);
+        assert_eq!(r.page.ask_close(), Outcome::Quit, "nothing changed: the window closes");
+        assert!(r.page.asking().is_none());
+    }
+
+    /// What a Put back did is said in the bar, a refusal in the warning ink; when the restore
+    /// ran the list is the one read again. The longest result fits the bar in three lines.
+    #[test]
+    fn a_put_back_says_what_it_did_and_the_list_is_read_again() {
+        use sprawl_advisor::regclean::Restored;
+        for scale in [1.0, 1.5] {
+            let mut r = backups_rig(6, scale, true);
+            r.page.put_back_answered(Answer { said: "A clean-up is running. Put back can wait until it ends.".into(), restored: None }, Some(Vec::new()));
+            assert_eq!(r.page.note().map(|n| n.1), Some(true));
+            assert_eq!(r.page.draft.env.backups.as_ref().map(Vec::len), Some(6), "nothing ran: the list stays");
+            // the longest a Put back says, named as the port names it
+            let lists = Restored { written: 4, lists_changed: [".txt", ".pdf", ".docx", ".xlsx", ".png", ".jpg", ".zip", "Folder", "RecentDocs"].iter().map(|k| format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs\{k}")).collect(), not_removed: 2, ..Restored::default() };
+            let lists = lists.words_naming("Recent documents", reg_backups::LISTS_NAMED);
+            // the worst the port can be told: values written over since come only in a key with no
+            // list order (TypedPaths: `typed`, with two-digit names here), a changed order only in
+            // the keyed parts, so the two never meet; many long list names on the longest title
+            let typed = Restored { written: 3, conflicts: (10..=19).map(|i| format!("TypedPaths\\url{i}")).collect(), not_removed: 12, ..Restored::default() }.words_naming("Typed paths in the address bar", reg_backups::LISTS_NAMED);
+            let worst = Restored { written: 3, lists_changed: (0..12).map(|i| format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\OpenSavePidlMRU\.extension-name-{i}")).collect(), not_removed: 12, ..Restored::default() };
+            let worst = worst.words_naming("Open and Save dialog recent folders", reg_backups::LISTS_NAMED);
+            assert!(worst.ends_with("so its Put back is still offered."));
+            let done = Restored { written: 3, ..Restored::default() };
+            r.page.put_back_answered(Answer { said: typed.clone(), restored: Some(done) }, Some(settings_data::demo_backups(1)));
+            assert_eq!(r.page.note(), Some((typed.as_str(), false)));
+            r.draw();
+            assert_eq!(shown_slots(&mut r.page).iter().filter(|s| matches!(s, Slot::Backup(_))).count(), 1, "the list read again is shown");
+            // as drawn: every line of the longest, in three
+            for said in [&typed, &lists, &worst] {
+                r.page.say(said, false);
+                r.draw();
+                let (drawn, wrapped) = r.page.geo.foot_lines;
+                assert_eq!(drawn, wrapped, "scale {scale}: every line is drawn: {said}");
+                assert!(drawn <= FOOT_LINES);
+            }
+            r.page.say(&typed, false);
+            r.draw();
+            assert_eq!(r.page.geo.foot_lines, (3, 3), "scale {scale}: the longest takes the three lines");
+        }
+    }
+
+    #[test]
+    fn the_browser_backup_folder_is_opened_by_the_window() {
+        let mut r = backups_rig(1, 1.0, true);
+        let at = r.page.find_shown(|b| {
+            let id = b.slots.iter().position(|s| *s == Slot::Act(Act::OpenBrowserBackups))? as u32 + 1;
+            let i = b.form.rows().iter().position(|row| row.id() == Some(id))?;
+            Some(b.form.control_rect(i))
+        }).unwrap();
+        assert_eq!(r.click(at), Outcome::Open(Act::OpenBrowserBackups));
     }
 }

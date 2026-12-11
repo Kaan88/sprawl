@@ -1235,6 +1235,39 @@ impl CleanersPage {
         }
     }
 
+    /// Whether this run may put registry values back: the result's Put back's own test (not a
+    /// picture's run, a timed run, nor a Sprawl that writes nothing).
+    pub fn registry_writes(&self) -> bool {
+        use clean_flow::World;
+        !clean_flow::Live { sealed: !self.policy.persist }.read_only()
+    }
+
+    /// Settings' Put back of a registry backup, its question answered (1.0.16's
+    /// `registry_put_back`), with `busy` what runs now: through the result's Put back's restore
+    /// ([`FlowState::restore_with`], a test's stand-in in a test), the backup named by the
+    /// question in Sprawl's own backup folder, bound to the part and the record it counted.
+    /// When the restore ran, both tabs' reports read the registry counts again.
+    pub fn settings_put_back(&mut self, offer: &sprawl_shell::reg_backups::Offer, busy: Option<&str>) -> sprawl_shell::reg_backups::Answer {
+        use sprawl_shell::reg_backups::{self, Answer};
+        if !self.registry_writes() {
+            return Answer { said: reg_backups::WRITES_NOTHING.into(), restored: None };
+        }
+        if let Some(why) = busy {
+            return Answer { said: why.into(), restored: None };
+        }
+        // a test never writes the registry: it gives its stand-in, or this stops it here
+        #[cfg(test)]
+        let restore = self.flow.restore_with.expect("a test gives Put back a stand-in restore");
+        #[cfg(not(test))]
+        let restore = self.flow.restore_with.unwrap_or(sprawl_advisor::regclean::restore);
+        let answer = reg_backups::put_back(sprawl_advisor::regclean::backup_dir().as_deref(), offer, None, restore, reg_backups::LISTS_NAMED);
+        if answer.restored.is_some() {
+            self.flow.remake_advisor = true;
+            self.flow.remake_cleaners = true;
+        }
+        answer
+    }
+
     /// The clean-up's progress and its end (whichever page started it): the result kept, the
     /// memory saved, and, when it was this page's, its folders read again (1.0.16's
     /// `cleanup_poll` and `cleanup_finish`). True when something on screen changed.
