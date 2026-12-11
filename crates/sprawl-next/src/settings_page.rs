@@ -248,6 +248,9 @@ pub struct SettingsPage {
     /// A press went to a form and its release has not come: the form holds it (a slider's
     /// thumb, a text selection), and the pointer leaving the window does not move it.
     held: bool,
+    /// A Keep list edit was just made: the rest of its click sequence (a double-click's second
+    /// press) is swallowed, until a single click, so it can't press the row that moved under it.
+    keep_swallow: bool,
     /// The Put back question, while it is open: nothing else on the page takes the pointer or
     /// the keys.
     asking: Option<Asking>,
@@ -318,6 +321,7 @@ impl SettingsPage {
             saved_on_close: Vec::new(),
             ime: None,
             held: false,
+            keep_swallow: false,
             asking: None,
             asked: 0,
         }
@@ -402,6 +406,9 @@ impl SettingsPage {
         let (_, pages) = sprawl_shell::wizard_logic::page_range(n, self.list_page);
         self.list_page = self.list_page.min(pages.saturating_sub(1));
         self.note = Some((said.to_string(), !changed));
+        // the rows moved: the rest of the double-click that made the edit is not a press on
+        // the row now under it (the next Keep's Remove)
+        self.keep_swallow = true;
         self.remake();
     }
 
@@ -1113,6 +1120,13 @@ impl SettingsPage {
                 }
                 None => Outcome::None,
             };
+        }
+        let swallowing = self.keep_swallow;
+        if clicks < 2 {
+            self.keep_swallow = false;
+        }
+        if clicks >= 2 && swallowing {
+            return Outcome::None;
         }
         if self.focus == Focus::Find && !self.geo.find.contains(x, y) && self.hit_at(x, y).is_none_or(|h| !matches!(h, Hit::Result(_))) {
             self.close_find();
@@ -3277,6 +3291,37 @@ mod tests {
     }
 
     /// The Put back button of backup `i` as drawn: None when its row has none on screen.
+    /// Where the Remove of the Keep row for `path` is drawn.
+    fn keep_remove_button(page: &mut SettingsPage, path: &str) -> Option<Rect> {
+        page.find_shown(|b| {
+            let id = b.slots.iter().position(|s| *s == Slot::KeepItem(path.into()))? as u32 + 1;
+            let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+            Some(b.form.slot_rect(at, CtlSlot::Button)).filter(|r| r.w > 0.0).or(Some(b.form.control_rect(at))).filter(|r| r.w > 0.0)
+        })
+    }
+
+    /// A double-click on a Keep's Remove removes that Keep only: the rows move up when it goes,
+    /// and the second press, which lands on the next Keep's Remove, is swallowed; a single click
+    /// after it presses again.
+    #[test]
+    fn a_double_click_on_remove_removes_one_keep() {
+        use crate::tabs::KeepEdit;
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+        open(&mut r, Sec::Cleaning);
+        r.draw();
+        let first = keep_remove_button(&mut r.page, "D:\\Photos").expect("the first Keep's Remove is drawn");
+        assert_eq!(press_at(&mut r, first, 1), Outcome::Keep(KeepEdit::Remove("D:\\Photos".into())));
+        r.page.keep_done("D:\\Photos removed from the Keep list.", true, Some(vec!["C:\\Work\\Tax".into()]));
+        r.draw();
+        let moved = keep_remove_button(&mut r.page, "C:\\Work\\Tax").unwrap();
+        assert!(moved.contains(first.cx(), first.cy()), "the next Keep's Remove is where the first was");
+        assert_eq!(press_at(&mut r, first, 2), Outcome::None, "the double-click's second press");
+        assert_eq!(press_at(&mut r, first, 3), Outcome::None, "nor a third");
+        // a single click is the user's again
+        assert_eq!(press_at(&mut r, first, 1), Outcome::Keep(KeepEdit::Remove("C:\\Work\\Tax".into())));
+    }
+
     fn put_back_button(page: &mut SettingsPage, i: usize) -> Option<Rect> {
         page.find_shown(|b| {
             let id = b.slots.iter().position(|s| *s == Slot::Backup(i))? as u32 + 1;
