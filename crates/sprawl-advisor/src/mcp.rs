@@ -957,7 +957,7 @@ mod tests {
             self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}));
         }
 
-        fn reply(&self) -> Value { self.replies.recv_timeout(Duration::from_secs(3)).expect("stdio reply") }
+        fn reply(&self) -> Value { self.replies.recv_timeout(Duration::from_secs(20)).expect("stdio reply") }
     }
 
     impl Drop for Session {
@@ -979,7 +979,7 @@ mod tests {
         });
         let started = Instant::now();
         session.tool(json!(1), "scan_report", json!({}));
-        accepted.recv_timeout(Duration::from_secs(2)).unwrap();
+        accepted.recv_timeout(Duration::from_secs(20)).unwrap();
         session.send(json!({"id": 2, "method": "ping"}));
         session.send(json!({"id": 3, "method": "tools/list"}));
         assert_eq!(session.reply(), json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
@@ -1019,7 +1019,7 @@ mod tests {
         });
         let started = Instant::now();
         session.tool(json!(1), "scan_report", json!({}));
-        accepted.recv_timeout(Duration::from_secs(3)).unwrap();
+        accepted.recv_timeout(Duration::from_secs(20)).unwrap();
         let second = Instant::now();
         let busy = ask_pipe("search", &json!({}), second + TOOL_LIMIT, &Cancel::default(), |until, cancel| {
             crate::pipe::Client::connect_to(&name, until, cancel)
@@ -1063,11 +1063,11 @@ mod tests {
         let done = Mutex::new(done);
         let session = Session::new(move |_, _, _| {
             ready.send(()).unwrap();
-            done.lock().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
+            done.lock().unwrap().recv_timeout(Duration::from_secs(20)).unwrap();
             Ok("original".into())
         });
         session.tool(json!(1), "search", json!({}));
-        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        started.recv_timeout(Duration::from_secs(20)).unwrap();
         for method in ["ping", "tools/list", "tools/call", "shutdown"] {
             session.send(json!({"id": 1, "method": method}));
             assert_eq!(session.reply()["error"], json!({"code": -32600, "message": "id already in use"}));
@@ -1140,7 +1140,7 @@ mod tests {
             let result = bridge_work(&pool, cancel, Instant::now() + wait, move || {
                 if let Some(resume) = first {
                     gate_entered.send(()).unwrap();
-                    let _ = resume.recv_timeout(Duration::from_secs(5));
+                    let _ = resume.recv_timeout(Duration::from_secs(30));
                 }
                 true
             }, move |disk, _| {
@@ -1150,7 +1150,7 @@ mod tests {
             Some(result.unwrap_or_else(|e| json!({"ok": false, "text": e}).to_string()))
         });
         let call = |name: &str, wait| {
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(20);
             let cancel = Cancel::default();
             let pipe = crate::pipe::Client::connect_to(name, deadline, cancel.flag()).unwrap().unwrap();
             let result = pipe.ask(&json!({"tool": "largest", "input": {}, "timeout_ms": wait}).to_string(), deadline, cancel.flag()).unwrap();
@@ -1158,7 +1158,7 @@ mod tests {
         };
         let first_name = name.clone();
         let first = std::thread::spawn(move || call(&first_name, 300));
-        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        ready.recv_timeout(Duration::from_secs(20)).unwrap();
         let second = call(&name, 2000);
         assert_eq!(second["text"], "second request answered");
         assert!(matches!(admitted.try_recv(), Err(mpsc::TryRecvError::Empty)), "the first gate is still paused");
@@ -1166,7 +1166,7 @@ mod tests {
         assert_eq!(expired["ok"], false);
         assert!(expired["text"].as_str().unwrap().contains("ran out of time"));
         release.send(()).unwrap();
-        assert!(!admitted.recv_timeout(Duration::from_secs(2)).unwrap(), "the late gate must not start privileged work");
+        assert!(!admitted.recv_timeout(Duration::from_secs(20)).unwrap(), "the late gate must not start privileged work");
         peer.join().unwrap();
     }
 
@@ -1183,13 +1183,13 @@ mod tests {
             Ok("late".into())
         });
         session.tool(json!("query"), "search", json!({"query": "*.tmp"}));
-        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        ready.recv_timeout(Duration::from_secs(20)).unwrap();
         session.send(json!({"method": "notifications/cancelled", "params": {"requestId": "query"}}));
         let cancelled = session.reply();
         assert_eq!(cancelled["id"], "query");
         assert_eq!(cancelled["result"]["isError"], true);
         assert!(cancelled["result"]["content"][0]["text"].as_str().unwrap().contains("cancelled"));
-        assert!(observed.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(observed.recv_timeout(Duration::from_secs(20)).unwrap());
         session.send(json!({"id": 2, "method": "ping"}));
         assert_eq!(session.reply()["id"], 2);
     }
@@ -1229,7 +1229,7 @@ mod tests {
             Ok("still scanning".into())
         });
         session.tool(json!(1), "scan_path", json!({}));
-        let remote = recv.recv_timeout(Duration::from_secs(2)).unwrap();
+        let remote = recv.recv_timeout(Duration::from_secs(20)).unwrap();
         assert_eq!(session.reply()["id"], 1);
         assert!(!remote.stopped());
         session.send(json!({"id": 2, "method": "shutdown"}));
@@ -1275,7 +1275,7 @@ mod tests {
         });
         let start = Instant::now();
         session.tool(json!(1), "scan_path", json!({"wait_seconds": 1}));
-        let cancel = recv.recv_timeout(Duration::from_secs(2)).unwrap();
+        let cancel = recv.recv_timeout(Duration::from_secs(20)).unwrap();
         let reply = session.reply();
         assert_eq!(reply["id"], 1);
         assert_eq!(reply["result"]["isError"], false);

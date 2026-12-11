@@ -105,7 +105,7 @@ impl StripLine {
 }
 
 /// The footer's line before anything else is said there.
-const FOOT_TIP: &str = "Preview of the port: the map, Advisor and Cleaners come next. Nothing here deletes, renames or moves a file.";
+const FOOT_TIP: &str = "Tip: press F1 for the shortcuts, or right-click a row for its menu.";
 /// The settings key of the results table's columns: widths, sort, order and the hidden ones,
 /// as the toolkit's table writes them. A key of this front end's own, so the WinUI front end's
 /// `searchColsHidden` is left as it is.
@@ -1186,7 +1186,7 @@ impl Page {
         let help = help_list();
         let intro = self.field.text().trim().is_empty();
         // the introduction is one line when it fits, else two (the sentences apart)
-        const FIRST: &str = "to find it in this scan (and the places this preview reads: Search in lists them).";
+        const FIRST: &str = "to find it in this scan (and the places Search in lists).";
         const SECOND: &str = "The filters under the box write their words into it. Or start from an example:";
         let lead = p.measure(Face::Semibold, 13.0, "Type a name") + 4.0;
         let one_line = lead + p.measure(Face::Ui, 13.0, &format!("{FIRST} {SECOND}")) + 40.0 <= l.rows.w;
