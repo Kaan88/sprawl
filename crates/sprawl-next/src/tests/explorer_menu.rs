@@ -19,6 +19,10 @@ fn a_window_made_for_tests_never_has_the_registry() {
     // `main` alone puts the registry's in; a fake added here sees every call the window makes
     menu_fake::reset(true, true);
     let mut n = next();
+    // the seam itself, checked before anything is asked of it (a window with the registry's
+    // would otherwise read and move real keys here)
+    let (io, none) = (n.explorer_menu, settings_data::MenuIo::NONE);
+    assert!(std::ptr::fn_addr_eq(io.set, none.set) && std::ptr::fn_addr_eq(io.migrate, none.migrate) && std::ptr::fn_addr_eq(io.installed, none.installed), "Next::new has MenuIo::NONE");
     n.apply_startup_settings(&Settings::default(), Instant::now());
     assert!(!n.page.explorer_menu, "the window's own seam reads nothing as there");
     assert!(menu_fake::calls().is_empty());
@@ -82,8 +86,10 @@ fn a_settings_save_changes_the_menu_through_the_window_s_seam_and_ticks_options(
     let mut n = next();
     n.explorer_menu = menu_fake::IO;
     // the page gets the window's seam, whatever the reading of the system gave
-    assert!(n.open_settings_section(sprawl_shell::prefs::Sec::Scanning, true, |_| settings_data::Env::demo()));
+    assert!(n.open_settings_section(sprawl_shell::prefs::Sec::Scanning, true, |_| settings_data::Env { explorer: true, ..settings_data::Env::demo() }));
+    assert_eq!(menu_fake::calls(), ["installed"], "the switch is read through the window's seam");
     let sp = n.settings_open.as_mut().unwrap();
+    assert_eq!(sp.draft.get("oExplorer"), "0", "as the seam has it, not as the reading of the system said");
     sp.draft.store = settings_data::Store::File(file.clone());
     sp.draft.set("oExplorer", "1");
     let out = sp.save();

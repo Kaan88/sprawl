@@ -190,7 +190,7 @@ pub fn folder_arg(arg: std::ffi::OsString) -> std::ffi::OsString {
 
 /// A registry in memory for tests: its keys (paths as given, matched without case, as the
 /// registry does), their values, and every step taken in order.
-#[doc(hidden)]
+#[cfg(test)]
 pub mod fake {
     use super::Hive;
 
