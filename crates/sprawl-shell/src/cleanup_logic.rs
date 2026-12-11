@@ -1123,17 +1123,38 @@ pub struct CountJob {
     keep: Arc<Vec<PathBuf>>,
 }
 
-/// Tests: the Recycle Bin's room for paths under each folder (none: no limit), so no test
-/// reads the real bin.
-#[cfg(test)]
-pub(crate) static TEST_ROOMS: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
+/// Tests (this crate's, and a front end's with feature `test-support`): the Recycle Bin's room
+/// for paths under each folder (none: no limit), so no test reads the real bin.
+#[cfg(any(test, feature = "test-support"))]
+pub static TEST_ROOMS: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
 
 /// The room the Recycle Bin for `path` has now (0 where there is none).
 fn bin_room(path: &Path) -> u64 {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     return TEST_ROOMS.lock().unwrap().iter().find(|(d, _)| path.starts_with(d)).map_or(u64::MAX, |r| r.1);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     sprawl_advisor::recycle::bin_for(path).map_or(0, |b| b.room)
+}
+
+/// What a count's end wakes (the port's window: its figures are taken in on the wake). Set once.
+static COUNTED_WAKE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Gives the counts of [`Cleanup::measure_to`] a way to wake the front end when one ends (a
+/// front end that polls on a timer needs none).
+pub fn wake_counts_with(f: impl Fn() + Send + Sync + 'static) {
+    let _ = COUNTED_WAKE.set(Box::new(f));
+}
+
+/// A held item's line at the press: "`title`: not cleaned, `why`", the reason carried on after
+/// the comma (one written as a sentence of its own, "The browser didn't close cleanly...", starts
+/// lower case there; a name such as "SQLite" keeps its capitals).
+pub fn not_cleaned(title: &str, why: &str) -> String {
+    let mut chars = why.chars();
+    let why = match (chars.next(), chars.next()) {
+        (Some(first), Some(second)) if first.is_uppercase() && second.is_lowercase() => format!("{}{}", first.to_lowercase(), &why[first.len_utf8()..]),
+        _ => why.to_string(),
+    };
+    format!("{title}: not cleaned, {why}")
 }
 
 /// The drive of `path`, as a key.
@@ -1236,6 +1257,12 @@ impl PlannedRun {
     /// What each piece of work is bound to, in the order they run ([`bind_privacy`](Self::bind_privacy)).
     pub fn shown(&self) -> Vec<Option<&clean::Shown>> {
         self.work.iter().map(|w| w.7.as_ref()).collect()
+    }
+
+    /// What each piece of work does, in the order they run (a privacy edit's rows already held
+    /// to what its confirmation showed).
+    pub fn actions(&self) -> Vec<&Action> {
+        self.work.iter().map(|w| &w.1).collect()
     }
 }
 
@@ -1633,6 +1660,12 @@ impl Cleanup {
                     }
                 }
             }
+            // over: the front end is woken to take the figures in (the end is seen once the
+            // sender is gone)
+            drop(tx);
+            if let Some(wake) = COUNTED_WAKE.get() {
+                wake();
+            }
         });
         self.measuring = Some(rx);
     }
@@ -1866,7 +1899,7 @@ impl Cleanup {
         // the privacy sets after the rest, checked the same way (their own set checks inside)
         for f in ticked {
             if let Some(why) = held_here(&f, bin_on) {
-                held.push(format!("{}: not cleaned, {why}", f.title));
+                held.push(not_cleaned(&f.title, &why));
                 continue;
             }
             if let Some(keep) = spare.kept_path(&f.path) {
@@ -1879,7 +1912,7 @@ impl Cleanup {
                 Some(Action::Edit { .. }) => match self.edit_ceiling(&f) {
                     Ok(rows) => Some(rows),
                     Err(why) => {
-                        held.push(format!("{}: not cleaned, {why}", f.title));
+                        held.push(not_cleaned(&f.title, &why));
                         continue;
                     }
                 },
@@ -1899,7 +1932,7 @@ impl Cleanup {
                     }
                     Ok(f) => f,
                     Err(why) => {
-                        held.push(format!("{}: not cleaned, {why}", f.title));
+                        held.push(not_cleaned(&f.title, &why.to_string()));
                         continue;
                     }
                 }
@@ -3884,7 +3917,8 @@ mod run_tests {
         // shown held back, for a log beside it: held, in those words
         c.note_edit_review(&f, Some(&clean::Preview { held: Some(unclean.to_string()), ..Default::default() }));
         c.shown_edit_reviews();
-        assert_eq!(plan(&mut c), (0, vec![format!("{}: not cleaned, {unclean}", f.title)]));
+        // its reason carried on after the comma, lower case
+        assert_eq!(plan(&mut c), (0, vec![format!("{}: not cleaned, the browser{}", f.title, &unclean["The browser".len()..])]));
         // shown with no files (they couldn't be read), or with no Preview at all
         c.note_edit_review(&f, Some(&clean::Preview::default()));
         c.shown_edit_reviews();
@@ -4964,5 +4998,46 @@ mod run_tests {
         c.findings_changed(&findings, &mut counted);
         assert!(!c.ticked().contains(&key(&copy)) && c.ticked().contains(&key(&ticked_dir)) && c.ticked().contains(&key(&inner)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 2 on the port's PR 36: a count's end wakes the front end (the port's window takes
+    /// its figures in on that wake, not at the next press or move).
+    #[test]
+    fn a_counts_end_wakes_the_front_end() {
+        static WOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        wake_counts_with(|| {
+            WOKEN.fetch_add(1, Ordering::SeqCst);
+        });
+        let dir = fixture("wake");
+        let p = dir.join("a");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("data.bin"), b"12345").unwrap();
+        let f = finding(&p, Risk::Green, Remedy::Delete, Action::Remove);
+        let mut c = Cleanup::default();
+        c.toggle(key(&p));
+        let before = WOKEN.load(Ordering::SeqCst);
+        c.measure_to(vec![f], clean::Spare::default(), false);
+        let until = Instant::now() + Duration::from_secs(60);
+        while !matches!(c.poll_measured(), Some((_, true)) | None) {
+            assert!(Instant::now() < until, "the count never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // the end is seen once the sender is gone; the wake comes right after it
+        while WOKEN.load(Ordering::SeqCst) == before {
+            assert!(Instant::now() < until, "the count's end woke nothing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 2 on the port's PR 36: a held item's line carries its reason on after the comma in
+    /// lower case ("...not cleaned, the browser didn't close cleanly..."), a name keeps its
+    /// capitals, and a reason already in lower case is as it was.
+    #[test]
+    fn a_held_line_carries_its_reason_on_in_lower_case() {
+        let unclean = sprawl_advisor::privacy::UNCLEAN;
+        assert_eq!(not_cleaned("History", unclean), format!("History: not cleaned, the browser{}", &unclean["The browser".len()..]));
+        assert_eq!(not_cleaned("History", "SQLite couldn't open it"), "History: not cleaned, SQLite couldn't open it");
+        assert_eq!(not_cleaned("Cache", "its folder changed"), "Cache: not cleaned, its folder changed");
     }
 }

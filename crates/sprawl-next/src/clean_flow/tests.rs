@@ -21,12 +21,12 @@ use super::*;
 /// A stand-in for Windows and Settings: every answer is the test's, and what was asked is noted
 /// in order.
 pub(crate) struct Fake {
-    read_only: bool,
-    privacy: bool,
-    risky: bool,
-    admin: Result<(), String>,
-    keeps: Result<(), String>,
-    asked: RefCell<Vec<&'static str>>,
+    pub(crate) read_only: bool,
+    pub(crate) privacy: bool,
+    pub(crate) risky: bool,
+    pub(crate) admin: Result<(), String>,
+    pub(crate) keeps: Result<(), String>,
+    pub(crate) asked: RefCell<Vec<&'static str>>,
     /// A privacy part's files as the executor's preview reads them now (None: unreadable).
     pub(crate) preview: RefCell<Option<Vec<(PathBuf, u64)>>>,
     /// The whole preview, when a test gives one (rows, why it is held, side files): it is
@@ -37,9 +37,9 @@ pub(crate) struct Fake {
     /// A registry part's values now (count, fingerprint).
     pub(crate) values: RefCell<Option<(usize, u64)>>,
     /// Kept on disk since (the Keep list read again finds them).
-    kept: Vec<PathBuf>,
+    pub(crate) kept: Vec<PathBuf>,
     /// The saved memory file's time and size, as the counts' Keep list looks at them.
-    stamp: sprawl_shell::cleanup_logic::SavedStamp,
+    pub(crate) stamp: sprawl_shell::cleanup_logic::SavedStamp,
 }
 
 impl Default for Fake {
@@ -201,7 +201,12 @@ pub(crate) struct Bench {
 
 impl Bench {
     pub(crate) fn new(findings: Vec<Finding>, privacy: Vec<Finding>) -> Bench {
-        Bench { c: Cleanup::default(), tree: tree(), report: report(findings, privacy), memory: Memory::fresh(), memory_error: None, procs: None, busy: false, shown: PrivacyShown::default() }
+        Bench::over(tree(), findings, privacy)
+    }
+
+    /// A bench whose scan is `tree` (a count finds its items as the scan saw them).
+    pub(crate) fn over(tree: Arc<Tree>, findings: Vec<Finding>, privacy: Vec<Finding>) -> Bench {
+        Bench { c: Cleanup::default(), tree, report: report(findings, privacy), memory: Memory::fresh(), memory_error: None, procs: None, busy: false, shown: PrivacyShown::default() }
     }
 
     pub(crate) fn active(&self) -> Active<'_> {
@@ -897,7 +902,9 @@ fn an_unclean_database_is_held_with_its_reason_on_the_sheet_and_at_the_press() {
     draw_sheet(&b);
     assert_eq!(b.c.edit_ceiling(&edit_finding()), Err(UNCLEAN.to_string()), "the drawn sheet holds it");
     let held = held_at_press(&mut b, &world);
-    assert!(held.iter().any(|h| *h == format!("history: not cleaned, {UNCLEAN}")), "{held:?}");
+    // the reason carried on after the comma, lower case: "...not cleaned, the browser didn't..."
+    let said = format!("history: not cleaned, t{}", &UNCLEAN[1..]);
+    assert!(UNCLEAN.starts_with("The browser") && held.iter().any(|h| *h == said), "{held:?}");
 }
 
 /// PR 27 rounds 9 and 12 in the port: the sheet names a database's side files with their
@@ -914,13 +921,15 @@ fn the_sheet_names_side_files_and_says_up_to_the_rows() {
     assert!(!row.held && row.rows == 26);
     let more = crate::flow_draw::privacy_more(row);
     let db = edit_finding().path.display().to_string();
+    use crate::flow_draw::More;
+    // the side files' lines are paths (drawn as the files above them), the rest sentences
     assert_eq!(more, [
-        sprawl_shell::cleanup_logic::side_files_words(2),
-        format!("{db}-wal ({})", crate::listing::size(0)),
-        format!("{db}-shm ({})", crate::listing::size(32768)),
-        "Up to 26 rows would go, in one transaction: all of them or none. The file may not get smaller.".to_string(),
+        More::Words(sprawl_shell::cleanup_logic::side_files_words(2)),
+        More::Path(format!("{db}-wal ({})", crate::listing::size(0))),
+        More::Path(format!("{db}-shm ({})", crate::listing::size(32768))),
+        More::Words("Up to 26 rows would go, in one transaction: all of them or none. The file may not get smaller.".to_string()),
     ]);
-    assert!(!more.iter().any(|l| l.contains("At least")));
+    assert!(!more.iter().any(|l| matches!(l, More::Words(t) | More::Path(t) if t.contains("At least"))));
     // drawn: the side files take their lines in what scrolls
     let with = draw_sheet(&b).content;
     let mut plain = edit_preview();
@@ -971,7 +980,24 @@ fn counted_dir(tag: &str) -> PathBuf {
     let base = fixture_base();
     let dir = fresh_dir(&base, &format!("sprawl-flow-count-{tag}-{}-{stamp}", std::process::id()));
     write(&dir.join("old.tmp"), 4096, 30);
+    // the folder's own times old too: nothing in it is new since a read that begins now
+    age_dir(&dir, 30);
     dir
+}
+
+/// A fresh fixture folder with a folder for each of `names`, each holding one 4096-byte file,
+/// all made a month ago, read as a scan: the folders, and the scan (a count finds them as the
+/// scan saw them).
+pub(crate) fn counted_scan(tag: &str, names: &[&str]) -> (PathBuf, Arc<Tree>, Vec<PathBuf>) {
+    let dir = counted_dir(tag);
+    let items: Vec<PathBuf> = names.iter().map(|n| dir.join(n)).collect();
+    for item in &items {
+        write(&item.join("old.tmp"), 4096, 30);
+        age_dir(item, 30);
+    }
+    age_dir(&dir, 30);
+    let tree = Arc::new(sprawl_core::scan(&dir, |_| {}).unwrap());
+    (dir, tree, items)
 }
 
 /// Every count going ends, polled as the page polls.
@@ -992,18 +1018,18 @@ fn counted_all(b: &mut Bench, keeps: &mut WorkerKeeps, world: &dyn World) {
 /// "up to" again.
 #[test]
 fn counts_are_held_to_the_keep_list_the_worker_would_load() {
-    let dir = counted_dir("keeps");
+    let (dir, scanned, items) = counted_scan("keeps", &["item"]);
     let mut f = finding("folder", Risk::Green, Action::Remove);
-    f.path = dir.clone();
-    let mut b = Bench::new(vec![f.clone()], vec![]);
+    f.path = items[0].clone();
+    let mut b = Bench::over(scanned, vec![f.clone()], vec![]);
     // a Keep another window saved: on disk, not in this window's own list
-    let other = Fake { kept: vec![dir.join("kept by another window")], ..Fake::default() };
+    let other = Fake { kept: vec![items[0].join("kept by another window")], ..Fake::default() };
     b.review_all_in(&other);
     let mut keeps = WorkerKeeps::default();
     counted_all(&mut b, &mut keeps, &other);
     assert_eq!(b.c.review_size(&f, true), (4096, false), "counted with the worker's own list: exact");
     // another Keep saved since: the saved file changed, the list is read again
-    let later = Fake { kept: vec![dir.join("kept by another window"), dir.join("kept since")], stamp: Some((SystemTime::UNIX_EPOCH, 2)), ..Fake::default() };
+    let later = Fake { kept: vec![items[0].join("kept by another window"), items[0].join("kept since")], stamp: Some((SystemTime::UNIX_EPOCH, 2)), ..Fake::default() };
     poll(&mut b.c, &mut b.memory, &mut keeps, &later);
     assert!(b.c.review_size(&f, true).1, "a Keep added since: up to again");
     // a list that can't be read: no figure is exact
@@ -1018,10 +1044,10 @@ fn counts_are_held_to_the_keep_list_the_worker_would_load() {
 /// owes one more, made for the report the ticks are bound to once the first ends.
 #[test]
 fn a_count_asked_for_while_one_goes_is_made_after_it() {
-    let dir = counted_dir("recount");
+    let (dir, scanned, items) = counted_scan("recount", &["item"]);
     let mut f = finding("folder", Risk::Green, Action::Remove);
-    f.path = dir.clone();
-    let mut b = Bench::new(vec![f.clone()], vec![]);
+    f.path = items[0].clone();
+    let mut b = Bench::over(scanned, vec![f.clone()], vec![]);
     b.review_all();
     assert!(b.c.is_measuring());
     // asked again while it goes: owed
@@ -1045,18 +1071,52 @@ fn a_count_asked_for_while_one_goes_is_made_after_it() {
 
 /// PR 27 round 8 in the port: a figure sent to the Recycle Bin is exact only when the bin's room
 /// was read for the whole plan before the counts were looked up, and every item it sends there
-/// fits (one of the user's own files, read with the real bin's room: read, never written).
+/// fits. The room is the test's (`TEST_ROOMS`): no test reads the real bin.
 #[test]
 fn a_count_sent_to_the_bin_is_exact_only_with_the_room_read_for_the_plan() {
-    let dir = counted_dir("bin");
+    use sprawl_shell::cleanup_logic::TEST_ROOMS;
+    let (dir, scanned, items) = counted_scan("bin", &["item"]);
     let mut f = finding("mine", Risk::Orange, Action::Remove);
-    f.path = dir.clone();
+    f.path = items[0].clone();
     assert!(sprawl_shell::cleanup_logic::goes_to_bin(&f, true));
-    let mut b = Bench::new(vec![f.clone()], vec![]);
+    // a bin with room for it
+    TEST_ROOMS.lock().unwrap().push((dir.clone(), 1 << 20));
+    let mut b = Bench::over(scanned, vec![f.clone()], vec![]);
     b.review_all();
     let mut keeps = WorkerKeeps::default();
     counted_all(&mut b, &mut keeps, &Fake::default());
-    assert!(!b.c.review_size(&f, true).1, "the room read for the plan, the count fits: exact");
+    assert_eq!(b.c.review_size(&f, true), (4096, false), "the room read for the plan, the count fits: exact");
+    // the bin has less room than it needs now, read for the plan again: "up to" (the run holds
+    // what doesn't fit)
+    TEST_ROOMS.lock().unwrap().iter_mut().filter(|r| r.0 == dir).for_each(|r| r.1 = 1000);
+    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    measure(&mut b.c, &a, &b.memory, &Fake::default());
+    counted_all(&mut b, &mut keeps, &Fake::default());
+    assert_eq!(b.c.review_size(&f, true), (4096, true), "4096 bytes don't fit 1000");
+    TEST_ROOMS.lock().unwrap().retain(|r| r.0 != dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Round 2 on PR 36 (Opus 6): a review's count reads the Keep list the worker would load before
+/// it looks up what is counted already, so a count made with another list (a Keep saved since,
+/// in another window) is counted again, not skipped and left "up to" with nothing counting it.
+#[test]
+fn a_count_reads_the_keep_list_before_it_skips_what_is_counted() {
+    let (dir, scanned, items) = counted_scan("keeps-first", &["item"]);
+    let mut f = finding("folder", Risk::Green, Action::Remove);
+    f.path = items[0].clone();
+    let mut b = Bench::over(scanned, vec![f.clone()], vec![]);
+    b.review_all();
+    let mut keeps = WorkerKeeps::default();
+    counted_all(&mut b, &mut keeps, &Fake::default());
+    assert_eq!(b.c.review_size(&f, true), (4096, false));
+    // a Keep saved since (nowhere inside: what goes is the same), then the review counts again
+    let later = Fake { kept: vec![items[0].join("kept since")], stamp: Some((SystemTime::UNIX_EPOCH, 7)), ..Fake::default() };
+    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    measure(&mut b.c, &a, &b.memory, &later);
+    assert!(b.c.is_measuring(), "counted again with the list as it is now");
+    counted_all(&mut b, &mut keeps, &later);
+    assert_eq!(b.c.review_size(&f, true), (4096, false), "exact with the new list");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1313,7 +1373,7 @@ pub(crate) fn write(p: &Path, len: u64, age_days: u64) {
 }
 
 /// A folder made, changed and opened `age_days` ago (after its files were written).
-fn age_dir(p: &Path, age_days: u64) {
+pub(crate) fn age_dir(p: &Path, age_days: u64) {
     age_all(p, age_days);
 }
 
@@ -1420,6 +1480,46 @@ fn stop_ends_the_run_after_the_item_in_hand_on_a_fixture() {
         assert!(said.contains("child stopped"), "{said}");
         assert!(home.join(r"Documents\mine.txt").exists());
     });
+}
+
+/// Round 2 on PR 36: what a press plans for a database edit is what the drawn sheet showed: the
+/// edit's rows (its ceiling) and what its work is bound to are the sheet's 26, not the 30 the
+/// scan found. On a fixture profile in a child process (an edit's checks read the account's
+/// AppData); nothing runs, only the plan is made.
+#[test]
+fn a_planned_edit_takes_the_rows_the_drawn_sheet_showed() {
+    with_fixture("clean_flow::tests::child_plans_an_edit", |_, said| {
+        assert!(said.contains("child planned Edit 26, Rows(26)"), "{said}");
+    });
+}
+
+/// The child of the planned edit's test: a Firefox history database in the fixture's AppData,
+/// in the scan, reviewed with 26 rows shown, the sheet drawn, the consent given, the press
+/// planned.
+#[test]
+#[ignore = "run by a_planned_edit_takes_the_rows_the_drawn_sheet_showed, in a process of its own"]
+fn child_plans_an_edit() {
+    let fx = child_fixture();
+    let db = PathBuf::from(std::env::var_os("APPDATA").unwrap()).join(r"Mozilla\Firefox\Profiles\p\places.sqlite");
+    write(&db, 4096, 30);
+    let tree = Arc::new(sprawl_core::scan_auto(&fx, &sprawl_core::Progress::new()).unwrap());
+    let mut f = edit_finding();
+    f.path = db.clone();
+    f.set_action(Action::Edit { part: "privacy.firefox/history".into(), file: db.clone(), rows: 30 }, false);
+    let preview = sprawl_advisor::clean::Preview { files: 1, logical: 4096, biggest: vec![(db.clone(), 4096)], rows: 26, ..Default::default() };
+    let world = previewing(preview);
+    let mut b = Bench { c: Cleanup::default(), tree, report: report(vec![], vec![f.clone()]), memory: Memory::fresh(), memory_error: None, procs: None, busy: false, shown: PrivacyShown::default() };
+    b.review_all_in(&world);
+    draw_sheet(&b);
+    b.c.toggle_privacy_ok();
+    let p = b.plan(&world).unwrap_or_else(|e| panic!("every gate passes: {e:?}"));
+    assert!(p.held.is_empty(), "{:?}", p.held);
+    let (actions, shown) = (p.plan.actions(), p.plan.shown());
+    assert_eq!(actions.len(), 1);
+    let Action::Edit { rows, file, .. } = actions[0] else { panic!("{:?}", actions[0]) };
+    assert_eq!(file, &db);
+    assert_eq!(shown[0], Some(&sprawl_advisor::clean::Shown::Rows(26)));
+    println!("child planned Edit {rows}, {:?}", shown[0].unwrap());
 }
 
 /// A fixture's folder name starts so, and the parent leaves this file in it.

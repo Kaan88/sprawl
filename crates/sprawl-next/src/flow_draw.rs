@@ -488,16 +488,24 @@ pub fn privacy_note(p: &crate::clean_flow::PrivacyRow) -> Option<String> {
     }
 }
 
+/// A line under a privacy part's files: a sentence, or a path (drawn as the files' own lines
+/// are, whole and broken only where it must be).
+#[derive(Clone, Debug, PartialEq)]
+pub enum More {
+    Words(String),
+    Path(String),
+}
+
 /// What a privacy part's row says under its files: the line naming a database's side files,
 /// each side file with its length, and how many rows would go (PR 27's confirmation).
-pub fn privacy_more(p: &crate::clean_flow::PrivacyRow) -> Vec<String> {
+pub fn privacy_more(p: &crate::clean_flow::PrivacyRow) -> Vec<More> {
     let mut out = Vec::new();
     if !p.held && !p.sides.is_empty() {
-        out.push(sprawl_shell::cleanup_logic::side_files_words(p.sides.len()));
-        out.extend(p.sides.iter().map(|(path, b)| format!("{} ({})", path.display(), size(*b))));
+        out.push(More::Words(sprawl_shell::cleanup_logic::side_files_words(p.sides.len())));
+        out.extend(p.sides.iter().map(|(path, b)| More::Path(format!("{} ({})", path.display(), size(*b)))));
     }
     if p.rows > 0 && !p.held {
-        out.push(format!("{}, in one transaction: all of them or none. The file may not get smaller.", sprawl_advisor::privacy::rows_words(p.rows)));
+        out.push(More::Words(format!("{}, in one transaction: all of them or none. The file may not get smaller.", sprawl_advisor::privacy::rows_words(p.rows))));
     }
     out
 }
@@ -760,9 +768,16 @@ fn below_list<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, x: f32, w: f
                 let fh = if draw { k.fitted(Face::Ui, 12.0, x + 26.0, y, w - 36.0, 16.0, &line, t.t3) } else { k.fitted_h(Face::Ui, 12.0, w - 36.0, 16.0, &line) };
                 y += fh + 1.0;
             }
-            // a database's side files, each by name, and its rows (an "up to" ceiling)
+            // a database's side files, each by name (a path as the files above), and its rows
+            // (an "up to" ceiling)
             for line in privacy_more(p) {
-                inner(k, &mut y, 12.0, 16.0, &line, t.t3);
+                match line {
+                    More::Words(text) => inner(k, &mut y, 12.0, 16.0, &text, t.t3),
+                    More::Path(line) => {
+                        let fh = if draw { k.fitted(Face::Ui, 12.0, x + 26.0, y, w - 36.0, 16.0, &line, t.t3) } else { k.fitted_h(Face::Ui, 12.0, w - 36.0, 16.0, &line) };
+                        y += fh + 1.0;
+                    }
+                }
             }
         }
         inner(k, &mut y, 12.0, 0.0, sprawl_advisor::privacy::DELETED_NOTE, t.t3);

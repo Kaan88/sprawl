@@ -200,6 +200,9 @@ pub struct Own {
 
 struct TickEligibility {
     why_not: Option<&'static str>,
+    /// A run would take it once ticked (the run's rule, for this account): what is inside
+    /// another is then judged by the ticked items only, not by the report as `why_not` is.
+    runs: bool,
     other_account: bool,
     held: bool,
     quiet: bool,
@@ -219,6 +222,7 @@ impl TickEligibility {
     fn gather(report: &Report, home: Option<&Path>, held: impl Fn(&Finding) -> bool) -> Vec<Self> {
         report.findings.iter().zip(&report.counted).map(|(f, &counted)| Self {
             why_not: untickable_in(f, counted, home),
+            runs: untickable_in(f, true, home).is_none(),
             other_account: sprawl_advisor::finding::other_account(&f.path, home),
             held: held(f),
             quiet: report.quiet.contains(&key(&f.path)),
@@ -461,6 +465,10 @@ pub struct CleanersPage {
     pub(crate) inline: bool,
     /// What this run lets the page read and write.
     pub policy: Policy,
+    /// A test's [`World`](clean_flow::World) for the flow, in place of the app's own: no test
+    /// reads the real Keep list for its figures.
+    #[cfg(test)]
+    pub(crate) test_world: Option<std::rc::Rc<dyn clean_flow::World>>,
     /// A picture's fixture: the folder that stands for the system drive (`SystemDrive`), which
     /// every folder of the user's the read looks in is inside. Its paths are shown from `C:`.
     pub fixture: Option<PathBuf>,
@@ -570,6 +578,8 @@ impl CleanersPage {
             picture: false,
             inline: false,
             policy,
+            #[cfg(test)]
+            test_world: None,
             fixture: None,
             reader,
             procs_reader,
@@ -913,6 +923,15 @@ impl CleanersPage {
         if goal_ticks.as_ref().is_some_and(|old| old != self.cleanup.ticked()) {
             self.goal_amber = None;
         }
+        // what each "up to" item of the read would free, counted on the disk as it arrives
+        // (WinUI's `cleanup_measure_report` on a read)
+        if self.counts_live() {
+            let world = self.world();
+            if let Some(o) = self.own.as_ref() {
+                let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
+                clean_flow::measure_report(&mut self.cleanup, &a, &self.memory, &*world);
+            }
+        }
     }
 
     /// The tab opened: its remembered ticks are put back once a report is there, never while a
@@ -1115,11 +1134,30 @@ impl CleanersPage {
         self.cleanup.is_reviewing() && self.flow.origin == Some(Origin::Cleaners) && self.cleanup.running().is_none()
     }
 
-    /// The ticks bound to this page's read (1.0.16's `cleanup_context_sync`, done on each draw).
+    /// The flow's [`World`](clean_flow::World) for this run: the app's own, sealed when the run
+    /// may write nothing of the user's (a test's own in its place).
+    pub(crate) fn world(&self) -> std::rc::Rc<dyn clean_flow::World> {
+        #[cfg(test)]
+        if let Some(w) = &self.test_world {
+            return w.clone();
+        }
+        std::rc::Rc::new(clean_flow::Live { sealed: !self.policy.persist })
+    }
+
+    /// This run counts what the "up to" items would free on the disk: never a picture's or a
+    /// sealed one, which read nothing live (as the Advisor's).
+    pub(crate) fn counts_live(&self) -> bool {
+        !self.picture && self.policy.persist && !clean_flow::process_sealed()
+    }
+
+    /// The ticks bound to this page's read (1.0.16's `cleanup_context_sync`, done on each draw):
+    /// bound to it from the Advisor's report, its "up to" items are counted again for it.
     fn sync_flow(&mut self) {
+        let world = self.world();
+        let count = self.counts_live();
         if let Some(o) = self.own.as_ref() {
             let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
-            if clean_flow::sync(&mut self.cleanup, Some(&a)) {
+            if clean_flow::sync_counting(&mut self.cleanup, &a, &self.memory, &*world, count) {
                 self.preview = None;
             }
         }
@@ -1130,11 +1168,11 @@ impl CleanersPage {
         let Some(o) = self.own.as_ref() else { return };
         let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
         clean_flow::sync(&mut self.cleanup, Some(&a));
-        let world = clean_flow::Live { sealed: !self.policy.persist };
-        match clean_flow::open_review(&mut self.cleanup, &a, &self.memory, &mut self.procs, &world) {
+        let world = self.world();
+        match clean_flow::open_review(&mut self.cleanup, &a, &self.memory, &mut self.procs, &*world) {
             clean_flow::Opened::Review => {
                 let root = o.tree.root_path.clone();
-                let shown = clean_flow::privacy_shown(&self.cleanup, &a, &self.memory, &world);
+                let shown = clean_flow::privacy_shown(&self.cleanup, &a, &self.memory, &*world);
                 self.flow.opened(Origin::Cleaners, &root, shown);
             }
             clean_flow::Opened::Nothing => {}
@@ -1164,10 +1202,10 @@ impl CleanersPage {
             self.flow.said = clean_flow::Refusal::Context.words();
             return;
         }
+        let world = self.world();
         let a = self.own.as_ref().map(|o| Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on });
         let hold = clean_flow::Hold { memory: &mut self.memory, memory_error: self.memory_error.as_deref(), recycle_on: self.recycle_on, procs: &mut self.procs, busy: busy || self.flow.file_op, memory_changed: &mut changed };
-        let world = clean_flow::Live { sealed: !self.policy.persist };
-        let out = clean_flow::act(&mut self.cleanup, &mut self.flow, h, a.as_ref(), hold, &world);
+        let out = clean_flow::act(&mut self.cleanup, &mut self.flow, h, a.as_ref(), hold, &*world);
         if out.save_memory {
             self.save_memory();
         }
@@ -1184,15 +1222,15 @@ impl CleanersPage {
     /// memory saved, and, when it was this page's, its folders read again (1.0.16's
     /// `cleanup_poll` and `cleanup_finish`). True when something on screen changed.
     pub fn poll_flow(&mut self) -> bool {
-        let world = clean_flow::Live { sealed: !self.policy.persist };
-        let p = clean_flow::poll(&mut self.cleanup, &mut self.memory, &mut self.flow.keeps, &world);
+        let world = self.world();
+        let p = clean_flow::poll(&mut self.cleanup, &mut self.memory, &mut self.flow.keeps, &*world);
         if p.recount {
             // made here when the ticks are bound to this tab's read; else the Advisor's report
             // is theirs, and it makes the count on its own poll
             let made = match self.own.as_ref() {
                 Some(o) => {
                     let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
-                    clean_flow::recount(&mut self.cleanup, &a, &self.memory, &world)
+                    clean_flow::recount(&mut self.cleanup, &a, &self.memory, &*world)
                 }
                 None => false,
             };
@@ -1232,8 +1270,8 @@ impl CleanersPage {
         let spare = clean_flow::spare(&a, &self.memory);
         // counted in the plan the ticks make, each where the run sends it, with the Keep list
         // the worker would load, as the run counts (WinUI's `preview_start` after PR 27)
-        let world = clean_flow::Live { sealed: !self.policy.persist };
-        match clean_flow::keeps_now(&self.memory, &world) {
+        let world = self.world();
+        match clean_flow::keeps_now(&self.memory, &*world) {
             Ok(keeps) => self.cleanup.set_keeps(&keeps),
             Err(_) => self.cleanup.keeps_unreadable(),
         }
@@ -1401,8 +1439,11 @@ impl CleanersPage {
         self.own.as_ref().is_some_and(|o| o.eligibility[i].why_not.is_none())
     }
 
+    /// The ticked findings as a run takes them (the bar, the review and the run agree): what is
+    /// inside another is judged by the ticked items only, not by the report, so a ticked row in a
+    /// parent the report gained since still counts here, as it runs.
     fn ticked_findings(&self, r: &Report) -> Vec<(usize, Finding)> {
-        self.cleanup.ticked_findings_in(&r.findings, |i| self.tickable(i))
+        self.cleanup.ticked_findings_in(&r.findings, |i| self.own.as_ref().is_some_and(|o| o.eligibility[i].runs))
     }
 
     /// The findings an application's tick takes: its safe and amber space parts (privacy parts

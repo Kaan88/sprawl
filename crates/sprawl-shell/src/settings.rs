@@ -429,13 +429,13 @@ impl Settings {
     fn check(disk: &Values, exclusions_changed: bool) -> io::Result<()> {
         if exclusions_changed {
             if let Some(list) = disk.get("scanExclude") {
-                sprawl_advisor::exclusions::parse(list).map_err(|why| io::Error::new(io::ErrorKind::InvalidData, format!("The folders to skip, with what another Sprawl window added meanwhile, can't be used: {why}")))?;
+                sprawl_advisor::exclusions::parse(list).map_err(|why| refused(format!("The folders to skip, with what another Sprawl window added meanwhile, can't be used: {why}")))?;
             }
         }
         // the file as the save writes it: `key=value` and a line break each
         let size: usize = disk.iter().map(|(k, v)| k.len() + v.len() + 3).sum();
         if size > MAX_FILE {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "The settings would be bigger than the 1 MiB Sprawl can read, so they weren't saved."));
+            return Err(refused("The settings would be bigger than the 1 MiB Sprawl can read, so they weren't saved.".into()));
         }
         Ok(())
     }
@@ -548,6 +548,32 @@ fn unreadable_settings_work_offline() {
     let first = Settings::load_at(Some(&file));
     assert!(!first.offline() && first.unreadable().is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A save refused by its own checks ([`Settings::check_writes`]): the words are a whole
+/// sentence, said as they are.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn refused(why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, Refused(why))
+}
+
+/// What a failed save says: a save its checks refused says why in a sentence of its own;
+/// anything else (the disk, the lock) after `failed`, as "`failed`: `e`".
+pub fn save_error_words(failed: &str, e: &io::Error) -> String {
+    match e.get_ref().and_then(|inner| inner.downcast_ref::<Refused>()) {
+        Some(r) => r.0.clone(),
+        None => format!("{failed}: {e}"),
+    }
 }
 
 #[cfg(test)]

@@ -337,6 +337,14 @@ fn an_applications_tick_takes_exactly_its_parts_and_a_partly_ticked_one_is_untic
     assert!(!pg.act(&Hit::AppTick("app.gone".into())));
     assert!(!pg.act(&Hit::PartTick("app.gone/cache".into())));
     assert_eq!(pg.ticked_keys(), keys(&[FF_CACHE, FF_START]));
+    // a window's page counts its read as it arrives: the bar's figure is then exact (Discord's
+    // cache, alone in its folder; Firefox's two parts share theirs, so ticked together each is
+    // counted again in that plan, by the review or Preview: PR 27's rule)
+    let (fx, mut pg, _) = counted_page("apps");
+    pg.act(&Hit::AppTick("app.discord".into()));
+    let (picked, privacy, bytes, up_to, _) = pg.ticked_sum();
+    assert_eq!((picked, privacy, bytes, up_to), (1, 0, 10000, false), "counted: exact");
+    let _ = std::fs::remove_dir_all(&fx);
 }
 
 #[test]
@@ -420,8 +428,16 @@ fn tick_the_safe_ones_untick_all_and_a_goal_tick_exactly_what_1_0_16_ticks() {
     // what comes back by itself: the green parts, never Chrome's amber cache, Slack's orange
     // one or its logs of another account
     assert_eq!(safe.into_iter().collect::<BTreeSet<_>>(), keys(&[FF_CACHE, FF_START, DISCORD]));
-    // not counted yet: "up to" (PR 27)
+    // not counted (a sealed run's page counts nothing): "up to" (PR 27)
     assert_eq!((bytes, up_to), (630 * MB + (1 << 30), true));
+    {
+        // a window's page counts its read as it arrives: the same three, exact
+        let (fx, pg, f) = counted_page_with("safe", |f| f.iter_mut().for_each(|f| f.bytes = 2 << 20));
+        let (safe, bytes, up_to) = pg.safe();
+        assert_eq!(safe, HashSet::from([key(&f[0].path), key(&f[1].path), key(&f[3].path)]));
+        assert_eq!((bytes, up_to), (6000 + 3000 + 10000, false), "counted: exact");
+        let _ = std::fs::remove_dir_all(&fx);
+    }
     pg.act(&Hit::TickSafe);
     assert_eq!(pg.ticked_keys(), keys(&[FF_CACHE, FF_START, DISCORD]));
     pg.act(&Hit::Untick);
@@ -444,10 +460,11 @@ fn tick_the_safe_ones_untick_all_and_a_goal_tick_exactly_what_1_0_16_ticks() {
 }
 
 /// A page that may write (the red button is not a sealed run's), with nothing wired to write
-/// with.
+/// with, and a test's world: its counts read no Keep list of the machine's.
 fn writing_page() -> CleanersPage {
     let mut pg = CleanersPage::with_policy(Policy { persist: true, profile: false }).wired(None, None, None);
     pg.inline = true;
+    pg.test_world = Some(std::rc::Rc::new(crate::clean_flow::tests::Fake::default()));
     pg.take(own(OWN_GEN + 1));
     pg
 }
@@ -1297,9 +1314,19 @@ fn estimated_sizes_say_up_to_wherever_they_are_shown() {
     let (_, _, up_to) = pg.safe();
     assert!(up_to, "Tick the safe ones' size");
     assert!(pg.app_estimate(&pg.rows[row(&pg, "app.firefox")]));
-    // a whole delete not counted yet says "up to" too (PR 27); counted, it doesn't
-    // (`the_headline_rail_legend_and_group_draw_the_estimate_qualifier`)
+    // a whole delete not counted (a sealed run's page counts nothing) says "up to" too (PR 27)
     assert!(pg.app_estimate(&pg.rows[row(&pg, "app.discord")]));
+    {
+        // counted as the read arrives (a window's page): it doesn't, and Firefox's part that
+        // keeps its last week, counted too, is exact as well
+        let (fx, mut pg, f) = counted_page_with("estimated", |f| f[1].set_action(Action::Clear { days: 7 }, false));
+        assert_eq!(pg.cleanup.review_size(&f[3], false), (10000, false));
+        assert!(!pg.app_estimate(&pg.rows[row(&pg, "app.discord")]));
+        assert!(!pg.app_estimate(&pg.rows[row(&pg, "app.firefox")]));
+        assert!(!pg.total().2, "headline and All rail total");
+        pg.recycle_on = false;
+        let _ = std::fs::remove_dir_all(&fx);
+    }
     assert!(pg.total().2, "headline and All rail total");
     assert!(pg.kinds().iter().any(|&(g, _, _, estimated)| GROUPS[g] == "Browsers" && estimated), "group, legend and rail");
     pg.goal.field_mut().set_text("20");
@@ -1314,9 +1341,9 @@ fn counted_fixture(tag: &str) -> (PathBuf, Arc<Tree>, Vec<Finding>) {
     let fx = fresh_fixture(tag);
     let parts = [("web.firefox-cache", FF_CACHE, 6000, Risk::Green), ("app.firefox/startup", FF_START, 3000, Risk::Green), ("app.chrome/cache", CHROME, 20000, Risk::Amber), ("app.discord/cache", DISCORD, 10000, Risk::Green), ("app.slack/cache", SLACK, 3000, Risk::Orange)];
     for (_, rel, n, _) in parts {
-        let dir = fx.join(rel);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("entry"), vec![0u8; n]).unwrap();
+        // made a month ago, the folders too: nothing is new since a read that begins now
+        crate::clean_flow::tests::write(&fx.join(rel).join("entry"), n as u64, 30);
+        crate::clean_flow::tests::age_dir(&fx.join(rel), 30);
     }
     let tree = Arc::new(sprawl_core::scan(&fx, |_| {}).unwrap());
     let found = parts.iter().map(|&(rule, rel, n, risk)| finding_at(rule, fx.join(rel), n as u64, risk)).collect();
@@ -1329,6 +1356,86 @@ fn page_over(fx: &Path, tree: &Arc<Tree>, findings: Vec<Finding>, gen: u64) -> O
     own.tree = tree.clone();
     own.eligibility = TickEligibility::gather(&own.report, Some(fx), |f| fixture_tool_held(f, false));
     own
+}
+
+/// A window's page (it may write; not a picture's) with a test's world (no Keep list of the
+/// machine's), its Recycle Bin setting off, over the counted fixture's parts (`change`d first):
+/// what the read counted as it arrived, every count ended.
+fn counted_page_with(tag: &str, change: impl FnOnce(&mut Vec<Finding>)) -> (PathBuf, CleanersPage, Vec<Finding>) {
+    let (fx, scanned, mut f) = counted_fixture(tag);
+    change(&mut f);
+    let mut pg = CleanersPage::with_policy(Policy { persist: true, profile: false }).wired(None, None, None);
+    pg.inline = true;
+    pg.recycle_on = false;
+    pg.test_world = Some(std::rc::Rc::new(crate::clean_flow::tests::Fake::default()));
+    pg.take(page_over(&fx, &scanned, f.clone(), OWN_GEN + 2));
+    counts_end(&mut pg);
+    (fx, pg, f)
+}
+
+fn counted_page(tag: &str) -> (PathBuf, CleanersPage, Vec<Finding>) {
+    counted_page_with(tag, |_| {})
+}
+
+/// The count going ends, taken in as the window's wakes take it.
+fn counts_end(pg: &mut CleanersPage) {
+    assert!(pg.cleanup.is_measuring(), "a count was started");
+    for _ in 0..1000 {
+        pg.poll_flow();
+        if !pg.cleanup.is_measuring() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the count didn't end");
+}
+
+/// Round 2 on PR 36 (item 1): the Cleaners tab counts its read as it arrives (WinUI's
+/// `cleanup_measure_report`), so a plain cache's figure is exact without a Preview or a review;
+/// the Advisor taking the shared ticks (and their counts) for its report, the tab bound to its
+/// read again counts it again. A picture's run counts nothing.
+#[test]
+fn a_read_is_counted_as_it_arrives_and_again_when_its_ticks_come_back() {
+    let (fx, mut pg, f) = counted_page("arrives");
+    assert!(!pg.total().2, "every part counted: exact");
+    assert_eq!(pg.cleanup.review_size(&f[3], false), (10000, false));
+    // the Advisor's report took the ticks: the counts went with them
+    let other = tree();
+    pg.cleanup.bind(Some(SelectionContext::new(&other, vec![], vec![], vec![])));
+    assert!(pg.cleanup.review_size(&f[3], false).1);
+    // the tab draws again: bound to its read, counted again
+    pg.sync_flow();
+    counts_end(&mut pg);
+    assert_eq!(pg.cleanup.review_size(&f[3], false), (10000, false), "counted again");
+    // a picture's page counts nothing as its read arrives
+    let (fx2, scanned, f2) = counted_fixture("arrives-picture");
+    let mut pic = CleanersPage::with_policy(Policy { persist: true, profile: false }).wired(None, None, None);
+    pic.picture = true;
+    pic.test_world = Some(std::rc::Rc::new(crate::clean_flow::tests::Fake::default()));
+    pic.take(page_over(&fx2, &scanned, f2, OWN_GEN + 2));
+    assert!(!pic.cleanup.is_measuring());
+    let _ = std::fs::remove_dir_all(&fx);
+    let _ = std::fs::remove_dir_all(&fx2);
+}
+
+/// Round 2 on PR 36 (item 6): the bar counts the ticks as the run takes them. A ticked part the
+/// report now has inside an unticked one (a parent it gained since) is counted by the bar, as
+/// the review shows it and the run runs it: what is inside another is judged by the ticked
+/// items, not by the report.
+#[test]
+fn the_bar_counts_a_ticked_part_inside_an_unticked_one_as_the_run_takes_it() {
+    let mut r = report_of(OWN_GEN + 1, findings(), Vec::new());
+    // Discord's cache: inside another item by the report (its parent isn't ticked)
+    r.counted[3] = false;
+    let mut pg = CleanersPage::new();
+    pg.take(own_of(r));
+    pg.cleanup.tick_many(vec![key(&home().join(DISCORD))]);
+    let o = pg.own.as_ref().unwrap();
+    let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: false, bin_on: pg.recycle_on };
+    let runs = clean_flow::ticked(&pg.cleanup, &a).len();
+    assert_eq!(runs, 1, "the run takes it");
+    let (picked, _, bytes, _, _) = pg.ticked_sum();
+    assert_eq!((picked, bytes), (1, 1 << 30), "the bar counts what the run takes");
 }
 
 #[test]
@@ -1346,10 +1453,21 @@ fn the_headline_rail_legend_and_group_draw_the_estimate_qualifier() {
     pg.preview_poll();
     assert!(!pg.total().2, "counted in the selection: exact");
     let (pane, _, exact) = painted(&mut pg, 900.0, 560.0, true, true);
-    // the same parts, Firefox's startup cache keeping its last week: up to, counted or not
+    // the same parts, Firefox's startup cache keeping its last week, and every part but that
+    // one counted again: its figure is an estimate until counted, so "up to" shows on every
+    // surface that adds it in, and only for it
     let mut f = f;
     f[1].set_action(Action::Clear { days: 7 }, false);
-    pg.take(page_over(&fx, &scanned, f, OWN_GEN + 3));
+    pg.take(page_over(&fx, &scanned, f.clone(), OWN_GEN + 3));
+    pg.act(&Hit::Untick);
+    for app in ["app.firefox", "app.chrome", "app.discord", "app.slack"] {
+        pg.act(&Hit::AppTick(app.into()));
+    }
+    pg.act(&Hit::PartTick("app.firefox/startup".into()));
+    pg.act(&Hit::Preview);
+    pg.preview_poll();
+    assert_eq!(pg.cleanup.review_size(&f[1], false), (3000, true), "the estimate: up to");
+    assert!([0, 2, 3, 4].iter().all(|&i| !pg.cleanup.review_size(&f[i], false).1), "the rest counted: exact");
     let (_, geo, estimated) = painted(&mut pg, 900.0, 560.0, true, true);
     let missing: Vec<_> = ["headline", "rail all", "rail kind", "group"].into_iter().filter(|surface| {
         !geo.rendered_sizes.iter().any(|(where_, label)| where_ == surface && label.starts_with("up to "))
@@ -1373,13 +1491,14 @@ fn a_count_owed_while_one_goes_is_made_by_this_tabs_poll() {
     pg.picture = true;
     pg.recycle_on = false;
     pg.take(page_over(&fx, &scanned, f.clone(), OWN_GEN + 2));
+    pg.test_world = Some(std::rc::Rc::new(crate::clean_flow::tests::Fake::default()));
     pg.act(&Hit::AppTick("app.discord".into()));
     pg.sync_flow();
-    let world = clean_flow::Live { sealed: false };
     let count = |pg: &mut CleanersPage| {
+        let world = pg.world();
         let o = pg.own.as_ref().unwrap();
         let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: pg.privacy_on, bin_on: pg.recycle_on };
-        clean_flow::measure(&mut pg.cleanup, &a, &pg.memory, &world);
+        clean_flow::measure(&mut pg.cleanup, &a, &pg.memory, &*world);
     };
     count(&mut pg);
     assert!(pg.cleanup.is_measuring());
@@ -1852,6 +1971,9 @@ fn page_reading(next: &Arc<Mutex<Result<Vec<Finding>, OwnFailed>>>) -> CleanersP
     });
     let mut pg = CleanersPage::with_policy(Policy { persist: true, profile: false }).wired(Some(rd), None, None);
     pg.inline = true;
+    // its parts are nowhere on disk: a Keep list that can't be read counts none of them (each
+    // stays "up to" the read's figure, as drawn)
+    pg.test_world = Some(std::rc::Rc::new(crate::clean_flow::tests::Fake { keeps: Err("not read".into()), ..Default::default() }));
     pg.start_read();
     pg.poll();
     pg

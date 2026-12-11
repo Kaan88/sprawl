@@ -258,7 +258,7 @@ fn privacy_to_run(privacy: Vec<Finding>, shown: &PrivacyShown, world: &dyn World
             // held with its plain reason where the review gave one (a browser that didn't close
             // cleanly), as the review said it
             match shown.parts.get(&key(&f.path)).and_then(ShownPart::held) {
-                Some(why) => held.push(format!("{}: not cleaned, {why}", f.title)),
+                Some(why) => held.push(sprawl_shell::cleanup_logic::not_cleaned(&f.title, why)),
                 None => held.push(format!("{}: not cleaned, the review showed it held back. Review it again to include it", f.title)),
             }
             continue;
@@ -398,35 +398,58 @@ pub fn remember_usual(a: &Active, memory: &mut Memory, picked: &[Finding]) -> bo
 /// The review opened: count what each item whose figure may differ from the scan's would free
 /// now, off the UI thread, in the selection the ticks make and where the run sends it (WinUI's
 /// `cleanup_measure` after PR 27). A count still going (maybe of another selection) owes one more,
-/// made once it ends ([`poll`]). The Recycle Bin's room for every drive the plan sends to is read
-/// before any cached count is looked up, so one made with another room isn't taken as current.
+/// made once it ends ([`poll`]). The Keep list the worker would load, and the Recycle Bin's room
+/// for every drive the plan sends to, are read before any cached count is looked up, so one
+/// made with another list or another room isn't taken as current (and left "up to").
 pub fn measure(c: &mut Cleanup, a: &Active, memory: &Memory, world: &dyn World) {
     if c.is_measuring() {
         c.owe_recount();
         return;
     }
+    let Some(spare) = counting_spare(c, a, memory, world) else { return };
     let plan: Vec<Finding> = ticked(c, a).into_iter().map(|(_, f)| f).collect();
     c.read_plan_rooms(&plan, a.bin_on);
     let todo: Vec<Finding> = plan.into_iter().filter(|f| !c.measured_now(f, a.bin_on)).collect();
-    count(c, a, memory, todo, world);
+    c.measure_to(todo, spare, a.bin_on);
 }
 
 /// A new report: what each "up to" finding would free now (1.0.16's `cleanup_measure_report`).
 pub fn measure_report(c: &mut Cleanup, a: &Active, memory: &Memory, world: &dyn World) {
     c.clear_counts();
     let all: Vec<Finding> = a.report.findings.iter().zip(&a.report.counted).filter(|(_, k)| **k).map(|(f, _)| f.clone()).collect();
-    count(c, a, memory, all, world);
+    let Some(spare) = counting_spare(c, a, memory, world) else { return };
+    c.measure_to(all, spare, a.bin_on);
 }
 
-/// Count `findings` with the Keep list the run's worker would load (another window's too); when
-/// it can't be read, nothing is counted and no figure is exact ([`Cleanup::keeps_unreadable`]).
-fn count(c: &mut Cleanup, a: &Active, memory: &Memory, findings: Vec<Finding>, world: &dyn World) {
+/// What a count leaves, with the Keep list the run's worker would load now (another window's
+/// too), which the counts are then held to ([`Cleanup::set_keeps`]); None when it can't be read:
+/// nothing is counted and no figure is exact ([`Cleanup::keeps_unreadable`]).
+fn counting_spare(c: &mut Cleanup, a: &Active, memory: &Memory, world: &dyn World) -> Option<Spare> {
     let mut spare = spare(a, memory);
     match keeps_now(memory, world) {
-        Ok(keep) => spare.keep = keep,
-        Err(_) => return c.keeps_unreadable(),
+        Ok(keep) => {
+            c.set_keeps(&keep);
+            spare.keep = keep;
+            Some(spare)
+        }
+        Err(_) => {
+            c.keeps_unreadable();
+            None
+        }
     }
-    c.measure_to(findings, spare, a.bin_on);
+}
+
+/// [`sync`] for a page about to draw report `a`, and when that binds the ticks to it from another
+/// report (the other tab's read or report had them: their counts went with them), what each
+/// "up to" item would free counted again for this one, as for a new report. `count`: a live run;
+/// a picture's or a sealed run reads nothing of the disk.
+pub fn sync_counting(c: &mut Cleanup, a: &Active, memory: &Memory, world: &dyn World, count: bool) -> bool {
+    let rebinds = !bound(c, a);
+    let changed = sync(c, Some(a));
+    if rebinds && count {
+        measure_report(c, a, memory, world);
+    }
+    changed
 }
 
 /// What a press on Review (or a row's Clean up just this) did.
