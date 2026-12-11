@@ -2750,8 +2750,11 @@ fn decisions_wait_for_a_clean_up_and_a_sealed_run_makes_none() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Undo of a Keep: the Keep goes, nothing is ticked, and the rules owe a check: no review opens
-/// before it, and leaving Remembered starts it.
+/// Undo of a Keep: the Keep goes and the rules owe a check. Review and Clean up just this are
+/// held by the page itself (1.0.16's `owed_before_cleaning`) before anything else looks at the
+/// ticks: even with nothing ticked (where the review alone would open nothing and start nothing)
+/// the press starts the check and says so; once the check is under way, another press doesn't
+/// start a second one, and nothing opens.
 #[test]
 fn undo_owes_a_check_before_any_review() {
     let d = kept_dir("undo", &["a", "b"]);
@@ -2765,15 +2768,20 @@ fn undo_owes_a_check_before_any_review() {
     assert!(kept_keys(&pg).is_empty());
     assert!(pg.cl.borrow().memory.check_owed());
     assert_eq!(pg.note.as_deref(), Some(sprawl_shell::remembered::UNDONE));
-    assert!(ticked(&pg).is_empty(), "nothing ticked by it");
     // still in Remembered: no check yet
     assert!(!pg.recheck_if_owed() && !pg.analysing());
-    // a review asked for meanwhile is held, and the check starts
-    pg.act(&Hit::Tick(k(&pg, 0)));
+    // Review with nothing ticked: held by the page, the check starts, the list is shown
+    assert!(ticked(&pg).is_empty());
     pg.act(&Hit::Review);
     assert!(!pg.sheet_open());
     assert_eq!(pg.note.as_deref(), Some(crate::clean_flow::OWED));
     assert!(pg.analysing() && pg.entry == Entry::All);
+    // Clean up just this on the row left, while the check runs: held, said, nothing opens
+    pg.note = None;
+    pg.sel = Some(Pick::Finding(k(&pg, 0)));
+    pg.act(&Hit::CleanOne);
+    assert!(!pg.sheet_open() && pg.cl.borrow().cleanup.single().is_none());
+    assert_eq!(pg.note.as_deref(), Some(crate::clean_flow::OWED));
     // once a check is under way for this change, leaving does not start another
     assert!(!pg.recheck_if_owed());
     let _ = std::fs::remove_dir_all(&d);
@@ -2949,22 +2957,74 @@ fn a_held_enter_in_the_preference_box_adds_once() {
 }
 
 /// What learning keeps out of automatic choices is listed under Not recommended again, and a
-/// hand can tick it as its group's rows; Tick the safe ones never does.
+/// hand can tick it as its group's rows; no automatic choice ever does: not Tick the safe ones,
+/// the goal's Tick, an option of Compare options, nor the group's tick (it isn't one of the
+/// group's rows).
 #[test]
 fn not_recommended_again_rows_are_listed_and_ticked_only_by_hand() {
-    let (sink, _) = recording(false);
-    let mut pg = deciding(vec![cache(), green("cache2")], sink);
+    let mut a = green("a");
+    a.bytes = 600 << 20;
+    let mut q = green("quiet");
+    q.bytes = 700 << 20;
+    let mut pg = page(vec![a, q]);
+    pg.destinations = |_| Vec::new();
     let k1 = k(&pg, 1);
     let mut r = pg.report.take().unwrap();
     r.quiet.insert(k1.clone());
     install(&mut pg, r);
     assert_eq!(pg.cached.quiet.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1]);
     assert!(pg.sections().iter().all(|s| !s.rows.contains(&Row::Finding(1))), "not in its group");
+    let untick = |pg: &mut AdvisorPage| pg.cl.borrow_mut().cleanup.no_ticks(0);
+    // Tick the safe ones
     pg.act(&Hit::TickSafe);
-    assert!(!ticked(&pg).contains(&k1), "no automatic choice takes it");
+    assert_eq!(ticked(&pg), [k(&pg, 0)].into_iter().collect(), "Tick the safe ones takes the other only");
+    untick(&mut pg);
+    // the goal's Tick, for more than the other one frees
+    pg.goal.field_mut().set_text("1");
+    pg.act(&Hit::GoalTick);
+    assert!(!ticked(&pg).contains(&k1), "the goal never takes it: {:?}", ticked(&pg));
+    assert!(ticked(&pg).contains(&k(&pg, 0)));
+    untick(&mut pg);
+    // every option of Compare options
+    pg.act(&Hit::CompareOptions);
+    let (_, plans) = pg.plans().expect("plans for the goal");
+    assert!(!plans.is_empty());
+    for kind in plans.iter().map(|p| p.kind).collect::<Vec<_>>() {
+        pg.act(&Hit::GoalOption(kind));
+        assert!(!ticked(&pg).contains(&k1), "{kind:?} never takes it");
+        untick(&mut pg);
+    }
+    // the group's tick, even one that names it
+    pg.act(&Hit::GroupTick(Group::Safe, Rc::new(vec![k(&pg, 0), k1.clone()])));
+    assert_eq!(ticked(&pg), [k(&pg, 0)].into_iter().collect(), "the group's tick takes its own rows only");
+    untick(&mut pg);
+    // a hand may
     assert!(pg.tickable(1));
     pg.act(&Hit::Tick(k1.clone()));
     assert!(ticked(&pg).contains(&k1), "a hand may");
+}
+
+/// A cleaner's part that learning keeps out is listed, but never ticked here: it is the
+/// Cleaners tab's, quiet or not.
+#[test]
+fn a_cleaners_part_kept_out_by_learning_is_never_ticked_here() {
+    let mut part = green("discord");
+    part.source = Source::Rule("app.discord/cache".into());
+    let mut pg = page(vec![part, green("a")]);
+    let k0 = k(&pg, 0);
+    let mut r = pg.report.take().unwrap();
+    // Discord is on this PC: its part is the Cleaners tab's
+    r.presence = r.catalogue.iter().map(|d| if d.parts.iter().any(|p| p.rule == "app.discord/cache") { sprawl_advisor::cleaners::Presence::InScan } else { sprawl_advisor::cleaners::Presence::Absent }).collect();
+    install(&mut pg, r);
+    assert!(pg.cached.caches.contains(&0), "the Cleaners tab's part");
+    let mut r = pg.report.take().unwrap();
+    r.quiet.insert(k0.clone());
+    install(&mut pg, r);
+    assert_eq!(pg.cached.quiet.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0], "listed under Not recommended again");
+    assert!(!pg.cached.quiet_tickable.contains(&0) && !pg.tickable(0));
+    pg.act(&Hit::Tick(k0.clone()));
+    pg.act(&Hit::TickSafe);
+    assert!(!ticked(&pg).contains(&k0));
 }
 
 /// What refilled quickly since it was cleaned is learned when a report arrives, and saved.

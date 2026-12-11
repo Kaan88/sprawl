@@ -2573,16 +2573,18 @@ fn remove_takes_the_keep_off_unless_another_window_kept_it() {
     let (said, gone) = pg.keep_remove(&k);
     assert!(gone && pg.memory.kept_paths().is_empty());
     assert_eq!(said, format!("{} removed from the Keep list.", k.display()));
-    // another window's Keep of the same path comes back in the merge
+    // a Keep this window has, which another window keeps too: it comes back in the merge
     let theirs = k.clone();
     let mut pg = saving_page(Arc::new(move |mine: &Memory, _: &Memory| {
         let mut out = mine.clone();
         out.decide(&theirs, "Photos", sprawl_advisor::memory::Verdict::Keep);
         Ok(out)
     }));
+    assert!(pg.keep_add(&d.join("Photos").display().to_string()).1);
+    assert_eq!(pg.memory.kept_paths(), vec![k.clone()], "this window has the Keep");
     let (said, gone) = pg.keep_remove(&k);
     assert!(!gone && said.starts_with("Another window changed this Keep."));
-    assert_eq!(pg.memory.kept_paths().len(), 1, "the list on screen is what was written");
+    assert_eq!(pg.memory.kept_paths(), vec![k.clone()], "the list on screen is what was written");
     let _ = std::fs::remove_dir_all(&d);
 }
 
