@@ -42,11 +42,19 @@ impl State {
     }
 
     pub(crate) fn cleanup_context_sync(&mut self) -> bool {
+        let bin_on = self.recycle_on();
+        self.cleanup_context_sync_with(bin_on)
+    }
+
+    /// [`State::cleanup_context_sync`] with the Recycle Bin setting `bin_on` as read once for
+    /// a Clean: the consent is checked with the very value the plan is made with.
+    fn cleanup_context_sync_with(&mut self, bin_on: bool) -> bool {
         let unchanged = self.advisor.cleanup.bound_to(self.active_tree(), self.advice().map(|r| (&r.findings[..], &r.privacy[..], &r.catalogue[..])));
-        if unchanged { return self.advisor.cleanup.sync_confirmation_selection(); }
+        // consent is for this destination too: a changed Recycle Bin setting asks again
+        if unchanged { return self.advisor.cleanup.sync_confirmation_selection(bin_on); }
         let next = self.selection_context();
         let changed = self.advisor.cleanup.bind(next);
-        let selection_changed = self.advisor.cleanup.sync_confirmation_selection();
+        let selection_changed = self.advisor.cleanup.sync_confirmation_selection(bin_on);
         if changed { self.advisor.cl.preview = None; }
         changed || selection_changed
     }
@@ -152,8 +160,11 @@ impl State {
             Ok(g) => {
                 if let Some(r) = self.advisor.report.as_mut() {
                     r.findings[i] = g;
+                    // what it holds is inside it now: counted no more, and unticked
+                    let mut counted = std::mem::take(&mut r.counted);
+                    self.advisor.cleanup.tick_promoted(i, &r.findings, &mut counted);
+                    r.counted = counted;
                 }
-                self.advisor.cleanup.tick_forced(k);
                 self.cleanup_accept_context();
             }
             Err(why) => {
@@ -188,7 +199,9 @@ impl State {
         if crate::settings::read_only() || self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying {
             return;
         }
-        if self.cleanup_context_sync() {
+        // the Recycle Bin setting, read once: the consent and the plan both go by this value
+        let bin_on = self.recycle_on();
+        if self.cleanup_context_sync_with(bin_on) {
             self.adv_say("The scan or cleanup actions changed. Review the current items and confirm again.");
             self.render_advisor();
             return;
@@ -246,9 +259,8 @@ impl State {
         }
         self.cleaner_procs(true);
         self.remember_usual(&picked.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>());
-        let bin_on = self.recycle_on();
         // the privacy sets after the rest, checked the same way (their own set checks inside)
-        let plan = self.advisor.cleanup.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, bin_on, |f| self.part_gate(f), |f| self.app_open(f));
+        let plan = self.advisor.cleanup.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, &self.advisor.cleanup.selection(bin_on), |f| self.part_gate(f), |f| self.app_open(f));
         if plan.items().is_empty() {
             if held.is_empty() {
                 self.adv_say("Nothing was cleaned: the items no longer pass the safety checks. Scan again.");
@@ -267,33 +279,54 @@ impl State {
     /// The review opened: count what each pattern or keep-days item would free now, by the
     /// clean-up's own tests, off the UI thread.
     pub(crate) fn cleanup_measure(&mut self) {
-        // the report's own count is still going, and covers these
+        // a count is still going, maybe of another selection: one more is made once it ends
         if self.advisor.cleanup.is_measuring() {
+            self.advisor.cleanup.owe_recount();
             return;
         }
+        let bin_on = self.recycle_on();
+        let plan: Vec<Finding> = self.ticked_findings().into_iter().map(|(_, f)| f).collect();
+        // the room for every drive the plan sends to the bin, read before any cached count is
+        // looked up: one made with another room isn't current
+        self.advisor.cleanup.read_plan_rooms(&plan, bin_on);
         let c = &self.advisor.cleanup;
-        let ticked: Vec<Finding> = self.ticked_findings().into_iter().map(|(_, f)| f).filter(|f| !c.measured.contains_key(&key(&f.path))).collect();
+        let ticked: Vec<Finding> = plan.into_iter().filter(|f| !c.measured_now(f, bin_on)).collect();
         self.measure(ticked);
     }
 
     /// A new report: what each "up to" finding would free now, so the headline and the bar
     /// count that, not the scan's whole folder.
     pub(crate) fn cleanup_measure_report(&mut self) {
-        self.advisor.cleanup.measured.clear();
+        self.advisor.cleanup.clear_counts();
         let all: Vec<Finding> = self.advice().map(|r| r.findings.iter().zip(&r.counted).filter(|(_, c)| **c).map(|(f, _)| f.clone()).collect()).unwrap_or_default();
         self.measure(all);
     }
 
-    /// Count again, on a thread, what the run would free for each of `findings` that is an
-    /// estimate; the answers replace the earlier ones as they come.
+    /// Count again, on a thread, what the run would free for each of `findings` whose figure
+    /// may differ from the scan's, where the run sends it; the answers replace the earlier ones
+    /// as they come.
     fn measure(&mut self, findings: Vec<Finding>) {
-        let spare = self.spare();
-        self.advisor.cleanup.measure(findings, spare);
+        let mut spare = self.spare();
+        // counted with the Keep list the run's worker would load (another window's too); not
+        // readable, nothing is counted and no figure is exact
+        match self.worker_keeps() {
+            Ok(keep) => spare.keep = keep,
+            Err(_) => return self.advisor.cleanup.keeps_unreadable(),
+        }
+        let bin_on = self.recycle_on();
+        self.advisor.cleanup.measure_to(findings, spare, bin_on);
+    }
+
+    /// The Keep list a clean-up's worker would load now ([`WorkerKeeps`]): the saved file is
+    /// read again only when it or this window's list changed.
+    fn worker_keeps(&mut self) -> Result<Vec<std::path::PathBuf>, String> {
+        let own = self.advisor.memory.kept_paths();
+        self.advisor.worker_keeps.now(own, sprawl_advisor::memory::saved_stamp(), sprawl_advisor::memory::refresh_keeps)
     }
 
     /// The size the review shows for a ticked finding: counted now, or "up to" the scan's.
     pub(crate) fn review_size(&self, f: &Finding) -> (u64, bool) {
-        self.advisor.cleanup.review_size(f)
+        self.advisor.cleanup.review_size(f, self.recycle_on())
     }
 
     /// Progress from the clean-up thread; at the end, the tree is updated in place.
@@ -304,6 +337,17 @@ impl State {
             if (review && any) || done {
                 self.advisor_redraw();
             }
+        }
+        // a Keep added since a count (here or in another window) leaves more than it counted:
+        // not exact any more. Held to the list the worker would load (a look at the saved
+        // file's time and size each poll; the file is read only when they change)
+        match self.worker_keeps() {
+            Ok(keeps) => self.advisor.cleanup.set_keeps(&keeps),
+            Err(_) => self.advisor.cleanup.keeps_unreadable(),
+        }
+        // a count asked for while the last one went, of the selection as it is now
+        if self.advisor.cleanup.recount_due() {
+            self.cleanup_measure();
         }
         let Some(run) = self.advisor.cleanup.running.as_mut() else { return };
         let polled = run.poll();
@@ -776,6 +820,8 @@ impl State {
             return String::new();
         }
         let spare = self.spare();
+        // each part counted in the reviewed selection, as the run will judge it
+        let sel = self.advisor.cleanup.selection(self.recycle_on());
         let mut x = format!(r##"<Border Padding="10,8" CornerRadius="{{$rc6}}" Background="{{$surface1}}" BorderBrush="{{$warnline}}" BorderThickness="1"><StackPanel Spacing="6"><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/>"##, ui::esc(PV_REVIEW_HEAD));
         if privacy.iter().any(|f| f.registry()) {
             x += &format!(r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/>"##, ui::esc(PV_REG_REVIEW));
@@ -790,7 +836,10 @@ impl State {
                 Source::Rule(id) => sprawl_advisor::regclean::part(id),
                 _ => None,
             };
-            let preview = clean::action(f).and_then(|(a, _)| clean::preview(&f.path, &a, &spare, 0));
+            let preview = sel.job(f).and_then(|j| j.preview(&spare, 0)).map(|(p, _)| p);
+            // what this shows is what a yes runs: an edit shown with rows runs with them as its
+            // ceiling; one shown as held back stays
+            self.advisor.cleanup.note_edit_review(f, preview.as_ref());
             let files: Vec<String> = preview.as_ref().map(|p| p.biggest.iter().map(|(p, b)| format!("{} ({})", p.display(), self.size(*b))).collect()).unwrap_or_default();
             let rows = preview.as_ref().map_or(0, |p| p.rows);
             let n = reg.map_or(0, |p| self.registry_values(p.id));
@@ -809,17 +858,29 @@ impl State {
             );
             if reg.is_some() {
                 x += &format!(r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" TextWrapping="Wrap" Margin="16,0,0,0"/>"##, ui::esc(&if n == 1 { "1 value would be removed, after it is copied to a backup.".to_string() } else { format!("{n} values would be removed, after they are copied to a backup.") }));
+            } else if let Some(why) = preview.as_ref().and_then(|p| p.held.as_deref()) {
+                // held with a plain reason (a browser that didn't close cleanly): said as it is
+                x += &format!(r##"<TextBlock Text="{}. It will be held back." FontSize="{{$fs12}}" Foreground="{{$text3}}" Margin="16,0,0,0" TextWrapping="Wrap"/>"##, ui::esc(why));
             } else if files.is_empty() {
                 x += r##"<TextBlock Text="Its files couldn't be read now: it will be held back." FontSize="{$fs12}" Foreground="{$text3}" Margin="16,0,0,0"/>"##;
             }
             for line in &files {
                 x += &format!(r##"<TextBlock Text="{}" {} FontSize="{{$fs12}}" Foreground="{{$text3}}" TextTrimming="CharacterEllipsis" Margin="16,0,0,0" ToolTipService.ToolTip="{0}"/>"##, ui::esc(line), crate::look::NUM);
             }
+            // the side files beside a database that is edited, each by name: copied with it, and
+            // SQLite may remove them when it opens the database
+            let sides = preview.as_ref().filter(|p| p.held.is_none() && !files.is_empty()).map(|p| p.sides.clone()).unwrap_or_default();
+            if !sides.is_empty() {
+                x += &format!(r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" Margin="16,0,0,0" TextWrapping="Wrap"/>"##, ui::esc(&side_files_words(sides.len())));
+                for (p, b) in &sides {
+                    let line = format!("{} ({})", p.display(), self.size(*b));
+                    x += &format!(r##"<TextBlock Text="{}" {} FontSize="{{$fs12}}" Foreground="{{$text3}}" TextTrimming="CharacterEllipsis" Margin="16,0,0,0" ToolTipService.ToolTip="{0}"/>"##, ui::esc(&line), crate::look::NUM);
+                }
+            }
             if rows > 0 {
                 x += &format!(
-                    r##"<TextBlock Text="At least {} row{} would go, in one transaction. The file may not get smaller." FontSize="{{$fs12}}" Foreground="{{$text3}}" Margin="16,0,0,0" TextWrapping="Wrap"/>"##,
-                    rows,
-                    if rows == 1 { "" } else { "s" }
+                    r##"<TextBlock Text="{}, in one transaction: all of them or none. The file may not get smaller." FontSize="{{$fs12}}" Foreground="{{$text3}}" Margin="16,0,0,0" TextWrapping="Wrap"/>"##,
+                    ui::esc(&sprawl_advisor::privacy::rows_words(rows))
                 );
             }
             x += "</StackPanel>";
@@ -835,6 +896,13 @@ impl State {
         x
     }
 }
+/// The line above a database's side files in the privacy confirmation: what they are and what
+/// may happen to them.
+pub(crate) fn side_files_words(n: usize) -> String {
+    let (it, they) = if n == 1 { ("its side file", "It is") } else { ("its side files", "They are") };
+    format!("...and {it}, which the browser left when it closed (empty, or its index). {they} copied with it, and SQLite may remove {}:", if n == 1 { "it" } else { "them" })
+}
+
 /// Open a run's log in Notepad, from the Windows folder (not whatever `notepad.exe` the
 /// search path finds first).
 pub(crate) fn open_log(p: &Path) -> std::io::Result<()> {
@@ -910,6 +978,8 @@ mod admin_tests {
             PV_REG_DONE.into(),
             privacy_count(1),
             privacy_count(3),
+            side_files_words(1),
+            side_files_words(2),
             close_then(&["Chrome".into(), "Edge".into()]),
             pref.label.into(),
             pref.help.into(),
