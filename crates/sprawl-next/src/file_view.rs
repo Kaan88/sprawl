@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::host::{Button, KeyPress};
-use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::keys::Mods;
 use mdshared_ui::table::{self, Align, Column, Sort, Table};
 use sprawl_shell::format::{fmt_time, mid_path};
 use sprawl_shell::settings::Settings;
@@ -424,17 +424,20 @@ impl FileView {
             return if self.types.key(right, name) { Reaction::redraw() } else { Reaction::default() };
         }
         let Some(scan) = self.scan.clone() else { return Reaction::default() };
-        let (ctrl, shift) = (k.mods.ctrl, k.mods.shift);
-        match name {
-            KeyName::Escape if !self.picks.marked().is_empty() => {
+        use crate::table_keys::Action;
+        let action = crate::table_keys::key(name, k.mods);
+        let shift = matches!(action, Some(Action::Extend(_)));
+        match action {
+            Some(Action::Escape) if !self.picks.marked().is_empty() => {
                 self.picks.drop_marks();
                 return Reaction::redraw();
             }
-            KeyName::Char('a') if ctrl => {
+            Some(Action::SelectAll) => {
                 self.picks.select_all(&FileRows(&self.files));
                 return Reaction::redraw();
             }
-            _ => {}
+            Some(Action::Move(_) | Action::Extend(_) | Action::Find) => {}
+            _ => return Reaction::default(),
         }
         let Some(code) = vk(name) else { return Reaction::default() };
         let count = self.files.len();
@@ -449,7 +452,7 @@ impl FileView {
             34 => (at + page).min(last),
             36 => 0,
             35 => last,
-            48..=57 | 65..=90 if !ctrl && !k.mods.alt => {
+            48..=57 | 65..=90 => {
                 let typed = rows_logic::typed_prefix(code);
                 let Some(i) = rows_logic::type_find(at, count, &typed, |i| scan.tree.nodes[self.files[i]].name.to_lowercase()) else { return Reaction::default() };
                 if !rows_logic::type_find_keeps_picks(at, i) {
@@ -473,6 +476,7 @@ mod tests {
     use crate::listing::tests::tree_of;
     use crate::listing::ROW_H;
     use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::KeyName;
 
     const AREA: Rect = Rect { x: 0.0, y: 0.0, w: 1200.0, h: 400.0 };
 

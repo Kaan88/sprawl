@@ -533,7 +533,7 @@ impl State {
                         timing("scan: from Scan to done", job.started);
                         // Settings > General, "After a scan": open the Advisor (not for a
                         // stopped scan, nor in a screenshot run)
-                        if self.settings.num("afterScan") == Some(1.0) && !job.progress.is_cancelled() && self.shot.is_none()
+                        if sprawl_shell::navigation::open_advisor_after_scan(self.settings.num("afterScan"), job.progress.is_cancelled(), self.shot.is_some())
                             && (self.view != View::Advisor || self.advisor.cleaners_tab_on()) {
                             self.command("TabAdvisor");
                         }
