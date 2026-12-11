@@ -29,7 +29,6 @@ impl ScanSnapshot {
         std::thread::spawn(move || {
             let Some(base) = history::base_dir() else { return };
             if let Some(said) = self.write(&base, history::Retention::load) {
-                eprintln!("snapshot: {said}");
                 warn(said);
             }
         })
@@ -42,8 +41,16 @@ impl ScanSnapshot {
         if !policy.enabled { return None; }
         // The store lock has been released when the result is formatted.
         match pending.save_retained(base, policy) {
-            Ok(report) => report.warning(),
-            Err(e) => Some(format!("History couldn't save this scan: {e}")),
+            Ok(report) => {
+                // the log has the full path; the footer's words have the file's name only
+                if let Some(line) = report.log_line() { eprintln!("snapshot: {line}"); }
+                report.warning()
+            }
+            Err(e) => {
+                let said = format!("History couldn't save this scan: {e}");
+                eprintln!("snapshot: {said}");
+                Some(said)
+            }
         }
     }
 }

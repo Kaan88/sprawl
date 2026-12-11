@@ -170,7 +170,8 @@ enum SearchEffect {
     DiscoverDrives,
     ConfirmScanVolume(u64, String),
     StartScan(Source),
-    SaveSnapshot(ScanSnapshot),
+    /// The scan's generation, and what to save of it.
+    SaveSnapshot(u64, ScanSnapshot),
     Mode(usize),
 }
 
@@ -260,7 +261,8 @@ pub(crate) enum Msg {
     /// their cache when they are drawn).
     Prepared,
     HistoryReady,
-    SnapshotWarning(String),
+    /// What the History writer said, and the generation of the scan it saved.
+    SnapshotWarning(u64, String),
 }
 
 /// The search worker's next job: it waits for one, and of those that came meanwhile takes only
@@ -465,6 +467,10 @@ struct Next {
     scan_line: Option<String>,
     /// The CSV export being written, if one is: one at a time, and waited for at close.
     export: Option<std::thread::JoinHandle<()>>,
+    /// The History saves still running: the close waits for them a while.
+    snapshot_saves: Vec<std::thread::JoinHandle<()>>,
+    /// How long the close waits for them.
+    snapshot_wait: Duration,
     /// The thread that writes the settings, once one was written.
     writer: Option<SettingsWriter>,
     settings_applied: std::collections::HashMap<&'static str, u64>,
@@ -780,15 +786,26 @@ fn finished_within(job: &std::thread::JoinHandle<()>, most: Duration) -> bool {
     true
 }
 
+/// What the History writer said, as the footer shows it: a save failing for a scan that is no
+/// longer the one on screen (`current` false) names it "an earlier scan". The retention warning
+/// is about no one scan and passes through.
+fn snapshot_said(current: bool, said: String) -> String {
+    if current { said } else { said.replacen("couldn't save this scan", "couldn't save an earlier scan", 1) }
+}
+
 /// What closing has to tell before the window goes: the settings not saved (`flushed`), a CSV
-/// export cut off (`export_done` false). None when all is well.
-fn close_note(flushed: Result<(), String>, export_done: bool) -> Option<String> {
+/// export cut off (`export_done` false), a History save still running (`save_done` false). None
+/// when all is well.
+fn close_note(flushed: Result<(), String>, export_done: bool, save_done: bool) -> Option<String> {
     let mut lines = Vec::new();
     if let Err(why) = flushed {
         lines.push(why);
     }
     if !export_done {
         lines.push("A CSV export was still being written and was cut off: the file in Documents may be incomplete.".to_string());
+    }
+    if !save_done {
+        lines.push("History was still saving the last scan; it may not have been kept.".to_string());
     }
     (!lines.is_empty()).then(|| lines.join("\n\n"))
 }
@@ -984,6 +1001,8 @@ impl Next {
             filtering: None,
             scan_line: None,
             export: None,
+            snapshot_saves: Vec::new(),
+            snapshot_wait: EXPORT_WAIT,
             writer: None,
             settings_applied: Default::default(),
             map_dt: Instant::now(),
@@ -1972,9 +1991,12 @@ impl Next {
     fn finish_quit(&mut self, memory_limit: Duration) -> Option<String> {
         let flushed = self.writer.as_ref().map_or(Ok(()), |w| w.flush(SETTINGS_CLOSE_WAIT));
         let export_done = self.export.take().is_none_or(|export| finished_within(&export, EXPORT_WAIT));
+        let until = Instant::now() + self.snapshot_wait;
+        let save_done = std::mem::take(&mut self.snapshot_saves).iter()
+            .fold(true, |done, job| finished_within(job, until.saturating_duration_since(Instant::now())) && done);
         let memory = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|slot| slot.body())
             .and_then(|body| body.flush_memory(memory_limit).err());
-        let lines: Vec<_> = [close_note(flushed, export_done), memory].into_iter().flatten().collect();
+        let lines: Vec<_> = [close_note(flushed, export_done, save_done), memory].into_iter().flatten().collect();
         (!lines.is_empty()).then(|| lines.join("\n\n"))
     }
 
@@ -2197,7 +2219,7 @@ impl Next {
                 let tree = Arc::new(tree);
                 let keep = self.saves && self.page.settings.bool("snapshots") == Some(true);
                 if let Some(snapshot) = ScanSnapshot::new(&tree, taken, keep) {
-                    effect(SearchEffect::SaveSnapshot(snapshot));
+                    effect(SearchEffect::SaveSnapshot(gen, snapshot));
                 }
                 self.page.map.taken = taken;
                 self.page.tree = Some(tree);
@@ -2335,7 +2357,7 @@ impl Next {
             Msg::Filtered(pattern, base, tree) => self.filtered(pattern, base, tree),
             Msg::Said(note) => self.worker_note(note),
             Msg::Space(subject, asked, space) => { self.page.header.set_space(&subject, asked, space); }
-            Msg::SnapshotWarning(said) => self.page.said = Some(said),
+            Msg::SnapshotWarning(gen, said) => self.page.said = Some(snapshot_said(gen == self.scan_gen, said)),
             Msg::Prepared | Msg::HistoryReady => {}
             other => return Some(other),
         }
@@ -4150,9 +4172,12 @@ impl App for Next {
                     }
                 }
                 SearchEffect::StartScan(source) => self.start_scan(cx, source),
-                SearchEffect::SaveSnapshot(snapshot) => {
+                SearchEffect::SaveSnapshot(gen, snapshot) => {
                     if let Some(post) = self.post.clone() {
-                        snapshot.spawn(move |said| post.send(Msg::SnapshotWarning(said)));
+                        let job = snapshot.spawn(move |said| post.send(Msg::SnapshotWarning(gen, said)));
+                        // the close waits for the saves still running; finished ones are let go
+                        self.snapshot_saves.retain(|job| !job.is_finished());
+                        self.snapshot_saves.push(job);
                     }
                 }
                 SearchEffect::Mode(mode) => self.set_mode(cx, mode),
@@ -5350,7 +5375,7 @@ mod tests {
         let flushed = writer.flush(Duration::from_secs(5));
         assert_eq!(flushed, Err("Couldn't save the settings: denied".to_string()));
         assert_eq!(*said.lock().unwrap(), ["Couldn't save the settings: denied"], "an error is said, not dropped");
-        assert_eq!(close_note(flushed, true).as_deref(), Some("Couldn't save the settings: denied"));
+        assert_eq!(close_note(flushed, true, true).as_deref(), Some("Couldn't save the settings: denied"));
         // told once: the next flush with nothing failing since is clean
         assert_eq!(writer.flush(Duration::from_secs(5)), Ok(()));
         // a timing run writes nothing, and makes no writer
@@ -5384,11 +5409,11 @@ mod tests {
             let _ = wait.recv();
         });
         assert!(!finished_within(&export, Duration::from_millis(30)));
-        let note = close_note(flushed, false).unwrap();
+        let note = close_note(flushed, false, true).unwrap();
         assert!(note.contains("took longer") && note.contains("CSV export"), "{note}");
         release.send(()).unwrap();
         assert!(finished_within(&export, Duration::from_secs(5)));
-        assert_eq!(close_note(Ok(()), true), None, "nothing to say");
+        assert_eq!(close_note(Ok(()), true, true), None, "nothing to say");
     }
 
     /// A timed run and a picture's run never write settings, and a `--screenshot` or a
@@ -6002,7 +6027,7 @@ mod tests {
             let gen = n.scan_gen + u64::from(matches!(completion, Stale));
             let before = SystemTime::now();
             assert!(n.dispatch_search_message(&WINDOW, Msg::Scanned(gen, answer), |effect| {
-                if matches!(effect, SearchEffect::SaveSnapshot(_)) { saves += 1; }
+                if matches!(effect, SearchEffect::SaveSnapshot(..)) { saves += 1; }
             }).is_none());
             if saves > 0 {
                 let tree = n.page.tree.as_ref().unwrap();
@@ -6025,11 +6050,21 @@ mod tests {
     #[test]
     fn history_write_and_retention_warnings_are_shown_in_the_footer() {
         let mut n = next();
+        // a big scan on screen: its "N items | size" is at the footer's right, taking room
+        let mut big = fixture_tree(r"D:\Big", "big.bin");
+        big.nodes[ROOT].files = 12_345_678;
+        big.nodes[ROOT].size = 987_654_321_098;
+        n.page.tree = Some(Arc::new(big));
+        let right = {
+            let root = &n.page.shown_tree().unwrap().nodes[ROOT];
+            format!("{} items  |  {}", sprawl_shell::format::thousands(root.items()), listing::size(root.size))
+        };
         for (kind, warning) in [
             ("write", "History couldn't save this scan: Access is denied."),
-            ("retention", "History retention couldn't rewrite a.dtsn (Access is denied.); the snapshots it is built on were kept."),
+            ("retention", "History retention couldn't rewrite 1800000000.18d04-0-18f010886314120c.full.dtsn; the snapshots it is built on were kept (Access is denied. (os error 5))."),
         ] {
-            assert!(n.dispatch_search_message(&WINDOW, Msg::SnapshotWarning(warning.into()), |_| {}).is_none());
+            let gen = n.scan_gen;
+            assert!(n.dispatch_search_message(&WINDOW, Msg::SnapshotWarning(gen, warning.into()), |_| {}).is_none());
             assert_eq!(n.page.said.as_deref(), Some(warning));
             let (w, h) = page::MIN_SIZE;
             let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
@@ -6040,7 +6075,10 @@ mod tests {
                 for scale in [1.0, 1.5] {
                     let mut bmp = mdshared_text::Bitmap::new((w * scale).round() as u32, (h * scale).round() as u32);
                     let mut p = Painter::new(&mut bmp, &mut gfx, scale);
-                    assert!(p.measure(mdshared_ui::gfx::Face::Ui, 12.0, warning) <= n.page.lay(w, h).foot.w - 72.0);
+                    let room = n.page.lay(w, h).foot.w - 72.0 - p.measure(mdshared_ui::gfx::Face::Ui, 12.0, &right);
+                    // the cause comes last and may be clipped; what was kept must show whole
+                    let must = warning.split_once(" (").map_or(warning, |(kept, _)| kept);
+                    assert!(p.measure(mdshared_ui::gfx::Face::Ui, 12.0, must) <= room, "{kind} warning is clipped by the right-hand text");
                     n.page.paint(&mut p, &view, None);
                     if let Some(dir) = &picture_dir {
                         bmp.write_png(&dir.join(format!("next-footer-{kind}-{theme}-{scale}.png"))).unwrap();
@@ -6048,6 +6086,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_history_warning_for_an_earlier_scan_does_not_name_the_one_on_screen() {
+        let mut n = next();
+        n.scan_gen = 5;
+        let write = "History couldn't save this scan: Access is denied.";
+        let retention = "History retention couldn't rewrite a.dtsn; the snapshots it is built on were kept (denied).";
+        for (gen, said, shown) in [
+            (5, write, write),
+            (4, write, "History couldn't save an earlier scan: Access is denied."),
+            (4, retention, retention),
+        ] {
+            assert!(n.dispatch_search_message(&WINDOW, Msg::SnapshotWarning(gen, said.into()), |_| {}).is_none());
+            assert_eq!(n.page.said.as_deref(), Some(shown));
+        }
+    }
+
+    #[test]
+    fn closing_waits_for_a_history_save_still_running_and_says_when_it_did_not_finish() {
+        let mut n = next();
+        n.snapshot_wait = Duration::from_millis(60);
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        n.snapshot_saves.push(std::thread::spawn(move || { let _ = wait.recv(); }));
+        let note = n.finish_quit(SETTINGS_FLUSH);
+        assert_eq!(note.as_deref(), Some("History was still saving the last scan; it may not have been kept."));
+        // a save that finishes within the wait is waited for, and nothing is said
+        let (done, ready) = std::sync::mpsc::channel::<()>();
+        n.snapshot_wait = Duration::from_secs(5);
+        n.snapshot_saves.push(std::thread::spawn(move || { let _ = ready.recv_timeout(Duration::from_secs(5)); }));
+        done.send(()).unwrap();
+        assert_eq!(n.finish_quit(SETTINGS_FLUSH), None);
+        release.send(()).unwrap();
     }
 
     #[test]

@@ -127,7 +127,7 @@ fn help_of(p: &Pref) -> String {
         "scanExclude" => "Full paths separated by semicolons".into(),
         "searchSnapshots" => "Search applies this change when the save completes".into(),
         "snapshots" => "After each scan Sprawl saves a snapshot on this PC only.".into(),
-        "snapshot_cap_mb" => "Next save trims the oldest first.".into(),
+        "snapshot_cap_mb" => "Checked at each save; each folder's newest scan is kept.".into(),
         "tuneKeepFull" => p.help.into(),
         // the WinUI front end's Save also sets up (or removes) the scheduled check; this one
         // saves the switch only, and Sprawl renews the task when it next starts
@@ -143,7 +143,7 @@ fn saved_scan_controls_describe_saving_and_retention() {
     let help = |key| help_of(sprawl_shell::prefs::PREFS.iter().find(|p| p.key == key).unwrap());
     assert_eq!(help("searchSnapshots"), "Search applies this change when the save completes");
     assert_eq!(help("snapshots"), "After each scan Sprawl saves a snapshot on this PC only.");
-    assert_eq!(help("snapshot_cap_mb"), "Next save trims the oldest first.");
+    assert_eq!(help("snapshot_cap_mb"), "Checked at each save; each folder's newest scan is kept.");
     assert_eq!(help("tuneKeepFull"), "Older ones keep only folder totals.");
 }
 
