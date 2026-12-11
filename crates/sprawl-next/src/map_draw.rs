@@ -293,9 +293,20 @@ impl MapView {
                     }
                 }
             }
-            Paint::Risk => parts.push(Part::Note("Risk needs the Advisor's check: open the Advisor tab.".into())),
+            Paint::Risk if self.advice.is_none() => parts.push(Part::Note("Risk needs the Advisor's check: open the Advisor tab.".into())),
+            Paint::Risk if self.advice.as_ref().is_some_and(|a| a.lens.is_none()) => parts.push(Part::Note("Risk: nothing here can be cleaned, so nothing is lit.".into())),
+            Paint::Risk => {
+                for (code, label) in [(1u8, "Safe to delete"), (2, "Takes time to get back"), (3, "Your own files")] {
+                    parts.push(Part::Swatch(to_rgb(sprawl_map::paint::lens_colour(code)), label.into()));
+                }
+                parts.push(Part::Swatch(to_rgb(grey), "Nothing found".into()));
+            }
             Paint::Owner if !self.views_on() => parts.push(Part::Note("Owner colours show only in the More views (Rings, Suds and others).".into())),
-            Paint::Owner => parts.push(Part::Note("Owner needs the Advisor's check: open the Advisor tab.".into())),
+            Paint::Owner if self.advice.is_none() => parts.push(Part::Note("Owner needs the Advisor's check: open the Advisor tab.".into())),
+            Paint::Owner => {
+                parts.push(Part::Note("One colour per app".into()));
+                parts.push(Part::Swatch(to_rgb(grey), "No known owner".into()));
+            }
             Paint::Growth => parts.push(Part::Note("Growth needs an earlier scan of this folder, a day or more ago. History plays what there is.".into())),
         }
         if parts.is_empty() || self.live.is_some() {

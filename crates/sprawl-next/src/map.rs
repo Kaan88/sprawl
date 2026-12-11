@@ -35,6 +35,7 @@ use sprawl_map::hud::{Hud, Live};
 use sprawl_map::scene::{Mode, Scene, FREE};
 use sprawl_map::tiles::{self, LiveMap};
 use sprawl_map::views::{self, FrameIn, Kind, Paint, Views, ALL, GROUPS, PAINTS};
+use sprawl_shell::advisor_report::{map_inputs, MapInputs, Report};
 use sprawl_shell::history_logic::{self, Hist};
 use sprawl_shell::settings::Settings;
 
@@ -150,12 +151,28 @@ pub(crate) enum MapLayer {
     Ready(u64),
 }
 
+/// The Advisor's report as the map takes it, for the tree the map shows: what lights the Risk
+/// colour (the treemap's lens, the views' risk) and the Owner colour, and what the views show
+/// of what can be won back. Made again when the report or the tree changes.
+pub struct MapAdvice {
+    /// The tree, the report and its lens by identity: what this was made from.
+    id: (usize, u64, usize),
+    /// Counts the reports taken (the views' cache is of one of them).
+    pub rev: u64,
+    pub inputs: MapInputs,
+    /// The report's lens when something in the tree is lit by it (the treemap darkens the rest).
+    pub lens: Option<Arc<Vec<u8>>>,
+}
+
 pub struct MapView {
     pub scene: Scene,
     pub galaxy: Galaxy,
     pub views: Views,
     /// While a scan runs: its top-level entries growing as they are found.
     pub live: Option<LiveMap>,
+    /// The Advisor's report for the tree on show, when there is one (Risk and Owner colours).
+    pub advice: Option<MapAdvice>,
+    advice_rev: u64,
     /// The scan panel's model, and what it showed last (its picture of the block map).
     pub hud: Hud,
     pub hud_shown: Option<HudShown>,
@@ -268,6 +285,8 @@ impl MapView {
             scene: Scene::default(),
             galaxy: Galaxy::default(),
             views: Views::default(),
+            advice: None,
+            advice_rev: 0,
             live: None,
             hud: Hud::default(),
             hud_shown: None,
@@ -428,6 +447,17 @@ impl MapView {
     /// The tree the map shows.
     pub fn tree(&self) -> Option<&Arc<Tree>> {
         self.tree.as_ref()
+    }
+
+    /// The tile (or star) showing `node`, or the nearest one above it, pulses: a file under it
+    /// changed. Only the pulse is drawn; nothing about the tree changes.
+    pub fn pulse(&mut self, tree: &Tree, node: usize) {
+        if node >= tree.nodes.len() {
+            return;
+        }
+        self.scene.pulse(tree, node);
+        self.galaxy.pulse(tree, node);
+        self.drawn_once = false;
     }
 
     /// The map's sizes: allocated when Options > Map > Allocated Size is on and known.
@@ -596,18 +626,51 @@ impl MapView {
         self.dirty = false;
     }
 
-    /// The colours, reclaimable bytes and risk of every node for the views (no Advisor's report
-    /// in the port yet: risk and growth light nothing).
+    /// The Advisor's report for the tree on show (the one the Advisor tab made it from), or none.
+    /// A report of another tree (a filter's view, a newer scan) lights nothing: its node numbers
+    /// mean nothing here. Changes nothing but what the map is drawn from.
+    pub fn set_advice(&mut self, a: Option<(&Arc<Tree>, &Report)>) {
+        let a = a.filter(|(t, _)| self.tree.as_ref().is_some_and(|mine| Arc::ptr_eq(mine, t)));
+        let Some((t, r)) = a else {
+            if self.advice.take().is_some() {
+                self.drawn_once = false;
+            }
+            return;
+        };
+        let id = (Arc::as_ptr(t) as usize, r.tree, Arc::as_ptr(&r.lens) as usize);
+        if self.advice.as_ref().is_some_and(|c| c.id == id) {
+            return;
+        }
+        self.advice_rev += 1;
+        let inputs = map_inputs(t, r);
+        let lens = inputs.risk.iter().any(|&c| c > 0).then(|| r.lens.clone());
+        self.advice = Some(MapAdvice { id, rev: self.advice_rev, inputs, lens });
+        self.drawn_once = false;
+    }
+
+    /// The treemap's lens from the colour switch: Risk lights what the Advisor found and darkens
+    /// the rest, on every tab that shows the map, but not over a scan's live picture (its node
+    /// numbers are its own). None when nothing is lit.
+    pub fn paint_lens(&self) -> Option<Arc<Vec<u8>>> {
+        (self.views.paint == Paint::Risk && self.live.is_none()).then(|| self.advice.as_ref()?.lens.clone()).flatten()
+    }
+
+    /// The colours, reclaimable bytes and risk of every node for the views: the Advisor's report
+    /// when there is one for this tree (Risk and Owner colours, what can go), else only the
+    /// file types'.
     fn views_cache(&mut self) {
         let Some(t) = self.tree.clone() else { return };
         let paint = self.views.paint;
-        if self.views.cache_holds(self.gen, paint, None) {
+        let report = self.advice.as_ref().map(|a| a.rev);
+        if self.views.cache_holds(self.gen, paint, report) {
             return;
         }
         let empty = HashMap::new();
         let colours = self.scan.as_ref().map_or(&empty, |s| &s.colours);
-        let out = views::node_colours(&t, paint, &[], None, &[], colours);
-        self.views.set_cache(self.gen, paint, None, out, Vec::new(), Vec::new());
+        let none = MapInputs::default();
+        let inputs = self.advice.as_ref().map_or(&none, |a| &a.inputs);
+        let out = views::node_colours(&t, paint, &inputs.risk, None, &inputs.owners, colours);
+        self.views.set_cache(self.gen, paint, report, out, inputs.reclaim.clone(), inputs.risk.clone());
     }
 
     /// Moves the map on to this frame: the layout when it changed, the animation, the view's

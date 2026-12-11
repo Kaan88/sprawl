@@ -545,6 +545,11 @@ impl Scene {
         self.settled_frames = 0;
     }
 
+    /// How many tiles are pulsing now.
+    pub fn pulsing(&self) -> usize {
+        self.pulses.len()
+    }
+
     /// Pulse the tile showing `node` (the nearest drawn tile above it).
     pub fn pulse(&mut self, tree: &Tree, node: usize) {
         let mut n = Some(node);

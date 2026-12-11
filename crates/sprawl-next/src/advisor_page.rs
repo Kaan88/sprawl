@@ -1290,11 +1290,12 @@ impl AdvisorPage {
         let mut changed = false;
         let busy = busy || cl.flow.file_op;
         let hold = clean_flow::Hold { memory: &mut cl.memory, memory_error: cl.memory_error.as_deref(), recycle_on: cl.recycle_on, procs: &mut cl.procs, busy, memory_changed: &mut changed };
-        let out = clean_flow::act(&mut cl.cleanup, &mut cl.flow, h, a.as_ref(), hold, &world);
+        let mut out = clean_flow::act(&mut cl.cleanup, &mut cl.flow, h, a.as_ref(), hold, &world);
         if out.save_memory {
             cl.save_memory_now();
         }
         if out.started {
+            cl.own_started.push((std::mem::take(&mut out.own), Instant::now()));
             keep_awake_while_running();
         }
         if out.again {
@@ -1960,6 +1961,22 @@ impl AdvisorPage {
 }
 
 impl Body for AdvisorPage {
+    fn map_advice(&self) -> Option<(&Arc<Tree>, &Report)> {
+        Some((self.analysed.as_ref()?, self.report.as_ref()?))
+    }
+
+    fn take_own_deletes(&mut self) -> Vec<(Vec<String>, std::time::Instant)> {
+        self.cl.try_borrow_mut().map(|mut cl| std::mem::take(&mut cl.own_started)).unwrap_or_default()
+    }
+
+    fn jobs(&self, running: &mut sprawl_shell::jobs::Running) {
+        running.check |= self.analysing();
+        // the clean-up and the cleaners' read are the shared page's
+        if let Ok(cl) = self.cl.try_borrow() {
+            cl.jobs_of(running);
+        }
+    }
+
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
         self.settle_shown(f);
         // the ticks bound to the report on show (1.0.16's `render_advisor` does it each time),
@@ -2123,6 +2140,16 @@ fn run_stamp(cl: &CleanersPage) -> u64 {
 pub struct CleanersTab(pub Shared);
 
 impl Body for CleanersTab {
+    fn take_own_deletes(&mut self) -> Vec<(Vec<String>, std::time::Instant)> {
+        self.0.try_borrow_mut().map(|mut cl| std::mem::take(&mut cl.own_started)).unwrap_or_default()
+    }
+
+    fn jobs(&self, running: &mut sprawl_shell::jobs::Running) {
+        if let Ok(cl) = self.0.try_borrow() {
+            cl.jobs_of(running);
+        }
+    }
+
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
         self.0.borrow_mut().paint(p, pane, f);
     }
