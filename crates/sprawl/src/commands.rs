@@ -1472,6 +1472,11 @@ pub(crate) struct Take {
     /// The name-protected items the warning didn't name ([`named_warning_left`]): kept by the
     /// Delete ([`keeps_after`]), whatever else would grant them.
     pub unnamed: Vec<PathBuf>,
+    /// The changed name-protected items the question said stay ([`Surprises::named_more`]):
+    /// kept by the Delete ([`keeps_after`]), above any grant made at the scan or before.
+    ///
+    /// [`Surprises::named_more`]: sprawl_advisor::clean::Surprises::named_more
+    pub named_more: Vec<PathBuf>,
 }
 
 /// What a hand-picked Delete's question is made of, kept while its check runs.
@@ -1505,7 +1510,7 @@ pub(crate) struct DeleteCheck {
 /// all it releases, the rest of what an earlier question promised staying in `unseen`). The one
 /// place a [`Take`] that takes anything is made.
 fn take_of(found: &sprawl_advisor::clean::Surprises) -> Take {
-    Take { new: true, kept: found.kept_all.clone(), waived: found.keeps.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone(), unseen: found.unseen.clone(), keeps_unshown: found.keeps_unshown.clone(), unnamed: Vec::new() }
+    Take { new: true, kept: found.kept_all.clone(), waived: found.keeps.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone(), unseen: found.unseen.clone(), keeps_unshown: found.keeps_unshown.clone(), unnamed: Vec::new(), named_more: found.named_more.clone() }
 }
 
 /// What follows a hand-picked Delete's check.
@@ -1561,6 +1566,11 @@ fn after_check(found: Result<sprawl_advisor::clean::Surprises, String>, prior: O
     let carried: Vec<PathBuf> = prior.keeps_unshown.iter().filter(|k| !found.keeps_unshown.contains(k) && !found.keeps.contains(k)).cloned().collect();
     found.keeps_unshown.extend(carried);
     found.keeps_more = found.keeps_unshown.len() as u64;
+    // so do the changed name-protected items an earlier question said stay, unless this one
+    // names them
+    let carried: Vec<PathBuf> = prior.named_more.iter().filter(|p| !found.named_more.contains(p) && !found.named.contains(p)).cloned().collect();
+    found.named_count += carried.len() as u64;
+    found.named_more.extend(carried);
     // asked again only when there is more than the question said; the yes stands then, and
     // takes what that question showed
     if found.readable_now.is_empty() && !found_more(&prior, &found) {
@@ -1611,6 +1621,7 @@ pub(crate) fn keeps_after(kept: &[PathBuf], take: &Take) -> Vec<PathBuf> {
     out.extend(take.unseen.iter().cloned());
     out.extend(take.keeps_unshown.iter().cloned());
     out.extend(take.unnamed.iter().cloned());
+    out.extend(take.named_more.iter().cloned());
     out
 }
 
@@ -2244,6 +2255,23 @@ mod tests {
         let (w, warned) = named_warning(&tree, &[t], &never);
         assert!(warned.unwrap().is_empty() && w.contains("...and 21 more like these, which stay"), "{w}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 12 #2: the live overflow ("N more like these stay") is kept by the
+    /// Delete, and carried across a re-ask until a question names it.
+    #[test]
+    fn the_live_overflow_is_kept_and_carried() {
+        use sprawl_advisor::clean::Surprises;
+        let six = PathBuf::from(r"D:\x\v5.kdbx");
+        let named: Vec<PathBuf> = (0..5).map(|i| PathBuf::from(format!(r"D:\x\v{i}.kdbx"))).collect();
+        let q = Surprises { all_new: Some(named.iter().chain([&six]).cloned().collect()), named: named.clone(), named_count: 6, named_more: vec![six.clone()], ..Default::default() };
+        assert!(keeps_after(&[], &take_of(&q)).contains(&six));
+        // a re-check that no longer finds it changed, and something new: still kept
+        let r = Surprises { all_new: Some(named.iter().cloned().chain([PathBuf::from(r"D:\x\new")]).collect()), named: named.clone(), named_count: 5, ..Default::default() };
+        match after_check(Ok(r), Some(q)) {
+            AfterCheck::Ask(a) => assert!(a.named_more.contains(&six) && keeps_after(&[], &take_of(&a)).contains(&six), "{a:?}"),
+            _ => panic!("something new: asked again"),
+        }
     }
 
     /// Astra on PR 27, round 12 #1: picked items the warning didn't name are carried as

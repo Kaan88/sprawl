@@ -373,6 +373,10 @@ pub struct Surprises {
     /// since, inside a warned folder): added to the warned set on yes, so they go; the rest of
     /// `named_count`, and any such item appearing later, stay.
     pub warn_more: Vec<PathBuf>,
+    /// The rest of `named_count`, by exact path: changed name-protected items the question
+    /// doesn't name. It says they stay, and the app keeps them whatever any other grant (the
+    /// warning made at the scan, an earlier question) says.
+    pub named_more: Vec<PathBuf>,
     /// Every new and named item counted, to tell later which ones the question had. None past
     /// [`ALL_NEW_CAP`] of them.
     pub all_new: Option<Vec<PathBuf>>,
@@ -470,6 +474,8 @@ pub fn surprises_watching(paths: &[PathBuf], spare: &Spare, shown: usize, stop: 
                 if s.named.len() < shown {
                     s.named.push(p.clone());
                     if !spare.warned_exactly(&p) { s.warn_more.push(p.clone()); }
+                } else {
+                    s.named_more.push(p.clone());
                 }
                 note(&mut s, &p);
                 now_new = true;
@@ -6851,6 +6857,39 @@ pub(crate) mod tests {
         run(&tb, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
         assert!(lower.exists(), "another spelling isn't granted");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 12 #2: a live "N more stay" beats every earlier grant. Six vaults
+    /// all granted by the warning made at the scan, all six changed before the live check,
+    /// five named: the sixth is recorded by path, and kept so it beats the scan's grant, on
+    /// both routes.
+    #[test]
+    fn the_live_overflow_beats_the_scans_grant() {
+        for to_bin in [false, true] {
+            let base = repo_dir(if to_bin { "overflow-bin" } else { "overflow" });
+            let dir = base.join("vaults");
+            std::fs::create_dir_all(&dir).unwrap();
+            let vaults: Vec<PathBuf> = (0..6).map(|i| dir.join(format!("v{i}.kdbx"))).collect();
+            for v in &vaults {
+                std::fs::write(v, b"v").unwrap();
+            }
+            let mut spare = scanned_now(&base);
+            spare.warned = Some(warned_set(vaults.iter().cloned()));
+            for v in &vaults {
+                std::fs::write(v, b"changed").unwrap();
+            }
+            let s = surprises(std::slice::from_ref(&dir), &spare, 5, &AtomicBool::new(false)).unwrap();
+            assert_eq!((s.named_count, s.named.len(), s.named_more.len()), (6, 5, 1), "{s:?}");
+            assert!(s.warn_more.is_empty(), "all granted at the scan already");
+            // the Delete, as the app gives it: the scan's grants, and the overflow kept
+            spare.take_new = true;
+            spare.keep = s.named_more.clone();
+            let mut bin = test_bin(&base, u64::MAX);
+            run_ctx(&dir, &Action::Remove, &spare, to_bin.then_some(&mut bin), &AtomicBool::new(false), &mut RunCtx::hand_picked(), &mut |_| {});
+            let left: Vec<&PathBuf> = vaults.iter().filter(|v| v.exists()).collect();
+            assert_eq!(left, [&s.named_more[0]], "to the bin: {to_bin}: only the one the question said stays");
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     /// Astra on PR 27, round 12 #1: a selected item's protection is the question's, folder
