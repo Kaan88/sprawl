@@ -2,14 +2,6 @@
 //! it (the Settings alert rows, the MCP copy buttons, the `--mcp` reply) uses these, so the
 //! version and the phrasing change in one place.
 
-/// The 2.0 wording itself (the only place the release is written for 2.0).
-#[macro_export]
-macro_rules! soon_text {
-    () => {
-        "Comes before 2.0 ships."
-    };
-}
-
 /// "<what> <verb> in Sprawl 2.1." (the only place the version is written)
 macro_rules! returns_in {
     ($what:literal, $verb:literal) => {
@@ -45,18 +37,13 @@ pub const UNINSTALLER: &str = "Returns in Sprawl 2.1.";
 /// uninstaller, Claude Code and Codex, MCP tools reading the disk), under their switches.
 pub const PERMISSIONS: &str = "Returns in Sprawl 2.1.";
 
-/// The one wording for what is not wired yet and belongs to 2.0 (the keep list's Add and Remove,
-/// registry Put back, administrator and Explorer, updates, and the rest of what
-/// Settings cannot act on yet). Short, so it fits under a label beside a text box.
-pub const SOON: &str = soon_text!();
+/// Settings > Scanning's Add folder (the system's folder dialog): the program folders already
+/// listed are kept, and each can be removed.
+pub const PROGRAM_FOLDERS: &str = returns_in!("Adding program folders", "returns");
 
-/// "<what> Comes before 2.0 ships.", for a note that says what is missing.
-#[macro_export]
-macro_rules! soon {
-    ($what:literal) => {
-        concat!($what, " ", $crate::soon_text!())
-    };
-}
+/// Settings > Search's column switches. The results table's own column menu shows and hides
+/// them in 2.0 (a right-click on its titles).
+pub const SEARCH_COLUMNS: &str = concat!("Right-click a column title instead. ", returns_in!("This switch", "returns"));
 
 /// On the MCP copy buttons, and the error `--mcp` answers every request with.
 pub const MCP: &str = returns_in!("MCP", "returns");
@@ -79,8 +66,8 @@ mod tests {
         assert_eq!(OTHER_PLACE_DELETE, "Deleting results from other drives or saved scans returns in Sprawl 2.1. Nothing was deleted.");
         assert_eq!(THEME, "This theme option returns in Sprawl 2.1.");
         assert_eq!(UNINSTALLER, "Returns in Sprawl 2.1.");
-        assert_eq!(SOON, "Comes before 2.0 ships.");
-        assert_eq!(crate::soon!("Growth"), "Growth Comes before 2.0 ships.");
+        assert_eq!(PROGRAM_FOLDERS, "Adding program folders returns in Sprawl 2.1.");
+        assert_eq!(SEARCH_COLUMNS, "Right-click a column title instead. This switch returns in Sprawl 2.1.");
         assert_eq!(THEME_REST, "The other theme options return in Sprawl 2.1.");
     }
 }

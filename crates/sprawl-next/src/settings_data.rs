@@ -54,7 +54,8 @@ pub struct Env {
     /// The registry backups Sprawl wrote, as Settings lists them (newest first), read when the
     /// page opened and again after a Put back.
     pub backups: Option<Vec<sprawl_advisor::regclean::BackupInfo>>,
-    /// How many recent searches are kept.
+    /// How many recent searches are kept (the pinned ones aside), as read when the page opened
+    /// and after its Clear; None in a run that reads none of the user's data.
     pub recent: Option<usize>,
     /// What History holds, for a picture or a test that has no snapshots folder: a stand-in
     /// count (`Counted::stand_in`), which no Clear can match. The window counts its own
@@ -541,15 +542,13 @@ pub fn is_admin(key: &str) -> bool {
 /// - staged by other code in the WinUI front end, which the page is not wired to: the AI step,
 ///   the Advisor's memory;
 /// - the three administrator permissions whose features return in 2.1 ([`ADMIN_LATER`]);
-/// - what the preview would save and not act on, where it has the thing they change: the
-///   results table's columns (it keeps its own), the other drives Search may read (its Search reads none of
-///   them, and a write of the drive keys would also reset another window's Off list and the
-///   legacy switch), and showing the map from this section.
+/// - the results table's columns: the table keeps its own (`page::TABLE_KEY`), shown and hidden
+///   from its column menu, and 1.0.16's `searchColsHidden` is left as it is.
 pub fn not_wired(key: &str) -> bool {
     ADMIN_LATER.contains(&key)
         || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "mcp" | "uninstaller")
         || is_alert(key)
-        || matches!(key, "searchColumns" | "oTreemap")
+        || key == "searchColumns"
 }
 
 /// The alert settings: held and shown, but nothing acts on them until Sprawl 2.1.
@@ -565,7 +564,10 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         "aiWebLookup" => sprawl_shell::later::AI,
         "communityFetch" | "tuneCommunityDays" => sprawl_shell::later::COMMUNITY,
         "uninstaller" => sprawl_shell::later::UNINSTALLER,
-        _ => sprawl_shell::later::SOON,
+        "ai" => sprawl_shell::later::AI,
+        "mcp" => sprawl_shell::later::MCP,
+        "searchColumns" => sprawl_shell::later::SEARCH_COLUMNS,
+        _ => RETURNS_IN_2_1,
     }
 }
 
@@ -932,6 +934,18 @@ impl Draft {
         }
     }
 
+    /// Restore preference defaults (1.0.16's `PfB_resetAll`): the defaults of every setting staged
+    /// in the draft, the administrator switches only when elevated, and the Theme page back to
+    /// Sprawl's own. Save writes them; Cancel keeps the preferences. What is not a preference
+    /// stays: scan history, saved searches, the Keep list, program folders, what the Advisor
+    /// remembers, and every key of the settings file this page does not know. The AI provider
+    /// stays too: its rows return in 2.1, and Save does not write it.
+    pub fn restore_all(&mut self) {
+        let keys: Vec<&'static str> = PREFS.iter().map(|p| p.key).collect();
+        self.reset(&keys);
+        self.reset_theme();
+    }
+
     /// The choice picked for Theme page option `o` (not `mode`), as the settings keep it.
     pub fn look(&self, o: &Opt) -> usize {
         self.looks.index(o)
@@ -1047,6 +1061,16 @@ pub fn place(key: &str) -> Option<(usize, usize)> {
 
 /// Find's name for Restore preference defaults, which is a button of the Data section.
 pub const RECOVERY: &str = "recovery";
+
+/// What Restore preference defaults leaves as it is ([`Draft::restore_all`]).
+macro_rules! recovery_help {
+    () => {
+        "Keeps scan history, saved searches, the Keep list, program folders, the AI provider and what the Advisor remembers."
+    };
+}
+
+/// The line under Recovery's heading.
+pub const RECOVERY_HELP: &str = recovery_help!();
 /// Find's names for the Data section's two buttons that open the data folders.
 pub const OPEN_ROAMING: &str = "openRoaming";
 pub const OPEN_LOCAL: &str = "openLocal";
@@ -1074,7 +1098,7 @@ pub fn find(query: &str) -> Vec<SettingsHit> {
         const DATA: &[SettingGroup] = &[("Data and recovery", &["dataFolder", OPEN_ROAMING, OPEN_LOCAL, RECOVERY])];
         rows.push((data, OPEN_ROAMING, "Open Roaming data", "Settings, rules and what the Advisor remembers: the folder %APPDATA%\\Sprawl", Sec::Data.title(), DATA));
         rows.push((data, OPEN_LOCAL, "Open Local data", "Scan history, logs and caches: the folder %LOCALAPPDATA%\\Sprawl", Sec::Data.title(), DATA));
-        rows.push((data, RECOVERY, "Restore preference defaults", "Recovery: put every preference back to its default. Keeps scan history, the keep list and what the Advisor remembers.", Sec::Data.title(), DATA));
+        rows.push((data, RECOVERY, "Restore preference defaults", concat!("Recovery: put every preference back to its default. ", recovery_help!()), Sec::Data.title(), DATA));
     }
     let theme = Sec::ALL.iter().position(|s| *s == Sec::Theme).unwrap_or(1);
     rows.push((theme, "preset", "Preset", "Sprawl, Windows, Midnight, Paper or Custom: a set of picks for every option below", Sec::Theme.title(), THEME_GROUPS));
@@ -1543,13 +1567,18 @@ pub(crate) mod tests {
         // a light or dark the window does not know is Like Windows, as the window reads it
         assert_eq!(d.get("theme"), "0");
         assert_eq!(saved_mode(&d.settings), 0);
-        for k in ["adminClaudeCode", "adminHandOff", "adminMcpDisk", "searchColumns", "oTreemap"] {
+        for k in ["adminClaudeCode", "adminHandOff", "adminMcpDisk", "searchColumns"] {
             assert!(not_wired(k), "{k}");
         }
-        for k in ["oAlwaysAdmin", "adminShellMenu", "adminUserTools", "oExplorer"] {
+        for k in ["oAlwaysAdmin", "adminShellMenu", "adminUserTools", "oExplorer", "oTreemap", "searchDrivesOn"] {
             assert!(!not_wired(k), "{k} is saved by this page");
         }
         assert_eq!(not_wired_reason("adminClaudeCode"), "Returns in Sprawl 2.1.");
+        assert_eq!(not_wired_reason("searchColumns"), sprawl_shell::later::SEARCH_COLUMNS);
+        // every setting shown fixed says when it returns
+        for p in PREFS.iter().filter(|p| not_wired(p.key)) {
+            assert!(not_wired_reason(p.key).contains("Sprawl 2.1"), "{}", p.key);
+        }
     }
 
     /// The Theme page's picks are the draft's own: a pick, a preset, Paste theme and Back to
