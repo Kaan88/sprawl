@@ -208,7 +208,7 @@ pub(crate) struct State {
     pub(crate) watcher: Option<crate::watch::Watcher>,
     pub(crate) changes: u64,
     /// What Sprawl itself just deleted (lower case), and when: not counted as live changes.
-    pub(crate) own_deletes: Vec<(String, std::time::Instant)>,
+    pub(crate) own_deletes: sprawl_shell::watch::Own,
     /// Folders read again after something ran from the Windows menu.
     /// What the user allowed this session while elevated (crate::admin), by setting key.
     /// The window's height (0 until it is laid out), for the map's share on Search.
@@ -566,10 +566,7 @@ impl State {
             return;
         }
         let Some(t) = &self.tree else { return };
-        if t.method == sprawl_core::ScanMethod::Csv {
-            return;
-        }
-        let root = t.path_of(ROOT);
+        let Some(root) = sprawl_shell::watch::watchable(t) else { return };
         self.watcher = crate::watch::Watcher::start(&root);
     }
 
@@ -577,22 +574,12 @@ impl State {
     pub(crate) fn drain_changes(&mut self) {
         self.drain_shell_rescans();
         let Some(w) = &self.watcher else { return };
-        let mut seen = HashSet::new();
-        while let Ok(p) = w.rx.try_recv() {
-            seen.insert(p);
-            if seen.len() > 400 {
-                break;
-            }
-        }
+        let seen = sprawl_shell::watch::drain(&w.rx);
         // Sprawl's own deletes (a clean-up, or Delete in the tree) aren't changes from outside
         let running = self.advisor.cleanup.running().is_some();
-        self.own_deletes.retain(|(_, at)| running || at.elapsed().as_secs() < 120);
-        if !self.own_deletes.is_empty() {
-            seen.retain(|p| {
-                let l = p.to_string_lossy().to_lowercase();
-                !self.own_deletes.iter().any(|(o, _)| l == *o || l.strip_prefix(o.as_str()).is_some_and(|r| r.starts_with('\\')))
-            });
-        }
+        self.own_deletes.retain(running, std::time::Instant::now());
+        let Some(root) = self.tree.as_ref().map(|t| t.path_of(ROOT)) else { return };
+        let seen = self.own_deletes.from_outside(&root, seen);
         if seen.is_empty() || self.map.live.is_some() {
             return;
         }
@@ -605,7 +592,7 @@ impl State {
         }
         self.changes += seen.len() as u64;
         let c = self.changes;
-        text(&self.root, "FootLeft", &format!("Live: {} change{} in this folder since the scan", thousands(c), if c == 1 { "" } else { "s" }));
+        text(&self.root, "FootLeft", &sprawl_shell::watch::changes_line(c));
     }
 
     /// The sort columns now, for a worker preparing a tree.

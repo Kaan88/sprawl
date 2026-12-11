@@ -61,6 +61,9 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod activity;
+#[cfg(test)]
+mod activity_tests;
 mod advisor_draw;
 mod advisor_page;
 mod clean_flow;
@@ -287,6 +290,8 @@ pub(crate) enum Msg {
     /// their cache when they are drawn).
     Prepared,
     HistoryReady,
+    /// The folder watcher saw changes (sent once until they are taken: [`Next::drain_changes`]).
+    Changed,
     /// What the History writer said, and the generation of the scan it saved.
     SnapshotWarning(u64, String),
 }
@@ -534,6 +539,42 @@ struct Next {
     map_layer_tried: bool,
     /// `--map-times`: the map's measuring run.
     bench: Option<Box<map_bench::Bench>>,
+    /// The folder watcher behind Live Change Pulses: the folder, the scan it was started for, and
+    /// the watcher. It only reads, and ends with the window (or when the scan is replaced).
+    watching: Option<(PathBuf, u64, sprawl_shell::watch::Watcher)>,
+    /// How many changes it has seen since the scan, whether a [`Msg::Changed`] is on its way
+    /// (the watcher wakes the window once per batch), and when the changes were last taken.
+    changes: u64,
+    changes_asked: Arc<AtomicBool>,
+    changes_at: Option<Instant>,
+    /// The folder and scan a watcher could not be started for: not tried again until either
+    /// changes (a folder that cannot be opened stays so, and trying costs the window each frame).
+    watch_failed: Option<(PathBuf, u64)>,
+    /// What Sprawl itself is deleting: not a change from outside.
+    own_deletes: sprawl_shell::watch::Own,
+    /// The Search sort asked for last (the search's number): a sort runs as a search here.
+    sort_gen: Option<u64>,
+}
+
+/// What the open activity list did with an event.
+#[derive(Debug, PartialEq)]
+enum ActivityOut {
+    Unused,
+    Used,
+    /// A press away from the list: it closed, and the press goes no further (the window forgets
+    /// the click, as it does for its menus).
+    Swallowed,
+    Go(usize),
+}
+
+/// The least time between two takings of the folder watcher's changes (the map pulses once for
+/// each file or folder changed, however often it changed meanwhile).
+const CHANGES_EVERY: Duration = Duration::from_millis(100);
+
+/// When the changes are taken again: after a pause if the last taking hit its cap (more may
+/// wait), never otherwise (the next batch's wake asks).
+fn changes_rearm(more: bool, now: Instant) -> Option<Instant> {
+    more.then(|| now + CHANGES_EVERY)
 }
 
 /// A request to the settings writer.
@@ -1176,6 +1217,13 @@ impl Next {
             map_dt: Instant::now(),
             map_layer_tried: false,
             bench: None,
+            watching: None,
+            changes: 0,
+            changes_asked: Arc::new(AtomicBool::new(false)),
+            watch_failed: None,
+            changes_at: None,
+            own_deletes: Default::default(),
+            sort_gen: None,
         }
     }
 
@@ -1204,6 +1252,20 @@ impl Next {
             }
         }
         let l = self.page.lay(w, h);
+        // the list of what runs is a popup over the page: its rows, then its card (which lights
+        // nothing under it); the pill beside the tabs
+        let activity = &self.page.activity;
+        if activity.open {
+            if let Some(i) = activity.row_at(x, y) {
+                return Some(Hover::ActivityRow(i));
+            }
+            if activity.card_holds(x, y) {
+                return None;
+            }
+        }
+        if activity.pill.contains(x, y) {
+            return Some(Hover::Activity);
+        }
         if self.page.show_header {
             if let Some(t) = self.page.header.target(x, y) {
                 return Some(t);
@@ -2526,6 +2588,125 @@ impl Next {
 
     /// A scan ended: the tree goes on screen and the cards say how it went, or the scan on
     /// screen stays and the status line says why there is no new one.
+    /// What runs now, as the window's state says: the activity pill's input. Reads nothing from
+    /// disk and starts or stops nothing.
+    fn running(&self) -> sprawl_shell::jobs::Running {
+        let page = &self.page;
+        let mut r = sprawl_shell::jobs::Running {
+            scan: page.header.job.as_ref().map(|j| j.subject.file_name().map_or_else(|| j.subject.display().to_string(), |n| n.to_string_lossy().into_owned())),
+            filtering: page.filtering.is_some(),
+            // a sort of the results is a search here: the last sort asked for, still running
+            sorting: page.searching && self.sort_gen == Some(self.gen),
+            names: self.scan_pending,
+            drives: page.more.reading_now().into_iter().chain(page.reading.iter().cloned()).collect(),
+            ..Default::default()
+        };
+        for tab in [page::ADVISOR_TAB, page::CLEANERS_TAB] {
+            if let Some(slot) = page.slots.get(tab) {
+                slot.jobs(&mut r);
+            }
+        }
+        r
+    }
+
+    /// The activity pill reads what runs now. True when what it shows changed.
+    fn activity_poll(&mut self, now: Instant) -> bool {
+        let running = self.running();
+        self.page.activity.poll(&running, now)
+    }
+
+    /// Starts, restarts or ends the folder watcher so it matches the window: Live Change Pulses
+    /// is on, a scan of a folder (not a CSV) is on screen and none is running. The watcher only
+    /// reads the folder's changes, and it ends when it is dropped (the scan replaced, the switch
+    /// off, the window closed).
+    fn watch_sync(&mut self) {
+        let want = self.page.tree.as_ref()
+            // the map-measuring run has no use for it, and nothing in it may change meanwhile
+            .filter(|_| self.page.header.job.is_none() && self.bench.is_none())
+            .filter(|_| self.page.settings.bool("oPulses").unwrap_or(true))
+            .and_then(|t| sprawl_shell::watch::watchable(t))
+            .map(|root| (root, self.page.scan_id));
+        if want.is_none() || self.watch_failed != want {
+            // a failure is forgotten once the scan or the folder is another
+            self.watch_failed = None;
+        }
+        if self.watching.as_ref().map(|(r, id, _)| (r.clone(), *id)) == want || (want.is_some() && want == self.watch_failed) {
+            self.drop_own_when_unwatched();
+            return;
+        }
+        self.watching = None;
+        self.changes = 0;
+        let Some((root, id)) = want else { return self.drop_own_when_unwatched() };
+        let wake = self.post.clone().map(|post| {
+            let asked = self.changes_asked.clone();
+            Arc::new(move || {
+                if !asked.swap(true, Ordering::SeqCst) {
+                    post.send(Msg::Changed);
+                }
+            }) as sprawl_shell::watch::Wake
+        });
+        self.watching = sprawl_shell::watch::Watcher::start_with(&root, wake).map(|w| (root.clone(), id, w));
+        if self.watching.is_none() {
+            self.watch_failed = Some((root, id));
+        }
+        self.drop_own_when_unwatched();
+    }
+
+    /// With nothing watched there are no changes to tell from Sprawl's own deletes, so what the
+    /// tabs hand over about them is let go (it would only pile up).
+    fn drop_own_when_unwatched(&mut self) {
+        if self.watching.is_some() {
+            return;
+        }
+        for tab in [page::ADVISOR_TAB, page::CLEANERS_TAB] {
+            if let Some(body) = self.page.slots.get_mut(tab).and_then(|s| s.body()) {
+                drop(body.take_own_deletes());
+            }
+        }
+        self.own_deletes = Default::default();
+    }
+
+    /// Pulses the map where files changed since the last taking, as 1.0.16's `drain_changes`:
+    /// at most 400 different paths a time, none that Sprawl's own clean-up is deleting, none
+    /// while the map shows a scan's live picture. The footer counts them.
+    ///
+    /// True when more may still wait (the cap was reached): the caller takes again soon.
+    fn drain_changes(&mut self, now: Instant) -> bool {
+        self.changes_at = Some(now);
+        let Some((root, _, w)) = &self.watching else { return false };
+        let (seen, more) = sprawl_shell::watch::drain_more(&w.rx);
+        let root = root.clone();
+        // what did not fit the watcher's queue is counted only, and only below
+        let lost = w.dropped();
+        // what Sprawl's own clean-ups are deleting aren't changes from outside
+        for tab in [page::ADVISOR_TAB, page::CLEANERS_TAB] {
+            if let Some(body) = self.page.slots.get_mut(tab).and_then(|s| s.body()) {
+                for (paths, at) in body.take_own_deletes() {
+                    self.own_deletes.add(paths, at);
+                }
+            }
+        }
+        let running = self.running().cleanup.is_some();
+        self.own_deletes.retain(running, now);
+        // an overflow cannot be told from Sprawl's own deletes (a clean-up of thousands of files),
+        // so it is counted only when none are pending, and let go otherwise
+        if !running && self.own_deletes.is_empty() {
+            self.changes += lost;
+        }
+        let seen = self.own_deletes.from_outside(&root, seen);
+        if seen.is_empty() || self.page.map.live.is_some() {
+            return more;
+        }
+        let Some(tree) = self.page.map.tree().cloned() else { return more };
+        for p in &seen {
+            let n = sprawl_shell::watch::find(&tree, p);
+            self.page.map.pulse(&tree, n);
+        }
+        self.changes += seen.len() as u64;
+        self.page.said = Some(sprawl_shell::watch::changes_line(self.changes));
+        more
+    }
+
     fn scanned(&mut self, gen: u64, answer: ScanAnswer, effect: &mut impl FnMut(SearchEffect)) {
         if gen != self.scan_gen { return; }
         let Some(job) = self.page.header.job.as_ref() else { return };
@@ -4363,6 +4544,78 @@ impl Next {
         }
     }
 
+    /// Row `i` of the activity list was chosen: the list closes and the job's tab opens. Nothing
+    /// else happens: the list never stops or starts a job.
+    fn activity_go(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
+        if let Some(tab) = self.page.activity.tab_of(i) {
+            self.page.activity.close();
+            self.go_tab(cx, tab);
+        }
+    }
+
+    /// Shows tab `i` as a press on its title does.
+    fn go_tab(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
+        self.show_tab(cx, i);
+        if i == page::SEARCH_TAB {
+            self.page.focus = Focus::Field;
+        }
+    }
+
+    /// The pill, pressed and let go on: opens (or closes) the list.
+    fn fire_pill(&mut self) {
+        self.page.activity.toggle();
+    }
+
+    /// The open activity list is a popup: it takes the pointer over its card and the keys, and a
+    /// press away from it closes it and goes no further. The pill's own press and
+    /// release are the page's ([`Hover::Activity`]).
+    fn activity_input(&mut self, w: f32, h: f32, event: &Event) -> ActivityOut {
+        if !self.page.activity.open {
+            return ActivityOut::Unused;
+        }
+        match event {
+            Event::Key(k) if !k.repeat || matches!(k.name, Some(KeyName::Up | KeyName::Down)) => {
+                match k.name.as_ref().map(|n| self.page.activity.key(n)) {
+                    Some(activity::Key::Closed | activity::Key::Moved) => ActivityOut::Used,
+                    Some(activity::Key::Go(tab)) => ActivityOut::Go(tab),
+                    _ => ActivityOut::Unused,
+                }
+            }
+            Event::PointerMove { x, y } if self.page.activity.card_holds(*x, *y) => {
+                self.pointer = (*x, *y);
+                self.page.hover = self.target(w, h, *x, *y);
+                ActivityOut::Used
+            }
+            Event::Press { x, y, button: Button::Left, .. } => match self.page.activity.press_outcome(*x, *y) {
+                mdshared_ui::flyout::Outcome::Inside => {
+                    if let Some(i) = self.page.activity.row_at(*x, *y) {
+                        self.page.armed.press(Hover::ActivityRow(i));
+                    }
+                    ActivityOut::Used
+                }
+                mdshared_ui::flyout::Outcome::Outside => {
+                    self.page.activity.close();
+                    ActivityOut::Swallowed
+                }
+                _ => ActivityOut::Unused,
+            },
+            Event::Release { x, y, button: Button::Left } if matches!(self.page.armed.held(), Some(Hover::ActivityRow(_))) => {
+                let over = self.target(w, h, *x, *y);
+                match self.page.armed.release(over.as_ref()) {
+                    Some(Hover::ActivityRow(i)) => match self.page.activity.tab_of(i) {
+                        Some(tab) => {
+                            self.page.activity.close();
+                            ActivityOut::Go(tab)
+                        }
+                        None => ActivityOut::Used,
+                    },
+                    _ => ActivityOut::Used,
+                }
+            }
+            _ => ActivityOut::Unused,
+        }
+    }
+
     /// The folders still in `self.folders` after the start-up routing (a timing run, a query, a
     /// run that closes by itself) are Search's places: each is read on its own thread.
     /// A scan run has already taken its folders, so it reads none.
@@ -4450,7 +4703,26 @@ impl Next {
                 }
             }
         }
-        // the popups first: the menus of columns and rows, the picker's list, then the bar
+        // the popups first: the list of what runs, the menus of columns and rows, the picker's
+        // list, then the bar
+        match self.activity_input(w, h, &event) {
+            ActivityOut::Unused => {}
+            ActivityOut::Used => {
+                cx.request_redraw_all();
+                return;
+            }
+            ActivityOut::Swallowed => {
+                // the press that closed the list is not also a press on what was under it
+                cx.forget_click();
+                cx.request_redraw_all();
+                return;
+            }
+            ActivityOut::Go(tab) => {
+                self.go_tab(cx, tab);
+                cx.request_redraw_all();
+                return;
+            }
+        }
         if self.columns_event(cx, &event) || self.search_popup_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.map_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
             return;
         }
@@ -4601,7 +4873,7 @@ impl Next {
                     self.page.touch();
                 }
                 match t {
-                    Some(Hover::Caption(_) | Hover::Tab(_) | Hover::Scan | Hover::Rescan | Hover::Coverage | Hover::Welcome(_)) => {
+                    Some(Hover::Caption(_) | Hover::Tab(_) | Hover::Scan | Hover::Rescan | Hover::Coverage | Hover::Activity | Hover::ActivityRow(_) | Hover::Welcome(_)) => {
                         self.page.armed.press(t.unwrap_or(Hover::Clear));
                     }
                     Some(h @ (Hover::Chip(_) | Hover::FilterChip | Hover::Help | Hover::Recent | Hover::UseFilter | Hover::MapBtn | Hover::DeleteBtn | Hover::Scope | Hover::Example(_) | Hover::Suggest(_) | Hover::StripButton(_))) => {
@@ -4655,6 +4927,7 @@ impl Next {
                         HeaderRelease::Click(k) => {
                             if self.page.table.toggle_sort(k).is_some() {
                                 self.search();
+                                self.sort_gen = self.page.searching.then_some(self.gen);
                                 self.save_table();
                             }
                         }
@@ -4690,6 +4963,8 @@ impl Next {
                     Hover::Scan => self.scan_command(cx, "ScanButton"),
                     Hover::Rescan => self.scan_command(cx, "ScanAgain"),
                     Hover::Coverage => self.coverage_details(),
+                    Hover::Activity => self.fire_pill(),
+                    Hover::ActivityRow(i) => self.activity_go(cx, i),
                     Hover::Welcome(action) => self.activate_welcome(cx, l.pane, action),
                     h @ (Hover::Chip(_) | Hover::FilterChip | Hover::Help | Hover::Recent | Hover::UseFilter | Hover::MapBtn | Hover::DeleteBtn | Hover::Scope | Hover::Example(_) | Hover::Suggest(_) | Hover::StripButton(_)) => {
                         self.fire_search(cx.now(), h, &l);
@@ -4834,6 +5109,13 @@ impl App for Next {
     }
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
+        if matches!(message, Msg::Changed) {
+            // the watcher's batch is taken after a short wait, so a busy drive does not draw the
+            // window again for each batch
+            let due = self.changes_at.map_or(cx.now(), |at| (at + CHANGES_EVERY).max(cx.now()));
+            cx.timer_at("changes", due);
+            return;
+        }
         let mut effects = Vec::new();
         let message = self.dispatch_search_message(&view_of(cx), message, |effect| effects.push(effect));
         for effect in effects {
@@ -4887,10 +5169,25 @@ impl App for Next {
             }
         }
         self.watch_search_reads(cx);
+        self.watch_sync();
         cx.request_redraw_all();
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == "changes" {
+            self.changes_asked.store(false, Ordering::SeqCst);
+            let more = self.drain_changes(cx.now());
+            if let Some(at) = changes_rearm(more, cx.now()) {
+                cx.timer_at("changes", at);
+            }
+            cx.request_redraw_all();
+            return;
+        }
+        if name == "activity" {
+            // a job reached the age at which the pill lists it
+            cx.request_redraw_all();
+            return;
+        }
         if let Some(redraw) = self.map_timer(&view_of(cx), cx.now(), name) {
             if redraw {
                 cx.request_redraw_all();
@@ -4940,6 +5237,8 @@ impl App for Next {
         }
         let (w, h) = cx.size();
         let active = cx.focused();
+        self.activity_poll(cx.now());
+        self.watch_sync();
         let l = self.page.lay(w, h);
         let popup = self.popup_open();
         let typing = self.typing_box();
@@ -5007,6 +5306,15 @@ impl App for Next {
         if self.page.header.job.is_some() && self.page.show_header {
             // the bar runs and the count of items read goes up while a scan reads
             cx.animating(header::cards(l.cards).select);
+        }
+        // the pill's spinner turns while it is shown, and a job not yet old enough to be listed
+        // wakes the window when it is
+        let pill = self.page.activity.pill;
+        if self.page.activity.shown() && pill.w > 0.0 {
+            cx.animating(pill);
+        }
+        if let Some(due) = self.page.activity.next_due() {
+            cx.timer_at("activity", due);
         }
         if sliding {
             // the line under the tabs is on its way to the tab just picked; an open menu over
@@ -5105,7 +5413,7 @@ impl Next {
     /// menu, the drive picker's list, a Search menu): the boxes do not have the keyboard meanwhile.
     fn popup_open(&self) -> bool {
         let p = &self.page;
-        p.help_card.is_some() || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
+        p.help_card.is_some() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
     }
 
     /// The box that has the keyboard and takes typing: the search box on its page, or the filter
@@ -5306,6 +5614,14 @@ pub(crate) struct Args {
     open: Option<String>,
     /// Pictures only: the Advisor page's steps (`--advisor <step>`, repeatable).
     advisor: Vec<String>,
+    /// Pictures only: the Advisor's report made on a tab that shows the map (`--advised`), so
+    /// the Risk and Owner colours have a report to colour from.
+    advised: bool,
+    /// Pictures only: what runs, for the activity pill (`--activity <jobs>`, a comma-separated
+    /// list of `scan=<name>`, `filter`, `sort`, `names`, `drives=<a;b>`, `cleaners`, `fetch`,
+    /// `preview`, `check`, `ai`, `dupes`, `cleanup=<TabAdvisor|TabCleaners>`), and its list open.
+    activity: Option<sprawl_shell::jobs::Running>,
+    activity_open: bool,
 }
 
 impl Args {
@@ -5402,10 +5718,40 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--look") => a.look = Some(text()),
             Some("--open") => a.open = Some(text()),
             Some("--advisor") => a.advisor.push(text()),
+            Some("--advised") => a.advised = true,
+            Some("--activity") => a.activity = Some(picture_running(&text())?),
+            Some("--activity-open") => a.activity_open = true,
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
     Ok(a)
+}
+
+/// The jobs a picture shows in the activity pill: `scan=Games,filter,drives=E:;F:,cleanup=TabCleaners`.
+fn picture_running(spec: &str) -> Result<sprawl_shell::jobs::Running, String> {
+    let mut r = sprawl_shell::jobs::Running::default();
+    for part in spec.split(',').filter(|p| !p.is_empty()) {
+        let (what, arg) = part.split_once('=').unwrap_or((part, ""));
+        match what {
+            "scan" => r.scan = Some(arg.to_string()),
+            "filter" => r.filtering = true,
+            "sort" => r.sorting = true,
+            "names" => r.names = true,
+            "drives" => r.drives = arg.split(';').map(str::to_string).collect(),
+            "cleaners" => r.cleaners_read = true,
+            "fetch" => r.fetch = true,
+            "preview" => r.preview = true,
+            "check" => r.check = true,
+            "ai" => r.ai = true,
+            "dupes" => r.dupes = true,
+            "cleanup" => r.cleanup = Some(match arg {
+                "TabCleaners" => "TabCleaners",
+                _ => "TabAdvisor",
+            }),
+            other => return Err(format!("--activity: no job {other}")),
+        }
+    }
+    Ok(r)
 }
 
 /// The box's words searched now, for a picture: the reads taken and the answer, as
@@ -5593,6 +5939,15 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     if a.focus_filter {
         page.focus_filter_box();
     }
+    // the activity pill with what the picture says runs (listed, as after 0.4 s), its list open
+    if let Some(running) = &a.activity {
+        let now = Instant::now();
+        page.activity.poll(running, now);
+        page.activity.poll(running, now + Duration::from_secs(1));
+        if a.activity_open {
+            page.activity.toggle();
+        }
+    }
     let (w, h) = a.size;
     let view = View { w, h, active: true, maximized: false, caret_on: true, bar_active: false };
     let mut bmp = mdshared_text::Bitmap::new((w * a.scale).round() as u32, (h * a.scale).round() as u32);
@@ -5613,6 +5968,19 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         }
         if *downs > 0 {
             page.strip.key(&KeyName::Right, Mods::default());
+        }
+    }
+    // the Advisor's report on the scan, made on this thread, when the picture asks for it on a
+    // tab that has the map
+    if a.advised {
+        let l = page.lay(w, h);
+        let tree = page.shown_tree().cloned();
+        let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
+        let whole = page.tree.clone();
+        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began: page.began, scan_id: page.scan_id, scanning: false, filtered: page.filter_on() };
+        let pic = Picture { advisor: a.advisor.clone(), ..Picture::default() };
+        if let Some(body) = page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()) {
+            body.picture(&pic, l.pane, &f)?;
         }
     }
     // the map, when the tab shows one: set up as the flags ask, its frame drawn and read back
