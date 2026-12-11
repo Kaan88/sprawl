@@ -87,7 +87,7 @@ mod winicon;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use mdshared_ui::chrome::{self, WinButton};
 use mdshared_ui::cursor::Cursor;
@@ -108,6 +108,7 @@ use sprawl_core::{Progress, Tree, ROOT};
 use sprawl_shell::commands_logic::{self, requested_scan};
 use sprawl_shell::drives::{self, Drive};
 use sprawl_shell::format::{stamp, user_dir};
+use sprawl_shell::history_logic::ScanSnapshot;
 use sprawl_shell::settings::{HistoryChoice, Settings};
 use sprawl_shell::shellmenu::{self, Shown};
 use sprawl_shell::tables_logic::{filter_step, FilterStep};
@@ -169,6 +170,7 @@ enum SearchEffect {
     DiscoverDrives,
     ConfirmScanVolume(u64, String),
     StartScan(Source),
+    SaveSnapshot(ScanSnapshot),
     Mode(usize),
 }
 
@@ -258,6 +260,7 @@ pub(crate) enum Msg {
     /// their cache when they are drawn).
     Prepared,
     HistoryReady,
+    SnapshotWarning(String),
 }
 
 /// The search worker's next job: it waits for one, and of those that came meanwhile takes only
@@ -2190,7 +2193,14 @@ impl Next {
                 if let Some(tip) = scan_tip(tree.method, scan_is_elevated) {
                     self.page.said = Some(tip);
                 }
-                self.page.tree = Some(Arc::new(tree));
+                let taken = SystemTime::now();
+                let tree = Arc::new(tree);
+                let keep = self.saves && self.page.settings.bool("snapshots") == Some(true);
+                if let Some(snapshot) = ScanSnapshot::new(&tree, taken, keep) {
+                    effect(SearchEffect::SaveSnapshot(snapshot));
+                }
+                self.page.map.taken = taken;
+                self.page.tree = Some(tree);
                 self.page.filtered = None;
                 self.filtering = None;
                 // with text in the filter box the views wait for its view of the new scan,
@@ -2325,6 +2335,7 @@ impl Next {
             Msg::Filtered(pattern, base, tree) => self.filtered(pattern, base, tree),
             Msg::Said(note) => self.worker_note(note),
             Msg::Space(subject, asked, space) => { self.page.header.set_space(&subject, asked, space); }
+            Msg::SnapshotWarning(said) => self.page.said = Some(said),
             Msg::Prepared | Msg::HistoryReady => {}
             other => return Some(other),
         }
@@ -4139,6 +4150,11 @@ impl App for Next {
                     }
                 }
                 SearchEffect::StartScan(source) => self.start_scan(cx, source),
+                SearchEffect::SaveSnapshot(snapshot) => {
+                    if let Some(post) = self.post.clone() {
+                        snapshot.spawn(move |said| post.send(Msg::SnapshotWarning(said)));
+                    }
+                }
                 SearchEffect::Mode(mode) => self.set_mode(cx, mode),
             }
         }
@@ -5959,6 +5975,79 @@ mod tests {
         let mut tree = tree_of(&[(name, 0, 10, false)]);
         tree.root_path = PathBuf::from(root);
         tree
+    }
+
+    #[test]
+    fn history_queues_only_accepted_opted_in_scans_even_with_a_display_filter() {
+        #[derive(Clone, Copy)]
+        enum Completion { Accepted, Stopped, Superseded, Failed, Stale }
+        use Completion::*;
+        let run = |saves, enabled, method, completion| {
+            let mut n = next();
+            n.saves = saves;
+            if enabled {
+                n.page.settings.remember("snapshots", "1");
+            }
+            n.page.filter.field_mut().set_text("*.log");
+            let subject = PathBuf::from(r"C:\HistoryFixture");
+            let progress = Progress::new();
+            if matches!(completion, Stopped) { progress.cancel(); }
+            n.page.header.job = Some(Job { subject: subject.clone(), progress, started: Instant::now() });
+            if matches!(completion, Superseded) { n.pending = Some(Source::Folder(subject.clone())); }
+            let mut tree = fixture_tree(subject.to_str().unwrap(), "hidden-by-filter.bin");
+            tree.method = method;
+            let result = if matches!(completion, Failed) { Err(std::io::Error::other("fixture read failure")) } else { Ok(tree) };
+            let answer = ScanAnswer { root: None, volume: None, observed: Instant::now(), result };
+            let mut saves = 0;
+            let gen = n.scan_gen + u64::from(matches!(completion, Stale));
+            let before = SystemTime::now();
+            assert!(n.dispatch_search_message(&WINDOW, Msg::Scanned(gen, answer), |effect| {
+                if matches!(effect, SearchEffect::SaveSnapshot(_)) { saves += 1; }
+            }).is_none());
+            if saves > 0 {
+                let tree = n.page.tree.as_ref().unwrap();
+                assert_eq!(tree.nodes[1].name, "hidden-by-filter.bin");
+                assert!(n.page.held && n.page.filtered.is_none());
+                assert!((before..=SystemTime::now()).contains(&n.page.map.taken));
+            }
+            saves
+        };
+        use sprawl_core::ScanMethod::{Csv, Walk};
+        assert_eq!(run(true, true, Walk, Accepted), 1);
+        assert_eq!(run(true, false, Walk, Accepted), 0);
+        assert_eq!(run(false, true, Walk, Accepted), 0);
+        assert_eq!(run(true, true, Csv, Accepted), 0);
+        for completion in [Stopped, Superseded, Failed, Stale] {
+            assert_eq!(run(true, true, Walk, completion), 0);
+        }
+    }
+
+    #[test]
+    fn history_write_and_retention_warnings_are_shown_in_the_footer() {
+        let mut n = next();
+        for (kind, warning) in [
+            ("write", "History couldn't save this scan: Access is denied."),
+            ("retention", "History retention couldn't rewrite a.dtsn (Access is denied.); the snapshots it is built on were kept."),
+        ] {
+            assert!(n.dispatch_search_message(&WINDOW, Msg::SnapshotWarning(warning.into()), |_| {}).is_none());
+            assert_eq!(n.page.said.as_deref(), Some(warning));
+            let (w, h) = page::MIN_SIZE;
+            let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
+            let mut gfx = Gfx::new();
+            let picture_dir = std::env::var_os("SPRAWL_HISTORY_PICTURES").map(PathBuf::from);
+            for (theme, dark) in [("dark", true), ("light", false)] {
+                n.page.set_theme(dark, false);
+                for scale in [1.0, 1.5] {
+                    let mut bmp = mdshared_text::Bitmap::new((w * scale).round() as u32, (h * scale).round() as u32);
+                    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                    assert!(p.measure(mdshared_ui::gfx::Face::Ui, 12.0, warning) <= n.page.lay(w, h).foot.w - 72.0);
+                    n.page.paint(&mut p, &view, None);
+                    if let Some(dir) = &picture_dir {
+                        bmp.write_png(&dir.join(format!("next-footer-{kind}-{theme}-{scale}.png"))).unwrap();
+                    }
+                }
+            }
+        }
     }
 
     #[test]

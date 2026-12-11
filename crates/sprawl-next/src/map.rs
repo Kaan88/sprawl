@@ -17,8 +17,7 @@
 //! Deliberately not here: anything that deletes or opens a clean-up from the map (the row menu
 //! a tile opens is the views' own, with its delete rows greyed), the Tweaks panel (its button is
 //! drawn as 1.0.16 places it, not available yet), the Search page's map (its Map button stays
-//! greyed), the live change pulses (a file watcher, not in the port yet) and saving History's
-//! snapshots (the WinUI front end saves them; this one reads them).
+//! greyed) and the live change pulses (a file watcher, not in the port yet).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -522,7 +521,6 @@ impl MapView {
                     let lt = &live.tree;
                     self.scene.rekey(&|old| if old == ROOT { Some(ROOT) } else { real.get(lt.nodes[old].name.as_str()).copied() });
                     self.scene.start_wave();
-                    self.taken = SystemTime::now();
                 }
                 _ => self.scene.clear(),
             }

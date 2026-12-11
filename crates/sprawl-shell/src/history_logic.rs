@@ -1,13 +1,52 @@
-//! Scan history playback, snapshot projection, and comparison wording.
+//! Scan history recording, playback, snapshot projection, and comparison wording.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use sprawl_advisor::history::{self, Entry};
 use sprawl_core::{local_time, Tree, ROOT};
 
 const STEP: Duration = Duration::from_millis(1400);
+
+/// A completed scan accepted by the window, before any display filter.
+pub struct ScanSnapshot {
+    tree: Arc<Tree>,
+    taken: SystemTime,
+}
+
+impl ScanSnapshot {
+    pub fn new(tree: &Arc<Tree>, taken: SystemTime, enabled: bool) -> Option<Self> {
+        (enabled && tree.method != sprawl_core::ScanMethod::Csv && tree.nodes[ROOT].name != sprawl_core::MULTIPLE)
+            .then(|| Self { tree: tree.clone(), taken })
+    }
+
+    /// Encode and write on a worker. The saved policy is re-read in case another window
+    /// changed it since the scan was accepted. A normal save has no footer message.
+    pub fn spawn(self, warn: impl FnOnce(String) + Send + 'static) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let Some(base) = history::base_dir() else { return };
+            if let Some(said) = self.write(&base, history::Retention::load) {
+                eprintln!("snapshot: {said}");
+                warn(said);
+            }
+        })
+    }
+
+    fn write(self, base: &Path, load_policy: impl FnOnce() -> history::Retention) -> Option<String> {
+        let pending = history::prepare(&self.tree, self.taken, true);
+        drop(self.tree);
+        let policy = load_policy();
+        if !policy.enabled { return None; }
+        // The store lock has been released when the result is formatted.
+        match pending.save_retained(base, policy) {
+            Ok(report) => report.warning(),
+            Err(e) => Some(format!("History couldn't save this scan: {e}")),
+        }
+    }
+}
 
 pub struct Hist {
     entries: Vec<Entry>,
@@ -465,13 +504,150 @@ fn grew_most(t: &Tree, root: usize, now: &dyn Fn(usize) -> u64, base: &dyn Fn(us
 
 #[cfg(test)]
 mod tests {
-    use super::{change_line, grew_most, unreadable_line};
+    use super::{change_line, grew_most, history, unreadable_line, ScanSnapshot};
     use sprawl_core::{Node, Tree};
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, SystemTime};
 
     /// root \ a (a\x), b
     fn tree() -> Tree {
         let node = |name: &str, parent: Option<usize>, children: Vec<usize>| Node { name: name.into(), is_dir: true, parent, children, ..Default::default() };
         Tree { volumes: Vec::new(), root_path: r"C:\Data".into(), nodes: vec![node("Data", None, vec![1, 2]), node("a", Some(0), vec![3]), node("b", Some(0), Vec::new()), node("x", Some(1), Vec::new())], errors: 0, method: sprawl_core::ScanMethod::Walk }
+    }
+
+    #[test]
+    fn history_writer_checks_tree_eligibility_and_the_saved_opt_in() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "history-writer-off").unwrap();
+        let base = dir.path().join("Sprawl").join("snapshots");
+        let taken = SystemTime::now();
+        let mut scan = Arc::new(tree());
+        assert!(ScanSnapshot::new(&scan, taken, false).is_none());
+        let pending = ScanSnapshot::new(&scan, taken, true).unwrap();
+        let off = history::Retention::parse(|_| None);
+        assert!(pending.write(&base, || off).is_none());
+        assert!(!base.exists());
+        Arc::make_mut(&mut scan).method = sprawl_core::ScanMethod::Csv;
+        assert!(ScanSnapshot::new(&scan, taken, true).is_none());
+        Arc::make_mut(&mut scan).method = sprawl_core::ScanMethod::Walk;
+        Arc::make_mut(&mut scan).nodes[0].name = sprawl_core::MULTIPLE.into();
+        assert!(ScanSnapshot::new(&scan, taken, true).is_none());
+    }
+
+    #[test]
+    fn concurrent_history_writers_keep_both_scans_and_retain_the_newest_full_scans() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "history-writers").unwrap();
+        let base = dir.path().join("Sprawl").join("snapshots");
+        let taken = SystemTime::now() - Duration::from_secs(60);
+        let policy = history::Retention::parse(|key| match key {
+            "snapshots" => Some("1"),
+            "snapshot_cap_mb" => Some("500"),
+            "tuneKeepFull" => Some("2"),
+            _ => None,
+        });
+        let snapshot = |size, time| {
+            let mut scan = tree();
+            scan.nodes[3].is_dir = false;
+            scan.nodes[3].size = size;
+            scan.compute_totals();
+            ScanSnapshot::new(&Arc::new(scan), time, true).unwrap()
+        };
+        let ready = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let jobs = [17, 31].map(|size| {
+                let snapshot = snapshot(size, taken);
+                let (ready, base) = (&ready, &base);
+                scope.spawn(move || {
+                    ready.wait();
+                    assert!(snapshot.write(base, || policy).is_none());
+                })
+            });
+            for job in jobs { job.join().unwrap(); }
+        });
+        let sizes = |full| {
+            let mut sizes: Vec<_> = history::list(&base).iter().filter(|e| e.full == full)
+                .map(|e| history::load(e).unwrap().nodes[0].size).collect();
+            sizes.sort_unstable();
+            sizes
+        };
+        assert_eq!(sizes(true), [17, 31]);
+        assert_eq!(sizes(false), [17, 31]);
+        for (seconds, size) in [(1, 47), (2, 79)] {
+            assert!(snapshot(size, taken + Duration::from_secs(seconds)).write(&base, || policy).is_none());
+        }
+        assert_eq!(sizes(true), [47, 79]);
+        assert_eq!(sizes(false), [17, 31, 47, 79]);
+    }
+
+    #[test]
+    fn history_writer_reports_a_refused_store_without_touching_it() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "history-writer-error").unwrap();
+        let base = dir.path().join("snapshots");
+        std::fs::write(&base, b"keep").unwrap();
+        let policy = history::Retention::parse(|key| (key == "snapshots").then_some("1"));
+        let pending = ScanSnapshot::new(&Arc::new(tree()), SystemTime::now(), true).unwrap();
+        let warning = pending.write(&base, || policy).unwrap();
+        assert!(warning.starts_with("History couldn't save this scan: "));
+        assert_eq!(std::fs::read(&base).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn history_matches_released_1_0_16_full_keyframe_and_delta_fixtures() {
+        use sprawl_advisor::snapshot::FILES_HERE;
+        use sprawl_core::ROOT;
+        use std::time::UNIX_EPOCH;
+
+        // These files were written by Pending::save_retained at tag v1.0.16. The delta
+        // stores the original keyframe's name, so keep the names when staging the fixture.
+        let fixtures = [
+            ("1800000000.18d04-0-18f010886314120c.fo.dtsn", include_bytes!("../tests/fixtures/history-1.0.16/1800000000.18d04-0-18f010886314120c.fo.dtsn").as_slice()),
+            ("1800000000.18d04-0-18f010886314120c.full.dtsn", include_bytes!("../tests/fixtures/history-1.0.16/1800000000.18d04-0-18f010886314120c.full.dtsn").as_slice()),
+            ("1800000001.18d04-5-18f0108868e2197c.df.dtsn", include_bytes!("../tests/fixtures/history-1.0.16/1800000001.18d04-5-18f0108868e2197c.df.dtsn").as_slice()),
+            ("1800000001.18d04-5-18f0108868e2197c.full.dtsn", include_bytes!("../tests/fixtures/history-1.0.16/1800000001.18d04-5-18f0108868e2197c.full.dtsn").as_slice()),
+        ];
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "history-1.0.16").unwrap();
+        let released = dir.path().join("released").join("Sprawl").join("snapshots");
+        let current = dir.path().join("current").join("Sprawl").join("snapshots");
+        let root = r"C:\SprawlHistoryFixture";
+        let bucket = "v3-627491ff7a56c92d102c3cad731989ba6396373edbbdce73119c128809311290";
+        let input = released.join(bucket);
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(input.join("root.txt"), root).unwrap();
+        for (name, bytes) in fixtures { std::fs::write(input.join(name), bytes).unwrap(); }
+
+        let released = history::list(&released);
+        assert_eq!(released.len(), 4);
+        assert_eq!(released.iter().filter(|e| e.delta).count(), 1);
+        let first = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        for e in &released {
+            let tree = history::load(e).unwrap();
+            assert_eq!(tree.root_path, std::path::Path::new(root));
+            let size = if e.taken == first { 17 } else { assert_eq!(e.taken, first + Duration::from_secs(1)); 31 };
+            assert_eq!(tree.nodes[ROOT].size, size);
+            let file = if e.full { "saved.bin" } else { FILES_HERE };
+            assert!(tree.nodes.iter().any(|n| n.name == file && n.size == size));
+        }
+
+        let policy = history::Retention::parse(|key| (key == "snapshots").then_some("1"));
+        // Keep the second scan fresh so this fixture keeps both points as it ages.
+        let second = SystemTime::now().max(first + Duration::from_secs(1));
+        for e in released.iter().filter(|e| e.full) {
+            let tree = Arc::new(history::load(e).unwrap());
+            let taken = if e.taken == first { first } else { second };
+            let snapshot = ScanSnapshot::new(&tree, taken, true).unwrap();
+            assert!(snapshot.write(&current, || policy).is_none());
+        }
+        let saved = history::list(&current);
+        assert_eq!(saved.len(), 4);
+        for new in saved {
+            let old = released.iter().find(|e| (e.taken == first, e.full, e.delta) == (new.taken == first, new.full, new.delta)).unwrap();
+            assert_eq!(new.file.parent(), Some(current.join(bucket).as_path()));
+            // The delta body refers to a unique keyframe name. Full scans and keyframes
+            // should be byte compatible with the released files as written.
+            if !new.delta && old.taken == new.taken {
+                assert_eq!(std::fs::read(&new.file).unwrap(), std::fs::read(&old.file).unwrap());
+            }
+            assert_eq!(history::load(&new).unwrap().nodes[ROOT].size, history::load(old).unwrap().nodes[ROOT].size);
+        }
     }
 
     /// Astra R02: 200 GB removed and 10 GB grown is -190 GB, said with both parts.
