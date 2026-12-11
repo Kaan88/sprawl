@@ -92,6 +92,11 @@ fn the_window_flags_reach_the_window_through_the_routes() {
     assert_eq!(a.folders, [PathBuf::from(r"D:\Data")]);
     assert!(a.elevated_restart && a.advisor_restart && a.from_setup);
     assert_eq!((a.ticks, a.ticks_left), (vec![PathBuf::from(r"D:\Data\a b")], 3));
+    // Setup's start and an update's hand-off together: both reach the window
+    let sprawl_shell::legacy_args::Route::Open(rest) = sprawl_shell::legacy_args::route(&words(&["--from-setup", "--resume-update", "2.0.1"])) else { panic!("opens the window") };
+    let a = args_from(rest.into_iter()).unwrap();
+    assert!(a.from_setup && a.folders.is_empty());
+    assert_eq!(a.resume.as_deref(), Some("2.0.1"));
 }
 
 #[test]
@@ -99,19 +104,23 @@ fn setup_s_elevated_start_opens_again_as_the_user_and_reads_the_setting_only_the
     let pf = PathBuf::from(r"C:\Program Files\Sprawl\sprawl.exe");
     // a start Setup made, elevated, Always run off: again as the user, and this copy ends
     let mut m = Fake { elevated: true, protected: true, ..Fake::default() };
-    assert!(installed_copy_steps(&mut m, &[], true, || false));
+    assert!(installed_copy_steps(&mut m, &[], false, true, || false));
     assert_eq!(m.steps, [format!("unelevated {}", pf.display())]);
     // Always run on: stays elevated
     let mut m = Fake { elevated: true, protected: true, ..Fake::default() };
-    assert!(!installed_copy_steps(&mut m, &[], true, || true));
+    assert!(!installed_copy_steps(&mut m, &[], false, true, || true));
     assert!(m.steps.is_empty());
     // not from Setup: the setting is not read at all
     let mut m = Fake { elevated: true, protected: true, ..Fake::default() };
-    assert!(!installed_copy_steps(&mut m, &[], false, || panic!("the settings were read")));
+    assert!(!installed_copy_steps(&mut m, &[], false, false, || panic!("the settings were read")));
     // the per-user copy with one in Program Files: that one opens, with this copy's arguments
     let mut m = Fake { all_users: Some(pf.clone()), ..Fake::default() };
-    assert!(installed_copy_steps(&mut m, &words(&[r"D:\Data"]), false, || panic!("the settings were read")));
+    assert!(installed_copy_steps(&mut m, &words(&[r"D:\Data"]), false, false, || panic!("the settings were read")));
     assert_eq!(m.steps, [format!(r"spawn {} D:\Data", pf.display())]);
+    // an update's hand-off stays in this copy (1.0.16: no redirect with --resume-update)
+    let mut m = Fake { all_users: Some(pf.clone()), ..Fake::default() };
+    assert!(!installed_copy_steps(&mut m, &words(&["--resume-update", "2.0.1"]), true, false, || panic!("the settings were read")));
+    assert!(m.steps.is_empty());
 }
 
 #[test]

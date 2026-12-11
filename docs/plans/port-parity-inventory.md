@@ -25,7 +25,7 @@ Read-only audit by a GPT-6.2 Sol worker of `v1.0.16` against `port/next-preview`
 | 19 | PR 47, in review |
 | 20 | stand-in merged (PR 40, e163877f): `--check` exits quietly; full feature 2.1 |
 | 21 | stand-in merged (PR 40, e163877f): `--mcp` says 2.1; full feature 2.1 |
-| 22 | 22a merged (PR 42, bb389a4e); 22b PR 45, round 2 |
+| 22 | merged: 22a (PR 42, bb389a4e), 22b (PR 45, fb7efd3e) |
 | 23 | deferred to 2.1 |
 | 24 | not started |
 

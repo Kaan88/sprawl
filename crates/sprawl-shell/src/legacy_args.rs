@@ -9,9 +9,10 @@
 //!
 //! The installed copy's routes are sorted by the shared code (`sprawl_install::lifecycle::route`)
 //! and run by the caller: `--uninstall` is `setup::uninstall`, `--remove-per-user` is
-//! `lifecycle::remove_per_user_helper`. `--resume-update` (the update batch's) does nothing yet,
-//! quietly. The flags that only start a window (`--from-setup`, `--elevated-restart`,
-//! `--advisor`, `--tick <path>`, `--ticks-left <n>`) reach the window's parser as given.
+//! `lifecycle::remove_per_user_helper`. `--resume-update <version>` opens the window, which takes
+//! the hand-off (`update_apply::resume_request`) and installs that version. The flags that only
+//! start a window (`--from-setup`, `--elevated-restart`, `--advisor`, `--tick <path>`,
+//! `--ticks-left <n>`, `--resume-update <version>`) reach the window's parser as given.
 
 use std::ffi::OsString;
 use std::io::{BufRead, Read, Write};
@@ -27,14 +28,13 @@ pub enum Route {
     MigrateAlertTask,
     /// `--uninstall [/S]` (first): Settings > Apps. The caller runs `setup::uninstall`.
     Uninstall { silent: bool },
-    /// `--resume-update <version>` (anywhere): an elevated copy's hand-off. Nothing to resume yet.
-    ResumeUpdate,
     /// `--remove-per-user` (anywhere): the helper that removes the per-user copy. The caller runs
     /// `lifecycle::remove_per_user_helper`.
     RemovePerUser,
     /// Anything else opens the window, with the command line as given: 1.0.16's window flags
     /// (`--from-setup`, `--elevated-restart`, `--advisor`, `--tick <path>`, `--ticks-left <n>`)
-    /// are the window's parser's.
+    /// are the window's parser's, and an elevated copy's hand-off, `--resume-update <version>`
+    /// (anywhere), stays with its version for the window.
     Open(Vec<OsString>),
 }
 
@@ -58,9 +58,6 @@ pub fn route(args: &[OsString]) -> Route {
         sprawl_install::lifecycle::Route::RemovePerUser => return Route::RemovePerUser,
         sprawl_install::lifecycle::Route::Open => {}
     }
-    if text.contains(&"--resume-update") {
-        return Route::ResumeUpdate;
-    }
     Route::Open(args.to_vec())
 }
 
@@ -71,7 +68,7 @@ pub fn route(args: &[OsString]) -> Route {
 pub fn run_headless(route: &Route, input: impl BufRead, output: impl Write) -> Option<i32> {
     match route {
         Route::Open(_) | Route::Uninstall { .. } | Route::RemovePerUser => None,
-        Route::Check | Route::MigrateAlertTask | Route::ResumeUpdate => Some(0),
+        Route::Check | Route::MigrateAlertTask => Some(0),
         Route::Mcp => {
             serve_unavailable(input, output);
             Some(0)
@@ -165,7 +162,11 @@ mod tests {
         assert_eq!(routed(&["--migrate-alert-task"]), Route::MigrateAlertTask);
         assert_eq!(routed(&["--uninstall"]), Route::Uninstall { silent: false });
         assert_eq!(routed(&["--uninstall", "/S"]), Route::Uninstall { silent: true });
-        assert_eq!(routed(&["--resume-update", "2.0.0"]), Route::ResumeUpdate);
+        // the hand-off opens the window, which installs that version (update_apply)
+        assert_eq!(routed(&["--resume-update", "2.0.0"]), Route::Open(words(&["--resume-update", "2.0.0"])));
+        assert_eq!(routed(&["--from-setup", "--resume-update", "2.0.0"]), Route::Open(words(&["--from-setup", "--resume-update", "2.0.0"])), "the window's flags reach it too");
+        assert_eq!(routed(&["--resume-update", "--from-setup"]), Route::Open(words(&["--resume-update", "--from-setup"])), "its value is never read as a flag");
+        assert_eq!(headless(&routed(&["--resume-update", "2.0.0"]), "").0, None, "not headless: a window opens");
         assert_eq!(routed(&["--remove-per-user"]), Route::RemovePerUser);
         // the first-argument flags are the first argument only, as in 1.0.16
         assert_eq!(routed(&["C:\\Data", "--check"]), Route::Open(words(&["C:\\Data", "--check"])));
@@ -192,7 +193,7 @@ mod tests {
 
     #[test]
     fn check_and_the_other_no_ops_exit_zero_and_write_nothing() {
-        for line in [&["--check"][..], &["--migrate-alert-task"], &["--resume-update", "2.0.0"]] {
+        for line in [&["--check"][..], &["--migrate-alert-task"]] {
             let (code, out) = headless(&routed(line), "");
             assert_eq!(code, Some(0), "{line:?}");
             assert_eq!(out, "", "{line:?}");

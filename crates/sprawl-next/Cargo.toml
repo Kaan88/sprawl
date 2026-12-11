@@ -32,6 +32,8 @@ sprawl-map = { path = "../sprawl-map" }
 windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Globalization"] }
 
 [dev-dependencies]
+# The release file names, hashes and recovery folder name, for the update tests.
+sprawl-install = { path = "../sprawl-install" }
 # No test reads the real Recycle Bin's room for its figures.
 sprawl-shell = { path = "../sprawl-shell", features = ["test-support"] }
 # A Recycle Bin in a test's own folder (`recycle::Bin::new`): no test sends anything to the real one.
