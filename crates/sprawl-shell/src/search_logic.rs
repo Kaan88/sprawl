@@ -24,11 +24,14 @@ pub fn search_lens(tree: Option<&sprawl_core::Tree>, results: &[usize]) -> Optio
     }
 }
 
+pub const OTHER_TREE_NOTE: &str = "Only a result of the scan on screen is in the tree.";
+pub const OTHER_TREEMAP_NOTE: &str = "Only a result of the scan on screen is on the treemap.";
+
 /// The row menu's items that need the scan on screen: (item, its tip on the scan's row, its tip
 /// on a row from another drive or a saved scan).
 pub const SCAN_ONLY: &[(&str, &str, &str)] = &[
-    ("cInTree", "Show it in the tree", "Only a result of the scan on screen is in the tree."),
-    ("cMapHere", "Show where it sits on the treemap", "Only a result of the scan on screen is on the treemap."),
+    ("cInTree", "Show it in the tree", OTHER_TREE_NOTE),
+    ("cMapHere", "Show where it sits on the treemap", OTHER_TREEMAP_NOTE),
     ("cExpandAll", "Expand everything inside it", "Only a result of the scan on screen can be expanded."),
     ("cCopyInfo", "Copy the rows on screen as text", "Copy Name and Size copies the scan on screen's rows."),
 ];
@@ -39,6 +42,8 @@ pub const OVERWRITE_ONLY: &str = "Overwrite and delete works in Tree View and Fi
 /// The most results the row menu opens at once: Explorer starts a program for each result and a
 /// window for each folder holding picked files or picked itself.
 pub const MAX_OPEN: usize = 10;
+/// Above this many picks, Show in Explorer refuses before building paths or reading the disk.
+pub const MAX_EXPLORE_PICKS: usize = 5000;
 
 /// How many picked results Ctrl+C (copy as files) and Copy Path put on the clipboard at once.
 /// Each path is built and the clipboard's block made on the window's thread: Ctrl+A on a scan
@@ -190,15 +195,9 @@ pub fn picked_in_order(rows: &[(usize, usize)], marked: &std::collections::BTree
 pub fn nearest_existing(paths: &[std::path::PathBuf], exists: impl Fn(&std::path::Path) -> bool) -> (Vec<std::path::PathBuf>, usize, usize) {
     let (mut out, mut seen, mut gone, mut nowhere) = (Vec::new(), std::collections::HashSet::new(), 0, 0);
     for p in paths {
-        if exists(p) {
-            if seen.insert(p.clone()) {
-                out.push(p.clone());
-            }
-            continue;
-        }
-        match p.ancestors().skip(1).find(|a| exists(a)) {
+        match nearest_existing_path(p, &exists) {
             Some(a) => {
-                gone += 1;
+                gone += usize::from(a != p);
                 if seen.insert(a.to_path_buf()) {
                     out.push(a.to_path_buf());
                 }
@@ -207,6 +206,11 @@ pub fn nearest_existing(paths: &[std::path::PathBuf], exists: impl Fn(&std::path
         }
     }
     (out, gone, nowhere)
+}
+
+/// The path itself, or its nearest existing ancestor.
+pub fn nearest_existing_path(path: &std::path::Path, mut exists: impl FnMut(&std::path::Path) -> bool) -> Option<&std::path::Path> {
+    path.ancestors().find(|candidate| exists(candidate))
 }
 
 /// What Show in Explorer says when some of the `total` results were gone.
