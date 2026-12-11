@@ -28,6 +28,7 @@ pub mod shellmenu;
 pub mod admin_store;
 pub mod explorer_menu;
 pub mod cleanup_logic;
+pub mod manual_delete;
 pub mod wiping_logic;
 pub mod advisor_report;
 pub mod cleaners_rows;
