@@ -29,7 +29,8 @@ impl Next {
         let reads = self.page.slots.iter_mut().any(|s| s.body().is_some_and(|b| b.reads_folders()));
         let file_op = self.page.slots.iter().any(|s| s.file_op_running());
         let sealed = !self.saves || crate::clean_flow::process_sealed();
-        let busy = (sealed || self.page.header.job.is_some() || file_op || reads).then(|| md::BUSY.to_string());
+        // an update being applied is a file operation too (1.0.16's `delete_busy_refusal`)
+        let busy = (sealed || self.page.header.job.is_some() || file_op || reads || self.updater.applying).then(|| md::BUSY.to_string());
         let busy = busy.or_else(|| self.page.date_reading.then(|| md::READING_TIMES.to_string()));
         Scene {
             shown: self.page.shown_tree().cloned(),
@@ -391,6 +392,52 @@ mod tests {
         until(&mut n, |n| n.page.deleting.run.is_none());
         assert!(!shared.borrow().flow.file_op && shared.borrow().frozen().is_none());
         assert!(n.file_op_refusal(crate::advisor_page::WHY_SCAN_BUSY).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Update and restart waits while a manual Delete checks or runs (1.0.16's update refusal
+    /// counts the Advisor's file operations, a Delete among them), and says why.
+    #[test]
+    fn update_and_restart_waits_for_a_delete_and_its_check() {
+        use crate::update_steps::Effect;
+        let (mut n, base) = window("update-waits");
+        let offer = sprawl_shell::update_logic::Avail { version: "99.0.0".into(), notes: String::new(), files: Vec::new(), setup: None };
+        n.update_answer(crate::updates::Answer::Found(offer));
+        let hold = Arc::new(std::sync::Mutex::new(()));
+        n.page.deleting = crate::deleting::Deleting::with(Arc::new(Held(hold.clone())), Arc::new(|| {}));
+        n.page.cursor = Some(0);
+        n.delete_command(true);
+        assert!(n.page.deleting.checking(), "the Delete's check is out");
+        assert_eq!(n.update_now(), Effect::None);
+        assert_eq!(n.page.update_bar.as_ref().unwrap().says(), sprawl_shell::update_apply::BUSY);
+        assert!(!n.updater.applying);
+        until(&mut n, |n| n.page.deleting.modal());
+        let held = hold.lock().unwrap();
+        click_yes(&mut n);
+        assert!(n.page.deleting.run.is_some());
+        n.page.update_bar.as_mut().unwrap().set_status("", false);
+        assert_eq!(n.update_now(), Effect::None);
+        assert_eq!(n.page.update_bar.as_ref().unwrap().says(), sprawl_shell::update_apply::BUSY, "and while it runs");
+        drop(held);
+        until(&mut n, |n| n.page.deleting.run.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A manual Delete refuses while an update is being applied (1.0.16's `delete_busy_refusal`).
+    #[test]
+    fn a_delete_waits_for_an_update_being_applied() {
+        let (mut n, base) = window("delete-waits");
+        n.updater.applying = true;
+        assert_eq!(n.delete_scene().busy.as_deref(), Some(md::BUSY));
+        n.page.cursor = Some(0);
+        n.delete_command(true);
+        assert!(!n.page.deleting.checking() && n.page.deleting.run.is_none(), "no check, nothing deleted");
+        match n.page.deleting.modals.front() {
+            Some(crate::deleting::Modal::Notice { title, text, .. }) => assert_eq!((title.as_str(), text.as_str()), ("Not deleted", md::BUSY)),
+            _ => panic!("the refusal is said, not asked"),
+        }
+        n.updater.applying = false;
+        assert_eq!(n.delete_scene().busy, None);
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -1,9 +1,11 @@
 //! The update bar: what a signed newer release says (its title, what the user has, its notes)
 //! and three buttons, in the corner above the footer as the WinUI front end's update card.
 //!
-//! Update and restart is greyed here: applying an update is the next step of the port, so the
-//! bar says so plainly ([`INSTALL_LATER`]) and the button does nothing. Later hides the bar;
-//! Skip this version hides it and the window remembers the version.
+//! Update and restart applies it (`update_steps`), and the line under the notes says what that
+//! is doing or why it didn't work (1.0.16's `UpdateStatus`, in the warning colour). As in
+//! 1.0.16 the buttons stay as they are while it runs: a second press does nothing. Later hides
+//! the bar (an update already under way goes on); Skip this version hides it and the window
+//! remembers the version.
 
 use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
@@ -28,11 +30,6 @@ const PAD_Y: f32 = 10.0;
 const NOTES_MAX: f32 = 300.0;
 const BUTTON_H: f32 = 30.0;
 
-/// What the bar says while installing from it is not built: why Update and restart is grey.
-pub fn install_later(releases: &str) -> String {
-    format!("Installing from here comes before 2.0 ships. Until then, get the new Sprawl from {releases}.")
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Btn {
     Now,
@@ -49,6 +46,8 @@ pub enum Out {
     Used,
     Later,
     Skip,
+    /// Update and restart was pressed.
+    Now,
 }
 
 pub struct UpdateBar {
@@ -57,6 +56,8 @@ pub struct UpdateBar {
     sub: String,
     notes: String,
     status: String,
+    /// The line says a failure or a refusal (the warning colour), not what is under way.
+    status_warn: bool,
     rect: Rect,
     buttons: [Rect; 3],
     notes_area: Rect,
@@ -79,6 +80,7 @@ impl UpdateBar {
             sub,
             notes,
             status,
+            status_warn: true,
             rect: Rect::default(),
             buttons: [Rect::default(); 3],
             notes_area: Rect::default(),
@@ -107,6 +109,19 @@ impl UpdateBar {
         &self.status
     }
 
+    /// The line under the notes ("" for none): why applying didn't work or won't start
+    /// (`warn`: the warning colour, as 1.0.16's `UpdateStatus`), or what is under way (the
+    /// secondary text colour, so a download in progress doesn't read as a failure).
+    pub fn set_status(&mut self, status: &str, warn: bool) {
+        self.status = status.to_string();
+        self.status_warn = warn;
+    }
+
+    #[cfg(test)]
+    pub fn says_warning(&self) -> bool {
+        self.status_warn
+    }
+
     #[cfg(test)]
     pub fn notes_top(&self) -> f32 {
         self.scroll.top()
@@ -129,7 +144,6 @@ impl UpdateBar {
     }
 
     /// The bar's say in `event`, the pointer being at `pointer` (the wheel carries no place).
-    /// Update and restart is never an outcome: it is grey.
     pub fn event(&mut self, event: &Event, pointer: (f32, f32)) -> Out {
         if self.rect.w <= 0.0 {
             return Out::Unused;
@@ -149,7 +163,7 @@ impl UpdateBar {
                     self.hover = None;
                     return Out::Unused;
                 }
-                self.hover = self.button_at(*x, *y).filter(|b| *b != Btn::Now);
+                self.hover = self.button_at(*x, *y);
                 if self.rect.contains(*x, *y) || self.own_press { Out::Used } else { Out::Unused }
             }
             Event::PointerLeave => {
@@ -162,7 +176,7 @@ impl UpdateBar {
                     return Out::Unused;
                 }
                 self.own_press = true;
-                if let Some(b) = self.button_at(*x, *y).filter(|b| *b != Btn::Now) {
+                if let Some(b) = self.button_at(*x, *y) {
                     self.armed.press(b);
                 }
                 Out::Used
@@ -178,7 +192,8 @@ impl UpdateBar {
                 match self.armed.release(over.as_ref()) {
                     Some(Btn::Later) => Out::Later,
                     Some(Btn::Skip) => Out::Skip,
-                    _ => Out::Used,
+                    Some(Btn::Now) => Out::Now,
+                    None => Out::Used,
                 }
             }
             Event::Wheel { .. } if self.rect.contains(pointer.0, pointer.1) => {
@@ -223,7 +238,7 @@ impl UpdateBar {
         p.restore(clip);
         y += visible + 6.0;
         if !self.status.is_empty() {
-            let h = p.paragraph_wrapped(Face::Ui, 12.0, x, y, inner_w, &self.status, pal.warn, Wrap::Anywhere);
+            let h = p.paragraph_wrapped(Face::Ui, 12.0, x, y, inner_w, &self.status, if self.status_warn { pal.warn } else { pal.faint }, Wrap::Anywhere);
             y += h + 6.0;
         }
         let mut bx = x;
@@ -231,10 +246,8 @@ impl UpdateBar {
             let w = (p.measure(Face::Ui, 13.0, label) + 28.0).max(64.0);
             let r = Rect::new(bx, y, w, BUTTON_H);
             self.buttons[b as usize] = r;
-            let disabled = b == Btn::Now;
             let hovered = self.hover == Some(b);
             button::draw(p, pal, r, label, kind, button::Look {
-                disabled,
                 hovered,
                 pressed: hovered && self.armed.held() == Some(&b),
                 high_contrast,

@@ -38,4 +38,5 @@ pub mod later;
 pub mod legacy_args;
 pub mod jobs;
 pub mod update_logic;
+pub mod update_apply;
 pub mod remembered;
