@@ -14,7 +14,7 @@ use sprawl_advisor::{Finding, Remedy, RulePack, Source};
 use sprawl_core::Tree;
 
 use crate::advisor_findings::{fixture_privacy_rows, privacy_rows, PrivRow};
-use crate::advisor_logic::{inside_another, lens_code};
+use crate::advisor_logic::lens_code;
 
 pub struct Report {
     pub facts: Arc<Facts>,
@@ -259,7 +259,7 @@ fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, mea
     let nodes: Vec<Option<usize>> = findings.iter().map(|f| sprawl_advisor::find_path(tree, &f.path)).collect();
     let mut lens = vec![0u8; tree.nodes.len()];
     // inside another finding: shown, but its bytes are already in that one's
-    let counted: Vec<bool> = findings.iter().map(|f| !inside_another(&findings, f)).collect();
+    let counted: Vec<bool> = crate::advisor_logic::counted_of(&findings);
     for (f, n) in findings.iter().zip(&nodes) {
         let Some(n) = *n else { continue };
         let code = lens_code(f);
@@ -319,6 +319,9 @@ pub struct MapInputs {
     pub reclaim: Vec<u64>,
     /// The owning app of each node (an index into [`Report::apps`]).
     pub owners: Vec<Option<u32>>,
+    /// A code per node for what grew since the scan before (10 to 14, [`crate::advisor_follow::growth_lens`]);
+    /// empty when nothing grew or the report has no growth yet.
+    pub growth: Vec<u8>,
 }
 
 /// [`MapInputs`] of `r` over `t` (1.0.16's `views_cache`).
@@ -340,7 +343,8 @@ pub fn map_inputs(t: &Tree, r: &Report) -> MapInputs {
         }
     }
     let owners = if r.owners.len() == n { r.owners.clone() } else { Vec::new() };
-    MapInputs { risk, reclaim, owners }
+    let growth = r.growth.as_ref().map(|g| crate::advisor_follow::growth_lens(t, g)).filter(|l| l.iter().any(|&c| c > 0)).unwrap_or_default();
+    MapInputs { risk, reclaim, owners, growth }
 }
 
 #[cfg(test)]

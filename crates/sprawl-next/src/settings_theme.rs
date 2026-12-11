@@ -29,20 +29,20 @@ use crate::settings_rows::{self, Built};
 /// says it when the option is fixed. Everything else on the page is live. What each one needs is
 /// in the batch's report (the toolkit's missing look, or this window's wiring).
 pub const UNAVAILABLE: [(&str, &str); 14] = [
-    ("backdrop", "Not drawn yet: needs the live window"),
-    ("corners", "Not drawn yet: no corner sizes"),
-    ("chips", "Not drawn yet: no chip shapes here"),
-    ("tabs", "Not drawn yet: underline tabs only"),
-    ("controls", "Not drawn yet: no control shapes here"),
-    ("ticks", "Not drawn yet: no round ticks here"),
-    ("bars", "Not drawn yet: no gradient or thin bar"),
-    ("selection", "Not drawn yet: no accent bar"),
-    ("press", "Not drawn yet: no control uses it"),
-    ("motion", "Not drawn yet: goes with press feedback"),
-    ("finish", "Not drawn yet: no lit edges or glow"),
-    ("smalltext", "Not drawn yet: no explanation style"),
-    ("text", "Not drawn yet: no page text size"),
-    ("density", "Not drawn yet: no table row height"),
+    ("backdrop", sprawl_shell::later::THEME),
+    ("corners", sprawl_shell::later::THEME),
+    ("chips", sprawl_shell::later::THEME),
+    ("tabs", sprawl_shell::later::THEME),
+    ("controls", sprawl_shell::later::THEME),
+    ("ticks", sprawl_shell::later::THEME),
+    ("bars", sprawl_shell::later::THEME),
+    ("selection", sprawl_shell::later::THEME),
+    ("press", sprawl_shell::later::THEME),
+    ("motion", sprawl_shell::later::THEME),
+    ("finish", sprawl_shell::later::THEME),
+    ("smalltext", sprawl_shell::later::THEME),
+    ("text", sprawl_shell::later::THEME),
+    ("density", sprawl_shell::later::THEME),
 ];
 
 /// How many of the page's options are live.
@@ -420,7 +420,7 @@ impl ThemeUi {
 
     /// The presets as pictures, and the three buttons under them. Returns the height used.
     fn presets(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, d: &Draft, r: Rect, pointer: Pointer) -> f32 {
-        Self::heading(p, pal, r, "Preset", "sets every option; the looks not drawn yet are kept in it");
+        Self::heading(p, pal, r, "Preset", "sets every option; those that return in Sprawl 2.1 are kept in it");
         let card = Rect::new(r.x, r.y + HEADING_H, r.w, PRESET_H);
         p.frame(card, 8.0, ink.card, pal.line);
         let current = d.preset();

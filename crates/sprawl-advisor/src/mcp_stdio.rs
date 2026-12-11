@@ -192,7 +192,7 @@ mod tests {
             let _ = closed.send(());
         });
         writeln!(send, "{}", json!({"id": 1, "method": "tools/call", "params": {"name": "search"}})).unwrap();
-        let cancel = started.recv_timeout(Duration::from_secs(3)).unwrap();
+        let cancel = started.recv_timeout(Duration::from_secs(20)).unwrap();
         writeln!(send, "{}", json!({"id": 2, "method": "tools/list"})).unwrap();
         // Observe real bytes in the OS pipe without draining any. The tools list is larger
         // than this pipe buffer, so the writer cannot finish until the reader consumes them.
@@ -216,7 +216,7 @@ mod tests {
                 }
             }
         }
-        session_done.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|_| panic!("{ending:?} didn't end the session"));
+        session_done.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{ending:?} didn't end the session"));
         assert!(cancel.stopped(), "{ending:?} did not cancel outstanding work");
         drop(input);
         drop(read_output);

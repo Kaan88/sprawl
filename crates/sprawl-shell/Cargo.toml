@@ -4,9 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The Recycle Bin's room as a test sets it (`cleanup_logic::TEST_ROOMS`), for a front end's
+# tests. Never on in a release build.
+test-support = []
+
 [dependencies]
 sprawl-core = { path = "../sprawl-core" }
 sprawl-advisor = { path = "../sprawl-advisor" }
+sprawl-install = { path = "../sprawl-install" }
+serde_json = "1"
 
 [dependencies.windows]
 version = "0.62"
@@ -26,4 +33,4 @@ features = [
 
 [dev-dependencies]
 sprawl-advisor = { path = "../sprawl-advisor", features = ["test-support"] }
-serde_json = "1"
+ed25519-dalek = "2"

@@ -50,7 +50,6 @@ use mdshared_ui::keys::KeyName;
 use mdshared_ui::press::Armed;
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use sprawl_advisor::cleaners::{Class, Presence, GROUPS};
-use sprawl_advisor::config::Provider;
 use sprawl_advisor::memory::Memory;
 use sprawl_advisor::{Finding, Risk, Source};
 use sprawl_core::{Progress, Tree};
@@ -70,20 +69,15 @@ pub const USUAL_TICKS_KEY: &str = "clUsualTicks";
 const FRESH_SECS: u64 = 300;
 /// How long a look at the programs running stays good (1.0.16's `cleaner_procs`).
 const PROCS_FRESH: Duration = Duration::from_secs(3);
-/// What the bar says for a button whose step is not built yet (the Settings page's wording).
-pub const NOT_HERE_AI: &str = "Not available here: this preview does not ask the AI.";
-pub const NOT_HERE_SETTING: &str = "Not available here: change it in Sprawl's Settings.";
-pub const NOT_HERE_FETCH: &str = "Not available here: this preview does not fetch them.";
-pub const NOT_HERE_APPROVE: &str = "Not available here: this preview does not change your rules.";
+/// What the Preview says when its numbers aren't what a run frees now ([`CleanersPage::preview_stale`]).
+pub const PREVIEW_STALE: &str = "The ticks or a setting changed since: preview again for these numbers.";
 /// Why a control can't be used now: what a press on it says.
 pub const WHY_NOT_READ: &str = "Nothing is listed yet: wait for the read of the folders the cleaners look at.";
 pub const WHY_BUSY: &str = "The folders the cleaners look at are being read now.";
 pub const WHY_NO_USUAL: &str = "None of your usual ones is here to tick, or they are all ticked already.";
-pub const WHY_FETCH_OFF: &str = "Community cleaners are turned off: turn them on in Settings > AI and connections.";
 /// Review and Preview with nothing ticked, and Preview while it counts.
 pub const WHY_NOTHING_TICKED: &str = "Nothing is ticked: tick what should go first.";
 pub const WHY_COUNTING: &str = "Preview is counting what would go now.";
-pub const WHY_OFFLINE: &str = "Sprawl is set to stay offline: change it in Settings > AI and connections.";
 const MEMORY_SAVE_SUMMARY: &str = "Couldn't save Advisor memory. See Details.";
 const AMBER_WARNING: &str = "takes time to get back";
 const MEMORY_READ_SUMMARY: &str = "Couldn't read Advisor memory. Saving is off. See Details.";
@@ -154,17 +148,11 @@ pub enum Hit {
     GoalTick,
     Preview,
     Review,
-    AskTab,
     KeepMore,
     Definition,
     Files,
     Explorer,
-    AskPart,
-    Fetch,
-    CommunitySwitch,
     LeftOut,
-    Approve,
-    AskUnknown,
     /// The list's scroll bar, the details pane's and the rail's.
     ListBar,
     SideBar,
@@ -173,6 +161,9 @@ pub enum Hit {
     Flow(FlowHit),
     /// Preview's Close.
     PreviewClose,
+    /// The details pane's two tabs: Details, and Ask the AI (which says it returns in 2.1).
+    PaneDetails,
+    PaneAsk,
 }
 
 impl From<FlowHit> for Hit {
@@ -198,6 +189,9 @@ pub struct Own {
 
 struct TickEligibility {
     why_not: Option<&'static str>,
+    /// A run would take it once ticked (the run's rule, for this account): what is inside
+    /// another is then judged by the ticked items only, not by the report as `why_not` is.
+    runs: bool,
     other_account: bool,
     held: bool,
     quiet: bool,
@@ -217,6 +211,7 @@ impl TickEligibility {
     fn gather(report: &Report, home: Option<&Path>, held: impl Fn(&Finding) -> bool) -> Vec<Self> {
         report.findings.iter().zip(&report.counted).map(|(f, &counted)| Self {
             why_not: untickable_in(f, counted, home),
+            runs: untickable_in(f, true, home).is_none(),
             other_account: sprawl_advisor::finding::other_account(&f.path, home),
             held: held(f),
             quiet: report.quiet.contains(&key(&f.path)),
@@ -245,7 +240,7 @@ fn fixture_tool_held(f: &Finding, owner_tools: bool) -> bool {
 }
 
 /// What a read's report shows that is worked out once with it: the folders no cleaner knows,
-/// what the AI's proposed cleaners match now, who answers the AI, and the community cleaners'
+/// what the AI's proposed cleaners match now, and the community cleaners'
 /// fetch.
 #[derive(Clone, Debug, Default)]
 pub struct Derived {
@@ -253,12 +248,11 @@ pub struct Derived {
     /// By the proposed cleaner's id: how many parts and bytes it matches now (None: it can't be
     /// matched against this read).
     pub proposals: HashMap<String, Option<(usize, u64)>>,
-    pub ai: Provider,
     pub community: sprawl_advisor::community::Status,
 }
 
 impl Derived {
-    /// Worked out for `tree` and `catalogue`, with `memory`'s proposals; the AI's config and the
+    /// Worked out for `tree` and `catalogue`, with `memory`'s proposals; the
     /// community's status come from the live profile only.
     pub fn of(tree: &Tree, catalogue: &[sprawl_advisor::cleaners::CleanerDef], memory: &Memory, fixture: Option<&sprawl_advisor::privacy::Places>) -> Derived {
         let mut unclaimed = match fixture {
@@ -270,8 +264,8 @@ impl Derived {
         };
         unclaimed.truncate(UNCLAIMED_MAX);
         let proposals = memory.cleaner_proposals.iter().map(|p| (p.cleaner.id.clone(), sprawl_advisor::cleaners::match_now(tree, &p.cleaner).ok())).collect();
-        let (ai, community) = if fixture.is_none() { (sprawl_advisor::config::AiConfig::load().provider, sprawl_advisor::community::status()) } else { (Provider::Off, Default::default()) };
-        Derived { unclaimed, proposals, ai, community }
+        let community = if fixture.is_none() { sprawl_advisor::community::status() } else { Default::default() };
+        Derived { unclaimed, proposals, community }
     }
 }
 
@@ -462,6 +456,10 @@ pub struct CleanersPage {
     pub(crate) inline: bool,
     /// What this run lets the page read and write.
     pub policy: Policy,
+    /// A test's [`World`](clean_flow::World) for the flow, in place of the app's own: no test
+    /// reads the real Keep list for its figures.
+    #[cfg(test)]
+    pub(crate) test_world: Option<std::rc::Rc<dyn clean_flow::World>>,
     /// A picture's fixture: the folder that stands for the system drive (`SystemDrive`), which
     /// every folder of the user's the read looks in is inside. Its paths are shown from `C:`.
     pub fixture: Option<PathBuf>,
@@ -522,6 +520,8 @@ pub struct CleanersPage {
     pub left_shown: bool,
     pub list_scroll: f32,
     pub side_scroll: f32,
+    /// The pane's Ask the AI tab is on show.
+    pub ask: bool,
     pub rail_scroll: f32,
     /// The summary's height (and the legend's width it was laid out for) held while a clean-up
     /// runs or its result shows: a read made under the result (at the run's end, after a Put
@@ -580,6 +580,8 @@ impl CleanersPage {
             picture: false,
             inline: false,
             policy,
+            #[cfg(test)]
+            test_world: None,
             fixture: None,
             reader,
             procs_reader,
@@ -617,6 +619,7 @@ impl CleanersPage {
             left_shown: false,
             list_scroll: 0.0,
             side_scroll: 0.0,
+            ask: false,
             rail_scroll: 0.0,
             summary_held: None,
             reveal: false,
@@ -935,6 +938,15 @@ impl CleanersPage {
         if goal_ticks.as_ref().is_some_and(|old| old != self.cleanup.ticked()) {
             self.goal_amber = None;
         }
+        // what each "up to" item of the read would free, counted on the disk as it arrives
+        // (WinUI's `cleanup_measure_report` on a read)
+        if self.counts_live() {
+            let world = self.world();
+            if let Some(o) = self.own.as_ref() {
+                let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
+                clean_flow::measure_report(&mut self.cleanup, &a, &self.memory, &*world);
+            }
+        }
     }
 
     /// The tab opened: its remembered ticks are put back once a report is there, never while a
@@ -1137,11 +1149,30 @@ impl CleanersPage {
         self.cleanup.is_reviewing() && self.flow.origin == Some(Origin::Cleaners) && self.cleanup.running().is_none()
     }
 
-    /// The ticks bound to this page's read (1.0.16's `cleanup_context_sync`, done on each draw).
+    /// The flow's [`World`](clean_flow::World) for this run: the app's own, sealed when the run
+    /// may write nothing of the user's (a test's own in its place).
+    pub(crate) fn world(&self) -> std::rc::Rc<dyn clean_flow::World> {
+        #[cfg(test)]
+        if let Some(w) = &self.test_world {
+            return w.clone();
+        }
+        std::rc::Rc::new(clean_flow::Live { sealed: !self.policy.persist })
+    }
+
+    /// This run counts what the "up to" items would free on the disk: never a picture's or a
+    /// sealed one, which read nothing live (as the Advisor's).
+    pub(crate) fn counts_live(&self) -> bool {
+        !self.picture && self.policy.persist && !clean_flow::process_sealed()
+    }
+
+    /// The ticks bound to this page's read (1.0.16's `cleanup_context_sync`, done on each draw):
+    /// bound to it from the Advisor's report, its "up to" items are counted again for it.
     fn sync_flow(&mut self) {
+        let world = self.world();
+        let count = self.counts_live();
         if let Some(o) = self.own.as_ref() {
             let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
-            if clean_flow::sync(&mut self.cleanup, Some(&a)) {
+            if clean_flow::sync_counting(&mut self.cleanup, &a, &self.memory, &*world, count) {
                 self.preview = None;
             }
         }
@@ -1152,11 +1183,12 @@ impl CleanersPage {
         let Some(o) = self.own.as_ref() else { return };
         let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
         clean_flow::sync(&mut self.cleanup, Some(&a));
-        let world = clean_flow::Live { sealed: !self.policy.persist };
-        match clean_flow::open_review(&mut self.cleanup, &a, &self.memory, &mut self.procs, &world) {
+        let world = self.world();
+        let count = self.counts_live();
+        match clean_flow::open_review(&mut self.cleanup, &a, &self.memory, &mut self.procs, &*world, count) {
             clean_flow::Opened::Review => {
                 let root = o.tree.root_path.clone();
-                let shown = clean_flow::privacy_shown(&self.cleanup, &a, &self.memory, &world);
+                let shown = clean_flow::privacy_shown(&self.cleanup, &a, &self.memory, &*world);
                 self.flow.opened(Origin::Cleaners, &root, shown);
             }
             clean_flow::Opened::Nothing => {}
@@ -1186,10 +1218,10 @@ impl CleanersPage {
             self.flow.said = clean_flow::Refusal::Context.words();
             return;
         }
+        let world = self.world();
         let a = self.own.as_ref().map(|o| Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on });
         let hold = clean_flow::Hold { memory: &mut self.memory, memory_error: self.memory_error.as_deref(), recycle_on: self.recycle_on, procs: &mut self.procs, busy: busy || self.flow.file_op, memory_changed: &mut changed };
-        let world = clean_flow::Live { sealed: !self.policy.persist };
-        let mut out = clean_flow::act(&mut self.cleanup, &mut self.flow, h, a.as_ref(), hold, &world);
+        let mut out = clean_flow::act(&mut self.cleanup, &mut self.flow, h, a.as_ref(), hold, &*world);
         if out.save_memory {
             self.save_memory();
         }
@@ -1207,7 +1239,22 @@ impl CleanersPage {
     /// memory saved, and, when it was this page's, its folders read again (1.0.16's
     /// `cleanup_poll` and `cleanup_finish`). True when something on screen changed.
     pub fn poll_flow(&mut self) -> bool {
-        let p = clean_flow::poll(&mut self.cleanup, &mut self.memory);
+        let world = self.world();
+        let p = clean_flow::poll(&mut self.cleanup, &mut self.memory, &mut self.flow.keeps, &*world);
+        if p.recount {
+            // made here when the ticks are bound to this tab's read and this run counts (a
+            // picture's or a sealed one reads nothing of the disk for its figures); else it is
+            // left owed to the Advisor, which makes it for its report or, counting nothing
+            // either, lets it go
+            let made = match self.own.as_ref().filter(|_| self.counts_live()) {
+                Some(o) => {
+                    let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
+                    clean_flow::recount(&mut self.cleanup, &a, &self.memory, &*world)
+                }
+                None => false,
+            };
+            self.flow.recount_owed = !made;
+        }
         if let Some(e) = p.ended {
             let root = self.flow.root.clone();
             self.flow.ended(e, root.as_deref());
@@ -1245,15 +1292,22 @@ impl CleanersPage {
             return;
         }
         let spare = clean_flow::spare(&a, &self.memory);
-        let work: Vec<(String, String, PathBuf, Option<sprawl_advisor::clean::Action>)> =
-            picked.into_iter().map(|(_, f)| (f.title.clone(), key(&f.path), f.path.clone(), sprawl_advisor::clean::action(&f).map(|a| a.0))).collect();
+        // counted in the plan the ticks make, each where the run sends it, with the Keep list
+        // the worker would load, as the run counts (WinUI's `preview_start` after PR 27)
+        let world = self.world();
+        match clean_flow::keeps_now(&self.memory, &*world) {
+            Ok(keeps) => self.cleanup.set_keeps(&keeps),
+            Err(_) => self.cleanup.keeps_unreadable(),
+        }
+        let sel = self.cleanup.selection(self.recycle_on);
+        let work: Vec<(String, String, Option<sprawl_shell::cleanup_logic::CountJob>)> = picked.into_iter().map(|(_, f)| (f.title.clone(), key(&f.path), sel.job(&f))).collect();
         let (tx, rx) = channel();
         let job = move || {
             let items = work
                 .into_iter()
-                .map(|(title, key, path, action)| {
-                    let got = action.and_then(|a| sprawl_advisor::clean::preview(&path, &a, &spare, sprawl_shell::cleaners_logic::PREVIEW_FILES));
-                    sprawl_shell::cleaners_logic::PrevItem { title, key, got }
+                .map(|(title, key, job)| {
+                    let (got, counted) = job.and_then(|j| j.preview(&spare, sprawl_shell::cleaners_logic::PREVIEW_FILES)).unzip();
+                    sprawl_shell::cleaners_logic::PrevItem { title, key, got, counted }
                 })
                 .collect::<Vec<_>>();
             let _ = tx.send(items);
@@ -1278,8 +1332,8 @@ impl CleanersPage {
             Err(TryRecvError::Disconnected) => Vec::new(),
         };
         for it in &items {
-            if let Some(g) = &it.got {
-                self.cleanup.insert_measured(it.key.clone(), g.bytes);
+            if let Some(c) = &it.counted {
+                self.cleanup.note_counted(it.key.clone(), c.clone());
             }
         }
         let mut keys: Vec<String> = items.iter().map(|it| it.key.clone()).collect();
@@ -1287,6 +1341,20 @@ impl CleanersPage {
         self.preview = Some(sprawl_shell::cleaners_logic::PreviewRun::Done(items, keys));
         self.touch();
         true
+    }
+
+    /// Whether a Preview's numbers (`items`, made for the ticks `keys`) aren't what a run frees
+    /// now: made for other ticks, or counted in another selection than the one now (a setting,
+    /// the Recycle Bin setting, a Keep added since, a new report), as WinUI's Preview card
+    /// tells it after PR 27.
+    pub fn preview_stale(&self, items: &[sprawl_shell::cleaners_logic::PrevItem], keys: &[String]) -> bool {
+        if self.preview_keys() != keys {
+            return true;
+        }
+        let Some(r) = self.report() else { return true };
+        let ticked = self.cleanup.ticked_findings(&r.findings, &r.counted);
+        let sel = self.cleanup.selection(self.recycle_on);
+        items.iter().any(|it| it.counted.as_ref().is_some_and(|c| !ticked.iter().any(|(_, f)| key(&f.path) == it.key && c.is_of(&sel, f))))
     }
 
     /// The keys of the ticked findings now, sorted (to tell a preview made for other ticks).
@@ -1333,7 +1401,7 @@ impl CleanersPage {
     /// A part's size as it really is, and whether all of it was counted.
     pub fn part_true(&self, p: &PartRow) -> (u64, bool) {
         match self.report() {
-            Some(r) => rows::part_true(r, p, self.cleanup.measured()),
+            Some(r) => rows::part_true(r, p, |f| self.cleanup.review_size(f, self.recycle_on)),
             None => (0, true),
         }
     }
@@ -1395,8 +1463,11 @@ impl CleanersPage {
         self.own.as_ref().is_some_and(|o| o.eligibility[i].why_not.is_none())
     }
 
+    /// The ticked findings as a run takes them (the bar, the review and the run agree): what is
+    /// inside another is judged by the ticked items only, not by the report, so a ticked row in a
+    /// parent the report gained since still counts here, as it runs.
     fn ticked_findings(&self, r: &Report) -> Vec<(usize, Finding)> {
-        self.cleanup.ticked_findings_in(&r.findings, |i| self.tickable(i))
+        self.cleanup.ticked_findings_in(&r.findings, |i| self.own.as_ref().is_some_and(|o| o.eligibility[i].runs))
     }
 
     /// The findings an application's tick takes: its safe and amber space parts (privacy parts
@@ -1759,8 +1830,8 @@ impl CleanersPage {
         let Some(r) = self.report() else { return (0, 0, 0, false, 0) };
         let picked = self.ticked_findings(r);
         let privacy = if self.privacy_on { self.cleanup.ticked_privacy(&r.privacy).len() } else { 0 };
-        let bytes = picked.iter().map(|(_, f)| self.cleanup.review_size(f).0).sum();
-        let up_to = picked.iter().any(|(_, f)| self.cleanup.review_size(f).1);
+        let bytes = picked.iter().map(|(_, f)| self.cleanup.review_size(f, self.recycle_on).0).sum();
+        let up_to = picked.iter().any(|(_, f)| self.cleanup.review_size(f, self.recycle_on).1);
         let on_disk = picked.iter().map(|(_, f)| f.bytes).sum();
         (picked.len(), privacy, bytes, up_to, on_disk)
     }
@@ -1778,7 +1849,7 @@ impl CleanersPage {
         let mut bytes = 0;
         let mut up_to = false;
         for (f, _) in o.report.findings.iter().zip(&o.eligibility).filter(|(f, e)| e.bulk(f) && safe_tick_candidate(f)) {
-            let (size, estimate) = self.cleanup.review_size(f);
+            let (size, estimate) = self.cleanup.review_size(f, self.recycle_on);
             bytes += size;
             up_to |= estimate;
             keys.insert(key(&f.path));
@@ -1836,6 +1907,10 @@ impl CleanersPage {
     /// click sequence is swallowed (`flow.rows_moved`, follow-up 2 to PR 24).
     pub fn act(&mut self, hit: &Hit) -> bool {
         let above = self.around_result();
+        // picking a part or a privacy row brings its details back
+        if matches!(hit, Hit::Part(..) | Hit::Privacy(_)) {
+            self.ask = false;
+        }
         let changed = self.act_now(hit);
         let now = self.around_result();
         if above.is_some() && now.is_some() && above != now {
@@ -1968,6 +2043,8 @@ impl CleanersPage {
                     self.preview_start();
                 }
             }
+            Hit::PaneDetails => self.ask = false,
+            Hit::PaneAsk => self.ask = true,
             Hit::PreviewClose => {
                 self.preview = None;
                 if self.sel == Some(Sel::Preview) {
@@ -1980,10 +2057,6 @@ impl CleanersPage {
                 }
             }
             Hit::Flow(h) => self.flow_act(h),
-            Hit::AskTab | Hit::AskPart | Hit::AskUnknown => self.note = Some(NOT_HERE_AI.into()),
-            Hit::Fetch => self.note = Some(NOT_HERE_FETCH.into()),
-            Hit::CommunitySwitch => self.note = Some(NOT_HERE_SETTING.into()),
-            Hit::Approve => self.note = Some(NOT_HERE_APPROVE.into()),
             Hit::LeftOut => self.left_shown = !self.left_shown,
             Hit::KeepMore => self.keep_more(),
             Hit::Definition => {
@@ -2108,8 +2181,8 @@ impl CleanersPage {
         self.cleanup.select_enough(ticked);
         let size = crate::listing::size;
         let picked = self.ticked_findings(r);
-        let got: u64 = picked.iter().map(|(_, f)| self.cleanup.review_size(f).0).sum();
-        let up_to = if picked.iter().any(|(_, f)| self.cleanup.review_size(f).1) { "up to " } else { "" };
+        let got: u64 = picked.iter().map(|(_, f)| self.cleanup.review_size(f, self.recycle_on).0).sum();
+        let up_to = if picked.iter().any(|(_, f)| self.cleanup.review_size(f, self.recycle_on).1) { "up to " } else { "" };
         // what costs something to get back is named, so it isn't ticked unnoticed: a warning
         // the bar keeps
         let amber: Vec<String> = picked.iter().filter(|(_, f)| f.risk == Risk::Amber).map(|(_, f)| f.title.clone()).collect();
@@ -2674,6 +2747,9 @@ impl CleanersPage {
                     if what == "privacy-sel" {
                         self.reveal = true;
                     }
+                }
+                "ask" => {
+                    self.act(&Hit::PaneAsk);
                 }
                 "safe" => {
                     self.act(&Hit::TickSafe);

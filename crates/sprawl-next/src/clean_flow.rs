@@ -28,7 +28,7 @@ use sprawl_advisor::memory::Memory;
 use sprawl_advisor::{Finding, Risk, Source};
 use sprawl_core::Tree;
 use sprawl_shell::advisor_report::Report;
-use sprawl_shell::cleanup_logic::{counts_as_space, key, Cleanup, Running, SelectionContext};
+use sprawl_shell::cleanup_logic::{counts_as_space, key, Cleanup, Running, SavedStamp, Selection, SelectionContext, WorkerKeeps};
 
 /// The report a review and a clean-up are for, and what it was made from: the whole scan (never
 /// a filtered view of it) and when it began, or the Cleaners tab's own read.
@@ -60,11 +60,25 @@ pub trait World {
     fn admin_allows(&self) -> Result<(), String>;
     /// The Keep list as it is on disk now ([`sprawl_advisor::memory::refresh_keeps`]).
     fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String>;
+    /// The Keep list as a run's worker would load it, for the counts: the same read as
+    /// [`refresh_keeps`](Self::refresh_keeps) (PR 27: every count is made with the list the
+    /// worker would use, another window's Keeps included).
+    fn count_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
+        self.refresh_keeps(keep)
+    }
+    /// The saved memory file's time and size ([`sprawl_advisor::memory::saved_stamp`]): the
+    /// saved Keep list is read again for the counts only when they changed.
+    fn saved_keeps(&self) -> SavedStamp;
+    /// The read of the Keep list a count's worker makes, on that worker (never the window's
+    /// thread): what [`count_keeps`](Self::count_keeps) reads.
+    fn keeps_reader(&self) -> sprawl_shell::cleanup_logic::KeepsRead;
     /// The programs running now (None: Windows couldn't say).
     fn procs(&self) -> Option<HashSet<String>>;
-    /// A privacy part's exact files and the rows a database edit would take out, as the
-    /// executor's own preview reads them now (None: they couldn't be read).
-    fn privacy_preview(&self, f: &Finding, spare: &Spare) -> Option<(Vec<(PathBuf, u64)>, u64)>;
+    /// A privacy part as the executor's own preview reads it now, counted in the reviewed
+    /// selection `sel` (its plan, its Keep list) as WinUI's confirmation reads it: its exact
+    /// files, the rows a database edit would take out, why it is held when that can be said
+    /// plainly, and a database's side files (None: it couldn't be read).
+    fn privacy_preview(&self, f: &Finding, sel: &Selection, spare: &Spare) -> Option<clean::Preview>;
     /// A registry part's values now: how many, and their fingerprint (None: couldn't be read).
     fn registry_values(&self, part: &str) -> Option<(usize, u64)>;
 }
@@ -125,13 +139,37 @@ impl World for Live {
         sprawl_advisor::memory::refresh_keeps(keep)
     }
 
+    fn count_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
+        // a sealed run reads none of the user's files for its figures (and runs nothing)
+        if self.sealed {
+            return Ok(());
+        }
+        sprawl_advisor::memory::refresh_keeps(keep)
+    }
+
+    fn saved_keeps(&self) -> SavedStamp {
+        if self.sealed {
+            return None;
+        }
+        sprawl_advisor::memory::saved_stamp()
+    }
+
+    fn keeps_reader(&self) -> sprawl_shell::cleanup_logic::KeepsRead {
+        // a sealed run reads none of the user's files for its figures
+        if self.sealed {
+            return Box::new(|_| Ok(()));
+        }
+        Box::new(sprawl_advisor::memory::refresh_keeps)
+    }
+
     fn procs(&self) -> Option<HashSet<String>> {
         sprawl_advisor::procs::running()
     }
 
-    fn privacy_preview(&self, f: &Finding, spare: &Spare) -> Option<(Vec<(PathBuf, u64)>, u64)> {
-        let (act, _) = clean::action(f)?;
-        clean::preview(&f.path, &act, spare, 0).map(|p| (p.biggest, p.rows))
+    fn privacy_preview(&self, f: &Finding, sel: &Selection, spare: &Spare) -> Option<clean::Preview> {
+        // the selection's job: its plan and the Keep list the worker would load, whatever
+        // `spare` holds (WinUI's `privacy_review_xaml`)
+        sel.job(f)?.preview(spare, 0).map(|(p, _)| p)
     }
 
     fn registry_values(&self, part: &str) -> Option<(usize, u64)> {
@@ -159,13 +197,30 @@ pub struct ShownPart {
     pub rows: u64,
     /// A registry part: how many values would go, and their fingerprint.
     pub values: Option<(usize, u64)>,
+    /// The executor's preview it was read from (None: a registry part, or it couldn't be read):
+    /// why it is held when that can be said plainly ([`clean::Preview::held`]), a database's
+    /// side files ([`clean::Preview::sides`]), and what the confirmation's receipt for a
+    /// database edit is made from ([`Cleanup::note_edit_review`]).
+    pub preview: Option<clean::Preview>,
 }
 
 impl ShownPart {
     /// The review showed it as one that runs: a registry part whose values were read, or a part
-    /// whose files were (else it said "Its files couldn't be read now: it will be held back").
+    /// whose files were (else it said why it will be held back).
     pub fn runnable(&self) -> bool {
-        self.values.is_some() || !self.files.is_empty()
+        self.values.is_some() || (!self.files.is_empty() && self.held().is_none())
+    }
+
+    /// Why the review says it will be held back, when that can be said plainly (a browser that
+    /// didn't close cleanly: [`sprawl_advisor::privacy::edit::UNCLEAN`]).
+    pub fn held(&self) -> Option<&str> {
+        self.preview.as_ref().and_then(|p| p.held.as_deref())
+    }
+
+    /// A database's side files beside it as the review read them, with their lengths: named
+    /// with it, since they are copied with it and SQLite may remove them.
+    pub fn sides(&self) -> &[(PathBuf, u64)] {
+        self.preview.as_ref().filter(|p| p.held.is_none() && !p.biggest.is_empty()).map_or(&[], |p| &p.sides)
     }
 }
 
@@ -177,9 +232,14 @@ impl PrivacyShown {
     }
 }
 
-/// The ticked privacy parts as the review opening now shows them ([`PrivacyShown`]).
+/// The ticked privacy parts as the review opening now shows them ([`PrivacyShown`]), each read
+/// in the reviewed selection (its plan, and the Keep list the worker would load, as the counts
+/// set it: [`measure`] runs first) as WinUI's confirmation reads it.
 pub fn privacy_shown(c: &Cleanup, a: &Active, memory: &Memory, world: &dyn World) -> PrivacyShown {
     let sp = spare(a, memory);
+    // in the reviewed selection, with the Keep list the run's worker would load, read now (as
+    // the review opens: the counts' worker reads its own); unreadable, nothing is read in it
+    let sel = c.selection(a.bin_on).with_keep(keeps_now(memory, world).ok());
     let mut parts = HashMap::new();
     for f in ticked_privacy(c, a) {
         let reg = match &f.source {
@@ -189,8 +249,9 @@ pub fn privacy_shown(c: &Cleanup, a: &Active, memory: &Memory, world: &dyn World
         let part = match reg {
             Some(p) => ShownPart { values: world.registry_values(p.id), ..ShownPart::default() },
             None => {
-                let (files, rows) = world.privacy_preview(&f, &sp).unwrap_or_default();
-                ShownPart { files, rows, values: None }
+                let preview = world.privacy_preview(&f, &sel, &sp);
+                let (files, rows) = preview.as_ref().map(|p| (p.biggest.clone(), p.rows)).unwrap_or_default();
+                ShownPart { files, rows, values: None, preview }
             }
         };
         parts.insert(key(&f.path), part);
@@ -207,7 +268,12 @@ fn privacy_to_run(privacy: Vec<Finding>, shown: &PrivacyShown, world: &dyn World
     let (mut run, mut held, mut bound) = (Vec::new(), Vec::new(), HashMap::new());
     for f in privacy {
         let Some(part) = shown.parts.get(&key(&f.path)).filter(|p| p.runnable()) else {
-            held.push(format!("{}: not cleaned, the review showed it held back. Review it again to include it", f.title));
+            // held with its plain reason where the review gave one (a browser that didn't close
+            // cleanly), as the review said it
+            match shown.parts.get(&key(&f.path)).and_then(ShownPart::held) {
+                Some(why) => held.push(sprawl_shell::cleanup_logic::not_cleaned(&f.title, why)),
+                None => held.push(format!("{}: not cleaned, the review showed it held back. Review it again to include it", f.title)),
+            }
             continue;
         };
         match &f.action {
@@ -257,14 +323,29 @@ pub fn context(a: Option<&Active>) -> Option<SelectionContext> {
 /// how the review deletes (Settings' Recycle Bin switch saved with the review open) takes the
 /// consents and the receipts away, as a change of the ticks does.
 pub fn sync(c: &mut Cleanup, a: Option<&Active>) -> bool {
+    // the destination the consents are for: the page's Recycle Bin setting (with no report,
+    // nothing can run, and the next report's sync asks again)
+    sync_with(c, a, a.is_some_and(|a| a.bin_on))
+}
+
+/// [`sync`] with the Recycle Bin setting `bin_on` as read once for a Clean (WinUI's
+/// `cleanup_context_sync_with`): the consent is checked with the very value the plan is made
+/// with ([`Cleanup::plan_run`] refuses a plan whose setting isn't the consented one).
+pub fn sync_with(c: &mut Cleanup, a: Option<&Active>, bin_on: bool) -> bool {
+    sync_bound(c, a, bin_on).0
+}
+
+/// [`sync_with`], and whether the ticks were bound to another report than they were (the
+/// report compared once).
+fn sync_bound(c: &mut Cleanup, a: Option<&Active>, bin_on: bool) -> (bool, bool) {
     let terms_changed = a.is_some_and(|a| c.sync_confirmation_terms(terms(a)));
     let unchanged = c.bound_to(a.map(|a| a.tree.clone()), a.map(|a| (&a.report.findings[..], &a.report.privacy[..], &a.report.catalogue[..])));
     if unchanged {
-        return c.sync_confirmation_selection() | terms_changed;
+        return (c.sync_confirmation_selection(bin_on) | terms_changed, false);
     }
     let changed = c.bind(context(a));
-    let selection_changed = c.sync_confirmation_selection();
-    changed || selection_changed || terms_changed
+    let selection_changed = c.sync_confirmation_selection(bin_on);
+    (changed || selection_changed || terms_changed, changed)
 }
 
 /// What the review shows besides the ticks and the report, which the consents are given for:
@@ -289,7 +370,14 @@ pub fn ticked_privacy(c: &Cleanup, a: &Active) -> Vec<Finding> {
 /// What a clean-up of the report leaves alone: anything new since its read began, what the user
 /// keeps, and anything that is not the item the read saw at its path (1.0.16's `spare`).
 pub fn spare(a: &Active, memory: &Memory) -> Spare {
-    Spare { since: Some(a.began), keep: memory.kept_paths(), seen: Some(clean::seen_in(a.tree.clone())), warned: None, take_new: false, take_root_replaced: None, asked: None }
+    Spare { since: Some(a.began), keep: memory.kept_paths(), seen: Some(clean::seen_in(a.tree.clone())), warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None }
+}
+
+/// The Keep list a run's worker would load now: the app's own list with what is saved (another
+/// window's Keeps too), each entry as the worker resolves it. Every count is made with it.
+pub fn keeps_now(memory: &Memory, world: &dyn World) -> Result<Vec<PathBuf>, String> {
+    let mut keep = memory.kept_paths();
+    world.count_keeps(&mut keep).map(|()| keep)
 }
 
 /// The application of `f`'s cleaner part when it is open (1.0.16's `app_open`).
@@ -326,21 +414,46 @@ pub fn remember_usual(a: &Active, memory: &mut Memory, picked: &[Finding]) -> bo
     false
 }
 
-/// The review opened: count what each pattern or keep-days item would free now, off the UI
-/// thread (1.0.16's `cleanup_measure`).
-pub fn measure(c: &mut Cleanup, a: &Active, memory: &Memory) {
+/// The review opened: count what each item whose figure may differ from the scan's would free
+/// now, off the UI thread, in the selection the ticks make and where the run sends it (WinUI's
+/// `cleanup_measure` after PR 27). A count still going (maybe of another selection) owes one more,
+/// made once it ends ([`poll`]). The count's worker reads the Keep list the run's worker would
+/// load, and the Recycle Bin's room for every drive the plan sends to, before it looks at what
+/// is counted already: one made with another list or another room is counted again (never left
+/// "up to"), and nothing of the disk is read on the window's thread.
+pub fn measure(c: &mut Cleanup, a: &Active, memory: &Memory, world: &dyn World) {
     if c.is_measuring() {
+        c.owe_recount();
         return;
     }
-    let ticked: Vec<Finding> = ticked(c, a).into_iter().map(|(_, f)| f).filter(|f| !c.measured().contains_key(&key(&f.path))).collect();
-    c.measure(ticked, spare(a, memory));
+    let plan: Vec<Finding> = ticked(c, a).into_iter().map(|(_, f)| f).collect();
+    c.count_in_worker(plan.clone(), spare(a, memory), memory.kept_paths(), world.keeps_reader(), a.bin_on, Some(plan));
 }
 
-/// A new report: what each "up to" finding would free now (1.0.16's `cleanup_measure_report`).
-pub fn measure_report(c: &mut Cleanup, a: &Active, memory: &Memory) {
-    c.clear_measured();
-    let all: Vec<Finding> = a.report.findings.iter().zip(&a.report.counted).filter(|(_, k)| **k).map(|(f, _)| f.clone()).collect();
-    c.measure(all, spare(a, memory));
+/// A new report: what each "up to" finding would free now (1.0.16's `cleanup_measure_report`),
+/// counted on a worker that reads the Keep list and the rooms itself.
+pub fn measure_report(c: &mut Cleanup, a: &Active, memory: &Memory, world: &dyn World) {
+    c.clear_counts();
+    c.count_in_worker(report_counted(a), spare(a, memory), memory.kept_paths(), world.keeps_reader(), a.bin_on, None);
+}
+
+/// The report's findings that count as space (not inside another).
+fn report_counted(a: &Active) -> Vec<Finding> {
+    a.report.findings.iter().zip(&a.report.counted).filter(|(_, k)| **k).map(|(f, _)| f.clone()).collect()
+}
+
+/// [`sync`] for a page about to draw report `a`. Bound to it from another report (the other
+/// tab's read or report had the ticks), the counts kept for it come back with it
+/// ([`Cleanup::bind`]), shown exact in this very frame where they still hold; only what doesn't
+/// hold is counted again, on a worker (nothing of the disk is read here). `count`: a live run;
+/// a picture's or a sealed run reads nothing of the disk.
+pub fn sync_counting(c: &mut Cleanup, a: &Active, memory: &Memory, world: &dyn World, count: bool) -> bool {
+    let (changed, rebound) = sync_bound(c, Some(a), a.bin_on);
+    if rebound && count {
+        let todo: Vec<Finding> = report_counted(a).into_iter().filter(|f| !c.measured_now(f, a.bin_on)).collect();
+        c.count_in_worker(todo, spare(a, memory), memory.kept_paths(), world.keeps_reader(), a.bin_on, None);
+    }
+    changed
 }
 
 /// What a press on Review (or a row's Clean up just this) did.
@@ -358,8 +471,9 @@ pub enum Opened {
 pub const OWED: &str = "Your rules changed since this list was made: checking again before cleaning. Review and clean up when it's done.";
 
 /// 1.0.16's "AdvClean": the review of the ticks, with the running programs read again and the
-/// "up to" items counted.
-pub fn open_review(c: &mut Cleanup, a: &Active, memory: &Memory, procs: &mut Seen, world: &dyn World) -> Opened {
+/// "up to" items counted (`count`: a live run; a picture's or a sealed run reads nothing of the
+/// disk for its figures).
+pub fn open_review(c: &mut Cleanup, a: &Active, memory: &Memory, procs: &mut Seen, world: &dyn World, count: bool) -> Opened {
     if ticked(c, a).is_empty() && ticked_privacy(c, a).is_empty() {
         return Opened::Nothing;
     }
@@ -371,12 +485,14 @@ pub fn open_review(c: &mut Cleanup, a: &Active, memory: &Memory, procs: &mut See
     c.review_ticks();
     // the browsers: as they are now
     *procs = Some((Instant::now(), world.procs()));
-    measure(c, a, memory);
+    if count {
+        measure(c, a, memory, world);
+    }
     Opened::Review
 }
 
 /// 1.0.16's "AdvRun": the review of one finding (its row's Clean up just this...).
-pub fn open_one(c: &mut Cleanup, a: &Active, memory: &Memory, k: &str, world: &dyn World) -> Opened {
+pub fn open_one(c: &mut Cleanup, a: &Active, memory: &Memory, k: &str, world: &dyn World, count: bool) -> Opened {
     if memory.check_owed() {
         return Opened::Owed;
     }
@@ -386,7 +502,9 @@ pub fn open_one(c: &mut Cleanup, a: &Active, memory: &Memory, k: &str, world: &d
     }
     world.load_user_tools();
     c.review_one(k.to_string());
-    measure(c, a, memory);
+    if count {
+        measure(c, a, memory, world);
+    }
     Opened::Review
 }
 
@@ -478,7 +596,9 @@ pub fn prepare(c: &mut Cleanup, a: Option<&Active>, h: Hold, shown: &PrivacyShow
     if world.read_only() || c.running().is_some() || h.busy {
         return Err(Refusal::Busy);
     }
-    if sync(c, a) {
+    // the Recycle Bin setting, read once: the consent and the plan both go by this value
+    let bin_on = h.recycle_on;
+    if sync_with(c, a, bin_on) {
         return Err(Refusal::Context);
     }
     // approved rules since the review: the findings may be classed differently now
@@ -534,14 +654,16 @@ pub fn prepare(c: &mut Cleanup, a: Option<&Active>, h: Hold, shown: &PrivacyShow
     if remember_usual(a, h.memory, &picked.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>()) {
         *h.memory_changed = true;
     }
-    let bin_on = h.recycle_on;
     let procs = h.procs.clone().map(|(_, p)| p);
     // of the privacy parts, only what the review showed as runnable, a registry part only with
     // the values it showed
     let (privacy, privacy_held, bound) = privacy_to_run(privacy, shown, world);
     held.extend(privacy_held);
-    // the privacy sets after the rest, checked the same way (their own set checks inside)
-    let mut plan = c.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, bin_on, |f| part_gate(a, f), |f| app_open(a, procs.as_ref(), f));
+    // the privacy sets after the rest, checked the same way (their own set checks inside); the
+    // plan is the reviewed selection's, with the consented Recycle Bin setting, and a database
+    // edit runs only as the confirmation on screen showed it ([`Cleanup::edit_ceiling`])
+    let sel = c.selection(bin_on);
+    let mut plan = c.plan_run(picked.into_iter().map(|(_, f)| f).chain(privacy), &mut held, &t, &never, &spare, &sel, |f| part_gate(a, f), |f| app_open(a, procs.as_ref(), f));
     if plan.items().is_empty() {
         return Err(Refusal::NothingPassed(held));
     }
@@ -573,8 +695,14 @@ pub struct PrivacyRow {
     pub files: Vec<(PathBuf, u64)>,
     /// Rows a database edit would take out.
     pub rows: u64,
-    /// The review holds it back (its files couldn't be read when it opened): it doesn't run.
+    /// The review holds it back (its files couldn't be read when it opened, or `held_why`): it
+    /// doesn't run.
     pub held: bool,
+    /// Why it is held, when that can be said plainly (a browser that didn't close cleanly).
+    pub held_why: Option<String>,
+    /// A database's side files beside it, with their lengths: named, since they are copied with
+    /// it and SQLite may remove them.
+    pub sides: Vec<(PathBuf, u64)>,
     /// A registry part (it removes values, not files).
     pub registry: bool,
 }
@@ -592,6 +720,10 @@ pub struct Review {
     #[cfg_attr(not(test), allow(dead_code))]
     pub privacy: Vec<Finding>,
     pub privacy_rows: Vec<PrivacyRow>,
+    /// Each ticked database edit with the preview its row shows: what the confirmation's
+    /// receipt is made from when the sheet is drawn ([`crate::flow_draw::sheet`],
+    /// [`Cleanup::note_edit_review`]): an edit runs only as the sheet on screen showed it.
+    pub edits: Vec<(Finding, Option<clean::Preview>)>,
     /// What `picked` frees, and whether that is "up to".
     pub bytes: u64,
     pub up_to: bool,
@@ -627,7 +759,7 @@ pub fn review_row(c: &Cleanup, f: &Finding, bin_on: bool) -> (String, String) {
     let ai = if matches!(f.source, Source::Model(_)) { " \u{b7} suggested by the AI" } else { "" };
     let words = format!("{}{ai}", c.review_row_words(f, what, bin_on));
     let size = crate::listing::size;
-    let right = match c.review_size(f) {
+    let right = match c.review_size(f, bin_on) {
         (b, true) => format!("up to {}", size(b)),
         (b, false) if f.estimate() => format!("{} now", size(b)),
         (b, false) => size(b),
@@ -650,8 +782,8 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
     let ticked_privacy = ticked_privacy(c, a);
     let runnable = |f: &Finding| shown.runnable(f);
     let privacy: Vec<Finding> = ticked_privacy.iter().filter(|f| runnable(f)).cloned().collect();
-    let bytes: u64 = picked.iter().map(|(_, f)| c.review_size(f).0).sum();
-    let up_to = picked.iter().any(|(_, f)| c.review_size(f).1);
+    let bytes: u64 = picked.iter().map(|(_, f)| c.review_size(f, bin_on).0).sum();
+    let up_to = picked.iter().any(|(_, f)| c.review_size(f, bin_on).1);
     let own = picked.iter().any(|(_, f)| f.risk >= Risk::Orange);
     let outcomes: Vec<Fate> = picked.iter().map(|(_, f)| outcome(f, bin_on)).collect();
     // grouped by what will happen to each, the one that can't be undone first
@@ -683,6 +815,7 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
     // the privacy parts: each with what it removes and its exact files, as read when the review
     // opened
     let mut privacy_rows = Vec::new();
+    let mut edits = Vec::new();
     let mut privacy_open: Vec<String> = Vec::new();
     for f in &ticked_privacy {
         let browser = match &f.source {
@@ -694,6 +827,9 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
             _ => None,
         };
         let part = shown.parts.get(&key(&f.path));
+        if matches!(f.action, Some(Action::Edit { .. })) {
+            edits.push((f.clone(), part.and_then(|p| p.preview.clone())));
+        }
         if let Some((app, _)) = app_open(a, procs, f) {
             let short = browser.map_or(app.as_str(), |p| p.browser().short).to_string();
             if !privacy_open.contains(&short) {
@@ -709,6 +845,8 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
             files: part.map(|p| p.files.clone()).unwrap_or_default(),
             rows: part.map_or(0, |p| p.rows),
             held: !runnable(f),
+            held_why: part.and_then(ShownPart::held).map(str::to_string),
+            sides: part.map(|p| p.sides().to_vec()).unwrap_or_default(),
             registry: reg.is_some(),
         });
     }
@@ -732,6 +870,7 @@ pub fn review(c: &Cleanup, a: &Active, memory: &Memory, bin_on: bool, procs: Opt
         bytes,
         up_to,
         privacy_rows,
+        edits,
         picked,
         held,
         privacy,
@@ -863,7 +1002,8 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
                 // the review opened as Review opens it (the protected setting loaded first, the
                 // programs read, the "up to" items counted; rules owed make the report again)
                 if !ticked_privacy(c, a).is_empty() {
-                    match open_review(c, a, h.memory, h.procs, world) {
+                    // (a run that writes nothing reads nothing of the disk for its figures)
+                    match open_review(c, a, h.memory, h.procs, world, !world.read_only()) {
                         Opened::Review => {
                             let origin = flow.origin.unwrap_or(Origin::Cleaners);
                             let shown = privacy_shown(c, a, h.memory, world);
@@ -1037,6 +1177,12 @@ pub struct FlowState {
     /// The privacy parts as the open review read them: what the sheet shows of them, and all a
     /// press on its red button may run of them.
     pub privacy_shown: PrivacyShown,
+    /// The Keep list a run's worker would load, as last read: what the counts are held to on
+    /// each poll ([`poll`]).
+    pub keeps: WorkerKeeps,
+    /// A count is owed and the page whose report the ticks are bound to is to make it
+    /// ([`Polled::recount`], [`recount`]).
+    pub recount_owed: bool,
     /// A row action (Put back, the Advisor's Forget) changed the rows under the pointer: the
     /// rest of its click sequence is swallowed ([`row_press`](Self::row_press)).
     pub rows_moved: bool,
@@ -1146,16 +1292,44 @@ pub struct Polled {
     pub redraw: bool,
     /// The run is over and tallied (its result is [`Cleanup::done`]); the memory is to be saved.
     pub ended: Option<Ended>,
+    /// A count was asked for while the last one went ([`Cleanup::owe_recount`]): the page whose
+    /// report the ticks are bound to counts again ([`recount`]).
+    pub recount: bool,
+}
+
+/// The ticks are bound to `a`'s report (its tree and findings, as [`sync`] bound them).
+pub fn bound(c: &Cleanup, a: &Active) -> bool {
+    c.bound_to(Some(a.tree.clone()), Some((&a.report.findings[..], &a.report.privacy[..], &a.report.catalogue[..])))
+}
+
+/// A count owed ([`Polled::recount`]), made for `a` when the ticks are bound to its report:
+/// true when it was made here.
+pub fn recount(c: &mut Cleanup, a: &Active, memory: &Memory, world: &dyn World) -> bool {
+    if !bound(c, a) {
+        return false;
+    }
+    measure(c, a, memory, world);
+    true
 }
 
 /// Progress from the clean-up's worker and the review's counts (1.0.16's `cleanup_poll`); at
 /// the end the run is tallied (1.0.16's `cleanup_finish`): its record written, what it did
-/// remembered in `memory`, what ran unticked.
-pub fn poll(c: &mut Cleanup, memory: &mut Memory) -> Polled {
+/// remembered in `memory`, what ran unticked. Each poll holds the counts to the Keep list the
+/// run's worker would load now (`keeps`, read again only when the saved file's time or size
+/// changed): a Keep added since a count, here or in another window, makes it "up to" again.
+pub fn poll(c: &mut Cleanup, memory: &mut Memory, keeps: &mut WorkerKeeps, world: &dyn World) -> Polled {
     let mut out = Polled::default();
     if let Some((any, done)) = c.poll_measured() {
         out.redraw |= any || done;
     }
+    let gen = c.gen();
+    match keeps.now(memory.kept_paths(), world.saved_keeps(), |k| world.count_keeps(k)) {
+        Ok(k) => c.set_keeps(&k),
+        Err(_) => c.keeps_unreadable(),
+    }
+    out.redraw |= c.gen() != gen;
+    // a count asked for while the last one went, of the selection as it is now
+    out.recount = c.recount_due();
     let Some(run) = c.running_mut() else { return out };
     let polled = run.poll();
     out.redraw |= polled.redraw || !polled.labels.is_empty();

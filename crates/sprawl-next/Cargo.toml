@@ -28,3 +28,7 @@ sprawl-shell = { path = "../sprawl-shell" }
 sprawl-map = { path = "../sprawl-map" }
 # The map's swap chain is handed to the toolkit's composition layer (a DirectComposition visual).
 windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Globalization"] }
+
+[dev-dependencies]
+# No test reads the real Recycle Bin's room for its figures.
+sprawl-shell = { path = "../sprawl-shell", features = ["test-support"] }

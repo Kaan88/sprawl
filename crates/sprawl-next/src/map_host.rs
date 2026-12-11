@@ -328,8 +328,11 @@ impl Next {
             MapHover::Hist(HistPart::Close) => return m.hist_close(),
             MapHover::Hist(HistPart::Play) => return m.hist_play(),
             MapHover::Hist(HistPart::Growth) => {
-                // the Advisor's Growth: its tab (the Advisor's page comes with the port's Part 4)
-                self.show_tab_at(now, 2);
+                // the Advisor's Growth (1.0.16's HistGrowth: the Advisor tab, then its Growth part)
+                self.show_tab_at(now, page::ADVISOR_TAB);
+                if let Some(body) = self.page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()) {
+                    body.show_growth();
+                }
                 return;
             }
             MapHover::Hist(HistPart::Slider) | MapHover::HistoryPanel | MapHover::Map => return,
@@ -561,6 +564,38 @@ impl Next {
     pub(crate) fn map_reveal(&mut self, view: &View, now: Instant, n: usize) {
         self.show_tab_at(now, page::TREE_TAB);
         self.reveal_tree_node(view, n);
+    }
+
+    /// What a body asks of the tree and the map (the Advisor's Show in Tree and Growth links):
+    /// Tree View is shown first, as 1.0.16's `TabTree` does, then the map is set.
+    pub(crate) fn map_ask(&mut self, view: &View, now: Instant, ask: crate::tabs::MapAsk) {
+        use crate::tabs::MapAsk;
+        match ask {
+            MapAsk::Reveal(n) => self.map_reveal(view, now, n),
+            MapAsk::PlayHistory => {
+                self.show_tab_at(now, page::TREE_TAB);
+                if self.page.map.hist.is_none() {
+                    let off = self.page.settings.bool("snapshots") != Some(true);
+                    if let Some(said) = self.page.map.hist_toggle(off) {
+                        self.page.said = Some(said);
+                        return;
+                    }
+                }
+                if self.page.map.hist.as_ref().is_some_and(|h| !h.is_playing()) {
+                    self.page.map.hist_play();
+                }
+            }
+            MapAsk::Tideline => {
+                self.show_tab_at(now, page::TREE_TAB);
+                self.page.map.set_view(Some(sprawl_map::views::Kind::Tideline));
+                let (key, v) = self.page.map.view_setting();
+                self.keep(key, v.into());
+            }
+            MapAsk::PaintGrowth => {
+                self.show_tab_at(now, page::TREE_TAB);
+                self.page.map.set_paint(sprawl_map::views::Paint::Growth);
+            }
+        }
     }
 
     /// The views' row menu for node `n`, at `(x, y)`: the tile's menu acts on the tile alone.
@@ -1547,6 +1582,27 @@ mod tests {
         r.owners = vec![None, None, Some(0), None];
         r.apps = vec!["Sample app".into()];
         (tree, r)
+    }
+
+    #[test]
+    fn the_growth_colour_lights_what_grew_once_the_growth_arrives_and_not_before() {
+        use sprawl_map::views::Paint;
+        let (mut n, _) = map_window(Mode::Map);
+        let (tree, mut r) = advised(&n);
+        n.page.map.set_paint(Paint::Growth);
+        n.page.map.set_advice(Some((&tree, &r)));
+        assert!(n.page.map.paint_lens().is_none(), "no growth read yet: nothing is lit");
+        // the growth arrives into the report on show: the inputs are made again
+        r.growth = Some(sprawl_advisor::growth::Growth { grew: vec![sprawl_advisor::growth::Grower { node: 2, delta: 1 << 30, moved: 0, why: vec![] }], ..Default::default() });
+        n.page.map.set_advice(Some((&tree, &r)));
+        let lens = n.page.map.paint_lens().expect("Growth lights what grew");
+        assert!(lens[2] >= 10 && lens[0] == 0);
+        assert!(Arc::ptr_eq(&lens, &n.page.map.paint_lens().unwrap()), "the same lens each frame, or the map would redraw forever");
+        n.page.map.set_paint(Paint::Risk);
+        assert!(!Arc::ptr_eq(&n.page.map.paint_lens().unwrap(), &lens));
+        n.page.map.live = Some(sprawl_map::tiles::LiveMap::default());
+        n.page.map.set_paint(Paint::Growth);
+        assert!(n.page.map.paint_lens().is_none(), "not over a scan's live picture");
     }
 
     #[test]
