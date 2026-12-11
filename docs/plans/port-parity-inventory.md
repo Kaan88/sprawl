@@ -5,11 +5,11 @@ Read-only audit by a GPT-6.2 Sol worker of `v1.0.16` against `port/next-preview`
 | Batch | Status |
 |---|---|
 | 1 | PR 30, in review |
-| 2 | not started |
+| 2 | building (Sol, `port/port-welcome-multifolder`) |
 | 3 | PR 29, round 2 |
 | 4 | PR 28, round 2 |
 | 5 | not started |
-| 6 | not started |
+| 6 | building (Sol, `port/port-history-writer`) |
 | 7 | not started |
 | 8 | not started |
 | 9 | not started |
