@@ -28,6 +28,7 @@ const MAP: &[Row] = &[
 /// The Welcome workspace's keys: not menu commands, so not in `menus::shortcuts`.
 pub(crate) const WELCOME: &[Row] = &[
     ("Tab", "Move between the Welcome cards"),
+    ("Shift+Tab", "Move back between the Welcome cards"),
     ("Enter", "Scan the focused Welcome card"),
     ("Space", "Scan the focused Welcome card"),
 ];

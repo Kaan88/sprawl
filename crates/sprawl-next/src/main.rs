@@ -3,11 +3,13 @@
 //! WinUI front end, the three header cards with the drive picker and Scan, the tab row with the
 //! filter box, the footer and the row menu. Of the pages, Search, Tree View, File View and
 //! Cleaners are built; the Advisor's slot (`tabs.rs`) shows a placeholder until its page comes.
-//! It opens on the Welcome workspace in Tree View. Use --query to open Search.
-//! The opening tab and the destination after a scan are chosen in Settings.
+//! With no folder it opens on the tab chosen in Settings (Tree View shows the Welcome workspace).
+//! Folders are scanned, several together in one tree, and open Tree View. With --query,
+//! --seconds or --time-first-paint the folders are Search's places instead, read and not scanned.
 //!
 //! ```text
-//! sprawl-next [<folder>...] [--query <text>]   open the window and scan the folders together
+//! sprawl-next [<folder>...]                    open the window and scan the folders (together)
+//! sprawl-next --query <text> [<folder>...]     open Search, with the folders as places
 //! sprawl-next --time-first-paint [<folder>...] prints the time from the process's creation to
 //!                                              the first frame on screen, and exits
 //! sprawl-next --screenshot <out.png> [<folder>...] [--query <text>] [--dark | --light]
@@ -2477,6 +2479,10 @@ impl Next {
         self.filtering = None;
         self.page.header.scanned = None;
         self.page.header.coverage = None;
+        // a Details card open over the scan shows what is gone
+        if matches!(self.page.help_card.as_ref().map(|card| &card.content), Some(help::Content::Coverage(_))) {
+            self.page.help_card = None;
+        }
         self.page.header.space = None;
         self.page.header.ask_space();
         self.scan_line = None;
@@ -4084,21 +4090,8 @@ impl Next {
             self.open_search_places();
             self.watch_search_reads(cx);
         }
-        if self.time && self.bench.is_none() {
-            let (proxy, folders, profile) = (cx.proxy(), std::mem::take(&mut self.folders), self.saves);
-            // Keep the Search-only first-paint measurement's existing inputs.
-            std::thread::spawn(move || {
-                for Pending { label, read } in find::pending(&folders, profile) {
-                    if !proxy.send(Msg::Reading(label.clone())) {
-                        return;
-                    }
-                    let proxy = proxy.clone();
-                    std::thread::spawn(move || {
-                        proxy.send(Msg::Place(label, read()));
-                    });
-                }
-            });
-        }
+        let proxy = cx.proxy();
+        self.read_startup_places(move |msg| proxy.send(msg));
         let proxy = cx.proxy();
         platform::watch_system_dark(move || {
             proxy.send(Msg::Theme);
@@ -4112,6 +4105,27 @@ impl Next {
             }
             self.start_scan(cx, source);
         }
+    }
+
+    /// The folders still in `self.folders` after the start-up routing (a timing run, a query, a
+    /// run that closes by itself) are Search's places: each is read on its own thread.
+    /// A scan run has already taken its folders, so it reads none.
+    fn read_startup_places(&mut self, send: impl Fn(Msg) -> bool + Clone + Send + 'static) {
+        if self.bench.is_some() || self.folders.is_empty() {
+            return;
+        }
+        let (folders, profile) = (std::mem::take(&mut self.folders), self.saves);
+        std::thread::spawn(move || {
+            for Pending { label, read } in find::pending(&folders, profile) {
+                if !send(Msg::Reading(label.clone())) {
+                    return;
+                }
+                let send = send.clone();
+                std::thread::spawn(move || {
+                    send(Msg::Place(label, read()));
+                });
+            }
+        });
     }
 
     fn activate_welcome(&mut self, cx: &mut Cx<'_, Msg>, pane: Rect, action: welcome::Action) {

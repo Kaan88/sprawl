@@ -393,3 +393,61 @@ fn the_shortcut_list_names_the_new_keys_once_and_binds_no_key_twice() {
         assert!(!rows.iter().any(|(_, other, _)| other == keys), "{keys} is a menu key too");
     }
 }
+
+fn startup_places_read(configure: impl FnOnce(&mut Next)) -> Vec<String> {
+    let fixture = temp("startup-places");
+    let folder = fixture.path().join("photos");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), b"abc").unwrap();
+    let mut n = next();
+    n.time = false;
+    n.saves = false;
+    n.folders = vec![folder.clone()];
+    configure(&mut n);
+    assert!(n.apply_startup_settings(&Settings::default(), Instant::now()).is_none(), "Search's places are not scanned");
+    assert_eq!(n.page.tab, page::SEARCH_TAB);
+    let (tx, rx) = std::sync::mpsc::channel();
+    n.read_startup_places(move |msg| tx.send(msg).is_ok());
+    let label = folder.display().to_string();
+    let mut seen = Vec::new();
+    while let Ok(msg) = rx.recv_timeout(Duration::from_secs(20)) {
+        match msg {
+            Msg::Reading(l) => seen.push(format!("reading {}", l == label)),
+            Msg::Place(l, result) => {
+                seen.push(format!("place {} {}", l == label, result.is_ok()));
+                break;
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
+#[test]
+fn a_query_and_a_timed_run_read_the_given_folders_as_places() {
+    let expected = ["reading true", "place true true"];
+    assert_eq!(startup_places_read(|n| n.set_launch_query(Some("x"))), expected);
+    assert_eq!(startup_places_read(|n| n.seconds = Some(5)), expected);
+}
+
+#[test]
+fn a_scan_run_has_no_places_to_read() {
+    let mut n = next();
+    n.time = false;
+    n.folders = vec![PathBuf::from("fixture")];
+    assert!(n.apply_startup_settings(&Settings::default(), Instant::now()).is_some());
+    let (tx, rx) = std::sync::mpsc::channel();
+    n.read_startup_places(move |msg| tx.send(msg).is_ok());
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+}
+
+#[test]
+fn clearing_the_scan_closes_a_coverage_card_and_leaves_other_cards() {
+    let mut n = next();
+    n.page.help_card = Some(help::Card::new(help::Content::Coverage(vec![("Scanned", "x".into())])));
+    n.clear_live_scan();
+    assert!(n.page.help_card.is_none());
+    n.page.help_card = Some(help::Card::new(help::Content::Shortcuts));
+    n.clear_live_scan();
+    assert!(n.page.help_card.is_some());
+}
