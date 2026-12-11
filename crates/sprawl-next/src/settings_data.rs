@@ -65,8 +65,12 @@ pub struct Env {
     /// What reads and writes those permissions on Save: [`AdminIo::NONE`] (touches nothing) but
     /// in the window `main` makes.
     pub admin_io: AdminIo,
-    /// "Scan with Sprawl" is in Explorer's menu now (read, never changed here).
+    /// "Scan with Sprawl" is in Explorer's menu now (as read when the page opened, and after a
+    /// Save changed it).
     pub explorer: bool,
+    /// What adds, removes and reads that entry: [`MenuIo::NONE`] (touches nothing) but in the
+    /// window `main` makes.
+    pub menu: MenuIo,
     /// Community cleaners are fetched.
     pub community: Option<bool>,
     /// The AI provider as saved.
@@ -90,6 +94,7 @@ impl Env {
             admin: Vec::new(),
             admin_io: AdminIo::NONE,
             explorer: false,
+            menu: MenuIo::NONE,
             community: Some(false),
             ai: AiConfig { provider: Provider::ClaudeCode, model: "claude-sonnet".into(), ..AiConfig::default() },
             has_key: false,
@@ -141,8 +146,49 @@ pub const RETURNS_IN_2_1: &str = "Returns in Sprawl 2.1.";
 /// Why a permission this build acts on is fixed when Sprawl is not elevated.
 pub const ADMIN_ONLY: &str = "Set in Sprawl running as administrator";
 
-/// What a run that writes no settings says on Save (a picture).
+/// "Scan with Sprawl" in Explorer's menu, behind a seam so that no test or picture writes the
+/// registry: [`MenuIo::SYSTEM`] is the shared code's (`sprawl_shell::explorer_menu`, the user's
+/// own keys), [`MenuIo::NONE`] adds and removes nothing and reads the entry as not there.
+#[derive(Clone, Copy)]
+pub struct MenuIo {
+    /// Adds (true) or removes the entry; whether it was done.
+    pub set: fn(bool) -> bool,
+    /// The start's move of the old name's entry over to Sprawl's.
+    pub migrate: fn(),
+    /// Whether the entry is there.
+    pub installed: fn() -> bool,
+}
+
+fn changes_nothing(_: bool) -> bool {
+    false
+}
+
+fn moves_nothing() {}
+
+fn not_there() -> bool {
+    false
+}
+
+impl MenuIo {
+    pub const SYSTEM: MenuIo = MenuIo {
+        set: sprawl_shell::explorer_menu::set,
+        migrate: sprawl_shell::explorer_menu::migrate,
+        installed: sprawl_shell::explorer_menu::installed,
+    };
+    pub const NONE: MenuIo = MenuIo { set: changes_nothing, migrate: moves_nothing, installed: not_there };
+}
+
+impl Default for MenuIo {
+    fn default() -> MenuIo {
+        MenuIo::NONE
+    }
+}
+
+/// What Save says in a run that writes no settings (a picture).
 const NEVER_SAVES: &str = "This run does not save settings.";
+
+/// What a Save says when the menu could not be changed (1.0.16's words).
+pub const MENU_NOT_CHANGED: &str = "couldn't change Explorer's menu";
 
 /// A setting that cannot be saved as it stands: the section and group to show it in, and why.
 #[derive(Clone, Debug, PartialEq)]
@@ -254,8 +300,8 @@ pub struct Draft {
     looks_orig: Picks,
     custom: Option<(Picks, usize)>,
     custom_orig: Option<(Picks, usize)>,
-    /// What the last Save could not apply (a permission the store refused), in 1.0.16's words;
-    /// empty after a Save that applied everything.
+    /// What the last Save could not apply (Explorer's menu, a permission the store refused), in
+    /// 1.0.16's words; empty after a Save that applied everything.
     pub unapplied: Vec<String>,
 }
 
@@ -381,7 +427,7 @@ pub fn is_admin(key: &str) -> bool {
 
 /// Settings the draft holds but Save does not write, shown fixed with their saved state:
 /// - staged by other code in the WinUI front end, which the page is not wired to: the AI step,
-///   the Advisor's memory, Explorer's menu;
+///   the Advisor's memory;
 /// - the three administrator permissions whose features return in 2.1 ([`ADMIN_LATER`]);
 /// - what the preview would save and not act on, where it has the thing they change: the
 ///   results table's columns (it keeps its own), the other drives Search may read (its Search reads none of
@@ -389,7 +435,7 @@ pub fn is_admin(key: &str) -> bool {
 ///   legacy switch), and showing the map from this section.
 pub fn not_wired(key: &str) -> bool {
     ADMIN_LATER.contains(&key)
-        || matches!(key, "aiWebLookup" | "communityFetch" | "oExplorer" | "ai" | "mcp")
+        || matches!(key, "aiWebLookup" | "communityFetch" | "ai" | "mcp")
         || matches!(key, "searchColumns" | "oTreemap")
 }
 
@@ -397,7 +443,7 @@ pub fn not_wired(key: &str) -> bool {
 pub fn not_wired_reason(key: &str) -> &'static str {
     match key {
         k if ADMIN_LATER.contains(&k) => RETURNS_IN_2_1,
-        "oExplorer" | "communityFetch" | "aiWebLookup" => "Not available here: change it in Sprawl",
+        "communityFetch" | "aiWebLookup" => "Not available here: change it in Sprawl",
         "searchColumns" => "Not available here: this preview's results keep their own columns",
         "oTreemap" => "Not available here: this preview does not act on it",
         _ => "Not available here",
@@ -513,17 +559,19 @@ impl Draft {
     /// and the draft is read again from it: that is the new baseline. Returns the settings
     /// written, or why nothing was (the draft is kept).
     ///
-    /// The administrator permissions are not in the file: as 1.0.16's Save does, each one changed
-    /// is written to its store after the file was (not when that failed), and the switch then
-    /// shows what the store holds. One the store refused is in [`unapplied`](Self::unapplied).
+    /// "Scan with Sprawl" in Explorer and the administrator permissions are not in the file: as
+    /// 1.0.16's Save does, each is changed after the file was written (not when that failed), and
+    /// its switch then shows what the registry or the store holds. What could not be changed is
+    /// in [`unapplied`](Self::unapplied).
     pub fn save(&mut self) -> Result<Vec<&'static str>, String> {
         self.unapplied.clear();
         if let Some(bad) = self.invalid() {
             return Err(bad.message);
         }
-        let (admin, changed): (Vec<&'static Pref>, Vec<&'static Pref>) = self.changed().into_iter().filter(|p| !not_wired(p.key)).partition(|p| is_admin(p.key));
+        let (admin, mut changed): (Vec<&'static Pref>, Vec<&'static Pref>) = self.changed().into_iter().filter(|p| !not_wired(p.key)).partition(|p| is_admin(p.key));
+        let menu = changed.iter().position(|p| p.key == "oExplorer").map(|i| changed.remove(i)).map(|p| self.on(p.key));
         let looks = self.look_dirty();
-        if changed.is_empty() && !looks && admin.is_empty() {
+        if changed.is_empty() && !looks && admin.is_empty() && menu.is_none() {
             return Ok(Vec::new());
         }
         if self.store == Store::Never {
@@ -545,6 +593,16 @@ impl Draft {
             self.values.insert(p.key, shown.clone());
             self.orig.insert(p.key, shown);
             saved.push(p.key);
+        }
+        if let Some(want) = menu {
+            if !(self.env.menu.set)(want) {
+                self.unapplied.push(MENU_NOT_CHANGED.into());
+            }
+            self.env.explorer = (self.env.menu.installed)();
+            let shown = on(self.env.explorer);
+            self.values.insert("oExplorer", shown.clone());
+            self.orig.insert("oExplorer", shown);
+            saved.push("oExplorer");
         }
         Ok(saved)
     }
@@ -935,6 +993,59 @@ fn theme_helps() -> &'static [String] {
     })
 }
 
+/// A "Scan with Sprawl" entry kept in this thread only, for tests: whether it is there, whether
+/// adding and removing work, and every call made, in order. Never the registry.
+#[cfg(test)]
+pub(crate) mod menu_fake {
+    use super::MenuIo;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static THERE: Cell<bool> = const { Cell::new(false) };
+        static WORKS: Cell<bool> = const { Cell::new(true) };
+        static CALLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn call(what: String) {
+        CALLS.with(|c| c.borrow_mut().push(what));
+    }
+
+    fn set(on: bool) -> bool {
+        call(format!("set {on}"));
+        if WORKS.get() {
+            THERE.set(on);
+        }
+        WORKS.get()
+    }
+
+    fn migrate() {
+        call("migrate".into());
+    }
+
+    fn installed() -> bool {
+        call("installed".into());
+        THERE.get()
+    }
+
+    pub const IO: MenuIo = MenuIo { set, migrate, installed };
+
+    /// The entry there or not, adding and removing working or failing, no calls yet.
+    pub fn reset(there: bool, works: bool) {
+        THERE.set(there);
+        WORKS.set(works);
+        CALLS.with(|c| c.borrow_mut().clear());
+    }
+
+    pub fn works(works: bool) {
+        WORKS.set(works);
+    }
+
+    /// The calls made since the last look.
+    pub fn calls() -> Vec<String> {
+        CALLS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1120,6 +1231,66 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// "Scan with Sprawl" is not in the settings file: Save adds or removes it after the file
+    /// was written, as 1.0.16's does, and the switch then shows what the registry has.
+    #[test]
+    fn the_explorer_switch_is_applied_after_the_file_and_never_written_into_it() {
+        let (root, file) = scratch("explorer-switch");
+        std::fs::write(&file, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
+        menu_fake::reset(false, true);
+        let env = Env { menu: menu_fake::IO, ..Env::demo() };
+        let mut d = Draft::new(Settings::load_from(&file), env, Store::File(file.clone()));
+        assert_eq!(d.get("oExplorer"), "0");
+        d.set("oExplorer", "1");
+        d.set("decimal", "1");
+        assert_eq!(d.save().unwrap(), ["decimal", "oExplorer"]);
+        assert_eq!(menu_fake::calls(), ["set true", "installed"]);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("decimal=1") && !text.contains("Explorer"), "{text}");
+        assert!(d.env.explorer && d.get("oExplorer") == "1" && !d.dirty() && d.unapplied.is_empty());
+        // the switch alone: nothing is written to the file at all
+        let before = std::fs::read(&file).unwrap();
+        d.set("oExplorer", "0");
+        assert_eq!(d.save().unwrap(), ["oExplorer"]);
+        assert_eq!(menu_fake::calls(), ["set false", "installed"]);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(!d.env.explorer && !d.dirty());
+        // it could not be added: said in 1.0.16's words, and the switch shows it is not there
+        menu_fake::works(false);
+        d.set("oExplorer", "1");
+        assert_eq!(d.save().unwrap(), ["oExplorer"]);
+        assert_eq!(d.unapplied, [MENU_NOT_CHANGED]);
+        assert_eq!(menu_fake::calls(), ["set true", "installed"]);
+        assert_eq!(MENU_NOT_CHANGED, "couldn't change Explorer's menu");
+        assert_eq!(d.get("oExplorer"), "0");
+        assert!(!d.dirty());
+        // a Save that changes nothing does not touch it
+        assert_eq!(d.save().unwrap(), Vec::<&str>::new());
+        assert!(menu_fake::calls().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A Save that wrote nothing (a picture's, or one whose file write failed) leaves Explorer's
+    /// menu alone, as 1.0.16 stopped before it when the settings could not be saved.
+    #[test]
+    fn a_save_that_writes_nothing_leaves_the_explorer_menu_alone() {
+        menu_fake::reset(false, true);
+        let env = Env { menu: menu_fake::IO, ..Env::demo() };
+        let mut d = Draft::new(Settings::default(), env.clone(), Store::Never);
+        d.set("oExplorer", "1");
+        assert_eq!(d.save(), Err(NEVER_SAVES.to_string()));
+        assert!(d.dirty());
+        let (root, file) = scratch("explorer-failed");
+        let mut d = Draft::new(Settings::default(), env, Store::File(file));
+        d.writer = Some(Box::new(|_, _| Err(WriteError::Failed("Couldn't save the settings: the disk is full".into()))));
+        d.set("decimal", "1");
+        d.set("oExplorer", "1");
+        assert!(d.save().is_err());
+        assert!(d.dirty() && d.get("oExplorer") == "1", "the draft is kept");
+        assert!(menu_fake::calls().is_empty(), "the registry was not asked");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn reset_stages_the_defaults_of_the_keys_it_is_given_only() {
         let mut d = draft(Store::Never);
@@ -1249,10 +1420,10 @@ pub(crate) mod tests {
         // a light or dark the window does not know is Like Windows, as the window reads it
         assert_eq!(d.get("theme"), "0");
         assert_eq!(saved_mode(&d.settings), 0);
-        for k in ["adminClaudeCode", "adminHandOff", "adminMcpDisk", "oExplorer", "searchColumns", "oTreemap"] {
+        for k in ["adminClaudeCode", "adminHandOff", "adminMcpDisk", "searchColumns", "oTreemap"] {
             assert!(not_wired(k), "{k}");
         }
-        for k in ["oAlwaysAdmin", "adminShellMenu", "adminUserTools"] {
+        for k in ["oAlwaysAdmin", "adminShellMenu", "adminUserTools", "oExplorer"] {
             assert!(!not_wired(k), "{k} is saved by this page");
         }
         assert_eq!(not_wired_reason("adminClaudeCode"), "Returns in Sprawl 2.1.");
