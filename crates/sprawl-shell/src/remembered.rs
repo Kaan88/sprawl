@@ -103,6 +103,32 @@ pub fn undo(memory: &mut Memory, path: &Path) {
     memory.rules_changed();
 }
 pub const UNDONE: &str = "It comes back in Findings when you leave Remembered.";
+/// Undo on one row of the hidden findings (the port's Remembered), which acts once: the
+/// decision made on the row's own path goes (its Keep, by the checked long name, or its Not
+/// now), and only when it has none, the Keep on a folder above it that hid it (the row's reason,
+/// as 1.0.16's Undo takes it). So a Keep made since on a folder above a row that has its own
+/// decision is never what its Undo takes. The rules count as changed, as [`undo`]. False:
+/// nothing hides it now, and nothing changed. The caller drops the row.
+pub fn undo_row(memory: &mut Memory, path: &Path) -> bool {
+    let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
+    let own: Vec<PathBuf> = [Some(path.to_path_buf()), memory::keep_path(path).ok()]
+        .into_iter()
+        .flatten()
+        .filter(|p| memory.decisions.iter().any(|d| same(&d.path, p)))
+        .collect();
+    if !own.is_empty() {
+        for p in &own {
+            memory.undo(p);
+        }
+    } else if memory.hides(path).is_some() {
+        memory.undo_hiding(path);
+    } else {
+        return false;
+    }
+    memory.rules_changed();
+    true
+}
+
 
 /// Forget learning (asked first, 1.0.16's words): cleanup and skip counts, fast-refill notes and
 /// game-library preferences go; decisions, labels and approved rules stay.

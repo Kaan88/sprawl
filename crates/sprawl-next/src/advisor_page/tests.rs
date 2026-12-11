@@ -2779,6 +2779,62 @@ fn undo_owes_a_check_before_any_review() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Undo on a row acts once, on the row's own decision: with a Keep on a folder above it made
+/// since (in Settings), a double-click on the row's Undo takes the row's Keep only, and the
+/// folder's Keep stays, whichever comes first in the memory; the row leaves the list and the
+/// rest of the double-click acts on nothing.
+#[test]
+fn a_double_click_on_undo_takes_the_rows_own_decision_only() {
+    let d = kept_dir("undo-parent", &["p\\x", "p\\y"]);
+    let (sink, _) = recording(false);
+    let mut pg = deciding(vec![at(&d.join("p").join("x")), at(&d.join("p").join("y"))], sink);
+    let (kx, ky) = (k(&pg, 0), k(&pg, 1));
+    for kk in [&kx, &ky] {
+        pg.act(&Hit::Row(Pick::Finding(kk.clone())));
+        pg.act(&Hit::Keep);
+    }
+    // the folder above them kept in Settings, and listed first in the memory
+    let parent = sprawl_advisor::memory::keep_path(&d.join("p")).unwrap();
+    {
+        let mut cl = pg.cl.borrow_mut();
+        cl.memory.decide(&parent, "p", sprawl_advisor::memory::Verdict::Keep);
+        cl.memory.decisions.rotate_right(1);
+    }
+    pg.act(&Hit::Rail(Entry::Remembered));
+    assert_eq!(pg.kept_rows().len(), 2);
+    pg.cl.borrow_mut().flow.rows_moved = false;
+    pg.act(&Hit::Undo(kx.clone()));
+    let kept = kept_keys(&pg);
+    assert!(kept.contains(&key(&parent)), "the folder's Keep stays: {kept:?}");
+    assert!(!kept.iter().any(|p| *p == key(&sprawl_advisor::memory::keep_path(&d.join("p").join("x")).unwrap())), "the row's own Keep went");
+    assert_eq!(pg.kept_rows().iter().map(|r| r.0.clone()).collect::<Vec<_>>(), vec![ky.clone()], "the row left the list");
+    assert!(pg.cl.borrow().flow.rows_moved, "the rest of the double-click acts on nothing");
+    // its second press, had it reached the row: nothing left to take
+    pg.act(&Hit::Undo(kx));
+    assert!(kept_keys(&pg).contains(&key(&parent)), "still kept");
+    assert_eq!(kept_keys(&pg).len(), 2);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A row hidden only by a Keep on a folder above it (no decision of its own): its Undo takes
+/// that Keep, as 1.0.16's does, once.
+#[test]
+fn undo_on_a_row_hidden_by_a_folders_keep_takes_that_keep() {
+    let d = kept_dir("undo-folder", &["p\\x"]);
+    let (sink, _) = recording(false);
+    let mut pg = deciding(vec![at(&d.join("p").join("x"))], sink);
+    let parent = sprawl_advisor::memory::keep_path(&d.join("p")).unwrap();
+    pg.cl.borrow_mut().memory.decide(&parent, "p", sprawl_advisor::memory::Verdict::Keep);
+    let mut r = pg.report.take().unwrap();
+    let f = r.findings.remove(0);
+    r.kept.push((f.clone(), sprawl_advisor::memory::Verdict::Keep));
+    install(&mut pg, r);
+    pg.act(&Hit::Undo(key(&f.path)));
+    assert!(kept_keys(&pg).is_empty() && pg.cl.borrow().memory.check_owed());
+    assert!(pg.kept_rows().is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Leaving Remembered with the rules changed there starts the check they owe, once.
 #[test]
 fn leaving_remembered_starts_the_check_owed() {

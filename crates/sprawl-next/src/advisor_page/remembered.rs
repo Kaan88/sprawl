@@ -89,21 +89,32 @@ impl AdvisorPage {
         }
     }
 
-    /// Undo of a decision (Remembered's hidden findings), by the hidden finding's key: the
-    /// decision goes and the rules count as changed, so the finding comes back from scratch in
-    /// the check that runs on leaving Remembered; nothing is ticked by it.
+    /// Undo of a decision (Remembered's hidden findings), by the hidden finding's key: the row's
+    /// own decision goes ([`rem::undo_row`]) and the rules count as changed, so the finding comes
+    /// back from scratch in the check that runs on leaving Remembered; nothing is ticked by it.
+    /// It acts once: the row leaves the list, and the rest of its double-click acts on nothing
+    /// (the rows moved), so a second press can't take another decision that hides it now (a
+    /// Keep on a folder above it) or the next row's.
     pub(super) fn undo_kept(&mut self, k: &str) {
         if self.memory_writes_refused() {
             return;
         }
-        let Some(path) = self.report.as_ref().and_then(|r| r.kept.iter().find(|(f, _)| key(&f.path) == k)).map(|(f, _)| f.path.clone()) else { return };
+        let Some((at, path)) = self.report.as_ref().and_then(|r| r.kept.iter().position(|(f, _)| key(&f.path) == k).map(|i| (i, r.kept[i].0.path.clone()))) else { return };
         let mut cl = self.cl.borrow_mut();
         if !cl.memory_ready() {
             return;
         }
-        rem::undo(&mut cl.memory, &path);
+        // nothing hides it now (another window undid it, or a folder compressed already): the
+        // row stays as it is
+        if !rem::undo_row(&mut cl.memory, &path) {
+            return;
+        }
         cl.save_memory_now();
+        cl.flow.rows_moved = true;
         drop(cl);
+        if let Some(r) = self.report.as_mut() {
+            r.kept.remove(at);
+        }
         self.note = Some(rem::UNDONE.into());
     }
 
