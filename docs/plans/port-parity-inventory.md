@@ -11,7 +11,7 @@ Read-only audit by a GPT-6.2 Sol worker of `v1.0.16` against `port/next-preview`
 | 5 | merged (PR 35, 1d15accc) |
 | 6 | merged (PR 32, a8ad5647) |
 | 7 | PR 37, in review |
-| 8 | PR 39, round 2 |
+| 8 | merged (PR 39, 4724e7a0) |
 | 9 | part 1 merged (PR 33, 9bec49f6); part 2 deferred to 2.1 |
 | 10 | deferred to 2.1 |
 | 11 | not started |
