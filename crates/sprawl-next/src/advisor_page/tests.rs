@@ -777,7 +777,14 @@ fn child_cleans_through_the_sheet() {
         let running: HashSet<String> = cl.cleanup.running().expect("it runs").items().iter().map(|it| key(&it.path)).collect();
         let reviewed: HashSet<String> = shown.picked.iter().map(|(_, f)| key(&f.path)).collect();
         assert_eq!(running, reviewed, "what runs is exactly what the sheet showed");
+        // the window is told what the run takes, so the map does not pulse for its deletes
+        let own: Vec<String> = cl.own_started.iter().flat_map(|(paths, _)| paths.clone()).collect();
+        let items: Vec<String> = cl.cleanup.running().unwrap().items().iter().map(|it| it.path.to_string_lossy().trim_end_matches('\\').to_lowercase()).collect();
+        assert!(!own.is_empty() && own == items, "{own:?} against {items:?}");
     }
+    let taken = Body::take_own_deletes(&mut pg);
+    assert_eq!(taken.len(), 1, "taken once");
+    assert!(Body::take_own_deletes(&mut pg).is_empty());
     let (rescans, close) = until_ended(&mut pg);
     assert!(!close);
     {
@@ -811,6 +818,39 @@ fn child_closes_after_stop() {
     assert!(close, "closed once it stopped, its record saved");
     assert!(pg.cl.borrow().cleanup.done().is_some_and(|d| d.stopped && matches!(d.log, Some(Ok(_)))));
     println!("child closed");
+}
+
+#[test]
+fn the_page_says_it_is_checking_and_that_a_clean_up_runs_and_hands_the_map_its_report() {
+    use sprawl_shell::jobs::Running as Jobs;
+    let mut pg = page(vec![cache()]);
+    let jobs = |pg: &AdvisorPage| {
+        let mut r = Jobs::default();
+        Body::jobs(pg, &mut r);
+        r
+    };
+    assert_eq!(jobs(&pg), Jobs::default());
+    // its report is the map's, for the tree it was made from
+    let (tree, r) = Body::map_advice(&pg).expect("the report on show");
+    assert!(Arc::ptr_eq(tree, pg.analysed.as_ref().unwrap()) && r.findings.len() == 1);
+    // the check of the scan
+    pg.start_analysis();
+    assert!(jobs(&pg).check, "the report is being made");
+    assert!(pg.poll_analysis());
+    assert!(!jobs(&pg).check);
+    // a clean-up: of the tab whose report it is for
+    start_empty_run(&pg);
+    assert_eq!(jobs(&pg).cleanup, Some("TabAdvisor"));
+    pg.cl.borrow_mut().flow.origin = Some(Origin::Cleaners);
+    assert_eq!(jobs(&pg).cleanup, Some("TabCleaners"));
+    // the Cleaners tab says the same of the shared page
+    let tab = CleanersTab(pg.cl.clone());
+    let mut r = Jobs::default();
+    Body::jobs(&tab, &mut r);
+    assert_eq!(r.cleanup, Some("TabCleaners"));
+    // and no report, no map advice
+    pg.report = None;
+    assert!(Body::map_advice(&pg).is_none());
 }
 
 #[test]

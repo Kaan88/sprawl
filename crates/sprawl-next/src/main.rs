@@ -57,6 +57,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod activity;
+#[cfg(test)]
+mod activity_tests;
 mod advisor_draw;
 mod advisor_page;
 mod clean_flow;
@@ -2510,11 +2512,11 @@ impl Next {
         self.watching = None;
         self.changes = 0;
         let Some((root, id)) = want else { return };
-        let wake = self.proxy.clone().map(|proxy| {
+        let wake = self.post.clone().map(|post| {
             let asked = self.changes_asked.clone();
             Arc::new(move || {
                 if !asked.swap(true, Ordering::SeqCst) {
-                    proxy.send(Msg::Changed);
+                    post.send(Msg::Changed);
                 }
             }) as sprawl_shell::watch::Wake
         });

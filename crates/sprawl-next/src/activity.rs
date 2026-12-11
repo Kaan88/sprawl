@@ -337,7 +337,10 @@ mod tests {
     fn the_keys_move_in_the_list_and_enter_opens_the_row_tab() {
         use mdshared_ui::keys::KeyName;
         let mut a = Activity::default();
-        a.poll(&clean_up(), Instant::now());
+        let t0 = Instant::now();
+        a.poll(&clean_up(), t0);
+        a.poll(&clean_up(), t0 + Duration::from_millis(400));
+        assert_eq!(a.listed().len(), 2);
         assert_eq!(a.key(&KeyName::Down), Key::Unused, "closed: not the list's");
         a.toggle();
         assert_eq!(a.key(&KeyName::Enter), Key::Unused, "no row chosen yet");
