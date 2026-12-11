@@ -2772,7 +2772,7 @@ fn undo_owes_a_check_before_any_review() {
     pg.act(&Hit::Tick(k(&pg, 0)));
     pg.act(&Hit::Review);
     assert!(!pg.sheet_open());
-    assert_eq!(pg.note.as_deref(), Some(super::remembered::OWED));
+    assert_eq!(pg.note.as_deref(), Some(crate::clean_flow::OWED));
     assert!(pg.analysing() && pg.entry == Entry::All);
     // once a check is under way for this change, leaving does not start another
     assert!(!pg.recheck_if_owed());

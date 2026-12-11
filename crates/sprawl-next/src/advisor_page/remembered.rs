@@ -14,10 +14,7 @@ use sprawl_shell::cleanup_logic::key;
 use sprawl_shell::remembered as rem;
 
 use super::{AdvisorPage, Entry, Pick, Row, WHY_SEALED_WRITES};
-
-/// What the page says when the rules changed since the list was made (1.0.16's words): no
-/// review opens before the check they owe.
-pub const OWED: &str = "Your rules changed since this list was made: checking again before cleaning. Review and clean up when it's done.";
+use crate::clean_flow::OWED;
 
 impl AdvisorPage {
     /// A change of the memory is refused in a run that writes nothing of the user's (a test's,
