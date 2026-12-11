@@ -282,10 +282,17 @@ impl Pending {
     }
 
     pub(crate) fn save_retained_until(self, base: &Path, policy: Retention, stop: &dyn Fn() -> bool) -> io::Result<RetentionReport> {
-        if !policy.enabled { return Err(io::Error::other("Scan history is off")); }
-        self.save_checked(base, u64::from(policy.cap_mb) << 20, policy.full_per_root, &|| {
-            if stop() { Err(io::Error::new(io::ErrorKind::Interrupted, "scan stopped before saving History")) } else { Ok(()) }
-        })
+        // History may be switched off (in this window's Settings or another's) while the
+        // snapshot is encoded and staged: the saved switch is read again under the store lock,
+        // just before anything is published
+        self.save_retained_gated(base, policy, stop, &|| Retention::load().enabled)
+    }
+
+    /// [`save_retained_until`](Self::save_retained_until) with the saved switch read by `on`.
+    fn save_retained_gated(self, base: &Path, policy: Retention, stop: &dyn Fn() -> bool, on: &dyn Fn() -> bool) -> io::Result<RetentionReport> {
+        if !policy.enabled { return Err(io::Error::other(Off)); }
+        let check = || if stop() { Err(io::Error::new(io::ErrorKind::Interrupted, "scan stopped before saving History")) } else { Ok(()) };
+        self.save_with(base, u64::from(policy.cap_mb) << 20, policy.full_per_root, &check, &|| if on() { Ok(()) } else { Err(io::Error::other(Off)) }, |_| {}, promote)
     }
 
     fn save_bounded(self, base: &Path, cap_bytes: u64, full_per_root: usize) -> io::Result<RetentionReport> {
@@ -293,10 +300,15 @@ impl Pending {
     }
 
     fn save_checked(self, base: &Path, cap_bytes: u64, full_per_root: usize, check: &dyn Fn() -> io::Result<()>) -> io::Result<RetentionReport> {
-        self.save_with(base, cap_bytes, full_per_root, check, |_| {}, promote)
+        self.save_with(base, cap_bytes, full_per_root, check, &|| Ok(()), |_| {}, promote)
     }
 
-    fn save_with(self, base: &Path, cap_bytes: u64, full_per_root: usize, check: &dyn Fn() -> io::Result<()>, selected: impl FnOnce(&Entry),
+    /// `gate` is asked once, under the store lock, right before the first file is published:
+    /// an error there publishes nothing (History was switched off meanwhile). A Clear History
+    /// made after this scan was taken refuses the save there too ([`cleared_since`]).
+    #[allow(clippy::too_many_arguments)]
+    fn save_with(self, base: &Path, cap_bytes: u64, full_per_root: usize, check: &dyn Fn() -> io::Result<()>, gate: &dyn Fn() -> io::Result<()>,
+        selected: impl FnOnce(&Entry),
         promote: impl Fn(&Entry, &dyn Fn() -> io::Result<()>) -> io::Result<()>) -> io::Result<RetentionReport> {
         check()?;
         crate::require_write()?;
@@ -359,6 +371,9 @@ impl Pending {
             }
         }
         check()?;
+        // Under the lock, so no Clear and no switch-off can come between these and the publish.
+        gate()?;
+        if cleared_since(&base.path, self.taken)? { return Err(io::Error::other(ClearedMeanwhile)); }
         if !root_exists()? {
             write_atomic_until(dir, "root.txt", false, check, |f| f.write_all(self.root.to_string_lossy().as_bytes()))?;
         }
@@ -571,6 +586,15 @@ fn listed_entry(base: &Path, root: &Path, path: PathBuf, (taken, full, named_del
     Ok(Entry { root: root.to_path_buf(), taken, file: path, full, delta, bytes: meta.len(), delta_base, base: base.to_path_buf(), identity, modified: meta.modified().ok() })
 }
 
+/// A snapshot file of a folder History knows the root of, as [`inventory`] found it: its path
+/// and root, its size as the folder lists it, and the entry, or why it couldn't be opened now.
+struct Found {
+    file: PathBuf,
+    root: PathBuf,
+    listed: u64,
+    entry: io::Result<Entry>,
+}
+
 /// A deletion pass must account for every snapshot. Remember failed opens as occupied
 /// slots so Clear History can still report a count; directory errors make the count unknown.
 ///
@@ -579,7 +603,7 @@ fn listed_entry(base: &Path, root: &Path, path: PathBuf, (taken, full, named_del
 /// trims or deletes them, they are counted so Clear and Settings can say they are there, and
 /// they no longer stop the pass for every other root. A `root.txt` that is only in use still
 /// fails the pass.
-fn inventory(base: &sprawl_core::local::Directory, check: &dyn Fn() -> io::Result<()>) -> io::Result<(Vec<io::Result<Entry>>, Vec<(PathBuf, usize)>)> {
+fn inventory(base: &sprawl_core::local::Directory, check: &dyn Fn() -> io::Result<()>) -> io::Result<(Vec<Found>, Vec<(PathBuf, usize)>)> {
     let mut out = Vec::new();
     // each such folder, and how many snapshot files it holds
     let mut strays: Vec<(PathBuf, usize)> = Vec::new();
@@ -605,7 +629,11 @@ fn inventory(base: &sprawl_core::local::Directory, check: &dyn Fn() -> io::Resul
                 }),
             };
             match root {
-                Some(root) => out.push(listed_entry(&base.path, root, f.path(), stamp)),
+                Some(root) => {
+                    // the folder listing's size: a file that can't be opened now still has one
+                    let listed = f.metadata().map_or(0, |m| m.len());
+                    out.push(Found { file: f.path(), root: root.clone(), listed, entry: listed_entry(&base.path, root, f.path(), stamp) });
+                }
                 None => match strays.last_mut().filter(|(folder, _)| *folder == held.path) {
                     Some((_, n)) => *n += 1,
                     None => strays.push((held.path.clone(), 1)),
@@ -958,7 +986,7 @@ fn existing_store(base: &Path) -> io::Result<Option<sprawl_core::local::Director
 fn prune_locked(base: &sprawl_core::local::Directory, cap_bytes: u64, now: SystemTime, full_per_root: usize, check: &dyn Fn() -> io::Result<()>,
     promote: impl Fn(&Entry, &dyn Fn() -> io::Result<()>) -> io::Result<()>) -> io::Result<RetentionReport> {
     sweep_staging(base, SystemTime::now());
-    let entries = inventory(base, check).and_then(|(rows, _)| rows.into_iter().collect::<io::Result<Vec<_>>>());
+    let entries = inventory(base, check).and_then(|(rows, _)| rows.into_iter().map(|f| f.entry).collect::<io::Result<Vec<_>>>());
     check()?;
     let Ok(mut entries) = entries else { return Ok(RetentionReport::default()); }; // An incomplete listing never authorises deletion.
     entries.sort_by(|a, b| (a.taken, &a.file).cmp(&(b.taken, &b.file)));
@@ -970,10 +998,63 @@ fn prune_locked(base: &sprawl_core::local::Directory, cap_bytes: u64, now: Syste
 /// a snapshot that can't be opened now (in use, locked) is still one, with its size from the
 /// folder listing. Returns (snapshots, bytes, of them unreadable now).
 pub fn stored(base: &Path) -> io::Result<(usize, u64, usize)> {
-    let Some(base) = existing_store(base)? else { return Ok((0, 0, 0)); };
-    let (rows, strays) = inventory(&base, &|| Ok(()))?;
+    count(base).map(|c| (c.snapshots, c.bytes, c.unreadable))
+}
+
+/// What History on disk counted, for Settings to say and for Clear History to clear: a Clear
+/// asked for on this count deletes these snapshots and nothing else ([`clear_counted`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Counted {
+    /// Every snapshot file, those of `unknown` included, and their bytes ([`stored`]).
+    pub snapshots: usize,
+    pub bytes: u64,
+    /// Of them, the ones that can't be read now: in use, or in a folder of `unknown`.
+    pub unreadable: usize,
+    /// The folders History can't tell the scanned root of, each with how many snapshot files it
+    /// holds: Clear leaves them alone.
+    pub unknown: Vec<(PathBuf, usize)>,
+    /// What Clear History deletes of them: how many, their bytes (as the folder lists those it
+    /// can't open now), and the scanned folders they are the History of, sorted.
+    pub to_clear: usize,
+    pub to_clear_bytes: u64,
+    pub folders: Vec<PathBuf>,
+    /// Each of those, as it was counted.
+    shown: Vec<Shown>,
+}
+
+/// A snapshot as it was counted: its file and scanned root, and what it was when it could be
+/// opened then (its identity, size and time written). One that couldn't be opened is known by
+/// its name in its folder only.
+#[derive(Clone, Debug, PartialEq)]
+struct Shown {
+    file: PathBuf,
+    root: PathBuf,
+    seen: Option<(Identity, u64, Option<SystemTime>)>,
+}
+
+impl Counted {
+    /// A count for a picture of Settings: what it says, and nothing a Clear could match.
+    #[doc(hidden)]
+    pub fn stand_in(to_clear: usize, to_clear_bytes: u64, folders: Vec<PathBuf>, unknown: Vec<(PathBuf, usize)>) -> Counted {
+        let strays: usize = unknown.iter().map(|(_, n)| n).sum();
+        Counted { snapshots: to_clear + strays, bytes: to_clear_bytes, unreadable: strays, unknown, to_clear, to_clear_bytes, folders, shown: Vec::new() }
+    }
+
+    /// `e` is one of the snapshots counted, still as it was then: the same file of the same
+    /// root, and, if it could be opened then, the same file by identity, size and time. A
+    /// snapshot saved since, or rewritten since (thinning writes a delta whole), is not.
+    fn shows(&self, e: &Entry) -> bool {
+        self.shown.iter().any(|s| s.file == e.file && root_id(&s.root).is_some() && root_id(&s.root) == root_id(&e.root)
+            && s.seen.as_ref().is_none_or(|(identity, bytes, modified)| *identity == e.identity && *bytes == e.bytes && *modified == e.modified))
+    }
+}
+
+/// History on disk, counted: [`stored`]'s numbers, and what a Clear on this count would delete.
+pub fn count(base: &Path) -> io::Result<Counted> {
+    let Some(base) = existing_store(base)? else { return Ok(Counted::default()); };
+    let (rows, unknown) = inventory(&base, &|| Ok(()))?;
     // a snapshot in a folder History can't tell the root of is there, and can't be read
-    let strays: usize = strays.iter().map(|(_, n)| n).sum();
+    let strays: usize = unknown.iter().map(|(_, n)| n).sum();
     let (mut n, mut bytes, mut unreadable) = (strays, 0, strays);
     // the failed rows don't say which file they were: their sizes come from a plain listing
     let listed: u64 = fs::read_dir(&base.path)?
@@ -985,15 +1066,27 @@ pub fn stored(base: &Path) -> io::Result<(usize, u64, usize)> {
         .filter_map(|f| f.metadata().ok().map(|m| m.len()))
         .sum();
     let mut readable_bytes = 0;
+    let (mut shown, mut to_clear_bytes, mut folders) = (Vec::new(), 0, Vec::new());
     for r in rows {
         n += 1;
-        match r {
-            Ok(e) => readable_bytes += e.bytes,
-            Err(_) => unreadable += 1,
-        }
+        let seen = match &r.entry {
+            Ok(e) => {
+                readable_bytes += e.bytes;
+                to_clear_bytes += e.bytes;
+                Some((e.identity.clone(), e.bytes, e.modified))
+            }
+            Err(_) => {
+                unreadable += 1;
+                to_clear_bytes += r.listed;
+                None
+            }
+        };
+        if !folders.contains(&r.root) { folders.push(r.root.clone()); }
+        shown.push(Shown { file: r.file, root: r.root, seen });
     }
     bytes += if unreadable > 0 { listed.max(readable_bytes) } else { readable_bytes };
-    Ok((n, bytes, unreadable))
+    folders.sort();
+    Ok(Counted { snapshots: n, bytes, unreadable, unknown, to_clear: shown.len(), to_clear_bytes, folders, shown })
 }
 
 /// Clear History without stranding a dependent. Returns (deleted, not cleared). A delta that
@@ -1008,15 +1101,28 @@ pub fn clear(base: &Path) -> io::Result<(usize, usize)> {
 #[derive(Debug, Default, PartialEq)]
 pub struct Cleared {
     pub deleted: usize,
-    /// Snapshots still there, those of `unknown` included.
+    /// Snapshots still there, those of `unknown` and `newer` included.
     pub left: usize,
     /// The folders History can't tell the scanned root of, each with how many snapshot files
     /// it holds: left for the user to look at, and named so they can.
     pub unknown: Vec<(PathBuf, usize)>,
+    /// Snapshots the count Clear was asked on didn't show (saved or rewritten since): kept.
+    pub newer: usize,
 }
 
 /// [`clear`], with the folders it left alone.
 pub fn clear_report(base: &Path) -> io::Result<Cleared> {
+    clear_with(base, &|_| true)
+}
+
+/// Clear History as Settings asked for it on `counted`: the snapshots counted there go (as
+/// [`clear_report`] clears, a dependent never stranded), and nothing else. One saved since the
+/// count, or rewritten since, stays, and so do the snapshots it is built on.
+pub fn clear_counted(base: &Path, counted: &Counted) -> io::Result<Cleared> {
+    clear_with(base, &|e| counted.shows(e))
+}
+
+fn clear_with(base: &Path, shown: &dyn Fn(&Entry) -> bool) -> io::Result<Cleared> {
     crate::require_write()?;
     let Some(base) = existing_store(base)? else { return Ok(Cleared::default()); };
     let _turn = try_lock(&base.path).map_err(|e| match e.raw_os_error() {
@@ -1026,10 +1132,82 @@ pub fn clear_report(base: &Path) -> io::Result<Cleared> {
     let check = || Ok(());
     let (rows, unknown) = inventory(&base, &check)?;
     let total = rows.len() + unknown.iter().map(|(_, n)| n).sum::<usize>();
-    let Ok(entries) = rows.into_iter().collect::<io::Result<Vec<_>>>() else { return Ok(Cleared { deleted: 0, left: total, unknown }); };
-    let plan = Plan { remove: entries.iter().map(|e| e.file.clone()).collect(), promote: Vec::new() };
+    let Ok(entries) = rows.into_iter().map(|f| f.entry).collect::<io::Result<Vec<_>>>() else { return Ok(Cleared { deleted: 0, left: total, unknown, newer: 0 }); };
+    let remove: Vec<PathBuf> = entries.iter().filter(|e| shown(e)).map(|e| e.file.clone()).collect();
+    let newer = entries.len() - remove.len();
+    // A save of a scan taken before now that is still on its way publishes nothing after
+    // this ([`cleared_since`]); marked before the first deletion, or nothing is deleted.
+    mark_cleared(&base.path)?;
+    let plan = Plan { remove, promote: Vec::new() };
     let deleted = apply_with(&entries, &plan, &check, promote, remove_entry_checked)?.0.unwrap_or(0);
-    Ok(Cleared { deleted, left: total - deleted, unknown })
+    // and again, for a scan taken while this ran (the first mark holds if this one fails)
+    let _ = mark_cleared(&base.path);
+    Ok(Cleared { deleted, left: total - deleted, unknown, newer })
+}
+
+/// The file in the snapshots folder that says when History was last cleared: nanoseconds since
+/// 1970, as text. Nothing lists it as a snapshot (it is no folder), and nothing deletes it.
+const CLEARED_MARK: &str = ".cleared";
+
+fn nanos(t: SystemTime) -> u128 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+}
+
+fn mark_cleared(base: &Path) -> io::Result<()> {
+    let at = nanos(SystemTime::now());
+    write_atomic_until(base, CLEARED_MARK, true, &|| Ok(()), |file| write!(file, "{at}"))
+}
+
+/// History was cleared after a scan taken at `taken`: its save, still on its way when the user
+/// was told History was cleared, must not publish. A mark ahead of the clock (the clock was set
+/// back since) says nothing of this scan; a mark whose text is damaged is read by the time it
+/// was written.
+fn cleared_since(base: &Path, taken: SystemTime) -> io::Result<bool> {
+    let mut file = match sprawl_core::local::file(&base.join(CLEARED_MARK), 64) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut text = String::new();
+    let at = match file.file.read_to_string(&mut text).ok().and_then(|_| text.trim().parse::<u128>().ok()) {
+        Some(at) => at,
+        None => nanos(file.file.metadata()?.modified()?),
+    };
+    Ok(nanos(taken) <= at && at <= nanos(SystemTime::now()))
+}
+
+/// The save published nothing: History is switched off ([`is_off`]).
+#[derive(Debug)]
+struct Off;
+
+impl std::fmt::Display for Off {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Scan history is off")
+    }
+}
+
+impl std::error::Error for Off {}
+
+/// The save published nothing: History was cleared after the scan was taken ([`cleared_meanwhile`]).
+#[derive(Debug)]
+struct ClearedMeanwhile;
+
+impl std::fmt::Display for ClearedMeanwhile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("History was cleared after this scan was made, so the scan wasn't added to it")
+    }
+}
+
+impl std::error::Error for ClearedMeanwhile {}
+
+/// A save's error says History is off (switched off before or while it was saved).
+pub fn is_off(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<Off>())
+}
+
+/// A save's error says History was cleared after the scan was taken.
+pub fn cleared_meanwhile(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<ClearedMeanwhile>())
 }
 
 /// Rebuilt trees kept for the slider: a chain is rebuilt once and moving the slider back and
@@ -1463,6 +1641,10 @@ pub fn then_with(cur: &Tree, old: &Tree, same: &[(usize, usize)]) -> Then {
 }
 
 #[cfg(test)]
+#[path = "history_clear_tests.rs"]
+mod clear_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1792,7 +1974,7 @@ mod tests {
         t
     }
 
-    fn assert_same(a: &Tree, b: &Tree) {
+    pub(super) fn assert_same(a: &Tree, b: &Tree) {
         assert_eq!(a.root_path, b.root_path);
         assert_eq!(a.nodes.len(), b.nodes.len());
         for i in 0..a.nodes.len() {
@@ -1810,7 +1992,7 @@ mod tests {
     }
 
     /// The tree of the i-th round: adds a folder, drops one, renames one, changes sizes.
-    fn round(root: &str, i: u64) -> Tree {
+    pub(super) fn round(root: &str, i: u64) -> Tree {
         let mut folders: Vec<(String, Vec<(String, u64)>)> =
             (0..300).map(|f| (format!("folder{f}"), vec![("a".into(), 10 + f), ("b".into(), 20 + f)])).collect();
         for k in 0..3usize {
@@ -1831,7 +2013,7 @@ mod tests {
         build(root, &view)
     }
 
-    fn scratch(tag: &str) -> (PathBuf, PathBuf) {
+    pub(super) fn scratch(tag: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("sprawl-history-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -2089,7 +2271,7 @@ mod tests {
         let (resume, released) = std::sync::mpsc::channel();
         let base_for_worker = base.clone();
         let save = std::thread::spawn(move || {
-            earlier.save_with(&base_for_worker, u64::MAX, KEEP_FULL, &|| Ok(()), |e| {
+            earlier.save_with(&base_for_worker, u64::MAX, KEEP_FULL, &|| Ok(()), &|| Ok(()), |e| {
                 selected.send(e.file.clone()).unwrap();
                 released.recv_timeout(Duration::from_secs(10)).unwrap();
             }, promote)
@@ -2141,7 +2323,7 @@ mod tests {
         let saver_base = base.clone();
         let saver = std::thread::spawn(move || {
             let diagnostic = Mutex::new(Some(BlockingDiagnostic { reporting, resume: Mutex::new(resume) }));
-            let report = prepare(&tree, t1, false).save_with(&saver_base, u64::MAX, KEEP_FULL, &|| Ok(()), |_| {}, |e, _| {
+            let report = prepare(&tree, t1, false).save_with(&saver_base, u64::MAX, KEEP_FULL, &|| Ok(()), &|| Ok(()), |_| {}, |e, _| {
                 assert!(e.delta && e.taken == t1);
                 Err(io::Error::other(diagnostic.lock().unwrap().take().unwrap()))
             }).unwrap();
