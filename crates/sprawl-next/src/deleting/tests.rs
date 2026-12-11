@@ -170,18 +170,49 @@ fn only_a_fresh_single_press_on_the_drawn_yes_confirms() {
 /// never answers; Esc says no.
 #[test]
 fn a_held_or_repeated_key_never_confirms() {
-    let mut ui = SheetUi::new();
-    assert_eq!(ui.key(&KeyName::Enter, false, true), Some(Btn::No), "No has the keyboard first");
-    assert_eq!(ui.key(&KeyName::Tab, false, true), None);
+    let dc = Duration::from_millis(500);
+    let now = Instant::now();
+    let mut ui = SheetUi { opened: Some(now - Duration::from_secs(2)), ..SheetUi::new() };
+    assert_eq!(ui.key(&KeyName::Enter, false, true, now, dc), Some(Btn::No), "No has the keyboard first");
+    assert_eq!(ui.key(&KeyName::Tab, false, true, now, dc), None);
     assert!(ui.on_yes);
-    assert_eq!(ui.key(&KeyName::Enter, true, true), None, "a repeat does nothing");
-    assert_eq!(ui.key(&KeyName::Space, true, true), None);
-    assert_eq!(ui.key(&KeyName::Enter, false, true), Some(Btn::Yes));
-    assert_eq!(ui.key(&KeyName::Escape, false, true), Some(Btn::No));
+    assert_eq!(ui.key(&KeyName::Enter, true, true, now, dc), None, "a repeat does nothing");
+    assert_eq!(ui.key(&KeyName::Space, true, true, now, dc), None);
+    assert_eq!(ui.key(&KeyName::Enter, false, true, now, dc), Some(Btn::Yes));
+    assert_eq!(ui.key(&KeyName::Escape, false, true, now, dc), Some(Btn::No));
     // a message has only OK
-    let mut ok = SheetUi::new();
-    assert_eq!(ok.key(&KeyName::Tab, false, false), None);
-    assert_eq!(ok.key(&KeyName::Enter, false, false), Some(Btn::No));
+    let mut ok = SheetUi { opened: Some(now - Duration::from_secs(2)), ..SheetUi::new() };
+    assert_eq!(ok.key(&KeyName::Tab, false, false, now, dc), None);
+    assert_eq!(ok.key(&KeyName::Enter, false, false, now, dc), Some(Btn::No));
+}
+
+/// Keys typed before the sheet came up, or within the double-click time of its first drawing
+/// (Down then Enter while the check card was up), neither move to Yes nor press anything; Esc
+/// still says no. Once the time has passed the keys work.
+#[test]
+fn keys_typed_as_the_sheet_comes_up_never_confirm() {
+    let dc = Duration::from_millis(500);
+    let now = Instant::now();
+    let mut ui = SheetUi::new();
+    // not drawn yet
+    assert_eq!(ui.key(&KeyName::Down, false, true, now, dc), None);
+    assert_eq!(ui.key(&KeyName::Enter, false, true, now, dc), None);
+    assert!(!ui.on_yes, "the arrow before the sheet moved nothing");
+    // drawn just now
+    ui.opened = Some(now);
+    let soon = now + Duration::from_millis(200);
+    for k in [KeyName::Down, KeyName::Up, KeyName::Left, KeyName::Right, KeyName::Tab] {
+        assert_eq!(ui.key(&k, false, true, soon, dc), None);
+        assert!(!ui.on_yes, "{k:?} within the time moved nothing");
+    }
+    assert_eq!(ui.key(&KeyName::Enter, false, true, soon, dc), None);
+    assert_eq!(ui.key(&KeyName::Space, false, true, soon, dc), None);
+    assert_eq!(ui.key(&KeyName::Escape, false, true, soon, dc), Some(Btn::No), "Esc always says no");
+    // after the time: the keys are the sheet's
+    let later = now + dc;
+    assert_eq!(ui.key(&KeyName::Down, false, true, later, dc), None);
+    assert!(ui.on_yes);
+    assert_eq!(ui.key(&KeyName::Enter, false, true, later, dc), Some(Btn::Yes));
 }
 
 /// No says no: nothing runs. A notice's OK only takes it away.

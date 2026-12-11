@@ -253,7 +253,7 @@ impl Next {
                 ui.wheel(*dy);
                 None
             }
-            Event::Key(k) => k.name.as_ref().and_then(|name| ui.key(name, k.repeat, two)),
+            Event::Key(k) => k.name.as_ref().and_then(|name| ui.key(name, k.repeat, two, now, double_click)),
             _ => None,
         }
     }

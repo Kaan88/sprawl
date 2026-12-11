@@ -137,13 +137,18 @@ impl SheetUi {
         if clicks < 2 {
             self.swallow = false;
         }
-        let opened = self.opened?;
-        if (clicks >= 2 && swallowing) || now.saturating_duration_since(opened) < double_click {
+        if (clicks >= 2 && swallowing) || !self.settled(now, double_click) {
             return None;
         }
         let at = self.button_at(x, y);
         self.armed = at;
         at
+    }
+
+    /// The sheet has been drawn and up for the double-click time: a press or key now is aimed
+    /// at it, not at what was there before.
+    pub fn settled(&self, now: Instant, double_click: Duration) -> bool {
+        self.opened.is_some_and(|opened| now.saturating_duration_since(opened) >= double_click)
     }
 
     /// A left release: the button it answers, when the press that began on it is let go on it.
@@ -162,11 +167,18 @@ impl SheetUi {
         }
     }
 
-    /// A key on the sheet (1.0.16's `dialog_key`): Esc says no; Tab and the arrows move between
-    /// the two buttons; Enter and Space press the one the keyboard is on (No until moved). A
-    /// repeat does nothing, so a held key never answers. `two`: the sheet has a Yes.
-    pub fn key(&mut self, name: &KeyName, repeat: bool, two: bool) -> Option<Btn> {
+    /// A key on the sheet at `now` (1.0.16's `dialog_key`): Esc says no; Tab and the arrows
+    /// move between the two buttons; Enter and Space press the one the keyboard is on (No until
+    /// moved). A repeat does nothing, so a held key never answers; and until the sheet has been
+    /// drawn and up for the double-click time (`settled`), the keys that move or press do
+    /// nothing either, so keys typed for the window before it came up (Down, then Enter, while
+    /// the check card was up) never answer it. `two`: the sheet has a Yes.
+    pub fn key(&mut self, name: &KeyName, repeat: bool, two: bool, now: Instant, double_click: Duration) -> Option<Btn> {
         if repeat {
+            return None;
+        }
+        let moves_or_presses = matches!(name, KeyName::Tab | KeyName::Left | KeyName::Right | KeyName::Up | KeyName::Down | KeyName::Enter | KeyName::Space);
+        if moves_or_presses && !self.settled(now, double_click) {
             return None;
         }
         match name {
