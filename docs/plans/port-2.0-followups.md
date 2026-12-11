@@ -23,6 +23,7 @@ Done on `port/release-2.0` (batch 24). The requirements came from PR 45's body a
 - [x] Setup keeps `AppId=Sprawl` (`Sprawl_is1`), `CloseApplications=yes`, `{autopf}\Sprawl` and the `[Run]` entries (`setup_keeps_what_1_0_16_counts_on`); the App Runtime sentence is gone from its welcome page (Setup never installed it; nothing removes it).
 - [x] Version 2.0.0; `newer("2.0.0", "1.0.16")`. CHANGELOG `## 2.0.0` section; README describes 2.0.
 - [x] CI: no step change; `cargo test --workspace` and `clippy --workspace` already cover the port, WinUI and the release tool.
+- [x] Round 2 (PR 53 reviews): `publish` re-checks `dist` (`check::verify_release`); `build` works in `target\release-staging` and moves the release into `dist` only when every check passed; the program's path comes from cargo's JSON; `check_program` reads the PE header (x64); CI fetches the `v1.0.16` tag and notes what its elevated runner can't cover; WinUI (`sprawl-winui.exe`) never clears or swaps the port's folder; the port loads `programFolders`; Restore keeps the 2.1 Theme options.
 
 Still needs hands:
 
