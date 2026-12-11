@@ -898,7 +898,7 @@ impl State {
             self.tell("Not deleted", &why);
             return;
         }
-        let (warning, warned) = if by_hand { named_warning(self.tree.as_ref().unwrap(), &[n], &sprawl_advisor::safety::Never::default_list()) } else { (String::new(), None) };
+        let (warning, warned, unnamed) = if by_hand { named_warning_left(self.tree.as_ref().unwrap(), &[n], &sprawl_advisor::safety::Never::default_list()) } else { (String::new(), None, Vec::new()) };
         let node = &self.tree.as_ref().unwrap().nodes[n];
         let what = match (node.is_dir, permanent) {
             (true, true) => format!("Delete this folder permanently? It can't be brought back.\n\n{} files in {} folders, {}", node.files, node.folders, self.size(node.size)),
@@ -911,7 +911,11 @@ impl State {
         let left = left_alone(picked, warned.is_some());
         let text = format!("{what}\n\n{}\n\n{left}", path.display());
         let danger = permanent || warned.is_some();
-        let ask = CheckAsk { paths: vec![path.clone()], title, yes, warning, text, danger, warned: warned.clone(), then: Box::new(move |s, take| s.delete_one(n, path, permanent, gen, picked, warned, take)) };
+        let ask = CheckAsk { paths: vec![path.clone()], title, yes, warning, text, danger, warned: warned.clone(), then: Box::new(move |s, mut take| {
+            // what the warning didn't name stays, whatever else would grant it
+            take.unnamed = unnamed;
+            s.delete_one(n, path, permanent, gen, picked, warned, take)
+        }) };
         self.ask_after_check(picked, ask);
     }
 
@@ -1169,11 +1173,15 @@ impl State {
         let (title, yes) = if permanent { ("Delete permanently?", "Delete for good") } else { ("Move to the Recycle Bin?", "Move to the Recycle Bin") };
         let gen = self.tree_gen;
         let picked: Vec<(usize, std::path::PathBuf)> = nodes.iter().map(|&n| (n, t.path_of(n))).collect();
-        let (warning, warned) = if by_hand { named_warning(&t, &nodes, &sprawl_advisor::safety::Never::default_list()) } else { (String::new(), None) };
+        let (warning, warned, unnamed) = if by_hand { named_warning_left(&t, &nodes, &sprawl_advisor::safety::Never::default_list()) } else { (String::new(), None, Vec::new()) };
         let text = format!("{what}\n\n{list}{more}\n{}", left_alone(picked_by, warned.is_some()));
         let danger = permanent || warned.is_some();
         let paths: Vec<PathBuf> = picked.iter().map(|(_, p)| p.clone()).collect();
-        let ask = CheckAsk { paths, title, yes, warning, text, danger, warned: warned.clone(), then: Box::new(move |s, take| s.delete_many_now(picked, permanent, gen, picked_by, warned, take)) };
+        let ask = CheckAsk { paths, title, yes, warning, text, danger, warned: warned.clone(), then: Box::new(move |s, mut take| {
+            // what the warning didn't name stays, whatever else would grant it
+            take.unnamed = unnamed;
+            s.delete_many_now(picked, permanent, gen, picked_by, warned, take)
+        }) };
         self.ask_after_check(picked_by, ask);
     }
 
@@ -1461,6 +1469,9 @@ pub(crate) struct Take {
     pub asked: Option<Vec<PathBuf>>,
     pub unseen: Vec<PathBuf>,
     pub keeps_unshown: Vec<PathBuf>,
+    /// The name-protected items the warning didn't name ([`named_warning_left`]): kept by the
+    /// Delete ([`keeps_after`]), whatever else would grant them.
+    pub unnamed: Vec<PathBuf>,
 }
 
 /// What a hand-picked Delete's question is made of, kept while its check runs.
@@ -1494,7 +1505,7 @@ pub(crate) struct DeleteCheck {
 /// all it releases, the rest of what an earlier question promised staying in `unseen`). The one
 /// place a [`Take`] that takes anything is made.
 fn take_of(found: &sprawl_advisor::clean::Surprises) -> Take {
-    Take { new: true, kept: found.kept_all.clone(), waived: found.keeps.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone(), unseen: found.unseen.clone(), keeps_unshown: found.keeps_unshown.clone() }
+    Take { new: true, kept: found.kept_all.clone(), waived: found.keeps.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone(), unseen: found.unseen.clone(), keeps_unshown: found.keeps_unshown.clone(), unnamed: Vec::new() }
 }
 
 /// What follows a hand-picked Delete's check.
@@ -1599,6 +1610,7 @@ pub(crate) fn keeps_after(kept: &[PathBuf], take: &Take) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = kept.iter().filter(|k| !waived.contains(k.as_path())).cloned().collect();
     out.extend(take.unseen.iter().cloned());
     out.extend(take.keeps_unshown.iter().cloned());
+    out.extend(take.unnamed.iter().cloned());
     out
 }
 
@@ -1832,6 +1844,13 @@ pub(crate) const NAMED_SHOWN: usize = 20;
 /// one, isn't named either (it would take it, or never be reached). Empty and None when there
 /// are none.
 pub(crate) fn named_warning(t: &sprawl_core::Tree, nodes: &[usize], never: &sprawl_advisor::safety::Never) -> (String, Warned) {
+    let (w, warned, _) = named_warning_left(t, nodes, never);
+    (w, warned)
+}
+
+/// [`named_warning`], and the name-protected items it didn't name: what the Delete keeps
+/// whatever else would grant them ([`Take::unnamed`]).
+pub(crate) fn named_warning_left(t: &sprawl_core::Tree, nodes: &[usize], never: &sprawl_advisor::safety::Never) -> (String, Warned, Vec<PathBuf>) {
     let mut hits: Vec<(String, String)> = Vec::new();
     for &n in nodes {
         let path = t.path_of(n).display().to_string();
@@ -1841,7 +1860,7 @@ pub(crate) fn named_warning(t: &sprawl_core::Tree, nodes: &[usize], never: &spra
         hits.extend(never.hits_inside(t, n).into_iter().map(|(k, p)| (t.path_of(k).display().to_string(), p.to_string())));
     }
     if hits.is_empty() {
-        return (String::new(), None);
+        return (String::new(), None, Vec::new());
     }
     hits.sort();
     hits.dedup();
@@ -1867,7 +1886,7 @@ pub(crate) fn named_warning(t: &sprawl_core::Tree, nodes: &[usize], never: &spra
         1 => "...and 1 more like these, which stays: Sprawl leaves it, and what is in it, alone\n".to_string(),
         n => format!("...and {n} more like these, which stay: Sprawl leaves them, and what is in them, alone\n"),
     };
-    (format!("Careful: this looks like saved passwords, cookies, site storage, chat data, a password vault, mail, a wallet or a disk image:\n{list}{more}\nGo ahead only if you don't need it (a test or leftover browser profile, say). Sprawl would normally leave these alone.\n\n"), Some(warned))
+    (format!("Careful: this looks like saved passwords, cookies, site storage, chat data, a password vault, mail, a wallet or a disk image:\n{list}{more}\nGo ahead only if you don't need it (a test or leftover browser profile, say). Sprawl would normally leave these alone.\n\n"), Some(warned), left)
 }
 
 /// Take node `n` out of the tree after it was deleted: its totals come off every parent and the
@@ -2224,6 +2243,36 @@ mod tests {
         let t = sprawl_advisor::find_path(&tree, &tb).unwrap();
         let (w, warned) = named_warning(&tree, &[t], &never);
         assert!(warned.unwrap().is_empty() && w.contains("...and 21 more like these, which stay"), "{w}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 12 #1: picked items the warning didn't name are carried as
+    /// explicit keeps. 25 files inside `Thunderbird\Profiles\work`: 20 named, the other five
+    /// kept by the Delete whatever the Keep list says.
+    #[test]
+    fn picked_items_the_warning_did_not_name_are_kept() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let base = repo.join("target").join(format!("sprawl-delete-unnamed-{}", std::process::id()));
+        let never = sprawl_advisor::safety::Never::default_list();
+        if never.in_app_data(&base.to_string_lossy()) {
+            eprintln!("skipped: the checkout is inside AppData, and this test needs a folder outside it");
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("Portable").join("Thunderbird").join("Profiles").join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let files: Vec<PathBuf> = (0..25).map(|i| work.join(format!("note{i:02}.txt"))).collect();
+        for f in &files {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let tree = sprawl_core::scan(&base, |_| {}).unwrap();
+        let nodes: Vec<usize> = files.iter().map(|f| sprawl_advisor::find_path(&tree, f).unwrap()).collect();
+        let (w, warned, unnamed) = named_warning_left(&tree, &nodes, &never);
+        assert_eq!(warned.unwrap().as_slice(), &files[..NAMED_SHOWN]);
+        assert_eq!(unnamed, files[NAMED_SHOWN..], "{w}");
+        let take = Take { unnamed, ..Default::default() };
+        let keep = keeps_after(&[], &take);
+        assert!(files[NAMED_SHOWN..].iter().all(|f| keep.contains(f)), "kept by the Delete");
         let _ = std::fs::remove_dir_all(&base);
     }
 

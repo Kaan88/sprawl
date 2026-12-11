@@ -658,6 +658,19 @@ impl Spare {
         never().path_hit(p).is_some_and(|e| !(crate::safety::found_by_name(e) && self.was_warned(p) && !never().in_app_data(&p.to_string_lossy())))
     }
 
+    /// A selected item (a run's root) is protected by its name: as [`Spare::protects`] judges
+    /// what is inside, and also by any never-list entry found by name that it falls under,
+    /// folder rules (`?:\**\Thunderbird\Profiles\**`) included, as the Delete's question
+    /// judges it. The walk starts below such a folder, so it never meets the folder itself.
+    /// Only the warning's own exceptions go.
+    pub(crate) fn root_protected(&self, p: &Path) -> bool {
+        if self.protects(p) {
+            return true;
+        }
+        let s = p.to_string_lossy();
+        never().all_hits(&s).into_iter().any(crate::safety::found_by_name) && !(self.was_warned(p) && !never().in_app_data(&s))
+    }
+
     /// `p`, or a folder above it, is one of the items the Delete's warning named.
     pub fn was_warned(&self, p: &Path) -> bool {
         self.warned.as_ref().is_some_and(|w| w.iter().any(|w| within_ascii(p, w)))
@@ -1989,9 +2002,9 @@ fn tree(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result
         o.kept(keep);
         return;
     }
-    // protected by its name, as anything inside it would be: only the warning's own exceptions
-    // go, on either route (to the bin or for good)
-    if spare.protects(path) {
+    // protected by its name, as the Delete's question judges it (folder `\**` rules included):
+    // only the warning's own exceptions go, on either route (to the bin or for good)
+    if spare.root_protected(path) {
         o.kept_protected += 1;
         return;
     }
@@ -6838,6 +6851,32 @@ pub(crate) mod tests {
         run(&tb, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
         assert!(lower.exists(), "another spelling isn't granted");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 12 #1: a selected item's protection is the question's, folder
+    /// rules included. 25 files picked inside `Portable\Thunderbird\Profiles\work` (under the
+    /// `?:\**\Thunderbird\Profiles\**` rule, which the tail check doesn't see), the warning
+    /// naming 20: those go, the other five stay, to the bin and for good alike.
+    #[test]
+    fn a_selected_root_under_a_protected_folder_is_judged_as_the_question_judges_it() {
+        for to_bin in [false, true] {
+            let base = repo_dir(if to_bin { "root-folder-rule-bin" } else { "root-folder-rule" });
+            let work = base.join("Portable").join("Thunderbird").join("Profiles").join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            let files: Vec<PathBuf> = (0..25).map(|i| work.join(format!("note{i:02}.txt"))).collect();
+            for f in &files {
+                std::fs::write(f, b"x").unwrap();
+            }
+            assert!(never().path_hit(&files[0]).is_none(), "the tail check alone doesn't see it");
+            let spare = Spare { warned: Some(warned_set(files[..20].iter().cloned())), ..Default::default() };
+            let mut bin = test_bin(&base, u64::MAX);
+            for f in &files {
+                run_ctx(f, &Action::Remove, &spare, to_bin.then_some(&mut bin), &AtomicBool::new(false), &mut RunCtx::hand_picked(), &mut |_| {});
+            }
+            assert!(files[..20].iter().all(|f| !f.exists()), "to the bin: {to_bin}: the named ones go");
+            assert!(files[20..].iter().all(|f| f.exists()), "to the bin: {to_bin}: the five not named stay");
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     /// Astra on PR 27, round 11 #1: a selected item's own name is protected as anything inside
