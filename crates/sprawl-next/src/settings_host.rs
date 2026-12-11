@@ -27,14 +27,24 @@ use std::path::PathBuf;
 use mdshared_ui::chrome;
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::host::{Button, Cx, Event};
+use sprawl_shell::prefs::Sec;
 use sprawl_shell::settings::Settings;
 
+use crate::menus::Cmd;
 use crate::page::{caption, Hover, Page, View};
 use crate::settings_data::{self, Env, Store};
 use crate::settings_page::{Outcome, SettingsPage, FIND_TIMER, SCROLL};
 use crate::settings_rows::Act;
 use super::{explorer, Msg, Next};
 use mdshared_ui::chrome::WinButton;
+
+pub fn command_section(cmd: Cmd) -> Option<Sec> {
+    match cmd {
+        Cmd::Settings => Some(Sec::General),
+        Cmd::Tweaks => Some(Sec::Map),
+        _ => None,
+    }
+}
 
 /// The window's title while Settings is open.
 pub const TITLE: &str = "Settings  -  Sprawl";
@@ -159,10 +169,22 @@ fn folder(var: &str) -> Option<PathBuf> {
 }
 
 impl Next {
-    /// Options > Settings... and Ctrl+Shift+S: the page opens over the window, on General.
-    pub(crate) fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.settings_open.is_some() {
-            return;
+    /// Opens Settings on General or the requested section. An open draft stays staged.
+    pub(crate) fn open_settings(&mut self, cx: &mut Cx<'_, Msg>, section: Sec) {
+        let opened = self.open_settings_section(section, platform_dark(), env_of);
+        if opened {
+            cx.set_title("Settings - Sprawl");
+        }
+        cx.request_redraw_all();
+    }
+
+    pub(crate) fn open_settings_section(&mut self, section: Sec, system_dark: bool, env: impl FnOnce(&Page) -> Env) -> bool {
+        let sec = Sec::ALL.iter().position(|&s| s == section).unwrap_or(0);
+        if let Some(sp) = &mut self.settings_open {
+            if !sp.closing() {
+                sp.open(sec);
+            }
+            return false;
         }
         // whatever popup was open is closed; the tab under keeps all it had
         self.page.strip.close();
@@ -173,14 +195,13 @@ impl Next {
         if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
             body.hide();
         }
-        let env = env_of(&self.page);
-        let mut sp = build(self.page.settings.clone(), env, store_for(self.saves), 0, &self.page, platform_dark());
+        let env = env(&self.page);
+        let mut sp = build(self.page.settings.clone(), env, store_for(self.saves), sec, &self.page, system_dark);
         // Save writes through the window's one settings writer, after what the menus asked for
         sp.draft.writer = self.draft_writer();
         self.settings_open = Some(sp);
         self.title_before = Some(std::mem::replace(&mut self.page.title, TITLE.into()));
-        cx.set_title("Settings - Sprawl");
-        cx.request_redraw_all();
+        true
     }
 
     /// Back or Cancel: the page is dropped, the saved light or dark and the title come back.
@@ -332,6 +353,12 @@ impl Next {
     pub(crate) fn settings_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.settings_open.is_none() {
             return false;
+        }
+        if let Some((Cmd::Tweaks, repeat)) = super::window_shortcut(event) {
+            if !repeat {
+                self.open_settings(cx, Sec::Map);
+            }
+            return true;
         }
         let (w, _) = cx.size();
         match event {

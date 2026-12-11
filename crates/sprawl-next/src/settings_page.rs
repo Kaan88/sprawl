@@ -2038,13 +2038,15 @@ mod tests {
         let at = r.page.built[r.page.section()].as_ref().unwrap();
         assert_eq!(at.form.focus_id(), at.id_of(settings_data::OPEN_LOCAL));
         assert_ne!(at.id_of(settings_data::OPEN_LOCAL), at.id_of(settings_data::OPEN_ROAMING));
-        // a fixed row: the bar says so
+        // The startup choice takes focus like any editable setting.
         r.page.find_text("open sprawl on");
         assert_eq!(r.page.hits()[0].2, "startTab");
         r.page.key(&KeyName::Enter, Mods::default(), None);
         r.draw();
-        assert!(r.page.note().is_some_and(|(t, _)| t.contains("Not available here")), "{:?}", r.page.note());
-        // a Theme option shown fixed, too
+        let at = r.page.built[r.page.section()].as_ref().unwrap();
+        assert_eq!(at.form.focus_id(), at.id_of("startTab"));
+        assert!(r.page.note().is_none());
+        // A fixed Theme option says why in the bar.
         r.page.find_text("corners");
         r.page.key(&KeyName::Enter, Mods::default(), None);
         r.draw();
@@ -2128,10 +2130,8 @@ mod tests {
         open(&mut r, Sec::Ai);
         assert!(r.page.row_rect("aiWebLookup").is_none(), "hidden with no provider, as in the WinUI front end");
         open(&mut r, Sec::General);
-        for key in ["startTab", "afterScan", "oTreemap"] {
-            let why = r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
-            assert!(why.is_some_and(|w| w.starts_with("Not available here")), "{key}");
-        }
+        let why = r.page.find_shown(|b| b.id_of("oTreemap").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
+        assert!(why.is_some_and(|w| w.starts_with("Not available here")));
     }
 
     /// A long list of program folders is shown a page at a time, and the pages turn.

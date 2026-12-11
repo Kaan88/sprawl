@@ -117,7 +117,7 @@ impl Next {
         let m = &mut self.page.map;
         let busy = m.update(slot.w, slot.h, now);
         let updated = started.elapsed();
-        let covered = menu_needs_picture(self.page.menu_bounds(), slot);
+        let covered = self.page.help_card.is_some() || menu_needs_picture(self.page.menu_bounds(), slot);
         let m = &mut self.page.map;
         let target = cx.map_layer(m);
         let mut layer = !covered && !cx.frosted() && !m.waiting() && target != MapLayer::Absent && m.layer_retry.ready();
@@ -295,10 +295,7 @@ impl Next {
                 return;
             }
             MapHover::Bar(item @ (BarItem::More | BarItem::Paint)) => return self.map_open_menu(item),
-            MapHover::Bar(BarItem::Tweaks) => {
-                self.page.said = Some("Tweaks (the treemap's settings) is not available here yet.".into());
-                return;
-            }
+            MapHover::Bar(BarItem::Tweaks) => return,
             MapHover::Bar(BarItem::History) => {
                 let off = self.page.settings.bool("snapshots") != Some(true);
                 if let Some(said) = m.hist_toggle(off) {
@@ -337,6 +334,7 @@ impl Next {
         let (taken, redraw) = self.map_event(&crate::view_of(cx), cx.now(), event);
         match redraw {
             Redraw::All => cx.request_redraw_all(),
+            Redraw::Tweaks => self.run(cx, Cmd::Tweaks),
             Redraw::Room(r) => cx.request_redraw(r),
             Redraw::Nothing => {}
         }
@@ -470,6 +468,9 @@ impl Next {
                     return (false, redraw);
                 }
                 if let Some(fired) = m.armed.release(over.as_ref()) {
+                    if fired == MapHover::Bar(BarItem::Tweaks) {
+                        return (true, Redraw::Tweaks);
+                    }
                     self.map_fire(now, fired);
                     redraw = Redraw::All;
                     return (true, redraw);
@@ -627,6 +628,7 @@ pub(crate) enum Redraw {
     /// the map's slot.
     Room(Rect),
     All,
+    Tweaks,
 }
 
 /// A pointer move over the map: when only the map's hover changed, its room is drawn again; the
@@ -804,6 +806,19 @@ mod tests {
         assert!(n.page.map.layer_retry.exhausted());
         assert_eq!(host.frame(&mut n).0, Some((slot, false)));
         assert!(host.read_back);
+    }
+
+    #[test]
+    fn help_cards_draw_over_the_map_without_a_composition_layer() {
+        let (mut n, slot) = map_window(Mode::Map);
+        let mut host = Headless::new();
+        host.layer = MapLayer::Ready(1);
+        assert_eq!(host.frame(&mut n).0, Some((slot, true)));
+        n.page.help_card = Some(crate::help::Card::new(crate::help::Content::Shortcuts));
+        assert_eq!(host.frame(&mut n).0, Some((slot, false)));
+        assert!(host.read_back);
+        n.page.help_card = None;
+        assert_eq!(host.frame(&mut n).0, Some((slot, true)));
     }
 
     #[test]

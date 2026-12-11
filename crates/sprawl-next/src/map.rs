@@ -15,8 +15,7 @@
 //! `live_picture`); the layer is hidden meanwhile.
 //!
 //! Deliberately not here: anything that deletes or opens a clean-up from the map (the row menu
-//! a tile opens is the views' own, with its delete rows greyed), the Tweaks panel (its button is
-//! drawn as 1.0.16 places it, not available yet), the Search page's map (its Map button stays
+//! a tile opens is the views' own, with its delete rows greyed), the Search page's map (its Map button stays
 //! greyed), the live change pulses (a file watcher, not in the port yet) and saving History's
 //! snapshots (the WinUI front end saves them; this one reads them).
 

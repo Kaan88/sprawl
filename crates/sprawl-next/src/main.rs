@@ -3,11 +3,10 @@
 //! WinUI front end, the three header cards with the drive picker and Scan, the tab row with the
 //! filter box, the footer and the row menu. Of the pages, Search, Tree View, File View and
 //! Cleaners are built; the Advisor's slot (`tabs.rs`) shows a placeholder until its page comes.
-//! It opens on Search.
+//! The opening tab and the destination after a scan are chosen in Settings.
 //!
 //! ```text
-//! sprawl-next [<folder>...] [--query <text>]   the window; each folder is read and searched,
-//!                                              with the box holding the text given
+//! sprawl-next [<folder>...] [--query <text>]   open a folder scan, or search the given places
 //! sprawl-next --time-first-paint [<folder>...] prints the time from the process's creation to
 //!                                              the first frame on screen, and exits
 //! sprawl-next --screenshot <out.png> [<folder>...] [--query <text>] [--dark | --light]
@@ -20,7 +19,7 @@
 //!             [--recent <a|b>] [--pinned <a|b>]   (Search: the help list, the suggestions,
 //!                                              a chip's menu, the saved searches' menu, the
 //!                                              "Search in" menu, and the history they show)
-//!             [--settings <section> [--group <n>] [--find <text>]]
+//!             [--about | --shortcuts | --coverage] [--settings <section> [--group <n>] [--find <text>]]
 //!             [--cleaners <step>...]           (with --tab 3: see CleanersPage::picture_steps)
 //!                                              draws the window into a picture, with no window
 //! sprawl-next --seconds <n>                    closes itself after n seconds (a smoke run,
@@ -56,6 +55,7 @@ mod clock;
 pub(crate) mod file_view;
 pub(crate) mod find;
 pub(crate) mod header;
+mod help;
 pub(crate) mod listing;
 pub(crate) mod look;
 mod map;
@@ -87,7 +87,7 @@ mod winicon;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use mdshared_ui::chrome::{self, WinButton};
 use mdshared_ui::cursor::Cursor;
@@ -237,7 +237,8 @@ pub(crate) enum Msg {
     SavedScanList(u64, Vec<sprawl_advisor::history::Entry>),
     /// Scan number `gen` reports on this progress from now on: one made with the folders it
     /// skips, read on its worker.
-    Skipping(u64, Arc<Progress>),
+    Skipping(u64, Arc<Progress>, Vec<PathBuf>),
+    CsvSaved(u64, SystemTime),
     /// Scan number `gen` ended: its tree, or why there is none.
     Scanned(u64, ScanAnswer),
     ScanVolumeConfirmed(u64, Instant, Option<drives::VolumeStamp>),
@@ -404,6 +405,7 @@ struct Next {
     saves: bool,
     /// When the tab was last changed: the line under the tabs slides for a moment after.
     tab_moved: Option<Instant>,
+    last_tab_dirty: bool,
     /// The caret's blink time, read from the system at start.
     blink: Option<Duration>,
     /// Where the pointer was last, for the wheel and the menus.
@@ -440,6 +442,8 @@ struct Next {
     mode: usize,
     /// The newest scan started, and the one asked for while another was stopping.
     scan_gen: u64,
+    scan_skips: Vec<PathBuf>,
+    csv_saved: Option<SystemTime>,
     /// The newest reading of the scan on screen as a place for Search: an older one that comes
     /// late is dropped.
     place_seq: u64,
@@ -882,7 +886,7 @@ fn scan_folder(path: &Path, progress: &Progress) -> std::io::Result<Tree> {
     { sprawl_core::scan_auto(path, progress) }
 }
 
-fn scan_reader(source: Source, skips: impl FnOnce() -> Vec<PathBuf> + Send, shown: Arc<Progress>, swap: impl FnOnce(Arc<Progress>) + Send) -> impl FnOnce() -> std::io::Result<Tree> + Send {
+fn scan_reader(source: Source, skips: impl FnOnce() -> Vec<PathBuf> + Send, shown: Arc<Progress>, swap: impl FnOnce(Arc<Progress>, Vec<PathBuf>) + Send) -> impl FnOnce() -> std::io::Result<Tree> + Send {
     scan_reader_with(source, skips, shown, swap, drives::volume_stamp, scan_folder)
 }
 
@@ -890,7 +894,7 @@ fn scan_reader_with(
     source: Source,
     skips: impl FnOnce() -> Vec<PathBuf> + Send,
     shown: Arc<Progress>,
-    swap: impl FnOnce(Arc<Progress>) + Send,
+    swap: impl FnOnce(Arc<Progress>, Vec<PathBuf>) + Send,
     probe: impl FnMut(&Path) -> Option<drives::VolumeStamp> + Send,
     scan: impl FnOnce(&Path, &Progress) -> std::io::Result<Tree> + Send,
 ) -> impl FnOnce() -> std::io::Result<Tree> + Send {
@@ -904,7 +908,7 @@ fn scan_reader_with(
             shown
         } else {
             let own = Progress::with_exclusions(&skips);
-            swap(own.clone());
+            swap(own.clone(), skips);
             if shown.is_cancelled() {
                 own.cancel();
             }
@@ -944,6 +948,7 @@ impl Next {
             place: Saver::new(),
             saves: !time && seconds.is_none(),
             tab_moved: None,
+            last_tab_dirty: false,
             blink: None,
             pointer: (-1.0, -1.0),
             mods: Mods::default(),
@@ -967,6 +972,8 @@ impl Next {
             title_before: None,
             mode: 0,
             scan_gen: 0,
+            scan_skips: Vec::new(),
+            csv_saved: None,
             place_seq: 0,
             history_store: match search_query::history_path().filter(|_| !time && seconds.is_none()) {
                 Some(path) => search_ui::HistoryStore::Disk(path),
@@ -1843,6 +1850,9 @@ impl Next {
         press::let_go_all(&mut [&mut p.field, &mut p.input, &mut p.filter, &mut p.filter_input, &mut p.header.drive, &mut self.bar, &mut p.armed]);
         p.table.cancel();
         p.map.cancel_gesture();
+        if let Some(card) = &mut p.help_card {
+            card.cancel_press();
+        }
         self.header_down = false;
         if let Some(body) = p.slots.get_mut(p.tab).and_then(|s| s.body()) {
             body.let_go();
@@ -1960,6 +1970,11 @@ impl Next {
         if let Some(value) = place {
             self.write_setting(PLACE_KEY, value);
         }
+        if self.saves && self.last_tab_dirty {
+            if let Some(id) = self.page.settings.get("lastTab") {
+                self.write_setting("lastTab", id.to_owned());
+            }
+        }
         // every setting asked for is written before the window goes, and a CSV export being
         // written is finished, each waited for a while; what was not is said before the window
         // goes (the footer goes with it)
@@ -1993,7 +2008,21 @@ impl Next {
 
     fn apply_startup_settings(&mut self, settings: &Settings, now: Instant) -> Option<PathBuf> {
         self.page.apply_settings(settings);
-        self.bench_begin(now)
+        if self.bench.is_some() {
+            return self.bench_begin(now);
+        }
+        let search_places = self.time || self.seconds.is_some() || !self.page.field.text().is_empty() || self.folders.len() > 1;
+        let folder = !search_places && self.folders.len() == 1;
+        let tab = if search_places {
+            page::SEARCH_TAB
+        } else {
+            let choice = sprawl_shell::navigation::start_choice(settings.num("startTab"));
+            let id = sprawl_shell::navigation::start_tab(choice, settings.get("lastTab"), folder, false);
+            sprawl_shell::navigation::START_TABS.iter().position(|&tab| tab == id).unwrap_or(page::TREE_TAB)
+        };
+        self.show_tab_at(now, tab);
+        self.remember_tab();
+        if folder { self.folders.pop() } else { None }
     }
 
     /// A `--map-times` run's start, at `now`: Tree View shown (the map lies under its panes, and
@@ -2008,12 +2037,16 @@ impl Next {
 
     /// [`show_tab`](Self::show_tab) at `now`.
     fn show_tab_at(&mut self, now: Instant, i: usize) {
-        if i < page::TABS.len() && i != self.page.tab {
+        if i <= page::ABOUT_TAB && i != self.page.tab {
             // the picks made on the tab go with it (a lost keyboard only lets go of presses)
             if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
                 body.leave();
             }
             self.page.tab = i;
+            if i == page::ABOUT_TAB {
+                self.page.about_scroll = help::Scroll::default();
+            }
+            self.remember_tab();
             self.page.col_menu = None;
             self.page.row_menu = None;
             self.page.ui.close_menu();
@@ -2030,6 +2063,15 @@ impl Next {
                 self.page.focus = if table { Focus::Rows } else { Focus::Field };
             }
             self.tab_moved = Some(now);
+        }
+    }
+
+    fn remember_tab(&mut self) {
+        if let Some(&id) = sprawl_shell::navigation::START_TABS.get(self.page.tab) {
+            if self.page.settings.get("lastTab") != Some(id) {
+                self.page.settings.remember("lastTab", id);
+                self.last_tab_dirty = true;
+            }
         }
     }
 
@@ -2059,6 +2101,8 @@ impl Next {
         }
         let Some(proxy) = self.proxy.clone() else { return };
         self.scan_gen += 1;
+        self.scan_skips.clear();
+        self.csv_saved = None;
         let gen = self.scan_gen;
         let subject = match &source {
             Source::Folder(p) | Source::Csv(p) => p.clone(),
@@ -2069,20 +2113,29 @@ impl Next {
         let progress = Progress::new();
         let swapping = proxy.clone();
         let volume_path = (!matches!(source, Source::Csv(_))).then(|| subject.clone());
-        let read = self.scan_worker(source, progress.clone(), move |own| {
-            swapping.send(Msg::Skipping(gen, own));
+        let csv_path = volume_path.is_none().then(|| subject.clone());
+        let read = self.scan_worker(source, progress.clone(), move |own, skips| {
+            swapping.send(Msg::Skipping(gen, own, skips));
         });
+        let report = proxy.clone();
+        let read = move || {
+            let result = read();
+            if let Some(saved) = csv_path.filter(|_| result.is_ok()).and_then(|p| std::fs::metadata(p).ok()?.modified().ok()) {
+                report.send(Msg::CsvSaved(gen, saved));
+            }
+            result
+        };
         spawn_scan_read(Poster::Host(proxy), gen, volume_path.clone(), read, move || volume_path.as_deref().and_then(drives::volume_stamp));
         cx.set_title(&self.title_for(Some(&subject)));
         self.page.header.job = Some(Job { subject, progress, started: Instant::now() });
         self.page.said = None;
     }
 
-    fn scan_worker<S: FnOnce(Arc<Progress>) + Send>(&self, source: Source, progress: Arc<Progress>, swap: S) -> impl FnOnce() -> std::io::Result<Tree> + Send + use<S> {
+    fn scan_worker<S: FnOnce(Arc<Progress>, Vec<PathBuf>) + Send>(&self, source: Source, progress: Arc<Progress>, swap: S) -> impl FnOnce() -> std::io::Result<Tree> + Send + use<S> {
         self.scan_worker_with(source, progress, swap, sprawl_advisor::exclusions::configured)
     }
 
-    fn scan_worker_with<S: FnOnce(Arc<Progress>) + Send, E: FnOnce() -> Vec<PathBuf> + Send>(&self, source: Source, progress: Arc<Progress>, swap: S, exclusions: E) -> impl FnOnce() -> std::io::Result<Tree> + Send + use<S, E> {
+    fn scan_worker_with<S: FnOnce(Arc<Progress>, Vec<PathBuf>) + Send, E: FnOnce() -> Vec<PathBuf> + Send>(&self, source: Source, progress: Arc<Progress>, swap: S, exclusions: E) -> impl FnOnce() -> std::io::Result<Tree> + Send + use<S, E> {
         let benchmark = self.bench.is_some();
         scan_reader(source, move || if benchmark { Vec::new() } else { exclusions() }, progress, swap)
     }
@@ -2126,7 +2179,7 @@ impl Next {
 
     /// Scan `gen` reports on `own` from now on (its folders to skip were read): the header
     /// follows it and Stop reaches it. A Stop pressed meanwhile is passed on.
-    fn skipping(&mut self, gen: u64, own: Arc<Progress>) {
+    fn skipping(&mut self, gen: u64, own: Arc<Progress>, skips: Vec<PathBuf>) {
         if gen != self.scan_gen {
             return;
         }
@@ -2135,6 +2188,7 @@ impl Next {
                 own.cancel();
             }
             job.progress = own;
+            self.scan_skips = skips;
         }
     }
 
@@ -2181,6 +2235,14 @@ impl Next {
                 self.scan_line = Some(line);
                 let hd = &mut self.page.header;
                 hd.scanned = Some(Scanned::of(&tree, root.clone(), secs));
+                let now = SystemTime::now();
+                let began = now.checked_sub(job.started.elapsed()).unwrap_or(now);
+                let when = if csv { self.csv_saved.map_or(began, |saved| saved.min(began)) } else { now };
+                let roots = if csv { Vec::new() } else { vec![job.subject] };
+                let (network, unknown) = sprawl_shell::coverage::network_roots(&roots, &job.progress.roots());
+                let skips = if csv { Vec::new() } else { std::mem::take(&mut self.scan_skips) };
+                let coverage = sprawl_shell::coverage::Coverage { roots, skips, elevated: scan_is_elevated(), network, unknown };
+                hd.coverage = Some((coverage, when));
                 // a CSV names any path it likes: a network one is not asked for its free space
                 let remote = root.to_string_lossy().starts_with(r"\\");
                 hd.space = None;
@@ -2200,6 +2262,9 @@ impl Next {
                 self.tree_changed();
                 if self.page.held {
                     self.apply_filter(true);
+                }
+                if sprawl_shell::navigation::open_advisor_after_scan(self.page.settings.num("afterScan"), job.progress.is_cancelled(), self.bench.is_some() || self.time || self.seconds.is_some()) {
+                    self.show_tab_at(Instant::now(), page::ADVISOR_TAB);
                 }
             }
             Err(e) => {
@@ -2229,6 +2294,7 @@ impl Next {
         self.page.held = false;
         self.filtering = None;
         self.page.header.scanned = None;
+        self.page.header.coverage = None;
         self.page.header.space = None;
         self.page.header.ask_space();
         self.scan_line = None;
@@ -2319,7 +2385,10 @@ impl Next {
             }
             Msg::Folder(None) => {}
             Msg::Drives(observed, list, space) => self.accept_search_drive_inventory(observed, list, space, self.page.lay(view.w, view.h).scope, &mut effect),
-            Msg::Skipping(gen, own) => self.skipping(gen, own),
+            Msg::Skipping(gen, own, skips) => self.skipping(gen, own, skips),
+            Msg::CsvSaved(gen, saved) => {
+                if gen == self.scan_gen { self.csv_saved = Some(saved); }
+            }
             Msg::Scanned(gen, answer) => self.scanned(gen, answer, &mut effect),
             Msg::ScanVolumeConfirmed(gen, observed, stamp) => self.confirm_scan_volume(gen, observed, stamp, &mut effect),
             Msg::Filtered(pattern, base, tree) => self.filtered(pattern, base, tree),
@@ -2607,6 +2676,27 @@ impl Next {
     }
 
     /// Runs a command of the menu bar (or its shortcut).
+    fn help_command(&mut self, now: Instant, cmd: Cmd) -> bool {
+        match cmd {
+            Cmd::About => self.show_tab_at(now, page::ABOUT_TAB),
+            Cmd::Shortcuts => self.show_help_card(help::Content::Shortcuts),
+            _ => return false,
+        }
+        true
+    }
+
+    fn show_help_card(&mut self, content: help::Content) {
+        self.let_go_presses();
+        self.page.hover = None;
+        self.page.help_card = Some(help::Card::new(content));
+    }
+
+    fn coverage_details(&mut self) {
+        if let Some(rows) = self.page.header.coverage_rows(self.page.filter.text()) {
+            self.show_help_card(help::Content::Coverage(rows));
+        }
+    }
+
     fn run(&mut self, cx: &mut Cx<'_, Msg>, cmd: Cmd) {
         if self.dispatch_options(&view_of(cx), cmd) {
             cx.request_redraw_all();
@@ -2618,14 +2708,21 @@ impl Next {
             cx.request_redraw_all();
             return;
         }
+        if let Some(section) = settings_host::command_section(cmd) {
+            self.open_settings(cx, section);
+            return;
+        }
+        if self.help_command(cx.now(), cmd) {
+            cx.request_redraw_all();
+            return;
+        }
         match cmd {
-            Cmd::Off => {}
+            Cmd::Off | Cmd::About | Cmd::Shortcuts | Cmd::Settings | Cmd::Tweaks => {}
             Cmd::ScanAgain => self.scan_command(cx, "mScan"),
             Cmd::SelectFolder => self.pick_source(|| platform::pick_folder(None).map(Source::Folder)),
             // one file, as the WinUI front end's pick_csv: the toolkit's picker takes several
             Cmd::OpenCsv => self.pick_source(|| rfd::FileDialog::new().add_filter("CSV files", &["csv"]).add_filter("All files", &["*"]).pick_file().map(Source::Csv)),
             Cmd::StopScan => self.stop_scan(),
-            Cmd::Settings => self.open_settings(cx),
             Cmd::NewInstance => {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe).spawn();
@@ -3140,6 +3237,10 @@ impl Next {
 
     /// Gives the menu bar an event; true when the event was the bar's and goes no further.
     fn strip_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if !self.page.strip.is_active() && window_shortcut(event).is_some_and(|(cmd, _)| cmd == Cmd::ZoomIn) {
+            // The toolkit also uses plain F10 to enter its menu bar. Sprawl assigns it to the map.
+            return false;
+        }
         let strip = &mut self.page.strip;
         let out = match event {
             Event::PointerMove { x, y } => {
@@ -3381,7 +3482,7 @@ impl Next {
             }
             // the Search table has no such column (its tab's refusal, as the WinUI front end's)
             Cmd::SortTitle(title) if !self.page.on_search() => self.sort_view(view, ViewCmd::Sort(title), title),
-            Cmd::SortTitle(title) => self.page.said = Some(commands_logic::sort_refusal(page::TABS[self.page.tab], title)),
+            Cmd::SortTitle(title) => self.page.said = Some(commands_logic::sort_refusal(page::TABS.get(self.page.tab).copied().unwrap_or(""), title)),
             _ => return false,
         }
         true
@@ -3689,8 +3790,8 @@ trait PageDrawHost {
 impl Next {
     fn start(&mut self, now: Instant, finish: impl FnOnce(&mut Self, Settings, Option<PathBuf>)) {
         let settings = self.settings.take().and_then(|reading| reading.join().ok()).unwrap_or_default();
-        let bench_folder = self.apply_startup_settings(&settings, now);
-        finish(self, settings, bench_folder);
+        let startup_folder = self.apply_startup_settings(&settings, now);
+        finish(self, settings, startup_folder);
     }
 
     fn event(&mut self, event: Event, map_layer: map::MapLayer, dispatch: impl FnOnce(&mut Self, Event, bool, bool)) {
@@ -3705,7 +3806,7 @@ impl Next {
         dispatch(self, event, rebuilt, create);
     }
 
-    fn finish_window_start(&mut self, cx: &mut Cx<'_, Msg>, settings: Settings, bench_folder: Option<PathBuf>) {
+    fn finish_window_start(&mut self, cx: &mut Cx<'_, Msg>, settings: Settings, startup_folder: Option<PathBuf>) {
         sprawl_shell::format::DECIMAL.store(settings.bool("decimal") == Some(true), Ordering::Relaxed);
         self.mode = settings_host::saved_mode(&settings);
         settings_host::apply_tuning(&settings);
@@ -3745,8 +3846,10 @@ impl Next {
         if let Some(s) = self.seconds {
             cx.timer_at("close", cx.now() + Duration::from_secs(s));
         }
-        if let Some(folder) = bench_folder {
-            cx.timer_at("bench-deadline", cx.now() + map_bench::DEADLINE);
+        if let Some(folder) = startup_folder {
+            if self.bench.is_some() {
+                cx.timer_at("bench-deadline", cx.now() + map_bench::DEADLINE);
+            }
             self.start_scan(cx, Source::Folder(folder));
         }
     }
@@ -3777,6 +3880,19 @@ impl Next {
         // the Settings page, when open, has every event but the title row's
         if self.settings_event(cx, &event) {
             return;
+        }
+        if let Some(card) = &mut self.page.help_card {
+            match event {
+                Event::CloseRequested => return self.close_window(cx),
+                Event::Theme { .. } | Event::Contrast(_) | Event::Resize { .. } => {}
+                _ => {
+                    if card.event(&event) {
+                        self.page.help_card = None;
+                    }
+                    cx.request_redraw_all();
+                    return;
+                }
+            }
         }
         // the popups first: the menus of columns and rows, the picker's list, then the bar
         if self.columns_event(cx, &event) || self.search_popup_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.map_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
@@ -3812,6 +3928,10 @@ impl Next {
                 return;
             }
             _ => return,
+        }
+        if self.page.tab == page::ABOUT_TAB && (l.pane.contains(self.pointer.0, self.pointer.1) || matches!(event, Event::Key(_))) && self.page.about_scroll.event(&event) {
+            cx.request_redraw_all();
+            return;
         }
         // The filter's open menu can cover the map and has already received the event.
         if self.map_event_to_host(cx, &event) {
@@ -3915,7 +4035,7 @@ impl Next {
                     self.page.touch();
                 }
                 match t {
-                    Some(Hover::Caption(_) | Hover::Tab(_) | Hover::Scan | Hover::Rescan) => {
+                    Some(Hover::Caption(_) | Hover::Tab(_) | Hover::Scan | Hover::Rescan | Hover::Coverage) => {
                         self.page.armed.press(t.unwrap_or(Hover::Clear));
                     }
                     Some(h @ (Hover::Chip(_) | Hover::FilterChip | Hover::Help | Hover::Recent | Hover::UseFilter | Hover::MapBtn | Hover::DeleteBtn | Hover::Scope | Hover::Example(_) | Hover::Suggest(_) | Hover::StripButton(_))) => {
@@ -4003,6 +4123,7 @@ impl Next {
                     Hover::Scan if self.page.header.job.is_some() => self.stop_scan(),
                     Hover::Scan => self.scan_command(cx, "ScanButton"),
                     Hover::Rescan => self.scan_command(cx, "ScanAgain"),
+                    Hover::Coverage => self.coverage_details(),
                     h @ (Hover::Chip(_) | Hover::FilterChip | Hover::Help | Hover::Recent | Hover::UseFilter | Hover::MapBtn | Hover::DeleteBtn | Hover::Scope | Hover::Example(_) | Hover::Suggest(_) | Hover::StripButton(_)) => {
                         self.fire_search(cx.now(), h, &l);
                         self.watch_search_reads(cx);
@@ -4369,7 +4490,7 @@ impl Next {
     /// menu, the drive picker's list, a Search menu): the boxes do not have the keyboard meanwhile.
     fn popup_open(&self) -> bool {
         let p = &self.page;
-        p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
+        p.help_card.is_some() || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
     }
 
     /// The box that has the keyboard and takes typing: the search box on its page, or the filter
@@ -4390,7 +4511,7 @@ impl Next {
     }
 
     fn main_ime_rect(&mut self, view: &View, l: &page::Lay, body_box: bool) -> Option<Rect> {
-        if !view.active {
+        if !view.active || self.page.help_card.is_some() {
             return None;
         }
         if body_box { self.body_ime() } else { self.ime_rect(l) }
@@ -4507,6 +4628,9 @@ pub(crate) struct Args {
     /// Pictures only: the tab shown, a menu of the bar open (its title, and how many rows
     /// down the keyboard went before Right), the columns' menu open, columns hidden.
     tab: Option<usize>,
+    about: bool,
+    shortcuts: bool,
+    coverage: bool,
     menu: Option<(String, usize)>,
     /// Pictures only: the menu is opened by a press on its title, as the pointer opens it (no
     /// access keys underlined), in place of the keyboard's way.
@@ -4589,6 +4713,9 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
                     }
                 }
             }
+            Some("--about") => a.about = true,
+            Some("--shortcuts") => a.shortcuts = true,
+            Some("--coverage") => a.coverage = true,
             Some("--tab") => a.tab = text().parse().ok().filter(|t| *t < page::TABS.len()),
             Some("--menu") => {
                 let v = text();
@@ -4678,7 +4805,9 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     if let Some(section) = &a.settings {
         return settings_picture(a, section, &mut page, &mut gfx, out);
     }
-    if let Some(tab) = a.tab {
+    if a.about {
+        page.tab = page::ABOUT_TAB;
+    } else if let Some(tab) = a.tab {
         page.tab = tab;
     }
     page.show_header = !a.no_header;
@@ -4715,6 +4844,9 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         hd.set_drives(vec![Drive { root: letter, label: "Local Disk".into(), kind: 3 }], None);
         hd.status = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method)).into();
         hd.scanned = Some(Scanned::of(&tree, folder.clone(), secs));
+        hd.coverage = Some((sprawl_shell::coverage::Coverage {
+            roots: vec![folder.clone()], skips: Vec::new(), elevated: false, network: 0, unknown: 0,
+        }, SystemTime::now()));
         hd.ended = true;
         finish_screenshot_scan(&mut page, &tree);
         let tree = Arc::new(tree);
@@ -4871,6 +5003,12 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         }
         page.row_menu = Some(m);
     }
+    if a.shortcuts {
+        page.help_card = Some(help::Card::new(help::Content::Shortcuts));
+    } else if a.coverage {
+        let rows = page.header.coverage_rows(&a.filter).ok_or("--coverage needs --scan <folder>")?;
+        page.help_card = Some(help::Card::new(help::Content::Coverage(rows)));
+    }
     page.paint(&mut p, &view, None);
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
 }
@@ -4972,6 +5110,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use crate::row_action::{ROW_DRIVE_CHANGED, ROW_VOLUME_UNRECORDED};
+    mod help_nav;
     mod history_walk;
     use super::*;
     use crate::listing::tests::tree_of;
@@ -5074,7 +5213,7 @@ mod tests {
         std::fs::create_dir(&excluded).unwrap();
         std::fs::write(excluded.join("measured.bin"), b"benchmark fixture").unwrap();
         let skipped = excluded.clone();
-        let read = n.scan_worker_with(Source::Folder(folder.clone()), Progress::new(), |_| {}, move || vec![skipped]);
+        let read = n.scan_worker_with(Source::Folder(folder.clone()), Progress::new(), |_, _| {}, move || vec![skipped]);
         assert_eq!(read().unwrap().nodes[ROOT].files, 0);
         n.configure_benchmark(folder.clone(), out.path().to_path_buf());
         let mut settings = Settings::default();
@@ -5082,7 +5221,7 @@ mod tests {
         n.settings = Some(std::thread::spawn(move || settings));
         n.start(Instant::now(), |n, _, start| {
             assert_eq!(start.as_ref(), Some(&folder));
-            let scan = n.scan_worker_with(Source::Folder(start.unwrap()), Progress::new(), |_| {}, move || vec![excluded]);
+            let scan = n.scan_worker_with(Source::Folder(start.unwrap()), Progress::new(), |_, _| {}, move || vec![excluded]);
             let tree = scan().unwrap();
             assert_eq!(tree.nodes[ROOT].files, 1);
         });
@@ -8085,7 +8224,7 @@ mod tests {
         let RowRun::ScanHere(row) = n.resolve_row(RowCmd::ScanHere, target) else { panic!("scan here") };
         let folder = row.scan_folder_with(|_| Some(disk_stamp(1)), |path| path.parent().map(Path::to_path_buf)).unwrap();
         assert_eq!(folder.named_path(), Path::new(r"D:\Work"));
-        let scan = scan_reader_with(Source::RowFolder(folder), Vec::new, Progress::new(), |_| {},
+        let scan = scan_reader_with(Source::RowFolder(folder), Vec::new, Progress::new(), |_, _| {},
             |_| Some(disk_stamp(2)), |_, _| panic!("deferred scan touched the replacement"));
         assert_eq!(std::thread::spawn(scan).join().unwrap().err().unwrap().to_string(), ROW_DRIVE_CHANGED);
     }
@@ -8967,14 +9106,14 @@ mod tests {
         let shown = Progress::new();
         let (tx, rx) = std::sync::mpsc::channel();
         let list = skips.clone();
-        let read = scan_reader(Source::Folder(dir.path().to_path_buf()), move || list, shown.clone(), move |own| tx.send(own).unwrap());
+        let read = scan_reader(Source::Folder(dir.path().to_path_buf()), move || list, shown.clone(), move |own, _| tx.send(own).unwrap());
         let tree = read().unwrap();
         let own = rx.try_recv().expect("handed over");
         assert!(own.excludes(&dir.path().join("skip").join("skip.bin")) && !Arc::ptr_eq(&own, &shown));
         assert!(!tree.nodes.iter().any(|n| n.name == "skip.bin"), "nothing under the skipped folder");
         assert_eq!(tree.nodes[ROOT].size, 100);
         // with no list, both are read, on the progress shown
-        let read = scan_reader(Source::Folder(dir.path().to_path_buf()), Vec::new, shown.clone(), |_| panic!("nothing to hand over"));
+        let read = scan_reader(Source::Folder(dir.path().to_path_buf()), Vec::new, shown.clone(), |_, _| panic!("nothing to hand over"));
         assert_eq!(read().unwrap().nodes[ROOT].size, 5100);
         assert!(shown.items() > 0);
         // Stop pressed while the list was being read: no walk
@@ -8983,7 +9122,7 @@ mod tests {
         let read = scan_reader(Source::Folder(dir.path().to_path_buf()), move || {
             s.cancel();
             Vec::new()
-        }, stopped, |_| {});
+        }, stopped, |_, _| {});
         assert_eq!(read().unwrap_err().kind(), std::io::ErrorKind::Interrupted);
         // Stop pressed as the new progress was handed over: the window passes it on
         let mut n = next();
@@ -8992,9 +9131,9 @@ mod tests {
         n.page.header.job = Some(Job { subject: dir.path().to_path_buf(), progress: shown.clone(), started: Instant::now() });
         shown.cancel();
         let own = Progress::new();
-        n.skipping(2, own.clone());
+        n.skipping(2, own.clone(), Vec::new());
         assert!(Arc::ptr_eq(&n.page.header.job.as_ref().unwrap().progress, &shown), "an older scan's is ignored");
-        n.skipping(3, own.clone());
+        n.skipping(3, own.clone(), Vec::new());
         assert!(own.is_cancelled() && Arc::ptr_eq(&n.page.header.job.as_ref().unwrap().progress, &own));
         // a folder given at start, for Search
         let place = find::scan(dir.path(), &skips).unwrap();
