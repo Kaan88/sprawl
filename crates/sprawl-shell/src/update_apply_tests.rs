@@ -204,6 +204,23 @@ fn only_a_newer_version_may_be_installed() {
     assert_eq!(may_install("2.0.0", "1.0.16"), Ok(()));
 }
 
+/// The same checks with the elevation already read: the same on a PC and on an elevated CI
+/// runner.
+#[test]
+fn may_install_as_refuses_an_elevated_copy_or_an_unknown_answer_and_an_older_version() {
+    assert_eq!(may_install_as(Some(false), "2.0.0", "1.0.16"), Ok(()));
+    assert_eq!(may_install_as(Some(false), "1.0.16", "1.0.16"), Err(NOT_NEWER.into()));
+    assert_eq!(may_install_as(Some(false), "1.0.15", "1.0.16"), Err(NOT_NEWER.into()));
+    assert_eq!(may_install_as(Some(true), "2.0.0", "1.0.16"), Err(ELEVATED.into()));
+    assert_eq!(may_install_as(None, "2.0.0", "1.0.16"), Err(ELEVATION_UNKNOWN.into()));
+    assert_eq!(may_install("2.0.0", "1.0.16"), may_install_as(sprawl_core::elevation().ok(), "2.0.0", "1.0.16"), "may_install asks Windows");
+    // the words are per_user_only's own
+    let per_user_only_src = include_str!("../../sprawl-install/src/setup.rs");
+    for words in [ELEVATED, ELEVATION_UNKNOWN] {
+        assert!(per_user_only_src.contains(&format!("Err(\"{words}\".into())")), "{words}");
+    }
+}
+
 #[test]
 fn startup_cleanup_removes_what_an_update_left_and_only_that() {
     if per_user_only().is_err() {

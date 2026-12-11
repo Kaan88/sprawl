@@ -489,6 +489,37 @@ fn a_copy_not_running_as_sprawl_exe_refuses_to_swap_and_touches_nothing() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Files staged some other way reaching a copy its machine says runs as administrator (or
+/// can't say) are never swapped in: refused as 1.0.16's per_user_only words it, before any
+/// other step, whatever this test process itself runs as.
+#[test]
+fn staged_files_reaching_an_elevated_copy_are_refused_and_touch_nothing() {
+    let dir = copy_in_temp("staged-elevated");
+    let staged = vec![("sprawl.exe".to_string(), dir.join(".sprawl-update").join("sprawl.exe"), sha256_hex(NEW))];
+    std::fs::create_dir_all(dir.join(".sprawl-update")).unwrap();
+    std::fs::write(&staged[0].1, NEW).unwrap();
+    let words = [
+        (Some(true), apply::ELEVATED),
+        (None, apply::ELEVATION_UNKNOWN),
+    ];
+    for (elevation, said) in words {
+        let seen = Arc::new(Seen::default());
+        let mut m = machine(&dir, NEW, 2, true, &seen);
+        m.elevation = Arc::new(move || elevation);
+        let (mut n, messages) = offering(m);
+        n.updater.applying = true;
+        assert_eq!(n.update_answer(Answer::Staged("9.0.0".into(), staged.clone())), Effect::None);
+        assert_eq!(says(&n), said, "{elevation:?}");
+        assert!(n.page.update_bar.as_ref().unwrap().says_warning());
+        assert!(!n.updater.applying && !n.updater.working);
+        assert_eq!(std::fs::read(dir.join("sprawl.exe")).unwrap(), b"old sprawl.exe");
+        assert_eq!((seen.fetched.load(Ordering::SeqCst), seen.stopped.load(Ordering::SeqCst)), (0, 0), "{elevation:?}");
+        assert!(seen.asked.lock().unwrap().is_empty() && seen.restarted.lock().unwrap().is_empty());
+        assert!(messages.try_recv().is_err(), "no worker started");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn setups_download_waits_for_the_starts_clean_up_of_old_downloads() {
     if !not_elevated() {

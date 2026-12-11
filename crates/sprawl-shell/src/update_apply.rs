@@ -219,6 +219,26 @@ pub fn may_install(version: &str, current: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `sprawl_install::setup::per_user_only`'s words (that file stays 1.0.16's, see
+/// sprawl-release's acceptance tests): elevated, and Windows couldn't say.
+pub const ELEVATED: &str = "Close Sprawl and reopen it normally to update or maintain this per-user installation.";
+pub const ELEVATION_UNKNOWN: &str = "Windows could not establish that Sprawl is running without administrator rights.";
+
+/// [`may_install`] with whether this copy runs as administrator already read (`elevated`,
+/// None: Windows couldn't say), as a front end's machine reads it. The swap itself
+/// ([`install`]) still asks Windows before it changes anything.
+pub fn may_install_as(elevated: Option<bool>, version: &str, current: &str) -> Result<(), String> {
+    match elevated {
+        Some(false) => {}
+        Some(true) => return Err(ELEVATED.into()),
+        None => return Err(ELEVATION_UNKNOWN.into()),
+    }
+    if !newer(version, current) {
+        return Err(NOT_NEWER.into());
+    }
+    Ok(())
+}
+
 /// Put the checked, staged files into `dir`: what can be checked first is (so a bad download
 /// doesn't close the other windows), then `stop_others` closes the other Sprawl processes of
 /// this installation (the user agreed), then the files are swapped in with a recovery copy and
