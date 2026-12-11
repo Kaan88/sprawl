@@ -2557,6 +2557,30 @@ mod tests {
         assert_eq!(r.page.value("adminShellMenu"), "1");
     }
 
+    /// The 14 Theme options that return in 2.1 keep their saved picks through Restore preference
+    /// defaults, and Save leaves them as they were; the live options, light or dark and the
+    /// user's own set go back to Sprawl's own.
+    #[test]
+    fn restore_keeps_the_theme_options_that_return_in_2_1() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        std::fs::write(r.file(), "settingsSchema=1\r\nlook.corners=pills\r\nlook.density=roomy\r\nlook.accent=sunset\r\nlook.surfaces=black\r\ntheme=2\r\n").unwrap();
+        r.page = SettingsPage::new(Settings::load_from(&r.file()), Env::demo(), Store::File(r.file()), 0);
+        let own = sprawl_shell::theme_options::Picks::default();
+        // a 2.1 option changed in the draft too: Restore takes the saved pick, not the draft's
+        assert!(r.page.draft.pick_look("motion", 2));
+        assert_eq!(r.page.restore_defaults(), Outcome::Mode(0));
+        let picks = r.page.draft.picks().clone();
+        for (k, _) in crate::settings_theme::UNAVAILABLE {
+            let saved = match k { "corners" => "pills", "density" => "roomy", k => own.name(k) };
+            assert_eq!(picks.name(k), saved, "{k}: returns in 2.1, kept as saved");
+        }
+        assert_eq!((picks.name("accent"), picks.name("surfaces")), (own.name("accent"), own.name("surfaces")), "live: back to Sprawl's own");
+        let Outcome::Saved(_) = r.page.save() else { panic!("saved: {:?}", r.page.note()) };
+        let saved = Settings::load_from(&r.file());
+        assert_eq!((saved.get("look.corners"), saved.get("look.density")), (Some("pills"), Some("roomy")), "written as they were");
+        assert_eq!(saved.get("look.accent"), Some(own.name("accent")));
+    }
+
     /// Clear recent searches now asks the window to clear them, and shows what it did: the
     /// count under the label, and the bar's line (or why not, as a problem).
     #[test]

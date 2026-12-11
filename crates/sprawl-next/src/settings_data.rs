@@ -1041,10 +1041,16 @@ impl Draft {
         true
     }
 
-    /// Theme reset, the Theme part of Restore preference defaults: the same as Back to Sprawl's
-    /// own (the WinUI front end's `theme_reset`).
+    /// Theme reset, the Theme part of Restore preference defaults: Back to Sprawl's own (the
+    /// WinUI front end's `theme_reset`) for the live options, light or dark and the user's own
+    /// set; the options that return in 2.1 ([`crate::settings_theme::UNAVAILABLE`]) keep their
+    /// saved picks, as the page's note and the CHANGELOG say of every 2.1 setting.
     pub fn reset_theme(&mut self) {
+        let kept: Vec<(&str, String)> = crate::settings_theme::UNAVAILABLE.iter().map(|(k, _)| (*k, self.looks_orig.name(k).to_string())).collect();
         self.back_to_own();
+        for (k, saved) in kept {
+            self.looks.set(k, &saved);
+        }
     }
 
     /// Back to Sprawl's own look: its picks, Like Windows, and no set of the user's own.
