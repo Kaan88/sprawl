@@ -45,7 +45,7 @@ impl ScanTarget {
     pub fn new(path: PathBuf, local: &LocalVolumes, recent: bool) -> Self {
         let stamp = drive_root(&path).and_then(|root| {
             let identity = local.get(&root)?.clone()?;
-            Some(VolumeStamp { root, identity: Some(identity) })
+            Some(VolumeStamp { root, identity: Some(identity), network: None })
         });
         Self { path, stamp, recent }
     }

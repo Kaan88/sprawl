@@ -877,7 +877,7 @@ impl State {
     /// A part's size as it really is: counted now (a preview, the review) where it was, the
     /// scan's figure elsewhere; and whether all of it was counted.
     pub(crate) fn part_true(&self, r: &Report, p: &PartRow) -> (u64, bool) {
-        sprawl_shell::cleaners_rows::part_true(r, p, &self.advisor.cleanup.measured)
+        sprawl_shell::cleaners_rows::part_true(r, p, self.advisor.cleanup.measured())
     }
 
     /// The findings of the parts the AI may suggest whose size is only an estimate: counted
@@ -888,7 +888,7 @@ impl State {
             .flat_map(|c| c.parts.iter())
             .filter(|p| p.class == Class::Space && !p.info && matches!(p.risk, Risk::Green | Risk::Amber))
             .flat_map(|p| p.findings.iter().copied())
-            .filter(|&i| r.counted[i] && r.findings[i].estimate() && !self.advisor.cleanup.measured.contains_key(&key(&r.findings[i].path)) && !self.advisor.cl.ai_tried.contains(&key(&r.findings[i].path)))
+            .filter(|&i| r.counted[i] && r.findings[i].estimate() && !self.advisor.cleanup.measured().contains_key(&key(&r.findings[i].path)) && !self.advisor.cl.ai_tried.contains(&key(&r.findings[i].path)))
             .filter_map(|i| sprawl_advisor::clean::action(&r.findings[i]).map(|a| (key(&r.findings[i].path), r.findings[i].path.clone(), a.0)))
             .collect()
     }
@@ -927,7 +927,7 @@ impl State {
         };
         let Some((_, q)) = self.advisor.cl.ai_count.take() else { return };
         for (k, b) in got {
-            self.advisor.cleanup.measured.insert(k, b);
+            self.advisor.cleanup.insert_measured(k, b);
         }
         self.advisor.chat.status = None;
         self.chat_ask(q);
@@ -1041,7 +1041,7 @@ impl State {
             if total > 0 { format!(" in {apps} {}", if apps == 1 { "application" } else { "applications" }) } else { String::new() },
             status_row_xaml(&from, &link),
             if reading.is_some() { r##"<ProgressRing IsActive="True" Width="16" Height="16"/>"## } else { "" },
-            if reading.is_some() || self.advisor.cleanup.running.is_some() { "False" } else { "True" },
+            if reading.is_some() || self.advisor.cleanup.running().is_some() { "False" } else { "True" },
         );
         // the list, the details and the AI side by side, each scrolling on its own: an answer
         // never pushes the list or the details away. In a narrow window the AI's column is
@@ -1113,7 +1113,7 @@ impl State {
             x += &self.privacy_group(r);
             return x;
         }
-        let running = self.advisor.cleanup.running.is_some();
+        let running = self.advisor.cleanup.running().is_some();
         let ticked = |i: usize| self.advisor.cleanup.ticked().contains(&key(&r.findings[i].path));
         let mut part_no = 0usize;
         let mut last_group = "";
@@ -1525,7 +1525,7 @@ impl State {
         };
         for it in &items {
             if let Some(g) = &it.got {
-                self.advisor.cleanup.measured.insert(it.key.clone(), g.bytes);
+                self.advisor.cleanup.insert_measured(it.key.clone(), g.bytes);
             }
         }
         let mut keys: Vec<String> = items.iter().map(|it| it.key.clone()).collect();
@@ -1540,7 +1540,7 @@ impl State {
     /// back; after the user changes a tick, they are remembered. Never what Sprawl ticked by
     /// itself, and a clean-up clearing its ticks doesn't count as a change.
     pub(crate) fn cleaner_ticks_sync(&mut self) {
-        if !self.advisor.cleaners_tab_on() || self.advisor.cleanup.running.is_some() || self.advice().is_none() {
+        if !self.advisor.cleaners_tab_on() || self.advisor.cleanup.running().is_some() || self.advice().is_none() {
             return;
         }
         self.advisor.memory_ready();
@@ -1610,7 +1610,7 @@ impl State {
         if self.advisor.cl.hide_group {
             return x;
         }
-        let running = self.advisor.cleanup.running.is_some();
+        let running = self.advisor.cleanup.running().is_some();
         let ticked = |i: usize| self.advisor.cleanup.ticked().contains(&key(&r.findings[i].path));
         x += r##"<StackPanel Spacing="2" Margin="10,0,0,0">"##;
         for &(ci, b) in apps.iter().take(GROUP_APPS) {
@@ -1685,7 +1685,7 @@ impl State {
         if !self.privacy_on() || !r.privacy_on {
             return String::new();
         }
-        let running = self.advisor.cleanup.running.is_some();
+        let running = self.advisor.cleanup.running().is_some();
         let mut x = format!(
             r##"<TextBlock Text="{}" FontSize="{{$fs12}}" FontWeight="SemiBold" Foreground="{{$text2}}" Margin="0,8,0,0"/><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" TextWrapping="Wrap"/>"##,
             PV_HEAD,

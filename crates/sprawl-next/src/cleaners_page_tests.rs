@@ -125,6 +125,12 @@ fn tree() -> Arc<Tree> {
     Arc::new(Tree { volumes: Vec::new(), root_path: home(), nodes: vec![Node { is_dir: true, ..Default::default() }], errors: 0, method: ScanMethod::Walk })
 }
 
+/// A read of `report` over `tree`, for the Advisor's tests (the shared ticks' other page).
+pub(crate) fn own_with(tree: Arc<Tree>, report: Report) -> Own {
+    let eligibility = TickEligibility::gather(&report, Some(&home()), |f| fixture_tool_held(f, false));
+    Own { tree, report, began: SystemTime::now(), roots: 0, unread: Vec::new(), derived: Derived::default(), eligibility }
+}
+
 fn own_of(report: Report) -> Own {
     let eligibility = TickEligibility::gather(&report, Some(&home()), |f| fixture_tool_held(f, false));
     Own { tree: tree(), report, began: SystemTime::now(), roots: 3, unread: Vec::new(), derived: Derived::default(), eligibility }
@@ -435,6 +441,15 @@ fn tick_the_safe_ones_untick_all_and_a_goal_tick_exactly_what_1_0_16_ticks() {
     assert_eq!(pg.note.as_deref(), Some("Type how many GB you need, like 20."));
 }
 
+/// A page that may write (the red button is not a sealed run's), with nothing wired to write
+/// with.
+fn writing_page() -> CleanersPage {
+    let mut pg = CleanersPage::with_policy(Policy { persist: true, profile: false }).wired(None, None, None);
+    pg.inline = true;
+    pg.take(own(OWN_GEN + 1));
+    pg
+}
+
 #[test]
 fn a_goal_chooses_the_smaller_eligible_cache_over_a_held_tool() {
     let mut held = finding("app.chrome/cache", CHROME, 2 << 30, Risk::Green);
@@ -450,19 +465,62 @@ fn a_goal_chooses_the_smaller_eligible_cache_over_a_held_tool() {
 }
 
 #[test]
-fn review_and_preview_say_they_are_not_available_and_nothing_is_cleaned() {
+fn a_sealed_runs_red_button_runs_nothing() {
+    // a test's, a picture's and a timed run's page: refused before any gate that says something
+    let mut pg = page();
+    assert_eq!(pg.policy, Policy::SEALED);
+    pg.memory_error = Some("x".into());
+    pg.act(&Hit::AppTick("app.firefox".into()));
+    pg.act(&Hit::Review);
+    pg.act(&Hit::Flow(FlowHit::Run));
+    assert_eq!(pg.flow.said, None);
+    let mut w = writing_page();
+    w.memory_error = Some("x".into());
+    w.act(&Hit::AppTick("app.firefox".into()));
+    w.act(&Hit::Review);
+    w.act(&Hit::Flow(FlowHit::Run));
+    assert!(w.flow.said.as_deref().is_some_and(|s| s.starts_with("Nothing was cleaned. What the Advisor remembers")), "{:?}", w.flow.said);
+}
+
+#[test]
+fn the_red_button_waits_while_a_scan_or_another_file_operation_runs() {
+    let mut pg = writing_page();
+    pg.act(&Hit::AppTick("app.firefox".into()));
+    pg.act(&Hit::Review);
+    assert!(pg.sheet_open());
+    // the memory unreadable: a press past the busy gate stops at the next one, before
+    // anything is planned
+    pg.memory_error = Some("x".into());
+    pg.scanning = true;
+    pg.act(&Hit::Flow(FlowHit::Run));
+    assert_eq!(pg.flow.said, None, "a scan running: nothing is said and nothing runs (1.0.16's)");
+    pg.scanning = false;
+    pg.flow.file_op = true;
+    pg.act(&Hit::Flow(FlowHit::Run));
+    assert_eq!(pg.flow.said, None, "an uncompress running: the same");
+    pg.flow.file_op = false;
+    pg.act(&Hit::Flow(FlowHit::Run));
+    assert!(pg.flow.said.as_deref().is_some_and(|s| s.starts_with("Nothing was cleaned. What the Advisor remembers")), "{:?}", pg.flow.said);
+    assert!(pg.cleanup.running().is_none());
+}
+
+#[test]
+fn review_opens_the_shared_sheet_and_nothing_runs_before_its_button() {
     let mut pg = page();
     pg.act(&Hit::AppTick("app.firefox".into()));
     pg.act(&Hit::Review);
-    assert_eq!(pg.note.as_deref(), Some(NOT_HERE_REVIEW));
-    assert!(!pg.cleanup.is_reviewing() && pg.cleanup.running.is_none() && pg.cleanup.done.is_none());
-    pg.act(&Hit::Preview);
-    assert_eq!(pg.note.as_deref(), Some(NOT_HERE_PREVIEW));
+    assert!(pg.sheet_open(), "the review sheet is open over this page");
+    assert!(pg.cleanup.running().is_none() && pg.cleanup.done().is_none());
+    // the sheet's boxes and Back run nothing
+    pg.act(&Hit::Flow(FlowHit::OwnOk));
+    pg.act(&Hit::Flow(FlowHit::CheckAgain));
+    pg.act(&Hit::Flow(FlowHit::Back));
+    assert!(!pg.sheet_open() && pg.cleanup.running().is_none());
     // the ticks are still there
     assert_eq!(pg.ticked_sum().0, 2);
-    // another press says what it does instead
-    pg.act(&Hit::Rail(Entry::All));
-    assert_eq!(pg.note, None);
+    // the red button does nothing with the review closed
+    pg.act(&Hit::Flow(FlowHit::Run));
+    assert!(pg.cleanup.running().is_none());
 }
 
 #[test]
@@ -570,7 +628,7 @@ fn painted(pg: &mut CleanersPage, w: f32, h: f32, dark: bool, focused: bool) -> 
     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
     let (pal, ink) = (look::palette(dark, false), look::ink(dark));
     let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
-    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
     // as the window lays it out for this page: no footer, the pane down to 10 px above the edge
     let mut pane = crate::page::lay(w, h, true, crate::page::MapRoom::None).pane;
     pane.h = h - 10.0 - pane.y;
@@ -634,8 +692,12 @@ fn everything_drawn_is_inside_the_pane_and_the_three_columns_split_it() {
             } else {
                 assert!(h < 700.0 && geo.rail_content > geo.rail.h && geo.hits.iter().any(|(_, h)| *h == Hit::Rail(Entry::All)));
             }
-            for b in [Hit::TickSafe, Hit::GoalTick, Hit::Goal, Hit::Why(NOT_HERE_PREVIEW.into()), Hit::Why(NOT_HERE_REVIEW.into())] {
+            for b in [Hit::TickSafe, Hit::GoalTick, Hit::Goal] {
                 assert!(geo.hits.iter().any(|(_, h)| *h == b), "{b:?} at {w}x{h}");
+            }
+            // Review and Preview: pressable, or (nothing ticked) saying why
+            for b in [Hit::Review, Hit::Preview] {
+                assert!(geo.hits.iter().any(|(_, h)| *h == b || *h == Hit::Why(WHY_NOTHING_TICKED.into())), "{b:?} at {w}x{h}");
             }
         }
     }
@@ -908,11 +970,12 @@ fn runs_that_may_not_read_the_profile_read_and_write_nothing() {
     assert!(live.reads() && live.saves.sink.is_some() && live.procs_reader.is_some());
 }
 
-/// A folder of this test's own under the worktree's target folder.
+/// A folder of this test's own under the worktree's target folder, made new: one already there
+/// is never used, nor taken away.
 fn scratch(tag: &str) -> PathBuf {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(r"..\..\target\c22r1-tests").join(format!("{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(r"..\..\target\c22r1-tests");
+    let p = crate::clean_flow::tests::fresh_dir(&base, &format!("{tag}-{}-{stamp}", std::process::id()));
     sprawl_core::canonical_root(&p)
 }
 
@@ -1481,4 +1544,375 @@ fn a_part_brought_into_view_shows_its_top_in_a_short_list() {
     let (top, h) = geo.sel_top.unwrap();
     assert!(h + 80.0 > geo.list.h, "a row and two after it don't fit: {h} in {}", geo.list.h);
     assert!(top >= pg.list_scroll - 0.5 && top + h.min(geo.list.h) <= pg.list_scroll + geo.list.h + 0.5, "{top} {h} at {} in {}", pg.list_scroll, geo.list.h);
+}
+
+// ---- round 1 of pull request 24: the clean-up flow on this tab ------------------------------
+
+#[test]
+fn a_double_click_on_review_never_confirms_the_review_it_opened() {
+    // Discord's cache alone: green, so the red button needs no box ticked
+    let mut pg = writing_page();
+    pg.memory_error = Some("x".into());
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    let review = hit_rect(&geo, &Hit::Review).expect("Review is pressable");
+    press(&mut pg, review);
+    release(&mut pg, review);
+    assert!(pg.sheet_open());
+    let (_, geo) = drawn(&mut pg, 900.0, 560.0, true);
+    let run = hit_rect(&geo, &Hit::Flow(FlowHit::Run)).expect("the red button is pressable");
+    assert!(!(run.x < review.right() && review.x < run.right() && run.y < review.bottom() && review.y < run.bottom()), "never where Review was");
+    // the second press of the double-click, even on the red button
+    let second = Event::Press { x: run.cx(), y: run.cy(), button: Button::Left, clicks: 2 };
+    if pg.sheet_input(&second).is_none() {
+        pg.handle(&second);
+    }
+    let up = Event::Release { x: run.cx(), y: run.cy(), button: Button::Left };
+    if pg.sheet_input(&up).is_none() {
+        pg.handle(&up);
+    }
+    assert_eq!(pg.flow.said, None, "the opening click sequence confirms nothing");
+    // a press of its own acts (it reaches the memory gate)
+    let one = Event::Press { x: run.cx(), y: run.cy(), button: Button::Left, clicks: 1 };
+    if pg.sheet_input(&one).is_none() {
+        pg.handle(&one);
+    }
+    if pg.sheet_input(&up).is_none() {
+        pg.handle(&up);
+    }
+    assert!(pg.flow.said.as_deref().is_some_and(|s| s.starts_with("Nothing was cleaned. What the Advisor remembers")), "{:?}", pg.flow.said);
+}
+
+#[test]
+fn nothing_changes_the_ticks_or_the_read_while_a_clean_up_runs() {
+    let mut pg = writing_page();
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    let before = pg.ticked_keys();
+    let spare = sprawl_advisor::clean::Spare::default();
+    let plan = pg.cleanup.plan_run(std::iter::empty(), &mut Vec::new(), &tree(), &sprawl_advisor::safety::Never::default_list(), &spare, true, |_| None, |_| None);
+    pg.cleanup.started(sprawl_shell::cleanup_logic::Running::start(plan, Vec::new(), spare));
+    for h in [Hit::AppTick("app.firefox".into()), Hit::PartTick("app.discord/cache".into()), Hit::Usual, Hit::TickSafe, Hit::Untick, Hit::GoalTick, Hit::Check, Hit::Review, Hit::Preview] {
+        pg.act(&h);
+        assert_eq!(pg.ticked_keys(), before, "{h:?}");
+        assert_eq!(pg.note.as_deref(), Some(crate::advisor_page::WHY_RUNNING), "{h:?} says why");
+    }
+    assert!(pg.reading().is_none() && !pg.sheet_open() && pg.preview.is_none());
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(hit_rect(&geo, &Hit::Check).is_none() && hit_rect(&geo, &Hit::Why(crate::advisor_page::WHY_RUNNING.into())).is_some());
+}
+
+#[test]
+fn rules_owed_are_settled_by_this_tabs_own_read_when_it_is_made() {
+    let (rd, _) = reader(ok);
+    let mut pg = CleanersPage::new().wired(Some(rd), None, None);
+    pg.inline = true;
+    pg.memory.rules_gen = pg.memory.rules_seen + 1;
+    // the read failed: still owed
+    let (bad, _) = reader(|_| Answer { memory: None, procs: None, own: Err(OwnFailed::Unreadable) });
+    let mut failed = CleanersPage::new().wired(Some(bad), None, None);
+    failed.inline = true;
+    failed.memory.rules_gen = failed.memory.rules_seen + 1;
+    failed.start_read();
+    failed.poll();
+    assert!(failed.memory.check_owed());
+    pg.start_read();
+    pg.poll();
+    assert!(!pg.memory.check_owed(), "a read made with the rules as they are settles it");
+}
+
+#[test]
+fn a_read_after_put_back_is_made_again_even_with_one_in_flight() {
+    let (rd, jobs) = reader(ok);
+    let mut pg = CleanersPage::new().wired(Some(rd), None, None);
+    pg.inline = true;
+    pg.frozen = true;
+    pg.start_read();
+    assert_eq!(jobs.lock().unwrap().len(), 1);
+    pg.flow.remake_cleaners = true;
+    pg.poll_flow();
+    assert_eq!(jobs.lock().unwrap().len(), 2, "read again, the one in flight dropped");
+    assert!(!pg.flow.remake_cleaners);
+}
+
+/// A fixture folder made fresh under the session's fixture base (never under Documents, never one
+/// already there).
+fn fresh_fixture(name: &str) -> PathBuf {
+    let base = crate::clean_flow::tests::fixture_base();
+    std::fs::create_dir_all(&base).unwrap();
+    let stamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let fx = base.join(format!("sprawl-{name}-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&fx).expect("a new folder");
+    fx
+}
+
+#[test]
+fn preview_counts_on_a_fixture_and_deletes_nothing() {
+    let fx = fresh_fixture("preview");
+    let cache = fx.join(FF_CACHE);
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("entry"), vec![0u8; 4096]).unwrap();
+    let mut pg = writing_page();
+    pg.picture = true;
+    let mut own = own_of(report_of(OWN_GEN + 2, vec![finding_at("web.firefox-cache", cache.clone(), 4096, Risk::Green), finding_at("app.firefox/startup", fx.join(FF_START), 0, Risk::Green)], Vec::new()));
+    own.tree = Arc::new(Tree { root_path: fx.clone(), ..(*tree()).clone() });
+    // the fixture is this read's account (its parts are the user's own there)
+    own.eligibility = TickEligibility::gather(&own.report, Some(&fx), |f| fixture_tool_held(f, false));
+    pg.take(own);
+    pg.act(&Hit::AppTick("app.firefox".into()));
+    pg.act(&Hit::Preview);
+    pg.preview_poll();
+    assert!(matches!(pg.preview, Some(sprawl_shell::cleaners_logic::PreviewRun::Done(..))));
+    assert_eq!(pg.sel, Some(Sel::Preview));
+    assert!(pg.cleanup.running().is_none());
+    assert!(cache.join("entry").exists(), "Preview only counts");
+    pg.act(&Hit::PreviewClose);
+    assert!(pg.preview.is_none() && pg.sel.is_none());
+    let _ = std::fs::remove_dir_all(&fx);
+}
+
+/// Round 9 #1 on this tab: for each outcome, every Put back button left keeps its exact
+/// rectangle (what Put back says goes under the rows), with no message showing before.
+#[test]
+fn nothing_moves_under_a_put_back_on_this_tab_for_any_outcome() {
+    for (what, restore) in crate::advisor_page::tests::outcomes() {
+        let mut pg = writing_page();
+        let (done, ids) = crate::advisor_page::tests::three_parts();
+        pg.cleanup.set_done(Some(done));
+        pg.flow.restore_with = Some(restore);
+        assert!(pg.flow.said.is_none());
+        let rects = |geo: &Geo| geo.hits.iter().filter_map(|(r, h)| match h { Hit::Flow(FlowHit::RegBack(id)) => Some((*id, *r)), _ => None }).collect::<Vec<_>>();
+        let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+        let before = rects(&geo);
+        let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+        press(&mut pg, r);
+        release(&mut pg, r);
+        let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+        let kept: Vec<_> = before.iter().filter(|(id, _)| what != "wrote" || *id != ids[1]).copied().collect();
+        assert_eq!(rects(&geo), kept, "{what}: every Put back left is where it was");
+    }
+}
+
+/// Round 10 #2 on this tab: a note showing above the result's rows (why a press did nothing)
+/// stays through a Put back, for each outcome: the rows under it don't move up.
+#[test]
+fn a_note_above_the_result_on_this_tab_stays_through_a_put_back() {
+    let (mut moved, mut gone) = (Vec::new(), Vec::new());
+    for (what, restore) in crate::advisor_page::tests::outcomes() {
+        let mut pg = writing_page();
+        let (done, ids) = crate::advisor_page::tests::three_parts();
+        pg.cleanup.set_done(Some(done));
+        pg.flow.restore_with = Some(restore);
+        pg.note = Some(crate::advisor_page::WHY_RUNNING.into());
+        let rects = |geo: &Geo| geo.hits.iter().filter_map(|(r, h)| match h { Hit::Flow(FlowHit::RegBack(id)) => Some((*id, *r)), _ => None }).collect::<Vec<_>>();
+        let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+        let before = rects(&geo);
+        assert_eq!(before.len(), 3);
+        let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+        press(&mut pg, r);
+        release(&mut pg, r);
+        let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+        let kept: Vec<_> = before.iter().filter(|(id, _)| what != "wrote" || *id != ids[1]).copied().collect();
+        if rects(&geo) != kept {
+            moved.push(what);
+        }
+        if pg.note.is_none() {
+            gone.push(what);
+        }
+    }
+    assert!(moved.is_empty(), "the rows moved after {moved:?}");
+    assert!(gone.is_empty(), "the note went after {gone:?}");
+}
+
+/// [`findings`]' two kinds (Browsers, Chat) and Media and Games: four kinds.
+fn four_kinds() -> Vec<Finding> {
+    let mut f = findings();
+    f.push(finding("app.spotify/browser", r"AppData\Local\Spotify\Browser\Cache", 100 * MB, Risk::Green));
+    f.push(finding("app.steam/web", r"AppData\Local\Steam\htmlcache", 80 * MB, Risk::Green));
+    f
+}
+
+/// [`four_kinds`] and Developer tools: one kind more.
+fn five_kinds() -> Vec<Finding> {
+    let mut f = four_kinds();
+    f.push(finding("app.vscode/code-cache", r"AppData\Roaming\Code\Code Cache", 60 * MB, Risk::Green));
+    f
+}
+
+/// A writing page whose reads answer with what `next` holds when each read is made.
+fn page_reading(next: &Arc<Mutex<Result<Vec<Finding>, OwnFailed>>>) -> CleanersPage {
+    let n = next.clone();
+    let (rd, _) = reader(move |gen| {
+        let own = n.lock().unwrap().clone().map(|f| own_of(report_of(gen, f, Vec::new())));
+        Answer { memory: None, procs: Some((Instant::now(), Some(HashSet::new()))), own }
+    });
+    let mut pg = CleanersPage::with_policy(Policy { persist: true, profile: false }).wired(Some(rd), None, None);
+    pg.inline = true;
+    pg.start_read();
+    pg.poll();
+    pg
+}
+
+/// Round 10 #1: a Put back that wrote reads this tab again, and the new report can have a kind
+/// more, a kind fewer, or fail. At a width where the kinds' legend wraps differently for the
+/// two reports, the summary keeps its height while the result shows: every Put back left keeps
+/// its exact rectangle. The read is the real one (`poll_flow` makes it again, `poll` takes it);
+/// once the result is gone the summary takes the new report's own height.
+#[test]
+fn a_read_under_the_result_moves_no_put_back() {
+    // the four kinds' legend is one line here, the five kinds' two
+    const W: f32 = 660.0;
+    let cases = [
+        ("a kind more", four_kinds(), Ok(five_kinds())),
+        ("a kind fewer", five_kinds(), Ok(four_kinds())),
+        ("a failed read", five_kinds(), Err(OwnFailed::Unreadable)),
+    ];
+    let mut moved = Vec::new();
+    for (what, first, then) in cases {
+        let next = Arc::new(Mutex::new(Ok(first)));
+        let mut pg = page_reading(&next);
+        let kinds = pg.kinds().len();
+        let (_, geo) = drawn(&mut pg, W, 860.0, true);
+        let summary_before = geo.rail.y;
+        let (done, ids) = crate::advisor_page::tests::three_parts();
+        pg.cleanup.set_done(Some(done));
+        pg.flow.restore_with = Some(crate::advisor_page::tests::restored_ok);
+        let rects = |geo: &Geo| geo.hits.iter().filter_map(|(r, h)| match h { Hit::Flow(FlowHit::RegBack(id)) => Some((*id, *r)), _ => None }).collect::<Vec<_>>();
+        let (_, geo) = drawn(&mut pg, W, 860.0, true);
+        let before = rects(&geo);
+        assert_eq!(before.len(), 3, "{what}: three Put backs shown");
+        *next.lock().unwrap() = then;
+        let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+        press(&mut pg, r);
+        release(&mut pg, r);
+        assert!(pg.flow.remake_cleaners, "{what}: Put back wrote, so the tab reads again");
+        // the window's next frames: the read made again, then taken
+        pg.poll_flow();
+        pg.poll();
+        assert_ne!(pg.kinds().len(), kinds, "{what}: the new report is on show");
+        let (_, geo) = drawn(&mut pg, W, 860.0, true);
+        let kept: Vec<_> = before.iter().filter(|(id, _)| *id != ids[1]).copied().collect();
+        if rects(&geo) != kept {
+            moved.push(what);
+        }
+        // the result dismissed: the summary is the new report's own, which is not the old one's
+        pg.cleanup.set_done(None);
+        pg.poll_flow();
+        let (_, geo) = drawn(&mut pg, W, 860.0, true);
+        assert_ne!(geo.rail.y, summary_before, "{what}: at this width the legend wraps differently for the two reads");
+    }
+    assert!(moved.is_empty(), "a Put back moved after {moved:?}");
+}
+
+/// Round 9 #3 on this tab: the second guard. A part that left some values keeps its button
+/// under the pointer; the double-click's second press is swallowed at the press.
+#[test]
+fn put_back_on_this_tab_swallows_the_rest_of_its_sequence() {
+    let mut pg = writing_page();
+    let (done, ids) = crate::advisor_page::tests::three_parts();
+    pg.cleanup.set_done(Some(done));
+    pg.flow.restore_with = Some(crate::advisor_page::tests::restored_partial);
+    let before = crate::advisor_page::tests::restored();
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+    press(&mut pg, r);
+    release(&mut pg, r);
+    assert_eq!(crate::advisor_page::tests::restored(), before + 1);
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert_eq!(hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))), Some(r), "its button stays under the pointer");
+    pg.handle(&Event::Press { x: r.cx(), y: r.cy(), button: Button::Left, clicks: 2 });
+    release(&mut pg, r);
+    assert_eq!(crate::advisor_page::tests::restored(), before + 1, "the second press puts nothing back");
+}
+
+#[test]
+fn put_back_on_this_tab_acts_once_for_a_double_click() {
+    let mut pg = writing_page();
+    let (done, ids) = crate::advisor_page::tests::three_parts();
+    pg.cleanup.set_done(Some(done));
+    pg.flow.restore_with = Some(crate::advisor_page::tests::restored_ok);
+    let before = crate::advisor_page::tests::restored();
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[0]))).unwrap();
+    let next = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+    press(&mut pg, r);
+    release(&mut pg, r);
+    assert_eq!(crate::advisor_page::tests::restored(), before + 1);
+    // round 7 #1: the row stays, with no button; the next part's button is at its own place
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(geo.hits.iter().all(|(x, h)| !(x.contains(r.cx(), r.cy()) && matches!(h, Hit::Flow(FlowHit::RegBack(_))))), "no Put back under the pointer");
+    assert_eq!(hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))), Some(next));
+    // the double-click's second press
+    pg.handle(&Event::Press { x: r.cx(), y: r.cy(), button: Button::Left, clicks: 2 });
+    release(&mut pg, r);
+    assert_eq!(crate::advisor_page::tests::restored(), before + 1, "nothing more is put back");
+    assert_eq!(pg.cleanup.done().unwrap().registry.len(), 3);
+}
+
+#[test]
+fn remembered_ticks_wait_while_a_clean_up_runs() {
+    let mut pg = page();
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    // the next time the tab opens, with this memory, while a clean-up runs (one with nothing
+    // in it, never polled here)
+    let mut next = CleanersPage::new();
+    next.memory = pg.memory.clone();
+    let t = tree();
+    let spare = sprawl_advisor::clean::Spare::default();
+    let plan = next.cleanup.plan_run(std::iter::empty(), &mut Vec::new(), &t, &sprawl_advisor::safety::Never::default_list(), &spare, true, |_| None, |_| None);
+    next.cleanup.started(sprawl_shell::cleanup_logic::Running::start(plan, Vec::new(), spare));
+    next.take(own(OWN_GEN + 2));
+    assert_eq!(next.ticked_keys(), BTreeSet::new(), "nothing put back under the run");
+    assert!(next.restore_pending, "put back once it has ended");
+}
+
+#[test]
+fn a_press_on_a_disabled_tick_during_a_run_says_why_in_this_tabs_running_pane() {
+    let mut pg = writing_page();
+    let t = tree();
+    let spare = sprawl_advisor::clean::Spare::default();
+    let plan = pg.cleanup.plan_run(std::iter::empty(), &mut Vec::new(), &t, &sprawl_advisor::safety::Never::default_list(), &spare, true, |_| None, |_| None);
+    pg.cleanup.started(sprawl_shell::cleanup_logic::Running::start(plan, Vec::new(), spare));
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    let before = geo.side_content;
+    let why = hit_rect(&geo, &Hit::Why(crate::advisor_page::WHY_RUNNING.into())).expect("a tick, disabled, says why");
+    press(&mut pg, why);
+    release(&mut pg, why);
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(geo.side_content >= before + 14.0, "the reason is painted in the running pane: {before} -> {}", geo.side_content);
+}
+
+#[test]
+fn the_first_reads_rules_are_those_of_the_memory_it_read() {
+    // the page's memory not read yet; the read reads it, with rules changed since last checked
+    let (r, _) = reader(|gen| {
+        let mut m = Memory::fresh();
+        m.rules_gen = 4;
+        m.rules_seen = 3;
+        Answer { memory: Some(Ok(m)), procs: Some((Instant::now(), Some(HashSet::new()))), own: Ok(own(gen)) }
+    });
+    let mut pg = CleanersPage::with_policy(Policy::SEALED).wired(Some(r), None, None).unread();
+    pg.inline = true;
+    pg.start_read();
+    assert!(pg.poll() && pg.report().is_some());
+    assert_eq!(pg.memory.rules_gen, 4);
+    assert!(!pg.memory.check_owed(), "made with those rules: nothing is owed, no second read");
+}
+
+#[test]
+fn the_first_read_keeps_its_own_rules_when_the_advisor_installs_the_memory_first() {
+    let read = || {
+        let mut m = Memory::fresh();
+        m.rules_gen = 4;
+        m.rules_seen = 3;
+        m
+    };
+    let (r, _) = reader(move |gen| Answer { memory: Some(Ok(read())), procs: Some((Instant::now(), Some(HashSet::new()))), own: Ok(own(gen)) });
+    let mut pg = CleanersPage::with_policy(Policy::SEALED).wired(Some(r), None, None).unread();
+    pg.inline = true;
+    pg.start_read();
+    // the Advisor's own read of the memory lands first, before this read is taken in
+    pg.take_memory(Some(Ok(read())));
+    assert!(pg.memory.check_owed());
+    assert!(pg.poll() && pg.report().is_some());
+    assert!(!pg.memory.check_owed(), "made with the rules of the memory it read: what was owed is settled");
 }

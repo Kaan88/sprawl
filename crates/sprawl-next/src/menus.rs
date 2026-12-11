@@ -51,6 +51,8 @@ pub enum Cmd {
     CopyPath,
     /// File, Export to .CSV file... (Ctrl+Shift+E): the scan on screen, in WizTree's format.
     ExportCsv,
+    /// File, Export File Types to CSV file... (Ctrl+Shift+X).
+    ExportTypes,
     Exit,
     /// Options, Settings... (Ctrl+Shift+S): the Settings page over the window.
     Settings,
@@ -166,8 +168,7 @@ fn file_nodes() -> Vec<Node<Cmd>> {
         off("Wipe Free Space on the Selected Drive...", ""),
         on(Cmd::ExportCsv, "Export to .CSV file...", "Ctrl+Shift+E").sep(),
         on(Cmd::View(ViewCmd::CopyInfo), "Copy file and size info to clipboard", "Ctrl+Shift+C"),
-        // the file-types table's export writes a file of the user's choosing: not in this build yet
-        off("Export File Types to CSV file...", "Ctrl+Shift+X"),
+        on(Cmd::ExportTypes, "Export File Types to CSV file...", "Ctrl+Shift+X"),
         on(Cmd::Exit, "Exit", "Alt+F4").sep(),
     ])
 }
@@ -350,6 +351,14 @@ mod tests {
     }
 
     #[test]
+    fn the_file_types_menu_item_and_shortcut_run_the_same_command() {
+        let menu = file_nodes();
+        assert!(rows(&menu).contains(&("Export File Types to CSV file...".into(), "Ctrl+Shift+X".into(), true)));
+        assert_eq!(shortcut(&KeyName::Char('x'), Mods { ctrl: true, shift: true, ..Mods::default() }), Some(Cmd::ExportTypes));
+        assert_eq!(shortcut(&KeyName::Char('x'), Mods { ctrl: true, ..Mods::default() }), None);
+    }
+
+    #[test]
     fn every_shortcut_a_working_row_shows_is_a_key_that_runs_it() {
         let s = Settings::default();
         let menus = [file_nodes(), options_nodes(&s, Ticks::from(&s)), help_nodes(&s)];
@@ -379,7 +388,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 26, "base's 25 and Shift+F3");
+        assert_eq!(checked, 27, "base's 26 and Shift+F3");
         assert_eq!(shortcut(&KeyName::F(3), Mods::default()), Some(Cmd::SelectFolder));
         assert_eq!(shortcut(&KeyName::F(3), Mods { shift: true, ..Mods::default() }), Some(Cmd::SelectMultiple));
         assert_eq!(shortcut(&KeyName::F(3), Mods { ctrl: true, shift: true, ..Mods::default() }), None);

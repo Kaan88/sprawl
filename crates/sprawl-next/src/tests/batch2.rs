@@ -122,6 +122,7 @@ fn each_combined_root_retains_its_drive_identity_and_a_swap_refuses_the_read() {
     let stamp = |root: &Path| drives::VolumeStamp {
         root: root.display().to_string(),
         identity: Some((1, root.display().to_string())),
+        network: None,
     };
     let tree = || Ok(tree_of(&[("Multiple", 0, 0, true)]));
     let mut probed = Vec::new();
@@ -154,8 +155,8 @@ fn a_welcome_card_refuses_a_replaced_drive_and_a_recent_file() {
     let path = fixture.path().join("now-a-file");
     std::fs::write(&path, b"fixture").unwrap();
     let letter = drives::drive_root(&path).unwrap();
-    let old = drives::VolumeStamp { root: letter.clone(), identity: Some((10, "old device".into())) };
-    let replacement = drives::VolumeStamp { root: letter.clone(), identity: Some((20, "new device".into())) };
+    let old = drives::VolumeStamp { root: letter.clone(), identity: Some((10, "old device".into())), network: None };
+    let replacement = drives::VolumeStamp { root: letter.clone(), identity: Some((20, "new device".into())), network: None };
     let local = [(letter.clone(), old.identity.clone())].into_iter().collect();
     let target = sprawl_shell::welcome::ScanTarget::new(PathBuf::from(&letter), &local, false);
     let read = scan_reader_with(Source::Welcome(target), Vec::new, Progress::new(), |_, _| {}, |_| Some(replacement.clone()),
@@ -273,7 +274,7 @@ fn combined_scan_confirms_each_disputed_local_drive_and_keeps_the_unconfirmed_ma
     let paths = [PathBuf::from(r"C:\One"), PathBuf::from(r"D:\Two"), PathBuf::from(r"Z:\Mapped")];
     let local = |root: &Path| {
         (root != Path::new(r"Z:\")).then(|| drives::VolumeStamp {
-            root: root.display().to_string(), identity: Some((1, "device".into())),
+            root: root.display().to_string(), identity: Some((1, "device".into())), network: None,
         })
     };
     for changed in [false, true] {
@@ -450,4 +451,19 @@ fn clearing_the_scan_closes_a_coverage_card_and_leaves_other_cards() {
     n.page.help_card = Some(help::Card::new(help::Content::Shortcuts));
     n.clear_live_scan();
     assert!(n.page.help_card.is_some());
+}
+
+#[test]
+fn a_combined_scan_keeps_a_mapped_letters_network_target_and_refuses_a_remap() {
+    let paths = [PathBuf::from(r"Y:\Share"), PathBuf::from(r"D:\Local")];
+    let mapped = |target: &str| drives::VolumeStamp { root: r"Y:\".into(), identity: None, network: Some(target.encode_utf16().collect()) };
+    let local = drives::VolumeStamp { root: r"D:\".into(), identity: Some((1, "device".into())), network: None };
+    let probe = |target: &'static str| { let local = local.clone(); move |p: &Path| if p == Path::new(r"Y:\") { Some(mapped(target)) } else { Some(local.clone()) } };
+    let ok = scan_with_combined_volumes(&paths, || Ok(tree_of(&[("Multiple", 0, 0, true)])), probe(r"\\server\a"));
+    assert!(ok.result.is_ok());
+    assert!(ok.combined_volumes.iter().any(|s| s.root == r"Y:\" && s.network.is_some()));
+    let (first, second) = (probe(r"\\server\a"), probe(r"\\server\b"));
+    let mut calls = 0;
+    let bad = scan_with_combined_volumes(&paths, || Ok(tree_of(&[("Multiple", 0, 0, true)])), |p| { calls += 1; if calls <= 2 { first(p) } else { second(p) } });
+    assert!(bad.result.is_err());
 }

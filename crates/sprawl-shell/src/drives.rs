@@ -48,18 +48,30 @@ pub type LocalVolumes = std::collections::BTreeMap<String, Option<VolumeIdentity
 pub struct VolumeStamp {
     pub root: String,
     pub identity: Option<VolumeIdentity>,
+    /// Exact UNC target recorded for a mapped drive letter.
+    pub network: Option<Vec<u16>>,
 }
 
 impl VolumeStamp {
     pub fn matches(&self, local: &LocalVolumes) -> bool {
         self.identity.is_some() && local.get(&self.root) == Some(&self.identity)
     }
+
+    pub fn confirmed(&self) -> bool {
+        self.identity.is_some() || self.network.is_some()
+    }
 }
 
 /// The normalized drive-letter root, even if the drive is currently unavailable.
 pub fn drive_root(path: &Path) -> Option<String> {
     use std::path::{Component, Prefix};
-    let path = std::path::absolute(path).ok()?;
+    let absolute;
+    let path = if path.is_absolute() {
+        path
+    } else {
+        absolute = std::path::absolute(path).ok()?;
+        &absolute
+    };
     let Component::Prefix(prefix) = path.components().next()? else { return None };
     let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else { return None };
     Some(format!("{}:\\", char::from(letter.to_ascii_uppercase())))
@@ -67,11 +79,13 @@ pub fn drive_root(path: &Path) -> Option<String> {
 
 /// Identity of the local drive letter used by a live reading.
 pub fn volume_stamp(path: &Path) -> Option<VolumeStamp> {
-    volume_stamp_with(path, |name| unsafe { GetDriveTypeW(name.as_ptr()) }, |root, name| {
-        let mut serial = 0;
-        let ok = unsafe { GetVolumeInformationW(name.as_ptr(), std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
-        (ok != 0).then(|| identity(root, serial)).flatten()
-    })
+    volume_stamp_with(path, |name| unsafe { GetDriveTypeW(name.as_ptr()) }, local_identity)
+}
+
+fn local_identity(root: &str, name: &[u16]) -> Option<VolumeIdentity> {
+    let mut serial = 0;
+    let ok = unsafe { GetVolumeInformationW(name.as_ptr(), std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+    (ok != 0).then(|| identity(root, serial)).flatten()
 }
 
 /// A live stamp only if the path resolves to the volume mounted at its drive letter.
@@ -108,7 +122,56 @@ fn volume_stamp_with(path: &Path, kind: impl FnOnce(&[u16]) -> u32, identify: im
     let name = wide(&root);
     if !local_drive(kind(&name)) { return None; }
     let identity = identify(&root, &name);
-    Some(VolumeStamp { root, identity })
+    Some(VolumeStamp { root, identity, network: None })
+}
+
+/// Identity for a scan that may use a mapped network letter. Local volume
+/// identification also serves these scans. Direct UNC paths have no drive letter.
+pub fn scan_stamp(path: &Path) -> Option<VolumeStamp> {
+    scan_stamp_with(path, |name| unsafe { GetDriveTypeW(name.as_ptr()) }, local_identity, mapped_target)
+}
+
+fn scan_stamp_with(
+    path: &Path,
+    kind: impl FnOnce(&[u16]) -> u32,
+    local: impl FnOnce(&str, &[u16]) -> Option<VolumeIdentity>,
+    mapping: impl FnOnce(&str) -> Option<Vec<u16>>,
+) -> Option<VolumeStamp> {
+    let root = drive_root(path)?;
+    let name = wide(&root);
+    match kind(&name) {
+        4 => {
+            let network = mapping(root.trim_end_matches('\\'))?;
+            Some(VolumeStamp { root, identity: None, network: Some(network) })
+        }
+        kind if local_drive(kind) => {
+            let identity = local(&root, &name);
+            Some(VolumeStamp { root, identity, network: None })
+        }
+        _ => None,
+    }
+}
+
+#[link(name = "mpr")]
+extern "system" {
+    fn WNetGetConnectionW(local: *const u16, remote: *mut u16, len: *mut u32) -> u32;
+}
+
+fn mapped_target(letter: &str) -> Option<Vec<u16>> {
+    let local = wide(letter);
+    let mut buf = vec![0; 1024];
+    let mut len = buf.len() as u32;
+    // ERROR_MORE_DATA supplies the required length, including the terminating NUL.
+    let mut status = unsafe { WNetGetConnectionW(local.as_ptr(), buf.as_mut_ptr(), &mut len) };
+    if status == 234 && (1025..=32768).contains(&len) {
+        buf.resize(len as usize, 0);
+        status = unsafe { WNetGetConnectionW(local.as_ptr(), buf.as_mut_ptr(), &mut len) };
+    }
+    if status != 0 { return None; }
+    buf.truncate(buf.iter().position(|&unit| unit == 0)?);
+    let slash = u16::from(b'\\');
+    (buf.len() > 2 && buf.starts_with(&[slash, slash])
+        && !matches!(buf[2], 0x002e | 0x003f)).then_some(buf)
 }
 
 fn identity(root: &str, serial: u32) -> Option<VolumeIdentity> {
@@ -197,6 +260,24 @@ mod tests {
     }
 
     #[test]
+    fn scan_stamps_record_the_mapping_and_keep_local_identity() {
+        let path = Path::new(r"z:\folder");
+        let first: Vec<_> = r"\\host\share".encode_utf16().collect();
+        let second: Vec<_> = r"\\host\other".encode_utf16().collect();
+        let remote = |target: Vec<u16>| scan_stamp_with(path, |_| 4, |_, _| panic!("local query"), |letter| {
+            assert_eq!(letter, "Z:");
+            Some(target)
+        }).unwrap();
+        let stamp = remote(first.clone());
+        assert_eq!(stamp.root, r"Z:\");
+        assert_eq!(stamp.network, Some(first));
+        assert_ne!(stamp, remote(second));
+        assert!(scan_stamp_with(path, |_| 4, |_, _| panic!("local query"), |_| None).is_none());
+        let local = VolumeStamp { root: r"Z:\".into(), identity: Some((7, "fixture".into())), network: None };
+        assert_eq!(scan_stamp_with(path, |_| 3, |_, _| local.identity.clone(), |_| panic!("mapping query")), Some(local));
+    }
+
+    #[test]
     fn an_existing_local_path_resolves_to_its_recorded_drive() {
         let folder = std::env::temp_dir();
         let path = folder.join(format!("sprawl-volume-stamp-{}", std::process::id()));
@@ -214,7 +295,7 @@ mod tests {
     fn a_named_drive_stamp_does_not_pass_when_the_target_resolves_to_another_volume() {
         let root = Path::new(r"D:\");
         let path = root.join("junction");
-        let stamp = VolumeStamp { root: r"D:\".into(), identity: Some((1, "fixture".into())) };
+        let stamp = VolumeStamp { root: r"D:\".into(), identity: Some((1, "fixture".into())), network: None };
         let resolve = |p: &Path| Some(if p == root {
             r"\\?\Volume{00000000-0000-0000-0000-000000000001}\".into()
         } else {

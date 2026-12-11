@@ -757,7 +757,7 @@ impl State {
             let admin_ok = !crate::admin::elevated() || self.admin_on(&crate::admin::SHELL_MENU);
             // (on another drive's row: only if that row is what Delete and Open act on too)
             let on_target = scan || self.more_sel_counts();
-            let _ = i.SetIsEnabled(on_target && shell_allowed(self.menu_pick_count(scan), self.advisor.cleanup.running.is_some(), admin_ok));
+            let _ = i.SetIsEnabled(on_target && shell_allowed(self.menu_pick_count(scan), self.advisor.cleanup.running().is_some(), admin_ok));
         }
     }
 

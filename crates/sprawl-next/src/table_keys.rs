@@ -49,6 +49,12 @@ use Input::*;
 use KeyName as K;
 use Modifier::*;
 
+/// Enter's row: the lists', and the goal box's on the Advisor and Cleaners tabs (one key, one
+/// row on the card).
+pub const ENTER: &str = "Toggle a folder or open a Search result; Ctrl+Enter shows a result in the tree; in a goal box (Advisor, Cleaners), tick to the goal";
+/// Esc's row: the lists', and a clean-up review's Back (one key, one row on the card).
+pub const ESC: &str = "Clear picks or return to the Search box; on a clean-up review, go back";
+
 const BINDINGS: &[Binding] = &[
     Binding {
         hint: "Shift+navigation keys",
@@ -64,10 +70,10 @@ const BINDINGS: &[Binding] = &[
     Binding { hint: "Page Up+Page Down", description: "A page at a time", input: Keys(&[(K::PageUp, Move(Nav::PageUp)), (K::PageDown, Move(Nav::PageDown))], Any) },
     Binding { hint: "Home+End", description: "First or last row", input: Keys(&[(K::Home, Move(Nav::Home)), (K::End, Move(Nav::End))], Any) },
     Binding { hint: "Left+Right", description: "Fold or move between folders (Tree View)", input: Keys(&[(K::Left, Fold), (K::Right, Fold)], Any) },
-    Binding { hint: "Enter", description: "Toggle a folder or open a Search result; Ctrl+Enter shows a result in the tree", input: Keys(&[(K::Enter, Enter)], Any) },
+    Binding { hint: "Enter", description: ENTER, input: Keys(&[(K::Enter, Enter)], Any) },
     Binding { hint: "*", description: "Expand the picked branch (Tree View)", input: Keys(&[(K::Char('*'), ExpandBranch)], Any) },
     Binding { hint: "Ctrl+A", description: "Pick all rows (Tree and File View)", input: Keys(&[(K::Char('a'), SelectAll)], Ctrl) },
-    Binding { hint: "Esc", description: "Clear picks or return to the Search box", input: Keys(&[(K::Escape, Escape)], Any) },
+    Binding { hint: "Esc", description: ESC, input: Keys(&[(K::Escape, Escape)], Any) },
     Binding { hint: "Tab", description: "Move between the Search box and results", input: Keys(&[(K::Tab, Tab)], Any) },
     Binding { hint: "Space", description: "Toggle a pick (Search)", input: Keys(&[(K::Space, TogglePick)], Any) },
     Binding { hint: "Shift+F10", description: "Open the row menu (also Menu key)", input: Keys(&[(K::F(10), Menu)], Shift) },
@@ -96,4 +102,17 @@ pub fn pick(ctrl: bool, shift: bool) -> Pick {
         Click(pick) if pick == wanted => Some(pick),
         _ => None,
     }).unwrap_or(Pick::Only)
+}
+
+/// No key is in two bindings with the same modifier (the first would always win).
+#[cfg(test)]
+pub fn each_key_bound_once() -> bool {
+    let keys: Vec<(&KeyName, u8)> = BINDINGS.iter().flat_map(|b| match &b.input {
+        Keys(keys, m) => {
+            let m = match m { Any => 0, Ctrl => 1, Shift => 2 };
+            keys.iter().map(move |(k, _)| (k, m)).collect::<Vec<_>>()
+        }
+        _ => Vec::new(),
+    }).collect();
+    keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k))
 }

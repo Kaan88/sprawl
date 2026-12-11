@@ -12,6 +12,7 @@
 //! Deliberately not here: the map and the other tabs' pages (the port's later steps), and every
 //! command that deletes, renames or moves a file.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -449,6 +450,7 @@ pub struct Page {
     pub filter_input: FieldInput,
     /// Each tab's body, in the order of [`TABS`].
     pub slots: Vec<Slot>,
+    pub scan_cache: Rc<RefCell<crate::views_body::ScanCache>>,
     /// The count pill each tab shows, when its page has one to show (the Advisor's findings,
     /// the Cleaners' cleaners; those pages bring them).
     pub counts: [Option<u64>; 5],
@@ -460,10 +462,20 @@ pub struct Page {
     /// pattern with it).
     pub tree: Option<Arc<Tree>>,
     pub filtered: Option<(String, Arc<Tree>)>,
+    /// When the scan on screen began to be read (for a CSV, when the file was written, if
+    /// earlier): a clean-up leaves alone anything newer (the WinUI front end's `scan_began`).
+    pub began: Option<std::time::SystemTime>,
+    /// The scan on screen, by the window's scan generation (0: none yet): a clean-up's rescans
+    /// go into the scan they were made for only. A clean-up's edit of it keeps it.
+    pub scan_id: u64,
     /// A new scan came while the filter box has text: the views show nothing, and the status
     /// line says it is filtering, until the box's view of the new scan is made. (The whole of
     /// it is never shown under a box that asks for less.)
     pub held: bool,
+    /// The filter pattern being made on a thread, if one is: until its view lands, the scan on
+    /// screen counts as filtered for what advises on it (the Advisor), though the views keep
+    /// what they show meanwhile.
+    pub filtering: Option<String>,
     /// The window's title: "[the scan's root]  -  Sprawl", or Sprawl alone.
     pub title: String,
     /// The map under the pane (its bar, the 3D frame and what is drawn over it).
@@ -560,12 +572,16 @@ impl Page {
             show_header: ticks.header,
             filter: FramedField::new().with_placeholder(FILTER_HINT).with_undo(),
             filter_input: FieldInput::new().menu_look(menu_look()),
-            slots: tabs::slots_with(settings, policy, cache),
+            slots: tabs::slots_with(settings, policy, cache.clone()),
+            scan_cache: cache,
             counts: [None; 5],
             row_menu: None,
             tree: None,
             filtered: None,
+            began: None,
+            scan_id: 0,
             held: false,
+            filtering: None,
             title: TITLE.into(),
             map,
             search_map: false,
@@ -736,6 +752,11 @@ impl Page {
                 body.tree_changed(shown.as_ref());
             }
         }
+    }
+
+    /// A filter is on: its view is on screen, a new scan waits for it, or it is being made.
+    pub fn filter_on(&self) -> bool {
+        self.held || self.filtered.is_some() || self.filtering.is_some()
     }
 
     /// The scan on screen as the views show it: the filter's view while a filter is on, and
@@ -1462,7 +1483,7 @@ impl Page {
         // the busy bar of a scan runs by itself: a new step of it every 33 ms while one is running
         hd.job.as_ref().map(|j| Instant::now().saturating_duration_since(j.started).as_millis() / 33).hash(&mut h);
         (&self.title, self.filter.text(), self.focus == Focus::Filter, self.filter.clear_held(), self.counts).hash(&mut h);
-        (self.tree.as_ref().map(Arc::as_ptr), self.filtered.as_ref().map(|(f, _)| f.clone()), self.held, self.slots.get(self.tab).map(Slot::stamp)).hash(&mut h);
+        (self.tree.as_ref().map(Arc::as_ptr), self.filtered.as_ref().map(|(f, _)| f.clone()), self.held, self.filtering.is_some(), self.slots.get(self.tab).map(Slot::stamp)).hash(&mut h);
         // the map: a new frame of it, what the pointer is on, its panels
         self.map.stamp().hash(&mut h);
         h.finish()
@@ -1600,7 +1621,7 @@ impl Page {
             let shown = self.shown_tree().cloned();
             let focused = v.active && self.focus == Focus::Rows && !self.strip.is_active() && self.help_card.is_none()
                 && self.col_menu.is_none() && self.row_menu.is_none() && !self.header.drive.is_open();
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused };
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused, whole: self.tree.as_ref(), began: self.began, scan_id: self.scan_id, scanning: self.header.job.is_some(), filtered: self.filter_on() };
             if let Some(slot) = self.slots.get_mut(self.tab) {
                 // with no footer, what the window said shows in the page's own bar
                 if slot.hides_footer() {
@@ -1675,8 +1696,9 @@ impl Page {
             }
         }
         let shown = self.shown_tree().cloned();
+        let filtered = self.filter_on();
         if let Some(slot) = self.slots.get_mut(self.tab) {
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false };
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false, whole: self.tree.as_ref(), began: self.began, scan_id: self.scan_id, scanning: self.header.job.is_some(), filtered };
             slot.paint_menu(p, v.w, v.h, &f);
         }
         if let Some(m) = &mut self.row_menu {

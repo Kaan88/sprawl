@@ -255,8 +255,8 @@ impl State {
             "mTweaks" | "MapTweaks" => {
                 self.settings_open_at("map");
             }
-            "mAdmin" if admin_restart_refusal(self.advisor.cleanup.running.is_some(), self.advisor.deleting.is_some(), self.advisor.uncompress.is_some(), self.advisor.wiping.is_some()).is_some() => {
-                let why = admin_restart_refusal(self.advisor.cleanup.running.is_some(), self.advisor.deleting.is_some(), self.advisor.uncompress.is_some(), self.advisor.wiping.is_some()).unwrap_or_default();
+            "mAdmin" if admin_restart_refusal(self.advisor.cleanup.running().is_some(), self.advisor.deleting.is_some(), self.advisor.uncompress.is_some(), self.advisor.wiping.is_some()).is_some() => {
+                let why = admin_restart_refusal(self.advisor.cleanup.running().is_some(), self.advisor.deleting.is_some(), self.advisor.uncompress.is_some(), self.advisor.wiping.is_some()).unwrap_or_default();
                 text(&self.root, "FootLeft", why);
             }
             "mAdmin" => {
@@ -454,7 +454,7 @@ impl State {
             }
             "mCopyInfo" if has_tree => {
                 let t = self.tree.as_ref().unwrap();
-                let s = commands_logic::copy_info(t, &self.alloc, &self.rows, |r| self.scan_row(r), |n| self.size(n));
+                let s = commands_logic::copy_info(t, self.rows.iter().filter(|r| self.scan_row(r)).map(|r| r.0), |n| self.size(n));
                 win32::copy_text(self.hwnd, &s);
                 text(&self.root, "FootLeft", "Copied the visible rows to the clipboard");
             }
@@ -484,11 +484,11 @@ impl State {
                 text(&self.root, "FootLeft", &msg);
             }
             "mExportTypes" if has_tree => {
-                let s = commands_logic::export_types(&self.exts);
-                self.save_text("Sprawl file types", &s);
+                let msg = commands_logic::save_types(&user_dir("Documents"), &stamp(), &self.exts);
+                text(&self.root, "FootLeft", &msg);
             }
             "mExit" => {
-                if self.advisor.cleanup.running.is_some() || self.advisor.deleting.is_some() {
+                if self.advisor.cleanup.running().is_some() || self.advisor.deleting.is_some() {
                     return self.ask_close();
                 }
                 self.exit_now();
@@ -729,17 +729,11 @@ impl State {
         self.render_map();
     }
 
-    pub(crate) fn save_text(&self, base: &str, s: &str) {
-        let path = user_dir("Documents").join(format!("{base} {}.csv", stamp()));
-        let msg = commands_logic::save_result(&path, sprawl_advisor::write_local(&path, s.as_bytes(), false));
-        text(&self.root, "FootLeft", &msg);
-    }
-
     /// Why no Delete may start now, if so: another job, a read-only run, a clean-up or other
     /// file operation. Shared by the scan's rows and the Search tab's other-drive rows.
     pub(crate) fn delete_busy_refusal(&self) -> Option<String> {
         if crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) || self.job.is_some()
-            || self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.update.applying
+            || self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.update.applying
             || self.advisor.reading() || !self.shell_rescans.is_empty() {
             return Some("Deletion waits until scanning, Check again and other file operations finish; screenshot runs cannot delete.".into());
         }
@@ -953,7 +947,7 @@ impl State {
             );
             return;
         }
-        if self.advisor.deleting.is_some() && self.advisor.cleanup.running.is_none() {
+        if self.advisor.deleting.is_some() && self.advisor.cleanup.running().is_none() {
             if self.advisor.close_after_delete { return; }
             let (what, stays) = match self.advisor.delete_total.1 {
                 DeleteVerb::Overwrite => ("An Overwrite and delete is still running.", "What is already overwritten and deleted stays so; the rest is left as it was."),
@@ -991,7 +985,7 @@ impl State {
             "Stop and close",
             false,
             |s| {
-                if let Some(r) = &mut s.advisor.cleanup.running {
+                if let Some(r) = s.advisor.cleanup.running_mut() {
                     r.request_stop();
                 }
                 s.advisor.close_after_cleanup = true;

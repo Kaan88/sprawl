@@ -285,10 +285,10 @@ mod tests {
             ("Page Up+Page Down", "A page at a time", vec![(K::PageUp, Move(Nav::PageUp)), (K::PageDown, Move(Nav::PageDown))], Mods::default()),
             ("Home+End", "First or last row", vec![(K::Home, Move(Nav::Home)), (K::End, Move(Nav::End))], Mods::default()),
             ("Left+Right", "Fold or move between folders (Tree View)", vec![(K::Left, Fold), (K::Right, Fold)], Mods::default()),
-            ("Enter", "Toggle a folder or open a Search result; Ctrl+Enter shows a result in the tree", vec![(K::Enter, Enter)], Mods::default()),
+            ("Enter", table_keys::ENTER, vec![(K::Enter, Enter)], Mods::default()),
             ("*", "Expand the picked branch (Tree View)", vec![(K::Char('*'), ExpandBranch)], Mods::default()),
             ("Ctrl+A", "Pick all rows (Tree and File View)", vec![(K::Char('a'), SelectAll)], Mods { ctrl: true, ..Mods::default() }),
-            ("Esc", "Clear picks or return to the Search box", vec![(K::Escape, Escape)], Mods::default()),
+            ("Esc", table_keys::ESC, vec![(K::Escape, Escape)], Mods::default()),
             ("Tab", "Move between the Search box and results", vec![(K::Tab, Tab)], Mods::default()),
             ("Space", "Toggle a pick (Search)", vec![(K::Space, TogglePick)], Mods::default()),
             ("Shift+F10", "Open the row menu (also Menu key)", vec![(K::F(10), Menu)], Mods { shift: true, ..Mods::default() }),
@@ -309,6 +309,24 @@ mod tests {
         }
         assert_eq!(table_keys::key(&K::F(10), Mods::default()), None);
         assert_eq!(table_keys::key(&K::Char('a'), Mods::default()), Some(Find));
+    }
+
+    /// The card is the one list of keys: the Advisor's and Cleaners' review Esc and goal-box
+    /// Enter are on the lists' Esc and Enter rows (one row each), no key is in two of the lists'
+    /// bindings, and the menus dispatch neither key (Esc goes to the focused control first).
+    #[test]
+    fn the_review_and_goal_keys_have_one_row_and_one_binding() {
+        let table: Vec<_> = table_keys::descriptions().collect();
+        for (i, (keys, _)) in table.iter().enumerate() {
+            assert!(!table[..i].iter().any(|(k, _)| k == keys), "{keys} has two rows");
+        }
+        assert!(table.contains(&("Esc", table_keys::ESC)) && table_keys::ESC.contains("review"));
+        assert!(table.contains(&("Enter", table_keys::ENTER)) && table_keys::ENTER.contains("goal box"));
+        assert!(table_keys::each_key_bound_once());
+        for mods in [Mods::default(), Mods { ctrl: true, ..Mods::default() }, Mods { shift: true, ..Mods::default() }] {
+            assert_eq!(menus::shortcut(&KeyName::Escape, mods), None);
+            assert_eq!(menus::shortcut(&KeyName::Enter, mods), None);
+        }
     }
 
     #[test]
