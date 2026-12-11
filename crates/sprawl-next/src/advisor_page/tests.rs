@@ -16,6 +16,7 @@ use sprawl_advisor::Source;
 use sprawl_shell::cleanup_logic::Running;
 
 use super::*;
+use sprawl_shell::advisor_logic::{Only, Sort};
 use crate::clean_flow::tests::{finding, report, tree, with_fixture};
 use crate::cleaners_page::Policy;
 
@@ -383,7 +384,7 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 fn arrives(pg: &mut AdvisorPage, answer: Answer) {
     let (tx, rx) = channel();
     tx.send(answer).unwrap();
-    pg.analysing = Some(Analysing { progress: Progress::new(), rx, tree: pg.whole.clone().unwrap() });
+    pg.analysing = Some(Analysing { progress: Progress::new(), rx, extras: channel().1, tree: pg.whole.clone().unwrap() });
 }
 
 #[test]
@@ -1569,17 +1570,17 @@ fn the_ticks_stay_while_an_uncompress_runs_and_say_why() {
 fn a_draw_works_out_the_groups_figures_only_when_the_ticks_or_sizes_changed() {
     let many: Vec<Finding> = (0..200).map(|i| green(&format!("cache{i}"))).collect();
     let mut pg = page(many);
-    drawn(&mut pg, 900.0, 560.0, true);
+    drawn(&mut pg, 900.0, 760.0, true);
     let made = pg.memo_made();
     assert!(made >= 1);
     for _ in 0..3 {
-        drawn(&mut pg, 900.0, 560.0, true);
+        drawn(&mut pg, 900.0, 760.0, true);
     }
     assert_eq!(pg.memo_made(), made, "drawn again with nothing changed: nothing worked out again");
     // a tick: worked out once more, and the group's box says so
     pg.act(&Hit::Tick(k(&pg, 0)));
-    drawn(&mut pg, 900.0, 560.0, true);
-    drawn(&mut pg, 900.0, 560.0, true);
+    drawn(&mut pg, 900.0, 760.0, true);
+    drawn(&mut pg, 900.0, 760.0, true);
     assert_eq!(pg.memo_made(), made + 1);
     let safe = pg.sections().iter().find(|s| s.group == Group::Safe).unwrap();
     assert_eq!(pg.group_state(safe), Some(TickState::Mixed));
@@ -1587,12 +1588,12 @@ fn a_draw_works_out_the_groups_figures_only_when_the_ticks_or_sizes_changed() {
     assert!(Rc::ptr_eq(&pg.group_members(safe), &pg.group_members(safe)) && pg.group_members(safe).len() == 200);
     // a size measured: the same
     pg.cl.borrow_mut().cleanup.insert_measured(k(&pg, 1), 7);
-    drawn(&mut pg, 900.0, 560.0, true);
+    drawn(&mut pg, 900.0, 760.0, true);
     assert_eq!(pg.memo_made(), made + 2);
     // only the rows in view are drawn, and only they are looked at
     crate::advisor_draw::ROWS_DRAWN.with(|n| n.set(0));
     crate::advisor_draw::ROWS_SEEN.with(|n| n.set(0));
-    drawn(&mut pg, 900.0, 560.0, true);
+    drawn(&mut pg, 900.0, 760.0, true);
     let rows = crate::advisor_draw::ROWS_DRAWN.with(std::cell::Cell::get);
     assert!(rows > 0 && rows < 30, "{rows} of 200 rows drawn");
     assert_eq!(crate::advisor_draw::ROWS_SEEN.with(std::cell::Cell::get), rows, "the rows out of view are counted past, not looked at");
@@ -1625,4 +1626,537 @@ fn a_cleaners_read_that_comes_back_while_the_tab_is_away_waits() {
     // taken when the tab shows (its own poll)
     assert!(shared.borrow_mut().poll());
     assert!(shared.borrow().own.is_some());
+}
+
+// ---- batch 8: Sort and Show, a second click, plans for a goal, duplicates, growth, the tree ----------
+
+fn rows_of(pg: &AdvisorPage, g: Group) -> Vec<String> {
+    let r = pg.report.as_ref().unwrap();
+    pg.sections().iter().find(|s| s.group == g).unwrap().rows.iter().filter_map(|row| if let Row::Finding(i) = row { Some(r.findings[*i].title.clone()) } else { None }).collect()
+}
+
+#[test]
+fn sort_orders_each_group_and_show_chooses_what_it_has_without_changing_the_scans_figures() {
+    let mut a = finding("gA", Risk::Green, Action::Clear { days: 0 });
+    a.bytes = 30 << 20;
+    a.owner = Some("Beta".into());
+    let mut b = finding("gB", Risk::Green, Action::Clear { days: 0 });
+    b.bytes = 10 << 20;
+    b.owner = Some("alpha".into());
+    let mut o = finding("oC", Risk::Orange, Action::Clear { days: 0 });
+    o.bytes = 20 << 20;
+    let mut pg = page(vec![a, b, o]);
+    assert_eq!(rows_of(&pg, Group::Safe), ["gA", "gB"], "Recommended: the bigger win first");
+    pg.act(&Hit::Sort(Sort::Owner));
+    assert_eq!(rows_of(&pg, Group::Safe), ["gB", "gA"], "Owner: by the application's name, the case ignored");
+    pg.act(&Hit::Sort(Sort::Size));
+    assert_eq!(rows_of(&pg, Group::Safe), ["gA", "gB"]);
+    let totals = pg.totals();
+    let rail = (pg.count(), pg.all_sections().iter().map(|s| s.rows.len()).sum::<usize>());
+    // My own files: the orange ones; the summary, the rail's counts and the tab's count stay the scan's
+    pg.act(&Hit::Show(Only::Decide));
+    assert_eq!((rows_of(&pg, Group::Safe), rows_of(&pg, Group::Own)), (vec![], vec!["oC".to_string()]));
+    assert_eq!(pg.totals(), totals, "Show never changes what the scan holds");
+    assert_eq!((pg.count(), pg.all_sections().iter().map(|s| s.rows.len()).sum::<usize>()), rail);
+    // a group's tick takes the rows it shows
+    let own = pg.sections().iter().find(|s| s.group == Group::Own).unwrap();
+    assert_eq!(pg.group_members(own).len(), 1);
+    let safe = pg.sections().iter().find(|s| s.group == Group::Safe).unwrap();
+    assert!(pg.group_members(safe).is_empty(), "what Show leaves out is not ticked by its group");
+    // Compressed shows the folders Sprawl compressed, in place of the findings
+    pg.act(&Hit::Show(Only::Compressed));
+    assert!(pg.sections().iter().all(|s| s.rows.is_empty()));
+    assert_eq!(pg.totals(), totals);
+    pg.act(&Hit::Show(Only::All));
+    assert_eq!(rows_of(&pg, Group::Safe), ["gA", "gB"]);
+    // the choices are drawn and take presses where they are drawn
+    drawn(&mut pg, 900.0, 760.0, true);
+    let chip = hit_rect(&pg, &Hit::Sort(Sort::Owner)).expect("Sort's chips are drawn");
+    press_at(&mut pg, chip, 1);
+    release_at(&mut pg, chip);
+    assert_eq!(pg.sort, Sort::Owner);
+    assert_eq!(rows_of(&pg, Group::Safe), ["gB", "gA"]);
+}
+
+#[test]
+fn show_can_clean_now_leaves_out_what_is_not_ticked_and_the_held_rows() {
+    let mut held = finding("held", Risk::Amber, Action::Clear { days: 0 });
+    held.bytes = 1 << 30;
+    let mut tip = finding("tip", Risk::Amber, Action::Clear { days: 0 });
+    tip.remedy = Remedy::Info;
+    tip.action = None;
+    let mut r = report(vec![green("g"), tip], vec![]);
+    r.held = vec![(held, "an application holds it".into())];
+    let mut pg = page(vec![]);
+    install(&mut pg, r);
+    let all: usize = pg.sections().iter().map(|s| s.rows.len()).sum();
+    pg.act(&Hit::Show(Only::Runnable));
+    let now: usize = pg.sections().iter().map(|s| s.rows.len()).sum();
+    assert!(now < all, "{now} of {all}");
+    assert!(pg.sections().iter().find(|s| s.group == Group::Held).unwrap().rows.is_empty(), "held back rows are not what can be cleaned now");
+    assert_eq!(rows_of(&pg, Group::Safe), ["g"]);
+}
+
+/// A folder of real files on disk for a scan (a tip's folder, copies of a file), removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!("sprawl-more-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+    fn file(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+        let p = self.0.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+    fn tree(&self) -> Arc<Tree> {
+        Arc::new(sprawl_core::scan(&self.0, |_| {}).unwrap())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A page over a real scan of `scratch`, with `findings` as its report (each at its node).
+fn page_on(scratch: &Scratch, findings: Vec<Finding>) -> AdvisorPage {
+    let mut pg = page(vec![]);
+    let t = scratch.tree();
+    let mut r = report(findings, vec![]);
+    r.nodes = r.findings.iter().map(|f| sprawl_advisor::find_path(&t, &f.path)).collect();
+    // what the scan holds there, so a check at a second click finds the size it claims
+    for (f, n) in r.findings.iter_mut().zip(&r.nodes) {
+        if let Some(n) = n {
+            f.bytes = t.nodes[*n].size;
+        }
+    }
+    pg.whole = Some(t.clone());
+    pg.analysed = Some(t);
+    install(&mut pg, r);
+    pg
+}
+
+fn tip_at(path: PathBuf) -> Finding {
+    let mut f = finding("tip", Risk::Amber, Action::Remove);
+    f.path = path;
+    f.remedy = Remedy::Info;
+    f.action = None;
+    f.command = None;
+    f.title = "A tip about a folder".into();
+    f
+}
+
+#[test]
+fn a_second_click_on_a_tip_ticks_it_as_a_delete_to_the_bin_after_the_first_says_why() {
+    let s = Scratch::new("tip");
+    let tip = s.file(r"Users\Ada\Stuff\a.bin", &[7u8; 4096]).parent().unwrap().to_path_buf();
+    let mut pg = page_on(&s, vec![tip_at(tip)]);
+    assert!(pg.may_tick_anyway(0), "a tip about a folder Sprawl doesn't clean may be ticked anyway");
+    assert!(!pg.tickable(0));
+    let k0 = k(&pg, 0);
+    // the first click picks it and says why; nothing is ticked, nothing changed
+    pg.act(&Hit::TickAnyway(k0.clone()));
+    assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Sprawl doesn't tick this: it is a tip, not something Sprawl cleans. Click the box again")), "{:?}", pg.note);
+    assert!(ticked(&pg).is_empty());
+    assert_eq!(pg.sel, Some(Pick::Finding(k0.clone())));
+    assert_eq!(pg.report.as_ref().unwrap().findings[0].forced_from, None);
+    // the second makes it the delete of the whole path to the Recycle Bin, ticked
+    pg.act(&Hit::TickAnyway(k0.clone()));
+    let f = &pg.report.as_ref().unwrap().findings[0];
+    assert_eq!((f.forced_from, f.remedy), (Some(Remedy::Info), Remedy::Delete), "{:?}", pg.note);
+    assert!(f.risk >= Risk::Orange, "the user's own files");
+    assert_eq!(ticked(&pg), [k0.clone()].into_iter().collect());
+    assert!(pg.tickable(0) && pg.is_ticked(0), "its box is an ordinary one now");
+    // and it is the review that asks: the own-files box is still to be ticked
+    assert!(pg.cl.borrow().cleanup.ticked().contains(&k0));
+    assert!(!pg.cl.borrow().cleanup.own_ok(), "the consents are asked again");
+}
+
+#[test]
+fn a_second_click_on_what_may_not_be_ticked_anyway_does_nothing() {
+    let s = Scratch::new("red");
+    let dir = s.file(r"Users\Ada\Stuff\a.bin", &[7u8; 4096]).parent().unwrap().to_path_buf();
+    let mut red = tip_at(dir.clone());
+    red.risk = Risk::Red;
+    let mut model = tip_at(dir.clone());
+    model.source = Source::Model("m".into());
+    model.path = dir.parent().unwrap().to_path_buf();
+    let mut pg = page_on(&s, vec![red, model]);
+    for i in 0..2 {
+        assert!(!pg.may_tick_anyway(i), "row {i}");
+        let key = k(&pg, i);
+        pg.act(&Hit::TickAnyway(key.clone()));
+        pg.act(&Hit::TickAnyway(key));
+        assert!(ticked(&pg).is_empty() && pg.report.as_ref().unwrap().findings[i].forced_from.is_none(), "row {i}");
+    }
+    assert_eq!(pg.armed_row(), None);
+}
+
+#[test]
+fn a_second_click_is_refused_while_a_clean_up_runs_and_when_the_deletion_checks_refuse_it() {
+    let s = Scratch::new("busy");
+    let dir = s.file(r"Users\Ada\Stuff\a.bin", &[7u8; 4096]).parent().unwrap().to_path_buf();
+    let mut pg = page_on(&s, vec![tip_at(dir)]);
+    let k0 = k(&pg, 0);
+    pg.cl.borrow_mut().flow.file_op = true;
+    pg.act(&Hit::TickAnyway(k0.clone()));
+    assert_eq!(pg.note.as_deref(), Some(WHY_FILE_OP));
+    assert_eq!(pg.armed_row(), None, "the press that is refused arms nothing");
+    pg.cl.borrow_mut().flow.file_op = false;
+    // a folder the tree doesn't have: the checks at the second click refuse it
+    let gone = report(vec![tip_at(s.0.join(r"Users\Ada\NotThere"))], vec![]);
+    install(&mut pg, gone);
+    let k1 = k(&pg, 0);
+    pg.act(&Hit::TickAnyway(k1.clone()));
+    pg.act(&Hit::TickAnyway(k1));
+    assert!(ticked(&pg).is_empty(), "{:?}", pg.note);
+    assert!(pg.note.as_deref().is_some_and(|n| n.contains("can't be ticked")), "{:?}", pg.note);
+}
+
+#[test]
+fn a_tip_row_has_its_box_drawn_and_a_press_on_it_is_taken() {
+    let s = Scratch::new("draw");
+    let dir = s.file(r"Users\Ada\Stuff\a.bin", &[7u8; 4096]).parent().unwrap().to_path_buf();
+    let mut pg = page_on(&s, vec![tip_at(dir)]);
+    pg.act(&Hit::Rail(Entry::Group(Group::Howto)));
+    drawn(&mut pg, 1100.0, 760.0, true);
+    let k0 = k(&pg, 0);
+    let r = hit_rect(&pg, &Hit::TickAnyway(k0.clone())).expect("the dimmed box takes a press");
+    for _ in 0..2 {
+        press_at(&mut pg, r, 1);
+        release_at(&mut pg, r);
+        drawn(&mut pg, 1100.0, 760.0, true);
+    }
+    assert!(pg.is_ticked(0), "{:?}", pg.note);
+}
+
+fn some_plans_page() -> AdvisorPage {
+    let mut a = green("a");
+    a.bytes = 600 << 20;
+    let mut b = finding("b", Risk::Amber, Action::Clear { days: 0 });
+    b.bytes = 700 << 20;
+    let mut pg = page(vec![a, b]);
+    pg.destinations = |_| Vec::new();
+    // the report's drive is the test tree's: findings on C:
+    pg
+}
+
+#[test]
+fn compare_options_lays_out_plans_for_the_goal_and_ticking_one_ticks_exactly_its_findings() {
+    let mut pg = some_plans_page();
+    // an empty box means the example; a goal that isn't a number is said
+    pg.goal.field_mut().set_text("lots");
+    pg.act(&Hit::CompareOptions);
+    assert!(!pg.goal_options);
+    assert_eq!(pg.note.as_deref(), Some(more::GOAL_TYPE));
+    pg.goal.field_mut().set_text("1");
+    pg.act(&Hit::CompareOptions);
+    assert!(pg.goal_options);
+    let (need, plans) = pg.plans().expect("plans for the goal compared");
+    assert_eq!(need, 1 << 30);
+    assert!(!plans.is_empty());
+    let green = plans.iter().find(|p| p.kind == sprawl_advisor::goal::Kind::Green).expect("the cheapest option");
+    assert_eq!(green.findings, vec![0]);
+    // another tick is replaced, not added to
+    let k1 = k(&pg, 1);
+    pg.act(&Hit::Tick(k1));
+    pg.act(&Hit::GoalOption(sprawl_advisor::goal::Kind::Green));
+    assert_eq!(ticked(&pg), [k(&pg, 0)].into_iter().collect(), "exactly the option's findings");
+    assert_eq!(pg.note.as_deref(), Some(more::OPTION_TICKED));
+    // the same plans are not worked out again for a draw
+    let again = pg.plans().unwrap().1;
+    assert!(Rc::ptr_eq(&again, &pg.plans().unwrap().1));
+}
+
+#[test]
+fn a_goal_changed_after_comparing_must_be_compared_again_before_an_option_is_ticked() {
+    let mut pg = some_plans_page();
+    pg.goal.field_mut().set_text("1");
+    pg.act(&Hit::CompareOptions);
+    pg.goal.field_mut().set_text("5");
+    assert!(pg.goal_changed());
+    pg.act(&Hit::GoalOption(sprawl_advisor::goal::Kind::Green));
+    assert_eq!(pg.note.as_deref(), Some(more::GOAL_CHANGED_PICK));
+    assert!(ticked(&pg).is_empty());
+    // the card says so instead of showing plans that are for another goal
+    drawn(&mut pg, 1100.0, 760.0, true);
+    assert!(hit_rect(&pg, &Hit::GoalOption(sprawl_advisor::goal::Kind::Green)).is_none());
+    pg.act(&Hit::CompareOptions);
+    assert!(!pg.goal_changed());
+    drawn(&mut pg, 1100.0, 760.0, true);
+    assert!(hit_rect(&pg, &Hit::GoalOption(sprawl_advisor::goal::Kind::Green)).is_some());
+    pg.act(&Hit::GoalHide);
+    assert!(!pg.goal_options && pg.plans().is_none());
+}
+
+#[test]
+fn ticking_an_option_is_refused_while_a_clean_up_runs() {
+    let mut pg = some_plans_page();
+    pg.goal.field_mut().set_text("1");
+    pg.act(&Hit::CompareOptions);
+    pg.cl.borrow_mut().flow.file_op = true;
+    pg.act(&Hit::GoalOption(sprawl_advisor::goal::Kind::Green));
+    assert_eq!(pg.note.as_deref(), Some(WHY_FILE_OP));
+    assert!(ticked(&pg).is_empty());
+}
+
+fn dupes_scratch() -> Scratch {
+    let s = Scratch::new("dupes");
+    let big: Vec<u8> = (0..1_200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    s.file("a/copy1.bin", &big);
+    s.file("b/copy2.bin", &big);
+    let mut other = big.clone();
+    other[600_000] ^= 0xFF;
+    s.file("c/same-size-other-bytes.bin", &other);
+    s
+}
+
+fn wait_for_dupes(pg: &mut AdvisorPage) {
+    for _ in 0..400 {
+        pg.poll_dupes();
+        if pg.dupes.is_none() && pg.dupes_note.is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("the duplicate search never answered");
+}
+
+#[test]
+fn the_duplicate_search_reads_off_the_ui_thread_confirms_byte_for_byte_and_adds_its_findings() {
+    let s = dupes_scratch();
+    let mut pg = page_on(&s, vec![green("keep")]);
+    pg.picture = false;
+    pg.dupes_limits = || (1 << 20, 1 << 30);
+    pg.act(&Hit::FindDupes);
+    assert!(pg.dupes.is_some(), "it runs on a worker: the press returns with the search going");
+    assert_eq!(pg.dupes.as_ref().unwrap().status, sprawl_shell::advisor_follow::DUPES_STARTING);
+    wait_for_dupes(&mut pg);
+    assert_eq!(pg.dupes_note.as_deref(), Some("1 sets of duplicates: 1.1 MiB in copies beyond one of each."), "the same size with other bytes is no copy");
+    let r = pg.report.as_ref().unwrap();
+    assert_eq!(r.findings.iter().filter(|f| f.source == Source::Rule("remedy.duplicates".into())).count(), 1);
+    assert_eq!(r.findings[0].title, "keep", "the findings that were there keep their places");
+    assert_eq!((r.nodes.len(), r.counted.len()), (r.findings.len(), r.findings.len()));
+    // a second search replaces the first one's findings
+    pg.act(&Hit::FindDupes);
+    wait_for_dupes(&mut pg);
+    let r = pg.report.as_ref().unwrap();
+    assert_eq!(r.findings.iter().filter(|f| f.source == Source::Rule("remedy.duplicates".into())).count(), 1);
+}
+
+#[test]
+fn a_duplicate_search_stops_with_its_stop_button_a_new_scan_a_new_report_and_the_page() {
+    let s = dupes_scratch();
+    let stop_of = |pg: &AdvisorPage| pg.dupes.as_ref().unwrap().stop.clone();
+    let on = |s: &Scratch| {
+        let mut pg = page_on(s, vec![]);
+        pg.picture = false;
+        pg.dupes_limits = || (1 << 20, 1 << 30);
+        pg
+    };
+    // Stop
+    let mut pg = on(&s);
+    pg.act(&Hit::FindDupes);
+    let stop = stop_of(&pg);
+    assert!(!stop.load(Ordering::Relaxed));
+    pg.act(&Hit::StopDupes);
+    assert!(stop.load(Ordering::Relaxed));
+    // a new scan on screen
+    let mut pg = on(&s);
+    pg.act(&Hit::FindDupes);
+    let stop = stop_of(&pg);
+    let other = Scratch::new("other");
+    other.file("x.bin", b"x");
+    let t = other.tree();
+    // a scan is reading it (no report is begun for it yet): the old scan's search ends all the same
+    pg.scan(Some(&t), pg.began, true, false);
+    assert!(stop.load(Ordering::Relaxed) && pg.dupes.is_none(), "the old scan's search ends with it");
+    // a new report
+    let mut pg = on(&s);
+    pg.act(&Hit::FindDupes);
+    let stop = stop_of(&pg);
+    pg.start_analysis();
+    assert!(stop.load(Ordering::Relaxed) && pg.dupes.is_none());
+    // the page goes (the window closes)
+    let mut pg = on(&s);
+    pg.act(&Hit::FindDupes);
+    let stop = stop_of(&pg);
+    drop(pg);
+    assert!(stop.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_duplicate_answer_for_a_report_that_is_gone_is_dropped_and_one_waits_for_the_review_to_close() {
+    let s = dupes_scratch();
+    let mut pg = page_on(&s, vec![green("keep")]);
+    pg.picture = false;
+    let mut copies = green("copies");
+    copies.source = Source::Rule("remedy.duplicates".into());
+    let answer = |f: Finding| sprawl_advisor::dupes::Dupes { findings: vec![f], wasted: 5, partial: false };
+    // the review is open: the list doesn't change under it
+    pg.cl.borrow_mut().cleanup.no_ticks(1);
+    pg.act(&Hit::Tick(k(&pg, 0)));
+    pg.act(&Hit::Review);
+    assert!(pg.sheet_open());
+    pg.dupes_ready = Some(Ok(answer(copies.clone())));
+    assert!(!pg.poll_dupes());
+    assert_eq!(pg.report.as_ref().unwrap().findings.len(), 1, "waiting for the review");
+    pg.act(&Hit::Flow(FlowHit::Back));
+    assert!(!pg.sheet_open());
+    assert!(pg.poll_dupes());
+    assert_eq!(pg.report.as_ref().unwrap().findings.len(), 2);
+    assert!(pg.dupes_note.as_deref().is_some_and(|n| n.starts_with("1 sets of duplicates")));
+    // the ticks the user made stay
+    assert!(ticked(&pg).contains(&k(&pg, 0)));
+}
+
+#[test]
+fn what_is_read_after_the_report_is_taken_only_for_the_report_on_show() {
+    let mut pg = page(vec![green("keep")]);
+    let (tx, rx) = channel();
+    pg.extras = Some(Extras { progress: Progress::new(), rx, gen: 99 });
+    tx.send(Extra::Hidden(None)).unwrap();
+    pg.visible = true;
+    assert!(!pg.poll_extras(), "an answer for another report is dropped");
+    assert!(pg.report.as_ref().unwrap().hidden.is_none());
+    let (tx, rx) = channel();
+    pg.extras = Some(Extras { progress: Progress::new(), rx, gen: 1 });
+    let h = sprawl_advisor::hidden::HiddenSpace { used: 10 << 30, scanned: 4 << 30, gap: 6 << 30, notable: true, parts: vec![] };
+    tx.send(Extra::Hidden(Some(h))).unwrap();
+    pg.visible = false;
+    assert!(!pg.poll_extras(), "taken only while the tab is on screen, as a report is");
+    pg.visible = true;
+    assert!(pg.poll_extras());
+    assert_eq!(pg.report.as_ref().unwrap().hidden.as_ref().unwrap().gap, 6 << 30);
+    // a scan that replaces the report stops the read
+    let progress = Progress::new();
+    let (_tx, rx) = channel::<Extra>();
+    pg.extras = Some(Extras { progress: progress.clone(), rx, gen: 1 });
+    pg.start_analysis();
+    assert!(progress.is_cancelled() && pg.extras.is_none());
+}
+
+#[test]
+fn the_growth_that_arrives_joins_the_findings_and_lights_the_lens() {
+    let s = Scratch::new("growth");
+    s.file("big/a.bin", &vec![1u8; 4096]);
+    let mut pg = page_on(&s, vec![green("keep")]);
+    let t = pg.analysed.clone().unwrap();
+    let node = sprawl_advisor::find_path(&t, &s.0.join("big")).unwrap();
+    let g = sprawl_advisor::growth::Growth {
+        since: Some(SystemTime::now() - Duration::from_secs(9 * 86_400)),
+        change: 3 << 30,
+        grew: vec![sprawl_advisor::growth::Grower { node, delta: 2 << 30, moved: 0, why: vec![] }],
+        ..Default::default()
+    };
+    pg.take_extra(Extra::Growth(Some(g)));
+    assert!(pg.report.as_ref().unwrap().growth.is_some());
+    let (gen, lens) = pg.growth_lens.clone().expect("the lens for this report");
+    assert_eq!(gen, 1);
+    assert!(lens[node] > 0 && lens.len() == t.nodes.len());
+    assert!(pg.report.as_ref().unwrap().findings.iter().any(|f| f.source == Source::Rule(sprawl_advisor::growth::ID.into())), "an information finding of its own");
+    assert!(pg.growth_done);
+    // the card shows it, with a Show for the folder
+    pg.act(&Hit::Rail(Entry::Growth));
+    drawn(&mut pg, 1100.0, 760.0, true);
+    assert!(hit_rect(&pg, &Hit::GrowthShow(node)).is_some());
+    for h in [Hit::GrowthHistory, Hit::GrowthTide, Hit::GrowthPaint] {
+        assert!(hit_rect(&pg, &h).is_some(), "{h:?}");
+    }
+    // and without growth the card says what is needed
+    let mut none = page(vec![green("keep")]);
+    none.visible = true;
+    none.act(&Hit::Rail(Entry::Growth));
+    drawn(&mut none, 1100.0, 760.0, true);
+    assert!(hit_rect(&none, &Hit::GrowthHistory).is_some() && hit_rect(&none, &Hit::GrowthPaint).is_none());
+}
+
+#[test]
+fn the_space_the_scan_cannot_see_is_drawn_when_it_is_worked_out() {
+    let mut pg = page(vec![green("keep")]);
+    pg.act(&Hit::Rail(Entry::Group(Group::Know)));
+    drawn(&mut pg, 1100.0, 760.0, true);
+    let plain = pg.geo.list_content;
+    let h = sprawl_advisor::hidden::HiddenSpace {
+        used: 10 << 30,
+        scanned: 4 << 30,
+        gap: 6 << 30,
+        notable: true,
+        parts: vec![sprawl_advisor::hidden::Part { label: "Shadow copies and restore points", bytes: Some(2 << 30), note: "Old versions of files.".into() }],
+    };
+    pg.take_extra(Extra::Hidden(Some(h)));
+    drawn(&mut pg, 1100.0, 760.0, true);
+    assert!(pg.geo.list_content > plain, "the card's lines are in the list now");
+}
+
+#[test]
+fn show_in_tree_asks_for_the_picked_findings_folder_and_only_when_it_has_one() {
+    let s = Scratch::new("tree");
+    let dir = s.file(r"Users\Ada\Stuff\a.bin", &[7u8; 64]).parent().unwrap().to_path_buf();
+    let mut pg = page_on(&s, vec![green("elsewhere"), tip_at(dir)]);
+    let node = pg.report.as_ref().unwrap().nodes[1].expect("the tip's folder is in the scan");
+    assert!(pg.report.as_ref().unwrap().nodes[0].is_none());
+    let (r0, r1) = (pg.pick_of(Row::Finding(0)).unwrap(), pg.pick_of(Row::Finding(1)).unwrap());
+    pg.act(&Hit::Row(r0));
+    pg.act(&Hit::ShowInTree);
+    assert_eq!(pg.take_map(), None, "a finding with no place in the scan has nothing to show");
+    pg.act(&Hit::Row(r1));
+    pg.act(&Hit::ShowInTree);
+    assert_eq!(pg.take_map(), Some(crate::tabs::MapAsk::Reveal(node)));
+    assert_eq!(pg.take_map(), None, "taken once");
+}
+
+#[test]
+fn the_details_offer_show_in_tree_and_the_growth_links_ask_for_the_map() {
+    let s = Scratch::new("links");
+    let dir = s.file(r"Users\Ada\Stuff\a.bin", &[7u8; 64]).parent().unwrap().to_path_buf();
+    let mut pg = page_on(&s, vec![tip_at(dir)]);
+    let r = pg.pick_of(Row::Finding(0)).unwrap();
+    pg.act(&Hit::Row(r));
+    for (w, h) in [(900.0, 560.0), (1100.0, 760.0)] {
+        drawn(&mut pg, w, h, true);
+        // the pane scrolls: at the end its last buttons are in view
+        pg.side_scroll = (pg.geo.side_content - pg.geo.side.h).max(0.0);
+        drawn(&mut pg, w, h, true);
+        let b = hit_rect(&pg, &Hit::ShowInTree).expect("Show in Tree is in the details");
+        assert!(pg.geo.side.contains(b.cx(), b.cy()) || b.y >= pg.geo.side.y - 1.0, "{b:?} in {:?}", pg.geo.side);
+        assert!(b.right() <= pg.geo.side.right() + 0.5, "{w}: the button is not cut at the pane's edge");
+    }
+    for (hit, want) in [(Hit::GrowthHistory, crate::tabs::MapAsk::PlayHistory), (Hit::GrowthTide, crate::tabs::MapAsk::Tideline), (Hit::GrowthPaint, crate::tabs::MapAsk::PaintGrowth)] {
+        pg.act(&hit);
+        assert_eq!(pg.take_map(), Some(want));
+    }
+    // History's "Advisor > Growth" shows the Growth part
+    Body::show_growth(&mut pg);
+    assert_eq!(pg.entry, Entry::Growth);
+}
+
+#[test]
+fn the_controls_stay_inside_the_list_at_every_size_and_scale() {
+    let mut a = green("a");
+    a.bytes = 600 << 20;
+    for (w, h, scale) in [(900.0, 560.0, 1.0), (900.0, 560.0, 1.5), (1100.0, 760.0, 1.0), (1100.0, 760.0, 1.5)] {
+        let mut pg = page(vec![a.clone(), green("b")]);
+        pg.destinations = |_| Vec::new();
+        pg.cl.borrow_mut().memory.compressed.push(Compressed { path: r"C:\x".into(), alg: "lzx".into(), when: 1, size: 10, saved: 4, partial: false });
+        pg.goal.field_mut().set_text("1");
+        pg.act(&Hit::CompareOptions);
+        pg.dupes_note = Some("1 sets of duplicates: 1.1 MiB in copies beyond one of each (stopped early: there may be more).".into());
+        drawn_at(&mut pg, w, h, scale);
+        let list = pg.geo.list;
+        for (r, hit) in &pg.geo.hits {
+            if matches!(hit, Hit::Sort(_) | Hit::Show(_) | Hit::FindDupes | Hit::CompareOptions | Hit::GoalHide | Hit::GoalOption(_)) {
+                assert!(r.x >= list.x - 0.5 && r.right() <= list.right() + 0.5, "{w}x{h}@{scale}: {hit:?} {r:?} is cut at the list {list:?}");
+            }
+        }
+        for hit in [Hit::Sort(Sort::Owner), Hit::Show(Only::Compressed), Hit::FindDupes, Hit::CompareOptions] {
+            assert!(hit_rect(&pg, &hit).is_some(), "{w}x{h}@{scale}: {hit:?} is drawn");
+        }
+    }
 }

@@ -75,6 +75,8 @@ pub struct Picture {
     /// The Advisor page's steps (`--advisor <step>`, repeatable; see
     /// `AdvisorPage::picture_steps`).
     pub advisor: Vec<String>,
+    /// The History folder a picture reads (`--history-root`): the Advisor's growth reads it.
+    pub history: Option<PathBuf>,
 }
 
 /// The rows a command acts on, as a body keeps them: three different sets, which a command must
@@ -120,6 +122,22 @@ pub enum Took {
     /// The body took it, and asks the window to show tab `n` (the Advisor's Application caches
     /// open the Cleaners tab).
     Tab(usize),
+    /// The body took it, and asks the window to show something on the map and the tree (the
+    /// Advisor's Show in Tree, and Growth's History and Tideline).
+    Map(MapAsk),
+}
+
+/// What a body asks of the tree and the map. Nodes are of the scan on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapAsk {
+    /// Tree View on this row, its ancestors open.
+    Reveal(usize),
+    /// The map's History panel open on the oldest scan, playing.
+    PlayHistory,
+    /// The map's Tideline view.
+    Tideline,
+    /// The map coloured by growth.
+    PaintGrowth,
 }
 
 /// What a body asks of the window between its own events (on a wake): a redraw, the scan
@@ -339,6 +357,10 @@ pub trait Body {
     fn file_op_running(&self) -> bool {
         false
     }
+
+    /// The History panel's "Advisor > Growth" was pressed, and this body's tab is on show now: a
+    /// body that has a Growth part shows it.
+    fn show_growth(&mut self) {}
 
     /// The body has a review sheet open over it: Settings doesn't open over it (a setting saved
     /// there could change what the sheet's consents were given for).

@@ -322,8 +322,11 @@ impl Next {
             MapHover::Hist(HistPart::Close) => return m.hist_close(),
             MapHover::Hist(HistPart::Play) => return m.hist_play(),
             MapHover::Hist(HistPart::Growth) => {
-                // the Advisor's Growth: its tab (the Advisor's page comes with the port's Part 4)
-                self.show_tab_at(now, 2);
+                // the Advisor's Growth (1.0.16's HistGrowth: the Advisor tab, then its Growth part)
+                self.show_tab_at(now, page::ADVISOR_TAB);
+                if let Some(body) = self.page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()) {
+                    body.show_growth();
+                }
                 return;
             }
             MapHover::Hist(HistPart::Slider) | MapHover::HistoryPanel | MapHover::Map => return,
@@ -555,6 +558,38 @@ impl Next {
     pub(crate) fn map_reveal(&mut self, view: &View, now: Instant, n: usize) {
         self.show_tab_at(now, page::TREE_TAB);
         self.reveal_tree_node(view, n);
+    }
+
+    /// What a body asks of the tree and the map (the Advisor's Show in Tree and Growth links):
+    /// Tree View is shown first, as 1.0.16's `TabTree` does, then the map is set.
+    pub(crate) fn map_ask(&mut self, view: &View, now: Instant, ask: crate::tabs::MapAsk) {
+        use crate::tabs::MapAsk;
+        match ask {
+            MapAsk::Reveal(n) => self.map_reveal(view, now, n),
+            MapAsk::PlayHistory => {
+                self.show_tab_at(now, page::TREE_TAB);
+                if self.page.map.hist.is_none() {
+                    let off = self.page.settings.bool("snapshots") != Some(true);
+                    if let Some(said) = self.page.map.hist_toggle(off) {
+                        self.page.said = Some(said);
+                        return;
+                    }
+                }
+                if self.page.map.hist.as_ref().is_some_and(|h| !h.is_playing()) {
+                    self.page.map.hist_play();
+                }
+            }
+            MapAsk::Tideline => {
+                self.show_tab_at(now, page::TREE_TAB);
+                self.page.map.set_view(Some(sprawl_map::views::Kind::Tideline));
+                let (key, v) = self.page.map.view_setting();
+                self.keep(key, v.into());
+            }
+            MapAsk::PaintGrowth => {
+                self.show_tab_at(now, page::TREE_TAB);
+                self.page.map.set_paint(sprawl_map::views::Paint::Growth);
+            }
+        }
     }
 
     /// The views' row menu for node `n`, at `(x, y)`: the tile's menu acts on the tile alone.

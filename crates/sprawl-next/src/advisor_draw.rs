@@ -21,7 +21,8 @@ use sprawl_advisor::{Remedy, Source};
 use sprawl_shell::advisor_findings::{risk_label, risk_words_for};
 use sprawl_shell::cleanup_logic::{goes_to_bin, key, outcome, Fate};
 
-use crate::advisor_page::{AdvisorPage, Entry, Geo, Group, Hit, Row, NOT_HERE_AI, NOT_HERE_UNSEEN};
+use crate::advisor_page::{AdvisorPage, Entry, Geo, Group, Hit, Row, NOT_HERE_AI};
+use sprawl_shell::advisor_logic::Only;
 use crate::kit::whole_sentences;
 use crate::cleaners_draw::{tones, BAR_H, HEAD_H, RAIL_W, SIDE_W, SUMMARY_H};
 use crate::flow_draw::{self, risk_colour, RunView};
@@ -409,9 +410,9 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
         y = note(k, y, if pg.whole.is_none() { "Nothing to look at yet: scan a drive or a folder." } else { "The findings come once the scan is looked at." });
     } else {
         match pg.entry {
-            Entry::Group(Group::Uninstall) | Entry::Group(Group::Howto) => y = note(k, y, "Sprawl doesn't run these: each says how, and the size is about what it would win back. Nothing here has a tick box."),
+            Entry::Group(Group::Uninstall) | Entry::Group(Group::Howto) => y = note(k, y, "Sprawl doesn't run these: each says how, and the size is about what it would win back. Nothing here is ticked for you; a tip about a folder can be ticked with a second click on its box."),
             Entry::Group(Group::Know) => y = note(k, y, "Nothing to do here, or nothing safe to do. Listed so the space is accounted for."),
-            Entry::Growth => y = note(k, y, crate::advisor_page::NOT_HERE_GROWTH),
+            Entry::Growth => y = crate::advisor_more_draw::growth(pg, k, view, y),
             Entry::Remembered => {
                 y = note(k, y, crate::advisor_page::COMPRESSED_HEAD);
                 y = compressed_list(pg, k, view, y);
@@ -420,8 +421,15 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
             Entry::Caches => y = note(k, y, "Application caches are ticked on the Cleaners tab."),
             _ => {}
         }
-        let sections = pg.shown_sections();
-        if sections.is_empty() && matches!(pg.entry, Entry::All | Entry::Group(_)) {
+        let findings_list = matches!(pg.entry, Entry::All | Entry::Group(_));
+        if findings_list {
+            y = crate::advisor_more_draw::controls(pg, k, view, y);
+        }
+        // "Compressed" shows the folders Sprawl compressed in place of the findings
+        let sections = if pg.only == Only::Compressed && findings_list { Vec::new() } else { pg.shown_sections() };
+        if pg.only == Only::Compressed && findings_list {
+            y = compressed_list(pg, k, view, y);
+        } else if sections.is_empty() && findings_list {
             y = note(k, y, "Nothing here in this scan.");
         }
         for s in &sections {
@@ -430,7 +438,7 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
                 continue;
             }
             if s.group == Group::Unseen {
-                y = note(k, y, NOT_HERE_UNSEEN);
+                y = crate::advisor_more_draw::unseen(pg, k, view, y);
                 continue;
             }
             // only the rows in view are drawn (each is a row high); the rest are counted past
@@ -445,7 +453,7 @@ fn list_draw(pg: &AdvisorPage, k: &mut K, list: Rect, geo: &mut Geo) {
             y += s.rows.len() as f32 * ROW_H;
         }
         // the caches are the Cleaners tab's: a heading that opens it
-        if pg.entry == Entry::All {
+        if pg.entry == Entry::All && !matches!(pg.only, Only::Decide | Only::Compressed) {
             let tot = pg.totals();
             if tot.caches.0 > 0 {
                 let r = Rect::new(view.x, y, view.w, GROUP_H);
@@ -662,6 +670,23 @@ fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row, group: Gr
     if let (Row::Finding(i), true) = (row, tickable) {
         let state = if pg.is_ticked(i) { TickState::Checked } else { TickState::Unchecked };
         tick_or_why(k, x + 8.5, cy, state, Hit::Tick(key(&f.path)), pg.frozen());
+    } else if let (Row::Finding(i), true) = (row, matches!(row, Row::Finding(i) if pg.may_tick_anyway(i))) {
+        // a row Sprawl doesn't tick, theirs to tick on a second click (R7c): dimmed, and lit
+        // once the first click has said why
+        let hit = Hit::TickAnyway(key(&f.path));
+        let armed = pg.armed_row().as_deref() == Some(key(&f.path).as_str());
+        match pg.frozen() {
+            Some(why) => {
+                k.tick(x + 8.5, cy, TickState::Unchecked, hit, false);
+                k.hits.push((Rect::new(x, cy - 11.0, 17.0, 22.0), Hit::Why(why.into())));
+            }
+            None if armed => k.tick(x + 8.5, cy, TickState::Unchecked, hit, true),
+            None => {
+                k.tick(x + 8.5, cy, TickState::Unchecked, hit.clone(), false);
+                k.hits.push((Rect::new(x - 5.0, cy - 13.0, 27.0, 26.0), hit));
+            }
+        }
+        let _ = i;
     } else {
         k.p.icon(glyph::LOCK, 12.0, x + 8.5, cy, t.t3);
         if let Some(why) = &lock {
@@ -695,7 +720,11 @@ fn row_draw(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, row: Row, group: Gr
         let link = t.link;
         k.tag(x + title_w + 8.0, cy - 8.0, "AI", link);
     }
+    let second = matches!(row, Row::Finding(i) if pg.may_tick_anyway(i));
+    let armed_here = second && pg.armed_row().as_deref() == Some(key(&f.path).as_str());
     let owner = match (why, &lock) {
+        _ if armed_here => "Not ticked for you: click the box again to tick it anyway".to_string(),
+        _ if second => "Not ticked for you: click the box twice to tick it anyway".to_string(),
         (Some(why), _) => format!("Not offered: {why}"),
         (None, Some(lock)) => format!("Locked: {lock}"),
         (None, None) => f.owner.clone().unwrap_or_else(|| risk_label(f.risk).to_string()),
@@ -821,6 +850,11 @@ fn details(pg: &AdvisorPage, k: &mut K, x: f32, mut y: f32, w: f32, f: &sprawl_a
         }
     }
     y += 6.0 + 19.0 + 2.0;
+    // a first click on a box Sprawl doesn't tick says why, and what a second one does
+    if idx.is_some_and(|i| pg.may_tick_anyway(i)) && pg.armed_row().as_deref() == Some(key(&f.path).as_str()) {
+        let words = AdvisorPage::tick_anyway_words(f, f.leftover() && f.remedy == Remedy::Info);
+        y += k.para(Face::Ui, 12.5, x, y + 4.0, w, &shown_text(pg, &words), t.warn) + 10.0;
+    }
     if let Some(why) = why {
         y = lab_at(k, x, y, "Why it is not offered");
         y += k.para(Face::Ui, 12.5, x, y, w, &shown_text(pg, why), t.t1);
@@ -856,28 +890,41 @@ fn details(pg: &AdvisorPage, k: &mut K, x: f32, mut y: f32, w: f32, f: &sprawl_a
             y = fact(k, x, y, w, "Command", &shown_text(pg, c), Face::Mono, t.t1);
         }
     }
-    // the actions, by weight: clean just this, then where it is
+    // the actions, by weight: clean just this, then where it is; each row wraps when the pane
+    // is narrow, so no button is cut
     y += 6.0;
-    let mut left = x;
     let frozen = pg.frozen();
+    let node = idx.is_some_and(|i| r.nodes.get(i).copied().flatten().is_some_and(|n| pg.analysed.as_ref().is_some_and(|t| n < t.nodes.len())));
+    let mut places: Vec<(String, Option<&'static str>, Kind, Hit, bool)> = Vec::new();
     if tickable {
         let label = match outcome(f, bin_on) {
             Fate::Compress => "Compress just this\u{2026}",
             Fate::Shrink => "Shrink just this\u{2026}",
             _ => "Clean up just this\u{2026}",
         };
-        let br = k.button_right_of(&mut left, y + 16.0, 32.0, label, None, Kind::Secondary, Hit::CleanOne, frozen.is_some());
-        if let Some(why) = frozen {
+        places.push((label.into(), None, Kind::Secondary, Hit::CleanOne, true));
+    }
+    places.push(("Show in Explorer".into(), Some(glyph::OPEN), Kind::Secondary, Hit::Explorer, false));
+    if node {
+        places.push(("Show in Tree".into(), Some(glyph::OUTLINE), Kind::Secondary, Hit::ShowInTree, false));
+    }
+    if f.command.is_some() && why.is_none() {
+        places.push((if pg.show_command { "Hide the command" } else { "Show the command" }.into(), Some(glyph::CODE), Kind::Subtle, Hit::ShowCommand, false));
+    }
+    places.push(("Ask the AI about this".into(), Some(glyph::SPARK), Kind::Subtle, Hit::AskAbout, false));
+    let mut left = x;
+    for (label, icon, kind, hit, gated) in places {
+        let bw = k.button_w(&label, icon, kind);
+        if left + bw > x + w && left > x {
+            left = x;
+            y += 30.0 + 8.0;
+        }
+        let h = if kind == Kind::Secondary { 30.0 } else { 28.0 };
+        let br = k.button_right_of(&mut left, y + 15.0, h, &label, icon, kind, hit, gated && frozen.is_some());
+        if let (Some(why), true) = (frozen, gated) {
             k.hits.push((br, Hit::Why(why.into())));
         }
     }
-    k.button_right_of(&mut left, y + 16.0, 30.0, "Show in Explorer", Some(glyph::OPEN), Kind::Secondary, Hit::Explorer, false);
-    y += 32.0 + 8.0;
-    let mut left = x;
-    if f.command.is_some() && why.is_none() {
-        k.button_right_of(&mut left, y + 15.0, 28.0, if pg.show_command { "Hide the command" } else { "Show the command" }, Some(glyph::CODE), Kind::Subtle, Hit::ShowCommand, false);
-    }
-    k.button_right_of(&mut left, y + 15.0, 28.0, "Ask the AI about this", Some(glyph::SPARK), Kind::Subtle, Hit::AskAbout, false);
     y + 30.0
 }
 
