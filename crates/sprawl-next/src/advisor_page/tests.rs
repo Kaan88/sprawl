@@ -1761,7 +1761,8 @@ impl Scratch {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!("sprawl-more-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
+        // the long spelling a scan reports (a CI temp folder is 8.3: RUNNER~1)
+        Scratch(sprawl_core::canonical_root(&dir))
     }
     fn file(&self, rel: &str, bytes: &[u8]) -> PathBuf {
         let p = self.0.join(rel);
