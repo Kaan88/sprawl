@@ -1694,6 +1694,17 @@ fn ticks_carried_over_a_restart_become_ticks_only_where_they_still_can() {
 }
 
 #[test]
+fn the_restart_waits_for_a_running_clean_up_on_either_tab() {
+    let pg = page(vec![green("a")]);
+    let cleaners = CleanersTab(pg.cl.clone());
+    assert_eq!((pg.restart_refusal(), Body::restart_refusal(&cleaners)), (None, None));
+    start_empty_run(&pg);
+    let why = Some("A clean-up is running: restart as administrator when it has finished.");
+    assert_eq!(pg.restart_refusal(), why);
+    assert_eq!(Body::restart_refusal(&cleaners), why);
+}
+
+#[test]
 fn the_restart_waits_for_a_clean_up_or_an_uncompress() {
     let pg = page(vec![green("a")]);
     assert_eq!(pg.restart_refusal(), None);

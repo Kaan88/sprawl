@@ -387,6 +387,12 @@ impl Next {
     /// units, the panes). A File Types pane hidden gives up the keyboard, as the menu's switch
     /// has it do. The light or dark saved, to show; None with no page open.
     pub(crate) fn take_saved(&mut self, view: &View, keys: &[&'static str]) -> Option<usize> {
+        // 1.0.16 applies the administrator switches at Save (`admin_flags`): a clean-up already
+        // running holds tool commands back from now on, not only from its next review. Read from
+        // the store as written (the store that does nothing reads off, the safe way)
+        if keys.contains(&crate::clean_flow::USER_TOOLS_KEY) {
+            sprawl_advisor::ELEVATED_USER_TOOLS.store((self.admin_io.get)(crate::clean_flow::USER_TOOLS_KEY), std::sync::atomic::Ordering::Relaxed);
+        }
         let sp = self.settings_open.as_ref()?;
         let written = sp.draft.settings.clone();
         // Explorer's menu is not in the file: Options ticks what the Save left in the registry
