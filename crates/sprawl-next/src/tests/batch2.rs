@@ -30,7 +30,7 @@ fn positional_startup_scans_all_disjoint_folders_and_publishes_the_combined_head
             assert_eq!(n.page.tab, page::TREE_TAB);
             assert!(n.folders.is_empty());
             let progress = Progress::new();
-            let tree = scan_reader(source, Vec::new, progress.clone(), |_| {})().unwrap();
+            let tree = scan_reader(source, Vec::new, progress.clone(), |_, _| {})().unwrap();
             assert_eq!(tree.root_path, Path::new(sprawl_core::MULTIPLE));
             assert_eq!((tree.nodes[ROOT].files, tree.nodes[ROOT].allocated), (3, allocated));
             let mut roots = tree.component_roots();
@@ -158,7 +158,7 @@ fn a_welcome_card_refuses_a_replaced_drive_and_a_recent_file() {
     let replacement = drives::VolumeStamp { root: letter.clone(), identity: Some((20, "new device".into())) };
     let local = [(letter.clone(), old.identity.clone())].into_iter().collect();
     let target = sprawl_shell::welcome::ScanTarget::new(PathBuf::from(&letter), &local, false);
-    let read = scan_reader_with(Source::Welcome(target), Vec::new, Progress::new(), |_| {}, |_| Some(replacement.clone()),
+    let read = scan_reader_with(Source::Welcome(target), Vec::new, Progress::new(), |_, _| {}, |_| Some(replacement.clone()),
         |_, _| panic!("the replacement drive must not be read"));
     let error = read().unwrap_err();
     assert_eq!(error.to_string(), "The drive changed. Pick it again to scan it.");
@@ -180,7 +180,7 @@ fn a_welcome_card_refuses_a_replaced_drive_and_a_recent_file() {
     assert!(requested_newer, "an in-flight inventory from before the refusal cannot restore the old card");
 
     let target = sprawl_shell::welcome::ScanTarget::new(path, &local, true);
-    let read = scan_reader_with(Source::Welcome(target), Vec::new, Progress::new(), |_| {}, |_| Some(old.clone()),
+    let read = scan_reader_with(Source::Welcome(target), Vec::new, Progress::new(), |_, _| {}, |_| Some(old.clone()),
         |_, _| panic!("a file cannot stand in for the recent folder"));
     assert_eq!(read().unwrap_err().to_string(), "That folder is no longer available. Pick another folder to scan.");
 }
@@ -368,8 +368,8 @@ fn combined_details_opens_the_same_coverage_after_a_wide_to_compact_resize() {
         n.page.paint(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &view, None);
         let details = n.page.header.details_at;
         assert_eq!(n.target(w, h, details.cx(), details.cy()), Some(Hover::Coverage));
-        n.page.show_coverage();
-        let rows = n.page.coverage_card.take().unwrap().rows;
+        n.coverage_details();
+        let Some(help::Content::Coverage(rows)) = n.page.help_card.take().map(|card| card.content) else { panic!("Details opens the coverage card") };
         let scanned = rows.iter().find(|(label, _)| *label == "Scanned").unwrap();
         assert_eq!(scanned.1, "C:\\One\nD:\\Two");
         if let Some((wide, first)) = previous.take() {
@@ -379,5 +379,17 @@ fn combined_details_opens_the_same_coverage_after_a_wide_to_compact_resize() {
         } else {
             previous = Some((details, rows));
         }
+    }
+}
+
+#[test]
+fn the_shortcut_list_names_the_new_keys_once_and_binds_no_key_twice() {
+    let rows: Vec<_> = menus::shortcuts().collect();
+    assert!(rows.iter().any(|(cmd, keys, _)| *cmd == Cmd::SelectMultiple && *keys == "Shift+F3"));
+    for (i, (_, keys, _)) in rows.iter().enumerate() {
+        assert!(!rows[..i].iter().any(|(_, other, _)| other == keys), "{keys} is bound twice");
+    }
+    for (keys, _) in help::WELCOME {
+        assert!(!rows.iter().any(|(_, other, _)| other == keys), "{keys} is a menu key too");
     }
 }

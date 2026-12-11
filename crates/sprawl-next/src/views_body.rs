@@ -714,8 +714,9 @@ impl<V: Listing> ViewBody<V> {
             Event::Key(k) if matches!(k.name, Some(KeyName::F(4 | 6 | 8))) => {}
             Event::Key(k) => {
                 // Shift+F10 is the menu key's twin
-                let r = if k.name == Some(KeyName::F(10)) && k.mods.shift { self.view.menu_key(pane) } else { self.view.key(pane, k) };
-                out.took = self.react(&mut out.redraw, r, k.name == Some(KeyName::F(10)), false);
+                let menu = k.name.as_ref().and_then(|name| crate::table_keys::key(name, k.mods)) == Some(crate::table_keys::Action::Menu);
+                let r = if menu { self.view.menu_key(pane) } else { self.view.key(pane, k) };
+                out.took = self.react(&mut out.redraw, r, menu, false);
             }
             _ => {}
         }
@@ -1017,6 +1018,28 @@ mod tests {
         t.tree_changed(None);
         with_frame(None, |fr| t.command(ViewCmd::Layout, PANE, fr));
         assert!(t.view.scan().is_none());
+    }
+
+    #[test]
+    fn f1s_tree_shortcuts_expand_pick_and_open_the_row_menu() {
+        let mut body = super::tree(&Settings::default(), ScanCache::queued());
+        let tree = fixture();
+        with_frame(Some(&tree), |frame| {
+            wait_for_scan(&mut body, frame);
+            let press = |name, mods| Event::Key(mdshared_ui::host::KeyPress { name: Some(name), mods, text: None, repeat: false });
+            let now = Instant::now();
+            assert_eq!(body.view.rows().count(), 4);
+            let star = press(KeyName::Char('*'), Mods::default());
+            assert!(body.handle(&star, Mods::default(), now, PANE, frame).redraw);
+            assert_eq!(body.view.rows().count(), 9);
+
+            let ctrl = Mods { ctrl: true, ..Mods::default() };
+            assert!(body.handle(&press(KeyName::Char('a'), ctrl), ctrl, now, PANE, frame).redraw);
+            assert_eq!(body.view.picks.marked().len(), 9);
+            let shift = Mods { shift: true, ..Mods::default() };
+            let out = body.handle(&press(KeyName::F(10), shift), shift, now, PANE, frame);
+            assert!(matches!(out.took, Took::RowMenu { by_key: true, .. }));
+        });
     }
 
     #[test]

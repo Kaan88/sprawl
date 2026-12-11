@@ -1361,16 +1361,7 @@ pub(crate) struct Job {
 }
 
 /// A tab's name, from its command.
-pub(crate) fn tab_name(tab: &str) -> &'static str {
-    match tab {
-        "TabTree" => "Tree View",
-        "TabFiles" => "File View",
-        "TabAdvisor" => "Advisor",
-        "TabCleaners" => "Cleaners",
-        "TabSearch" => "Search",
-        _ => "",
-    }
-}
+pub(crate) use sprawl_shell::navigation::tab_name;
 
 /// The jobs to list, the one the user waits on most first: a clean-up, a scan, then the rest.
 pub(crate) fn jobs(r: &Running) -> Vec<Job> {
@@ -1541,10 +1532,6 @@ impl State {
 }
 
 // ---------------------------------------------------------------- the tab Sprawl opens on
-
-pub(crate) use sprawl_shell::navigation::{start_choice, start_tab};
-#[cfg(test)]
-use sprawl_shell::navigation::START_TABS;
 
 thread_local! {
     /// Frames drawn so far, and a tab switch that waits for the window to be drawn first.
@@ -1728,37 +1715,6 @@ mod tests {
     fn a_narrow_window_widens_the_tree() {
         assert_eq!(tree_share(1680.0), 1.4);
         assert!(tree_share(1280.0) > tree_share(1680.0));
-    }
-
-    #[test]
-    fn the_start_tab() {
-        // the setting
-        assert_eq!(start_tab(1, Some("TabSearch"), false, false), "TabTree");
-        assert_eq!(start_tab(2, None, false, false), "TabFiles");
-        assert_eq!(start_tab(3, None, false, false), "TabAdvisor");
-        assert_eq!(start_tab(4, None, false, false), "TabCleaners");
-        assert_eq!(start_tab(5, None, false, false), "TabSearch");
-        // the tab used last, the default; Tree View when none (or an odd one) is known
-        assert_eq!(start_tab(0, Some("TabCleaners"), false, false), "TabCleaners");
-        assert_eq!(start_tab(0, None, false, false), "TabTree");
-        assert_eq!(start_tab(0, Some("TabAbout"), false, false), "TabTree");
-        // a folder from Explorer or the command line: scanned, in Tree View, whatever the setting
-        for c in 0..=5 {
-            assert_eq!(start_tab(c, Some("TabSearch"), true, false), "TabTree");
-            // the restart as administrator from the Advisor goes back to the Advisor
-            assert_eq!(start_tab(c, Some("TabSearch"), true, true), "TabAdvisor");
-        }
-        // the setting as stored
-        assert_eq!(start_choice(None), 0);
-        assert_eq!(start_choice(Some(4.0)), 4);
-        assert_eq!(start_choice(Some(99.0)), 5);
-        assert_eq!(start_choice(Some(-1.0)), 0);
-        assert_eq!(start_choice(Some(f64::NAN)), 0);
-        // one start tab for each choice after the first
-        assert_eq!(START_TABS.len() + 1, crate::prefs::OPEN_ON.len());
-        for (i, t) in START_TABS.iter().enumerate() {
-            assert_eq!(tab_name(t), crate::prefs::OPEN_ON[i + 1]);
-        }
     }
 
     #[test]

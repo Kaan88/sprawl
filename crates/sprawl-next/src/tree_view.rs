@@ -732,31 +732,34 @@ impl TreeView {
             return if self.types.key(right, name) { Reaction::redraw() } else { Reaction::default() };
         }
         let Some(scan) = self.scan.clone() else { return Reaction::default() };
-        let (ctrl, shift) = (k.mods.ctrl, k.mods.shift);
+        use crate::table_keys::Action;
+        let action = crate::table_keys::key(name, k.mods);
+        let shift = matches!(action, Some(Action::Extend(_) | Action::ExtendFold));
         let count = self.outline.visible().len();
         let last = count.saturating_sub(1);
         let at = self.key_row();
-        match name {
-            KeyName::F(4) => {
+        match action {
+            _ if *name == KeyName::F(4) => {
                 self.collapse_all();
                 return Reaction::redraw();
             }
-            KeyName::Char('*') => {
+            Some(Action::ExpandBranch) => {
                 if let Some(n) = self.picks.selected() {
                     self.expand_all(n);
                     return Reaction::redraw();
                 }
                 return Reaction::default();
             }
-            KeyName::Escape if !self.picks.marked().is_empty() => {
+            Some(Action::Escape) if !self.picks.marked().is_empty() => {
                 self.picks.drop_marks();
                 return Reaction::redraw();
             }
-            KeyName::Char('a') if ctrl => {
+            Some(Action::SelectAll) => {
                 self.picks.select_all(&OutlineRows(&self.outline));
                 return Reaction::redraw();
             }
-            _ => {}
+            Some(Action::Move(_) | Action::Extend(_) | Action::Fold | Action::ExtendFold | Action::Enter | Action::Find) => {}
+            _ => return Reaction::default(),
         }
         let Some(code) = vk(name) else { return Reaction::default() };
         if count == 0 {
@@ -806,7 +809,7 @@ impl TreeView {
             },
             // type to find: letters and digits typed within a second jump to the next row whose
             // name starts with them
-            48..=57 | 65..=90 if !ctrl && !k.mods.alt => {
+            48..=57 | 65..=90 => {
                 let typed = rows_logic::typed_prefix(code);
                 let t = &scan.tree;
                 let hit = rows_logic::type_find(at, count, &typed, |i| t.nodes[self.outline.visible()[i].id].name.to_lowercase());

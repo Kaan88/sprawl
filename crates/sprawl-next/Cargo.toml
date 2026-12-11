@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish = false
 build = "build.rs"
-description = "Sprawl on the mdshared-ui toolkit: the port's preview front end."
+description = "Sprawl on the mdshared-ui toolkit: the port's front end."
 
 # The toolkit, every crate at one commit of its `main` (its docs/PORTING.md, "Depend on it").
 # Move the pin on purpose: read the toolkit's docs/CHANGES.md since the old pin first.

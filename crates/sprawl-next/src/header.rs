@@ -231,14 +231,14 @@ impl Header {
         self.scanned.as_ref().map(|s| s.root.as_path()).or(self.selected.as_deref())
     }
 
-    pub fn set_scan_coverage(&mut self, tree: &Tree, progress: &Progress, elevated: bool) {
+    pub fn set_scan_coverage(&mut self, tree: &Tree, progress: &Progress, elevated: bool, when: SystemTime, skips: Vec<PathBuf>) {
         let csv = tree.method == ScanMethod::Csv;
         let roots = if csv { Vec::new() } else { tree.component_roots() };
         let (network, unknown) = coverage::network_roots(&roots, &progress.roots());
-        let skips = if csv { Vec::new() } else { progress.exclusion_paths().to_vec() };
-        self.coverage = Some((Coverage { roots, skips, elevated, network, unknown }, SystemTime::now()));
+        self.coverage = Some((Coverage { roots, skips, elevated, network, unknown }, when));
     }
 
+    /// The published scan's coverage, with the filter and fixed drive list as shown now.
     pub fn coverage_rows(&self, filter: &str) -> Option<Vec<(&'static str, String)>> {
         let (coverage, when) = self.coverage.as_ref()?;
         let scan = self.scanned.as_ref()?;
@@ -433,6 +433,7 @@ impl Header {
             None => {
                 p.text(Face::Ui, 12.0, x, cy(1.0), "Not scanned yet", pal.muted, room);
                 self.rescan_at = Rect::default();
+                self.details_at = Rect::default();
             }
         }
         // the drive line, and the used space's bar in the room left
