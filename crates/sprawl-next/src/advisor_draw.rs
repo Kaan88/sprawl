@@ -616,7 +616,12 @@ fn group_head(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, s: &crate::adviso
     let sz = if s.group == Group::Held || bytes == 0 { String::new() } else if matches!(s.group, Group::Uninstall | Group::Howto) { format!("about {}", size(bytes)) } else { size(bytes) };
     let szw = k.p.measure(Face::Semibold, 13.0, &sz);
     k.p.text_right(Face::Semibold, 13.0, view.right() - 14.0, cy, &sz, t.t0);
-    let right = view.right() - 14.0 - szw - 14.0;
+    let mut right = view.right() - 14.0 - szw - 14.0;
+    // what needs administrator: 1.0.16's Restart as administrator, beside the group it unlocks
+    if s.group == Group::Admin && !sprawl_core::is_elevated() {
+        k.button_left_of(&mut right, cy, 26.0, "Restart as administrator", None, Kind::Secondary, Hit::RestartAdmin, false);
+        right -= 6.0;
+    }
     let nw = k.p.text(Face::Semibold, 13.0, x, cy, s.group.title(), t.t0, (right - x).max(0.0));
     x += nw + 8.0;
     let n = if s.group == Group::Unseen { String::new() } else { s.rows.len().to_string() };

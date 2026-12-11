@@ -21,8 +21,8 @@ Read-only audit by a GPT-6.2 Sol worker of `v1.0.16` against `port/next-preview`
 | 15 | deferred to 2.1 |
 | 16 | deferred to 2.1 |
 | 17 | deferred to 2.1 |
-| 18 | 18a merged (PR 43, 4fec2191); 18b+18c PR 46, in review |
-| 19 | PR 47, in review |
+| 18 | merged: 18a (PR 43, 4fec2191), 18b+18c (PR 46, 8343afa9); "Install for all users" building (`port/port-all-users-install`) |
+| 19 | merged (PR 47, 7eb7a5a4) |
 | 20 | stand-in merged (PR 40, e163877f): `--check` exits quietly; full feature 2.1 |
 | 21 | stand-in merged (PR 40, e163877f): `--mcp` says 2.1; full feature 2.1 |
 | 22 | merged: 22a (PR 42, bb389a4e), 22b (PR 45, fb7efd3e) |
