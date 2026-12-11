@@ -414,22 +414,10 @@ impl State {
     /// copies them.
     pub(crate) fn search_copy_files(&mut self) {
         // counted before any path is built: Ctrl+A may have picked millions of rows
-        let count = self.menu_target_count();
-        if !crate::search::can_copy(count) {
-            text(&self.root, "SearchInfo", &format!("{} results are picked. Ctrl+C copies up to {} at a time; pick fewer.", crate::format::thousands(count as u64), crate::format::thousands(crate::search::MAX_COPY as u64)));
-            return;
-        }
-        let paths = self.menu_paths();
-        if paths.is_empty() {
-            text(&self.root, "SearchInfo", "Pick the results to copy first.");
-            return;
-        }
-        let n = paths.len();
-        let note = if crate::win32::copy_files(self.hwnd, &paths) {
-            format!("{} copied as {}: Paste in Explorer to copy {}.", crate::format::thousands(n as u64), if n == 1 { "a file" } else { "files" }, if n == 1 { "it" } else { "them" })
-        } else {
-            "Couldn't put the results on the clipboard (another program has it, or there isn't enough memory). If the clipboard had been emptied, what was on it is gone.".to_string()
-        };
+        use sprawl_shell::clipboard::{copy_files, copy_search_files, copy_search_paths};
+        let note = copy_search_files(self.menu_target_count(), || {
+            copy_search_paths(&self.menu_paths(), |paths| Ok(copy_files(self.hwnd, paths)))
+        });
         text(&self.root, "SearchInfo", &note);
     }
 }
@@ -708,16 +696,5 @@ mod tests {
         assert_eq!(p.ix.depth(at), 255, "depth is saturated here");
         let why = more_folder_refusal(&p, at as usize, &t.0, sprawl_advisor::safety::Never::inert).unwrap_or_default();
         assert!(why.contains("win11.vhdx"), "{why}");
-    }
-
-    #[test]
-    fn files_go_on_the_clipboard_as_a_drop_list() {
-        let b = crate::win32::hdrop_bytes(&[PathBuf::from(r"C:\a.txt"), PathBuf::from(r"D:\x y\b")]);
-        let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-        assert_eq!(u32_at(0), 20, "the names start after the 20-byte header");
-        assert_eq!(u32_at(16), 1, "wide names");
-        let names: Vec<u16> = b[20..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let text = String::from_utf16(&names).unwrap();
-        assert_eq!(text, "C:\\a.txt\0D:\\x y\\b\0\0");
     }
 }

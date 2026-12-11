@@ -461,6 +461,7 @@ pub fn sort_col_for(cols: &[Col], title: &str) -> Option<usize> {
 
 
 /// A row of the File Types table.
+#[derive(Clone)]
 pub struct ExtRow<S = String> {
     pub ext: S,
     pub size: u64,

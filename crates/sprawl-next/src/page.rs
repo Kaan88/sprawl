@@ -12,6 +12,7 @@
 //! Deliberately not here: the map and the other tabs' pages (the port's later steps), and every
 //! command that deletes, renames or moves a file.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -447,6 +448,7 @@ pub struct Page {
     pub filter_input: FieldInput,
     /// Each tab's body, in the order of [`TABS`].
     pub slots: Vec<Slot>,
+    pub scan_cache: Rc<RefCell<crate::views_body::ScanCache>>,
     /// The count pill each tab shows, when its page has one to show (the Advisor's findings,
     /// the Cleaners' cleaners; those pages bring them).
     pub counts: [Option<u64>; 5],
@@ -557,7 +559,8 @@ impl Page {
             show_header: ticks.header,
             filter: FramedField::new().with_placeholder(FILTER_HINT).with_undo(),
             filter_input: FieldInput::new().menu_look(menu_look()),
-            slots: tabs::slots_with(settings, policy, cache),
+            slots: tabs::slots_with(settings, policy, cache.clone()),
+            scan_cache: cache,
             counts: [None; 5],
             row_menu: None,
             tree: None,
