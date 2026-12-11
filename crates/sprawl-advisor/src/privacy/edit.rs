@@ -112,15 +112,49 @@ fn unknown(browser: &str) -> String {
 /// depends on the transaction (a table Sprawl doesn't know keyed to a page that goes rolls the
 /// whole edit back) can't be read without writing, so the count is "up to"
 /// ([`crate::privacy::rows_words`]): all of it goes in one transaction, or none.
+///
+/// A write-ahead log left beside it (a browser that didn't close cleanly) holds rows the file
+/// doesn't: then the file and its log are copied into a folder of Sprawl's own in the temp
+/// folder and counted there, where SQLite reads the log ([`rows_with_log`]), so the count is of
+/// what the edit will see. The count is the ceiling the edit enforces either way.
 pub(crate) fn rows(kind: Edit, db: &Path) -> Option<u64> {
+    let wal = side_path(db, "-wal");
+    if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+        return rows_with_log(kind, db, &wal);
+    }
     let conn = open_read(db).ok()?;
+    count_checked(&conn, kind)
+}
+
+/// The writer's read-only checks on `conn`, then the count (None at the first "no").
+fn count_checked(conn: &Connection, kind: Edit) -> Option<u64> {
     conn.execute_batch("PRAGMA query_only = 1").ok()?;
-    integrity(&conn).ok()?;
-    let schema = Schema::check(&conn, kind, "").ok()?;
-    if foreign_key_orphan(&conn) != Ok(false) {
+    integrity(conn).ok()?;
+    let schema = Schema::check(conn, kind, "").ok()?;
+    if foreign_key_orphan(conn) != Ok(false) {
         return None;
     }
-    schema.count(&conn, kind).ok()
+    schema.count(conn, kind).ok()
+}
+
+/// [`rows`] of `db` with its log `wal`: both copied into a new folder in the temp folder, the
+/// copy opened as a database with its log there and counted, and the folder removed. Nothing in
+/// the browser's profile is opened for writing.
+fn rows_with_log(kind: Edit, db: &Path, wal: &Path) -> Option<u64> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("sprawl-count-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).ok()?;
+    let counted = (|| {
+        let copy = dir.join("db.sqlite");
+        std::fs::copy(db, &copy).ok()?;
+        std::fs::copy(wal, dir.join("db.sqlite-wal")).ok()?;
+        let conn = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+        count_checked(&conn, kind)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    counted
 }
 
 fn open_read(db: &Path) -> rusqlite::Result<Connection> {
@@ -464,11 +498,18 @@ fn side_path(p: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// The first of `db`'s side-file names (`-journal`, `-wal`, `-shm`) on the Keep list, with the
+/// entry that keeps it, whether the file is there or not: any holds the whole edit, in the edit,
+/// Preview and the confirmation alike.
+pub(crate) fn kept_side<'a>(db: &Path, spare: &'a Spare) -> Option<(PathBuf, &'a Path)> {
+    SIDE_FILES.iter().map(|sfx| side_path(db, sfx)).find_map(|s| spare.kept_path(&s).map(|k| (s, k)))
+}
+
 /// The whole edit: the copy first, then the format check, then one transaction.
 #[cfg(test)]
 fn apply(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browser: &str, spare: &Spare) -> Result<u64, String> {
     let mut notes = Vec::new();
-    apply_guarded(kind, db, sides, folder, browser, spare, &|| Ok(()), &mut notes)
+    apply_guarded(kind, db, sides, folder, browser, spare, u64::MAX, &|| Ok(()), &mut notes)
 }
 
 /// [`apply`], with `guard` run once the transaction is open and again just before it is
@@ -478,7 +519,7 @@ fn apply(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browser: &str,
 /// is made new: one that is already there is somebody's earlier copy, and it is neither written
 /// into nor removed.
 #[allow(clippy::too_many_arguments)]
-fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browser: &str, spare: &Spare, guard: &dyn Fn() -> Result<(), String>, notes: &mut Vec<String>) -> Result<u64, String> {
+fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browser: &str, spare: &Spare, ceiling: u64, guard: &dyn Fn() -> Result<(), String>, notes: &mut Vec<String>) -> Result<u64, String> {
     let own: Vec<PathBuf> = std::iter::once(db.to_path_buf()).chain(sides.iter().cloned()).collect();
     let held = crate::clean::hold_plain(db, spare, &own)?;
     let mut held_sides = Vec::new();
@@ -515,7 +556,7 @@ fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browse
     }
     // the side files are copied and released: SQLite opens them itself, by path, from here on
     drop(held_sides);
-    match edit_database(kind, db, browser, guard) {
+    match edit_database(kind, db, browser, ceiling, guard) {
         Ok(0) => {
             // nothing was edited: a copy of it would only push a real one out
             if let Some(n) = remove_copy(part_dir, folder) {
@@ -553,7 +594,7 @@ fn apply_guarded(kind: Edit, db: &Path, sides: &[PathBuf], folder: &Path, browse
 /// database Sprawl refuses is never opened for writing. The read-write open that follows may
 /// finish a write-ahead log or a journal the browser left behind after a crash: that is SQLite
 /// recovering the browser's own file, before any statement of Sprawl's runs.
-fn edit_database(kind: Edit, db: &Path, browser: &str, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
+fn edit_database(kind: Edit, db: &Path, browser: &str, ceiling: u64, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
     {
         let ro = open_read(db).map_err(|e| format!("the database couldn't be read ({e})"))?;
         integrity(&ro)?;
@@ -563,11 +604,12 @@ fn edit_database(kind: Edit, db: &Path, browser: &str, guard: &dyn Fn() -> Resul
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|e| format!("the database couldn't be opened for writing ({e})"))?;
     // from here the file is open for writing: a failure says what that may have left
-    edit_open(conn, kind, browser, guard).map_err(|e| format!("{e}; {ROLLED_BACK}"))
+    edit_open(conn, kind, browser, ceiling, guard).map_err(|e| format!("{e}; {ROLLED_BACK}"))
 }
 
-/// The read-write half of [`edit_database`].
-fn edit_open(mut conn: Connection, kind: Edit, browser: &str, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
+/// The read-write half of [`edit_database`]. `ceiling`: the most rows the confirmation said
+/// would go; an edit that would take out more is rolled back whole.
+fn edit_open(mut conn: Connection, kind: Edit, browser: &str, ceiling: u64, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
     conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
     // every row keyed to a page that goes is removed by a statement of its own below, and each
     // one is counted; SQLite's own cascades would take some of them silently, so they are off
@@ -591,6 +633,10 @@ fn edit_open(mut conn: Connection, kind: Edit, browser: &str, guard: &dyn Fn() -
         if counts {
             rows += n;
         }
+    }
+    // never more than the review showed: a log the count didn't see can't widen what a yes took
+    if rows > ceiling {
+        return Err(format!("it would take out {rows} rows, more than the {ceiling} the review showed; nothing was changed. Scan again to see what is there now"));
     }
     if rows == 0 {
         // nothing was taken out: drop the transaction, so a run with nothing to do keeps none of
@@ -789,11 +835,13 @@ fn utc_parts(secs: u64) -> Option<[i64; 6]> {
 
 /// Edit `part`'s database, as `clean::run` reaches it: the checks a set has (this account's
 /// profile, no link above, not kept, the browser closed, nothing else using the files), then
-/// [`apply`]. Nothing is touched at the first "no".
+/// [`apply`]. Nothing is touched at the first "no". `ceiling`: the rows the review showed
+/// ([`crate::finding::Action::Edit`]'s `rows`): the edit takes out no more.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     part: &PrivacyPart,
     file: &Path,
+    ceiling: u64,
     spare: &Spare,
     stop: &AtomicBool,
     places: &Places,
@@ -820,6 +868,13 @@ pub(crate) fn run(
     if crate::clean::has_link_above(file, places) {
         return o.problem(file, format!("a folder above it is a junction or link; {whole}"));
     }
+    // a kept side-file name holds the whole edit, there or not, before anything is copied or
+    // opened: the edit hands its side files to SQLite, which may finish and remove a log, and
+    // one that appears after this look is SQLite's to open
+    if let Some((side, keep)) = kept_side(file, spare) {
+        o.kept_chosen += 1;
+        return o.problem(&side, format!("{}. {whole}", crate::memory::keep_reason(keep)));
+    }
     // the side files that will be copied with it: a link where one belongs holds the whole part
     let mut sides = Vec::new();
     for sfx in SIDE_FILES {
@@ -829,12 +884,6 @@ pub(crate) fn run(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return o.problem(&side, format!("{e}; {whole}")),
         }
-    }
-    // a kept side file holds the whole edit, before anything is copied or opened: the edit
-    // would hand it to SQLite, which may finish and remove a log
-    if let Some((side, keep)) = sides.iter().find_map(|s| spare.kept_path(s).map(|k| (s, k))) {
-        o.kept_chosen += 1;
-        return o.problem(side, format!("{}. {whole}", crate::memory::keep_reason(keep)));
     }
     let exes: Vec<String> = part.browser().running.iter().map(|r| r.to_string()).collect();
     match crate::procs::any_running(&exes, now) {
@@ -879,7 +928,7 @@ pub(crate) fn run(
         }
         Ok(())
     };
-    match apply_guarded(kind, file, &sides, &folder, browser, spare, &guard, &mut o.notes) {
+    match apply_guarded(kind, file, &sides, &folder, browser, spare, ceiling, &guard, &mut o.notes) {
         Ok(rows) => {
             o.edited = Some(rows);
             if rows > 0 {
@@ -1235,7 +1284,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let nobody = |_: &[PathBuf]| Some(Vec::new());
         let stop = AtomicBool::new(false);
         let mut progress = |_| {};
-        run(part, &db_path, &Spare::default(), &stop, &places, Some(&open), &nobody, &mut o, &mut progress);
+        run(part, &db_path, u64::MAX, &Spare::default(), &stop, &places, Some(&open), &nobody, &mut o, &mut progress);
         assert!(o.problems[0].contains("Chrome is open"), "{:?}", o.problems);
         assert_eq!(std::fs::read(&db_path).unwrap(), before);
         // a folder above it swapped for a junction
@@ -1246,7 +1295,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         if ok {
             let mut o = crate::clean::Outcome::default();
             let closed: HashSet<String> = ["explorer.exe".to_string()].into();
-            run(part, &db_path, &Spare::default(), &stop, &places, Some(&closed), &nobody, &mut o, &mut progress);
+            run(part, &db_path, u64::MAX, &Spare::default(), &stop, &places, Some(&closed), &nobody, &mut o, &mut progress);
             assert!(o.problems[0].contains("junction or link"), "{:?}", o.problems);
             assert_eq!(std::fs::read(&db_path).unwrap(), before);
             let _ = std::fs::remove_dir(&profile);
@@ -1337,7 +1386,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         bad.action = Some(crate::finding::Action::Edit { part: "privacy.chrome/autofill".into(), file: db.clone(), rows: 1 });
         assert!(crate::safety::check_in(&bad, &tree, &never, crate::safety::CACHE_CARVE_OUTS, home, Some(&places)).is_err());
         // the review's preview: the database, its size and the rows, never bytes to free
-        let preview = crate::clean::edit_preview(crate::privacy::part("privacy.firefox/history").unwrap(), &db, &crate::clean::Spare::default(), &places);
+        let preview = crate::clean::edit_preview(crate::privacy::part("privacy.firefox/history").unwrap(), &db, 23, &crate::clean::Spare::default(), &places);
         assert_eq!((preview.bytes, preview.files, preview.rows), (0, 1, 23));
         assert_eq!(preview.biggest[0].0, db);
 
@@ -1427,7 +1476,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let part = crate::privacy::part("privacy.firefox/history").unwrap();
         assert!(apply(Edit::FirefoxHistory, &db, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap_err().contains("broken links"), "the edit refuses it");
         assert_eq!(rows(Edit::FirefoxHistory, &db), None, "no rows promised");
-        let p = crate::clean::edit_preview(part, &db, &Spare::default(), &places);
+        let p = crate::clean::edit_preview(part, &db, 23, &Spare::default(), &places);
         assert_eq!((p.files, p.rows), (0, 0), "Preview shows nothing would go");
         let tree = sprawl_core::scan(&base, |_| {}).unwrap();
         assert!(!crate::privacy::find_in(&tree, &places).iter().any(|f| f.title.contains("Browsing history")), "and the part isn't offered");
@@ -1454,7 +1503,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
             *held.borrow_mut() = Some(std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&stuck).unwrap());
             Err::<(), String>("Firefox started while the database was being edited".into())
         };
-        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &folder, "Firefox", &Spare::default(), &guard, &mut notes).unwrap_err();
+        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &folder, "Firefox", &Spare::default(), u64::MAX, &guard, &mut notes).unwrap_err();
         assert!(err.contains("started"), "{err}");
         assert!(err.ends_with(ROLLED_BACK), "it says what an edit that had begun leaves: {err}");
         assert!(notes.iter().any(|n| n.contains("couldn't be removed")), "{notes:?}");
@@ -1588,7 +1637,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let now = stamp().unwrap();
         let mut notes = Vec::new();
         let ok = || Ok::<(), String>(());
-        assert_eq!(apply_guarded(Edit::FirefoxForms, &db_path, &[], &part_dir.join(&now), "Firefox", &Spare::default(), &ok, &mut notes).unwrap(), 2);
+        assert_eq!(apply_guarded(Edit::FirefoxForms, &db_path, &[], &part_dir.join(&now), "Firefox", &Spare::default(), u64::MAX, &ok, &mut notes).unwrap(), 2);
         assert!(part_dir.join(&half).exists(), "the unmarked copy stayed");
         assert!(!part_dir.join(&stale).exists(), "the one past 30 days went");
         assert!(notes.is_empty(), "{notes:?}");
@@ -1611,7 +1660,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         };
         let first = base.join("copy1");
         let mut notes = Vec::new();
-        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &first, "Firefox", &Spare::default(), &started, &mut notes).unwrap_err();
+        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &first, "Firefox", &Spare::default(), u64::MAX, &started, &mut notes).unwrap_err();
         assert!(err.contains("started"), "{err}");
         assert_eq!(std::fs::read(&db_path).unwrap(), before, "nothing was written");
         assert!(!first.exists(), "the copy of the failed try is gone");
@@ -1623,7 +1672,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         };
         let second = base.join("copy2");
         let mut notes = Vec::new();
-        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &second, "Firefox", &Spare::default(), &late, &mut notes).unwrap_err();
+        let err = apply_guarded(Edit::FirefoxHistory, &db_path, &[], &second, "Firefox", &Spare::default(), u64::MAX, &late, &mut notes).unwrap_err();
         assert!(err.contains("started"), "{err}");
         assert!(!second.exists(), "the copy of the failed try is gone");
         let c = open(&db_path);
@@ -1702,9 +1751,9 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let (wal_before, db_before) = (std::fs::read(&wal).unwrap(), std::fs::read(&db).unwrap());
         assert!(!wal_before.is_empty(), "the log holds a row");
         let part = crate::privacy::part("privacy.firefox/history").unwrap();
-        assert!(crate::clean::edit_preview(part, &db, &Spare::default(), &places).rows > 0, "not kept: Preview shows its rows");
+        assert!(crate::clean::edit_preview(part, &db, 24, &Spare::default(), &places).rows > 0, "not kept: Preview shows its rows");
         let spare = Spare { keep: vec![wal.clone()], ..Default::default() };
-        let p = crate::clean::edit_preview(part, &db, &spare, &places);
+        let p = crate::clean::edit_preview(part, &db, 24, &spare, &places);
         assert_eq!((p.files, p.rows), (0, 0), "a kept log: Preview shows nothing would go");
         // the edit itself, given the side files: refused before anything is copied
         let backups = base.join("backups");
@@ -1716,10 +1765,73 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let mut o = crate::clean::Outcome::default();
         let closed: HashSet<String> = ["explorer.exe".to_string()].into();
         let nobody = |_: &[PathBuf]| Some(Vec::new());
-        run(part, &db, &spare, &AtomicBool::new(false), &places, Some(&closed), &nobody, &mut o, &mut |_| {});
+        run(part, &db, u64::MAX, &spare, &AtomicBool::new(false), &places, Some(&closed), &nobody, &mut o, &mut |_| {});
         assert_eq!((o.edited, o.kept_chosen), (None, 1), "{:?}", o.problems);
         assert_eq!(std::fs::read(&wal).unwrap(), wal_before, "the log is still there, as it was");
         assert_eq!(std::fs::read(&db).unwrap(), db_before, "the database too");
+    }
+
+    /// Astra on PR 27, round 9 #3: the reviewed row count is a ceiling the edit enforces. The
+    /// 23-row fixture with one more visit only in its log: counted with the log, 24; an edit
+    /// allowed "up to 23" rolls back whole, and Preview with that ceiling shows none.
+    #[test]
+    fn the_reviewed_rows_are_a_ceiling() {
+        let base = dir("ceiling");
+        let places = Places { local: base.join("Local"), roaming: base.join("Roaming") };
+        let profile = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release");
+        let src = base.join("live");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        let live = src.join("places.sqlite");
+        drop(places_db(&live, 89));
+        let c = open(&live);
+        c.pragma_update(None, "journal_mode", "WAL").unwrap();
+        c.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        c.execute_batch("INSERT INTO moz_historyvisits (place_id, visit_date) VALUES (2, 999)").unwrap();
+        for sfx in ["", "-wal", "-shm"] {
+            std::fs::copy(src.join(format!("places.sqlite{sfx}")), profile.join(format!("places.sqlite{sfx}"))).unwrap();
+        }
+        drop(c);
+        let db = profile.join("places.sqlite");
+        assert_eq!(rows(Edit::FirefoxHistory, &db), Some(24), "counted with the log");
+        assert!(std::fs::read_dir(&profile).unwrap().count() == 3, "counting made nothing beside it");
+        let part = crate::privacy::part("privacy.firefox/history").unwrap();
+        assert_eq!(crate::clean::edit_preview(part, &db, 23, &Spare::default(), &places).rows, 0, "more there than reviewed: none would go");
+        assert_eq!(crate::clean::edit_preview(part, &db, 24, &Spare::default(), &places).rows, 24);
+        let visits = || count(&open(&db), "SELECT COUNT(*) FROM moz_historyvisits");
+        let sides = vec![profile.join("places.sqlite-wal"), profile.join("places.sqlite-shm")];
+        let mut notes = Vec::new();
+        let err = apply_guarded(Edit::FirefoxHistory, &db, &sides, &base.join("backups").join("a"), "Firefox", &Spare::default(), 23, &|| Ok(()), &mut notes).unwrap_err();
+        assert!(err.contains("more than the 23 the review showed"), "{err}");
+        assert_eq!(visits(), 8, "rolled back: every visit is still there, the log's too");
+        let mut notes = Vec::new();
+        assert_eq!(apply_guarded(Edit::FirefoxHistory, &db, &[], &base.join("backups").join("b"), "Firefox", &Spare::default(), 24, &|| Ok(()), &mut notes), Ok(24), "with the ceiling the count showed, it goes");
+    }
+
+    /// Astra on PR 27, round 9 #4: Keep is checked on every side-file name, there or not. A
+    /// Keep saved on `places.sqlite-wal` while there is none holds the edit and Preview: a log
+    /// put back before SQLite opens the database would be SQLite's to finish and remove.
+    #[test]
+    fn a_keep_on_an_absent_side_file_holds_the_edit() {
+        let base = dir("keptnowal");
+        let places = Places { local: base.join("Local"), roaming: base.join("Roaming") };
+        let profile = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release");
+        std::fs::create_dir_all(&profile).unwrap();
+        let db = profile.join("places.sqlite");
+        drop(places_db(&db, 89));
+        let wal = profile.join("places.sqlite-wal");
+        assert!(!wal.exists());
+        let before = std::fs::read(&db).unwrap();
+        let part = crate::privacy::part("privacy.firefox/history").unwrap();
+        let spare = Spare { keep: vec![wal.clone()], ..Default::default() };
+        let p = crate::clean::edit_preview(part, &db, 23, &spare, &places);
+        assert_eq!((p.files, p.rows), (0, 0), "Preview: nothing would go");
+        let mut o = crate::clean::Outcome::default();
+        let closed: HashSet<String> = ["explorer.exe".to_string()].into();
+        let nobody = |_: &[PathBuf]| Some(Vec::new());
+        run(part, &db, u64::MAX, &spare, &AtomicBool::new(false), &places, Some(&closed), &nobody, &mut o, &mut |_| {});
+        assert_eq!((o.edited, o.kept_chosen), (None, 1), "{:?}", o.problems);
+        assert_eq!(std::fs::read(&db).unwrap(), before, "the database is as it was");
     }
 
     /// A corrupted page is refused on the read-only check, before any write handle is taken, and
@@ -1799,7 +1911,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
             make();
             let plan = spare(both());
             assert_eq!(crate::clean::set_preview(history, &files, &plan, &places).files, 0, "Preview of the set");
-            assert_eq!(crate::clean::edit_preview(autofill, &web, &plan, &places).files, 0, "Preview of the edit");
+            assert_eq!(crate::clean::edit_preview(autofill, &web, 3, &plan, &places).files, 0, "Preview of the edit");
             let (o, e) = if edit_first {
                 let e = edit(&plan);
                 (set(&plan), e)
@@ -1819,7 +1931,7 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert!(o.files == 4 && files.iter().all(|f| !f.exists()), "{:?}", o.problems);
         make();
         let alone = spare(vec![web.clone()]);
-        assert_eq!(crate::clean::edit_preview(autofill, &web, &alone, &places).rows, 3);
+        assert_eq!(crate::clean::edit_preview(autofill, &web, 3, &alone, &places).rows, 3);
         assert_eq!(edit(&alone), Ok(3));
     }
 
@@ -1835,10 +1947,10 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         let web = profile.join("Web Data");
         drop(web_data_db(&web));
         let autofill = crate::privacy::part("privacy.chrome/autofill").unwrap();
-        assert_eq!(crate::clean::edit_preview(autofill, &web, &Spare::default(), &places).rows, 3, "a plain database shows its rows");
+        assert_eq!(crate::clean::edit_preview(autofill, &web, 3, &Spare::default(), &places).rows, 3, "a plain database shows its rows");
         std::fs::hard_link(&web, base.join("second name")).unwrap();
         assert!(apply(Edit::ChromiumAutofill, &web, &[], &base.join("backups"), "Chrome", &Spare::default()).unwrap_err().contains("another name"));
-        let p = crate::clean::edit_preview(autofill, &web, &Spare::default(), &places);
+        let p = crate::clean::edit_preview(autofill, &web, 3, &Spare::default(), &places);
         assert_eq!((p.files, p.rows), (0, 0), "the edit refuses it: no rows would go");
     }
 }

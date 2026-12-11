@@ -935,10 +935,10 @@ pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut
             _ => o.problem(path, "left alone: not a privacy part Sprawl knows"),
         },
         // a privacy part that edits one database: its own checks, copy and transaction
-        Action::Edit { part, file, .. } => match (crate::privacy::part(part), crate::privacy::Places::current()) {
+        Action::Edit { part, file, rows } => match (crate::privacy::part(part), crate::privacy::Places::current()) {
             (Some(p), Some(places)) if same_path(path, file) && p.edit.is_some() => {
                 let now = crate::procs::running();
-                crate::privacy::edit::run(p, file, spare, stop, &places, now.as_ref(), &crate::inuse::in_use, &mut o, progress)
+                crate::privacy::edit::run(p, file, *rows, spare, stop, &places, now.as_ref(), &crate::inuse::in_use, &mut o, progress)
             }
             (Some(_), None) => o.problem(path, "left alone: this account's AppData folders couldn't be worked out"),
             _ => o.problem(path, "left alone: not a privacy part Sprawl knows"),
@@ -1327,12 +1327,12 @@ pub fn preview_to(path: &Path, action: &Action, spare: &Spare, keep: usize, to_b
         return Some(set_preview(p, files, spare, &places));
     }
     // a privacy part that edits one database: the file, and the rows it would take out now
-    if let Action::Edit { part, file, .. } = action {
+    if let Action::Edit { part, file, rows } = action {
         let (Some(p), Some(places)) = (crate::privacy::part(part), crate::privacy::Places::current()) else { return Some(Preview::default()) };
         if !same_path(path, file) {
             return Some(Preview::default());
         }
-        return Some(edit_preview(p, file, spare, &places));
+        return Some(edit_preview(p, file, *rows, spare, &places));
     }
     let cut = match action {
         Action::Clear { days } if *days > 0 => Some(SystemTime::now().checked_sub(Duration::from_secs(*days as u64 * 86_400)).unwrap_or(SystemTime::UNIX_EPOCH)),
@@ -1538,8 +1538,10 @@ pub(crate) fn set_preview(part: &crate::privacy::PrivacyPart, files: &[PathBuf],
 
 /// What an edit of `part`'s one database would take out now, by the run's own tests other than
 /// "is the browser open" and the programs using the files: the database, and how many rows
-/// (never bytes: a privacy part isn't counted as space).
-pub(crate) fn edit_preview(part: &crate::privacy::PrivacyPart, file: &Path, spare: &Spare, places: &crate::privacy::Places) -> Preview {
+/// (never bytes: a privacy part isn't counted as space). The rows are `ceiling`, the most the
+/// review showed and the edit takes out ([`crate::finding::Action::Edit`]'s `rows`), when there
+/// is something to take out now and no more than that; none otherwise.
+pub(crate) fn edit_preview(part: &crate::privacy::PrivacyPart, file: &Path, ceiling: u64, spare: &Spare, places: &crate::privacy::Places) -> Preview {
     use std::os::windows::fs::MetadataExt;
     let Some(kind) = part.edit else { return Preview::default() };
     let Some(m) = crate::privacy::member(part, file, places) else { return Preview::default() };
@@ -1552,6 +1554,10 @@ pub(crate) fn edit_preview(part: &crate::privacy::PrivacyPart, file: &Path, spar
     if md.is_dir() || attrs(&md) & (REPARSE | crate::dupes::NOT_LOCAL) != 0 || spare.keeps(file) || new || has_link_above(file, places) {
         return Preview::default();
     }
+    // a kept side-file name, there or not, holds the edit
+    if crate::privacy::edit::kept_side(file, spare).is_some() {
+        return Preview::default();
+    }
     // and by the edit's own checks ([`hold_plain`]: a second name, where it leads, new), its
     // side files with it: one the edit would refuse shows no rows
     let own = edit_files(file);
@@ -1559,11 +1565,13 @@ pub(crate) fn edit_preview(part: &crate::privacy::PrivacyPart, file: &Path, spar
     if own.iter().any(|f| refused(f)) {
         return Preview::default();
     }
-    let rows = crate::privacy::edit_rows(kind, file).unwrap_or(0);
-    if rows == 0 {
+    // the rows shown are the ceiling the edit enforces (the review's, `ceiling`); more there now
+    // than that, and the edit would roll back: none would go
+    let now = crate::privacy::edit_rows(kind, file).unwrap_or(0);
+    if now == 0 || now > ceiling {
         return Preview::default();
     }
-    Preview { bytes: 0, files: 1, logical: md.len(), biggest: vec![(file.to_path_buf(), md.len())], rows }
+    Preview { bytes: 0, files: 1, logical: md.len(), biggest: vec![(file.to_path_buf(), md.len())], rows: ceiling }
 }
 
 /// An edited database and the side files it has now: what an edit holds ([`hold_plain`]).
