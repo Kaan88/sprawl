@@ -1368,6 +1368,10 @@ pub struct Preview {
     /// browser left a log beside its database, [`crate::privacy::edit::UNCLEAN`]); None
     /// otherwise.
     pub held: Option<String>,
+    /// A privacy edit's side files beside its database now, with their lengths (empty ones, and
+    /// Firefox's index): named with it, since they are copied with it and SQLite may remove
+    /// them ([`crate::privacy::edit::side_files`]). Empty for every other action.
+    pub sides: Vec<(PathBuf, u64)>,
 }
 
 /// [`preview_to`] for a delete for good.
@@ -1601,7 +1605,7 @@ pub(crate) fn set_preview(part: &crate::privacy::PrivacyPart, files: &[PathBuf],
     }
     all.sort_by(|a, b| b.1.cmp(&a.1));
     let bytes = all.iter().map(|x| x.1).sum();
-    Preview { bytes, files: all.len() as u64, logical: bytes, biggest: all, rows: 0, held: None }
+    Preview { bytes, files: all.len() as u64, logical: bytes, biggest: all, rows: 0, held: None, sides: Vec::new() }
 }
 
 /// What an edit of `part`'s one database would take out now, by the run's own tests other than
@@ -1644,7 +1648,7 @@ pub(crate) fn edit_preview(part: &crate::privacy::PrivacyPart, file: &Path, ceil
     if now == 0 || now > ceiling {
         return Preview::default();
     }
-    Preview { bytes: 0, files: 1, logical: md.len(), biggest: vec![(file.to_path_buf(), md.len())], rows: ceiling, held: None }
+    Preview { bytes: 0, files: 1, logical: md.len(), biggest: vec![(file.to_path_buf(), md.len())], rows: ceiling, held: None, sides: crate::privacy::edit::side_files(file) }
 }
 
 /// An edited database and the side files it has now: what an edit holds ([`hold_plain`]).

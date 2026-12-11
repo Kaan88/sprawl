@@ -867,6 +867,16 @@ impl State {
             for line in &files {
                 x += &format!(r##"<TextBlock Text="{}" {} FontSize="{{$fs12}}" Foreground="{{$text3}}" TextTrimming="CharacterEllipsis" Margin="16,0,0,0" ToolTipService.ToolTip="{0}"/>"##, ui::esc(line), crate::look::NUM);
             }
+            // the side files beside a database that is edited, each by name: copied with it, and
+            // SQLite may remove them when it opens the database
+            let sides = preview.as_ref().filter(|p| p.held.is_none() && !files.is_empty()).map(|p| p.sides.clone()).unwrap_or_default();
+            if !sides.is_empty() {
+                x += &format!(r##"<TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" Margin="16,0,0,0" TextWrapping="Wrap"/>"##, ui::esc(&side_files_words(sides.len())));
+                for (p, b) in &sides {
+                    let line = format!("{} ({})", p.display(), self.size(*b));
+                    x += &format!(r##"<TextBlock Text="{}" {} FontSize="{{$fs12}}" Foreground="{{$text3}}" TextTrimming="CharacterEllipsis" Margin="16,0,0,0" ToolTipService.ToolTip="{0}"/>"##, ui::esc(&line), crate::look::NUM);
+                }
+            }
             if rows > 0 {
                 x += &format!(
                     r##"<TextBlock Text="{}, in one transaction: all of them or none. The file may not get smaller." FontSize="{{$fs12}}" Foreground="{{$text3}}" Margin="16,0,0,0" TextWrapping="Wrap"/>"##,
@@ -886,6 +896,13 @@ impl State {
         x
     }
 }
+/// The line above a database's side files in the privacy confirmation: what they are and what
+/// may happen to them.
+pub(crate) fn side_files_words(n: usize) -> String {
+    let (it, they) = if n == 1 { ("its side file", "It is") } else { ("its side files", "They are") };
+    format!("...and {it}, which the browser left when it closed (empty, or its index). {they} copied with it, and SQLite may remove {}:", if n == 1 { "it" } else { "them" })
+}
+
 /// Open a run's log in Notepad, from the Windows folder (not whatever `notepad.exe` the
 /// search path finds first).
 pub(crate) fn open_log(p: &Path) -> std::io::Result<()> {
@@ -961,6 +978,8 @@ mod admin_tests {
             PV_REG_DONE.into(),
             privacy_count(1),
             privacy_count(3),
+            side_files_words(1),
+            side_files_words(2),
             close_then(&["Chrome".into(), "Edge".into()]),
             pref.label.into(),
             pref.help.into(),

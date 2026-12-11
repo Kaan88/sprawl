@@ -132,23 +132,31 @@ pub(crate) fn rows(kind: Edit, db: &Path) -> Option<u64> {
 /// the confirmation and the edit's own words.
 pub const UNCLEAN: &str = "The browser didn't close cleanly: open and close it, then scan again";
 
-/// Side files beside `db` that a browser which closed cleanly doesn't leave, and that may hold
-/// rows the file doesn't (or be played back over it): a write-ahead log that isn't an empty
-/// plain file, a rollback journal that isn't one, or a shared-memory index at all (with no log
-/// holding rows, it is a leftover). One that can't be looked at holds too.
+/// Side files beside `db` that hold data the file doesn't (or would be played back over it): a
+/// write-ahead log or a rollback journal with anything in it, or any side file that isn't a
+/// plain file or can't be read. What a browser that closed cleanly leaves doesn't hold: empty
+/// `-wal` and `-journal` files (Chromium's, Firefox's), and Firefox's `-shm` index beside an
+/// empty or absent log. Those are named in Preview and the confirmation ([`side_files`]).
 pub(crate) fn unclean(db: &Path) -> bool {
-    // Some(true): there, and not an empty plain file; Some(false): an empty plain file; None:
-    // not there. One that can't be looked at counts as there and not empty.
-    let side = |sfx: &str| match std::fs::symlink_metadata(side_path(db, sfx)) {
-        Ok(m) => Some(m.len() > 0 || !m.is_file()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => Some(true),
-    };
-    let wal = side("-wal");
-    // a log with rows in it; a rollback journal with anything in it (a hot journal SQLite
-    // would play back on the first open for writing); or a shared-memory index left with no
-    // log holding rows beside it, which only a browser that didn't close leaves
-    wal == Some(true) || side("-journal") == Some(true) || side("-shm").is_some()
+    SIDE_FILES.iter().any(|sfx| {
+        let p = side_path(db, sfx);
+        match std::fs::symlink_metadata(&p) {
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            Ok(m) if !m.is_file() => true,
+            // an index holds nothing of its own; a log or journal with anything in it does
+            Ok(m) if *sfx != "-shm" && m.len() > 0 => true,
+            Ok(_) => std::fs::File::open(&p).is_err(),
+        }
+    })
+}
+
+/// The side files beside `db` now, with their lengths: what Preview and the confirmation name
+/// with it (empty ones, and Firefox's index, which SQLite may remove when it opens the file).
+pub(crate) fn side_files(db: &Path) -> Vec<(PathBuf, u64)> {
+    SIDE_FILES.iter().filter_map(|sfx| {
+        let p = side_path(db, sfx);
+        std::fs::symlink_metadata(&p).ok().map(|m| (p, m.len()))
+    }).collect()
 }
 
 /// The writer's read-only checks on `conn`, then the count (None at the first "no").
@@ -1981,24 +1989,24 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         assert_eq!(apply_guarded(Edit::FirefoxHistory, &db, &[], &base.join("backups").join("b"), "Firefox", &Spare::default(), 27, &|| Ok(()), &mut notes), Ok(27), "with the ceiling the count showed, it goes");
     }
 
-    /// Astra on PR 27, round 11 #7: leftover journal files hold the edit as a log does. A
-    /// rollback journal with anything in it, a shared-memory index alone, and one beside an
-    /// empty log: each is held at the scan, in Preview and in the edit (the run's look and the
-    /// edit's own, right before the open for writing), and every side file is byte for byte as
-    /// it was.
+    /// Astra on PR 27, rounds 11 #7 and 12 #4: side files that hold data hold the edit. A
+    /// rollback journal or a log with anything in it, and a side file that isn't a plain file:
+    /// each is held at the scan, in Preview and in the edit (the run's look and the edit's own,
+    /// right before the open for writing), and every file is as it was.
     #[test]
-    fn leftover_journal_files_hold_the_edit() {
-        for (case, sides) in [("journal", &[("-journal", &b"a journal"[..])][..]), ("shm", &[("-shm", &b"an index"[..])][..]), ("shm-empty-wal", &[("-wal", &b""[..]), ("-shm", &b"an index"[..])][..])] {
+    fn side_files_holding_data_hold_the_edit() {
+        for case in ["journal", "wal", "shm-folder"] {
             let (base, places) = crate::privacy::tests::fixture(&format!("leftover-{case}"));
             let profile = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release");
             let db = profile.join("places.sqlite");
             std::fs::remove_file(&db).unwrap();
             drop(places_db(&db, 89));
-            let files: Vec<PathBuf> = sides.iter().map(|(sfx, bytes)| {
-                let p = side_path(&db, sfx);
-                std::fs::write(&p, bytes).unwrap();
-                p
-            }).collect();
+            let mut files = Vec::new();
+            match case {
+                "journal" => { std::fs::write(side_path(&db, "-journal"), b"a journal").unwrap(); files.push(side_path(&db, "-journal")); }
+                "wal" => { std::fs::write(side_path(&db, "-wal"), b"a log").unwrap(); files.push(side_path(&db, "-wal")); }
+                _ => std::fs::create_dir(side_path(&db, "-shm")).unwrap(),
+            }
             let all = || -> Vec<Vec<u8>> { std::iter::once(&db).chain(&files).map(|p| std::fs::read(p).unwrap()).collect() };
             let before = all();
             assert!(unclean(&db), "{case}");
@@ -2007,26 +2015,75 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
             let (_, held) = crate::privacy::find_all_in(&tree, &places);
             assert!(held.iter().any(|(f, why)| f.title.starts_with("Firefox: Browsing history") && why == UNCLEAN), "{case}: held at the scan");
             let part = crate::privacy::part("privacy.firefox/history").unwrap();
-            assert_eq!(crate::clean::edit_preview(part, &db, 26, &Spare::default(), &places).held.as_deref(), Some(UNCLEAN), "{case}");
+            let p = crate::clean::edit_preview(part, &db, 26, &Spare::default(), &places);
+            assert_eq!((p.files, p.rows), (0, 0), "{case}");
+            if case != "shm-folder" {
+                // (a folder where the index belongs is refused before, as one the edit won't hold)
+                assert_eq!(p.held.as_deref(), Some(UNCLEAN), "{case}");
+            }
             let mut o = crate::clean::Outcome::default();
             let closed: HashSet<String> = ["explorer.exe".to_string()].into();
             let nobody = |_: &[PathBuf]| Some(Vec::new());
             run(part, &db, u64::MAX, &Spare::default(), &AtomicBool::new(false), &places, Some(&closed), &nobody, &mut o, &mut |_| {});
             assert!(o.edited.is_none() && o.problems.iter().any(|p| p.contains(UNCLEAN)), "{case}: {:?}", o.problems);
-            // and the edit's own look, right before the open for writing
-            let err = apply(Edit::FirefoxHistory, &db, &files, &base.join("backups"), "Firefox", &Spare::default()).unwrap_err();
-            assert!(err.contains(UNCLEAN), "{case}: {err}");
-            assert!(all() == before, "{case}: every file byte for byte as it was");
+            if case != "shm-folder" {
+                // and the edit's own look, right before the open for writing
+                let err = apply(Edit::FirefoxHistory, &db, &files, &base.join("backups"), "Firefox", &Spare::default()).unwrap_err();
+                assert!(err.contains(UNCLEAN), "{case}: {err}");
+            }
+            assert!(all() == before, "{case}: every file as it was");
             let _ = std::fs::remove_dir_all(&base);
         }
-        // empty side files a clean close may leave don't hold it
-        let base = dir("clean-sides");
-        let db = base.join("places.sqlite");
-        drop(places_db(&db, 89));
-        std::fs::write(side_path(&db, "-journal"), b"").unwrap();
-        std::fs::write(side_path(&db, "-wal"), b"").unwrap();
+    }
+
+    /// Astra on PR 27, round 12 #4: what a browser that closed cleanly leaves (as on the user's
+    /// own PC) runs, and is named. Firefox: a 32 KB `-shm` beside an empty `-wal`. Chromium:
+    /// an empty `-journal`. Preview names each side file, the edit runs, and the count is the
+    /// one shown.
+    #[test]
+    fn what_a_clean_close_leaves_runs_and_is_named() {
+        let (base, places) = crate::privacy::tests::fixture("clean-close");
+        // Firefox: the log checkpointed and emptied, its index left (copied while open, as
+        // Firefox leaves them)
+        let profile = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release");
+        let db = profile.join("places.sqlite");
+        std::fs::remove_file(&db).unwrap();
+        let src = base.join("live");
+        std::fs::create_dir_all(&src).unwrap();
+        let live = src.join("places.sqlite");
+        drop(places_db(&live, 89));
+        let c = open(&live);
+        c.pragma_update(None, "journal_mode", "WAL").unwrap();
+        c.execute_batch("UPDATE moz_places SET title = title").unwrap();
+        c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        for sfx in ["", "-wal", "-shm"] {
+            std::fs::copy(src.join(format!("places.sqlite{sfx}")), profile.join(format!("places.sqlite{sfx}"))).unwrap();
+        }
+        drop(c);
+        let (wal, shm) = (side_path(&db, "-wal"), side_path(&db, "-shm"));
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert!(std::fs::metadata(&shm).unwrap().len() > 0, "the index, as Firefox leaves it");
         assert!(!unclean(&db));
-        assert_eq!(rows(Edit::FirefoxHistory, &db), Some(26));
+        let part = crate::privacy::part("privacy.firefox/history").unwrap();
+        let p = crate::clean::edit_preview(part, &db, 26, &Spare::default(), &places);
+        assert_eq!(p.rows, 26, "{p:?}");
+        let mut named: Vec<PathBuf> = p.sides.iter().map(|(f, _)| f.clone()).collect();
+        named.sort();
+        assert_eq!(named, [shm.clone(), wal.clone()], "both side files named");
+        assert_eq!(apply(Edit::FirefoxHistory, &db, &[wal, shm], &base.join("bk-firefox"), "Firefox", &Spare::default()), Ok(26));
+        // Chromium: an empty journal beside its autofill database
+        let local = places.local.join(r"Google\Chrome\User Data\Default");
+        let web = local.join("Web Data");
+        let _ = std::fs::remove_file(&web);
+        drop(web_data_db(&web));
+        let journal = side_path(&web, "-journal");
+        std::fs::write(&journal, b"").unwrap();
+        assert!(!unclean(&web));
+        let autofill = crate::privacy::part("privacy.chrome/autofill").unwrap();
+        let p = crate::clean::edit_preview(autofill, &web, 3, &Spare::default(), &places);
+        assert_eq!((p.rows, p.sides.clone()), (3, vec![(journal.clone(), 0)]));
+        assert_eq!(apply(Edit::ChromiumAutofill, &web, &[journal], &base.join("bk-chrome"), "Chrome", &Spare::default()), Ok(3));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Fable and Astra on PR 27, round 9: no copy of the user's history is made for a count.
