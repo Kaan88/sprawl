@@ -1,7 +1,7 @@
 //! Explorer navigation for stamped rows. The work runs off the UI thread.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use sprawl_shell::{
     commands_logic, drives::{drive_root, VolumeStamp}, explorer::{self, Window},
@@ -93,7 +93,7 @@ pub(crate) fn explore_rows_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::{cell::Cell, path::PathBuf};
     use crate::row_action::ROW_DRIVE_CHANGED;
 
     fn stamp(path: &Path, serial: u32) -> Option<VolumeStamp> {

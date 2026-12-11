@@ -222,23 +222,6 @@ pub fn fit_work_area(h: HWND) {
     }
 }
 
-#[cfg(test)]
-mod first_size_tests {
-    use super::first_size;
-
-    #[test]
-    fn a_wide_screen_gets_a_normal_window_and_a_small_one_still_fits() {
-        // 3440 x 1400 at 100%: the normal size, not 90% of the width
-        assert_eq!(first_size(3440, 1400, 1.0), (1440, 920));
-        // a 4K screen at 150%: the same size in DIPs
-        assert_eq!(first_size(3840, 2100, 1.5), (2160, 1380));
-        // a 1366 x 728 laptop: 90% of it, but never under the smallest window
-        assert_eq!(first_size(1366, 728, 1.0), (1229, 655));
-        // a screen smaller than the smallest window: the whole work area
-        assert_eq!(first_size(900, 560, 1.0), (900, 560));
-    }
-}
-
 #[link(name = "user32")]
 extern "system" {
     fn GetKeyState(vk: i32) -> i16;
@@ -819,5 +802,22 @@ pub fn set_app_icon(h: HWND) {
                 SendMessageW(h, WM_SETICON, which, icon);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod first_size_tests {
+    use super::first_size;
+
+    #[test]
+    fn a_wide_screen_gets_a_normal_window_and_a_small_one_still_fits() {
+        // 3440 x 1400 at 100%: the normal size, not 90% of the width
+        assert_eq!(first_size(3440, 1400, 1.0), (1440, 920));
+        // a 4K screen at 150%: the same size in DIPs
+        assert_eq!(first_size(3840, 2100, 1.5), (2160, 1380));
+        // a 1366 x 728 laptop: 90% of it, but never under the smallest window
+        assert_eq!(first_size(1366, 728, 1.0), (1229, 655));
+        // a screen smaller than the smallest window: the whole work area
+        assert_eq!(first_size(900, 560, 1.0), (900, 560));
     }
 }
