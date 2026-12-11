@@ -439,7 +439,7 @@ mod tests {
         store.save("b", 60);
         let second = disk.press(Some(store.base.clone()), Instant::now() + GAP, GAP, false, || {});
         done(&mut disk, second);
-        assert_eq!(disk.note.as_deref(), Some("Deleted 1 snapshots of History. Kept 1 snapshot saved or changed after History was counted; press Clear again for it."));
+        assert_eq!(disk.note.as_deref(), Some("Deleted 1 snapshot of History. Kept 1 snapshot saved or changed after History was counted; press Clear again for it."));
         assert_eq!(disk.summary().unwrap().unwrap().0, 1, "counted again: the one kept");
         assert_eq!(history::list(&store.base).len(), 1);
     }

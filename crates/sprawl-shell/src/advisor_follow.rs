@@ -154,7 +154,7 @@ pub fn dupes_note(d: &sprawl_advisor::dupes::Dupes, size: impl Fn(u64) -> String
     match (n, d.partial) {
         (0, false) => "No duplicate files of 50 MB or more.".to_string(),
         (0, true) => "Stopped before finding duplicates.".to_string(),
-        (_, p) => format!("{n} sets of duplicates: {} in copies beyond one of each{}.", size(d.wasted), if p { " (stopped early: there may be more)" } else { "" }),
+        (_, p) => format!("{} of duplicates: {} in copies beyond one of each{}.", crate::format::plural(n as u64, "set"), size(d.wasted), if p { " (stopped early: there may be more)" } else { "" }),
     }
 }
 
@@ -427,6 +427,6 @@ mod tests {
         let mut set = finding("set", Risk::Amber, 1);
         set.source = Source::Rule("remedy.duplicates".into());
         let found = sprawl_advisor::dupes::Dupes { findings: vec![notice, set], wasted: 99, partial: true };
-        assert_eq!(dupes_note(&found, size), "1 sets of duplicates: 99 B in copies beyond one of each (stopped early: there may be more).");
+        assert_eq!(dupes_note(&found, size), "1 set of duplicates: 99 B in copies beyond one of each (stopped early: there may be more).");
     }
 }

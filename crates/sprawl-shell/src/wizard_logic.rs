@@ -128,7 +128,7 @@ pub fn clear_note(cleared: std::io::Result<sprawl_advisor::history::Cleared>) ->
         Ok(c) => c,
         Err(e) => return format!("No snapshots were cleared: {e}"),
     };
-    let mut note = format!("Deleted {} snapshots of History.", c.deleted);
+    let mut note = format!("Deleted {} of History.", crate::format::plural(c.deleted as u64, "snapshot"));
     if c.left == 0 {
         return note;
     }
@@ -182,7 +182,7 @@ fn clear_history_names_what_it_left() {
     use sprawl_advisor::history::Cleared;
     assert_eq!(clear_note(Ok(Cleared { deleted: 12, left: 0, unknown: Vec::new(), newer: 0, held: 0 })), "Deleted 12 snapshots of History.");
     let busy = clear_note(Ok(Cleared { deleted: 1, left: 3, unknown: Vec::new(), newer: 0, held: 0 }));
-    assert_eq!(busy, "Deleted 1 snapshots of History. Could not clear 3: in use, or needed by one that is. Try again when no scan is running.");
+    assert_eq!(busy, "Deleted 1 snapshot of History. Could not clear 3: in use, or needed by one that is. Try again when no scan is running.");
     let folder = std::path::PathBuf::from(r"C:\Users\me\AppData\Local\Sprawl\history\0123456789abcdef");
     let stray = clear_note(Ok(Cleared { deleted: 4, left: 2, unknown: vec![(folder.clone(), 2)], newer: 0, held: 0 }));
     assert!(stray.starts_with("Deleted 4 snapshots of History. Left alone: 2 snapshot files in ") && stray.contains(&folder.display().to_string()), "{stray}");
@@ -387,8 +387,8 @@ pub type HistoryDiskSummary = Result<(usize, u64, usize), String>;
 
 pub fn history_disk_summary(summary: &Option<HistoryDiskSummary>, size: impl Fn(u64) -> String) -> String {
     match summary {
-        Some(Ok((n, bytes, 0))) => format!("{n} snapshots, {}", size(*bytes)),
-        Some(Ok((n, bytes, busy))) => format!("{n} snapshots, {} ({busy} in use right now)", size(*bytes)),
+        Some(Ok((n, bytes, 0))) => format!("{}, {}", crate::format::plural(*n as u64, "snapshot"), size(*bytes)),
+        Some(Ok((n, bytes, busy))) => format!("{}, {} ({busy} in use right now)", crate::format::plural(*n as u64, "snapshot"), size(*bytes)),
         Some(Err(e)) => e.clone(),
         None => "Checking History...".into(),
     }

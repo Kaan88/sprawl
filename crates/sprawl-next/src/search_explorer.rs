@@ -181,7 +181,7 @@ mod tests {
                 Ok(true)
             });
         assert_eq!(shown, [folder]);
-        assert_eq!(result, Some(Ok("2 are gone now; their nearest folders are open. 1 paths are gone.".into())));
+        assert_eq!(result, Some(Ok("2 are gone now; their nearest folders are open. 1 path is gone.".into())));
     }
 
     #[test]

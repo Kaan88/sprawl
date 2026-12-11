@@ -32,7 +32,7 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
 - Sprawl 27 r8 follow-ups: WinUI finding row uses report-wide coverage (port rows need covered_by_ticked); item 8 caller-only second read escapes test.
 - Sprawl 26 merge: Ctrl+E/Ctrl+P with no row under a Cleaners note sets page.said instead of self.refuse (old note stays); restore refuse at main.rs ~2567.
 - Sprawl flaky: sprawl-advisor timing tests stopped_nvm_fixture_waits_for_native_child_before_releasing_settings and a_stalled_gui_permission_gate_releases_the_pipe_and_grants_no_late_access (2/7 runs).
-- Sprawl footer: "1 items searched" plural (seen in batch 4 pictures; base code).
+- Sprawl footer: "1 items searched" plural (seen in batch 4 pictures; base code). Fixed in PR 52 (`format::plural`).
 - Sprawl 24 follow-ups (r6 reviews): Cleaners note covers close-cancel reason (cleaners_page.rs:1604); round-5 records lack part + record-only backups not in retention (regclean.rs:1302,1514); test dispatching Msg::Prepared via host; stray Shortcuts-journal holds with no reason named.
 - Sprawl port footer still says "Preview of the port: the map, Advisor and Cleaners come next" and Settings "Show treemap: not available here" though the map is in (seen in batch 1 pictures).
 - Sprawl flaky?: sprawl-advisor history::concurrent_same_second_saves_keep_every_snapshot hit "Local metadata is busy" under load (27 r11 run), 3/3 alone.
@@ -60,3 +60,10 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
 - Flaky CI test: sprawl-advisor mcp::tests::a_stalled_gui_permission_gate_releases_the_pipe_and_grants_no_late_access waits 2 s for `ready` (mcp.rs:1161); timed out on a slow runner (PR 35 CI 48726577643). Widen it.
 - 2.1: a running manual Delete does not show in the activity pill (1.0.16 did not list it either).
 - Settings paging rows (Keep list, backups, program folders, drives): "Next" is put at the right edge through `.dropdown_label("")` with no menu, a side effect of the toolkit's Controls layout (PR 37). A test pins the line-up. 2.1: a real `RowControls` right-edge option in the toolkit, and Previous as a right-edge button too.
+- PR 52 (2.0 blockers), for 2.1:
+  - Menu rows greyed with no reason said: File > Wipe Free Space on the Selected Drive... (`menus.rs:183`), Options > Setup Wizard... (`menus.rs:244`), and the row menu's "Overwrite and delete..." (`rowmenu.rs:187`). Say when they return, as Settings' greyed rows do.
+  - Search: F2 (rename) does nothing and says nothing.
+  - Restore preference defaults leaves the settings that return in 2.1 as saved (alerts, `communityFetch`, `tuneCommunityDays`, `uninstaller`, `searchColsHidden`, `aiWebLookup`, the three `ADMIN_LATER` switches) and the AI provider (1.0.16 reset it to none). Its bar says so. Reset them too once they are wired again.
+  - Settings > Search's column switches are left out of 2.0 (`settings_data::left_out`): bring them back over the results table's own columns (`page::TABLE_KEY`), not 1.0.16's `searchColsHidden`.
+  - The cleanup receipt log's lines have no singular ("freed 1 bytes, 1 files", "left 1 items ...": `cleanup_logic.rs` ~3164-3215). Use `format::plural`.
+  - `commands_logic::paths_copied_note` is used nowhere: remove it.

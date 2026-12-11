@@ -7067,7 +7067,7 @@ mod tests {
         assert!(n.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &one)), "the views keep what they showed");
         n.filtered("a.*".into(), one.clone(), sprawl_core::filter_tree(&one, "a.*"));
         assert_eq!(n.page.filtered.as_ref().map(|(f, _)| f.as_str()), Some("a.*"));
-        assert!(n.page.header.status.text().starts_with("Filter \"a.*\": 1 files, "));
+        assert!(n.page.header.status.text().starts_with("Filter \"a.*\": 1 file, "));
         // a new scan with text in the box: nothing shown until its own view is made
         let two = Arc::new(tree_of(&[("a.mp4", 0, 70, false), ("z.txt", 0, 5, false)]));
         n.page.tree = Some(two.clone());
@@ -7513,6 +7513,110 @@ mod tests {
     fn type_in(n: &mut Next, text: &str) {
         n.page.field.field_mut().set_text(text);
         n.box_changed();
+    }
+
+    /// Settings' Clear recent searches now, as 1.0.16's: the row counts the recent searches as
+    /// their file holds them when the page opens; in a run that writes nothing the press is
+    /// refused and nothing changes; else they go from the file and from the Search tab's copy
+    /// (the pinned ones stay), so a search used afterwards brings no old one back.
+    #[test]
+    fn settings_clears_the_recent_searches_of_the_file_and_of_the_search_tab() {
+        let (mut n, _dir, file, _inbox) = writing_window("settings-recent", None);
+        let path = file.with_file_name("searches.txt");
+        assert_eq!(n.history().recent, ["r1", "r2"], "the Search tab has read them");
+        // a picture's page writes nothing (and reads no settings file of the user's)
+        n.saves = false;
+        assert!(n.open_settings_section(sprawl_shell::prefs::Sec::Search, true, |_| settings_data::Env::default()));
+        assert_eq!(n.settings_open.as_ref().unwrap().draft.env.recent, Some(2));
+        n.route_settings_outcome(&WINDOW, settings_page::Outcome::ClearRecent, |_, effect| assert_eq!(effect, settings_page::Outcome::Redraw));
+        assert_eq!(n.settings_open.as_ref().unwrap().note(), Some((sprawl_shell::reg_backups::WRITES_NOTHING, true)));
+        assert_eq!(search_query::history_load_at(&path).recent, ["r1", "r2"]);
+        assert_eq!(n.history().recent.len(), 2);
+        // a window that writes: cleared, pinned ones kept, in the file and in the window's copy
+        n.saves = true;
+        n.route_settings_outcome(&WINDOW, settings_page::Outcome::ClearRecent, |_, effect| assert_eq!(effect, settings_page::Outcome::Redraw));
+        let disk = search_query::history_load_at(&path);
+        assert_eq!((disk.recent.len(), disk.pinned.clone()), (0, vec!["pinned one".to_string()]));
+        assert!(n.history().recent.is_empty(), "the Search tab's copy too");
+        let sp = n.settings_open.as_ref().unwrap();
+        assert_eq!((sp.draft.env.recent, sp.note()), (Some(0), Some((settings_page::RECENT_CLEARED, false))));
+        assert_eq!(n.recent_count(), 0);
+        // a search used afterwards is the only recent one
+        n.settings_open = None;
+        type_in(&mut n, "after the clear");
+        let l = n.page.lay(WINDOW.w, WINDOW.h);
+        n.search_key(KeyName::Enter, Mods::default(), false, &l);
+        let disk = search_query::history_load_at(&path);
+        assert_eq!((disk.recent, disk.pinned), (vec!["after the clear".to_string()], vec!["pinned one".to_string()]));
+    }
+
+    /// The Treemap section's settings, saved, reach the map at once, as 1.0.16's Save applies
+    /// them: a switch as its menu command does (and Options ticks it), a tuning read again. After
+    /// Restore preference defaults and Save, the map and the menu agree, and the menu's next
+    /// press switches from there.
+    #[test]
+    fn the_treemaps_settings_saved_apply_to_the_map_and_its_menu_at_once() {
+        let dir = temp("settings-map");
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"keepMe=1\r\noTilt=0\r\n", false).unwrap();
+        let mut start = Settings::default();
+        start.remember("oTilt", "0");
+        let mut n = Next::new(Page::new(true, false, &start, false), None, Vec::new(), true, None, Marks::default());
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        assert!(!n.page.map.scene.tilt_on);
+        let palette = sprawl_map::paint::palette();
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("palette", "2");
+        sp.draft.set("oNames", "0");
+        sp.draft.set("lift", "150");
+        let out = sp.save();
+        assert!(matches!(out, settings_page::Outcome::Saved(_)), "{:?}", sp.note());
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, out, |_, _| {});
+        assert_eq!(sprawl_map::paint::palette(), 2);
+        assert!(!n.page.map.show_labels);
+        assert!((n.page.map.scene.lift_scale - 1.5).abs() < 1e-6);
+        // Restore preference defaults, then Save: the map and the menus' ticks agree
+        let mut sp = settings_over(&mut n, &file);
+        let _ = sp.restore_defaults();
+        let out = sp.save();
+        assert!(matches!(out, settings_page::Outcome::Saved(_)), "{:?}", sp.note());
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, out, |_, _| {});
+        sprawl_map::paint::set_palette(palette);
+        assert!(n.page.map.scene.tilt_on && n.page.map.show_labels);
+        assert!((n.page.map.scene.lift_scale - 1.0).abs() < 1e-6);
+        assert_eq!((n.page.settings.bool("oTilt"), n.page.settings.bool("oNames")), (Some(true), Some(true)), "Options ticks them");
+        // the menu's first press after it switches 3D off
+        n.settings_open = None;
+        n.map_command(crate::menus::Cmd::MapSwitch("oTilt"));
+        assert!(!n.page.map.scene.tilt_on);
+        assert_eq!(n.page.settings.bool("oTilt"), Some(false));
+    }
+
+    /// Settings > General > Show treemap, saved, shows or hides the map as Options > Show > Map
+    /// (F9) does, and Options ticks it.
+    #[test]
+    fn show_treemap_saved_in_settings_acts_as_the_menus_map_switch() {
+        let dir = temp("settings-treemap");
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"keepMe=1\r\n", false).unwrap();
+        let mut n = next();
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        assert!(n.page.map.shown);
+        for (on, shown) in [("0", false), ("1", true)] {
+            let mut sp = settings_over(&mut n, &file);
+            sp.draft.set("oTreemap", on);
+            let out = sp.save();
+            assert_eq!(out, settings_page::Outcome::Saved(vec!["oTreemap"]));
+            n.settings_open = Some(sp);
+            n.route_settings_outcome(&WINDOW, out, |_, _| {});
+            assert_eq!(n.page.map.shown, shown, "{on}");
+            assert_eq!(n.page.settings.bool("oTreemap"), Some(shown));
+            assert_eq!(Settings::load_from(&file).bool("oTreemap"), Some(shown));
+        }
     }
 
     #[test]

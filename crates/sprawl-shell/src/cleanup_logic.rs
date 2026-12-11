@@ -842,7 +842,7 @@ pub fn done_words(d: &Done) -> String {
         (false, false) => {}
     }
     if d.compressed_items > 0 || d.compressed_files + d.already_compressed > 0 {
-        let mut s = format!("Compressed in place: nothing was deleted, every file opens as before{}.", if d.compressed_files > 0 { format!(" ({} files compressed)", d.compressed_files) } else { String::new() });
+        let mut s = format!("Compressed in place: nothing was deleted, every file opens as before{}.", if d.compressed_files > 0 { format!(" ({} compressed)", crate::format::plural(d.compressed_files as u64, "file")) } else { String::new() });
         if d.compressed_files == 0 && d.already_compressed > 0 {
             s = "It was compressed already: nothing was changed or deleted.".into();
         }
@@ -1052,7 +1052,7 @@ pub fn scan_age_words_after(began: std::time::SystemTime, now: std::time::System
     let mins = now.duration_since(began).ok()?.as_secs() / 60;
     match mins {
         m if m < after.max(1) => None,
-        0..=59 => Some(format!("{mins} minutes")),
+        0..=59 => Some(crate::format::plural(mins, "minute")),
         60..=119 => Some("an hour".into()),
         120..=2879 => Some(format!("{} hours", mins / 60)),
         _ => Some(format!("{} days", mins / 1440)),

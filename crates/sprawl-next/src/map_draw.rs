@@ -507,7 +507,7 @@ impl MapView {
                 let name = if *n == ROOT { t.path_of(ROOT).display().to_string() } else { node.name.clone() };
                 let size = listing_size(self, *n);
                 let kind = if node.is_dir {
-                    format!("folder, {} items", sprawl_shell::format::thousands(node.items()))
+                    format!("folder, {}", sprawl_shell::format::plural(node.items(), "item"))
                 } else {
                     let ext = node.extension();
                     if ext.is_empty() { "file".to_string() } else { format!("{} file", ext.to_uppercase()) }

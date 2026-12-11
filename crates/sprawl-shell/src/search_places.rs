@@ -11,7 +11,7 @@ use sprawl_core::compact::{CompactIndex, SortBy};
 use sprawl_core::search::Query;
 use sprawl_core::Tree;
 
-use crate::format::{fmt_time, thousands};
+use crate::format::{fmt_time, plural, thousands};
 
 /// Matches from other drives kept at most (the first ones in the sort order): 100,000 unless
 /// the user changed it (Settings > Search, `searchMaxHits`).
@@ -381,13 +381,13 @@ impl Places {
         for p in self.places.iter().flatten() {
             let root = p.ix.root_path().display().to_string();
             let errs = if p.errors > 0 { format!(", {} unreadable", thousands(p.errors)) } else { String::new() };
-            let items = thousands(p.ix.len().saturating_sub(1) as u64);
+            let items = plural(p.ix.len().saturating_sub(1) as u64, "item");
             match (&p.as_of, &p.drive) {
-                (Some(t), _) => entries.push(("saved", format!("{root}: saved scan of {} ({items} items)", fmt_time(*t)), None)),
+                (Some(t), _) => entries.push(("saved", format!("{root}: saved scan of {} ({items})", fmt_time(*t)), None)),
                 (None, Some(d)) => {
                     let again = self.reading.iter().any(|r| r.drive.as_ref() == Some(d));
                     let kind = if again { "rereading" } else { "read" };
-                    entries.push((kind, format!("{root}: read {} ({items} items{errs})", fmt_time(p.read_at)), Some(d.clone())));
+                    entries.push((kind, format!("{root}: read {} ({items}{errs})", fmt_time(p.read_at)), Some(d.clone())));
                 }
                 (None, None) => {}
             }
@@ -444,7 +444,7 @@ impl Places {
 /// "D:\ 1,234,567 items", or "C:\ (saved 12 Nov)".
 fn reading_label(r: &Reading) -> String {
     match &r.progress {
-        Some(p) if p.items() > 0 => format!("{} {} items", r.label, thousands(p.items())),
+        Some(p) if p.items() > 0 => format!("{} {}", r.label, plural(p.items(), "item")),
         Some(_) => format!("{} starting", r.label),
         None => r.label.clone(),
     }

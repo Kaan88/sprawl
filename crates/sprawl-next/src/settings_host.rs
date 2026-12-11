@@ -22,6 +22,10 @@
 //!   operation or a scan runs, and in a run that writes nothing, else asked on a card the page
 //!   draws; the answer Put back goes to the Cleaners tab's shared state, which restores through
 //!   the result's Put back's own restore ([`Next::settings_put_back`]).
+//! - `ClearRecent`: Search's recent searches are cleared at once, as 1.0.16's Settings does
+//!   (`search_box.rs` `clear_recent_searches`): through the window's own copy and its file
+//!   ([`Next::settings_clear_recent`]), so an open Search tab shows them gone and writes no old
+//!   list back. Refused in a run that writes nothing.
 //! - `Quit`: the window closes. Every way of closing it comes through [`Next::close_window`],
 //!   which asks the page first: with changes not saved, the page asks to save, discard or stay.
 //!
@@ -316,6 +320,11 @@ impl Next {
         if env.kept.is_none() {
             env.kept = self.keep_list();
         }
+        // how many recent searches are kept, as their file holds them now (a picture's stand-in
+        // stays)
+        if env.recent.is_none() {
+            env.recent = Some(self.recent_count());
+        }
         // Save writes the administrator permissions through the window's own store (the
         // system's only in the window `main` makes)
         env.admin_io = self.admin_io;
@@ -402,6 +411,7 @@ impl Next {
                 self.settings_open.as_mut().map_or(Outcome::None, |sp| sp.ask_put_back(i, busy))
             }
             Outcome::PutBack(offer) => self.settings_put_back(&offer),
+            Outcome::ClearRecent => self.settings_clear_recent(),
             other => other,
         };
         effect(self, out);
@@ -426,6 +436,35 @@ impl Next {
         if let Some(sp) = self.settings_open.as_mut() {
             sp.keep_done(&said, changed, kept);
         }
+    }
+
+    /// How many recent searches are kept now: their file read again (another window may have
+    /// noted or cleared some), or in a run that keeps them in memory, the window's copy.
+    pub(crate) fn recent_count(&mut self) -> usize {
+        match self.history_store.load() {
+            Some(h) => h.recent.len(),
+            None => self.history().recent.len(),
+        }
+    }
+
+    /// Settings' Clear recent searches now (1.0.16's `PfB_recentClear`): the recent searches go
+    /// and the pinned ones stay, in the file (read again under its lock, so what another window
+    /// pinned stays) and in this window's copy, which Search shows and writes from. Nothing in a
+    /// run that writes nothing, as 1.0.16's screenshot mode. The page says what was done.
+    pub(crate) fn settings_clear_recent(&mut self) -> Outcome {
+        let done = if self.saves {
+            let cache = self.history().clone();
+            self.history_store.update(&cache, |h| h.recent.clear()).map(|h| {
+                let left = h.recent.len();
+                self.page.ui.history = Some(h);
+                left
+            })
+        } else {
+            Err(sprawl_shell::reg_backups::WRITES_NOTHING.to_string())
+        };
+        let Some(sp) = self.settings_open.as_mut() else { return Outcome::None };
+        sp.recent_cleared(done);
+        Outcome::Redraw
     }
 
     /// Why a registry backup is not put back now, if it isn't (1.0.16's read-only refusal, then
@@ -475,7 +514,7 @@ impl Next {
                 let next = self.theme_io_effect(out, owner);
                 return self.settings_effect(cx, next);
             }
-            Outcome::AskPutBack(_) | Outcome::PutBack(_) => unreachable!("handled by route_settings_outcome"),
+            Outcome::AskPutBack(_) | Outcome::PutBack(_) | Outcome::ClearRecent => unreachable!("handled by route_settings_outcome"),
             Outcome::Open(Act::OpenBrowserBackups) => {
                 let said = browser_backups_said(sprawl_shell::reg_backups::browser_backup_folder(), |dir| std::process::Command::new(explorer()).arg(dir).spawn().map(|_| ()));
                 if let (Some(text), Some(sp)) = (said, self.settings_open.as_mut()) {
@@ -598,6 +637,20 @@ impl Next {
             for tab in [crate::page::TREE_TAB, crate::page::FILES_TAB] {
                 self.view_command(view, tab, crate::tabs::ViewCmd::Layout);
             }
+        }
+        // the map's settings, as 1.0.16's Save applies them (`pref_apply`): Show treemap and
+        // Options > Map's switches as their menu commands do, smoothing as its menu does, and the
+        // tunings read again; the view, its colours and the rest stay as they are on screen
+        for (key, on) in [("oTreemap", true), ("oTilt", true), ("oNames", true), ("oCushion", true), ("oMirror", true), ("oFree", false), ("oAlloc", false)] {
+            if stored.contains(&key) {
+                self.page.map.switch(key, saved.bool(key).unwrap_or(on));
+            }
+        }
+        if stored.contains(&"aa") {
+            self.page.map.switch(saved.get("aa").unwrap_or("aaMedium"), true);
+        }
+        if stored.iter().any(|key| matches!(*key, "palette" | "lift" | "cushion" | "tilt" | "animate")) {
+            self.page.map.apply_tunings(&saved);
         }
         Some(saved_mode(&saved))
     }

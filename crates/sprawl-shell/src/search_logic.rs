@@ -218,10 +218,20 @@ pub fn gone_note(total: usize, gone: usize, nowhere: usize) -> String {
     match (total, gone, nowhere) {
         (1, 1, _) => "That is gone now; its nearest folder is open.".into(),
         (1, _, _) => "That path is gone.".into(),
-        (_, g, 0) => format!("{g} are gone now; their nearest folders are open."),
-        (_, 0, n) => format!("{n} paths are gone."),
-        (_, g, n) => format!("{g} are gone now; their nearest folders are open. {n} paths are gone."),
+        (_, g, 0) => opened(g),
+        (_, 0, n) => none_open(n),
+        (_, g, n) => format!("{} {}", opened(g), none_open(n)),
     }
+}
+
+/// [`gone_note`]'s part for the `g` gone whose nearest folder was opened.
+fn opened(g: usize) -> String {
+    if g == 1 { "1 is gone now; its nearest folder is open.".into() } else { format!("{g} are gone now; their nearest folders are open.") }
+}
+
+/// [`gone_note`]'s part for the `n` gone with no folder left to open.
+fn none_open(n: usize) -> String {
+    format!("{} {} gone.", crate::format::plural(n as u64, "path"), if n == 1 { "is" } else { "are" })
 }
 
 /// What Search's menu and Delete act on in the scan: [`picked_in_order`], then the map's `tile`
@@ -464,6 +474,11 @@ mod picked_tests {
         assert_eq!(gone_note(1, 1, 0), "That is gone now; its nearest folder is open.");
         assert_eq!(gone_note(1, 0, 1), "That path is gone.");
         assert!(gone_note(4, 2, 1).contains("2 are gone"));
+        // one of several is said in the singular
+        assert_eq!(gone_note(2, 1, 0), "1 is gone now; its nearest folder is open.");
+        assert_eq!(gone_note(2, 0, 1), "1 path is gone.");
+        assert_eq!(gone_note(2, 1, 1), "1 is gone now; its nearest folder is open. 1 path is gone.");
+        assert_eq!(gone_note(5, 2, 3), "2 are gone now; their nearest folders are open. 3 paths are gone.");
     }
 
     #[test]

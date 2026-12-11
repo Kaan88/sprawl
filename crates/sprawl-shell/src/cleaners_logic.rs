@@ -58,9 +58,9 @@ pub fn cl_columns(narrow: bool, kept_open: bool, ai_narrow: bool) -> (bool, bool
 /// The Cleaners tab's status: one line of counts, and the Details sheet's rows with the
 /// folders and reasons in full (proposal 4).
 pub fn status_parts(when: &str, roots: usize, scanning: bool, unread: &[(std::path::PathBuf, String)], out: &[std::path::PathBuf], drive: &str) -> (String, Vec<(&'static str, String)>) {
-    let mut line = vec![format!("Checked {when}"), format!("{roots} folders read")];
+    let mut line = vec![format!("Checked {when}"), format!("{} read", crate::format::plural(roots as u64, "folder"))];
     // the cleaners look at this account's and Windows' folders, wherever the scan is
-    let mut rows = vec![("Read", format!("The {roots} folders the cleaners look at (this account's and Windows' own, whatever drive is scanned), read for this tab {when}."))];
+    let mut rows = vec![("Read", format!("The {} the cleaners look at (this account's and Windows' own, whatever drive is scanned), read for this tab {when}.", crate::format::plural(roots as u64, "folder")))];
     if scanning {
         line.push("a scan is running: this list stays until it ends".into());
     }

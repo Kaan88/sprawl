@@ -11,7 +11,7 @@ pub fn unit_base() -> (f64, [&'static str; 5]) {
 
 pub fn size(v: u64) -> String {
     let (base, labels) = unit_base();
-    if v < base as u64 { return format!("{v} bytes"); }
+    if v < base as u64 { return plural(v, "byte"); }
     let mut amount = v as f64;
     let mut unit = 0;
     while amount >= base && unit < labels.len() - 1 { amount /= base; unit += 1; }
@@ -28,6 +28,17 @@ pub fn thousands(v: u64) -> String {
         out.push(c);
     }
     out
+}
+
+/// `n` and the word for it, one or many: "1 entry", "1,204 entries". The count is written with
+/// [`thousands`]. For a word whose many is its one with an "s", [`plural`].
+pub fn count(n: u64, one: &str, many: &str) -> String {
+    format!("{} {}", thousands(n), if n == 1 { one } else { many })
+}
+
+/// `n` and `word`, with an "s" unless `n` is 1: "1 file", "3 files", "0 bytes", "1,204 items".
+pub fn plural(n: u64, word: &str) -> String {
+    if n == 1 { format!("1 {word}") } else { format!("{} {word}s", thousands(n)) }
 }
 
 pub fn file_type(ext: &str) -> String {
@@ -162,5 +173,24 @@ mod mid_path_tests {
         // one very long last folder is still kept whole (the column trims what is left)
         let one = mid_path(&format!(r"C:\a\b\{}", "x".repeat(50)), 20);
         assert!(one.ends_with(&"x".repeat(50)), "{one}");
+    }
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::{count, plural, size};
+
+    #[test]
+    fn one_of_a_thing_is_said_in_the_singular() {
+        assert_eq!(plural(1, "item"), "1 item");
+        assert_eq!(plural(0, "item"), "0 items");
+        assert_eq!(plural(2, "file"), "2 files");
+        assert_eq!(plural(1_204, "item"), "1,204 items");
+        assert_eq!(count(1, "entry", "entries"), "1 entry");
+        assert_eq!(count(3, "entry", "entries"), "3 entries");
+        // under a kilobyte in either unit base
+        assert_eq!(size(1), "1 byte");
+        assert_eq!(size(0), "0 bytes");
+        assert_eq!(size(512), "512 bytes");
     }
 }

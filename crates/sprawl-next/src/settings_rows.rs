@@ -9,26 +9,16 @@
 use mdshared_ui::settings::{Form, FieldSuffix, Row, RowControls, Style, Value};
 use sprawl_advisor::config::Provider;
 use sprawl_shell::prefs::{self, Kind, Pref, Sec};
-use sprawl_shell::search_logic::{hidden_from, hidden_to};
 use sprawl_shell::wizard_logic;
 
-use crate::settings_data::{not_wired, not_wired_reason, typed, Draft, OPEN_LOCAL, OPEN_ROAMING, RECOVERY};
+use crate::settings_data::{not_wired, not_wired_reason, typed, Draft, OPEN_LOCAL, OPEN_ROAMING, RECOVERY, RECOVERY_HELP};
 
-/// What a row says of what this preview does not read (the keep list, the backups, what the
-/// saved scans take): never a count or a "Nothing yet" it does not know.
-const NOT_READ: &str = sprawl_shell::later::SOON;
+/// What a row says of what a run that reads none of the user's data did not read (the recent
+/// searches, History on disk): never a count or a "Nothing yet" it does not know.
+pub const NOT_READ: &str = "This run reads none of your data.";
 
 /// The registry backups in a run that reads none of the user's data (a picture's, a timed run).
 pub const BACKUPS_NOT_READ: &str = "This run reads none of your data, so it lists no backups.";
-
-/// The results table's columns Settings > Search can hide, by their place in `COL_KEYS` less
-/// one (Name, the first, is always shown).
-pub const COLUMN_TITLES: [&str; 4] = ["Size", "Allocated", "Modified", "Folder"];
-
-/// The words of the row that shows or hides column `title`.
-pub fn column_label(title: &str) -> String {
-    format!("Show the {title} column")
-}
 
 /// What a button in a row does. `NotWired` ones are shown, as the mockup has them, and do
 /// nothing yet: the page says which function of the WinUI front end each one is waiting for.
@@ -43,8 +33,26 @@ pub enum Act {
     /// Opens the folder the browser clean-ups copy a database to before they edit it
     /// (`sprawl_shell::reg_backups::browser_backup_folder`).
     OpenBrowserBackups,
-    /// Nothing yet; the text is the WinUI function that does it.
+    /// Clear recent searches now (1.0.16's `PfB_recentClear`): the window clears them at once,
+    /// pinned ones stay.
+    ClearRecent,
+    /// Restore preference defaults (1.0.16's `PfB_resetAll`): staged in the draft, as a Reset is.
+    RestoreDefaults,
+    /// Nothing yet; the text is the WinUI function that does it, and [`unwired_reason`] what
+    /// the row says.
     NotWired(&'static str),
+}
+
+/// What the row of a button that is not wired says, by the WinUI function it waits for: the AI
+/// rows and MCP's Copy return in 2.1, and so does adding a program folder.
+pub fn unwired_reason(why: &str) -> &'static str {
+    match why.split(':').next().unwrap_or(why) {
+        w if w.starts_with("Wiz") => sprawl_shell::later::AI,
+        "PfB_logOpen" | "PfB_logClear" | "PfB_aiForget" => sprawl_shell::later::AI,
+        "PfB_mcpCopy" => sprawl_shell::later::MCP,
+        "PfB_progAdd" => sprawl_shell::later::PROGRAM_FOLDERS,
+        _ => crate::settings_data::RETURNS_IN_2_1,
+    }
 }
 
 /// What a row stands for.
@@ -54,8 +62,6 @@ pub enum Slot {
     Pref(&'static str),
     /// A fixed drive Search may read (its root, `D:\`).
     Drive(String),
-    /// A column of the results table, by its place in `COL_KEYS`.
-    Column(usize),
     /// An entry of a list kept in the draft (`programFolders`), with its Remove button: its
     /// place in the whole list.
     Item(&'static str, usize),
@@ -340,8 +346,8 @@ impl<'a> Rows<'a> {
         match p.key {
             "programFolders" => {
                 let paths = sprawl_advisor::program_folders::parse(self.d.get("programFolders")).unwrap_or_default();
-                // TODO(wizard.rs `PfB_progAdd`): Add folder opens the system's folder dialog and
-                // checks the pick with `wizard_logic::checked_program_folder`.
+                // Sprawl 2.1 (wizard.rs `PfB_progAdd`): Add folder opens the system's folder dialog
+                // and checks the pick with `wizard_logic::checked_program_folder`.
                 let help = if paths.is_empty() { "Nothing added yet. Program Files is always checked." } else { "Program Files is always checked." };
                 self.action(Act::NotWired("PfB_progAdd: the folder dialog and checked_program_folder"), p.label, "Add folder\u{2026}", help);
                 // a page of them at a time, as the WinUI front end shows them (`page_range`)
@@ -370,21 +376,14 @@ impl<'a> Rows<'a> {
                 }
                 self.pages("searchDrivesOn", "Drives", range, env.drives.len(), pages);
             }
-            "searchColumns" => {
-                let hidden = hidden_from(self.d.get("searchColumns"));
-                for (i, title) in COLUMN_TITLES.iter().enumerate() {
-                    let at = i + 1;
-                    self.add(Slot::Column(at), |id| Row::toggle(id, column_label(title), hidden & (1 << at) == 0));
-                }
-            }
             "recentSearches" => {
-                // TODO(wizard.rs `PfB_recentClear`): clears the recent searches of the Search tab.
+                // 1.0.16's `PfB_recentClear`: the recent searches go, the pinned ones stay
                 let said = match env.recent {
-                    Some(1) => "1 kept".to_string(),
-                    Some(n) => format!("{n} kept"),
+                    Some(0) => "None kept".to_string(),
+                    Some(n) => format!("{} kept", sprawl_shell::format::thousands(n as u64)),
                     None => NOT_READ.to_string(),
                 };
-                self.action(Act::NotWired("PfB_recentClear: clear the recent searches"), p.label, "Clear recent searches now", &said);
+                self.action(Act::ClearRecent, p.label, "Clear recent searches now", &said);
             }
             "neverTouch" => {
                 // Add and Remove act at once on the Advisor's memory, saved at once (1.0.16's
@@ -514,11 +513,10 @@ impl<'a> Rows<'a> {
                 self.action(Act::OpenLocal, "Scan history, logs and caches", "Open Local data", "%LOCALAPPDATA%\\Sprawl");
                 self.header("Recovery");
                 self.key = Some(RECOVERY);
-                // TODO(wizard.rs `PfB_resetAll`): the reset itself is `Draft::reset` over every
-                // setting (`reset_plan`), but it also resets the Theme page's picks, the AI
-                // provider and the administrator switches, which this page does not hold yet.
-                self.action(Act::NotWired("PfB_resetAll: reset every preference, the Theme page, the AI provider and the administrator switches"), "Put every preference back to its default", "Restore preference defaults\u{2026}", "");
-                self.describe("Recovery", "Keeps scan history, the keep list and what the Advisor remembers.");
+                // 1.0.16's `PfB_resetAll`: every preference's default staged, and the Theme page's
+                // (`Draft::restore_all`)
+                self.action(Act::RestoreDefaults, "Put every preference back to its default", "Restore preference defaults\u{2026}", "");
+                self.describe("Recovery", RECOVERY_HELP);
             }
             _ => {}
         }
@@ -539,7 +537,7 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
             r.header(name);
         }
         for key in *keys {
-            let Some(p) = prefs::get(key) else { continue };
+            let Some(p) = prefs::get(key).filter(|p| !crate::settings_data::left_out(p.key)) else { continue };
             match *key {
                 // the five permissions sit under the switch they depend on, after the warning
                 "adminShellMenu" => {
@@ -695,26 +693,10 @@ impl Built {
                 continue;
             }
             let Slot::Pref(key) = slot else {
-                match slot {
-                    // the AI rows: shown as the draft of a provider that is saved by the AI step
-                    Slot::Act(Act::NotWired(why)) if why.starts_with("Wiz") || matches!(why.split(':').next(), Some("PfB_logOpen" | "PfB_logClear" | "PfB_aiForget")) => {
-                        self.form.set_disabled(id, Some(sprawl_shell::later::AI.into()));
-                    }
-                    Slot::Act(Act::NotWired(why)) if why.starts_with("PfB_mcpCopy") => {
-                        self.form.set_disabled(id, Some(sprawl_shell::later::MCP.into()));
-                    }
-                    // every other button that is not wired yet belongs to 2.0
-                    Slot::Act(Act::NotWired(_)) => {
-                        self.form.set_disabled(id, Some(sprawl_shell::later::SOON.into()));
-                    }
-                    // the columns and the drives follow the setting they are kept in
-                    Slot::Column(_) if not_wired("searchColumns") => {
-                        self.form.set_disabled(id, Some(not_wired_reason("searchColumns").into()));
-                    }
-                    Slot::Drive(_) if not_wired("searchDrivesOn") => {
-                        self.form.set_disabled(id, Some(not_wired_reason("searchDrivesOn").into()));
-                    }
-                    _ => {}
+                // the AI rows (shown as the draft of a provider that is saved by the AI step),
+                // MCP's Copy and Add folder: each says when it returns
+                if let Slot::Act(Act::NotWired(why)) = slot {
+                    self.form.set_disabled(id, Some(unwired_reason(why).into()));
                 }
                 continue;
             };
@@ -748,49 +730,34 @@ impl Built {
         if !values {
             return;
         }
-        // the drives and the columns follow the lists the draft keeps
+        // the drives follow the list the draft keeps
         let on: Vec<String> = d.get("searchDrivesOn").split(',').map(|s| s.trim().to_lowercase()).collect();
-        let hidden = hidden_from(d.get("searchColumns"));
         for (i, slot) in self.slots.iter().enumerate() {
-            match slot {
-                Slot::Drive(root) => {
-                    self.form.set_value(i as u32 + 1, Value::Bool(on.contains(&root.to_lowercase())));
-                }
-                Slot::Column(at) => {
-                    self.form.set_value(i as u32 + 1, Value::Bool(hidden & (1 << at) == 0));
-                }
-                _ => {}
+            if let Slot::Drive(root) = slot {
+                self.form.set_value(i as u32 + 1, Value::Bool(on.contains(&root.to_lowercase())));
             }
         }
     }
 }
 
-/// The new `searchColumns` or `searchDrivesOn` value after `slot` was switched to `on`.
+/// The new `searchDrivesOn` value after `slot` was switched to `on`.
 pub fn list_after(d: &Draft, slot: &Slot, on: bool) -> Option<(&'static str, String)> {
     match slot {
         Slot::Drive(root) => {
             let changes = [(root, on)];
             Some(("searchDrivesOn", wizard_logic::search_drives_draft(Some(&d.get("searchDrivesOn").to_string()), changes)))
         }
-        Slot::Column(at) => {
-            let mut hidden = hidden_from(d.get("searchColumns"));
-            if on {
-                hidden &= !(1 << at);
-            } else {
-                hidden |= 1 << at;
-            }
-            Some(("searchColumns", hidden_to(hidden)))
-        }
         _ => None,
     }
 }
 
-/// How many settings section `sec` has: the ones the groups list, or the Theme page's options.
+/// How many settings section `sec` shows: the ones the groups list (less those 2.0 leaves out),
+/// or the Theme page's options.
 pub fn count(sec: Sec) -> usize {
     if sec == Sec::Theme {
         sprawl_shell::theme_options::OPTS.len()
     } else {
-        sec.groups().iter().map(|g| g.1.len()).sum()
+        sec.groups().iter().flat_map(|g| g.1.iter()).filter(|k| !crate::settings_data::left_out(k)).count()
     }
 }
 
@@ -802,5 +769,56 @@ pub fn reset_keys(sec: Sec, only: Option<&str>) -> Vec<&'static str> {
     match only {
         Some(name) => groups.iter().find(|g| g.0 == name).map_or_else(Vec::new, |g| g.1.to_vec()),
         None => groups.iter().flat_map(|g| g.1.iter().copied()).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings_data::{Env, Store};
+    use sprawl_shell::settings::Settings;
+
+    /// Section `sec`'s form as the page shows it: built, and its disabled marks put on.
+    fn section(env: Env, sec: Sec) -> Built {
+        let d = Draft::new(Settings::default(), env, Store::Never);
+        let mut b = build(&d, sec, None, 0);
+        b.refresh(&d, false);
+        b
+    }
+
+    fn described(b: &Built, id: u32) -> Option<&str> {
+        b.marks.iter().find_map(|(at, m)| match m {
+            Mark::Describe(t) if *at == id => Some(t.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Clear recent searches now is a button that acts (1.0.16's `PfB_recentClear`), with how
+    /// many are kept under its label, or that this run read none.
+    #[test]
+    fn the_recent_searches_row_counts_them_and_its_button_clears_them() {
+        for (recent, said) in [(Some(12), "12 kept"), (Some(1), "1 kept"), (Some(0), "None kept"), (None, NOT_READ)] {
+            let env = Env { recent, ..Env::demo() };
+            let b = section(env, Sec::Search);
+            let id = b.id_of("recentSearches").unwrap();
+            assert_eq!(b.slot(id), Some(&Slot::Act(Act::ClearRecent)));
+            assert_eq!(described(&b, id), Some(said));
+            assert_eq!(b.form.disabled_reason(id), None, "pressable");
+        }
+    }
+
+    /// Restore preference defaults is a button that acts, with what it keeps under Recovery;
+    /// Add folder is greyed with when it returns.
+    #[test]
+    fn restore_acts_and_add_folder_says_it_returns_in_2_1() {
+        let b = section(Env::demo(), Sec::Data);
+        let id = b.id_of(RECOVERY).unwrap();
+        assert_eq!(b.slot(id), Some(&Slot::Act(Act::RestoreDefaults)));
+        assert_eq!(b.form.disabled_reason(id), None);
+        assert!(b.group_help.iter().any(|(h, t)| h == "Recovery" && t == RECOVERY_HELP));
+        let b = section(Env::demo(), Sec::Scanning);
+        let id = b.id_of("programFolders").unwrap();
+        assert_eq!(b.form.disabled_reason(id), Some(sprawl_shell::later::PROGRAM_FOLDERS));
+        assert_eq!(unwired_reason("PfB_progAdd: the folder dialog and checked_program_folder"), sprawl_shell::later::PROGRAM_FOLDERS);
     }
 }

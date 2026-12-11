@@ -31,7 +31,7 @@ pub fn overwrite_question(t: &Tree, picked: &[(usize, PathBuf)], total: u64, siz
         let (n, path) = &picked[0];
         let node = &t.nodes[*n];
         let what = if node.is_dir {
-            format!("{} files in {} folders, {}", node.files, node.folders, size(node.size))
+            format!("{} in {}, {}", crate::format::plural(node.files, "file"), crate::format::plural(node.folders, "folder"), size(node.size))
         } else {
             size(node.size)
         };
@@ -43,7 +43,7 @@ pub fn overwrite_question(t: &Tree, picked: &[(usize, PathBuf)], total: u64, siz
         if picked.len() > 12 {
             body.push_str(&format!("...and {} more\n", picked.len() - 12));
         }
-        body.push_str(&format!("\n{} items, {}\n\n", picked.len(), size(total)));
+        body.push_str(&format!("\n{}, {}\n\n", crate::format::plural(picked.len() as u64, "item"), size(total)));
     }
     body.push_str("Sprawl will:\n");
     body.push_str("- overwrite every file once with random data, from its start to the end of the space it takes on disk (a sparse file only where its data is);\n");

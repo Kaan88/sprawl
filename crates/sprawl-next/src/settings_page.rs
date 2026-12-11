@@ -63,6 +63,13 @@ pub const SCROLL: &str = "settings-text-scroll";
 /// The timer of the Find box (its held keys and menu).
 pub const FIND_TIMER: &str = "settings-find";
 
+/// What the bar says after Clear recent searches now.
+pub const RECENT_CLEARED: &str = "Recent searches cleared. Pinned searches stay.";
+/// What the bar says after Restore preference defaults (1.0.16's words, in this page's voice),
+/// and the sentence added when Sprawl is not elevated.
+pub const RESTORED: &str = "Your preferences are back to their defaults, apart from those that return in Sprawl 2.1. Press Save to keep that, or Cancel to keep them as they were.";
+pub const RESTORED_ADMIN: &str = " Administrator permissions are unchanged unless Sprawl runs as administrator.";
+
 /// What the toolkit's shaped text selection needs of the window: its fonts, the time, the scale.
 struct Shaped<'a> {
     gfx: &'a mut Gfx,
@@ -108,6 +115,9 @@ pub enum Outcome {
     /// it at once and gives the page what it says and the list as it is now
     /// ([`SettingsPage::keep_done`]).
     Keep(crate::tabs::KeepEdit),
+    /// Clear recent searches now: the window clears Search's recent searches at once (the
+    /// pinned ones stay) and gives the page what it did ([`SettingsPage::recent_cleared`]).
+    ClearRecent,
     /// A key the page does not use.
     Unused,
 }
@@ -413,6 +423,20 @@ impl SettingsPage {
         // the row now under it (the next Keep's Remove)
         self.keep_swallow = true;
         self.remake();
+    }
+
+    /// The window's answer to Clear recent searches now ([`Outcome::ClearRecent`]): how many
+    /// recent searches are kept now, or why they could not be cleared.
+    pub fn recent_cleared(&mut self, done: Result<usize, String>) {
+        match done {
+            Ok(n) => {
+                self.draft.env.recent = Some(n);
+                self.note = Some((RECENT_CLEARED.into(), false));
+            }
+            Err(why) => self.note = Some((why, true)),
+        }
+        self.remake();
+        self.reveal = Some("recentSearches");
     }
 
     /// Opens section `sec`, with its first group.
@@ -1744,7 +1768,7 @@ impl SettingsPage {
                     self.remake();
                 }
             }
-            Slot::Drive(_) | Slot::Column(_) => {
+            Slot::Drive(_) => {
                 if let Some((key, v)) = settings_rows::list_after(&self.draft, slot, matches!(value, Value::Bool(true))) {
                     self.draft.set(key, v);
                     self.edits += 1;
@@ -1796,6 +1820,11 @@ impl SettingsPage {
                 Outcome::Redraw
             }
             Slot::Act(a @ (Act::OpenRoaming | Act::OpenLocal | Act::OpenBrowserBackups)) => Outcome::Open(*a),
+            Slot::Act(Act::ClearRecent) => {
+                self.note = None;
+                Outcome::ClearRecent
+            }
+            Slot::Act(Act::RestoreDefaults) => self.restore_defaults(),
             Slot::Backup(i) => Outcome::AskPutBack(*i),
             Slot::Act(Act::HistoryClear) => {
                 self.note = None;
@@ -1812,8 +1841,7 @@ impl SettingsPage {
                 Outcome::Keep(crate::tabs::KeepEdit::Remove(std::path::PathBuf::from(path)))
             }
             Slot::Act(Act::NotWired(why)) => {
-                let _ = why;
-                self.note = Some((sprawl_shell::later::SOON.into(), false));
+                self.note = Some((settings_rows::unwired_reason(why).into(), false));
                 Outcome::Redraw
             }
             Slot::Pref("uninstaller") => {
@@ -1897,6 +1925,19 @@ impl SettingsPage {
         let what = only.unwrap_or_else(|| sec.title().to_string());
         self.note = Some((format!("{what} is back to its defaults. Press Save to keep that."), false));
         Outcome::Redraw
+    }
+
+    /// Restore preference defaults, as 1.0.16's `PfB_resetAll` does it: every preference's
+    /// default and the Theme page's own staged in the draft, not asked first; Save writes them,
+    /// Cancel keeps the preferences ([`Draft::restore_all`](settings_data::Draft::restore_all)).
+    /// The light or dark goes back to Like Windows on screen at once, as a Theme pick does.
+    pub fn restore_defaults(&mut self) -> Outcome {
+        self.draft.restore_all();
+        self.looks_changed();
+        let admin = if self.draft.env.elevated { "" } else { RESTORED_ADMIN };
+        self.note = Some((format!("{RESTORED}{admin}"), false));
+        self.reveal = Some(settings_data::RECOVERY);
+        Outcome::Mode(self.draft.index(MODE_KEY))
     }
 
     /// Opens the dropdown of setting or Theme option `key` as a click on it would (a picture's
@@ -2460,6 +2501,79 @@ mod tests {
         assert!(r.page.note().is_some_and(|(t, _)| t.starts_with("Cleanup choices is back")));
     }
 
+    /// The button of row `key` in the section on screen, as drawn.
+    fn button_of(r: &mut Rig, key: &str) -> Rect {
+        let b = r.page.built[r.page.section()].as_ref().expect("the section is built");
+        let id = b.id_of(key).expect("the row is in the section");
+        let i = b.form.rows().iter().position(|row| row.id() == Some(id)).unwrap();
+        let at = b.form.control_rect(i);
+        assert!(at.w > 0.0, "{key}: its button is drawn");
+        at
+    }
+
+    /// Restore preference defaults, as 1.0.16's `PfB_resetAll`: not asked first, every
+    /// preference's default and the Theme page's own staged (the light or dark shown at once),
+    /// the administrator switches left as they are unless Sprawl is elevated. Save writes them,
+    /// and keeps the program folders and every key the page does not know.
+    #[test]
+    fn restore_preference_defaults_stages_every_default_and_save_keeps_the_rest() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        std::fs::write(r.file(), "settingsSchema=1\r\nkeepMe=1\r\noHeader=0\r\ndecimal=1\r\ntuneLaterDays=45\r\ntheme=2\r\noTreemap=0\r\nprogramFolders=D:\\Programs\r\nalertLow=1\r\n").unwrap();
+        let mut env = Env::demo();
+        env.admin = vec![("adminShellMenu", true)];
+        r.page = SettingsPage::new(Settings::load_from(&r.file()), env, Store::File(r.file()), 0);
+        r.page.draft.apply_preset(1);
+        assert_ne!(*r.page.draft.picks(), sprawl_shell::theme_options::Picks::default());
+        open(&mut r, Sec::Data);
+        let restore = button_of(&mut r, settings_data::RECOVERY);
+        assert_eq!(r.click(restore), Outcome::Mode(0), "Like Windows, shown at once");
+        assert!(r.page.asking().is_none(), "nothing is asked, as in 1.0.16");
+        assert_eq!(r.page.note(), Some((format!("{RESTORED}{RESTORED_ADMIN}").as_str(), false)));
+        let v = |k| r.page.value(k).to_string();
+        assert_eq!((v("oHeader"), v("decimal"), v("tuneLaterDays"), v("theme"), v("oTreemap")), ("1".into(), "0".into(), "30".into(), "0".into(), "1".into()));
+        assert_eq!(v("programFolders"), "D:\\Programs", "not a preference");
+        assert_eq!(v("adminShellMenu"), "1", "not elevated: unchanged");
+        assert_eq!(v("alertLow"), "1", "returns in 2.1: as saved, as the bar says");
+        assert_eq!(*r.page.draft.picks(), sprawl_shell::theme_options::Picks::default());
+        assert!(r.page.draft.custom().is_none());
+        assert!(!std::fs::read_to_string(r.file()).unwrap().contains("decimal=0"), "staged, not written");
+        let Outcome::Saved(keys) = r.page.save() else { panic!("saved: {:?}", r.page.note()) };
+        assert!(keys.contains(&"oHeader") && keys.contains(&"decimal") && keys.contains(&"oTreemap"), "{keys:?}");
+        let saved = Settings::load_from(&r.file());
+        assert_eq!((saved.get("keepMe"), saved.get("programFolders")), (Some("1"), Some("D:\\Programs")), "kept");
+        assert_eq!((saved.bool("oHeader"), saved.bool("decimal"), saved.bool("oTreemap")), (Some(true), Some(false), Some(true)));
+        assert_eq!(saved.num("tuneLaterDays"), Some(30.0));
+        // elevated, the administrator switches go back to their defaults too, and nothing more
+        // is said of them
+        let mut env = Env::demo();
+        env.elevated = true;
+        env.admin = vec![("adminShellMenu", true)];
+        r.page = SettingsPage::new(Settings::load_from(&r.file()), env, Store::File(r.file()), 0);
+        assert_eq!(r.page.restore_defaults(), Outcome::Mode(0));
+        assert_eq!(r.page.value("adminShellMenu"), "0");
+        assert_eq!(r.page.note(), Some((RESTORED, false)));
+        // Cancel keeps the preferences
+        let _ = r.page.cancel();
+        assert_eq!(r.page.value("adminShellMenu"), "1");
+    }
+
+    /// Clear recent searches now asks the window to clear them, and shows what it did: the
+    /// count under the label, and the bar's line (or why not, as a problem).
+    #[test]
+    fn clear_recent_searches_asks_the_window_and_shows_what_it_did() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        open(&mut r, Sec::Search);
+        let clear = button_of(&mut r, "recentSearches");
+        assert_eq!(r.click(clear), Outcome::ClearRecent);
+        r.page.recent_cleared(Ok(0));
+        assert_eq!(r.page.draft.env.recent, Some(0));
+        assert_eq!(r.page.note(), Some((RECENT_CLEARED, false)));
+        assert!(!r.page.draft.dirty(), "nothing for Save: it acted at once");
+        r.page.recent_cleared(Err(sprawl_shell::reg_backups::WRITES_NOTHING.into()));
+        assert_eq!(r.page.note(), Some((sprawl_shell::reg_backups::WRITES_NOTHING, true)));
+        assert_eq!(r.page.draft.env.recent, Some(0), "the count stays as it was");
+    }
+
     #[test]
     fn find_a_setting_names_it_and_jumps_to_its_row() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
@@ -2849,11 +2963,16 @@ mod tests {
         assert_eq!(r.page.draft.get("programFolders"), "C:\\Windows\\System32", "the first folder is gone from the draft");
         assert!(r.page.draft.dirty());
         assert!(!std::fs::read_to_string(r.file()).unwrap().contains("programFolders"), "and only from the draft");
-        // Add folder is not wired: pressing it says so and changes nothing
+        // Add folder returns in 2.1: its row is greyed with that, and a press that got through
+        // says so and changes nothing
+        let rows = r.page.built[r.page.section()].as_ref().unwrap();
+        let add = rows.id_of("programFolders").unwrap();
+        assert!(matches!(rows.slot(add), Some(Slot::Act(Act::NotWired(_)))));
+        assert_eq!(rows.form.disabled_reason(add), Some(sprawl_shell::later::PROGRAM_FOLDERS));
         let draft = r.page.draft.get("programFolders").to_string();
         let out = r.page.pressed(Some(&Slot::Act(Act::NotWired("PfB_progAdd"))), None);
         assert_eq!(out, Outcome::Redraw);
-        assert!(r.page.note().is_some_and(|(t, _)| t == sprawl_shell::later::SOON));
+        assert!(r.page.note().is_some_and(|(t, _)| t == sprawl_shell::later::PROGRAM_FOLDERS));
         assert_eq!(r.page.draft.get("programFolders"), draft);
     }
 
@@ -3136,9 +3255,21 @@ mod tests {
         r.page = SettingsPage::new(Settings::default(), env, Store::Never, 0);
         open(&mut r, Sec::Ai);
         assert!(r.page.row_rect("aiWebLookup").is_none(), "hidden with no provider, as in the WinUI front end");
+        // Show treemap is saved and acts (as Options > Show > Map); the Search columns' switches
+        // are not shown in 2.0 (the results table's column menu shows and hides them), and
+        // Results keeps its other row
         open(&mut r, Sec::General);
         let why = r.page.find_shown(|b| b.id_of("oTreemap").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
-        assert_eq!(why.as_deref(), Some(sprawl_shell::later::SOON));
+        assert_eq!(why, None);
+        open(&mut r, Sec::Search);
+        assert!(r.page.row_rect("searchColumns").is_none());
+        assert!(r.page.row_rect("searchMaxHits").is_some());
+        let labels = r.page.find_shown(|b| Some(b.form.rows().iter().filter_map(|row| match row {
+            mdshared_ui::settings::Row::Toggle { label, .. } => Some(label.clone()),
+            _ => None,
+        }).collect::<Vec<_>>())).unwrap();
+        assert!(labels.iter().all(|l| !l.contains("column")), "{labels:?}");
+        assert_eq!(settings_rows::count(Sec::Search), 5);
     }
 
     /// 2.0 has no alerts: every alert row is fixed with the note that they return in 2.1, and
@@ -3246,11 +3377,11 @@ mod tests {
             }
         }
         assert!(seen >= 12, "{seen} unwired buttons walked");
-        // a press on one that still got through says the one wording and changes nothing
+        // a press on one that still got through says its row's reason and changes nothing
         let draft = r.page.draft.get("programFolders").to_string();
-        for what in ["PfB_keepAdd: memory::keep_path of the typed path", "PfB_regBack: registry_put_back"] {
+        for (what, said) in [("PfB_keepAdd: memory::keep_path of the typed path", crate::settings_data::RETURNS_IN_2_1), ("PfB_mcpCopy: MCP returns in Sprawl 2.1", sprawl_shell::later::MCP), ("WizModel", sprawl_shell::later::AI)] {
             let _ = r.page.pressed(Some(&Slot::Act(Act::NotWired(what))), None);
-            assert!(r.page.note().is_some_and(|(t, _)| t == sprawl_shell::later::SOON));
+            assert!(r.page.note().is_some_and(|(t, _)| t == said), "{what}");
         }
         assert_eq!(r.page.draft.get("programFolders"), draft);
     }
@@ -3362,7 +3493,7 @@ mod tests {
         // with the lists read (the stand-ins), they are shown as they are
         r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);
-        assert!(notes(&mut r.page).iter().all(|l| l != sprawl_shell::later::SOON && l != settings_rows::BACKUPS_NOT_READ && l != "Couldn't read the Keep list."));
+        assert!(notes(&mut r.page).iter().all(|l| l != settings_rows::NOT_READ && l != settings_rows::BACKUPS_NOT_READ && l != "Couldn't read the Keep list."));
     }
 
     /// Ten fixed drives at the smallest window: Search's drive rows come a page at a time, so its
@@ -3571,7 +3702,8 @@ mod tests {
             open(&mut r, sec);
             assert_eq!(r.page.geo.chevrons, 0, "{sec:?}: no chevron in the wide rail");
         }
-        for sec in [Sec::History, Sec::Search, Sec::Theme] {
+        // (Search, without the column switches 2.0 leaves out, fits the smallest window whole)
+        for sec in [Sec::History, Sec::Cleaning, Sec::Theme] {
             let mut r = Rig::new(crate::page::MIN_SIZE, 1.0, true);
             open(&mut r, sec);
             // every other section but Data (one group) and AI-style single-group ones has one

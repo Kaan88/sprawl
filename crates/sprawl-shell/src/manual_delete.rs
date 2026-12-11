@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use sprawl_core::{Tree, ROOT};
 
+use crate::format::plural;
+
 /// Why no Delete may start now: another job, a read-only run, a clean-up or other file operation.
 pub const BUSY: &str = "Deletion waits until scanning, Check again and other file operations finish; screenshot runs cannot delete.";
 /// One Delete at a time: a hand-picked one may be checking before its question.
@@ -267,8 +269,8 @@ pub fn question_one(t: &Tree, n: usize, permanent: bool, picked: Picked, size: &
     let (warning, warned, unnamed) = if picked == Picked::ByHand { named_warning_left(t, &[n], &sprawl_advisor::safety::Never::default_list()) } else { (String::new(), None, Vec::new()) };
     let node = &t.nodes[n];
     let what = match (node.is_dir, permanent) {
-        (true, true) => format!("Delete this folder permanently? It can't be brought back.\n\n{} files in {} folders, {}", node.files, node.folders, size(node.size)),
-        (true, false) => format!("Move this folder to the Recycle Bin?\n\n{} files in {} folders, {}", node.files, node.folders, size(node.size)),
+        (true, true) => format!("Delete this folder permanently? It can't be brought back.\n\n{} in {}, {}", plural(node.files, "file"), plural(node.folders, "folder"), size(node.size)),
+        (true, false) => format!("Move this folder to the Recycle Bin?\n\n{} in {}, {}", plural(node.files, "file"), plural(node.folders, "folder"), size(node.size)),
         (false, true) => format!("Delete this file permanently? It can't be brought back.\n\n{}", size(node.size)),
         (false, false) => format!("Move this file to the Recycle Bin?\n\n{}", size(node.size)),
     };
@@ -280,14 +282,17 @@ pub fn question_one(t: &Tree, n: usize, permanent: bool, picked: Picked, size: &
 }
 
 /// The question for deleting `nodes` of `t` (1.0.16's `delete_nodes`): the first twelve listed.
+/// One item can come here too (Tree View's marks of a folder and what is in it are the folder
+/// alone): it is asked about as one.
 pub fn question_many(t: &Tree, nodes: &[usize], permanent: bool, picked: Picked, size: &dyn Fn(u64) -> String) -> Question {
     let total: u64 = nodes.iter().map(|&n| t.nodes[n].size).sum();
     let list: String = nodes.iter().take(12).map(|&n| format!("{}\n", t.path_of(n).display())).collect();
-    let more = if nodes.len() > 12 { format!("...and {} more\n", nodes.len() - 12) } else { String::new() };
-    let what = if permanent {
-        format!("Delete these {} items permanently? They can't be brought back.\n\n{}", nodes.len(), size(total))
-    } else {
-        format!("Move these {} items to the Recycle Bin?\n\n{}", nodes.len(), size(total))
+    let more = if nodes.len() > 12 { format!("...and {} more\n", crate::format::thousands((nodes.len() - 12) as u64)) } else { String::new() };
+    let what = match (nodes.len(), permanent) {
+        (1, true) => format!("Delete this item permanently? It can't be brought back.\n\n{}", size(total)),
+        (1, false) => format!("Move this item to the Recycle Bin?\n\n{}", size(total)),
+        (n, true) => format!("Delete these {} items permanently? They can't be brought back.\n\n{}", crate::format::thousands(n as u64), size(total)),
+        (n, false) => format!("Move these {} items to the Recycle Bin?\n\n{}", crate::format::thousands(n as u64), size(total)),
     };
     let (title, yes) = title_yes(permanent);
     let (warning, warned, unnamed) = if picked == Picked::ByHand { named_warning_left(t, nodes, &sprawl_advisor::safety::Never::default_list()) } else { (String::new(), None, Vec::new()) };
@@ -1564,7 +1569,7 @@ mod tests {
         let size = |b: u64| format!("{b} B");
         let q = question_one(&t, d, false, Picked::ByHand, &size);
         assert_eq!((q.title, q.yes, q.danger), ("Move to the Recycle Bin?", "Move to the Recycle Bin", false));
-        assert!(q.text.starts_with("Move this folder to the Recycle Bin?\n\n1 files in 0 folders, 10 B\n\n"), "{}", q.text);
+        assert!(q.text.starts_with("Move this folder to the Recycle Bin?\n\n1 file in 0 folders, 10 B\n\n"), "{}", q.text);
         assert!(q.text.ends_with(left_alone(Picked::ByHand, false)));
         let q = question_one(&t, f, true, Picked::Strict, &size);
         assert_eq!((q.title, q.yes, q.danger), ("Delete permanently?", "Delete for good", true));
@@ -1572,6 +1577,18 @@ mod tests {
         assert!(q.text.ends_with(left_alone(Picked::Strict, false)));
         let q = question_many(&t, &[d, f], false, Picked::ByHand, &size);
         assert!(q.text.starts_with("Move these 2 items to the Recycle Bin?\n\n20 B\n\n"), "{}", q.text);
+        let q2 = question_many(&t, &[d, f], true, Picked::ByHand, &size);
+        assert!(q2.text.starts_with("Delete these 2 items permanently? They can't be brought back.\n\n20 B\n\n"), "{}", q2.text);
+        // one item that came through the list (a folder marked with what is in it) is one
+        let one = question_many(&t, &[d], false, Picked::ByHand, &size);
+        assert!(one.text.starts_with("Move this item to the Recycle Bin?\n\n10 B\n\n"), "{}", one.text);
+        let one = question_many(&t, &[f], true, Picked::ByHand, &size);
+        assert!(one.text.starts_with("Delete this item permanently? It can't be brought back.\n\n10 B\n\n"), "{}", one.text);
+        assert_eq!((one.title, one.yes, one.danger), ("Delete permanently?", "Delete for good", true));
+        assert_eq!(one.paths, [base.join("f.bin")]);
+        // a long list's count has its thousands marked
+        let many: Vec<usize> = std::iter::repeat_n(f, 1500).collect();
+        assert!(question_many(&t, &many, true, Picked::Strict, &size).text.starts_with("Delete these 1,500 items permanently?"));
         assert_eq!(q.paths, [base.join("d"), base.join("f.bin")]);
         let found = sprawl_advisor::clean::Surprises { new: vec![base.join("d").join("n")], new_count: 1, ..Default::default() };
         let (text, danger) = q.shown(Some(&found));
