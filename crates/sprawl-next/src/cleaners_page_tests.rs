@@ -696,7 +696,7 @@ fn everything_drawn_is_inside_the_pane_and_the_three_columns_split_it() {
                     assert!(r.y >= geo.list.y - 0.5 && r.bottom() <= geo.list.bottom() + 0.5, "{hit:?} at {r:?} outside the list {:?}", geo.list);
                 }
                 // the details' buttons and links are inside the pane's width
-                if matches!(hit, Hit::Files | Hit::Explorer | Hit::AskPart | Hit::KeepMore | Hit::Definition) {
+                if matches!(hit, Hit::Files | Hit::Explorer | Hit::KeepMore | Hit::Definition) {
                     assert!(r.x >= geo.side.x - 0.5 && r.right() <= geo.side.right() + 0.5, "{hit:?} at {r:?} outside the details {:?} ({w}x{h})", geo.side);
                 }
             }
@@ -2398,4 +2398,39 @@ fn the_first_read_keeps_its_own_rules_when_the_advisor_installs_the_memory_first
     assert!(pg.memory.check_owed());
     assert!(pg.poll() && pg.report().is_some());
     assert!(!pg.memory.check_owed(), "made with the rules of the memory it read: what was owed is settled");
+}
+
+/// The AI and community lists have no button that acts on the AI or the community (Fetch now,
+/// Approve, Dismiss, Ask the AI): only the lists' own scrolling, the left-out entries' fold and
+/// the rail. What they say is that those return in 2.1.
+#[test]
+fn the_community_proposed_and_unknown_lists_hold_no_ai_or_download_button() {
+    for entry in [Entry::Community, Entry::Proposed, Entry::Unknown] {
+        for (w, h) in [(1360.0, 860.0), (900.0, 560.0)] {
+            let mut pg = page();
+            pg.act(&Hit::Rail(entry));
+            let (_, geo) = drawn(&mut pg, w, h, true);
+            for (r, hit) in &geo.hits {
+                if r.x >= geo.list.x - 0.5 {
+                    assert!(matches!(hit, Hit::ListBar | Hit::SideBar | Hit::PaneDetails | Hit::PaneAsk | Hit::LeftOut | Hit::StatusDetails | Hit::Review | Hit::Preview | Hit::TickSafe | Hit::GoalTick | Hit::Goal | Hit::Why(_)), "{entry:?} at {w}x{h}: {hit:?} at {r:?}");
+                }
+            }
+            assert!(!geo.hits.iter().any(|(_, h)| matches!(h, Hit::Usual)), "{entry:?}: no usual ticks on an AI or community list");
+        }
+    }
+}
+
+#[test]
+fn the_cleaners_ask_the_ai_tab_shows_a_pane_with_no_details_and_picking_a_part_brings_them_back() {
+    let mut pg = page();
+    pg.act(&Hit::App("app.firefox".into()));
+    pg.act(&Hit::Part("web.firefox-cache".into()));
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(hit_rect(&geo, &Hit::PaneAsk).is_some() && hit_rect(&geo, &Hit::PaneDetails).is_some());
+    pg.act(&Hit::PaneAsk);
+    assert!(pg.ask);
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(hit_rect(&geo, &Hit::Files).is_none() && hit_rect(&geo, &Hit::Explorer).is_none(), "the AI pane holds no part's buttons");
+    pg.act(&Hit::Part("web.firefox-cache".into()));
+    assert!(!pg.ask);
 }

@@ -46,7 +46,6 @@ use mdshared_ui::host::{Button, Cx, Event};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::press::Armed;
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
-use sprawl_advisor::config::Provider;
 use sprawl_advisor::finding::Group as FGroup;
 use sprawl_advisor::memory::Memory;
 use sprawl_advisor::{Finding, Remedy, Risk};
@@ -65,12 +64,12 @@ use crate::tabs::{Background, Body, Frame, Picture, Took};
 pub type Shared = Rc<RefCell<CleanersPage>>;
 
 /// What the Ask the AI tab says, and the rail entries this step leaves out.
-pub const NOT_HERE_AI: &str = "Not available here: this preview does not ask the AI.";
-pub const NOT_HERE_GROWTH: &str = "Not available here: Growth comes with History's step.";
-pub const NOT_HERE_REMEMBERED: &str = "Not available here: what you kept, rules and learning are changed in 1.0.16's Remembered for now.";
+pub const NOT_HERE_AI: &str = sprawl_shell::later::AI;
+pub const NOT_HERE_GROWTH: &str = sprawl_shell::later::SOON;
+pub const NOT_HERE_REMEMBERED: &str = sprawl_shell::soon!("Changing what you kept, the rules and what it learned here.");
 /// What Remembered says over the folders Sprawl compressed (1.0.16's words).
 pub const COMPRESSED_HEAD: &str = "Folders Sprawl compressed. An update writes new files uncompressed: when the folder is offered again in Findings, compress it again. Uncompress puts every file back as it was; it needs the space it saved free on the drive.";
-pub const NOT_HERE_UNSEEN: &str = "Not counted here: the space the scan can't see (shadow copies, the file table) is worked out in a later step.";
+pub const NOT_HERE_UNSEEN: &str = sprawl_shell::soon!("Counting the space the scan cannot see (shadow copies, the file table).");
 /// The timer of a text selection that scrolls at the edge of the goal box.
 pub const GOAL_TIMER: &str = "advisor-goal";
 
@@ -195,7 +194,6 @@ pub enum Hit {
     /// record's folder.
     Uncompress(String),
     Forget(String),
-    AskAbout,
     TickSafe,
     Untick,
     Goal,
@@ -246,7 +244,7 @@ pub struct Geo {
 /// What a report's worker sends back: the memory when it was read for it, the report, the
 /// rules' count the report was made with, and who answers the AI (read with it, off the UI
 /// thread; Off in a run that reads none of the user's).
-type Answer = (Option<Result<Memory, String>>, Option<Report>, u64, Provider);
+type Answer = (Option<Result<Memory, String>>, Option<Report>, u64);
 
 struct Analysing {
     progress: Arc<Progress>,
@@ -360,8 +358,6 @@ pub struct AdvisorPage {
     pub blocked: Option<&'static str>,
     /// What the report costs to work out, worked out when it was installed.
     pub cached: Cached,
-    /// Who answers the AI, as read with the last report.
-    pub ai: Provider,
     /// The review sheet's generation the press held began on (Run acts only on a press that
     /// began on the sheet as drawn).
     press_sheet: Option<u64>,
@@ -463,7 +459,6 @@ impl AdvisorPage {
             visible: false,
             blocked: None,
             cached: Cached::default(),
-            ai: Provider::Off,
             press_sheet: None,
             closing_wait: sprawl_advisor::clean::wait_for_publish,
             poll_run: poll_run_now,
@@ -650,8 +645,7 @@ impl AdvisorPage {
                 false => analyse_sealed(&t2, gen, &memory, measured_at, crate::cleaners_page::sealed_packs(), move || stop.is_cancelled()).0,
             });
             let report = report.filter(|_| !p2.is_cancelled());
-            let ai = if profile { sprawl_advisor::config::AiConfig::load().provider } else { Provider::Off };
-            let _ = tx.send((loaded, report, rules_gen, ai));
+            let _ = tx.send((loaded, report, rules_gen));
             crate::views_body::wake();
         };
         if self.picture {
@@ -672,16 +666,15 @@ impl AdvisorPage {
             return false;
         }
         let Some(a) = &self.analysing else { return false };
-        let (memory, report, rules_gen, ai) = match a.rx.try_recv() {
+        let (memory, report, rules_gen) = match a.rx.try_recv() {
             Ok(v) => v,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => (None, None, 0, Provider::Off),
+            Err(TryRecvError::Disconnected) => (None, None, 0),
         };
         let Some(a) = self.analysing.take() else { return false };
         self.cl.borrow_mut().take_memory(memory);
         if let Some(r) = report {
             self.forget_rows();
-            self.ai = ai;
             self.cached = Self::cache_of(&r, &self.cl.borrow().memory);
             self.report = Some(r);
             self.analysed = Some(a.tree);
@@ -1174,7 +1167,7 @@ impl AdvisorPage {
                 }
             }
             Hit::PaneDetails => self.ask = false,
-            Hit::PaneAsk | Hit::AskAbout => self.ask = true,
+            Hit::PaneAsk => self.ask = true,
             Hit::CleanOne => self.review_one(),
             Hit::ShowCommand => self.show_command = !self.show_command,
             Hit::Uncompress(path) => self.uncompress_ask(&path),

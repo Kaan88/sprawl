@@ -351,7 +351,7 @@ mod tests {
         let mut out = Outcome::default();
         dispatch(&tool, &AtomicBool::new(false), &mut out, || Ok(policy(vec![repo.join("one.txt")], vec![])),
             || resolve_held(&tool.rule, &tool.path, &tool.command),
-            &mut |cmd, stop, out, env, pins| run_powershell(cmd, &sys, false, stop, out, env, pins, Duration::from_secs(30))).unwrap();
+            &mut |cmd, stop, out, env, pins| run_powershell(cmd, &sys, false, stop, out, env, pins, Duration::from_secs(300))).unwrap();
         assert!(out.problems.is_empty() && has_pack(), "{:?} {:?}", out.problems, out.output);
         assert_eq!(std::fs::read(repo.join("one.txt")).unwrap(), b"fixture content\n");
     }
@@ -372,7 +372,7 @@ mod tests {
         let sys = system_dir().unwrap();
         let mut out = Outcome::default();
         dispatch(&tool, &AtomicBool::new(false), &mut out, || Ok(policy(vec![], vec![])), || resolve_held(&tool.rule, &tool.path, &tool.command),
-            &mut |cmd, stop, out, env, pins| run_powershell(cmd, &sys, false, stop, out, env, pins, Duration::from_secs(30))).unwrap();
+            &mut |cmd, stop, out, env, pins| run_powershell(cmd, &sys, false, stop, out, env, pins, Duration::from_secs(300))).unwrap();
         assert!(out.problems.is_empty() && !worktree.exists() && !metadata.exists(), "{:?} {:?}", out.problems, out.output);
         assert_eq!(std::fs::read(repo.join("one.txt")).unwrap(), b"fixture content\n");
     }

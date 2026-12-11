@@ -61,6 +61,8 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod wording_tests;
 mod activity;
 #[cfg(test)]
 mod activity_tests;
@@ -83,6 +85,10 @@ mod map_draw;
 mod map_bench;
 mod map_host;
 mod map_shot;
+mod update_bar;
+mod updates;
+#[cfg(test)]
+mod updates_tests;
 pub(crate) mod menus;
 pub(crate) mod page;
 mod question;
@@ -294,6 +300,8 @@ pub(crate) enum Msg {
     Changed,
     /// What the History writer said, and the generation of the scan it saved.
     SnapshotWarning(u64, String),
+    /// A look for a newer release answered.
+    Update(updates::Answer),
 }
 
 /// The search worker's next job: it waits for one, and of those that came meanwhile takes only
@@ -482,6 +490,8 @@ struct Next {
     under_asked: bool,
     /// The drives have been asked for (once the first frame is on screen).
     drives_asked: bool,
+    /// Help > Check for Updates and the automatic look: its worker's state and what is offered.
+    updater: updates::Updater,
     drive_request_pending: bool,
     local_inventory: drives::LocalVolumes,
     /// Only a complete inventory makes an unlisted letter unavailable at this time.
@@ -500,6 +510,9 @@ struct Next {
     settings_open: Option<Box<settings_page::SettingsPage>>,
     /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
     theme_io: settings_host::ThemeIo,
+    /// "Scan with Sprawl" in Explorer: the registry's only in the window `main` makes; every
+    /// other `Next` (tests, pictures) has the one that touches nothing.
+    explorer_menu: settings_data::MenuIo,
     title_before: Option<String>,
     mode: usize,
     /// The newest scan started, and the one asked for while another was stopping.
@@ -1186,6 +1199,7 @@ impl Next {
             under: None,
             under_asked: false,
             drives_asked: false,
+            updater: updates::Updater::default(),
             drive_request_pending: false,
             local_inventory: Default::default(),
             inventory_at: None,
@@ -1199,6 +1213,7 @@ impl Next {
             drive_fixtures: Default::default(),
             settings_open: None,
             theme_io: settings_host::ThemeIo::SYSTEM,
+            explorer_menu: settings_data::MenuIo::NONE,
             title_before: None,
             mode: 0,
             scan_gen: 0,
@@ -2117,6 +2132,9 @@ impl Next {
         if let Some(card) = &mut p.help_card {
             card.cancel_press();
         }
+        if let Some(bar) = &mut p.update_bar {
+            bar.cancel_press();
+        }
         self.pending_map_reveal = None;
         self.map_press_due = None;
         self.header_down = false;
@@ -2377,6 +2395,9 @@ impl Next {
 
     fn apply_startup_settings(&mut self, settings: &Settings, now: Instant) -> Option<Source> {
         self.page.apply_settings(settings);
+        // as 1.0.16's `apply_settings`: the old name's entry moved over, then the tick read
+        (self.explorer_menu.migrate)();
+        self.page.set_explorer_menu((self.explorer_menu.installed)());
         if self.bench.is_some() {
             return self.bench_begin(now).map(Source::Folder);
         }
@@ -3259,6 +3280,14 @@ impl Next {
         self.write_setting(key, if on { "1" } else { "0" }.into());
     }
 
+    /// Options > Add "Scan with Sprawl" to Explorer: the entry added or removed, and what 1.0.16
+    /// said of it in the footer. The tick is then what the registry has.
+    fn toggle_explorer_menu(&mut self) {
+        let on = !self.page.explorer_menu;
+        self.page.said = Some(explorer_menu_said((self.explorer_menu.set)(on), on).into());
+        self.page.set_explorer_menu((self.explorer_menu.installed)());
+    }
+
     fn choose_units(&mut self, name: &'static str) {
         self.page.set_units(name);
         self.write_setting("units", name.into());
@@ -3312,6 +3341,8 @@ impl Next {
         }
         match cmd {
             Cmd::Off | Cmd::About | Cmd::Shortcuts | Cmd::Settings | Cmd::Tweaks => {}
+            Cmd::CheckUpdates => self.update_look(true),
+            Cmd::UpdatesAuto => self.update_switch(),
             Cmd::ScanAgain => self.scan_command(cx, "mScan"),
             Cmd::SelectFolder | Cmd::SelectMultiple => {
                 if let Some(owner) = winicon::hwnd(cx.window()) {
@@ -3376,6 +3407,7 @@ impl Next {
                 let on = !self.page.header.auto_scan;
                 self.switch("oAuto", on);
             }
+            Cmd::ExplorerMenu => self.toggle_explorer_menu(),
             Cmd::Sort(_) | Cmd::Reverse | Cmd::SortTitle(_) => unreachable!("handled by dispatch_options"),
             Cmd::View(ViewCmd::CopyInfo) => self.copy_info(&view_of(cx), platform::set_clipboard_text),
             // folding and the parent are Tree View's, whichever tab is shown
@@ -4710,6 +4742,11 @@ impl Next {
                 }
             }
         }
+        // the update bar, when no popup is over it
+        if self.update_bar_event(&event) {
+            cx.request_redraw_all();
+            return;
+        }
         // the popups first: the list of what runs, the menus of columns and rows, the picker's
         // list, then the bar
         match self.activity_input(w, h, &event) {
@@ -5167,6 +5204,7 @@ impl App for Next {
                 }
                 Msg::Welcome(..) => return,
                 Msg::Prepared => self.background(cx),
+                Msg::Update(answer) => self.update_answer(answer),
                 Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
                 Msg::Picked(..) => return,
                 Msg::ScanHere(ask, folder) => {
@@ -5190,6 +5228,11 @@ impl App for Next {
             if let Some(at) = changes_rearm(more, cx.now()) {
                 cx.timer_at("changes", at);
             }
+            cx.request_redraw_all();
+            return;
+        }
+        if name == "update" {
+            self.update_tick(cx.now(), |at| cx.timer_at("update", at));
             cx.request_redraw_all();
             return;
         }
@@ -5313,6 +5356,7 @@ impl App for Next {
             cx.animating(r);
         }
         self.register_body_timer(|name, at| cx.timer_at(name, at));
+        self.update_tick(cx.now(), |at| cx.timer_at("update", at));
         if self.page.header.job.is_some() && self.page.show_header {
             // the bar runs and the count of items read goes up while a scan reads
             cx.animating(header::cards(l.cards).select);
@@ -5563,6 +5607,8 @@ pub(crate) struct Args {
     tab: Option<usize>,
     about: bool,
     shortcuts: bool,
+    /// `--update-offer`: the update bar, with release notes made up for the picture.
+    update_offer: bool,
     coverage: bool,
     menu: Option<(String, usize)>,
     /// Pictures only: the menu is opened by a press on its title, as the pointer opens it (no
@@ -5646,7 +5692,7 @@ impl Args {
 /// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
 /// `--seconds` with no number, would otherwise open a window that writes the user's settings.
 fn args() -> Result<Args, String> {
-    args_from(std::env::args_os().skip(1))
+    args_from(legacy_command_line().into_iter())
 }
 
 fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, String> {
@@ -5674,6 +5720,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             }
             Some("--about") => a.about = true,
             Some("--shortcuts") => a.shortcuts = true,
+            Some("--update-offer") => a.update_offer = true,
             Some("--coverage") => a.coverage = true,
             Some("--tab") => a.tab = text().parse().ok().filter(|t| *t < page::TABS.len()),
             Some("--menu") => {
@@ -5731,11 +5778,15 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--advised") => a.advised = true,
             Some("--activity") => a.activity = Some(picture_running(&text())?),
             Some("--activity-open") => a.activity_open = true,
-            _ => a.folders.push(PathBuf::from(x)),
+            // a folder or drive; Explorer's "Scan with Sprawl" gives a drive's root as `C:"`
+            _ => a.folders.push(PathBuf::from(sprawl_shell::explorer_menu::folder_arg(x))),
         }
     }
     Ok(a)
 }
+
+/// The release notes the `--update-offer` picture shows (Markdown, as a release's body is).
+const UPDATE_OFFER_NOTES: &str = "- **Sprawl 2.0** runs on a new window toolkit\n- Search, Advisor and Cleaners keep their rules\n- Faster first paint\n- `Settings` has every section on one page\n\n## Fixes\n- The map keeps its place after a rescan\n- Cleaners lists what a clean-up would free before it runs\n- Recent searches stay on this PC";
 
 /// The jobs a picture shows in the activity pill: `scan=Games,filter,drives=E:;F:,cleanup=TabCleaners`.
 fn picture_running(spec: &str) -> Result<sprawl_shell::jobs::Running, String> {
@@ -6062,6 +6113,15 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         }
         page.row_menu = Some(m);
     }
+    if a.update_offer {
+        page.update_bar = Some(update_bar::UpdateBar::new(
+            "2.0.0",
+            sprawl_shell::update_logic::offer_title("2.0.0"),
+            sprawl_shell::update_logic::offer_sub(sprawl_shell::update_logic::current()),
+            sprawl_shell::update_logic::plain(UPDATE_OFFER_NOTES),
+            update_bar::install_later(&sprawl_shell::update_logic::releases_page()),
+        ));
+    }
     if a.shortcuts {
         page.help_card = Some(help::Card::new(help::Content::Shortcuts));
     } else if a.coverage {
@@ -6113,6 +6173,16 @@ fn seal_diagnostic_profile() {
     sprawl_advisor::set_read_only(true);
 }
 
+/// What the footer says after Options > Add "Scan with Sprawl" to Explorer (1.0.16's words):
+/// whether it was `done`, and whether it was to add (`on`) or remove.
+fn explorer_menu_said(done: bool, on: bool) -> &'static str {
+    match (done, on) {
+        (true, true) => "Added \"Scan with Sprawl\" to the right-click menu of folders and drives.",
+        (true, false) => "Removed \"Scan with Sprawl\" from Explorer.",
+        (false, _) => "Couldn't change Explorer's menu.",
+    }
+}
+
 /// What File > Copy file and size info says on a tab with no table of the scan's files.
 const COPY_INFO_REFUSAL: &str = "Copy file and size info: open Tree View, File View or Search first.";
 
@@ -6123,6 +6193,38 @@ fn run_policy(a: &Args) -> cleaners_page::Policy {
 
 fn startup_settings(policy: cleaners_page::Policy, load: impl FnOnce() -> Settings + Send + 'static) -> Option<std::thread::JoinHandle<Settings>> {
     policy.profile.then(|| std::thread::spawn(load))
+}
+
+/// 1.0.16's command line, before anything else starts: the scheduled alert task's `--check`,
+/// an MCP client's `--mcp`, Windows' `--uninstall` and the hand-off flags never open a window
+/// (`sprawl_shell::legacy_args`). The flags that only start a window are dropped from what the
+/// normal parser sees.
+fn legacy_command_line() -> Vec<std::ffi::OsString> {
+    let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let route = sprawl_shell::legacy_args::route(&given);
+    let stdin = std::io::stdin();
+    // stdout is the MCP client's: only `--mcp` writes to it
+    if let Some(code) = sprawl_shell::legacy_args::run_headless(&route, stdin.lock(), std::io::stdout().lock()) {
+        if let sprawl_shell::legacy_args::Route::Uninstall { silent } = route {
+            eprintln!("sprawl-next: {}", sprawl_shell::legacy_args::UNINSTALL_NOTE);
+            if !silent {
+                legacy_note_box(sprawl_shell::legacy_args::UNINSTALL_NOTE);
+            }
+        }
+        std::process::exit(code);
+    }
+    match route {
+        sprawl_shell::legacy_args::Route::Open(rest) => rest,
+        _ => given,
+    }
+}
+
+/// A plain notice box (OK only), for the one legacy flag a person starts by clicking.
+fn legacy_note_box(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND};
+    let (t, c) = (question::wide(text), question::wide("Sprawl"));
+    // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; no owner window
+    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND) };
 }
 
 fn main() {
@@ -6160,6 +6262,9 @@ fn main() {
     }
     marks.step("page made");
     let mut app = Next::new(page, reading, a.folders, a.time, a.seconds, marks);
+    // the one window that may add, remove and move "Scan with Sprawl" (a timed run is sealed:
+    // the shared code then touches nothing)
+    app.explorer_menu = settings_data::MenuIo::SYSTEM;
     // Searched as soon as a place is read. An explicit empty query also opens Search.
     app.set_launch_query(a.query.as_deref());
     if let Some((folder, out)) = a.map_times {
@@ -6178,6 +6283,7 @@ fn main() {
 mod tests {
     use crate::row_action::{ROW_DRIVE_CHANGED, ROW_VOLUME_UNRECORDED};
     mod batch2;
+    mod explorer_menu;
     mod help_nav;
     mod history_walk;
     use super::*;
