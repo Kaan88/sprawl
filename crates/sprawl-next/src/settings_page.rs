@@ -3624,6 +3624,81 @@ mod tests {
         }
     }
 
+    /// The Next of every paged list (Keep list, backups, program folders, drives) ends where
+    /// that list's own buttons end, at scales 1 and 1.5; the last page has Previous only, and
+    /// Previous turns back.
+    #[test]
+    fn the_paged_lists_next_lines_up_with_their_buttons() {
+        let next_of = |page: &mut SettingsPage, list: &'static str| page.find_shown(|b| {
+            let id = b.slots.iter().position(|s| *s == Slot::Pages(list))? as u32 + 1;
+            let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+            Some((b.form.slot_rect(at, CtlSlot::Button), b.form.slot_rect(at, CtlSlot::Pill)))
+        });
+        let kept: Vec<String> = (1..=6).map(|i| format!("D:\\Kept {i}")).collect();
+        let folders: Vec<String> = (1..=6).map(|i| format!("D:\\Programs\\Suite {i}")).collect();
+        for scale in [1.0, 1.5] {
+            // Cleaning: the Keep list against its Add, the backups against their Put back (one
+            // long list at a time, so each group shows)
+            let cleaning = |kept: Vec<String>, backups: usize| {
+                let mut r = Rig::new((1360.0, 860.0), scale, true);
+                r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+                r.page.draft.env.kept = Some(kept);
+                r.page.draft.env.backups = Some(settings_data::demo_backups(backups));
+                r.page.remake();
+                open(&mut r, Sec::Cleaning);
+                r.draw();
+                r
+            };
+            let mut r = cleaning(kept.clone(), 2);
+            let add = r.page.find_shown(|b| {
+                let id = b.slots.iter().position(|s| *s == Slot::KeepAdd)? as u32 + 1;
+                let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+                Some(b.form.slot_rect(at, CtlSlot::Button)).filter(|r| r.w > 0.0)
+            }).expect("Add is drawn");
+            let (next, back) = next_of(&mut r.page, "neverTouch").expect("the Keep list is paged");
+            assert!(next.w > 0.0 && back.w == 0.0, "Next only on the first page ({scale})");
+            assert!((next.right() - add.right()).abs() < 1.0, "Keep list: Next {next:?} ends where Add {add:?} does ({scale})");
+            let mut r = cleaning(Vec::new(), 6);
+            let put_back = put_back_button(&mut r.page, 0).expect("Put back is drawn");
+            let (next, back) = next_of(&mut r.page, "registryBackups").expect("the backups are paged");
+            assert!(next.w > 0.0 && back.w == 0.0, "Next only on the first page ({scale})");
+            assert!((next.right() - put_back.right()).abs() < 1.0, "backups: Next {next:?} ends where Put back {put_back:?} does ({scale})");
+            // the backups' last page: Previous only, and it turns back
+            let (next, _) = next_of(&mut r.page, "registryBackups").unwrap();
+            r.click(next);
+            let (next, back) = next_of(&mut r.page, "registryBackups").unwrap();
+            assert!(next.w == 0.0 && back.w > 0.0, "the last page has Previous only ({scale})");
+            r.click(back);
+            assert!(put_back_button(&mut r.page, 0).is_some(), "back on the first page ({scale})");
+            // Scanning: the program folders, against their Remove
+            let mut r = Rig::new((1360.0, 860.0), scale, true);
+            r.page.draft.set("programFolders", folders.join(";"));
+            r.page.remake();
+            open(&mut r, Sec::Scanning);
+            r.draw();
+            let remove = r.page.find_shown(|b| {
+                let id = b.slots.iter().position(|s| matches!(s, Slot::Item("programFolders", 0)))? as u32 + 1;
+                let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+                drawn_button(b, at)
+            }).expect("Remove is drawn");
+            let (next, _) = next_of(&mut r.page, "programFolders").unwrap();
+            assert!((next.right() - remove.right()).abs() < 1.0, "programFolders: Next {next:?} ends where Remove {remove:?} does ({scale})");
+            // Search: the drives, against their switches
+            let mut r = Rig::new((1360.0, 860.0), scale, true);
+            r.page.draft.env.drives = (0..10u8).map(|i| (format!("{}:\\", (b'D' + i) as char), format!("Disk {}", i + 1))).collect();
+            r.page.remake();
+            open(&mut r, Sec::Search);
+            r.draw();
+            let switch = r.page.find_shown(|b| {
+                let id = b.slots.iter().position(|s| matches!(s, Slot::Drive(_)))? as u32 + 1;
+                let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+                Some(b.form.control_rect(at)).filter(|r| r.w > 0.0)
+            }).expect("a drive's switch is drawn");
+            let (next, _) = next_of(&mut r.page, "searchDrivesOn").unwrap();
+            assert!((next.right() - switch.right()).abs() < 1.0, "searchDrivesOn: Next {next:?} ends where the switch {switch:?} does ({scale})");
+        }
+    }
+
     /// The slots of the rows on screen, in order.
     fn shown_slots(page: &mut SettingsPage) -> Vec<Slot> {
         page.find_shown(|b| Some(b.form.rows().iter().filter_map(|r| r.id()).map(|id| b.slot(id).cloned().unwrap()).collect())).unwrap()

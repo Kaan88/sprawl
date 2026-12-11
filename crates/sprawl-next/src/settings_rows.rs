@@ -324,7 +324,11 @@ impl<'a> Rows<'a> {
             let id = self.add(Slot::Pages(list), |id| Row::action(id, said, "Next"));
             let back = if range.start > 0 { "Previous" } else { "" };
             let next = if range.end < n { "Next" } else { "" };
-            self.mark(id, Mark::Controls(RowControls::new().pill(back).pill_pressable(true).button(next)));
+            // Next ends where the list's own buttons end (Remove, Put back, Add): the toolkit holds
+            // an empty overflow slot right of a Controls button, except in a row with a dropdown
+            // label, whose button sits at the row's edge. No menu is given, so no dropdown is
+            // drawn and none is a Tab stop. (2.1: a toolkit `RowControls` option for this.)
+            self.mark(id, Mark::Controls(RowControls::new().pill(back).pill_pressable(true).button(next).dropdown_label("")));
         }
     }
 
