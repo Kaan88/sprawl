@@ -197,11 +197,11 @@ pub fn shell_allowed(picked: usize, cleanup: bool, admin_ok: bool) -> bool {
 }
 
 pub fn search_rows_note(found: usize, items: u64, more: u64) -> String {
-    format!("{} found  |  {} items searched", crate::format::thousands(found as u64), crate::format::thousands(items + more))
+    format!("{} found  |  {} searched", crate::format::thousands(found as u64), crate::format::plural(items + more, "item"))
 }
 
 pub fn scan_rows_note(items: u64, total: String) -> String {
-    format!("{} items  |  {}", crate::format::thousands(items), total)
+    format!("{}  |  {}", crate::format::plural(items, "item"), total)
 }
 
 pub fn picks_note(count: usize, total: String) -> String {

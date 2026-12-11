@@ -38,7 +38,7 @@ use mdshared_ui::table::{self, Align, Column, ColumnChoice, HeaderHit, HeaderSty
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
 use sprawl_core::{Tree, ROOT};
-use sprawl_shell::format::{fmt_time, thousands};
+use sprawl_shell::format::{fmt_time, plural, thousands};
 use sprawl_shell::search_query::{self, CHIPS};
 use sprawl_shell::settings::Settings;
 
@@ -1292,7 +1292,7 @@ impl Page {
         } else {
             format!("{} found", thousands(self.hits.matches()))
         };
-        format!("{shown}  |  {} items searched", thousands(self.hits.searched))
+        format!("{shown}  |  {} searched", plural(self.hits.searched, "item"))
     }
 
     fn strip_lines(&self) -> Vec<StripLine> {
@@ -1311,7 +1311,7 @@ impl Page {
         }).collect();
         for p in self.places.iter().filter(|p| !p.scan && p.slot.is_none()) {
             let unread = if p.errors == 0 { String::new() } else { format!(", {} unreadable", thousands(p.errors)) };
-            lines.push(StripLine::text(format!("{} was read at start ({} items{unread}).", p.root.display(), thousands(p.items()))));
+            lines.push(StripLine::text(format!("{} was read at start ({}{unread}).", p.root.display(), plural(p.items(), "item"))));
         }
         if !self.reading.is_empty() {
             lines.push(StripLine::text(format!("Reading {}...", self.reading.join(", "))));
@@ -1733,7 +1733,7 @@ impl Page {
             self.search_footer()
         } else if let Some(t) = self.shown_tree().filter(|_| !self.on_search()) {
             let n = &t.nodes[ROOT];
-            format!("{} items  |  {}", thousands(n.items()), crate::listing::size(n.size))
+            format!("{}  |  {}", plural(n.items(), "item"), crate::listing::size(n.size))
         } else {
             String::new()
         };

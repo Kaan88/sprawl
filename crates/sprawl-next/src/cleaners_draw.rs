@@ -565,7 +565,7 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart], held: b
     }
     let Some(_) = pg.report() else {
         let msg = match reading {
-            Some(n) => format!("Reading the folders the cleaners look at... {} items", sprawl_shell::format::thousands(n)),
+            Some(n) => format!("Reading the folders the cleaners look at... {}", sprawl_shell::format::plural(n, "item")),
             None if !pg.reads() => WHY_SEALED.into(),
             None => match pg.own_failed {
                 Some(OwnFailed::NoFolders) => "None of the folders the cleaners look at is on this PC: there is nothing for them to clean.".into(),
@@ -1088,7 +1088,7 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     } else if st.fetched == 0 {
         "No community cleaners are held.".to_string()
     } else {
-        let srcs: Vec<String> = st.sources.iter().map(|s| format!("{}: {} cleaners ({})", s.name, s.imported, s.licence)).collect();
+        let srcs: Vec<String> = st.sources.iter().map(|s| format!("{}: {} ({})", s.name, sprawl_shell::format::plural(s.imported as u64, "cleaner"), s.licence)).collect();
         format!("{}. Fetched {}. Each is checked like your own rules, at least amber, and does nothing until you turn it on.", srcs.join(", "), sprawl_shell::format::fmt_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(st.fetched)))
     };
     let h = d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, &line, t.t2);
@@ -1105,12 +1105,12 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     toggle::draw_toggle(d.p, &pal, sw, &Toggle::new(!off), toggle::Look { hovered: false, pressed: false, focused: false, disabled: true });
     y = r.bottom();
     let r = setting_row(d, view, y, "Fetch every", "");
-    d.p.text_right(Face::Ui, 13.0, r.right() - 12.0, r.cy(), &format!("{days} days"), t.t3);
+    d.p.text_right(Face::Ui, 13.0, r.right() - 12.0, r.cy(), &sprawl_shell::format::plural(days, "day"), t.t3);
     y = r.bottom();
     let left: usize = st.sources.iter().map(|s| s.left_out.len()).sum();
     if left > 0 && !off {
         let r = setting_row(d, view, y, "Entries left out", "Cleaners Sprawl refuses: they touch folders on the never list");
-        let label = format!("{} {} entries", if pg.left_shown { "Hide the" } else { "Show the" }, sprawl_shell::format::thousands(left as u64));
+        let label = format!("{} {}", if pg.left_shown { "Hide the" } else { "Show the" }, sprawl_shell::format::count(left as u64, "entry", "entries"));
         let mut right = r.right() - 12.0;
         d.button_left_of(&mut right, r.cy(), 26.0, &label, None, Kind::Secondary, Hit::LeftOut, None);
         y = r.bottom();
@@ -1252,7 +1252,7 @@ fn preview_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32) -> 
             }
             for it in items {
                 let what = match &it.got {
-                    Some(g) => format!("{} files, {}", thousands(g.files), size(g.bytes)),
+                    Some(g) => format!("{}, {}", sprawl_shell::format::plural(g.files, "file"), size(g.bytes)),
                     None => "its program decides".into(),
                 };
                 let ww = d.p.measure(Face::Ui, 12.5, &what);
@@ -1391,7 +1391,7 @@ fn part_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32, c: &sp
     // what it keeps
     if p.clears && !p.info {
         let days = pg.part_days(p);
-        let text = if days == 0 { "Everything in it goes.".to_string() } else { format!("What changed in the last {days} days stays.") };
+        let text = if days == 0 { "Everything in it goes.".to_string() } else { format!("What changed in the last {} stays.", sprawl_shell::format::plural(days as u64, "day")) };
         let tw = d.p.text(Face::Ui, 12.5, x + 104.0, y + 9.0, &text, t.t1, w - 104.0);
         d.p.text(Face::Ui, 12.5, x, y + 9.0, "Keeps", t.t3, 92.0);
         y = fact_link(d, x, y, w, tw, "Keep more days", Hit::KeepMore);

@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use sprawl_core::{Tree, ROOT};
 
+use crate::format::plural;
+
 /// Why no Delete may start now: another job, a read-only run, a clean-up or other file operation.
 pub const BUSY: &str = "Deletion waits until scanning, Check again and other file operations finish; screenshot runs cannot delete.";
 /// One Delete at a time: a hand-picked one may be checking before its question.
@@ -267,8 +269,8 @@ pub fn question_one(t: &Tree, n: usize, permanent: bool, picked: Picked, size: &
     let (warning, warned, unnamed) = if picked == Picked::ByHand { named_warning_left(t, &[n], &sprawl_advisor::safety::Never::default_list()) } else { (String::new(), None, Vec::new()) };
     let node = &t.nodes[n];
     let what = match (node.is_dir, permanent) {
-        (true, true) => format!("Delete this folder permanently? It can't be brought back.\n\n{} files in {} folders, {}", node.files, node.folders, size(node.size)),
-        (true, false) => format!("Move this folder to the Recycle Bin?\n\n{} files in {} folders, {}", node.files, node.folders, size(node.size)),
+        (true, true) => format!("Delete this folder permanently? It can't be brought back.\n\n{} in {}, {}", plural(node.files, "file"), plural(node.folders, "folder"), size(node.size)),
+        (true, false) => format!("Move this folder to the Recycle Bin?\n\n{} in {}, {}", plural(node.files, "file"), plural(node.folders, "folder"), size(node.size)),
         (false, true) => format!("Delete this file permanently? It can't be brought back.\n\n{}", size(node.size)),
         (false, false) => format!("Move this file to the Recycle Bin?\n\n{}", size(node.size)),
     };
@@ -1564,7 +1566,7 @@ mod tests {
         let size = |b: u64| format!("{b} B");
         let q = question_one(&t, d, false, Picked::ByHand, &size);
         assert_eq!((q.title, q.yes, q.danger), ("Move to the Recycle Bin?", "Move to the Recycle Bin", false));
-        assert!(q.text.starts_with("Move this folder to the Recycle Bin?\n\n1 files in 0 folders, 10 B\n\n"), "{}", q.text);
+        assert!(q.text.starts_with("Move this folder to the Recycle Bin?\n\n1 file in 0 folders, 10 B\n\n"), "{}", q.text);
         assert!(q.text.ends_with(left_alone(Picked::ByHand, false)));
         let q = question_one(&t, f, true, Picked::Strict, &size);
         assert_eq!((q.title, q.yes, q.danger), ("Delete permanently?", "Delete for good", true));

@@ -28,7 +28,7 @@ use sprawl_core::{Progress, ScanMethod, Tree, MULTIPLE, ROOT};
 use sprawl_shell::commands_logic::{drive_label, method_label};
 use sprawl_shell::coverage::{self, Coverage, Seen};
 use sprawl_shell::drives::{picker_name, Drive};
-use sprawl_shell::format::thousands;
+use sprawl_shell::format::{plural, thousands};
 
 use crate::look::Ink;
 use crate::page::{icon, Hover};
@@ -70,7 +70,7 @@ impl Status {
     pub fn text(&self) -> String {
         match self {
             Status::Text(t) => t.clone(),
-            Status::Filter { pattern, files, bytes } => format!("Filter \"{pattern}\": {} files, {}", thousands(*files), crate::listing::size(*bytes)),
+            Status::Filter { pattern, files, bytes } => format!("Filter \"{pattern}\": {}, {}", plural(*files, "file"), crate::listing::size(*bytes)),
         }
     }
 }
@@ -131,7 +131,7 @@ impl Scanned {
         } else {
             method_label(self.method).to_string()
         };
-        vec![size(self.bytes), format!("{} files, {} folders", thousands(self.files), thousands(self.folders)), format!("{} unreadable", thousands(self.errors)), when]
+        vec![size(self.bytes), format!("{}, {}", plural(self.files, "file"), plural(self.folders, "folder")), format!("{} unreadable", thousands(self.errors)), when]
     }
 }
 
@@ -259,7 +259,7 @@ impl Header {
     pub fn status_line(&self, now: Instant) -> String {
         match &self.job {
             // once told to stop, the status line says so ("Stopping...") until it has
-            Some(j) if !j.progress.is_cancelled() => format!("Scanning... {} items ({:.1} s)", thousands(j.progress.items()), now.saturating_duration_since(j.started).as_secs_f64()),
+            Some(j) if !j.progress.is_cancelled() => format!("Scanning... {} ({:.1} s)", plural(j.progress.items(), "item"), now.saturating_duration_since(j.started).as_secs_f64()),
             _ => self.status.text(),
         }
     }

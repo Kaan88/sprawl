@@ -7067,7 +7067,7 @@ mod tests {
         assert!(n.page.shown_tree().is_some_and(|t| Arc::ptr_eq(t, &one)), "the views keep what they showed");
         n.filtered("a.*".into(), one.clone(), sprawl_core::filter_tree(&one, "a.*"));
         assert_eq!(n.page.filtered.as_ref().map(|(f, _)| f.as_str()), Some("a.*"));
-        assert!(n.page.header.status.text().starts_with("Filter \"a.*\": 1 files, "));
+        assert!(n.page.header.status.text().starts_with("Filter \"a.*\": 1 file, "));
         // a new scan with text in the box: nothing shown until its own view is made
         let two = Arc::new(tree_of(&[("a.mp4", 0, 70, false), ("z.txt", 0, 5, false)]));
         n.page.tree = Some(two.clone());

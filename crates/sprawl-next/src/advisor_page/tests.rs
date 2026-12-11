@@ -2090,7 +2090,7 @@ fn the_duplicate_search_reads_off_the_ui_thread_confirms_byte_for_byte_and_adds_
     assert!(pg.dupes.is_some(), "it runs on a worker: the press returns with the search going");
     assert_eq!(pg.dupes.as_ref().unwrap().status, sprawl_shell::advisor_follow::DUPES_STARTING);
     wait_for_dupes(&mut pg);
-    assert_eq!(pg.dupes_note.as_deref(), Some("1 sets of duplicates: 1.1 MiB in copies beyond one of each."), "the same size with other bytes is no copy");
+    assert_eq!(pg.dupes_note.as_deref(), Some("1 set of duplicates: 1.1 MiB in copies beyond one of each."), "the same size with other bytes is no copy");
     let r = pg.report.as_ref().unwrap();
     assert_eq!(r.findings.iter().filter(|f| f.source == Source::Rule("remedy.duplicates".into())).count(), 1);
     assert_eq!(r.findings[0].title, "keep", "the findings that were there keep their places");
@@ -2163,7 +2163,7 @@ fn a_duplicate_answer_for_a_report_that_is_gone_is_dropped_and_one_waits_for_the
     assert!(!pg.sheet_open());
     assert!(pg.poll_dupes());
     assert_eq!(pg.report.as_ref().unwrap().findings.len(), 2);
-    assert!(pg.dupes_note.as_deref().is_some_and(|n| n.starts_with("1 sets of duplicates")));
+    assert!(pg.dupes_note.as_deref().is_some_and(|n| n.starts_with("1 set of duplicates")));
     // the ticks the user made stay
     assert!(ticked(&pg).contains(&k(&pg, 0)));
 }

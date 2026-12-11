@@ -1084,11 +1084,11 @@ fn compress_line(o: &clean::Outcome) -> (Mark, String) {
     let Some(c) = &o.compress else {
         return (Mark::Warn, "Not compressed; nothing changed".to_string());
     };
-    let busy = if c.in_use > 0 { format!("; {} file(s) in use left as they were", c.in_use) } else { String::new() };
+    let busy = if c.in_use > 0 { format!("; {} in use left as {} {}", sprawl_shell::format::plural(c.in_use as u64, "file"), if c.in_use == 1 { "it" } else { "they" }, if c.in_use == 1 { "was" } else { "were" }) } else { String::new() };
     match (succeeded(o), c.compressed) {
         (true, 0) if c.already > 0 => (Mark::Good, "Already compressed".to_string()),
         (true, 0) => (Mark::Good, format!("Nothing to compress{busy}")),
-        (true, n) => (Mark::Good, format!("Compressed {n} files, saved {saved}{busy}")),
+        (true, n) => (Mark::Good, format!("Compressed {}, saved {saved}{busy}", sprawl_shell::format::plural(n as u64, "file"))),
         (false, _) if o.stopped => (Mark::Warn, format!("Stopped part way: saved {saved}")),
         (false, _) => (Mark::Warn, format!("Saved {saved}; some files couldn't be compressed")),
     }
