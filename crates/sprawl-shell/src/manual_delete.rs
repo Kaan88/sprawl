@@ -287,12 +287,12 @@ pub fn question_one(t: &Tree, n: usize, permanent: bool, picked: Picked, size: &
 pub fn question_many(t: &Tree, nodes: &[usize], permanent: bool, picked: Picked, size: &dyn Fn(u64) -> String) -> Question {
     let total: u64 = nodes.iter().map(|&n| t.nodes[n].size).sum();
     let list: String = nodes.iter().take(12).map(|&n| format!("{}\n", t.path_of(n).display())).collect();
-    let more = if nodes.len() > 12 { format!("...and {} more\n", nodes.len() - 12) } else { String::new() };
+    let more = if nodes.len() > 12 { format!("...and {} more\n", crate::format::thousands((nodes.len() - 12) as u64)) } else { String::new() };
     let what = match (nodes.len(), permanent) {
         (1, true) => format!("Delete this item permanently? It can't be brought back.\n\n{}", size(total)),
         (1, false) => format!("Move this item to the Recycle Bin?\n\n{}", size(total)),
-        (n, true) => format!("Delete these {n} items permanently? They can't be brought back.\n\n{}", size(total)),
-        (n, false) => format!("Move these {n} items to the Recycle Bin?\n\n{}", size(total)),
+        (n, true) => format!("Delete these {} items permanently? They can't be brought back.\n\n{}", crate::format::thousands(n as u64), size(total)),
+        (n, false) => format!("Move these {} items to the Recycle Bin?\n\n{}", crate::format::thousands(n as u64), size(total)),
     };
     let (title, yes) = title_yes(permanent);
     let (warning, warned, unnamed) = if picked == Picked::ByHand { named_warning_left(t, nodes, &sprawl_advisor::safety::Never::default_list()) } else { (String::new(), None, Vec::new()) };
@@ -1586,6 +1586,9 @@ mod tests {
         assert!(one.text.starts_with("Delete this item permanently? It can't be brought back.\n\n10 B\n\n"), "{}", one.text);
         assert_eq!((one.title, one.yes, one.danger), ("Delete permanently?", "Delete for good", true));
         assert_eq!(one.paths, [base.join("f.bin")]);
+        // a long list's count has its thousands marked
+        let many: Vec<usize> = std::iter::repeat_n(f, 1500).collect();
+        assert!(question_many(&t, &many, true, Picked::Strict, &size).text.starts_with("Delete these 1,500 items permanently?"));
         assert_eq!(q.paths, [base.join("d"), base.join("f.bin")]);
         let found = sprawl_advisor::clean::Surprises { new: vec![base.join("d").join("n")], new_count: 1, ..Default::default() };
         let (text, danger) = q.shown(Some(&found));
