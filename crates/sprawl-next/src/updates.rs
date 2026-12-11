@@ -53,6 +53,12 @@ pub(crate) struct Updater {
     /// What is offered (kept after Later, so the daily look does not offer it again).
     pub(crate) avail: Option<Avail>,
     look: Look,
+    /// The look for "Install for all users": the latest release, newer or not (1.0.16's
+    /// `check(true)`). A test gives its own.
+    pub(crate) look_all: Look,
+    /// "Install for all users" runs (1.0.16's `all_users`): its words go in the footer, and
+    /// what is found is installed at once, through Setup.
+    pub(crate) all_users: bool,
     /// The instant the window's "update" timer was last set for.
     armed: Option<Instant>,
     /// Downloading or swapping: Update and restart does nothing meanwhile (1.0.16's `applying`).
@@ -89,6 +95,8 @@ impl Default for Updater {
             manual: false,
             avail: None,
             look: Arc::new(|| logic::guarded(|| logic::check(false))),
+            look_all: Arc::new(|| logic::guarded(|| logic::check(true))),
+            all_users: false,
             armed: None,
             applying: false,
             working: false,
@@ -109,6 +117,17 @@ impl Updater {
     pub(crate) fn with_look(look: impl Fn() -> Result<Option<Avail>, String> + Send + Sync + 'static) -> Updater {
         Updater { look: Arc::new(look), ..Updater::default() }
     }
+}
+
+/// What "Install for all users" says (1.0.16's words).
+pub(crate) const ALL_USERS_NOT_HERE: &str = "Sprawl can't download Setup in this run.";
+pub(crate) const ALL_USERS_BUSY: &str = "A scan or file operation is running. Try again when it has finished.";
+pub(crate) const ALL_USERS_LOOKING: &str = "Looking for the latest Sprawl Setup...";
+pub(crate) const ALL_USERS_NONE: &str = "there is no release to install";
+
+/// Why "Install for all users" stopped, in 1.0.16's words.
+pub(crate) fn all_users_failed(why: &str) -> String {
+    format!("Sprawl couldn't be installed for all users: {why}")
 }
 
 /// The setting that holds the version the user skipped, and the count of daily looks that
@@ -205,6 +224,38 @@ impl Next {
         });
     }
 
+    /// "Install for all users" (the offer's button), as 1.0.16's `install_for_all_users`: not
+    /// while an update or a look runs, nor in a run that may change nothing or works offline, nor
+    /// while a scan or a file operation runs; then the latest release is looked for, and its
+    /// Setup downloaded, checked and run as administrator (the update's own steps,
+    /// `update_start_setup` and `update_run_setup`).
+    pub(crate) fn install_for_all_users(&mut self) {
+        if self.updater.applying || self.updater.running || self.updater.working {
+            return;
+        }
+        if !self.update_may_change() || self.update_offline() {
+            self.page.said = Some(ALL_USERS_NOT_HERE.into());
+            return;
+        }
+        if self.update_busy() {
+            self.page.said = Some(ALL_USERS_BUSY.into());
+            return;
+        }
+        let Some(post) = self.post.clone() else { return };
+        self.updater.all_users = true;
+        self.updater.manual = true;
+        self.updater.running = true;
+        self.page.said = Some(ALL_USERS_LOOKING.into());
+        let look = self.updater.look_all.clone();
+        std::thread::spawn(move || {
+            post.send(Msg::Update(match look() {
+                Ok(Some(found)) => Answer::Found(found),
+                Ok(None) => Answer::Failed(ALL_USERS_NONE.into()),
+                Err(why) => Answer::Failed(why),
+            }));
+        });
+    }
+
     /// A look answered, or a step of applying did: what the window does next.
     pub(crate) fn update_answer(&mut self, answer: Answer) -> Effect {
         let answer = match answer {
@@ -212,6 +263,26 @@ impl Next {
             step => return self.update_step(step),
         };
         self.updater.running = false;
+        if self.updater.all_users {
+            // "Install for all users": what was found goes in at once, through Setup
+            self.updater.manual = false;
+            match answer {
+                Answer::Found(found) => {
+                    self.updater.avail = Some(found.clone());
+                    self.update_start_setup(found);
+                }
+                Answer::Latest => {
+                    self.updater.all_users = false;
+                    self.page.said = Some(all_users_failed(ALL_USERS_NONE));
+                }
+                Answer::Failed(why) => {
+                    self.updater.all_users = false;
+                    self.page.said = Some(all_users_failed(&why));
+                }
+                _ => {}
+            }
+            return Effect::None;
+        }
         let manual = std::mem::take(&mut self.updater.manual);
         match answer {
             Answer::Found(found) => {

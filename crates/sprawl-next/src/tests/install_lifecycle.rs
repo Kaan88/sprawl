@@ -123,8 +123,10 @@ fn setup_s_elevated_start_opens_again_as_the_user_and_reads_the_setting_only_the
     assert!(m.steps.is_empty());
 }
 
+/// The offer shows whole at the default size, at scale 1 and 1.5. (What its buttons do is
+/// `all_users_install.rs`'s.)
 #[test]
-fn the_all_users_offer_fits_with_its_install_greyed() {
+fn the_all_users_offer_fits() {
     for (w, h, scale) in [(1360.0, 860.0, 1.0), (1360.0, 860.0, 1.5)] {
         let mut card = help::Card::new(help::Content::AllUsers);
         let (pal, ink) = crate::look::page_colors(true, false);
@@ -133,25 +135,7 @@ fn the_all_users_offer_fits_with_its_install_greyed() {
         let mut p = Painter::new(&mut bitmap, &mut gfx, scale);
         card.paint(&mut p, Rect::new(0.0, 0.0, w, h), &pal, &ink, false);
         assert!(!card.scrolls(), "the whole offer shows at once");
+        let (install, no) = card.buttons();
+        assert!(install.w > 0.0 && install.right() < no.x && no.right() <= w, "both buttons drawn, in the window");
     }
-    // a press and release on the greyed Install neither closes the card nor does anything; OK does
-    let mut card = help::Card::new(help::Content::AllUsers);
-    let (pal, ink) = crate::look::page_colors(false, false);
-    let mut bitmap = mdshared_text::Bitmap::new(1360, 860);
-    let mut gfx = mdshared_ui::gfx::Gfx::new();
-    let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
-    card.paint(&mut p, Rect::new(0.0, 0.0, 1360.0, 860.0), &pal, &ink, false);
-    let (install, ok) = card.buttons();
-    assert!(install.w > 0.0 && install.right() < ok.x, "drawn, left of OK");
-    let click = |card: &mut help::Card, r: Rect| {
-        let (x, y) = (r.cx(), r.cy());
-        let pressed = card.event(&Event::Press { x, y, button: Button::Left, clicks: 1 });
-        pressed || card.event(&Event::Release { x, y, button: Button::Left })
-    };
-    assert!(!click(&mut card, install), "the greyed Install does nothing");
-    assert_eq!(card.content, help::Content::AllUsers);
-    assert!(click(&mut card, ok), "OK closes it");
-    // and Enter, as any card
-    let mut card = help::Card::new(help::Content::AllUsers);
-    assert!(card.event(&key(KeyName::Enter, false, false)));
 }

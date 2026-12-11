@@ -3429,7 +3429,7 @@ impl Next {
         };
         match sprawl_shell::elevate::route((self.elevate.is_elevated)(), (self.elevate.may_elevate)()) {
             sprawl_shell::elevate::Route::Already => self.page.said = Some(sprawl_shell::elevate::ALREADY.into()),
-            // why, and 1.0.16's offer to install for all users (its install greyed for now)
+            // why, and 1.0.16's offer to install for all users
             sprawl_shell::elevate::Route::NotAllowed => self.show_help_card(help::Content::AllUsers),
             sprawl_shell::elevate::Route::Launch => {
                 if (self.elevate.launch)(owner, &args) {
@@ -4958,7 +4958,12 @@ impl Next {
                 Event::Theme { .. } | Event::Contrast(_) | Event::Resize { .. } => {}
                 _ => {
                     if card.event(&event) {
+                        let install = card.install_chosen;
                         self.page.help_card = None;
+                        // the offer's Install for all users (1.0.16's `install_for_all_users`)
+                        if install {
+                            self.install_for_all_users();
+                        }
                     }
                     cx.request_redraw_all();
                     return;
@@ -6671,6 +6676,7 @@ mod tests {
     mod batch2;
     mod explorer_menu;
     mod help_nav;
+    mod all_users_install;
     mod install_lifecycle;
     mod history_walk;
     use super::*;
