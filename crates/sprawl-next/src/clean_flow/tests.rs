@@ -29,6 +29,11 @@ pub(crate) struct Fake {
     asked: RefCell<Vec<&'static str>>,
     /// A privacy part's files as the executor's preview reads them now (None: unreadable).
     pub(crate) preview: RefCell<Option<Vec<(PathBuf, u64)>>>,
+    /// The whole preview, when a test gives one (rows, why it is held, side files): it is
+    /// what the executor's preview reads then, in place of `preview`.
+    pub(crate) full: RefCell<Option<sprawl_advisor::clean::Preview>>,
+    /// The selections the privacy previews were read in, their Recycle Bin setting each.
+    pub(crate) read_in: RefCell<Vec<bool>>,
     /// A registry part's values now (count, fingerprint).
     pub(crate) values: RefCell<Option<(usize, u64)>>,
     /// Kept on disk since (the Keep list read again finds them).
@@ -45,6 +50,8 @@ impl Default for Fake {
             keeps: Ok(()),
             asked: RefCell::new(Vec::new()),
             preview: RefCell::new(Some(vec![(nowhere().join("Cookies"), 4096)])),
+            full: RefCell::new(None),
+            read_in: RefCell::new(Vec::new()),
             values: RefCell::new(Some((2, 0xA11CE))),
             kept: Vec::new(),
         }
@@ -71,14 +78,26 @@ impl World for Fake {
         keep.extend(self.kept.iter().cloned());
         self.keeps.clone()
     }
+    fn count_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
+        // the same list, read for the counts (not one of the press's gates)
+        keep.extend(self.kept.iter().cloned());
+        self.keeps.clone()
+    }
+    fn saved_keeps(&self) -> sprawl_shell::cleanup_logic::SavedStamp {
+        None
+    }
     fn procs(&self) -> Option<HashSet<String>> {
         Some(HashSet::new())
     }
     fn load_user_tools(&self) {
         self.asked.borrow_mut().push("tools");
     }
-    fn privacy_preview(&self, _f: &Finding, _spare: &sprawl_advisor::clean::Spare) -> Option<(Vec<(PathBuf, u64)>, u64)> {
-        self.preview.borrow().clone().map(|files| (files, 0))
+    fn privacy_preview(&self, _f: &Finding, sel: &sprawl_shell::cleanup_logic::Selection, _spare: &sprawl_advisor::clean::Spare) -> Option<sprawl_advisor::clean::Preview> {
+        self.read_in.borrow_mut().push(sel.bin_on());
+        if let Some(p) = self.full.borrow().clone() {
+            return Some(p);
+        }
+        self.preview.borrow().clone().map(|files| sprawl_advisor::clean::Preview { files: files.len() as u64, biggest: files, ..Default::default() })
     }
     fn registry_values(&self, _part: &str) -> Option<(usize, u64)> {
         *self.values.borrow()
@@ -725,8 +744,8 @@ fn a_privacy_part_runs_bound_to_what_its_review_showed() {
     let reg = registry_finding();
     let files = vec![(set.path.clone(), 4096), (PathBuf::from(format!("{}-journal", set.path.display())), 512)];
     let mut shown = PrivacyShown::default();
-    shown.parts.insert(key(&set.path), ShownPart { files: files.clone(), rows: 0, values: None });
-    shown.parts.insert(key(&edit.path), ShownPart { files: vec![(edit.path.clone(), 1 << 20)], rows: 7, values: None });
+    shown.parts.insert(key(&set.path), ShownPart { files: files.clone(), rows: 0, values: None, preview: None });
+    shown.parts.insert(key(&edit.path), ShownPart { files: vec![(edit.path.clone(), 1 << 20)], rows: 7, values: None, preview: None });
     shown.parts.insert(key(&reg.path), ShownPart { values: Some((2, 0xA11CE)), ..ShownPart::default() });
     let (run, held, bound) = privacy_to_run(vec![set.clone(), edit.clone(), reg.clone()], &shown, &Fake::default());
     assert!(held.is_empty() && run.len() == 3, "{held:?}");
@@ -1124,7 +1143,7 @@ fn child_stops_its_clean_up() {
         if let Some(run) = b.c.running() {
             waiting = run.items().iter().filter(|it| matches!(it.state, sprawl_shell::cleanup_logic::ItemState::Waiting)).map(|it| (it.path.clone(), key(&it.path))).collect();
         }
-        if poll(&mut b.c, &mut b.memory).ended.is_some() {
+        if poll(&mut b.c, &mut b.memory, &mut WorkerKeeps::default(), &Live { sealed: false }).ended.is_some() {
             ended = true;
             break;
         }
@@ -1158,7 +1177,7 @@ fn child_cleans_its_fixture() {
         if !b.c.is_measuring() {
             break;
         }
-        poll(&mut b.c, &mut b.memory);
+        poll(&mut b.c, &mut b.memory, &mut WorkerKeeps::default(), &Live { sealed: false });
         std::thread::sleep(Duration::from_millis(20));
     }
     let shown = review(&b.c, &a, &b.memory, false, b.procs.as_ref().map(|(_, p)| p), SystemTime::now(), &PrivacyShown::default());
@@ -1174,7 +1193,7 @@ fn child_cleans_its_fixture() {
     assert_eq!(started.paths.len(), 2);
     let mut ended = None;
     for _ in 0..1500 {
-        let p = poll(&mut b.c, &mut b.memory);
+        let p = poll(&mut b.c, &mut b.memory, &mut WorkerKeeps::default(), &Live { sealed: false });
         if let Some(e) = p.ended {
             ended = Some(e);
             break;

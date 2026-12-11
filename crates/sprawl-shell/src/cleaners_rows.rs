@@ -187,21 +187,20 @@ pub fn cleaner_layout(r: &Report) -> Vec<ClRow> {
     rows
 }
 
-/// A part's size as it really is: counted now (a preview, the review) where it was, the
-/// scan's figure elsewhere; and whether all of it was counted. `measured`: the clean-up's
-/// counts, by path key.
-pub fn part_true(r: &Report, p: &PartRow, measured: &HashMap<String, u64>) -> (u64, bool) {
+/// A part's size as it really is, and whether all of it is exact: each counted finding's
+/// figure as `size` gives it, the one figure every display shows
+/// ([`crate::cleanup_logic::Cleanup::review_size`]: counted in the selection as it is now,
+/// else the scan's, "up to" where a count may differ).
+pub fn part_true(r: &Report, p: &PartRow, size: impl Fn(&sprawl_advisor::Finding) -> (u64, bool)) -> (u64, bool) {
     let mut all = true;
     let bytes = p
         .findings
         .iter()
         .filter(|&&i| r.counted[i])
-        .map(|&i| match measured.get(&key(&r.findings[i].path)) {
-            Some(&m) => m,
-            None => {
-                all &= !r.findings[i].estimate();
-                r.findings[i].bytes
-            }
+        .map(|&i| {
+            let (b, up_to) = size(&r.findings[i]);
+            all &= !up_to;
+            b
         })
         .sum();
     (bytes, all)

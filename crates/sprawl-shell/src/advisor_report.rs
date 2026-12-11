@@ -14,7 +14,7 @@ use sprawl_advisor::{Finding, Remedy, RulePack, Source};
 use sprawl_core::Tree;
 
 use crate::advisor_findings::{fixture_privacy_rows, privacy_rows, PrivRow};
-use crate::advisor_logic::{inside_another, lens_code};
+use crate::advisor_logic::lens_code;
 
 pub struct Report {
     pub facts: Arc<Facts>,
@@ -259,7 +259,7 @@ fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, mea
     let nodes: Vec<Option<usize>> = findings.iter().map(|f| sprawl_advisor::find_path(tree, &f.path)).collect();
     let mut lens = vec![0u8; tree.nodes.len()];
     // inside another finding: shown, but its bytes are already in that one's
-    let counted: Vec<bool> = findings.iter().map(|f| !inside_another(&findings, f)).collect();
+    let counted: Vec<bool> = crate::advisor_logic::counted_of(&findings);
     for (f, n) in findings.iter().zip(&nodes) {
         let Some(n) = *n else { continue };
         let code = lens_code(f);

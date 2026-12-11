@@ -626,9 +626,9 @@ fn pick_sums(c: &sprawl_shell::cleanup_logic::Cleanup, bin_on: bool, ticked: imp
         return (0, 0, false, 0);
     }
     let picked = ticked();
-    let bytes: u64 = picked.iter().map(|(_, f)| c.review_size(f).0).sum();
-    let up_to = picked.iter().any(|(_, f)| c.review_size(f).1);
-    let gone: u64 = picked.iter().filter(|(_, f)| !goes_to_bin(f, bin_on)).map(|(_, f)| c.review_size(f).0).sum();
+    let bytes: u64 = picked.iter().map(|(_, f)| c.review_size(f, bin_on).0).sum();
+    let up_to = picked.iter().any(|(_, f)| c.review_size(f, bin_on).1);
+    let gone: u64 = picked.iter().filter(|(_, f)| !goes_to_bin(f, bin_on)).map(|(_, f)| c.review_size(f, bin_on).0).sum();
     (picked.len(), bytes, up_to, gone)
 }
 

@@ -71,6 +71,8 @@ const FRESH_SECS: u64 = 300;
 /// How long a look at the programs running stays good (1.0.16's `cleaner_procs`).
 const PROCS_FRESH: Duration = Duration::from_secs(3);
 /// What the bar says for a button whose step is not built yet (the Settings page's wording).
+/// What the Preview says when its numbers aren't what a run frees now ([`CleanersPage::preview_stale`]).
+pub const PREVIEW_STALE: &str = "The ticks or a setting changed since: preview again for these numbers.";
 pub const NOT_HERE_AI: &str = "Not available here: this preview does not ask the AI.";
 pub const NOT_HERE_SETTING: &str = "Not available here: change it in Sprawl's Settings.";
 pub const NOT_HERE_FETCH: &str = "Not available here: this preview does not fetch them.";
@@ -1182,7 +1184,20 @@ impl CleanersPage {
     /// memory saved, and, when it was this page's, its folders read again (1.0.16's
     /// `cleanup_poll` and `cleanup_finish`). True when something on screen changed.
     pub fn poll_flow(&mut self) -> bool {
-        let p = clean_flow::poll(&mut self.cleanup, &mut self.memory);
+        let world = clean_flow::Live { sealed: !self.policy.persist };
+        let p = clean_flow::poll(&mut self.cleanup, &mut self.memory, &mut self.flow.keeps, &world);
+        if p.recount {
+            // made here when the ticks are bound to this tab's read; else the Advisor's report
+            // is theirs, and it makes the count on its own poll
+            let made = match self.own.as_ref() {
+                Some(o) => {
+                    let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: self.privacy_on, bin_on: self.recycle_on };
+                    clean_flow::recount(&mut self.cleanup, &a, &self.memory, &world)
+                }
+                None => false,
+            };
+            self.flow.recount_owed = !made;
+        }
         if let Some(e) = p.ended {
             let root = self.flow.root.clone();
             self.flow.ended(e, root.as_deref());
@@ -1215,15 +1230,22 @@ impl CleanersPage {
             return;
         }
         let spare = clean_flow::spare(&a, &self.memory);
-        let work: Vec<(String, String, PathBuf, Option<sprawl_advisor::clean::Action>)> =
-            picked.into_iter().map(|(_, f)| (f.title.clone(), key(&f.path), f.path.clone(), sprawl_advisor::clean::action(&f).map(|a| a.0))).collect();
+        // counted in the plan the ticks make, each where the run sends it, with the Keep list
+        // the worker would load, as the run counts (WinUI's `preview_start` after PR 27)
+        let world = clean_flow::Live { sealed: !self.policy.persist };
+        match clean_flow::keeps_now(&self.memory, &world) {
+            Ok(keeps) => self.cleanup.set_keeps(&keeps),
+            Err(_) => self.cleanup.keeps_unreadable(),
+        }
+        let sel = self.cleanup.selection(self.recycle_on);
+        let work: Vec<(String, String, Option<sprawl_shell::cleanup_logic::CountJob>)> = picked.into_iter().map(|(_, f)| (f.title.clone(), key(&f.path), sel.job(&f))).collect();
         let (tx, rx) = channel();
         let job = move || {
             let items = work
                 .into_iter()
-                .map(|(title, key, path, action)| {
-                    let got = action.and_then(|a| sprawl_advisor::clean::preview(&path, &a, &spare, sprawl_shell::cleaners_logic::PREVIEW_FILES));
-                    sprawl_shell::cleaners_logic::PrevItem { title, key, got }
+                .map(|(title, key, job)| {
+                    let (got, counted) = job.and_then(|j| j.preview(&spare, sprawl_shell::cleaners_logic::PREVIEW_FILES)).unzip();
+                    sprawl_shell::cleaners_logic::PrevItem { title, key, got, counted }
                 })
                 .collect::<Vec<_>>();
             let _ = tx.send(items);
@@ -1248,8 +1270,8 @@ impl CleanersPage {
             Err(TryRecvError::Disconnected) => Vec::new(),
         };
         for it in &items {
-            if let Some(g) = &it.got {
-                self.cleanup.insert_measured(it.key.clone(), g.bytes);
+            if let Some(c) = &it.counted {
+                self.cleanup.note_counted(it.key.clone(), c.clone());
             }
         }
         let mut keys: Vec<String> = items.iter().map(|it| it.key.clone()).collect();
@@ -1257,6 +1279,20 @@ impl CleanersPage {
         self.preview = Some(sprawl_shell::cleaners_logic::PreviewRun::Done(items, keys));
         self.touch();
         true
+    }
+
+    /// Whether a Preview's numbers (`items`, made for the ticks `keys`) aren't what a run frees
+    /// now: made for other ticks, or counted in another selection than the one now (a setting,
+    /// the Recycle Bin setting, a Keep added since, a new report), as WinUI's Preview card
+    /// tells it after PR 27.
+    pub fn preview_stale(&self, items: &[sprawl_shell::cleaners_logic::PrevItem], keys: &[String]) -> bool {
+        if self.preview_keys() != keys {
+            return true;
+        }
+        let Some(r) = self.report() else { return true };
+        let ticked = self.cleanup.ticked_findings(&r.findings, &r.counted);
+        let sel = self.cleanup.selection(self.recycle_on);
+        items.iter().any(|it| it.counted.as_ref().is_some_and(|c| !ticked.iter().any(|(_, f)| key(&f.path) == it.key && c.is_of(&sel, f))))
     }
 
     /// The keys of the ticked findings now, sorted (to tell a preview made for other ticks).
@@ -1303,7 +1339,7 @@ impl CleanersPage {
     /// A part's size as it really is, and whether all of it was counted.
     pub fn part_true(&self, p: &PartRow) -> (u64, bool) {
         match self.report() {
-            Some(r) => rows::part_true(r, p, self.cleanup.measured()),
+            Some(r) => rows::part_true(r, p, |f| self.cleanup.review_size(f, self.recycle_on)),
             None => (0, true),
         }
     }
@@ -1729,8 +1765,8 @@ impl CleanersPage {
         let Some(r) = self.report() else { return (0, 0, 0, false, 0) };
         let picked = self.ticked_findings(r);
         let privacy = if self.privacy_on { self.cleanup.ticked_privacy(&r.privacy).len() } else { 0 };
-        let bytes = picked.iter().map(|(_, f)| self.cleanup.review_size(f).0).sum();
-        let up_to = picked.iter().any(|(_, f)| self.cleanup.review_size(f).1);
+        let bytes = picked.iter().map(|(_, f)| self.cleanup.review_size(f, self.recycle_on).0).sum();
+        let up_to = picked.iter().any(|(_, f)| self.cleanup.review_size(f, self.recycle_on).1);
         let on_disk = picked.iter().map(|(_, f)| f.bytes).sum();
         (picked.len(), privacy, bytes, up_to, on_disk)
     }
@@ -1748,7 +1784,7 @@ impl CleanersPage {
         let mut bytes = 0;
         let mut up_to = false;
         for (f, _) in o.report.findings.iter().zip(&o.eligibility).filter(|(f, e)| e.bulk(f) && safe_tick_candidate(f)) {
-            let (size, estimate) = self.cleanup.review_size(f);
+            let (size, estimate) = self.cleanup.review_size(f, self.recycle_on);
             bytes += size;
             up_to |= estimate;
             keys.insert(key(&f.path));
@@ -2058,8 +2094,8 @@ impl CleanersPage {
         self.cleanup.select_enough(ticked);
         let size = crate::listing::size;
         let picked = self.ticked_findings(r);
-        let got: u64 = picked.iter().map(|(_, f)| self.cleanup.review_size(f).0).sum();
-        let up_to = if picked.iter().any(|(_, f)| self.cleanup.review_size(f).1) { "up to " } else { "" };
+        let got: u64 = picked.iter().map(|(_, f)| self.cleanup.review_size(f, self.recycle_on).0).sum();
+        let up_to = if picked.iter().any(|(_, f)| self.cleanup.review_size(f, self.recycle_on).1) { "up to " } else { "" };
         // what costs something to get back is named, so it isn't ticked unnoticed: a warning
         // the bar keeps
         let amber: Vec<String> = picked.iter().filter(|(_, f)| f.risk == Risk::Amber).map(|(_, f)| f.title.clone()).collect();

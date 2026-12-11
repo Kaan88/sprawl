@@ -726,7 +726,7 @@ impl AdvisorPage {
         // what each "up to" item would free is measured on the disk: never in a picture's or a
         // timed run, which read nothing live
         if !self.picture && !sealed {
-            clean_flow::measure_report(&mut cl.cleanup, &act, &cl.memory);
+            clean_flow::measure_report(&mut cl.cleanup, &act, &cl.memory, &clean_flow::Live { sealed });
         }
     }
 
@@ -936,8 +936,9 @@ impl AdvisorPage {
         };
         let cl = self.cl.borrow();
         let ticks = cl.cleanup.ticked().iter().fold(cl.cleanup.ticked().len() as u64, |acc, k| acc ^ one(&|h| k.hash(h)));
-        let measured = cl.cleanup.measured().iter().fold(cl.cleanup.measured().len() as u64, |acc, (k, v)| acc ^ one(&|h| (k, v).hash(h)));
-        (ticks, measured)
+        // every figure is counted in the selection as it is now: its counts, the plan, the
+        // Recycle Bin's room and setting, the Keep list (PR 27)
+        (ticks, cl.cleanup.figures_key(cl.recycle_on))
     }
 
     /// How many times the draw's figures were worked out (the tests count them).
@@ -973,7 +974,10 @@ impl AdvisorPage {
             FGroup::Yourself | FGroup::Know => (f.expected_gain(), f.estimate()),
             // not ticked here (a restart as administrator first): what it would win back
             FGroup::Clean if needs_admin(f) => (f.expected_gain(), f.estimate()),
-            _ => self.cl.borrow().cleanup.review_size(f),
+            _ => {
+                let cl = self.cl.borrow();
+                cl.cleanup.review_size(f, cl.recycle_on)
+            }
         }
     }
 
@@ -1022,7 +1026,7 @@ impl AdvisorPage {
         }
         let caches = &self.cached.caches;
         let cl = self.cl.borrow();
-        t.caches = (self.cached.cache_apps, caches.iter().filter(|&&i| r.counted.get(i).copied().unwrap_or(false)).map(|&i| cl.cleanup.review_size(&r.findings[i]).0).sum());
+        t.caches = (self.cached.cache_apps, caches.iter().filter(|&&i| r.counted.get(i).copied().unwrap_or(false)).map(|&i| cl.cleanup.review_size(&r.findings[i], cl.recycle_on).0).sum());
         t
     }
 
@@ -1154,7 +1158,7 @@ impl AdvisorPage {
         let caches: HashSet<String> = self.cached.caches.iter().filter_map(|&i| r.findings.get(i)).map(|f| key(&f.path)).collect();
         let safe: HashSet<String> = safe_ticks(&r.findings, &r.counted, &r.quiet).into_iter().filter(|k| !caches.contains(k)).collect();
         let cl = self.cl.borrow();
-        let bytes = r.findings.iter().zip(&r.counted).filter(|(f, c)| **c && safe.contains(&key(&f.path))).map(|(f, _)| cl.cleanup.review_size(f).0).sum();
+        let bytes = r.findings.iter().zip(&r.counted).filter(|(f, c)| **c && safe.contains(&key(&f.path))).map(|(f, _)| cl.cleanup.review_size(f, cl.recycle_on).0).sum();
         (safe, bytes)
     }
 
@@ -1473,8 +1477,16 @@ impl AdvisorPage {
                 b.close = true;
             }
         }
+        let world = self.world();
         let mut cl = self.cl.borrow_mut();
         b.redraw |= cl.poll_flow();
+        // a count owed while the ticks are bound to the Advisor's report: made for it
+        if std::mem::take(&mut cl.flow.recount_owed) {
+            if let Some(a) = self.active_with(cl.recycle_on) {
+                let cl = &mut *cl;
+                clean_flow::recount(&mut cl.cleanup, &a, &cl.memory, &world);
+            }
+        }
         // what the clean-up changed, whichever page's poll took its end in, for the scan it ran on
         b.rescans = std::mem::take(&mut cl.flow.rescans);
         b.rescans_scan = cl.flow.run_scan;

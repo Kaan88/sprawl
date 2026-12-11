@@ -1260,8 +1260,8 @@ fn preview_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32) -> 
             let head = format!("{} {} would go, {}", thousands(files), if files == 1 { "file" } else { "files" }, size(bytes));
             y += d.para(Face::Semibold, 15.0, x, y, (right - x - 8.0).max(1.0), &head, t.t0).max(24.0) + 6.0;
             y += d.para(Face::Ui, 12.5, x, y, w, "Counted now by the clean-up's own tests: what is protected, kept by you, or new since the read stays. Nothing was deleted.", t.t2) + 6.0;
-            if pg.preview_keys() != *keys {
-                y += d.para(Face::Ui, 12.5, x, y, w, "The ticks changed since: preview again for these numbers.", t.warn) + 6.0;
+            if pg.preview_stale(items, keys) {
+                y += d.para(Face::Ui, 12.5, x, y, w, crate::cleaners_page::PREVIEW_STALE, t.warn) + 6.0;
             }
             for it in items {
                 let what = match &it.got {

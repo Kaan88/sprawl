@@ -374,7 +374,8 @@ fn start_empty_run(pg: &AdvisorPage) {
     let mut cl = pg.cl.borrow_mut();
     let t = tree();
     let spare = sprawl_advisor::clean::Spare::default();
-    let plan = cl.cleanup.plan_run(std::iter::empty(), &mut Vec::new(), &t, &sprawl_advisor::safety::Never::default_list(), &spare, true, |_| None, |_| None);
+    let sel = cl.cleanup.selection(true);
+    let plan = cl.cleanup.plan_run(std::iter::empty(), &mut Vec::new(), &t, &sprawl_advisor::safety::Never::default_list(), &spare, &sel, |_| None, |_| None);
     assert!(plan.items().is_empty());
     cl.cleanup.started(Running::start(plan, Vec::new(), spare));
 }
@@ -1469,8 +1470,8 @@ fn a_draw_works_out_the_groups_figures_only_when_the_ticks_or_sizes_changed() {
     assert_eq!(pg.group_state(safe), Some(TickState::Mixed));
     // the members a group's tick carries are the report's, not made again for each draw
     assert!(Rc::ptr_eq(&pg.group_members(safe), &pg.group_members(safe)) && pg.group_members(safe).len() == 200);
-    // a size measured: the same
-    pg.cl.borrow_mut().cleanup.insert_measured(k(&pg, 1), 7);
+    // the counts changed (forgotten for a new report's): the same
+    pg.cl.borrow_mut().cleanup.clear_counts();
     drawn(&mut pg, 900.0, 560.0, true);
     assert_eq!(pg.memo_made(), made + 2);
     // only the rows in view are drawn, and only they are looked at

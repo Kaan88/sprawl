@@ -16,7 +16,11 @@
 //!   links not followed, and every check is made through that handle before anything about the
 //!   file is changed: a path that leads elsewhere, a link or a junction, a cloud or offline file,
 //!   a file with another name (a hard link: overwriting it would empty that name too), the
-//!   never-list, anything created or changed after the scan, and the user's Keep list.
+//!   never-list, anything created or changed after the scan, and the user's Keep list. The
+//!   picked item's folders above are checked first as a clean-up checks them (each a plain
+//!   local folder, held until the end), and everything is read with cloud placeholders shown
+//!   as they are, whatever Windows would show this program by default; where Windows won't
+//!   show them, nothing is touched.
 //!   Only then is a read-only mark cleared, and a failure puts it back. A file's length and
 //!   last-write time are compared again just before the first byte, so one changed while the
 //!   checks ran stays. A WOF-compressed file is written out in full like a compressed one. A file
@@ -124,10 +128,21 @@ pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnM
     };
     let path = path_buf.as_path();
     // a drive's root as a whole is never offered, and its bookkeeping files stay
-    if path.parent().is_none() {
+    let Some(parent) = path.parent() else {
         o.problem(path, "a whole drive cannot be overwritten");
         return o;
-    }
+    };
+    // what is read from here on sees a cloud placeholder as it is (a reparse point, cloud or
+    // offline), however Windows would show it to this program by default; the thread's own
+    // mode is put back when the run ends. If it can't be, nothing is touched (as a clean-up,
+    // [`crate::clean::run_ctx`]).
+    let _shown = match win::expose_placeholders() {
+        Ok(shown) => shown,
+        Err(why) => {
+            o.problem(path, format!("left alone: {why}"));
+            return o;
+        }
+    };
     if let Some(p) = never.hit(&path.display().to_string()) {
         o.kept_protected += 1;
         o.problem(path, format!("left alone: it is protected ({p})"));
@@ -146,6 +161,16 @@ pub fn run(path: &Path, spare: &Spare, stop: &AtomicBool, progress: &mut dyn FnM
         o.kept(keep);
         return o;
     }
+    // every folder above it a plain local folder (not a link, a reparse point, cloud or
+    // offline), each held until the run ends, so none can be renamed or swapped meanwhile (as
+    // a clean-up holds them)
+    let _parent = match sprawl_core::local::directory(parent) {
+        Ok(p) => p,
+        Err(e) => {
+            o.problem(path, format!("left alone: {e}"));
+            return o;
+        }
+    };
     // one handle for every check; a picked file goes through exactly the same ones as a file
     // found inside a folder does
     let (h, info) = match win::open_checked(path) {
@@ -765,6 +790,8 @@ fn odd_name(p: &Path) -> bool {
 
 /// The entries of folder `p`, and how many of them couldn't be read.
 fn list(p: &Path) -> std::io::Result<(Vec<PathBuf>, usize)> {
+    #[cfg(test)]
+    win::note_mode();
     let (mut got, mut unread) = (Vec::new(), 0);
     for e in std::fs::read_dir(p)? {
         match e {
@@ -1397,7 +1424,7 @@ mod tests {
         let parent_stream = stream_path(&parent, ":extra:$DATA");
         std::fs::write(&child_stream, b"CHILD-STREAM-KEEP").unwrap();
         std::fs::write(&parent_stream, b"PARENT-STREAM-KEEP").unwrap();
-        let spare = Spare { since: None, keep: vec![child.join("keep.txt")], seen: None, warned: None, take_new: false, take_root_replaced: None, asked: None };
+        let spare = Spare { since: None, keep: vec![child.join("keep.txt")], seen: None, warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None };
         let stop = AtomicBool::new(false);
         let o = run(&parent, &spare, &stop, &mut |_| {});
         assert_eq!(o.files, 1, "{:?} {:?}", o.problems, o.damaged);
@@ -1415,7 +1442,7 @@ mod tests {
         let cut = SystemTime::now();
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&f, b"after the scan began").unwrap();
-        let spare = Spare { since: Some(cut), keep: Vec::new(), seen: None, warned: None, take_new: false, take_root_replaced: None, asked: None };
+        let spare = Spare { since: Some(cut), keep: Vec::new(), seen: None, warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None };
         let stop = AtomicBool::new(false);
         let o = run(&f, &spare, &stop, &mut |_| {});
         assert_eq!((o.files, o.kept_new), (0, 1), "{:?}", o.problems);
@@ -1462,7 +1489,7 @@ mod tests {
         std::fs::write(root.join("go.bin"), vec![1u8; 10]).unwrap();
         let stay = root.join("stay.txt");
         std::fs::write(&stay, b"mine").unwrap();
-        let spare = Spare { since: None, keep: vec![stay.clone()], seen: None, warned: None, take_new: false, take_root_replaced: None, asked: None };
+        let spare = Spare { since: None, keep: vec![stay.clone()], seen: None, warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None };
         let stop = AtomicBool::new(false);
         let o = run(&root, &spare, &stop, &mut |_| {});
         assert_eq!((o.files, o.kept_chosen), (1, 1), "{:?}", o.problems);
@@ -2011,5 +2038,58 @@ mod tests {
         // the answer may be None (an old drive, a VM, no rights); it must never panic
         let _ = solid_state(&std::env::temp_dir());
         assert!(capture_wipe(Path::new(r"\\server\share"), |_| panic!("must not call a volume API for a network path")).is_err());
+    }
+
+    /// Astra on PR 27, round 4 #2: Overwrite reads with cloud placeholders shown as they are,
+    /// whatever mode Windows gave the program or the thread, and puts the thread's own mode
+    /// back after; if Windows won't show them, nothing is read and nothing is touched.
+    #[test]
+    fn overwrite_sees_cloud_placeholders_as_they_are() {
+        let Some(before) = win::placeholder_mode() else { return };
+        let base = temp("placeholders");
+        for d in ["shown", "refused"] {
+            std::fs::create_dir_all(base.join(d).join("sub")).unwrap();
+            std::fs::write(base.join(d).join("sub").join("a.bin"), vec![7u8; 4096]).unwrap();
+        }
+        // this thread as Windows may set a program by default: placeholders disguised
+        assert!(win::set_placeholder_mode(1).is_some_and(|m| m >= 0));
+        win::MODES_SEEN.with(|m| *m.borrow_mut() = Some(Vec::new()));
+        let o = run(&base.join("shown"), &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        let seen = win::MODES_SEEN.with(|m| m.borrow_mut().take()).unwrap();
+        assert!(!base.join("shown").exists(), "{:?} {:?}", o.problems, o.damaged);
+        assert!(seen.len() >= 4 && seen.iter().all(|m| *m == Some(2)), "every item read with placeholders shown: {seen:?}");
+        assert_eq!(win::placeholder_mode(), Some(1), "the thread's own mode is put back");
+        win::EXPOSE_FAILS.with(|f| f.set(true));
+        win::MODES_SEEN.with(|m| *m.borrow_mut() = Some(Vec::new()));
+        let refused = base.join("refused");
+        let o = run(&refused, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+        win::EXPOSE_FAILS.with(|f| f.set(false));
+        let seen = win::MODES_SEEN.with(|m| m.borrow_mut().take()).unwrap();
+        assert!(seen.is_empty(), "nothing was read: {seen:?}");
+        assert_eq!(std::fs::read(refused.join("sub").join("a.bin")).unwrap(), vec![7u8; 4096]);
+        assert_eq!((o.files, o.folders, o.overwritten), (0, 0, 0));
+        assert_eq!(o.problems, vec![format!("{}: left alone: Windows wouldn't show cloud files as they are on this thread (a test's refusal)", refused.display())]);
+        win::set_placeholder_mode(before);
+    }
+
+    /// Astra on PR 27, round 4 #2: the picked item's folders above are checked as a clean-up
+    /// checks them, and held while it runs: a file inside a folder marked offline (a cloud
+    /// folder) stays as it is.
+    #[test]
+    fn overwrite_checks_the_folders_above_the_picked_item() {
+        let base = temp("above");
+        let cloud = base.join("cloud");
+        std::fs::create_dir_all(cloud.join("sub")).unwrap();
+        std::fs::write(cloud.join("a.bin"), vec![7u8; 4096]).unwrap();
+        std::fs::write(cloud.join("sub").join("b.bin"), vec![7u8; 4096]).unwrap();
+        crate::clean::tests::mark_offline(&cloud);
+        for picked in [cloud.join("a.bin"), cloud.join("sub")] {
+            let o = run(&picked, &Spare::default(), &AtomicBool::new(false), &mut |_| {});
+            assert_eq!((o.files, o.folders, o.overwritten), (0, 0, 0), "{}: {:?} {:?}", picked.display(), o.problems, o.damaged);
+            assert_eq!(o.problems.len(), 1, "{:?}", o.problems);
+            assert!(o.problems[0].starts_with(&format!("{}: left alone: ", picked.display())), "{:?}", o.problems);
+        }
+        assert_eq!(std::fs::read(cloud.join("a.bin")).unwrap(), vec![7u8; 4096]);
+        assert_eq!(std::fs::read(cloud.join("sub").join("b.bin")).unwrap(), vec![7u8; 4096]);
     }
 }

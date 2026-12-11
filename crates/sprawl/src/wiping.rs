@@ -131,7 +131,7 @@ impl State {
                 let mut keep = kept_seen.clone();
                 keep.extend(skipped);
                 keep.extend(skipped_at_confirmation.iter().cloned());
-                let spare = Spare { since: Some(since), keep, seen: seen.clone(), warned: None, take_new: false, take_root_replaced: None, asked: None };
+                let spare = Spare { since: Some(since), keep, seen: seen.clone(), warned: None, take_new: false, take_root_replaced: None, asked: None, plan_roots: None };
                 let outcome = overwrite::run(&path, &spare, &stop, &mut |n| {
                     let _ = tx.send(DelMsg::Progress(before + n));
                 });

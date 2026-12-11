@@ -51,7 +51,7 @@ pub(crate) struct ClState {
     pub(crate) sug_reasons: HashMap<String, String>,
     /// What each part would free, being counted before a question goes to the AI (so it gets
     /// true numbers), and the question waiting for it.
-    pub(crate) ai_count: Option<(std::sync::mpsc::Receiver<Vec<(String, u64)>>, String)>,
+    pub(crate) ai_count: Option<(std::sync::mpsc::Receiver<Vec<(String, sprawl_shell::cleanup_logic::Counted)>>, String)>,
     /// What that count was already asked to count: a part that can't be counted (its folder
     /// can't be read) is tried once, not before every question for ever.
     pub(crate) ai_tried: std::collections::HashSet<String>,
@@ -197,6 +197,7 @@ impl State {
             take_new: false,
             take_root_replaced: None,
             asked: None,
+            plan_roots: None,
         }
     }
 
@@ -877,19 +878,20 @@ impl State {
     /// A part's size as it really is: counted now (a preview, the review) where it was, the
     /// scan's figure elsewhere; and whether all of it was counted.
     pub(crate) fn part_true(&self, r: &Report, p: &PartRow) -> (u64, bool) {
-        sprawl_shell::cleaners_rows::part_true(r, p, self.advisor.cleanup.measured())
+        // the one figure every display shows ([`State::review_size`])
+        sprawl_shell::cleaners_rows::part_true(r, p, |f| self.review_size(f))
     }
 
     /// The findings of the parts the AI may suggest whose size is only an estimate: counted
     /// before a question goes, so the AI gets what a clean-up would really free.
-    fn uncounted_for_ai(&self, r: &Report) -> Vec<(String, std::path::PathBuf, sprawl_advisor::clean::Action)> {
+    fn uncounted_for_ai(&self, r: &Report, plan: &sprawl_shell::cleanup_logic::Selection) -> Vec<(String, sprawl_shell::cleanup_logic::CountJob)> {
         self.cleaner_layout(r)
             .iter()
             .flat_map(|c| c.parts.iter())
             .filter(|p| p.class == Class::Space && !p.info && matches!(p.risk, Risk::Green | Risk::Amber))
             .flat_map(|p| p.findings.iter().copied())
-            .filter(|&i| r.counted[i] && r.findings[i].estimate() && !self.advisor.cleanup.measured().contains_key(&key(&r.findings[i].path)) && !self.advisor.cl.ai_tried.contains(&key(&r.findings[i].path)))
-            .filter_map(|i| sprawl_advisor::clean::action(&r.findings[i]).map(|a| (key(&r.findings[i].path), r.findings[i].path.clone(), a.0)))
+            .filter(|&i| r.counted[i] && r.findings[i].estimate() && !self.advisor.cleanup.measured_now(&r.findings[i], self.recycle_on()) && !self.advisor.cl.ai_tried.contains(&key(&r.findings[i].path)))
+            .filter_map(|i| plan.job(&r.findings[i]).map(|j| (key(&r.findings[i].path), j)))
             .collect()
     }
 
@@ -900,7 +902,9 @@ impl State {
             return true;
         }
         let Some(r) = self.advice() else { return false };
-        let work = self.uncounted_for_ai(r);
+        // counted in the plan the ticks make, and where each would go, as the review counts
+        let plan = self.advisor.cleanup.selection(self.recycle_on());
+        let work = self.uncounted_for_ai(r, &plan);
         if work.is_empty() {
             return false;
         }
@@ -909,7 +913,7 @@ impl State {
         self.advisor.cl.ai_tried.extend(work.iter().map(|w| w.0.clone()));
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let out: Vec<(String, u64)> = work.into_iter().filter_map(|(k, path, a)| sprawl_advisor::clean::preview(&path, &a, &spare, 0).map(|p| (k, p.bytes))).collect();
+            let out: Vec<(String, sprawl_shell::cleanup_logic::Counted)> = work.into_iter().filter_map(|(k, job)| job.preview(&spare, 0).map(|(_, c)| (k, c))).collect();
             let _ = tx.send(out);
         });
         self.advisor.cl.ai_count = Some((rx, q.to_string()));
@@ -926,8 +930,8 @@ impl State {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Vec::new(),
         };
         let Some((_, q)) = self.advisor.cl.ai_count.take() else { return };
-        for (k, b) in got {
-            self.advisor.cleanup.insert_measured(k, b);
+        for (k, c) in got {
+            self.advisor.cleanup.note_counted(k, c);
         }
         self.advisor.chat.status = None;
         self.chat_ask(q);
@@ -1457,10 +1461,15 @@ impl State {
                     ui::esc(&format!("{} {} would go, {}", crate::format::thousands(files), if files == 1 { "file" } else { "files" }, self.size(bytes)))
                 );
                 x += r##"<TextBlock Text="Counted now by the clean-up's own tests: what is protected, kept by you, or new since the read stays. Nothing was deleted." FontSize="{$fs12}" Foreground="{$text2}" TextWrapping="Wrap"/>"##;
-                let mut now: Vec<String> = self.ticked_findings().into_iter().map(|(_, f)| key(&f.path)).collect();
+                let ticked = self.ticked_findings();
+                let mut now: Vec<String> = ticked.iter().map(|(_, f)| key(&f.path)).collect();
                 now.sort();
-                if now != *keys {
-                    x += r##"<TextBlock Text="The ticks changed since: preview again for these numbers." FontSize="{$fs12}" Foreground="{$warn}" TextWrapping="Wrap"/>"##;
+                // counted in another selection than the one now (the ticks, a setting, the
+                // Recycle Bin setting, a new report): these numbers aren't what a run frees now
+                let sel = self.advisor.cleanup.selection(self.recycle_on());
+                let stale = items.iter().any(|it| it.counted.as_ref().is_some_and(|c| !ticked.iter().any(|(_, f)| key(&f.path) == it.key && c.is_of(&sel, f))));
+                if now != *keys || stale {
+                    x += r##"<TextBlock Text="The ticks or a setting changed since: preview again for these numbers." FontSize="{$fs12}" Foreground="{$warn}" TextWrapping="Wrap"/>"##;
                 }
                 for it in items {
                     let what = match &it.got {
@@ -1497,16 +1506,17 @@ impl State {
         if picked.is_empty() {
             return;
         }
+        // counted in the plan the ticks make, each where the run sends it, as the run counts
+        let plan = self.advisor.cleanup.selection(self.recycle_on());
         let spare = self.spare();
-        let work: Vec<(String, String, std::path::PathBuf, Option<sprawl_advisor::clean::Action>)> =
-            picked.into_iter().map(|(_, f)| (f.title.clone(), key(&f.path), f.path.clone(), sprawl_advisor::clean::action(&f).map(|a| a.0))).collect();
+        let work: Vec<(String, String, Option<sprawl_shell::cleanup_logic::CountJob>)> = picked.into_iter().map(|(_, f)| (f.title.clone(), key(&f.path), plan.job(&f))).collect();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let items = work
                 .into_iter()
-                .map(|(title, key, path, action)| {
-                    let got = action.and_then(|a| sprawl_advisor::clean::preview(&path, &a, &spare, PREVIEW_FILES));
-                    PrevItem { title, key, got }
+                .map(|(title, key, job)| {
+                    let (got, counted) = job.and_then(|j| j.preview(&spare, PREVIEW_FILES)).unzip();
+                    PrevItem { title, key, got, counted }
                 })
                 .collect();
             let _ = tx.send(items);
@@ -1524,8 +1534,8 @@ impl State {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Vec::new(),
         };
         for it in &items {
-            if let Some(g) = &it.got {
-                self.advisor.cleanup.insert_measured(it.key.clone(), g.bytes);
+            if let Some(c) = &it.counted {
+                self.advisor.cleanup.note_counted(it.key.clone(), c.clone());
             }
         }
         let mut keys: Vec<String> = items.iter().map(|it| it.key.clone()).collect();
