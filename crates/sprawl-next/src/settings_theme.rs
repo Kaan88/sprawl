@@ -81,7 +81,7 @@ pub const GROUPS: usize = 6;
 /// The picture of preset `i`: the page and the accent it makes, and whether the lines on it are
 /// dark. A preset that sets no light or dark is shown in the one the page has; Custom is the
 /// user's own set, or what is picked now.
-fn picture(d: &Draft, i: usize, dark_now: bool) -> (Rgb, Rgb, bool) {
+pub(crate) fn picture(d: &Draft, i: usize, dark_now: bool) -> (Rgb, Rgb, bool) {
     let now = d.index(crate::settings_data::MODE_KEY);
     let (picks, mode) = match sprawl_shell::theme_options::preset(i) {
         Some(set) => set,
@@ -127,6 +127,9 @@ pub struct ThemeUi {
     bottom: f32,
     /// What the last frame drew that a press can land on.
     hits: Vec<(Rect, ThemeHit)>,
+    /// The form with a dropdown open, as placed this frame: drawn after every other block, so its
+    /// list hangs over the card below it instead of under it.
+    late: Option<(usize, Rect)>,
 }
 
 /// The lines `text` breaks into, none wider than `w` at `size`.
@@ -149,7 +152,7 @@ impl ThemeUi {
         let forms = (1..=4).map(|g| settings_rows::build_theme(d, g)).collect();
         let mut field = FramedField::new().with_placeholder("Search for a file");
         field.set_escape_clears(false);
-        ThemeUi { forms, shown: Vec::new(), owner: None, focus: None, field, bottom: 0.0, hits: Vec::new() }
+        ThemeUi { forms, shown: Vec::new(), owner: None, focus: None, field, bottom: 0.0, hits: Vec::new(), late: None }
     }
 
     /// Runs `f` on each form the last frame drew, until one answers.
@@ -261,6 +264,7 @@ impl ThemeUi {
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, body: Rect, d: &Draft, group: usize, icon_face: bool, caret_on: bool, pointer: Pointer) {
         self.hits.clear();
+        self.late = None;
         let cw = ((body.w - COLUMN_GAP) / 2.0).floor();
         let wide = self.wide(p, body);
         self.shown.clear();
@@ -278,6 +282,7 @@ impl ThemeUi {
                 y += self.form(p, pal, i, Rect::new(b.x, y, cw, body.bottom() - y), caret_on) + GAP;
             }
             self.bottom = left.max(y - GAP);
+            self.draw_late(p, pal, caret_on);
             return;
         }
         // one group at a time, full width
@@ -292,6 +297,14 @@ impl ThemeUi {
                 body.y + self.form(p, pal, i, Rect::new(body.x, body.y, w, body.h), caret_on)
             }
         };
+        self.draw_late(p, pal, caret_on);
+    }
+
+    /// Draws the form that has a dropdown open, now that every card is down.
+    fn draw_late(&mut self, p: &mut Painter, pal: &Palette, caret_on: bool) {
+        if let Some((i, r)) = self.late.take() {
+            self.forms[i].form.draw(p, pal, r, caret_on);
+        }
     }
 
     /// Whether every block fits `body` in two columns: the preview, the presets, Feel and Text
@@ -308,7 +321,11 @@ impl ThemeUi {
     /// Draws form `i` where `r` says; the height its groups take.
     fn form(&mut self, p: &mut Painter, pal: &Palette, i: usize, r: Rect, caret_on: bool) -> f32 {
         let h = self.height(p, i, r.w);
-        self.forms[i].form.draw(p, pal, r, caret_on);
+        if self.forms[i].form.popup_open() {
+            self.late = Some((i, r));
+        } else {
+            self.forms[i].form.draw(p, pal, r, caret_on);
+        }
         self.shown.push((i, Rect::new(r.x, r.y, r.w, h.min(r.h))));
         h
     }
@@ -341,7 +358,7 @@ impl ThemeUi {
         }
         p.text(Face::Semibold, 14.0, x + 24.0, y + 10.0, "Downloads", ink.text0, left_w);
         let name_w = p.measure(Face::Semibold, 14.0, "Downloads");
-        p.text(Face::Ui, 14.0, x + 24.0 + name_w + 10.0, y + 10.0, "12.4 GB", pal.accent, left_w);
+        p.text(Face::Ui, 14.0, x + 24.0 + name_w + 10.0, y + 10.0, "12.4 GB", ink.accent_text, left_w);
         y += 31.0;
         // how an explanation reads
         for line in wrap(p, Face::Ui, 12.0, left_w, "Installers you ran once. This is how an explanation reads.") {

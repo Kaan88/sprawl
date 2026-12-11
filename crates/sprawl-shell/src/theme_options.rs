@@ -266,7 +266,8 @@ pub fn parse_line(s: &str) -> Option<(Picks, Option<usize>)> {
     for (k, v) in s.split(';').filter_map(|p| p.split_once('=')) {
         let (k, v) = (k.trim(), v.trim());
         if k == "mode" {
-            mode = OPTS[0].choices.iter().position(|c| c.0 == v).or(mode);
+            // the first `mode=` that names one, as the WinUI front end's `parse_line` takes it
+            mode = mode.or_else(|| OPTS[0].choices.iter().position(|c| c.0 == v));
         } else {
             picks.set(k, v);
         }
@@ -345,6 +346,8 @@ mod tests {
         assert_eq!(parse_line("hello world"), None);
         assert_eq!(parse_line("accent=nothing;mode=never"), None);
         assert_eq!(parse_line("accent=custom"), None, "the word custom names no colour");
+        assert_eq!(parse_line("accent=iris;mode=light;mode=dark").unwrap().1, Some(1), "the first mode is the one");
+        assert_eq!(parse_line("accent=iris;mode=sideways;mode=dark;mode=light").unwrap().1, Some(2), "the first that names one");
         assert_eq!(parse_line(&"accent=iris;".repeat(500)), None, "far too long to be a theme");
     }
 

@@ -1892,6 +1892,13 @@ impl Next {
         }
     }
 
+    /// Windows said its colours or theme changed: its accent palette is read again.
+    fn accent_changed(&mut self) {
+        if look::refresh_windows_palette() {
+            self.page.refresh_colors();
+        }
+    }
+
     fn theme(&mut self, cx: &mut Cx<'_, Msg>, dark: bool) {
         // a Light or Dark pick holds against the system's changes
         let dark = if self.mode == 0 { dark } else { self.mode == 2 };
@@ -4139,8 +4146,17 @@ impl Next {
                 }
                 cx.request_redraw_all();
             }
-            Event::Theme { dark } => self.theme(cx, dark),
+            Event::Theme { dark } => {
+                self.accent_changed();
+                self.theme(cx, dark)
+            }
+            Event::Focus(true) if look::refresh_windows_palette() => {
+                // the accent was changed in Windows' own Settings while this window was behind
+                self.page.refresh_colors();
+                cx.request_redraw_all();
+            }
             Event::Contrast(_) => {
+                self.accent_changed();
                 let hc = cx.high_contrast();
                 self.page.set_theme(self.page.dark, hc);
                 cx.request_redraw_all();

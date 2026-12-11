@@ -754,7 +754,7 @@ impl SettingsPage {
         let link = Rect::new(foot.x + lead, foot.y + 18.0, (w - lead).max(0.0), 20.0);
         self.geo.folder = link;
         let hot = self.hover == Some(Hit::Folder);
-        p.text(Face::Ui, 12.0, link.x, foot.y + 28.0, "open its folder", if hot { pal.text } else { pal.accent }, link.w);
+        p.text(Face::Ui, 12.0, link.x, foot.y + 28.0, "open its folder", if hot { pal.text } else { ink.accent_text }, link.w);
     }
 
     /// The names the rail lists under the open section.
@@ -1441,6 +1441,7 @@ impl SettingsPage {
                 self.draft.set(key, text);
                 self.edits += 1;
                 if *key == MODE_KEY {
+                    self.draft.mode_picked();
                     out = Outcome::Mode(self.draft.index(MODE_KEY));
                 }
             }
@@ -1997,6 +1998,109 @@ mod tests {
         // a page opened again over the file shows the pick
         let again = SettingsPage::new(Settings::load_from(&r.file()), Env::demo(), Store::File(r.file()), 0);
         assert_eq!(again.draft.picks().name("surfaces"), "black");
+    }
+
+    /// The control of Theme option `key` as last drawn.
+    fn look_control(r: &mut Rig, key: &str) -> Rect {
+        r.page
+            .theme
+            .as_mut()
+            .unwrap()
+            .each(&mut |b: &mut Built| {
+                let id = if key == "mode" { b.id_of(MODE_KEY) } else { b.look_id(key) }?;
+                let i = b.form.rows().iter().position(|row| row.id() == Some(id))?;
+                Some(b.form.control_rect(i))
+            })
+            .expect("the option is on screen")
+    }
+
+    /// The page as drawn now, in a bitmap.
+    fn pixels(r: &mut Rig) -> mdshared_text::Bitmap {
+        let (w, h) = r.size;
+        let area = r.area();
+        let mut bmp = mdshared_text::Bitmap::new((w * r.scale) as u32, (h * r.scale) as u32);
+        let mut p = Painter::new(&mut bmp, &mut r.gfx, r.scale);
+        r.page.draw(&mut p, area, false);
+        bmp
+    }
+
+    fn pixel(bmp: &mdshared_text::Bitmap, x: f32, y: f32) -> [u8; 3] {
+        let i = (y as usize * bmp.width as usize + x as usize) * 4;
+        [bmp.pixels[i + 2], bmp.pixels[i + 1], bmp.pixels[i]]
+    }
+
+    /// A dropdown open in the Colour card hangs over the Shape card under it, whole and framed,
+    /// and the pointer's events go to it, not to the card below.
+    #[test]
+    fn a_dropdown_open_in_the_wide_layout_hangs_over_the_card_below_it() {
+        for key in ["folders", "surfaces", "risks"] {
+            let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+            open(&mut r, Sec::Theme);
+            let control = look_control(&mut r, key);
+            let shape = look_control(&mut r, "corners");
+            r.click(control);
+            let n = sprawl_shell::theme_options::opt(key).unwrap().choices.len();
+            let t = r.page.theme.as_ref().unwrap();
+            assert!(t.shown().len() == 4 && r.page.theme.as_ref().unwrap().shown().len() == 4);
+            let bmp = pixels(&mut r);
+            let popup = r.page.palette().popup;
+            // the list's right-hand end of every item, one at a time down the list, is the popup's
+            // own colour (the items are 28 px high from 4 px under the control), also where
+            // it is over the Shape card
+            let x = control.right() - 14.0;
+            let card = look::ink(true).card;
+            let card = r.page.colors().1.card.max(card).min(r.page.colors().1.card);
+            let mut over_shape = 0;
+            let mut on_popup = 0;
+            for k in 0..n {
+                let y = control.bottom() + 4.0 + 28.0 * (k as f32 + 0.5);
+                let at = pixel(&bmp, x, y);
+                assert_ne!(at, card, "{key}: item {k} at y {y} is not under the Shape card");
+                on_popup += usize::from(at == popup);
+                if y > shape.y - 6.0 {
+                    over_shape += 1;
+                }
+            }
+            assert!(on_popup >= n - 2, "{key}: the list is drawn on the popup ({on_popup} of {n} items)");
+            if key == "folders" {
+                assert!(over_shape > 0, "{key}: the list reaches over the Shape card");
+            }
+            // events: a press over the list, even over the Shape card, goes to the form that is open
+            let y = control.bottom() + 4.0 + 28.0 * (n as f32 - 0.5);
+            let to = r.page.theme.as_ref().unwrap().target(Some((x, y)));
+            let own = r.page.theme.as_ref().unwrap().target(Some((control.cx(), control.cy())));
+            assert!(to.is_some() && to == own, "{key}: a press on the last item goes to the open form");
+        }
+    }
+
+    /// Light or dark picked on the Theme page is part of the user's own set (Custom), as in the
+    /// WinUI front end: Custom comes back with the light page picked last.
+    #[test]
+    fn light_or_dark_picked_is_kept_in_the_users_own_set() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        std::fs::write(r.file(), "settingsSchema=1\r\ntheme=2\r\nlook.surfaces=slate\r\nlook.custom=surfaces=slate;mode=dark\r\n").unwrap();
+        r.page = SettingsPage::new(Settings::load_from(&r.file()), Env::demo(), Store::File(r.file()), 0);
+        open(&mut r, Sec::Theme);
+        assert_eq!(r.page.draft.custom().map(|c| c.1), Some(2));
+        // Light or dark: Dark, Up to Light
+        let mode = look_control(&mut r, "mode");
+        r.click(mode);
+        r.page.key(&KeyName::Up, Mods::default(), None);
+        assert_eq!(r.page.key(&KeyName::Enter, Mods::default(), None), Outcome::Mode(1));
+        r.draw();
+        assert_eq!(r.page.draft.custom().map(|c| (c.0.name("surfaces").to_string(), c.1)), Some(("slate".to_string(), 1)));
+        // Midnight, then Custom: slate and light again, and the Custom picture is a light one
+        let midnight = r.page.theme_rect(ThemeHit::Preset(2));
+        assert_eq!(r.click(midnight), Outcome::Mode(2));
+        let custom = r.page.theme_rect(ThemeHit::Preset(4));
+        assert_eq!(r.click(custom), Outcome::Mode(1));
+        assert_eq!((r.page.draft.picks().name("surfaces"), r.page.draft.get(MODE_KEY)), ("slate", "1"));
+        assert!(settings_theme::picture(&r.page.draft, 4, false).2, "the Custom picture is light");
+        // Save keeps it: look.custom says light
+        let save = r.page.button_rect("save");
+        r.click(save);
+        let text = std::fs::read_to_string(r.file()).unwrap();
+        assert!(text.contains("look.custom=") && text.contains("mode=light"), "{text}");
     }
 
     #[test]

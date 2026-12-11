@@ -612,6 +612,22 @@ impl Draft {
                     None => self.settings.forget(stored),
                 }
             }
+            if key == LOOK_KEY {
+                // the Theme page's picks: the settings now hold what was submitted, which is the
+                // baseline; what was picked since stays an edit
+                let edited = theme_options::line(&self.looks, 0) != submitted;
+                let picks = Picks::from_settings(|k| written.get(k));
+                let custom = read_custom(written);
+                if !edited {
+                    self.looks = picks.clone();
+                    self.custom = custom.clone();
+                }
+                self.looks_orig = picks;
+                self.custom_orig = custom;
+                self.saved_at.insert(key, attempt.sequence);
+                applied = true;
+                continue;
+            }
             let edited = if key == "searchHistory" { self.history_edit.is_some() } else { self.get(key) != submitted };
             match saved.remove(key) {
                 Some(value) => {
@@ -672,6 +688,12 @@ impl Draft {
     /// The user's own set is what is picked now: any pick of the page is it (Custom).
     fn own(&mut self) {
         self.custom = Some((self.looks.clone(), self.index(MODE_KEY)));
+    }
+
+    /// Light or dark was picked on the Theme page: it is part of the user's own set (Custom), as
+    /// any pick of the page is.
+    pub fn mode_picked(&mut self) {
+        self.own();
     }
 
     /// A dropdown's pick: option `key` set to choice `i`. Picking Custom colour keeps the colour
@@ -1133,6 +1155,35 @@ pub(crate) mod tests {
             d.theme_line(),
             "accent=#12ab9f;surfaces=slate;contrast=normal;folders=classic;corners=six10;motion=subtle;bars=solid;smalltext=grey12;ticks=round;text=aswritten;backdrop=solid;strength=aswindows;risks=standard;chips=rect;tabs=underline;controls=outlined;selection=fill;press=liftsink;finish=flat;density=compact;mode=dark"
         );
+    }
+
+    /// A Save that came back late (the writer was busy) makes the picks the baseline when it
+    /// lands, so the page is not left dirty; what was picked since stays an edit.
+    #[test]
+    fn a_late_theme_save_resets_the_look_baseline() {
+        for picked_since in [false, true] {
+            let (root, file) = scratch(&format!("late-look-{picked_since}"));
+            std::fs::write(&file, "settingsSchema=1\r\n").unwrap();
+            let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let keep = seen.clone();
+            // the writer answers that it is waiting: the file is written later
+            d.writer = Some(Box::new(move |staged, attempt| {
+                *keep.lock().unwrap() = Some((staged, attempt));
+                Err(WriteError::Waiting("busy".into()))
+            }));
+            d.pick_look("surfaces", 3);
+            assert!(d.save().is_err() && d.dirty());
+            if picked_since {
+                d.pick_look("folders", 2);
+            }
+            let (written, attempt) = seen.lock().unwrap().take().unwrap();
+            let applied = d.late_saved(attempt, &written, false);
+            assert!(applied.is_some());
+            assert_eq!((d.picks().name("surfaces"), d.look_dirty()), ("black", picked_since), "late save, picked since: {picked_since}");
+            assert_eq!(d.picks().name("folders"), if picked_since { "grey" } else { "classic" });
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]

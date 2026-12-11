@@ -747,6 +747,11 @@ impl Page {
         self.strip.set_high_contrast(high_contrast);
     }
 
+    /// Windows' accent palette changed: the colours are made again.
+    pub fn refresh_colors(&mut self) {
+        (self.pal, self.ink) = look::colors_in(&self.looks, self.dark, self.high_contrast);
+    }
+
     /// The Theme page's picks changed (tried in Settings, or put back by Cancel): the colours are
     /// made again.
     pub fn set_looks(&mut self, looks: Picks) {
