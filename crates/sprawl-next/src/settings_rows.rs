@@ -328,8 +328,9 @@ impl<'a> Rows<'a> {
                 let (range, pages) = wizard_logic::page_range(paths.len(), self.list_page);
                 for (i, path) in paths.iter().enumerate().skip(range.start).take(range.len()) {
                     let text = path.display().to_string();
-                    let id = self.add(Slot::Item("programFolders", i), |id| Row::action(id, text, "Remove"));
-                    self.mark(id, Mark::Controls(RowControls::new().button("Remove")));
+                    // the action row's own button, so it lines up with the other buttons'
+                    // right edge (a Controls mark leaves room for an overflow button)
+                    self.add(Slot::Item("programFolders", i), |id| Row::action(id, text, "Remove"));
                 }
                 self.pages("programFolders", "Folders", range, paths.len(), pages);
             }
@@ -379,8 +380,8 @@ impl<'a> Rows<'a> {
                 // a page of them at a time, as the WinUI front end shows them (`page_range`)
                 let (range, pages) = wizard_logic::page_range(kept.len(), self.list_page);
                 for path in &kept[range.clone()] {
-                    let id = self.add(Slot::KeepItem(path.clone()), |id| Row::action(id, path.clone(), "Remove"));
-                    self.mark(id, Mark::Controls(RowControls::new().button("Remove")));
+                    // the action row's own button: its right edge is Add's
+                    self.add(Slot::KeepItem(path.clone()), |id| Row::action(id, path.clone(), "Remove"));
                 }
                 let id = self.add(Slot::KeepAdd, |id| Row::text(id, "Keep another path", "").placeholder(sprawl_shell::remembered::KEEP_PLACEHOLDER));
                 self.mark(id, Mark::Suffix(FieldSuffix::new().button("Add")));
@@ -404,8 +405,8 @@ impl<'a> Rows<'a> {
                     let Some(line) = reg_backups::line(bk) else { continue };
                     if sprawl_advisor::regclean::put_back_offered(bk) {
                         let id = self.add(Slot::Backup(i), |id| Row::action(id, bk.title.clone(), reg_backups::PUT_BACK));
+                        // the action row's own button, lined up with the rows' other buttons
                         self.mark(id, Mark::Describe(line));
-                        self.mark(id, Mark::Controls(RowControls::new().button(reg_backups::PUT_BACK)));
                     } else {
                         // a record that never completed: listed, with nothing to press
                         let id = self.add(Slot::Plain, |id| Row::text(id, bk.title.clone(), "").help(line));

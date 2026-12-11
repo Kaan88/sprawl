@@ -2527,7 +2527,7 @@ mod tests {
         let rows = r.page.built[r.page.section()].as_ref().unwrap();
         let id = rows.slots.iter().position(|s| matches!(s, Slot::Item(..))).map(|i| i as u32 + 1).expect("the list has rows");
         let i = rows.form.rows().iter().position(|r| r.id() == Some(id)).unwrap();
-        let at = rows.form.slot_rect(i, mdshared_ui::settings::Slot::Button);
+        let at = rows.form.control_rect(i);
         assert!(at.w > 0.0, "its Remove button is drawn");
         r.click(at);
         assert_eq!(r.page.draft.get("programFolders"), "C:\\Windows\\System32", "the first folder is gone from the draft");
@@ -3285,6 +3285,29 @@ mod tests {
         r
     }
 
+    /// The Keep list's Remove buttons, its Add and the backups' Put back end where the page's
+    /// other buttons end (the action row's own button: no room left for an overflow button).
+    #[test]
+    fn the_keep_lists_and_backups_buttons_line_up() {
+        for scale in [1.0, 1.5] {
+            let mut r = Rig::new((1360.0, 860.0), scale, true);
+            r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+            r.page.draft.env.backups = Some(settings_data::demo_backups(2));
+            r.page.remake();
+            open(&mut r, Sec::Cleaning);
+            r.draw();
+            let remove = keep_remove_button(&mut r.page, "D:\\Photos").unwrap();
+            let add = r.page.find_shown(|b| {
+                let id = b.slots.iter().position(|s| *s == Slot::KeepAdd)? as u32 + 1;
+                let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+                Some(b.form.slot_rect(at, CtlSlot::Button)).filter(|r| r.w > 0.0)
+            }).expect("Add is drawn");
+            let put_back = put_back_button(&mut r.page, 0).expect("Put back is drawn");
+            assert!((remove.right() - add.right()).abs() < 1.0, "Remove {remove:?} and Add {add:?} ({scale})");
+            assert!((put_back.right() - add.right()).abs() < 1.0, "Put back {put_back:?} and Add {add:?} ({scale})");
+        }
+    }
+
     /// The slots of the rows on screen, in order.
     fn shown_slots(page: &mut SettingsPage) -> Vec<Slot> {
         page.find_shown(|b| Some(b.form.rows().iter().filter_map(|r| r.id()).map(|id| b.slot(id).cloned().unwrap()).collect())).unwrap()
@@ -3296,7 +3319,7 @@ mod tests {
         page.find_shown(|b| {
             let id = b.slots.iter().position(|s| *s == Slot::KeepItem(path.into()))? as u32 + 1;
             let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
-            Some(b.form.slot_rect(at, CtlSlot::Button)).filter(|r| r.w > 0.0).or(Some(b.form.control_rect(at))).filter(|r| r.w > 0.0)
+            drawn_button(b, at)
         })
     }
 
@@ -3326,8 +3349,14 @@ mod tests {
         page.find_shown(|b| {
             let id = b.slots.iter().position(|s| *s == Slot::Backup(i))? as u32 + 1;
             let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
-            Some(b.form.slot_rect(at, CtlSlot::Button)).filter(|r| r.w > 0.0)
+            drawn_button(b, at)
         })
+    }
+
+    /// Where row `at`'s button is drawn: its trailing controls' button when it has them, else
+    /// the action row's own.
+    fn drawn_button(b: &Built, at: usize) -> Option<Rect> {
+        Some(b.form.slot_rect(at, CtlSlot::Button)).filter(|r| r.w > 0.0).or(Some(b.form.control_rect(at))).filter(|r| r.w > 0.0)
     }
 
     fn press_at(r: &mut Rig, at: Rect, clicks: u32) -> Outcome {
