@@ -27,6 +27,7 @@ extern "system" {
 }
 
 /// One drive letter with its label, like "[C:] Local Disk".
+#[derive(Clone)]
 pub struct Drive {
     pub root: String,
     pub label: String,
@@ -203,9 +204,9 @@ pub fn inventory() -> DriveInventory {
         let kind = unsafe { GetDriveTypeW(w.as_ptr()) };
         let mut name = [0u16; 261];
         let mut serial = 0;
-        let ok = unsafe {
-            GetVolumeInformationW(w.as_ptr(), name.as_mut_ptr(), 261, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0)
-        };
+        let ok = if local_drive(kind) {
+            unsafe { GetVolumeInformationW(w.as_ptr(), name.as_mut_ptr(), 261, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) }
+        } else { 0 };
         let mut label = if ok != 0 { from_wide(&name) } else { String::new() };
         if label.is_empty() {
             label = match kind {
