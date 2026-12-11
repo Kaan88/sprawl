@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 sprawl-core = { path = "../sprawl-core" }
 sprawl-advisor = { path = "../sprawl-advisor" }
+sprawl-install = { path = "../sprawl-install" }
 serde_json = "1"
 
 [dependencies.windows]
@@ -26,3 +27,4 @@ features = [
 
 [dev-dependencies]
 sprawl-advisor = { path = "../sprawl-advisor", features = ["test-support"] }
+ed25519-dalek = "2"

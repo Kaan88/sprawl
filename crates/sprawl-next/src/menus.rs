@@ -2,8 +2,8 @@
 //! front end's (`crates/sprawl/src/ui.rs`, as listed in docs/port/inventory-commands.md on
 //! the branch `port/inventories`). Only the bar's titles have access keys, as there.
 //!
-//! A row whose page or panel is not built yet, or that would delete, rename, move, shrink,
-//! update or elevate, is there and greyed: it carries [`Cmd::Off`] and can never be chosen.
+//! A row whose page or panel is not built yet, or that would delete, rename, move, shrink
+//! or elevate, is there and greyed: it carries [`Cmd::Off`] and can never be chosen.
 //! Each such row says why in a comment beside it. Ticks show what the settings file says (or
 //! the setting's default); the two switches this build has (Show > Header and Scan as Soon as
 //! a Drive Is Picked) change them.
@@ -59,6 +59,10 @@ pub enum Cmd {
     Tweaks,
     About,
     Shortcuts,
+    /// Help, Check for Updates: a look at GitHub now, whatever the switch says.
+    CheckUpdates,
+    /// Help, Check for Updates Automatically: the switch (`oUpdates`) turned over.
+    UpdatesAuto,
     /// Options, Show, Header (Ctrl+H): the three cards on or off.
     ShowHeader,
     /// Options, Sort by: the results table's column with this id.
@@ -241,9 +245,8 @@ pub fn help(s: &Settings) -> TopMenu<Cmd> {
 fn help_nodes(s: &Settings) -> Vec<Node<Cmd>> {
     nodes(vec![
         on(Cmd::Shortcuts, "Keyboard Shortcuts", "F1").checked(false),
-        // updates: wired to nothing in the window step
-        off("Check for Updates", "").checked(false),
-        off("Check for Updates Automatically", "").checked(s.bool("oUpdates").unwrap_or(true)),
+        on(Cmd::CheckUpdates, "Check for Updates", "").checked(false),
+        on(Cmd::UpdatesAuto, "Check for Updates Automatically", "").checked(s.bool("oUpdates").unwrap_or(true)),
         on(Cmd::About, "About Sprawl", "").checked(false).sep(),
     ])
 }
@@ -347,6 +350,23 @@ mod tests {
         let menus = [file(), options(&s, Ticks::from(&s)), help(&s)];
         assert_eq!(menus.iter().map(|m| m.title()).collect::<Vec<_>>(), ["&File", "&Options", "&Help"]);
         assert!(menus.iter().all(|m| !m.is_empty()));
+    }
+
+    #[test]
+    fn help_has_both_update_rows_on_and_the_switch_ticks_as_the_setting_stands() {
+        for (value, ticked) in [(None, true), (Some("1"), true), (Some("0"), false)] {
+            let mut s = Settings::default();
+            if let Some(v) = value {
+                s.remember("oUpdates", v);
+            }
+            let help = help_nodes(&s);
+            let find = |label: &str| help.iter().map(|n| &n.item).find(|i| i.label == label).unwrap_or_else(|| panic!("{label}"));
+            let (check, auto) = (find("Check for Updates"), find("Check for Updates Automatically"));
+            assert!(check.enabled && auto.enabled);
+            assert_eq!((check.id, auto.id), (Cmd::CheckUpdates, Cmd::UpdatesAuto));
+            assert_eq!(auto.checked, ticked, "{value:?}");
+            assert!(check.hint.is_empty() && auto.hint.is_empty(), "no shortcut, as in the WinUI front end");
+        }
     }
 
     #[test]
