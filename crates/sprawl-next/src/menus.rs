@@ -205,8 +205,7 @@ fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
                 Node::new(map("Cushion Shading", "", "oCushion", true)),
                 Node::new(map("Free Space", "", "oFree", false)),
                 Node::new(map("Mirror Floor", "", "oMirror", true)),
-                // the live change pulses watch the folder for changes: not in the port yet
-                Node::new(tick("Live Change Pulses", "", "oPulses", true)),
+                Node::new(map("Live Change Pulses", "", "oPulses", true)),
                 Node::submenu(opens("3D Antialiasing"), nodes(vec![aa("Off", "aaOff"), aa("Low (2x)", "aaLow"), aa("Medium (4x)", "aaMedium"), aa("High (8x)", "aaHigh")])),
             ],
         ),

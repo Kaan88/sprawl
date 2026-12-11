@@ -32,3 +32,4 @@ pub mod cleaners_rows;
 pub mod tree_edit;
 pub mod help;
 pub mod explorer;
+pub mod jobs;
