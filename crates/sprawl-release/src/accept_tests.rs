@@ -271,3 +271,31 @@ fn sprawl_install_is_1_0_16s_own_code() {
         assert!(code(&now) == code(&then), "{path} changed since 1.0.16: the acceptance test above no longer runs 1.0.16's own code");
     }
 }
+
+/// Setup (`installer/sprawl.iss`) keeps what installed copies of 1.0.16 count on when they run
+/// it to update: the same AppId (so the same installation and Apps entry, `Sprawl_is1`), the
+/// same folder right inside Program Files (what makes a copy "for all users"), closing the
+/// running copies, every program file, the name the manifest's Setup entry has, and starting
+/// `sprawl.exe --from-setup` as the user after a silent update with `/RESTARTSPRAWL`.
+#[test]
+fn setup_keeps_what_1_0_16_counts_on() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let iss = std::fs::read_to_string(root.join("installer").join("sprawl.iss")).unwrap().replace("\r\n", "\n");
+    let lines: Vec<&str> = iss.lines().map(str::trim).collect();
+    for want in ["AppId=Sprawl", r"DefaultDirName={autopf}\Sprawl", "UsePreviousAppDir=no", "CloseApplications=yes", "PrivilegesRequired=admin", "OutputBaseFilename=Sprawl-Setup-{#AppVersion}"] {
+        assert!(lines.contains(&want), "sprawl.iss lost {want}");
+    }
+    assert_eq!(setup_name("2.0.0"), "Sprawl-Setup-2.0.0.exe", "the manifest's Setup is the file Inno makes");
+    for name in FILES {
+        let source = format!(r#"Source: "{{#SourceDir}}\{name}"; DestDir: "{{app}}"; Flags: ignoreversion"#);
+        assert!(lines.contains(&source.as_str()), "sprawl.iss doesn't install {name}");
+    }
+    let restart = r#"Filename: "{app}\sprawl.exe"; Parameters: "--from-setup"; Flags: nowait runasoriginaluser; Check: RestartWanted"#;
+    assert!(lines.contains(&restart), "the restart after an update");
+    assert!(iss.contains("Pos('/RESTARTSPRAWL', Uppercase(GetCmdTail))"));
+    // the arguments an update runs Setup with (1.0.16's and 2.0's)
+    for arg in ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RESTARTSPRAWL"] {
+        assert!(update_apply::SETUP_ARGS.split(' ').any(|a| a == arg), "{arg}");
+    }
+    assert!(!iss.contains("Windows App Runtime 1.8"), "2.0 needs no App Runtime: Setup doesn't speak of it");
+}

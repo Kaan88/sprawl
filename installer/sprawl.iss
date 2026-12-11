@@ -1,5 +1,9 @@
 ; Sprawl's installer, built with Inno Setup 6 by `sprawl-release build`:
-;   ISCC /DAppVersion=<x.y.z> /DSourceDir=<folder with sprawl.exe> /O<out> sprawl.iss
+;   ISCC /DAppVersion=<x.y.z> /DSourceDir=<folder with sprawl.exe and the bootstrap DLL> /O<out> sprawl.iss
+; Since 2.0 sprawl.exe is the port (crates/sprawl-next), which needs no Windows App Runtime.
+; AppId, DefaultDirName, CloseApplications and the [Run] entries are what installed copies of
+; 1.0.16 count on when they run this Setup to update (and AppId makes the Apps entry
+; Sprawl_is1): they stay as they are, so 2.0 upgrades the same installation in place.
 ; For all users, in Program Files: only administrators can change Sprawl's files there, so an
 ; elevated Sprawl can't be changed by other programs running as the user (until 1.0.4 Sprawl
 ; installed per user, in %LOCALAPPDATA%\Programs). Updates run this Setup silently, after Sprawl
@@ -44,6 +48,8 @@ MinVersion=10.0.17763
 
 [Files]
 Source: "{#SourceDir}\sprawl.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Not loaded by 2.0, but one of the files Sprawl's own updates and recovery copy expect in its
+; folder (sprawl_install::FILES): the same file 1.0.16 installed.
 Source: "{#SourceDir}\Microsoft.WindowsAppRuntime.Bootstrap.dll"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -91,7 +97,7 @@ Filename: "{app}\sprawl.exe"; Parameters: "--from-setup"; Description: "Start Sp
 Filename: "{app}\sprawl.exe"; Parameters: "--from-setup"; Flags: nowait runasoriginaluser; Check: RestartWanted
 
 [Messages]
-WelcomeLabel2=This installs Sprawl {#AppVersion}, a disk space analyser, for all users of this PC, in Program Files. Windows asks for administrator rights.%n%nA copy of Sprawl installed only for you (1.0.4 and before) is removed the first time the new one starts.%n%nSprawl needs the Windows App Runtime 1.8; if it's missing, Windows offers to install it the first time Sprawl starts.%n%nYour settings and scan history are kept.
+WelcomeLabel2=This installs Sprawl {#AppVersion}, a disk space analyser, for all users of this PC, in Program Files. Windows asks for administrator rights.%n%nA copy of Sprawl installed only for you (1.0.4 and before) is removed the first time the new one starts.%n%nYour settings and scan history are kept.
 
 [Code]
 function RestartWanted: Boolean;
