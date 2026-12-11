@@ -18,6 +18,9 @@ use crate::settings_data::{not_wired, not_wired_reason, typed, Draft, OPEN_LOCAL
 /// saved scans take): never a count or a "Nothing yet" it does not know.
 const NOT_READ: &str = sprawl_shell::later::SOON;
 
+/// The registry backups in a run that reads none of the user's data (a picture's, a timed run).
+pub const BACKUPS_NOT_READ: &str = "This run reads none of your data, so it lists no backups.";
+
 /// The results table's columns Settings > Search can hide, by their place in `COL_KEYS` less
 /// one (Name, the first, is always shown).
 pub const COLUMN_TITLES: [&str; 4] = ["Size", "Allocated", "Modified", "Folder"];
@@ -37,6 +40,9 @@ pub enum Act {
     /// History on disk's Clear: the first press arms it, the second clears what the count
     /// showed (`sprawl_shell::history_disk`).
     HistoryClear,
+    /// Opens the folder the browser clean-ups copy a database to before they edit it
+    /// (`sprawl_shell::reg_backups::browser_backup_folder`).
+    OpenBrowserBackups,
     /// Nothing yet; the text is the WinUI function that does it.
     NotWired(&'static str),
 }
@@ -53,8 +59,16 @@ pub enum Slot {
     /// An entry of a list kept in the draft (`programFolders`), with its Remove button: its
     /// place in the whole list.
     Item(&'static str, usize),
-    /// The row that pages a long list (`programFolders`, `searchDrivesOn`): Previous and Next.
+    /// The row that pages a long list (`programFolders`, `searchDrivesOn`, `neverTouch`,
+    /// `registryBackups`): Previous and Next.
     Pages(&'static str),
+    /// A Keep of the Advisor's Keep list, by its path as the row shows it (Remove takes it off
+    /// at once), and the row to type one to Add (at once).
+    KeepItem(String),
+    KeepAdd,
+    /// A registry backup of the list the page holds ([`crate::settings_data::Env::backups`]), by
+    /// its place in the whole list: its Put back asks first, and acts at once.
+    Backup(usize),
     /// A button.
     Act(Act),
     /// An option of the Theme page, by its key: fixed when its look is not drawn yet
@@ -70,12 +84,13 @@ enum Mark {
     Dropdown,
     Slider,
     Note,
+    /// A row with nothing to press: its label, its line under it (or its value), and no
+    /// control.
+    Value,
     Child,
     Controls(RowControls),
     Suffix(FieldSuffix),
     Describe(String),
-    /// A text row drawn as its label and its value, with no field.
-    Value,
     /// Disabled, with this line in the place of its help.
     Disabled(String),
     /// A note that wraps into its card as one block (the toolkit's paragraph).
@@ -329,8 +344,9 @@ impl<'a> Rows<'a> {
                 let (range, pages) = wizard_logic::page_range(paths.len(), self.list_page);
                 for (i, path) in paths.iter().enumerate().skip(range.start).take(range.len()) {
                     let text = path.display().to_string();
-                    let id = self.add(Slot::Item("programFolders", i), |id| Row::action(id, text, "Remove"));
-                    self.mark(id, Mark::Controls(RowControls::new().button("Remove")));
+                    // the action row's own button, so it lines up with the other buttons'
+                    // right edge (a Controls mark leaves room for an overflow button)
+                    self.add(Slot::Item("programFolders", i), |id| Row::action(id, text, "Remove"));
                 }
                 self.pages("programFolders", "Folders", range, paths.len(), pages);
             }
@@ -367,33 +383,54 @@ impl<'a> Rows<'a> {
                 self.action(Act::NotWired("PfB_recentClear: clear the recent searches"), p.label, "Clear recent searches now", &said);
             }
             "neverTouch" => {
-                // Add and Remove act at once on the Advisor's memory, so they are left for the
-                // step that wires the Advisor in (`PfB_keepAdd`, `PfB_unkeep<i>`, memory::keep_path).
-                match &env.kept {
-                    None => self.note(sprawl_shell::later::SOON),
-                    Some(kept) if kept.is_empty() => self.note("Nothing yet. Keep on a finding adds it here."),
-                    Some(_) => {}
+                // Add and Remove act at once on the Advisor's memory, saved at once (1.0.16's
+                // `PfB_keepAdd` and `PfB_unkeep`): a Keep staged behind Save could let a
+                // clean-up take it meanwhile
+                let Some(kept) = env.kept.clone() else {
+                    self.note("Couldn't read the Keep list.");
+                    return;
+                };
+                if kept.is_empty() {
+                    self.note(sprawl_shell::remembered::KEEP_EMPTY);
                 }
-                for (i, path) in env.kept.clone().unwrap_or_default().into_iter().enumerate() {
-                    let id = self.add(Slot::Act(Act::NotWired("PfB_unkeep: memory.unkeep_path")), |id| Row::action(id, path, "Remove"));
-                    let _ = i;
-                    self.mark(id, Mark::Controls(RowControls::new().button("Remove")));
+                // a page of them at a time, as the WinUI front end shows them (`page_range`)
+                let (range, pages) = wizard_logic::page_range(kept.len(), self.list_page);
+                for path in &kept[range.clone()] {
+                    // the action row's own button: its right edge is Add's
+                    self.add(Slot::KeepItem(path.clone()), |id| Row::action(id, path.clone(), "Remove"));
                 }
-                let id = self.add(Slot::Act(Act::NotWired("PfB_keepAdd: memory::keep_path of the typed path")), |id| Row::text(id, "Keep another path", "").placeholder("A folder or file to keep"));
+                let id = self.add(Slot::KeepAdd, |id| Row::text(id, "Keep another path", "").placeholder(sprawl_shell::remembered::KEEP_PLACEHOLDER));
                 self.mark(id, Mark::Suffix(FieldSuffix::new().button("Add")));
+                self.note(sprawl_shell::remembered::KEEP_AT_ONCE);
+                self.pages("neverTouch", "Keeps", range, kept.len(), pages);
             }
             "registryBackups" => {
-                for (i, line) in env.backups.clone().unwrap_or_default().into_iter().enumerate() {
-                    let id = self.add(Slot::Act(Act::NotWired("PfB_regBack: registry_put_back")), |id| Row::action(id, line, "Put back"));
-                    let _ = i;
-                    self.mark(id, Mark::Controls(RowControls::new().button("Put back")));
-                }
+                use sprawl_shell::reg_backups;
+                let list = env.backups.as_deref().unwrap_or_default();
                 match &env.backups {
-                    None => self.note(sprawl_shell::later::SOON),
-                    Some(b) if b.is_empty() => self.note("No backups yet. They are made when you clean a registry list in Cleaners."),
+                    None => self.note(BACKUPS_NOT_READ),
+                    Some(b) if b.is_empty() => self.note(reg_backups::NONE_YET),
                     Some(_) => {}
                 }
-                self.action(Act::NotWired("PfB_browserBackups: open the browser backup folder"), "Browser database backups", "Open browser backup folder", "");
+                // a page of them at a time, as 1.0.16 shows them (`page_range`): the part's
+                // title, when it was written and its values under it, and Put back at the right,
+                // only where the backup's record completed (`put_back_offered`)
+                let (range, pages) = wizard_logic::page_range(list.len(), self.list_page);
+                for (i, bk) in list.iter().enumerate().skip(range.start).take(range.len()) {
+                    // a stamp too far out is left out, as 1.0.16 leaves it out
+                    let Some(line) = reg_backups::line(bk) else { continue };
+                    if sprawl_advisor::regclean::put_back_offered(bk) {
+                        let id = self.add(Slot::Backup(i), |id| Row::action(id, bk.title.clone(), reg_backups::PUT_BACK));
+                        // the action row's own button, lined up with the rows' other buttons
+                        self.mark(id, Mark::Describe(line));
+                    } else {
+                        // a record that never completed: listed, with nothing to press
+                        let id = self.add(Slot::Plain, |id| Row::text(id, bk.title.clone(), "").help(line));
+                        self.mark(id, Mark::Value);
+                    }
+                }
+                self.pages("registryBackups", "Backups", range, list.len(), pages);
+                self.action(Act::OpenBrowserBackups, "Browser database backups", reg_backups::OPEN_BROWSER_BACKUPS, "");
             }
             "historyDisk" => {
                 // 1.0.16's row (wizard.rs `historyDisk`): what History holds, and Clear, which
@@ -502,7 +539,7 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
             match *key {
                 // the five permissions sit under the switch they depend on, after the warning
                 "adminShellMenu" => {
-                    r.note("While Sprawl runs as administrator, also allow the five below. Each lets something else act with administrator rights.");
+                    r.note("While Sprawl runs as administrator, also allow the two below that work now. Each lets something else act with administrator rights.");
                     r.key = Some(key);
                     r.pref(p);
                 }
@@ -524,6 +561,10 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
                 }
             }
             r.key = None;
+        }
+        // Put back acts at once (after its question), unlike the settings Save keeps
+        if *name == "Privacy and backups" {
+            r.describe(name, "Put back asks first, then takes effect at once.");
         }
     }
     finish(r, only, true, sec != Sec::Ai)
@@ -608,6 +649,9 @@ impl Built {
                 Mark::Note => {
                     f.show_as_note(*id);
                 }
+                Mark::Value => {
+                    f.show_as_value(*id);
+                }
                 Mark::Child => {
                     f.show_as_child(*id);
                 }
@@ -619,9 +663,6 @@ impl Built {
                 }
                 Mark::Describe(t) => {
                     f.describe_action(*id, t.clone());
-                }
-                Mark::Value => {
-                    f.show_as_value(*id);
                 }
                 Mark::Disabled(why) => {
                     f.set_disabled(*id, Some(why.clone()));
@@ -688,6 +729,9 @@ impl Built {
             }
             let reason = if not_wired(key) {
                 Some(not_wired_reason(key))
+            } else if crate::settings_data::is_admin(key) && !d.env.elevated {
+                // greyed unless elevated: the store they are kept in takes no other writer
+                Some(crate::settings_data::ADMIN_ONLY)
             } else if offline && matches!(*key, "oUpdates" | "communityFetch" | "aiWebLookup") {
                 Some("Work offline is on")
             } else if *key == "alertDailyScan" && !(d.on("alertGrowth") && d.on("snapshots")) {

@@ -122,12 +122,23 @@ pub enum Took {
     /// The body took it, and asks the window to show tab `n` (the Advisor's Application caches
     /// open the Cleaners tab).
     Tab(usize),
+    /// The body took it, and asks the window to restart as administrator (the Advisor's "As
+    /// administrator" group).
+    RestartAdmin,
     /// The Advisor's direct "Delete..." of the finding at `path`, whose row is node `node` of the
     /// scan on screen: the window's manual Delete takes it (`deleting.rs`).
     Delete { node: usize, path: PathBuf },
     /// The body took it, and asks the window to show something on the map and the tree (the
     /// Advisor's Show in Tree, and Growth's History and Tideline).
     Map(MapAsk),
+}
+
+/// A change of the Advisor's Keep list asked for in Settings: Add of a typed path, Remove of a
+/// path as its row showed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeepEdit {
+    Add(String),
+    Remove(PathBuf),
 }
 
 /// What a Delete in a view takes (1.0.16's `delete` on Tree View's or File View's picks).
@@ -410,6 +421,41 @@ pub trait Body {
         false
     }
 
+    /// Why Restart as Administrator waits for this body (a clean-up or an uncompress of its
+    /// runs: the restart ends this copy at once), else None.
+    fn restart_refusal(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// The Advisor's ticks, which a restart as administrator from it carries over. None: not the
+    /// Advisor.
+    fn restart_ticks(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    /// The ticks a restart as administrator brought, waiting for the new scan's first report.
+    fn carry_over(&mut self, _ticks: std::collections::HashSet<String>, _left: usize) {}
+
+    /// What of the body's runs, for Settings' registry Put back (1.0.16's
+    /// `registry_put_back_refusal`): a clean-up, another file operation (an uncompress).
+    fn put_back_busy(&self) -> sprawl_shell::reg_backups::Busy {
+        sprawl_shell::reg_backups::Busy::default()
+    }
+
+    /// Whether this run may put registry values back, from the body that holds the clean-ups'
+    /// shared state (the Cleaners tab's): not in a picture's or a timed run. None: not this
+    /// body's to say.
+    fn registry_writes(&self) -> Option<bool> {
+        None
+    }
+
+    /// Settings' Put back of a registry backup, answered on its drawn question (`busy`: what
+    /// runs now, which refuses it): done by the body that holds the clean-ups' shared state,
+    /// with the result's Put back's own restore. None: not this body's.
+    fn registry_put_back(&mut self, _offer: &sprawl_shell::reg_backups::Offer, _busy: Option<&str>) -> Option<sprawl_shell::reg_backups::Answer> {
+        None
+    }
+
     /// The History panel's "Advisor > Growth" was pressed, and this body's tab is on show now: a
     /// body that has a Growth part shows it.
     fn show_growth(&mut self) {}
@@ -435,6 +481,18 @@ pub trait Body {
     /// A text box of the body's has the keyboard: its frame (the window keeps its caret
     /// blinking there). None when none has.
     fn typing(&self) -> Option<Rect> {
+        None
+    }
+
+    /// The Advisor's Keep list, as the body's memory has it (read now when no read has): the
+    /// Cleaners tab's. None from a body that holds no memory, or when it can't be read.
+    fn keep_list(&mut self) -> Option<Vec<PathBuf>> {
+        None
+    }
+
+    /// A Keep list change from Settings, saved at once: what to say, and whether it was made.
+    /// None from a body that holds no memory.
+    fn keep_edit(&mut self, _edit: &KeepEdit) -> Option<(String, bool)> {
         None
     }
 
@@ -613,11 +671,43 @@ impl Slot {
         }
     }
 
+    /// The slot's [`Body::restart_refusal`].
+    pub fn restart_refusal(&self) -> Option<&'static str> {
+        match self {
+            Slot::Built(b) => b.restart_refusal(),
+            _ => None,
+        }
+    }
+
     /// The slot's [`Body::file_op_running`].
     pub fn file_op_running(&self) -> bool {
         match self {
             Slot::Built(b) => b.file_op_running(),
             _ => false,
+        }
+    }
+
+    /// The slot's [`Body::put_back_busy`].
+    pub fn put_back_busy(&self) -> sprawl_shell::reg_backups::Busy {
+        match self {
+            Slot::Built(b) => b.put_back_busy(),
+            _ => sprawl_shell::reg_backups::Busy::default(),
+        }
+    }
+
+    /// The slot's [`Body::registry_writes`].
+    pub fn registry_writes(&self) -> Option<bool> {
+        match self {
+            Slot::Built(b) => b.registry_writes(),
+            _ => None,
+        }
+    }
+
+    /// The slot's [`Body::registry_put_back`].
+    pub fn registry_put_back(&mut self, offer: &sprawl_shell::reg_backups::Offer, busy: Option<&str>) -> Option<sprawl_shell::reg_backups::Answer> {
+        match self {
+            Slot::Built(b) => b.registry_put_back(offer, busy),
+            _ => None,
         }
     }
 

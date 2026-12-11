@@ -2743,6 +2743,7 @@ dependencies = [
  "rfd",
  "sprawl-advisor",
  "sprawl-core",
+ "sprawl-install",
  "sprawl-map",
  "sprawl-shell",
  "windows",

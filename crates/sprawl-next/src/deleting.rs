@@ -269,6 +269,13 @@ impl Deleting {
         Deleting { check: None, modals: VecDeque::new(), run: None, close_after: false, foot: None, fx, wake, size: crate::listing::size }
     }
 
+    /// A Delete running, for a test: nothing runs, its worker is never there.
+    #[cfg(test)]
+    pub fn pretend_running(&mut self) {
+        let (_, rx) = mpsc::channel();
+        self.run = Some(Run { rx, stop: Arc::new(AtomicBool::new(false)), verb: DeleteVerb::Recycle, count: 1, total: 1, done: 0, scan_id: 0 });
+    }
+
     /// A check runs before a question.
     #[cfg(test)]
     pub fn checking(&self) -> bool {

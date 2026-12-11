@@ -4,10 +4,15 @@
 //! administrator" start copies with `--from-setup`, `--resume-update`, `--remove-per-user`,
 //! `--elevated-restart`, `--advisor`, `--tick` and `--ticks-left`. [`route`] sorts a command
 //! line the way 1.0.16's `main` and `args` did; [`run_headless`] answers the ones that must
-//! never open a window. Nothing here touches the profile, the registry, a task or the network.
+//! never open a window and do nothing (`--check`, `--mcp`'s 2.1 reply). Nothing here touches the
+//! profile, the registry, a task or the network.
 //!
-//! Flags the install and update batches will own (`--uninstall`, `--resume-update`,
-//! `--remove-per-user`) only do something safe here: nothing, quietly.
+//! The installed copy's routes are sorted by the shared code (`sprawl_install::lifecycle::route`)
+//! and run by the caller: `--uninstall` is `setup::uninstall`, `--remove-per-user` is
+//! `lifecycle::remove_per_user_helper`. `--resume-update <version>` opens the window, which takes
+//! the hand-off (`update_apply::resume_request`) and installs that version. The flags that only
+//! start a window (`--from-setup`, `--elevated-restart`, `--advisor`, `--tick <path>`,
+//! `--ticks-left <n>`, `--resume-update <version>`) reach the window's parser as given.
 
 use std::ffi::OsString;
 use std::io::{BufRead, Read, Write};
@@ -21,20 +26,17 @@ pub enum Route {
     Mcp,
     /// `--migrate-alert-task` (first): a no-op in 1.0.16 too.
     MigrateAlertTask,
-    /// `--uninstall [/S]` (first): Settings > Apps. Nothing is removed in 2.0 yet.
+    /// `--uninstall [/S]` (first): Settings > Apps. The caller runs `setup::uninstall`.
     Uninstall { silent: bool },
-    /// `--resume-update <version>` (anywhere): an elevated copy's hand-off. Nothing to resume yet.
-    ResumeUpdate,
-    /// `--remove-per-user` (anywhere): the helper that removes the per-user copy. Nothing yet.
+    /// `--remove-per-user` (anywhere): the helper that removes the per-user copy. The caller runs
+    /// `lifecycle::remove_per_user_helper`.
     RemovePerUser,
-    /// Anything else opens the window. These are what is left for the normal parser, with the
-    /// 1.0.16 flags that carry no meaning here taken out (`--from-setup`, `--elevated-restart`,
-    /// `--advisor`, `--tick <path>`, `--ticks-left <n>`).
+    /// Anything else opens the window, with the command line as given: 1.0.16's window flags
+    /// (`--from-setup`, `--elevated-restart`, `--advisor`, `--tick <path>`, `--ticks-left <n>`)
+    /// are the window's parser's, and an elevated copy's hand-off, `--resume-update <version>`
+    /// (anywhere), stays with its version for the window.
     Open(Vec<OsString>),
 }
-
-/// What `--uninstall` says (to stderr; with no `/S` also in a box): nothing was removed.
-pub const UNINSTALL_NOTE: &str = "Sprawl 2.0 can't uninstall itself yet. Nothing was removed.";
 
 /// Sorts `args` (the command line without the program name) as 1.0.16 did. A picture run
 /// (`--screenshot`) is never routed: 1.0.16 skipped these too when it was given one.
@@ -46,38 +48,27 @@ pub fn route(args: &[OsString]) -> Route {
     match text.first().copied() {
         Some("--mcp") => return Route::Mcp,
         Some("--check") => return Route::Check,
-        Some("--migrate-alert-task") => return Route::MigrateAlertTask,
-        Some("--uninstall") => return Route::Uninstall { silent: text.contains(&"/S") },
         _ => {}
     }
-    if text.contains(&"--remove-per-user") {
-        return Route::RemovePerUser;
+    // the installed copy's routes, as the shared code sorts them for both front ends
+    let owned: Vec<String> = text.iter().map(|t| t.to_string()).collect();
+    match sprawl_install::lifecycle::route(&owned, false) {
+        sprawl_install::lifecycle::Route::MigrateAlertTask => return Route::MigrateAlertTask,
+        sprawl_install::lifecycle::Route::Uninstall { quiet } => return Route::Uninstall { silent: quiet },
+        sprawl_install::lifecycle::Route::RemovePerUser => return Route::RemovePerUser,
+        sprawl_install::lifecycle::Route::Open => {}
     }
-    if text.contains(&"--resume-update") {
-        return Route::ResumeUpdate;
-    }
-    let mut rest = Vec::new();
-    let mut it = args.iter().zip(&text);
-    while let Some((arg, t)) = it.next() {
-        match *t {
-            "--from-setup" | "--elevated-restart" | "--advisor" => {}
-            "--tick" | "--ticks-left" => {
-                it.next();
-            }
-            _ => rest.push(arg.clone()),
-        }
-    }
-    Route::Open(rest)
+    Route::Open(args.to_vec())
 }
 
-/// Answers a route that never opens a window, and says the exit code; `None` for [`Route::Open`].
+/// Answers a route that never opens a window and does nothing, and says the exit code; `None` for
+/// [`Route::Open`] and for the two the caller runs ([`Route::Uninstall`], [`Route::RemovePerUser`]).
 /// `input` and `output` are stdin and stdout: only `--mcp` reads or writes them, and what it
 /// writes is protocol messages and nothing else.
 pub fn run_headless(route: &Route, input: impl BufRead, output: impl Write) -> Option<i32> {
     match route {
-        Route::Open(_) => None,
-        Route::Check | Route::MigrateAlertTask | Route::ResumeUpdate | Route::RemovePerUser => Some(0),
-        Route::Uninstall { .. } => Some(1),
+        Route::Open(_) | Route::Uninstall { .. } | Route::RemovePerUser => None,
+        Route::Check | Route::MigrateAlertTask => Some(0),
         Route::Mcp => {
             serve_unavailable(input, output);
             Some(0)
@@ -171,7 +162,11 @@ mod tests {
         assert_eq!(routed(&["--migrate-alert-task"]), Route::MigrateAlertTask);
         assert_eq!(routed(&["--uninstall"]), Route::Uninstall { silent: false });
         assert_eq!(routed(&["--uninstall", "/S"]), Route::Uninstall { silent: true });
-        assert_eq!(routed(&["--resume-update", "2.0.0"]), Route::ResumeUpdate);
+        // the hand-off opens the window, which installs that version (update_apply)
+        assert_eq!(routed(&["--resume-update", "2.0.0"]), Route::Open(words(&["--resume-update", "2.0.0"])));
+        assert_eq!(routed(&["--from-setup", "--resume-update", "2.0.0"]), Route::Open(words(&["--from-setup", "--resume-update", "2.0.0"])), "the window's flags reach it too");
+        assert_eq!(routed(&["--resume-update", "--from-setup"]), Route::Open(words(&["--resume-update", "--from-setup"])), "its value is never read as a flag");
+        assert_eq!(headless(&routed(&["--resume-update", "2.0.0"]), "").0, None, "not headless: a window opens");
         assert_eq!(routed(&["--remove-per-user"]), Route::RemovePerUser);
         // the first-argument flags are the first argument only, as in 1.0.16
         assert_eq!(routed(&["C:\\Data", "--check"]), Route::Open(words(&["C:\\Data", "--check"])));
@@ -180,19 +175,25 @@ mod tests {
         assert_eq!(routed(&["--advisor", "ticks", "--screenshot", "a.png"]), Route::Open(words(&["--advisor", "ticks", "--screenshot", "a.png"])));
     }
 
+    /// 1.0.16's window flags reach the window's parser as given: the restart from the Advisor
+    /// carries its ticks, "Always run"'s restart its mark, Setup's start its hand-off.
     #[test]
-    fn flags_that_only_start_a_window_are_dropped_with_their_values() {
-        assert_eq!(routed(&["--from-setup"]), Route::Open(Vec::new()));
-        assert_eq!(routed(&["--elevated-restart", "D:\\Games", "E:\\"]), Route::Open(words(&["D:\\Games", "E:\\"])));
-        assert_eq!(routed(&["--advisor", "--tick", "C:\\a", "--tick", "C:\\b", "--ticks-left", "4"]), Route::Open(Vec::new()));
-        assert_eq!(routed(&["--elevated-restart", "--advisor", "--tick", "C:\\a", "D:\\x"]), Route::Open(words(&["D:\\x"])));
-        assert_eq!(routed(&["D:\\x"]), Route::Open(words(&["D:\\x"])));
-        assert_eq!(routed(&[]), Route::Open(Vec::new()));
+    fn flags_that_only_start_a_window_reach_it_as_given() {
+        for line in [
+            &["--from-setup"][..],
+            &["--elevated-restart", "D:\\Games", "E:\\"],
+            &["D:\\x", "--advisor", "--tick", "C:\\a", "--tick", "C:\\b", "--ticks-left", "4"],
+            &["--elevated-restart", "D:\\x", "--advisor", "--tick", "C:\\a"],
+            &["D:\\x"],
+            &[],
+        ] {
+            assert_eq!(routed(line), Route::Open(words(line)), "{line:?}");
+        }
     }
 
     #[test]
     fn check_and_the_other_no_ops_exit_zero_and_write_nothing() {
-        for line in [&["--check"][..], &["--migrate-alert-task"], &["--resume-update", "2.0.0"], &["--remove-per-user"]] {
+        for line in [&["--check"][..], &["--migrate-alert-task"]] {
             let (code, out) = headless(&routed(line), "");
             assert_eq!(code, Some(0), "{line:?}");
             assert_eq!(out, "", "{line:?}");
@@ -201,8 +202,9 @@ mod tests {
         assert_eq!(headless(&Route::Check, "{\"id\":1,\"method\":\"initialize\"}\n"), (Some(0), String::new()));
         // opening a window is not headless
         assert_eq!(headless(&Route::Open(Vec::new()), ""), (None, String::new()));
-        // nothing is removed, and it says so by its exit code
-        assert_eq!(headless(&Route::Uninstall { silent: true }, "").0, Some(1));
+        // the uninstall and the per-user helper are the caller's to run, never answered here
+        assert_eq!(headless(&Route::Uninstall { silent: true }, ""), (None, String::new()));
+        assert_eq!(headless(&Route::RemovePerUser, ""), (None, String::new()));
     }
 
     fn replies(out: &str) -> Vec<Value> {

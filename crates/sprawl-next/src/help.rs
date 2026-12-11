@@ -53,11 +53,28 @@ fn shortcut_columns() -> [Vec<Group>; 2] {
 pub enum Content {
     Shortcuts,
     Coverage(Vec<(&'static str, String)>),
+    /// 1.0.16's "Install Sprawl for all users?" (`update.rs` `offer_all_users`), asked when a
+    /// per-user copy is asked to run as administrator: Install for all users (the window then
+    /// runs 1.0.16's `install_for_all_users`) or No, the default.
+    AllUsers,
 }
+
+/// The offer's title and words, as 1.0.16's: why this copy won't elevate, then the offer.
+pub const ALL_USERS_TITLE: &str = "Install Sprawl for all users?";
+pub const ALL_USERS_OFFER: &str = "Install Sprawl for all users to run it as administrator. Sprawl downloads the latest Setup, checks it against the signed release, and runs it; Windows asks for administrator rights. Setup puts Sprawl in Program Files and removes this copy; your settings and scans stay.";
+/// The offer's two buttons, as 1.0.16's question had them: the action, and No.
+pub const ALL_USERS_BUTTON: &str = "Install for all users";
+pub const ALL_USERS_NO: &str = "No";
 
 pub struct Card {
     pub content: Content,
     ok: Rect,
+    /// The all-users offer's Install for all users, as drawn, its hover and press.
+    install: Rect,
+    install_hover: bool,
+    install_armed: Armed<()>,
+    /// Install for all users was chosen (the card is then dismissed): the window installs.
+    pub install_chosen: bool,
     scroll: Scroll,
     scroll_area: Rect,
     bar: BarPointer,
@@ -67,13 +84,28 @@ pub struct Card {
 
 impl Card {
     pub fn new(content: Content) -> Card {
-        Card { content, ok: Rect::default(), scroll: Scroll::default(), scroll_area: Rect::default(), bar: BarPointer::new(), armed: Armed::new(), hover: false }
+        Card { content, ok: Rect::default(), install: Rect::default(), install_hover: false, install_armed: Armed::new(), install_chosen: false, scroll: Scroll::default(), scroll_area: Rect::default(), bar: BarPointer::new(), armed: Armed::new(), hover: false }
     }
 
     pub fn cancel_press(&mut self) {
         self.armed.cancel();
+        self.install_armed.cancel();
+        self.install_hover = false;
         self.bar.cancel();
         self.hover = false;
+    }
+
+    /// Where the all-users offer's Install for all users and its No (OK on the other cards) were
+    /// drawn.
+    #[cfg(test)]
+    pub fn buttons(&self) -> (Rect, Rect) {
+        (self.install, self.ok)
+    }
+
+    /// The card's text is taller than it shows (it scrolls).
+    #[cfg(test)]
+    pub fn scrolls(&self) -> bool {
+        self.scroll.max > 0.0
     }
 
     fn scrollbar(&self) -> Option<(Rect, Rect)> {
@@ -91,12 +123,26 @@ impl Card {
             self.hover = false;
             return false;
         }
+        // only the all-users offer draws a second button (no other card sets its place)
+        let install = self.install.w > 0.0;
         match event {
+            // the keys answer the default: OK, or the offer's No
             Event::Key(key) if !key.repeat && matches!(key.name, Some(KeyName::Enter | KeyName::Escape | KeyName::Space)) => return true,
-            Event::PointerMove { x, y } => self.hover = self.ok.contains(*x, *y),
-            Event::PointerLeave => self.hover = false,
+            Event::PointerMove { x, y } => {
+                self.hover = self.ok.contains(*x, *y);
+                self.install_hover = install && self.install.contains(*x, *y);
+            }
+            Event::PointerLeave => {
+                self.hover = false;
+                self.install_hover = false;
+            }
             Event::Press { x, y, button: Button::Left, .. } if self.ok.contains(*x, *y) => { self.armed.press(()); }
+            Event::Press { x, y, button: Button::Left, .. } if install && self.install.contains(*x, *y) => { self.install_armed.press(()); }
             Event::Release { x, y, button: Button::Left } => {
+                if self.install_armed.release((install && self.install.contains(*x, *y)).then_some(&())).is_some() {
+                    self.install_chosen = true;
+                    return true;
+                }
                 return self.armed.release(self.ok.contains(*x, *y).then_some(&())).is_some();
             }
             _ => { self.scroll.event(event); }
@@ -108,6 +154,7 @@ impl Card {
         let (title, width) = match &self.content {
             Content::Shortcuts => ("Keyboard shortcuts", 940.0_f32),
             Content::Coverage(_) => ("What this scan covers", 666.0),
+            Content::AllUsers => (ALL_USERS_TITLE, 560.0),
         };
         let width = width.min(window.w - 48.0);
         let body_w = width - 44.0;
@@ -131,7 +178,21 @@ impl Card {
         body.layout(&self.content, Rect::new(x, area.y - self.scroll.top, body_w, height));
         body.p.restore(clip);
         self.ok = Rect::new(card.right() - 96.0, area.bottom() + 11.0, 74.0, 30.0);
-        button::draw(body.p, pal, self.ok, "OK", Kind::Primary, button::Look {
+        let offer = self.content == Content::AllUsers;
+        if offer {
+            // 1.0.16's question: the action, then No, the default (Enter, Esc)
+            let w = button::width(body.p, ALL_USERS_BUTTON, Kind::Secondary);
+            let install = Rect::new(self.ok.x - 10.0 - w, self.ok.y, w, 30.0);
+            self.install = install;
+            button::draw(body.p, pal, install, ALL_USERS_BUTTON, Kind::Secondary, button::Look {
+                hovered: self.install_hover,
+                pressed: self.install_hover && self.install_armed.held().is_some(),
+                high_contrast,
+                ..button::Look::default()
+            });
+        }
+        let (label, kind) = if offer { (ALL_USERS_NO, Kind::Secondary) } else { ("OK", Kind::Primary) };
+        button::draw(body.p, pal, self.ok, label, kind, button::Look {
             hovered: self.hover,
             pressed: self.hover && self.armed.held().is_some(),
             focused: true,
@@ -162,6 +223,12 @@ impl CardBody<'_, '_> {
                     }
                     y += 8.0;
                 }
+                y - area.y
+            }
+            Content::AllUsers => {
+                let mut y = area.y;
+                y += self.paragraph(area.x, y, area.w, sprawl_shell::elevate::WHY_NOT_ELEVATED) + 12.0;
+                y += self.paragraph(area.x, y, area.w, ALL_USERS_OFFER);
                 y - area.y
             }
             Content::Shortcuts => {

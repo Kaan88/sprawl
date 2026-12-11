@@ -4,22 +4,40 @@
 //! the window's side: the worker, the answer, the settings it reads and keeps.
 //!
 //! The look is a GitHub request on a worker thread, never on the window's. Applying what is
-//! offered (download, Setup, restart) is the next step of the port: the bar's Update and
-//! restart is grey until then.
+//! offered (Update and restart: download, swap or Setup, the hand-off from an elevated copy,
+//! restart) is `update_steps`, on the steps `sprawl_shell::update_apply` shares with WinUI.
 
 use std::sync::Arc;
 use std::time::Instant;
 
+use sprawl_shell::update_apply::{self as apply, HeldSetup, SetupEnd, Staged};
 use sprawl_shell::update_logic::{self as logic, Avail};
 
-use crate::update_bar::{self, Out, UpdateBar};
+use crate::update_bar::{Out, UpdateBar};
+use crate::update_steps::{Effect, Machine};
 use crate::{Msg, Next};
 
-/// What a look found, as the worker tells the window.
+/// What a look found, or what a step of applying did, as a worker tells the window.
 pub(crate) enum Answer {
     Found(Avail),
     Latest,
     Failed(String),
+    /// What applying is doing now (which file is downloading).
+    Progress(String),
+    /// The release's files are downloaded and checked, in the stage: swap them in.
+    Staged(String, Staged),
+    /// The answer of "Install for all users"'s own look (the latest release, newer or not):
+    /// only this answer goes on to Setup, whatever `Updater::all_users` says.
+    ForAllUsers(Result<Option<Avail>, String>),
+    /// The release's Setup is downloaded, checked and held: run it.
+    SetupReady(HeldSetup),
+    /// A download or check of applying failed: why.
+    ApplyFailed(String),
+    /// A handed-over update: the elevated copy that handed it over has closed (or the wait
+    /// ended), so its Update carries on here.
+    Resume,
+    /// The Setup that was started has ended (or the wait for it has).
+    SetupEnded(SetupEnd),
 }
 
 /// The look itself. The window's is the GitHub check; a test gives its own, which never goes
@@ -38,8 +56,37 @@ pub(crate) struct Updater {
     /// What is offered (kept after Later, so the daily look does not offer it again).
     pub(crate) avail: Option<Avail>,
     look: Look,
+    /// The look for "Install for all users": the latest release, newer or not (1.0.16's
+    /// `check(true)`). A test gives its own.
+    pub(crate) look_all: Look,
+    /// "Install for all users" runs (1.0.16's `all_users`): its words go in the footer. What
+    /// goes on to Setup is decided by the answer ([`Answer::ForAllUsers`]), never by this.
+    pub(crate) all_users: bool,
     /// The instant the window's "update" timer was last set for.
     armed: Option<Instant>,
+    /// Downloading or swapping: Update and restart does nothing meanwhile (1.0.16's `applying`).
+    pub(crate) applying: bool,
+    /// A worker of applying is out (a download, the wait for an elevated copy to close, the
+    /// wait for Setup): no look and no second Update starts meanwhile.
+    pub(crate) working: bool,
+    /// Started by an elevated copy to install this version without administrator rights.
+    /// Cleared by the first look's answer, whatever it is.
+    pub(crate) resume: Option<String>,
+    /// Why a hand-off from an elevated copy could not be taken (said at start).
+    pub(crate) resume_error: Option<String>,
+    /// The user agreed to close the other Sprawl processes for this update.
+    pub(crate) others_ok: bool,
+    /// Setup started with no process to wait on: held as checked until this copy has closed.
+    pub(crate) setup_held: Option<HeldSetup>,
+    /// The window questions and Windows' administrator prompt belong to (its handle).
+    pub(crate) owner: Option<isize>,
+    /// What a press of Update and restart asked of the window, for the host to do.
+    pub(crate) pending: Option<Effect>,
+    /// What earlier updates left behind, being cleared at start; joined before staging.
+    pub(crate) cleaning: Option<std::thread::JoinHandle<()>>,
+    /// This copy's file, its folder, the downloads, the processes, the prompts: what applying
+    /// touches, a test's fakes in tests.
+    pub(crate) machine: Machine,
 }
 
 impl Default for Updater {
@@ -51,7 +98,29 @@ impl Default for Updater {
             manual: false,
             avail: None,
             look: Arc::new(|| logic::guarded(|| logic::check(false))),
+            look_all: Arc::new(|| {
+                // a test gives its own look: none goes online
+                #[cfg(test)]
+                {
+                    Err("a test never looks".to_string())
+                }
+                #[cfg(not(test))]
+                {
+                    logic::guarded(|| logic::check(true))
+                }
+            }),
+            all_users: false,
             armed: None,
+            applying: false,
+            working: false,
+            resume: None,
+            resume_error: None,
+            others_ok: false,
+            setup_held: None,
+            owner: None,
+            pending: None,
+            cleaning: None,
+            machine: Machine::default(),
         }
     }
 }
@@ -61,6 +130,23 @@ impl Updater {
     pub(crate) fn with_look(look: impl Fn() -> Result<Option<Avail>, String> + Send + Sync + 'static) -> Updater {
         Updater { look: Arc::new(look), ..Updater::default() }
     }
+}
+
+/// What "Install for all users" says (1.0.16's words).
+pub(crate) const ALL_USERS_NOT_HERE: &str = "Sprawl can't download Setup in this run.";
+pub(crate) const ALL_USERS_BUSY: &str = "A scan or file operation is running. Try again when it has finished.";
+pub(crate) const ALL_USERS_LOOKING: &str = "Looking for the latest Sprawl Setup...";
+pub(crate) const ALL_USERS_NONE: &str = "there is no release to install";
+
+/// Why "Install for all users" stopped, in 1.0.16's words.
+pub(crate) fn all_users_failed(why: &str) -> String {
+    format!("Sprawl couldn't be installed for all users: {why}")
+}
+
+/// The latest release is older than this copy: Setup would put the older version in Program
+/// Files (it has no check of its own), so it is not run.
+pub(crate) fn all_users_older(latest: &str, current: &str) -> String {
+    format!("the latest release, {latest}, is older than this copy ({current}). Nothing was changed.")
 }
 
 /// The setting that holds the version the user skipped, and the count of daily looks that
@@ -87,8 +173,27 @@ impl Next {
     pub(crate) fn update_tick(&mut self, now: Instant, arm: impl FnOnce(Instant)) {
         if !self.updater.started && self.drives_asked && self.profile && self.bench.is_none() && !self.time {
             self.updater.started = true;
+            // what earlier updates left (a recovery copy no longer needed, .old files, a stage,
+            // Setup downloads), cleared off the window's thread
+            if self.update_may_change() {
+                let (dir, parent) = (self.updater.machine.dir(), self.updater.machine.setup_parent.clone());
+                self.updater.cleaning = Some(std::thread::spawn(move || apply::startup_cleanup(dir.as_deref(), parent.as_deref())));
+            }
             self.updater.schedule.start(now);
-            if self.updater.schedule.first_look(self.update_auto(), true) {
+            if let Some(why) = self.updater.resume_error.take() {
+                self.page.said = Some(why);
+            }
+            if self.updater.resume.is_some() && self.update_may_change() {
+                // handed over by an elevated copy: look now, whatever the switch says
+                self.update_look(true);
+                if self.updater.running {
+                    self.page.said = Some(apply::RESUMING.into());
+                } else {
+                    // the look didn't go (working offline): the hand-off is dropped, so a later
+                    // automatic look never installs without a press
+                    self.updater.resume = None;
+                }
+            } else if self.updater.schedule.first_look(self.update_auto(), true) {
                 self.update_look(false);
             }
         }
@@ -108,6 +213,10 @@ impl Next {
     /// Looks for a newer release on a worker. `manual`: asked from the Help menu, so it says
     /// what it found; the automatic look says nothing unless something is out.
     pub(crate) fn update_look(&mut self, manual: bool) {
+        // applying runs: 1.0.16 starts no look meanwhile, and says nothing
+        if self.updater.working {
+            return;
+        }
         if manual {
             if self.update_offline() {
                 self.page.said = Some(logic::manual_failed_words(sprawl_advisor::OFFLINE_MSG));
@@ -134,38 +243,102 @@ impl Next {
         });
     }
 
-    /// A look answered.
-    pub(crate) fn update_answer(&mut self, answer: Answer) {
+    /// "Install for all users" (the offer's button), as 1.0.16's `install_for_all_users`: not
+    /// while an update or a look runs, nor in a run that may change nothing or works offline, nor
+    /// while a scan or a file operation runs; then the latest release is looked for, and its
+    /// Setup downloaded, checked and run as administrator (the update's own steps,
+    /// `update_start_setup` and `update_run_setup`).
+    pub(crate) fn install_for_all_users(&mut self) {
+        if self.updater.applying || self.updater.running || self.updater.working {
+            return;
+        }
+        if !self.update_may_change() || self.update_offline() {
+            self.page.said = Some(ALL_USERS_NOT_HERE.into());
+            return;
+        }
+        if self.update_busy() {
+            self.page.said = Some(ALL_USERS_BUSY.into());
+            return;
+        }
+        let Some(post) = self.post.clone() else { return };
+        self.updater.all_users = true;
+        self.updater.manual = true;
+        self.updater.running = true;
+        self.page.said = Some(ALL_USERS_LOOKING.into());
+        let look = self.updater.look_all.clone();
+        std::thread::spawn(move || post.send(Msg::Update(Answer::ForAllUsers(look()))));
+    }
+
+    /// "Install for all users"'s look answered: the release found goes in at once, through
+    /// Setup (`update_start_setup`, then `update_run_setup`), unless it is older than this copy.
+    fn all_users_answer(&mut self, found: Result<Option<Avail>, String>) -> Effect {
         self.updater.running = false;
+        // a Check for Updates asked meanwhile is answered by this: nothing more to say
+        self.updater.manual = false;
+        let found = match found {
+            Ok(Some(f)) if sprawl_install::newer(logic::current(), &f.version) => Err(all_users_older(&f.version, logic::current())),
+            Ok(Some(f)) => Ok(f),
+            Ok(None) => Err(ALL_USERS_NONE.to_string()),
+            Err(why) => Err(why),
+        };
+        match found {
+            Ok(f) => {
+                self.updater.avail = Some(f.clone());
+                self.update_start_setup(f);
+            }
+            Err(why) => {
+                self.updater.all_users = false;
+                self.page.said = Some(all_users_failed(&why));
+            }
+        }
+        Effect::None
+    }
+
+    /// A look answered, or a step of applying did: what the window does next.
+    pub(crate) fn update_answer(&mut self, answer: Answer) -> Effect {
+        let answer = match answer {
+            Answer::ForAllUsers(found) => return self.all_users_answer(found),
+            Answer::Found(_) | Answer::Latest | Answer::Failed(_) => answer,
+            step => return self.update_step(step),
+        };
+        self.updater.running = false;
+        // an ordinary look's answer: no install for all users runs (none starts while a look is
+        // out, and no look starts while one runs), so a flag left set is cleared here and the
+        // update's words go back to its bar
+        self.updater.all_users = false;
         let manual = std::mem::take(&mut self.updater.manual);
         match answer {
             Answer::Found(found) => {
                 self.update_reached();
                 if logic::skipped(self.page.settings.get(SKIP_KEY), &found.version, manual) {
-                    return;
+                    return Effect::None;
                 }
-                let bar = UpdateBar::new(
-                    &found.version,
-                    logic::offer_title(&found.version),
-                    logic::offer_sub(logic::current()),
-                    logic::plain(&found.notes),
-                    update_bar::install_later(&logic::releases_page()),
-                );
+                let bar = UpdateBar::new(&found.version, logic::offer_title(&found.version), logic::offer_sub(logic::current()), logic::plain(&found.notes), String::new());
+                // handed over by the elevated copy that is closing: this one is it
+                let resume = self.updater.resume.take().is_some_and(|v| v == found.version);
                 self.updater.avail = Some(found);
                 if manual {
                     self.page.help_card = None;
                 }
                 self.page.update_bar = Some(bar);
                 self.page.touch();
+                if resume {
+                    self.update_wait_for_admin();
+                }
             }
             Answer::Latest => {
+                self.updater.resume = None;
                 self.update_reached();
                 if manual {
                     self.page.said = Some(logic::latest_words(logic::current()));
                 }
             }
-            Answer::Failed(why) if manual => self.page.said = Some(logic::manual_failed_words(&why)),
+            Answer::Failed(why) if manual => {
+                self.updater.resume = None;
+                self.page.said = Some(logic::manual_failed_words(&why));
+            }
             Answer::Failed(why) => {
+                self.updater.resume = None;
                 // the daily look stays quiet once or twice (offline), then says so
                 let fails = self.page.settings.num(FAILS_KEY).unwrap_or(0.0) as u32 + 1;
                 self.keep(FAILS_KEY, fails.to_string());
@@ -173,7 +346,9 @@ impl Next {
                     self.page.said = Some(said);
                 }
             }
+            _ => {}
         }
+        Effect::None
     }
 
     /// GitHub answered: the run of failed daily looks starts over.
@@ -208,6 +383,13 @@ impl Next {
                     self.keep(SKIP_KEY, bar.version);
                 }
                 self.page.hover = None;
+                self.page.touch();
+                true
+            }
+            Out::Now => {
+                self.page.hover = None;
+                let effect = self.update_now();
+                self.updater.pending = Some(effect);
                 self.page.touch();
                 true
             }

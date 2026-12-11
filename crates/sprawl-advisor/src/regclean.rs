@@ -661,6 +661,12 @@ impl Restored {
 
     /// What Put back says, for the part titled `title`.
     pub fn words(&self, title: &str) -> String {
+        self.words_naming(title, usize::MAX)
+    }
+
+    /// [`words`](Self::words), naming at most `lists` of the keys whose list order changed (the
+    /// rest counted, "and 4 more"), for a front end that says it in a few lines.
+    pub fn words_naming(&self, title: &str, lists: usize) -> String {
         let n = self.written;
         let mut s = format!("Put back {n} {} in {title}. Values written since stay.", if n == 1 { "value" } else { "values" });
         if !self.conflicts.is_empty() {
@@ -670,7 +676,9 @@ impl Restored {
             s += &format!(" {k} {} written since the clean-up {} left as {} ({}{more}).", if k == 1 { "value" } else { "values" }, if k == 1 { "was" } else { "were" }, if k == 1 { "it is" } else { "they are" }, shown.join(", "));
         }
         if !self.lists_changed.is_empty() {
-            s += &format!(" The list's order changed since the clean-up, so nothing was put back in it ({}).", self.lists_changed.iter().map(|k| k.rsplit('\\').next().unwrap_or(k)).collect::<Vec<_>>().join(", "));
+            let k = self.lists_changed.len();
+            let more = if k > lists { format!(" and {} more", k - lists) } else { String::new() };
+            s += &format!(" The list's order changed since the clean-up, so nothing was put back in it ({}{more}).", self.lists_changed.iter().take(lists).map(|k| k.rsplit('\\').next().unwrap_or(k)).collect::<Vec<_>>().join(", "));
         }
         if self.not_removed > 0 {
             let k = self.not_removed;
@@ -3081,5 +3089,23 @@ mod tests {
             return Err(r);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod words_tests {
+    use super::Restored;
+
+    /// What Put back says names every changed list, or at most a few with the rest counted;
+    /// what follows the list is said either way.
+    #[test]
+    fn put_back_words_can_name_fewer_lists() {
+        let r = Restored { written: 2, lists_changed: [".txt", ".pdf", ".png", ".jpg", ".zip"].iter().map(|k| format!(r"Software\X\RecentDocs\{k}")).collect(), ..Restored::default() };
+        assert_eq!(r.words("Recent documents"), r.words_naming("Recent documents", usize::MAX));
+        assert!(r.words("Recent documents").contains("(.txt, .pdf, .png, .jpg, .zip)."));
+        let short = r.words_naming("Recent documents", 3);
+        assert!(short.contains("(.txt, .pdf, .png and 2 more)."), "{short}");
+        assert!(short.ends_with("so its Put back is still offered."), "{short}");
+        assert!(r.words_naming("Recent documents", 5).contains("(.txt, .pdf, .png, .jpg, .zip)."));
     }
 }

@@ -78,6 +78,8 @@ pub const WHY_NO_USUAL: &str = "None of your usual ones is here to tick, or they
 /// Review and Preview with nothing ticked, and Preview while it counts.
 pub const WHY_NOTHING_TICKED: &str = "Nothing is ticked: tick what should go first.";
 pub const WHY_COUNTING: &str = "Preview is counting what would go now.";
+/// The longest a Keep waits for a save already going before its own.
+const KEEP_SAVE_WAIT: Duration = Duration::from_secs(5);
 const MEMORY_SAVE_SUMMARY: &str = "Couldn't save Advisor memory. See Details.";
 const AMBER_WARNING: &str = "takes time to get back";
 const MEMORY_READ_SUMMARY: &str = "Couldn't read Advisor memory. Saving is off. See Details.";
@@ -289,9 +291,12 @@ pub struct Job {
 
 /// What reads the folders: the real [`read`], a picture's [`fixture_reader`], or a test's.
 pub type Reader = Arc<dyn Fn(Job) -> Answer + Send + Sync>;
-/// What writes the memory, merged with what is on disk since `base` (mine, base): the real
-/// [`Memory::save_merged`], or a test's.
-pub type Sink = Arc<dyn Fn(&Memory, &Memory) -> Result<(), String> + Send + Sync>;
+/// What writes the memory, merged with what is on disk since `base` (mine, base), and gives
+/// back what it wrote: the real [`Memory::save_merged`], or a test's.
+pub type Sink = Arc<dyn Fn(&Memory, &Memory) -> Result<Memory, String> + Send + Sync>;
+/// How the memory is read when Settings or a Keep needs it before any read did (1.0.16's
+/// `memory_ready`): [`Memory::load_app`], or a test's.
+pub type Load = fn() -> Result<Memory, String>;
 /// What lists the programs running (None: Windows couldn't say).
 pub type Procs = Arc<dyn Fn() -> Option<HashSet<String>> + Send + Sync>;
 type ProcessLook = (Instant, Option<HashSet<String>>);
@@ -454,6 +459,9 @@ pub struct CleanersPage {
     /// Reads and saves are made on the caller's thread (a picture's run, tests): their answers
     /// are still taken at the next [`poll`](Self::poll), as a worker's are.
     pub(crate) inline: bool,
+    /// How long a Keep's save waits for a save already going ([`KEEP_SAVE_WAIT`]; shorter in
+    /// tests).
+    pub(crate) keep_wait: Duration,
     /// What this run lets the page read and write.
     pub policy: Policy,
     /// A test's [`World`](clean_flow::World) for the flow, in place of the app's own: no test
@@ -471,6 +479,8 @@ pub struct CleanersPage {
     frozen: bool,
     pub memory: Memory,
     memory_base: Option<Memory>,
+    /// How the memory is read when it is needed before a read read it (a test's in a test).
+    pub load_memory: Load,
     memory_loaded: bool,
     /// The memory couldn't be read: why. Nothing is saved then.
     pub memory_error: Option<String>,
@@ -571,7 +581,7 @@ impl CleanersPage {
     /// the memory; a sealed one starts with a new memory it never writes, and reads nothing.
     pub fn with_policy(policy: Policy) -> CleanersPage {
         let reader: Option<Reader> = policy.profile.then(|| Arc::new(read) as Reader);
-        let sink: Option<Sink> = policy.persist.then(|| Arc::new(|mine: &Memory, base: &Memory| mine.save_merged(base).map(|_| ()).map_err(|e| e.to_string())) as Sink);
+        let sink: Option<Sink> = policy.persist.then(|| Arc::new(|mine: &Memory, base: &Memory| mine.save_merged(base).map_err(|e| e.to_string())) as Sink);
         let procs_reader: Option<Procs> = policy.profile.then(|| Arc::new(sprawl_advisor::procs::running) as Procs);
         CleanersPage {
             privacy_on: false,
@@ -579,6 +589,7 @@ impl CleanersPage {
             recycle_on: true,
             picture: false,
             inline: false,
+            keep_wait: KEEP_SAVE_WAIT,
             policy,
             #[cfg(test)]
             test_world: None,
@@ -588,6 +599,7 @@ impl CleanersPage {
             frozen: false,
             memory: Memory::fresh(),
             memory_base: None,
+            load_memory: || Memory::load_app().map_err(|e| e.to_string()),
             // a sealed run has nothing to read: its memory is a new one, from the start
             memory_loaded: !policy.profile,
             memory_error: None,
@@ -794,7 +806,12 @@ impl CleanersPage {
             return true;
         }
         let made = a.own.is_ok();
+        // what refilled quickly since it was cleaned is learned (1.0.16's `mark_refills`)
+        let refilled = a.own.as_ref().is_ok_and(|o| self.memory_loaded && self.memory.learning.mark_refills(&o.report.refill_observations));
         self.install(a.own);
+        if refilled {
+            self.save_memory();
+        }
         // a read begun with the rules as they are, made, settles what was owed (1.0.16 settles it
         // only on a report made, and saves it)
         if made && self.memory.check_finished(rules_gen) {
@@ -996,7 +1013,7 @@ impl CleanersPage {
         let sent = mine.clone();
         let (tx, rx) = channel();
         let work = move || {
-            let _ = tx.send(sink(&sent, &base));
+            let _ = tx.send(sink(&sent, &base).map(|_| ()));
             crate::views_body::wake();
         };
         if self.inline {
@@ -1053,6 +1070,11 @@ impl CleanersPage {
             self.finish_save(got);
         }
         self.saves.error.as_ref().map_or(Ok(()), |e| Err(format!("Couldn't save what the Advisor remembers: {e}")))
+    }
+
+    /// Why the memory couldn't be read, when it couldn't.
+    pub fn memory_error(&self) -> Option<&str> {
+        self.memory_error.as_deref()
     }
 
     /// The last save of the memory failed: why.
@@ -1123,6 +1145,98 @@ impl CleanersPage {
     /// Write the memory now (the Advisor's clean-up remembered what it did).
     pub fn save_memory_now(&mut self) {
         self.save_memory();
+    }
+
+    /// The memory, read now on this thread when no read has read it yet (1.0.16's
+    /// `memory_ready`, before Settings shows the Keep list or a Keep is made). True when it is
+    /// read; a run that reads nothing of the user's has its own new one from the start.
+    pub fn memory_ready(&mut self) -> bool {
+        if !self.memory_loaded && self.policy.profile {
+            let m = (self.load_memory)();
+            self.take_memory(Some(m));
+        }
+        self.memory_loaded
+    }
+
+    /// A change to the Keep list (`before`: the memory as it was before it) saved at once, on
+    /// this thread, merged with what is on disk (1.0.16's `save_keep_edit`): a clean-up or a
+    /// Delete reads the Keep list from disk before each item, so once this returns true they
+    /// find it. The memory then is what was written (another window's changes with it). A save
+    /// going on is waited for first. False when it couldn't be saved: the memory is put back as
+    /// it was, and the caller says nothing was changed. A picture's run writes nothing and keeps
+    /// the change on screen only.
+    pub fn save_keep_edit(&mut self, before: Memory) -> bool {
+        if self.picture {
+            return true;
+        }
+        let saved = (|| {
+            if !self.memory_loaded {
+                return Err("the memory wasn't read".to_string());
+            }
+            let sink = self.saves.sink.clone().ok_or("this run writes nothing")?;
+            if self.saves.going.is_some() {
+                // the change goes with this save, not again after it
+                let again = std::mem::take(&mut self.saves.again);
+                let waited = self.flush_saves(self.keep_wait);
+                self.saves.again = again;
+                if self.saves.going.is_some() {
+                    return Err(waited.err().unwrap_or_else(|| "a save was still going".into()));
+                }
+            }
+            let base = self.memory_base.clone().ok_or("the memory wasn't read")?;
+            sink(&self.memory, &base)
+        })();
+        match saved {
+            Ok(out) => {
+                self.memory_base = Some(out.clone());
+                self.memory = out;
+                self.saves.error = None;
+                self.saves.again = false;
+                self.memory_rev += 1;
+                self.touch();
+                true
+            }
+            Err(e) => {
+                self.memory = before;
+                self.saves.error = Some(e);
+                // a change made before this one and queued behind the save waited for is still
+                // owed: with no save going now to take it when it ends, it goes now
+                if self.saves.going.is_none() && std::mem::take(&mut self.saves.again) {
+                    self.save_memory();
+                }
+                self.touch();
+                false
+            }
+        }
+    }
+
+    /// Settings' Keep list, Add of the typed path: (what to say, whether it was kept).
+    pub fn keep_add(&mut self, typed: &str) -> (String, bool) {
+        if !self.memory_ready() {
+            return (sprawl_shell::remembered::KEEP_ADD_UNSAVED.into(), false);
+        }
+        let before = self.memory.clone();
+        match sprawl_shell::remembered::keep_typed(&mut self.memory, typed) {
+            Ok(path) if self.save_keep_edit(before) => (sprawl_shell::remembered::keep_added(&path), true),
+            Ok(_) => (sprawl_shell::remembered::KEEP_ADD_UNSAVED.into(), false),
+            Err(e) => (e, false),
+        }
+    }
+
+    /// Settings' Keep list, Remove of `path` as its row showed it: (what to say, whether the
+    /// Keep is gone: not when the save failed, nor when another window's Keep of it was merged in).
+    pub fn keep_remove(&mut self, path: &std::path::Path) -> (String, bool) {
+        if !self.memory_ready() {
+            return (sprawl_shell::remembered::KEEP_REMOVE_UNSAVED.into(), false);
+        }
+        let before = self.memory.clone();
+        sprawl_shell::remembered::unkeep(&mut self.memory, path);
+        if !self.save_keep_edit(before) {
+            return (sprawl_shell::remembered::KEEP_REMOVE_UNSAVED.into(), false);
+        }
+        let k = key(path);
+        let gone = !self.memory.kept_paths().iter().any(|p| key(p) == k);
+        (sprawl_shell::remembered::unkept(&self.memory, path), gone)
     }
 
     // ---- the clean-up flow ---------------------------------------------------------------
@@ -1233,6 +1347,39 @@ impl CleanersPage {
         if out.again && self.reading.is_none() && !self.picture {
             self.start_read();
         }
+    }
+
+    /// Whether this run may put registry values back: the result's Put back's own test (not a
+    /// picture's run, a timed run, nor a Sprawl that writes nothing).
+    pub fn registry_writes(&self) -> bool {
+        use clean_flow::World;
+        !clean_flow::Live { sealed: !self.policy.persist }.read_only()
+    }
+
+    /// Settings' Put back of a registry backup, its question answered (1.0.16's
+    /// `registry_put_back`), with `busy` what runs now: through the result's Put back's restore
+    /// ([`FlowState::restore_with`], a test's stand-in in a test), the backup named by the
+    /// question in Sprawl's own backup folder, bound to the part and the record it counted.
+    /// When the restore ran, both tabs' reports read the registry counts again.
+    pub fn settings_put_back(&mut self, offer: &sprawl_shell::reg_backups::Offer, busy: Option<&str>) -> sprawl_shell::reg_backups::Answer {
+        use sprawl_shell::reg_backups::{self, Answer};
+        if !self.registry_writes() {
+            return Answer { said: reg_backups::WRITES_NOTHING.into(), restored: None };
+        }
+        if let Some(why) = busy {
+            return Answer { said: why.into(), restored: None };
+        }
+        // a test never writes the registry: it gives its stand-in, or this stops it here
+        #[cfg(test)]
+        let restore = self.flow.restore_with.expect("a test gives Put back a stand-in restore");
+        #[cfg(not(test))]
+        let restore = self.flow.restore_with.unwrap_or(sprawl_advisor::regclean::restore);
+        let answer = reg_backups::put_back(sprawl_advisor::regclean::backup_dir().as_deref(), offer, None, restore, reg_backups::LISTS_NAMED);
+        if answer.restored.is_some() {
+            self.flow.remake_advisor = true;
+            self.flow.remake_cleaners = true;
+        }
+        answer
     }
 
     /// The clean-up's progress and its end (whichever page started it): the result kept, the

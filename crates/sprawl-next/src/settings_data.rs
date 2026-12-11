@@ -51,8 +51,9 @@ pub struct Env {
     pub drives: Vec<(String, String)>,
     /// The Advisor's keep list.
     pub kept: Option<Vec<String>>,
-    /// The registry backups, one line each.
-    pub backups: Option<Vec<String>>,
+    /// The registry backups Sprawl wrote, as Settings lists them (newest first), read when the
+    /// page opened and again after a Put back.
+    pub backups: Option<Vec<sprawl_advisor::regclean::BackupInfo>>,
     /// How many recent searches are kept.
     pub recent: Option<usize>,
     /// What History holds, for a picture or a test that has no snapshots folder: a stand-in
@@ -67,6 +68,9 @@ pub struct Env {
     /// The five permissions as their store (HKLM, `sprawl_shell::admin_store`) holds them, read
     /// when the page opened; empty when they were not read (a picture: shown off).
     pub admin: Vec<(&'static str, bool)>,
+    /// What reads and writes those permissions on Save: [`AdminIo::NONE`] (touches nothing) but
+    /// in the window `main` makes.
+    pub admin_io: AdminIo,
     /// "Scan with Sprawl" is in Explorer's menu now (as read when the page opened, and after a
     /// Save changed it).
     pub explorer: bool,
@@ -81,19 +85,50 @@ pub struct Env {
     pub has_key: bool,
 }
 
+/// `n` registry backups for a picture or a test, newest first: fixture files in no real folder,
+/// of the registry parts Sprawl knows. The second is an older Sprawl's full snapshot, the third's
+/// record never completed (listed with no Put back), the rest each say how many values went.
+pub fn demo_backups(n: usize) -> Vec<sprawl_advisor::regclean::BackupInfo> {
+    use sprawl_advisor::regclean::{BackupInfo, BackupRecord};
+    const PARTS: [(&str, &str); 6] = [
+        ("registry.explorer/typedpaths", "Typed paths in the address bar"),
+        ("registry.explorer/runmru", "Run box history"),
+        ("registry.explorer/wordwheel", "Explorer search box history"),
+        ("registry.explorer/recentdocs", "Recent documents"),
+        ("registry.explorer/opensave", "Open and Save dialog recent files"),
+        ("registry.explorer/lastvisited", "Open and Save dialog recent folders"),
+    ];
+    // 3 Dec 2026, 09:00 UTC, and a day before each
+    let newest = 1_796_288_400u64;
+    (0..n)
+        .map(|i| {
+            let (part, title) = PARTS[i % PARTS.len()];
+            let when = newest - i as u64 * 86_400;
+            let record = match i {
+                1 => BackupRecord::Snapshot,
+                2 => BackupRecord::Pending,
+                _ => BackupRecord::Removed((0..(i + 2)).collect()),
+            };
+            let path = PathBuf::from(format!(r"C:\Fixture\registry-backups\sprawl-reg-{when}-{i:04x}.json"));
+            BackupInfo { path, part: part.into(), title: title.into(), when, values: 4 + i, record }
+        })
+        .collect()
+}
+
 impl Env {
     /// Stand-ins for a picture or a test: no real drive, path, name or file.
     pub fn demo() -> Env {
         Env {
             drives: vec![("D:\\".into(), "Data".into()), ("E:\\".into(), "Archive".into())],
             kept: Some(vec!["D:\\Photos".into(), "C:\\Work\\Tax".into()]),
-            backups: Some(vec!["Explorer recent lists  \u{b7}  2 Dec 2026  \u{b7}  41 values".into()]),
+            backups: Some(demo_backups(1)),
             recent: Some(12),
             history: Some(Counted::stand_in(38, 412 << 20, vec![PathBuf::from("C:\\Work"), PathBuf::from("D:\\Photos"), PathBuf::from("E:\\Archive")], Vec::new())),
             log: "214 KiB".into(),
             labels: "31 folder labels".into(),
             elevated: false,
             admin: Vec::new(),
+            admin_io: AdminIo::NONE,
             explorer: false,
             menu: MenuIo::NONE,
             community: Some(false),
@@ -102,6 +137,50 @@ impl Env {
         }
     }
 }
+
+/// The administrator permissions' store (`sprawl_shell::admin_store`, under HKLM, which only an
+/// elevated Sprawl can write), behind a seam so that no test or picture writes it.
+#[derive(Clone, Copy)]
+pub struct AdminIo {
+    /// Whether the permission is on.
+    pub get: fn(&str) -> bool,
+    /// Turns it on or off; why not when it could not.
+    pub set: fn(&str, bool) -> Result<(), String>,
+}
+
+fn reads_off(_: &str) -> bool {
+    false
+}
+
+fn changes_none(_: &str, _: bool) -> Result<(), String> {
+    Err("this run does not change it".into())
+}
+
+impl AdminIo {
+    pub const SYSTEM: AdminIo = AdminIo { get: sprawl_shell::admin_store::get, set: sprawl_shell::admin_store::set };
+    pub const NONE: AdminIo = AdminIo { get: reads_off, set: changes_none };
+}
+
+impl Default for AdminIo {
+    fn default() -> AdminIo {
+        AdminIo::NONE
+    }
+}
+
+/// The permissions this build acts on: the Windows menu and clean-up commands from the user's
+/// own folders. Changed in Settings only while Sprawl runs as administrator.
+pub const ADMIN_LIVE: [&str; 2] = ["adminShellMenu", "adminUserTools"];
+
+/// The permissions whose features return in Sprawl 2.1 (handing an application to the
+/// uninstaller, Claude Code and Codex, MCP tools reading the disk): their saved value is shown
+/// and kept, and nothing here grants them.
+pub const ADMIN_LATER: [&str; 3] = ["adminHandOff", "adminClaudeCode", "adminMcpDisk"];
+
+/// Why a permission whose feature returns in 2.1 is fixed.
+pub const RETURNS_IN_2_1: &str = sprawl_shell::later::PERMISSIONS;
+
+/// Why a permission this build acts on is fixed when Sprawl is not elevated.
+pub const ADMIN_ONLY: &str = "Changed only while Sprawl runs as administrator";
 
 /// "Scan with Sprawl" in Explorer's menu, behind a seam so that no test or picture writes the
 /// registry: [`MenuIo::SYSTEM`] is the shared code's (`sprawl_shell::explorer_menu`, the user's
@@ -260,9 +339,9 @@ pub struct Draft {
     /// Settings > History > History on disk: the count and Clear's two presses (shared with
     /// the WinUI front end). Not a setting: Clear acts at once, on a worker.
     pub history: HistoryLink,
-    /// What the last Save could not apply (Explorer's menu), in 1.0.16's words; empty after a
-    /// Save that applied everything.
-    pub unapplied: Vec<&'static str>,
+    /// What the last Save could not apply (Explorer's menu, a permission the store refused), in
+    /// 1.0.16's words; empty after a Save that applied everything.
+    pub unapplied: Vec<String>,
 }
 
 /// Where History on disk counts and clears, and how its worker tells the window it is done.
@@ -390,6 +469,8 @@ pub fn stored_keys(key: &'static str) -> &'static [&'static str] {
         "tilt" => &["tilt"],
         "snapshot_cap_mb" => &["snapshot_cap_mb"],
         LOOK_KEY => &LOOK_STORED,
+        // kept in their store under HKLM, never in the settings file
+        k if is_admin(k) => &[],
         _ => match PREFS.iter().find(|p| p.key == key) {
             Some(p) => std::slice::from_ref(&p.key),
             None => &[],
@@ -458,15 +539,15 @@ pub fn is_admin(key: &str) -> bool {
 
 /// Settings the draft holds but Save does not write, shown fixed with their saved state:
 /// - staged by other code in the WinUI front end, which the page is not wired to: the AI step,
-///   the Advisor's memory, the administrator store;
-/// - Always run as administrator, which has the next start ask to elevate: left to Sprawl;
+///   the Advisor's memory;
+/// - the three administrator permissions whose features return in 2.1 ([`ADMIN_LATER`]);
 /// - what the preview would save and not act on, where it has the thing they change: the
 ///   results table's columns (it keeps its own), the other drives Search may read (its Search reads none of
 ///   them, and a write of the drive keys would also reset another window's Off list and the
 ///   legacy switch), and showing the map from this section.
 pub fn not_wired(key: &str) -> bool {
-    is_admin(key)
-        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "mcp" | "oAlwaysAdmin" | "uninstaller")
+    ADMIN_LATER.contains(&key)
+        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "mcp" | "uninstaller")
         || is_alert(key)
         || matches!(key, "searchColumns" | "oTreemap")
 }
@@ -480,7 +561,7 @@ pub fn is_alert(key: &str) -> bool {
 pub fn not_wired_reason(key: &str) -> &'static str {
     match key {
         k if is_alert(k) => sprawl_shell::later::ALERTS_KEPT,
-        k if is_admin(k) => sprawl_shell::later::SOON,
+        k if ADMIN_LATER.contains(&k) => RETURNS_IN_2_1,
         "aiWebLookup" => sprawl_shell::later::AI,
         "communityFetch" | "tuneCommunityDays" => sprawl_shell::later::COMMUNITY,
         "uninstaller" => sprawl_shell::later::UNINSTALLER,
@@ -599,27 +680,44 @@ impl Draft {
     /// and the draft is read again from it: that is the new baseline. Returns the settings
     /// written, or why nothing was (the draft is kept).
     ///
-    /// "Scan with Sprawl" in Explorer is not in the file: as 1.0.16's Save does, it is added or
-    /// removed after the file was written (not when that failed), and the switch then shows
-    /// whether it is there. When it could not be changed, [`unapplied`](Self::unapplied) says so.
+    /// "Scan with Sprawl" in Explorer and the administrator permissions are not in the file: as
+    /// 1.0.16's Save does, each is changed after the file was written (not when that failed), and
+    /// its switch then shows what the registry or the store holds. What could not be changed is
+    /// in [`unapplied`](Self::unapplied).
     pub fn save(&mut self) -> Result<Vec<&'static str>, String> {
         self.unapplied.clear();
         if let Some(bad) = self.invalid() {
             return Err(bad.message);
         }
-        let mut changed: Vec<&'static Pref> = self.changed().into_iter().filter(|p| !not_wired(p.key)).collect();
+        let (admin, mut changed): (Vec<&'static Pref>, Vec<&'static Pref>) = self.changed().into_iter().filter(|p| !not_wired(p.key)).partition(|p| is_admin(p.key));
         let menu = changed.iter().position(|p| p.key == "oExplorer").map(|i| changed.remove(i)).map(|p| self.on(p.key));
         let looks = self.look_dirty();
-        if changed.is_empty() && !looks && menu.is_none() {
+        if changed.is_empty() && !looks && admin.is_empty() && menu.is_none() {
             return Ok(Vec::new());
         }
         if self.store == Store::Never {
             return Err(NEVER_SAVES.into());
         }
+        // what the draft asks of each, before the file's write reads the draft again
+        let admin: Vec<(&'static Pref, bool)> = admin.into_iter().map(|p| (p, self.on(p.key))).collect();
         let mut saved = if changed.is_empty() && !looks { Vec::new() } else { self.save_file(changed, looks)? };
+        for (p, want) in admin {
+            if let Err(e) = (self.env.admin_io.set)(p.key, want) {
+                self.unapplied.push(format!("{} is unchanged ({e})", p.label.to_lowercase()));
+            }
+            let now = (self.env.admin_io.get)(p.key);
+            match self.env.admin.iter_mut().find(|(k, _)| *k == p.key) {
+                Some(slot) => slot.1 = now,
+                None => self.env.admin.push((p.key, now)),
+            }
+            let shown = on(now);
+            self.values.insert(p.key, shown.clone());
+            self.orig.insert(p.key, shown);
+            saved.push(p.key);
+        }
         if let Some(want) = menu {
             if !(self.env.menu.set)(want) {
-                self.unapplied.push(MENU_NOT_CHANGED);
+                self.unapplied.push(MENU_NOT_CHANGED.into());
             }
             self.env.explorer = (self.env.menu.installed)();
             let shown = on(self.env.explorer);
@@ -1167,12 +1265,91 @@ pub(crate) mod tests {
     fn settings_the_page_is_not_wired_to_are_not_written() {
         let (root, file) = scratch("unwired");
         let mut d = Draft::new(Settings::load_from(&file), Env::demo(), Store::File(file.clone()));
-        d.set("oAlwaysAdmin", "1");
+        d.set("adminClaudeCode", "1");
         d.set("aiWebLookup", "1");
         d.set("decimal", "1");
         assert_eq!(d.save().unwrap(), ["decimal"]);
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(!text.contains("oAlwaysAdmin") && !text.contains("aiWebLookup"), "{text}");
+        assert!(!text.contains("adminClaudeCode") && !text.contains("aiWebLookup"), "{text}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An administrator store kept in this thread only: what it holds, whether it takes writes,
+    /// and every write asked for. Never the registry.
+    mod admin_fake {
+        use std::cell::RefCell;
+        thread_local! {
+            pub static HELD: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
+            pub static REFUSE: RefCell<Option<String>> = const { RefCell::new(None) };
+            pub static WRITES: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
+        }
+        pub fn get(k: &str) -> bool {
+            HELD.with(|h| h.borrow().iter().any(|(n, v)| n == k && *v))
+        }
+        pub fn set(k: &str, on: bool) -> Result<(), String> {
+            WRITES.with(|w| w.borrow_mut().push((k.to_string(), on)));
+            if let Some(e) = REFUSE.with(|r| r.borrow().clone()) {
+                return Err(e);
+            }
+            HELD.with(|h| {
+                let mut h = h.borrow_mut();
+                h.retain(|(n, _)| n != k);
+                h.push((k.to_string(), on));
+            });
+            Ok(())
+        }
+        pub fn writes() -> Vec<(String, bool)> {
+            WRITES.with(|w| std::mem::take(&mut *w.borrow_mut()))
+        }
+    }
+
+    const ADMIN_FAKE: AdminIo = AdminIo { get: admin_fake::get, set: admin_fake::set };
+
+    /// Always run as administrator is an ordinary setting of the file; the two permissions this
+    /// build acts on are written to their store after the file, never into it, and the switch then
+    /// shows what the store holds; the three that return in 2.1 are never written.
+    #[test]
+    fn always_run_goes_to_the_file_and_the_live_permissions_to_their_store() {
+        let (root, file) = scratch("admin-save");
+        std::fs::write(&file, "settingsSchema=1\r\nkeepMe=1\r\n").unwrap();
+        let env = Env { elevated: true, admin_io: ADMIN_FAKE, admin: vec![("adminClaudeCode", true)], ..Env::demo() };
+        let mut d = Draft::new(Settings::load_from(&file), env, Store::File(file.clone()));
+        assert_eq!(d.get("adminClaudeCode"), "1", "its saved value is shown");
+        d.set("oAlwaysAdmin", "1");
+        d.set("adminUserTools", "1");
+        d.set("adminShellMenu", "1");
+        d.set("adminClaudeCode", "0");
+        d.set("adminMcpDisk", "1");
+        let mut saved = d.save().unwrap();
+        saved.sort();
+        assert_eq!(saved, ["adminShellMenu", "adminUserTools", "oAlwaysAdmin"]);
+        assert_eq!(admin_fake::writes(), [("adminShellMenu".to_string(), true), ("adminUserTools".to_string(), true)], "in the settings' order; nothing of 2.1's");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("oAlwaysAdmin=1") && !text.contains("admin"), "{text}");
+        assert!(d.unapplied.is_empty());
+        assert_eq!((d.get("adminUserTools"), d.get("adminShellMenu")), ("1", "1"));
+        // the store refuses: said in 1.0.16's words, and the switch shows what it holds
+        admin_fake::REFUSE.with(|r| *r.borrow_mut() = Some("only Sprawl running as administrator can change this".into()));
+        d.set("adminUserTools", "0");
+        assert_eq!(d.save().unwrap(), ["adminUserTools"]);
+        assert_eq!(d.unapplied, ["clean-up commands from your own folders (as administrator) is unchanged (only Sprawl running as administrator can change this)"]);
+        assert_eq!(d.get("adminUserTools"), "1");
+        assert!(!d.dirty());
+        admin_fake::REFUSE.with(|r| *r.borrow_mut() = None);
+        let _ = admin_fake::writes();
+        // a picture's Save writes nothing anywhere
+        let mut d = Draft::new(Settings::default(), Env { elevated: true, admin_io: ADMIN_FAKE, ..Env::demo() }, Store::Never);
+        d.set("adminShellMenu", "1");
+        assert!(d.save().is_err());
+        assert!(admin_fake::writes().is_empty());
+        // a Save whose file write failed stops before the store, as 1.0.16's did
+        let mut d = Draft::new(Settings::default(), Env { elevated: true, admin_io: ADMIN_FAKE, ..Env::demo() }, Store::File(file.clone()));
+        d.writer = Some(Box::new(|_, _| Err(WriteError::Failed("Couldn't save the settings: the disk is full".into()))));
+        d.set("decimal", "1");
+        d.set("adminShellMenu", "0");
+        assert!(d.save().is_err());
+        assert!(admin_fake::writes().is_empty());
+        assert!(d.dirty());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1243,12 +1420,17 @@ pub(crate) mod tests {
         d.set("tuneLaterDays", "45");
         d.set("oAlwaysAdmin", "1");
         d.set("adminHandOff", "1");
+        d.set("adminUserTools", "1");
+        // not elevated: a permission this build acts on keeps its value (1.0.16's `reset_draft`)
+        d.reset(&["decimal", "oAlwaysAdmin", "adminHandOff", "adminUserTools"]);
+        assert_eq!(d.get("adminUserTools"), "1");
         d.env.elevated = true;
-        d.reset(&["decimal", "oAlwaysAdmin", "adminHandOff"]);
+        d.reset(&["decimal", "oAlwaysAdmin", "adminHandOff", "adminUserTools"]);
         assert_eq!(d.get("decimal"), "0");
         assert_eq!(d.get("tuneLaterDays"), "45", "another group is left alone");
-        // a setting shown fixed keeps the value it shows, even elevated
-        assert_eq!((d.get("oAlwaysAdmin"), d.get("adminHandOff")), ("1", "1"));
+        assert_eq!((d.get("oAlwaysAdmin"), d.get("adminUserTools")), ("0", "0"), "live settings go back to their defaults");
+        // a permission whose feature returns in 2.1 keeps the value it shows, even elevated
+        assert_eq!(d.get("adminHandOff"), "1");
     }
 
     /// The settings a window holds may have writes waiting (a menu's tick, the table's columns):
@@ -1361,10 +1543,13 @@ pub(crate) mod tests {
         // a light or dark the window does not know is Like Windows, as the window reads it
         assert_eq!(d.get("theme"), "0");
         assert_eq!(saved_mode(&d.settings), 0);
-        for k in ["oAlwaysAdmin", "adminClaudeCode", "searchColumns", "oTreemap"] {
+        for k in ["adminClaudeCode", "adminHandOff", "adminMcpDisk", "searchColumns", "oTreemap"] {
             assert!(not_wired(k), "{k}");
         }
-        assert!(!not_wired("oExplorer"), "Explorer's menu is changed by Save");
+        for k in ["oAlwaysAdmin", "adminShellMenu", "adminUserTools", "oExplorer"] {
+            assert!(!not_wired(k), "{k} is saved by this page");
+        }
+        assert_eq!(not_wired_reason("adminClaudeCode"), "Returns in Sprawl 2.1.");
     }
 
     /// The Theme page's picks are the draft's own: a pick, a preset, Paste theme and Back to

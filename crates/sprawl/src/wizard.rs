@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use windows_core::Interface;
 
 use sprawl_advisor::config::{self, AiConfig, Detected, Provider};
+use sprawl_shell::reg_backups;
 
 use crate::bindings::Microsoft::UI::Xaml::Controls::Primitives::{ButtonBase, RangeBase, Selector};
 use crate::bindings::Microsoft::UI::Xaml::Controls::{Border, Control, PasswordBox, TextBox, ToggleSwitch};
@@ -1136,22 +1137,22 @@ impl State {
                 x += &help(p.help);
                 let list = self.prefs.registry_backups.clone().unwrap_or_default();
                 if list.is_empty() {
-                    x += &help("No backups yet. They are made when you clean a registry list in Cleaners.");
+                    x += &help(reg_backups::NONE_YET);
                 }
                 let (range, pages) = page_range(list.len(), self.prefs.page.list_page());
                 for (i, bk) in list.iter().enumerate().skip(range.start).take(range.len()) {
                     // the date comes from the file name's own stamp; a stamp too far out is
                     // skipped, never made to panic
-                    let Some(when) = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(bk.when)).map(sprawl_core::local_time) else { continue };
+                    let Some(line) = reg_backups::line(bk) else { continue };
                     x += &format!(
                         r##"<Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/><StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" VerticalAlignment="Center"/>{}</StackPanel></Grid>"##,
                         ui::esc(&bk.title),
-                        ui::esc(&format!("{when} · {}", sprawl_advisor::regclean::backup_label(bk))),
+                        ui::esc(&line),
                         // a backup whose record is pending (or missing) is never put back: no button
                         if sprawl_advisor::regclean::put_back_offered(bk) { b(&format!("PfB_regBack{i}"), "Put back") } else { String::new() }
                     );
                 }
-                x += &b("PfB_browserBackups", "Open browser backup folder");
+                x += &b("PfB_browserBackups", reg_backups::OPEN_BROWSER_BACKUPS);
                 x += &page_controls("Reg", list.len(), range, pages, buttons);
             }
             _ => {}
@@ -1259,15 +1260,18 @@ impl State {
                 } else { "" };
                 self.prefs.note = Some(format!("Defaults are staged. Save applies them; Cancel keeps your preferences.{admin}"));
             }
-            "PfB_data" | "PfB_local" | "PfB_browserBackups" => {
-                let var = if name == "PfB_data" { "APPDATA" } else { "LOCALAPPDATA" };
-                let mut path = std::env::var_os(var).map(|a| std::path::PathBuf::from(a).join("Sprawl"));
-                if name == "PfB_browserBackups" {
-                    path = path.map(|p| p.join("backups").join("privacy"));
+            "PfB_browserBackups" => match reg_backups::browser_backup_folder() {
+                Ok(d) => {
+                    crate::win32::reveal(&d);
                 }
+                Err(why) => self.prefs.note = Some(why.into()),
+            },
+            "PfB_data" | "PfB_local" => {
+                let var = if name == "PfB_data" { "APPDATA" } else { "LOCALAPPDATA" };
+                let path = std::env::var_os(var).map(|a| std::path::PathBuf::from(a).join("Sprawl"));
                 if let Some(d) = path.filter(|p| p.is_dir()) {
                     crate::win32::reveal(&d);
-                } else { self.prefs.note = Some("That folder does not exist yet.".into()); }
+                } else { self.prefs.note = Some(reg_backups::NO_FOLDER_YET.into()); }
             }
             "PfB_recentClear" => self.clear_recent_searches(),
             "PfB_uninstaller" => {
@@ -1344,42 +1348,29 @@ impl State {
             "PfB_keepAdd" => {
                 let fe = self.prefs.fe.clone();
                 let typed = fe.as_ref().and_then(|fe| find::<TextBox>(fe, "PfKeepPath").and_then(|t| t.Text()).ok()).map(|h| h.to_string_lossy()).unwrap_or_default();
-                let path = std::path::PathBuf::from(typed.trim().trim_matches('"'));
-                match sprawl_advisor::memory::keep_path(&path) {
+                self.advisor.memory_ready();
+                let before = self.advisor.memory.clone();
+                match sprawl_shell::remembered::keep_typed(&mut self.advisor.memory, &typed) {
                     Ok(path) => {
-                        self.advisor.memory_ready();
-                        let before = self.advisor.memory.clone();
-                        let title = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-                        self.advisor.memory.decide(&path, &title, sprawl_advisor::memory::Verdict::Keep);
-                        self.prefs.note = Some(if self.save_keep_edit(before) { format!("Added {} to the Keep list.", path.display()) } else {
-                            "Couldn't save the Keep list. Nothing was added.".into()
+                        self.prefs.note = Some(if self.save_keep_edit(before) { sprawl_shell::remembered::keep_added(&path) } else {
+                            sprawl_shell::remembered::KEEP_ADD_UNSAVED.into()
                         });
                     }
-                    Err(e) => self.prefs.note = Some(format!("Use the full path of an existing local file or folder. Sprawl couldn't check it ({e}).")),
+                    Err(e) => self.prefs.note = Some(e),
                 }
             }
             n if n.starts_with("PfB_regBack") => {
                 let i: usize = n["PfB_regBack".len()..].parse().unwrap_or(usize::MAX);
                 // the row is an index into the cached list the page was rendered from, never a
-                // fresh listing; the file's name is what the put back then uses
-                match self.prefs.registry_backups.as_ref().and_then(|l| l.get(i)).cloned() {
-                    None => self.prefs.note = Some("That backup is no longer there.".into()),
-                    Some(bk) => match self.registry_put_back_refusal() {
-                        Some(why) => self.prefs.note = Some(why),
-                        // the question counts what its clean-up removed (an older Sprawl's
-                        // backup is named a full snapshot); one whose record never completed
-                        // isn't offered
-                        None => match sprawl_advisor::regclean::put_back_question(&bk) {
-                            Err(why) => self.prefs.note = Some(why),
-                            Ok(question) => {
-                                let name = bk.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                // the record the question counted goes with the answer: Put back
-                                // writes nothing if the record grew since it was asked
-                                let (title, part, record) = (bk.title.clone(), bk.part.clone(), bk.record.clone());
-                                self.ask("Put registry values back?", &question, "Put back", false, move |s| s.registry_put_back(&name, &part, &title, &record));
-                            }
-                        },
-                    },
+                // fresh listing; the file's name is what the put back then uses, and the record
+                // the question counted goes with the answer (Put back writes nothing if the
+                // record grew since it was asked)
+                match reg_backups::offer(self.prefs.registry_backups.as_deref(), i, self.registry_put_back_refusal()) {
+                    Err(why) => self.prefs.note = Some(why),
+                    Ok(offer) => {
+                        let question = offer.question.clone();
+                        self.ask(reg_backups::QUESTION_TITLE, &question, reg_backups::PUT_BACK, false, move |s| s.registry_put_back(&offer));
+                    }
                 }
             }
             n if n.starts_with("PfB_unkeep") => {
@@ -1387,13 +1378,11 @@ impl State {
                 self.advisor.memory_ready();
                 if let Some(p) = self.advisor.memory.kept_paths().get(i).cloned() {
                     let before = self.advisor.memory.clone();
-                    self.advisor.memory.undo(&p);
+                    sprawl_shell::remembered::unkeep(&mut self.advisor.memory, &p);
                     self.prefs.note = Some(if !self.save_keep_edit(before) {
-                        "Couldn't save the Keep list. Nothing was removed.".into()
-                    } else if self.advisor.memory.kept_paths().iter().any(|k| crate::cleanup::key(k) == crate::cleanup::key(&p)) {
-                        "Another window changed this Keep. Review the updated list before removing it.".into()
+                        sprawl_shell::remembered::KEEP_REMOVE_UNSAVED.into()
                     } else {
-                        format!("{} removed from the Keep list.", p.display())
+                        sprawl_shell::remembered::unkept(&self.advisor.memory, &p)
                     });
                 }
             }
@@ -1404,45 +1393,27 @@ impl State {
 
     /// Why a registry backup can't be put back right now, if it can't: a clean-up, another file
     /// operation, a scan or an update is running.
-    fn registry_put_back_refusal(&self) -> Option<String> {
-        if self.advisor.cleanup.running().is_some() {
-            return Some("A clean-up is running. Put back can wait until it ends.".into());
-        }
-        if self.advisor.file_op() {
-            return Some("Another file operation is running. Put back can wait until it ends.".into());
-        }
-        if self.job.is_some() {
-            return Some("A scan is running. Put back can wait until it ends.".into());
-        }
-        if self.update.applying {
-            return Some("An update is being applied. Put back can wait until it ends.".into());
-        }
-        None
+    fn registry_put_back_refusal(&self) -> Option<&'static str> {
+        reg_backups::refusal(reg_backups::Busy { cleanup: self.advisor.cleanup.running().is_some(), file_op: self.advisor.file_op(), scan: self.job.is_some(), update: self.update.applying })
     }
 
     /// Put one backup back, named by its file (the file Sprawl itself listed) and bound to the
     /// record its question counted (`shown`), then say what was put back and read the list and
     /// the counts again.
-    fn registry_put_back(&mut self, name: &str, part: &str, title: &str, shown: &sprawl_advisor::regclean::BackupRecord) {
+    fn registry_put_back(&mut self, offer: &reg_backups::Offer) {
         // a clean-up, scan or update may have started while the question was open
-        if let Some(why) = self.registry_put_back_refusal() {
-            self.prefs.note = Some(why);
+        let busy = self.registry_put_back_refusal();
+        let dir = sprawl_advisor::regclean::backup_dir();
+        let answer = reg_backups::put_back(dir.as_deref(), offer, busy, sprawl_advisor::regclean::restore, usize::MAX);
+        self.prefs.note = Some(answer.said);
+        if answer.restored.is_some() {
+            self.prefs.registry_backups = None;
+            self.refresh_registry_advice();
+        }
+        // (no folder: nothing changed on the page, and it isn't rendered again)
+        if busy.is_some() || dir.is_some() {
             self.prefs_render();
-            return;
         }
-        let Some(dir) = sprawl_advisor::regclean::backup_dir() else {
-            self.prefs.note = Some("Sprawl's data folder couldn't be found, so nothing was put back.".into());
-            return;
-        };
-        match settings_put_back(&dir, name, part, shown, sprawl_advisor::regclean::restore) {
-            Ok(r) => {
-                self.prefs.note = Some(r.words(&title));
-                self.prefs.registry_backups = None;
-                self.refresh_registry_advice();
-            }
-            Err(e) => self.prefs.note = Some(format!("The backup couldn't be put back: {e}")),
-        }
-        self.prefs_render();
     }
 
     /// The provider list changed: show the fields that provider needs.
@@ -1873,39 +1844,6 @@ impl State {
         let pick = find::<Border>(&self.root, "WizModelHost").ok().and_then(|h| h.Child().ok()).and_then(|c| windows_core::Interface::cast::<Selector>(&c).ok()).and_then(|s| s.SelectedIndex().ok());
         let choices = self.wizard_choices(&typed);
         wizard_logic::wizard_model(typed, pick, choices)
-    }
-}
-
-/// Put back's restore: a backup, the part it must name and the record the user was shown.
-type RegRestore = fn(&std::path::Path, Option<&str>, &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String>;
-
-/// Settings > Data's Put back of the backup named `name` in `dir`, through `restore`: bound to
-/// the part and to the record (`shown`) its question counted.
-fn settings_put_back(dir: &std::path::Path, name: &str, part: &str, shown: &sprawl_advisor::regclean::BackupRecord, restore: RegRestore) -> Result<sprawl_advisor::regclean::Restored, String> {
-    restore(&dir.join(name), Some(part), shown)
-}
-
-#[cfg(test)]
-mod put_back_tests {
-    use sprawl_advisor::regclean::{BackupRecord, Restored};
-
-    thread_local! {
-        static SEEN: std::cell::RefCell<Option<(std::path::PathBuf, Option<String>, BackupRecord)>> = const { std::cell::RefCell::new(None) };
-    }
-
-    fn seeing(path: &std::path::Path, part: Option<&str>, shown: &BackupRecord) -> Result<Restored, String> {
-        SEEN.with(|s| *s.borrow_mut() = Some((path.to_path_buf(), part.map(str::to_string), shown.clone())));
-        Ok(Restored::default())
-    }
-
-    /// Round 5 #1: Settings > Data's Put back passes the record its question counted, with the
-    /// file and the part, so a record that grew since writes nothing.
-    #[test]
-    fn settings_put_back_passes_the_record_its_question_counted() {
-        let dir = std::path::Path::new(r"C:\Fixture\registry-backups");
-        let shown = BackupRecord::Removed(vec![0, 2]);
-        super::settings_put_back(dir, "b.json", "registry.explorer/runmru", &shown, seeing).unwrap();
-        assert_eq!(SEEN.with(|s| s.borrow().clone()), Some((dir.join("b.json"), Some("registry.explorer/runmru".to_string()), shown)));
     }
 }
 

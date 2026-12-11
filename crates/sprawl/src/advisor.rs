@@ -1025,8 +1025,9 @@ impl State {
             "AdvKeptShow" => self.advisor.show_kept = !self.advisor.show_kept,
             "AdvQuiet" => self.advisor.show_quiet = !self.advisor.show_quiet,
             "AdvForgetLearning" => {
-                self.ask("Forget learned preferences?", "This resets cleanup/skip statistics, fast-refill notes and game-library preferences. Keep and Not now decisions, folder labels and approved rules stay.", "Forget learning", false, |s| {
-                    s.advisor.memory.learning = Default::default();
+                let (title, text, button) = sprawl_shell::remembered::FORGET_LEARNING;
+                self.ask(title, text, button, false, |s| {
+                    sprawl_shell::remembered::forget_learning(&mut s.advisor.memory);
                     s.save_memory();
                     s.advisor_refresh();
                 });
@@ -1425,8 +1426,8 @@ impl State {
             "AdvKeep" | "AdvLater" => return self.advisor_decide(if name == "AdvKeep" { Verdict::Keep } else { Verdict::Later }),
             "AdvPrefAdd" => {
                 let text = self.advisor.pfind::<TextBox>("AdvPrefText").and_then(|t| t.Text().ok()).map(|h| h.to_string_lossy()).unwrap_or_default();
-                if let Err(e) = self.advisor.memory.add_pref(&text, memory::From::You) {
-                    self.adv_say(&format!("Not added: {e}."));
+                if let Err(e) = sprawl_shell::remembered::add_pref(&mut self.advisor.memory, &text) {
+                    self.adv_say(&e);
                 }
                 self.save_memory();
             }
@@ -2809,39 +2810,16 @@ impl State {
         let gen = self.tree_gen;
         let Some(i) = self.advisor.open else { return };
         let (Some(t), Some(f)) = (self.tree.clone(), self.advisor.report.as_ref().filter(|r| r.tree == gen).and_then(|r| r.findings.get(i)).cloned()) else { return };
-        let path = if verdict == Verdict::Keep {
-            match memory::keep_path(&f.path) {
-                Ok(path) => path,
-                Err(e) => { self.adv_say(&format!("Couldn't add this to the Keep list: {e}")); return; }
-            }
-        } else { f.path.clone() };
         let before = self.advisor.memory.clone();
-        self.advisor.memory.learning.skip(&f);
         // A Keep of an information finding only hides that suggestion; the path is still protected.
-        if verdict == Verdict::Keep && matches!(f.remedy, Remedy::Info | Remedy::Move) {
-            self.advisor.memory.keep_exact(&path, &f.title);
-        } else {
-            self.advisor.memory.decide(&path, &f.title, verdict);
+        if let Err(e) = sprawl_shell::remembered::decide(&mut self.advisor.memory, &f, verdict) {
+            self.adv_say(&e);
+            return;
         }
         if !self.save_keep_edit(before) { return; }
         let Some(r) = self.advisor.report.as_mut() else { return };
-        r.findings.remove(i);
-        r.nodes.remove(i);
-        r.counted.remove(i);
-        self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
-        r.kept.push((f, verdict));
         // the lens without it
-        let mut lens = vec![0u8; t.nodes.len()];
-        for (f, n) in r.findings.iter().zip(&r.nodes) {
-            let Some(n) = *n else { continue };
-            let code = lens_code(f);
-            let mut stack = vec![n];
-            while let Some(k) = stack.pop() {
-                lens[k] = lens[k].max(code);
-                stack.extend_from_slice(&t.nodes[k].children);
-            }
-        }
-        r.lens = Arc::new(lens);
+        sprawl_shell::remembered::drop_decided(r, i, &t, &mut self.advisor.cleanup, verdict);
         // indexes moved: the open finding and any plan go
         self.advisor.open = None;
         self.advisor.in_use = None;
@@ -2884,12 +2862,11 @@ impl State {
         match kind {
             "AdvUndo" => {
                 let Some(path) = self.advice().and_then(|r| r.kept.get(i)).map(|(f, _)| f.path.clone()) else { return };
-                self.advisor.memory.undo_hiding(&path);
                 // found again from scratch, so it comes back where it belongs: once, on leaving
                 // this section
-                self.advisor.memory.rules_changed();
+                sprawl_shell::remembered::undo(&mut self.advisor.memory, &path);
                 self.save_memory();
-                self.adv_say("It comes back in Findings when you leave Remembered.");
+                self.adv_say(sprawl_shell::remembered::UNDONE);
                 return self.advisor_changed();
             }
             "AdvApprove" => {
@@ -2910,15 +2887,12 @@ impl State {
                 m.proposals.remove(i);
             }
             "AdvForgetP" if i < m.prefs.len() => {
-                m.prefs.remove(i);
+                sprawl_shell::remembered::forget_pref(m, i);
             }
+            // a label on one folder kept it off the unexplained list: it is looked for again
+            // on leaving this section, as after an Undo
             "AdvForgetL" if i < m.labels.len() => {
-                let gone = m.labels.remove(i);
-                // a label on one folder kept it off the unexplained list: it is looked for again
-                // on leaving this section, as after an Undo
-                if !gone.pattern.contains(['*', '?']) {
-                    m.rules_changed();
-                }
+                sprawl_shell::remembered::forget_label(m, i);
             }
             _ => return,
         }
