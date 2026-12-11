@@ -96,6 +96,31 @@ pub fn others_question(others: usize) -> (&'static str, String, &'static str) {
     ("Close the other Sprawl processes?", text, "Close and update")
 }
 
+/// Installed for all users, in Program Files: Setup updates this copy, not a swap.
+pub fn all_users_copy() -> bool {
+    sprawl_install::machine::is_protected_copy()
+}
+
+/// The installed copy (Setup's or the old installer's), whose Apps entry an update keeps current.
+pub fn installed_copy() -> bool {
+    sprawl_install::setup::is_installed_copy()
+}
+
+/// The other Sprawl processes of this installation and this account: how many run, stopping
+/// them (each verified by handle, never by name alone), and waiting at most `wait` for the
+/// ones this copy can't stop (an elevated copy that handed an update over and is closing).
+pub fn count_others() -> Result<usize, String> {
+    sprawl_install::processes::count_other_instances()
+}
+
+pub fn stop_others() -> Result<usize, String> {
+    sprawl_install::processes::stop_other_instances()
+}
+
+pub fn wait_for_admin(wait: Duration) -> Result<usize, String> {
+    sprawl_install::processes::wait_for_unstoppable(wait)
+}
+
 /// The folder this program runs from.
 pub fn program_dir() -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from))

@@ -17,16 +17,16 @@ fn next() -> Next {
     Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), true, None, Marks::default())
 }
 
-fn avail(version: &str) -> Avail {
+pub(crate) fn avail(version: &str) -> Avail {
     Avail { version: version.into(), notes: "- one\n- two".into(), files: Vec::new(), setup: None }
 }
 
-type Written = Arc<Mutex<Vec<(String, String)>>>;
+pub(crate) type Written = Arc<Mutex<Vec<(String, String)>>>;
 
 /// A window that has started: its first frame is up and a look is the
 /// fixed `answer`, counted in the second value. What the settings writer is asked to write is
 /// the third.
-fn window(answer: Result<Option<Avail>, String>) -> (Next, Arc<AtomicUsize>, Written, std::sync::mpsc::Receiver<Msg>) {
+pub(crate) fn window(answer: Result<Option<Avail>, String>) -> (Next, Arc<AtomicUsize>, Written, std::sync::mpsc::Receiver<Msg>) {
     let looks = Arc::new(AtomicUsize::new(0));
     let counted = looks.clone();
     let mut n = next();
@@ -83,7 +83,7 @@ fn nothing_was_asked(looks: &AtomicUsize) -> bool {
     looks.load(Ordering::SeqCst) == 0
 }
 
-fn paint(n: &mut Next, dark: bool, scale: f32) {
+pub(crate) fn paint(n: &mut Next, dark: bool, scale: f32) {
     let (pal, ink) = crate::look::page_colors(dark, false);
     let mut bitmap = mdshared_text::Bitmap::new((W * scale) as u32, (H * scale) as u32);
     let mut gfx = mdshared_ui::gfx::Gfx::new();
@@ -92,11 +92,11 @@ fn paint(n: &mut Next, dark: bool, scale: f32) {
     n.page.update_bar.as_mut().unwrap().paint(&mut p, window, 100.0, H - 28.0, &pal, &ink, false);
 }
 
-fn press(x: f32, y: f32) -> Event {
+pub(crate) fn press(x: f32, y: f32) -> Event {
     Event::Press { x, y, button: Button::Left, clicks: 1 }
 }
 
-fn release(x: f32, y: f32) -> Event {
+pub(crate) fn release(x: f32, y: f32) -> Event {
     Event::Release { x, y, button: Button::Left }
 }
 
@@ -105,7 +105,7 @@ fn offered(n: &mut Next, version: &str) {
     paint(n, true, 1.0);
 }
 
-fn button_centre(n: &Next, which: Btn) -> (f32, f32) {
+pub(crate) fn button_centre(n: &Next, which: Btn) -> (f32, f32) {
     let r = n.page.update_bar.as_ref().unwrap().button(which);
     (r.cx(), r.cy())
 }
@@ -395,21 +395,6 @@ fn skip_remembers_the_version_and_only_that_one_and_a_manual_look_still_shows_it
     // a newer one is offered again
     n.update_answer(Answer::Found(avail("2.0.1")));
     assert_eq!(n.page.update_bar.as_ref().unwrap().version, "2.0.1");
-}
-
-#[test]
-fn update_and_restart_is_grey_does_nothing_and_the_bar_says_why() {
-    let (mut n, _, written, _) = window(Ok(None));
-    offered(&mut n, "2.0.0");
-    let (x, y) = button_centre(&n, Btn::Now);
-    for event in [press(x, y), release(x, y)] {
-        assert!(n.update_bar_event(&event), "the bar takes the press, so nothing under it does");
-    }
-    assert!(n.page.update_bar.is_some(), "still offered");
-    assert_eq!(n.page.settings.get("update_skip"), None);
-    assert!(nothing_written(&mut n, &written));
-    assert!(n.page.update_bar.as_ref().unwrap().says().contains("comes before 2.0 ships"));
-    assert!(n.page.update_bar.as_ref().unwrap().says().contains("github.com/Kaan88/sprawl/releases"));
 }
 
 #[test]

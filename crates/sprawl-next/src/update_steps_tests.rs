@@ -1,0 +1,457 @@
+//! Update and restart in the window, on temp folders and fakes: the per-user swap (with a step
+//! failing mid-way), the question before other processes are stopped, Setup for a copy
+//! installed for all users (declined, failed, ended well), the hand-off from an elevated copy
+//! and its resume, and the bar's words. Nothing here goes online, stops a real process, runs
+//! Setup, starts a copy of Sprawl or touches an installed folder: every outside step is a fake
+//! in [`Machine`], the folder updated is a temp folder, and Setup is `cmd /c exit <code>`.
+
+use super::*;
+use crate::update_bar::Btn;
+use crate::update_steps::{Effect, Machine};
+use crate::updates::Answer;
+use crate::updates_tests::{button_centre, paint, press, release, window};
+use sprawl_shell::update_apply as apply;
+use sprawl_shell::update_logic::Avail;
+use sprawl_install::{sha256_hex, FileEntry, FILES};
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::Receiver;
+use std::ffi::OsString;
+use std::sync::Mutex;
+
+const NEW: &[u8] = b"the new program";
+
+fn not_elevated() -> bool {
+    sprawl_core::elevation().ok() == Some(false)
+}
+
+/// A per-user copy of Sprawl in a temp folder of its own (long form: CI's TEMP is 8.3).
+fn copy_in_temp(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sprawl-next-apply-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = sprawl_core::canonical_root(&dir);
+    for name in FILES {
+        std::fs::write(dir.join(name), format!("old {name}")).unwrap();
+    }
+    dir
+}
+
+/// A release of 2.0.0 offering `sprawl.exe` (NEW) and its Setup.
+fn two_oh() -> Avail {
+    let file = |name: &str, bytes: &[u8]| (FileEntry { name: name.into(), sha256: sha256_hex(bytes), size: bytes.len() as u64 }, format!("https://x/{name}"));
+    Avail { version: "2.0.0".into(), notes: "- new".into(), files: vec![file("sprawl.exe", NEW)], setup: Some(file("Sprawl-Setup-2.0.0.exe", b"setup")) }
+}
+
+/// What the fakes saw.
+#[derive(Default)]
+struct Seen {
+    fetched: AtomicUsize,
+    stopped: AtomicUsize,
+    asked: Mutex<Vec<String>>,
+    restarted: Mutex<Vec<(PathBuf, Vec<OsString>)>>,
+    /// At each restart: whether the new program could be written to (it must be held).
+    writable_at_restart: Mutex<Vec<bool>>,
+    handed: Mutex<Vec<(PathBuf, String)>>,
+    setups: Mutex<Vec<(PathBuf, String)>>,
+    waited: AtomicUsize,
+}
+
+/// A machine whose copy is `dir`'s sprawl.exe, serving `bytes` for every file, with `others`
+/// other processes and the question answered `yes`.
+fn machine(dir: &Path, bytes: &'static [u8], others: usize, yes: bool, seen: &Arc<Seen>) -> Machine {
+    let mut m = Machine::inert();
+    m.exe = Some(dir.join("sprawl.exe"));
+    m.setup_parent = Some(dir.join("local"));
+    let s = seen.clone();
+    m.fetch = Arc::new(move |_, _| {
+        s.fetched.fetch_add(1, Ordering::SeqCst);
+        Ok(bytes.to_vec())
+    });
+    m.count_others = Arc::new(move || Ok(others));
+    let s = seen.clone();
+    m.stop_others = Arc::new(move || {
+        s.stopped.fetch_add(1, Ordering::SeqCst);
+        Ok(others)
+    });
+    let s = seen.clone();
+    m.ask = Arc::new(move |_, title, text, button| {
+        s.asked.lock().unwrap().push(format!("{title}|{text}|{button}"));
+        yes
+    });
+    let s = seen.clone();
+    m.restart = Arc::new(move |exe, args| {
+        s.restarted.lock().unwrap().push((exe.to_path_buf(), args.to_vec()));
+        s.writable_at_restart.lock().unwrap().push(std::fs::OpenOptions::new().write(true).open(exe).is_ok());
+        true
+    });
+    let s = seen.clone();
+    m.hand_off = Arc::new(move |exe, v| {
+        s.handed.lock().unwrap().push((exe.to_path_buf(), v.to_string()));
+        Ok(())
+    });
+    let s = seen.clone();
+    m.wait_for_admin = Arc::new(move |_| {
+        s.waited.fetch_add(1, Ordering::SeqCst);
+        Ok(0)
+    });
+    m
+}
+
+/// A window offering `release()` with `m` as its machine, the bar drawn.
+fn offering(m: Machine) -> (Next, Receiver<Msg>) {
+    let (mut n, _, _, messages) = window(Ok(None));
+    n.updater.machine = m;
+    n.update_answer(Answer::Found(two_oh()));
+    paint(&mut n, true, 1.0);
+    (n, messages)
+}
+
+/// Update and restart pressed and let go: what it asked of the window.
+fn press_update(n: &mut Next) -> Effect {
+    let (x, y) = button_centre(n, Btn::Now);
+    assert!(n.update_bar_event(&press(x, y)));
+    assert!(n.update_bar_event(&release(x, y)));
+    n.updater.pending.take().expect("the press asks something of the window")
+}
+
+/// The next answer a worker posts, given to the window: its effect. Progress lines are given
+/// too, and skipped.
+fn next_step(n: &mut Next, messages: &Receiver<Msg>) -> Effect {
+    loop {
+        let Ok(Msg::Update(answer)) = messages.recv_timeout(Duration::from_secs(10)) else { panic!("no update step was posted") };
+        let progress = matches!(answer, Answer::Progress(_));
+        let effect = n.update_answer(answer);
+        if !progress {
+            return effect;
+        }
+    }
+}
+
+fn says(n: &Next) -> String {
+    n.page.update_bar.as_ref().unwrap().says().to_string()
+}
+
+#[test]
+fn the_bar_offers_update_and_restart_with_nothing_said_under_the_notes() {
+    let (n, _) = offering(Machine::inert());
+    assert_eq!(says(&n), "", "1.0.16's card starts with an empty status line");
+}
+
+#[test]
+fn a_per_user_copy_asks_before_closing_others_then_downloads_swaps_and_restarts_on_the_scan_shown() {
+    if !not_elevated() {
+        return;
+    }
+    let dir = copy_in_temp("swap");
+    let seen = Arc::new(Seen::default());
+    let (mut n, messages) = offering(machine(&dir, NEW, 2, true, &seen));
+    n.page.tree = Some(Arc::new(sprawl_core::Tree {
+        root_path: PathBuf::from(r"D:\Games"),
+        nodes: vec![sprawl_core::Node { name: r"D:\Games".into(), is_dir: true, ..Default::default() }],
+        ..Default::default()
+    }));
+    assert_eq!(press_update(&mut n), Effect::None, "downloading, on a worker");
+    let asked = seen.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].starts_with("Close the other Sprawl processes?|2 other Sprawl processes are running") && asked[0].ends_with("|Close and update"), "{asked:?}");
+    assert!(n.updater.applying && n.updater.working);
+    assert_eq!(seen.stopped.load(Ordering::SeqCst), 0, "nothing stopped while downloading");
+    // a second press meanwhile does nothing, and no look starts
+    assert_eq!(press_update(&mut n), Effect::None);
+    n.update_look(true);
+    assert!(!n.updater.running);
+    let effect = next_step(&mut n, &messages);
+    assert_eq!(effect, Effect::Quit, "the new Sprawl started, this window closes");
+    assert_eq!(seen.fetched.load(Ordering::SeqCst), 1, "one download, once");
+    assert_eq!(seen.stopped.load(Ordering::SeqCst), 1, "the others stopped once, after the download checked out");
+    assert_eq!(std::fs::read(dir.join("sprawl.exe")).unwrap(), NEW);
+    assert_eq!(std::fs::read(dir.join(sprawl_install::recovery::DIRECTORY).join("sprawl.exe")).unwrap(), b"old sprawl.exe");
+    assert_eq!(seen.restarted.lock().unwrap().as_slice(), [(dir.join("sprawl.exe"), vec![OsString::from(r"D:\Games")])]);
+    assert_eq!(seen.writable_at_restart.lock().unwrap().as_slice(), [false], "the new program is held as checked until it has started");
+    assert_eq!(says(&n), apply::CLOSING_OTHERS, "the last thing said before the window goes");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn no_to_the_question_downloads_nothing_and_stops_nothing() {
+    let dir = copy_in_temp("no");
+    let seen = Arc::new(Seen::default());
+    let (mut n, _messages) = offering(machine(&dir, NEW, 1, false, &seen));
+    assert_eq!(press_update(&mut n), Effect::None);
+    assert_eq!(seen.asked.lock().unwrap().len(), 1);
+    assert!(seen.asked.lock().unwrap()[0].contains("1 other Sprawl process is running"));
+    assert!(!n.updater.applying && !n.updater.working);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!((seen.fetched.load(Ordering::SeqCst), seen.stopped.load(Ordering::SeqCst)), (0, 0));
+    assert_eq!(std::fs::read(dir.join("sprawl.exe")).unwrap(), b"old sprawl.exe");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_bad_download_says_so_changes_nothing_and_update_can_be_pressed_again() {
+    if !not_elevated() {
+        return;
+    }
+    let dir = copy_in_temp("bad");
+    let seen = Arc::new(Seen::default());
+    let (mut n, messages) = offering(machine(&dir, b"tampered", 0, true, &seen));
+    press_update(&mut n);
+    assert_eq!(next_step(&mut n, &messages), Effect::None);
+    assert_eq!(says(&n), "The update didn't work: sprawl.exe didn't download intact; nothing was changed");
+    assert!(!n.updater.applying && !n.updater.working);
+    assert_eq!(seen.stopped.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(dir.join("sprawl.exe")).unwrap(), b"old sprawl.exe");
+    press_update(&mut n);
+    assert!(n.updater.applying, "pressed again, it tries again");
+    next_step(&mut n, &messages);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_swap_that_fails_mid_way_leaves_the_old_copy_and_says_so() {
+    use std::os::windows::fs::OpenOptionsExt;
+    if !not_elevated() {
+        return;
+    }
+    let dir = copy_in_temp("mid");
+    let seen = Arc::new(Seen::default());
+    let (mut n, messages) = offering(machine(&dir, NEW, 0, true, &seen));
+    // the release replaces both files; the second is held open by another program
+    let mut a = two_oh();
+    let dll = (FileEntry { name: FILES[1].into(), sha256: sha256_hex(NEW), size: NEW.len() as u64 }, format!("https://x/{}", FILES[1]));
+    a.files.push(dll);
+    n.updater.avail = Some(a);
+    let blocker = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join(FILES[1])).unwrap();
+    press_update(&mut n);
+    assert_eq!(next_step(&mut n, &messages), Effect::None, "no restart");
+    drop(blocker);
+    let said = says(&n);
+    assert!(said.starts_with("The update didn't work: could not open") && said.ends_with("nothing was changed"), "{said}");
+    for name in FILES {
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), format!("old {name}").as_bytes());
+    }
+    assert!(seen.restarted.lock().unwrap().is_empty());
+    assert!(!n.updater.applying && !n.updater.others_ok);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_new_copy_that_does_not_start_says_open_it_by_hand_and_update_stays_idle() {
+    if !not_elevated() {
+        return;
+    }
+    let dir = copy_in_temp("nostart");
+    let seen = Arc::new(Seen::default());
+    let mut m = machine(&dir, NEW, 0, true, &seen);
+    m.restart = Arc::new(|_, _| false);
+    let (mut n, messages) = offering(m);
+    press_update(&mut n);
+    assert_eq!(next_step(&mut n, &messages), Effect::None);
+    assert_eq!(says(&n), apply::REOPEN_BY_HAND);
+    assert!(n.updater.applying, "as in 1.0.16, this copy doesn't apply it twice");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn nothing_starts_while_a_scan_runs_or_in_a_run_that_may_not_change_files() {
+    let dir = copy_in_temp("busy");
+    let seen = Arc::new(Seen::default());
+    let (mut n, _messages) = offering(machine(&dir, NEW, 0, true, &seen));
+    n.page.header.job = Some(crate::header::Job { subject: dir.clone(), progress: sprawl_core::Progress::new(), started: Instant::now() });
+    assert_eq!(press_update(&mut n), Effect::None);
+    assert_eq!(says(&n), apply::BUSY);
+    n.page.header.job = None;
+    n.saves = false;
+    n.page.update_bar.as_mut().unwrap().set_status("");
+    assert_eq!(press_update(&mut n), Effect::None);
+    assert_eq!(says(&n), "", "a timing run says nothing and does nothing");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(seen.fetched.load(Ordering::SeqCst), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_elevated_copy_writes_nothing_and_hands_the_version_to_a_copy_without_administrator_rights() {
+    let dir = copy_in_temp("elevated");
+    let seen = Arc::new(Seen::default());
+    let mut m = machine(&dir, NEW, 3, true, &seen);
+    m.elevation = Arc::new(|| Some(true));
+    let (mut n, _messages) = offering(m.clone());
+    assert_eq!(press_update(&mut n), Effect::Quit, "this copy closes");
+    assert_eq!(seen.handed.lock().unwrap().as_slice(), [(dir.join("sprawl.exe"), "2.0.0".to_string())]);
+    assert_eq!(says(&n), apply::REOPENING);
+    assert!(seen.asked.lock().unwrap().is_empty() && seen.fetched.load(Ordering::SeqCst) == 0, "no question, no download while elevated");
+    // the start failed: it stays open and says what to do
+    m.hand_off = Arc::new(|_, _| Err("could not start Sprawl without administrator rights (denied)".into()));
+    let (mut n, _messages) = offering(m);
+    assert_eq!(press_update(&mut n), Effect::None);
+    assert_eq!(says(&n), "could not start Sprawl without administrator rights (denied). Close Sprawl, turn off Options > Always Run as Administrator, and update from a normal Sprawl.");
+    // Windows can't say: as 1.0.16's per_user_only
+    let mut m = machine(&dir, NEW, 0, true, &seen);
+    m.elevation = Arc::new(|| None);
+    let (mut n, _messages) = offering(m);
+    press_update(&mut n);
+    assert_eq!(says(&n), "Windows could not establish that Sprawl is running without administrator rights.");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_handed_over_update_looks_at_once_waits_for_the_elevated_copy_then_goes_on() {
+    if !not_elevated() {
+        return;
+    }
+    let dir = copy_in_temp("resume");
+    let seen = Arc::new(Seen::default());
+    let (mut n, _, _, messages) = window(Ok(Some(two_oh())));
+    n.updater = crate::updates::Updater::with_look(|| Ok(Some(two_oh())));
+    n.updater.machine = machine(&dir, NEW, 0, true, &seen);
+    n.updater.resume = Some("2.0.0".into());
+    n.page.settings.remember("oUpdates", "0");
+    n.update_tick(Instant::now(), |_| {});
+    assert!(n.updater.running, "the switch is off, the hand-off looks anyway");
+    assert_eq!(n.page.said.as_deref(), Some(apply::RESUMING));
+    assert_eq!(next_step(&mut n, &messages), Effect::None);
+    assert_eq!(says(&n), apply::WAITING_FOR_ADMIN);
+    assert!(n.updater.resume.is_none(), "used once");
+    // the wait answers: Update goes on by itself, as if pressed
+    assert_eq!(next_step(&mut n, &messages), Effect::None);
+    assert_eq!(seen.waited.load(Ordering::SeqCst), 1);
+    assert!(n.updater.applying, "downloading");
+    assert_eq!(next_step(&mut n, &messages), Effect::Quit);
+    assert_eq!(std::fs::read(dir.join("sprawl.exe")).unwrap(), NEW);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_hand_off_for_another_version_or_refused_at_start_is_only_said() {
+    let seen = Arc::new(Seen::default());
+    let dir = copy_in_temp("resume-other");
+    let (mut n, _, _, messages) = window(Ok(None));
+    n.updater = crate::updates::Updater::with_look(|| Ok(Some(two_oh())));
+    n.updater.machine = machine(&dir, NEW, 0, true, &seen);
+    n.updater.resume = Some("2.0.1".into());
+    // what an earlier update left in this copy's folder goes at start, off the window's thread
+    std::fs::create_dir_all(dir.join(".sprawl-update")).unwrap();
+    std::fs::write(dir.join(".sprawl-update").join("sprawl.exe"), b"staged").unwrap();
+    n.update_tick(Instant::now(), |_| {});
+    next_step(&mut n, &messages);
+    assert_eq!(says(&n), "", "offered as any release is, no wait");
+    assert_eq!(seen.waited.load(Ordering::SeqCst), 0);
+    n.updater.cleaning.take().expect("the start's clean-up").join().unwrap();
+    assert_eq!(!dir.join(".sprawl-update").exists(), not_elevated(), "cleared, never by an elevated copy");
+    let (mut n, _, _, _messages) = window(Ok(None));
+    n.updater.resume_error = Some(apply::RESUME_REFUSED.into());
+    n.update_tick(Instant::now(), |_| {});
+    assert_eq!(n.page.said.as_deref(), Some(apply::RESUME_REFUSED));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A copy installed for all users: Setup's download, then what `run` does with it.
+fn setup_run(tag: &str, run: impl Fn(isize, &Path, &str) -> Option<Option<std::os::windows::io::OwnedHandle>> + Send + Sync + 'static) -> (Next, Receiver<Msg>, Effect, Arc<Seen>, PathBuf) {
+    let dir = copy_in_temp(tag);
+    let seen = Arc::new(Seen::default());
+    let mut m = machine(&dir, b"setup", 4, true, &seen);
+    m.all_users = Arc::new(|| true);
+    let s = seen.clone();
+    m.run_setup = Arc::new(move |owner, path, args| {
+        s.setups.lock().unwrap().push((path.to_path_buf(), args.to_string()));
+        run(owner, path, args)
+    });
+    let (mut n, messages) = offering(m);
+    assert_eq!(press_update(&mut n), Effect::None);
+    assert!(seen.asked.lock().unwrap().is_empty(), "Setup closes the other windows itself: no question");
+    let effect = next_step(&mut n, &messages);
+    (n, messages, effect, seen, dir)
+}
+
+/// `cmd /c exit <code>`: a stand-in for Setup that ends with `code`.
+fn ends_with(code: u32) -> std::os::windows::io::OwnedHandle {
+    let child = std::process::Command::new(std::env::var_os("ComSpec").unwrap()).args(["/c", &format!("exit {code}")]).spawn().unwrap();
+    std::os::windows::io::OwnedHandle::from(child)
+}
+
+#[test]
+fn an_all_users_copy_runs_its_checked_setup_hidden_and_closes_when_it_ends_well() {
+    if !not_elevated() {
+        return;
+    }
+    let (mut n, messages, effect, seen, dir) = setup_run("setup-ok", |_, _, _| Some(Some(ends_with(0))));
+    assert_eq!(effect, Effect::Hide, "hidden while Setup runs");
+    let setups = seen.setups.lock().unwrap().clone();
+    assert_eq!(setups.len(), 1);
+    assert!(setups[0].0.starts_with(dir.join("local")) && setups[0].0.ends_with("Sprawl-Setup-2.0.0.exe"), "{setups:?}");
+    assert_eq!(setups[0].1, "/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RESTARTSPRAWL");
+    assert_eq!(says(&n), apply::STARTING_SETUP);
+    assert_eq!(next_step(&mut n, &messages), Effect::Exit, "Setup ended well: this copy goes");
+    assert_eq!(std::fs::read(dir.join("sprawl.exe")).unwrap(), b"old sprawl.exe", "Setup's to install, not this copy's");
+    assert_eq!(seen.stopped.load(Ordering::SeqCst), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_setup_that_fails_brings_the_window_back_and_says_so() {
+    if !not_elevated() {
+        return;
+    }
+    let (mut n, messages, effect, _seen, dir) = setup_run("setup-fails", |_, _, _| Some(Some(ends_with(3))));
+    assert_eq!(effect, Effect::Hide);
+    assert_eq!(next_step(&mut n, &messages), Effect::Show);
+    assert_eq!(says(&n), apply::setup_failed_words(3));
+    assert!(!n.updater.applying && !n.updater.working, "Update can be pressed again");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_declined_administrator_prompt_changes_nothing_and_no_process_handle_keeps_setup_held_while_closing() {
+    if !not_elevated() {
+        return;
+    }
+    let (n, _messages, effect, _seen, dir) = setup_run("setup-declined", |_, _, _| None);
+    assert_eq!(effect, Effect::None);
+    assert_eq!(says(&n), apply::SETUP_DECLINED);
+    assert!(!n.updater.applying);
+    std::fs::remove_dir_all(dir).unwrap();
+    let (n, _messages, effect, _seen, dir) = setup_run("setup-nohandle", |_, _, _| Some(None));
+    assert_eq!(effect, Effect::Quit, "closes, as 1.0.16 does");
+    let held = n.updater.setup_held.as_ref().expect("held as checked for as long as this copy lives");
+    assert!(std::fs::OpenOptions::new().write(true).open(held.path()).is_err());
+    drop(n);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_real_machine_updates_this_programs_own_folder() {
+    let m = Machine::real();
+    let exe = std::env::current_exe().unwrap();
+    assert_eq!(m.exe.as_deref(), Some(exe.as_path()));
+    assert_eq!(m.dir().as_deref(), exe.parent());
+    assert_eq!(m.setup_parent, std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Sprawl")));
+    // and a test's default is inert: no folder to change
+    assert!(Machine::default().exe.is_none());
+}
+
+#[test]
+fn the_pictures_states_say_1_0_16s_words() {
+    assert_eq!(update_picture_status(None).unwrap(), "");
+    assert_eq!(update_picture_status(Some("failed")).unwrap(), "The update didn't work: sprawl.exe didn't download intact; nothing was changed");
+    assert!(update_picture_status(Some("setup-failed")).unwrap().starts_with("Setup ended with a problem (exit code 2)"));
+    assert!(update_picture_status(Some("nonsense")).is_err());
+}
+
+#[test]
+fn the_bar_fits_with_each_state_in_both_themes_and_scales() {
+    for state in ["downloading", "setup", "waiting", "failed", "setup-failed"] {
+        for (dark, scale) in [(true, 1.0), (false, 1.0), (true, 1.5), (false, 1.5)] {
+            let (mut n, _messages) = offering(Machine::inert());
+            n.page.update_bar.as_mut().unwrap().set_status(&update_picture_status(Some(state)).unwrap());
+            paint(&mut n, dark, scale);
+            let bar = n.page.update_bar.as_ref().unwrap();
+            let r = bar.rect();
+            assert!(r.x >= 0.0 && r.y >= 100.0 && r.right() <= 1360.0 - 20.0 + 0.5, "{state}: {r:?}");
+            for b in [Btn::Now, Btn::Later, Btn::Skip] {
+                let br = bar.button(b);
+                assert!(br.x >= r.x && br.right() <= r.right() && br.bottom() <= r.bottom(), "{state} {b:?} {br:?} inside {r:?}");
+            }
+        }
+    }
+}
