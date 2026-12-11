@@ -375,6 +375,7 @@ mod tests {
                     "Ctrl" => m.ctrl = true,
                     "Shift" => m.shift = true,
                     "Alt" => m.alt = true,
+                    "Delete" => name = Some(KeyName::Delete),
                     f if f.len() > 1 && f.starts_with('F') => name = Some(KeyName::F(f[1..].parse().unwrap())),
                     c => name = Some(KeyName::Char(c.to_ascii_lowercase().chars().next().unwrap())),
                 }
@@ -393,7 +394,9 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 27, "base's 26 and Shift+F3");
+        assert_eq!(checked, 29, "base's 26, Shift+F3, and Delete and Shift+Delete");
+        assert_eq!(shortcut(&KeyName::Delete, Mods::default()), Some(Cmd::Delete(false)));
+        assert_eq!(shortcut(&KeyName::Delete, Mods { shift: true, ..Mods::default() }), Some(Cmd::Delete(true)));
         assert_eq!(shortcut(&KeyName::F(3), Mods::default()), Some(Cmd::SelectFolder));
         assert_eq!(shortcut(&KeyName::F(3), Mods { shift: true, ..Mods::default() }), Some(Cmd::SelectMultiple));
         assert_eq!(shortcut(&KeyName::F(3), Mods { ctrl: true, shift: true, ..Mods::default() }), None);
