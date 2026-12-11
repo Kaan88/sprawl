@@ -84,6 +84,7 @@ pub struct Progress {
     #[cfg(test)]
     pub(crate) wof_probes: AtomicU64,
     excluded: std::sync::OnceLock<Vec<String>>,
+    excluded_paths: std::sync::OnceLock<Vec<std::path::PathBuf>>,
     files: AtomicU64,
     folders: AtomicU64,
     bytes: AtomicU64,
@@ -137,10 +138,17 @@ impl Progress {
 
     /// Install the policy once, before handing this progress to a scanner.
     pub fn set_exclusions(&self, paths: &[std::path::PathBuf]) {
-        self.excluded.get_or_init(|| paths.iter().map(|p| exclusion_key(p)).collect());
+        self.excluded.get_or_init(|| {
+            self.excluded_paths.get_or_init(|| paths.to_vec());
+            paths.iter().map(|p| exclusion_key(p)).collect()
+        });
     }
 
     fn exclusions(&self) -> &[String] { self.excluded.get().map_or(&[], Vec::as_slice) }
+
+    pub fn exclusion_paths(&self) -> &[std::path::PathBuf] {
+        self.excluded_paths.get().map_or(&[], Vec::as_slice)
+    }
 
     pub fn has_exclusions(&self) -> bool { !self.exclusions().is_empty() }
 

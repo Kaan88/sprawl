@@ -103,7 +103,7 @@ impl State {
 
         // folders scanned before (drives are on their cards)
         // only local folders are checked for still being there (a network path could hang)
-        let folders: Vec<_> = welcome::recent_folders(&recent, Path::exists).collect();
+        let folders: Vec<_> = welcome::recent_folders(&recent, |p: &Path| welcome::fixed_recent(p, &drives) && sprawl_core::local::directory(p).is_ok()).collect();
         self.welcome_recent = folders.iter().map(|(r, _, _)| r.clone()).collect();
         if !folders.is_empty() {
             x += r##"<StackPanel Spacing="2"><TextBlock Text="Scanned before" FontSize="{$fs13}" FontWeight="SemiBold" Margin="0,0,0,4"/>"##;

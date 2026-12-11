@@ -130,6 +130,31 @@ pub fn scan_root(path: &Path, allow_wof: bool) -> io::Result<ScanRoot> {
     Ok(ScanRoot { path: d.path.clone(), pinned: Some(d) })
 }
 
+/// Keep the outermost roots, using exact resolved components and file IDs when available.
+/// Keep the existing pins alive for the retained roots. Equal selections keep the first pick.
+pub(crate) fn disjoint_scan_roots(roots: Vec<ScanRoot>) -> Vec<ScanRoot> {
+    let keys: Vec<_> = roots.iter().map(|root| {
+        let dir = root.pinned.as_ref();
+        let path = dir.and_then(|d| final_path(d.handle().ok()?).ok()).unwrap_or_else(|| root.path.clone());
+        let volume_path = dir.and_then(|d| d.volume_path().ok());
+        let identity = dir.and_then(|d| d.identity().ok());
+        (PathBuf::from(crate::root_spelling(&path)), volume_path, identity)
+    }).collect();
+    roots.into_iter().enumerate().filter_map(|(i, root)| {
+        let (path, volume, id) = &keys[i];
+        let covered = keys.iter().enumerate().any(|(j, (other, other_volume, other_id))| {
+            if i == j { return false; }
+            let (path, other) = volume.as_deref().zip(other_volume.as_deref()).unwrap_or((path, other));
+            if path == other || (id.is_some() && id == other_id) {
+                j < i
+            } else {
+                path.starts_with(other)
+            }
+        });
+        (!covered).then_some(root)
+    }).collect()
+}
+
 pub fn final_path(file: &File) -> io::Result<PathBuf> {
     final_path_as(file, 0)
 }

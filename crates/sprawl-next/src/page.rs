@@ -173,6 +173,7 @@ pub enum Hover {
     Drive,
     Scan,
     Rescan,
+    Coverage,
     Welcome(crate::welcome::Action),
     /// The filter box's clear button.
     FilterClear,
@@ -385,6 +386,7 @@ pub struct Page {
     /// The tab shown, and where each tab was drawn last (the tabs are measured by the painter).
     pub tab: usize,
     pub welcome: crate::welcome::Welcome,
+    pub coverage_card: Option<crate::coverage_card::Card>,
     pub tab_rects: Vec<Rect>,
     pub field: FramedField,
     pub input: FieldInput,
@@ -519,6 +521,7 @@ impl Page {
             strip,
             tab: SEARCH_TAB,
             welcome: crate::welcome::Welcome::default(),
+            coverage_card: None,
             tab_rects: Vec::new(),
             field,
             input: FieldInput::new().menu_look(menu_look()),
@@ -683,6 +686,11 @@ impl Page {
             l.foot = Rect::new(0.0, h, w, 0.0);
         }
         l
+    }
+
+    pub fn show_coverage(&mut self) {
+        let filter = self.filtered.as_ref().map_or("", |(pattern, _)| pattern.as_str());
+        self.coverage_card = self.header.coverage_rows(filter).map(crate::coverage_card::Card::new);
     }
 
     pub fn welcome_shown(&self) -> bool {
@@ -1239,8 +1247,8 @@ impl Page {
     }
 
     pub fn offered_drives(&self) -> Vec<String> {
-        let cur = search_places::current_root(self.shown_tree().map(Arc::as_ref));
-        search_places::offered_drives(self.fixed_search_drives(), cur.as_deref())
+        let cur = search_places::current_roots(self.tree.as_deref());
+        search_places::offered_drives_for_roots(self.fixed_search_drives(), &cur)
     }
 
     pub fn scope_menu(&self, at: Rect) -> Menu<search_ui::Pop> {
@@ -1607,6 +1615,10 @@ impl Page {
 
         // the popups, over everything else: the boxes' edit menus, the picker's list, the
         // columns' menu, the row menu, the bar's
+        if let Some(card) = &mut self.coverage_card {
+            card.paint(p, window, &pal, &ink, self.high_contrast);
+            return;
+        }
         let mpal = menu_pal(&pal);
         self.input.draw_menu(p, &mpal, window);
         self.filter_input.draw_menu(p, &mpal, window);

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::drives::Drive;
+use crate::drives::{drive_root, Drive, LocalVolumes, VolumeStamp};
 
 pub const MAX_DRIVES: usize = 12;
 pub const MAX_FOLDERS: usize = 5;
@@ -18,6 +18,51 @@ pub fn recent_folders(recent: &[Recent], mut exists: impl FnMut(&Path) -> bool) 
         let path = root.to_string_lossy();
         path.len() > 3 && !path.starts_with(r"\\") && exists(root)
     }).take(MAX_FOLDERS)
+}
+
+/// Welcome can classify candidates from the drive list without opening any path.
+pub fn fixed_recent(path: &Path, drives: &[Drive]) -> bool {
+    path.is_absolute() && drive_root(path).is_some_and(|letter| drives.iter().any(|d| d.kind == 3 && d.root == letter))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanTarget {
+    pub path: PathBuf,
+    stamp: Option<VolumeStamp>,
+    recent: bool,
+}
+
+#[derive(Debug)]
+pub struct Unavailable(&'static str);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+}
+
+impl std::error::Error for Unavailable {}
+
+impl ScanTarget {
+    pub fn new(path: PathBuf, local: &LocalVolumes, recent: bool) -> Self {
+        let stamp = drive_root(&path).and_then(|root| {
+            let identity = local.get(&root)?.clone()?;
+            Some(VolumeStamp { root, identity: Some(identity) })
+        });
+        Self { path, stamp, recent }
+    }
+
+    /// Run on the scan worker. Keep a recently scanned folder pinned through the read.
+    pub fn verify<T>(&self, probe: impl FnOnce(&Path) -> Option<VolumeStamp>, directory: impl FnOnce(&Path) -> std::io::Result<T>) -> std::io::Result<Option<T>> {
+        let Some(expected) = &self.stamp else {
+            return Err(std::io::Error::other(Unavailable("That drive could not be verified. Select the folder or drive again to scan it.")));
+        };
+        if probe(&self.path).as_ref() != Some(expected) {
+            return Err(std::io::Error::other(Unavailable("The drive changed. Pick it again to scan it.")));
+        }
+        if self.recent {
+            return directory(&self.path).map(Some).map_err(|_| std::io::Error::other(Unavailable("That folder is no longer available. Pick another folder to scan.")));
+        }
+        Ok(None)
+    }
 }
 
 pub fn drive_last<'a>(drive: &Drive, recent: &'a [Recent]) -> Option<&'a Recent> {

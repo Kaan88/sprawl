@@ -51,6 +51,7 @@ impl By {
 /// keep (the allocated size, the path to read a time from) is read from the node.
 pub struct Nodes {
     pub tree: Arc<Tree>,
+    pub scan_roots: Vec<String>,
     /// `of[id]`: the node item `id` was made from.
     pub of: Vec<u32>,
 }
@@ -128,9 +129,14 @@ pub fn of_scan(tree: Arc<Tree>) -> Place {
 
 /// Stop work on an index that was superseded while being built.
 pub fn of_scan_until(tree: Arc<Tree>, wanted: impl Fn() -> bool) -> Option<Place> {
+    let scan_roots = sp::current_roots(Some(&tree));
+    of_scan_with_roots(tree, scan_roots, wanted)
+}
+
+pub fn of_scan_with_roots(tree: Arc<Tree>, scan_roots: Vec<String>, wanted: impl Fn() -> bool) -> Option<Place> {
     let (ix, of) = CompactIndex::build_with_nodes_until(&tree, &wanted)?;
     let exts = extensions(&ix, &wanted)?;
-    Some(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true, exts, slot: None, nodes: Some(Nodes { tree, of }) })
+    Some(Place { volume: None, ix: Arc::new(ix), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true, exts, slot: None, nodes: Some(Nodes { tree, of, scan_roots }) })
 }
 
 /// The 60 extensions that hold the most bytes of `ix`, biggest first, lower case; None when
@@ -254,12 +260,12 @@ impl Stop for AtomicBool {
 /// A live scan owns its whole subtree, even if its filter left some items out. Saved scans
 /// that overlap a fresh read go as a whole. Nested fresh reads prefer the outer root.
 /// A saved place is superseded whole only by an equal or newer covering snapshot.
-fn eligible_places(places: &[Arc<Place>], roots: &[String], cur: Option<&str>, dates: &ReadDates) -> Vec<usize> {
+fn eligible_places(places: &[Arc<Place>], roots: &[String], cur: &[String], dates: &ReadDates) -> Vec<usize> {
     let fresh: Vec<_> = places.iter().enumerate().filter_map(|(k, p)| {
         if p.scan {
             return Some(k);
         }
-        if !places_searched(dates) || p.saved.is_some() || cur.is_some_and(|c| sp::within(&roots[k], c)) {
+        if !places_searched(dates) || p.saved.is_some() || cur.iter().any(|c| sp::within(&roots[k], c)) {
             return None;
         }
         let covered = places.iter().enumerate().any(|(j, other)| {
@@ -275,7 +281,7 @@ fn eligible_places(places: &[Arc<Place>], roots: &[String], cur: Option<&str>, d
         p.saved?;
         let root = &roots[k];
         let overlaps = |other: &str| sp::within(root, other) || sp::within(other, root);
-        (!cur.is_some_and(overlaps) && !fresh.iter().any(|&j| !places[j].scan && overlaps(&roots[j]))).then_some(k)
+        (!sp::overlaps_roots(root, cur) && !fresh.iter().any(|&j| !places[j].scan && overlaps(&roots[j]))).then_some(k)
     }).collect();
     let mut eligible = fresh;
     eligible.extend(saved.iter().copied().filter(|&k| !saved.iter().any(|&j| {
@@ -391,10 +397,10 @@ pub fn search_using(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (
         return Some(hits);
     }
     let roots: Vec<_> = places.iter().map(|p| sp::norm(&p.root)).collect();
-    let cur = places.iter().find_map(|p| p.nodes.as_ref().filter(|_| p.scan)).and_then(|n| sp::current_root(Some(&n.tree)));
+    let cur = places.iter().find_map(|p| p.nodes.as_ref().filter(|_| p.scan)).map_or(&[][..], |n| n.scan_roots.as_slice());
     let mut scan = None;
     let mut lists = Vec::with_capacity(places.len());
-    let eligible = eligible_places(places, &roots, cur.as_deref(), &dates);
+    let eligible = eligible_places(places, &roots, cur, &dates);
     for &k in &eligible {
         let p = &places[k];
         if p.scan {
@@ -407,7 +413,7 @@ pub fn search_using(places: &[Arc<Place>], text: &str, dates: ReadDates, sort: (
         }
         let mut covered = Vec::new();
         if !p.scan {
-            if let Some(cur) = cur.as_deref() {
+            for cur in cur {
                 covered.extend(sp::covered_until(&p.ix, cur, || !cancel.stop("overlap walk"))?);
             }
             if let Some(taken) = p.saved {

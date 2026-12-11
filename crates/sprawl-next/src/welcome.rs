@@ -5,8 +5,10 @@ use std::time::SystemTime;
 
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
+use mdshared_ui::host::KeyPress;
+use mdshared_ui::keys::KeyName;
 use mdshared_ui::theme::Palette;
-use sprawl_shell::drives::{self, Drive};
+use sprawl_shell::drives::{Drive, DriveInventory, LocalVolumes};
 use sprawl_shell::welcome as facts;
 
 use crate::look::Ink;
@@ -27,6 +29,11 @@ pub enum Action {
     More,
 }
 
+pub enum KeyAction {
+    Move,
+    Activate(Action),
+}
+
 pub struct DriveCard {
     pub drive: Drive,
     pub space: Option<(u64, u64)>,
@@ -40,6 +47,8 @@ pub struct Welcome {
     hits: Vec<(Action, Rect)>,
     pane: Option<Rect>,
     first: usize,
+    local: LocalVolumes,
+    pub focused: Option<Action>,
 }
 
 #[derive(Clone, Copy)]
@@ -59,15 +68,20 @@ impl Row {
 }
 
 impl Welcome {
-    pub fn load() -> Self {
-        let recent = facts::recent();
+    pub fn load(inventory: DriveInventory) -> Self {
+        Self::load_with(inventory, &facts::recent(), sprawl_shell::drives::disk_space, |p| sprawl_core::local::directory(p).is_ok())
+    }
+
+    pub fn load_with(inventory: DriveInventory, recent: &[facts::Recent], mut space: impl FnMut(&Path) -> Option<(u64, u64)>, mut directory: impl FnMut(&Path) -> bool) -> Self {
+        let recent_folders = facts::recent_folders(recent, |p| facts::fixed_recent(p, &inventory.drives) && directory(p)).cloned().collect();
         Self {
-            drives: drives::drives().into_iter().take(facts::MAX_DRIVES).map(|drive| {
-                let space = facts::drive_space(&drive, drives::disk_space);
-                let last = facts::drive_last(&drive, &recent).cloned();
+            drives: inventory.drives.into_iter().take(facts::MAX_DRIVES).map(|drive| {
+                let space = facts::drive_space(&drive, &mut space);
+                let last = facts::drive_last(&drive, recent).cloned();
                 DriveCard { drive, space, last }
             }).collect(),
-            recent: facts::recent_folders(&recent, Path::exists).cloned().collect(),
+            recent: recent_folders,
+            local: inventory.local,
             ..Self::default()
         }
     }
@@ -79,10 +93,41 @@ impl Welcome {
         self.hits.iter().find(|(_, r)| r.contains(x, y)).map(|(a, _)| *a)
     }
 
-    pub fn path(&self, action: Action) -> Option<PathBuf> {
+    fn path(&self, action: Action) -> Option<PathBuf> {
         match action {
             Action::Drive(i) => self.drives.get(i).map(|d| PathBuf::from(&d.drive.root)),
             Action::Recent(i) => self.recent.get(i).map(|(p, _, _)| p.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn scan_target(&self, action: Action) -> Option<facts::ScanTarget> {
+        Some(facts::ScanTarget::new(self.path(action)?, &self.local, matches!(action, Action::Recent(_))))
+    }
+
+    pub fn key(&mut self, pane: Rect, key: &KeyPress) -> Option<KeyAction> {
+        if self.pane != Some(pane) || self.hits.is_empty() || key.mods.ctrl || key.mods.alt {
+            return None;
+        }
+        match key.name {
+            Some(KeyName::Tab) => {
+                if !key.repeat {
+                    let here = self.hits.iter().position(|(action, _)| Some(*action) == self.focused);
+                    let len = self.hits.len();
+                    let at = match (here, key.mods.shift) {
+                        (Some(i), true) => (i + len - 1) % len,
+                        (Some(i), false) => (i + 1) % len,
+                        (None, true) => len - 1,
+                        (None, false) => 0,
+                    };
+                    self.focused = Some(self.hits[at].0);
+                }
+                Some(KeyAction::Move)
+            }
+            Some(KeyName::Enter | KeyName::Space) if !key.mods.shift => {
+                let action = self.focused.filter(|a| self.hits.iter().any(|(shown, _)| shown == a))?;
+                Some(if key.repeat { KeyAction::Move } else { KeyAction::Activate(action) })
+            }
             _ => None,
         }
     }
@@ -97,6 +142,7 @@ impl Welcome {
         }
         self.first = if forward { self.first + 1 } else { self.first - 1 };
         self.hits.clear();
+        self.focused = None;
         true
     }
 
@@ -134,7 +180,7 @@ impl Welcome {
                         self.hits.push((action, rect));
                         let driving = self.drives.get(i);
                         let base = if driving.is_some() { ink.ground } else { ink.card };
-                        p.frame(rect, 8.0, fill(action, base, pal, hover, pressed), pal.line);
+                        p.frame(rect, 8.0, fill(action, base, pal, hover, pressed), self.outline(action, ink, pal));
                         paint_card(p, rect, driving, now, pal, ink);
                     }
                 }
@@ -145,7 +191,8 @@ impl Welcome {
                     let rect = Rect::new(left, y + if i == 0 { 19.0 } else { 0.0 }, width.min(780.0), RECENT_H);
                     let action = Action::Recent(i);
                     self.hits.push((action, rect));
-                    p.rbox(rect, 5.0, fill(action, ink.card, pal, hover, pressed));
+                    let color = fill(action, ink.card, pal, hover, pressed);
+                    if self.focused == Some(action) { p.frame(rect, 5.0, color, ink.link); } else { p.rbox(rect, 5.0, color); }
                     let (path, at, bytes) = &self.recent[i];
                     let label = path.display().to_string();
                     let path_w = rect.w - 234.0;
@@ -161,10 +208,13 @@ impl Welcome {
             if visible {
                 let rect = Rect::new(x, bottom - 24.0, 80.0, 24.0);
                 self.hits.push((action, rect));
-                p.frame(rect, 5.0, fill(action, ink.ground, pal, hover, pressed), pal.line);
+                p.frame(rect, 5.0, fill(action, ink.ground, pal, hover, pressed), self.outline(action, ink, pal));
                 p.text_center(Face::Ui, 12.0, rect, label, ink.text0);
             }
         }
+    }
+    fn outline(&self, action: Action, ink: &Ink, pal: &Palette) -> Rgb {
+        if self.focused == Some(action) { ink.link } else { pal.line }
     }
 }
 

@@ -82,6 +82,7 @@ pub(crate) mod settings_page;
 pub(crate) mod settings_rows;
 #[allow(dead_code)]
 pub(crate) mod settings_theme;
+mod coverage_card;
 mod welcome;
 mod winicon;
 
@@ -161,6 +162,7 @@ struct ScanAnswer {
     root: Option<String>,
     volume: Option<drives::VolumeStamp>,
     combined_volumes: Vec<drives::VolumeStamp>,
+    confirmed: std::collections::BTreeMap<String, Instant>,
     observed: Instant,
     result: std::io::Result<Tree>,
 }
@@ -169,6 +171,7 @@ enum SearchEffect {
     Title(String),
     MeasureSpace(PathBuf, u64),
     DiscoverDrives,
+    LoadWelcome(Instant, drives::DriveInventory),
     ConfirmScanVolume(u64, String),
     StartScan(Source),
     Mode(usize),
@@ -228,7 +231,7 @@ pub(crate) enum Msg {
     Folder(Option<PathBuf>),
     /// The drives, and the free space of the first one's volume.
     Drives(Instant, drives::DriveInventory, DriveSpace),
-    Welcome(welcome::Welcome),
+    Welcome(Instant, welcome::Welcome),
     /// "Keep a history of searches" was written into the settings file (by the menu, a Settings
     /// Save, a Save at the close prompt), whenever that was: what the file now says, or why the
     /// menu's write failed.
@@ -275,7 +278,7 @@ fn next_job(rx: &std::sync::mpsc::Receiver<SearchJob>) -> Result<Option<SearchJo
 
 fn discover_search_drives() -> (drives::DriveInventory, DriveSpace) {
     let list = drives::inventory();
-    let space = list.drives.first().and_then(|d| drives::disk_space(Path::new(&d.root)).map(|space| (d.root.clone(), space)));
+    let space = list.drives.first().and_then(|d| sprawl_shell::welcome::drive_space(d, drives::disk_space).map(|space| (d.root.clone(), space)));
     (list, space)
 }
 
@@ -352,6 +355,7 @@ enum SearchMenu {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Source {
     Folder(PathBuf),
+    Welcome(sprawl_shell::welcome::ScanTarget),
     Folders(Vec<PathBuf>),
     RowFolder(RowPath),
     Csv(PathBuf),
@@ -408,7 +412,7 @@ struct Next {
     scope_applied: Option<u64>,
     search_reads_due: Option<Instant>,
     saved_scan_request: u64,
-    saved_live_root: Option<String>,
+    saved_live_roots: Vec<String>,
     bar: BarPointer,
     /// A left press on the table's header is held: the moves and the release are the table's.
     header_down: bool,
@@ -418,6 +422,7 @@ struct Next {
     saves: bool,
     /// When the tab was last changed: the line under the tabs slides for a moment after.
     tab_moved: Option<Instant>,
+    last_tab_dirty: bool,
     /// The caret's blink time, read from the system at start.
     blink: Option<Duration>,
     /// Where the pointer was last, for the wheel and the menus.
@@ -441,7 +446,7 @@ struct Next {
     inventory_at: Option<Instant>,
     /// A completed scan can update its own letter without establishing anything about the rest.
     volume_observations: std::collections::BTreeMap<String, Instant>,
-    awaiting_scan_volume: Option<ScanAnswer>,
+    awaiting_scan_volume: Option<(ScanAnswer, drives::VolumeStamp)>,
     scan_volume: Option<drives::VolumeStamp>,
     combined_volumes: Vec<drives::VolumeStamp>,
     #[cfg(test)]
@@ -877,21 +882,28 @@ fn scan_with_volume(folder: Option<&Path>, read: impl FnOnce() -> std::io::Resul
     let result = read();
     let observed = Instant::now();
     let after = stamp();
-    let unchanged = before == after;
+    let unchanged = before == after || result.as_ref().is_err_and(welcome_target_unavailable);
     let root = folder.and_then(drives::drive_root);
-    if unchanged { return ScanAnswer { root, volume: after, combined_volumes: Vec::new(), observed, result }; }
-    ScanAnswer { root, volume: after, combined_volumes: Vec::new(), observed, result: Err(std::io::Error::other("The drive changed during the scan")) }
+    if unchanged { return ScanAnswer { root, volume: after, combined_volumes: Vec::new(), confirmed: Default::default(), observed, result }; }
+    ScanAnswer { root, volume: after, combined_volumes: Vec::new(), confirmed: Default::default(), observed, result: Err(std::io::Error::other("The drive changed during the scan")) }
 }
 
 fn scan_with_combined_volumes(paths: &[PathBuf], read: impl FnOnce() -> std::io::Result<Tree>, mut probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>) -> ScanAnswer {
     let roots: std::collections::BTreeSet<_> = paths.iter().filter_map(|path| drives::drive_root(path)).collect();
-    let mut stamps = || roots.iter().filter_map(|root| probe(Path::new(root))).collect::<Vec<_>>();
+    // TODO(PR 28): use the mapping-aware scan_stamp for mapped drives once available.
+    let mut stamps = || roots.iter().map(|root| probe(Path::new(root)).unwrap_or_else(|| drives::VolumeStamp {
+        root: root.clone(), identity: None,
+    })).collect::<Vec<_>>();
     let before = stamps();
     let result = read();
     let observed = Instant::now();
     let after = stamps();
     let result = if before == after { result } else { Err(std::io::Error::other("The drive changed during the scan")) };
-    ScanAnswer { root: None, volume: None, combined_volumes: after, observed, result }
+    ScanAnswer { root: None, volume: None, combined_volumes: after, confirmed: Default::default(), observed, result }
+}
+
+fn welcome_target_unavailable(error: &std::io::Error) -> bool {
+    error.get_ref().is_some_and(|why| why.is::<sprawl_shell::welcome::Unavailable>())
 }
 
 fn scan_is_elevated() -> bool {
@@ -938,6 +950,10 @@ fn scan_reader_with(
         };
         match &source {
             Source::Folder(p) => scan(p, &progress),
+            Source::Welcome(target) => {
+                let _directory = target.verify(probe, sprawl_core::local::directory)?;
+                scan(&target.path, &progress)
+            }
             Source::Folders(paths) => {
                 #[cfg(test)]
                 { sprawl_core::scan_many_inventory(paths, &progress) }
@@ -970,12 +986,13 @@ impl Next {
             scope_applied: None,
             search_reads_due: None,
             saved_scan_request: 0,
-            saved_live_root: None,
+            saved_live_roots: Vec::new(),
             bar: BarPointer::new(),
             header_down: false,
             place: Saver::new(),
             saves: !time && seconds.is_none(),
             tab_moved: None,
+            last_tab_dirty: false,
             blink: None,
             pointer: (-1.0, -1.0),
             mods: Mods::default(),
@@ -1141,9 +1158,9 @@ impl Next {
     }
 
     fn track_saved_live_root(&mut self) {
-        let root = search_places::current_root(self.page.tree.as_deref());
-        if self.saved_live_root != root {
-            self.saved_live_root = root;
+        let roots = search_places::current_roots(self.page.tree.as_deref());
+        if self.saved_live_roots != roots {
+            self.saved_live_roots = roots;
             self.refresh_saved_scans();
         }
     }
@@ -1202,8 +1219,12 @@ impl Next {
         for root in &changed {
             let _ = self.page.more.drop_drive(root);
         }
+        if self.saves {
+            effect(SearchEffect::LoadWelcome(observed, drives::DriveInventory { drives: inventory.drives.clone(), local: self.local_inventory.clone() }));
+        }
         self.page.header.set_drives(inventory.drives, space);
-        if let Some(root) = self.page.header.selected.clone().filter(|_| self.page.header.scanned.is_none() && self.page.header.space.is_none()) {
+        if let Some(root) = self.page.header.selected.clone().filter(|p| self.page.header.scanned.is_none() && self.page.header.space.is_none()
+            && self.page.header.drives.iter().any(|d| matches!(d.kind, 2 | 3) && Path::new(&d.root) == p)) {
             effect(self.measure_space(root));
         }
         if let Some(sp) = self.settings_open.as_mut() {
@@ -1249,7 +1270,8 @@ impl Next {
         // Pictures and timed runs use only their explicit fixtures.
         let Some(post) = self.post.clone().filter(|_| self.saves) else { return };
         self.track_saved_live_root();
-        for root in self.page.more.drives_to_read(&fixed, self.saved_live_root.as_deref()) {
+        let offered = search_places::offered_drives_for_roots(fixed, &self.saved_live_roots);
+        for root in self.page.more.drives_to_read(&offered, None) {
             self.start_search_drive(root);
         }
         let count = self.saved_scan_limit();
@@ -1274,8 +1296,8 @@ impl Next {
             let count = self.saved_scan_limit();
             let startup: Vec<_> = self.page.places.iter().filter(|p| !p.scan && p.slot.is_none() && p.saved.is_none())
                 .map(|p| search_places::norm(&p.root)).collect();
-            let newest = search_places::saved_scans_with(entries, self.saved_live_root.as_deref(), self.page.more.drives_on(), count, |root| {
-                !startup.iter().any(|start| search_places::within(root, start) || search_places::within(start, root))
+            let newest = search_places::saved_scans_with(entries, None, self.page.more.drives_on(), count, |root| {
+                !search_places::overlaps_roots(root, &self.saved_live_roots) && !search_places::overlaps_roots(root, &startup)
             });
             self.page.more.read_saved(newest);
         } else if self.page.on_search() {
@@ -1876,6 +1898,7 @@ impl Next {
     /// presses too (a scroll bar's drag, a title or an edge of its table held).
     fn let_go_presses(&mut self) {
         let p = &mut self.page;
+        if let Some(card) = &mut p.coverage_card { card.cancel_press(); }
         press::let_go_all(&mut [&mut p.field, &mut p.input, &mut p.filter, &mut p.filter_input, &mut p.header.drive, &mut self.bar, &mut p.armed]);
         p.table.cancel();
         p.map.cancel_gesture();
@@ -1996,6 +2019,11 @@ impl Next {
         if let Some(value) = place {
             self.write_setting(PLACE_KEY, value);
         }
+        if self.last_tab_dirty {
+            if let Some(&id) = sprawl_shell::navigation::START_TABS.get(self.page.tab) {
+                self.write_setting("lastTab", id.to_string());
+            }
+        }
         // every setting asked for is written before the window goes, and a CSV export being
         // written is finished, each waited for a while; what was not is said before the window
         // goes (the footer goes with it)
@@ -2029,7 +2057,20 @@ impl Next {
 
     fn apply_startup_settings(&mut self, settings: &Settings, now: Instant) -> Option<PathBuf> {
         self.page.apply_settings(settings);
-        self.bench_begin(now)
+        if self.bench.is_some() { return self.bench_begin(now); }
+        if !self.time {
+            use sprawl_shell::navigation::{start_choice, start_tab, START_TABS};
+            let tab = if self.folders.is_empty() && !self.page.field.text().is_empty() {
+                page::SEARCH_TAB
+            } else {
+                let choice = start_choice(settings.num("startTab"));
+                let id = start_tab(choice, settings.get("lastTab"), !self.folders.is_empty(), false);
+                START_TABS.iter().position(|&tab| tab == id).unwrap_or(page::TREE_TAB)
+            };
+            self.show_tab_at(now, tab);
+            self.last_tab_dirty = sprawl_shell::navigation::START_TABS.get(tab).copied() != settings.get("lastTab");
+        }
+        None
     }
 
     /// A `--map-times` run's start, at `now`: Tree View shown (the map lies under its panes, and
@@ -2050,6 +2091,8 @@ impl Next {
                 body.leave();
             }
             self.page.tab = i;
+            self.last_tab_dirty = true;
+            self.page.welcome.focused = None;
             self.page.col_menu = None;
             self.page.row_menu = None;
             self.page.ui.close_menu();
@@ -2098,6 +2141,7 @@ impl Next {
         let gen = self.scan_gen;
         let subject = match &source {
             Source::Folder(p) | Source::Csv(p) => p.clone(),
+            Source::Welcome(target) => target.path.clone(),
             Source::RowFolder(row) => row.named_path().to_path_buf(),
             Source::Folders(_) => PathBuf::from(sprawl_core::MULTIPLE),
         };
@@ -2186,12 +2230,14 @@ impl Next {
         if gen != self.scan_gen { return; }
         let Some(job) = self.page.header.job.as_ref() else { return };
         if answer.result.is_ok() && self.pending.is_none() && !job.progress.is_cancelled() {
-            let unconfirmed = answer.volume.as_ref().filter(|stamp| {
-                stamp.identity.is_some() && self.scan_observation_is_stale(stamp, answer.observed)
+            let unconfirmed = answer.volume.iter().chain(&answer.combined_volumes).find(|stamp| {
+                let observed = answer.confirmed.get(&stamp.root).copied().unwrap_or(answer.observed);
+                stamp.identity.is_some() && self.scan_observation_is_stale(stamp, observed)
             });
             if let Some(stamp) = unconfirmed {
+                let stamp = stamp.clone();
                 effect(SearchEffect::ConfirmScanVolume(gen, stamp.root.clone()));
-                self.awaiting_scan_volume = Some(answer);
+                self.awaiting_scan_volume = Some((answer, stamp));
                 return;
             }
         }
@@ -2199,10 +2245,12 @@ impl Next {
         let job = self.page.header.job.take().unwrap();
         self.page.header.ended = true;
         let secs = job.started.elapsed().as_secs_f64();
-        let ScanAnswer { root, volume, combined_volumes, observed, result } = answer;
+        let ScanAnswer { root, volume, combined_volumes, confirmed, observed, result } = answer;
         let unstamped_root = root.map(|root| drives::VolumeStamp { root, identity: None });
-        let current = volume.as_ref().or(unstamped_root.as_ref()).into_iter().chain(&combined_volumes)
-            .all(|stamp| self.observe_scan_volume(stamp, observed, effect));
+        let mut current = true;
+        for stamp in volume.as_ref().or(unstamped_root.as_ref()).into_iter().chain(combined_volumes.iter().filter(|s| s.identity.is_some())) {
+            current &= self.observe_scan_volume(stamp, confirmed.get(&stamp.root).copied().unwrap_or(observed), effect);
+        }
         if let Some(source) = self.pending.take() {
             effect(SearchEffect::StartScan(source));
             return;
@@ -2225,6 +2273,7 @@ impl Next {
                 self.scan_line = Some(line);
                 let hd = &mut self.page.header;
                 hd.scanned = Some(Scanned::of(&tree, root.clone(), secs));
+                hd.set_scan_coverage(&tree, &job.progress, scan_is_elevated());
                 // a CSV names any path it likes: a network one is not asked for its free space
                 let remote = root.to_string_lossy().starts_with(r"\\");
                 hd.space = None;
@@ -2248,7 +2297,13 @@ impl Next {
                 }
             }
             Err(e) => {
-                let mut msg = if e.kind() == std::io::ErrorKind::Interrupted { "Scan stopped.".to_string() } else { format!("Scan failed: {e}") };
+                if welcome_target_unavailable(&e) {
+                    // An inventory already on its way might describe the device just refused.
+                    self.inventory_at = Some(Instant::now());
+                    self.page.said = Some(e.to_string());
+                    effect(SearchEffect::DiscoverDrives);
+                }
+                let mut msg = if welcome_target_unavailable(&e) { e.to_string() } else if e.kind() == std::io::ErrorKind::Interrupted { "Scan stopped.".to_string() } else { format!("Scan failed: {e}") };
                 let previous = self.page.header.scanned.as_ref().map(|s| s.root.clone());
                 match previous {
                     Some(root) => {
@@ -2275,6 +2330,8 @@ impl Next {
         self.page.held = false;
         self.filtering = None;
         self.page.header.scanned = None;
+        self.page.header.coverage = None;
+        self.page.coverage_card = None;
         self.page.header.space = None;
         self.page.header.ask_space();
         self.scan_line = None;
@@ -2287,13 +2344,16 @@ impl Next {
 
     fn confirm_scan_volume(&mut self, gen: u64, observed: Instant, stamp: Option<drives::VolumeStamp>, effect: &mut impl FnMut(SearchEffect)) {
         if gen != self.scan_gen { return; }
-        let Some(mut answer) = self.awaiting_scan_volume.take() else { return };
-        if answer.volume != stamp {
-            let Some(old) = answer.volume.take() else { return };
-            answer.volume = stamp.or(Some(drives::VolumeStamp { root: old.root, identity: None }));
+        let Some((mut answer, expected)) = self.awaiting_scan_volume.take() else { return };
+        if stamp.as_ref() != Some(&expected) {
+            let changed = stamp.filter(|s| s.root == expected.root).unwrap_or_else(|| drives::VolumeStamp { root: expected.root.clone(), identity: None });
+            if let Some(slot) = answer.volume.iter_mut().chain(&mut answer.combined_volumes).find(|s| s.root == expected.root) {
+                *slot = changed;
+            }
             answer.result = Err(std::io::Error::other("The drive changed during the scan"));
+            effect(SearchEffect::DiscoverDrives);
         }
-        answer.observed = observed;
+        answer.confirmed.insert(expected.root, observed);
         self.scanned(gen, answer, effect);
     }
 
@@ -2453,10 +2513,11 @@ impl Next {
         let (Some(post), seq) = (self.post.clone(), self.place_seq) else { return };
         let latest = self.place_latest.clone();
         let volume = self.scan_volume.clone();
+        let roots = search_places::current_roots(self.page.tree.as_deref());
         std::thread::spawn(move || {
             // a reading that a newer one has overtaken is not made, nor finished
             let wanted = || latest.load(Ordering::Relaxed) == seq;
-            if let Some(mut place) = find::of_scan_until(tree, wanted).filter(|_| wanted()) {
+            if let Some(mut place) = find::of_scan_with_roots(tree, roots, wanted).filter(|_| wanted()) {
                 place.volume = volume;
                 post.send(Msg::ScanPlace(seq, place));
             }
@@ -3749,10 +3810,17 @@ trait PageDrawHost {
 }
 
 impl Next {
-    fn start(&mut self, now: Instant, finish: impl FnOnce(&mut Self, Settings, Option<PathBuf>)) {
+    fn start(&mut self, now: Instant, finish: impl FnOnce(&mut Self, Settings, Option<Source>)) {
         let settings = self.settings.take().and_then(|reading| reading.join().ok()).unwrap_or_default();
         let bench_folder = self.apply_startup_settings(&settings, now);
-        finish(self, settings, bench_folder);
+        let source = if self.bench.is_some() {
+            bench_folder.map(Source::Folder)
+        } else if !self.time {
+            Source::from_picks(std::mem::take(&mut self.folders))
+        } else {
+            None
+        };
+        finish(self, settings, source);
     }
 
     fn event(&mut self, event: Event, map_layer: map::MapLayer, dispatch: impl FnOnce(&mut Self, Event, bool, bool)) {
@@ -3767,7 +3835,7 @@ impl Next {
         dispatch(self, event, rebuilt, create);
     }
 
-    fn finish_window_start(&mut self, cx: &mut Cx<'_, Msg>, settings: Settings, bench_folder: Option<PathBuf>) {
+    fn finish_window_start(&mut self, cx: &mut Cx<'_, Msg>, settings: Settings, startup_scan: Option<Source>) {
         sprawl_shell::format::DECIMAL.store(settings.bool("decimal") == Some(true), Ordering::Relaxed);
         self.mode = settings_host::saved_mode(&settings);
         settings_host::apply_tuning(&settings);
@@ -3786,12 +3854,8 @@ impl Next {
             self.open_search_places();
             self.watch_search_reads(cx);
         }
-        let (proxy, folders, profile) = (cx.proxy(), std::mem::take(&mut self.folders), self.saves);
-        if profile {
-            let proxy = proxy.clone();
-            std::thread::spawn(move || proxy.send(Msg::Welcome(welcome::Welcome::load())));
-        }
         if self.time && self.bench.is_none() {
+            let (proxy, folders, profile) = (cx.proxy(), std::mem::take(&mut self.folders), self.saves);
             // Keep the Search-only first-paint measurement's existing inputs.
             std::thread::spawn(move || {
                 for Pending { label, read } in find::pending(&folders, profile) {
@@ -3804,10 +3868,6 @@ impl Next {
                     });
                 }
             });
-        } else if self.bench.is_none() {
-            if let Some(source) = Source::from_picks(folders) {
-                self.start_scan(cx, source);
-            }
         }
         let proxy = cx.proxy();
         platform::watch_system_dark(move || {
@@ -3816,15 +3876,33 @@ impl Next {
         if let Some(s) = self.seconds {
             cx.timer_at("close", cx.now() + Duration::from_secs(s));
         }
-        if let Some(folder) = bench_folder {
-            cx.timer_at("bench-deadline", cx.now() + map_bench::DEADLINE);
-            self.start_scan(cx, Source::Folder(folder));
+        if let Some(source) = startup_scan {
+            if self.bench.is_some() { cx.timer_at("bench-deadline", cx.now() + map_bench::DEADLINE); }
+            self.start_scan(cx, source);
+        }
+    }
+
+    fn activate_welcome(&mut self, cx: &mut Cx<'_, Msg>, pane: Rect, action: welcome::Action) {
+        self.page.welcome.focused = Some(action);
+        match action {
+            welcome::Action::Folder => self.run(cx, Cmd::SelectFolder),
+            welcome::Action::Earlier | welcome::Action::More => {
+                self.page.welcome.scroll(pane, action == welcome::Action::More);
+                self.page.hover = None;
+            }
+            _ => if let Some(target) = self.page.welcome.scan_target(action) {
+                self.ask_scan();
+                self.start_scan(cx, Source::Welcome(target));
+            },
         }
     }
 
     fn window_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
         let (w, h) = cx.size();
         let l = self.page.lay(w, h);
+        if matches!(event, Event::Resize { .. } | Event::Scale(_)) {
+            self.page.header.details_at = Rect::default();
+        }
         if let Event::Modifiers(m) = &event {
             self.mods = *m;
         }
@@ -3840,6 +3918,14 @@ impl Next {
         }
         if self.search_window_event(&event, &l) {
             cx.request_redraw_all();
+        }
+        if let Some(card) = &mut self.page.coverage_card {
+            if matches!(event, Event::Resize { .. } | Event::Scale(_)) { card.cancel_press(); }
+            if card.event(cx, &event) { self.page.coverage_card = None; }
+            if !matches!(event, Event::Moved { .. }) {
+                cx.request_redraw_all();
+                return;
+            }
         }
         // the window's place is saved once it has been still for a moment
         if self.place_event(&event, cx.now(), |name, at| cx.timer_at(name, at)) && matches!(event, Event::Moved { .. }) {
@@ -3862,6 +3948,16 @@ impl Next {
             }
             return;
         }
+        if let Event::Key(key) = &event {
+            if self.page.welcome_shown() {
+                if let Some(action) = self.page.welcome.key(l.pane, key) {
+                    self.page.focus = Focus::Rows;
+                    if let welcome::KeyAction::Activate(action) = action { self.activate_welcome(cx, l.pane, action); }
+                    cx.request_redraw_all();
+                    return;
+                }
+            }
+        }
         // the filter box, on every tab: it answers its own presses, keys, menu and input method
         let filter_focused = self.page.focus == Focus::Filter;
         let out = if self.page.on_search() { FieldOutcome::Unused } else { self.page.filter.on_event(cx, &mut self.page.filter_input, l.filter, filter_focused, &event) };
@@ -3873,6 +3969,7 @@ impl Next {
             FieldOutcome::Unused => {}
             FieldOutcome::Focus => {
                 self.page.focus = Focus::Filter;
+                self.page.welcome.focused = None;
                 cx.request_redraw_all();
                 return;
             }
@@ -3986,7 +4083,7 @@ impl Next {
                     self.page.touch();
                 }
                 match t {
-                    Some(Hover::Caption(_) | Hover::Tab(_) | Hover::Scan | Hover::Rescan | Hover::Welcome(_)) => {
+                    Some(Hover::Caption(_) | Hover::Tab(_) | Hover::Scan | Hover::Rescan | Hover::Coverage | Hover::Welcome(_)) => {
                         self.page.armed.press(t.unwrap_or(Hover::Clear));
                     }
                     Some(h @ (Hover::Chip(_) | Hover::FilterChip | Hover::Help | Hover::Recent | Hover::UseFilter | Hover::MapBtn | Hover::DeleteBtn | Hover::Scope | Hover::Example(_) | Hover::Suggest(_) | Hover::StripButton(_))) => {
@@ -4074,17 +4171,8 @@ impl Next {
                     Hover::Scan if self.page.header.job.is_some() => self.stop_scan(),
                     Hover::Scan => self.scan_command(cx, "ScanButton"),
                     Hover::Rescan => self.scan_command(cx, "ScanAgain"),
-                    Hover::Welcome(welcome::Action::Folder) => self.run(cx, Cmd::SelectFolder),
-                    Hover::Welcome(action @ (welcome::Action::Earlier | welcome::Action::More)) => {
-                        self.page.welcome.scroll(l.pane, action == welcome::Action::More);
-                        self.page.hover = None;
-                    }
-                    Hover::Welcome(action) => {
-                        if let Some(path) = self.page.welcome.path(action) {
-                            self.ask_scan();
-                            self.start_scan(cx, Source::Folder(path));
-                        }
-                    }
+                    Hover::Coverage => self.page.show_coverage(),
+                    Hover::Welcome(action) => self.activate_welcome(cx, l.pane, action),
                     h @ (Hover::Chip(_) | Hover::FilterChip | Hover::Help | Hover::Recent | Hover::UseFilter | Hover::MapBtn | Hover::DeleteBtn | Hover::Scope | Hover::Example(_) | Hover::Suggest(_) | Hover::StripButton(_)) => {
                         self.fire_search(cx.now(), h, &l);
                         self.watch_search_reads(cx);
@@ -4218,11 +4306,15 @@ impl App for Next {
                 SearchEffect::Title(title) => cx.set_title(&title),
                 SearchEffect::MeasureSpace(root, asked) => self.fetch_space(root, asked),
                 SearchEffect::DiscoverDrives => self.request_search_drive_inventory(discover_search_drives),
+                SearchEffect::LoadWelcome(observed, inventory) => {
+                    let proxy = cx.proxy();
+                    std::thread::spawn(move || proxy.send(Msg::Welcome(observed, welcome::Welcome::load(inventory))));
+                }
                 SearchEffect::ConfirmScanVolume(gen, root) => {
                     if let Some(post) = self.post.clone() {
                         std::thread::spawn(move || {
-                            let observed = Instant::now();
                             let stamp = drives::volume_stamp(Path::new(&root));
+                            let observed = Instant::now();
                             post.send(Msg::ScanVolumeConfirmed(gen, observed, stamp));
                         });
                     }
@@ -4234,7 +4326,11 @@ impl App for Next {
         if let Some(message) = message {
             match message {
                 Msg::Theme => self.theme(cx, platform::system_is_dark()),
-                Msg::Welcome(welcome) => self.page.welcome = welcome,
+                Msg::Welcome(observed, welcome) if self.inventory_at == Some(observed) => {
+                    if matches!(self.page.armed.held(), Some(Hover::Welcome(_))) { self.page.armed.cancel(); }
+                    self.page.welcome = welcome;
+                }
+                Msg::Welcome(..) => return,
                 Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
                 Msg::Picked(..) => return,
                 Msg::ScanHere(ask, folder) => {
@@ -4611,6 +4707,8 @@ pub(crate) struct Args {
     no_header: bool,
     drive_list: bool,
     welcome_fixture: bool,
+    welcome_focus: bool,
+    show_coverage: bool,
     row_menu: Option<usize>,
     focus_filter: bool,
     /// Pictures of Search: the help list open, the suggestions under the box, the history's
@@ -4703,6 +4801,8 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--no-header") => a.no_header = true,
             Some("--drive-list") => a.drive_list = true,
             Some("--welcome-fixture") => a.welcome_fixture = true,
+            Some("--welcome-focus") => a.welcome_focus = true,
+            Some("--coverage") => a.show_coverage = true,
             Some("--row-menu") => a.row_menu = text().parse().ok(),
             Some("--focus") => a.focus_filter = text() == "filter",
             Some("--help-list") => a.help = true,
@@ -4786,6 +4886,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     }
     if a.welcome_fixture {
         page.welcome = welcome::fixture();
+        if a.welcome_focus { page.welcome.focused = Some(welcome::Action::Folder); }
         let first = &page.welcome.drives[0];
         let space = first.space.map(|space| (first.drive.root.clone(), space));
         let drives = page.welcome.drives.iter().map(|c| Drive { root: c.drive.root.clone(), label: c.drive.label.clone(), kind: c.drive.kind }).collect();
@@ -4845,6 +4946,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         hd.set_drives(vec![Drive { root: letter, label: "Local Disk".into(), kind: 3 }], None);
         hd.status = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method)).into();
         hd.scanned = Some(Scanned::of(&tree, folder.clone(), secs));
+        hd.set_scan_coverage(&tree, &progress, false);
         hd.ended = true;
         finish_screenshot_scan(&mut page, &tree);
         let tree = Arc::new(tree);
@@ -4862,9 +4964,13 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         page.tree_changed();
         page.places.retain(|p| !p.scan);
         if let Some(shown) = page.shown_tree() {
-            page.places.insert(0, Arc::new(find::of_scan(shown.clone())));
+            let roots = search_places::current_roots(page.tree.as_deref());
+            if let Some(place) = find::of_scan_with_roots(shown.clone(), roots, || true) {
+                page.places.insert(0, Arc::new(place));
+            }
         }
     }
+    if a.show_coverage { page.show_coverage(); }
     if !a.filter.is_empty() {
         page.filter.field_mut().set_text(&a.filter);
     }
@@ -5081,9 +5187,6 @@ fn main() {
         page.map.history_source = map::HistorySource::Fixture(None);
     }
     marks.step("page made");
-    if !a.time && a.query.is_empty() {
-        page.tab = page::TREE_TAB;
-    }
     if !a.query.is_empty() {
         // searched as soon as the scan is ready
         page.field.field_mut().set_text(&a.query);
@@ -5215,8 +5318,8 @@ mod tests {
         settings.remember("oTreemap", "0");
         n.settings = Some(std::thread::spawn(move || settings));
         n.start(Instant::now(), |n, _, start| {
-            assert_eq!(start.as_ref(), Some(&folder));
-            let scan = n.scan_worker_with(Source::Folder(start.unwrap()), Progress::new(), |_| {}, move || vec![excluded]);
+            assert_eq!(start, Some(Source::Folder(folder.clone())));
+            let scan = n.scan_worker_with(start.unwrap(), Progress::new(), |_| {}, move || vec![excluded]);
             let tree = scan().unwrap();
             assert_eq!(tree.nodes[ROOT].files, 1);
         });
