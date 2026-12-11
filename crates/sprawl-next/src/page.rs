@@ -926,6 +926,7 @@ impl Page {
             paths: Vec::new(),
             picked: rows.len(),
             on_scan: self.rows_on_scan(&rows),
+            tile: None,
             search: Some(crate::rowmenu::SearchRows {
                 rows, primary, primary_on_scan: primary.is_some_and(|row| self.search_node(row).is_some()),
                 gen: self.hits.gen, place_gen: self.place_gen,
@@ -1655,7 +1656,9 @@ impl Page {
         }
         if let Some(m) = &mut self.row_menu {
             let danger = if pal.dark && !self.high_contrast { mdshared_ui::infobar::DARK_ERROR_INK } else { pal.danger };
-            m.draw(p, &mpal, v.w, v.h, self.high_contrast, danger);
+            // Keep the other-place command explanations visible while their menu is open.
+            let bottom = if m.target.is_other_place() { l.foot.y } else { v.h };
+            m.draw(p, &mpal, v.w, bottom, self.high_contrast, danger);
         }
         // The bar's menu is placed and kept from the bar's top down: it hangs flush under its
         // title and is joined to it as a tab (the strip's joined mode), and one too tall for
@@ -2179,7 +2182,7 @@ mod tests {
     fn a_row_menu_closes_when_the_rows_it_was_opened_on_are_replaced() {
         use crate::rowmenu::Target;
         let mut page = page();
-        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![crate::row_action::RowPath::new(r"C:\old".into(), None)], picked: 1, on_scan: surface != Surface::Search, search: None }, 10.0, 10.0, menu_look(), false, true));
+        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![crate::row_action::RowPath::new(r"C:\old".into(), None)], picked: 1, on_scan: surface != Surface::Search, search: None, tile: None }, 10.0, 10.0, menu_look(), false, true));
         for surface in [Surface::Tree, Surface::Files] {
             page.row_menu = menu(surface);
             page.set_hits(Hits { gen: 1, ..Hits::default() }, 1);

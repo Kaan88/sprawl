@@ -27,6 +27,10 @@ impl RowPath {
         &self.path
     }
 
+    pub(crate) fn has_volume(&self) -> bool {
+        self.volume.is_some()
+    }
+
     pub(crate) fn path_key(&self) -> String {
         self.path.to_string_lossy().to_lowercase()
     }

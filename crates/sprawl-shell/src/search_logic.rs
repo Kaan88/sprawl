@@ -24,11 +24,14 @@ pub fn search_lens(tree: Option<&sprawl_core::Tree>, results: &[usize]) -> Optio
     }
 }
 
+pub const OTHER_TREE_NOTE: &str = "Only a result of the scan on screen is in the tree.";
+pub const OTHER_TREEMAP_NOTE: &str = "Only a result of the scan on screen is on the treemap.";
+
 /// The row menu's items that need the scan on screen: (item, its tip on the scan's row, its tip
 /// on a row from another drive or a saved scan).
 pub const SCAN_ONLY: &[(&str, &str, &str)] = &[
-    ("cInTree", "Show it in the tree", "Only a result of the scan on screen is in the tree."),
-    ("cMapHere", "Show where it sits on the treemap", "Only a result of the scan on screen is on the treemap."),
+    ("cInTree", "Show it in the tree", OTHER_TREE_NOTE),
+    ("cMapHere", "Show where it sits on the treemap", OTHER_TREEMAP_NOTE),
     ("cExpandAll", "Expand everything inside it", "Only a result of the scan on screen can be expanded."),
     ("cCopyInfo", "Copy the rows on screen as text", "Copy Name and Size copies the scan on screen's rows."),
 ];

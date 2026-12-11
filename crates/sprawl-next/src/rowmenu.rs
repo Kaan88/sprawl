@@ -13,7 +13,10 @@
 //! `sprawl_shell::shellmenu`; nothing here runs a verb of its own that changes a file. The three
 //! deletes are shown and wired to nothing until they go through the safety gate.
 
+use std::sync::Arc;
+
 use crate::row_action::RowPath;
+use sprawl_core::Tree;
 
 use mdshared_ui::gfx::{Painter, Rect, Rgb};
 use mdshared_ui::glyph;
@@ -75,6 +78,41 @@ pub struct Target {
     pub on_scan: bool,
     /// On Search: the results the menu was opened on and the answer they are of.
     pub search: Option<SearchRows>,
+    pub tile: Option<MapTile>,
+}
+
+/// A map hit belongs to one scan, even when another tree has a node at the same index.
+#[derive(Clone, Debug)]
+pub struct MapTile {
+    pub tree: Arc<Tree>,
+    pub node: usize,
+}
+
+impl PartialEq for MapTile {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node && Arc::ptr_eq(&self.tree, &other.tree)
+    }
+}
+
+impl MapTile {
+    pub fn still_shown(&self, tree: Option<&Arc<Tree>>) -> bool {
+        tree.is_some_and(|shown| Arc::ptr_eq(shown, &self.tree))
+    }
+}
+
+impl Target {
+    pub fn is_other_place(&self) -> bool {
+        self.search.as_ref().is_some_and(|rows| !rows.primary_on_scan)
+    }
+
+    pub fn search_footer(&self) -> Option<String> {
+        use sprawl_shell::search_logic::{OTHER_TREEMAP_NOTE, OTHER_TREE_NOTE};
+        if self.is_other_place() {
+            Some(format!("{OTHER_TREE_NOTE} {OTHER_TREEMAP_NOTE}"))
+        } else {
+            (self.surface == Surface::Search).then(|| crate::search_ui::NOT_HERE_ROWS.into())
+        }
+    }
 }
 
 /// Search results a menu was opened on: (place, item) rows of the answer numbered `gen`, searched
@@ -203,7 +241,7 @@ mod tests {
     use super::*;
 
     fn target(surface: Surface, n: usize) -> Target {
-        Target { surface, paths: (0..n).map(|i| RowPath::new(format!(r"X:\f{i}").into(), None)).collect(), picked: n, on_scan: false, search: None }
+        Target { surface, paths: (0..n).map(|i| RowPath::new(format!(r"X:\f{i}").into(), None)).collect(), picked: n, on_scan: false, search: None, tile: None }
     }
 
     fn texts(rows: &[Row]) -> Vec<&str> {
