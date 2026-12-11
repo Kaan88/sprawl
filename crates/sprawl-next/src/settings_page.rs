@@ -3338,10 +3338,7 @@ mod tests {
             r.page.put_back_answered(Answer { said: "A clean-up is running. Put back can wait until it ends.".into(), restored: None }, Some(Vec::new()));
             assert_eq!(r.page.note().map(|n| n.1), Some(true));
             assert_eq!(r.page.draft.env.backups.as_ref().map(Vec::len), Some(6), "nothing ran: the list stays");
-            // the longest a Put back says: a part with no list order (TypedPaths) whose values
-            // were written over since, many of them; or one whose many lists changed order
-            let typed = Restored { written: 3, conflicts: (1..=9).map(|i| format!("TypedPaths\\url{i}")).collect(), not_removed: 2, ..Restored::default() };
-            let typed = typed.words("Typed paths in the address bar");
+            // the longest a Put back says, named as the port names it
             let lists = Restored { written: 4, lists_changed: [".txt", ".pdf", ".docx", ".xlsx", ".png", ".jpg", ".zip", "Folder", "RecentDocs"].iter().map(|k| format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs\{k}")).collect(), not_removed: 2, ..Restored::default() };
             let lists = lists.words_naming("Recent documents", reg_backups::LISTS_NAMED);
             // the worst the port can be told: values written over since come only in a key with no
@@ -3356,18 +3353,6 @@ mod tests {
             assert_eq!(r.page.note(), Some((typed.as_str(), false)));
             r.draw();
             assert_eq!(shown_slots(&mut r.page).iter().filter(|s| matches!(s, Slot::Backup(_))).count(), 1, "the list read again is shown");
-            // the bar's room, as it draws its note
-            let (cancel, save) = (r.page.button_rect("cancel"), r.page.button_rect("save"));
-            let room = save.x - cancel.right() - 28.0;
-            let (w, h) = r.size;
-            let mut bmp = mdshared_text::Bitmap::new((w * scale) as u32, (h * scale) as u32);
-            let mut p = Painter::new(&mut bmp, &mut r.gfx, scale);
-            for said in [&typed, &lists, &worst] {
-                let lines = crate::settings_theme::wrap(&mut p, Face::Ui, 12.0, room, said);
-                assert!(lines.len() <= FOOT_LINES, "scale {scale}: {lines:?}");
-                assert!(lines.iter().all(|l| p.measure(Face::Ui, 12.0, l) <= room));
-            }
-            drop(p);
             // as drawn: every line of the longest, in three
             for said in [&typed, &lists, &worst] {
                 r.page.say(said, false);

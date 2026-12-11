@@ -333,7 +333,7 @@ impl Next {
 
     /// Why a registry backup is not put back now, if it isn't (1.0.16's read-only refusal, then
     /// `registry_put_back_refusal`): this run writes nothing, or a clean-up, another file
-    /// operation or a scan runs. (This window applies no update yet: there is none to wait for.)
+    /// operation (an uncompress, a manual Delete), a scan, or an update being applied runs.
     pub(crate) fn put_back_refusal(&self) -> Option<&'static str> {
         use sprawl_shell::reg_backups::{self, Busy};
         if !self.page.slots.iter().find_map(|s| s.registry_writes()).unwrap_or(false) {
@@ -341,6 +341,7 @@ impl Next {
         }
         let mut busy = self.page.slots.iter().map(|s| s.put_back_busy()).fold(Busy::default(), |a, b| Busy { cleanup: a.cleanup || b.cleanup, file_op: a.file_op || b.file_op, ..a });
         busy.scan = self.page.header.job.is_some();
+        busy.update = self.updater.applying;
         reg_backups::refusal(busy)
     }
 

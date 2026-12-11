@@ -11729,6 +11729,11 @@ mod tests {
         assert_eq!(put_back_note(&n).as_deref(), Some("A scan is running. Put back can wait until it ends."));
         assert!(n.settings_open.as_ref().unwrap().asking().is_none());
         n.page.header.job = None;
+        n.updater.applying = true;
+        route(&mut n, settings_page::Outcome::AskPutBack(0));
+        assert_eq!(put_back_note(&n).as_deref(), Some("An update is being applied. Put back can wait until it ends."));
+        assert!(n.settings_open.as_ref().unwrap().asking().is_none());
+        n.updater.applying = false;
         route(&mut n, settings_page::Outcome::AskPutBack(0));
         assert!(n.settings_open.as_ref().unwrap().asking().is_some(), "nothing runs: the question");
         // an uncompress started while it was open
