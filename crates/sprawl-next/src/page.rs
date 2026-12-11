@@ -176,6 +176,7 @@ pub enum Hover {
     Scan,
     Rescan,
     Coverage,
+    Welcome(crate::welcome::Action),
     /// The filter box's clear button.
     FilterClear,
     /// Search's filter chips (by their place in [`CHIPS`]), the Filter chip, the "?" and the saved
@@ -392,6 +393,7 @@ pub struct Page {
     pub strip: MenuStrip<Cmd>,
     /// The tab shown, and where each tab was drawn last (the tabs are measured by the painter).
     pub tab: usize,
+    pub welcome: crate::welcome::Welcome,
     pub tab_rects: Vec<Rect>,
     pub field: FramedField,
     pub input: FieldInput,
@@ -544,6 +546,7 @@ impl Page {
             icon_face,
             strip,
             tab: SEARCH_TAB,
+            welcome: crate::welcome::Welcome::default(),
             tab_rects: Vec::new(),
             field,
             input: FieldInput::new().menu_look(menu_look()),
@@ -723,6 +726,17 @@ impl Page {
             l.foot = Rect::new(0.0, h, w, 0.0);
         }
         l
+    }
+
+    /// The filter box has the keyboard; a focused Welcome card lets go of it, whichever way the
+    /// box was reached (its menu command, a click, the shortcut).
+    pub fn focus_filter_box(&mut self) {
+        self.focus = Focus::Filter;
+        self.welcome.focused = None;
+    }
+
+    pub fn welcome_shown(&self) -> bool {
+        matches!(self.tab, TREE_TAB | FILES_TAB) && self.tree.is_none() && self.header.job.is_none()
     }
 
     /// The Map button requests the Search map. Options > Show > Map still controls its tiles.
@@ -1327,8 +1341,8 @@ impl Page {
     }
 
     pub fn offered_drives(&self) -> Vec<String> {
-        let cur = search_places::current_root(self.shown_tree().map(Arc::as_ref));
-        search_places::offered_drives(self.fixed_search_drives(), cur.as_deref())
+        let cur = search_places::current_roots(self.tree.as_deref());
+        search_places::offered_drives_for_roots(self.fixed_search_drives(), &cur)
     }
 
     pub fn scope_menu(&self, at: Rect) -> Menu<search_ui::Pop> {
@@ -1632,11 +1646,15 @@ impl Page {
         // the pane, and the tab's body in it
         // a body that draws its own cards (the views') has the window's ground round them
         let own_cards = self.slots.get(self.tab).is_some_and(|s| s.own_cards());
-        if !own_cards {
+        let welcome = self.welcome_shown();
+        if welcome || !own_cards {
             p.shadow_with(l.pane, 8.0, pal.dark, 0.35);
             p.frame(l.pane, 8.0, ink.card, pal.line);
         }
-        if self.on_search() {
+        if welcome {
+            let pressed = self.armed.held().copied().filter(|_| self.armed.held() == self.hover.as_ref());
+            self.welcome.paint(p, l.pane, &pal, &ink, self.hover, pressed);
+        } else if self.on_search() {
             self.paint_search(p, v, &l, &strip);
         } else if self.tab == ABOUT_TAB {
             crate::help::about(p, l.pane, &pal, self.logo.as_ref(), &mut self.about_scroll);

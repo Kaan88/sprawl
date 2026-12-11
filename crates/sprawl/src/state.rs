@@ -107,8 +107,7 @@ pub(crate) struct Job {
     pub(crate) result: Arc<Mutex<Option<std::io::Result<crate::tables::Prepared>>>>,
     pub(crate) started: Instant,
     pub(crate) last_layout: Instant,
-    /// The folders scanned and the folders to skip in force, for its Details.
-    pub(crate) roots: Vec<PathBuf>,
+    /// The folders to skip in force, for its Details.
     pub(crate) skips: Vec<PathBuf>,
 }
 
@@ -363,10 +362,6 @@ impl State {
         // the same list the scan uses, kept for its Details
         let skips = sprawl_advisor::exclusions::configured();
         let progress = sprawl_core::Progress::with_exclusions(&skips);
-        let roots = match &source {
-            Source::Folders(v) => v.clone(),
-            Source::Csv(_) => Vec::new(),
-        };
         let result = Arc::new(Mutex::new(None));
         let (g2, r2) = (progress.clone(), result.clone());
         let sorts = self.sorts();
@@ -387,7 +382,7 @@ impl State {
             timing("scan: sort and tally (tables::prepare)", t);
             *r2.lock().unwrap() = Some(prepared);
         });
-        self.job = Some(Job { path: path.clone(), csv, progress, result, started: Instant::now(), last_layout: Instant::now(), roots, skips });
+        self.job = Some(Job { path: path.clone(), csv, progress, result, started: Instant::now(), last_layout: Instant::now(), skips });
         self.scan_again_state();
         if let Some((progress, _)) = self.advisor.cl.own_reading.take() { progress.cancel(); }
         self.advisor_scanning();
@@ -504,8 +499,9 @@ impl State {
                         self.scan_taken = std::time::SystemTime::now();
                         let began = self.scan_taken.checked_sub(job.started.elapsed()).unwrap_or(self.scan_taken);
                         self.scan_began = if job.csv { std::fs::metadata(&job.path).and_then(|m| m.modified()).map_or(began, |t| t.min(began)) } else { began };
-                        let (network, unknown) = crate::coverage::network_roots(&job.roots, &job.progress.roots());
-                        self.coverage = Some(crate::coverage::Coverage { network, unknown, roots: job.roots.clone(), skips: job.skips.clone(), elevated: sprawl_core::is_elevated() });
+                        let roots = if job.csv { Vec::new() } else { tree.component_roots() };
+                        let (network, unknown) = crate::coverage::network_roots(&roots, &job.progress.roots());
+                        self.coverage = Some(crate::coverage::Coverage { network, unknown, roots, skips: job.skips.clone(), elevated: sprawl_core::is_elevated() });
                         let t = Instant::now();
                         crate::bench::mark("scan result on the window's thread");
                         crate::bench::scan_shown();

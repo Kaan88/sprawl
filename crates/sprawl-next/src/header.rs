@@ -11,7 +11,7 @@
 //! can hit-test without a painter. Nothing here asks the system anything while drawing: the
 //! drives and a volume's free space are read by the caller and handed in.
 //!
-//! The Details link opens the coverage card for the last published scan.
+//! Details opens the coverage recorded for the published scan.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use mdshared_ui::slider::{draw_progress_indeterminate, draw_progress_indetermina
 use mdshared_ui::theme::Palette;
 use sprawl_core::{Progress, ScanMethod, Tree, MULTIPLE, ROOT};
 use sprawl_shell::commands_logic::{drive_label, method_label};
-use sprawl_shell::coverage::{self, Seen};
+use sprawl_shell::coverage::{self, Coverage, Seen};
 use sprawl_shell::drives::{picker_name, Drive};
 use sprawl_shell::format::thousands;
 
@@ -149,7 +149,7 @@ pub struct Header {
     pub ended: bool,
     /// The scan the facts card shows, when one is on screen.
     pub scanned: Option<Scanned>,
-    pub coverage: Option<(sprawl_shell::coverage::Coverage, SystemTime)>,
+    pub coverage: Option<(Coverage, SystemTime)>,
     pub details_at: Rect,
     /// What the facts card names when nothing is scanned: the picker's drive ("Selected:").
     pub selected: Option<PathBuf>,
@@ -229,6 +229,13 @@ impl Header {
     /// What the facts card names: the scan on screen, or the drive picked.
     pub fn subject(&self) -> Option<&Path> {
         self.scanned.as_ref().map(|s| s.root.as_path()).or(self.selected.as_deref())
+    }
+
+    pub fn set_scan_coverage(&mut self, tree: &Tree, progress: &Progress, elevated: bool, when: SystemTime, skips: Vec<PathBuf>) {
+        let csv = tree.method == ScanMethod::Csv;
+        let roots = if csv { Vec::new() } else { tree.component_roots() };
+        let (network, unknown) = coverage::network_roots(&roots, &progress.roots());
+        self.coverage = Some((Coverage { roots, skips, elevated, network, unknown }, when));
     }
 
     /// The published scan's coverage, with the filter and fixed drive list as shown now.
@@ -348,12 +355,47 @@ impl Header {
 
     /// The facts card: what was scanned and how much, and the volume's own numbers.
     fn paint_facts(&mut self, p: &mut Painter, card: Rect, look: &Look) {
+        self.details_at = Rect::default();
         let (pal, ink) = (&look.pal, &look.ink);
         let content = Rect::new(card.x + PAD_X, card.y, (card.w - 2.0 * PAD_X).max(0.0), card.h);
         let scanned = self.scanned.as_ref();
         let subject = self.subject().map(|s| s.display().to_string()).unwrap_or_else(|| "-".into());
         let label = if scanned.is_some() { "Scanned:" } else { "Selected:" };
         let dlabel = self.subject().map(drive_label).unwrap_or_else(|| "Drive:".into());
+        if let Some(s) = scanned.filter(|s| s.root == Path::new(MULTIPLE)) {
+            let parts = s.parts();
+            let details_w = p.measure(Face::Ui, 12.0, "Details");
+            let x = content.x + p.measure(Face::Ui, 12.0, label) + SPREAD;
+            if dotted_width(p, &parts) + details_w + SPREAD > content.right() - x {
+                // Small windows can keep all the combined totals by using the volume's room.
+                p.text(Face::Ui, 12.0, content.x, content.y + 15.0, label, pal.faint, x - content.x);
+                p.text(Face::Semibold, 12.0, x, content.y + 15.0, &subject, ink.text0, content.right() - x - details_w - SPREAD);
+                self.paint_details(p, content.right() - details_w - 3.0, content.y + 15.0, details_w, look);
+                p.text(Face::Ui, 12.0, content.x, content.y + 35.0, &parts[..2].join("  ·  "), pal.muted, content.w);
+                p.text(Face::Ui, 12.0, content.x, content.y + 52.0, &parts[2..].join("  ·  "), pal.muted, content.w);
+                p.text(Face::Ui, 12.0, content.x, content.y + 72.0, "Drives:  -", pal.faint, content.w);
+                self.rescan_at = Rect::default();
+                return;
+            }
+        }
+        if scanned.is_none() {
+            if let Some((total, free)) = self.space {
+                let parts = drive_parts(total, free, crate::listing::size);
+                let label_w = p.measure(Face::Ui, 12.0, label).max(p.measure(Face::Ui, 12.0, &dlabel));
+                let x = content.x + label_w + SPREAD;
+                if dotted_width(p, &parts) > content.right() - x {
+                    p.text(Face::Ui, 12.0, content.x, content.y + 14.0, label, pal.faint, label_w + 1.0);
+                    p.text(Face::Semibold, 12.0, x, content.y + 14.0, &subject, ink.text0, content.right() - x);
+                    p.text(Face::Ui, 12.0, x, content.y + 29.0, "Not scanned yet", pal.muted, content.right() - x);
+                    p.text(Face::Ui, 12.0, content.x, content.y + 44.0, &dlabel, pal.faint, label_w + 1.0);
+                    for (i, part) in parts.iter().enumerate() {
+                        p.text(Face::Ui, 12.0, x, content.y + 44.0 + i as f32 * 15.0, part, pal.muted, content.right() - x);
+                    }
+                    self.rescan_at = Rect::default();
+                    return;
+                }
+            }
+        }
         // three lines, the grid's first column as wide as its widest label, centred in the card
         let top = content.y + (content.h - 3.0 * LINE_H - 2.0 * LINE_GAP) / 2.0;
         let label_w = p.measure(Face::Ui, 12.0, label).max(p.measure(Face::Ui, 12.0, &dlabel));
@@ -375,12 +417,7 @@ impl Header {
             Some(s) => {
                 let used = dotted(p, x, cy(1.0), &s.parts(), pal.muted, pal.faint, (room - tail).max(0.0));
                 let dx = x + used + SPREAD;
-                self.details_at = Rect::new(dx - 3.0, cy(1.0) - 10.0, details_w + 6.0, 20.0);
-                if look.hover == Some(Hover::Coverage) {
-                    p.rbox(self.details_at, 4.0, if look.pressed == Some(Hover::Coverage) { pal.press } else { pal.hover });
-                }
-                let link = if self.coverage.is_some() { ink.link } else { pal.faint };
-                p.text(Face::Ui, 12.0, dx, cy(1.0), "Details", link, details_w + 1.0);
+                self.paint_details(p, dx, cy(1.0), details_w, look);
                 self.rescan_at = Rect::new(dx + details_w + SPREAD - 4.0, cy(1.0) - 12.0, 24.0, 24.0);
                 if self.rescan_shown() {
                     if look.hover == Some(Hover::Rescan) {
@@ -419,6 +456,15 @@ impl Header {
             }
         }
     }
+    fn paint_details(&mut self, p: &mut Painter, x: f32, y: f32, width: f32, look: &Look) {
+        self.details_at = Rect::new(x - 3.0, y - 10.0, width + 6.0, 20.0);
+        if look.hover == Some(Hover::Coverage) {
+            let fill = if look.pressed == Some(Hover::Coverage) { look.pal.press } else { look.pal.hover };
+            p.rbox(self.details_at, 4.0, fill);
+        }
+        let color = if self.coverage.is_some() { look.ink.link } else { look.pal.faint };
+        p.text(Face::Ui, 12.0, x, y, "Details", color, width + 1.0);
+    }
 }
 
 /// The drive line's parts, as the WinUI front end's `DriveText` says them: the volume's size,
@@ -439,6 +485,11 @@ pub struct Look {
     /// The control a held left press went down on, while the pointer is still over it.
     pub pressed: Option<Hover>,
     pub now: Instant,
+}
+
+fn dotted_width(p: &mut Painter, parts: &[String]) -> f32 {
+    let gap = 2.0 * SPREAD + p.measure(Face::Ui, 12.0, "·");
+    parts.iter().map(|part| p.measure(Face::Ui, 12.0, part)).sum::<f32>() + parts.len().saturating_sub(1) as f32 * gap
 }
 
 /// Draws `parts` from `x` on the line through `cy`, `SPREAD` apart with a faint dot between

@@ -5,10 +5,10 @@ Read-only audit by a GPT-6.2 Sol worker of `v1.0.16` against `port/next-preview`
 | Batch | Status |
 |---|---|
 | 1 | merged (PR 30, 5e3d375b) |
-| 2 | PR 31, round 3 (base merge) |
+| 2 | merged (PR 31, 5b23cd89) |
 | 3 | merged (PR 29, fadfe9e6) |
 | 4 | merged (PR 28, 26b25da0) |
-| 5 | building (`port/port-activity-map`) |
+| 5 | PR 35, round 2 |
 | 6 | merged (PR 32, a8ad5647) |
 | 7 | building (`port/port-history-clear`) |
 | 8 | not started |
