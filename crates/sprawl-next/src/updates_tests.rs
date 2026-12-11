@@ -60,7 +60,7 @@ fn deliver(n: &mut Next, messages: &std::sync::mpsc::Receiver<Msg>) {
 
 /// Whether the writer is asked to write `value` for `key`, waiting for it a moment (the writer
 /// is a thread of its own).
-fn wrote(written: &Written, key: &str, value: &str) -> bool {
+pub(crate) fn wrote(written: &Written, key: &str, value: &str) -> bool {
     for _ in 0..300 {
         if written.lock().unwrap().iter().any(|(k, v)| k == key && v == value) {
             return true;

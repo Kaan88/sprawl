@@ -297,6 +297,16 @@ fn the_restart_reopens_the_scanned_folder_but_not_a_csv_or_several() {
 }
 
 #[test]
+fn only_a_sprawl_exe_updates_itself_by_a_swap() {
+    assert_eq!(swappable(Path::new(r"C:\Programs\Sprawl\sprawl.exe")), Ok(()));
+    assert_eq!(swappable(Path::new(r"C:\Programs\Sprawl\SPRAWL.EXE")), Ok(()));
+    assert_eq!(
+        swappable(Path::new(r"C:\Previews\sprawl-next.exe")),
+        Err("This copy of Sprawl runs as sprawl-next.exe, not sprawl.exe, so it can't update itself. Get the new version from github.com/Kaan88/sprawl/releases.".into())
+    );
+}
+
+#[test]
 fn the_words_are_1_0_16s() {
     let (title, text, button) = others_question(1);
     assert_eq!((title, button), ("Close the other Sprawl processes?", "Close and update"));

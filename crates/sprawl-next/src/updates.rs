@@ -150,6 +150,10 @@ impl Next {
                 self.update_look(true);
                 if self.updater.running {
                     self.page.said = Some(apply::RESUMING.into());
+                } else {
+                    // the look didn't go (working offline): the hand-off is dropped, so a later
+                    // automatic look never installs without a press
+                    self.updater.resume = None;
                 }
             } else if self.updater.schedule.first_look(self.update_auto(), true) {
                 self.update_look(false);

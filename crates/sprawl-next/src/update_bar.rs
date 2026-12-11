@@ -56,6 +56,8 @@ pub struct UpdateBar {
     sub: String,
     notes: String,
     status: String,
+    /// The line says a failure or a refusal (the warning colour), not what is under way.
+    status_warn: bool,
     rect: Rect,
     buttons: [Rect; 3],
     notes_area: Rect,
@@ -78,6 +80,7 @@ impl UpdateBar {
             sub,
             notes,
             status,
+            status_warn: true,
             rect: Rect::default(),
             buttons: [Rect::default(); 3],
             notes_area: Rect::default(),
@@ -106,9 +109,17 @@ impl UpdateBar {
         &self.status
     }
 
-    /// The line under the notes: what applying is doing, or why it didn't work ("" for none).
-    pub fn set_status(&mut self, status: &str) {
+    /// The line under the notes ("" for none): why applying didn't work or won't start
+    /// (`warn`: the warning colour, as 1.0.16's `UpdateStatus`), or what is under way (the
+    /// secondary text colour, so a download in progress doesn't read as a failure).
+    pub fn set_status(&mut self, status: &str, warn: bool) {
         self.status = status.to_string();
+        self.status_warn = warn;
+    }
+
+    #[cfg(test)]
+    pub fn says_warning(&self) -> bool {
+        self.status_warn
     }
 
     #[cfg(test)]
@@ -227,7 +238,7 @@ impl UpdateBar {
         p.restore(clip);
         y += visible + 6.0;
         if !self.status.is_empty() {
-            let h = p.paragraph_wrapped(Face::Ui, 12.0, x, y, inner_w, &self.status, pal.warn, Wrap::Anywhere);
+            let h = p.paragraph_wrapped(Face::Ui, 12.0, x, y, inner_w, &self.status, if self.status_warn { pal.warn } else { pal.faint }, Wrap::Anywhere);
             y += h + 6.0;
         }
         let mut bx = x;

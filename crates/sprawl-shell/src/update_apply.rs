@@ -96,6 +96,22 @@ pub fn others_question(others: usize) -> (&'static str, String, &'static str) {
     ("Close the other Sprawl processes?", text, "Close and update")
 }
 
+/// The program file a release swaps in and the restart starts again.
+pub const PROGRAM: &str = "sprawl.exe";
+
+/// Whether the copy running as `exe` may update itself by a swap: only a `sprawl.exe` (any
+/// case). A copy running under another name (a preview's `sprawl-next.exe` beside a
+/// `sprawl.exe`) would replace a `sprawl.exe` it never stopped and then start its own, unchanged
+/// file again.
+pub fn swappable(exe: &Path) -> Result<(), String> {
+    let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if name.eq_ignore_ascii_case(PROGRAM) {
+        Ok(())
+    } else {
+        Err(format!("This copy of Sprawl runs as {name}, not {PROGRAM}, so it can't update itself. Get the new version from github.com/{REPO}/releases."))
+    }
+}
+
 /// Installed for all users, in Program Files: Setup updates this copy, not a swap.
 pub fn all_users_copy() -> bool {
     sprawl_install::machine::is_protected_copy()

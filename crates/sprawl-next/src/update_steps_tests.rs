@@ -13,7 +13,7 @@ use crate::updates_tests::{button_centre, paint, press, release, window};
 use sprawl_shell::update_apply as apply;
 use sprawl_shell::update_logic::Avail;
 use sprawl_install::{sha256_hex, FileEntry, FILES};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::mpsc::Receiver;
 use std::ffi::OsString;
 use std::sync::Mutex;
@@ -262,7 +262,7 @@ fn nothing_starts_while_a_scan_runs_or_in_a_run_that_may_not_change_files() {
     assert_eq!(says(&n), apply::BUSY);
     n.page.header.job = None;
     n.saves = false;
-    n.page.update_bar.as_mut().unwrap().set_status("");
+    n.page.update_bar.as_mut().unwrap().set_status("", false);
     assert_eq!(press_update(&mut n), Effect::None);
     assert_eq!(says(&n), "", "a timing run says nothing and does nothing");
     std::thread::sleep(Duration::from_millis(50));
@@ -432,9 +432,13 @@ fn the_real_machine_updates_this_programs_own_folder() {
 
 #[test]
 fn the_pictures_states_say_1_0_16s_words() {
-    assert_eq!(update_picture_status(None).unwrap(), "");
-    assert_eq!(update_picture_status(Some("failed")).unwrap(), "The update didn't work: sprawl.exe didn't download intact; nothing was changed");
-    assert!(update_picture_status(Some("setup-failed")).unwrap().starts_with("Setup ended with a problem (exit code 2)"));
+    assert_eq!(update_picture_status(None).unwrap(), (String::new(), false));
+    assert_eq!(update_picture_status(Some("failed")).unwrap(), ("The update didn't work: sprawl.exe didn't download intact; nothing was changed".to_string(), true));
+    let (said, warn) = update_picture_status(Some("setup-failed")).unwrap();
+    assert!(said.starts_with("Setup ended with a problem (exit code 2)") && warn);
+    for progress in ["downloading", "setup", "waiting"] {
+        assert!(!update_picture_status(Some(progress)).unwrap().1, "{progress} is under way, not a failure");
+    }
     assert!(update_picture_status(Some("nonsense")).is_err());
 }
 
@@ -443,7 +447,8 @@ fn the_bar_fits_with_each_state_in_both_themes_and_scales() {
     for state in ["downloading", "setup", "waiting", "failed", "setup-failed"] {
         for (dark, scale) in [(true, 1.0), (false, 1.0), (true, 1.5), (false, 1.5)] {
             let (mut n, _messages) = offering(Machine::inert());
-            n.page.update_bar.as_mut().unwrap().set_status(&update_picture_status(Some(state)).unwrap());
+            let (said, warn) = update_picture_status(Some(state)).unwrap();
+            n.page.update_bar.as_mut().unwrap().set_status(&said, warn);
             paint(&mut n, dark, scale);
             let bar = n.page.update_bar.as_ref().unwrap();
             let r = bar.rect();
@@ -454,4 +459,122 @@ fn the_bar_fits_with_each_state_in_both_themes_and_scales() {
             }
         }
     }
+}
+
+// Review round 1 (PR 45).
+
+#[test]
+fn a_copy_not_running_as_sprawl_exe_refuses_to_swap_and_touches_nothing() {
+    let dir = copy_in_temp("preview-name");
+    let seen = Arc::new(Seen::default());
+    let mut m = machine(&dir, NEW, 2, true, &seen);
+    m.exe = Some(dir.join("sprawl-next.exe"));
+    let (mut n, messages) = offering(m);
+    assert_eq!(press_update(&mut n), Effect::None);
+    assert_eq!(says(&n), "This copy of Sprawl runs as sprawl-next.exe, not sprawl.exe, so it can't update itself. Get the new version from github.com/Kaan88/sprawl/releases.");
+    assert!(n.page.update_bar.as_ref().unwrap().says_warning());
+    assert!(seen.asked.lock().unwrap().is_empty(), "no question about the others");
+    assert!(!n.updater.applying && !n.updater.working);
+    // and files staged some other way are never swapped in by it
+    let staged = vec![("sprawl.exe".to_string(), dir.join(".sprawl-update").join("sprawl.exe"), sha256_hex(NEW))];
+    std::fs::create_dir_all(dir.join(".sprawl-update")).unwrap();
+    std::fs::write(&staged[0].1, NEW).unwrap();
+    n.updater.applying = true;
+    assert_eq!(n.update_answer(Answer::Staged("2.0.0".into(), staged)), Effect::None);
+    assert!(says(&n).starts_with("This copy of Sprawl runs as sprawl-next.exe"));
+    assert_eq!(std::fs::read(dir.join("sprawl.exe")).unwrap(), b"old sprawl.exe");
+    assert_eq!((seen.fetched.load(Ordering::SeqCst), seen.stopped.load(Ordering::SeqCst)), (0, 0));
+    assert!(seen.restarted.lock().unwrap().is_empty());
+    assert!(messages.try_recv().is_err(), "no worker started");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn setups_download_waits_for_the_starts_clean_up_of_old_downloads() {
+    if !not_elevated() {
+        return;
+    }
+    let dir = copy_in_temp("setup-after-cleanup");
+    let seen = Arc::new(Seen::default());
+    let mut m = machine(&dir, b"setup", 0, true, &seen);
+    m.all_users = Arc::new(|| true);
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let at_fetch = Arc::new(Mutex::new(Vec::new()));
+    let (c, f) = (cleaned.clone(), at_fetch.clone());
+    m.fetch = Arc::new(move |_, _| {
+        f.lock().unwrap().push(c.load(Ordering::SeqCst));
+        Ok(b"setup".to_vec())
+    });
+    let (mut n, messages) = offering(m);
+    let done = cleaned.clone();
+    n.updater.cleaning = Some(std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        done.store(true, Ordering::SeqCst);
+    }));
+    press_update(&mut n);
+    next_step(&mut n, &messages);
+    assert_eq!(at_fetch.lock().unwrap().as_slice(), [true], "Setup was fetched only after the clean-up had finished");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_hand_off_whose_look_cannot_go_is_dropped_and_never_installs_later_by_itself() {
+    let dir = copy_in_temp("resume-offline");
+    let seen = Arc::new(Seen::default());
+    let (mut n, _, _, messages) = window(Ok(None));
+    n.updater = crate::updates::Updater::with_look(|| Ok(Some(two_oh())));
+    n.updater.machine = machine(&dir, NEW, 0, true, &seen);
+    n.updater.resume = Some("2.0.0".into());
+    n.page.settings.remember("offline", "1");
+    let now = Instant::now();
+    n.update_tick(now, |_| {});
+    assert!(!n.updater.running);
+    assert!(n.updater.resume.is_none(), "the hand-off is used up");
+    // back online, the daily look finds that version: offered, not installed
+    n.page.settings.remember("offline", "0");
+    n.update_tick(now + sprawl_shell::update_logic::AGAIN, |_| {});
+    assert_eq!(next_step(&mut n, &messages), Effect::None);
+    assert!(n.page.update_bar.is_some());
+    assert_eq!(seen.waited.load(Ordering::SeqCst), 0);
+    assert!(!n.updater.applying && !n.updater.working, "nothing runs without a press");
+    if let Some(c) = n.updater.cleaning.take() {
+        c.join().unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn everything_is_kept_when_the_window_hides_for_setup_and_nothing_after_setup_ends() {
+    let (mut n, _, written, _messages) = window(Ok(None));
+    // a history save still running, as a close would wait for it
+    n.snapshot_saves.push(std::thread::spawn(|| {}));
+    n.update_saves_before(&Effect::Hide, Some("10,10,1360,860,0".into()));
+    assert!(crate::updates_tests::wrote(&written, PLACE_KEY, "10,10,1360,860,0"), "the place is kept before hiding");
+    assert!(n.snapshot_saves.is_empty(), "the close's saves were waited for");
+    n.snapshot_saves.push(std::thread::spawn(|| {}));
+    let before = written.lock().unwrap().len();
+    n.update_saves_before(&Effect::Exit, None);
+    assert_eq!(n.snapshot_saves.len(), 1, "after Setup ended, this copy saves nothing more");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(written.lock().unwrap().len(), before);
+}
+
+#[test]
+fn progress_reads_as_progress_and_failures_as_warnings() {
+    if !not_elevated() {
+        return;
+    }
+    let dir = copy_in_temp("colours");
+    let seen = Arc::new(Seen::default());
+    let (mut n, messages) = offering(machine(&dir, b"tampered", 0, true, &seen));
+    press_update(&mut n);
+    let Ok(Msg::Update(first)) = messages.recv_timeout(Duration::from_secs(10)) else { panic!("no progress") };
+    assert!(matches!(first, Answer::Progress(_)));
+    n.update_answer(first);
+    assert!(says(&n).starts_with("Downloading 1 of 1: sprawl.exe"));
+    assert!(!n.page.update_bar.as_ref().unwrap().says_warning(), "a download under way is not a failure");
+    next_step(&mut n, &messages);
+    assert!(says(&n).starts_with("The update didn't work:"));
+    assert!(n.page.update_bar.as_ref().unwrap().says_warning());
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -155,10 +155,20 @@ impl Next {
         self.page.header.job.is_some() || self.page.slots.iter().any(|s| s.file_op_running())
     }
 
-    /// The bar's line under the notes (1.0.16's `UpdateStatus`).
+    /// The bar's line under the notes (1.0.16's `UpdateStatus`): a failure or refusal, in
+    /// the warning colour.
     fn update_say(&mut self, what: &str) {
+        self.update_line(what, true);
+    }
+
+    /// The bar's line: what is under way (a download, Setup starting), in the secondary colour.
+    fn update_progress(&mut self, what: &str) {
+        self.update_line(what, false);
+    }
+
+    fn update_line(&mut self, what: &str, warn: bool) {
         if let Some(bar) = &mut self.page.update_bar {
-            bar.set_status(what);
+            bar.set_status(what, warn);
         }
         self.page.touch();
     }
@@ -180,7 +190,7 @@ impl Next {
         match (m.elevation)() {
             // nothing is written while elevated: a copy as the user takes it over
             Some(true) => {
-                self.update_say(apply::REOPENING);
+                self.update_progress(apply::REOPENING);
                 let handed = match &m.exe {
                     Some(exe) => (m.hand_off)(exe, &a.version),
                     None => Err("Sprawl's own file is unknown".into()),
@@ -203,6 +213,11 @@ impl Next {
         // Sprawl windows the polite way, and asks when one won't)
         if (m.all_users)() {
             self.update_start_setup(a);
+            return Effect::None;
+        }
+        // only a sprawl.exe swaps itself: what is swapped and started again is sprawl.exe
+        if let Some(Err(why)) = m.exe.as_deref().map(apply::swappable) {
+            self.update_say(&why);
             return Effect::None;
         }
         // the other Sprawl processes are closed for the swap: asked first, since one may be mid
@@ -242,7 +257,12 @@ impl Next {
         self.updater.applying = true;
         self.updater.working = true;
         let m = self.updater.machine.clone();
+        let cleaning = self.updater.cleaning.take();
         std::thread::spawn(move || {
+            // the start's clean-up of old Setup downloads is done first: it could take this one
+            if let Some(c) = cleaning {
+                let _ = c.join();
+            }
             let progress = post.clone();
             let r = logic::guarded(|| apply::fetch_setup(&a, m.setup_parent.as_deref(), &mut |url, max| (m.fetch)(url, max), &move |s| progress.send(Msg::Update(Answer::Progress(s)))));
             post.send(Msg::Update(match r {
@@ -257,7 +277,7 @@ impl Next {
     /// processes" while it closes would fail or ask about it.
     pub(crate) fn update_wait_for_admin(&mut self) {
         let Some(post) = self.post.clone() else { return };
-        self.update_say(apply::WAITING_FOR_ADMIN);
+        self.update_progress(apply::WAITING_FOR_ADMIN);
         self.updater.working = true;
         let wait = self.updater.machine.wait_for_admin.clone();
         std::thread::spawn(move || {
@@ -270,7 +290,7 @@ impl Next {
     pub(crate) fn update_step(&mut self, answer: Answer) -> Effect {
         match answer {
             Answer::Progress(what) => {
-                self.update_say(&what);
+                self.update_progress(&what);
                 Effect::None
             }
             Answer::Staged(version, staged) => {
@@ -290,7 +310,7 @@ impl Next {
             }
             Answer::Resume => {
                 self.updater.working = false;
-                self.update_say("");
+                self.update_progress("");
                 self.update_now()
             }
             Answer::SetupEnded(end) => {
@@ -329,7 +349,10 @@ impl Next {
         }
         let m = self.updater.machine.clone();
         let (Some(exe), Some(dir)) = (m.exe.clone(), m.dir()) else { return Effect::None };
-        let installed = apply::install(&dir, version, staged, (m.installed)(), &mut || (m.stop_others)(), &mut |said| self.update_say(said));
+        if let Err(why) = apply::swappable(&exe) {
+            return fail(self, &why);
+        }
+        let installed = apply::install(&dir, version, staged, (m.installed)(), &mut || (m.stop_others)(), &mut |said| self.update_progress(said));
         let _launch = match installed {
             Ok(held) => held,
             Err(e) => return fail(self, &e),
@@ -350,7 +373,7 @@ impl Next {
             self.update_say(apply::BUSY_SETUP);
             return Effect::None;
         }
-        self.update_say(apply::STARTING_SETUP);
+        self.update_progress(apply::STARTING_SETUP);
         let m = self.updater.machine.clone();
         let Some(process) = (m.run_setup)(self.updater.owner.unwrap_or(0), held.path(), apply::SETUP_ARGS) else {
             // a Setup that never ran is let go, so it can be cleaned up and downloaded again

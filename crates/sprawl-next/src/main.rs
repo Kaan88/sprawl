@@ -2252,12 +2252,8 @@ impl Next {
                 true
             }
             Effect::Hide => {
-                if let Some(value) = self.saves.then(|| self.place.capture_now(cx.window())).flatten() {
-                    self.write_setting(PLACE_KEY, value);
-                }
-                if let Some(w) = &self.writer {
-                    let _ = w.flush(SETTINGS_CLOSE_WAIT);
-                }
+                let place = self.saves.then(|| self.place.capture_now(cx.window())).flatten();
+                self.update_saves_before(&Effect::Hide, place);
                 cx.hide_window();
                 false
             }
@@ -2266,10 +2262,21 @@ impl Next {
                 false
             }
             Effect::Exit => {
-                // hidden since Setup started: nothing is said, the window only finishes closing
-                self.quit(None, SETTINGS_FLUSH, |_| cx.exit());
+                // everything was kept when the window hid: Setup has started the new Sprawl, so
+                // this copy only exits (1.0.16 exits there), writing nothing over the new one's
+                self.update_saves_before(&Effect::Exit, None);
+                cx.exit();
                 true
             }
+        }
+    }
+
+    /// What is kept before an update step's effect: before the window hides for Setup, every
+    /// save a close makes (its place, the settings, an export, history saves, the memory), as
+    /// 1.0.16 keeps them then; before the exit that follows a Setup that ended well, nothing.
+    pub(crate) fn update_saves_before(&mut self, effect: &update_steps::Effect, place: Option<String>) {
+        if *effect == update_steps::Effect::Hide {
+            self.quit(place, SETTINGS_FLUSH, |_| {});
         }
     }
 
@@ -5813,16 +5820,17 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
 /// The release notes the `--update-offer` picture shows (Markdown, as a release's body is).
 const UPDATE_OFFER_NOTES: &str = "- **Sprawl 2.0** runs on a new window toolkit\n- Search, Advisor and Cleaners keep their rules\n- Faster first paint\n- `Settings` has every section on one page\n\n## Fixes\n- The map keeps its place after a rescan\n- Cleaners lists what a clean-up would free before it runs\n- Recent searches stay on this PC";
 
-/// What the update bar's line says in a picture of its state: 1.0.16's words for each step.
-fn update_picture_status(state: Option<&str>) -> Result<String, String> {
+/// What the update bar's line says in a picture of its state (1.0.16's words for each step), and
+/// whether it is a failure (the warning colour) rather than something under way.
+fn update_picture_status(state: Option<&str>) -> Result<(String, bool), String> {
     use sprawl_shell::update_apply as apply;
     Ok(match state {
-        None | Some("ready") => String::new(),
-        Some("downloading") => "Downloading 1 of 1: sprawl.exe (14.2 MB)".into(),
-        Some("setup") => "Downloading Setup (9.6 MB)...".into(),
-        Some("waiting") => apply::WAITING_FOR_ADMIN.into(),
-        Some("failed") => apply::failed_words("sprawl.exe didn't download intact; nothing was changed"),
-        Some("setup-failed") => apply::setup_failed_words(2),
+        None | Some("ready") => (String::new(), false),
+        Some("downloading") => ("Downloading 1 of 1: sprawl.exe (14.2 MB)".into(), false),
+        Some("setup") => ("Downloading Setup (9.6 MB)...".into(), false),
+        Some("waiting") => (apply::WAITING_FOR_ADMIN.into(), false),
+        Some("failed") => (apply::failed_words("sprawl.exe didn't download intact; nothing was changed"), true),
+        Some("setup-failed") => (apply::setup_failed_words(2), true),
         Some(other) => return Err(format!("--update-state {other}: one of ready, downloading, setup, waiting, failed, setup-failed")),
     })
 }
@@ -6153,13 +6161,16 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         page.row_menu = Some(m);
     }
     if a.update_offer {
-        page.update_bar = Some(update_bar::UpdateBar::new(
+        let (status, warn) = update_picture_status(a.update_state.as_deref())?;
+        let mut bar = update_bar::UpdateBar::new(
             "2.0.0",
             sprawl_shell::update_logic::offer_title("2.0.0"),
             sprawl_shell::update_logic::offer_sub(sprawl_shell::update_logic::current()),
             sprawl_shell::update_logic::plain(UPDATE_OFFER_NOTES),
-            update_picture_status(a.update_state.as_deref())?,
-        ));
+            String::new(),
+        );
+        bar.set_status(&status, warn);
+        page.update_bar = Some(bar);
     }
     if a.shortcuts {
         page.help_card = Some(help::Card::new(help::Content::Shortcuts));
