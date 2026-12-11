@@ -824,15 +824,7 @@ fn main() {
         sprawl_advisor::config::record_key_host();
     }
     // A panic inside a XAML callback aborts the process with no message; keep a note of it.
-    std::panic::set_hook(Box::new(|info| {
-        let msg = format!("{info}
-{}
-", std::backtrace::Backtrace::force_capture());
-        eprintln!("{msg}");
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Sprawl")) {
-            let _ = sprawl_advisor::write_local(&dir.join("crash.log"), msg.as_bytes(), true);
-        }
-    }));
+    sprawl_shell::crash_log::install();
     #[cfg(has_bootstrap)]
     if let Err(hr) = app::bootstrap::start() {
         eprintln!("Could not load the Windows App Runtime 1.8 (error 0x{:08X}).", hr as u32);

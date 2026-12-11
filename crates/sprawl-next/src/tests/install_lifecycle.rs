@@ -139,3 +139,22 @@ fn the_all_users_offer_fits() {
         assert!(install.w > 0.0 && install.right() < no.x && no.right() <= w, "both buttons drawn, in the window");
     }
 }
+
+/// 1.0.16's order before the window: the DiskTree folders move, then the restart (which reads
+/// the settings where they moved to), then the crash note. A run without its profile moves
+/// nothing and never restarts; a restart ends this copy before anything else.
+#[test]
+fn the_start_moves_old_folders_then_restarts_then_notes_panics_in_1_0_16_s_order() {
+    let run = |profile: bool, restarts: bool| {
+        let steps = RefCell::new(Vec::new());
+        let ended = profile_start(profile, || steps.borrow_mut().push("migrate"), || {
+            steps.borrow_mut().push("restart");
+            restarts
+        }, || steps.borrow_mut().push("crash note"));
+        (ended, steps.into_inner())
+    };
+    assert_eq!(run(true, false), (false, vec!["migrate", "restart", "crash note"]));
+    assert_eq!(run(true, true), (true, vec!["migrate", "restart"]), "the elevated copy takes over");
+    assert_eq!(run(false, false), (false, vec!["crash note"]), "a timed run moves nothing and never restarts");
+    assert_eq!(run(false, true), (false, vec!["crash note"]));
+}

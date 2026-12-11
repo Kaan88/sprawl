@@ -6588,6 +6588,23 @@ fn always_admin_restart_first(elevated_restart: bool) -> bool {
     sprawl_shell::elevate::restart_elevated_apart(line)
 }
 
+/// 1.0.16's start between the command line and the window, in its order (`main`): the folders
+/// of DiskTree (Sprawl's name before 0.1.0) become Sprawl's first, since the settings the
+/// restart and the installed copy's steps read are in the folders they move to; then "Always
+/// run as administrator"'s restart; then a panic's note (`sprawl_shell::crash_log`). A run
+/// without its profile (a timed run) moves nothing and never restarts. True when this copy ends
+/// here (it restarted elevated).
+fn profile_start(profile: bool, migrate: impl FnOnce(), restart: impl FnOnce() -> bool, crash_note: impl FnOnce()) -> bool {
+    if profile {
+        migrate();
+        if restart() {
+            return true;
+        }
+    }
+    crash_note();
+    false
+}
+
 /// 1.0.16's command line, before anything else starts (`sprawl_shell::legacy_args`): the
 /// scheduled alert task's `--check` and an MCP client's `--mcp` never open a window; Settings >
 /// Apps' `--uninstall [/S]` is the shared uninstall, and `--remove-per-user` the helper an
@@ -6648,10 +6665,11 @@ fn main() {
     if !policy.profile {
         seal_diagnostic_profile();
     }
-    // "Always run as administrator": the elevated copy is asked for first (the UAC prompt
-    // shows), before the window, and this copy quits; declined, it goes on without
-    // administrator rights. Never for a timed run, nor a copy that restart started.
-    if policy.profile && always_admin_restart_first(a.elevated_restart) {
+    // DiskTree's folders become Sprawl's; "Always run as administrator" asks for the elevated
+    // copy (the UAC prompt shows) before the window, and this copy quits (declined, it goes on
+    // without administrator rights; never for a timed run, nor a copy that restart started);
+    // then a panic leaves its note in crash.log
+    if profile_start(policy.profile, sprawl_advisor::config::migrate_old_folders, || always_admin_restart_first(a.elevated_restart), sprawl_shell::crash_log::install) {
         std::process::exit(0);
     }
     let mut removal = None;
