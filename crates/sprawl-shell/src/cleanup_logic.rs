@@ -5258,15 +5258,18 @@ mod run_tests {
         assert!(!first.load(Ordering::SeqCst));
         c.measure_to(vec![f.clone()], clean::Spare::default(), false);
         assert!(first.load(Ordering::SeqCst), "the replaced count is told to stop");
-        // a worker told to stop counts nothing more
+        // a worker told to stop counts nothing more: a folder (whose walk asks too) nor a file
+        // (which no walk asks for)
+        let file = finding(&p.join("data.bin"), Risk::Green, Remedy::Delete, Action::Remove);
+        c.toggle(key(&file.path));
         let work = |stopped: bool| {
-            let job = CountWork { work: vec![f.clone()], plan: None, keys: Vec::new(), base: c.selection(false), cached: Default::default(), spare: clean::Spare::default(), own_keep: Vec::new(), read: Box::new(|_| Ok(())), bin_on: false };
+            let job = CountWork { work: vec![f.clone(), file.clone()], plan: None, keys: Vec::new(), base: c.selection(false), cached: Default::default(), spare: clean::Spare::default(), own_keep: Vec::new(), read: Box::new(|_| Ok(())), bin_on: false };
             let (tx, rx) = channel();
             job.run(&tx, &AtomicBool::new(stopped));
             drop(tx);
             rx.iter().filter(|m| matches!(m, CountMsg::Counted(..))).count()
         };
-        assert_eq!(work(false), 1);
+        assert_eq!(work(false), 2);
         assert_eq!(work(true), 0, "told to stop: nothing counted");
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
