@@ -152,7 +152,7 @@ impl Next {
 
     /// A scan, a clean-up, a manual Delete (or its check) or another file operation runs: no
     /// update starts or goes in.
-    fn update_busy(&self) -> bool {
+    pub(crate) fn update_busy(&self) -> bool {
         self.page.header.job.is_some() || self.page.slots.iter().any(|s| s.file_op_running()) || self.page.deleting.card()
     }
 
@@ -168,6 +168,14 @@ impl Next {
     }
 
     fn update_line(&mut self, what: &str, warn: bool) {
+        // "Install for all users" has no bar: its words go in the footer (1.0.16's `FootLeft`)
+        if self.updater.all_users {
+            if !what.is_empty() {
+                self.page.said = Some(what.to_string());
+            }
+            self.page.touch();
+            return;
+        }
         if let Some(bar) = &mut self.page.update_bar {
             bar.set_status(what, warn);
         }
@@ -253,7 +261,7 @@ impl Next {
     }
 
     /// Download and check Setup on a worker.
-    fn update_start_setup(&mut self, a: Avail) {
+    pub(crate) fn update_start_setup(&mut self, a: Avail) {
         let Some(post) = self.post.clone() else { return };
         self.updater.applying = true;
         self.updater.working = true;
@@ -306,7 +314,12 @@ impl Next {
                 self.updater.working = false;
                 self.updater.applying = false;
                 self.updater.others_ok = false;
-                self.update_say(&apply::failed_words(&why));
+                if self.updater.all_users {
+                    self.update_say(&crate::updates::all_users_failed(&why));
+                    self.updater.all_users = false;
+                } else {
+                    self.update_say(&apply::failed_words(&why));
+                }
                 Effect::None
             }
             Answer::Resume => {
@@ -322,11 +335,12 @@ impl Next {
                     AfterSetup::ComeBack(code) => {
                         self.updater.applying = false;
                         self.update_say(&apply::setup_failed_words(code));
+                        self.updater.all_users = false;
                         Effect::Show
                     }
                 }
             }
-            Answer::Found(_) | Answer::Latest | Answer::Failed(_) => Effect::None,
+            Answer::Found(_) | Answer::Latest | Answer::Failed(_) | Answer::ForAllUsers(_) => Effect::None,
         }
     }
 
@@ -372,6 +386,7 @@ impl Next {
         if self.update_busy() {
             self.updater.applying = false;
             self.update_say(apply::BUSY_SETUP);
+            self.updater.all_users = false;
             return Effect::None;
         }
         self.update_progress(apply::STARTING_SETUP);
@@ -381,6 +396,7 @@ impl Next {
             drop(held);
             self.updater.applying = false;
             self.update_say(apply::SETUP_DECLINED);
+            self.updater.all_users = false;
             return Effect::None;
         };
         match process {
