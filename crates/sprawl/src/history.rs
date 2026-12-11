@@ -4,10 +4,9 @@
 //! colours show what changed since the previous scan. Play steps through them all.
 
 use sprawl_advisor::history;
-use sprawl_core::ROOT;
 
 pub(crate) use crate::history_logic::Hist;
-use crate::history_logic::{earlier_entries, unreadable_line, HistSizes};
+use crate::history_logic::{earlier_entries, unreadable_line, HistSizes, ScanSnapshot};
 #[cfg(test)]
 use crate::history_logic::snap_against;
 
@@ -46,33 +45,15 @@ pub(crate) fn xaml() -> &'static str {
 }
 
 impl State {
-    /// After a scan: encode its snapshots on this thread (fast) and write them on another.
+    /// Save the accepted scan before applying the display filter.
     pub(crate) fn save_snapshot(&mut self) {
-        if self.shot.is_some() || self.settings.bool("snapshots") != Some(true) {
-            return;
-        }
-        let Some(t) = &self.tree else { return };
-        if t.method == sprawl_core::ScanMethod::Csv || t.nodes[ROOT].name == sprawl_core::MULTIPLE || self.full_tree.is_some() {
-            return;
-        }
-        let Some(base) = history::base_dir() else { return };
-        // encoded on the worker too: a big scan takes seconds to encode
-        let (t, taken) = (t.clone(), self.scan_taken);
-        std::thread::spawn(move || {
-            let pending = history::prepare(&t, taken, true);
-            drop(t);
-            let policy = history::Retention::load();
-            if !policy.enabled { return; }
-            // The save has released History's store lock before any diagnostic is written.
-            let said = match pending.save_retained(&base, policy) {
-                Ok(report) => report.warning(),
-                Err(e) => Some(format!("History couldn't save this scan: {e}")),
-            };
-            if let Some(said) = said {
-                eprintln!("snapshot: {said}");
+        let Some(tree) = &self.tree else { return };
+        let enabled = self.shot.is_none() && self.full_tree.is_none() && self.settings.bool("snapshots") == Some(true);
+        if let Some(snapshot) = ScanSnapshot::new(tree, self.scan_taken, enabled) {
+            snapshot.spawn(|said| {
                 *SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(said);
-            }
-        });
+            });
+        }
     }
 
     pub(crate) fn hist_toggle(&mut self) {

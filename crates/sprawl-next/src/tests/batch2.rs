@@ -467,3 +467,23 @@ fn a_combined_scan_keeps_a_mapped_letters_network_target_and_refuses_a_remap() {
     let bad = scan_with_combined_volumes(&paths, || Ok(tree_of(&[("Multiple", 0, 0, true)])), |p| { calls += 1; if calls <= 2 { first(p) } else { second(p) } });
     assert!(bad.result.is_err());
 }
+
+#[test]
+fn a_combined_scan_queues_no_history_snapshot_and_a_single_folder_scan_does() {
+    let saved = |tree: Tree, subject: &str| {
+        let mut n = next();
+        n.saves = true;
+        n.page.settings.remember("snapshots", "1");
+        n.page.header.job = Some(Job { subject: PathBuf::from(subject), progress: Progress::new(), started: Instant::now() });
+        let answer = ScanAnswer { root: None, volume: None, combined_volumes: Vec::new(), confirmed: Default::default(), observed: Instant::now(), result: Ok(tree) };
+        let mut saves = 0;
+        let gen = n.scan_gen;
+        n.dispatch_search_message(&WINDOW, Msg::Scanned(gen, answer), |effect| {
+            if matches!(effect, SearchEffect::SaveSnapshot(..)) { saves += 1; }
+        });
+        assert!(n.page.tree.is_some());
+        saves
+    };
+    assert_eq!(saved(combined_fixture(), sprawl_core::MULTIPLE), 0);
+    assert_eq!(saved(tree_of(&[(r"C:\One", 0, 0, true), ("first.bin", 1, 10, false)]), r"C:\One"), 1);
+}
