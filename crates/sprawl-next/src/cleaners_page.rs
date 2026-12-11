@@ -459,6 +459,9 @@ pub struct CleanersPage {
     /// Reads and saves are made on the caller's thread (a picture's run, tests): their answers
     /// are still taken at the next [`poll`](Self::poll), as a worker's are.
     pub(crate) inline: bool,
+    /// How long a Keep's save waits for a save already going ([`KEEP_SAVE_WAIT`]; shorter in
+    /// tests).
+    pub(crate) keep_wait: Duration,
     /// What this run lets the page read and write.
     pub policy: Policy,
     /// A test's [`World`](clean_flow::World) for the flow, in place of the app's own: no test
@@ -586,6 +589,7 @@ impl CleanersPage {
             recycle_on: true,
             picture: false,
             inline: false,
+            keep_wait: KEEP_SAVE_WAIT,
             policy,
             #[cfg(test)]
             test_world: None,
@@ -1173,7 +1177,7 @@ impl CleanersPage {
             if self.saves.going.is_some() {
                 // the change goes with this save, not again after it
                 let again = std::mem::take(&mut self.saves.again);
-                let waited = self.flush_saves(KEEP_SAVE_WAIT);
+                let waited = self.flush_saves(self.keep_wait);
                 self.saves.again = again;
                 if self.saves.going.is_some() {
                     return Err(waited.err().unwrap_or_else(|| "a save was still going".into()));
@@ -1195,6 +1199,11 @@ impl CleanersPage {
             Err(e) => {
                 self.memory = before;
                 self.saves.error = Some(e);
+                // a change made before this one and queued behind the save waited for is still
+                // owed: with no save going now to take it when it ends, it goes now
+                if self.saves.going.is_none() && std::mem::take(&mut self.saves.again) {
+                    self.save_memory();
+                }
                 self.touch();
                 false
             }

@@ -2498,6 +2498,69 @@ fn a_keep_that_cant_be_saved_is_not_made() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A page whose first save waits until `release` lets it go, with a second change queued
+/// behind it (`again`); its writer records each memory it was given, and fails a write that
+/// holds a Keep when `keeps_fail`.
+fn queued_behind_a_blocked_save(keeps_fail: bool) -> (CleanersPage, Saved, std::sync::mpsc::Sender<()>) {
+    let (release, blocked) = channel::<()>();
+    let blocked = Mutex::new(blocked);
+    let saved: Saved = Arc::default();
+    let s = saved.clone();
+    let mut pg = saving_page(Arc::new(move |mine: &Memory, base: &Memory| {
+        if s.lock().unwrap().is_empty() {
+            let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
+        s.lock().unwrap().push((mine.clone(), base.clone()));
+        if keeps_fail && !mine.kept_paths().is_empty() { Err("the disk is full".into()) } else { Ok(mine.clone()) }
+    }));
+    pg.inline = false;
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    pg.act(&Hit::PartTick("app.firefox/startup".into()));
+    assert!(pg.saves.going.is_some() && pg.saves.again, "a save going, a change queued behind it");
+    (pg, saved, release)
+}
+
+/// A Keep whose own save fails after the save going was waited for puts the memory back, and
+/// the change queued behind that save is still written (nothing else would write it now).
+#[test]
+fn a_keep_that_fails_after_the_wait_still_writes_the_change_queued() {
+    let d = keep_folder("queued");
+    let (mut pg, saved, release) = queued_behind_a_blocked_save(true);
+    let _ = release.send(());
+    let (_, kept) = pg.keep_add(&d.join("Photos").display().to_string());
+    assert!(!kept && pg.memory.kept_paths().is_empty(), "the Keep isn't made");
+    assert_eq!(pg.memory.cleaner_ticks.len(), 2, "both ticks are still in the memory");
+    let _ = pg.flush_saves(Duration::from_secs(5));
+    let s = saved.lock().unwrap().clone();
+    assert_eq!(s.len(), 3, "the save going, the Keep's (failed), then the change queued");
+    assert_eq!(s[2].0.cleaner_ticks.len(), 2, "the queued change is written");
+    assert!(s[2].0.kept_paths().is_empty(), "without the Keep");
+    assert!(pg.saves.going.is_none() && !pg.saves.again);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A save going that doesn't end in time refuses the Keep: the memory is put back, the change
+/// queued behind it stays queued, and the save going takes it when it ends.
+#[test]
+fn a_keep_that_waits_too_long_is_not_made_and_the_change_queued_stays_queued() {
+    let d = keep_folder("timeout");
+    let (mut pg, saved, release) = queued_behind_a_blocked_save(false);
+    pg.keep_wait = Duration::from_millis(50);
+    let (said, kept) = pg.keep_add(&d.join("Photos").display().to_string());
+    assert!(!kept, "{said}");
+    assert_eq!(said, sprawl_shell::remembered::KEEP_ADD_UNSAVED);
+    assert!(pg.memory.kept_paths().is_empty() && pg.memory.cleaner_ticks.len() == 2, "the memory as it was");
+    assert!(pg.saves.going.is_some() && pg.saves.again, "still going, the change still queued");
+    assert!(pg.save_error().is_some_and(|e| e.contains("took longer than")), "{:?}", pg.save_error());
+    let _ = release.send(());
+    let _ = pg.flush_saves(Duration::from_secs(5));
+    let s = saved.lock().unwrap().clone();
+    assert_eq!(s.len(), 2, "the save going, then the change queued; never the Keep");
+    assert_eq!(s[1].0.cleaner_ticks.len(), 2);
+    assert!(s.iter().all(|(m, _)| m.kept_paths().is_empty()));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Remove takes the Keep off at once; when the merged save still keeps it (another window kept
 /// it meanwhile), it says so and nothing counts as removed.
 #[test]
