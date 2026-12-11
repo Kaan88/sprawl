@@ -441,7 +441,7 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
             match *key {
                 // the five permissions sit under the switch they depend on, after the warning
                 "adminShellMenu" => {
-                    r.note("While Sprawl runs as administrator, also allow the five below. Each lets something else act with administrator rights.");
+                    r.note("While Sprawl runs as administrator, also allow the two below that work now. Each lets something else act with administrator rights.");
                     r.key = Some(key);
                     r.pref(p);
                 }

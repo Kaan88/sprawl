@@ -580,7 +580,7 @@ fn group_head(pg: &AdvisorPage, k: &mut K, view: Rect, y: f32, s: &crate::adviso
     k.p.text_right(Face::Semibold, 13.0, view.right() - 14.0, cy, &sz, t.t0);
     let mut right = view.right() - 14.0 - szw - 14.0;
     // what needs administrator: 1.0.16's Restart as administrator, beside the group it unlocks
-    if s.group == Group::Admin {
+    if s.group == Group::Admin && !sprawl_core::is_elevated() {
         k.button_left_of(&mut right, cy, 26.0, "Restart as administrator", None, Kind::Secondary, Hit::RestartAdmin, false);
         right -= 6.0;
     }

@@ -102,9 +102,9 @@ fn the_restart_carries_the_scan_s_roots_quoted() {
 #[test]
 fn already_elevated_not_allowed_and_declined_say_1_0_16_s_words_and_stay() {
     for (elevated, may, starts, said) in [
-        (true, true, true, elevate::ALREADY),
+        (true, true, true, "Sprawl is already running as administrator."),
         (false, false, true, elevate::WHY_NOT_ELEVATED),
-        (false, true, false, elevate::DIDNT),
+        (false, true, false, "Sprawl didn't restart as administrator."),
     ] {
         fake(elevated, may, starts);
         let mut n = window(&[r"C:\"]);
@@ -112,8 +112,6 @@ fn already_elevated_not_allowed_and_declined_say_1_0_16_s_words_and_stay() {
         assert_eq!(n.page.said.as_deref(), Some(said));
         assert_eq!(launched().len(), usize::from(!elevated && may), "the prompt is asked for only when it may be");
     }
-    assert_eq!(elevate::ALREADY, "Sprawl is already running as administrator.");
-    assert_eq!(elevate::DIDNT, "Sprawl didn't restart as administrator.");
 }
 
 #[test]
@@ -228,6 +226,35 @@ fn always_run_on_in_a_copy_that_may_not_elevate_says_why_at_start() {
     n.apply_startup_settings(&s, Instant::now());
     assert_eq!(n.page.said, None);
     assert!(launched().is_empty(), "nothing is started once the window is up");
+}
+
+/// Turning "Clean-up commands from your own folders" off takes effect at Save, as 1.0.16's
+/// `admin_flags`: a clean-up already running holds tool commands back from then on.
+#[test]
+fn saving_the_clean_up_commands_switch_applies_it_at_once() {
+    fn get(_: &str) -> bool {
+        false
+    }
+    fn set(_: &str, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = sprawl_advisor::ELEVATED_USER_TOOLS.load(Relaxed);
+    sprawl_advisor::ELEVATED_USER_TOOLS.store(true, Relaxed);
+    let mut n = next();
+    n.admin_io = settings_data::AdminIo { get, set };
+    let env = |_: &Page| settings_data::Env { elevated: true, admin: vec![("adminUserTools", true)], ..settings_data::Env::demo() };
+    assert!(n.open_settings_section(sprawl_shell::prefs::Sec::Scanning, true, env));
+    let dir = temp("admin-tools");
+    let sp = n.settings_open.as_mut().unwrap();
+    sp.draft.store = settings_data::Store::File(dir.path().join("Sprawl").join("settings.ini"));
+    sp.draft.set("adminUserTools", "0");
+    let out = sp.save();
+    assert_eq!(out, settings_page::Outcome::Saved(vec!["adminUserTools"]));
+    n.route_settings_outcome(&WINDOW, out, |_, _| {});
+    let now = sprawl_advisor::ELEVATED_USER_TOOLS.load(Relaxed);
+    sprawl_advisor::ELEVATED_USER_TOOLS.store(before, Relaxed);
+    assert!(!now, "off at once, as the store holds it");
 }
 
 #[test]
