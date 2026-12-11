@@ -85,6 +85,9 @@ pub struct Extras {
     pub(super) progress: Arc<Progress>,
     pub(super) rx: Receiver<Extra>,
     pub(super) gen: u64,
+    /// Growth that came while a review was open, a clean-up ran or a press was held: it joins
+    /// the report when none is (it changes the list, which closes a review and drops ticks).
+    pub(super) held: Vec<Extra>,
 }
 
 impl Drop for Extras {
@@ -308,6 +311,8 @@ impl AdvisorPage {
                 self.cl.borrow_mut().cleanup.tick_forced(key);
                 self.accept_context();
                 self.rebuild_list();
+                // the row's risk is raised and it is sorted again: it may jump
+                self.cl.borrow_mut().flow.rows_moved = true;
             }
             Err(why) => self.note = Some(format!("{} can't be ticked: {why}", f.title)),
         }
@@ -490,22 +495,24 @@ impl AdvisorPage {
         if !self.visible {
             return false;
         }
-        let mut got = Vec::new();
-        let mut gen = None;
-        if let Some(e) = &self.extras {
-            gen = Some(e.gen);
-            while let Ok(x) = e.rx.try_recv() {
-                got.push(x);
-            }
+        let Some(e) = self.extras.as_mut() else { return false };
+        let gen = e.gen;
+        while let Ok(x) = e.rx.try_recv() {
+            e.held.push(x);
         }
-        let Some(gen) = gen.filter(|_| !got.is_empty()) else { return false };
-        if self.report.as_ref().is_none_or(|r| r.tree != gen) {
+        if e.held.is_empty() || self.report.as_ref().is_none_or(|r| r.tree != gen) {
             return false;
         }
-        for x in got {
+        // growth changes the findings: not under an open review, a running clean-up or a press
+        let busy = self.sheet_open() || self.cl.borrow().cleanup.running().is_some() || self.armed.held().is_some();
+        let Some(e) = self.extras.as_mut() else { return false };
+        let (now, later): (Vec<Extra>, Vec<Extra>) = std::mem::take(&mut e.held).into_iter().partition(|x| !busy || matches!(x, Extra::Hidden(_)));
+        e.held = later;
+        let changed = !now.is_empty();
+        for x in now {
             self.take_extra(x);
         }
-        true
+        changed
     }
 
     /// One answer of the read after the report, taken into the report on show.

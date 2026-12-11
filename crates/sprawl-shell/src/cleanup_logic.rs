@@ -802,9 +802,11 @@ pub fn second_try(f: &Finding, counted: bool) -> bool {
     if matches!(f.source, Source::Model(_)) || !f.builtin || f.privacy() || f.other_account() {
         return false;
     }
+    // a "probably N copies" tip is a guess from names and sizes: no byte was compared, so
+    // no copy is made a delete on it
     // the interrupted-link notice names several files and Sprawl must touch none of them: a
     // "tick it anyway" delete would take only the first (Fable backlog P3-5)
-    if matches!(&f.source, Source::Rule(id) if id == sprawl_advisor::dupes::INTERRUPTED || id == clean::RECYCLE_BIN_RULE) {
+    if matches!(&f.source, Source::Rule(id) if id == sprawl_advisor::dupes::INTERRUPTED || id == sprawl_advisor::dupes::LIKELY || id == clean::RECYCLE_BIN_RULE) {
         return false;
     }
     if second_try_place_refused(&PathBuf::from(key(&f.path))) {

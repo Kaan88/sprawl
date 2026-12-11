@@ -47,7 +47,7 @@ use std::time::{Instant, SystemTime};
 use mdshared_ui::controls::checkbox::State as TickState;
 use mdshared_ui::controls::field::FramedField;
 use mdshared_ui::cursor::Cursor;
-use mdshared_ui::dropdown::{Dropdown, Outcome as DdOutcome};
+use mdshared_ui::dropdown::Dropdown;
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::host::{Button, Cx, Event};
 use mdshared_ui::keys::KeyName;
@@ -820,7 +820,7 @@ impl AdvisorPage {
             self.forget_rows();
             self.ai = ai;
             self.cached = Self::cache_with(&r, &self.cl.borrow().memory, self.sort, self.only);
-            self.extras = Some(Extras { progress: a.progress, rx: a.extras, gen: r.tree });
+            self.extras = Some(Extras { progress: a.progress, rx: a.extras, gen: r.tree, held: Vec::new() });
             self.growth_done = false;
             self.extras_done = false;
             self.growth_lens = None;

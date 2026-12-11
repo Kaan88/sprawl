@@ -2036,13 +2036,13 @@ fn a_duplicate_answer_for_a_report_that_is_gone_is_dropped_and_one_waits_for_the
 fn what_is_read_after_the_report_is_taken_only_for_the_report_on_show() {
     let mut pg = page(vec![green("keep")]);
     let (tx, rx) = channel();
-    pg.extras = Some(Extras { progress: Progress::new(), rx, gen: 99 });
+    pg.extras = Some(Extras { progress: Progress::new(), rx, gen: 99, held: Vec::new() });
     tx.send(Extra::Hidden(None)).unwrap();
     pg.visible = true;
     assert!(!pg.poll_extras(), "an answer for another report is dropped");
     assert!(pg.report.as_ref().unwrap().hidden.is_none());
     let (tx, rx) = channel();
-    pg.extras = Some(Extras { progress: Progress::new(), rx, gen: 1 });
+    pg.extras = Some(Extras { progress: Progress::new(), rx, gen: 1, held: Vec::new() });
     let h = sprawl_advisor::hidden::HiddenSpace { used: 10 << 30, scanned: 4 << 30, gap: 6 << 30, notable: true, parts: vec![] };
     tx.send(Extra::Hidden(Some(h))).unwrap();
     pg.visible = false;
@@ -2053,7 +2053,7 @@ fn what_is_read_after_the_report_is_taken_only_for_the_report_on_show() {
     // a scan that replaces the report stops the read
     let progress = Progress::new();
     let (_tx, rx) = channel::<Extra>();
-    pg.extras = Some(Extras { progress: progress.clone(), rx, gen: 1 });
+    pg.extras = Some(Extras { progress: progress.clone(), rx, gen: 1, held: Vec::new() });
     pg.start_analysis();
     assert!(progress.is_cancelled() && pg.extras.is_none());
 }
@@ -2249,4 +2249,60 @@ fn a_pick_in_a_dropdown_swallows_the_second_press_of_a_double_click() {
     let tick = hit_rect(&pg, &Hit::Tick(k(&pg, 0))).expect("a tick");
     pg.handle(&Event::Press { x: tick.cx(), y: tick.cy(), button: Button::Left, clicks: 2 });
     assert!(pg.held().is_none(), "the rest of the double-click that chose lands on nothing");
+}
+
+#[test]
+fn growth_that_arrives_under_a_review_or_a_press_waits_and_changes_neither_the_ticks_nor_the_review() {
+    let s = Scratch::new("growth-wait");
+    s.file("big/a.bin", &vec![1u8; 4096]);
+    let mut pg = page_on(&s, vec![green("keep")]);
+    pg.visible = true;
+    pg.cl.borrow_mut().cleanup.no_ticks(1);
+    let t = pg.analysed.clone().unwrap();
+    let node = sprawl_advisor::find_path(&t, &s.0.join("big")).unwrap();
+    let growth = || sprawl_advisor::growth::Growth {
+        since: Some(SystemTime::now() - Duration::from_secs(9 * 86_400)),
+        grew: vec![sprawl_advisor::growth::Grower { node, delta: 2 << 30, moved: 0, why: vec![] }],
+        ..Default::default()
+    };
+    let (tx, rx) = channel();
+    pg.extras = Some(Extras { progress: Progress::new(), rx, gen: 1, held: Vec::new() });
+    let k0 = k(&pg, 0);
+    pg.act(&Hit::Tick(k0.clone()));
+    pg.act(&Hit::Review);
+    assert!(pg.sheet_open());
+    tx.send(Extra::Growth(Some(growth()))).unwrap();
+    assert!(!pg.poll_extras(), "waits for the review");
+    assert!(pg.sheet_open() && ticked(&pg).contains(&k0), "the review and the tick are as they were");
+    assert_eq!(pg.report.as_ref().unwrap().findings.len(), 1);
+    // a hidden-space answer has no such effect and is taken at once
+    tx.send(Extra::Hidden(None)).unwrap();
+    pg.poll_extras();
+    // the review closed: it joins, and the user's tick stays
+    pg.act(&Hit::Flow(FlowHit::Back));
+    assert!(pg.poll_extras());
+    assert_eq!(pg.report.as_ref().unwrap().findings.len(), 2, "the growth finding joined");
+    assert!(ticked(&pg).contains(&k0), "the tick stayed");
+}
+
+#[test]
+fn a_probably_n_copies_tip_is_not_ticked_on_a_second_click() {
+    let s = Scratch::new("likely");
+    let dir = s.file(r"Users\Ada\Stuff\a.bin", &[7u8; 64]).parent().unwrap().to_path_buf();
+    let mut likely = tip_at(dir);
+    likely.source = Source::Rule(sprawl_advisor::dupes::LIKELY.into());
+    let pg = page_on(&s, vec![likely]);
+    assert!(!pg.may_tick_anyway(0));
+}
+
+#[test]
+fn a_second_click_that_sorts_the_row_again_swallows_the_rest_of_a_double_click() {
+    let s = Scratch::new("jump");
+    let dir = s.file(r"Users\Ada\Stuff\a.bin", &[7u8; 64]).parent().unwrap().to_path_buf();
+    let mut pg = page_on(&s, vec![tip_at(dir)]);
+    let k0 = k(&pg, 0);
+    pg.act(&Hit::TickAnyway(k0.clone()));
+    pg.cl.borrow_mut().flow.rows_moved = false;
+    pg.act(&Hit::TickAnyway(k0));
+    assert!(pg.cl.borrow_mut().flow.row_press(2), "a double-click's next press lands on nothing");
 }
