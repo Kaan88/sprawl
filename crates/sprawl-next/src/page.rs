@@ -105,7 +105,7 @@ impl StripLine {
 }
 
 /// The footer's line before anything else is said there.
-const FOOT_TIP: &str = "Preview of the port: the map, Advisor and Cleaners come next. Nothing here deletes, renames or moves a file.";
+const FOOT_TIP: &str = "Tip: press F1 for the shortcuts, or right-click a row for its menu.";
 /// The settings key of the results table's columns: widths, sort, order and the hidden ones,
 /// as the toolkit's table writes them. A key of this front end's own, so the WinUI front end's
 /// `searchColsHidden` is left as it is.
@@ -465,6 +465,9 @@ pub struct Page {
     /// The row menu, while it is open.
     pub row_menu: Option<RowMenu>,
     pub help_card: Option<crate::help::Card>,
+    /// What a newer signed release says, while it is offered (Help > Check for Updates, or the
+    /// automatic look).
+    pub update_bar: Option<crate::update_bar::UpdateBar>,
     pub about_scroll: crate::help::Scroll,
     /// The scan on screen, whole, and the filter box's view of it while a filter is on (its
     /// pattern with it).
@@ -556,6 +559,7 @@ impl Page {
             table,
             col_menu: None,
             help_card: None,
+            update_bar: None,
             about_scroll: crate::help::Scroll::default(),
             scroll: 0.0,
             places: Vec::new(),
@@ -712,6 +716,14 @@ impl Page {
         crate::listing::set_units(name);
         self.settings.remember("units", name);
         self.options_menu();
+        self.touch();
+    }
+
+    /// Help > Check for Updates Automatically was turned over: the setting is kept in the
+    /// page's copy and the Help menu ticks it.
+    pub fn set_updates_switch(&mut self, on: bool) {
+        self.settings.remember("oUpdates", if on { "1" } else { "0" });
+        self.strip.set_menu(2, menus::help(&self.settings));
         self.touch();
     }
 
@@ -1184,7 +1196,7 @@ impl Page {
         let help = help_list();
         let intro = self.field.text().trim().is_empty();
         // the introduction is one line when it fits, else two (the sentences apart)
-        const FIRST: &str = "to find it in this scan (and the places this preview reads: Search in lists them).";
+        const FIRST: &str = "to find it in this scan (and the places Search in lists).";
         const SECOND: &str = "The filters under the box write their words into it. Or start from an example:";
         let lead = p.measure(Face::Semibold, 13.0, "Type a name") + 4.0;
         let one_line = lead + p.measure(Face::Ui, 13.0, &format!("{FIRST} {SECOND}")) + 40.0 <= l.rows.w;
@@ -1727,6 +1739,14 @@ impl Page {
         };
         if !hides_footer {
             p.text(Face::Ui, 12.0, 24.0, l.foot.cy(), &left, pal.faint, (l.foot.w - 72.0 - right_w).max(0.0));
+        }
+
+        if let Some(bar) = &mut self.update_bar {
+            // above the footer, and above the map's room where one shows: the map's 3D frame is
+            // a layer the bar cannot be drawn over, and under a bar it would fall back to a
+            // read-back picture for as long as the offer stays
+            let bottom = if l.map_bar.h > 0.0 { l.map_bar.y.min(l.foot.y) } else { l.foot.y };
+            bar.paint(p, window, l.pane.y + 8.0, bottom, &pal, &ink, self.high_contrast);
         }
 
         // the popups, over everything else: the boxes' edit menus, the picker's list, the
