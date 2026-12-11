@@ -141,6 +141,8 @@ struct Geometry {
     back: Rect,
     find: Rect,
     rail: Vec<(Rect, Hit)>,
+    /// How many section rows were drawn with a chevron (they promise sub-entries).
+    chevrons: usize,
     reset: Rect,
     cancel: Rect,
     save: Rect,
@@ -724,7 +726,10 @@ impl SettingsPage {
             }
             let face = if open && alone.is_some() { Face::Semibold } else { Face::Ui };
             p.text(face, 13.5, ic.right() + 11.0, row.cy(), sec.title(), pal.text, row.w - 60.0);
-            if !open {
+            // the chevron promises sub-entries: only where opening the section would list some
+            let listed = if *sec == Sec::Theme { settings_theme::GROUP_NAMES.len() } else { settings_data::groups(*sec).len() };
+            if !open && alone.is_some() && listed > 1 {
+                self.geo.chevrons += 1;
                 p.icon(glyph::RIGHT, 10.0, row.right() - 14.0, row.cy(), pal.faint);
             }
             self.geo.rail.push((row, Hit::Section(i)));
@@ -2774,5 +2779,32 @@ mod tests {
                 assert!(r.page.group_rect(g).h > 0.0, "the group the hit went to is in the rail");
             }
         }
+    }
+
+    #[test]
+    fn section_chevrons_show_only_where_opening_would_list_groups() {
+        let wide = (1360.0, 860.0);
+        for sec in [Sec::History, Sec::Search, Sec::Theme, Sec::Data] {
+            let mut r = Rig::new(wide, 1.0, true);
+            open(&mut r, sec);
+            assert_eq!(r.page.geo.chevrons, 0, "{sec:?}: no chevron in the wide rail");
+        }
+        for sec in [Sec::History, Sec::Search, Sec::Theme] {
+            let mut r = Rig::new(crate::page::MIN_SIZE, 1.0, true);
+            open(&mut r, sec);
+            // every other section but Data (one group) and AI-style single-group ones has one
+            let multi = Sec::ALL.iter().enumerate().filter(|(i, s)| *i != r.page.section() && (**s == Sec::Theme || settings_data::groups(**s).len() > 1)).count();
+            assert_eq!(r.page.geo.chevrons, multi, "{sec:?}: narrow chevrons");
+            assert!(multi > 0);
+        }
+        // the same frame as the sub-entries: a resize flips them with the list
+        let mut r = Rig::new(wide, 1.0, true);
+        open(&mut r, Sec::History);
+        r.size = crate::page::MIN_SIZE;
+        draw_once(&mut r);
+        assert!(r.page.geo.chevrons > 0);
+        r.size = wide;
+        draw_once(&mut r);
+        assert_eq!(r.page.geo.chevrons, 0);
     }
 }
