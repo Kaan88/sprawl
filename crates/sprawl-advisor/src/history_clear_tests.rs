@@ -503,7 +503,7 @@ fn a_clear_matches_its_count_whichever_spelling_the_folder_was_given_in() {
         unmark();
         prepare(&round(&a, 8), ago(200), false).save(spelling, u64::MAX).unwrap();
         let counted = count(spelling).unwrap();
-        assert!(counted.shown_files().iter().all(|f| f.starts_with(&counted.shown_files()[0].parent().unwrap())));
+        assert!(counted.shown_files().iter().all(|f| f.starts_with(counted.shown_files()[0].parent().unwrap())));
         let cleared = clear_counted(&base, &counted).unwrap();
         assert_eq!((cleared.deleted, cleared.newer), (counted.to_clear, 0), "{what}, the other way: {cleared:?}");
     }

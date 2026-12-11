@@ -1940,7 +1940,8 @@ mod tests {
         use sprawl_advisor::history::Counted;
         use sprawl_shell::history_disk::HistoryDisk;
         let ctrl_s = |p: &mut SettingsPage| { p.key(&KeyName::Char('s'), Mods { ctrl: true, ..Mods::default() }, None); };
-        let presses: [(&str, &dyn Fn(&mut Rig)); 10] = [
+        type Press<'a> = (&'a str, &'a dyn Fn(&mut Rig));
+        let presses: [Press; 10] = [
             ("a setting", &|r| { r.toggle("snapshots"); }),
             ("Save", &|r| { r.page.hit_done(Hit::Save); }),
             ("Ctrl+S", &|r| ctrl_s(&mut r.page)),
