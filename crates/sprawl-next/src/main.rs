@@ -334,6 +334,8 @@ enum KeyAct {
     Menu,
     /// Open the results.
     Open,
+    /// Copy the results as files.
+    CopyFiles,
 }
 
 /// What a secondary press on a Search result opens ([`Next::search_menu`]).
@@ -2582,6 +2584,49 @@ impl Next {
         }
     }
 
+    fn search_copy_files(
+        &mut self,
+        mut probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
+        copy: impl FnOnce(&[PathBuf]) -> bool,
+    ) {
+        self.page.said = Some(sprawl_shell::clipboard::copy_search_files(
+            self.page.target_row_count(),
+            || {
+                let mut seen = std::collections::HashSet::new();
+                let mut paths = Vec::new();
+                for row in self.page.target_rows() {
+                    let Some((place, _)) = self.page.hits.item(row) else { continue };
+                    let Some(path) = self.search_row_path(row) else { continue };
+                    let live_scan = place.scan && place.nodes.as_ref().is_some_and(|n| n.tree.method != sprawl_core::ScanMethod::Csv);
+                    let use_ = if live_scan { RowUse::Open } else { RowUse::Verified };
+                    // Check every origin, even when a path is also listed by another place.
+                    with_verified(&path, &[], use_, &mut probe, |verified, _| {
+                        if seen.insert(path.path_key()) {
+                            paths.push(verified.to_path_buf());
+                        }
+                    })?;
+                }
+                Ok(paths)
+            },
+            copy,
+        ));
+    }
+
+    fn export_file_types(&mut self, documents: &Path, stamp: &str) {
+        let Some(tree) = self.page.shown_tree().cloned() else { return };
+        let current = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body());
+        let shown = current.and_then(|body| body.file_types(&tree));
+        let note = if let Some(rows) = shown {
+            commands_logic::save_types(documents, stamp, rows)
+        } else {
+            let alloc: Vec<_> = tree.nodes.iter().map(|n| n.allocated).collect();
+            let mut rows = sprawl_shell::tables_logic::ext_rows(&tree, &alloc);
+            sprawl_shell::tables_logic::sort_ext_rows(&mut rows, sprawl_shell::tables_logic::DEFAULT_SORTS.exts);
+            commands_logic::save_types(documents, stamp, &rows)
+        };
+        self.page.said = Some(note);
+    }
+
     /// What the rows of the page shown are called in a note: Search's results, a view's rows.
     fn row_word(&self) -> &'static str {
         if self.page.on_search() {
@@ -2603,7 +2648,7 @@ impl Next {
     }
 
     fn refuses_bench_command(&self, cmd: Cmd) -> bool {
-        self.bench.is_some() && matches!(cmd, Cmd::ExportCsv | Cmd::SaveMap | Cmd::NewInstance | Cmd::SelectFolder | Cmd::OpenCsv | Cmd::Explore | Cmd::CommandPrompt)
+        self.bench.is_some() && matches!(cmd, Cmd::ExportCsv | Cmd::ExportTypes | Cmd::SaveMap | Cmd::NewInstance | Cmd::SelectFolder | Cmd::OpenCsv | Cmd::Explore | Cmd::CommandPrompt)
     }
 
     /// Runs a command of the menu bar (or its shortcut).
@@ -2642,6 +2687,7 @@ impl Next {
                 self.run_row_action(cx, action);
             }
             Cmd::CopyPath => self.file_copy_path(copy_paths),
+            Cmd::ExportTypes => self.export_file_types(&user_dir("Documents"), &stamp()),
             Cmd::ExportCsv => {
                 // WizTree's format, so the file loads back here or in WizTree; as the WinUI
                 // front end, nothing with no scan on screen. One export at a time, into a file
@@ -2681,7 +2727,7 @@ impl Next {
                 self.switch("oAuto", on);
             }
             Cmd::Sort(_) | Cmd::Reverse | Cmd::SortTitle(_) => unreachable!("handled by dispatch_options"),
-            Cmd::View(ViewCmd::CopyInfo) => self.copy_info(&view_of(cx)),
+            Cmd::View(ViewCmd::CopyInfo) => self.copy_info(&view_of(cx), platform::set_clipboard_text),
             // folding and the parent are Tree View's, whichever tab is shown
             Cmd::View(v) => self.tree_command(&view_of(cx), cx.now(), v),
             Cmd::ShowTypes => {
@@ -2717,6 +2763,9 @@ impl Next {
         let help = self.page.help_shown();
         if help && self.page.focus == Focus::Rows {
             self.page.focus = Focus::Field;
+        }
+        if self.page.focus == Focus::Rows && name == KeyName::Char('c') && mods.ctrl && !mods.shift && !mods.alt {
+            return if repeat { KeyAct::Done } else { KeyAct::CopyFiles };
         }
         let rows = self.page.live() && !self.page.hits.rows.is_empty();
         if !rows && self.page.focus == Focus::Rows && name != KeyName::Escape {
@@ -3296,15 +3345,31 @@ impl Next {
         Some(done)
     }
 
-    /// File > Copy file and size info: the rows on screen of the table shown; a tab with no
-    /// table of the scan's files (Search, Cleaners) says so.
-    fn copy_info(&mut self, view: &View) {
+    /// File > Copy file and size info: the displayed rows of the scan in the current tab.
+    fn copy_info(&mut self, view: &View, copy: impl FnOnce(&str) -> bool) {
         let tab = self.page.tab;
-        if self.page.slots.get(tab).is_some_and(|s| s.has_table()) {
+        if self.page.on_search() {
+            self.copy_search_info(copy);
+        } else if self.page.slots.get(tab).is_some_and(|s| s.has_table()) {
             self.view_command(view, tab, ViewCmd::CopyInfo);
         } else {
             self.refuse(COPY_INFO_REFUSAL);
         }
+    }
+
+    fn copy_search_info(&mut self, copy: impl FnOnce(&str) -> bool) {
+        let Some(tree) = self.page.shown_tree() else { return };
+        let rows = self.page.hits.rows.iter().filter_map(|&row| {
+            let (place, id) = self.page.hits.item(row)?;
+            let nodes = place.nodes.as_ref().filter(|n| place.scan && Arc::ptr_eq(&n.tree, tree))?;
+            nodes.of.get(id as usize).map(|&node| node as usize)
+        });
+        let text = commands_logic::copy_info(tree, rows, listing::size);
+        self.page.said = Some(if copy(&text) {
+            "Copied the visible rows to the clipboard".into()
+        } else {
+            "Couldn't put the rows on the clipboard.".into()
+        });
     }
 
     fn worker_note(&mut self, note: Result<String, String>) {
@@ -4061,6 +4126,9 @@ impl Next {
                     KeyAct::Done => {}
                     KeyAct::Menu => return self.menu_key(cx, &l),
                     KeyAct::Open => self.open_search_rows(cx),
+                    KeyAct::CopyFiles => self.search_copy_files(drives::volume_stamp, |paths| {
+                        winicon::hwnd(cx.window()).is_some_and(|owner| sprawl_shell::clipboard::copy_files(owner, paths))
+                    }),
                 }
                 cx.request_redraw_all();
             }
@@ -4906,7 +4974,7 @@ fn seal_diagnostic_profile() {
 }
 
 /// What File > Copy file and size info says on a tab with no table of the scan's files.
-const COPY_INFO_REFUSAL: &str = "Copy file and size info: open Tree View or File View first.";
+const COPY_INFO_REFUSAL: &str = "Copy file and size info: open Tree View, File View or Search first.";
 
 /// A picture or timed run is sealed. An interactive run can use its own profile.
 fn run_policy(a: &Args) -> cleaners_page::Policy {
@@ -5029,6 +5097,31 @@ mod tests {
         let scope = n.export_scope().unwrap().unwrap();
         assert!(Arc::ptr_eq(&scope, &filtered), "the filter's view, as the WinUI front end exports its shown tree");
         assert_eq!(scope.nodes[ROOT].size, 10);
+    }
+
+    #[test]
+    fn file_types_export_writes_the_visible_scan_once_at_the_release_name() {
+        let dir = temp("export-types");
+        let stamp = "2026-12-10 10.15";
+        let path = dir.path().join("Sprawl file types 2026-12-10 10.15.csv");
+        let mut n = next();
+        n.export_file_types(dir.path(), stamp);
+        assert!(!path.exists());
+
+        let mut whole = tree_of(&[("a.mp4", 0, 10, false), ("b.txt", 0, 20, false)]);
+        whole.nodes[2].allocated = 512;
+        n.page.filtered = Some(("*.txt".into(), Arc::new(sprawl_core::filter_tree(&whole, "*.txt"))));
+        n.page.tree = Some(Arc::new(whole));
+        n.export_file_types(dir.path(), stamp);
+        let csv = "Extension,File Type,Percent,Size,Allocated,Files\r\n\"txt\",\"Text Document\",100.0,20,512,1\r\n";
+        assert_eq!(std::fs::read(&path).unwrap(), csv.as_bytes());
+        assert_eq!(n.page.said, Some(format!("Saved {}", path.display())));
+
+        std::fs::write(&path, "existing file").unwrap();
+        n.export_file_types(dir.path(), stamp);
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing file");
+        assert!(n.page.said.as_deref().unwrap().starts_with("Couldn't save: "));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -8444,6 +8537,78 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_copies_files_only_when_the_search_rows_have_the_keyboard() {
+        let mut n = stamped_search();
+        let l = n.page.lay(WINDOW.w, WINDOW.h);
+        let mods = Mods { ctrl: true, ..Mods::default() };
+        n.page.focus = Focus::Field;
+        assert_eq!(n.search_key(KeyName::Char('c'), mods, false, &l), KeyAct::Unused);
+        n.page.focus = Focus::Rows;
+        assert_eq!(n.search_key(KeyName::Char('c'), Mods { shift: true, ..mods }, false, &l), KeyAct::Unused);
+        assert_eq!(n.search_key(KeyName::Char('c'), mods, false, &l), KeyAct::CopyFiles);
+        n.search_copy_files(|_| Some(disk_stamp(1)), |paths| {
+            assert_eq!(paths, [PathBuf::from(r"D:\Work\report.pdf")]);
+            true
+        });
+        assert_eq!(n.page.said.as_deref(), Some("1 copied as a file: Paste in Explorer to copy it."));
+    }
+
+    #[test]
+    fn search_file_copy_checks_every_origin_before_using_the_clipboard() {
+        let mut n = stamped_search();
+        let (_, id) = n.page.hits.rows[0];
+        let mut other = find::of_scan(Arc::new(fixture_tree(r"D:\Work", "report.pdf")));
+        other.scan = false;
+        other.volume = Some(disk_stamp(2));
+        n.page.hits.places.push(Arc::new(other));
+        n.page.hits.rows.push((1, id));
+        n.page.toggle_all();
+
+        n.search_copy_files(|_| Some(disk_stamp(1)), |_| panic!("copied a path from a swapped drive"));
+        assert_eq!(n.page.said.as_deref(), Some(ROW_DRIVE_CHANGED));
+
+        let saved = Arc::get_mut(&mut n.page.hits.places[1]).unwrap();
+        saved.saved = Some(std::time::SystemTime::UNIX_EPOCH);
+        saved.volume = None;
+        n.search_copy_files(|_| Some(disk_stamp(1)), |_| panic!("copied an unverified saved scan"));
+        assert_eq!(n.page.said.as_deref(), Some(ROW_VOLUME_UNRECORDED));
+
+        Arc::get_mut(&mut n.page.hits.places[1]).unwrap().volume = Some(disk_stamp(1));
+        n.search_copy_files(|_| Some(disk_stamp(1)), |paths| {
+            assert_eq!(paths, [PathBuf::from(r"D:\Work\report.pdf")], "the duplicate is copied once after both origins pass");
+            false
+        });
+        assert!(n.page.said.as_deref().unwrap().starts_with("Couldn't put the results on the clipboard"));
+    }
+
+    #[test]
+    fn search_copy_info_writes_all_listed_on_scan_rows_in_order() {
+        let mut n = next();
+        let mut tree = tree_of(&[("a.bin", 0, 12, false), ("b.bin", 0, 34, false)]);
+        tree.nodes[1].allocated = 512;
+        tree.nodes[2].allocated = 1024;
+        let tree = Arc::new(tree);
+        let scan = find::of_scan(tree.clone());
+        let item = |name| (1..scan.ix.len() as u32).find(|&id| scan.ix.name(id) == name).unwrap();
+        let (a, b) = (item("a.bin"), item("b.bin"));
+        let mut other = find::of_scan(tree.clone());
+        other.scan = false;
+        n.page.tree = Some(tree);
+        n.page.hits.places = vec![Arc::new(scan), Arc::new(other)];
+        n.page.hits.rows = vec![(0, b), (1, a), (0, a)];
+        n.page.toggle_pick(2);
+
+        let size = listing::size;
+        let want = format!("Name\tSize\tAllocated\tItems\tFiles\r\nC:\\fixture\\b.bin\t{}\t{}\t1\t1\r\nC:\\fixture\\a.bin\t{}\t{}\t1\t1\r\n",
+            size(34), size(1024), size(12), size(512));
+        n.copy_info(&WINDOW, |s| {
+            assert_eq!(s, want);
+            true
+        });
+        assert_eq!(n.page.said.as_deref(), Some("Copied the visible rows to the clipboard"));
+    }
+
+    #[test]
     fn pending_results_do_not_take_focus_or_move_the_keyboard_row() {
         let (mut n, _dir) = searched();
         let l = n.page.lay(WINDOW.w, WINDOW.h);
@@ -9064,7 +9229,7 @@ mod tests {
     fn the_file_commands_on_a_tab_with_no_table_say_so_or_act_on_tree_view() {
         let mut n = next();
         n.page.tab = page::CLEANERS_TAB;
-        n.copy_info(&WINDOW);
+        n.copy_info(&WINDOW, |_| panic!("Cleaners has no scan table"));
         assert_eq!(n.page.said.as_deref(), Some(COPY_INFO_REFUSAL));
         // Select Parent from Cleaners acts on Tree View's own row, as from Search
         let a = fixture();
@@ -9285,7 +9450,7 @@ mod tests {
         n.tree_command(&WINDOW, Instant::now(), ViewCmd::ExpandAll);
         let waiting = preparing_note(page::TREE_TAB);
         assert!(pg.borrow().bar_pieces().first().is_some_and(|p| p.keep && p.text == waiting));
-        n.copy_info(&WINDOW);
+        n.copy_info(&WINDOW, |_| panic!("Cleaners has no scan table"));
         let mut gfx = Gfx::new();
         let mut bmp = mdshared_text::Bitmap::new(900, 560);
         let view = View { w: 900.0, h: 560.0, ..WINDOW };

@@ -176,6 +176,11 @@ pub trait Body {
         None
     }
 
+    /// The File Types pane's rows in their current order for the shown scan.
+    fn file_types(&self, _tree: &Arc<Tree>) -> Option<&[sprawl_shell::tables_logic::ExtRow]> {
+        None
+    }
+
     /// A command from another tab acts on this body's tree with the row the user had there: node
     /// `node` becomes the row this body is on, its folders opened. `redraw` when it did;
     /// `preparing` when this body's rows are not made yet; `refused` when it has no such thing.

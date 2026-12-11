@@ -857,6 +857,11 @@ impl<V: Listing> Body for ViewBody<V> {
         self.view.primary().filter(|&n| n < scan.tree.nodes.len())
     }
 
+    fn file_types(&self, tree: &Arc<Tree>) -> Option<&[sprawl_shell::tables_logic::ExtRow]> {
+        let scan = self.view.scan()?;
+        Arc::ptr_eq(tree, &scan.tree).then(|| self.view.types().rows.as_slice())
+    }
+
     fn carry(&mut self, node: usize, pane: Rect, f: &Frame) -> Done {
         self.ensure(f.tree);
         if self.view.scan().is_none() {
@@ -954,7 +959,7 @@ impl<V: Listing> Body for ViewBody<V> {
             }
             ViewCmd::CopyInfo => {
                 let Some(scan) = self.view.scan() else { return Done { refused: true, ..Done::default() } };
-                let text = commands_logic::copy_info(&scan.tree, &scan.alloc, &self.view.copy_rows(), |_| true, listing::size);
+                let text = commands_logic::copy_info(&scan.tree, self.view.copy_rows().into_iter().map(|r| r.0), listing::size);
                 Done { redraw: true, copy: Some((text, "Copied the visible rows to the clipboard".into())), ..Done::default() }
             }
             other => match self.view.tree_command(other, pane) {

@@ -130,14 +130,11 @@ pub fn map_folder(t: &Tree, n: usize) -> usize {
     if t.nodes[n].is_dir { n } else { t.nodes[n].parent.unwrap_or(ROOT) }
 }
 
-pub fn copy_info(t: &Tree, alloc: &[u64], rows: &[(usize, usize)], scan_row: impl Fn(&(usize, usize)) -> bool, size: impl Fn(u64) -> String) -> String {
+pub fn copy_info(t: &Tree, rows: impl IntoIterator<Item = usize>, size: impl Fn(u64) -> String) -> String {
     let mut s = String::from("Name\tSize\tAllocated\tItems\tFiles\r\n");
-    for &(n, d) in rows {
-        if !scan_row(&(n, d)) {
-            continue;
-        }
+    for n in rows {
         let node = &t.nodes[n];
-        s += &format!("{}\t{}\t{}\t{}\t{}\r\n", t.path_of(n).display(), size(node.size), size(alloc[n]), node.items(), node.files);
+        s += &format!("{}\t{}\t{}\t{}\t{}\r\n", t.path_of(n).display(), size(node.size), size(node.allocated), node.items(), node.files);
     }
     s
 }
@@ -153,6 +150,12 @@ pub fn export_types(exts: &[impl AsExtRow]) -> String {
         s += &format!("\"{}\",\"{}\",{:.1},{},{},{}\r\n", e.ext, file_type(e.ext), e.percent, e.size, e.alloc, e.files);
     }
     s
+}
+
+/// Both front ends use the same timestamped name and refuse any existing destination.
+pub fn save_types(dir: &Path, stamp: &str, exts: &[impl AsExtRow]) -> String {
+    let path = dir.join(format!("Sprawl file types {stamp}.csv"));
+    save_result(&path, sprawl_advisor::write_local(&path, export_types(exts).as_bytes(), false))
 }
 
 pub fn save_result(path: &Path, res: std::io::Result<()>) -> String {

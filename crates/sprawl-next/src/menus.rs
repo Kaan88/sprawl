@@ -50,6 +50,8 @@ pub enum Cmd {
     CopyPath,
     /// File, Export to .CSV file... (Ctrl+Shift+E): the scan on screen, in WizTree's format.
     ExportCsv,
+    /// File, Export File Types to CSV file... (Ctrl+Shift+X).
+    ExportTypes,
     Exit,
     /// Options, Settings... (Ctrl+Shift+S): the Settings page over the window.
     Settings,
@@ -164,8 +166,7 @@ fn file_nodes() -> Vec<Node<Cmd>> {
         off("Wipe Free Space on the Selected Drive...", ""),
         on(Cmd::ExportCsv, "Export to .CSV file...", "Ctrl+Shift+E").sep(),
         on(Cmd::View(ViewCmd::CopyInfo), "Copy file and size info to clipboard", "Ctrl+Shift+C"),
-        // the file-types table's export writes a file of the user's choosing: not in this build yet
-        off("Export File Types to CSV file...", "Ctrl+Shift+X"),
+        on(Cmd::ExportTypes, "Export File Types to CSV file...", "Ctrl+Shift+X"),
         on(Cmd::Exit, "Exit", "Alt+F4").sep(),
     ])
 }
@@ -272,6 +273,7 @@ pub fn shortcut(key: &KeyName, m: Mods) -> Option<Cmd> {
         KeyName::Char('p') if ctrl => Cmd::CommandPrompt,
         KeyName::Char('p') if ctrl_shift => Cmd::CopyPath,
         KeyName::Char('e') if ctrl_shift => Cmd::ExportCsv,
+        KeyName::Char('x') if ctrl_shift => Cmd::ExportTypes,
         KeyName::Char('s') if ctrl_shift => Cmd::Settings,
         KeyName::Char('h') if ctrl => Cmd::ShowHeader,
         KeyName::F(9) if plain => Cmd::MapSwitch("oTreemap"),
@@ -313,6 +315,14 @@ mod tests {
     }
 
     #[test]
+    fn the_file_types_menu_item_and_shortcut_run_the_same_command() {
+        let menu = file_nodes();
+        assert!(rows(&menu).contains(&("Export File Types to CSV file...".into(), "Ctrl+Shift+X".into(), true)));
+        assert_eq!(shortcut(&KeyName::Char('x'), Mods { ctrl: true, shift: true, ..Mods::default() }), Some(Cmd::ExportTypes));
+        assert_eq!(shortcut(&KeyName::Char('x'), Mods { ctrl: true, ..Mods::default() }), None);
+    }
+
+    #[test]
     fn every_shortcut_a_working_row_shows_is_a_key_that_runs_it() {
         let s = Settings::default();
         let menus = [file_nodes(), options_nodes(&s, Ticks::from(&s)), help_nodes(&s)];
@@ -342,7 +352,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 24, "Ctrl+Shift+S, F5, F3, Ctrl+O, N, F, Shift+F, E, P, Shift+P, Shift+E, H, F4, Shift+F4, F6, Shift+F6, F8 and Ctrl+Shift+C; the map's F9, Ctrl+Shift+T, Ctrl+Shift+N, F10, F11 and Ctrl+S");
+        assert_eq!(checked, 25);
         assert_eq!(shortcut(&KeyName::Char('5'), Mods { ctrl: true, ..Mods::default() }), Some(Cmd::Tab(3)), "Ctrl+5 is Cleaners, as in the WinUI front end");
         assert_eq!(shortcut(&KeyName::Char('4'), Mods { ctrl: true, ..Mods::default() }), None, "Ctrl+4 was the hidden About tab's");
     }
