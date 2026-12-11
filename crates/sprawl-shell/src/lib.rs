@@ -29,3 +29,4 @@ pub mod coverage;
 pub mod navigation;
 pub mod help;
 pub mod explorer;
+pub mod jobs;
