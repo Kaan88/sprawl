@@ -136,8 +136,8 @@ fn map_tweaks_and_ctrl_t_route_to_treemap_settings() {
     let (_, r) = n.page.map.bar_rects.iter().find(|(item, _)| *item == map::BarItem::Tweaks).unwrap();
     let (x, y) = (r.cx(), r.cy());
     let now = Instant::now();
-    assert!(n.map_event(&WINDOW, now, &Event::Press { x, y, button: Button::Left, clicks: 1 }).0);
-    assert_eq!(n.map_event(&WINDOW, now, &Event::Release { x, y, button: Button::Left }), (true, map_host::Redraw::Tweaks));
+    assert!(n.map_event(&WINDOW, now, &Event::Press { x, y, button: Button::Left, clicks: 1 }, Duration::from_millis(500)).0);
+    assert_eq!(n.map_event(&WINDOW, now, &Event::Release { x, y, button: Button::Left }, Duration::from_millis(500)), (true, map_host::Redraw::Tweaks));
     let cmd = window_shortcut(&key(KeyName::Char('t'), true, false)).unwrap().0;
     assert_eq!(cmd, Cmd::Tweaks);
     let section = settings_host::command_section(cmd).unwrap();

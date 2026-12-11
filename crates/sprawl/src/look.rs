@@ -1592,15 +1592,7 @@ pub(crate) fn tree_share(width: f64) -> f64 {
     }
 }
 
-/// The map's share of the height beside the tables (which have 1): less on the Search tab in a
-/// short window, where the results need the rows. 0 for the height: not known yet.
-pub(crate) fn map_share(search: bool, height: f64) -> f64 {
-    if search && height > 0.0 && height < 800.0 {
-        0.6
-    } else {
-        1.25
-    }
-}
+pub(crate) use sprawl_shell::commands_logic::map_share;
 
 /// The window's smallest size in view pixels (see [`State::min_size`]).
 pub(crate) const MIN_WINDOW: (f64, f64) = (1000.0, 600.0);

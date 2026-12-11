@@ -277,7 +277,7 @@ mod tests {
             ("Page Up+Page Down", "A page at a time", vec![(K::PageUp, Move(Nav::PageUp)), (K::PageDown, Move(Nav::PageDown))], Mods::default()),
             ("Home+End", "First or last row", vec![(K::Home, Move(Nav::Home)), (K::End, Move(Nav::End))], Mods::default()),
             ("Left+Right", "Fold or move between folders (Tree View)", vec![(K::Left, Fold), (K::Right, Fold)], Mods::default()),
-            ("Enter", "Toggle a folder or open a Search result", vec![(K::Enter, Enter)], Mods::default()),
+            ("Enter", "Toggle a folder or open a Search result; Ctrl+Enter shows a result in the tree", vec![(K::Enter, Enter)], Mods::default()),
             ("*", "Expand the picked branch (Tree View)", vec![(K::Char('*'), ExpandBranch)], Mods::default()),
             ("Ctrl+A", "Pick all rows (Tree and File View)", vec![(K::Char('a'), SelectAll)], Mods { ctrl: true, ..Mods::default() }),
             ("Esc", "Clear picks or return to the Search box", vec![(K::Escape, Escape)], Mods::default()),

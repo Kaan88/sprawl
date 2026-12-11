@@ -26,3 +26,4 @@ pub mod cleaners_rows;
 pub mod coverage;
 pub mod navigation;
 pub mod help;
+pub mod explorer;

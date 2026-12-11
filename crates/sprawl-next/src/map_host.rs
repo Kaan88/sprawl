@@ -77,6 +77,10 @@ impl Next {
     /// The node the views have picked (the shown tab's primary row, else Tree View's), lit on
     /// the map.
     fn map_selected(&mut self) -> Option<usize> {
+        if self.page.on_search() {
+            let row = *self.page.hits.rows.get(self.page.cursor?)?;
+            return self.page.search_node(row);
+        }
         let tab = self.page.tab;
         let shown = self.page.slots.get_mut(tab).and_then(|s| s.body()).and_then(|b| b.primary_node());
         shown.or_else(|| self.page.slots.get_mut(page::TREE_TAB).and_then(|s| s.body()).and_then(|b| b.primary_node()))
@@ -98,9 +102,19 @@ impl Next {
         let slot = self.page.map_slot(view);
         let selected = self.map_selected();
         let free = self.map_free();
+        let search_lens = self.page.search_map_lens();
         let tree = self.page.shown_tree().cloned();
         let m = &mut self.page.map;
         m.sync(tree.as_ref(), self.page.header.job.as_ref(), selected, free);
+        let same_lens = match (&m.scene.lens, &search_lens) {
+            (Some((old, _)), Some(new)) => std::sync::Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_lens {
+            m.scene.lens = search_lens.map(|lens| (lens, true));
+            m.drawn_once = false;
+        }
         let now = cx.now();
         let dt = now.saturating_duration_since(self.map_dt).as_secs_f32().min(0.05);
         self.map_dt = now;
@@ -331,7 +345,8 @@ impl Next {
     }
 
     pub(crate) fn map_event_to_host(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let (taken, redraw) = self.map_event(&crate::view_of(cx), cx.now(), event);
+        let (taken, redraw) = self.map_input(&crate::view_of(cx), cx.now(), event,
+            mdshared_ui::platform::double_click_time(), |name, due| cx.timer_at(name, due));
         match redraw {
             Redraw::All => cx.request_redraw_all(),
             Redraw::Tweaks => self.run(cx, Cmd::Tweaks),
@@ -344,9 +359,23 @@ impl Next {
         taken
     }
 
+    fn map_input(&mut self, view: &View, now: Instant, event: &Event, interval: Duration,
+        mut arm: impl FnMut(&str, Instant),
+    ) -> (bool, Redraw) {
+        let before = self.pending_map_reveal.as_ref().map(|(due, _)| *due);
+        let result = self.map_event(view, now, event, interval);
+        if let Some((due, _)) = &self.pending_map_reveal {
+            if Some(*due) != before {
+                arm("map-reveal", *due);
+            }
+        }
+        result
+    }
+
     /// The pointer over the map's room (the bar, the map, the History panel): true when the
     /// event was the map's.
-    pub(crate) fn map_event(&mut self, view: &View, now: Instant, event: &Event) -> (bool, Redraw) {
+    pub(crate) fn map_event(&mut self, view: &View, now: Instant, event: &Event, interval: Duration) -> (bool, Redraw) {
+        let previous = if matches!(event, Event::Press { .. }) { self.map_press_due.take() } else { None };
         let mut redraw = Redraw::Nothing;
         if self.page.filter_input.menu_open() || self.page.input.menu_open() {
             return (false, redraw);
@@ -412,7 +441,13 @@ impl Next {
                     MapHover::Map if m.presented == Some(slot) => {
                         let double_click = button == Button::Left && clicks == 2;
                         if double_click {
+                            if self.pending_map_reveal.as_ref().is_some_and(|(due, _)| Some(*due) == previous) {
+                                self.pending_map_reveal = None;
+                            }
                             m.zoom_at(x - slot.x, y - slot.y);
+                        }
+                        if button == Button::Left {
+                            self.map_press_due = Some(now + interval);
                         }
                         m.press_at(x - slot.x, y - slot.y);
                         m.held = Some(button);
@@ -449,7 +484,13 @@ impl Next {
                         // a click (not a drag) picks the node in Tree View
                         Button::Left if still && slot.contains(x, y) => {
                             if let Some(n) = over {
-                                self.map_reveal(view, now, n);
+                                if self.page.on_search() {
+                                    if let (Some(due), Some(tree)) = (self.map_press_due, self.page.map.tree().cloned()) {
+                                        self.pending_map_reveal.get_or_insert((due, crate::rowmenu::MapTile { tree, node: n }));
+                                    }
+                                } else {
+                                    self.map_reveal(view, now, n);
+                                }
                             }
                         }
                         // a right click that barely moved opens the row menu for the tile
@@ -495,17 +536,25 @@ impl Next {
         (taken, redraw)
     }
 
+    pub(crate) fn map_timer(&mut self, view: &View, now: Instant, name: &str) -> Option<bool> {
+        (name == "map-reveal").then(|| self.finish_map_reveal(view, now))
+    }
+
+    fn finish_map_reveal(&mut self, view: &View, now: Instant) -> bool {
+        let Some((_, tile)) = self.pending_map_reveal.take_if(|(due, _)| *due <= now) else { return false };
+        if self.page.on_search() && self.page.map_slot(view).is_some() && tile.still_shown(self.page.shown_tree()) {
+            self.map_reveal(view, now, tile.node);
+            true
+        } else {
+            false
+        }
+    }
+
     /// A click on node `n` of the map: the node becomes Tree View's row, its folders opened, and
     /// Tree View is shown (1.0.16's `reveal`).
-    fn map_reveal(&mut self, view: &View, now: Instant, n: usize) {
-        let done = self.carry_row(view, n);
-        if done.preparing {
-            self.page.said = Some(format!("{} is still preparing its list: try again once it is shown.", page::TABS[page::TREE_TAB]));
-        }
-        if self.page.tab != page::TREE_TAB {
-            self.show_tab_at(now, page::TREE_TAB);
-        }
-        self.page.focus = crate::page::Focus::Rows;
+    pub(crate) fn map_reveal(&mut self, view: &View, now: Instant, n: usize) {
+        self.show_tab_at(now, page::TREE_TAB);
+        self.reveal_tree_node(view, n);
     }
 
     /// The views' row menu for node `n`, at `(x, y)`: the tile's menu acts on the tile alone.
@@ -515,9 +564,13 @@ impl Next {
         }
     }
 
-    fn map_row_target(&self, n: usize) -> Option<Target> {
+    pub(crate) fn map_row_target(&self, n: usize) -> Option<Target> {
         let tree = self.page.map.tree()?;
-        Some(self.view_target(Surface::Tree, vec![tree.path_of(n)], 1, true))
+        tree.nodes.get(n)?;
+        let surface = if self.page.on_search() { Surface::Search } else { Surface::Tree };
+        let mut target = self.view_target(surface, vec![tree.path_of(n)], 1, true);
+        target.tile = Some(crate::rowmenu::MapTile { tree: tree.clone(), node: n });
+        Some(target)
     }
 
     /// The menu bar's map commands: Options > Show > Map and Options > Map's switches, File >
@@ -967,7 +1020,7 @@ mod tests {
 
     fn event(n: &mut Next, event: Event) -> (bool, Redraw) {
         let mut result = (false, Redraw::Nothing);
-        n.event(event, MapLayer::Absent, |n, event, _, _| result = n.map_event(&VIEW, Instant::now(), &event));
+        n.event(event, MapLayer::Absent, |n, event, _, _| result = n.map_input(&VIEW, Instant::now(), &event, Duration::from_millis(500), |_, _| {}));
         result
     }
 
@@ -1028,6 +1081,181 @@ mod tests {
         assert_eq!(n.page.map.galaxy.vp, expected.page.map.galaxy.vp);
     }
 
+    fn search_map_window(mode: Mode) -> (Next, Rect) {
+        let (mut n, _) = map_window(mode);
+        n.page.tab = page::SEARCH_TAB;
+        n.page.search_map = true;
+        n.page.places.push(Arc::new(crate::find::of_scan(n.page.tree.clone().unwrap())));
+        n.page.field.field_mut().set_text("two");
+        crate::picture_search(&mut n.page);
+        let slot = n.page.map_slot(&VIEW).unwrap();
+        for _ in 0..10 {
+            n.page.map.update_by(slot.w, slot.h, 0.05);
+        }
+        n.page.map.presented = Some(slot);
+        (n, slot)
+    }
+
+    fn pointer_on_folder(n: &Next, slot: Rect) -> (f32, f32) {
+        (0..slot.h as i32).step_by(4).find_map(|y| {
+            (0..slot.w as i32).step_by(4).find_map(|x| {
+                matches!(n.page.map.node_at(x as f32, y as f32), Some(1 | 2))
+                    .then_some((slot.x + x as f32, slot.y + y as f32))
+            })
+        }).expect("folder tile")
+    }
+
+    #[test]
+    fn search_map_tile_ignores_unrelated_picks_and_refuses_a_replaced_tree() {
+        use crate::{RowCmd, RowRun};
+
+        let (mut n, slot) = search_map_window(Mode::Galaxy);
+        let mut other = tree_of(&[("two-other.txt", 0, 5, false)]);
+        other.root_path = r"E:\Other".into();
+        let mut other = crate::find::of_scan(Arc::new(other));
+        other.scan = false;
+        n.page.places.push(Arc::new(other));
+        crate::picture_search(&mut n.page);
+        assert_eq!(n.page.hits.rows.len(), 2);
+        n.page.toggle_pick(0);
+        n.page.toggle_pick(1);
+        let (x, y) = pointer_on_folder(&n, slot);
+        let tile = n.page.map.node_at(x - slot.x, y - slot.y).unwrap();
+        event(&mut n, Event::Press { x, y, button: Button::Right, clicks: 1 });
+        assert!(event(&mut n, Event::Release { x, y, button: Button::Right }).0);
+        let target = n.page.row_menu.take().expect("tile menu").target;
+        assert_eq!(target.surface, Surface::Search);
+        assert!(target.on_scan && target.search.is_none());
+        assert_eq!(target.picked, 1);
+        assert_eq!(target.paths[0].named_path(), n.page.shown_tree().unwrap().path_of(tile));
+        assert_eq!(n.page.picks.len(), 2);
+        assert_eq!(n.resolve_row(RowCmd::InTree, target.clone()), RowRun::RevealTree(tile));
+
+        let mut replacement = (**n.page.shown_tree().unwrap()).clone();
+        replacement.nodes[tile].name = "replacement".into();
+        n.page.tree = Some(Arc::new(replacement));
+        n.page.tree_changed();
+        for cmd in [RowCmd::InTree, RowCmd::MapHere, RowCmd::Open, RowCmd::Explore] {
+            assert_eq!(n.resolve_row(cmd, target.clone()), RowRun::Nothing);
+        }
+    }
+
+    #[test]
+    fn search_map_navigation_uses_a_tile_node_even_when_path_lookup_is_ambiguous() {
+        let (mut n, _) = search_map_window(Mode::Galaxy);
+        let tree = Arc::new(tree_of(&[("Docs", 0, 5, true), ("docs", 0, 6, true)]));
+        n.page.tree = Some(tree.clone());
+        n.page.tree_changed();
+        let lookup = sprawl_advisor::find_path(&tree, &tree.path_of(2)).unwrap();
+        assert_ne!(lookup, 2, "the path lookup cannot distinguish case variants");
+        let target = n.map_row_target(2).unwrap();
+        assert_eq!(n.resolve_row(crate::RowCmd::MapHere, target), crate::RowRun::MapHere(2));
+    }
+
+    struct MapClicks {
+        start: Instant,
+        interval: Duration,
+        clicks: mdshared_ui::clicks::ClickCounter<Button>,
+        timer: Option<(String, Instant)>,
+    }
+
+    impl MapClicks {
+        fn new() -> Self {
+            Self { start: Instant::now(), interval: Duration::from_millis(500), clicks: Default::default(), timer: None }
+        }
+
+        fn input(&mut self, n: &mut Next, ms: u64, point: (f32, f32), press: bool) -> bool {
+            let now = self.start + Duration::from_millis(ms);
+            let (x, y) = point;
+            let button = Button::Left;
+            let event = if press {
+                let clicks = self.clicks.press(now, point, button, self.interval, (2.0, 2.0));
+                Event::Press { x, y, button, clicks }
+            } else {
+                Event::Release { x, y, button }
+            };
+            n.map_input(&VIEW, now, &event, self.interval, |name, due| self.timer = Some((name.into(), due))).0
+        }
+
+        fn deliver(&mut self, n: &mut Next, ms: u64) -> Option<bool> {
+            let now = self.start + Duration::from_millis(ms);
+            let (name, _) = self.timer.take_if(|(_, due)| *due <= now)?;
+            n.map_timer(&VIEW, now, &name)
+        }
+    }
+
+    #[test]
+    fn two_complete_search_map_clicks_zoom_and_cancel_the_pending_reveal() {
+        let (mut n, slot) = search_map_window(Mode::Galaxy);
+        let point = pointer_on_folder(&n, slot);
+        let mut clicks = MapClicks::new();
+        for (ms, press) in [(0, true), (40, false), (150, true), (200, false)] {
+            assert!(clicks.input(&mut n, ms, point, press));
+            assert_eq!(n.page.tab, page::SEARCH_TAB);
+            if ms == 40 {
+                assert!(clicks.timer.is_some());
+                assert_eq!(n.page.map.root, 0);
+            }
+        }
+        assert_eq!(n.page.map.root, 1);
+        assert_eq!(clicks.deliver(&mut n, 500), Some(false));
+        assert_eq!(n.page.tab, page::SEARCH_TAB);
+    }
+
+    #[test]
+    fn a_single_search_map_click_reveals_only_when_its_deadline_passes() {
+        let (mut n, slot) = search_map_window(Mode::Galaxy);
+        let point = pointer_on_folder(&n, slot);
+        let mut clicks = MapClicks::new();
+        assert!(clicks.input(&mut n, 0, point, true));
+        assert!(clicks.input(&mut n, 400, point, false));
+        assert_eq!(clicks.deliver(&mut n, 499), None);
+        assert_eq!(n.page.tab, page::SEARCH_TAB);
+        assert_eq!(clicks.deliver(&mut n, 500), Some(true));
+        assert_eq!(n.page.tab, page::TREE_TAB);
+    }
+
+    #[test]
+    fn a_press_at_650_ms_keeps_the_first_tile_when_timer_delivery_is_late() {
+        let (mut n, slot) = search_map_window(Mode::Galaxy);
+        let point = pointer_on_folder(&n, slot);
+        let tile = n.page.map.node_at(point.0 - slot.x, point.1 - slot.y).unwrap();
+        let mut clicks = MapClicks::new();
+        assert!(clicks.input(&mut n, 0, point, true));
+        assert!(clicks.input(&mut n, 400, point, false));
+        // The event loop can deliver a press before it drains an already due timer.
+        assert!(clicks.input(&mut n, 650, point, true));
+        assert_eq!(clicks.deliver(&mut n, 650), Some(true));
+        assert_eq!(n.page.tab, page::TREE_TAB);
+        let shown = n.page.slots[page::TREE_TAB].body().and_then(|body| body.primary_node());
+        let waiting = n.pending_tree_reveal.as_ref().map(|(_, node)| *node);
+        assert_eq!(shown.or(waiting), Some(tile));
+    }
+
+    #[test]
+    fn settled_search_map_redraws_when_new_matches_replace_or_clear_the_lens() {
+        let (mut n, slot) = search_map_window(Mode::Map);
+        let mut host = Headless::new();
+        host.frame(&mut n);
+        n.page.map.gpu_size = Some(((((slot.w).round() as u32), ((slot.h).round() as u32)), 1.0));
+        n.page.map.show = Show::Picture;
+        assert!(n.page.map.drawn_once);
+        assert!(n.page.map.scene.lens.as_ref().unwrap().0[3] != 0);
+        assert!(!n.page.map.scene.animate);
+
+        host.frame(&mut n);
+        assert!(!host.read_back, "the existing static frame is reused");
+        for query in ["one", "unmatched"] {
+            n.page.field.field_mut().set_text(query);
+            crate::picture_search(&mut n.page);
+            host.frame(&mut n);
+            assert!(host.read_back, "one frame for {query}");
+            host.frame(&mut n);
+            assert!(!host.read_back, "settled after {query}");
+        }
+        assert!(n.page.map.scene.lens.is_none());
+    }
+
     #[test]
     fn a_map_tile_captures_its_scan_identity_for_external_row_actions() {
         use crate::{RowRun, RowCmd, explore_rows_with, row_action::ROW_DRIVE_CHANGED};
@@ -1041,9 +1269,10 @@ mod tests {
         let target = n.map_row_target(2).unwrap();
         n.scan_volume = Some(disk(2));
         let RowRun::Explore(rows) = n.resolve_row(RowCmd::Explore, target.clone()) else { panic!("Show in Explorer") };
-        let note = explore_rows_with(&rows, |_| Some(disk(2)), |_| panic!("replacement disk"));
-        assert_eq!(note.as_deref(), Some(ROW_DRIVE_CHANGED));
-        assert_eq!(n.resolve_row(RowCmd::MapHere, target), RowRun::MapHere(path));
+        let note = explore_rows_with(&rows, |_| Some(disk(2)), |_| panic!("replacement metadata"),
+            |_| None::<()>, |_| crate::row_action::PathAliases::default(), |_| panic!("replacement resolution"), |_, _| panic!("replacement disk"));
+        assert_eq!(note, Some(Err(ROW_DRIVE_CHANGED.into())));
+        assert_eq!(n.resolve_row(RowCmd::MapHere, target), RowRun::MapHere(2));
     }
 
     #[test]

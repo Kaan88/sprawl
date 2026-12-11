@@ -581,13 +581,13 @@ impl State {
         match kind {
             'E' => {
                 // show it in Explorer if it is still there, else its nearest folder that is
-                let target = path.ancestors().find(|p| p.exists()).map(Path::to_path_buf);
+                let target = sprawl_shell::search_logic::nearest_existing_path(&path, Path::exists);
                 match target {
                     Some(t) if t == path => {
-                        crate::win32::reveal(&t);
+                        crate::win32::reveal(t);
                     }
                     Some(t) => {
-                        crate::win32::reveal(&t);
+                        crate::win32::reveal(t);
                         crate::state::text(&self.root, "SearchInfo", "That is gone now; its nearest folder is open.");
                     }
                     None => crate::state::text(&self.root, "SearchInfo", "That path is gone."),

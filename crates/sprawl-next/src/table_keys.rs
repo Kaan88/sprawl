@@ -64,7 +64,7 @@ const BINDINGS: &[Binding] = &[
     Binding { hint: "Page Up+Page Down", description: "A page at a time", input: Keys(&[(K::PageUp, Move(Nav::PageUp)), (K::PageDown, Move(Nav::PageDown))], Any) },
     Binding { hint: "Home+End", description: "First or last row", input: Keys(&[(K::Home, Move(Nav::Home)), (K::End, Move(Nav::End))], Any) },
     Binding { hint: "Left+Right", description: "Fold or move between folders (Tree View)", input: Keys(&[(K::Left, Fold), (K::Right, Fold)], Any) },
-    Binding { hint: "Enter", description: "Toggle a folder or open a Search result", input: Keys(&[(K::Enter, Enter)], Any) },
+    Binding { hint: "Enter", description: "Toggle a folder or open a Search result; Ctrl+Enter shows a result in the tree", input: Keys(&[(K::Enter, Enter)], Any) },
     Binding { hint: "*", description: "Expand the picked branch (Tree View)", input: Keys(&[(K::Char('*'), ExpandBranch)], Any) },
     Binding { hint: "Ctrl+A", description: "Pick all rows (Tree and File View)", input: Keys(&[(K::Char('a'), SelectAll)], Ctrl) },
     Binding { hint: "Esc", description: "Clear picks or return to the Search box", input: Keys(&[(K::Escape, Escape)], Any) },
