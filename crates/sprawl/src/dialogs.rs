@@ -1,85 +1,20 @@
 //! Shell dialogs and integration: folder and file pickers, restarting elevated, and the
 //! "Scan with Sprawl" entry in Explorer's right-click menu (per user, no admin needed).
 
-use std::path::PathBuf;
-
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
     REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
-    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
-};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 fn hwnd(h: isize) -> HWND {
     HWND(h as *mut _)
 }
 
-fn open_dialog(owner: isize, title: &str, folders: bool, multi: bool, csv: bool) -> Vec<PathBuf> {
-    let run = || -> windows::core::Result<Vec<PathBuf>> {
-        unsafe {
-            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            let mut opts = d.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
-            if folders {
-                opts |= FOS_PICKFOLDERS;
-            } else {
-                opts |= FOS_FILEMUSTEXIST;
-            }
-            if multi {
-                opts |= FOS_ALLOWMULTISELECT;
-            }
-            d.SetOptions(opts)?;
-            d.SetTitle(&HSTRING::from(title))?;
-            if csv {
-                let specs = [
-                    COMDLG_FILTERSPEC { pszName: w!("CSV files (WizTree or Sprawl export)"), pszSpec: w!("*.csv") },
-                    COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
-                ];
-                d.SetFileTypes(&specs)?;
-            }
-            if d.Show(Some(hwnd(owner))).is_err() {
-                return Ok(Vec::new()); // cancelled
-            }
-            let items = d.GetResults()?;
-            let mut out = Vec::new();
-            for i in 0..items.GetCount()? {
-                let p = items.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?;
-                out.push(PathBuf::from(p.to_string().unwrap_or_default()));
-                CoTaskMemFree(Some(p.0 as *const _));
-            }
-            Ok(out)
-        }
-    };
-    run().unwrap_or_else(|e| {
-        eprintln!("dialog: {e}");
-        Vec::new()
-    })
-}
-
-/// Pick one folder, or several with `multi`.
-pub fn pick_folders(owner: isize, multi: bool) -> Vec<PathBuf> {
-    let title = if multi { "Select folders or drives to scan together" } else { "Select a folder to scan" };
-    open_dialog(owner, title, true, multi, false)
-}
-
-/// Pick one folder for a setting, with a title that names what it is for.
-pub fn pick_setting_folder(owner: isize, title: &str) -> Option<PathBuf> {
-    open_dialog(owner, title, true, false, false).into_iter().next()
-}
-
-pub fn pick_csv(owner: isize) -> Option<PathBuf> {
-    open_dialog(owner, "Open a CSV file exported by WizTree or Sprawl", false, false, true).into_iter().next()
-}
-
-pub fn pick_uninstaller(owner: isize) -> Option<PathBuf> {
-    open_dialog(owner, "Choose an uninstaller executable (.exe)", false, false, false).into_iter().next()
-}
+pub use sprawl_shell::dialogs::{pick_csv, pick_folders, pick_setting_folder, pick_uninstaller};
 
 /// The stock Windows colour dialog. The theme is not changed unless the user confirms.
 pub(crate) fn pick_colour(owner: isize, initial_rgb: u32) -> Option<u32> {

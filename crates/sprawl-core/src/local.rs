@@ -130,6 +130,46 @@ pub fn scan_root(path: &Path, allow_wof: bool) -> io::Result<ScanRoot> {
     Ok(ScanRoot { path: d.path.clone(), pinned: Some(d) })
 }
 
+struct ScanRootKey {
+    path: PathBuf,
+    volume_path: Option<PathBuf>,
+    identity: Option<(u64, u128)>,
+}
+
+impl ScanRootKey {
+    fn of(root: &ScanRoot) -> Self {
+        let dir = root.pinned.as_ref();
+        let path = dir.and_then(|d| final_path(d.handle().ok()?).ok()).unwrap_or_else(|| root.path.clone());
+        Self {
+            path: PathBuf::from(crate::root_spelling(&path)),
+            volume_path: dir.and_then(|d| d.volume_path().ok()),
+            identity: dir.and_then(|d| d.identity().ok()),
+        }
+    }
+
+    fn covered_by(&self, other: &Self, earlier: bool) -> bool {
+        let volumes = self.volume_path.as_deref().zip(other.volume_path.as_deref());
+        let (path, parent) = volumes.unwrap_or((&self.path, &other.path));
+        let same_volume = volumes.is_none_or(|(a, b)| a.components().next() == b.components().next());
+        let same_file = same_volume && self.identity.is_some() && self.identity == other.identity;
+        if path == parent || same_file {
+            earlier
+        } else {
+            path.starts_with(parent)
+        }
+    }
+}
+
+/// Keep the outermost roots, using exact resolved components and file IDs when available.
+/// Keep the existing pins alive for the retained roots. Equal selections keep the first pick.
+pub(crate) fn disjoint_scan_roots(roots: Vec<ScanRoot>) -> Vec<ScanRoot> {
+    let keys: Vec<_> = roots.iter().map(ScanRootKey::of).collect();
+    roots.into_iter().enumerate().filter_map(|(i, root)| {
+        let covered = keys.iter().enumerate().any(|(j, other)| i != j && keys[i].covered_by(other, j < i));
+        (!covered).then_some(root)
+    }).collect()
+}
+
 pub fn final_path(file: &File) -> io::Result<PathBuf> {
     final_path_as(file, 0)
 }
@@ -936,6 +976,26 @@ mod owned_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_root_keys_use_identity_within_a_volume_and_exact_resolved_components() {
+        let root = |path: &str, volume: Option<&str>, identity| ScanRootKey {
+            path: path.into(), volume_path: volume.map(PathBuf::from), identity,
+        };
+        let first = root(r"C:\Sample", Some(r"\\?\Volume{one}\Sample"), Some((12, 34)));
+        let alias = root(r"X:\Alias", Some(r"\\?\Volume{one}\Alias"), Some((12, 34)));
+        let other = root(r"D:\Sample", Some(r"\\?\Volume{two}\Sample"), Some((12, 34)));
+        let child = root(r"X:\Child", Some(r"\\?\Volume{one}\Sample\Child"), Some((12, 45)));
+        assert!(alias.covered_by(&first, true));
+        assert!(!first.covered_by(&alias, false));
+        assert!(!other.covered_by(&first, true));
+        assert!(child.covered_by(&first, false));
+
+        let distinct_case = root(r"C:\SAMPLE", None, None);
+        let exact_child = root(r"C:\Sample\Child", None, None);
+        assert!(!distinct_case.covered_by(&first, true));
+        assert!(exact_child.covered_by(&first, false));
+    }
     #[test]
     fn a_file_is_measured_on_itself_compressed_or_not() {
         let dir = std::env::temp_dir().join(format!("sprawl-on-disk-{}", std::process::id()));

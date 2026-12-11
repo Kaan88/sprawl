@@ -31,6 +31,8 @@ pub enum Cmd {
     ScanAgain,
     /// File, Select Folder... (F3): a folder picked in Windows' dialog, then scanned.
     SelectFolder,
+    /// File, Select Multiple Folders... (Shift+F3): scan all picks as one tree.
+    SelectMultiple,
     /// File, Open CSV File... (Ctrl+O): a WizTree or Sprawl CSV read in place of a scan.
     OpenCsv,
     /// File, Stop Scan (Esc).
@@ -143,9 +145,7 @@ fn file_nodes() -> Vec<Node<Cmd>> {
     nodes(vec![
         on(Cmd::ScanAgain, "Scan Again", "F5"),
         on(Cmd::SelectFolder, "Select Folder...", "F3"),
-        // the toolkit's folder dialog picks one folder (platform::pick_folder); several at
-        // once wait for a picker that takes many
-        off("Select Multiple Folders...", "Shift+F3"),
+        on(Cmd::SelectMultiple, "Select Multiple Folders...", "Shift+F3"),
         on(Cmd::OpenCsv, "Open CSV File...", "Ctrl+O"),
         on(Cmd::StopScan, "Stop Scan", "Esc"),
         on(Cmd::NewInstance, "New Instance", "Ctrl+N"),
@@ -388,7 +388,10 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 26);
+        assert_eq!(checked, 27, "base's 26 and Shift+F3");
+        assert_eq!(shortcut(&KeyName::F(3), Mods::default()), Some(Cmd::SelectFolder));
+        assert_eq!(shortcut(&KeyName::F(3), Mods { shift: true, ..Mods::default() }), Some(Cmd::SelectMultiple));
+        assert_eq!(shortcut(&KeyName::F(3), Mods { ctrl: true, shift: true, ..Mods::default() }), None);
         assert_eq!(shortcut(&KeyName::Char('5'), Mods { ctrl: true, ..Mods::default() }), Some(Cmd::Tab(3)), "Ctrl+5 is Cleaners, as in the WinUI front end");
         assert_eq!(shortcut(&KeyName::Char('4'), Mods { ctrl: true, ..Mods::default() }), None, "Ctrl+4 was the hidden About tab's");
     }

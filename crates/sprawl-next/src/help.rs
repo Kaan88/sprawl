@@ -25,19 +25,27 @@ const MAP: &[Row] = &[
     ("right-drag", "Pan"),
 ];
 
+/// The Welcome workspace's keys: not menu commands, so not in `menus::shortcuts`.
+pub(crate) const WELCOME: &[Row] = &[
+    ("Tab", "Move between the Welcome cards"),
+    ("Shift+Tab", "Move back between the Welcome cards"),
+    ("Enter", "Scan the focused Welcome card"),
+    ("Space", "Scan the focused Welcome card"),
+];
+
 fn shortcut_columns() -> [Vec<Group>; 2] {
     let (tabs, mut commands): (Vec<_>, Vec<_>) = menus::shortcuts().partition(|(cmd, _, _)| {
         matches!(cmd, Cmd::Tab(_) | Cmd::SearchNames)
     });
     let table: Vec<_> = crate::table_keys::descriptions().collect();
-    let left = (commands.len() + table.len() + MAP.len() + 1).saturating_sub(tabs.len()).div_ceil(2);
+    let left = (commands.len() + table.len() + MAP.len() + WELCOME.len() + 1).saturating_sub(tabs.len()).div_ceil(2);
     let remaining = commands.split_off(left.min(commands.len()));
     let rows = |entries: Vec<(Cmd, &'static str, &'static str)>| {
         entries.into_iter().map(|(cmd, keys, label)| (keys, if cmd == Cmd::SearchNames { "Search" } else { label })).collect()
     };
     [
         vec![("Tabs", rows(tabs)), ("Commands", rows(commands))],
-        vec![("Commands, continued", rows(remaining)), ("Lists and tables", table), ("Treemap", MAP.to_vec())],
+        vec![("Commands, continued", rows(remaining)), ("Lists and tables", table), ("Welcome", WELCOME.to_vec()), ("Treemap", MAP.to_vec())],
     ]
 }
 
