@@ -70,8 +70,11 @@ pub fn lens_of(tree: &Tree, findings: &[Finding], nodes: &[Option<usize>]) -> Ve
 }
 
 /// Finding `i` decided on: taken out of report `r` (made from `tree`) and listed among those
-/// hidden by the user's choices; the ticks of what it covered go, and the map's lens is made
-/// without it. The finding's index and everything after it move: a caller's open finding goes.
+/// hidden by the user's choices; the map's lens is made without it. Its tick goes, and so does
+/// every tick on what the decision hides (inside a Keep of a whole folder): 1.0.16 left them in
+/// the ticks, where a later report that listed the same path again (after an Undo) would find
+/// it ticked without the user having ticked it again. The finding's index and everything after
+/// it move: a caller's open finding goes.
 pub fn drop_decided(r: &mut Report, i: usize, tree: &Tree, cleanup: &mut Cleanup, verdict: Verdict) -> Option<Finding> {
     if i >= r.findings.len() {
         return None;
@@ -79,6 +82,12 @@ pub fn drop_decided(r: &mut Report, i: usize, tree: &Tree, cleanup: &mut Cleanup
     let f = r.findings.remove(i);
     r.nodes.remove(i);
     r.counted.remove(i);
+    let k = crate::cleanup_logic::key(&f.path);
+    let whole = verdict == Verdict::Keep && !matches!(f.remedy, Remedy::Info | Remedy::Move);
+    let gone: Vec<String> = cleanup.ticked().iter().filter(|t| **t == k || whole && t.strip_prefix(k.as_str()).is_some_and(|rest| rest.starts_with('\\'))).cloned().collect();
+    if !gone.is_empty() {
+        cleanup.untick_many(gone);
+    }
     cleanup.findings_changed(&r.findings, &mut r.counted);
     r.kept.push((f.clone(), verdict));
     r.lens = Arc::new(lens_of(tree, &r.findings, &r.nodes));
@@ -201,7 +210,8 @@ pub fn keep_added(path: &Path) -> String {
 pub const KEEP_ADD_UNSAVED: &str = "Couldn't save the Keep list. Nothing was added.";
 pub const KEEP_REMOVE_UNSAVED: &str = "Couldn't save the Keep list. Nothing was removed.";
 pub const KEEP_EMPTY: &str = "Nothing yet. Keep on a finding adds it here.";
-pub const KEEP_PLACEHOLDER: &str = "A folder or file to keep, like D:\\Photos";
+/// (1.0.16 says "A folder or file to keep, like D:\\Photos"; the port's row has less room.)
+pub const KEEP_PLACEHOLDER: &str = "A folder or file, like D:\\Photos";
 pub const KEEP_AT_ONCE: &str = "Add and Remove take effect at once, without Save.";
 
 /// Settings' Keep list, "Remove" of `path` (as the row showed it): its Keep goes.
@@ -338,6 +348,68 @@ mod tests {
         assert!(forget_label(&mut m, wild) && !m.check_owed());
         assert!(forget_label(&mut m, 0) && m.check_owed() && m.labels.is_empty());
         assert!(!forget_label(&mut m, 0));
+    }
+
+    fn report(findings: Vec<Finding>) -> Report {
+        let n = findings.len();
+        Report {
+            facts: Arc::new(sprawl_advisor::facts::Facts::default()),
+            tree: 1,
+            nodes: vec![None; n],
+            counted: vec![true; n],
+            held: Vec::new(),
+            kept: Vec::new(),
+            hidden: None,
+            growth: None,
+            owners: Vec::new(),
+            apps: Vec::new(),
+            uninstall: Vec::new(),
+            handoff: Vec::new(),
+            games: Vec::new(),
+            unexplained: Vec::new(),
+            quiet: Default::default(),
+            refill_observations: Vec::new(),
+            lens: Arc::new(Vec::new()),
+            refused: Vec::new(),
+            catalogue: Vec::new(),
+            presence: Vec::new(),
+            list_min: Default::default(),
+            privacy_on: false,
+            privacy_rows: Vec::new(),
+            privacy: Vec::new(),
+            privacy_held: Vec::new(),
+            registry_counts: Default::default(),
+            findings,
+        }
+    }
+
+    /// A decided finding leaves the report for its kept list, with its tick and, for a Keep of
+    /// a whole folder, every tick inside it (none lingers to come back ticked after an Undo);
+    /// what is beside it keeps its tick, and a tip's Keep or a Not now takes only its own.
+    #[test]
+    fn a_decided_finding_leaves_with_the_ticks_it_hides() {
+        let tree = Tree { root_path: PathBuf::from(r"C:\x"), nodes: vec![sprawl_core::Node { is_dir: true, ..Default::default() }], errors: 0, method: sprawl_core::ScanMethod::Walk, volumes: Vec::new() };
+        let (a, inner, beside) = (Path::new(r"C:\x\a"), Path::new(r"C:\x\a\b"), Path::new(r"C:\x\ab"));
+        let mut r = report(vec![finding(a, Remedy::Delete), finding(inner, Remedy::Delete), finding(beside, Remedy::Delete)]);
+        let mut c = Cleanup::default();
+        let keys: Vec<String> = [a, inner, beside].iter().map(|p| crate::cleanup_logic::key(p)).collect();
+        c.tick_more(keys.clone());
+        drop_decided(&mut r, 0, &tree, &mut c, Verdict::Keep).unwrap();
+        assert_eq!(r.findings.len(), 2);
+        assert!(matches!(r.kept.as_slice(), [(f, Verdict::Keep)] if f.path == a));
+        let left: std::collections::HashSet<String> = c.ticked().clone();
+        assert_eq!(left, [keys[2].clone()].into_iter().collect(), "the tick inside the Keep goes; the one beside it stays");
+        // Not now, and a tip's Keep, hide only that path: only its tick goes
+        let mut r = report(vec![finding(a, Remedy::Delete), finding(inner, Remedy::Delete)]);
+        let mut c = Cleanup::default();
+        c.tick_more(keys[..2].to_vec());
+        drop_decided(&mut r, 0, &tree, &mut c, Verdict::Later).unwrap();
+        assert_eq!(c.ticked().iter().cloned().collect::<Vec<_>>(), vec![keys[1].clone()]);
+        let mut r = report(vec![finding(a, Remedy::Move), finding(inner, Remedy::Delete)]);
+        let mut c = Cleanup::default();
+        c.tick_more(keys[..2].to_vec());
+        drop_decided(&mut r, 0, &tree, &mut c, Verdict::Keep).unwrap();
+        assert_eq!(c.ticked().iter().cloned().collect::<Vec<_>>(), vec![keys[1].clone()]);
     }
 
     /// Remember a preference; Forget it; too short says so.

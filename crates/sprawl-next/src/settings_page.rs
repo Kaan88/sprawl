@@ -2744,6 +2744,36 @@ mod tests {
         assert_eq!(r.page.value("lift"), dragged);
     }
 
+    /// The Keep list's Remove and Add go to the window at once, never through Save: Remove with
+    /// the path its row shows, Add with the path typed (typing is no change to save); the
+    /// window's answer is said, and the list shown is the one it gives.
+    #[test]
+    fn the_keep_lists_add_and_remove_go_to_the_window_at_once() {
+        use crate::tabs::KeepEdit;
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+        open(&mut r, Sec::Cleaning);
+        let slots = r.page.find_shown(|b| Some(b.slots.clone())).unwrap();
+        let id_of = |slot: &Slot| slots.iter().position(|s| s == slot).map(|i| i as u32 + 1).unwrap();
+        let routed = |o: FormOutcome| Routed { o, slots: slots.clone(), press: None, which: None };
+        let photos = id_of(&Slot::KeepItem("D:\\Photos".into()));
+        assert_eq!(r.page.after(routed(FormOutcome::Action(photos))), Outcome::Keep(KeepEdit::Remove("D:\\Photos".into())));
+        let add = id_of(&Slot::KeepAdd);
+        let typed = Value::Text("E:\\Keep me".into());
+        r.page.after(routed(FormOutcome::Changed { id: add, value: typed.clone() }));
+        assert_eq!(r.page.edits, 0, "typing a path is nothing to save");
+        r.page.find_shown(|b| Some(b.form.set_value(add, typed.clone())));
+        assert_eq!(r.page.after(routed(FormOutcome::Action(add))), Outcome::Keep(KeepEdit::Add("E:\\Keep me".into())));
+        r.page.keep_done("Added E:\\Keep me to the Keep list.", true, Some(vec!["D:\\Photos".into(), "C:\\Work\\Tax".into(), "E:\\Keep me".into()]));
+        assert_eq!(r.page.note, Some(("Added E:\\Keep me to the Keep list.".into(), false)));
+        r.draw();
+        let shown = r.page.find_shown(|b| Some(b.slots.clone())).unwrap();
+        assert!(shown.contains(&Slot::KeepItem("E:\\Keep me".into())));
+        r.page.keep_done("Couldn't save the Keep list. Nothing was removed.", false, Some(vec![]));
+        assert_eq!(r.page.note.as_ref().map(|n| n.1), Some(true), "said as a problem");
+        assert_eq!(r.page.edits, 0);
+    }
+
     /// What the window does not read (the backups, Community cleaners) is said to be not
     /// available here, and a Keep list that couldn't be read says so, never "Nothing yet" or Off
     /// as if it were known; the alerts and

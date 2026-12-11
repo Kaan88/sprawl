@@ -2538,3 +2538,284 @@ fn the_advisor_takes_its_counts_back_when_its_ticks_come_back_from_cleaners() {
     assert!(!pg.cl.borrow().cleanup.is_measuring(), "nothing counted again");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- Remembered: Keep it, Not now, Undo, learning, preferences ------------------------------
+
+/// A folder of the test's own with `names` in it (a Keep checks that its path is there).
+fn kept_dir(tag: &str, names: &[&str]) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("sprawl-adv-keep-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    for n in names {
+        std::fs::create_dir_all(d.join(n)).unwrap();
+    }
+    d
+}
+
+/// A green finding at `path` (a folder that exists).
+fn at(path: &Path) -> Finding {
+    let mut f = green(&path.file_name().unwrap().to_string_lossy());
+    f.path = path.to_path_buf();
+    f.set_action(Action::Clear { days: 0 }, false);
+    f
+}
+
+/// A page of a window that writes its memory through `sink` at once (not a picture's), whose
+/// memory was read, over `findings`; a report it makes reads nothing of the machine.
+fn deciding(findings: Vec<Finding>, sink: crate::cleaners_page::Sink) -> AdvisorPage {
+    let mut cl = CleanersPage::with_policy(Policy { persist: true, profile: true }).wired(None, Some(sink), None).unread();
+    cl.inline = true;
+    cl.take_memory(Some(Ok(Memory::fresh())));
+    cl.policy.profile = false;
+    let mut pg = AdvisorPage::new(Rc::new(RefCell::new(cl)));
+    pg.visible = true;
+    let t = tree();
+    pg.whole = Some(t.clone());
+    pg.analysed = Some(t);
+    pg.began = Some(SystemTime::now());
+    install(&mut pg, report(findings, vec![]));
+    pg
+}
+
+/// A writer that keeps what it was asked to write and gives back mine, or fails.
+fn recording(fail: bool) -> (crate::cleaners_page::Sink, crate::cleaners_page::tests::Saved) {
+    let saved: crate::cleaners_page::tests::Saved = Default::default();
+    let s = saved.clone();
+    (
+        Arc::new(move |mine: &Memory, base: &Memory| {
+            s.lock().unwrap().push((mine.clone(), base.clone()));
+            if fail { Err("the disk is full".into()) } else { Ok(mine.clone()) }
+        }),
+        saved,
+    )
+}
+
+fn kept_keys(pg: &AdvisorPage) -> Vec<String> {
+    pg.cl.borrow().memory.kept_paths().iter().map(|p| key(p)).collect()
+}
+
+/// Keep it on the picked finding is written before anything else happens (a clean-up or a
+/// Delete reads the Keep list from disk before each item); then the finding leaves the list,
+/// its tick with it, and is listed as hidden by a choice.
+#[test]
+fn a_keep_is_saved_before_the_finding_leaves_and_its_tick_goes() {
+    let d = kept_dir("keep", &["a", "b"]);
+    let (sink, saved) = recording(false);
+    let mut pg = deciding(vec![at(&d.join("a")), at(&d.join("b"))], sink);
+    let k0 = k(&pg, 0);
+    pg.act(&Hit::Tick(k0.clone()));
+    assert!(ticked(&pg).contains(&k0));
+    pg.act(&Hit::Row(Pick::Finding(k0.clone())));
+    pg.act(&Hit::Keep);
+    let want = key(&sprawl_advisor::memory::keep_path(&d.join("a")).unwrap());
+    // written at once, on this thread, with the Keep in it
+    let s = saved.lock().unwrap().clone();
+    assert_eq!(s.len(), 1, "saved before the press returned");
+    assert!(s[0].0.kept_paths().iter().any(|p| key(p) == want));
+    assert_eq!(kept_keys(&pg), vec![want]);
+    let r = pg.report.as_ref().unwrap();
+    assert_eq!(r.findings.len(), 1);
+    assert_eq!(key(&r.findings[0].path), key(&d.join("b")));
+    assert!(matches!(r.kept.as_slice(), [(f, sprawl_advisor::memory::Verdict::Keep)] if key(&f.path) == k0));
+    assert!(!ticked(&pg).contains(&k0), "its tick went with it");
+    assert!(pg.sel.is_none() && pg.sections().iter().all(|s| !s.rows.contains(&Row::Finding(1))));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A Keep that can't be written changes nothing: the memory is as it was, the finding stays,
+/// and the page says why.
+#[test]
+fn a_keep_that_cant_be_saved_changes_nothing() {
+    let d = kept_dir("unsaved", &["a"]);
+    let (sink, _) = recording(true);
+    let mut pg = deciding(vec![at(&d.join("a"))], sink);
+    let k0 = k(&pg, 0);
+    pg.act(&Hit::Row(Pick::Finding(k0)));
+    pg.act(&Hit::Keep);
+    assert!(kept_keys(&pg).is_empty() && pg.cl.borrow().memory.decisions.is_empty());
+    assert_eq!(pg.report.as_ref().unwrap().findings.len(), 1);
+    assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Couldn't save what the advisor remembers: the disk is full")), "{:?}", pg.note);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Not now hides the finding for 30 days and keeps nothing; I still use this is a Keep.
+#[test]
+fn not_now_hides_and_i_still_use_this_keeps() {
+    let d = kept_dir("later", &["a", "b"]);
+    let (sink, _) = recording(false);
+    let mut pg = deciding(vec![at(&d.join("a")), at(&d.join("b"))], sink);
+    pg.act(&Hit::Row(Pick::Finding(k(&pg, 0))));
+    pg.act(&Hit::Later);
+    assert!(kept_keys(&pg).is_empty());
+    assert!(pg.cl.borrow().memory.hides(&d.join("a")).is_some());
+    pg.act(&Hit::Row(Pick::Finding(k(&pg, 0))));
+    pg.act(&Hit::StillUse);
+    assert_eq!(kept_keys(&pg).len(), 1);
+    assert!(pg.report.as_ref().unwrap().findings.is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// No decision while a clean-up runs (its ticks stay as they are), nor in a run that writes
+/// nothing of the user's: each says why.
+#[test]
+fn decisions_wait_for_a_clean_up_and_a_sealed_run_makes_none() {
+    let d = kept_dir("frozen", &["a"]);
+    let (sink, saved) = recording(false);
+    let mut pg = deciding(vec![at(&d.join("a"))], sink);
+    pg.act(&Hit::Row(Pick::Finding(k(&pg, 0))));
+    start_empty_run(&pg);
+    pg.act(&Hit::Keep);
+    assert_eq!(pg.note.as_deref(), Some(WHY_RUNNING));
+    assert!(saved.lock().unwrap().is_empty() && kept_keys(&pg).is_empty());
+    let mut pg = deciding(vec![at(&d.join("a"))], recording(false).0);
+    pg.cl.borrow_mut().policy.persist = false;
+    pg.act(&Hit::Row(Pick::Finding(k(&pg, 0))));
+    pg.act(&Hit::Keep);
+    assert_eq!(pg.note.as_deref(), Some(WHY_SEALED_WRITES));
+    assert!(kept_keys(&pg).is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Undo of a Keep: the Keep goes, nothing is ticked, and the rules owe a check: no review opens
+/// before it, and leaving Remembered starts it.
+#[test]
+fn undo_owes_a_check_before_any_review() {
+    let d = kept_dir("undo", &["a", "b"]);
+    let (sink, _) = recording(false);
+    let mut pg = deciding(vec![at(&d.join("a")), at(&d.join("b"))], sink);
+    let k0 = k(&pg, 0);
+    pg.act(&Hit::Row(Pick::Finding(k0.clone())));
+    pg.act(&Hit::Keep);
+    pg.act(&Hit::Rail(Entry::Remembered));
+    pg.act(&Hit::Undo(k0));
+    assert!(kept_keys(&pg).is_empty());
+    assert!(pg.cl.borrow().memory.check_owed());
+    assert_eq!(pg.note.as_deref(), Some(sprawl_shell::remembered::UNDONE));
+    assert!(ticked(&pg).is_empty(), "nothing ticked by it");
+    // still in Remembered: no check yet
+    assert!(!pg.recheck_if_owed() && !pg.analysing());
+    // a review asked for meanwhile is held, and the check starts
+    pg.act(&Hit::Tick(k(&pg, 0)));
+    pg.act(&Hit::Review);
+    assert!(!pg.sheet_open());
+    assert_eq!(pg.note.as_deref(), Some(super::remembered::OWED));
+    assert!(pg.analysing() && pg.entry == Entry::All);
+    // once a check is under way for this change, leaving does not start another
+    assert!(!pg.recheck_if_owed());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Leaving Remembered with the rules changed there starts the check they owe, once.
+#[test]
+fn leaving_remembered_starts_the_check_owed() {
+    let (sink, _) = recording(false);
+    let mut pg = deciding(vec![cache()], sink);
+    pg.act(&Hit::Rail(Entry::Remembered));
+    pg.cl.borrow_mut().memory.rules_changed();
+    assert!(!pg.recheck_if_owed());
+    pg.act(&Hit::Rail(Entry::All));
+    assert!(pg.recheck_if_owed() && pg.analysing());
+}
+
+/// Forget learning is asked first: No forgets nothing; yes resets what was learned and keeps
+/// the decisions.
+#[test]
+fn forget_learning_is_asked_first() {
+    let d = kept_dir("learn", &["a"]);
+    let (sink, saved) = recording(false);
+    let mut pg = deciding(vec![at(&d.join("a"))], sink);
+    pg.act(&Hit::Row(Pick::Finding(k(&pg, 0))));
+    pg.act(&Hit::Keep);
+    assert!(!pg.cl.borrow().memory.learning.rules.is_empty(), "the Keep was learned as a skip");
+    fn no(_: Option<isize>, t: &str, _: &str, b: &str) -> bool {
+        assert_eq!((t, b), ("Forget learned preferences?", "Forget learning"));
+        false
+    }
+    fn yes(_: Option<isize>, _: &str, _: &str, _: &str) -> bool {
+        true
+    }
+    pg.question = no;
+    pg.act(&Hit::ForgetLearning);
+    assert!(!pg.cl.borrow().memory.learning.rules.is_empty());
+    pg.question = yes;
+    let before = saved.lock().unwrap().len();
+    pg.act(&Hit::ForgetLearning);
+    assert_eq!(pg.cl.borrow().memory.learning, Default::default());
+    assert_eq!(kept_keys(&pg).len(), 1, "decisions stay");
+    assert!(saved.lock().unwrap().len() > before);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Manage this Steam library myself: only under a library's common folder.
+#[test]
+fn a_steam_library_is_managed_only_from_one_of_its_games() {
+    let (sink, _) = recording(false);
+    let mut game = cache();
+    game.path = PathBuf::from(r"D:\SteamLibrary\steamapps\common\Game\shadercache");
+    let mut pg = deciding(vec![game, cache()], sink);
+    pg.act(&Hit::Row(Pick::Finding(k(&pg, 1))));
+    pg.act(&Hit::ManageLibrary);
+    assert!(pg.cl.borrow().memory.learning.managed_libraries.is_empty());
+    pg.act(&Hit::Row(Pick::Finding(k(&pg, 0))));
+    pg.act(&Hit::ManageLibrary);
+    assert_eq!(pg.cl.borrow().memory.learning.managed_libraries, vec![PathBuf::from(r"D:\SteamLibrary\steamapps\common")]);
+}
+
+/// Remember a preference from the box; Forget a preference or a label only while the row is
+/// still the one pressed.
+#[test]
+fn preferences_and_labels_are_remembered_and_forgotten_by_what_they_say() {
+    let (sink, _) = recording(false);
+    let mut pg = deciding(vec![cache()], sink);
+    pg.pref.field_mut().set_text("I still play my Steam games");
+    pg.act(&Hit::PrefAdd);
+    assert_eq!(pg.cl.borrow().memory.prefs.len(), 1);
+    assert_eq!(pg.pref.text(), "", "the box is emptied");
+    pg.pref.field_mut().set_text("no");
+    pg.act(&Hit::PrefAdd);
+    assert_eq!(pg.note.as_deref(), Some("Not added: too short."));
+    pg.act(&Hit::ForgetPref(0, "something else".into()));
+    assert_eq!(pg.cl.borrow().memory.prefs.len(), 1, "another row's words: nothing");
+    pg.act(&Hit::ForgetPref(0, "I still play my Steam games".into()));
+    assert!(pg.cl.borrow().memory.prefs.is_empty());
+    pg.cl.borrow_mut().memory.add_label(r"C:\Data\Old", "old work", sprawl_advisor::memory::From::You).unwrap();
+    pg.act(&Hit::ForgetLabel(0, r"C:\Data\Other".into()));
+    assert_eq!(pg.cl.borrow().memory.labels.len(), 1);
+    pg.act(&Hit::ForgetLabel(0, r"C:\Data\Old".into()));
+    assert!(pg.cl.borrow().memory.labels.is_empty() && pg.cl.borrow().memory.check_owed());
+}
+
+/// What learning keeps out of automatic choices is listed under Not recommended again, and a
+/// hand can tick it as its group's rows; Tick the safe ones never does.
+#[test]
+fn not_recommended_again_rows_are_listed_and_ticked_only_by_hand() {
+    let (sink, _) = recording(false);
+    let mut pg = deciding(vec![cache(), green("cache2")], sink);
+    let k1 = k(&pg, 1);
+    let mut r = pg.report.take().unwrap();
+    r.quiet.insert(k1.clone());
+    install(&mut pg, r);
+    assert_eq!(pg.cached.quiet.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1]);
+    assert!(pg.sections().iter().all(|s| !s.rows.contains(&Row::Finding(1))), "not in its group");
+    pg.act(&Hit::TickSafe);
+    assert!(!ticked(&pg).contains(&k1), "no automatic choice takes it");
+    assert!(pg.tickable(1));
+    pg.act(&Hit::Tick(k1.clone()));
+    assert!(ticked(&pg).contains(&k1), "a hand may");
+}
+
+/// What refilled quickly since it was cleaned is learned when a report arrives, and saved.
+#[test]
+fn a_quick_refill_is_learned_when_the_report_arrives() {
+    let (sink, saved) = recording(false);
+    let mut pg = deciding(vec![cache()], sink);
+    let cleaned = sprawl_advisor::learning::Cleaned { path: PathBuf::from(r"C:\x"), rule: "dev.npm-cache".into(), when: 1, freed: 8 << 20, remaining: 0, refilled: false };
+    pg.cl.borrow_mut().memory.learning.cleaned.push(cleaned.clone());
+    let mut r = report(vec![cache()], vec![]);
+    r.refill_observations = vec![cleaned];
+    let rules = pg.cl.borrow().memory.rules_gen;
+    arrives(&mut pg, (None, Some(r), rules));
+    let before = saved.lock().unwrap().len();
+    assert!(pg.poll_analysis());
+    assert!(pg.cl.borrow().memory.learning.cleaned[0].refilled);
+    assert!(saved.lock().unwrap().len() > before, "saved");
+}

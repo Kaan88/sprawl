@@ -2342,6 +2342,49 @@ impl AdvisorPage {
                 }
                 "done" => demo_done(self),
                 "apps" => self.picture_apps(arg)?,
+                // Remembered's: a decision on the picked finding (a picture's memory is never
+                // written), the folds open, a preference or a label remembered, what learning
+                // keeps (`learned`), the nth listed row made one learning keeps out (`quiet:<n>`)
+                "keep" => {
+                    self.act(&Hit::Keep);
+                }
+                // the pane or the list scrolled to its end (the draw brings it back to the end)
+                "pane-end" => self.side_scroll = 100_000.0,
+                "list-end" => self.list_scroll = 100_000.0,
+                "later" => {
+                    self.act(&Hit::Later);
+                }
+                "kept" => {
+                    self.act(&Hit::KeptShow);
+                }
+                "memory" => {
+                    self.act(&Hit::MemShow);
+                }
+                "pref" => {
+                    self.pref.field_mut().set_text(arg);
+                    self.act(&Hit::PrefAdd);
+                }
+                "label" => {
+                    let (pattern, label) = arg.split_once('=').ok_or_else(|| format!("{s}: label:<pattern>=<label>"))?;
+                    self.cl.borrow_mut().memory.add_label(pattern, label, sprawl_advisor::memory::From::You)?;
+                }
+                "learned" => {
+                    let mut cl = self.cl.borrow_mut();
+                    let l = &mut cl.memory.learning;
+                    l.rules.insert("dev.npm-cache".into(), sprawl_advisor::learning::Counts { cleaned: 3, skipped: 0 });
+                    l.rules.insert("games.steam-shadercache".into(), sprawl_advisor::learning::Counts { cleaned: 0, skipped: 2 });
+                    l.managed_libraries.push(PathBuf::from(r"D:\SteamLibrary\steamapps\common"));
+                }
+                "quiet" => {
+                    let n: usize = arg.parse().map_err(|_| format!("{s}: a number"))?;
+                    let row = *rows(self).get(n).ok_or_else(|| format!("no row {n}"))?;
+                    let Some(Pick::Finding(k)) = self.pick_of(row) else { return Err(format!("row {n} is no finding")) };
+                    if let Some(r) = self.report.as_mut() {
+                        r.quiet.insert(k);
+                    }
+                    self.rebuild_list();
+                    self.show_quiet = true;
+                }
                 _ => return Err(format!("no Advisor step {s}")),
             }
         }

@@ -2434,3 +2434,128 @@ fn the_cleaners_ask_the_ai_tab_shows_a_pane_with_no_details_and_picking_a_part_b
     pg.act(&Hit::Part("web.firefox-cache".into()));
     assert!(!pg.ask);
 }
+
+// ---- the Keep list: saved at once -------------------------------------------------------------
+
+fn keep_folder(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("sprawl-cl-keep-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("Photos")).unwrap();
+    d
+}
+
+/// Settings' Add saves the Keep on this thread before it answers; a save already going is
+/// waited for first, and the Keep is in what is written last.
+#[test]
+fn a_keep_waits_for_a_save_going_and_is_written_before_add_answers() {
+    let d = keep_folder("wait");
+    let (release, blocked) = channel::<()>();
+    let blocked = Mutex::new(blocked);
+    let saved: Saved = Arc::default();
+    let s = saved.clone();
+    let mut pg = saving_page(Arc::new(move |mine: &Memory, base: &Memory| {
+        // the first save waits until the test lets it go
+        if s.lock().unwrap().is_empty() {
+            let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
+        s.lock().unwrap().push((mine.clone(), base.clone()));
+        Ok(mine.clone())
+    }));
+    pg.inline = false;
+    pg.act(&Hit::PartTick("app.discord/cache".into()));
+    assert!(pg.saves.going.is_some(), "a save is going");
+    let typed = d.join("Photos").display().to_string();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = release.send(());
+    });
+    let (said, kept) = pg.keep_add(&typed);
+    worker.join().unwrap();
+    assert!(kept, "{said}");
+    let want = key(&sprawl_advisor::memory::keep_path(&d.join("Photos")).unwrap());
+    assert_eq!(said, format!("Added {} to the Keep list.", sprawl_advisor::memory::keep_path(&d.join("Photos")).unwrap().display()));
+    let s = saved.lock().unwrap().clone();
+    assert_eq!(s.len(), 2, "the save going, then the Keep's");
+    assert!(s[1].0.kept_paths().iter().any(|p| key(p) == want), "the Keep is written before Add answers");
+    assert!(pg.saves.going.is_none() && !pg.saves.again);
+    assert_eq!(pg.memory_base.as_ref().map(|m| m.kept_paths().len()), Some(1), "what was written is the next base");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A Keep that can't be written is not made: the memory is as it was, and Add says nothing was
+/// added; a path that isn't a local item says how to give one.
+#[test]
+fn a_keep_that_cant_be_saved_is_not_made() {
+    let d = keep_folder("fail");
+    let (s, _) = sink(true);
+    let mut pg = saving_page(s);
+    let (said, kept) = pg.keep_add(&d.join("Photos").display().to_string());
+    assert!(!kept);
+    assert_eq!(said, sprawl_shell::remembered::KEEP_ADD_UNSAVED);
+    assert!(pg.memory.kept_paths().is_empty());
+    let (said, kept) = pg.keep_add("not a path");
+    assert!(!kept && said.starts_with("Use the full path of an existing local file or folder."));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Remove takes the Keep off at once; when the merged save still keeps it (another window kept
+/// it meanwhile), it says so and nothing counts as removed.
+#[test]
+fn remove_takes_the_keep_off_unless_another_window_kept_it() {
+    let d = keep_folder("remove");
+    let (s, _) = sink(false);
+    let mut pg = saving_page(s);
+    assert!(pg.keep_add(&d.join("Photos").display().to_string()).1);
+    let k = pg.memory.kept_paths()[0].clone();
+    let (said, gone) = pg.keep_remove(&k);
+    assert!(gone && pg.memory.kept_paths().is_empty());
+    assert_eq!(said, format!("{} removed from the Keep list.", k.display()));
+    // another window's Keep of the same path comes back in the merge
+    let theirs = k.clone();
+    let mut pg = saving_page(Arc::new(move |mine: &Memory, _: &Memory| {
+        let mut out = mine.clone();
+        out.decide(&theirs, "Photos", sprawl_advisor::memory::Verdict::Keep);
+        Ok(out)
+    }));
+    let (said, gone) = pg.keep_remove(&k);
+    assert!(!gone && said.starts_with("Another window changed this Keep."));
+    assert_eq!(pg.memory.kept_paths().len(), 1, "the list on screen is what was written");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A memory not read yet is read when the Keep list needs it (a run that reads the user's);
+/// one that can't be read keeps nothing.
+#[test]
+fn the_keep_list_reads_the_memory_when_no_read_has() {
+    let mut pg = CleanersPage::with_policy(Policy { persist: true, profile: true }).wired(None, None, None).unread();
+    pg.load_memory = || {
+        let mut m = Memory::fresh();
+        m.decide(std::path::Path::new(r"C:\Kept"), "Kept", sprawl_advisor::memory::Verdict::Keep);
+        Ok(m)
+    };
+    assert!(pg.memory_ready());
+    assert_eq!(pg.memory.kept_paths(), vec![PathBuf::from(r"C:\Kept")]);
+    let mut pg = CleanersPage::with_policy(Policy { persist: true, profile: true }).wired(None, None, None).unread();
+    pg.load_memory = || Err("unreadable".into());
+    assert!(!pg.memory_ready());
+    assert_eq!(pg.keep_add(r"C:\Kept"), (sprawl_shell::remembered::KEEP_ADD_UNSAVED.to_string(), false));
+}
+
+/// What refilled quickly since it was cleaned is learned when the Cleaners tab's own read
+/// arrives, and saved.
+#[test]
+fn a_quick_refill_is_learned_from_the_cleaners_read() {
+    let (s, saved) = sink(false);
+    let mut pg = saving_page(s);
+    let cleaned = sprawl_advisor::learning::Cleaned { path: PathBuf::from(r"C:\x"), rule: "dev.npm-cache".into(), when: 1, freed: 8 << 20, remaining: 0, refilled: false };
+    pg.memory.learning.cleaned.push(cleaned.clone());
+    let before = saved.lock().unwrap().len();
+    let mut o = own(OWN_GEN + 2);
+    o.report.refill_observations = vec![cleaned];
+    let (tx, rx) = channel();
+    tx.send(Answer { memory: None, procs: None, own: Ok(o) }).unwrap();
+    pg.reading = Some(Reading { progress: Progress::new(), rx, memory_rev: pg.memory_rev, rules_gen: pg.memory.rules_gen, own_memory: false });
+    pg.poll();
+    assert!(pg.memory.learning.cleaned[0].refilled);
+    assert!(saved.lock().unwrap().len() > before);
+}

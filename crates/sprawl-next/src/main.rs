@@ -11528,6 +11528,43 @@ mod tests {
         }
     }
 
+    /// Settings' Keep list is the Advisor's memory's, read when Settings opens; an Add there is
+    /// written before the page says so, and from then on the window's Delete takes it into
+    /// what it keeps (as a clean-up does: both read the Keep list as it is now).
+    #[test]
+    fn a_keep_added_in_settings_is_written_at_once_and_the_delete_keeps_it() {
+        let d = std::env::temp_dir().join(format!("sprawl-next-keep-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Photos")).unwrap();
+        let saved: std::sync::Arc<std::sync::Mutex<Vec<sprawl_advisor::memory::Memory>>> = Default::default();
+        let s = saved.clone();
+        let sink: cleaners_page::Sink = std::sync::Arc::new(move |mine: &sprawl_advisor::memory::Memory, _: &sprawl_advisor::memory::Memory| {
+            s.lock().unwrap().push(mine.clone());
+            Ok(mine.clone())
+        });
+        let mut cl = cleaners_page::CleanersPage::with_policy(cleaners_page::Policy { persist: true, profile: true }).wired(None, Some(sink), None).unread();
+        cl.take_memory(Some(Ok(sprawl_advisor::memory::Memory::fresh())));
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(cl));
+        let mut n = next();
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(crate::advisor_page::CleanersTab(shared.clone()));
+        // the window's own: what Settings shows of the Keep list is read from the memory
+        assert!(n.open_settings_section(sprawl_shell::prefs::Sec::Cleaning, true, |_| settings_data::Env::default()));
+        assert_eq!(n.settings_open.as_ref().unwrap().draft.env.kept, Some(Vec::new()));
+        let typed = d.join("Photos").display().to_string();
+        n.route_settings_outcome(&WINDOW, settings_page::Outcome::Keep(tabs::KeepEdit::Add(typed)), |_, effect| assert_eq!(effect, settings_page::Outcome::Redraw));
+        let kept = sprawl_advisor::memory::keep_path(&d.join("Photos")).unwrap();
+        assert_eq!(saved.lock().unwrap().last().map(|m| m.kept_paths()), Some(vec![kept.clone()]), "written before the page says so");
+        let sp = n.settings_open.as_ref().unwrap();
+        assert_eq!(sp.draft.env.kept, Some(vec![kept.display().to_string()]));
+        assert_eq!(sp.note().map(|(t, bad)| (t.to_string(), bad)), Some((format!("Added {} to the Keep list.", kept.display()), false)));
+        assert_eq!(n.delete_scene().kept, vec![kept.clone()], "the window's Delete keeps it from now on");
+        // Remove: off at once, and said
+        n.route_settings_outcome(&WINDOW, settings_page::Outcome::Keep(tabs::KeepEdit::Remove(kept.clone())), |_, _| {});
+        assert_eq!(saved.lock().unwrap().last().map(|m| m.kept_paths().len()), Some(0));
+        assert_eq!(n.settings_open.as_ref().unwrap().draft.env.kept, Some(Vec::new()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn settings_dont_open_over_a_review_sheet() {
         let mut n = next();
