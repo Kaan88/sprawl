@@ -1,11 +1,15 @@
 //! About and the two informational cards in the main window.
 
+use std::time::Instant;
+
 use mdshared_text::image::Image;
 use mdshared_ui::controls::button::{self, Kind};
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
 use mdshared_ui::host::{Button, Event};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::press::Armed;
+use mdshared_ui::scroll::{self, BarPointer};
+use mdshared_ui::viewport::Viewport;
 use mdshared_ui::theme::Palette;
 
 use crate::look::Ink;
@@ -14,14 +18,6 @@ use crate::menus::{self, Cmd};
 type Row = (&'static str, &'static str);
 type Group = (&'static str, Vec<Row>);
 
-const TABLES: &[Row] = &[
-    ("Up+Down", "Move through the rows"),
-    ("Page Up+Page Down", "A page at a time"),
-    ("Home+End", "First or last row"),
-    ("Ctrl+click", "Pick several"),
-    ("Shift+click", "Pick a range"),
-    ("type a name", "Jump to it"),
-];
 const MAP: &[Row] = &[
     ("click", "Select"),
     ("double-click", "Go into a folder"),
@@ -33,13 +29,15 @@ fn shortcut_columns() -> [Vec<Group>; 2] {
     let (tabs, mut commands): (Vec<_>, Vec<_>) = menus::shortcuts().partition(|(cmd, _, _)| {
         matches!(cmd, Cmd::Tab(_) | Cmd::SearchNames)
     });
-    let remaining = commands.split_off(commands.len().div_ceil(2));
+    let table: Vec<_> = crate::table_keys::descriptions().collect();
+    let left = (commands.len() + table.len() + MAP.len() + 1).saturating_sub(tabs.len()).div_ceil(2);
+    let remaining = commands.split_off(left.min(commands.len()));
     let rows = |entries: Vec<(Cmd, &'static str, &'static str)>| {
         entries.into_iter().map(|(cmd, keys, label)| (keys, if cmd == Cmd::SearchNames { "Search" } else { label })).collect()
     };
     [
         vec![("Tabs", rows(tabs)), ("Commands", rows(commands))],
-        vec![("Commands, continued", rows(remaining)), ("Lists and tables", TABLES.to_vec()), ("Treemap", MAP.to_vec())],
+        vec![("Commands, continued", rows(remaining)), ("Lists and tables", table), ("Treemap", MAP.to_vec())],
     ]
 }
 
@@ -53,22 +51,38 @@ pub struct Card {
     pub content: Content,
     ok: Rect,
     scroll: Scroll,
+    scroll_area: Rect,
+    bar: BarPointer,
     armed: Armed<()>,
     hover: bool,
 }
 
 impl Card {
     pub fn new(content: Content) -> Card {
-        Card { content, ok: Rect::default(), scroll: Scroll::default(), armed: Armed::new(), hover: false }
+        Card { content, ok: Rect::default(), scroll: Scroll::default(), scroll_area: Rect::default(), bar: BarPointer::new(), armed: Armed::new(), hover: false }
     }
 
     pub fn cancel_press(&mut self) {
         self.armed.cancel();
+        self.bar.cancel();
         self.hover = false;
+    }
+
+    fn scrollbar(&self) -> Option<(Rect, Rect)> {
+        scroll::scrollbar(self.scroll_area, self.scroll.max + self.scroll.visible, self.scroll.visible, self.scroll.top)
     }
 
     /// Whether the card was dismissed. All its events are consumed by the caller.
     pub fn event(&mut self, event: &Event) -> bool {
+        let bars = (self.scrollbar(), None);
+        let mut viewport = Viewport::new((0.0, f64::from(self.scroll.visible + self.scroll.max)), (0.0, f64::from(self.scroll.visible)));
+        viewport.offset.1 = f64::from(self.scroll.top);
+        let outcome = crate::listing::bar_pointer_event(&mut self.bar, &mut viewport, bars, event, Instant::now());
+        self.scroll.top = viewport.offset.1 as f32;
+        if outcome.taken() {
+            self.hover = false;
+            return false;
+        }
         match event {
             Event::Key(key) if !key.repeat && matches!(key.name, Some(KeyName::Enter | KeyName::Escape | KeyName::Space)) => return true,
             Event::PointerMove { x, y } => self.hover = self.ok.contains(*x, *y),
@@ -100,7 +114,10 @@ impl Card {
         body.p.text(Face::Semibold, 17.0, x, card.y + 28.0, title, pal.text, body_w);
         let area = Rect::new(x, card.y + 49.0, body_w, visible);
         self.scroll.layout(height, visible);
-        self.scroll.paint_indicator(body.p, area, pal);
+        self.scroll_area = Rect::new(area.x, area.y, area.w + 16.0, area.h);
+        if let Some((track, thumb)) = self.scrollbar() {
+            scroll::draw_scrollbar(body.p, pal, track, thumb, self.bar.active().0);
+        }
         let clip = body.p.clip(area);
         body.draw = true;
         body.layout(&self.content, Rect::new(x, area.y - self.scroll.top, body_w, height));
@@ -198,14 +215,6 @@ impl Scroll {
         self.top = self.top.min(self.max);
     }
 
-    fn paint_indicator(&self, p: &mut Painter, view: Rect, pal: &Palette) {
-        if self.max > 0.0 {
-            let height = (view.h * view.h / (self.max + view.h)).max(18.0).min(view.h);
-            let y = view.y + (view.h - height) * self.top / self.max;
-            p.rbox(Rect::new(view.right() + 8.0, y, 4.0, height), 2.0, pal.thumb);
-        }
-    }
-
     pub fn event(&mut self, event: &Event) -> bool {
         let delta = match event {
             Event::Wheel { dy, .. } => -*dy,
@@ -246,4 +255,73 @@ pub fn about(p: &mut Painter, pane: Rect, pal: &Palette, logo: Option<&Image>, s
         y += p.paragraph(Face::Ui, 14.0, x, y, width, text, if i == 0 { pal.text } else { pal.muted }) + 10.0;
     }
     p.restore(clip);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table_keys::{self, Action, Pick};
+    use mdshared_ui::keys::Mods;
+    use mdshared_ui::rows::Nav;
+
+    #[test]
+    fn the_f1_table_rows_match_the_dispatched_bindings() {
+        let table = shortcut_columns().into_iter().flatten()
+            .find_map(|(title, rows)| (title == "Lists and tables").then_some(rows)).unwrap();
+        use KeyName as K;
+        use Action::*;
+        let keys = [
+            ("Shift+navigation keys", "Extend the pick (Tree and File View)", vec![(K::Down, Extend(Nav::Down)), (K::Left, ExtendFold)], Mods { shift: true, ..Mods::default() }),
+            ("Up+Down", "Move through the rows", vec![(K::Up, Move(Nav::Up)), (K::Down, Move(Nav::Down))], Mods::default()),
+            ("Page Up+Page Down", "A page at a time", vec![(K::PageUp, Move(Nav::PageUp)), (K::PageDown, Move(Nav::PageDown))], Mods::default()),
+            ("Home+End", "First or last row", vec![(K::Home, Move(Nav::Home)), (K::End, Move(Nav::End))], Mods::default()),
+            ("Left+Right", "Fold or move between folders (Tree View)", vec![(K::Left, Fold), (K::Right, Fold)], Mods::default()),
+            ("Enter", "Toggle a folder or open a Search result", vec![(K::Enter, Enter)], Mods::default()),
+            ("*", "Expand the picked branch (Tree View)", vec![(K::Char('*'), ExpandBranch)], Mods::default()),
+            ("Ctrl+A", "Pick all rows (Tree and File View)", vec![(K::Char('a'), SelectAll)], Mods { ctrl: true, ..Mods::default() }),
+            ("Esc", "Clear picks or return to the Search box", vec![(K::Escape, Escape)], Mods::default()),
+            ("Tab", "Move between the Search box and results", vec![(K::Tab, Tab)], Mods::default()),
+            ("Space", "Toggle a pick (Search)", vec![(K::Space, TogglePick)], Mods::default()),
+            ("Shift+F10", "Open the row menu (also Menu key)", vec![(K::F(10), Menu)], Mods { shift: true, ..Mods::default() }),
+            ("type a name", "Jump to it (Tree and File View)", vec![(K::Char('z'), Find)], Mods::default()),
+        ];
+        for (hint, description, examples, mods) in keys {
+            assert!(table.contains(&(hint, description)), "{hint}");
+            for (key, action) in examples {
+                assert_eq!(table_keys::key(&key, mods), Some(action), "{hint}");
+            }
+        }
+        for (hint, description, ctrl, shift, pick) in [
+            ("Ctrl+click", "Pick several", true, false, Pick::Toggle),
+            ("Shift+click", "Pick a range", false, true, Pick::Range),
+        ] {
+            assert!(table.contains(&(hint, description)));
+            assert_eq!(table_keys::pick(ctrl, shift), pick);
+        }
+        assert_eq!(table_keys::key(&K::F(10), Mods::default()), None);
+        assert_eq!(table_keys::key(&K::Char('a'), Mods::default()), Some(Find));
+    }
+
+    #[test]
+    fn dragging_the_shortcuts_thumb_at_minimum_size_reveals_the_end() {
+        let mut card = Card::new(Content::Shortcuts);
+        let window = Rect::new(0.0, 0.0, 900.0, 560.0);
+        let (pal, ink) = crate::look::page_colors(true, false);
+        let mut bitmap = mdshared_text::Bitmap::new(900, 560);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        card.paint(&mut p, window, &pal, &ink, false);
+        let (track, thumb) = card.scrollbar().expect("the small card scrolls");
+        assert_eq!(card.scroll.top, 0.0);
+        assert!(card.scroll.max > 0.0);
+        let x = thumb.cx();
+        assert!(!card.event(&Event::Press { x, y: thumb.cy(), button: Button::Left, clicks: 1 }));
+        let bottom = track.bottom() - 1.0;
+        assert!(!card.event(&Event::PointerMove { x, y: bottom }));
+        assert!(!card.event(&Event::Release { x, y: bottom, button: Button::Left }));
+        card.paint(&mut p, window, &pal, &ink, false);
+        assert!((card.scroll.top - card.scroll.max).abs() < 0.1, "the last row is inside the painted viewport");
+        assert!((card.scrollbar().unwrap().1.bottom() - track.bottom()).abs() < 0.1);
+    }
 }

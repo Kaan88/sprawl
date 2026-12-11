@@ -46,6 +46,10 @@ pub fn command_section(cmd: Cmd) -> Option<Sec> {
     }
 }
 
+fn section_index(section: Sec) -> usize {
+    Sec::ALL.iter().position(|&s| s == section).unwrap_or(0)
+}
+
 /// The window's title while Settings is open.
 pub const TITLE: &str = "Settings  -  Sprawl";
 
@@ -179,7 +183,7 @@ impl Next {
     }
 
     pub(crate) fn open_settings_section(&mut self, section: Sec, system_dark: bool, env: impl FnOnce(&Page) -> Env) -> bool {
-        let sec = Sec::ALL.iter().position(|&s| s == section).unwrap_or(0);
+        let sec = section_index(section);
         if let Some(sp) = &mut self.settings_open {
             if !sp.closing() {
                 sp.open(sec);
@@ -348,16 +352,24 @@ impl Next {
         Some(saved_mode(&saved))
     }
 
+    /// The Settings page's window-level shortcuts, before the focused setting takes keys.
+    pub(crate) fn settings_key(&mut self, event: &Event) -> bool {
+        let Some((Cmd::Tweaks, repeat)) = super::window_shortcut(event) else { return false };
+        let Some(sp) = &mut self.settings_open else { return false };
+        if !repeat && !sp.closing() {
+            sp.open(section_index(Sec::Map));
+        }
+        true
+    }
+
     /// While the page is open it has every event but the title row's: the caption buttons and
     /// the drag. True when the event was answered.
     pub(crate) fn settings_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.settings_open.is_none() {
             return false;
         }
-        if let Some((Cmd::Tweaks, repeat)) = super::window_shortcut(event) {
-            if !repeat {
-                self.open_settings(cx, Sec::Map);
-            }
+        if self.settings_key(event) {
+            cx.request_redraw_all();
             return true;
         }
         let (w, _) = cx.size();

@@ -53,6 +53,14 @@ fn finish_scan(n: &mut Next, subject: &str, method: sprawl_core::ScanMethod, can
     n.scanned(n.scan_gen, ScanAnswer { root: None, volume: None, observed: Instant::now(), result }, &mut |_| {});
 }
 
+fn details_rows(n: &mut Next) -> Vec<(&'static str, String)> {
+    n.coverage_details();
+    let Some(help::Content::Coverage(rows)) = n.page.help_card.take().map(|card| card.content) else {
+        panic!("Details should open the scan coverage card");
+    };
+    rows
+}
+
 #[test]
 fn details_links_to_coverage_of_the_published_scan() {
     let mut n = next();
@@ -65,13 +73,20 @@ fn details_links_to_coverage_of_the_published_scan() {
     let at = n.page.header.details_at;
     assert_eq!(n.target(WINDOW.w, WINDOW.h, at.cx(), at.cy()), Some(Hover::Coverage));
     n.page.filter.field_mut().set_text(" *.txt ");
-    n.coverage_details();
-    let Some(help::Content::Coverage(rows)) = n.page.help_card.as_ref().map(|c| &c.content) else {
-        panic!("Details should open the scan coverage card");
-    };
-    assert_eq!(rows[0], ("Scanned", subject.into()));
-    assert!(rows.iter().any(|(label, words)| *label == "Skipped" && words.contains(r"C:\Fixture\Skip")));
-    assert!(rows.iter().any(|(label, words)| *label == "Filter" && words.contains("\"*.txt\"")));
+    n.apply_filter(false);
+    let pending = details_rows(&mut n);
+    assert_eq!(pending[0], ("Scanned", subject.into()));
+    assert!(pending.iter().any(|(label, words)| *label == "Skipped" && words.contains(r"C:\Fixture\Skip")));
+    assert!(!pending.iter().any(|(label, _)| *label == "Filter"), "typed text has not been published");
+
+    let base = n.page.tree.clone().unwrap();
+    n.filtered("*.txt".into(), base.clone(), sprawl_core::filter_tree(&base, "*.txt"));
+    n.page.filter.field_mut().set_text(" *.pdf ");
+    n.apply_filter(false);
+    let published = details_rows(&mut n);
+    let filter = published.iter().find(|(label, _)| *label == "Filter").unwrap();
+    assert!(filter.1.contains("\"*.txt\""));
+    assert!(!filter.1.contains("*.pdf"));
 
     n.page.help_card = None;
     let saved = SystemTime::UNIX_EPOCH + Duration::from_secs(20_000);
@@ -85,6 +100,29 @@ fn details_links_to_coverage_of_the_published_scan() {
     assert!(rows[0].1.starts_with("Loaded from a CSV"));
     assert_eq!(rows[1].1, format!("File saved {}", sprawl_shell::format::fmt_time(saved)));
     assert!(!rows.iter().any(|(label, _)| matches!(*label, "Skipped" | "Unreadable")));
+}
+
+#[test]
+fn relative_scan_details_use_the_resolved_root_and_its_exclusions() {
+    let dir = sprawl_core::local::OwnedDir::create_in(Path::new("."), "relative-coverage").unwrap();
+    let relative = PathBuf::from(dir.path().file_name().unwrap());
+    let skip = std::path::absolute(relative.join("Skip")).unwrap();
+    std::fs::create_dir(&skip).unwrap();
+    std::fs::write(skip.join("excluded.txt"), b"excluded").unwrap();
+    std::fs::write(relative.join("listed.txt"), b"listed").unwrap();
+    let progress = Progress::with_exclusions(std::slice::from_ref(&skip));
+    let tree = sprawl_core::walk::inventory(&relative, &progress).unwrap();
+    assert!(tree.root_path.is_absolute());
+    assert!(!tree.nodes.iter().any(|node| node.name == "excluded.txt"));
+
+    let mut n = next();
+    n.page.header.job = Some(Job { subject: relative, progress: progress.clone(), started: Instant::now() });
+    n.skipping(n.scan_gen, progress, vec![skip.clone()]);
+    let expected = tree.root_path.display().to_string();
+    n.scanned(n.scan_gen, ScanAnswer { root: None, volume: None, observed: Instant::now(), result: Ok(tree) }, &mut |_| {});
+    let rows = details_rows(&mut n);
+    assert_eq!(rows[0], ("Scanned", expected));
+    assert!(rows.iter().any(|(label, words)| *label == "Skipped" && words.contains(skip.to_string_lossy().as_ref())));
 }
 
 #[test]
@@ -106,11 +144,78 @@ fn map_tweaks_and_ctrl_t_route_to_treemap_settings() {
     assert_eq!(section, Sec::Map);
     assert!(n.open_settings_section(Sec::General, true, |_| settings_data::Env::demo()));
     n.settings_open.as_mut().unwrap().draft.set("startTab", "2");
-    assert!(!n.open_settings_section(section, true, |_| panic!("reuse the draft")));
+    assert!(n.settings_key(&key(KeyName::Char('t'), true, false)));
     let sp = n.settings_open.as_ref().unwrap();
     assert_eq!(Sec::ALL[sp.section()], Sec::Map);
     assert_eq!(sp.draft.get("startTab"), "2");
     assert_eq!(n.page.tab, page::TREE_TAB);
+}
+
+#[test]
+fn f10_enters_the_bar_except_when_an_idle_bar_can_yield_to_a_visible_map() {
+    let mut n = next();
+    n.show_tab_at(Instant::now(), page::TREE_TAB);
+    let Event::Key(f10) = key(KeyName::F(10), false, false) else { unreachable!() };
+    assert!(matches!(n.strip_key(&WINDOW, &f10), menu_strip::Outcome::Changed));
+    assert!(n.page.strip.is_active(), "empty Tree View enters the bar");
+    n.page.strip.close();
+
+    finish_scan(&mut n, r"C:\Fixture", sprawl_core::ScanMethod::Walk, false, false);
+    let tree = n.page.tree.clone().unwrap();
+    n.page.map.scan = Some(Arc::new(listing::Scan::from_arc(tree, (1, true))));
+    assert!(n.page.map_slot(&WINDOW).is_some());
+    assert!(matches!(n.strip_key(&WINDOW, &f10), menu_strip::Outcome::Ignored));
+    assert_eq!(menus::shortcut(f10.name.as_ref().unwrap(), f10.mods), Some(Cmd::ZoomIn));
+
+    assert!(n.page.strip.open_menu(0));
+    assert!(matches!(n.strip_key(&WINDOW, &f10), menu_strip::Outcome::Left));
+    assert!(!n.page.strip.is_active(), "an open menu still keeps F10");
+
+    n.page.map.shown = false;
+    assert!(matches!(n.strip_key(&WINDOW, &f10), menu_strip::Outcome::Changed));
+    n.page.strip.close();
+    n.page.map.shown = true;
+    n.show_tab_at(Instant::now(), page::SEARCH_TAB);
+    assert!(matches!(n.strip_key(&WINDOW, &f10), menu_strip::Outcome::Changed));
+    assert!(n.page.strip.is_active(), "Search without a map enters the bar");
+}
+
+#[test]
+fn the_next_units_write_saves_the_tab_and_a_later_window_keeps_its_tab() {
+    let dir = temp("two-last-tabs");
+    let ini = dir.path().join("Sprawl/settings.ini");
+    let window = || {
+        let mut n = next();
+        n.saves = true;
+        n.writer = Some(writer_over(&ini, None));
+        n
+    };
+    let mut a = window();
+    let mut b = window();
+    let now = Instant::now();
+    a.show_tab_at(now, page::FILES_TAB);
+    a.choose_units("uGB");
+    a.writer.as_ref().unwrap().flush(SETTINGS_FLUSH).unwrap();
+    assert_eq!(Settings::load_from(&ini).get("lastTab"), Some("TabFiles"));
+    assert_eq!(Settings::load_from(&ini).get("units"), Some("uGB"));
+    b.show_tab_at(now, page::CLEANERS_TAB);
+    b.quit(None, SETTINGS_FLUSH, |note| assert!(note.is_none()));
+    a.quit(Some("older window place".into()), SETTINGS_FLUSH, |note| assert!(note.is_none()));
+    assert_eq!(Settings::load_from(&ini).get("lastTab"), Some("TabCleaners"));
+    assert!(!a.last_tab.pending());
+}
+
+#[test]
+fn an_explicit_empty_query_with_a_folder_keeps_the_search_route() {
+    let mut n = next();
+    n.time = false;
+    let args = args_from(["--query", "", "fixture"].into_iter().map(std::ffi::OsString::from)).unwrap();
+    n.folders = args.folders;
+    n.set_launch_query(args.query.as_deref());
+    assert!(n.apply_startup_settings(&Settings::default(), Instant::now()).is_none());
+    assert_eq!(n.folders, [PathBuf::from("fixture")]);
+    assert_eq!(n.page.tab, page::SEARCH_TAB);
+    assert!(n.page.field.text().is_empty());
 }
 
 #[test]
