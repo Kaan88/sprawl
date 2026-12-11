@@ -41,7 +41,8 @@ fn installed_dirs(root: &Path) -> Option<HashSet<String>> {
 }
 
 pub fn find(tree: &Tree, facts: &Facts, min: u64) -> Vec<Finding> {
-    if tree.method == sprawl_core::ScanMethod::Csv { return Vec::new(); }
+    // the libraries' manifests are read from disk
+    if tree.method == sprawl_core::ScanMethod::Csv || !crate::live::may("game libraries") { return Vec::new(); }
     let mut out = Vec::new();
     let mut stack = vec![ROOT];
     let mut libraries = 0;
@@ -90,7 +91,7 @@ mod tests {
     use super::*;
     #[test]
     fn current_complete_manifests_and_other_owners_keep_games_out() {
-        let base = std::env::temp_dir().join(format!("sprawl-game-leftovers-{}", std::process::id()));
+        let base = crate::fixtures::dir("sprawl-game-leftovers");
         let root = base.join("steamapps");
         for folder in ["Installed", "Remains", "OtherLauncher", "Steamworks Shared"] {
             std::fs::create_dir_all(root.join("common").join(folder)).unwrap();

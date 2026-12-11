@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static LIGHT: AtomicBool = AtomicBool::new(false);
 
 /// The choices of the Theme setting, in the order `prefs` lists them.
-pub(crate) const CHOICES: [&str; 3] = ["Like Windows", "Light", "Dark"];
+pub(crate) use sprawl_shell::prefs::THEME_CHOICES as CHOICES;
 
 /// Decided at start, and again when the Theme setting is saved (`crate::restyle`), from the
 /// Theme setting (or Windows' app mode).

@@ -520,9 +520,16 @@ pub fn key(p: Provider) -> Option<String> {
 /// The app was called DiskTree before 0.1.0: move its settings, advisor config and scan history
 /// to the new folders, unless the new ones already exist.
 pub fn migrate_old_folders() {
+    let bases: Vec<PathBuf> = ["APPDATA", "LOCALAPPDATA"].iter().filter_map(|var| std::env::var_os(var).map(PathBuf::from)).collect();
+    migrate_old_folders_in(&bases);
+}
+
+/// [`migrate_old_folders`] in these profile folders (Roaming, then Local): each one's
+/// `DiskTree` is renamed to `Sprawl` when it is a plain folder and nothing is at `Sprawl` yet.
+/// Nothing is merged, copied or overwritten; a run that may not write moves nothing.
+pub fn migrate_old_folders_in(bases: &[PathBuf]) {
     if crate::read_only() { return; }
-    for var in ["APPDATA", "LOCALAPPDATA"] {
-        let Some(base) = std::env::var_os(var).map(PathBuf::from) else { continue };
+    for base in bases {
         let (old, new) = (base.join("DiskTree"), base.join("Sprawl"));
         // the old folder as itself: a link standing at its name is left where it is
         let plain = std::fs::symlink_metadata(&old).is_ok_and(|m| m.file_type().is_dir());
@@ -534,6 +541,45 @@ pub fn migrate_old_folders() {
 
 pub fn has_key(p: Provider) -> bool {
     key(p).is_some_and(|k| !k.is_empty())
+}
+
+/// Whether a key is saved that provider `p` would use, for an OpenAI-compatible server the one
+/// at `base_url`: the answer the Settings page's key hint gives (the WinUI front end's
+/// `wizard_key_hint`: `saved_key_for` for that server, else `has_key`). It only reads the
+/// Credential Manager: unlike [`key`] and [`has_key`], a key kept under the app's old name is
+/// not moved to the new one, and nothing is ever written or deleted.
+pub fn key_saved(p: Provider, base_url: &str) -> bool {
+    if crate::read_only() {
+        return false;
+    }
+    key_saved_in(p, base_url, cred::read)
+}
+
+/// [`key_saved`] over a reader of the Credential Manager's entries by name: given no way to
+/// write, it cannot. A provider that uses no key reads nothing at all.
+fn key_saved_in(p: Provider, base_url: &str, read: impl Fn(&str) -> Option<String>) -> bool {
+    if !p.needs_key() {
+        return false;
+    }
+    // `has_key`: the key under the app's name, else (when there is none) under its old name
+    let single = match read(p.credential()) {
+        Some(k) => !k.is_empty(),
+        None => read(p.old_credential()).is_some_and(|k| !k.is_empty()),
+    };
+    if p != Provider::OpenAi {
+        return single;
+    }
+    // `saved_key_for`: the server's own key, or the single key when it was not saved for
+    // another server (`key_elsewhere`)
+    let host = crate::llm::agent::host_of(base_url);
+    if host.as_deref().and_then(|h| read(&host_credential(h))).is_some_and(|k| !k.trim().is_empty()) {
+        return true;
+    }
+    let bound = read(&format!("{}/host", p.credential())).filter(|h| !h.is_empty());
+    single && match (bound, host) {
+        (Some(bound), Some(host)) => bound.eq_ignore_ascii_case(&host),
+        _ => true,
+    }
 }
 
 // ------------------------------------------------------------------ detection
@@ -665,6 +711,122 @@ mod tests {
         assert_eq!(cred::read(&target).as_deref(), Some("sk-test-123"));
         assert!(cred::delete(&target));
         assert_eq!(cred::read(&target), None);
+    }
+
+    /// The Settings page's presence check reads, as `has_key` and `saved_key_for` decide, and
+    /// takes no writer at all: a key under the old name is found and left where it is.
+    #[test]
+    fn a_saved_key_is_found_by_reading_only() {
+        use std::collections::HashMap;
+        let store = |pairs: &[(&str, &str)]| -> HashMap<String, String> { pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let check = |s: &HashMap<String, String>, p: Provider, url: &str| key_saved_in(p, url, |name| s.get(name).cloned());
+        let none = store(&[]);
+        for p in Provider::ALL {
+            assert!(!check(&none, p, ""), "{p:?}");
+        }
+        // Anthropic: the key, or the key under the old name, which is not moved
+        assert!(check(&store(&[("Sprawl/anthropic", "sk")]), Provider::Anthropic, ""));
+        let old = store(&[("DiskTree/anthropic", "sk")]);
+        assert!(check(&old, Provider::Anthropic, ""));
+        assert!(old.contains_key("DiskTree/anthropic") && !old.contains_key("Sprawl/anthropic"));
+        // a provider with no key never has one, and no entry is read for it
+        assert!(!check(&store(&[("Sprawl/openai-compatible", "sk")]), Provider::ClaudeCode, ""));
+        for p in Provider::ALL.into_iter().filter(|p| !p.needs_key()) {
+            assert!(!key_saved_in(p, "", |name| panic!("{p:?} read {name}")), "{p:?}");
+        }
+        // OpenAI-compatible: the server's own key
+        let own = store(&[("Sprawl/openai-compatible@api.example.com", "sk")]);
+        assert!(check(&own, Provider::OpenAi, "https://api.example.com/v1"));
+        assert!(!check(&own, Provider::OpenAi, "https://other.example.com/v1"));
+        // the single key of before: for the server it was saved for, or any when none was said
+        let bound = store(&[("Sprawl/openai-compatible", "sk"), ("Sprawl/openai-compatible/host", "api.example.com")]);
+        assert!(check(&bound, Provider::OpenAi, "https://api.example.com/v1"));
+        assert!(!check(&bound, Provider::OpenAi, "https://other.example.com/v1"), "saved for another server");
+        assert!(check(&store(&[("Sprawl/openai-compatible", "sk")]), Provider::OpenAi, "https://other.example.com/v1"));
+        // an empty key is none
+        assert!(!check(&store(&[("Sprawl/openai-compatible@api.example.com", " ")]), Provider::OpenAi, "https://api.example.com/v1"));
+    }
+}
+
+#[cfg(test)]
+mod migrate_tests {
+    use super::migrate_old_folders_in;
+    use std::path::{Path, PathBuf};
+
+    /// Profile folders (Roaming, Local, and a third) of a temp folder of their own.
+    fn profile(tag: &str) -> (PathBuf, [PathBuf; 3]) {
+        let dir = std::env::temp_dir().join(format!("sprawl-migrate-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bases = [dir.join("Roaming"), dir.join("Local"), dir.join("Third")];
+        for b in &bases {
+            std::fs::create_dir_all(b).unwrap();
+        }
+        (dir, bases)
+    }
+
+    fn put(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn disktree_s_folders_become_sprawl_s_with_everything_in_them() {
+        let (dir, [roaming, local, _]) = profile("move");
+        put(&roaming.join("DiskTree").join("settings.json"), "roaming settings");
+        put(&local.join("DiskTree").join("history").join("C").join("1.snap"), "a scan");
+        migrate_old_folders_in(&[roaming.clone(), local.clone()]);
+        assert!(!roaming.join("DiskTree").exists() && !local.join("DiskTree").exists());
+        assert_eq!(read(&roaming.join("Sprawl").join("settings.json")), "roaming settings");
+        assert_eq!(read(&local.join("Sprawl").join("history").join("C").join("1.snap")), "a scan");
+        // again: nothing left to move, nothing changes
+        migrate_old_folders_in(&[roaming.clone(), local.clone()]);
+        assert_eq!(read(&roaming.join("Sprawl").join("settings.json")), "roaming settings");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_sprawl_folder_already_there_is_never_merged_or_overwritten() {
+        let (dir, [roaming, local, third]) = profile("kept");
+        // a Sprawl folder with files in it
+        put(&roaming.join("DiskTree").join("settings.json"), "old settings");
+        put(&roaming.join("Sprawl").join("settings.json"), "new settings");
+        // a file by that name, and an empty Sprawl folder (both of which a rename could replace)
+        put(&local.join("DiskTree").join("a.txt"), "old");
+        put(&local.join("Sprawl"), "a file");
+        put(&third.join("DiskTree").join("b.txt"), "old too");
+        std::fs::create_dir(third.join("Sprawl")).unwrap();
+        migrate_old_folders_in(&[roaming.clone(), local.clone(), third.clone()]);
+        assert_eq!(read(&roaming.join("Sprawl").join("settings.json")), "new settings");
+        assert_eq!(read(&roaming.join("DiskTree").join("settings.json")), "old settings", "the old folder stays as it was");
+        assert_eq!(read(&local.join("Sprawl")), "a file");
+        assert_eq!(read(&local.join("DiskTree").join("a.txt")), "old");
+        assert!(std::fs::read_dir(third.join("Sprawl")).unwrap().next().is_none(), "the empty Sprawl folder stays empty");
+        assert_eq!(read(&third.join("DiskTree").join("b.txt")), "old too");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_plain_disktree_folder_moves_never_a_link_or_a_file() {
+        let (dir, [roaming, local, _]) = profile("link");
+        // a junction at Roaming's DiskTree, to a folder elsewhere: left where it is
+        let elsewhere = dir.join("elsewhere");
+        put(&elsewhere.join("secret.txt"), "not Sprawl's");
+        let made = std::process::Command::new(crate::clean::system_dir().unwrap().join("cmd.exe"))
+            .args(["/C", "mklink", "/J"]).arg(roaming.join("DiskTree")).arg(&elsewhere).output().unwrap().status.success();
+        assert!(made);
+        // a file named DiskTree in Local: left too
+        put(&local.join("DiskTree"), "a file");
+        migrate_old_folders_in(&[roaming.clone(), local.clone()]);
+        assert!(!roaming.join("Sprawl").exists() && !local.join("Sprawl").exists());
+        assert_eq!(read(&roaming.join("DiskTree").join("secret.txt")), "not Sprawl's", "the junction is still where it was");
+        assert_eq!(read(&elsewhere.join("secret.txt")), "not Sprawl's");
+        assert_eq!(read(&local.join("DiskTree")), "a file");
+        std::fs::remove_dir(roaming.join("DiskTree")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

@@ -1,0 +1,37 @@
+[package]
+name = "sprawl-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# The Recycle Bin's room as a test sets it (`cleanup_logic::TEST_ROOMS`), for a front end's
+# tests. Never on in a release build.
+test-support = []
+
+[dependencies]
+sprawl-core = { path = "../sprawl-core" }
+sprawl-advisor = { path = "../sprawl-advisor" }
+# may_elevate: a restart as administrator only from a copy installed for all users
+sprawl-install = { path = "../sprawl-install" }
+serde_json = "1"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Security",
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+]
+
+[dev-dependencies]
+sprawl-advisor = { path = "../sprawl-advisor", features = ["test-support"] }
+ed25519-dalek = "2"

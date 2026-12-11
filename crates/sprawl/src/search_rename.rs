@@ -151,13 +151,13 @@ fn kept_list(mut live: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
 /// path (a disk image, a mail profile, a vault), which `Never::hit` on the folder doesn't see.
 /// The change check looks only at the folder's own modified time, which a file added deeper
 /// down doesn't move: what is below is as the drive's read found it.
-fn more_folder_refusal(place: &crate::search_more::Place, id: usize, path: &Path) -> Option<String> {
+fn more_folder_refusal(place: &crate::search_more::Place, id: usize, path: &Path, safety: impl FnOnce() -> sprawl_advisor::safety::Never) -> Option<String> {
     let ix = &place.ix;
     let id = id as u32;
     if std::fs::metadata(path).and_then(|m| m.modified()).map_or(true, |m| m > place.read_at) {
         return Some("The folder changed since its drive was read, so what it holds isn't known. Refresh the drive's results (or scan the folder) and try again.".into());
     }
-    let never = sprawl_advisor::safety::Never::default_list();
+    let never = safety();
     // the end-of-path entries taken once, and each item's name tested against their endings
     // before any path is built: a folder of a million items takes a fraction of a second
     let matcher = never.tail_matcher();
@@ -265,7 +265,7 @@ impl State {
                 }
                 let Some((ix, i)) = m.item(k, id) else { return Some("That result is gone from the list.".into()) };
                 if ix.is_dir(i) {
-                    if let Some(why) = more_folder_refusal(place, id, path) {
+                    if let Some(why) = more_folder_refusal(place, id, path, sprawl_advisor::safety::Never::default_list) {
                         return Some(why);
                     }
                 }
@@ -414,22 +414,10 @@ impl State {
     /// copies them.
     pub(crate) fn search_copy_files(&mut self) {
         // counted before any path is built: Ctrl+A may have picked millions of rows
-        let count = self.menu_target_count();
-        if !crate::search::can_copy(count) {
-            text(&self.root, "SearchInfo", &format!("{} results are picked. Ctrl+C copies up to {} at a time; pick fewer.", crate::format::thousands(count as u64), crate::format::thousands(crate::search::MAX_COPY as u64)));
-            return;
-        }
-        let paths = self.menu_paths();
-        if paths.is_empty() {
-            text(&self.root, "SearchInfo", "Pick the results to copy first.");
-            return;
-        }
-        let n = paths.len();
-        let note = if crate::win32::copy_files(self.hwnd, &paths) {
-            format!("{} copied as {}: Paste in Explorer to copy {}.", crate::format::thousands(n as u64), if n == 1 { "a file" } else { "files" }, if n == 1 { "it" } else { "them" })
-        } else {
-            "Couldn't put the results on the clipboard (another program has it, or there isn't enough memory). If the clipboard had been emptied, what was on it is gone.".to_string()
-        };
+        use sprawl_shell::clipboard::{copy_files, copy_search_files, copy_search_paths};
+        let note = copy_search_files(self.menu_target_count(), || {
+            copy_search_paths(&self.menu_paths(), |paths| Ok(copy_files(self.hwnd, paths)))
+        });
         text(&self.root, "SearchInfo", &note);
     }
 }
@@ -444,7 +432,9 @@ mod tests {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
             let p = std::env::temp_dir().join(format!("sprawl-rename-{name}-{}-{nanos}", std::process::id()));
             std::fs::create_dir_all(&p).unwrap();
-            Temp(p)
+            // temp_dir() can be an 8.3 short name (as on a runner), while the hold before a
+            // rename says every folder the long way: rename by the long spelling
+            Temp(sprawl_core::canonical_root(&p))
         }
     }
     impl Drop for Temp {
@@ -616,17 +606,23 @@ mod tests {
         let mut tree = Tree { volumes: Vec::new(), root_path: PathBuf::from(&root), nodes, errors: 0, method: Default::default() };
         tree.compute_totals();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-        let place = |read_at| crate::search_more::Place { ix: std::sync::Arc::new(sprawl_core::compact::CompactIndex::build(&tree)), as_of: None, read_at, errors: 0, drive: Some("D:\\".into()) };
+        let place = |read_at| crate::search_more::Place { volume: None, ix: std::sync::Arc::new(sprawl_core::compact::CompactIndex::build(&tree)), as_of: None, read_at, errors: 0, drive: Some("D:\\".into()) };
         let p = place(later);
         // (the index keeps its items in its own order: look the folders up by name)
         let id = |name: &str| (0..p.ix.len() as u32).find(|&i| p.ix.name(i) == name).unwrap() as usize;
         let (vms, docs) = (id("vms"), id("docs"));
-        let why = more_folder_refusal(&p, vms, &t.0.join("vms")).unwrap_or_default();
+        let policy_reads = std::cell::Cell::new(0);
+        let safety = || {
+            policy_reads.set(policy_reads.get() + 1);
+            sprawl_advisor::safety::Never::inert()
+        };
+        let why = more_folder_refusal(&p, vms, &t.0.join("vms"), safety).unwrap_or_default();
         assert!(why.contains("win11.vhdx") && why.contains("protected"), "{why}");
-        assert_eq!(more_folder_refusal(&p, docs, &t.0.join("docs")), None);
+        assert_eq!(more_folder_refusal(&p, docs, &t.0.join("docs"), safety), None);
         // a read older than the folder says nothing about what is in it now
         let old = place(std::time::UNIX_EPOCH);
-        assert!(more_folder_refusal(&old, docs, &t.0.join("docs")).is_some());
+        assert!(more_folder_refusal(&old, docs, &t.0.join("docs"), safety).is_some());
+        assert_eq!(policy_reads.get(), 2, "the two current indexes used the fixture policy");
         // a relative spelling is refused too
         assert!(path_refusal_for_rename(Path::new("relative.txt"), &[]).is_some());
     }
@@ -679,14 +675,14 @@ mod tests {
         let t = Temp::new("big");
         let root = t.0.display().to_string();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-        let place = |ix| crate::search_more::Place { ix, as_of: None, read_at: later, errors: 0, drive: Some("D:\\".into()) };
+        let place = |ix| crate::search_more::Place { volume: None, ix, as_of: None, read_at: later, errors: 0, drive: Some("D:\\".into()) };
         // 200,000 items in one folder and none protected
         let mut items = vec![("big".to_string(), true, 0)];
         items.extend((0..200_000).map(|i| (format!("file{i}.dat"), false, 1)));
         let p = place(index_of(&root, &items));
         let big = (0..p.ix.len() as u32).find(|&i| p.ix.name(i) == "big").unwrap() as usize;
         let start = std::time::Instant::now();
-        assert_eq!(more_folder_refusal(&p, big, &t.0), None);
+        assert_eq!(more_folder_refusal(&p, big, &t.0, sprawl_advisor::safety::Never::inert), None);
         assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
         // a folder 256 levels down: below depth 255 the index's depth no longer separates what
         // is inside from what follows, and a disk image at the bottom is still found
@@ -698,18 +694,7 @@ mod tests {
         let p = place(index_of(&root, &items));
         let at = (0..p.ix.len() as u32).find(|&i| p.ix.name(i) == "d256").unwrap();
         assert_eq!(p.ix.depth(at), 255, "depth is saturated here");
-        let why = more_folder_refusal(&p, at as usize, &t.0).unwrap_or_default();
+        let why = more_folder_refusal(&p, at as usize, &t.0, sprawl_advisor::safety::Never::inert).unwrap_or_default();
         assert!(why.contains("win11.vhdx"), "{why}");
-    }
-
-    #[test]
-    fn files_go_on_the_clipboard_as_a_drop_list() {
-        let b = crate::win32::hdrop_bytes(&[PathBuf::from(r"C:\a.txt"), PathBuf::from(r"D:\x y\b")]);
-        let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-        assert_eq!(u32_at(0), 20, "the names start after the 20-byte header");
-        assert_eq!(u32_at(16), 1, "wide names");
-        let names: Vec<u16> = b[20..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let text = String::from_utf16(&names).unwrap();
-        assert_eq!(text, "C:\\a.txt\0D:\\x y\\b\0\0");
     }
 }

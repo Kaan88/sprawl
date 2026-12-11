@@ -3,7 +3,6 @@
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
 
 use std::ffi::c_void;
-use std::path::{Path, PathBuf};
 
 pub type HWND = isize;
 
@@ -100,14 +99,9 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> isize;
-    fn GetLogicalDrives() -> u32;
-    fn GetDriveTypeW(root: *const u16) -> u32;
-    fn GetVolumeInformationW(root: *const u16, name: *mut u16, name_len: u32, serial: *mut u32, max: *mut u32, flags: *mut u32, fs: *mut u16, fs_len: u32) -> i32;
-    fn GetDiskFreeSpaceExW(root: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
     fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
     fn GlobalLock(mem: isize) -> *mut c_void;
     fn GlobalUnlock(mem: isize) -> i32;
-    fn GlobalFree(mem: isize) -> isize;
     fn MoveFileW(from: *const u16, to: *const u16) -> i32;
 }
 
@@ -119,65 +113,8 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn from_wide(buf: &[u16]) -> String {
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..n])
-}
-
-/// One drive letter with its label, like "[C:] Local Disk".
-pub struct Drive {
-    pub root: String,
-    pub label: String,
-    /// GetDriveType: 2 removable, 3 fixed, 4 network, 5 optical.
-    pub kind: u32,
-}
-
-pub fn drives() -> Vec<Drive> {
-    let mask = unsafe { GetLogicalDrives() };
-    let mut out = Vec::new();
-    for i in 0..26u32 {
-        if mask & (1 << i) == 0 {
-            continue;
-        }
-        let letter = (b'A' + i as u8) as char;
-        let root = format!("{letter}:\\");
-        let w = wide(&root);
-        let kind = unsafe { GetDriveTypeW(w.as_ptr()) };
-        let mut name = [0u16; 261];
-        let ok = unsafe {
-            GetVolumeInformationW(w.as_ptr(), name.as_mut_ptr(), 261, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0)
-        };
-        let mut label = if ok != 0 { from_wide(&name) } else { String::new() };
-        if label.is_empty() {
-            label = match kind {
-                2 => "Removable Disk",
-                4 => "Network Drive",
-                5 => "CD Drive",
-                _ => "Local Disk",
-            }
-            .to_string();
-        }
-        out.push(Drive { root, label, kind });
-    }
-    out
-}
-
-/// The fixed drives' roots (`C:\` style), by kind alone: nothing else is asked of any drive.
-pub fn fixed_drives() -> Vec<String> {
-    let mask = unsafe { GetLogicalDrives() };
-    (0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i as u8) as char))
-        .filter(|root| unsafe { GetDriveTypeW(wide(root).as_ptr()) } == 3).collect()
-}
-
-/// (total, free) bytes of the volume holding `path`.
-pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
-    let s = path.display().to_string();
-    let root = if s.len() >= 2 && s.as_bytes()[1] == b':' { format!("{}\\", &s[..2]) } else { s };
-    let w = wide(&root);
-    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-    let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
-    (ok != 0).then_some((total, free))
-}
+/// The drives and the volume numbers: moved to sprawl-shell, which the new front end reads too.
+pub use sprawl_shell::drives::{disk_space, fixed_drives, drives};
 
 #[repr(C)]
 struct Placement {
@@ -284,27 +221,17 @@ pub fn fit_work_area(h: HWND) {
     }
 }
 
-#[cfg(test)]
-mod first_size_tests {
-    use super::first_size;
-
-    #[test]
-    fn a_wide_screen_gets_a_normal_window_and_a_small_one_still_fits() {
-        // 3440 x 1400 at 100%: the normal size, not 90% of the width
-        assert_eq!(first_size(3440, 1400, 1.0), (1440, 920));
-        // a 4K screen at 150%: the same size in DIPs
-        assert_eq!(first_size(3840, 2100, 1.5), (2160, 1380));
-        // a 1366 x 728 laptop: 90% of it, but never under the smallest window
-        assert_eq!(first_size(1366, 728, 1.0), (1229, 655));
-        // a screen smaller than the smallest window: the whole work area
-        assert_eq!(first_size(900, 560, 1.0), (900, 560));
-    }
-}
-
 #[link(name = "user32")]
 extern "system" {
     fn GetKeyState(vk: i32) -> i16;
     fn GetDoubleClickTime() -> u32;
+    fn GetMessageTime() -> i32;
+}
+
+/// The time of the input message being handled now (`GetMessageTime`, ms on the system's
+/// tick clock): a press's own time, not when the UI thread got to it.
+pub fn message_time() -> u32 {
+    unsafe { GetMessageTime() as u32 }
 }
 
 /// The user's double-click time (Mouse settings).
@@ -381,71 +308,6 @@ pub fn copy_text(owner: HWND, text: &str) -> bool {
     }
 }
 
-/// A DROPFILES block (CF_HDROP): the 20-byte header (offset of the names, a point, "not client
-/// area", "wide names") and every path as UTF-16 ending in NUL, then one more NUL.
-pub fn hdrop_bytes(paths: &[std::path::PathBuf]) -> Vec<u8> {
-    use std::os::windows::ffi::OsStrExt;
-    let mut b = Vec::new();
-    for v in [20u32, 0, 0, 0, 1] {
-        b.extend_from_slice(&v.to_le_bytes());
-    }
-    for p in paths {
-        for c in p.as_os_str().encode_wide().chain(std::iter::once(0)) {
-            b.extend_from_slice(&c.to_le_bytes());
-        }
-    }
-    b.extend_from_slice(&0u16.to_le_bytes());
-    b
-}
-
-/// A block of global memory (GMEM_MOVEABLE | GMEM_ZEROINIT) holding `bytes`, for the clipboard;
-/// 0 when it can't be made (nothing is left allocated then).
-unsafe fn global_with(bytes: &[u8]) -> isize {
-    let mem = GlobalAlloc(0x0002 | 0x0040, bytes.len());
-    if mem == 0 {
-        return 0;
-    }
-    let p = GlobalLock(mem) as *mut u8;
-    if p.is_null() {
-        GlobalFree(mem);
-        return 0;
-    }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-    GlobalUnlock(mem);
-    mem
-}
-
-/// Put the block `mem` on the clipboard as `format`. The system owns the block only once
-/// SetClipboardData has taken it; on any failure it is freed here. The clipboard is opened (and
-/// so emptied) only now that there is something to put on it.
-unsafe fn clipboard_take(owner: HWND, format: u32, mem: isize) -> bool {
-    if mem == 0 {
-        return false;
-    }
-    if OpenClipboard(owner) == 0 {
-        GlobalFree(mem);
-        return false;
-    }
-    EmptyClipboard();
-    let ok = SetClipboardData(format, mem) != 0;
-    if !ok {
-        GlobalFree(mem);
-    }
-    CloseClipboard();
-    ok
-}
-
-/// Put `paths` on the clipboard as files (CF_HDROP, copy), so Paste in Explorer copies them.
-/// The block is made before the clipboard is touched, so a failure leaves what was on it.
-pub fn copy_files(owner: HWND, paths: &[std::path::PathBuf]) -> bool {
-    let bytes = hdrop_bytes(paths);
-    unsafe {
-        let mem = global_with(&bytes);
-        // CF_HDROP
-        clipboard_take(owner, 15, mem)
-    }
-}
-
 /// `p` in the verbatim spelling Windows takes at any length, NUL-ended: Sprawl has no long-path
 /// manifest, so a plain path of 260 characters or more is "not found". A drive path gets the
 /// verbatim prefix, a share the UNC form of it; one already verbatim, or relative, is as it is.
@@ -513,132 +375,7 @@ pub fn paste_text(owner: HWND) -> Option<String> {
     }
 }
 
-/// The Explorer command line that shows `path` selected: `/select,"C:\a b\c.txt"`.
-///
-/// Explorer parses this line itself rather than argv, and it splits the path at the first
-/// space unless the quotes start right after the comma. Rust's `arg` quotes the whole
-/// switch instead (`"/select,C:\a b\c.txt"`), which Explorer reads as far as
-/// `C:\a` — a path that isn't there — and then opens Documents.
-pub fn select_arg(path: &Path) -> String {
-    format!("/select,\"{}\"", path.display())
-}
-
-/// Show `path` in Explorer: a file is selected inside its folder, a folder opens itself.
-///
-/// The shell call takes the path as a wide string, so spaces, commas, `&`, `#` and
-/// non-ASCII names reach Explorer intact. (`SHOpenFolderAndSelectItems` given a folder's
-/// own pidl opens its *parent* with the folder selected, so a folder is opened as a path,
-/// which needs no `/select,` parsing at all.) `select_arg` is only the fallback.
-pub fn reveal(path: &Path) -> bool {
-    if path.is_dir() {
-        return explorer().arg(path).spawn().is_ok();
-    }
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
-    let w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    unsafe {
-        let pidl = ILCreateFromPathW(windows::core::PCWSTR(w.as_ptr()));
-        if !pidl.is_null() {
-            // a file's pidl as the folder: the item is selected in the folder holding it
-            let ok = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
-            ILFree(Some(pidl));
-            if ok {
-                return true;
-            }
-        }
-    }
-    use std::os::windows::process::CommandExt;
-    explorer().raw_arg(select_arg(path)).spawn().is_ok()
-}
-
-/// The Explorer windows [`reveal_all`] opens for `paths`: one for each folder picked, and one for
-/// each folder holding picked files (a folder picked and holding picked files is one window).
-/// Counting stops once it is past `limit` (the number returned is then `limit + 1`, "more than"),
-/// so a huge pick is not read from the disk path by path.
-pub fn reveal_windows(paths: &[PathBuf], limit: usize) -> usize {
-    windows_for(paths, |p| p.is_dir(), limit)
-}
-
-/// [`reveal_windows`] with the folder-or-not answer given by `is_dir`.
-fn windows_for(paths: &[PathBuf], is_dir: impl Fn(&Path) -> bool, limit: usize) -> usize {
-    use std::collections::BTreeSet;
-    let mut windows: BTreeSet<PathBuf> = BTreeSet::new();
-    for p in paths {
-        if is_dir(p) {
-            windows.insert(p.clone());
-        } else if let Some(parent) = p.parent() {
-            windows.insert(parent.to_path_buf());
-        }
-        if windows.len() > limit {
-            break;
-        }
-    }
-    windows.len()
-}
-
-/// Show every path in `paths` in Explorer: the files of one folder are selected together, in one
-/// window, and each folder picked is opened. At most `max_windows` windows; false, opening
-/// nothing, when that would take more. True when Explorer was started for at least one.
-pub fn reveal_all(paths: &[PathBuf], max_windows: usize) -> bool {
-    use std::collections::BTreeMap;
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
-    // each path is asked of the disk once: for the count and for the grouping below
-    let dirs: std::collections::HashMap<&Path, bool> = paths.iter().map(|p| (p.as_path(), p.is_dir())).collect();
-    let is_dir = |p: &Path| dirs.get(p).copied().unwrap_or(false);
-    if windows_for(paths, is_dir, max_windows) > max_windows {
-        return false;
-    }
-    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(std::iter::once(0)).collect() };
-    let mut by_parent: BTreeMap<PathBuf, Vec<&Path>> = BTreeMap::new();
-    let mut folders = Vec::new();
-    for p in paths {
-        match p.parent() {
-            Some(parent) if !is_dir(p) => by_parent.entry(parent.to_path_buf()).or_default().push(p),
-            _ => folders.push(p),
-        }
-    }
-    let mut ok = false;
-    for (parent, items) in &by_parent {
-        let w = wide(parent);
-        let holds: Vec<_> = items
-            .iter()
-            .filter_map(|p| {
-                let wi = wide(p);
-                let pidl = unsafe { ILCreateFromPathW(windows::core::PCWSTR(wi.as_ptr())) };
-                (!pidl.is_null()).then_some(pidl as *const _)
-            })
-            .collect();
-        let mut shown = false;
-        unsafe {
-            let folder = ILCreateFromPathW(windows::core::PCWSTR(w.as_ptr()));
-            if !folder.is_null() && !holds.is_empty() {
-                shown = SHOpenFolderAndSelectItems(folder, Some(&holds), 0).is_ok();
-            }
-            if !folder.is_null() {
-                ILFree(Some(folder));
-            }
-            for p in &holds {
-                ILFree(Some(*p));
-            }
-        }
-        // a pidl Explorer would not take: the first item, the way one item is shown
-        ok |= shown || reveal(items[0]);
-    }
-    for f in folders {
-        // a picked folder whose files were shown together above is already open
-        if by_parent.contains_key(f) {
-            continue;
-        }
-        ok |= explorer().arg(f).spawn().is_ok();
-    }
-    ok
-}
-
-fn explorer() -> std::process::Command {
-    let exe = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("explorer.exe")).unwrap_or_else(|| PathBuf::from("explorer.exe"));
-    std::process::Command::new(exe)
-}
+pub use sprawl_shell::explorer::{reveal, reveal_all, reveal_windows};
 
 /// Take the window off the screen and the taskbar; the program goes on.
 pub fn hide(h: HWND) {
@@ -1010,64 +747,18 @@ pub fn set_app_icon(h: HWND) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{reveal_windows, select_arg, windows_for};
-    use std::path::Path;
-
-    fn unquoted(arg: &str) -> &str {
-        arg.strip_prefix("/select,\"").and_then(|a| a.strip_suffix('"')).expect("the switch, then one quoted path")
-    }
+mod first_size_tests {
+    use super::first_size;
 
     #[test]
-    fn the_windows_reveal_all_opens_are_counted() {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let base = std::env::temp_dir().join(format!("sprawl-reveal-{}-{nanos}", std::process::id()));
-        let (a, b) = (base.join("a"), base.join("b"));
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        let (a1, a2, b1) = (a.join("one.txt"), a.join("two.txt"), b.join("three.txt"));
-        for f in [&a1, &a2, &b1] {
-            std::fs::write(f, b"x").unwrap();
-        }
-        let p = |f: &Path| f.to_path_buf();
-        // one folder's files: one window; two folders: two
-        assert_eq!(reveal_windows(&[p(&a1), p(&a2)], 10), 1);
-        assert_eq!(reveal_windows(&[p(&a1), p(&b1)], 10), 2);
-        // a picked folder is a window of its own; with its picked files shown in it, one
-        assert_eq!(reveal_windows(&[p(&a), p(&b1)], 10), 2);
-        assert_eq!(reveal_windows(&[p(&a), p(&a1)], 10), 1);
-        assert_eq!(reveal_windows(&[], 10), 0);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// A huge pick is not asked of the disk path by path: counting stops once past the limit.
-    #[test]
-    fn counting_windows_stops_past_the_limit() {
-        let paths: Vec<std::path::PathBuf> = (0..1000).map(|i| std::path::PathBuf::from(format!(r"Z:/d{i}/file.txt"))).collect();
-        let asked = std::cell::Cell::new(0usize);
-        let n = windows_for(&paths, |_| { asked.set(asked.get() + 1); false }, 10);
-        assert_eq!(n, 11, "more than the limit, no more exact than that");
-        assert_eq!(asked.get(), 11, "the rest were never read");
-        assert_eq!(windows_for(&paths[..3], |_| false, 10), 3);
-    }
-
-    #[test]
-    fn select_arg_quotes_the_path_after_the_comma() {
-        // the reported case: the old `arg(format!("/select,{}", …))` let Rust quote the
-        // whole switch, and Explorer stopped at "Downloads" and opened Documents
-        let p = Path::new(r"C:\Users\Someone\Downloads Archive\Old Files\Scripts and tools\tray tool.py");
-        let arg = select_arg(p);
-        assert_eq!(arg, r#"/select,"C:\Users\Someone\Downloads Archive\Old Files\Scripts and tools\tray tool.py""#);
-        assert_eq!(unquoted(&arg), p.display().to_string());
-        assert!(!arg.contains("\"/select"), "the switch itself is never quoted");
-    }
-
-    #[test]
-    fn select_arg_keeps_commas_ampersands_hashes_and_unicode_inside_the_quotes() {
-        for p in [r"C:\a, b\c, d.txt", r"C:\x&y\a & b #1.txt", r"C:\Ölçüm\şğü ı İ.txt", r"C:\plain\file.py", r"C:\"] {
-            let arg = select_arg(Path::new(p));
-            assert_eq!(arg, format!("/select,\"{p}\""));
-            assert_eq!(unquoted(&arg), p);
-        }
+    fn a_wide_screen_gets_a_normal_window_and_a_small_one_still_fits() {
+        // 3440 x 1400 at 100%: the normal size, not 90% of the width
+        assert_eq!(first_size(3440, 1400, 1.0), (1440, 920));
+        // a 4K screen at 150%: the same size in DIPs
+        assert_eq!(first_size(3840, 2100, 1.5), (2160, 1380));
+        // a 1366 x 728 laptop: 90% of it, but never under the smallest window
+        assert_eq!(first_size(1366, 728, 1.0), (1229, 655));
+        // a screen smaller than the smallest window: the whole work area
+        assert_eq!(first_size(900, 560, 1.0), (900, 560));
     }
 }

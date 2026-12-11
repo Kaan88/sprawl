@@ -17,7 +17,7 @@ use sprawl_advisor::hidden::HiddenSpace;
 use sprawl_advisor::llm::agent::{AiRun, ChatEvent};
 use sprawl_advisor::memory::{self, Memory, Verdict};
 use sprawl_advisor::rules::RM_FN;
-use sprawl_advisor::{Finding, Remedy, Risk, RulePack, Source};
+use sprawl_advisor::{Finding, Remedy, Risk, Source};
 use sprawl_core::Tree;
 use windows_core::Interface;
 
@@ -26,114 +26,13 @@ use crate::bindings::Microsoft::UI::Xaml::Controls::Primitives::ButtonBase;
 use crate::bindings::Microsoft::UI::Xaml::UIElement;
 use crate::state::{find, keep, with, State, View};
 use crate::{ui, win32};
+use sprawl_shell::advisor_logic::{ago, drop_named, drop_unexplained, inside_another, lens_code, run_file, Ai, InUse, Only, Section, Sort, CHIPS, CL_EXAMPLES, EXAMPLES};
+pub(crate) use sprawl_shell::advisor_logic::{caught, memory_unreadable, risk_hex, GOAL_EXAMPLE};
+use sprawl_shell::advisor_findings::{privacy_rows, remedy_label};
+pub(crate) use sprawl_shell::advisor_findings::{gone_for_good, risk_label, risk_words_for};
+pub(crate) use sprawl_shell::advisor_report::{analyse, Report};
 
 
-pub(crate) struct Report {
-    pub(crate) facts: Arc<Facts>,
-    /// `State::tree_gen` of the tree this was made from; stale once that changes.
-    pub(crate) tree: u64,
-    pub(crate) findings: Vec<Finding>,
-    /// The node of each finding.
-    pub(crate) nodes: Vec<Option<usize>>,
-    /// Not inside another finding, so its bytes count toward the total.
-    pub(crate) counted: Vec<bool>,
-    pub(crate) held: Vec<(Finding, String)>,
-    /// Hidden by the user's decisions ("Keep it", "Not now").
-    pub(crate) kept: Vec<(Finding, Verdict)>,
-    pub(crate) hidden: Option<HiddenSpace>,
-    /// How this folder grew, from History's snapshots (arrives after the report).
-    pub(crate) growth: Option<sprawl_advisor::growth::Growth>,
-    /// Owning app of every node (index into `apps`).
-    pub(crate) owners: Vec<Option<u32>>,
-    pub(crate) apps: Vec<String>,
-    /// How each app is uninstalled, when Sprawl can take the user there.
-    pub(crate) uninstall: Vec<Option<sprawl_advisor::facts::Uninstall>>,
-    /// What each app's hand-off to the user's own uninstaller says.
-    pub(crate) handoff: Vec<Vec<String>>,
-    pub(crate) games: Vec<sprawl_advisor::goal::Game>,
-    unexplained: Vec<(PathBuf, u64)>,
-    pub(crate) quiet: std::collections::HashSet<String>,
-    pub(crate) refill_observations: Vec<sprawl_advisor::learning::Cleaned>,
-    /// Risk code of every node inside a finding: 0 none, 1 green, 2 amber, 3 orange.
-    pub(crate) lens: Arc<Vec<u8>>,
-    /// Rule files of the user's own that didn't pass the checks, and why.
-    pub(crate) refused: Vec<(PathBuf, String)>,
-    /// The cleaners, and where each one's application is.
-    pub(crate) catalogue: Vec<sprawl_advisor::cleaners::CleanerDef>,
-    pub(crate) presence: Vec<sprawl_advisor::cleaners::Presence>,
-    /// By rule id: the smallest finding the Findings list shows (smaller ones are in Cleaners only).
-    pub(crate) list_min: std::collections::HashMap<String, u64>,
-    /// Settings > Cleaning, "Show privacy cleaners", as it was for this report.
-    pub(crate) privacy_on: bool,
-    /// Privacy parts (cookies, history), checked: a list of their own, so no sum, tick, plan,
-    /// script or suggestion made from `findings` ever takes one. Empty with the setting off.
-    pub(crate) privacy: Vec<Finding>,
-    pub(crate) privacy_held: Vec<(Finding, String)>,
-    /// The Privacy group's rows: one per browser profile.
-    pub(crate) privacy_rows: Vec<PrivRow>,
-    /// How many values each registry part would remove, read once when the report was made
-    /// (never on a render).
-    pub(crate) registry_counts: std::collections::HashMap<String, usize>,
-}
-
-/// A row in the Privacy group: a browser profile, or this account's Explorer registry lists.
-pub(crate) struct PrivRow {
-    /// What groups the row's parts (a browser and profile folder, or the registry).
-    key: String,
-    /// As it is shown: "Chrome · Person 1", "Windows Explorer (this account's registry)".
-    pub(crate) label: String,
-    /// The tooltip (a profile folder when its name differs), or empty.
-    pub(crate) tip: String,
-    /// Its parts (indices into `Report::privacy`).
-    pub(crate) parts: Vec<usize>,
-}
-
-/// The Privacy group's rows: `privacy` by browser and profile, each profile by the name the
-/// browser gives it, then the registry lists together.
-fn privacy_rows(privacy: &[Finding]) -> Vec<PrivRow> {
-    use sprawl_advisor::privacy;
-    let places = privacy::Places::current();
-    let mut names: std::collections::HashMap<&str, std::collections::HashMap<String, String>> = Default::default();
-    let mut rows: Vec<PrivRow> = Vec::new();
-    for (i, f) in privacy.iter().enumerate() {
-        let Source::Rule(id) = &f.source else { continue };
-        if let Some(part) = privacy::part(id) {
-            let Some(places) = places.as_ref() else { continue };
-            let Some(m) = privacy::member(part, &f.path, places) else { continue };
-            let b = part.browser();
-            let folder = m.profile.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let shown = names.entry(b.cleaner).or_insert_with(|| privacy::profile_names(b, places)).get(&folder.to_lowercase()).cloned().unwrap_or_else(|| folder.clone());
-            let label = format!("{} · {shown}", b.short);
-            let tip = if shown.eq_ignore_ascii_case(&folder) { String::new() } else { format!("Profile folder: {folder}") };
-            let key = format!("{}:{}", b.cleaner, folder.to_lowercase());
-            match rows.iter_mut().find(|r| r.key == key) {
-                Some(r) => r.parts.push(i),
-                None => rows.push(PrivRow { key, label, tip, parts: vec![i] }),
-            }
-        } else if sprawl_advisor::regclean::part(id).is_some() {
-            let label = format!("{} (this account's registry)", sprawl_advisor::regclean::OWNER);
-            match rows.iter_mut().find(|r| r.key == "registry") {
-                Some(r) => r.parts.push(i),
-                None => rows.push(PrivRow { key: "registry".into(), label, tip: String::new(), parts: vec![i] }),
-            }
-        }
-    }
-    rows
-}
-
-impl Report {
-    /// Finding `i` is shown in the Findings list (not only in Cleaners).
-    pub(crate) fn in_findings_list(&self, i: usize) -> bool {
-        let f = &self.findings[i];
-        if self.quiet.contains(&crate::cleanup::key(&f.path)) { return false; }
-        match &f.source {
-            // community cleaners show in Cleaners only
-            Source::Rule(id) if sprawl_advisor::community::is_community(id) => false,
-            Source::Rule(id) => self.list_min.get(id).is_none_or(|m| f.bytes >= *m),
-            Source::Model(_) => true,
-        }
-    }
-}
 
 enum Msg {
     Report(Box<Report>),
@@ -154,27 +53,6 @@ enum Msg {
     Verified(PathBuf, Vec<(PathBuf, u64, u64)>, Vec<(PathBuf, Option<Tree>)>),
 }
 
-/// The model run for the current report.
-#[derive(Default)]
-enum Ai {
-    #[default]
-    Idle,
-    Running(String),
-    Done {
-        summary: String,
-        model: String,
-        found: usize,
-        rejected: Vec<(Finding, String)>,
-        with_tools: bool,
-        turns: usize,
-        /// "12.3k tokens, about $0.04"
-        usage: String,
-        stopped: bool,
-        /// A result kept from an earlier scan, checked again against this one.
-        from: Option<std::time::SystemTime>,
-    },
-    Failed(String),
-}
 
 /// The last script written, and what verifying it found.
 struct Exported {
@@ -184,45 +62,6 @@ struct Exported {
     verify: Option<Option<Vec<(PathBuf, u64, u64)>>>,
 }
 
-/// The part of the Advisor tab on show.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Section {
-    #[default]
-    Findings,
-    Cleaners,
-    Growth,
-    Memory,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Sort {
-    #[default]
-    Recommended,
-    Size,
-    Risk,
-    Owner,
-}
-
-/// Which findings the list shows.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Only {
-    #[default]
-    All,
-    /// With something to run (a delete or a command).
-    Runnable,
-    /// Orange: the user's own files.
-    Decide,
-    /// The folders Sprawl compressed (F1).
-    Compressed,
-}
-
-/// The in-use check of an opened finding.
-#[derive(Clone)]
-enum InUse {
-    Checking,
-    /// `None`: Windows couldn't say.
-    Done(Option<sprawl_advisor::inuse::Checked>),
-}
 
 /// The Advisor's buttons with a name of their own: a click runs `advisor_command(name)`.
 const ADVISOR_COMMANDS: &[&str] = &[
@@ -328,6 +167,8 @@ pub(crate) struct Advisor {
     /// Findings the user added to the plan themselves (lower-case paths): any risk but red.
     /// The ticks, the review and the clean-up running inside the Advisor.
     pub(crate) cleanup: crate::cleanup::Cleanup,
+    /// The Keep list a clean-up's worker would load: what counts are made with and held to.
+    pub(crate) worker_keeps: crate::cleanup::WorkerKeeps,
     /// What the Cleaners section has open.
     pub(crate) cl: crate::cleaners::ClState,
     /// The AI's suggestion of findings to tick (R9): their paths (lower case) and why. Kept by
@@ -357,6 +198,94 @@ pub(crate) struct Advisor {
     pub(crate) close_after_wipe: bool,
     /// Close when the running clean-up has stopped (after the item in hand).
     pub(crate) close_after_cleanup: bool,
+    /// When a Put back last acted: when its Click was handled, and its input's own time
+    /// (`GetMessageTime`). A second guard: nothing moves under a Put back ([`bar_under_result`],
+    /// the result's layout), and a press within the double-click time of one does nothing.
+    ///
+    /// [`bar_under_result`]: crate::cleanup::bar_under_result
+    pub(crate) put_back_at: Option<(std::time::Instant, u32)>,
+}
+
+/// How late after a Put back that acted a press may be handled and still be held by its own
+/// input time ([`Advisor::reg_click`]): longer than any stall of the UI thread a Put back makes
+/// (its restore and the result drawn again), short enough that a message clock that stopped or
+/// went back holds Put back only for a moment.
+pub(crate) const PUT_BACK_LATE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a key-down on a Put back button is ignored: a repeat of a key held down
+/// (`KeyStatus.WasKeyDown`), so a held Enter puts back one part at most.
+pub(crate) fn reg_key_ignored(was_key_down: bool) -> bool {
+    was_key_down
+}
+
+/// A registry record's identity on the result, as its Put back button was wired to it: its
+/// backup file and its part (never its place in the list).
+pub(crate) type RegId = (PathBuf, String);
+
+impl Advisor {
+    /// The record a Put back button wired to `id` acts on now: found by its backup and part, at
+    /// whatever place it has; none when it is gone or was put back already.
+    pub(crate) fn reg_back_target(&self, id: &RegId) -> Option<sprawl_advisor::regclean::Done> {
+        let d = self.cleanup.done()?;
+        d.registry.iter().find(|r| r.backup == id.0 && r.part == id.1 && !d.put_back(r)).cloned()
+    }
+
+    /// The Click of `id`'s Put back (raised at the press, `ClickMode="Press"`), handled at `now`
+    /// for input of time `input` (ms, `GetMessageTime`): the record it acts on. None when the
+    /// record is gone or put back, or when the press came within `sequence` (the double-click
+    /// time) of a Put back that acted, by the input's own time or by when it was handled (a
+    /// press handled late still counts by when it was made; either one holds it). The input's
+    /// own time holds a press only while it is handled within [`PUT_BACK_LATE`] of the Put back
+    /// that acted: a message clock that stopped or went back can't refuse Put back for good.
+    /// One that acts starts a new sequence.
+    pub(crate) fn reg_click(&mut self, id: &RegId, now: std::time::Instant, input: u32, sequence: std::time::Duration) -> Option<sprawl_advisor::regclean::Done> {
+        let within = self.put_back_at.is_some_and(|(at, at_input)| {
+            let handled = now.saturating_duration_since(at);
+            // a press timed before the last one (a clock that went back), or at the same time (a
+            // clock that didn't move), counts as within, until the bound
+            handled < sequence || (handled < PUT_BACK_LATE.max(sequence) && i64::from(input.wrapping_sub(at_input) as i32) < sequence.as_millis() as i64)
+        });
+        if within {
+            return None;
+        }
+        let rec = self.reg_back_target(id)?;
+        self.put_back_at = Some((now, input));
+        Some(rec)
+    }
+
+    /// A Put back of `rec` wrote `r`: the part is done only when nothing it could put back
+    /// stayed; one that left some values (written over since) keeps its button, and its words
+    /// say what stayed.
+    pub(crate) fn reg_restored(&mut self, rec: &sprawl_advisor::regclean::Done, r: &sprawl_advisor::regclean::Restored) {
+        if r.finished() {
+            self.reg_wrote(rec);
+        } else {
+            self.reg_kept(rec);
+        }
+    }
+
+    /// A Put back of `rec` left its button (it wrote some, nothing, or failed): the keyboard
+    /// stays on that part's own button, loaded again.
+    pub(crate) fn reg_kept(&mut self, rec: &sprawl_advisor::regclean::Done) {
+        if let Some(i) = self.cleanup.done().and_then(|d| d.registry.iter().position(|r| r.backup == rec.backup && r.part == rec.part)) {
+            self.focus_after = Some(format!("AdvRegBack{i}"));
+        }
+    }
+
+    /// A Put back of `rec` wrote: its row stays where it is, its button replaced by a plain
+    /// line, so no other part's button moves under the pointer (WinUI raises Click on release:
+    /// a double-click's second press would otherwise put back the next part).
+    ///
+    /// The keyboard goes to the done line (a stop that does nothing on Enter): the button it was
+    /// on is gone, and a held Enter must not land on the next part's Put back.
+    pub(crate) fn reg_wrote(&mut self, rec: &sprawl_advisor::regclean::Done) {
+        if let Some(d) = self.cleanup.done_mut() {
+            d.mark_put_back(rec);
+            if let Some(i) = d.registry.iter().position(|r| r.backup == rec.backup && r.part == rec.part) {
+                self.focus_after = Some(format!("AdvRegDone{i}"));
+            }
+        }
+    }
 }
 
 impl Advisor {
@@ -514,32 +443,6 @@ enum ChatMsg {
     Consent(String, Sender<bool>),
 }
 
-fn risk_code(r: Risk) -> u8 {
-    match r {
-        Risk::Green => 1,
-        Risk::Amber => 2,
-        Risk::Orange => 3,
-        Risk::Red => 4,
-    }
-}
-
-/// A finding's colour code on the map: tips (compress, move) remove nothing, so they don't light up.
-fn lens_code(f: &Finding) -> u8 {
-    if matches!(f.remedy, Remedy::Info | Remedy::Move) {
-        0
-    } else {
-        risk_code(f.risk)
-    }
-}
-
-pub(crate) fn risk_hex(r: Risk) -> &'static str {
-    match r {
-        Risk::Green => "#FF4CC38A",
-        Risk::Amber => "#FFF5B342",
-        Risk::Orange => "#FFFF7A45",
-        Risk::Red => "#FFE5484D",
-    }
-}
 
 /// A mark centred beside a line of text.
 pub(crate) const MID: &str = r#"VerticalAlignment="Center""#;
@@ -581,41 +484,9 @@ pub(crate) fn tip_mark(size: u32, attrs: &str) -> String {
 /// Lens tile colours by risk code (linear-ish, like the palette). The colour-blind safe risks
 /// (blue, orange, vermillion) replace the first three.
 pub(crate) fn lens_colour(code: u8) -> [f32; 3] {
-    if crate::tokens::current().risks == crate::tokens::Risks::Safe {
-        match code {
-            1 => return [0.20, 0.58, 0.88],
-            2 => return [0.90, 0.62, 0.0],
-            3 => return [0.84, 0.37, 0.0],
-            _ => {}
-        }
-    }
-    match code {
-        1 => [0.20, 0.72, 0.42],
-        2 => [0.95, 0.62, 0.16],
-        3 => [0.98, 0.36, 0.18],
-        // growth, from a little to the most
-        10 => [0.42, 0.36, 0.20],
-        11 => [0.70, 0.52, 0.16],
-        12 => [0.95, 0.62, 0.14],
-        13 => [1.00, 0.40, 0.22],
-        14 => [1.00, 0.22, 0.48],
-        // a search match
-        crate::search::LENS_MATCH => [0.30, 0.80, 1.00],
-        _ => [0.85, 0.20, 0.22],
-    }
+    sprawl_map::paint::lens_colour_with(code, crate::tokens::current().risks == crate::tokens::Risks::Safe)
 }
 
-/// `f` is below another finding in `all` that would remove it too (one with something to run;
-/// an information finding above it doesn't count).
-fn inside_another(all: &[Finding], f: &Finding) -> bool {
-    let p = f.path.to_string_lossy().to_lowercase();
-    let segs: Vec<&str> = p.split('\\').filter(|s| !s.is_empty()).collect();
-    all.iter().filter(|o| matches!(o.remedy, Remedy::Delete | Remedy::Command) && o.command.is_some()).any(|o| {
-        let q = o.path.to_string_lossy().to_lowercase();
-        let k: Vec<&str> = q.split('\\').filter(|s| !s.is_empty()).collect();
-        k.len() < segs.len() && segs[..k.len()] == k[..]
-    })
-}
 
 /// The Advisor's findings as text, for Claude Code (the same rows the server lists).
 fn findings_text(r: &Report) -> String {
@@ -625,86 +496,12 @@ fn findings_text(r: &Report) -> String {
     sprawl_advisor::mcp::findings_list(&r.findings)
 }
 
-/// "2 hours ago"
-fn ago(t: std::time::SystemTime) -> String {
-    let s = t.elapsed().map(|d| d.as_secs()).unwrap_or(0);
-    match s {
-        0..=89 => "just now".into(),
-        90..=5399 => format!("{} minutes ago", (s + 30) / 60),
-        5400..=129_599 => format!("{} hours ago", (s + 1800) / 3600),
-        _ => format!("{} days ago", (s + 43_200) / 86_400),
-    }
-}
-
-/// Where the last AI result for a scanned folder is kept.
-fn run_file(root: &std::path::Path) -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(base).join("Sprawl").join("advisor").join("runs").join(format!("{}.json", sprawl_advisor::history::key(root))))
-}
-
-/// What the goal box shows when empty, and what an empty box means.
-pub(crate) const GOAL_EXAMPLE: &str = "20";
-
-/// Questions offered before the first one.
-const EXAMPLES: [&str; 4] = ["What is the biggest thing here?", "Show me videos over 1 GB", "What did I download and forget?", "What can I safely clean up?"];
 /// Ready-made questions in the Cleaners section.
 /// Under every AI answer: it isn't checked the way findings are.
 pub(crate) const UNCHECKED_LINE: &str = r##"<TextBlock Text="AI answers aren't checked the way Sprawl's findings are. Look before you rely on one." TextWrapping="Wrap" FontSize="{$fs11}" Foreground="{$faint}" FontStyle="Italic"/>"##;
 
-/// How many ready questions the AI box shows at most (AdvEx0.., AdvClAi0..).
-const CHIPS: usize = 6;
 
-const CL_EXAMPLES: [&str; 3] = ["Suggest what to clean", "Which of these come back by themselves?", "Is anything here risky to clean?"];
 
-/// What a risk means, in the words the user reads.
-pub(crate) fn risk_words(r: Risk) -> &'static str {
-    match r {
-        Risk::Green => "Safe to delete (apps rebuild it)",
-        Risk::Amber => "Can be re-downloaded or rebuilt (takes time)",
-        Risk::Orange => "Your own files (gone for good)",
-        Risk::Red => "Never",
-    }
-}
-
-/// The risk words for one finding: what can't come back says so, whatever its colour.
-pub(crate) fn risk_words_for(f: &Finding) -> &'static str {
-    if sprawl_advisor::remedies::compresses(f) {
-        "Compressed in place, nothing deleted"
-    } else if sprawl_advisor::remedies::shrinks(f) {
-        "Shrunk in place, nothing inside deleted"
-    } else if f.links() {
-        "Linked: every path stays, a change to one changes all"
-    } else if gone_for_good(f) {
-        "Cannot be undone"
-    } else {
-        risk_words(f.risk)
-    }
-}
-
-/// Removing the previous Windows installation is amber, but it cannot be brought back.
-pub(crate) fn gone_for_good(f: &Finding) -> bool {
-    matches!(&f.source, Source::Rule(id) if id == "win.windows-old")
-}
-
-/// The short form, for a row.
-pub(crate) fn risk_label(r: Risk) -> &'static str {
-    match r {
-        Risk::Green => "Safe to delete",
-        Risk::Amber => "Takes time to get back",
-        Risk::Orange => "Your own files",
-        Risk::Red => "Never",
-    }
-}
-
-fn remedy_label(r: Remedy) -> &'static str {
-    match r {
-        Remedy::Delete => "Delete",
-        Remedy::Command => "Run a command",
-        Remedy::Uninstall => "Uninstall",
-        Remedy::Move => "Move",
-        Remedy::Info => "How to",
-    }
-}
 
 /// One rule the AI proposes, in Remembered: its title and how, then its explanation, wrapped so
 /// the whole of it can be read, and its paths.
@@ -734,40 +531,11 @@ fn row_with_button(text: &str, button: &str, label: &str, tip: Option<&str>) -> 
     )
 }
 
-/// Take `path` off the unexplained list in place: its row goes without the whole report being
-/// worked out again (its label keeps it off the next one too).
-fn drop_unexplained(list: &mut Vec<(PathBuf, u64)>, path: &std::path::Path) {
-    list.retain(|(p, _)| p != path);
-}
-
-/// Take the folders a label now names off the unexplained list in place (the AI's labels, added
-/// while the list is on show).
-fn drop_named(list: &mut Vec<(PathBuf, u64)>, named: &memory::Named) {
-    list.retain(|(p, _)| !named.names(p));
-}
 
 #[cfg(test)]
 mod unex_tests {
     use super::*;
 
-    #[test]
-    fn hiding_a_row_takes_only_that_folder_off_the_list() {
-        let mut list: Vec<(PathBuf, u64)> = vec![(PathBuf::from(r"C:\A\cache"), 10), (PathBuf::from(r"C:\B\cache"), 20)];
-        drop_unexplained(&mut list, std::path::Path::new(r"C:\A\cache"));
-        assert_eq!(list, vec![(PathBuf::from(r"C:\B\cache"), 20)]);
-        drop_unexplained(&mut list, std::path::Path::new(r"C:\C\none"));
-        assert_eq!(list.len(), 1, "a path that isn't listed changes nothing");
-    }
-
-    #[test]
-    fn a_label_takes_its_folder_off_the_list_on_show() {
-        let mut list: Vec<(PathBuf, u64)> = vec![(PathBuf::from(r"C:\A\cache"), 10), (PathBuf::from(r"C:\B\X\cache"), 20)];
-        let mut m = memory::Memory::default();
-        m.add_label(r"C:\A\cache", "Checked by the AI: not identified", memory::From::Model).unwrap();
-        m.add_label(r"C:\B\X\**", "wildcard", memory::From::Model).unwrap();
-        drop_named(&mut list, &memory::Named::new(&m.labels));
-        assert_eq!(list, vec![(PathBuf::from(r"C:\B\X\cache"), 20)], "a wildcard label names no folder");
-    }
 
     #[test]
     fn a_row_keeps_its_button_beside_a_long_path() {
@@ -810,111 +578,6 @@ mod recheck_tests {
     }
 }
 
-/// Everything the advisor works out for one tree. Runs off the UI thread.
-pub(crate) fn analyse(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, measured_at: u64, stop: impl Fn() -> bool + Send + Clone + 'static) -> (Report, Arc<Facts>) {
-    let mut facts = Facts::gather();
-    facts.attach_usage(tree);
-    // the built-in rules, then the user's own (approved proposals): never trusted
-    let mut packs = vec![RulePack::builtin()];
-    let (local, refused) = memory::load_packs();
-    packs.extend(local);
-    // community cleaners (winapp2.ini, BleachBit), converted when they were fetched
-    if !memory.community_off {
-        let mut taken: std::collections::HashSet<String> = packs.iter().flat_map(|p| p.all_rules().map(|r| r.id.to_lowercase()).chain(p.cleaners.iter().map(|c| format!("cleaner:{}", c.id.to_lowercase())))).collect();
-        packs.extend(sprawl_advisor::community::load(&mut taken));
-    }
-    // privacy parts only with the setting on; off, nothing about them is read
-    let active_packs = sprawl_advisor::community::for_analysis(&packs, &memory.community_on);
-    let adv = sprawl_advisor::advise_report_until(tree, &active_packs, &facts, privacy_on, stop);
-    let (findings, held) = (adv.findings, adv.held);
-    let (mut findings, kept) = memory.filter(findings);
-    let refill_observations = memory.learning.refills(&findings, measured_at);
-    let mut learned = memory.learning.clone();
-    learned.mark_refills(&refill_observations);
-    learned.apply(&mut findings);
-    let quiet = findings.iter().filter(|f| learned.quiet_reason(f).is_some()).map(|f| crate::cleanup::key(&f.path)).collect();
-    let catalogue = sprawl_advisor::cleaners::catalogue_with(&packs, privacy_on);
-    // a community cleaner does nothing until the user turns it on, for the definition seen then
-    let on: std::collections::HashSet<&str> = catalogue
-        .iter()
-        .filter(|d| sprawl_advisor::community::is_community(&d.id) && memory.community_on.get(&d.id).is_some_and(|f| *f == sprawl_advisor::community::fingerprint(&d.text)))
-        .map(|d| d.id.as_str())
-        .collect();
-    for f in &mut findings {
-        if let Source::Rule(id) = &f.source {
-            if sprawl_advisor::community::is_community(id) && !on.contains(id.split('/').next().unwrap_or("")) {
-                f.remedy = Remedy::Info;
-                f.action = None;
-                f.command = None;
-            }
-        }
-    }
-    // "keep the last N days" the user chose for a part: only ever more days than its own
-    for f in &mut findings {
-        if let (Source::Rule(id), Some(sprawl_advisor::clean::Action::Clear { days })) = (&f.source, &f.action) {
-            if let Some(&d) = memory.part_days.get(id).filter(|&&d| d > *days) {
-                let admin = f.admin;
-                f.set_action(sprawl_advisor::clean::Action::Clear { days: d }, admin);
-            }
-        }
-    }
-    let presence = crate::cleaners::presences(tree, &catalogue, &findings);
-    let mut list_min = std::collections::HashMap::new();
-    for f in &findings {
-        if let Source::Rule(id) = &f.source {
-            if !list_min.contains_key(id) {
-                if let Some(m) = sprawl_advisor::cleaners::list_min(&packs, id) {
-                    list_min.insert(id.clone(), m);
-                }
-            }
-        }
-    }
-    let nodes: Vec<Option<usize>> = findings.iter().map(|f| sprawl_advisor::find_path(tree, &f.path)).collect();
-    let mut lens = vec![0u8; tree.nodes.len()];
-    // inside another finding: shown, but its bytes are already in that one's
-    let counted: Vec<bool> = findings.iter().map(|f| !inside_another(&findings, f)).collect();
-    for (f, n) in findings.iter().zip(&nodes) {
-        let Some(n) = *n else { continue };
-        let code = lens_code(f);
-        let mut stack = vec![n];
-        while let Some(k) = stack.pop() {
-            lens[k] = lens[k].max(code);
-            stack.extend_from_slice(&tree.nodes[k].children);
-        }
-    }
-    let facts = Arc::new(facts);
-    let r = Report {
-        facts: facts.clone(),
-        tree: gen,
-        nodes,
-        counted,
-        held: held.into_iter().map(|(f, why)| (f, why.to_string())).collect(),
-        kept,
-        hidden: None,
-        growth: None,
-        owners: facts.owner_map(tree),
-        apps: facts.apps.iter().map(|a| a.name.clone()).collect(),
-        uninstall: facts.apps.iter().map(|a| a.uninstall()).collect(),
-        handoff: facts.apps.iter().map(|a| a.handoff_args()).collect(),
-        games: sprawl_advisor::goal::games(tree, &facts),
-        unexplained: sprawl_advisor::llm::report::unexplained(tree, &facts, &findings, &memory.labels).into_iter().map(|n| (tree.path_of(n), tree.nodes[n].size))
-            .filter(|(p, _)| memory.hides(p).is_none() && !memory.learning.managed_libraries.iter().any(|lib| sprawl_advisor::finding::within(p, lib))).collect(),
-        quiet,
-        refill_observations,
-        lens: Arc::new(lens),
-        refused,
-        catalogue,
-        presence,
-        list_min,
-        findings,
-        privacy_on,
-        privacy_rows: privacy_rows(&adv.privacy),
-        privacy: adv.privacy,
-        privacy_held: adv.privacy_held.into_iter().map(|(f, why)| (f, why.to_string())).collect(),
-        registry_counts: if privacy_on { sprawl_advisor::regclean::counts() } else { Default::default() },
-    };
-    (r, facts)
-}
 
 impl State {
     /// The report for the tree on screen, if it is current.
@@ -1067,7 +730,7 @@ impl State {
             return;
         }
         let (Some(t), Some(r)) = (self.tree.as_ref(), self.advisor.report.as_ref()) else { return self.advisor_start() };
-        if self.full_tree.is_some() || self.advisor.cleanup.running.is_some() {
+        if self.full_tree.is_some() || self.advisor.cleanup.running().is_some() {
             return self.advisor_start();
         }
         // a file is read through its folder (it may have shrunk, not gone), unless that is
@@ -1212,14 +875,7 @@ impl State {
                     if gen == self.tree_gen {
                         match result {
                             Ok(d) => {
-                                // the interrupted-link notice rides along in the same list and
-                                // is not a set of copies
-                                let n = d.findings.iter().filter(|f| f.source != sprawl_advisor::finding::Source::Rule(sprawl_advisor::dupes::INTERRUPTED.into())).count();
-                                self.advisor.dupes_note = Some(match (n, d.partial) {
-                                    (0, false) => "No duplicate files of 50 MB or more.".to_string(),
-                                    (0, true) => "Stopped before finding duplicates.".to_string(),
-                                    (_, p) => format!("{n} sets of duplicates: {} in copies beyond one of each{}.", crate::format::size(d.wasted), if p { " (stopped early: there may be more)" } else { "" }),
-                                });
+                                self.advisor.dupes_note = Some(sprawl_shell::advisor_follow::dupes_note(&d, crate::format::size));
                                 self.append_findings(d.findings);
                             }
                             Err(e) => self.advisor.dupes_note = Some(e),
@@ -1369,8 +1025,9 @@ impl State {
             "AdvKeptShow" => self.advisor.show_kept = !self.advisor.show_kept,
             "AdvQuiet" => self.advisor.show_quiet = !self.advisor.show_quiet,
             "AdvForgetLearning" => {
-                self.ask("Forget learned preferences?", "This resets cleanup/skip statistics, fast-refill notes and game-library preferences. Keep and Not now decisions, folder labels and approved rules stay.", "Forget learning", false, |s| {
-                    s.advisor.memory.learning = Default::default();
+                let (title, text, button) = sprawl_shell::remembered::FORGET_LEARNING;
+                self.ask(title, text, button, false, |s| {
+                    sprawl_shell::remembered::forget_learning(&mut s.advisor.memory);
                     s.save_memory();
                     s.advisor_refresh();
                 });
@@ -1428,11 +1085,7 @@ impl State {
                             .collect()
                     })
                     .unwrap_or_default();
-                let c = &mut self.advisor.cleanup;
-                c.ticked.extend(keys);
-                c.single = None;
-                c.own_ok = false;
-                c.auto = false;
+                self.advisor.cleanup.tick_more(keys);
                 self.advisor.cl.user_ticked = true;
             }
             "AdvRun" => {
@@ -1442,9 +1095,7 @@ impl State {
                 // the review, for this finding alone, where the review is drawn
                 self.advisor.section = Section::Findings;
                 let Some(k) = self.advisor.open.and_then(|i| self.advice().and_then(|r| r.findings.get(i))).map(|f| crate::cleanup::key(&f.path)) else { return };
-                self.advisor.cleanup.single = Some(k);
-                self.advisor.cleanup.begin_review();
-                self.advisor.cleanup.own_ok = false;
+                self.advisor.cleanup.review_one(k);
                 self.cleanup_measure();
             }
             "AdvClean" => {
@@ -1454,32 +1105,25 @@ impl State {
                 if self.owed_before_cleaning() {
                     return;
                 }
-                self.advisor.cleanup.single = None;
-                self.advisor.cleanup.begin_review();
-                self.advisor.cleanup.own_ok = false;
-                self.advisor.cleanup.privacy_ok = false;
+                self.advisor.cleanup.review_ticks();
                 // the browsers: as they are now
                 self.cleaner_procs(true);
                 self.cleanup_measure();
             }
-            "AdvReviewBack" => {
-                self.advisor.cleanup.review = false;
-                self.advisor.cleanup.single = None;
-            }
-            "AdvOwnOk" => self.advisor.cleanup.own_ok = !self.advisor.cleanup.own_ok,
+            "AdvReviewBack" => self.advisor.cleanup.leave_review(),
+            "AdvOwnOk" => self.advisor.cleanup.toggle_own_ok(),
             "AdvCleanNow" => return self.cleanup_start(),
             "AdvCleanStop" => {
-                if let Some(r) = &mut self.advisor.cleanup.running {
-                    r.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    r.stop_at.get_or_insert_with(std::time::Instant::now);
+                if let Some(r) = self.advisor.cleanup.running_mut() {
+                    r.request_stop();
                 }
                 return;
             }
-            "AdvCleanedOk" => self.advisor.cleanup.done = None,
+            "AdvCleanedOk" => self.advisor.cleanup.set_done(None),
             // this run's own log (one file per run: it opens at this run, not at the oldest);
             // a log that is gone or a Notepad that won't start is said, not ignored (Astra R11)
             "AdvCleanLog" => {
-                let log = self.advisor.cleanup.done.as_ref().and_then(|d| d.log.clone()).and_then(Result::ok);
+                let log = self.advisor.cleanup.done().and_then(|d| d.log.clone()).and_then(Result::ok);
                 let said = match log {
                     Some(p) if p.is_file() => match crate::cleanup::open_log(&p) {
                         Ok(()) => None,
@@ -1494,13 +1138,13 @@ impl State {
                 return;
             }
             "AdvCleanCopy" => {
-                let summary = self.advisor.cleanup.done.as_ref().map(|d| d.summary.clone()).unwrap_or_default();
+                let summary = self.advisor.cleanup.done().map(|d| d.summary.clone()).unwrap_or_default();
                 let ok = !summary.is_empty() && crate::win32::copy_text(self.hwnd, &summary);
                 crate::state::text(&self.root, "FootLeft", if ok { "Copied what the clean-up removed." } else { "Couldn't copy the summary." });
                 return;
             }
             "AdvCleanMore" => {
-                self.advisor.cleanup.done = None;
+                self.advisor.cleanup.set_done(None);
                 self.show_ai();
             }
             "AdvSelSafe" => {
@@ -1508,11 +1152,7 @@ impl State {
                 self.show_ticks();
             }
             "AdvSelNone" => {
-                self.advisor.cleanup.ticked.clear();
-                self.advisor.cleanup.privacy_ticked.clear();
-                self.advisor.cleanup.privacy_ok = false;
-                self.advisor.cleanup.single = None;
-                self.advisor.cleanup.own_ok = false;
+                self.advisor.cleanup.untick_all();
             }
             "AdvGoalOptions" => {
                 self.read_goal();
@@ -1540,15 +1180,7 @@ impl State {
                     (crate::cleanup::untickable(f, r.counted.get(i).copied().unwrap_or(false)).is_none()
                         && crate::cleanup::held_in_app(f).is_none()).then(|| crate::cleanup::key(&f.path))
                 }).collect()).unwrap_or_default();
-                let c = &mut self.advisor.cleanup;
-                c.ticked = keys;
-                c.ai_ticked.clear();
-                c.privacy_ticked.clear();
-                c.privacy_ok = false;
-                c.own_ok = false;
-                c.single = None;
-                c.auto = false;
-                c.review = false;
+                self.advisor.cleanup.tick_goal(keys);
                 self.show_ticks();
                 self.adv_say(if option.moves.is_empty() {
                     "This option is ticked. Check the items, then open Clean up for the usual review. Nothing has run."
@@ -1593,16 +1225,13 @@ impl State {
             "AdvSecFindings" => self.advisor.section = Section::Findings,
             "AdvSecCleaners" => self.advisor.section = Section::Cleaners,
             "AdvClCheck" => self.cleaner_procs(true),
-            "AdvPrivOk" => self.advisor.cleanup.privacy_ok = !self.advisor.cleanup.privacy_ok,
+            "AdvPrivOk" => self.advisor.cleanup.toggle_privacy_ok(),
             // a privacy set held because its browser was open: the review again, browsers read now
             "AdvPvAgain" => {
-                self.advisor.cleanup.done = None;
+                self.advisor.cleanup.set_done(None);
                 self.cleaner_procs(true);
                 if !self.ticked_privacy().is_empty() {
-                    self.advisor.cleanup.single = None;
-                    self.advisor.cleanup.begin_review();
-                    self.advisor.cleanup.own_ok = false;
-                    self.advisor.cleanup.privacy_ok = false;
+                    self.advisor.cleanup.review_ticks();
                 }
             }
             "AdvClPrev" => self.preview_start(),
@@ -1641,7 +1270,7 @@ impl State {
                 if self.hist.is_none() {
                     self.hist_toggle();
                 }
-                if self.hist.as_ref().is_some_and(|h| !h.playing) {
+                if self.hist.as_ref().is_some_and(|h| !h.is_playing()) {
                     self.hist_play();
                 }
                 return;
@@ -1797,8 +1426,8 @@ impl State {
             "AdvKeep" | "AdvLater" => return self.advisor_decide(if name == "AdvKeep" { Verdict::Keep } else { Verdict::Later }),
             "AdvPrefAdd" => {
                 let text = self.advisor.pfind::<TextBox>("AdvPrefText").and_then(|t| t.Text().ok()).map(|h| h.to_string_lossy()).unwrap_or_default();
-                if let Err(e) = self.advisor.memory.add_pref(&text, memory::From::You) {
-                    self.adv_say(&format!("Not added: {e}."));
+                if let Err(e) = sprawl_shell::remembered::add_pref(&mut self.advisor.memory, &text) {
+                    self.adv_say(&e);
                 }
                 self.save_memory();
             }
@@ -1836,13 +1465,12 @@ impl State {
                 let Some((f, n)) = self.advisor.open.and_then(|i| {
                     let r = self.advice()?;
                     let f = r.findings.get(i)?;
-                    let runnable = f.command.is_some() && crate::cleanup::untickable(f, *r.counted.get(i)?).is_none();
-                    direct_delete(f, runnable).then_some(())?;
+                    sprawl_shell::manual_delete::advisor_offers(f, *r.counted.get(i)?).then_some(())?;
                     Some((f.clone(), (*r.nodes.get(i)?)?))
                 }) else { return };
                 // the row's node must still be the finding's path in the tree on screen
-                if self.tree.as_ref().is_none_or(|t| n >= t.nodes.len() || crate::cleanup::key(&t.path_of(n)).trim_end_matches('\\') != crate::cleanup::key(&f.path).trim_end_matches('\\')) {
-                    self.tell("Not deleted", "The scan changed since this suggestion was made. Check again first.");
+                if self.tree.as_ref().is_none_or(|t| sprawl_shell::manual_delete::advisor_stale(t, n, &f.path)) {
+                    self.tell("Not deleted", sprawl_shell::manual_delete::ADVISOR_STALE);
                     return;
                 }
                 // the Advisor's suggestion: everything on the never-list refused, as before
@@ -1868,32 +1496,7 @@ impl State {
         let (Some(t), Some(r)) = (self.tree.clone(), self.advice()) else { return };
         let Some(g) = &r.growth else { return };
         let gen = r.tree;
-        let mut grew: Vec<(usize, usize, i64)> = g
-            .grew
-            .iter()
-            .filter(|w| w.delta > 0 && w.node < t.nodes.len())
-            .map(|w| {
-                let mut depth = 0;
-                let mut k = w.node;
-                while let Some(p) = t.nodes[k].parent {
-                    depth += 1;
-                    k = p;
-                }
-                (depth, w.node, w.delta)
-            })
-            .collect();
-        let max = grew.iter().map(|w| w.2).max().unwrap_or(1).max(1) as f64;
-        grew.sort();
-        let mut lens = vec![0u8; t.nodes.len()];
-        for (_, n, delta) in grew {
-            let share = delta as f64 / max;
-            let code = 10 + [0.05, 0.15, 0.35, 0.65].iter().filter(|&&s| share > s).count() as u8;
-            let mut stack = vec![n];
-            while let Some(k) = stack.pop() {
-                lens[k] = code;
-                stack.extend_from_slice(&t.nodes[k].children);
-            }
-        }
+        let lens = sprawl_shell::advisor_follow::growth_lens(&t, g);
         self.advisor.growth_lens = Some((gen, Arc::new(lens)));
     }
 
@@ -2008,7 +1611,7 @@ impl State {
             self.paint_tabs();
         }
         // which programs are open, for the cleaners' parts and the review
-        if self.advisor.section == Section::Cleaners || self.advisor.cleanup.review {
+        if self.advisor.section == Section::Cleaners || self.advisor.cleanup.is_reviewing() {
             self.cleaner_procs(false);
         }
         // Keep what was typed in the goal and question boxes across the redraw.
@@ -2062,13 +1665,19 @@ impl State {
         // the foot, pinned under the list. While a clean-up is reviewed, runs or has just run it
         // is loaded whole every time: what the user confirms is never a patched view
         let c = &self.advisor.cleanup;
-        let in_place = !(c.review || c.running.is_some() || c.done.is_some());
+        let in_place = !(c.is_reviewing() || c.running().is_some() || c.done().is_some());
         let foot = match find::<Border>(&self.root, "AdvFoot") {
             Ok(b) => {
                 let xaml = self.advisor_foot_xaml();
                 match self.advisor.slot_foot.show(&b, &xaml, in_place) {
-                    Ok(s) => Some(s),
+                    Ok(s) => {
+                        // what the confirmation shows is on screen now: a yes runs that
+                        self.advisor.cleanup.shown_edit_reviews();
+                        Some(s)
+                    }
                     Err(e) => {
+                        // the review still on screen stays what a yes runs
+                        self.advisor.cleanup.unshown_edit_reviews();
                         eprintln!("advisor foot failed to load: {}", e.message());
                         // never silently: the old bar stays, and a press would look like it did nothing
                         crate::state::text(&self.root, "StatusText", &format!("Sprawl couldn't draw this part of the Advisor (a bug inside Sprawl: {}). Nothing was changed.", e.message()));
@@ -2082,7 +1691,10 @@ impl State {
                     }
                 }
             }
-            Err(_) => None,
+            Err(_) => {
+                self.advisor.cleanup.unshown_edit_reviews();
+                None
+            }
         };
         let whole = shown.whole;
         let pieces: Vec<crate::reconcile::Loaded> = shown.loaded.into_iter().chain(foot.into_iter().flat_map(|f| f.loaded)).collect();
@@ -2153,7 +1765,7 @@ impl State {
         let count = self.advice().map_or(0, |r| r.findings.len());
         let cl = self.cleaner_counts();
         let m = &self.advisor.memory;
-        let reg_count = self.advisor.cleanup.done.as_ref().map_or(0, |d| d.registry.len());
+        let reg_count = self.advisor.cleanup.done().map_or(0, |d| d.registry.len());
         let counts = [
             ("AdvUndo", self.advice().map_or(0, |r| r.kept.len())),
             ("AdvApprove", m.proposals.len()),
@@ -2232,12 +1844,29 @@ impl State {
                     )
                 }
                 // a registry part's values, put back from the backup the clean-up wrote
-                "AdvRegBack" if i < reg_count => click(
-                    name,
-                    Box::new(move || {
-                        with(|s| s.registry_restore(i));
-                    }),
-                ),
+                // bound to the record the row shows, by its backup and part, not its place
+                "AdvRegBack" if i < reg_count => {
+                    let Some(id) = self.advisor.cleanup.done().and_then(|d| d.registry.get(i).filter(|r| !d.put_back(r))).map(|r| (r.backup.clone(), r.part.clone())) else { continue };
+                    if let Some(el) = piece.find::<UIElement>(name) {
+                        // a key held down: its repeats press nothing (Enter held on one part's
+                        // Put back never reaches the next part's)
+                        if let Ok(t) = el.PreviewKeyDown(|_, e| {
+                            if let Some(e) = e.as_ref() {
+                                if reg_key_ignored(e.KeyStatus().is_ok_and(|k| k.WasKeyDown)) {
+                                    let _ = e.SetHandled(true);
+                                }
+                            }
+                        }) {
+                            keep(t);
+                        }
+                    }
+                    click(
+                        name,
+                        Box::new(move || {
+                            with(|s| s.registry_restore(&id));
+                        }),
+                    )
+                }
                 // R7c: a row Sprawl doesn't tick: the first click says why, the second ticks it
                 "AdvU" if i < count => click(
                     name,
@@ -2255,7 +1884,7 @@ impl State {
                     name,
                     Box::new(move || {
                         with(|s| {
-                            let on = s.advice().and_then(|r| r.findings.get(i)).is_some_and(|f| s.advisor.cleanup.ticked.contains(&crate::cleanup::key(&f.path)));
+                            let on = s.advice().and_then(|r| r.findings.get(i)).is_some_and(|f| s.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)));
                             if on {
                                 s.cleanup_toggle(i);
                             } else {
@@ -2289,7 +1918,7 @@ impl State {
                             with(|s| {
                                 let (Some(k), Some(f)) = (k, s.advice().and_then(|r| r.findings.get(i)).cloned()) else { return };
                                 let Some(choice) = sprawl_advisor::remedies::COMPRESS_CHOICES.get(k) else { return };
-                                s.advisor.cleanup.algs.insert(crate::cleanup::key(&f.path), choice.0.to_string());
+                                s.advisor.cleanup.set_alg(crate::cleanup::key(&f.path), choice.0.to_string());
                                 s.advisor.rerender = true;
                             });
                         }) {
@@ -2461,7 +2090,7 @@ impl State {
         if mine.is_empty() {
             return String::new();
         }
-        let running = self.advisor.cleanup.running.is_some();
+        let running = self.advisor.cleanup.running().is_some();
         let mut x = format!(r##"<Border Padding="12,10" CornerRadius="{{$rc7}}" Background="{{$surface2}}"><StackPanel Spacing="6"><TextBlock Text="What the AI found ({})" FontSize="{{$fs13}}" FontWeight="SemiBold"/>"##, mine.len());
         let mut safe = 0;
         for &i in &mine {
@@ -2473,7 +2102,7 @@ impl State {
                     }
                     format!(
                         r##"<CheckBox x:Name="AdvAiT{i}" MinWidth="0" Padding="0" VerticalAlignment="Top" IsChecked="{}" IsEnabled="{}" AutomationProperties.Name="Clean up {}"/>"##,
-                        if self.advisor.cleanup.ticked.contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
+                        if self.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
                         if running { "False" } else { "True" },
                         ui::esc(&f.title)
                     )
@@ -2504,7 +2133,7 @@ impl State {
         if list.is_empty() {
             return r##"<TextBlock Text="Nothing compressed by Sprawl." Foreground="{$text2}"/>"##.into();
         }
-        let busy = self.advisor.file_op() || self.advisor.cleanup.running.is_some();
+        let busy = self.advisor.file_op() || self.advisor.cleanup.running().is_some();
         let mut x = String::from(r##"<TextBlock Text="Folders Sprawl compressed. An update writes new files uncompressed: when the folder is offered again in Findings, compress it again. Uncompress puts every file back as it was; it needs the space it saved free on the drive." TextWrapping="Wrap" FontSize="{$fs12}" Foreground="{$text3}"/>"##);
         for (i, c) in list.iter().enumerate().rev() {
             let gone = std::fs::symlink_metadata(&c.path).is_err();
@@ -2533,7 +2162,7 @@ impl State {
 
     /// Uncompress the `i`th folder Sprawl compressed, after a question (it needs the space back).
     pub(crate) fn uncompress_ask(&mut self, i: usize) {
-        if self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
+        if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
         let Some(c) = self.advisor.memory.compressed.get(i).cloned() else { return };
         let path = std::path::PathBuf::from(&c.path);
         let pf = |v: &str| std::env::var_os(v).is_some_and(|d| sprawl_advisor::finding::within(&path, std::path::Path::new(&d)));
@@ -2550,7 +2179,7 @@ impl State {
     }
 
     fn uncompress_start(&mut self, record: sprawl_advisor::memory::Compressed, reviewed: sprawl_advisor::remedies::ReviewedUndo) {
-        if self.advisor.file_op() || self.advisor.cleanup.running.is_some() || self.job.is_some() || self.update.applying
+        if self.advisor.file_op() || self.advisor.cleanup.running().is_some() || self.job.is_some() || self.update.applying
             || crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -2587,18 +2216,26 @@ impl State {
 
     /// Put the `i`th registry part's values back from the backup the clean-up wrote, and say
     /// what was put back.
-    pub(crate) fn registry_restore(&mut self, i: usize) {
-        if self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
-        let Some(rec) = self.advisor.cleanup.done.as_ref().and_then(|d| d.registry.get(i)).cloned() else { return };
-        match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part)) {
-            Ok(n) => {
-                if let Some(d) = &mut self.advisor.cleanup.done {
-                    d.registry.remove(i);
-                }
-                self.refresh_registry_advice();
-                self.adv_say(&format!("Put back {n} {} in {}. Values written since stay.", if n == 1 { "value" } else { "values" }, rec.title));
+    pub(crate) fn registry_restore(&mut self, id: &RegId) {
+        if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
+        let sequence = std::time::Duration::from_millis(crate::win32::double_click_ms());
+        let Some(rec) = self.advisor.reg_click(id, std::time::Instant::now(), crate::win32::message_time(), sequence) else { return };
+        // bound to the record the row shows: one that grew since writes nothing
+        match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part), &rec.record) {
+            // nothing written: the part keeps its row and its Put back
+            Ok(r) if r.wrote_nothing() => {
+                self.advisor.reg_kept(&rec);
+                self.adv_say(&r.words(&rec.title));
             }
-            Err(e) => self.adv_say(&format!("The backup couldn't be put back: {e}")),
+            Ok(r) => {
+                self.advisor.reg_restored(&rec, &r);
+                self.refresh_registry_advice();
+                self.adv_say(&r.words(&rec.title));
+            }
+            Err(e) => {
+                self.advisor.reg_kept(&rec);
+                self.adv_say(&format!("The backup couldn't be put back: {e}"));
+            }
         }
         self.render_advisor();
     }
@@ -2709,21 +2346,9 @@ impl State {
         let pick = |g: Group| -> Vec<usize> {
             let mut l: Vec<usize> = (0..r.findings.len())
                 .filter(|&i| r.in_findings_list(i) && !r.findings[i].in_active_project() && r.findings[i].group() == g && !by_cleaners.contains(&i))
-                .filter(|&i| match o {
-                    Only::All => true,
-                    Only::Runnable => crate::cleanup::untickable(&r.findings[i], r.counted[i]).is_none(),
-                    Only::Decide => r.findings[i].risk == Risk::Orange,
-                    Only::Compressed => false,
-                })
+                .filter(|&i| o.allows(&r.findings[i], r.counted[i]))
                 .collect();
-            let gain = |i: usize| std::cmp::Reverse(r.findings[i].expected_gain());
-            match s {
-                Sort::Size => l.sort_by_key(|&i| gain(i)),
-                Sort::Recommended => l.sort_by_key(|&i| (self.advisor.memory.learning.priority(&r.findings[i]), r.findings[i].risk, std::cmp::Reverse((r.findings[i].confidence * 100.0) as i32), gain(i))),
-                // the surer first within a risk
-                Sort::Risk => l.sort_by_key(|&i| (r.findings[i].risk, std::cmp::Reverse((r.findings[i].confidence * 100.0) as i32), gain(i))),
-                Sort::Owner => l.sort_by_key(|&i| (r.findings[i].owner.clone().unwrap_or_else(|| "~".into()).to_lowercase(), gain(i))),
-            }
+            l.sort_by(|&a, &b| sprawl_shell::advisor_follow::compare(s, &self.advisor.memory.learning, &r.findings[a], &r.findings[b]));
             l
         };
         let list = pick(Group::Clean);
@@ -2846,25 +2471,8 @@ impl State {
     fn goal_plans(&self, r: &Report) -> Vec<sprawl_advisor::goal::OptionPlan> {
         let Some(need) = self.goal_bytes() else { return Vec::new() };
         let Some(tree) = self.active_tree() else { return Vec::new() };
-        let path = tree.path_of(sprawl_core::ROOT);
-        let text = path.to_string_lossy();
-        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-        let volume = text.chars().next().filter(|c| c.is_ascii_alphabetic() && text.get(1..2) == Some(":"));
-        let mut findings = r.findings.clone();
-        for f in &mut findings {
-            if f.gain.is_none() { f.bytes = self.review_size(f).0; }
-        }
-        let kept = self.advisor.memory.kept_paths();
-        let games: Vec<_> = r.games.iter().filter(|g| !sprawl_advisor::finding::other_account(&g.path, std::env::var_os("USERPROFILE").as_deref().map(std::path::Path::new))
-            && !self.advisor.memory.learning.managed_libraries.iter().any(|lib| sprawl_advisor::finding::within(&g.path, lib))
-            && self.advisor.memory.hides(&g.path).is_none()
-            && !kept.iter().any(|k| sprawl_advisor::finding::within(k, &g.path) || sprawl_advisor::finding::within(&g.path, k))).cloned().collect();
-        // Respect the same current gates as a tick in the list, before suggesting an option.
-        let counted: Vec<bool> = findings.iter().enumerate().map(|(i, f)| r.counted.get(i).copied().unwrap_or(false)
-            && !r.quiet.contains(&crate::cleanup::key(&f.path))
-            && crate::cleanup::untickable(f, true).is_none() && crate::cleanup::held_in_app(f).is_none()).collect();
-        let drives = volume.map(|v| sprawl_advisor::goal::destinations(v, &sprawl_advisor::hidden::fixed_drives())).unwrap_or_default();
-        sprawl_advisor::goal::options(&findings, &counted, &games, &drives, volume, need)
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        sprawl_shell::advisor_follow::goal_plans(r, &tree.path_of(sprawl_core::ROOT), &self.advisor.memory, home.as_deref(), &|f| self.review_size(f).0, &|picked| self.advisor.cleanup.plan_figure(&picked.iter().map(|&i| &r.findings[i]).collect::<Vec<_>>(), self.recycle_on()), need, &sprawl_shell::advisor_follow::fixed_destinations)
     }
 
     fn goal_options_xaml(&self, r: &Report) -> String {
@@ -2911,14 +2519,7 @@ impl State {
     }
 
     fn goal_bytes(&self) -> Option<u64> {
-        let t = self.advisor.goal_text.trim().trim_end_matches(['G', 'g', 'B', 'b', ' ']).replace(' ', "");
-        // "1,000" is a thousand; "2,5" is two and a half
-        let t = match t.split_once(',') {
-            Some((_, after)) if t.contains('.') || (after.len() == 3 && !after.contains(',')) => t.replace(',', ""),
-            _ => t.replace(',', "."),
-        };
-        let gb: f64 = t.parse().ok()?;
-        (gb > 0.0 && gb < 1e6).then(|| (gb * (1u64 << 30) as f64) as u64)
+        sprawl_shell::cleaners_rows::goal_bytes(&self.advisor.goal_text)
     }
 
     /// Put `v` in the goal box (screenshot runs).
@@ -3028,6 +2629,8 @@ impl State {
             r.nodes.push(n);
             r.findings.push(f);
         }
+        // which rows another covers, made again for the findings as they are now
+        self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
         // what the model asked to remember, and its proposed rules (checked again here)
         let m = &mut self.advisor.memory;
         for p in &run.prefs {
@@ -3062,32 +2665,8 @@ impl State {
         let gen = self.tree_gen;
         let Some(t) = self.tree.clone() else { return };
         let Some(r) = self.advisor.report.as_mut().filter(|r| r.tree == gen) else { return };
-        // the duplicates of an earlier search go, and the files the scan only guessed at (A3):
-        // this search has read them (copies of whole folders stay: it doesn't compare folders)
-        let keep: Vec<bool> = r
-            .findings
-            .iter()
-            .map(|f| {
-                f.source != Source::Rule("remedy.duplicates".into())
-                    && f.source != Source::Rule(sprawl_advisor::dupes::LIKELY.into())
-                    && f.source != Source::Rule(sprawl_advisor::dupes::INTERRUPTED.into())
-            })
-            .collect();
-        let mut k = keep.iter();
-        r.findings.retain(|_| *k.next().unwrap_or(&true));
-        let mut k = keep.iter();
-        r.nodes.retain(|_| *k.next().unwrap_or(&true));
-        let mut k = keep.iter();
-        r.counted.retain(|_| *k.next().unwrap_or(&true));
-        // the user's decisions count for these too
-        let (list, hidden) = self.advisor.memory.filter(list);
-        let Some(r) = self.advisor.report.as_mut().filter(|r| r.tree == gen) else { return };
-        r.kept.extend(hidden);
-        for f in list {
-            r.nodes.push(sprawl_advisor::find_path(&t, &f.path));
-            r.counted.push(true);
-            r.findings.push(f);
-        }
+        sprawl_shell::advisor_follow::append_findings(r, &t, &self.advisor.memory, list);
+        self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
         self.advisor.open = None;
         self.advisor.in_use = None;
     }
@@ -3098,27 +2677,9 @@ impl State {
     fn merge_growth(&mut self) {
         let gen = self.tree_gen;
         let Some(t) = self.tree.clone() else { return };
-        let Some(r) = self.advisor.report.as_ref().filter(|r| r.tree == gen) else { return };
-        let Some(g) = r.growth.as_ref() else { return };
-        let id = Source::Rule(sprawl_advisor::growth::ID.into());
-        if r.findings.iter().any(|f| f.source == id || f.evidence.iter().any(|e| e.starts_with("Grew by "))) {
-            return;
-        }
-        let list = sprawl_advisor::growth::findings(g, &t, std::time::SystemTime::now());
-        let (list, hidden) = self.advisor.memory.filter(list);
         let Some(r) = self.advisor.report.as_mut().filter(|r| r.tree == gen) else { return };
-        r.kept.extend(hidden);
-        let key = |p: &std::path::Path| p.to_string_lossy().to_lowercase();
-        for gf in list {
-            if let Some(f) = r.findings.iter_mut().find(|f| key(&f.path) == key(&gf.path)) {
-                let at = f.evidence.len().min(1);
-                f.evidence.insert(at, gf.evidence[0].clone());
-                continue;
-            }
-            r.nodes.push(sprawl_advisor::find_path(&t, &gf.path));
-            r.counted.push(true);
-            r.findings.push(gf);
-        }
+        sprawl_shell::advisor_follow::merge_growth(r, &t, &self.advisor.memory, std::time::SystemTime::now());
+        self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
     }
 
     /// Look for duplicate files of 50 MB or more, in the background (reads up to 40 GB).
@@ -3249,38 +2810,16 @@ impl State {
         let gen = self.tree_gen;
         let Some(i) = self.advisor.open else { return };
         let (Some(t), Some(f)) = (self.tree.clone(), self.advisor.report.as_ref().filter(|r| r.tree == gen).and_then(|r| r.findings.get(i)).cloned()) else { return };
-        let path = if verdict == Verdict::Keep {
-            match memory::keep_path(&f.path) {
-                Ok(path) => path,
-                Err(e) => { self.adv_say(&format!("Couldn't add this to the Keep list: {e}")); return; }
-            }
-        } else { f.path.clone() };
         let before = self.advisor.memory.clone();
-        self.advisor.memory.learning.skip(&f);
         // A Keep of an information finding only hides that suggestion; the path is still protected.
-        if verdict == Verdict::Keep && matches!(f.remedy, Remedy::Info | Remedy::Move) {
-            self.advisor.memory.keep_exact(&path, &f.title);
-        } else {
-            self.advisor.memory.decide(&path, &f.title, verdict);
+        if let Err(e) = sprawl_shell::remembered::decide(&mut self.advisor.memory, &f, verdict) {
+            self.adv_say(&e);
+            return;
         }
         if !self.save_keep_edit(before) { return; }
         let Some(r) = self.advisor.report.as_mut() else { return };
-        r.findings.remove(i);
-        r.nodes.remove(i);
-        r.counted.remove(i);
-        r.kept.push((f, verdict));
         // the lens without it
-        let mut lens = vec![0u8; t.nodes.len()];
-        for (f, n) in r.findings.iter().zip(&r.nodes) {
-            let Some(n) = *n else { continue };
-            let code = lens_code(f);
-            let mut stack = vec![n];
-            while let Some(k) = stack.pop() {
-                lens[k] = lens[k].max(code);
-                stack.extend_from_slice(&t.nodes[k].children);
-            }
-        }
-        r.lens = Arc::new(lens);
+        sprawl_shell::remembered::drop_decided(r, i, &t, &mut self.advisor.cleanup, verdict);
         // indexes moved: the open finding and any plan go
         self.advisor.open = None;
         self.advisor.in_use = None;
@@ -3323,12 +2862,11 @@ impl State {
         match kind {
             "AdvUndo" => {
                 let Some(path) = self.advice().and_then(|r| r.kept.get(i)).map(|(f, _)| f.path.clone()) else { return };
-                self.advisor.memory.undo_hiding(&path);
                 // found again from scratch, so it comes back where it belongs: once, on leaving
                 // this section
-                self.advisor.memory.rules_changed();
+                sprawl_shell::remembered::undo(&mut self.advisor.memory, &path);
                 self.save_memory();
-                self.adv_say("It comes back in Findings when you leave Remembered.");
+                self.adv_say(sprawl_shell::remembered::UNDONE);
                 return self.advisor_changed();
             }
             "AdvApprove" => {
@@ -3349,15 +2887,12 @@ impl State {
                 m.proposals.remove(i);
             }
             "AdvForgetP" if i < m.prefs.len() => {
-                m.prefs.remove(i);
+                sprawl_shell::remembered::forget_pref(m, i);
             }
+            // a label on one folder kept it off the unexplained list: it is looked for again
+            // on leaving this section, as after an Undo
             "AdvForgetL" if i < m.labels.len() => {
-                let gone = m.labels.remove(i);
-                // a label on one folder kept it off the unexplained list: it is looked for again
-                // on leaving this section, as after an Undo
-                if !gone.pattern.contains(['*', '?']) {
-                    m.rules_changed();
-                }
+                sprawl_shell::remembered::forget_label(m, i);
             }
             _ => return,
         }
@@ -3511,7 +3046,7 @@ impl State {
         let mut t = String::from("# Findings the user can tick (safe and amber only)\n");
         for &i in ids.iter().take(80) {
             let f = &r.findings[i];
-            let ticked = if self.advisor.cleanup.ticked.contains(&crate::cleanup::key(&f.path)) { " (ticked)" } else { "" };
+            let ticked = if self.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)) { " (ticked)" } else { "" };
             t += &format!("- {} [{:?}]: {}: {} [id: finding/{i}]{ticked}\n", f.title, f.risk, crate::format::size(f.bytes), f.path.display());
         }
         t += "If the user wants to know what to clean, call suggest_ticks with the finding ids you recommend, and say why in the answer.";
@@ -3541,7 +3076,7 @@ impl State {
     fn fn_suggest_card(&self, r: &Report) -> String {
         let Some((_, why)) = &self.advisor.fn_suggest else { return String::new() };
         let (ok, left) = self.fn_suggested(r);
-        let running = self.advisor.cleanup.running.is_some();
+        let running = self.advisor.cleanup.running().is_some();
         let bytes: u64 = ok.iter().map(|&i| r.findings[i].bytes).sum();
         let mut x = String::from(r##"<Border Padding="12,10" CornerRadius="{$rc7}" Background="{$aiwash}" BorderBrush="{$ailine}" BorderThickness="1"><StackPanel Spacing="6">"##);
         x += &format!(r##"<TextBlock Text="The AI suggests ticking {} ({})" FontSize="{{$fs13}}" FontWeight="SemiBold" TextWrapping="Wrap"/>"##, ok.len(), self.size(bytes));
@@ -3552,7 +3087,7 @@ impl State {
             let f = &r.findings[i];
             x += &format!(
                 r##"<Grid ColumnSpacing="6"><Grid.ColumnDefinitions><ColumnDefinition Width="32"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><CheckBox x:Name="AdvSgT{i}" MinWidth="0" Padding="0" VerticalAlignment="Top" IsChecked="{}" IsEnabled="{}" AutomationProperties.Name="Tick {}"/><TextBlock Grid.Column="1" TextWrapping="Wrap" FontSize="{{$fs12}}"><Run Text="{}"/><Run Text="   {} · {}" Foreground="{{$text3}}"/></TextBlock></Grid>"##,
-                if self.advisor.cleanup.ticked.contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
+                if self.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
                 if running { "False" } else { "True" },
                 ui::esc(&f.title),
                 ui::esc(&f.title),
@@ -3576,14 +3111,7 @@ impl State {
         let Some(r) = self.advice() else { return };
         let ok = self.fn_suggested(r).0;
         let keys: Vec<String> = ids.iter().filter(|i| ok.contains(i)).map(|&i| crate::cleanup::key(&r.findings[i].path)).collect();
-        let c = &mut self.advisor.cleanup;
-        for k in keys {
-            c.ticked.insert(k.clone());
-            c.ai_ticked.insert(k);
-        }
-        c.single = None;
-        c.own_ok = false;
-        c.auto = false;
+        self.advisor.cleanup.tick_from_ai(keys);
         self.advisor.cl.user_ticked = true;
     }
 
@@ -4281,20 +3809,20 @@ impl State {
         let tick = match crate::cleanup::untickable(f, r.counted[i]) {
             None => format!(
                 r##"<CheckBox x:Name="AdvT{i}" MinWidth="0" Padding="0" VerticalAlignment="Center" IsChecked="{}" IsEnabled="{}" AutomationProperties.Name="Clean up {}"/>"##,
-                if self.advisor.cleanup.ticked.contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
-                if self.advisor.cleanup.running.is_some() { "False" } else { "True" },
+                if self.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)) { "True" } else { "False" },
+                if self.advisor.cleanup.running().is_some() { "False" } else { "True" },
                 ui::esc(&f.title)
             ),
             // R7c: not ticked for the user, but theirs to tick on a second click
             Some(_) if crate::cleanup::second_try(f, r.counted[i]) => format!(
                 r##"<CheckBox x:Name="AdvU{i}" MinWidth="0" Padding="0" VerticalAlignment="Center" IsChecked="False" Opacity="0.6" IsEnabled="{}" ToolTipService.ToolTip="Not ticked for you. Click twice to tick it anyway" AutomationProperties.Name="Tick {} anyway (click twice)"/>"##,
-                if self.advisor.cleanup.running.is_some() { "False" } else { "True" },
+                if self.advisor.cleanup.running().is_some() { "False" } else { "True" },
                 ui::esc(&f.title)
             ),
             Some("") => String::new(),
             Some(why) => format!(r##"<FontIcon Glyph="&#xE72E;" FontSize="{{$fs13}}" Foreground="{{$label}}" VerticalAlignment="Center" ToolTipService.ToolTip="Can't be ticked: {0}" AutomationProperties.Name="Can't be ticked: {0}"/>"##, ui::esc(why)),
         };
-        let armed = self.advisor.cleanup.armed.as_deref() == Some(crate::cleanup::key(&f.path).as_str()) && crate::cleanup::second_try(f, r.counted[i]);
+        let armed = self.advisor.cleanup.armed() == Some(crate::cleanup::key(&f.path).as_str()) && crate::cleanup::second_try(f, r.counted[i]);
         // the box sits beside the item's own line: the warning or the details opening below
         // it don't move it (a second row)
         x += &format!(r##"<Grid {ns} ColumnSpacing="6"><Grid.ColumnDefinitions><ColumnDefinition Width="40"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>{tick}<StackPanel Grid.Column="1">"##);
@@ -4330,7 +3858,7 @@ impl State {
 </Grid></Button></Grid>"##,
             bg = if open {
                 crate::tokens::refer("rowopen")
-            } else if self.advisor.cleanup.ai_ticked.contains(&crate::cleanup::key(&f.path)) && self.advisor.cleanup.ticked.contains(&crate::cleanup::key(&f.path)) {
+            } else if self.advisor.cleanup.ai_ticked().contains(&crate::cleanup::key(&f.path)) && self.advisor.cleanup.ticked().contains(&crate::cleanup::key(&f.path)) {
                 // ticked on the AI's suggestion, not touched since (R9)
                 crate::tokens::refer("aichip")
             } else {
@@ -4469,7 +3997,7 @@ impl State {
         }
         x += r##"<StackPanel Orientation="Horizontal" Spacing="6">"##;
         if f.command.is_some() {
-            if crate::cleanup::untickable(f, r.counted[i]).is_none() && self.advisor.cleanup.running.is_none() {
+            if crate::cleanup::untickable(f, r.counted[i]).is_none() && self.advisor.cleanup.running().is_none() {
                 let run = if sprawl_advisor::remedies::compresses(f) { "Compress this..." } else { "Clean up just this..." };
                 x += &format!(r##"<Button x:Name="AdvRun" Content="{run}" Padding="10,3" FontSize="{{$fs12}}" CornerRadius="{{$rc5}}" Background="{{$accentchip}}"/>"##);
             }
@@ -4520,10 +4048,7 @@ impl State {
 /// remedy (a compress or a shrink keeps the files), an uninstall (the uninstaller does that),
 /// or a tool's own clean-up (npm, DISM...: deleting its folder by hand is not the same).
 pub(crate) fn direct_delete(f: &Finding, runnable: bool) -> bool {
-    !runnable
-        && !matches!(&f.source, sprawl_advisor::Source::Rule(id) if id == sprawl_advisor::dupes::INTERRUPTED || id == sprawl_advisor::clean::RECYCLE_BIN_RULE)
-        && !matches!(f.remedy, Remedy::Uninstall | Remedy::Command)
-        && !f.action.as_ref().is_some_and(sprawl_advisor::remedies::in_place)
+    sprawl_shell::manual_delete::direct_delete(f, runnable)
 }
 
 /// What "Save as a script" writes: the ticked findings with a command, never a guess by shape
@@ -4622,24 +4147,146 @@ mod script_tests {
     }
 }
 
-/// `f`'s answer, or None when it panicked (the panic hook has already noted it).
-pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Option<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
-}
+
 
 #[cfg(test)]
-mod caught_tests {
-    #[test]
-    fn a_panic_in_the_analysis_is_an_answer() {
-        assert_eq!(super::caught(|| 7), Some(7));
-        let r: Option<u8> = super::caught(|| panic!("a rule went wrong"));
-        assert_eq!(r, None);
-    }
-}
+mod reg_back_tests {
+    use sprawl_advisor::regclean::{BackupRecord, Done};
+    use std::path::PathBuf;
 
-/// What the Advisor says when its memory couldn't be read.
-pub(crate) fn memory_unreadable(e: &str) -> String {
-    format!("What the Advisor remembers (your Keep list, preferences and labels) couldn't be read: {e}. Sprawl won't write over it, and clean-ups wait until it reads. Fix or rename %APPDATA%\\Sprawl\\advisor\\memory.toml, then restart Sprawl.")
+    fn rec(n: &str) -> Done {
+        Done { part: format!("registry.{n}"), title: n.into(), removed: 1, backup: PathBuf::from(format!("{n}.json")), record: BackupRecord::Removed(vec![0]) }
+    }
+
+    /// Round 6 #2 and round 7 #1: WinUI's result-row Put back acts on the record its button was
+    /// wired to, by its backup and part. A part put back keeps its row where it is, with no
+    /// button: the next part's button stays at its own place, and the put-back part's place
+    /// takes no click (WinUI raises Click on release, so a double-click whose second release
+    /// comes late would otherwise put back the next part).
+    /// Round 9 #2/#3: the Put back buttons click at the press (`ClickMode="Press"`), and the
+    /// Click decides: a press within the double-click time of a Put back that acted does
+    /// nothing, by the input's own time even when it is handled late, or by when it was handled;
+    /// a fresh press after that time acts, keyboard or pointer alike.
+    #[test]
+    fn a_put_back_clicks_at_the_press_and_a_press_within_the_time_does_nothing() {
+        use std::time::{Duration, Instant};
+        let mut a = super::Advisor::default();
+        a.cleanup.set_done(Some(crate::cleanup_logic::Done { registry: vec![rec("first"), rec("second"), rec("third")], ..Default::default() }));
+        let id = |n: &str| -> super::RegId { (PathBuf::from(format!("{n}.json")), format!("registry.{n}")) };
+        let dbl = Duration::from_millis(500);
+        let t0 = Instant::now();
+        let m0: u32 = u32::MAX - 100; // the tick clock wraps between the two presses
+        let r = a.reg_click(&id("first"), t0, m0, dbl).expect("the first press acts");
+        a.reg_wrote(&r);
+        // the double-click's second press, handled at once
+        assert!(a.reg_click(&id("second"), t0 + Duration::from_millis(200), m0.wrapping_add(200), dbl).is_none(), "the second press puts nothing back");
+        // the second press made 300 ms later but handled 900 ms later (the UI thread was busy)
+        assert!(a.reg_click(&id("second"), t0 + Duration::from_millis(900), m0.wrapping_add(300), dbl).is_none(), "by the press's own time");
+        // a press timed before the one that acted (a clock that went back): held
+        assert!(a.reg_click(&id("second"), t0 + Duration::from_millis(1000), m0.wrapping_sub(5), dbl).is_none());
+        // a fresh press after that time acts
+        assert_eq!(a.reg_click(&id("second"), t0 + Duration::from_millis(1000), m0.wrapping_add(1000), dbl).map(|r| r.part), Some("registry.second".to_string()));
+        // a press handled within the time of that one, whatever its own time says: held
+        assert!(a.reg_click(&id("third"), t0 + Duration::from_millis(1100), m0.wrapping_add(9000), dbl).is_none());
+        // Fable on PR 24: a message clock that stopped (every press at the same input time)
+        // holds Put back only until the bound, then a press acts by when it was handled
+        let t1 = t0 + Duration::from_millis(1000);
+        let m1 = m0.wrapping_add(1000);
+        let late = super::PUT_BACK_LATE;
+        assert!(a.reg_click(&id("third"), t1 + late - Duration::from_millis(1), m1, dbl).is_none(), "within the bound: held, failing safe");
+        assert!(a.reg_click(&id("third"), t1 + late - Duration::from_millis(1), m1.wrapping_sub(5), dbl).is_none(), "a clock that went back: held");
+        assert_eq!(a.reg_click(&id("third"), t1 + late, m1, dbl).map(|r| r.part), Some("registry.third".to_string()), "past the bound: acts");
+        // and that one starts a new sequence: the next press at the same stuck time is held
+        assert!(a.reg_click(&id("second"), t1 + late + Duration::from_millis(600), m1, dbl).is_none());
+        let xaml = crate::cleanup::registry_rows(a.cleanup.done().unwrap());
+        assert!(xaml.contains(r#"x:Name="AdvRegBack2" Content="Put back" ClickMode="Press""#), "{xaml}");
+    }
+
+    /// Round 9 #1 (WinUI's half): nothing moves under a Put back, for each outcome. The foot is
+    /// pinned to the bottom, so only what is under a Put back button can move it: the
+    /// selection tray is held back while a result shows, the free-space line (read at each
+    /// render) is above the rows, and under them is only what the result itself holds. For
+    /// every outcome the rows and what is under them are the same XAML but the acted row's
+    /// button, which a done line of the button's size replaces when it wrote everything.
+    #[test]
+    fn nothing_under_the_put_back_rows_changes_with_any_outcome() {
+        assert!(!crate::cleanup::bar_under_result(true) && crate::cleanup::bar_under_result(false), "no tray under a result");
+        let partial = sprawl_advisor::regclean::Restored { written: 1, conflicts: vec!["K\\a".into()], ..Default::default() };
+        let all = sprawl_advisor::regclean::Restored { written: 1, ..Default::default() };
+        let nothing = sprawl_advisor::regclean::Restored::default();
+        for (what, outcome) in [("wrote", Some(&all)), ("partial", Some(&partial)), ("nothing", Some(&nothing)), ("failed", None)] {
+            let mut a = super::Advisor::default();
+            a.cleanup.set_done(Some(crate::cleanup_logic::Done {
+                registry: vec![rec("first"), rec("second"), rec("third")],
+                problems: vec!["x: in use".into()],
+                privacy_open: vec!["Chrome".into()],
+                ..Default::default()
+            }));
+            let under = |a: &super::Advisor| {
+                let d = a.cleanup.done().unwrap();
+                (crate::cleanup::registry_rows(d).split("<Grid ColumnSpacing=").map(String::from).collect::<Vec<_>>(), crate::cleanup::result_tail(d))
+            };
+            let (rows, tail) = under(&a);
+            let acted = rec("second");
+            match outcome {
+                Some(r) if !r.wrote_nothing() => a.reg_restored(&acted, r),
+                _ => a.reg_kept(&acted),
+            }
+            let (rows_after, tail_after) = under(&a);
+            assert_eq!(tail_after, tail, "{what}: nothing under the rows changes");
+            assert_eq!(rows_after.len(), rows.len(), "{what}");
+            for (i, (b, f)) in rows.iter().zip(&rows_after).enumerate() {
+                if i == 2 && what == "wrote" {
+                    assert!(f.contains("AdvRegDone1") && f.contains(r#"<Button Content="Put back" Opacity="0""#), "{what}: the done line keeps the button's size");
+                    assert_eq!(b.split("<StackPanel").next(), f.split("<StackPanel").next(), "{what}: the row's text is the same");
+                } else {
+                    assert_eq!(b, f, "{what}: row {i} is the same");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn put_back_keeps_its_row_and_nothing_moves_under_the_pointer() {
+        let mut a = super::Advisor::default();
+        a.cleanup.set_done(Some(crate::cleanup_logic::Done { registry: vec![rec("first"), rec("second")], ..Default::default() }));
+        let first: super::RegId = (PathBuf::from("first.json"), "registry.first".into());
+        let second: super::RegId = (PathBuf::from("second.json"), "registry.second".into());
+        let before = crate::cleanup::registry_rows(a.cleanup.done().unwrap());
+        assert!(before.contains(r#"x:Name="AdvRegBack0""#) && before.contains(r#"x:Name="AdvRegBack1""#));
+        assert_eq!(a.reg_back_target(&first).map(|r| r.part), Some("registry.first".to_string()));
+        // the first part's Put back wrote
+        let r = a.reg_back_target(&first).unwrap();
+        a.reg_wrote(&r);
+        let d = a.cleanup.done().unwrap();
+        assert_eq!(d.registry.len(), 2, "the row stays");
+        let after = crate::cleanup::registry_rows(d);
+        // the rows are where they were: the same count, the second part's button at its own place
+        assert_eq!(after.matches("<Grid ColumnSpacing=").count(), before.matches("<Grid ColumnSpacing=").count());
+        assert!(!after.contains(r#"x:Name="AdvRegBack0""#), "the put-back row has no button to click");
+        assert!(after.contains(r#"x:Name="AdvRegBack1""#), "the next part's button is at its own place");
+        let first_row = after.split("<Grid ColumnSpacing=").nth(1).unwrap();
+        assert!(first_row.contains(r#"IsHitTestVisible="False""#) && first_row.contains(r#"Text="Put back""#));
+        // a click that reaches the first part's place acts on nothing, at any time
+        assert!(a.reg_back_target(&first).is_none());
+        assert_eq!(a.reg_back_target(&second).map(|r| r.part), Some("registry.second".to_string()));
+        // round 8 (Fable): the keyboard goes to the done line, a stop that does nothing on Enter
+        assert_eq!(a.focus_after.as_deref(), Some("AdvRegDone0"));
+        assert!(first_row.contains(r#"<ContentControl x:Name="AdvRegDone0" IsTabStop="True""#), "{first_row}");
+        // a key held down on a Put back: its repeats are ignored, the first press isn't
+        assert!(super::reg_key_ignored(true) && !super::reg_key_ignored(false));
+        // round 8 (Fable): a Put back that wrote some values and left others is not done
+        let partial = sprawl_advisor::regclean::Restored { written: 1, conflicts: vec!["K\\a".into()], ..Default::default() };
+        a.focus_after = None;
+        a.reg_restored(&rec("second"), &partial);
+        assert!(a.reg_back_target(&second).is_some(), "its button stays");
+        // round 9 #4: the keyboard stays on that part's own button
+        assert_eq!(a.focus_after.as_deref(), Some("AdvRegBack1"));
+        assert!(crate::cleanup::registry_rows(a.cleanup.done().unwrap()).contains(r#"x:Name="AdvRegBack1""#));
+        // a part that is gone acts on nothing, never on the next
+        a.cleanup.done_mut().unwrap().registry.remove(1);
+        assert!(a.reg_back_target(&second).is_none());
+    }
 }
 
 #[cfg(test)]

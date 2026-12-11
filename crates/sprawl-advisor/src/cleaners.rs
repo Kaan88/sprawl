@@ -283,13 +283,21 @@ pub fn unclaimed(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], min: u64) -
     unclaimed_in(tree, catalogue, min, &roots)
 }
 
-fn unclaimed_in(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], min: u64, roots: &[String]) -> Vec<(std::path::PathBuf, u64)> {
+pub fn unclaimed_in(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], min: u64, roots: &[String]) -> Vec<(std::path::PathBuf, u64)> {
+    unclaimed_with(tree, catalogue, min, roots, crate::rules::expand)
+}
+
+pub fn unclaimed_fixture(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], min: u64, roots: &[String]) -> Vec<(std::path::PathBuf, u64)> {
+    unclaimed_with(tree, catalogue, min, roots, str::to_owned)
+}
+
+fn unclaimed_with(tree: &sprawl_core::Tree, catalogue: &[CleanerDef], min: u64, roots: &[String], resolve: impl Fn(&str) -> String) -> Vec<(std::path::PathBuf, u64)> {
     // Windows' own and Sprawl's, and folders of installed programs rather than their data
     const SKIP: &[&str] = &["microsoft", "packages", "programs", "temp", "sprawl", "comms", "connecteddevicesplatform", "d3dscache", "crashdumps", "publishers", "virtualstore"];
     let claims: Vec<String> = catalogue
         .iter()
         .flat_map(|d| d.parts.iter().flat_map(|p| p.paths.iter()).chain(d.present.iter()))
-        .map(|p| crate::rules::expand(p).to_lowercase())
+        .map(|p| resolve(p).to_lowercase())
         .collect();
     let mut out = Vec::new();
     for root in roots {
@@ -513,7 +521,14 @@ pub fn quick_roots(catalogue: &[CleanerDef]) -> (Vec<std::path::PathBuf>, Vec<st
 
 /// Whether `path` (a part's path, as written) is in a folder `quick_roots` left out.
 pub fn left_out(path: &str, out: &[std::path::PathBuf]) -> bool {
-    let p = crate::rules::expand(path).to_lowercase();
+    left_out_with(path, out, crate::rules::expand)
+}
+
+fn left_out_with(path: &str, out: &[std::path::PathBuf], resolve: impl FnOnce(&str) -> String) -> bool {
+    if out.is_empty() {
+        return false;
+    }
+    let p = resolve(path).to_lowercase();
     out.iter().any(|o| {
         let o = o.to_string_lossy().trim_end_matches('\\').to_lowercase();
         p == o || p.starts_with(&format!("{o}\\"))
@@ -529,14 +544,20 @@ fn is_profile(p: &std::path::Path) -> bool {
     p.parent().is_some_and(|u| u.components().count() == 3 && u.file_name().is_some_and(|n| n.eq_ignore_ascii_case("users")))
 }
 
-/// Whether `def`'s application is in the scan, elsewhere on this PC, or not here. `found`: the
-/// cleaner has findings in this scan.
+/// The scan contains an application path or a finding belonging to the cleaner.
+fn presence_in_scan(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool, pattern: fn(&str) -> crate::rules::Pattern) -> bool {
+    found || (!def.present.is_empty() && !crate::rules::matching_nodes(tree,
+        &def.present.iter().map(|p| pattern(p)).collect::<Vec<_>>()).is_empty())
+}
+
+/// In a fixture, match paths as supplied without expanding variables from the process.
+pub fn fixture_presence(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool) -> bool {
+    presence_in_scan(tree, def, found, crate::rules::Pattern::expanded)
+}
+
+/// Check scan evidence, then look for built-in applications elsewhere on this PC.
 pub fn presence(tree: &sprawl_core::Tree, def: &CleanerDef, found: bool) -> Presence {
-    if found {
-        return Presence::InScan;
-    }
-    let pats: Vec<crate::rules::Pattern> = def.present.iter().map(|p| crate::rules::Pattern::new(p)).collect();
-    if !pats.is_empty() && !crate::rules::matching_nodes(tree, &pats).is_empty() {
+    if presence_in_scan(tree, def, found, crate::rules::Pattern::new) {
         return Presence::InScan;
     }
     // Imported and proposed text can describe scan evidence, never initiate filesystem
@@ -587,17 +608,20 @@ pub(crate) fn grouped(pack: &RulePack, rule: &str) -> bool {
 /// AppData that no rule or cleaner knows: "Other apps (found by shape)". Amber, never ticked by
 /// Sprawl, named after the application's folder. `seen`: lower-case paths already found.
 pub fn by_shape(tree: &sprawl_core::Tree, seen: &std::collections::HashSet<String>) -> Vec<crate::Finding> {
+    let roots: Vec<_> = ["%LOCALAPPDATA%", "%APPDATA%"].iter().map(|p| crate::rules::expand(p))
+        .filter(|p| !p.contains('%')).collect();
+    by_shape_in(tree, seen, &roots)
+}
+
+pub(crate) fn by_shape_in(tree: &sprawl_core::Tree, seen: &std::collections::HashSet<String>, roots: &[String]) -> Vec<crate::Finding> {
     use crate::finding::{Action, Finding, Source};
     let names = ["Cache", "Code Cache", "GPUCache"];
     // a folder here that isn't an application's
     let skip = ["temp", "microsoft", "packages", "crashdumps", "programs", "google", "mozilla", "bravesoftware", "nvidia", "amd", "d3dscache", "npm-cache", "pip", "yarn", "pnpm"];
     let mut pats = Vec::new();
-    for base in ["%LOCALAPPDATA%", "%APPDATA%"] {
-        if crate::rules::expand(base).contains('%') {
-            continue;
-        }
+    for base in roots {
         for n in names {
-            pats.push(crate::rules::Pattern::new(&format!(r"{base}\*\{n}")));
+            pats.push(crate::rules::Pattern::expanded(&format!(r"{base}\*\{n}")));
         }
     }
     let mut out = Vec::new();
@@ -670,6 +694,11 @@ mod tests {
         // the small Windows places stay in it
         assert!(!left_out(r"%SystemRoot%\Temp", &out) && !left_out(r"%SystemRoot%\Minidump", &out));
         assert!(!left_out(r"%SystemRoot%\WinSxSFake", &out));
+    }
+
+    #[test]
+    fn no_omitted_roots_need_no_path_expansion() {
+        assert!(!left_out_with(r"%SystemRoot%\Cache", &[], |_| panic!("expanded a path with no omitted roots")));
     }
 
     #[test]
@@ -762,9 +791,6 @@ mod tests {
     fn builtin_parts_are_outside_the_never_list() {
         std::env::set_var("SystemDrive", "C:");
         std::env::set_var("SystemRoot", r"C:\Windows");
-        std::env::set_var("LOCALAPPDATA", r"C:\Users\sam\AppData\Local");
-        std::env::set_var("APPDATA", r"C:\Users\sam\AppData\Roaming");
-        std::env::set_var("USERPROFILE", r"C:\Users\sam");
         std::env::set_var("ProgramData", r"C:\ProgramData");
         let never = crate::safety::Never::default_list();
         let pack = RulePack::builtin();
@@ -802,8 +828,7 @@ mod tests {
     /// and the catalogue finds them by rule id.
     #[test]
     fn a_cleaner_finds_its_parts() {
-        let dir = std::env::temp_dir().join(format!("sprawl-cl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-cl");
         std::fs::create_dir_all(dir.join("App").join("Cache")).unwrap();
         std::fs::create_dir_all(dir.join("App").join("logs")).unwrap();
         std::fs::write(dir.join("App").join("Cache").join("a.bin"), vec![1u8; 2 << 20]).unwrap();
@@ -833,9 +858,6 @@ mod tests {
     /// What the AI proposes is made plain and amber, and checked like a hand-made pack.
     #[test]
     fn ai_cleaners_are_checked() {
-        std::env::set_var("LOCALAPPDATA", r"C:\Users\sam\AppData\Local");
-        std::env::set_var("APPDATA", r"C:\Users\sam\AppData\Roaming");
-        std::env::set_var("USERPROFILE", r"C:\Users\sam");
         let c: Cleaner = serde_json::from_value(serde_json::json!({
             "id": "Tool X!", "name": "Tool X", "group": "Other", "running": ["ToolX.exe"],
             "part": [{"id": "cache", "title": "Cache", "risk": "green", "paths": ["%LOCALAPPDATA%\\ToolX\\Cache"], "why": "copies"}]
@@ -877,8 +899,7 @@ mod tests {
 
     #[test]
     fn unclaimed_folders_are_found() {
-        let dir = std::env::temp_dir().join(format!("sprawl-uncl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-uncl");
         for d in ["Known", "Unknown", "Microsoft", "Tiny"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }

@@ -1,0 +1,824 @@
+//! The rows of each Settings section, built from the shared descriptions (`sprawl_shell::prefs`)
+//! and the draft ([`crate::settings_data`]) as the toolkit's `settings::Form` takes them: every
+//! group a heading and a card, every setting a row with its control at the right.
+//!
+//! A row's `id` is its place in [`Built::slots`] plus one; the slot says what the row is and what
+//! a change or a press of it means. Marks (a dropdown, a slider, a note, a disabled row, a button
+//! in the row) are put on the form by id after it is made, and again when it is remade.
+
+use mdshared_ui::settings::{Form, FieldSuffix, Row, RowControls, Style, Value};
+use sprawl_advisor::config::Provider;
+use sprawl_shell::prefs::{self, Kind, Pref, Sec};
+use sprawl_shell::wizard_logic;
+
+use crate::settings_data::{not_wired, not_wired_reason, typed, Draft, OPEN_LOCAL, OPEN_ROAMING, RECOVERY, RECOVERY_HELP};
+
+/// What a row says of what a run that reads none of the user's data did not read (the recent
+/// searches, History on disk): never a count or a "Nothing yet" it does not know.
+pub const NOT_READ: &str = "This run reads none of your data.";
+
+/// The registry backups in a run that reads none of the user's data (a picture's, a timed run).
+pub const BACKUPS_NOT_READ: &str = "This run reads none of your data, so it lists no backups.";
+
+/// What a button in a row does. `NotWired` ones are shown, as the mockup has them, and do
+/// nothing yet: the page says which function of the WinUI front end each one is waiting for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// Opens the folder holding the settings (Roaming), or the scan history and logs (Local).
+    OpenRoaming,
+    OpenLocal,
+    /// History on disk's Clear: the first press arms it, the second clears what the count
+    /// showed (`sprawl_shell::history_disk`).
+    HistoryClear,
+    /// Opens the folder the browser clean-ups copy a database to before they edit it
+    /// (`sprawl_shell::reg_backups::browser_backup_folder`).
+    OpenBrowserBackups,
+    /// Clear recent searches now (1.0.16's `PfB_recentClear`): the window clears them at once,
+    /// pinned ones stay.
+    ClearRecent,
+    /// Restore preference defaults (1.0.16's `PfB_resetAll`): staged in the draft, as a Reset is.
+    RestoreDefaults,
+    /// Nothing yet; the text is the WinUI function that does it, and [`unwired_reason`] what
+    /// the row says.
+    NotWired(&'static str),
+}
+
+/// What the row of a button that is not wired says, by the WinUI function it waits for: the AI
+/// rows and MCP's Copy return in 2.1, and so does adding a program folder.
+pub fn unwired_reason(why: &str) -> &'static str {
+    match why.split(':').next().unwrap_or(why) {
+        w if w.starts_with("Wiz") => sprawl_shell::later::AI,
+        "PfB_logOpen" | "PfB_logClear" | "PfB_aiForget" => sprawl_shell::later::AI,
+        "PfB_mcpCopy" => sprawl_shell::later::MCP,
+        "PfB_progAdd" => sprawl_shell::later::PROGRAM_FOLDERS,
+        _ => crate::settings_data::RETURNS_IN_2_1,
+    }
+}
+
+/// What a row stands for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Slot {
+    /// A setting of the draft, by key.
+    Pref(&'static str),
+    /// A fixed drive Search may read (its root, `D:\`).
+    Drive(String),
+    /// An entry of a list kept in the draft (`programFolders`), with its Remove button: its
+    /// place in the whole list.
+    Item(&'static str, usize),
+    /// The row that pages a long list (`programFolders`, `searchDrivesOn`, `neverTouch`,
+    /// `registryBackups`): Previous and Next.
+    Pages(&'static str),
+    /// A Keep of the Advisor's Keep list, by its path as the row shows it (Remove takes it off
+    /// at once), and the row to type one to Add (at once).
+    KeepItem(String),
+    KeepAdd,
+    /// A registry backup of the list the page holds ([`crate::settings_data::Env::backups`]), by
+    /// its place in the whole list: its Put back asks first, and acts at once.
+    Backup(usize),
+    /// A button.
+    Act(Act),
+    /// An option of the Theme page, by its key: fixed when its look is not drawn yet
+    /// ([`crate::settings_theme::unavailable`]).
+    Look(&'static str),
+    /// A line of text or a heading's helper: nothing to change.
+    Plain,
+}
+
+/// A mark put on a row by id.
+#[derive(Clone, Debug)]
+enum Mark {
+    Dropdown,
+    Slider,
+    Note,
+    /// A row with nothing to press: its label, its line under it (or its value), and no
+    /// control.
+    Value,
+    Child,
+    Controls(RowControls),
+    Suffix(FieldSuffix),
+    Describe(String),
+    /// Disabled, with this line in the place of its help.
+    Disabled(String),
+    /// A note that wraps into its card as one block (the toolkit's paragraph).
+    Paragraph,
+}
+
+/// A section's form, and what its rows stand for.
+pub struct Built {
+    pub form: Form,
+    pub slots: Vec<Slot>,
+    /// The headings, in order: the groups the rail lists under the section.
+    pub headings: Vec<String>,
+    /// The id of the first row after each heading, to bring it into view.
+    pub first: Vec<u32>,
+    /// Which heading, when only one group is in the form.
+    pub only: Option<usize>,
+    /// The first row of each setting, a list's or a button's too (and `recovery`).
+    keys: Vec<(&'static str, u32)>,
+    /// The number rows typed in a box (their value is text).
+    typed: Vec<u32>,
+    /// The page's count of draft changes when this form last took the draft's values.
+    pub synced: u64,
+    marks: Vec<(u32, Mark)>,
+    group_help: Vec<(String, String)>,
+}
+
+impl Built {
+    /// The first row of setting `key` (the button or the first row of a list built by its own
+    /// code), for Find to put the keyboard on it.
+    pub fn id_of(&self, key: &str) -> Option<u32> {
+        self.keys.iter().find(|(k, _)| *k == key).map(|(_, id)| *id).or_else(|| self.slots.iter().position(|s| matches!(s, Slot::Pref(k) if *k == key)).map(|i| i as u32 + 1))
+    }
+
+    /// The heading row `id` is under (an index of `headings`).
+    pub fn heading_of(&self, id: u32) -> usize {
+        self.first.iter().rposition(|f| *f <= id).unwrap_or(0)
+    }
+
+    /// The row of Theme option `key`.
+    pub fn look_id(&self, key: &str) -> Option<u32> {
+        self.slots.iter().position(|s| matches!(s, Slot::Look(k) if *k == key)).map(|i| i as u32 + 1)
+    }
+
+    pub fn slot(&self, id: u32) -> Option<&Slot> {
+        self.slots.get(id as usize - 1)
+    }
+}
+
+/// One line: the first sentence of a longer help text.
+fn first_sentence(s: &str) -> String {
+    let first = s.split_once(". ").map_or(s, |(a, _)| a);
+    first.split_once("; ").map_or(first, |(a, _)| a).trim_end_matches('.').to_string()
+}
+
+/// The words under a switch or a choice, where the WinUI front end shows some (and the mockup).
+fn help_of(p: &Pref) -> String {
+    match p.key {
+        "privacyCleaners" => "Cookies, history and Explorer's recent lists. Never ticked for you.".into(),
+        "scanExclude" => "Full paths separated by semicolons".into(),
+        "searchSnapshots" => "Search applies this change when the save completes".into(),
+        "snapshots" => "After each scan Sprawl saves a snapshot on this PC only.".into(),
+        "snapshot_cap_mb" => "Checked at each save; newest scans are kept.".into(),
+        "tuneKeepFull" => p.help.into(),
+        // 2.0 has no alerts: the saved choice stays, and the row says when they return
+        "alertLow" | "alertFreeGb" | "alertGrowth" | "alertGrowGb" | "alertDailyScan" => sprawl_shell::later::ALERTS_KEPT.into(),
+        "startTab" | "oAlwaysAdmin" | "offline" | "searchHistory" => first_sentence(p.help),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alert_rows_and_the_mcp_row_carry_the_2_1_note_under_them() {
+    let help = |key| help_of(sprawl_shell::prefs::PREFS.iter().find(|p| p.key == key).unwrap());
+    for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
+        assert_eq!(help(key), sprawl_shell::later::ALERTS_KEPT, "{key}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn saved_scan_controls_describe_saving_and_retention() {
+    let help = |key| help_of(sprawl_shell::prefs::PREFS.iter().find(|p| p.key == key).unwrap());
+    assert_eq!(help("searchSnapshots"), "Search applies this change when the save completes");
+    assert_eq!(help("snapshots"), "After each scan Sprawl saves a snapshot on this PC only.");
+    assert_eq!(help("snapshot_cap_mb"), "Checked at each save; newest scans are kept.");
+    assert_eq!(help("tuneKeepFull"), "Older ones keep only folder totals.");
+}
+
+struct Rows<'a> {
+    d: &'a Draft,
+    rows: Vec<Row>,
+    slots: Vec<Slot>,
+    marks: Vec<(u32, Mark)>,
+    headings: Vec<String>,
+    first: Vec<u32>,
+    group_help: Vec<(String, String)>,
+    /// A heading was just pushed: the next row is the group's first.
+    fresh: bool,
+    /// The setting whose first row comes next, and the first rows recorded.
+    key: Option<&'static str>,
+    keys: Vec<(&'static str, u32)>,
+    typed: Vec<u32>,
+    /// The page of a long list shown (`programFolders`).
+    list_page: usize,
+}
+
+impl<'a> Rows<'a> {
+    fn new(d: &'a Draft, list_page: usize) -> Rows<'a> {
+        Rows { d, rows: Vec::new(), slots: Vec::new(), marks: Vec::new(), headings: Vec::new(), first: Vec::new(), group_help: Vec::new(), fresh: false, key: None, keys: Vec::new(), typed: Vec::new(), list_page }
+    }
+}
+
+impl<'a> Rows<'a> {
+    fn header(&mut self, text: &str) {
+        self.rows.push(Row::header(text));
+        self.headings.push(text.to_string());
+        self.fresh = true;
+    }
+
+    /// Adds a row for `slot`, whose id the closure is given; returns the id.
+    fn add(&mut self, slot: Slot, make: impl FnOnce(u32) -> Row) -> u32 {
+        let id = self.slots.len() as u32 + 1;
+        self.slots.push(slot);
+        self.rows.push(make(id));
+        if std::mem::take(&mut self.fresh) {
+            self.first.push(id);
+        }
+        if let Some(key) = self.key.take() {
+            self.keys.push((key, id));
+        }
+        id
+    }
+
+    fn mark(&mut self, id: u32, m: Mark) {
+        self.marks.push((id, m));
+    }
+
+    fn describe(&mut self, heading: &str, text: &str) {
+        self.group_help.push((heading.to_string(), text.to_string()));
+    }
+
+    /// A line of plain information: one row for each sentence, as a note is one line.
+    fn note(&mut self, text: &str) {
+        for sentence in text.split_inclusive(". ") {
+            let id = self.add(Slot::Plain, |id| Row::toggle(id, sentence.trim(), false));
+            self.mark(id, Mark::Note);
+        }
+    }
+
+    /// Plain information under the row before it, as one block that wraps into its card (a
+    /// `\n` starts a line): the toolkit's paragraph, with no line above it or inside it.
+    fn paragraph(&mut self, text: &str) -> u32 {
+        let id = self.add(Slot::Plain, |id| Row::toggle(id, text, false));
+        self.mark(id, Mark::Paragraph);
+        id
+    }
+
+    /// A button row: the label, a button at the right, perhaps a line under the label.
+    fn action(&mut self, act: Act, label: &str, button: &str, help: &str) -> u32 {
+        let id = self.add(Slot::Act(act), |id| Row::action(id, label, button));
+        if !help.is_empty() {
+            self.mark(id, Mark::Describe(help.to_string()));
+        }
+        id
+    }
+
+    /// The words of a setting's row: its name, without what its group already says.
+    fn label_of(p: &Pref) -> String {
+        let label = p.label.trim_end_matches(" (as administrator)");
+        match label.split_once(": ") {
+            Some(("Duplicates", rest)) => {
+                let mut c = rest.chars();
+                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+            }
+            _ => label.to_string(),
+        }
+    }
+
+    /// The row of a setting of the draft by its kind.
+    fn pref(&mut self, p: &'static Pref) {
+        let v = self.d.get(p.key).to_string();
+        let help = help_of(p);
+        let label = Self::label_of(p);
+        let label = label.as_str();
+        let id = match &p.kind {
+            Kind::Switch(_) => self.add(Slot::Pref(p.key), |id| Row::toggle(id, label, v == "1").help(help)),
+            // a wide range is typed, as the WinUI front end types every number, so that every
+            // value in it is reachable (Save says when the text is not one); a narrow one steps
+            // by one
+            Kind::Number(k, unit) if typed(k) => {
+                let label = format!("{label} ({unit})");
+                let id = self.add(Slot::Pref(p.key), |id| Row::text(id, label, v.clone()).placeholder(format!("{} to {}", k.floor, k.max)).help(help));
+                self.typed.push(id);
+                id
+            }
+            Kind::Number(k, unit) => {
+                let (lo, hi) = (k.floor as i32, k.max.min(i32::MAX as u64) as i32);
+                let value = v.parse().unwrap_or(k.default as i32);
+                self.add(Slot::Pref(p.key), |id| Row::number(id, label, value, lo, hi).unit(*unit).help(help))
+            }
+            Kind::Choice(items, _) => {
+                let id = self.add(Slot::Pref(p.key), |id| Row::choice(id, label, items, v.parse().unwrap_or(0)).help(help));
+                self.mark(id, Mark::Dropdown);
+                id
+            }
+            Kind::Text(ph) => self.add(Slot::Pref(p.key), |id| Row::text(id, label, v.clone()).placeholder(*ph).help(help)),
+            Kind::Range(max, start) => {
+                let value = v.parse().unwrap_or(*start as i32);
+                let id = self.add(Slot::Pref(p.key), |id| Row::number(id, label, value, 0, *max as i32).unit("%"));
+                self.mark(id, Mark::Slider);
+                id
+            }
+            Kind::Custom => return,
+        };
+        if matches!(p.key, "adminShellMenu" | "adminHandOff" | "adminClaudeCode" | "adminUserTools" | "adminMcpDisk") {
+            self.mark(id, Mark::Child);
+        }
+        if p.key == "uninstaller" {
+            // Browse picks the file with the system's dialog, which a picture and a test do not
+            // open; the page tells the host to (Outcome::Browse) when the button is pressed.
+            self.mark(id, Mark::Suffix(FieldSuffix::new().button("Browse\u{2026}")));
+        }
+    }
+
+    /// The row that turns the pages of list `list` (`what` names its items), when it has more
+    /// than one: which are shown, and Previous and Next.
+    fn pages(&mut self, list: &'static str, what: &str, range: std::ops::Range<usize>, n: usize, pages: usize) {
+        if pages > 1 {
+            let said = format!("{what} {} to {} of {n}", range.start + 1, range.end);
+            let id = self.add(Slot::Pages(list), |id| Row::action(id, said, "Next"));
+            let back = if range.start > 0 { "Previous" } else { "" };
+            let next = if range.end < n { "Next" } else { "" };
+            // Next ends where the list's own buttons end (Remove, Put back, Add): the toolkit holds
+            // an empty overflow slot right of a Controls button, except in a row with a dropdown
+            // label, whose button sits at the row's edge. No menu is given, so no dropdown is
+            // drawn and none is a Tab stop. (2.1: a toolkit `RowControls` option for this.)
+            self.mark(id, Mark::Controls(RowControls::new().pill(back).pill_pressable(true).button(next).dropdown_label("")));
+        }
+    }
+
+    /// The rows of a setting built by its own code.
+    fn custom(&mut self, p: &'static Pref) {
+        // the draft outlives this builder: its lists are read while rows are added
+        let d = self.d;
+        let env = &d.env;
+        match p.key {
+            "programFolders" => {
+                let paths = sprawl_advisor::program_folders::parse(self.d.get("programFolders")).unwrap_or_default();
+                // Sprawl 2.1 (wizard.rs `PfB_progAdd`): Add folder opens the system's folder dialog
+                // and checks the pick with `wizard_logic::checked_program_folder`.
+                let help = if paths.is_empty() { "Nothing added yet. Program Files is always checked." } else { "Program Files is always checked." };
+                self.action(Act::NotWired("PfB_progAdd: the folder dialog and checked_program_folder"), p.label, "Add folder\u{2026}", help);
+                // a page of them at a time, as the WinUI front end shows them (`page_range`)
+                let (range, pages) = wizard_logic::page_range(paths.len(), self.list_page);
+                for (i, path) in paths.iter().enumerate().skip(range.start).take(range.len()) {
+                    let text = path.display().to_string();
+                    // the action row's own button, so it lines up with the other buttons'
+                    // right edge (a Controls mark leaves room for an overflow button)
+                    self.add(Slot::Item("programFolders", i), |id| Row::action(id, text, "Remove"));
+                }
+                self.pages("programFolders", "Folders", range, paths.len(), pages);
+            }
+            "searchDrivesOn" => {
+                let on: Vec<String> = self.d.get("searchDrivesOn").split(',').map(|s| s.trim().to_lowercase()).collect();
+                if env.drives.is_empty() {
+                    self.note("No fixed drive found.");
+                }
+                // a page of them at a time, as the WinUI front end shows them (ten drives would
+                // not fit a small window)
+                let (range, pages) = wizard_logic::page_range(env.drives.len(), self.list_page);
+                for (root, name) in &env.drives[range.clone()] {
+                    let drive = root.trim_end_matches('\\').to_string();
+                    let label = if name.is_empty() { format!("Also read drive {drive}") } else { format!("Also read drive {drive} ({name})") };
+                    let value = on.contains(&root.to_lowercase());
+                    self.add(Slot::Drive(root.clone()), |id| Row::toggle(id, label, value));
+                }
+                self.pages("searchDrivesOn", "Drives", range, env.drives.len(), pages);
+            }
+            "recentSearches" => {
+                // 1.0.16's `PfB_recentClear`: the recent searches go, the pinned ones stay
+                let said = match env.recent {
+                    Some(0) => "None kept".to_string(),
+                    Some(n) => format!("{} kept", sprawl_shell::format::thousands(n as u64)),
+                    None => NOT_READ.to_string(),
+                };
+                self.action(Act::ClearRecent, p.label, "Clear recent searches now", &said);
+            }
+            "neverTouch" => {
+                // Add and Remove act at once on the Advisor's memory, saved at once (1.0.16's
+                // `PfB_keepAdd` and `PfB_unkeep`): a Keep staged behind Save could let a
+                // clean-up take it meanwhile
+                let Some(kept) = env.kept.clone() else {
+                    self.note("Couldn't read the Keep list.");
+                    return;
+                };
+                if kept.is_empty() {
+                    self.note(sprawl_shell::remembered::KEEP_EMPTY);
+                }
+                // a page of them at a time, as the WinUI front end shows them (`page_range`)
+                let (range, pages) = wizard_logic::page_range(kept.len(), self.list_page);
+                for path in &kept[range.clone()] {
+                    // the action row's own button: its right edge is Add's
+                    self.add(Slot::KeepItem(path.clone()), |id| Row::action(id, path.clone(), "Remove"));
+                }
+                let id = self.add(Slot::KeepAdd, |id| Row::text(id, "Keep another path", "").placeholder(sprawl_shell::remembered::KEEP_PLACEHOLDER));
+                self.mark(id, Mark::Suffix(FieldSuffix::new().button("Add")));
+                self.note(sprawl_shell::remembered::KEEP_AT_ONCE);
+                self.pages("neverTouch", "Keeps", range, kept.len(), pages);
+            }
+            "registryBackups" => {
+                use sprawl_shell::reg_backups;
+                let list = env.backups.as_deref().unwrap_or_default();
+                match &env.backups {
+                    None => self.note(BACKUPS_NOT_READ),
+                    Some(b) if b.is_empty() => self.note(reg_backups::NONE_YET),
+                    Some(_) => {}
+                }
+                // a page of them at a time, as 1.0.16 shows them (`page_range`): the part's
+                // title, when it was written and its values under it, and Put back at the right,
+                // only where the backup's record completed (`put_back_offered`)
+                let (range, pages) = wizard_logic::page_range(list.len(), self.list_page);
+                for (i, bk) in list.iter().enumerate().skip(range.start).take(range.len()) {
+                    // a stamp too far out is left out, as 1.0.16 leaves it out
+                    let Some(line) = reg_backups::line(bk) else { continue };
+                    if sprawl_advisor::regclean::put_back_offered(bk) {
+                        let id = self.add(Slot::Backup(i), |id| Row::action(id, bk.title.clone(), reg_backups::PUT_BACK));
+                        // the action row's own button, lined up with the rows' other buttons
+                        self.mark(id, Mark::Describe(line));
+                    } else {
+                        // a record that never completed: listed, with nothing to press
+                        let id = self.add(Slot::Plain, |id| Row::text(id, bk.title.clone(), "").help(line));
+                        self.mark(id, Mark::Value);
+                    }
+                }
+                self.pages("registryBackups", "Backups", range, list.len(), pages);
+                self.action(Act::OpenBrowserBackups, "Browser database backups", reg_backups::OPEN_BROWSER_BACKUPS, "");
+            }
+            "historyDisk" => {
+                // 1.0.16's row (wizard.rs `historyDisk`): what History holds, and Clear, which
+                // asks twice; the second press clears what the count on screen showed
+                let h = &d.history;
+                let disk = &h.disk;
+                let summary = if h.base.is_none() && disk.counted.is_none() {
+                    NOT_READ.to_string()
+                } else {
+                    wizard_logic::history_disk_summary(&disk.summary(), crate::listing::size)
+                };
+                // the label and what History holds under it stay put in every state; at the right,
+                // Clear, or while a worker runs what it is doing (no button: nothing to press)
+                let working = if disk.clearing() {
+                    Some("Clearing\u{2026}")
+                } else if disk.arming() {
+                    Some("Counting\u{2026}")
+                } else {
+                    None
+                };
+                if let Some(working) = working {
+                    let id = self.action(Act::HistoryClear, p.label, "", &summary);
+                    self.mark(id, Mark::Controls(RowControls::new().pill(working).pill_pressable(false)));
+                } else if disk.can_clear() || disk.armed() {
+                    self.action(Act::HistoryClear, p.label, if disk.armed() { "Press again to delete them all" } else { "Clear" }, &summary);
+                } else {
+                    let id = self.add(Slot::Plain, |id| Row::text(id, p.label, "").help(summary));
+                    self.mark(id, Mark::Value);
+                }
+                // under it, one block: 1.0.16's help always; once Clear is pressed, what the next
+                // press deletes; once it cleared, what it did
+                let mut text = p.help.to_string();
+                match (&disk.note, disk.armed(), &disk.counted) {
+                    (_, true, Some(Ok(counted))) => text += &format!("\n{}", sprawl_shell::history_disk::confirm_note(counted, crate::listing::size)),
+                    (Some(note), _, _) => text += &format!("\n{note}"),
+                    // no Clear: what History holds is only in folders it can't place
+                    _ => if let Some(note) = disk.only_unknown().and_then(wizard_logic::unknown_note) {
+                        text += &format!("\nNothing to clear: {note}");
+                    },
+                }
+                self.paragraph(&text);
+            }
+            "ai" => {
+                let ai = &env.ai;
+                let f = wizard_logic::provider_fields(ai.provider);
+                let labels: Vec<&str> = Provider::ALL.iter().map(|p| p.label()).collect();
+                let at = Provider::ALL.iter().position(|p| *p == ai.provider).unwrap_or(0);
+                let id = self.add(Slot::Act(Act::NotWired("WizProvider")), |id| Row::choice(id, "Provider", &labels, at));
+                self.mark(id, Mark::Dropdown);
+                if f.url {
+                    self.add(Slot::Act(Act::NotWired("WizUrl")), |id| Row::text(id, "Server address", ai.base_url.clone()).placeholder("https://api.openai.com/v1"));
+                }
+                if f.key {
+                    let hint = wizard_logic::key_hint(false, env.has_key);
+                    self.add(Slot::Act(Act::NotWired("WizKey")), |id| Row::text(id, "API key", "").placeholder(hint).secret());
+                }
+                if f.model {
+                    self.add(Slot::Act(Act::NotWired("WizModel")), |id| Row::text(id, "Model", ai.model.clone()).placeholder("Model name"));
+                }
+            }
+            "aiLog" => {
+                self.action(Act::NotWired("PfB_logOpen: open the request log"), p.label, "Open", &env.log);
+                self.action(Act::NotWired("PfB_logClear: clear the request log"), "Clear the request log", "Clear", "");
+                self.action(Act::NotWired("PfB_aiForget: forget the folder labels the AI gave"), "What the AI said about folders", "Forget what the AI said", &env.labels);
+            }
+            "mcp" => {
+                // `--mcp` answers an MCP client with the error that says when MCP returns, so there
+                // is no line to copy yet
+                self.action(Act::NotWired("PfB_mcpCopy: MCP returns in Sprawl 2.1"), p.label, "Copy", sprawl_shell::later::MCP);
+            }
+            "dataFolder" => {
+                self.header("Your data");
+                // each button is a row Find goes to (the first is the setting's own)
+                let roaming = self.action(Act::OpenRoaming, "Settings, rules and what the Advisor remembers", "Open Roaming data", "%APPDATA%\\Sprawl");
+                self.keys.push((OPEN_ROAMING, roaming));
+                self.key = Some(OPEN_LOCAL);
+                self.action(Act::OpenLocal, "Scan history, logs and caches", "Open Local data", "%LOCALAPPDATA%\\Sprawl");
+                self.header("Recovery");
+                self.key = Some(RECOVERY);
+                // 1.0.16's `PfB_resetAll`: every preference's default staged, and the Theme page's
+                // (`Draft::restore_all`)
+                self.action(Act::RestoreDefaults, "Put every preference back to its default", "Restore preference defaults\u{2026}", "");
+                self.describe("Recovery", RECOVERY_HELP);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every group of section `sec` as rows: a heading, then the rows of its settings. A long list
+/// shows its page `list_page`.
+pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Built {
+    let mut r = Rows::new(d, list_page);
+    // the mockup lists the Treemap's Tile details before its Motion and 3D
+    let mut groups: Vec<&(&str, &[&str])> = sec.groups().iter().collect();
+    if sec == Sec::Map {
+        groups.swap(1, 2);
+    }
+    for (name, keys) in groups.into_iter() {
+        if *name != "Data and recovery" {
+            r.header(name);
+        }
+        for key in *keys {
+            let Some(p) = prefs::get(key).filter(|p| !crate::settings_data::left_out(p.key)) else { continue };
+            match *key {
+                // the five permissions sit under the switch they depend on, after the warning
+                "adminShellMenu" => {
+                    r.note("While Sprawl runs as administrator, also allow the two below that work now. Each lets something else act with administrator rights.");
+                    r.key = Some(key);
+                    r.pref(p);
+                }
+                // the web lookup shows once a provider is chosen (`wizard_provider_rows`)
+                "aiWebLookup" => {
+                    if d.env.ai.provider != Provider::Off {
+                        r.key = Some(key);
+                        r.pref(p);
+                    }
+                    r.note("AI is optional. The provider receives file and folder paths and may read small text files. It cannot approve a cleanup.");
+                }
+                _ if matches!(p.kind, Kind::Custom) => {
+                    r.key = Some(key);
+                    r.custom(p);
+                }
+                _ => {
+                    r.key = Some(key);
+                    r.pref(p);
+                }
+            }
+            r.key = None;
+        }
+        // Put back acts at once (after its question), unlike the settings Save keeps
+        if *name == "Privacy and backups" {
+            r.describe(name, "Put back asks first, then takes effect at once.");
+        }
+    }
+    finish(r, only, true, sec != Sec::Ai)
+}
+
+/// The Theme page's group `g` (an index of `THEME_GROUPS`, 1 to 4) as a form of its own: its
+/// options as labelled dropdowns. Light or dark is the draft's `theme`; the others are the
+/// draft's picks, the ones whose look is not drawn yet shown fixed (see `settings_theme`).
+pub fn build_theme(d: &Draft, g: usize) -> Built {
+    use sprawl_shell::theme_options::{opt, THEME_GROUPS};
+    let mut r = Rows::new(d, 0);
+    let (name, keys) = THEME_GROUPS[g];
+    r.header(name);
+    for key in keys {
+        let Some(o) = opt(key) else { continue };
+        let labels: Vec<&str> = o.choices.iter().map(|c| c.1).collect();
+        let (slot, at) = if o.key == "mode" { (Slot::Pref(MODE), d.index(MODE)) } else { (Slot::Look(o.key), d.look(o)) };
+        let id = r.add(slot, |id| Row::choice(id, o.label, &labels, at));
+        r.mark(id, Mark::Dropdown);
+    }
+    let mut b = finish(r, None, false, true);
+    b.refresh(d, true);
+    b
+}
+
+use crate::settings_data::MODE_KEY as MODE;
+
+/// Makes the form: all of the rows, or only the group `only` (an index of the headings).
+fn finish(r: Rows, only: Option<usize>, two: bool, even: bool) -> Built {
+    let Rows { rows, slots, marks, headings, first, group_help, keys, typed, .. } = r;
+    let rows = match only {
+        Some(g) if g < headings.len() => {
+            let at = |h: usize| rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::Header(_))).nth(h).map(|(i, _)| i);
+            let (from, to) = (at(g).unwrap_or(0), at(g + 1).unwrap_or(rows.len()));
+            rows[from..to].to_vec()
+        }
+        _ => rows,
+    };
+    let mut form = Form::new("", rows).inline(4000.0);
+    let mut style = Style::CLASSIC;
+    if two {
+        form = form.with_two_columns();
+    }
+    // one column is as dense as two: 38 px rows, and 40 with a line under the name, so that a
+    // small window shows a group whole
+    style.row_pad_y = Some(5.0);
+    style.row_pad_y_help = Some(3.0);
+    // the dropdowns of a page are one width, as the mockup draws them (the AI provider's long
+    // names are not cut: that page leaves them as long as they are)
+    if even {
+        style.dropdown_width = Some(212.0);
+    }
+    form = form.style(style);
+    let mut b = Built { form, slots, headings, first, only, keys, typed, synced: 0, marks, group_help };
+    b.apply();
+    b.unfocus();
+    b
+}
+
+impl Built {
+    /// A form opens with the keyboard on its first control, which would show a text field as
+    /// being typed in. The page opens with it nowhere: the first control is disabled for a
+    /// moment (the keyboard leaves a row that stops being a control) and enabled again.
+    fn unfocus(&mut self) {
+        if let Some(id) = self.form.rows().iter().find_map(|r| r.id()) {
+            self.form.set_disabled(id, Some("-".into()));
+            self.form.set_disabled(id, None);
+        }
+    }
+
+    /// Puts the marks on the form.
+    fn apply(&mut self) {
+        let f = &mut self.form;
+        for (id, m) in &self.marks {
+            match m {
+                Mark::Dropdown => {
+                    f.show_as_dropdown(*id);
+                }
+                Mark::Slider => {
+                    f.show_as_slider(*id);
+                }
+                Mark::Note => {
+                    f.show_as_note(*id);
+                }
+                Mark::Value => {
+                    f.show_as_value(*id);
+                }
+                Mark::Child => {
+                    f.show_as_child(*id);
+                }
+                Mark::Controls(c) => {
+                    f.show_with_controls(*id, c.clone());
+                }
+                Mark::Suffix(s) => {
+                    f.show_with_suffix(*id, s.clone());
+                }
+                Mark::Describe(t) => {
+                    f.describe_action(*id, t.clone());
+                }
+                Mark::Disabled(why) => {
+                    f.set_disabled(*id, Some(why.clone()));
+                }
+                Mark::Paragraph => {
+                    f.show_as_paragraph(*id);
+                }
+            }
+        }
+        for (h, t) in &self.group_help {
+            f.describe_group(h, t.clone());
+        }
+    }
+
+    /// Brings every row to what the draft holds, and each row's disabled mark to what the draft
+    /// and the page allow (Work offline, Keep scan history, the settings not wired yet).
+    pub fn refresh(&mut self, d: &Draft, values: bool) {
+        let offline = d.on("offline");
+        for (i, slot) in self.slots.clone().iter().enumerate() {
+            let id = i as u32 + 1;
+            if let Slot::Look(key) = slot {
+                if let (true, Some(o)) = (values, sprawl_shell::theme_options::opt(key)) {
+                    self.form.set_value(id, Value::Choice(d.look(o)));
+                }
+                self.form.set_disabled(id, crate::settings_theme::unavailable(key).map(String::from));
+                continue;
+            }
+            let Slot::Pref(key) = slot else {
+                // the AI rows (shown as the draft of a provider that is saved by the AI step),
+                // MCP's Copy and Add folder: each says when it returns
+                if let Slot::Act(Act::NotWired(why)) = slot {
+                    self.form.set_disabled(id, Some(unwired_reason(why).into()));
+                }
+                continue;
+            };
+            let Some(p) = prefs::get(key) else { continue };
+            let v = d.get(key);
+            let value = match &p.kind {
+                Kind::Number(..) if self.typed.contains(&id) => Some(Value::Text(v.to_string())),
+                Kind::Switch(_) => Some(Value::Bool(v == "1")),
+                Kind::Choice(..) => Some(Value::Choice(v.parse().unwrap_or(0))),
+                Kind::Number(..) | Kind::Range(..) => v.parse().ok().map(Value::Number),
+                Kind::Text(_) => Some(Value::Text(v.to_string())),
+                Kind::Custom => None,
+            };
+            if let (true, Some(value)) = (values, value) {
+                self.form.set_value(id, value);
+            }
+            let reason = if not_wired(key) {
+                Some(not_wired_reason(key))
+            } else if crate::settings_data::is_admin(key) && !d.env.elevated {
+                // greyed unless elevated: the store they are kept in takes no other writer
+                Some(crate::settings_data::ADMIN_ONLY)
+            } else if offline && matches!(*key, "oUpdates" | "communityFetch" | "aiWebLookup") {
+                Some("Work offline is on")
+            } else if *key == "alertDailyScan" && !(d.on("alertGrowth") && d.on("snapshots")) {
+                Some("Needs growth alerts and scan history")
+            } else {
+                None
+            };
+            self.form.set_disabled(id, reason.map(String::from));
+        }
+        if !values {
+            return;
+        }
+        // the drives follow the list the draft keeps
+        let on: Vec<String> = d.get("searchDrivesOn").split(',').map(|s| s.trim().to_lowercase()).collect();
+        for (i, slot) in self.slots.iter().enumerate() {
+            if let Slot::Drive(root) = slot {
+                self.form.set_value(i as u32 + 1, Value::Bool(on.contains(&root.to_lowercase())));
+            }
+        }
+    }
+}
+
+/// The new `searchDrivesOn` value after `slot` was switched to `on`.
+pub fn list_after(d: &Draft, slot: &Slot, on: bool) -> Option<(&'static str, String)> {
+    match slot {
+        Slot::Drive(root) => {
+            let changes = [(root, on)];
+            Some(("searchDrivesOn", wizard_logic::search_drives_draft(Some(&d.get("searchDrivesOn").to_string()), changes)))
+        }
+        _ => None,
+    }
+}
+
+/// How many settings section `sec` shows: the ones the groups list (less those 2.0 leaves out),
+/// or the Theme page's options.
+pub fn count(sec: Sec) -> usize {
+    if sec == Sec::Theme {
+        sprawl_shell::theme_options::OPTS.len()
+    } else {
+        sec.groups().iter().flat_map(|g| g.1.iter()).filter(|k| !crate::settings_data::left_out(k)).count()
+    }
+}
+
+/// The keys a Reset of section `sec` stages the defaults of: of the group on screen when one
+/// group is (`only`, its heading), as the WinUI front end's Reset does, else of every group on
+/// screen.
+pub fn reset_keys(sec: Sec, only: Option<&str>) -> Vec<&'static str> {
+    let groups = sec.groups();
+    match only {
+        Some(name) => groups.iter().find(|g| g.0 == name).map_or_else(Vec::new, |g| g.1.to_vec()),
+        None => groups.iter().flat_map(|g| g.1.iter().copied()).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings_data::{Env, Store};
+    use sprawl_shell::settings::Settings;
+
+    /// Section `sec`'s form as the page shows it: built, and its disabled marks put on.
+    fn section(env: Env, sec: Sec) -> Built {
+        let d = Draft::new(Settings::default(), env, Store::Never);
+        let mut b = build(&d, sec, None, 0);
+        b.refresh(&d, false);
+        b
+    }
+
+    fn described(b: &Built, id: u32) -> Option<&str> {
+        b.marks.iter().find_map(|(at, m)| match m {
+            Mark::Describe(t) if *at == id => Some(t.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Clear recent searches now is a button that acts (1.0.16's `PfB_recentClear`), with how
+    /// many are kept under its label, or that this run read none.
+    #[test]
+    fn the_recent_searches_row_counts_them_and_its_button_clears_them() {
+        for (recent, said) in [(Some(12), "12 kept"), (Some(1), "1 kept"), (Some(0), "None kept"), (None, NOT_READ)] {
+            let env = Env { recent, ..Env::demo() };
+            let b = section(env, Sec::Search);
+            let id = b.id_of("recentSearches").unwrap();
+            assert_eq!(b.slot(id), Some(&Slot::Act(Act::ClearRecent)));
+            assert_eq!(described(&b, id), Some(said));
+            assert_eq!(b.form.disabled_reason(id), None, "pressable");
+        }
+    }
+
+    /// Restore preference defaults is a button that acts, with what it keeps under Recovery;
+    /// Add folder is greyed with when it returns.
+    #[test]
+    fn restore_acts_and_add_folder_says_it_returns_in_2_1() {
+        let b = section(Env::demo(), Sec::Data);
+        let id = b.id_of(RECOVERY).unwrap();
+        assert_eq!(b.slot(id), Some(&Slot::Act(Act::RestoreDefaults)));
+        assert_eq!(b.form.disabled_reason(id), None);
+        assert!(b.group_help.iter().any(|(h, t)| h == "Recovery" && t == RECOVERY_HELP));
+        let b = section(Env::demo(), Sec::Scanning);
+        let id = b.id_of("programFolders").unwrap();
+        assert_eq!(b.form.disabled_reason(id), Some(sprawl_shell::later::PROGRAM_FOLDERS));
+        assert_eq!(unwired_reason("PfB_progAdd: the folder dialog and checked_program_folder"), sprawl_shell::later::PROGRAM_FOLDERS);
+    }
+}

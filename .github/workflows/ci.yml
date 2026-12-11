@@ -1,0 +1,67 @@
+# Sprawl's checks on Windows: the workspace's tests and clippy, on every pull request and on
+# the branches work is merged into. Sprawl is a Windows app, so there is one job. --workspace
+# covers both front ends: the port (sprawl-next, released as sprawl.exe) and WinUI (sprawl,
+# the behaviour reference, built as sprawl-winui.exe), and the release tool's checks.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, port/base, port/next-preview]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # 1.0.16's sources, which sprawl-release's tests compare with what 2.x still runs of them
+      # (accept_tests.rs): only that tag, one commit deep.
+      - name: The v1.0.16 tag
+        run: git fetch --no-tags --depth=1 origin +refs/tags/v1.0.16:refs/tags/v1.0.16
+
+      # The runner is elevated. 1.0.16's update steps (Setup's download, staging, the swap, the
+      # recovery copy's clean-up) refuse to run elevated, so the tests of them that need those
+      # steps run only on an unelevated machine; this puts that in the run's summary.
+      - name: Coverage note
+        shell: pwsh
+        run: |
+          $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          if ($admin) { Write-Output "::notice title=Elevated runner::1.0.16's staging, swap, Setup download and recovery clean-up are not exercised here (sprawl-release accept_tests, sprawl-install swap tests); run cargo test unelevated before a release." }
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The Windows App SDK's NuGet packages (metadata and the bootstrap library) into sdk/,
+      # for WinUI's build and the bootstrap DLL every release still ships; the script only
+      # downloads and unzips.
+      - name: Windows App SDK packages
+        shell: pwsh
+        run: ./tools/setup.ps1
+
+      # One advisor test times a real PowerShell child and fails when the whole suite runs
+      # beside it (on a developer machine too); it passes alone, so it runs alone below.
+      - name: Tests
+        run: cargo test --workspace -- --skip stopped_nvm_fixture_waits_for_native_child_before_releasing_settings
+
+      - name: The PowerShell-child timing test, alone
+        run: cargo test -p sprawl-advisor --lib stopped_nvm_fixture_waits_for_native_child_before_releasing_settings
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets

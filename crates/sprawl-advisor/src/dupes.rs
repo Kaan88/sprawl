@@ -410,7 +410,11 @@ fn hash_of(parts: &[(String, u64, u64)]) -> u64 {
 /// "Find duplicate files" reads the files to be sure. Protected places (Windows, Program Files)
 /// and cloud files are left out.
 pub fn likely(tree: &Tree, min_file: u64, min_folder: u64) -> Vec<Finding> {
-    let never = crate::safety::Never::default_list();
+    likely_under(tree, min_file, min_folder, &crate::safety::Never::default_list())
+}
+
+/// [`likely`] with the analysis's own never-list (a sealed analysis's has no exclusions read).
+pub(crate) fn likely_under(tree: &Tree, min_file: u64, min_folder: u64, never: &crate::safety::Never) -> Vec<Finding> {
     if !never.complete() {
         return Vec::new();
     }
@@ -542,8 +546,7 @@ mod tests {
 
     #[test]
     fn copies_found_links_and_lookalikes_not() {
-        let dir = std::env::temp_dir().join(format!("sprawl-dupes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-dupes");
         std::fs::create_dir_all(dir.join("a")).unwrap();
         std::fs::create_dir_all(dir.join("b")).unwrap();
         let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
@@ -577,8 +580,7 @@ mod tests {
     #[test]
     fn copies_become_links_and_changed_ones_stay() {
         use crate::clean::{self, Action, Spare};
-        let dir = std::env::temp_dir().join(format!("sprawl-link-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-link");
         for d in ["a", "b", "c"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }

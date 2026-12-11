@@ -125,6 +125,10 @@ fn in_app_data(tree: &Tree, n: usize) -> bool {
 /// contents.
 pub fn find(tree: &Tree, facts: &crate::facts::Facts, seen: &HashSet<String>, min_bytes: u64) -> Vec<Finding> {
     let never = crate::safety::Never::default_list();
+    find_in(tree, facts, seen, min_bytes, &never)
+}
+
+pub(crate) fn find_in(tree: &Tree, facts: &crate::facts::Facts, seen: &HashSet<String>, min_bytes: u64, never: &crate::safety::Never) -> Vec<Finding> {
     let mut out = Vec::new();
     let mut stack = vec![ROOT];
     while let Some(n) = stack.pop() {
@@ -205,8 +209,7 @@ mod tests {
     #[test]
     fn an_electron_app_is_recognised_and_only_its_caches_offered() {
         // a profile's AppData, built where a test may write
-        let base = std::env::temp_dir().join(format!("sprawl-chromium-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir("sprawl-chromium");
         let base = base.join("Users").join("sam").join("AppData");
         let app = base.join("Roaming").join("chatapp");
         write(&app.join("Local State"), 10);

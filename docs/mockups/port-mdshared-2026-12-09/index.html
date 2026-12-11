@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sprawl Port Tiers</title>
+<meta name="claude:search" content="A research report on moving the Sprawl disk analyser's window from WinUI to the mdshared-ui toolkit, in four tiers from a near one-to-one port down to a port with no new toolkit features. It has long interactive mockups of each tier and of proposed redesigns for the Advisor tab, the Cleaners tab and Settings, with numbered notes, a job list with sizes and a recommendation. The reader switches mockup states, dark or light, and notes on or off.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="mock.css">
+</head>
+<body data-mock="dark" data-size="fit" data-notes="on">
+<div class="wrap">
+
+<div class="tools">
+  <nav aria-label="Sections">
+    <a href="#summary">Summary</a><a href="#changed">Since 25 November</a><a href="#tiers">Tiers</a><a href="#tier-1">1</a><a href="#tier-2">2</a><a href="#tier-3">3</a><a href="#tier-4">4</a><a href="#jobs">Toolkit jobs</a><a href="#theme-options">Theme</a><a href="#redesigns">Redesigns</a><a href="#pick">Recommendation</a>
+  </nav>
+  <div class="sw"><span>Mockups</span><div><button type="button" data-set="mock:dark" aria-pressed="true">Dark</button><button type="button" data-set="mock:light" aria-pressed="false">Light</button></div></div>
+  <div class="sw"><span>Size</span><div><button type="button" data-set="size:fit" aria-pressed="true">Fit</button><button type="button" data-set="size:full" aria-pressed="false">Full size</button></div></div>
+  <div class="sw"><span>Notes</span><div><button type="button" data-set="notes:on" aria-pressed="true">On</button><button type="button" data-set="notes:off" aria-pressed="false">Off</button></div></div>
+</div>
+
+<header class="col" id="summary">
+  <p class="kicker">Port research · 9 December 2026</p>
+  <h1>Sprawl on mdshared-ui: four tiers, and three redesigns</h1>
+  <p class="lede">The toolkit can now carry Sprawl. On 25 November it had no tree, no button set, no password or multi-line field and no settings form. All of those are on its main branch today. What separates a faithful port from a plain one has shrunk to seven toolkit jobs and one question: where the 3D map is drawn.</p>
+  <p class="lede">My pick is <a href="#tier-2">tier 2</a>: Sprawl's window as it looks now, with the map in a child window, for about two weeks of toolkit work. It can be raised to tier 1 afterwards, one look at a time. The port itself stays on hold until you say otherwise. Nothing was built or changed in Sprawl for this report.</p>
+  <p class="meta">Sprawl 1.0.16 at <code>ca0a33f</code>. Toolkit <code>markdown-shared-rs</code> main at <code>66f29eca</code>, read on 9 December 2026: 1,356 commits after the review of 25 November. Every mockup is drawn in HTML from example data (the user is "Ada"). They are not screenshots, and the 3D map is an imitation on a canvas.</p>
+</header>
+
+<div class="tiles">
+  <div class="tile"><b>15 of 22</b><span>toolkit gaps from the 25 November list are closed on main</span></div>
+  <div class="tile"><b>0 to 25 days</b><span>of toolkit work, by tier: none, 3–4 days, 8–11 days, 19–25 days</span></div>
+  <div class="tile"><b>about 30,000</b><span>lines of UI to rewrite in every tier, out of 52,206 today (estimate)</span></div>
+  <div class="tile"><b>Tier 2</b><span>is my pick: today's look and every 3D view, with the least new toolkit code that keeps both</span></div>
+</div>
+
+<div class="col">
+  <h4>How to read the mockups</h4>
+  <p>Each mockup is a 1360 × 860 window scaled to fit. The buttons above a mockup switch what it shows. The numbered marks are explained under it, and their colour says where that part comes from:</p>
+  <div class="key"><span><i style="background:#1C7A4B"></i>on the toolkit's main branch today</span><span><i style="background:#B36B00"></i><em style="font-style:normal">a toolkit job (see the <a href="#jobs">job list</a>)</em></span><span><i style="background:#2253B5"></i>stays Sprawl's own code</span><span><i style="background:#B3261E"></i>lost in this tier; on a "today" mockup, a problem</span></div>
+  <p>The bar at the top of the page switches all mockups between dark and light, shows them at full size, and hides the notes.</p>
+</div>
+
+<!-- ═════════════════════════ WHAT CHANGED ═════════════════════════ -->
+<h2 id="changed">What changed since 25 November</h2>
+<div class="col">
+  <p>The earlier review listed what the toolkit lacked for Sprawl. Fifteen of those twenty-two gaps are closed. The largest ones were the tree, the button set, the fields and the markdown view for AI answers; all four are done. Two things are new and matter here: a real child window can now sit in the layout, which is what makes tier 2 possible, and five applications run on the toolkit's shared window loop, where on 25 November none did.</p>
+  <p>The toolkit has not calmed down, which was your condition for taking the port up again. It took 1,356 commits in fourteen days, the last of them today.</p>
+</div>
+<div class="tw"><table>
+  <thead><tr><th>Gap on 25 November</th><th>Now, on main</th><th>State</th></tr></thead>
+  <tbody>
+  <tr><td>A tree over Sprawl's own model</td><td><code>outline</code>: the caller's ids, children asked for only when a row opens, keys, reveal. Picking several rows through <code>select::Selection</code>.</td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>A button set</td><td><code>controls::button</code> (four kinds, with icon), <code>icon_button</code>, <code>menu_button</code>, <code>SplitButton</code></td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>Password field</td><td><code>TextField::set_secret</code>, with wiped storage</td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>Leading icon and clear button on a field</td><td><code>controls::field::FramedField</code></td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>Multi-line field</td><td><code>textarea</code>: undo, find, context menu, IME</td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>Markdown view for AI answers</td><td>The markdown crates moved in, and <code>feed::Feed</code> with <code>seltext::rich</code> draws a chat with selection, links, code blocks and streaming</td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>Percent bar in a cell, stacked bar, chips, badges</td><td><code>slider::draw_progress_with</code>, <code>controls::stackbar</code> with a legend, <code>controls::chip</code>, <code>controls::display</code></td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>Rename in place</td><td><code>rename</code></td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>Drag and drop inside the window</td><td><code>dnd</code></td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>Dialog bodies that scroll</td><td><code>overlay::Sheet</code>, <code>scrollarea</code></td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>Tooltips, placed and timed</td><td><code>tooltip</code>, <code>overlay::Bubble</code></td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>A settings form</td><td><code>settings::Form</code> as a dialog with categories, as a card of pages, or inline as a column of cards. Rows: switch, tick box, dropdown, combo, text with a button, number, slider, colour, note.</td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>Repainting several small areas a frame</td><td><code>App::damage_regions</code></td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>A native child window in the layout</td><td><code>child_window</code>: a Win32 child in a slot, parked and shown as a still when something has to cover it</td><td><span class="tag ok">Closed</span></td></tr>
+  <tr><td>A flat treemap</td><td><code>treemap</code>: one level of tiles with a Rest tile. No folders inside folders and no cushion shading, so Sprawl keeps its own layout in tiers 1 to 3.</td><td><span class="tag ok">Closed, in part</span></td></tr>
+  <tr><td>Tabs with counts and a sliding underline</td><td><code>segments</code> has counts but draws a filled bar</td><td><span class="tag job">Job 3</span></td></tr>
+  <tr><td>Icon font</td><td>The text engine still has three faces. Icons are drawn paths in <code>glyph</code>.</td><td><span class="tag job">Job 4</span></td></tr>
+  <tr><td>Menu bar inside the window</td><td><code>menu_bar</code> is the Mac system bar only. The branch with a drawn bar is one commit from 24 November, unmerged.</td><td><span class="tag job">Job 2</span></td></tr>
+  <tr><td>Column chooser</td><td>Still planned (roadmap L4)</td><td><span class="tag job">Job 5</span></td></tr>
+  <tr><td>A home for the 3D map</td><td>A picture can be drawn, but one that changes every frame is a "maybe" on the roadmap (CA11). No GPU drawing, on purpose.</td><td><span class="tag job">Job 1</span></td></tr>
+  <tr><td>The looks behind the Theme page</td><td><code>appearance</code> carries light or dark, accent, corner radius, shadow strength and motion. Press styles, chip and control shapes and the rest are not there.</td><td><span class="tag job">Job 6</span></td></tr>
+  <tr><td>Screen readers</td><td>50 scripted checks pass. Picking several rows can't be done through UI Automation, and nobody has tried Narrator.</td><td><span class="tag job">Job 8</span></td></tr>
+  </tbody>
+</table></div>
+<div class="col">
+  <p><b>Staying Sprawl's own in every tier</b>, because the toolkit doesn't plan them soon or Sprawl's version is already checked: Explorer's right-click menu (<code>shellmenu.rs</code>), files on the clipboard, the list of drives, running as administrator, the folder watcher, the MCP bridge, the updater and release signing. All of them need only a window handle, which the toolkit gives.</p>
+</div>
+
+<!-- ═════════════════════════ TIERS AT A GLANCE ═════════════════════════ -->
+<h2 id="tiers">The four tiers at a glance</h2>
+<div class="col">
+  <p>The tiers go from "nobody notices the port" to "it is plainly a different application". Each one needs less from the toolkit than the one before. Days are working days for one builder with review, and they are my estimates.</p>
+</div>
+<div class="tiercards">
+  <div class="tc"><h3>Tier 1 · Near 1:1</h3><span class="big">19–25 days</span><small>of toolkit work. Everything Sprawl shows today, all 21 Theme options, the 3D map copied back from the GPU each frame.</small></div>
+  <div class="tc rec"><h3>Tier 2 · Map in a child window</h3><span class="big">8–11 days</span><small>Same window. The map keeps its own Direct3D surface, so it costs what it costs now. 13 Theme options. My pick.</small></div>
+  <div class="tc"><h3>Tier 3 · 2D map, toolkit controls</h3><span class="big">3–4 days</span><small>Sprawl's layout and colours on the toolkit's controls as they come. A flat map only: City, Galaxy and 17 more views go.</small></div>
+  <div class="tc"><h3>Tier 4 · As is</h3><span class="big">0 days</span><small>Only what is on main today. A navigation rail, the toolkit's palette, a one-level map. A different-looking application.</small></div>
+</div>
+<div class="tw"><table>
+  <thead><tr><th></th><th>Tier 1</th><th>Tier 2</th><th>Tier 3</th><th>Tier 4</th></tr></thead>
+  <tbody>
+  <tr><td><b>Map</b></td><td>3D, all 20 views; each frame copied back from the GPU</td><td>3D, all 20 views; drawn straight into a child window</td><td>Flat cushion treemap with nested folders</td><td>One level of flat tiles; click to go in</td></tr>
+  <tr><td><b>Legend, tooltip, panels over the map</b></td><td>Drawn by the toolkit</td><td>Drawn by Sprawl inside the child window</td><td>Drawn by the toolkit</td><td>Drawn by the toolkit</td></tr>
+  <tr><td><b>Menu</b></td><td>Menu bar</td><td>Menu bar</td><td>Three buttons in the title row</td><td>One button</td></tr>
+  <tr><td><b>Tabs</b></td><td>Underline with a sliding line</td><td>Underline with a sliding line</td><td>Underline with a sliding line</td><td>Navigation rail at the left</td></tr>
+  <tr><td><b>Icons</b></td><td>Segoe Fluent Icons, as today</td><td>Segoe Fluent Icons, as today</td><td>The toolkit's drawn glyphs, ten added</td><td>The toolkit's drawn glyphs</td></tr>
+  <tr><td><b>Colours</b></td><td>Sprawl's tokens, every surface family</td><td>Sprawl's tokens, every surface family</td><td>Sprawl's tokens</td><td>The toolkit's palette with Sprawl's accent</td></tr>
+  <tr><td><b>Theme options kept</b> (of 21)</td><td class="num">21</td><td class="num">13</td><td class="num">8</td><td class="num">6</td></tr>
+  <tr><td><b>Show and hide columns</b></td><td>From the heading</td><td>From the heading</td><td>Fixed columns, or a list in Settings</td><td>Fixed columns</td></tr>
+  <tr><td><b>Settings</b></td><td colspan="3">Sprawl's own layout, in either of the two <a href="#redesign-settings">proposed forms</a></td><td>The toolkit's form: one column that scrolls</td></tr>
+  <tr><td><b>Toolkit work</b></td><td class="num">19–25 days</td><td class="num">8–11 days</td><td class="num">3–4 days</td><td class="num">none</td></tr>
+  <tr><td><b>Sprawl work</b> (a guess)</td><td class="num">11–14 weeks</td><td class="num">12–15 weeks</td><td class="num">8–10 weeks</td><td class="num">6–8 weeks</td></tr>
+  <tr><td><b>What you give up</b></td><td>A copy of the map from GPU to CPU every animated frame</td><td>The map stands still under an open menu or dialog; 8 Theme options</td><td>19 of 20 views, tilt, mirror floor, pulses; 13 Theme options; the menu bar</td><td>The look, the map's depth, the menu bar, the tab row, the no-scrollbar rule in Settings</td></tr>
+  </tbody>
+</table></div>
+<div class="two">
+  <div>
+    <h4>The same in every tier</h4>
+    <ul>
+      <li><b>Moves over untouched:</b> the scanner and the Advisor's rules, about 50,000 lines in <code>sprawl-core</code> and <code>sprawl-advisor</code>. No cleaning rule or safety check changes.</li>
+      <li><b>Goes away:</b> the 55,000-line WinRT bindings file, the Windows App Runtime install, the XAML strings, the row patching in <code>reconcile.rs</code>, the hand-built menus (<code>menu.rs</code>, <code>menubar.rs</code>) and the shadow plumbing in <code>shade.rs</code>.</li>
+      <li><b>Is rewritten:</b> every screen, as a model plus draw functions. The toolkit has no callbacks and no markup.</li>
+    </ul>
+  </div>
+  <div>
+    <h4>Sprawl's side of tier 1, by screen (weeks, guesses)</h4>
+    <div class="tw" style="margin:0"><table>
+      <tbody>
+      <tr><td>Window, header, tabs, menus, commands</td><td class="r">1.5</td></tr>
+      <tr><td>Tree View and File View</td><td class="r">1–1.5</td></tr>
+      <tr><td>Map, its bar and what is drawn over it</td><td class="r">1.5–2</td></tr>
+      <tr><td>Advisor and the clean-up flow</td><td class="r">2–3</td></tr>
+      <tr><td>Cleaners and wiping</td><td class="r">1</td></tr>
+      <tr><td>Search</td><td class="r">1–1.5</td></tr>
+      <tr><td>Settings, the wizard, the Theme page</td><td class="r">1.5</td></tr>
+      <tr><td>Dialogs, update, welcome</td><td class="r">0.5–1</td></tr>
+      <tr><td>Screenshot runs and tests</td><td class="r">1</td></tr>
+      <tr><td><b>Together</b></td><td class="r"><b>11–14</b></td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</div>
+
+<!-- ═════════════════════════ TIER 1 ═════════════════════════ -->
+<h2 id="tier-1">Tier 1 · Near 1:1</h2>
+<div class="col">
+  <p>Sprawl as it is, redrawn. A user who updates sees the same window. The amber marks below are the things the toolkit has to gain first; everything green is already there. Two of the seven jobs have no mark in these states: the looks behind the Theme page, and three small rows on the window loop.</p>
+</div>
+<figure class="mock" data-screen="t1"><figcaption class="fighead"><b>Tier 1: today's Sprawl, drawn by the toolkit</b><span class="meta">Seven states: both file tabs, Search, the Options menu, the row menu, a scan under way and History.</span></figcaption></figure>
+<div class="two">
+  <div>
+    <h4>What the toolkit must gain</h4>
+    <div class="tw" style="margin:0"><table>
+      <thead><tr><th>Job</th><th>Size</th><th class="r">Days</th></tr></thead>
+      <tbody>
+      <tr><td>1 · A picture that changes every frame, for the 3D map</td><td><span class="sz M">M</span></td><td class="r">3–4</td></tr>
+      <tr><td>2 · Menu bar inside the window</td><td><span class="sz M">M</span></td><td class="r">3–4</td></tr>
+      <tr><td>3 · Underline look for tabs</td><td><span class="sz S">S</span></td><td class="r">1</td></tr>
+      <tr><td>4 · Icon face for Segoe Fluent Icons</td><td><span class="sz S">S</span></td><td class="r">1</td></tr>
+      <tr><td>5 · Column chooser</td><td><span class="sz M">M</span></td><td class="r">2–3</td></tr>
+      <tr><td>6 · The looks behind the Theme page</td><td><span class="sz L">L</span></td><td class="r">8–10</td></tr>
+      <tr><td>7 · Three small rows on the window loop</td><td><span class="sz S">S</span></td><td class="r">1–2</td></tr>
+      <tr><td><b>Together</b></td><td></td><td class="r"><b>19–25</b></td></tr>
+      </tbody>
+    </table></div>
+  </div>
+  <div>
+    <h4>What it costs</h4>
+    <ul>
+      <li><b>The map is copied every frame.</b> Direct3D draws it as now, then the frame is read back into memory and the toolkit paints it. On a 4K screen the map is about two and a half million pixels in today's layout, so each animated frame moves about 10 MB. That is affordable, but it is new work for the CPU that today's Sprawl doesn't do, and it has to be measured during a scan, when the map changes most.</li>
+      <li><b>Job 6 is close to half of the toolkit bill.</b> Nine Theme options are looks the toolkit's controls would have to learn: four press styles, three control shapes, three chip shapes, two tick boxes, three bars, three selections, the finish, small text, text size. Other applications on the toolkit gain them too, but only Sprawl asks for them.</li>
+      <li><b>The toolkit keeps moving.</b> Seven jobs go into a repository that takes about a hundred commits a day.</li>
+    </ul>
+    <h4>What is lost</h4>
+    <p>Nothing you can see. Screen-reader support is thinner than WinUI's until job 8 is done, which you have put off for now.</p>
+  </div>
+</div>
+
+<!-- ═════════════════════════ TIER 2 ═════════════════════════ -->
+<h2 id="tier-2">Tier 2 · Same window, map in a child window</h2>
+<div class="col">
+  <p>The window is tier 1's. The difference is under the map bar: the map is a real child window with today's Direct3D surface, placed in the layout by the toolkit. Nothing is copied back, so job 1 falls away, and the map runs exactly as fast as it does now. Job 6 is left out too, which is where most of the saving comes from.</p>
+</div>
+<figure class="mock" data-screen="t2"><figcaption class="fighead"><b>Tier 2: the map in a child window</b><span class="meta">Three states: the 3D map, City, and a menu open over the map.</span></figcaption></figure>
+<div class="two">
+  <div>
+    <h4>What the toolkit must gain</h4>
+    <div class="tw" style="margin:0"><table>
+      <thead><tr><th>Job</th><th>Size</th><th class="r">Days</th></tr></thead>
+      <tbody>
+      <tr><td>2 · Menu bar inside the window</td><td><span class="sz M">M</span></td><td class="r">3–4</td></tr>
+      <tr><td>3 · Underline look for tabs</td><td><span class="sz S">S</span></td><td class="r">1</td></tr>
+      <tr><td>4 · Icon face for Segoe Fluent Icons</td><td><span class="sz S">S</span></td><td class="r">1</td></tr>
+      <tr><td>5 · Column chooser</td><td><span class="sz M">M</span></td><td class="r">2–3</td></tr>
+      <tr><td>7 · Three small rows on the window loop</td><td><span class="sz S">S</span></td><td class="r">1–2</td></tr>
+      <tr><td><b>Together</b></td><td></td><td class="r"><b>8–11</b></td></tr>
+      </tbody>
+    </table></div>
+    <h4>Sprawl's side</h4>
+    <p>A week more than tier 1. The legend, the folder names, the tooltip, the scan panel and the History panel sit on the map, and the toolkit can't draw on a child window. Sprawl draws them itself inside the child, with Direct2D on the same surface. That is a second way of drawing text and cards, which has to be kept looking like the first.</p>
+  </div>
+  <div>
+    <h4>What is lost</h4>
+    <ul>
+      <li><b>The map stands still under anything that covers it.</b> When a menu, Settings, the review sheet or a dialog overlaps the map, the toolkit hides the child and paints a still of its last frame there. Today the map keeps pulsing behind the scrim. Most people won't notice; you might.</li>
+      <li><b>Eight Theme options</b>: chips, controls, tick boxes, bars, selection, press feedback, small text and text size stay at your picks. The other 13 work, because they are colours and numbers that Sprawl sets itself.</li>
+    </ul>
+    <h4>Why it is my pick</h4>
+    <p>It keeps what makes Sprawl look like Sprawl, the 3D views included, and asks the toolkit for the least that does. And it is not a dead end: every look of job 6 that is built later gives one Theme option back, and if the still map under menus bothers you, job 1 can replace the child window without touching the rest.</p>
+  </div>
+</div>
+
+<!-- ═════════════════════════ TIER 3 ═════════════════════════ -->
+<h2 id="tier-3">Tier 3 · 2D map, the toolkit's controls, Sprawl's colours</h2>
+<div class="col">
+  <p>Sprawl's layout and its tokens, on controls exactly as the toolkit draws them. The menu becomes three buttons in the title row, which the toolkit draws itself, and the map gains that row's 40 pixels. The map is a flat cushion treemap that Sprawl computes on the CPU; the GPU code is not used at all.</p>
+</div>
+<figure class="mock" data-screen="t3"><figcaption class="fighead"><b>Tier 3: flat map, stock controls, Sprawl's colours</b><span class="meta">Three states: Tree View, the Options menu from the title row, and the Theme page cut to eight rows.</span></figcaption></figure>
+<div class="two">
+  <div>
+    <h4>What the toolkit must gain</h4>
+    <div class="tw" style="margin:0"><table>
+      <thead><tr><th>Job</th><th>Size</th><th class="r">Days</th></tr></thead>
+      <tbody>
+      <tr><td>3 · Underline look for tabs</td><td><span class="sz S">S</span></td><td class="r">1</td></tr>
+      <tr><td>7 · Three small rows on the window loop</td><td><span class="sz S">S</span></td><td class="r">1–2</td></tr>
+      <tr><td>About ten missing glyphs</td><td><span class="sz S">S</span></td><td class="r">1</td></tr>
+      <tr><td><b>Together</b></td><td></td><td class="r"><b>3–4</b></td></tr>
+      </tbody>
+    </table></div>
+    <h4>Sprawl's side</h4>
+    <p>The smallest of the first three, 8 to 10 weeks, because the map is one view and the Theme page is one card. The flat treemap exists as a layout in <code>treemap.rs</code>; its shading moves from a shader to a loop over pixels, which needs measuring at 4K.</p>
+  </div>
+  <div>
+    <h4>What is lost</h4>
+    <ul>
+      <li><b>City, Galaxy and the 17 other views</b>, with the tilt, the mirror floor and the live change pulses. About 5,000 lines of map code are dropped or parked. This is the part of Sprawl no other disk tool has.</li>
+      <li><b>Thirteen Theme options.</b> Eight need job 6. Five (tabs, table density, accent strength, contrast, folder icon colour) are fixed or left out only to keep the tier small.</li>
+      <li><b>The menu bar's behaviour:</b> moving the pointer from an open menu to the next doesn't switch.</li>
+      <li><b>The exact icon shapes</b> and the column menu.</li>
+    </ul>
+    <h4>When it makes sense</h4>
+    <p>As a fallback if the spike shows that neither the child window nor the copied frame works well enough, or as a first release of the port that the 3D views are added back to.</p>
+  </div>
+</div>
+
+<!-- ═════════════════════════ TIER 4 ═════════════════════════ -->
+<h2 id="tier-4">Tier 4 · As is</h2>
+<div class="col">
+  <p>Only what is on the toolkit's main branch today, with nothing added. This is the toolkit's own idea of an application: a navigation rail, a top bar, its palette, its rows. It is the quickest to build, and the window is no longer recognisable as Sprawl. The Cleaners state below uses the <a href="#redesign-cleaners">proposed layout</a>, since that is made of the toolkit's parts anyway.</p>
+</div>
+<figure class="mock" data-screen="t4"><figcaption class="fighead"><b>Tier 4: only what the toolkit has today</b><span class="meta">Three states: Tree View with the one-level map, Cleaners, and Settings as the toolkit's form.</span></figcaption></figure>
+<div class="two">
+  <div>
+    <h4>What the toolkit must gain</h4>
+    <p>Nothing.</p>
+    <h4>Sprawl's side</h4>
+    <p>Six to eight weeks. There is no look to match, no Theme page beyond six rows, and the map is the toolkit's own widget.</p>
+  </div>
+  <div>
+    <h4>What is lost</h4>
+    <ul>
+      <li><b>The map as a map.</b> One level of tiles, no folders inside folders, no single files, no shading. You go in and out a folder at a time.</li>
+      <li><b>Sprawl's look:</b> the Ink surfaces, the header cards, the tab row, the menu bar and 15 of 21 Theme options.</li>
+      <li><b>Your no-scrollbar rule in Settings.</b> The toolkit's inline form is one column that scrolls; its other form never scrolls but holds too little.</li>
+      <li><b>Save and Cancel in Settings</b>, unless Sprawl keeps its own copy of the values: the toolkit's form applies each change at once.</li>
+    </ul>
+    <h4>When it makes sense</h4>
+    <p>I don't think it does for a release. It is useful as the first week of any other tier: the same screens, before the looks are added.</p>
+  </div>
+</div>
+
+<!-- ═════════════════════════ JOBS ═════════════════════════ -->
+<h2 id="jobs">The toolkit jobs, in one list</h2>
+<div class="col">
+  <p>S is a day or less, M is two to four days, L is one to two weeks, for one builder with a review. All of them belong in the toolkit, so the other applications on it get them too.</p>
+</div>
+<div class="tw"><table>
+  <thead><tr><th>#</th><th>Job</th><th>Size</th><th>What is there today</th><th>What is missing</th><th>Tiers</th></tr></thead>
+  <tbody>
+  <tr><td>1</td><td><b>A picture that changes every frame</b></td><td><span class="sz M">M</span></td><td><code>picture</code> and <code>Painter::image</code> draw a caller's pixels.</td><td>Showing a new BGRA frame each tick with no rescale and no second copy, and repainting only the map's area. On the toolkit's roadmap as a "maybe" (CA11).</td><td>1</td></tr>
+  <tr><td>2</td><td><b>Menu bar inside the window</b></td><td><span class="sz M">M</span></td><td><code>menu</code> and <code>submenu</code> do everything below the bar. <code>menu_bar</code> is the Mac system bar.</td><td>The bar: Alt to light it, access keys, arrow keys, and switching menus as the pointer moves along. A drawn bar sits on a stale branch with its own fixed look.</td><td>1, 2</td></tr>
+  <tr><td>3</td><td><b>Underline look for tabs</b></td><td><span class="sz S">S</span></td><td><code>segments</code>: a filled selector bar with counts.</td><td>A second look: text tabs, a line that slides to the picked one, count pills.</td><td>1, 2, 3</td></tr>
+  <tr><td>4</td><td><b>Icon face</b></td><td><span class="sz S">S</span></td><td>Three faces in the text engine (Ui, Semibold, Mono) and drawn path glyphs.</td><td>A face for Segoe Fluent Icons, so Sprawl's 45 icons keep their shapes. The path glyphs stay for Linux.</td><td>1, 2</td></tr>
+  <tr><td>5</td><td><b>Column chooser</b></td><td><span class="sz M">M</span></td><td><code>table</code> sorts, resizes and remembers widths.</td><td>Hiding and reordering columns (roadmap L4). Optional: Sprawl could pass fewer columns itself and draw its own menu.</td><td>1, 2</td></tr>
+  <tr><td>6</td><td><b>The looks behind the Theme page</b></td><td><span class="sz L">L</span></td><td><code>appearance</code>: light or dark, accent, corner radius, shadow strength, motion.</td><td>Press feedback (4), control shapes (3), chip shapes (3), tick boxes (2), bars (3), selection (3), the finish, small text, text size. Each is a parameter on a control's drawing.</td><td>1</td></tr>
+  <tr><td>7</td><td><b>Three small rows on the window loop</b></td><td><span class="sz S">S</span></td><td>The shared loop that five applications use.</td><td>An event when the window moves, one call that cancels held presses, and the dark title bar following a settings change (roadmap W12 to W14).</td><td>1, 2, 3</td></tr>
+  <tr><td>8</td><td><b>Screen readers</b></td><td><span class="sz M">M</span></td><td>UI Automation through AccessKit; 50 scripted checks pass.</td><td>Picking several rows, and a pass with Narrator by a person. Optional in every tier, since you put accessibility off.</td><td>any</td></tr>
+  <tr><td>9</td><td><b>Settings layout for the redesign</b></td><td><span class="sz S">S</span></td><td><code>settings::Form::inline</code> is one column; <code>settings::pages</code> is a flat list of pages.</td><td>Two columns of cards for form A, or nested entries in the list for form B. Only if the Settings redesign is built on the toolkit's form.</td><td>with the redesign</td></tr>
+  </tbody>
+</table></div>
+
+<!-- ═════════════════════════ THEME ═════════════════════════ -->
+<h2 id="theme-options">The Theme page, option by option</h2>
+<div class="col">
+  <p>The Theme page has 21 options today. Which of them survive depends on whether an option is a colour or a number that Sprawl hands over, or a look that the toolkit's controls have to draw. "Fixed" means the window keeps your current pick and the option is not offered.</p>
+</div>
+<div class="tw"><table>
+  <thead><tr><th>Group</th><th>Option</th><th>Your pick</th><th class="c">Tier 1</th><th class="c">Tier 2</th><th class="c">Tier 3</th><th class="c">Tier 4</th></tr></thead>
+  <tbody>
+  <tr><td rowspan="8">Colour</td><td>Light or dark</td><td>Like Windows</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c yes">yes</td></tr>
+  <tr><td>Accent</td><td>Windows accent</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c yes">yes</td></tr>
+  <tr><td>Accent strength</td><td>As Windows gives it</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c opt">left out</td><td class="c no">toolkit's</td></tr>
+  <tr><td>Surfaces</td><td>Ink</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c no">toolkit's</td></tr>
+  <tr><td>Backdrop</td><td>Solid</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c yes">yes</td></tr>
+  <tr><td>Contrast</td><td>Normal</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c opt">left out</td><td class="c no">toolkit's</td></tr>
+  <tr><td>Risk colours</td><td>Standard</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c no">fixed</td></tr>
+  <tr><td>Folder icons</td><td>Classic yellow</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c opt">left out</td><td class="c no">fixed</td></tr>
+  <tr><td rowspan="7">Shape</td><td>Corners</td><td>4 / 8</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c yes">yes</td></tr>
+  <tr><td>Chips</td><td>Pills</td><td class="c yes">job 6</td><td class="c no">fixed</td><td class="c no">fixed</td><td class="c no">toolkit's</td></tr>
+  <tr><td>Tabs</td><td>Underline</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c no">fixed</td><td class="c no">a rail</td></tr>
+  <tr><td>Controls</td><td>Outlined</td><td class="c yes">job 6</td><td class="c no">fixed</td><td class="c no">fixed</td><td class="c no">toolkit's</td></tr>
+  <tr><td>Tick boxes</td><td>Square</td><td class="c yes">job 6</td><td class="c no">fixed</td><td class="c no">fixed</td><td class="c no">toolkit's</td></tr>
+  <tr><td>Bars</td><td>Solid</td><td class="c yes">job 6</td><td class="c no">fixed</td><td class="c no">fixed</td><td class="c no">toolkit's</td></tr>
+  <tr><td>Selection</td><td>Fill</td><td class="c yes">job 6</td><td class="c no">fixed</td><td class="c no">fixed</td><td class="c no">toolkit's</td></tr>
+  <tr><td rowspan="3">Feel</td><td>Press feedback</td><td>Lift and sink</td><td class="c yes">job 6</td><td class="c no">fixed</td><td class="c no">fixed</td><td class="c no">toolkit's</td></tr>
+  <tr><td>Motion</td><td>Subtle</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c yes">yes</td></tr>
+  <tr><td>Finish</td><td>Soft depth</td><td class="c yes">job 6</td><td class="c yes">shadow strength</td><td class="c yes">shadow strength</td><td class="c yes">shadow strength</td></tr>
+  <tr><td rowspan="3">Text and space</td><td>Small text</td><td>13 px, lead words</td><td class="c yes">job 6</td><td class="c no">fixed</td><td class="c no">fixed</td><td class="c no">toolkit's</td></tr>
+  <tr><td>Text size</td><td>100%</td><td class="c yes">job 6</td><td class="c no">fixed</td><td class="c no">fixed</td><td class="c no">toolkit's</td></tr>
+  <tr><td>Table density</td><td>Compact</td><td class="c yes">yes</td><td class="c yes">yes</td><td class="c no">fixed</td><td class="c no">toolkit's</td></tr>
+  <tr><td colspan="3"><b>Options offered</b></td><td class="c"><b>21</b></td><td class="c"><b>13</b></td><td class="c"><b>8</b></td><td class="c"><b>6</b></td></tr>
+  </tbody>
+</table></div>
+<div class="col">
+  <p>Two things are easier here than in WinUI whatever the tier. A pick no longer rebuilds the page, so the focus stays where it was. And light is a second set of colours, where today it is a rewrite of the page followed by a reload.</p>
+</div>
+
+<!-- ═════════════════════════ REDESIGNS ═════════════════════════ -->
+<h2 id="redesigns">Three redesigns: Advisor, Cleaners, Settings</h2>
+<div class="col">
+  <p>These don't depend on the tier, or on the port at all: each could be built in today's WinUI Sprawl. They are drawn in Sprawl's own look. Where a part maps onto something the toolkit has, the note says which.</p>
+  <p>The Advisor and Cleaners get <b>one layout to learn for both tabs</b>: a summary at the top, a list of kinds at the left, the items in the middle, one pane at the right for details or the AI, and one bar at the bottom that keeps its shape. The review of what will be deleted moves out of that bar into a sheet with room for it.</p>
+</div>
+<div class="ia">
+  <div><h4>Advisor today</h4>
+    <div class="box hot"><b>Headline</b>: four totals, each counted differently</div>
+    <div class="box">Section chips: Findings · Growth · Remembered</div>
+    <div class="box">Sort chips · Show chips · Find duplicate files</div>
+    <div class="box"><b>One scrolling list</b>
+      <div class="box hot">Eight kinds of group in it: findings, Cleaners, left behind, build outputs, do it yourself, worth knowing, unseen space, held back</div>
+      <div class="box hot">A picked row opens in place, with seven buttons</div></div>
+    <div class="box hot"><b>AI column</b>: a provider card, a suggestion card, a chat card</div>
+    <div class="box hot"><b>Bar</b> that folds and changes shape, and holds the review in a 190 px list</div>
+  </div>
+  <div><h4>Advisor and Cleaners, proposed</h4>
+    <div class="box new"><b>Summary</b>: one total, one bar, one legend</div>
+    <div class="box"><b>Three columns</b>
+      <div class="box new"><b>Rail</b>: every kind with its count and size, grouped by who does the work</div>
+      <div class="box new"><b>List</b>: groups with a tick box each; picking a row doesn't move anything</div>
+      <div class="box new"><b>Pane</b>: Details, or Ask the AI, for the picked row</div></div>
+    <div class="box new"><b>Bar</b>: Pick → Review → Clean, always the same shape</div>
+    <div class="box new"><b>Review</b>: a sheet over the window, grouped by what happens to each item</div>
+  </div>
+  <div><h4>Settings today, and proposed</h4>
+    <div class="box">Card over the window, 940 × 680
+      <div class="box">Rail: nine sections</div>
+      <div class="box hot">A "Section" dropdown in the page picks one of up to six groups</div>
+      <div class="box hot">Theme: a Preset dropdown above a Customise dropdown</div></div>
+    <div class="box new"><b>A</b>: a full page; every group of a section is a card on it</div>
+    <div class="box new"><b>B</b>: today's card; the groups are rows under their section in the rail</div>
+  </div>
+</div>
+
+<h3 id="redesign-advisor">Advisor</h3>
+<div class="col">
+  <p>You said it is hard to get your head around, and the recorded reviews agree on why. The usability pass still lists "the Advisor still has no room: 1.5 findings visible" as open. The design review found that "the first finding barely fit above a tall empty tray" and that two AI prompts competed with one finding. The mockup of today's tab shows the causes.</p>
+</div>
+<figure class="mock" data-screen="adv-now"><figcaption class="fighead"><b>Advisor today (1.0.16)</b><span class="meta">Redrawn with an example scan. Red marks are the problems.</span></figcaption></figure>
+<figure class="mock" data-screen="adv-new"><figcaption class="fighead"><b>Advisor, proposed</b><span class="meta">Seven states follow one clean-up from picking to the result.</span></figcaption></figure>
+<div class="two">
+  <div>
+    <h4>What changes</h4>
+    <ul>
+      <li><b>One number at the top.</b> The total says what it counts, the bar splits it by what cleaning costs you, and what is left out is named beside it.</li>
+      <li><b>A rail in place of three rows of chips and eight group headings.</b> It is the table of contents, and it sorts the kinds by who does the work: Sprawl, you, or nobody.</li>
+      <li><b>The list keeps its shape.</b> Picking a row shows its details at the right. Nothing opens in place and pushes the rest away, so eight or nine findings are in view where two are today.</li>
+      <li><b>The AI is a tab of the right pane.</b> No column, card or strip of its own. "Ask the AI about this" carries the picked finding there.</li>
+      <li><b>One bar, three steps.</b> Pick, Review, Clean: the bar says where you are and has one main button.</li>
+      <li><b>The review is a sheet.</b> Every item fits, with free space before and after and the Recycle Bin part shown apart.</li>
+      <li><b>Cleaners are not repeated here.</b> "Application caches" in the rail opens the Cleaners tab, so the same cache can't be ticked in two places.</li>
+    </ul>
+  </div>
+  <div>
+    <h4>What stays</h4>
+    <ul>
+      <li>Every finding, every safety check and every text about risk. No rule changes.</li>
+      <li>The review grouped by what happens to an item, the most final first, and the red button that names the action. Both came from the design review and work.</li>
+      <li>Keep it, Not now and what the Advisor remembers.</li>
+      <li>Growth and Remembered, as two entries at the foot of the rail.</li>
+    </ul>
+    <h4>Toolkit parts</h4>
+    <p><code>controls::stackbar</code>, <code>rail</code>, <code>sections</code> over <code>rows</code>, <code>propgrid</code>, <code>feed</code>, <code>stepper</code>, <code>overlay::Sheet</code>. All on main.</p>
+    <h4>Size</h4>
+    <p>In WinUI today, Advisor and Cleaners together are about four to six weeks: <code>advisor.rs</code>, <code>cleanup.rs</code> and <code>cleaners.rs</code> are 10,000 lines between them. Inside a port they cost little extra, since those screens are rewritten anyway. The review sheet is the step that confirms a deletion, so it goes through your outside review either way.</p>
+  </div>
+</div>
+
+<h3 id="redesign-cleaners">Cleaners</h3>
+<div class="col">
+  <p>The Cleaners tab has the Advisor's problems in a smaller space: three columns, a fold-out bar, and applications and their parts drawn as the same kind of card. Unknown applications, AI proposals, community cleaners and Privacy are more cards at the very end of one list.</p>
+</div>
+<figure class="mock" data-screen="cl-now"><figcaption class="fighead"><b>Cleaners today (1.0.16)</b><span class="meta">Redrawn with example data. Red marks are the problems.</span></figcaption></figure>
+<figure class="mock" data-screen="cl-new"><figcaption class="fighead"><b>Cleaners, proposed</b><span class="meta">Three states: applications, privacy cleaners, and where cleaners come from.</span></figcaption></figure>
+<div class="two">
+  <div>
+    <h4>What changes</h4>
+    <ul>
+      <li><b>The Advisor's layout, unchanged.</b> Summary, rail, list, pane, bar. Whoever has learned one tab knows the other.</li>
+      <li><b>Kinds of application are in the rail</b> with counts and sizes, so one kind can be shown alone.</li>
+      <li><b>Applications and parts are one outline with columns.</b> A part is a row under its application, not another card.</li>
+      <li><b>Privacy and the sources of cleaners have their own entries</b> in the rail, in place of cards after everything else.</li>
+      <li><b>The same bar and the same review sheet</b> as the Advisor. Preview stays as a button.</li>
+    </ul>
+  </div>
+  <div>
+    <h4>What stays</h4>
+    <ul>
+      <li>Every cleaner definition and every rule about what is ticked for you.</li>
+      <li>The privacy warning and its texts, and that nothing there is ever ticked for you.</li>
+      <li>"Tick my usual ones", the keep-days link and the backup before a browser database is edited.</li>
+    </ul>
+    <h4>Toolkit parts</h4>
+    <p><code>outline</code>, <code>table</code> with its tick column, <code>rail</code>, <code>controls::stackbar</code>, <code>settings::Form</code> rows for the community switch. All on main.</p>
+  </div>
+</div>
+
+<h3 id="redesign-settings">Settings</h3>
+<div class="col">
+  <p>You called the separate dropdowns in pages terrible. They exist because of a rule you set and still want: Settings must never scroll. The audit of 26 November found that "the layout cannot meet the no-scrollbar rule" in a 680-pixel card and proposed paged sub-groups. Those sub-groups became the "Section" dropdown, and on the Theme page the Preset and Customise dropdowns. The fault is using a dropdown, which looks like a setting, to move between views.</p>
+</div>
+<figure class="mock" data-screen="set-now"><figcaption class="fighead"><b>Settings today (1.0.16)</b><span class="meta">Three states. Red marks are the problems.</span></figcaption></figure>
+<div class="col">
+  <p>Two ways to fix it, both without a dropdown for moving around and both without a scrollbar.</p>
+  <h4>A · A full page, every group a card</h4>
+  <p>Settings takes the whole window. The rail lists the nine sections and opens the picked one to show its groups; the page shows all of that section's groups at once, as headed cards in two columns. Cleaning has 16 settings in six groups and fits at 1360 × 860, and so do the 21 options of the Theme page. All nine sections are drawn below.</p>
+</div>
+<figure class="mock" data-screen="set-new"><figcaption class="fighead"><b>Settings, proposed A: a full page</b><span class="meta">All nine sections. Each shows every one of its groups.</span></figcaption></figure>
+<div class="col">
+  <h4>B · Today's card, with the groups in the rail</h4>
+  <p>The smaller change. The card and its size stay. The groups that the dropdown hid become rows under their section in the rail, and the title says where you are. One group shows at a time, as today, so it fits any window size.</p>
+</div>
+<figure class="mock" data-screen="set-card"><figcaption class="fighead"><b>Settings, proposed B: the card, with groups in the rail</b><span class="meta">Three states.</span></figcaption></figure>
+<div class="tw"><table>
+  <thead><tr><th></th><th>A · Full page</th><th>B · Card with groups in the rail</th></tr></thead>
+  <tbody>
+  <tr><td><b>Seen at once</b></td><td>Every setting of a section</td><td>One group, as today</td></tr>
+  <tr><td><b>Smallest window it fits</b></td><td>About 1100 × 760. Below that the two columns become one and the largest sections would need form B's paging.</td><td>Any size Sprawl allows</td></tr>
+  <tr><td><b>Find a setting</b></td><td>Lights the row on the page</td><td>Jumps to the group and lights the row</td></tr>
+  <tr><td><b>The window behind</b></td><td>Hidden; Back returns to it</td><td>Visible behind the scrim, so a Theme pick shows on the real window</td></tr>
+  <tr><td><b>Size in WinUI today</b> (a guess)</td><td>One and a half to two weeks</td><td>Three to five days</td></tr>
+  <tr><td><b>On the toolkit</b></td><td><code>settings::Form::inline</code> in two columns (job 9)</td><td><code>settings::pages</code> with nested entries (job 9). It already refuses to scroll: a test fails if a page doesn't fit.</td></tr>
+  </tbody>
+</table></div>
+<div class="col">
+  <p>I would build A, with B's rail. On the Theme page I would keep B's card, because seeing a pick on the real window behind the card is worth more there than seeing all 21 options at once. Save and Cancel stay in both; the audit's finding that they don't mean the same thing on every page is a separate fix.</p>
+</div>
+
+<!-- ═════════════════════════ RECOMMENDATION ═════════════════════════ -->
+<h2 id="pick">Recommendation, risks and a first step</h2>
+<div class="col">
+  <h3>What I would do</h3>
+  <ol>
+    <li><b>Keep the port on hold.</b> Your condition was that the toolkit calms down. By its commit count it hasn't.</li>
+    <li><b>Build Settings form B now, in WinUI.</b> It is three to five days, it removes the dropdowns you dislike, and its layout carries over to any tier unchanged.</li>
+    <li><b>Hold the Advisor and Cleaners redesign until the port is decided.</b> It is four to six weeks of XAML that a port would rewrite. If the port is more than a few months away, build it now; the layout and the texts carry over even though the XAML doesn't.</li>
+    <li><b>When the port is taken up, aim at tier 2</b> and start with the spike below.</li>
+    <li><b>Raise it to tier 1 afterwards</b>, one look of job 6 at a time, for as long as each option seems worth its day or two.</li>
+  </ol>
+
+  <h3>The first step: a one-week spike</h3>
+  <p>One screen on the toolkit: Tree View with the types table and the 3D map in a child window, on a real scan of 1.2 million files. Measure four things against 1.0.16: time to the first painted frame, scrolling the tree, resizing the window, and the map during a scan. Then copy the frame back instead (tier 1's way) and measure the map again. That answers the two open questions, drawing on the CPU at 4K and where the map lives, before any screen is committed to. Nothing built for the spike is thrown away in tiers 1 or 2.</p>
+
+  <h3>Risks</h3>
+  <ul>
+    <li><b>A moving toolkit.</b> A hundred commits a day means its API shifts under a port that takes three months. Pin a commit and move the pin on purpose, as the other applications do.</li>
+    <li><b>Drawing on the CPU at 4K.</b> The toolkit's own numbers are good (a full repaint of a 510 × 1728 panel in under a millisecond), but nobody has measured a window of Sprawl's size with a million-row table in it.</li>
+    <li><b>The size of the rewrite.</b> About 30,000 lines in any tier. The scanner and the rules don't change, but every screen is new code, and the clean-up dialogs are part of what your outside review has to see again.</li>
+    <li><b>Two ways of drawing in tier 2.</b> What sits on the map is drawn by Sprawl in Direct2D, the rest by the toolkit. They have to be kept looking the same.</li>
+    <li><b>Screen readers.</b> WinUI's controls are tested with Narrator by Microsoft. The toolkit's have never been tried with it.</li>
+    <li><b>My estimates.</b> The days and weeks here are judgement, not measurement. The spike is what would turn the map's numbers into facts.</li>
+  </ul>
+
+  <h3>What you get for it, in any tier</h3>
+  <ul>
+    <li>No Windows App Runtime to install, and no 55,000-line bindings file to compile.</li>
+    <li>A first frame without parsing XAML strings, which is what you put first.</li>
+    <li>Every look reachable, because nothing is a sealed template: the menu shadows, the row flashes and the reload on a theme change were all fights with WinUI.</li>
+    <li>Drawing that is tested pixel for pixel, so a look that breaks shows up in a test.</li>
+  </ul>
+</div>
+
+</div>
+<script src="mock.js"></script>
+<script src="screens-redesign.js"></script>
+<script src="screens-tiers.js"></script>
+<script>Mock.start();</script>
+</body>
+</html>

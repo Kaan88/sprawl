@@ -83,7 +83,8 @@ struct Live {
 pub struct Progress {
     #[cfg(test)]
     pub(crate) wof_probes: AtomicU64,
-    excluded: Vec<String>,
+    excluded: std::sync::OnceLock<Vec<String>>,
+    excluded_paths: std::sync::OnceLock<Vec<std::path::PathBuf>>,
     files: AtomicU64,
     folders: AtomicU64,
     bytes: AtomicU64,
@@ -130,10 +131,26 @@ impl Progress {
 
     /// Exact absolute folder scopes, omitted before enumeration. Immutable for this scan.
     pub fn with_exclusions(paths: &[std::path::PathBuf]) -> Arc<Self> {
-        Arc::new(Self { excluded: paths.iter().map(|p| exclusion_key(p)).collect(), ..Self::default() })
+        let progress = Self::new();
+        progress.set_exclusions(paths);
+        progress
     }
 
-    pub fn has_exclusions(&self) -> bool { !self.excluded.is_empty() }
+    /// Install the policy once, before handing this progress to a scanner.
+    pub fn set_exclusions(&self, paths: &[std::path::PathBuf]) {
+        self.excluded.get_or_init(|| {
+            self.excluded_paths.get_or_init(|| paths.to_vec());
+            paths.iter().map(|p| exclusion_key(p)).collect()
+        });
+    }
+
+    fn exclusions(&self) -> &[String] { self.excluded.get().map_or(&[], Vec::as_slice) }
+
+    pub fn exclusion_paths(&self) -> &[std::path::PathBuf] {
+        self.excluded_paths.get().map_or(&[], Vec::as_slice)
+    }
+
+    pub fn has_exclusions(&self) -> bool { !self.exclusions().is_empty() }
 
     /// Record, from the handle the scan opened `root` with, whether it is on the network:
     /// `Some(true)` a share or a network drive, `Some(false)` a drive of this PC, `None` it
@@ -154,18 +171,18 @@ impl Progress {
     }
 
     pub fn excludes(&self, path: &std::path::Path) -> bool {
-        if self.excluded.is_empty() { return false; }
-        if self.excluded.iter().any(|p| p == UNREADABLE_POLICY) { return true; }
+        if self.exclusions().is_empty() { return false; }
+        if self.exclusions().iter().any(|p| p == UNREADABLE_POLICY) { return true; }
         let key = exclusion_key(path);
-        if key.starts_with(r"\\") && self.excluded.iter().any(|p| p == REMOTE_UNKNOWN) { return true; }
-        self.excluded.iter().any(|p| key == *p || key.strip_prefix(p).is_some_and(|s| s.starts_with('\\')))
+        if key.starts_with(r"\\") && self.exclusions().iter().any(|p| p == REMOTE_UNKNOWN) { return true; }
+        self.exclusions().iter().any(|p| key == *p || key.strip_prefix(p).is_some_and(|s| s.starts_with('\\')))
     }
 
     /// Some excluded scope lies strictly inside `path`: its children need checking.
     pub(crate) fn exclusion_inside(&self, path: &std::path::Path) -> bool {
-        if self.excluded.is_empty() { return false; }
+        if self.exclusions().is_empty() { return false; }
         let key = exclusion_key(path);
-        self.excluded.iter().any(|p| p.strip_prefix(&key).is_some_and(|s| s.starts_with('\\') && s.len() > 1))
+        self.exclusions().iter().any(|p| p.strip_prefix(&key).is_some_and(|s| s.starts_with('\\') && s.len() > 1))
     }
 
     /// A consistent-enough copy for drawing. Cheap: one short lock.

@@ -742,7 +742,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sprawl-walk-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        // temp_dir() can be an 8.3 short name (as on a runner) while a scan says every folder
+        // the long way: the test's own paths must say it the same way
+        crate::canonical_root(&dir)
     }
 
     #[test]
@@ -894,13 +896,22 @@ mod tests {
         let excluded = dir.join("skip");
         let p = Progress::with_exclusions(&[excluded.clone()]);
         let tree = crate::scan_auto(&dir, &p).unwrap();
-        assert_eq!(tree.method, ScanMethod::Walk);
+        // an elevated machine reads the whole volume through the MFT instead, and the same
+        // exclusions hold there; where there is no MFT read to be had the scan walks
+        if !crate::is_elevated() {
+            assert_eq!(tree.method, ScanMethod::Walk);
+        }
         assert_eq!(tree.nodes[ROOT].size, 7);
         assert_eq!(tree.nodes[ROOT].files, 1);
         assert!(!tree.nodes.iter().any(|n| n.name == "skip" || n.name == "secret"));
         assert_eq!(walk(&excluded, &p).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        let many = crate::scan_many(&[dir.clone(), dir.join("skip-other")], &Progress::with_exclusions(&[excluded])).unwrap();
-        assert_eq!(many.nodes[ROOT].size, 14);
+        let p = Progress::with_exclusions(std::slice::from_ref(&excluded));
+        let many = crate::scan_many_inventory(&[dir.clone(), dir.join("skip-other")], &p).unwrap();
+        // The second pick is inside the first. The non-excluded file still appears only once.
+        assert_eq!((many.nodes[ROOT].size, many.nodes[ROOT].files), (7, 1));
+        let p = Progress::with_exclusions(std::slice::from_ref(&excluded));
+        let error = crate::scan_many_inventory(&[dir.clone(), excluded], &p).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         fs::remove_dir_all(dir).unwrap();
     }
 

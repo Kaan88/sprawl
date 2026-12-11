@@ -18,6 +18,7 @@ pub mod setup;
 pub mod recovery;
 pub mod processes;
 pub mod machine;
+pub mod lifecycle;
 
 pub use manifest::{newer, parse_version, setup_name, sha256_hex, valid_name, verify, FileEntry, Manifest};
 

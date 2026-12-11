@@ -130,6 +130,46 @@ pub fn scan_root(path: &Path, allow_wof: bool) -> io::Result<ScanRoot> {
     Ok(ScanRoot { path: d.path.clone(), pinned: Some(d) })
 }
 
+struct ScanRootKey {
+    path: PathBuf,
+    volume_path: Option<PathBuf>,
+    identity: Option<(u64, u128)>,
+}
+
+impl ScanRootKey {
+    fn of(root: &ScanRoot) -> Self {
+        let dir = root.pinned.as_ref();
+        let path = dir.and_then(|d| final_path(d.handle().ok()?).ok()).unwrap_or_else(|| root.path.clone());
+        Self {
+            path: PathBuf::from(crate::root_spelling(&path)),
+            volume_path: dir.and_then(|d| d.volume_path().ok()),
+            identity: dir.and_then(|d| d.identity().ok()),
+        }
+    }
+
+    fn covered_by(&self, other: &Self, earlier: bool) -> bool {
+        let volumes = self.volume_path.as_deref().zip(other.volume_path.as_deref());
+        let (path, parent) = volumes.unwrap_or((&self.path, &other.path));
+        let same_volume = volumes.is_none_or(|(a, b)| a.components().next() == b.components().next());
+        let same_file = same_volume && self.identity.is_some() && self.identity == other.identity;
+        if path == parent || same_file {
+            earlier
+        } else {
+            path.starts_with(parent)
+        }
+    }
+}
+
+/// Keep the outermost roots, using exact resolved components and file IDs when available.
+/// Keep the existing pins alive for the retained roots. Equal selections keep the first pick.
+pub(crate) fn disjoint_scan_roots(roots: Vec<ScanRoot>) -> Vec<ScanRoot> {
+    let keys: Vec<_> = roots.iter().map(ScanRootKey::of).collect();
+    roots.into_iter().enumerate().filter_map(|(i, root)| {
+        let covered = keys.iter().enumerate().any(|(j, other)| i != j && keys[i].covered_by(other, j < i));
+        (!covered).then_some(root)
+    }).collect()
+}
+
 pub fn final_path(file: &File) -> io::Result<PathBuf> {
     final_path_as(file, 0)
 }
@@ -183,6 +223,8 @@ extern "system" {
     fn RtlNtStatusToDosError(status: i32) -> u32;
     fn NtSetInformationFile(handle: *mut core::ffi::c_void, io: *mut IoStatus, info: *const core::ffi::c_void, len: u32, class: u32) -> i32;
     fn NtQueryVolumeInformationFile(handle: *mut core::ffi::c_void, io: *mut IoStatus, info: *mut core::ffi::c_void, len: u32, class: u32) -> i32;
+    fn NtQueryDirectoryFile(handle: *mut core::ffi::c_void, event: *mut core::ffi::c_void, apc: *mut core::ffi::c_void, context: *mut core::ffi::c_void,
+        io: *mut IoStatus, info: *mut core::ffi::c_void, len: u32, class: u32, single: u8, name: *const UnicodeString, restart: u8) -> i32;
 }
 
 /// Whether the volume `f` was opened on is reached through the network, asked of that handle
@@ -257,6 +299,38 @@ fn open_rel_with(dir: &File, name: &str, access: u32, share: u32, how: Dispositi
     }
     // SAFETY: a fresh handle from NtCreateFile.
     Ok((unsafe { File::from_raw_handle(h.cast()) }, status_block.info == 2))
+}
+
+/// Metadata of one plain file, queried through an open directory. No handle to the
+/// file itself is opened, so a writer may replace it even while this lookup is in progress.
+pub struct EntryMetadata {
+    pub id: Option<(u64, u128)>,
+    pub len: u64,
+    pub written_at: u64,
+}
+
+pub fn entry_metadata(folder: &File, name: &str) -> io::Result<EntryMetadata> {
+    check_plain(folder, Kind::Folder)?;
+    let wide = plain_name(name)?;
+    let name = UnicodeString { len: (wide.len() * 2) as u16, max: (wide.len() * 2) as u16, buf: wide.as_ptr() };
+    let mut io = IoStatus { status: 0, info: 0 };
+    // FILE_ID_EXTD_DIR_INFORMATION, including room for a name of up to 255 UTF-16 units.
+    let mut data = [0u64; 75];
+    let null = std::ptr::null_mut();
+    // SAFETY: the handle is synchronous, and the input name and output buffer live for the call.
+    let status = unsafe { NtQueryDirectoryFile(folder.as_raw_handle().cast(), null, null, null, &mut io,
+        data.as_mut_ptr().cast(), std::mem::size_of_val(&data) as u32, 60, 1, &name, 1) };
+    if status < 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32));
+    }
+    let attrs = data[7] as u32;
+    const UNAVAILABLE: u32 = crate::attr::DIRECTORY | crate::attr::REPARSE_POINT | 0x1000 | 0x0004_0000 | 0x0040_0000;
+    if io.info < 88 || attrs & UNAVAILABLE != 0 {
+        return Err(io::Error::other("Not a plain local file"));
+    }
+    let file_id = u128::from(data[9]) | (u128::from(data[10]) << 64);
+    let id = volume_id(folder).filter(|_| file_id != 0).map(|volume| (volume, file_id));
+    Ok(EntryMetadata { id, len: data[5], written_at: data[3] })
 }
 
 /// Attributes of an open handle (FILE_ATTRIBUTE_TAG_INFO).
@@ -729,6 +803,11 @@ impl Drop for OwnedDir {
 /// handle as itself (a link anywhere is an error, never followed) and held while it is read.
 /// None only when a name on the way, or the file, is genuinely not there. At most `max` bytes.
 pub fn read_checked(trusted: &Path, below: &[&str], name: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
+    read_checked_with(trusted, below, name, max, |_| ()).map(|read| read.map(|(bytes, ())| bytes))
+}
+
+/// Read a checked file and inspect its open handle before releasing it.
+pub fn read_checked_with<T>(trusted: &Path, below: &[&str], name: &str, max: u64, inspect: impl FnOnce(&File) -> T) -> io::Result<Option<(Vec<u8>, T)>> {
     use std::io::Read;
     let mut held = directory(trusted)?;
     for part in below {
@@ -747,7 +826,8 @@ pub fn read_checked(trusted: &Path, below: &[&str], name: &str, max: u64) -> io:
     let mut bytes = Vec::new();
     (&mut file).take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max { return Err(io::Error::other("The file is bigger than expected")); }
-    Ok(Some(bytes))
+    let inspected = inspect(&file);
+    Ok(Some((bytes, inspected)))
 }
 
 pub struct LocalFile {
@@ -896,6 +976,26 @@ mod owned_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_root_keys_use_identity_within_a_volume_and_exact_resolved_components() {
+        let root = |path: &str, volume: Option<&str>, identity| ScanRootKey {
+            path: path.into(), volume_path: volume.map(PathBuf::from), identity,
+        };
+        let first = root(r"C:\Sample", Some(r"\\?\Volume{one}\Sample"), Some((12, 34)));
+        let alias = root(r"X:\Alias", Some(r"\\?\Volume{one}\Alias"), Some((12, 34)));
+        let other = root(r"D:\Sample", Some(r"\\?\Volume{two}\Sample"), Some((12, 34)));
+        let child = root(r"X:\Child", Some(r"\\?\Volume{one}\Sample\Child"), Some((12, 45)));
+        assert!(alias.covered_by(&first, true));
+        assert!(!first.covered_by(&alias, false));
+        assert!(!other.covered_by(&first, true));
+        assert!(child.covered_by(&first, false));
+
+        let distinct_case = root(r"C:\SAMPLE", None, None);
+        let exact_child = root(r"C:\Sample\Child", None, None);
+        assert!(!distinct_case.covered_by(&first, true));
+        assert!(exact_child.covered_by(&first, false));
+    }
     #[test]
     fn a_file_is_measured_on_itself_compressed_or_not() {
         let dir = std::env::temp_dir().join(format!("sprawl-on-disk-{}", std::process::id()));

@@ -436,7 +436,9 @@ thumbnails and the preview pane: costly, against the audit decision, or not what
 
 ---
 
-## Port to mdshared-ui (on hold)
+## Port to mdshared-ui (decided, waiting for the go)
+
+**Update, 2026-12-09:** a second report compared four tiers ([docs/mockups/port-mdshared-2026-12-09/index.html](../mockups/port-mdshared-2026-12-09/index.html)). The user decided on tier 1 (near 1:1) with the redesigned Advisor, Cleaners and Settings. The plan is [plan-port-mdshared.md](plan-port-mdshared.md); nothing starts before the user's go. The text below is the first review and its gap list is out of date.
 
 Reviewed on 2026-11-25. The question was moving Sprawl from WinUI 3 to the in-house toolkit (Kaan88/markdown-shared-rs, crate mdshared-ui, drawn on the CPU). The review, with two mockups, is in [docs/mockups/port-mdshared-2026-11-25/index.html](../mockups/port-mdshared-2026-11-25/index.html). Mockup A is today's layout redrawn, and every part is marked ready, on a branch, drawn by hand, or still to build. Mockup B is a compact-chrome alternative.
 

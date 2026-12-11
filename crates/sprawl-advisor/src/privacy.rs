@@ -44,7 +44,7 @@ use crate::finding::{Action, Finding, Remedy, Risk, Source};
 
 pub(crate) mod edit;
 
-pub use edit::{backup_root, FORMS_VERSIONS, KEEP_BACKUPS, PLACES_VERSIONS};
+pub use edit::{backup_root, FORMS_VERSIONS, KEEP_BACKUPS, PLACES_VERSIONS, UNCLEAN};
 pub(crate) use edit::rows as edit_rows;
 
 /// The settings key the app stores the switch under, and passes in as `privacy_cleaners`.
@@ -54,6 +54,13 @@ pub const SETTING: &str = "privacyCleaners";
 /// The files that belong to a database and go with it or not at all: SQLite's rollback journal,
 /// write-ahead log and shared-memory index.
 pub const SIDE_FILES: &[&str] = &["-journal", "-wal", "-shm"];
+
+/// What an edit's count of `rows` says, in the finding and in the confirmation: "Up to 23 rows
+/// would go". Never "at least": the edit takes them in one transaction, which a table Sprawl
+/// doesn't know (or a browser starting) rolls back whole ([`edit::rows`]).
+pub fn rows_words(rows: u64) -> String {
+    format!("Up to {rows} row{} would go", if rows == 1 { "" } else { "s" })
+}
 
 /// Words no privacy text may use: each says or implies that the files are beyond recovery, or
 /// that removing them is without cost. For the app's own wording as well as this file's.
@@ -331,12 +338,24 @@ pub fn parts_of(cleaner: &str) -> impl Iterator<Item = &'static PrivacyPart> + '
 /// The privacy cleaners as the Cleaners section lists them (one per browser, its parts class
 /// privacy, closed = must). For `cleaners::catalogue_with` when the setting is on.
 pub fn catalogue() -> Vec<CleanerDef> {
+    catalogue_with_locations(None)
+}
+
+/// Privacy definitions with paths rooted in the supplied profile.
+pub fn catalogue_for(places: &Places) -> Vec<CleanerDef> {
+    catalogue_with_locations(Some(places))
+}
+
+fn catalogue_with_locations(places: Option<&Places>) -> Vec<CleanerDef> {
     BROWSERS
         .iter()
         .map(|b| {
-            let base = match b.kind {
-                Kind::Chromium => format!(r"%LOCALAPPDATA%\{}", b.profiles),
-                Kind::Firefox => format!(r"%APPDATA%\{}", b.profiles),
+            let base = match places {
+                Some(places) => places.profiles(b).display().to_string(),
+                None => match b.kind {
+                    Kind::Chromium => format!(r"%LOCALAPPDATA%\{}", b.profiles),
+                    Kind::Firefox => format!(r"%APPDATA%\{}", b.profiles),
+                },
             };
             let parts: Vec<PartDef> = parts_of(b.cleaner)
                 .map(|p| PartDef {
@@ -451,14 +470,38 @@ pub fn find(tree: &Tree) -> Vec<Finding> {
 }
 
 pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
+    find_all_in(tree, places).0
+}
+
+/// A fixture's profile names come from its inventory. Reading a browser's settings is
+/// unnecessary for the fixture's findings and could follow a replaced directory. No database
+/// is read and no side file looked at: an edit is never offered from a fixture.
+pub(crate) fn find_fixture(tree: &Tree, places: &Places) -> Vec<Finding> {
+    find_with(tree, places, |_, _| HashMap::new(), |_, _| None, |_| false).0
+}
+
+/// [`find_in`], and the parts held before any check, each with why: a database edit whose
+/// browser left a log beside it ([`edit::UNCLEAN`]), shown with no figure and no action.
+pub(crate) fn find_all_in(tree: &Tree, places: &Places) -> (Vec<Finding>, Vec<(Finding, String)>) {
+    find_with(tree, places, profile_names, edit::rows, edit::unclean)
+}
+
+fn find_with(
+    tree: &Tree,
+    places: &Places,
+    names_for: impl Fn(&Browser, &Places) -> HashMap<String, String>,
+    count_rows: impl Fn(Edit, &Path) -> Option<u64>,
+    unclean: impl Fn(&Path) -> bool,
+) -> (Vec<Finding>, Vec<(Finding, String)>) {
     let mut out = Vec::new();
+    let mut held = Vec::new();
     for b in BROWSERS {
         let base = places.profiles(b);
         let Some(n) = crate::find_path(tree, &base) else { continue };
         if !tree.nodes[n].is_dir || tree.nodes[n].is_reparse_point() {
             continue;
         }
-        let names = profile_names(b, places);
+        let names = names_for(b, places);
         let marker = match b.kind {
             Kind::Chromium => "Preferences",
             Kind::Firefox => "prefs.js",
@@ -522,26 +565,33 @@ pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
                 }
                 let where_it_is = format!("Profile \"{shown}\", in {}", tree.path_of(prof).display());
                 let closed = format!("Only with {} closed: checked when you review it and again just before.", b.short);
+                let mut why_held: Option<&str> = None;
                 let (action, bytes, evidence) = match part.edit {
+                    // a log the browser left beside the database holds rows the file doesn't:
+                    // no figure is made, and the part is held with why, with no action
+                    Some(_) if unclean(&files[0]) => {
+                        why_held = Some(edit::UNCLEAN);
+                        (None, 0, vec![part.cost.to_string(), part.why.to_string(), where_it_is, format!("{}: {}", edit::UNCLEAN, files[0].display()), closed, DELETED_NOTE.to_string()])
+                    }
                     // rows taken out of one database: measured read-only now, and never counted
                     // as space. A database Sprawl can't read, or has nothing to take out of, is
                     // not offered.
                     Some(kind) => {
-                        let Some(rows) = edit::rows(kind, &files[0]) else { continue 'part };
+                        let Some(rows) = count_rows(kind, &files[0]) else { continue 'part };
                         if rows == 0 {
                             continue 'part;
                         }
-                        let backups = backup_root().map_or_else(|| "Sprawl's data folder".to_string(), |r| r.join(part.backup_name()).join(edit::profile_key(&files[0])).display().to_string());
+                        let backups = edit::backup_root_in(&places.local).join(part.backup_name()).join(edit::profile_key(&files[0]));
                         let evidence = vec![
                             part.cost.to_string(),
                             part.why.to_string(),
                             where_it_is,
-                            format!("At least {rows} row{} would go, in {}", if rows == 1 { "" } else { "s" }, files[0].display()),
-                            format!("A checked copy is kept in {backups} before it is edited; the last {KEEP_BACKUPS} copies are kept; ones older than 30 days go at the next edit."),
+                            format!("{}, in {}", rows_words(rows), files[0].display()),
+                            format!("A checked copy is kept in {} before it is edited; the last {KEEP_BACKUPS} copies are kept; ones older than 30 days go at the next edit.", backups.display()),
                             closed,
                             DELETED_NOTE.to_string(),
                         ];
-                        (Action::Edit { part: part.rule_id(), file: files[0].clone(), rows }, 0, evidence)
+                        (Some(Action::Edit { part: part.rule_id(), file: files[0].clone(), rows }), 0, evidence)
                     }
                     None => {
                         let list: Vec<String> = members.iter().map(|(m, b)| format!("{m} ({})", sprawl_core::format_size(*b))).collect();
@@ -553,10 +603,10 @@ pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
                             closed,
                             DELETED_NOTE.to_string(),
                         ];
-                        (Action::Set { part: part.rule_id(), files: files.clone() }, bytes, evidence)
+                        (Some(Action::Set { part: part.rule_id(), files: files.clone() }), bytes, evidence)
                     }
                 };
-                out.push(Finding {
+                let f = Finding {
                     path: files[0].clone(),
                     owner: Some(b.name.into()),
                     bytes,
@@ -571,16 +621,20 @@ pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
                     trusted: true,
                     builtin: true,
                     on_path: true,
-                    action: Some(action),
+                    action,
                     admin: false,
                     carved: Vec::new(),
                     gain: None,
                     forced_from: None,
-                });
+                };
+                match why_held {
+                    Some(why) => held.push((f, why.to_string())),
+                    None => out.push(f),
+                }
             }
         }
     }
-    out
+    (out, held)
 }
 
 #[cfg(test)]
@@ -595,8 +649,7 @@ pub(crate) mod tests {
     /// A fake AppData with Chrome (two profiles and a guest), Edge with no history, Firefox
     /// (a profile named in profiles.ini, and one without prefs.js), each with what must stay.
     pub(crate) fn fixture(tag: &str) -> (PathBuf, Places) {
-        let base = std::env::temp_dir().join(format!("sprawl-privacy-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = crate::fixtures::dir(&format!("sprawl-privacy-{tag}"));
         let places = Places { local: base.join("Local"), roaming: base.join("Roaming") };
         let chrome = places.local.join(r"Google\Chrome\User Data");
         std::fs::create_dir_all(&chrome).unwrap();
@@ -662,6 +715,51 @@ pub(crate) mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sealed_privacy_leaves_editable_parts_out_without_opening_databases() {
+        let (base, places) = fixture("no-row-reads");
+        let editable = places.roaming.join(r"Mozilla\Firefox\Profiles\abcd1234.default-release\formhistory.sqlite");
+        std::fs::remove_file(&editable).unwrap();
+        {
+            let db = rusqlite::Connection::open(&editable).unwrap();
+            db.execute_batch("PRAGMA user_version = 4;
+                CREATE TABLE moz_formhistory (id INTEGER PRIMARY KEY, fieldname TEXT NOT NULL, value TEXT NOT NULL);
+                INSERT INTO moz_formhistory (fieldname, value) VALUES ('fixture', 'search');").unwrap();
+        }
+        let before = std::fs::read(&editable).unwrap();
+        assert_eq!(edit::rows(Edit::FirefoxForms, &editable), Some(1));
+        let tree = sprawl_core::scan(&base, |_| {}).unwrap();
+        edit::REFUSE_ROW_READS.set(true);
+        let report = std::panic::catch_unwind(|| crate::advise_cleaners_fixture(
+            &tree, &[], &crate::facts::Facts::default(), &base, &base, &places, true,
+        ));
+        edit::REFUSE_ROW_READS.set(false);
+        let unchanged = std::fs::read(&editable).unwrap() == before;
+        std::fs::remove_dir_all(base).unwrap();
+        let report = report.unwrap();
+        assert!(unchanged);
+        assert!(report.privacy.iter().any(|f| matches!(f.action, Some(Action::Set { .. }))));
+        assert!(report.privacy.iter().chain(report.privacy_held.iter().map(|(f, _)| f))
+            .all(|f| !matches!(f.action, Some(Action::Edit { .. }))));
+    }
+
+    #[test]
+    fn privacy_catalogue_and_backup_evidence_use_the_supplied_places() {
+        let (base, places) = fixture("privacy-metadata");
+        let defs = catalogue_for(&places);
+        for (def, browser) in defs.iter().zip(BROWSERS) {
+            let expected = places.profiles(browser);
+            assert_eq!(def.present, [expected.display().to_string()]);
+            assert!(def.parts.iter().flat_map(|p| &p.paths).all(|p| p.starts_with(expected.to_string_lossy().as_ref())));
+        }
+        let tree = sprawl_core::scan(&base, |_| {}).unwrap();
+        let (findings, _) = find_with(&tree, &places, |_, _| HashMap::new(), |_, _| Some(2), |_| false);
+        let found = findings.iter().find(|f| matches!(f.action, Some(Action::Edit { .. }))).unwrap();
+        let expected = places.local.join(r"Sprawl\backups\privacy");
+        assert!(found.evidence.iter().any(|e| e.starts_with("A checked copy is kept in ") && e.contains(expected.to_str().unwrap())), "{:?}", found.evidence);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// Only a part's own files, in a profile of this account, by the exact layout.
@@ -837,8 +935,108 @@ pub(crate) mod tests {
     /// given process list and the given Restart Manager answer.
     fn run_set(id: &str, files: &[PathBuf], spare: &Spare, places: &Places, now: Option<&HashSet<String>>, in_use: &dyn Fn(&[PathBuf]) -> Option<Vec<String>>) -> Outcome {
         let mut o = Outcome::default();
-        crate::clean::set(part(id).unwrap(), files, spare, &AtomicBool::new(false), places, now, in_use, &mut o, &mut |_| {});
+        crate::clean::set(part(id).unwrap(), files, None, spare, &AtomicBool::new(false), places, now, in_use, &mut o, &mut |_| {});
         o
+    }
+
+    /// [`run_set`] bound to the files a review showed.
+    fn run_set_shown(id: &str, files: &[PathBuf], shown: &[PathBuf], places: &Places) -> Outcome {
+        let mut o = Outcome::default();
+        crate::clean::set(part(id).unwrap(), files, Some(shown), &Spare::default(), &AtomicBool::new(false), places, Some(&none_running()), &nobody, &mut o, &mut |_| {});
+        o
+    }
+
+    /// A side file written while the set is being checked (a journal during the usage check,
+    /// after the set was read): the whole set is held, nothing marked or deleted.
+    #[test]
+    fn a_journal_written_during_the_checks_holds_the_set() {
+        let (base, places) = fixture("journal-late");
+        let prof = places.local.join(r"Google\Chrome\User Data\Default");
+        let cookies = vec![prof.join(r"Network\Cookies")];
+        let journal = prof.join(r"Network\Cookies-journal");
+        let _ = std::fs::remove_file(&journal);
+        let late = |_: &[PathBuf]| -> Option<Vec<String>> {
+            write(&journal, 10);
+            Some(Vec::new())
+        };
+        let o = run_set("privacy.chrome/cookies", &cookies, &Spare::default(), &places, Some(&none_running()), &late);
+        assert!(o.files == 0 && o.problems.iter().any(|p| p.contains("Cookies-journal is there now and wasn't in the set when it was read: written while the set was being checked") && p.contains("nothing in this set was deleted")), "{:?}", o.problems);
+        assert!(cookies[0].exists() && journal.exists(), "both stay");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Round 5 #4: a file the part declares but the set didn't name (Chrome's optional
+    /// `Shortcuts`), made during the usage check, while every reviewed file is held: the whole
+    /// set is held, nothing deleted. There before the run starts: held too, and the review
+    /// doesn't offer the set. The set never grows to take it.
+    #[test]
+    fn a_declared_file_made_during_the_checks_holds_the_set() {
+        let (base, places) = fixture("shortcuts-late");
+        let prof = places.local.join(r"Google\Chrome\User Data\Default");
+        let shortcuts = prof.join("Shortcuts");
+        std::fs::remove_file(&shortcuts).unwrap();
+        let history = vec![prof.join("History"), prof.join("Visited Links"), prof.join("Top Sites")];
+        let late = |_: &[PathBuf]| -> Option<Vec<String>> {
+            write(&shortcuts, 60);
+            Some(Vec::new())
+        };
+        let o = run_set("privacy.chrome/history", &history, &Spare::default(), &places, Some(&none_running()), &late);
+        assert!(o.files == 0 && o.problems.iter().any(|p| p.contains("Shortcuts") && p.contains("written while the set was being checked") && p.contains("nothing in this set was deleted")), "{:?}", o.problems);
+        assert!(history.iter().all(|f| f.exists()) && shortcuts.exists(), "all stay");
+        // there already when the run starts: held before anything is opened
+        let o = run_set("privacy.chrome/history", &history, &Spare::default(), &places, Some(&none_running()), &nobody);
+        assert!(o.files == 0 && o.problems.iter().any(|p| p.contains("Shortcuts") && p.contains("isn't among this set's files")), "{:?}", o.problems);
+        assert_eq!(crate::clean::set_preview(part("privacy.chrome/history").unwrap(), &history, &Spare::default(), &places).files, 0, "the review doesn't offer it");
+        // named with the rest: the set goes whole
+        let mut all = history.clone();
+        all.push(shortcuts.clone());
+        assert_eq!(crate::clean::set_preview(part("privacy.chrome/history").unwrap(), &all, &Spare::default(), &places).files, 5, "History, its journal, and the three made from it");
+        let o = run_set("privacy.chrome/history", &all, &Spare::default(), &places, Some(&none_running()), &nobody);
+        assert!(o.problems.is_empty() && o.files == 5, "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Round 6 #6: each declared file and each of its side files is looked for on its own: an
+    /// orphan `Shortcuts-wal` (no `Shortcuts` beside it) holds the set, and the review doesn't
+    /// offer it.
+    #[test]
+    fn an_orphan_side_file_of_a_declared_file_holds_the_set() {
+        let (base, places) = fixture("shortcuts-wal");
+        let prof = places.local.join(r"Google\Chrome\User Data\Default");
+        std::fs::remove_file(prof.join("Shortcuts")).unwrap();
+        write(&prof.join("Shortcuts-wal"), 8);
+        let history = vec![prof.join("History"), prof.join("Visited Links"), prof.join("Top Sites")];
+        let o = run_set("privacy.chrome/history", &history, &Spare::default(), &places, Some(&none_running()), &nobody);
+        assert!(o.files == 0 && o.problems.iter().any(|p| p.contains("Shortcuts-wal") && p.contains("isn't among this set's files")), "{:?}", o.problems);
+        assert!(history.iter().all(|f| f.exists()));
+        assert_eq!(crate::clean::set_preview(part("privacy.chrome/history").unwrap(), &history, &Spare::default(), &places).files, 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Bound to the review that confirmed the run, a set whose files now are not the ones it
+    /// showed (a log written since, one gone) is held whole; exactly those, it goes.
+    #[test]
+    fn a_set_runs_only_on_the_files_its_review_showed() {
+        let (base, places) = fixture("shown");
+        let prof = places.local.join(r"Google\Chrome\User Data\Default");
+        let cookies = vec![prof.join(r"Network\Cookies")];
+        let shown = vec![prof.join(r"Network\Cookies"), prof.join(r"Network\Cookies-journal")];
+        // a write-ahead log written since the review
+        write(&prof.join(r"Network\Cookies-wal"), 15);
+        let o = run_set_shown("privacy.chrome/cookies", &cookies, &shown, &places);
+        assert!(o.files == 0 && o.problems.iter().any(|p| p.contains("Cookies-wal is there now and wasn't in the review") && p.contains("nothing in this set was deleted")), "{:?}", o.problems);
+        for k in [r"Network\Cookies", r"Network\Cookies-journal", r"Network\Cookies-wal"] {
+            assert!(prof.join(k).exists(), "{k} stays");
+        }
+        // one the review showed is gone now: the same
+        let more = vec![prof.join(r"Network\Cookies"), prof.join(r"Network\Cookies-journal"), prof.join(r"Network\Cookies-wal"), prof.join(r"Network\Cookies-shm")];
+        let o = run_set_shown("privacy.chrome/cookies", &cookies, &more, &places);
+        assert!(o.files == 0 && o.problems.iter().any(|p| p.contains("Cookies-shm was in the review and isn't there now")), "{:?}", o.problems);
+        // exactly what it showed, in any order: it goes
+        let all: Vec<PathBuf> = more[..3].iter().rev().cloned().collect();
+        let o = run_set_shown("privacy.chrome/cookies", &cookies, &all, &places);
+        assert!(o.problems.is_empty() && o.files == 3, "{:?}", o.problems);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The set goes whole: the database and its side files, nothing else of the profile.
@@ -1073,9 +1271,6 @@ pub(crate) mod tests {
     fn packs_imports_and_models_cannot_make_privacy_parts_or_carve_outs() {
         std::env::set_var("SystemDrive", "C:");
         std::env::set_var("SystemRoot", r"C:\Windows");
-        std::env::set_var("LOCALAPPDATA", r"C:\Users\sam\AppData\Local");
-        std::env::set_var("APPDATA", r"C:\Users\sam\AppData\Roaming");
-        std::env::set_var("USERPROFILE", r"C:\Users\sam");
         std::env::set_var("ProgramData", r"C:\ProgramData");
         let never = crate::safety::Never::default_list();
         let cleaner = |class: &str, path: &str, risk: &str| {

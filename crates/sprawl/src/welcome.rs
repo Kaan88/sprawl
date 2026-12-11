@@ -1,8 +1,10 @@
 //! What the window shows before anything is scanned: the drives, with how full they are and
 //! when each was last scanned, the folders scanned recently, and a way to pick a folder.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use sprawl_shell::welcome;
 
 use windows_core::Interface;
 
@@ -30,28 +32,6 @@ pub(crate) fn tree_hint_shown(st: &State, on: bool) {
 
 pub(crate) fn types_hint() -> &'static str {
     r##"<TextBlock x:Name="TypesHint" Grid.Row="1" Visibility="Collapsed" IsHitTestVisible="False" HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center" FontSize="{$fs13}" Foreground="{$faint}" Text="File types show up here.&#x0a;Click one to light up its files."/>"##
-}
-
-/// Roots of what was scanned before, newest first: (root, when, the folder's size then).
-fn recent() -> Vec<(PathBuf, SystemTime, u64)> {
-    let Some(base) = sprawl_advisor::history::base_dir() else { return Vec::new() };
-    sprawl_advisor::history::last_scans(&base)
-}
-
-fn ago(t: SystemTime) -> String {
-    let s = t.elapsed().map(|d| d.as_secs()).unwrap_or(0);
-    match s {
-        0..=5399 => "within the hour".into(),
-        5400..=86_399 => format!("{} hours ago", (s + 1800) / 3600),
-        86_400..=172_799 => "yesterday".into(),
-        _ => format!("{} days ago", (s + 43_200) / 86_400),
-    }
-}
-
-/// Which drive a path is on, as "C:\".
-fn drive_of(p: &std::path::Path) -> String {
-    let s = p.to_string_lossy();
-    s.get(..3).unwrap_or("").to_uppercase()
 }
 
 impl State {
@@ -86,27 +66,21 @@ impl State {
     }
 
     fn welcome_build(&mut self) {
-        let recent = recent();
+        let recent = welcome::recent();
+        let now = SystemTime::now();
         let drives = crate::win32::drives();
         let mut x = format!(r##"<ScrollViewer {} HorizontalScrollBarVisibility="Disabled"><StackPanel Spacing="18" Padding="28,24,28,24" MaxWidth="1100" HorizontalAlignment="Left">"##, ui::NS);
         x += r##"<StackPanel Spacing="4"><TextBlock Text="Where did the space go?" FontSize="{$fs24}" FontWeight="SemiBold"/><TextBlock Text="Pick a drive or a folder: Sprawl shows what uses the space, as a tree, a table of file types and a map you can fly through." FontSize="{$fs13}" Foreground="{$text2}" TextWrapping="Wrap"/></StackPanel>"##;
 
         // the drives, as cards
         x += r##"<VariableSizedWrapGrid Orientation="Horizontal" ItemWidth="260" ItemHeight="128">"##;
-        for (i, d) in drives.iter().enumerate().take(12) {
-            // network and optical drives can take long to answer: not asked on the UI thread
-            let local = matches!(d.kind, 2 | 3);
-            let (total, free) = if local { crate::win32::disk_space(std::path::Path::new(&d.root)).unwrap_or((0, 0)) } else { (0, 0) };
-            let used = total.saturating_sub(free);
-            let pct = if total == 0 { 0.0 } else { used as f64 / total as f64 };
-            let colour = if pct > 0.9 { "#FFE5534B" } else if pct > 0.75 { "#FFE8A33D" } else { "#FF4C8DF6" };
-            let last = recent.iter().find(|(r, _, _)| r.to_string_lossy().len() <= 3 && drive_of(r) == d.root.to_uppercase());
-            let last = match last {
-                Some((_, t, b)) => format!("Last scanned {}: {}", ago(*t), self.size(*b)),
-                None => "Not scanned yet".into(),
-            };
-            let letter = d.root.trim_end_matches('\\');
-            let name = if d.label.is_empty() { letter.to_string() } else { format!("{} ({letter})", d.label) };
+        for (i, d) in drives.iter().enumerate().take(welcome::MAX_DRIVES) {
+            let space = welcome::drive_space(d, crate::win32::disk_space);
+            let (total, free) = space.unwrap_or_default();
+            let (pct, rgb) = welcome::usage(total, free);
+            let colour = format!("#FF{rgb:06X}");
+            let last = welcome::last_text(welcome::drive_last(d, &recent), now, |bytes| self.size(bytes));
+            let name = welcome::drive_name(d);
             x += &format!(
                 r##"<Button x:Name="WelD{i}" Margin="0,0,12,12" Padding="16,12" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Top" CornerRadius="{{$rc10}}" Background="{{$hover}}" BorderBrush="{{$line2}}" ToolTipService.ToolTip="Scan {root}">
 <StackPanel Spacing="6">
@@ -118,7 +92,7 @@ impl State {
                 root = ui::esc(&d.root),
                 name = ui::esc(&name),
                 w = (pct * 226.0).max(6.0),
-                space = if total > 0 { format!("{} free of {}", self.size(free), self.size(total)) } else if d.kind == 4 { "Network drive".to_string() } else { "Drive".to_string() },
+                space = welcome::space_text(d, space, |bytes| self.size(bytes)),
                 last = ui::esc(&last),
             );
         }
@@ -129,7 +103,7 @@ impl State {
 
         // folders scanned before (drives are on their cards)
         // only local folders are checked for still being there (a network path could hang)
-        let folders: Vec<&(PathBuf, SystemTime, u64)> = recent.iter().filter(|(r, _, _)| { let s = r.to_string_lossy(); s.len() > 3 && !s.starts_with(r"\\") && r.exists() }).take(5).collect();
+        let folders: Vec<_> = welcome::recent_folders(&recent, |p: &Path| welcome::fixed_recent(p, &drives) && sprawl_core::local::directory(p).is_ok()).collect();
         self.welcome_recent = folders.iter().map(|(r, _, _)| r.clone()).collect();
         if !folders.is_empty() {
             x += r##"<StackPanel Spacing="2"><TextBlock Text="Scanned before" FontSize="{$fs13}" FontWeight="SemiBold" Margin="0,0,0,4"/>"##;
@@ -138,7 +112,7 @@ impl State {
                     r##"<Button x:Name="WelR{i}" Padding="10,5" HorizontalAlignment="Left" Background="Transparent" BorderThickness="0" CornerRadius="{{$rc5}}"><StackPanel Orientation="Horizontal" Spacing="12"><FontIcon Glyph="&#xE8B7;" FontSize="{{$fs13}}" Foreground="{{$text3}}"/><TextBlock Text="{}" FontSize="{{$fs12}}" Width="520" TextTrimming="CharacterEllipsis"/><TextBlock Text="{}" FontSize="{{$fs12}}" Width="80" TextAlignment="Right" Foreground="{{$text1}}"/><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}"/></StackPanel></Button>"##,
                     ui::esc(&r.display().to_string()),
                     self.size(*b),
-                    ago(*t)
+                    welcome::ago(*t, now)
                 );
             }
             x += "</StackPanel>";
@@ -157,7 +131,7 @@ impl State {
         };
         let _ = host.SetChild(&el);
         let Ok(fe) = el.cast::<FrameworkElement>() else { return };
-        let mut names: Vec<String> = (0..drives.len().min(12)).map(|i| format!("WelD{i}")).collect();
+        let mut names: Vec<String> = (0..drives.len().min(welcome::MAX_DRIVES)).map(|i| format!("WelD{i}")).collect();
         names.extend((0..folders.len()).map(|i| format!("WelR{i}")));
         names.extend(["WelFolder".to_string(), "WelAdmin".to_string()]);
         self.welcome_drives = drives.into_iter().map(|d| d.root).collect();

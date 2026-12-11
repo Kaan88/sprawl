@@ -836,8 +836,7 @@ mod tests {
     /// Usage is looked up in the app's own folder, never a sibling differing only in case.
     #[test]
     fn a_case_only_sibling_is_never_taken_by_chance() {
-        let dir = std::env::temp_dir().join(format!("sprawl-case-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::fixtures::dir("sprawl-case");
         std::fs::create_dir_all(dir.join("Game")).unwrap();
         let mut tree = sprawl_core::walk::inventory(&dir, &sprawl_core::Progress::new()).unwrap();
         // a case-sensitive folder can hold `game` beside `Game`: made in the tree

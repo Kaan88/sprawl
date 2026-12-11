@@ -1,4 +1,5 @@
-# Downloads the Windows App SDK 1.8 NuGet packages the build needs into sdk/.
+# Downloads the Windows App SDK 1.8 NuGet packages into sdk/: what the 1.0 front end (crates/sprawl)
+# builds against, and the bootstrap DLL sprawl-release ships beside sprawl.exe.
 # Only downloads and unzips (data: .winmd metadata, the bootstrap .lib/.dll); nothing is executed.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\setup.ps1
@@ -15,5 +16,5 @@ foreach ($p in $packages) {
   & (Join-Path $PSScriptRoot 'fetch-pkg.ps1') -Id $p.Id -Version $p.Version | Select-Object -First 2
 }
 Write-Output ''
-Write-Output 'Done. The app also needs the Windows App Runtime 1.8 installed:'
-Write-Output '  https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads'
+Write-Output 'Done. Sprawl 2.0 itself needs no Windows App Runtime: these packages are for the 1.0'
+Write-Output 'front end (crates/sprawl) and for the bootstrap DLL each release still ships.'

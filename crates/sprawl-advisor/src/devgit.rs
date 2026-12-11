@@ -114,7 +114,7 @@ pub fn git_allowed() -> bool {
 
 /// The findings, with git run by [`run_git`] when allowed.
 pub fn find(tree: &Tree, projects: &[Project], idle_days: u64) -> Vec<Finding> {
-    if !git_allowed() {
+    if !crate::live::may("git") || !git_allowed() {
         return Vec::new();
     }
     // each call within the whole budget too, not only between repositories

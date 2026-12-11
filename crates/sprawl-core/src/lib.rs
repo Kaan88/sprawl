@@ -325,11 +325,12 @@ fn scan_many_mode(paths: &[PathBuf], progress: &Progress, use_mft: bool) -> io::
         return if use_mft { scan_auto(&paths[0], progress) } else { walk::inventory(&paths[0], progress) };
     }
     let pinned: Vec<_> = paths.iter().map(|p| local::scan_root(p, false)).collect::<io::Result<_>>()?;
-    let abs: Vec<PathBuf> = pinned.iter().map(|p| p.path.clone()).collect();
-    // every root checked before any name is shown or anything is read
-    if abs.iter().any(|p| progress.excludes(p)) {
+    // Check every selection before removing overlaps, including excluded nested picks.
+    if pinned.iter().any(|root| progress.excludes(&root.path)) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "This folder is excluded in Settings > Scanning"));
     }
+    let pinned = local::disjoint_scan_roots(pinned);
+    let abs: Vec<_> = pinned.iter().map(|root| root.path.clone()).collect();
     progress.pin_top(Some(abs.iter().map(|p| p.display().to_string()).collect()), None);
     let mut trees: Vec<Option<Tree>> = (0..abs.len()).map(|_| None).collect();
     if use_mft && is_elevated() {
@@ -595,6 +596,15 @@ impl Tree {
             None => 100.0,
             Some(p) if self.nodes[p].size == 0 => 0.0,
             Some(p) => self.nodes[index].size as f64 * 100.0 / self.nodes[p].size as f64,
+        }
+    }
+
+    /// The paths represented by a scan, including each child root of a combined scan.
+    pub fn component_roots(&self) -> Vec<PathBuf> {
+        if self.root_path == Path::new(MULTIPLE) && self.nodes[ROOT].name == MULTIPLE {
+            self.nodes[ROOT].children.iter().map(|&node| self.path_of(node)).collect()
+        } else {
+            vec![self.root_path.clone()]
         }
     }
 
@@ -939,6 +949,10 @@ mod tests {
         fs::write(dir.join("a.txt"), vec![0u8; 100]).unwrap();
         fs::write(sub.join("b.bin"), vec![0u8; 300]).unwrap();
         fs::write(sub.join("c.txt"), vec![0u8; 50]).unwrap();
+        // temp_dir() can be an 8.3 short name (as on a runner) while a scan says every folder
+        // the long way: the test's own paths must say it the same way
+        let dir = crate::canonical_root(&dir);
+        let sub = dir.join("sub");
 
         let tree = scan(&dir, |_| {}).unwrap();
         let root = &tree.nodes[ROOT];
@@ -969,11 +983,38 @@ mod tests {
     }
 
     #[test]
+    fn scan_many_counts_duplicate_and_nested_roots_once_in_either_order() {
+        let temp = local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-distinct-scan").unwrap();
+        let first = temp.path().join("root");
+        let nested = first.join("child");
+        let other = temp.path().join("root-other");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(nested.join("one"), b"abc").unwrap();
+        std::fs::write(other.join("two"), b"defg").unwrap();
+        let allocation: u64 = [&first, &other].into_iter().map(|root| {
+            walk::inventory(root, &Progress::new()).unwrap().nodes[ROOT].allocated
+        }).sum();
+        assert!(allocation > 0);
+        for order in [vec![first.clone(), nested.clone(), other.clone(), first.join(".")], vec![nested.clone(), other.clone(), first.join("."), first.clone()]] {
+            let tree = scan_many_inventory(&order, &Progress::new()).unwrap();
+            assert_eq!((tree.nodes[ROOT].files, tree.nodes[ROOT].size, tree.nodes[ROOT].allocated), (2, 7, allocation));
+            let mut roots = tree.component_roots();
+            roots.sort();
+            assert_eq!(roots, [first.clone(), other.clone()]);
+        }
+    }
+
+    #[test]
     fn scan_many_and_subtree() {
         let base = std::env::temp_dir().join(format!("sprawl-core-many-{}", std::process::id()));
         let (a, b) = (base.join("a"), base.join("b"));
         fs::create_dir_all(a.join("inner")).unwrap();
         fs::create_dir_all(&b).unwrap();
+        // temp_dir() can be an 8.3 short name (as on a runner) while a scan says every folder
+        // the long way: the test's own paths must say it the same way
+        let base = crate::canonical_root(&base);
+        let (a, b) = (base.join("a"), base.join("b"));
         fs::write(a.join("inner").join("x.bin"), vec![0u8; 700]).unwrap();
         fs::write(b.join("y.txt"), vec![0u8; 300]).unwrap();
 

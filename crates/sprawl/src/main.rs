@@ -15,22 +15,28 @@ mod ask;
 mod bridge;
 mod app;
 mod cleanup;
+pub(crate) use sprawl_shell::cleanup_logic;
 mod commands;
+pub(crate) use sprawl_shell::commands_logic;
 mod coverage;
-mod format;
+pub(crate) use sprawl_shell::format;
 mod dialogs;
-mod galaxy;
-mod gpu;
+pub(crate) use sprawl_map::galaxy;
+pub(crate) use sprawl_map::gpu;
 mod history;
+pub(crate) use sprawl_shell::history_logic;
 mod hud;
-mod paint;
-mod scene;
-mod settings;
+pub(crate) use sprawl_map::paint;
+pub(crate) use sprawl_map::scene;
+pub(crate) use sprawl_shell::settings;
 mod state;
 mod tables;
+pub(crate) use sprawl_shell::tables_logic;
+pub(crate) use sprawl_shell::tables_rows_logic;
 mod wiping;
+pub(crate) use sprawl_shell::wiping_logic;
 mod views;
-mod watch;
+pub(crate) use sprawl_shell::watch;
 mod treemap;
 mod ui;
 mod look;
@@ -45,6 +51,7 @@ mod themepage;
 mod win32;
 mod welcome;
 mod wizard;
+pub(crate) use sprawl_shell::wizard_logic;
 mod prefs;
 mod update;
 mod cleaners;
@@ -53,7 +60,7 @@ mod search;
 mod search_more;
 mod search_delete;
 mod search_rename;
-mod search_query;
+pub(crate) use sprawl_shell::{search_logic, search_places, search_query, search_reads};
 mod search_box;
 mod shellmenu;
 mod admin;
@@ -102,14 +109,14 @@ struct Args {
 }
 
 /// Put first on the command line of "Always run as administrator"'s restart.
-const ELEVATED_RESTART_ARG: &str = "--elevated-restart";
+use sprawl_shell::elevate::ELEVATED_RESTART_ARG;
 
 /// Setup's [Run] entries pass this (installer/sprawl.iss).
-const FROM_SETUP_ARG: &str = "--from-setup";
+use sprawl_install::lifecycle::FROM_SETUP_ARG;
 /// The helper an elevated copy starts without administrator rights to remove the per-user copy.
-const REMOVE_PER_USER_ARG: &str = "--remove-per-user";
+use sprawl_install::lifecycle::REMOVE_PER_USER_ARG;
 /// How many ticks a restart as administrator had to leave behind (the command line is finite).
-pub(crate) const TICKS_LEFT_ARG: &str = "--ticks-left";
+use sprawl_shell::elevate::TICKS_LEFT_ARG;
 
 fn args() -> Args {
     let mut a = Args { shot: None, folders: Vec::new(), advisor: false, ticks: Vec::new(), ticks_left: 0, resume: None, from_setup: false, remove_per_user: false, elevated_restart: false };
@@ -117,11 +124,11 @@ fn args() -> Args {
     while let Some(x) = it.next() {
         if x == "--screenshot" {
             a.shot = it.next().map(PathBuf::from);
-        } else if x == "--advisor" {
+        } else if x == sprawl_shell::elevate::ADVISOR_ARG {
             a.advisor = true;
         } else if x == update::RESUME_ARG {
             a.resume = Some(it.next().map(|v| v.to_string_lossy().into_owned()).unwrap_or_default());
-        } else if x == "--tick" {
+        } else if x == sprawl_shell::elevate::TICK_ARG {
             a.ticks.extend(it.next().map(PathBuf::from));
         } else if x == TICKS_LEFT_ARG {
             a.ticks_left = it.next().and_then(|v| v.to_string_lossy().parse().ok()).unwrap_or(0);
@@ -165,14 +172,9 @@ const ROW_MENU: &[(&str, &str)] = &[
 /// Installed for all users now: the per-user copy of 1.0.4 and before goes, once, by its own
 /// uninstaller run as the user. "Scan with Sprawl" in Explorer, which it removes, comes back
 /// pointing here.
-fn remove_per_user_copy() {
-    let menu = dialogs::explorer_menu_installed();
-    if let Err(e) = sprawl_install::machine::remove_per_user_install(std::time::Duration::from_secs(60)) {
-        eprintln!("per-user copy: {e}");
-    }
-    if menu {
-        dialogs::set_explorer_menu(true);
-    }
+/// (The shared code's: `sprawl_install::lifecycle`.)
+fn machine() -> sprawl_install::lifecycle::Machine {
+    sprawl_install::lifecycle::Machine { explorer_menu_installed: dialogs::explorer_menu_installed, set_explorer_menu: dialogs::set_explorer_menu }
 }
 
 pub(crate) fn launch() -> windows_core::Result<()> {
@@ -182,26 +184,15 @@ pub(crate) fn launch() -> windows_core::Result<()> {
     // copy in Program Files, and only without administrator rights (the per-user uninstaller is
     // in a folder the user can change, so it never runs elevated).
     if a.remove_per_user {
-        if a.shot.is_none() && sprawl_core::elevation().ok() == Some(false) && sprawl_install::machine::is_protected_copy() {
-            remove_per_user_copy();
-        }
+        sprawl_install::lifecycle::remove_per_user_helper(&mut machine(), a.shot.is_some());
         std::process::exit(0);
     }
     // The per-user copy, once Sprawl is installed for all users (its old shortcut, or "Scan with
     // Sprawl" still pointing here): open the copy in Program Files instead, which removes this
     // one as it starts. Offering to install for all users again would only repeat the install.
-    if a.shot.is_none() && a.resume.is_none() {
-        if let Some(exe) = sprawl_install::machine::all_users_copy() {
-            let started = if sprawl_core::is_elevated() {
-                // never hand administrator rights on from this copy
-                sprawl_core::identity::launch_unelevated(&exe, &[]).map(drop)
-            } else {
-                std::process::Command::new(&exe).args(std::env::args_os().skip(1)).spawn().map(drop)
-            };
-            if started.is_ok() {
-                std::process::exit(0);
-            }
-        }
+    let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if sprawl_install::lifecycle::redirect_to_all_users(&mut machine(), a.shot.is_some(), a.resume.is_some(), &given) {
+        std::process::exit(0);
     }
     let settings = settings::Settings::load();
     // once, before any rule runs: the compression rule reads this snapshot, never the file
@@ -209,27 +200,15 @@ pub(crate) fn launch() -> windows_core::Result<()> {
     // Setup runs as administrator, and when Sprawl itself started it (an update, or Install for
     // all users), Setup has no other user to start the new Sprawl as: it comes up elevated. Open
     // again as the user, unless "Always run as administrator" is on.
-    if a.from_setup && a.shot.is_none() && sprawl_core::is_elevated() && settings.bool("oAlwaysAdmin") != Some(true) {
-        if let Ok(exe) = std::env::current_exe() {
-            if sprawl_core::identity::launch_unelevated(&exe, &[]).is_ok() {
-                std::process::exit(0);
-            }
-        }
+    if sprawl_install::lifecycle::drop_admin_after_setup(&mut machine(), a.shot.is_some(), a.from_setup, settings.bool("oAlwaysAdmin") == Some(true)) {
+        std::process::exit(0);
     }
     // An elevated copy handing its update over: this copy stays without administrator rights.
     let update_resume = if a.shot.is_none() { update::resume_request(a.resume.clone()) } else { None };
     // Installed for all users now: remove the per-user copy. Elevated (started by Setup, or with
     // "Always run as administrator" on), a helper started as the user does it, so this copy never
     // runs the per-user uninstaller with administrator rights.
-    if a.shot.is_none() && sprawl_install::machine::is_protected_copy() && sprawl_install::machine::per_user_install().is_some() {
-        if !sprawl_core::is_elevated() {
-            remove_per_user_copy();
-        } else if let Ok(exe) = std::env::current_exe() {
-            if let Err(e) = sprawl_core::identity::launch_unelevated(&exe, &[REMOVE_PER_USER_ARG]) {
-                eprintln!("per-user copy: {e}");
-            }
-        }
-    }
+    sprawl_install::lifecycle::remove_per_user_at_start(&mut machine(), a.shot.is_some());
     // "Always run as administrator": come back elevated (the UAC prompt shows) and quit this copy.
     // Never for a hand-off, valid or not: that would loop back to an elevated copy. Only a copy
     // installed for all users: this one says why not at start.
@@ -308,7 +287,7 @@ pub(crate) fn launch() -> windows_core::Result<()> {
     // closing mid clean-up asks first (what is gone stays gone; the rest is left as it was)
     // (Sprawl's own box doesn't block: the close is called off, and "Close anyway" exits)
     win32::on_close(hwnd, || {
-        if with(|s| s.advisor.cleanup.running.is_some() || s.advisor.deleting.is_some() || s.advisor.wiping.is_some()) == Some(true) {
+        if with(|s| s.advisor.cleanup.running().is_some() || s.advisor.deleting.is_some() || s.advisor.wiping.is_some()) == Some(true) {
             with(|s| s.ask_close());
             return false;
         }
@@ -399,7 +378,7 @@ pub(crate) fn launch() -> windows_core::Result<()> {
         settings,
         watcher: None,
         changes: 0,
-        own_deletes: Vec::new(),
+        own_deletes: Default::default(),
         shell_rescans: Vec::new(),
         win_h: 0.0,
         win_w: 0.0,
@@ -442,11 +421,10 @@ pub(crate) fn launch() -> windows_core::Result<()> {
         let restart = a.advisor && first.is_some();
         // dev: a screenshot run reads no settings; SPRAWL_START_TAB=n stands for "Open Sprawl on"
         let choice = s.settings.num("startTab").or_else(|| s.shot.as_ref().and(std::env::var("SPRAWL_START_TAB").ok()).and_then(|v| v.parse().ok()));
-        let tab = look::start_tab(look::start_choice(choice), s.settings.get("lastTab"), first.is_some(), restart);
+        let tab = sprawl_shell::navigation::start_tab(sprawl_shell::navigation::start_choice(choice), s.settings.get("lastTab"), first.is_some(), restart);
         if restart {
             // ticks only become ticks for findings of the new report; the review still asks
-            s.advisor.cleanup.pending = Some(a.ticks.iter().take(500).map(|p| crate::cleanup::key(p)).collect());
-            s.advisor.cleanup.pending_left = a.ticks_left;
+            s.advisor.cleanup.carry_over(sprawl_shell::elevate::carried_ticks(&a.ticks), a.ticks_left);
             s.command("TabAdvisor");
         } else {
             s.open_on(tab);
@@ -556,7 +534,7 @@ pub(crate) fn bind(root: &FrameworkElement) -> windows_core::Result<SwapChainPan
     keep(find::<RangeBase>(root, "HistSlider")?.ValueChanged(|_, e| {
         let Some(v) = e.as_ref().and_then(|e| e.NewValue().ok()) else { return };
         with(|st| {
-            if st.hist.as_ref().is_some_and(|h| h.pos != v.round() as usize) {
+            if st.hist.as_ref().is_some_and(|h| h.position() != v.round() as usize) {
                 st.hist_seek(v.round().max(0.0) as usize);
             }
         });
@@ -778,7 +756,8 @@ fn uncloak_once(hwnd: win32::HWND) {
 fn restart_elevated_first() -> bool {
     let a = args();
     // a copy this restart started never restarts again (the elevation may not have taken)
-    if a.shot.is_some() || a.resume.is_some() || a.remove_per_user || a.elevated_restart || sprawl_core::is_elevated() || !sprawl_install::machine::may_elevate() {
+    // (the setting is read only after the checks that need no file)
+    if !sprawl_shell::elevate::always_admin_restart(a.shot.is_some(), a.resume.is_some() || a.remove_per_user, a.elevated_restart, sprawl_core::is_elevated(), sprawl_install::machine::may_elevate(), true) {
         return false;
     }
     if settings::Settings::load().bool("oAlwaysAdmin") != Some(true) {
@@ -786,29 +765,14 @@ fn restart_elevated_first() -> bool {
     }
     // an argument with a quote in it can't be a folder, and isn't passed on to an elevated copy
     let given: Vec<String> = std::env::args_os().skip(1).map(|x| x.to_string_lossy().into_owned()).collect();
-    if given.iter().any(|x| x.contains('"')) {
-        return false;
-    }
+    let Some(line) = sprawl_shell::elevate::always_admin_args(&given) else { return false };
     // Installed for all users now: the per-user copy is removed by this copy, as the user,
     // before the restart (the elevated copy may run as another administrator account, whose
     // profile doesn't hold it)
-    if sprawl_install::machine::is_protected_copy() && sprawl_install::machine::per_user_install().is_some() {
-        remove_per_user_copy();
-    }
-    let line = std::iter::once(ELEVATED_RESTART_ARG.to_string()).chain(given.iter().map(|x| dialogs::quote_arg(x))).collect::<Vec<_>>().join(" ");
+    sprawl_install::lifecycle::remove_per_user_before_restart(&mut machine());
     // ShellExecute wants COM; this thread's apartment is left for WinUI to set up, so the
     // request goes from a thread of its own
-    std::thread::spawn(move || {
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
-        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
-        let started = dialogs::restart_elevated(0, &line);
-        if com {
-            unsafe { CoUninitialize() };
-        }
-        started
-    })
-    .join()
-    .unwrap_or(false)
+    sprawl_shell::elevate::restart_elevated_apart(line)
 }
 
 fn main() {
@@ -829,14 +793,16 @@ fn main() {
         alert::check();
         return;
     }
-    // 1.0.1 started a copy with this to retire the old shared task; nothing is deleted now
-    if args.first().map(String::as_str) == Some(sprawl_install::setup::MIGRATE_ARG) {
-        return;
-    }
-    // `sprawl --uninstall`: from Settings > Apps
-    if !screenshot && args.first().map(String::as_str) == Some("--uninstall") {
-        sprawl_install::setup::uninstall(args.iter().any(|a| a == "/S"));
-        return;
+    // 1.0.1 started a copy with `--migrate-alert-task` to retire the old shared task (nothing is
+    // deleted now); `sprawl --uninstall` is from Settings > Apps. (`--remove-per-user` is
+    // `launch`'s, below.)
+    match sprawl_install::lifecycle::route(&args, screenshot) {
+        sprawl_install::lifecycle::Route::MigrateAlertTask => return,
+        sprawl_install::lifecycle::Route::Uninstall { quiet } => {
+            sprawl_install::setup::uninstall(quiet);
+            return;
+        }
+        _ => {}
     }
     bench::mark("main entered");
     // the settings the restart reads are in the folder this moves them to
@@ -858,15 +824,7 @@ fn main() {
         sprawl_advisor::config::record_key_host();
     }
     // A panic inside a XAML callback aborts the process with no message; keep a note of it.
-    std::panic::set_hook(Box::new(|info| {
-        let msg = format!("{info}
-{}
-", std::backtrace::Backtrace::force_capture());
-        eprintln!("{msg}");
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Sprawl")) {
-            let _ = sprawl_advisor::write_local(&dir.join("crash.log"), msg.as_bytes(), true);
-        }
-    }));
+    sprawl_shell::crash_log::install();
     #[cfg(has_bootstrap)]
     if let Err(hr) = app::bootstrap::start() {
         eprintln!("Could not load the Windows App Runtime 1.8 (error 0x{:08X}).", hr as u32);

@@ -39,9 +39,19 @@ pub fn find(tree: &Tree, facts: &Facts, min: u64) -> Vec<Finding> {
     find_with(tree, facts, min, home.as_deref(), version)
 }
 
-fn find_with(tree: &Tree, facts: &Facts, min: u64, home: Option<&Path>, mut read: impl FnMut(&Path) -> Option<Version>) -> Vec<Finding> {
-    let never = crate::safety::Never::default_list();
-    if !never.complete() || tree.method == sprawl_core::ScanMethod::Csv { return Vec::new(); }
+/// [`find`] with the analysis's own never-list (a sealed analysis's has no exclusions read).
+pub(crate) fn find_under(tree: &Tree, facts: &Facts, min: u64, never: &crate::safety::Never) -> Vec<Finding> {
+    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+    find_never(tree, facts, min, home.as_deref(), version, never)
+}
+
+fn find_with(tree: &Tree, facts: &Facts, min: u64, home: Option<&Path>, read: impl FnMut(&Path) -> Option<Version>) -> Vec<Finding> {
+    find_never(tree, facts, min, home, read, &crate::safety::Never::default_list())
+}
+
+fn find_never(tree: &Tree, facts: &Facts, min: u64, home: Option<&Path>, mut read: impl FnMut(&Path) -> Option<Version>, never: &crate::safety::Never) -> Vec<Finding> {
+    // each program's version resource is read from disk
+    if !crate::live::may("installer versions") || !never.complete() || tree.method == sprawl_core::ScanMethod::Csv { return Vec::new(); }
     let mut stack = vec![ROOT];
     let mut out = Vec::new();
     let mut reads = 0;
@@ -157,8 +167,7 @@ mod tests {
 
     #[test]
     fn guesses_use_existing_review_and_never_enter_scripts_or_goals() {
-        let dir = std::env::temp_dir().join(format!("sprawl-exe-installer-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fixtures::dir("sprawl-exe-installer");
         let path = dir.join("renamed.exe");
         std::fs::write(&path, b"not executed").unwrap();
         let tree = sprawl_core::scan(&dir, |_| {}).unwrap();

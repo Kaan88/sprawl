@@ -21,6 +21,9 @@ pub fn parse(text: &str) -> Result<Vec<PathBuf>, String> {
 }
 
 pub fn configured() -> Vec<PathBuf> {
+    if !crate::live::may("scanning exclusions") {
+        return refuse_all();
+    }
     let Some(base) = std::env::var_os("APPDATA") else { return refuse_all(); };
     configured_at(&PathBuf::from(base).join("Sprawl/settings.ini"))
 }
@@ -261,7 +264,7 @@ mod tests {
     #[test]
     fn unavailable_exclusion_never_disables_other_scopes() {
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = std::env::temp_dir().join(format!("sprawl-exclusion-policy-{}", std::process::id()));
+        let dir = crate::fixtures::dir("sprawl-exclusion-policy");
         std::fs::create_dir_all(dir.join("skip")).unwrap();
         std::fs::write(dir.join("skip/private"), b"secret").unwrap();
         std::fs::write(dir.join("public"), b"ok").unwrap();

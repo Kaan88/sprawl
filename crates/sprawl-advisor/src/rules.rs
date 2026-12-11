@@ -33,7 +33,7 @@
 //! Paths take `%VAR%` environment variables, `*` and `?` inside one segment, and `**` for any
 //! number of segments. Matching ignores case. `{path}` in a command becomes the matched path.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sprawl_core::{Tree, MULTIPLE, ROOT};
 use serde::Deserialize;
@@ -273,6 +273,10 @@ impl RulePack {
 
 /// `%NAME%` replaced by the environment variable (left as it is when unset).
 pub fn expand(s: &str) -> String {
+    expand_with(s, |name| std::env::var(name).ok())
+}
+
+pub fn expand_with(s: &str, mut value: impl FnMut(&str) -> Option<String>) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(a) = rest.find('%') {
@@ -281,8 +285,8 @@ pub fn expand(s: &str) -> String {
         match after.find('%') {
             Some(b) => {
                 let name = &after[..b];
-                match std::env::var(name) {
-                    Ok(v) if !name.is_empty() => out.push_str(&v),
+                match value(name) {
+                    Some(v) if !name.is_empty() => out.push_str(&v),
                     _ => {
                         out.push('%');
                         out.push_str(name);
@@ -299,6 +303,24 @@ pub fn expand(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// An environment name resolved only against a Cleaners fixture.
+pub fn fixture_location(drive: &Path, home: &Path, places: &crate::privacy::Places, name: &str) -> Option<String> {
+    let path = match name.to_ascii_lowercase().as_str() {
+        "systemdrive" => drive.to_path_buf(),
+        "systemroot" | "windir" => drive.join("Windows"),
+        "userprofile" => home.to_path_buf(),
+        "localappdata" => places.local.clone(),
+        "appdata" => places.roaming.clone(),
+        "temp" | "tmp" => places.local.join("Temp"),
+        "programdata" => drive.join("ProgramData"),
+        "programfiles" | "programw6432" => drive.join("Program Files"),
+        "programfiles(x86)" => drive.join("Program Files (x86)"),
+        "public" => drive.join(r"Users\Public"),
+        _ => return None,
+    };
+    Some(path.to_string_lossy().into_owned())
 }
 
 /// `*` and `?` within one segment.
@@ -337,7 +359,11 @@ pub(crate) struct Pattern {
 
 impl Pattern {
     pub(crate) fn new(p: &str) -> Pattern {
-        Pattern { segs: segments(&expand(p)) }
+        Self::expanded(&expand(p))
+    }
+
+    pub(crate) fn expanded(p: &str) -> Pattern {
+        Pattern { segs: segments(p) }
     }
 
     fn close(&self, mut s: Vec<usize>) -> Vec<usize> {
@@ -429,6 +455,14 @@ fn old_enough(node: &sprawl_core::Node, days: Option<u32>) -> bool {
 /// matched by one rule isn't searched further by that rule, and a path is reported once (by the
 /// first rule that matched it).
 pub fn run(tree: &Tree, packs: &[RulePack]) -> Vec<Finding> {
+    run_with(tree, packs, Pattern::new)
+}
+
+pub(crate) fn run_fixture(tree: &Tree, packs: &[RulePack]) -> Vec<Finding> {
+    run_with(tree, packs, Pattern::expanded)
+}
+
+fn run_with(tree: &Tree, packs: &[RulePack], compile: impl Fn(&str) -> Pattern) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
     let mut taken = std::collections::HashSet::new();
     let starts: Vec<(usize, String)> = if tree.nodes[ROOT].name == MULTIPLE {
@@ -444,7 +478,7 @@ pub fn run(tree: &Tree, packs: &[RulePack]) -> Vec<Finding> {
             // keeps its own threshold
             let min = rule.min_bytes.unwrap_or_else(default_min);
             let min = if crate::cleaners::grouped(pack, &rule.id) { min.min(crate::cleaners::part_min()) } else { min };
-            for pat in rule.paths.iter().map(|p| Pattern::new(p)) {
+            for pat in rule.paths.iter().map(|p| compile(p)) {
                 for (start, base) in &starts {
                     let mut s = pat.start();
                     for part in segments(base) {
@@ -541,20 +575,26 @@ pub fn ps_quote(s: &str) -> String {
 }
 
 /// PowerShell functions every delete command starts with, tested in Windows PowerShell 5.1:
-/// - `sprawl-rm item`: a junction or symbolic link is removed itself, never followed (even one
-///   made after the scan); a folder is emptied the same way first; read-only files and folders
-///   go too. A folder's read-only bit is cleared only once it is empty, so one that stays (a
-///   file in it was in use) keeps its attributes, OneDrive's pin included; the mask leaves out
-///   bits .NET Framework has no names for, or the cast would fail.
+/// - `sprawl-rm item [cut]`: a junction or symbolic link is removed itself, never followed (even
+///   one made after the scan); a folder is emptied the same way first; read-only files and
+///   folders go too. A folder's read-only bit is cleared only once it is empty, so one that
+///   stays (a file in it was in use) keeps its attributes, OneDrive's pin included; the mask
+///   leaves out bits .NET Framework has no names for, or the cast would fail.
 ///   A name ending in a dot or space is skipped: Windows would act on its namesake without one.
+///   Given `cut` (a UTC time, from `sprawl-clear`), each item is read again as it is met and
+///   left if it is newer, by the app's own rule (`clean::new_by_cut`): made after the cut, or,
+///   but for a plain folder, written after it; a folder left holding something stays, quietly.
+///   The change time isn't read (Windows PowerShell has no way to without compiling code), so
+///   a file moved in with old birth and write times still goes from a script.
 /// - `sprawl-clear path days`: what is inside `path`, leaving anything created or changed
 ///   within `days` (a folder by its newest item, found without following links; a folder that
-///   can't be read counts as new); nothing at all if `path` is no longer a plain folder.
+///   can't be read counts as new), and, carried into the delete, anything that becomes so
+///   while it runs; nothing at all if `path` is no longer a plain folder.
 /// - `sprawl-match path pattern`: files matching `pattern` anywhere below `path`, without
 ///   following links.
 /// `Remove-Item -Recurse` and .NET Framework's `Directory.Delete(path, true)` can't be trusted
 /// with links in 5.1. Built-in rules repeat this word for word (tested).
-pub const RM_FN: &str = "function sprawl-rm($i) { if (-not $i) { return }; if ($i.Name -match '[. ]$') { Write-Warning ('Skipped, odd name: ' + $i.FullName); return }; if ($i.Attributes -band 1024) { if ($i.PSIsContainer) { [IO.Directory]::Delete($i.FullName) } else { $i.Delete() } } elseif ($i.PSIsContainer) { Get-ChildItem -LiteralPath $i.FullName -Force | ForEach-Object { sprawl-rm $_ }; if (($i.Attributes -band 1) -and -not (Get-ChildItem -LiteralPath $i.FullName -Force)) { $i.Attributes = [IO.FileAttributes]($i.Attributes -band 0x2FFF6) }; [IO.Directory]::Delete($i.FullName) } else { $i.IsReadOnly = $false; $i.Delete() } }; function sprawl-new($i, $cut) { if ($i.LastWriteTime -gt $cut -or $i.CreationTime -gt $cut) { return $true }; if (-not $i.PSIsContainer -or ($i.Attributes -band 1024)) { return $false }; $e = $null; $kids = Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction SilentlyContinue -ErrorVariable e; if ($e) { return $true }; foreach ($k in $kids) { if (sprawl-new $k $cut) { return $true } }; return $false }; function sprawl-dir($p) { $d = Get-Item -LiteralPath $p -Force; if (-not $d -or -not $d.PSIsContainer -or ($d.Attributes -band 1024)) { Write-Warning ('Not a plain folder: ' + $p); return $null }; $d }; function sprawl-clear($p, $days) { $d = sprawl-dir $p; if (-not $d) { return }; $cut = (Get-Date).AddDays(-$days); Get-ChildItem -LiteralPath $d.FullName -Force | Where-Object { $days -le 0 -or -not (sprawl-new $_ $cut) } | ForEach-Object { sprawl-rm $_ } }; function sprawl-match($p, $like) { $d = sprawl-dir $p; if (-not $d) { return }; Get-ChildItem -LiteralPath $d.FullName -Force | ForEach-Object { if ($_.Attributes -band 1024) { } elseif ($_.PSIsContainer) { sprawl-match $_.FullName $like } elseif ($_.Name -like $like) { sprawl-rm $_ } } }";
+pub const RM_FN: &str = "function sprawl-rm($i, $cut) { if (-not $i) { return }; if ($i.Name -match '[. ]$') { Write-Warning ('Skipped, odd name: ' + $i.FullName); return }; if ($cut) { $i.Refresh(); if ($i.CreationTimeUtc -gt $cut -or ((($i.Attributes -band 1024) -or -not $i.PSIsContainer) -and $i.LastWriteTimeUtc -gt $cut)) { return } }; if ($i.Attributes -band 1024) { if ($i.PSIsContainer) { [IO.Directory]::Delete($i.FullName) } else { $i.Delete() } } elseif ($i.PSIsContainer) { Get-ChildItem -LiteralPath $i.FullName -Force | ForEach-Object { sprawl-rm $_ $cut }; $left = Get-ChildItem -LiteralPath $i.FullName -Force; if ($cut -and $left) { return }; if (($i.Attributes -band 1) -and -not $left) { $i.Attributes = [IO.FileAttributes]($i.Attributes -band 0x2FFF6) }; [IO.Directory]::Delete($i.FullName) } else { $i.IsReadOnly = $false; $i.Delete() } }; function sprawl-new($i, $cut) { if ($i.LastWriteTimeUtc -gt $cut -or $i.CreationTimeUtc -gt $cut) { return $true }; if (-not $i.PSIsContainer -or ($i.Attributes -band 1024)) { return $false }; $e = $null; $kids = Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction SilentlyContinue -ErrorVariable e; if ($e) { return $true }; foreach ($k in $kids) { if (sprawl-new $k $cut) { return $true } }; return $false }; function sprawl-dir($p) { $d = Get-Item -LiteralPath $p -Force; if (-not $d -or -not $d.PSIsContainer -or ($d.Attributes -band 1024)) { Write-Warning ('Not a plain folder: ' + $p); return $null }; $d }; function sprawl-clear($p, $days) { $d = sprawl-dir $p; if (-not $d) { return }; $cut = $null; if ($days -gt 0) { $cut = [DateTime]::UtcNow.AddDays(-$days) }; Get-ChildItem -LiteralPath $d.FullName -Force | Where-Object { -not $cut -or -not (sprawl-new $_ $cut) } | ForEach-Object { sprawl-rm $_ $cut } }; function sprawl-match($p, $like) { $d = sprawl-dir $p; if (-not $d) { return }; Get-ChildItem -LiteralPath $d.FullName -Force | ForEach-Object { if ($_.Attributes -band 1024) { } elseif ($_.PSIsContainer) { sprawl-match $_.FullName $like } elseif ($_.Name -like $like) { sprawl-rm $_ } } }";
 
 fn finding(tree: &Tree, n: usize, rule: &Rule, pack: &RulePack) -> Finding {
     let path: PathBuf = tree.path_of(n);

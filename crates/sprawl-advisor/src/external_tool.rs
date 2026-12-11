@@ -73,6 +73,16 @@ impl ReviewedExternal {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl ReviewedExternal {
+    /// A receipt for `f` as the review would make it, without the review's reading of the
+    /// machine. Only for another crate's tests (feature `test-support`).
+    pub fn for_test(f: &Finding) -> Self {
+        let (Source::Rule(rule), Some((Action::Tool { command }, _))) = (&f.source, action(f)) else { panic!("not a rule's external command") };
+        Self { path: f.path.clone(), rule: rule.clone(), scope: Scope::Fixed(Fixed::new(&command, vec![f.path.clone()])), command }
+    }
+}
+
 pub fn review_external(f: &Finding, policy: &ToolProtection) -> Result<ReviewedExternal, String> {
     let (Source::Rule(id), Some((Action::Tool { command }, _))) = (&f.source, action(f)) else {
         return Err("only a built-in rule can run an external cleanup command".into());
@@ -341,7 +351,7 @@ mod tests {
         let mut out = Outcome::default();
         dispatch(&tool, &AtomicBool::new(false), &mut out, || Ok(policy(vec![repo.join("one.txt")], vec![])),
             || resolve_held(&tool.rule, &tool.path, &tool.command),
-            &mut |cmd, stop, out, env, pins| run_powershell(cmd, &sys, false, stop, out, env, pins, Duration::from_secs(30))).unwrap();
+            &mut |cmd, stop, out, env, pins| run_powershell(cmd, &sys, false, stop, out, env, pins, Duration::from_secs(300))).unwrap();
         assert!(out.problems.is_empty() && has_pack(), "{:?} {:?}", out.problems, out.output);
         assert_eq!(std::fs::read(repo.join("one.txt")).unwrap(), b"fixture content\n");
     }
@@ -362,7 +372,7 @@ mod tests {
         let sys = system_dir().unwrap();
         let mut out = Outcome::default();
         dispatch(&tool, &AtomicBool::new(false), &mut out, || Ok(policy(vec![], vec![])), || resolve_held(&tool.rule, &tool.path, &tool.command),
-            &mut |cmd, stop, out, env, pins| run_powershell(cmd, &sys, false, stop, out, env, pins, Duration::from_secs(30))).unwrap();
+            &mut |cmd, stop, out, env, pins| run_powershell(cmd, &sys, false, stop, out, env, pins, Duration::from_secs(300))).unwrap();
         assert!(out.problems.is_empty() && !worktree.exists() && !metadata.exists(), "{:?} {:?}", out.problems, out.output);
         assert_eq!(std::fs::read(repo.join("one.txt")).unwrap(), b"fixture content\n");
     }

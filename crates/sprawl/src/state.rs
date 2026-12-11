@@ -61,28 +61,9 @@ fn scan_result<T>(result: std::io::Result<T>, cancelled: bool) -> std::io::Resul
     else { result }
 }
 
-/// How a scan was read, as the header and the status line say it.
-fn method_label(m: sprawl_core::ScanMethod) -> &'static str {
-    match m {
-        sprawl_core::ScanMethod::Mft => "read from the MFT",
-        sprawl_core::ScanMethod::Csv => "loaded from CSV",
-        sprawl_core::ScanMethod::Walk => "folder walk",
-    }
-}
-
-/// The header's name for the volume a path is on: "Drive C:", "Share:" for a network path,
-/// "Drives:" for a scan of several folders.
-fn drive_label(path: &std::path::Path) -> String {
-    let s = path.to_string_lossy();
-    let b = s.as_bytes();
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        format!("Drive {}:", (b[0] as char).to_ascii_uppercase())
-    } else if s.starts_with(r"\\") {
-        "Share:".into()
-    } else {
-        "Drives:".into()
-    }
-}
+// How a scan was read, and the header's name for a volume: moved to sprawl-shell, whose
+// commands_logic the new front end reads too.
+pub(crate) use sprawl_shell::commands_logic::{drive_label, method_label};
 
 #[cfg(test)]
 mod scan_again_tests {
@@ -107,15 +88,7 @@ mod scan_again_tests {
 
 #[cfg(test)]
 mod scan_result_tests {
-    use super::{drive_label, scan_result};
-
-    #[test]
-    fn the_header_names_the_drive_a_scan_is_on() {
-        assert_eq!(drive_label(std::path::Path::new(r"c:\Users\x")), "Drive C:");
-        assert_eq!(drive_label(std::path::Path::new(r"D:\")), "Drive D:");
-        assert_eq!(drive_label(std::path::Path::new(r"\\server\share\x")), "Share:");
-        assert_eq!(drive_label(std::path::Path::new(sprawl_core::MULTIPLE)), "Drives:");
-    }
+    use super::scan_result;
 
     #[test]
     fn cancellation_wins_over_a_completed_or_failed_worker() {
@@ -134,8 +107,7 @@ pub(crate) struct Job {
     pub(crate) result: Arc<Mutex<Option<std::io::Result<crate::tables::Prepared>>>>,
     pub(crate) started: Instant,
     pub(crate) last_layout: Instant,
-    /// The folders scanned and the folders to skip in force, for its Details.
-    pub(crate) roots: Vec<PathBuf>,
+    /// The folders to skip in force, for its Details.
     pub(crate) skips: Vec<PathBuf>,
 }
 
@@ -236,7 +208,7 @@ pub(crate) struct State {
     pub(crate) watcher: Option<crate::watch::Watcher>,
     pub(crate) changes: u64,
     /// What Sprawl itself just deleted (lower case), and when: not counted as live changes.
-    pub(crate) own_deletes: Vec<(String, std::time::Instant)>,
+    pub(crate) own_deletes: sprawl_shell::watch::Own,
     /// Folders read again after something ran from the Windows menu.
     /// What the user allowed this session while elevated (crate::admin), by setting key.
     /// The window's height (0 until it is laid out), for the map's share on Search.
@@ -375,7 +347,7 @@ impl State {
             return;
         }
         // a new scan would replace the tree the clean-up is checking and rescanning
-        if self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.update.applying {
+        if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.update.applying {
             text(&self.root, "FootLeft", "A file operation is running: scan again when it has finished.");
             return;
         }
@@ -390,10 +362,6 @@ impl State {
         // the same list the scan uses, kept for its Details
         let skips = sprawl_advisor::exclusions::configured();
         let progress = sprawl_core::Progress::with_exclusions(&skips);
-        let roots = match &source {
-            Source::Folders(v) => v.clone(),
-            Source::Csv(_) => Vec::new(),
-        };
         let result = Arc::new(Mutex::new(None));
         let (g2, r2) = (progress.clone(), result.clone());
         let sorts = self.sorts();
@@ -414,7 +382,7 @@ impl State {
             timing("scan: sort and tally (tables::prepare)", t);
             *r2.lock().unwrap() = Some(prepared);
         });
-        self.job = Some(Job { path: path.clone(), csv, progress, result, started: Instant::now(), last_layout: Instant::now(), roots, skips });
+        self.job = Some(Job { path: path.clone(), csv, progress, result, started: Instant::now(), last_layout: Instant::now(), skips });
         self.scan_again_state();
         if let Some((progress, _)) = self.advisor.cl.own_reading.take() { progress.cancel(); }
         self.advisor_scanning();
@@ -531,8 +499,9 @@ impl State {
                         self.scan_taken = std::time::SystemTime::now();
                         let began = self.scan_taken.checked_sub(job.started.elapsed()).unwrap_or(self.scan_taken);
                         self.scan_began = if job.csv { std::fs::metadata(&job.path).and_then(|m| m.modified()).map_or(began, |t| t.min(began)) } else { began };
-                        let (network, unknown) = crate::coverage::network_roots(&job.roots, &job.progress.roots());
-                        self.coverage = Some(crate::coverage::Coverage { network, unknown, roots: job.roots.clone(), skips: job.skips.clone(), elevated: sprawl_core::is_elevated() });
+                        let roots = if job.csv { Vec::new() } else { tree.component_roots() };
+                        let (network, unknown) = crate::coverage::network_roots(&roots, &job.progress.roots());
+                        self.coverage = Some(crate::coverage::Coverage { network, unknown, roots, skips: job.skips.clone(), elevated: sprawl_core::is_elevated() });
                         let t = Instant::now();
                         crate::bench::mark("scan result on the window's thread");
                         crate::bench::scan_shown();
@@ -560,7 +529,7 @@ impl State {
                         timing("scan: from Scan to done", job.started);
                         // Settings > General, "After a scan": open the Advisor (not for a
                         // stopped scan, nor in a screenshot run)
-                        if self.settings.num("afterScan") == Some(1.0) && !job.progress.is_cancelled() && self.shot.is_none()
+                        if sprawl_shell::navigation::open_advisor_after_scan(self.settings.num("afterScan"), job.progress.is_cancelled(), self.shot.is_some())
                             && (self.view != View::Advisor || self.advisor.cleaners_tab_on()) {
                             self.command("TabAdvisor");
                         }
@@ -597,10 +566,7 @@ impl State {
             return;
         }
         let Some(t) = &self.tree else { return };
-        if t.method == sprawl_core::ScanMethod::Csv {
-            return;
-        }
-        let root = t.path_of(ROOT);
+        let Some(root) = sprawl_shell::watch::watchable(t) else { return };
         self.watcher = crate::watch::Watcher::start(&root);
     }
 
@@ -608,22 +574,12 @@ impl State {
     pub(crate) fn drain_changes(&mut self) {
         self.drain_shell_rescans();
         let Some(w) = &self.watcher else { return };
-        let mut seen = HashSet::new();
-        while let Ok(p) = w.rx.try_recv() {
-            seen.insert(p);
-            if seen.len() > 400 {
-                break;
-            }
-        }
+        let seen = sprawl_shell::watch::drain(&w.rx);
         // Sprawl's own deletes (a clean-up, or Delete in the tree) aren't changes from outside
-        let running = self.advisor.cleanup.running.is_some();
-        self.own_deletes.retain(|(_, at)| running || at.elapsed().as_secs() < 120);
-        if !self.own_deletes.is_empty() {
-            seen.retain(|p| {
-                let l = p.to_string_lossy().to_lowercase();
-                !self.own_deletes.iter().any(|(o, _)| l == *o || l.strip_prefix(o.as_str()).is_some_and(|r| r.starts_with('\\')))
-            });
-        }
+        let running = self.advisor.cleanup.running().is_some();
+        self.own_deletes.retain(running, std::time::Instant::now());
+        let Some(root) = self.tree.as_ref().map(|t| t.path_of(ROOT)) else { return };
+        let seen = self.own_deletes.from_outside(&root, seen);
         if seen.is_empty() || self.map.live.is_some() {
             return;
         }
@@ -636,7 +592,7 @@ impl State {
         }
         self.changes += seen.len() as u64;
         let c = self.changes;
-        text(&self.root, "FootLeft", &format!("Live: {} change{} in this folder since the scan", thousands(c), if c == 1 { "" } else { "s" }));
+        text(&self.root, "FootLeft", &sprawl_shell::watch::changes_line(c));
     }
 
     /// The sort columns now, for a worker preparing a tree.
@@ -1068,14 +1024,14 @@ impl State {
                     }
                     // dev: render a synthetic successful result; never run a cleanup.
                     "preventiondemo" => {
-                        self.advisor.cleanup.done = Some(crate::cleanup::Done {
+                        self.advisor.cleanup.set_done(Some(crate::cleanup::Done {
                             freed: 128 << 20, items: 2,
                             // as a run whose record couldn't be saved shows it (R11)
                             summary: "== demo\r\n".into(), log: Some(Err("screenshot runs save nothing".into())),
                             prevention: ["dev.npm-cache", "win.user-temp"].iter()
                                 .filter_map(|id| sprawl_advisor::prevention::for_rule(id)).collect(),
                             ..Default::default()
-                        });
+                        }));
                         self.render_advisor();
                     }
                     // dev: a sample AI answer in the chat, to see the Markdown drawn; nothing is sent
