@@ -67,6 +67,9 @@ mod clean_flow;
 mod cleaners_draw;
 mod cleaners_page;
 mod clock;
+mod delete_draw;
+mod delete_host;
+mod deleting;
 pub(crate) mod file_view;
 pub(crate) mod find;
 mod flow_draw;
@@ -420,6 +423,8 @@ impl Marks {
 
 struct Next {
     page: Page,
+    /// The Cleaners tab was told a manual Delete runs (`delete_host::delete_settle`).
+    delete_file_op: bool,
     proxy: Option<Proxy<Msg>>,
     /// The settings file being read, on a thread started first thing in `main` so the read
     /// runs beside the making of the window; taken when the window exists.
@@ -992,7 +997,8 @@ impl Next {
         if self.page.input.menu_open() || self.page.filter_input.menu_open() {
             return None;
         }
-        window_shortcut(event)
+        // Delete and Shift+Delete are a box's own editing keys while it has the keyboard
+        window_shortcut(event).filter(|(cmd, _)| !matches!(cmd, Cmd::Delete(_)) || !self.typing_box())
     }
 }
 
@@ -1111,6 +1117,7 @@ impl Next {
     fn new(page: Page, settings: Option<std::thread::JoinHandle<Settings>>, folders: Vec<PathBuf>, time: bool, seconds: Option<u64>, marks: Marks) -> Next {
         Next {
             page,
+            delete_file_op: false,
             proxy: None,
             settings,
             folders,
@@ -1913,7 +1920,8 @@ impl Next {
                 self.page.search_map = !self.page.search_map;
                 self.page.said = None;
             }
-            Hover::DeleteBtn => self.page.said = Some(search_ui::NOT_HERE_DELETE.into()),
+            // the same Delete as the key and the menu (to the Recycle Bin), on the picked results
+            Hover::DeleteBtn => self.delete_command(false),
             Hover::Scope => {
                 self.open_scope_menu(l.scope, discover_search_drives);
             }
@@ -2055,6 +2063,11 @@ impl Next {
         if let Some(card) = &mut p.help_card {
             card.cancel_press();
         }
+        if let Some(m) = p.deleting.modals.front_mut() {
+            m.ui().armed = None;
+        }
+        p.delete_card.armed = false;
+        p.delete_bar.cancel();
         self.pending_map_reveal = None;
         self.map_press_due = None;
         self.header_down = false;
@@ -2174,6 +2187,11 @@ impl Next {
         // the question is modal to this window
         let owner = winicon::hwnd(cx.window());
         let mut ask = |title: &str, text: &str, button: &str| advisor_page::ask_dialog(owner, title, text, button);
+        // a manual Delete running is asked about the same way (1.0.16's `ask_close`)
+        if self.delete_hold_close(&mut ask) {
+            cx.request_redraw_all();
+            return;
+        }
         if self.page.slots.iter_mut().any(|s| s.hold_close(&mut ask)) {
             // what a body that kept the window open says goes in the footer, whatever tab is on
             self.take_said();
@@ -2237,7 +2255,8 @@ impl Next {
     /// for a close has stopped.
     fn take_background(&mut self) -> bool {
         let mut rescans = Vec::new();
-        let mut close = false;
+        // the manual Delete's check and run first (its rescans go in as it ends)
+        let mut close = self.delete_background();
         for slot in &mut self.page.slots {
             let b = slot.background();
             // what a clean-up changed goes into the scan it ran on only: one that replaced it
@@ -2347,6 +2366,8 @@ impl Next {
     /// [`show_tab`](Self::show_tab) at `now`.
     fn show_tab_at(&mut self, now: Instant, i: usize) {
         if i <= page::ABOUT_TAB && i != self.page.tab {
+            // a Delete's check before its question is for the picks of the tab left
+            self.delete_cancel_check();
             // the picks made on the tab go with it (a lost keyboard only lets go of presses)
             if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
                 body.leave();
@@ -3208,6 +3229,7 @@ impl Next {
             }
             Cmd::Units(name) => self.choose_units(name),
             Cmd::Tab(i) => self.show_tab(cx, i),
+            Cmd::Delete(permanent) => self.delete_command(permanent),
         }
         cx.request_redraw_all();
     }
@@ -3410,7 +3432,8 @@ impl Next {
             target.paths
         };
         match cmd {
-            RowCmd::Off => RowRun::Nothing,
+            // the deletes go through the manual Delete before this (`delete_row_menu`)
+            RowCmd::Off | RowCmd::Delete(_) => RowRun::Nothing,
             RowCmd::ExpandAll => RowRun::View(page::TREE_TAB, ViewCmd::ExpandAll),
             RowCmd::CopyInfo => RowRun::View(if target.surface == Surface::Files { page::FILES_TAB } else { page::TREE_TAB }, ViewCmd::CopyInfo),
             _ if paths.is_empty() => RowRun::Nothing,
@@ -3452,9 +3475,32 @@ impl Next {
             cx.request_redraw_all();
             return;
         }
+        if let RowCmd::Delete(permanent) = cmd {
+            self.delete_row_menu(permanent, target);
+            cx.request_redraw_all();
+            return;
+        }
         let action = self.resolve_row(cmd, target);
         self.run_row_action(cx, action);
         cx.request_redraw_all();
+    }
+
+    /// The row menu's Delete and Delete Permanently, on what the menu was opened on: a map tile
+    /// alone, Search's results while their answer is the one on screen, a view's picks.
+    fn delete_row_menu(&mut self, permanent: bool, target: Target) {
+        self.page.said = None;
+        if let Some(tile) = &target.tile {
+            return self.delete_tile(tile, permanent);
+        }
+        if let Some(s) = &target.search {
+            if (s.gen, s.place_gen) != (self.page.hits.gen, self.page.place_gen) || !self.page.live() {
+                self.page.said = Some("The results changed since that menu was opened, so nothing was done.".into());
+                return;
+            }
+            self.delete_search_rows(&s.rows, permanent);
+            return self.delete_settle();
+        }
+        self.delete_command(permanent);
     }
 
     fn run_row_action(&mut self, cx: &mut Cx<'_, Msg>, action: RowRun) {
@@ -4138,6 +4184,11 @@ impl Next {
                 cx.request_redraw_all();
                 true
             }
+            Took::Delete { node, path } => {
+                self.delete_advisor(node, &path);
+                cx.request_redraw_all();
+                true
+            }
             Took::RowMenu { surface, paths, picked, on_scan, x, y, by_key } => {
                 self.page.focus = Focus::Rows;
                 self.open_row_menu(self.view_target(surface, paths, picked, on_scan), x, y, by_key);
@@ -4457,6 +4508,10 @@ impl Next {
                 }
             }
         }
+        // the manual Delete's question or message takes every event; its card, the presses on it
+        if self.delete_event(cx, &event) {
+            return;
+        }
         // the popups first: the menus of columns and rows, the picker's list, then the bar
         if self.columns_event(cx, &event) || self.search_popup_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.map_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
             return;
@@ -4468,6 +4523,11 @@ impl Next {
             if !repeat {
                 self.run(cx, cmd);
             }
+            return;
+        }
+        // Esc cancels a Delete's check before its question (1.0.16's `stop_scan`)
+        if delete_host::is_escape(&event) && self.delete_cancel_check() {
+            cx.request_redraw_all();
             return;
         }
         if let Event::Key(key) = &event {
@@ -5115,7 +5175,7 @@ impl Next {
     /// menu, the drive picker's list, a Search menu): the boxes do not have the keyboard meanwhile.
     fn popup_open(&self) -> bool {
         let p = &self.page;
-        p.help_card.is_some() || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
+        p.help_card.is_some() || p.deleting.modal() || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
     }
 
     /// The box that has the keyboard and takes typing: the search box on its page, or the filter
@@ -6570,7 +6630,7 @@ mod tests {
     }
 
     #[test]
-    fn the_buttons_of_the_row_do_what_the_winui_front_end_does_and_the_deletes_say_not_here() {
+    fn the_buttons_of_the_row_do_what_the_winui_front_end_does_and_delete_asks_for_picks() {
         let (mut n, _dir) = with_place("buttons");
         let l = n.page.lay(page::SIZE.0, page::SIZE.1);
         // "?" toggles the help list
@@ -6578,8 +6638,9 @@ mod tests {
         assert!(n.page.ui.help && n.page.help_shown());
         n.fire_search(Instant::now(), Hover::Help, &l);
         assert!(!n.page.ui.help);
+        // Delete with nothing picked says to pick first (1.0.16's `say_pick`)
         n.fire_search(Instant::now(), Hover::DeleteBtn, &l);
-        assert_eq!(n.page.said.as_deref(), Some(search_ui::NOT_HERE_DELETE));
+        assert_eq!(n.page.said.as_deref(), Some(sprawl_shell::manual_delete::pick_words(false).0));
         // Use as filter: one pattern goes to the filter box and File View comes up; a search that
         // is more than a pattern says why not
         type_in(&mut n, "report 2024");

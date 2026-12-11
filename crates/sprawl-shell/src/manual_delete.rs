@@ -167,6 +167,32 @@ pub fn pick_words(files: bool) -> (&'static str, &'static str) {
     }
 }
 
+/// The Advisor offers its direct "Delete..." (to the Recycle Bin, after the same checks and
+/// question as Delete in the tree) for finding `f` (1.0.16's `advisor.rs` `direct_delete`): not
+/// when its remedy runs (`runnable`: it has a command and can be ticked), nor for an interrupted
+/// copy or the Recycle Bin itself, an uninstall, a command, or a remedy that works in place.
+pub fn direct_delete(f: &sprawl_advisor::Finding, runnable: bool) -> bool {
+    use sprawl_advisor::Remedy;
+    !runnable
+        && !matches!(&f.source, sprawl_advisor::Source::Rule(id) if id == sprawl_advisor::dupes::INTERRUPTED || id == sprawl_advisor::clean::RECYCLE_BIN_RULE)
+        && !matches!(f.remedy, Remedy::Uninstall | Remedy::Command)
+        && !f.action.as_ref().is_some_and(sprawl_advisor::remedies::in_place)
+}
+
+/// [`direct_delete`] for finding `f` of a report (`counted`: the report counted it): its remedy
+/// is runnable when it has a command and can be ticked.
+pub fn advisor_offers(f: &sprawl_advisor::Finding, counted: bool) -> bool {
+    let runnable = f.command.is_some() && crate::cleanup_logic::untickable(f, counted).is_none();
+    direct_delete(f, runnable)
+}
+
+/// The Advisor's row for a finding at `path` is node `n` of `t` no longer (the scan changed since
+/// the suggestion was made): its direct Delete refuses ([`ADVISOR_STALE`]).
+pub fn advisor_stale(t: &Tree, n: usize, path: &Path) -> bool {
+    use crate::cleanup_logic::key;
+    n >= t.nodes.len() || key(&t.path_of(n)).trim_end_matches('\\') != key(path).trim_end_matches('\\')
+}
+
 /// Why node `n` of `t` (at `path`) may not be deleted from the scan on screen, past the busy
 /// refusals (1.0.16's `delete_refusal_with`): a view loaded from CSV, one of several scanned
 /// folders itself, a folder while a filter is on (`filtered`), a path refused

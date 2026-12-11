@@ -231,6 +231,27 @@ impl FileView {
         }
     }
 
+    /// What a Delete takes here (1.0.16's `delete` in File View, by `scan_targets`): the files of
+    /// the list that are picked, in its order (with none marked, the keyboard's row when it is
+    /// one); a mark that is not a file of the list makes it [`Stale`](crate::tabs::DeleteRows::Stale).
+    pub fn delete_rows(&self) -> Option<(Arc<sprawl_core::Tree>, crate::tabs::DeleteRows)> {
+        use crate::tabs::DeleteRows;
+        let t = &self.scan.as_ref()?.tree;
+        let marked = self.picks.marked();
+        let targets: Vec<usize> = if marked.is_empty() {
+            self.picks.selected_listed(&FileRows(&self.files)).into_iter().collect()
+        } else {
+            self.files.iter().copied().filter(|n| marked.contains(n)).collect()
+        };
+        let rows = match targets.as_slice() {
+            [] => DeleteRows::Nothing,
+            _ if sprawl_shell::search_logic::picks_hidden(&targets, marked) => DeleteRows::Stale,
+            [n] => DeleteRows::One(*n),
+            _ => DeleteRows::Many(targets),
+        };
+        Some((t.clone(), rows))
+    }
+
     // ------------------------------------------------------------------ drawing
 
     /// Draws the view in `area`: the files on the left, the file types on the right. `bars` says

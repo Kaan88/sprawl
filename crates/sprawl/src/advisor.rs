@@ -1471,13 +1471,12 @@ impl State {
                 let Some((f, n)) = self.advisor.open.and_then(|i| {
                     let r = self.advice()?;
                     let f = r.findings.get(i)?;
-                    let runnable = f.command.is_some() && crate::cleanup::untickable(f, *r.counted.get(i)?).is_none();
-                    direct_delete(f, runnable).then_some(())?;
+                    sprawl_shell::manual_delete::advisor_offers(f, *r.counted.get(i)?).then_some(())?;
                     Some((f.clone(), (*r.nodes.get(i)?)?))
                 }) else { return };
                 // the row's node must still be the finding's path in the tree on screen
-                if self.tree.as_ref().is_none_or(|t| n >= t.nodes.len() || crate::cleanup::key(&t.path_of(n)).trim_end_matches('\\') != crate::cleanup::key(&f.path).trim_end_matches('\\')) {
-                    self.tell("Not deleted", "The scan changed since this suggestion was made. Check again first.");
+                if self.tree.as_ref().is_none_or(|t| sprawl_shell::manual_delete::advisor_stale(t, n, &f.path)) {
+                    self.tell("Not deleted", sprawl_shell::manual_delete::ADVISOR_STALE);
                     return;
                 }
                 // the Advisor's suggestion: everything on the never-list refused, as before
@@ -4186,10 +4185,7 @@ impl State {
 /// remedy (a compress or a shrink keeps the files), an uninstall (the uninstaller does that),
 /// or a tool's own clean-up (npm, DISM...: deleting its folder by hand is not the same).
 pub(crate) fn direct_delete(f: &Finding, runnable: bool) -> bool {
-    !runnable
-        && !matches!(&f.source, sprawl_advisor::Source::Rule(id) if id == sprawl_advisor::dupes::INTERRUPTED || id == sprawl_advisor::clean::RECYCLE_BIN_RULE)
-        && !matches!(f.remedy, Remedy::Uninstall | Remedy::Command)
-        && !f.action.as_ref().is_some_and(sprawl_advisor::remedies::in_place)
+    sprawl_shell::manual_delete::direct_delete(f, runnable)
 }
 
 /// What "Save as a script" writes: the ticked findings with a command, never a guess by shape

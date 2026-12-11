@@ -120,6 +120,22 @@ pub enum Took {
     /// The body took it, and asks the window to show tab `n` (the Advisor's Application caches
     /// open the Cleaners tab).
     Tab(usize),
+    /// The Advisor's direct "Delete..." of the finding at `path`, whose row is node `node` of the
+    /// scan on screen: the window's manual Delete takes it (`deleting.rs`).
+    Delete { node: usize, path: PathBuf },
+}
+
+/// What a Delete in a view takes (1.0.16's `delete` on Tree View's or File View's picks).
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeleteRows {
+    /// Nothing picked.
+    Nothing,
+    /// File View: something picked is not a file of the list (1.0.16's `scan_picks_hidden`).
+    Stale,
+    One(usize),
+    /// Several, top-most (or, in Tree View, the marks when one is marked with the keyboard
+    /// elsewhere, as 1.0.16's `delete_many`).
+    Many(Vec<usize>),
 }
 
 /// What a body asks of the window between its own events (on a wake): a redraw, the scan
@@ -305,6 +321,27 @@ pub trait Body {
     /// A command of the menu bar or the row menu.
     fn command(&mut self, _cmd: ViewCmd, _pane: Rect, _f: &Frame) -> Done {
         Done { refused: true, ..Done::default() }
+    }
+
+    /// What a Delete takes from the view's picks, with the tree they are nodes of. None: the body
+    /// shows no rows of the scan.
+    fn delete_rows(&self) -> Option<(Arc<Tree>, DeleteRows)> {
+        None
+    }
+
+    /// The Keep list as the body holds it (the Cleaners tab's memory, shared with the Advisor).
+    fn kept_paths(&self) -> Option<Vec<PathBuf>> {
+        None
+    }
+
+    /// The window's manual Delete started (`true`) or ended: no clean-up, uncompress or other
+    /// file operation of the body's starts meanwhile (1.0.16's `file_op` holds `deleting`).
+    fn set_file_op(&mut self, _on: bool) {}
+
+    /// The body reads folders a Delete could be asked to remove, holding them open meanwhile
+    /// (the Cleaners tab's own read: 1.0.16's `advisor.reading`).
+    fn reads_folders(&self) -> bool {
+        false
     }
 
     /// The row File > Explore Folder, Command Prompt Here and Copy Path act on: the primary row

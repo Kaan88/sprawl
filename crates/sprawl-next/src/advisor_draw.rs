@@ -871,6 +871,11 @@ fn details(pg: &AdvisorPage, k: &mut K, x: f32, mut y: f32, w: f32, f: &sprawl_a
             k.hits.push((br, Hit::Why(why.into())));
         }
     }
+    // a finding whose remedy doesn't run: Delete, through the tree's checks and question
+    // (1.0.16's "Delete...", to the Recycle Bin)
+    if why.is_none() && pg.direct_delete_target().is_some() {
+        k.button_right_of(&mut left, y + 16.0, 30.0, "Delete\u{2026}", Some(glyph::DELETE), Kind::Secondary, Hit::Delete, false);
+    }
     k.button_right_of(&mut left, y + 16.0, 30.0, "Show in Explorer", Some(glyph::OPEN), Kind::Secondary, Hit::Explorer, false);
     y += 32.0 + 8.0;
     let mut left = x;

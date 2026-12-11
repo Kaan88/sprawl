@@ -191,6 +191,8 @@ pub enum Hit {
     CleanOne,
     ShowCommand,
     Explorer,
+    /// The details' direct "Delete..." (a finding with no runnable remedy).
+    Delete,
     /// Remembered: Uncompress a folder Sprawl compressed, or Forget one that is gone, by the
     /// record's folder.
     Uncompress(String),
@@ -428,6 +430,9 @@ pub struct AdvisorPage {
     pub demo_run: Option<RunView>,
     /// The tab the window is asked to open (Application caches opens Cleaners).
     want_tab: Option<usize>,
+    /// The direct "Delete..." of the picked finding was pressed: (its row's node, its path), for
+    /// the window's manual Delete (1.0.16's "AdvDelete").
+    want_delete: Option<(usize, PathBuf)>,
     /// A report arrived under a Cleaners run or its result: its ticks are set once that is gone
     /// (the result's held privacy ticks are the Cleaners read's, for Check again).
     ticks_owed: bool,
@@ -503,6 +508,7 @@ impl AdvisorPage {
             window_said: None,
             demo_run: None,
             want_tab: None,
+            want_delete: None,
             ticks_owed: false,
             question: ask_dialog,
             owner: None,
@@ -1176,6 +1182,11 @@ impl AdvisorPage {
                 if let Some(path) = self.sel_path() {
                     show_in_explorer(&path);
                 }
+                return false;
+            }
+            Hit::Delete => {
+                // only while the picked finding offers it, by the report on show
+                self.want_delete = self.direct_delete_target();
                 return false;
             }
             Hit::TickSafe => {
@@ -1944,6 +1955,16 @@ impl AdvisorPage {
     pub fn take_tab(&mut self) -> Option<usize> {
         self.want_tab.take()
     }
+
+    /// The picked finding's direct "Delete..." (1.0.16's `direct_delete`): offered when its
+    /// remedy doesn't run and it has a row in the scan; (that row's node, the finding's path).
+    pub fn direct_delete_target(&self) -> Option<(usize, PathBuf)> {
+        let r = self.report.as_ref()?;
+        let Row::Finding(i) = self.row_of(self.sel.as_ref()?)? else { return None };
+        let (f, &counted) = (r.findings.get(i)?, r.counted.get(i)?);
+        let n = r.nodes.get(i).copied().flatten()?;
+        sprawl_shell::manual_delete::advisor_offers(f, counted).then(|| (n, f.path.clone()))
+    }
 }
 
 /// A picture's run: the ticks as a clean-up running through them would show them, the first
@@ -2138,6 +2159,9 @@ impl Body for AdvisorPage {
         if let Some(tab) = self.take_tab() {
             return Took::Tab(tab);
         }
+        if let Some((node, path)) = self.want_delete.take() {
+            return Took::Delete { node, path };
+        }
         if took { Took::Used } else { Took::Unused }
     }
 
@@ -2309,6 +2333,18 @@ impl Body for CleanersTab {
     fn file_op_running(&self) -> bool {
         let cl = self.0.borrow();
         cl.cleanup.running().is_some() || cl.flow.file_op
+    }
+
+    fn kept_paths(&self) -> Option<Vec<PathBuf>> {
+        Some(self.0.borrow().memory.kept_paths())
+    }
+
+    fn set_file_op(&mut self, on: bool) {
+        self.0.borrow_mut().flow.file_op = on;
+    }
+
+    fn reads_folders(&self) -> bool {
+        self.0.borrow().reading().is_some()
     }
 
     fn sheet_open(&self) -> bool {

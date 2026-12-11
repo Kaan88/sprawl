@@ -88,6 +88,9 @@ pub enum Cmd {
     ZoomOut,
     /// File, Save Treemap Image as .png file (Ctrl+S): the map's next frame, in Pictures.
     SaveMap,
+    /// File, Delete (to Recycle Bin) (Delete) and Delete (No undelete possible) (Shift+Delete,
+    /// `true`): the rows picked in Tree View, File View or Search, through the manual Delete.
+    Delete(bool),
 }
 
 /// The results table's column ids, shared with the page.
@@ -161,9 +164,9 @@ fn file_nodes() -> Vec<Node<Cmd>> {
         on(Cmd::Explore, "Explore Folder", "Ctrl+E").sep(),
         on(Cmd::CommandPrompt, "Command Prompt Here", "Ctrl+P"),
         on(Cmd::CopyPath, "Copy Path", "Ctrl+Shift+P"),
-        // deletes: wired to nothing until they go through the safety gate (plan, Part 3 step 5)
-        off("Delete (to Recycle Bin)", "Delete").sep(),
-        off("Delete (No undelete possible)", "Shift+Delete"),
+        // the manual Delete of the rows picked in Tree View, File View or Search (deleting.rs)
+        on(Cmd::Delete(false), "Delete (to Recycle Bin)", "Delete").sep(),
+        on(Cmd::Delete(true), "Delete (No undelete possible)", "Shift+Delete"),
         // overwrites a drive's free space: wired to nothing in the window step
         off("Wipe Free Space on the Selected Drive...", ""),
         on(Cmd::ExportCsv, "Export to .CSV file...", "Ctrl+Shift+E").sep(),
@@ -271,7 +274,9 @@ fn binding(hint: &str) -> Option<(KeyName, Mods)> {
         return None;
     }
     let (mods, key) = hint.rsplit_once('+').unwrap_or(("", hint));
-    let name = if let Some(n) = key.strip_prefix('F').filter(|n| !n.is_empty()) {
+    let name = if key == "Delete" {
+        KeyName::Delete
+    } else if let Some(n) = key.strip_prefix('F').filter(|n| !n.is_empty()) {
         KeyName::F(n.parse().ok()?)
     } else {
         KeyName::Char(key.as_bytes().first()?.to_ascii_lowercase() as char)

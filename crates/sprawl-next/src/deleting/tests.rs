@@ -1,0 +1,495 @@
+//! The manual Delete's guards, run in-process on folders of the test's own under the temp
+//! folder; the Recycle Bin is a folder of the test's own ([`Fake`]), never the user's.
+
+use super::*;
+use std::path::Path;
+
+/// A fresh folder for a test, by its long path (a scan says every folder the long way; a CI
+/// runner's temp folder is an 8.3 short name).
+fn temp(tag: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!("sprawl-next-del-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    sprawl_core::canonical_root(&base)
+}
+
+/// The test's effects: no folders skipped, its own Keep list, its own bin (or none).
+#[derive(Default)]
+struct Fake {
+    keeps: std::sync::Mutex<Vec<PathBuf>>,
+    bin: Option<PathBuf>,
+}
+
+impl Effects for Fake {
+    fn exclusions(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
+        keep.extend(self.keeps.lock().unwrap().iter().cloned());
+        Ok(())
+    }
+    fn bin_for(&self, _path: &Path) -> Result<sprawl_advisor::recycle::Bin, String> {
+        match &self.bin {
+            Some(dir) => sprawl_advisor::recycle::Bin::new(dir.clone(), "C:".into(), 1 << 30),
+            None => Err("the test has no Recycle Bin".into()),
+        }
+    }
+}
+
+fn deleting(fx: Fake) -> Deleting {
+    let mut d = Deleting::with(Arc::new(fx), Arc::new(|| {}));
+    d.size = |b| format!("{b} B");
+    d
+}
+
+/// `base` with `names` (files of 10 bytes) written, then scanned: the scene of a window showing
+/// that scan, begun after they were written.
+fn scanned(base: &Path, names: &[&str]) -> Scene {
+    for n in names {
+        let p = base.join(n);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, [7u8; 10]).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    let began = SystemTime::now();
+    let tree = Arc::new(sprawl_core::scan(base, |_| {}).unwrap());
+    Scene { shown: Some(tree.clone()), whole: Some(tree), filtered: false, began: Some(began), kept: Vec::new(), busy: None, scan_id: 1 }
+}
+
+fn node(scene: &Scene, path: &Path) -> usize {
+    sprawl_advisor::find_path(scene.shown.as_ref().unwrap(), path).unwrap_or_else(|| panic!("{} is not in the scan", path.display()))
+}
+
+/// Polls until the check or the run has answered (at most ten seconds).
+fn settle(d: &mut Deleting, scene: &Scene) -> Polled {
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut all = Polled::default();
+    loop {
+        let p = d.poll(scene);
+        all.redraw |= p.redraw;
+        all.close |= p.close;
+        if !p.rescans.is_empty() {
+            all.rescans = p.rescans;
+            all.rescans_scan = p.rescans_scan;
+        }
+        if d.check.is_none() && d.run.is_none() {
+            return all;
+        }
+        assert!(Instant::now() < until, "the Delete never answered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The sheet on top as drawn: its buttons placed, first drawn long enough ago that a press counts.
+fn drawn(d: &mut Deleting) -> &mut SheetUi {
+    let ui = d.modals.front_mut().expect("a sheet is up").ui();
+    ui.yes = Rect::new(300.0, 400.0, 120.0, 32.0);
+    ui.no = Rect::new(430.0, 400.0, 74.0, 32.0);
+    ui.opened = Some(Instant::now() - Duration::from_secs(5));
+    ui
+}
+
+/// A single click on the sheet's Yes, its answer given to the Delete.
+fn click_yes(d: &mut Deleting, scene: &Scene) {
+    let ui = drawn(d);
+    let (x, y) = (ui.yes.cx(), ui.yes.cy());
+    ui.press(x, y, 1, Instant::now(), Duration::from_millis(500));
+    let btn = ui.release(x, y).expect("a click on Yes answers yes");
+    d.answer(scene, btn);
+}
+
+fn title_of(d: &Deleting) -> Option<String> {
+    match d.modals.front()? {
+        Modal::Notice { title, .. } => Some(title.clone()),
+        Modal::Confirm { ask, .. } => Some(ask.q.title.to_string()),
+    }
+}
+
+fn text_of(d: &Deleting) -> String {
+    match d.modals.front() {
+        Some(Modal::Notice { text, .. } | Modal::Confirm { text, .. }) => text.clone(),
+        None => String::new(),
+    }
+}
+
+/// The whole route on a hand-picked file: the check, the drawn question, a click on its Yes,
+/// the worker, and the end with the path read back as gone. Nothing goes before the press.
+#[test]
+fn a_hand_picked_delete_checks_asks_and_deletes_only_on_the_press() {
+    let base = temp("route");
+    let scene = scanned(&base, &["a\\one.bin", "b\\two.bin"]);
+    let mut d = deleting(Fake::default());
+    d.one(&scene, node(&scene, &base.join("a")), true, Picked::ByHand);
+    assert!(d.checking() && d.card_words().unwrap().0 == md::CHECK_TITLE, "the check card first");
+    settle(&mut d, &scene);
+    assert_eq!(title_of(&d).as_deref(), Some("Delete permanently?"));
+    assert!(text_of(&d).contains("Delete this folder permanently?") && text_of(&d).contains(&base.join("a").display().to_string()));
+    assert!(base.join("a").exists(), "nothing goes before the press");
+    click_yes(&mut d, &scene);
+    assert!(d.run.is_some() && d.modals.is_empty());
+    let end = settle(&mut d, &scene);
+    assert!(!base.join("a").exists() && base.join("b").join("two.bin").exists());
+    assert!(matches!(end.rescans.as_slice(), [(p, None)] if p == &base.join("a")) && end.rescans_scan == 1);
+    assert!(d.modals.is_empty(), "nothing left alone, nothing said: {:?}", title_of(&d));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// No press counts on a sheet not yet drawn, within the double-click time of its first
+/// drawing, or as the rest of the click sequence going on when it opened; a release without
+/// a press on the button, and a press dragged off it, answer nothing.
+#[test]
+fn only_a_fresh_single_press_on_the_drawn_yes_confirms() {
+    let dc = Duration::from_millis(500);
+    let mut ui = SheetUi::new();
+    ui.yes = Rect::new(300.0, 400.0, 120.0, 32.0);
+    ui.no = Rect::new(430.0, 400.0, 74.0, 32.0);
+    let (x, y) = (ui.yes.cx(), ui.yes.cy());
+    // not drawn yet
+    assert_eq!(ui.press(x, y, 1, Instant::now(), dc), None);
+    assert_eq!(ui.release(x, y), None);
+    // drawn just now: a press aimed at what was there before is not counted
+    let now = Instant::now();
+    ui.opened = Some(now);
+    ui.swallow = true;
+    assert_eq!(ui.press(x, y, 1, now + Duration::from_millis(100), dc), None);
+    assert_eq!(ui.release(x, y), None);
+    // the double-click's second press, after the time: still swallowed until a single click
+    let mut ui2 = SheetUi { opened: Some(now - Duration::from_secs(2)), swallow: true, yes: ui.yes, no: ui.no, ..SheetUi::default() };
+    assert_eq!(ui2.press(x, y, 2, now, dc), None);
+    assert_eq!(ui2.release(x, y), None);
+    assert_eq!(ui2.press(x, y, 1, now, dc), Some(Btn::Yes), "a single click ends the sequence");
+    // dragged off before the release: nothing
+    assert_eq!(ui2.release(x, y + 100.0), None);
+    // a release with no press on the button (the press began before the sheet): nothing
+    assert_eq!(ui2.release(x, y), None);
+    assert_eq!(ui2.press(x, y, 1, now, dc), Some(Btn::Yes));
+    assert_eq!(ui2.release(x, y), Some(Btn::Yes));
+}
+
+/// Enter and Space press the button the keyboard is on, No until moved; a repeat (a held key)
+/// never answers; Esc says no.
+#[test]
+fn a_held_or_repeated_key_never_confirms() {
+    let mut ui = SheetUi::new();
+    assert_eq!(ui.key(&KeyName::Enter, false, true), Some(Btn::No), "No has the keyboard first");
+    assert_eq!(ui.key(&KeyName::Tab, false, true), None);
+    assert!(ui.on_yes);
+    assert_eq!(ui.key(&KeyName::Enter, true, true), None, "a repeat does nothing");
+    assert_eq!(ui.key(&KeyName::Space, true, true), None);
+    assert_eq!(ui.key(&KeyName::Enter, false, true), Some(Btn::Yes));
+    assert_eq!(ui.key(&KeyName::Escape, false, true), Some(Btn::No));
+    // a message has only OK
+    let mut ok = SheetUi::new();
+    assert_eq!(ok.key(&KeyName::Tab, false, false), None);
+    assert_eq!(ok.key(&KeyName::Enter, false, false), Some(Btn::No));
+}
+
+/// No says no: nothing runs. A notice's OK only takes it away.
+#[test]
+fn no_deletes_nothing() {
+    let base = temp("no");
+    let scene = scanned(&base, &["a.bin"]);
+    let mut d = deleting(Fake::default());
+    d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
+    settle(&mut d, &scene);
+    d.answer(&scene, Btn::No);
+    assert!(d.modals.is_empty() && d.run.is_none() && base.join("a.bin").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The scan replaced while the question was open (a rescan, a filter, a clean-up's rereads):
+/// nothing is deleted, and the question's path is named.
+#[test]
+fn a_yes_on_a_scan_no_longer_on_screen_deletes_nothing() {
+    let base = temp("stale");
+    let scene = scanned(&base, &["a.bin"]);
+    let mut d = deleting(Fake::default());
+    d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
+    settle(&mut d, &scene);
+    // the same files, scanned again: another scan on screen
+    let again = Scene { shown: Some(Arc::new((**scene.shown.as_ref().unwrap()).clone())), ..scanned(&base, &[]) };
+    click_yes(&mut d, &again);
+    assert!(d.run.is_none() && base.join("a.bin").exists());
+    assert!(text_of(&d).starts_with(md::SCAN_CHANGED_ONE) && text_of(&d).contains("a.bin"), "{}", text_of(&d));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The scan replaced while the check ran: no question, nothing deleted.
+#[test]
+fn a_scan_changed_during_the_check_asks_nothing() {
+    let base = temp("checkstale");
+    let scene = scanned(&base, &["a.bin"]);
+    let mut d = deleting(Fake::default());
+    d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
+    let other = Scene { shown: Some(Arc::new((**scene.shown.as_ref().unwrap()).clone())), ..scanned(&base, &[]) };
+    settle(&mut d, &other);
+    assert!(d.modals.is_empty() && d.foot.as_deref() == Some(md::SCAN_CHANGED_CHECKING));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// An item that changed after the question (here: gone and made again as a folder) is refused
+/// at the yes, as at the start.
+#[test]
+fn each_item_is_refused_again_at_the_yes() {
+    let base = temp("again");
+    let scene = scanned(&base, &["a.bin", "b.bin"]);
+    let mut d = deleting(Fake::default());
+    d.many(&scene, vec![node(&scene, &base.join("a.bin")), node(&scene, &base.join("b.bin"))], true, Picked::ByHand);
+    settle(&mut d, &scene);
+    assert!(text_of(&d).contains("Delete these 2 items permanently?"));
+    std::fs::remove_file(base.join("b.bin")).unwrap();
+    std::fs::create_dir(base.join("b.bin")).unwrap();
+    click_yes(&mut d, &scene);
+    assert!(d.run.is_none() && base.join("a.bin").exists(), "nothing goes when one is refused");
+    assert!(text_of(&d).contains("It changed since the scan") && text_of(&d).ends_with("Nothing was deleted."), "{}", text_of(&d));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A yes more than a minute after the check began checks again first; with nothing more found
+/// the yes stands and the Delete runs, taking what the question showed.
+#[test]
+fn a_late_yes_checks_again_first() {
+    let base = temp("late");
+    let scene = scanned(&base, &["a.bin"]);
+    let mut d = deleting(Fake::default());
+    d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
+    settle(&mut d, &scene);
+    if let Some(Modal::Confirm { checked, .. }) = d.modals.front_mut() {
+        *checked = Instant::now() - md::RECHECK_AFTER - Duration::from_secs(1);
+    }
+    click_yes(&mut d, &scene);
+    assert!(d.checking() && d.run.is_none() && base.join("a.bin").exists(), "checked again, not run");
+    settle(&mut d, &scene);
+    assert!(!base.join("a.bin").exists(), "nothing more turned up: the yes stood");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A late yes whose re-check finds more asks again, naming it; nothing goes meanwhile.
+#[test]
+fn a_late_yes_that_finds_more_asks_again() {
+    let base = temp("latemore");
+    let scene = scanned(&base, &["d\\a.bin"]);
+    let mut d = deleting(Fake::default());
+    d.one(&scene, node(&scene, &base.join("d")), true, Picked::ByHand);
+    settle(&mut d, &scene);
+    if let Some(Modal::Confirm { checked, .. }) = d.modals.front_mut() {
+        *checked = Instant::now() - md::RECHECK_AFTER - Duration::from_secs(1);
+    }
+    std::fs::write(base.join("d").join("new.bin"), [1u8; 3]).unwrap();
+    click_yes(&mut d, &scene);
+    settle(&mut d, &scene);
+    assert!(base.join("d").join("new.bin").exists() && base.join("d").join("a.bin").exists());
+    assert!(text_of(&d).contains("created or changed after the scan") && text_of(&d).contains("new.bin"), "{}", text_of(&d));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// One Delete at a time, and none while the window is busy: each says why, and nothing is asked.
+#[test]
+fn a_busy_window_or_a_delete_in_hand_refuses() {
+    let base = temp("busy");
+    let scene = scanned(&base, &["a.bin", "b.bin"]);
+    let (a, b) = (node(&scene, &base.join("a.bin")), node(&scene, &base.join("b.bin")));
+    let mut d = deleting(Fake::default());
+    let busy = Scene { busy: Some(md::BUSY.into()), ..scanned(&base, &[]) };
+    d.one(&busy, node(&busy, &base.join("a.bin")), true, Picked::ByHand);
+    assert!(!d.checking() && text_of(&d) == md::BUSY);
+    d.modals.clear();
+    d.one(&scene, a, true, Picked::ByHand);
+    d.one(&scene, b, true, Picked::ByHand);
+    assert_eq!(text_of(&d), md::CHECKING, "a check in hand");
+    d.modals.clear();
+    settle(&mut d, &scene);
+    click_yes(&mut d, &scene);
+    d.one(&scene, b, true, Picked::ByHand);
+    assert!(text_of(&d) == md::BUSY || d.run.is_none(), "a Delete running: {}", text_of(&d));
+    settle(&mut d, &scene);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Esc, Stop or another tab cancels the check: nothing is asked or deleted.
+#[test]
+fn a_cancelled_check_asks_nothing() {
+    let base = temp("cancel");
+    let scene = scanned(&base, &["a.bin"]);
+    let mut d = deleting(Fake::default());
+    d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
+    assert!(d.cancel_check());
+    std::thread::sleep(Duration::from_millis(50));
+    settle(&mut d, &scene);
+    assert!(d.modals.is_empty() && base.join("a.bin").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The Advisor's direct Delete: asked at once (no check), strictly, to the Recycle Bin (the
+/// test's own); a row that is no longer the finding's path is refused with 1.0.16's words.
+#[test]
+fn the_advisors_delete_is_strict_to_the_bin_and_refuses_a_stale_row() {
+    let base = temp("advisor");
+    let bin = base.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let scene = scanned(&base, &["cache\\x.bin", "other.bin"]);
+    let mut d = deleting(Fake { bin: Some(bin.clone()), ..Fake::default() });
+    let n = node(&scene, &base.join("cache"));
+    d.advisor(&scene, node(&scene, &base.join("other.bin")), &base.join("cache"));
+    assert_eq!(text_of(&d), md::ADVISOR_STALE);
+    d.modals.clear();
+    d.advisor(&scene, n, &base.join("cache"));
+    assert!(!d.checking(), "asked at once");
+    assert_eq!(title_of(&d).as_deref(), Some("Move to the Recycle Bin?"));
+    assert!(text_of(&d).ends_with(md::left_alone(Picked::Strict, false)));
+    click_yes(&mut d, &scene);
+    settle(&mut d, &scene);
+    assert!(!base.join("cache").exists());
+    assert!(std::fs::read_dir(&bin).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("$R")), "in the test's bin");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Closing with a Delete running asks first; a yes stops it after the item in hand and closes
+/// once it has; No keeps it running and the window open; a check is only cancelled.
+#[test]
+fn close_asks_stops_the_delete_and_closes_when_it_has() {
+    let base = temp("close");
+    let scene = scanned(&base, &["a.bin"]);
+    let mut d = deleting(Fake::default());
+    let mut never = |_: &str, _: &str, _: &str| -> bool { panic!("nothing runs: nothing to ask") };
+    assert!(!d.hold_close(&mut never));
+    d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
+    assert!(!d.hold_close(&mut never) && !d.checking(), "a check is cancelled");
+    d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
+    settle(&mut d, &scene);
+    click_yes(&mut d, &scene);
+    let mut asked = Vec::new();
+    assert!(d.hold_close(&mut |t: &str, w: &str, b: &str| {
+        asked.push((t.to_string(), w.to_string(), b.to_string()));
+        false
+    }), "No: the window stays");
+    assert!(!d.close_after && asked[0].0 == "Close Sprawl?" && asked[0].2 == "Stop and close" && asked[0].1.starts_with("A Delete is still running."));
+    assert!(d.hold_close(&mut |_: &str, _: &str, _: &str| true));
+    assert!(d.close_after);
+    assert!(d.hold_close(&mut never), "asked once");
+    let end = settle(&mut d, &scene);
+    assert!(end.close && end.rescans.is_empty(), "closes once it has stopped");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A check that couldn't look stops the Delete with its reason.
+#[test]
+fn a_check_that_could_not_look_deletes_nothing() {
+    struct Blind;
+    impl Effects for Blind {
+        fn refresh_keeps(&self, _keep: &mut Vec<PathBuf>) -> Result<(), String> {
+            Err("your Keep list couldn't be read (test)".into())
+        }
+    }
+    let base = temp("blind");
+    let scene = scanned(&base, &["a.bin"]);
+    let mut d = Deleting::with(Arc::new(Blind), Arc::new(|| {}));
+    d.one(&scene, node(&scene, &base.join("a.bin")), true, Picked::ByHand);
+    settle(&mut d, &scene);
+    assert!(text_of(&d).starts_with("Sprawl couldn't check what is in there now") && text_of(&d).contains("(test)"), "{}", text_of(&d));
+    assert!(base.join("a.bin").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A Keep made after the check (here, before the worker reaches the item) keeps; the end says
+/// what was left alone.
+#[test]
+fn a_keep_made_after_the_question_keeps_and_is_said() {
+    let base = temp("keep");
+    let scene = scanned(&base, &["d\\kept.bin", "d\\other.bin"]);
+    let fx = Arc::new(Fake::default());
+    let mut d = Deleting::with(fx.clone(), Arc::new(|| {}));
+    d.one(&scene, node(&scene, &base.join("d")), true, Picked::ByHand);
+    settle(&mut d, &scene);
+    fx.keeps.lock().unwrap().push(base.join("d").join("kept.bin"));
+    click_yes(&mut d, &scene);
+    settle(&mut d, &scene);
+    assert!(base.join("d").join("kept.bin").exists() && !base.join("d").join("other.bin").exists());
+    assert_eq!(title_of(&d).as_deref(), Some("Some items were left alone"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A by-hand Delete of a leftover browser profile outside AppData is warned about by name, the
+/// button in the warning colour (it is refused in AppData, and by the Advisor's).
+#[test]
+fn a_name_protected_item_is_warned_about_by_hand_and_refused_strictly() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let base = repo.join("target").join(format!("sprawl-next-del-named-{}", std::process::id()));
+    if sprawl_advisor::safety::Never::default_list().in_app_data(&base.to_string_lossy()) {
+        eprintln!("skipped: the checkout is inside AppData, and this test needs a folder outside it");
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let base = sprawl_core::canonical_root(&base);
+    let scene = scanned(&base, &["prof\\Default\\Login Data", "prof\\notes.txt"]);
+    let n = node(&scene, &base.join("prof"));
+    let mut d = deleting(Fake::default());
+    d.one(&scene, n, false, Picked::ByHand);
+    settle(&mut d, &scene);
+    assert!(text_of(&d).starts_with("Careful: this looks like saved passwords"), "{}", text_of(&d));
+    assert!(matches!(d.modals.front(), Some(Modal::Confirm { danger: true, .. })));
+    d.modals.clear();
+    d.one(&scene, n, false, Picked::Strict);
+    assert!(title_of(&d).as_deref() == Some("Not deleted") && text_of(&d).contains("protected"), "{}", text_of(&d));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The temp folder written the short (8.3) way, as a CI runner's is: the scan names every item
+/// the long way, the Delete asks about and deletes that one item, and a stale-row check of
+/// the Advisor's matches either spelling of the same folder as the same item.
+#[test]
+fn a_short_spelling_of_the_folder_is_the_same_item() {
+    let base = temp("a-folder-with-a-long-name");
+    std::fs::create_dir_all(base.join("inner")).unwrap();
+    let short = short_name(&base);
+    let short_inner = short.as_ref().map(|s| s.join("inner"));
+    eprintln!("short spelling: {short:?}");
+    let scene = match &short {
+        Some(s) => {
+            std::fs::write(s.join("inner").join("x.bin"), [1u8; 4]).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            let began = SystemTime::now();
+            let tree = Arc::new(sprawl_core::scan(s, |_| {}).unwrap());
+            Scene { shown: Some(tree.clone()), whole: Some(tree), filtered: false, began: Some(began), kept: Vec::new(), busy: None, scan_id: 1 }
+        }
+        None => {
+            eprintln!("8.3 names are off on this volume: the long form only");
+            scanned(&base, &["inner\\x.bin"])
+        }
+    };
+    let t = scene.shown.clone().unwrap();
+    let n = node(&scene, &base.join("inner"));
+    assert_eq!(t.path_of(n), base.join("inner"), "the scan names it the long way");
+    if let Some(si) = &short_inner {
+        assert!(!md::advisor_stale(&t, n, &base.join("inner")));
+        // a finding written the short way is the same folder, by the volume's own long name
+        assert_eq!(sprawl_core::canonical_root(si), base.join("inner"));
+    }
+    let mut d = deleting(Fake::default());
+    d.one(&scene, n, true, Picked::ByHand);
+    settle(&mut d, &scene);
+    assert!(text_of(&d).contains(&base.join("inner").display().to_string()));
+    click_yes(&mut d, &scene);
+    settle(&mut d, &scene);
+    assert!(!base.join("inner").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `p`'s 8.3 spelling (Windows' `GetShortPathNameW`), when the volume makes them and it differs.
+fn short_name(p: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
+    }
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: a NUL-terminated path in, a buffer of the length given out
+    let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let s = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+    (s != p).then_some(s)
+}

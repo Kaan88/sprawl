@@ -5,8 +5,9 @@
 //! the box are Sprawl's own ([`sprawl_shell::search_query`]), and the box always holds the real
 //! query: a chip is lit from the words in it and never from a state of its own.
 //!
-//! Deliberately not here: Delete, Delete forever, Overwrite and Rename of results (the
-//! safety gate's step), and the other drives' reads ("Search in" lists the places that are read).
+//! Deliberately not here: Overwrite and Rename of results, the Delete of results from other
+//! drives or saved scans (later steps of the port), and the other drives' reads ("Search in"
+//! lists the places that are read). The Delete of the scan's results is `deleting.rs`'s.
 
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::menu::{Item, Menu};
@@ -135,10 +136,11 @@ pub enum Anchor {
     Scope,
 }
 
-/// The wording of a command this build does not do, as the Settings page says it.
-pub const NOT_HERE_DELETE: &str = "Not available here: Delete from the results comes in a later step of the port.";
 /// What the greyed rows of a result's menu are waiting for.
-pub const NOT_HERE_ROWS: &str = "Not available here: Delete, Delete Permanently and Overwrite come in later steps of the port.";
+pub const NOT_HERE_ROWS: &str = "Not available here: Overwrite and delete comes in a later step of the port.";
+/// A Delete of Search's results from other drives or saved scans (1.0.16's `search_delete.rs`):
+/// its own route, with its own checks, comes in a later step of the port; nothing is deleted.
+pub const NOT_HERE_OTHER_DELETE: &str = "Not available here: deleting results from other drives or saved scans comes in a later step of the port. Nothing was deleted.";
 
 /// The controls' state.
 #[derive(Default)]
