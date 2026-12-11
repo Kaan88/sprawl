@@ -1761,7 +1761,7 @@ fn page_reading(next: &Arc<Mutex<Result<Vec<Finding>, OwnFailed>>>) -> CleanersP
 fn a_read_under_the_result_moves_no_put_back() {
     // the four kinds' legend is one line here, the five kinds' two
     const W: f32 = 660.0;
-    let cases: [(&str, Vec<Finding>, Result<Vec<Finding>, OwnFailed>); 3] = [
+    let cases = [
         ("a kind more", four_kinds(), Ok(five_kinds())),
         ("a kind fewer", five_kinds(), Ok(four_kinds())),
         ("a failed read", five_kinds(), Err(OwnFailed::Unreadable)),
