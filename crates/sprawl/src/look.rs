@@ -1306,106 +1306,12 @@ pub(crate) fn resources() -> String {
 
 // ---------------------------------------------------------------- what is running
 
-/// What is running now, read from the state each frame. Nothing here starts or stops a job.
-#[derive(Default, Clone, PartialEq, Debug)]
-pub(crate) struct Running {
-    /// A scan, and what it scans.
-    pub scan: Option<String>,
-    /// The filter box's filter being made.
-    pub filtering: bool,
-    /// Search's matches being sorted on a worker.
-    pub sorting: bool,
-    /// Search indexing the scan on screen.
-    pub names: bool,
-    /// Drives or saved scans Search is reading.
-    pub drives: Vec<String>,
-    /// The Cleaners tab reading the cleaners' folders.
-    pub cleaners_read: bool,
-    /// Community cleaners being fetched.
-    pub fetch: bool,
-    /// The Cleaners preview counting what a clean-up would remove.
-    pub preview: bool,
-    /// The Advisor's check of the scan.
-    pub check: bool,
-    /// The AI looking at the scan.
-    pub ai: bool,
-    /// The duplicate search.
-    pub dupes: bool,
-    /// A clean-up, and the tab it was started from (its command).
-    pub cleanup: Option<&'static str>,
-}
-
-/// One running job: what it is called (steady text: no counts), and the tab that owns it.
-#[derive(Clone, PartialEq, Debug)]
-pub(crate) struct Job {
-    pub key: &'static str,
-    pub what: String,
-    /// The command that opens the owning tab.
-    pub tab: &'static str,
-}
-
-/// A tab's name, from its command.
+pub(crate) use sprawl_shell::jobs::{jobs, summary, Job, Running};
 pub(crate) use sprawl_shell::navigation::tab_name;
-
-/// The jobs to list, the one the user waits on most first: a clean-up, a scan, then the rest.
-pub(crate) fn jobs(r: &Running) -> Vec<Job> {
-    let mut v = Vec::new();
-    let mut add = |key: &'static str, what: String, tab: &'static str| v.push(Job { key, what, tab });
-    if let Some(tab) = r.cleanup {
-        add("cleanup", "Cleaning up".into(), tab);
-    }
-    if let Some(s) = &r.scan {
-        add("scan", format!("Scanning {s}"), "TabTree");
-    }
-    if r.filtering {
-        add("filter", "Filtering".into(), "TabTree");
-    }
-    if r.check {
-        add("check", "Advisor: checking the scan".into(), "TabAdvisor");
-    }
-    if r.ai {
-        add("ai", "Advisor: the AI is looking".into(), "TabAdvisor");
-    }
-    if r.dupes {
-        add("dupes", "Advisor: finding duplicates".into(), "TabAdvisor");
-    }
-    if r.cleaners_read {
-        add("clread", "Cleaners: reading their folders".into(), "TabCleaners");
-    }
-    if r.preview {
-        add("preview", "Cleaners: counting the preview".into(), "TabCleaners");
-    }
-    if r.fetch {
-        add("fetch", "Cleaners: fetching community cleaners".into(), "TabCleaners");
-    }
-    if r.names {
-        add("names", "Search: indexing this scan".into(), "TabSearch");
-    }
-    if !r.drives.is_empty() {
-        add("drives", format!("Search: reading {}", r.drives.join(", ")), "TabSearch");
-    }
-    if r.sorting {
-        add("sort", "Search: sorting".into(), "TabSearch");
-    }
-    v
-}
-
-/// The pill's one line: the first job, and how many more.
-pub(crate) fn summary(jobs: &[Job]) -> (String, String) {
-    match jobs {
-        [] => (String::new(), String::new()),
-        [one] => (one.what.clone(), String::new()),
-        [first, rest @ ..] => (first.what.clone(), format!("+{}", rest.len())),
-    }
-}
-
-/// Jobs shorter than this are not listed: a quick sort or filter would only flicker.
-const SHOW_AFTER_MS: u128 = 400;
 
 #[derive(Default)]
 struct Shown {
-    since: std::collections::HashMap<&'static str, std::time::Instant>,
-    listed: Vec<Job>,
+    tracker: sprawl_shell::jobs::Tracker,
     cleanup_tab: Option<&'static str>,
 }
 
@@ -1417,7 +1323,7 @@ thread_local! {
 pub(crate) fn forget_shown() {
     SHOWN.with(|s| {
         let mut s = s.borrow_mut();
-        s.listed.clear();
+        s.tracker.forget();
         s.cleanup_tab = None;
     });
 }
@@ -1453,20 +1359,15 @@ impl State {
             cleanup_tab = Some(if self.view == View::Advisor && self.advisor.cleaners_tab_on() { "TabCleaners" } else { "TabAdvisor" });
         }
         let all = jobs(&self.running(cleanup_tab));
-        let now = std::time::Instant::now();
-        let listed: Vec<Job> = SHOWN.with(|s| {
+        let changed = SHOWN.with(|s| {
             let mut s = s.borrow_mut();
             s.cleanup_tab = cleanup_tab;
-            s.since.retain(|k, _| all.iter().any(|j| j.key == *k));
-            for j in &all {
-                s.since.entry(j.key).or_insert(now);
-            }
-            all.into_iter().filter(|j| j.key == "cleanup" || s.since[j.key].elapsed().as_millis() >= SHOW_AFTER_MS).collect()
+            s.tracker.poll(all, std::time::Instant::now())
         });
-        if SHOWN.with(|s| s.borrow().listed == listed) {
+        if !changed {
             return;
         }
-        SHOWN.with(|s| s.borrow_mut().listed = listed.clone());
+        let listed: Vec<Job> = SHOWN.with(|s| s.borrow().tracker.listed().to_vec());
         let (line, more) = summary(&listed);
         text(&self.root, "BusyText", &line);
         text(&self.root, "BusyMore", &more);
@@ -1699,47 +1600,6 @@ mod tests {
     fn a_narrow_window_widens_the_tree() {
         assert_eq!(tree_share(1680.0), 1.4);
         assert!(tree_share(1280.0) > tree_share(1680.0));
-    }
-
-    #[test]
-    fn the_indicator_lists_what_runs_with_its_tab() {
-        assert!(jobs(&Running::default()).is_empty());
-        let r = Running {
-            drives: vec!["D:".into(), "E:".into()],
-            cleaners_read: true,
-            check: true,
-            cleanup: Some("TabCleaners"),
-            ..Default::default()
-        };
-        let j = jobs(&r);
-        let tabs: Vec<&str> = j.iter().map(|j| j.tab).collect();
-        assert_eq!(tabs, ["TabCleaners", "TabAdvisor", "TabCleaners", "TabSearch"]);
-        assert_eq!(j[0].key, "cleanup");
-        assert_eq!(j[3].what, "Search: reading D:, E:");
-        // the pill: the first and how many more
-        assert_eq!(summary(&j), ("Cleaning up".to_string(), "+3".to_string()));
-        assert_eq!(summary(&j[..1]).1, "");
-        // a scan belongs to the Tree View, a filter too, a sort to Search
-        let r = Running { scan: Some("Games".into()), filtering: true, sorting: true, ..Default::default() };
-        let tabs: Vec<&str> = jobs(&r).iter().map(|j| j.tab).collect();
-        assert_eq!(tabs, ["TabTree", "TabTree", "TabSearch"]);
-        // every owner is a tab with a name, and no line carries a count (the pill keeps still)
-        let every = Running {
-            scan: Some("x".into()),
-            filtering: true,
-            sorting: true,
-            names: true,
-            drives: vec!["data".into()],
-            cleaners_read: true,
-            fetch: true,
-            preview: true,
-            check: true,
-            ai: true,
-            dupes: true,
-            cleanup: Some("TabAdvisor"),
-        };
-        assert_eq!(jobs(&every).len(), 12);
-        assert!(jobs(&every).iter().all(|j| !tab_name(j.tab).is_empty() && !j.what.chars().any(|c| c.is_ascii_digit())));
     }
 
     #[test]

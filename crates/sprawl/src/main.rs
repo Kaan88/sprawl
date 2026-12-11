@@ -406,7 +406,7 @@ pub(crate) fn launch() -> windows_core::Result<()> {
         settings,
         watcher: None,
         changes: 0,
-        own_deletes: Vec::new(),
+        own_deletes: Default::default(),
         shell_rescans: Vec::new(),
         win_h: 0.0,
         win_w: 0.0,

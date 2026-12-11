@@ -306,6 +306,43 @@ fn analyse_in(tree: &Arc<Tree>, gen: u64, memory: &Memory, privacy_on: bool, mea
     (r, facts)
 }
 
+/// What the map takes from a report, by node of the tree it was made from (both front ends'
+/// map colours): the risk code of each node, the bytes each node's folders can win back, and
+/// the app that owns each node. A part whose length is not the tree's is empty (a report of
+/// another tree lights nothing).
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct MapInputs {
+    /// 0 none, 1 green, 2 amber, 3 orange: [`Report::lens`].
+    pub risk: Vec<u8>,
+    /// What a clean-up of the findings counted under each node would free (a delete or a
+    /// command: tips remove nothing), summed up the tree; empty when no node is lit.
+    pub reclaim: Vec<u64>,
+    /// The owning app of each node (an index into [`Report::apps`]).
+    pub owners: Vec<Option<u32>>,
+}
+
+/// [`MapInputs`] of `r` over `t` (1.0.16's `views_cache`).
+pub fn map_inputs(t: &Tree, r: &Report) -> MapInputs {
+    let n = t.nodes.len();
+    let risk: Vec<u8> = if r.lens.len() == n { r.lens.to_vec() } else { Vec::new() };
+    let mut reclaim = vec![0u64; if risk.is_empty() { 0 } else { n }];
+    if !reclaim.is_empty() {
+        for (i, f) in r.findings.iter().enumerate() {
+            if !r.counted.get(i).copied().unwrap_or(false) || !matches!(f.remedy, Remedy::Delete | Remedy::Command) {
+                continue;
+            }
+            let Some(k) = r.nodes.get(i).copied().flatten().filter(|&k| k < n) else { continue };
+            let mut p = Some(k);
+            while let Some(q) = p {
+                reclaim[q] = reclaim[q].saturating_add(f.bytes);
+                p = t.nodes[q].parent;
+            }
+        }
+    }
+    let owners = if r.owners.len() == n { r.owners.clone() } else { Vec::new() };
+    MapInputs { risk, reclaim, owners }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,6 +408,44 @@ mod tests {
         for path in protected {
             assert!(report.held.iter().any(|(f, _)| f.path == path), "generic cache under {} should be held", path.display());
         }
+    }
+
+    #[test]
+    fn the_map_takes_risk_reclaim_and_owners_from_the_report_by_node() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "map-inputs").unwrap();
+        let drive = dir.path();
+        let cache = drive.join(r"Sample\Cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::File::create(cache.join("data")).unwrap().set_len(1 << 20).unwrap();
+        std::fs::create_dir_all(drive.join("Other")).unwrap();
+        std::fs::File::create(drive.join(r"Other\mine.txt")).unwrap().set_len(10).unwrap();
+        let pack = RulePack::parse(&format!("[pack]\nname = 'fixture'\n[[cleaner]]\nid = 'fixture.sample'\nname = 'Sample'\n[[cleaner.part]]\nid = 'cache'\ntitle = 'Cache'\nrisk = 'green'\npaths = ['{}']\nwhy = 'fixture'\n", cache.display())).unwrap();
+        let tree = Arc::new(sprawl_core::scan(drive, |_| {}).unwrap());
+        let fixture = FixtureAnalysis {
+            drive: drive.to_path_buf(),
+            packs: vec![pack],
+            owner_tools: false,
+            places: sprawl_advisor::privacy::Places { local: drive.join("Local"), roaming: drive.join("Roaming") },
+            home: drive.join("Home"),
+        };
+        let (report, _) = analyse_in(&tree, 1, &Memory::fresh(), false, 0, Some(&fixture), || false, &NoLiveSources);
+        let i = report.findings.iter().position(|f| f.path == cache).expect("the cache is a finding");
+        let node = report.nodes[i].expect("it is in the scan");
+        let m = map_inputs(&tree, &report);
+        assert_eq!(m.risk.len(), tree.nodes.len());
+        assert!(m.risk[node] > 0, "the finding's own node is lit");
+        assert_eq!(m.risk[tree.nodes.iter().position(|x| x.name == "Other").unwrap()], 0, "what is not in a finding is not");
+        // what it can free is counted at the finding and in every folder above it
+        let mut at = Some(node);
+        while let Some(k) = at {
+            assert!(m.reclaim[k] >= report.findings[i].bytes, "{}", tree.nodes[k].name);
+            at = tree.nodes[k].parent;
+        }
+        assert_eq!(m.reclaim[tree.nodes.iter().position(|x| x.name == "Other").unwrap()], 0);
+        // a report of another tree (its node numbers mean nothing here) gives the map nothing
+        let other = sprawl_core::scan(&drive.join("Other"), |_| {}).unwrap();
+        assert!(other.nodes.len() != tree.nodes.len());
+        assert_eq!(map_inputs(&other, &report), MapInputs::default());
     }
 
     #[test]

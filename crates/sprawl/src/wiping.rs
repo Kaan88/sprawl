@@ -102,7 +102,7 @@ impl State {
         let stop = Arc::new(AtomicBool::new(false));
         self.advisor.delete_stop = Some(stop.clone());
         let at = std::time::Instant::now();
-        self.own_deletes.extend(paths.iter().map(|p| (p.to_string_lossy().trim_end_matches(std::path::MAIN_SEPARATOR).to_lowercase(), at)));
+        self.own_deletes.add(paths.iter().map(|p| p.to_string_lossy().into_owned()), at);
         self.marked.clear();
         let (tx, rx) = std::sync::mpsc::channel();
         self.advisor.deleting = Some(rx);

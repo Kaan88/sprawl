@@ -109,25 +109,8 @@ impl State {
         }
         let n = t.nodes.len();
         // lens codes from the report: risk of each node, and the growth codes
-        let risk: Vec<u8> = self.advice().filter(|r| r.lens.len() == n).map(|r| r.lens.to_vec()).unwrap_or_default();
+        let sprawl_shell::advisor_report::MapInputs { risk, reclaim, owners } = self.advice().map(|r| sprawl_shell::advisor_report::map_inputs(&t, r)).unwrap_or_default();
         let growth: Option<std::sync::Arc<Vec<u8>>> = self.advisor.growth_lens.as_ref().filter(|(g, l)| *g == self.tree_gen && l.len() == n).map(|(_, l)| l.clone());
-        let mut reclaim = vec![0u64; if risk.is_empty() { 0 } else { n }];
-        if let Some(r) = self.advice() {
-            if !reclaim.is_empty() {
-                for (i, f) in r.findings.iter().enumerate() {
-                    if !r.counted.get(i).copied().unwrap_or(false) || !matches!(f.remedy, sprawl_advisor::Remedy::Delete | sprawl_advisor::Remedy::Command) {
-                        continue;
-                    }
-                    let Some(k) = r.nodes.get(i).copied().flatten() else { continue };
-                    let mut p = Some(k);
-                    while let Some(q) = p {
-                        reclaim[q] = reclaim[q].saturating_add(f.bytes);
-                        p = t.nodes[q].parent;
-                    }
-                }
-            }
-        }
-        let owners: Vec<Option<u32>> = self.advice().filter(|r| r.owners.len() == n).map(|r| r.owners.clone()).unwrap_or_default();
         // the colours themselves: sprawl-map's, without a window
         let out = sprawl_map::views::node_colours(&t, paint, &risk, growth.as_ref().map(|g| g.as_slice()), &owners, &self.colours);
         self.map.views.set_cache(self.tree_gen, paint, report_gen, out, reclaim, risk);

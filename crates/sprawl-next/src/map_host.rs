@@ -104,8 +104,14 @@ impl Next {
         let free = self.map_free();
         let search_lens = self.page.search_map_lens();
         let tree = self.page.shown_tree().cloned();
+        let page = &mut self.page;
+        let m = &mut page.map;
+        m.sync(tree.as_ref(), page.header.job.as_ref(), selected, free);
+        // the Advisor's report for this tree: the Risk and Owner colours
+        m.set_advice(page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()).and_then(|b| b.map_advice()));
+        // a search's lens, else the Risk colour's
+        let search_lens = search_lens.or_else(|| m.paint_lens());
         let m = &mut self.page.map;
-        m.sync(tree.as_ref(), self.page.header.job.as_ref(), selected, free);
         let same_lens = match (&m.scene.lens, &search_lens) {
             (Some((old, _)), Some(new)) => std::sync::Arc::ptr_eq(old, new),
             (None, None) => true,
@@ -1561,5 +1567,129 @@ mod tests {
             host.now = due.expect("only the animator can schedule the next frame");
         }
         panic!("the camera did not settle");
+    }
+
+    // ---- the Advisor's report on the map: Risk and Owner colours ----------------------------
+
+    /// A report of `map_window`'s tree (4 nodes: the root, a folder, one.bin in it, two.txt):
+    /// one.bin is a finding, lit green, owned by app 0.
+    fn advised(n: &Next) -> (Arc<sprawl_core::Tree>, sprawl_shell::advisor_report::Report) {
+        use sprawl_advisor::{clean::Action, Risk};
+        let tree = n.page.map.tree().cloned().unwrap();
+        let mut r = crate::clean_flow::tests::report(vec![crate::clean_flow::tests::finding("cache", Risk::Green, Action::Clear { days: 0 })], vec![]);
+        r.nodes = vec![Some(2)];
+        r.lens = Arc::new(vec![0, 0, 1, 0]);
+        r.owners = vec![None, None, Some(0), None];
+        r.apps = vec!["Sample app".into()];
+        (tree, r)
+    }
+
+    #[test]
+    fn the_risk_colour_lights_what_the_advisor_found_for_this_tree_only() {
+        use sprawl_map::views::Paint;
+        let (mut n, _) = map_window(Mode::Map);
+        let (tree, r) = advised(&n);
+        n.page.map.set_advice(Some((&tree, &r)));
+        assert!(n.page.map.advice.is_some());
+        assert!(n.page.map.paint_lens().is_none(), "the file types' colours light nothing");
+        n.page.map.set_paint(Paint::Owner);
+        assert!(n.page.map.paint_lens().is_none(), "nor does Owner on the treemap (1.0.16 colours it in the views only)");
+        n.page.map.set_paint(Paint::Risk);
+        let lens = n.page.map.paint_lens().expect("Risk lights what was found");
+        assert!(Arc::ptr_eq(&lens, &r.lens));
+        // a scan's live picture has node numbers of its own
+        n.page.map.live = Some(sprawl_map::tiles::LiveMap::default());
+        assert!(n.page.map.paint_lens().is_none());
+        n.page.map.live = None;
+        // nothing found: nothing is lit, and the treemap is not darkened
+        let (_, mut none) = advised(&n);
+        none.lens = Arc::new(vec![0; 4]);
+        n.page.map.set_advice(Some((&tree, &none)));
+        assert!(n.page.map.advice.is_some() && n.page.map.paint_lens().is_none());
+        // a report of another tree (a filter's view, a newer scan) lights nothing
+        n.page.map.set_advice(Some((&tree, &r)));
+        let other = Arc::new(tree_of(&[("a", 0, 1, false), ("b", 0, 1, false), ("c", 0, 1, false)]));
+        n.page.map.set_advice(Some((&other, &r)));
+        assert!(n.page.map.advice.is_none() && n.page.map.paint_lens().is_none());
+        n.page.map.set_advice(None);
+        assert!(n.page.map.advice.is_none());
+    }
+
+    #[test]
+    fn the_views_take_risk_owner_and_what_can_go_from_the_report() {
+        use sprawl_map::views::{palette, Kind, Paint};
+        let (mut n, slot) = map_window(Mode::Map);
+        n.page.map.set_view(Some(Kind::Rings));
+        let grey = [0.30, 0.33, 0.40];
+        let frame = |n: &mut Next| {
+            for _ in 0..2 {
+                n.page.map.update_by(slot.w, slot.h, 0.05);
+            }
+        };
+        // no report: Risk lights nothing (a file is grey), what can go is none
+        n.page.map.set_paint(Paint::Risk);
+        frame(&mut n);
+        assert_eq!(n.page.map.views.cached(2), Some((grey, 0)));
+        let (tree, r) = advised(&n);
+        n.page.map.set_advice(Some((&tree, &r)));
+        frame(&mut n);
+        assert_eq!(n.page.map.views.cached(2).unwrap().0, sprawl_map::paint::lens_colour(1), "the finding is green");
+        assert_eq!(n.page.map.views.cached(3).unwrap().0, grey, "a file the Advisor did not find is grey");
+        // what can go: the finding's bytes, in it and in every folder above it
+        let bytes = r.findings[0].bytes;
+        assert_eq!([2, 1, 0].map(|k| n.page.map.views.cached(k).unwrap().1), [bytes; 3]);
+        assert_eq!(n.page.map.views.cached(3).unwrap().1, 0);
+        // Owner: one colour per app, a file of no app grey
+        n.page.map.set_paint(Paint::Owner);
+        frame(&mut n);
+        assert_eq!(n.page.map.views.cached(2).unwrap().0, palette(3));
+        assert_eq!(n.page.map.views.cached(3).unwrap().0, grey);
+        // a newer report is taken in: the colours are worked out again
+        let (_, mut newer) = advised(&n);
+        newer.lens = Arc::new(vec![0, 0, 3, 0]);
+        newer.owners = vec![None, None, Some(1), None];
+        newer.apps.push("Another".into());
+        n.page.map.set_advice(Some((&tree, &newer)));
+        frame(&mut n);
+        assert_eq!(n.page.map.views.cached(2).unwrap().0, palette(7 + 3));
+        n.page.map.set_paint(Paint::Risk);
+        frame(&mut n);
+        assert_eq!(n.page.map.views.cached(2).unwrap().0, sprawl_map::paint::lens_colour(3));
+        // the report goes: the colours go with it
+        n.page.map.set_advice(None);
+        frame(&mut n);
+        assert_eq!(n.page.map.views.cached(2), Some((grey, 0)));
+    }
+
+    #[test]
+    fn the_advisor_tabs_report_reaches_the_map_each_frame_and_only_for_the_tree_on_show() {
+        use sprawl_map::views::Paint;
+        struct Advice(Arc<sprawl_core::Tree>, sprawl_shell::advisor_report::Report);
+        impl crate::tabs::Body for Advice {
+            fn paint(&mut self, _: &mut Painter, _: Rect, _: &crate::tabs::Frame) {}
+            fn map_advice(&self) -> Option<(&Arc<sprawl_core::Tree>, &sprawl_shell::advisor_report::Report)> {
+                Some((&self.0, &self.1))
+            }
+        }
+        let (mut n, _) = map_window(Mode::Map);
+        let (tree, r) = advised(&n);
+        let lens = r.lens.clone();
+        n.page.slots[page::ADVISOR_TAB] = crate::tabs::Slot::built(Advice(tree, r));
+        n.page.map.set_paint(Paint::Risk);
+        let mut host = Headless::new();
+        host.frame(&mut n);
+        let (lit, _) = n.page.map.scene.lens.clone().expect("the treemap is lit by the report");
+        assert!(Arc::ptr_eq(&lit, &lens));
+        // Types again: the lens goes
+        n.page.map.set_paint(Paint::Types);
+        host.frame(&mut n);
+        assert!(n.page.map.scene.lens.is_none());
+        // the scan on show is replaced: the old report lights nothing of the new tree
+        n.page.map.set_paint(Paint::Risk);
+        let replaced = Arc::new(tree_of(&[("folder", 0, 0, true), ("one.bin", 1, 500, false), ("two.txt", 0, 100, false)]));
+        n.page.tree = Some(replaced);
+        n.page.tree_changed();
+        host.frame(&mut n);
+        assert!(n.page.map.advice.is_none() && n.page.map.scene.lens.is_none());
     }
 }
