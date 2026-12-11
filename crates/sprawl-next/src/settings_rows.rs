@@ -597,10 +597,6 @@ impl Built {
                     Slot::Act(Act::NotWired(why)) if why.starts_with("PfB_mcpCopy") => {
                         self.form.set_disabled(id, Some(sprawl_shell::later::MCP.into()));
                     }
-                    // a text box takes the room under its label: the short wording
-                    Slot::Act(Act::NotWired(why)) if why.starts_with("PfB_keepAdd") => {
-                        self.form.set_disabled(id, Some(sprawl_shell::later::SOON_SHORT.into()));
-                    }
                     // every other button that is not wired yet belongs to 2.0
                     Slot::Act(Act::NotWired(_)) => {
                         self.form.set_disabled(id, Some(sprawl_shell::later::SOON.into()));

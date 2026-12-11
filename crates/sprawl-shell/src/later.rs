@@ -2,6 +2,14 @@
 //! it (the Settings alert rows, the MCP copy buttons, the `--mcp` reply) uses these, so the
 //! version and the phrasing change in one place.
 
+/// The 2.0 wording itself (the only place the release is written for 2.0).
+#[macro_export]
+macro_rules! soon_text {
+    () => {
+        "Comes before 2.0 ships."
+    };
+}
+
 /// "<what> <verb> in Sprawl 2.1." (the only place the version is written)
 macro_rules! returns_in {
     ($what:literal, $verb:literal) => {
@@ -19,24 +27,29 @@ pub const AI: &str = returns_in!("AI", "returns");
 /// The community cleaners: fetching them, and how often.
 pub const COMMUNITY: &str = returns_in!("Community downloads", "return");
 
-/// Delete from a Search result, and the Delete and Overwrite rows of its menu.
-pub const SEARCH_DELETE: &str = returns_in!("Delete from Search results", "returns");
-pub const SEARCH_ROWS: &str = returns_in!("Delete and Overwrite on Search results", "return");
+/// The Delete, Delete Permanently and Overwrite rows of a Search result's menu: Delete is 2.0's,
+/// Overwrite is 2.1's.
+pub const SEARCH_ROWS: &str = concat!("Delete comes before 2.0 ships. ", returns_in!("Overwrite", "returns"));
 
-/// The Theme options whose look is not drawn yet.
+/// The Theme options whose look is not drawn yet, and what the page says of the rest.
 pub const THEME: &str = returns_in!("This theme option", "returns");
+pub const THEME_REST: &str = returns_in!("The other theme options", "return");
 
 /// Choosing the program that uninstalls an application (its Browse button in Settings).
-pub const UNINSTALLER: &str = returns_in!("Choosing an uninstaller", "returns");
+pub const UNINSTALLER: &str = "Returns in Sprawl 2.1.";
 
-/// What a control says that is not wired yet and belongs to 2.0: the one wording for them all
-/// (the keep list's Add and Remove, registry Put back, administrator and Explorer, updates,
-/// manual Delete, and the rest of what Settings cannot act on yet).
-pub const SOON: &str = "Not available yet: it comes before 2.0 ships.";
+/// The one wording for what is not wired yet and belongs to 2.0 (the keep list's Add and Remove,
+/// registry Put back, administrator and Explorer, updates, manual Delete, and the rest of what
+/// Settings cannot act on yet). Short, so it fits under a label beside a text box.
+pub const SOON: &str = soon_text!();
 
-/// The same two notes for a row with little room under its label (a text box beside it).
-pub const SOON_SHORT: &str = "Comes before 2.0 ships.";
-pub const UNINSTALLER_SHORT: &str = "Returns in Sprawl 2.1.";
+/// "<what> Comes before 2.0 ships.", for a note that says what is missing.
+#[macro_export]
+macro_rules! soon {
+    ($what:literal) => {
+        concat!($what, " ", $crate::soon_text!())
+    };
+}
 
 /// On the MCP copy buttons, and the error `--mcp` answers every request with.
 pub const MCP: &str = returns_in!("MCP", "returns");
@@ -55,11 +68,11 @@ mod tests {
         assert_eq!(AI, "AI returns in Sprawl 2.1.");
         assert_eq!(COMMUNITY, "Community downloads return in Sprawl 2.1.");
         assert!(ALERTS_KEPT.starts_with(ALERTS));
-        assert_eq!(SEARCH_DELETE, "Delete from Search results returns in Sprawl 2.1.");
-        assert_eq!(SEARCH_ROWS, "Delete and Overwrite on Search results return in Sprawl 2.1.");
+        assert_eq!(SEARCH_ROWS, "Delete comes before 2.0 ships. Overwrite returns in Sprawl 2.1.");
         assert_eq!(THEME, "This theme option returns in Sprawl 2.1.");
-        assert_eq!(UNINSTALLER, "Choosing an uninstaller returns in Sprawl 2.1.");
-        assert_eq!(SOON_SHORT, "Comes before 2.0 ships.");
-        assert_eq!(UNINSTALLER_SHORT, "Returns in Sprawl 2.1.");
+        assert_eq!(UNINSTALLER, "Returns in Sprawl 2.1.");
+        assert_eq!(SOON, "Comes before 2.0 ships.");
+        assert_eq!(crate::soon!("Growth"), "Growth Comes before 2.0 ships.");
+        assert_eq!(THEME_REST, "The other theme options return in Sprawl 2.1.");
     }
 }

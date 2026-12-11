@@ -159,6 +159,9 @@ pub enum Hit {
     Flow(FlowHit),
     /// Preview's Close.
     PreviewClose,
+    /// The details pane's two tabs: Details, and Ask the AI (which says it returns in 2.1).
+    PaneDetails,
+    PaneAsk,
 }
 
 impl From<FlowHit> for Hit {
@@ -504,6 +507,8 @@ pub struct CleanersPage {
     pub left_shown: bool,
     pub list_scroll: f32,
     pub side_scroll: f32,
+    /// The pane's Ask the AI tab is on show.
+    pub ask: bool,
     pub rail_scroll: f32,
     /// The summary's height (and the legend's width it was laid out for) held while a clean-up
     /// runs or its result shows: a read made under the result (at the run's end, after a Put
@@ -598,6 +603,7 @@ impl CleanersPage {
             left_shown: false,
             list_scroll: 0.0,
             side_scroll: 0.0,
+            ask: false,
             rail_scroll: 0.0,
             summary_held: None,
             reveal: false,
@@ -1806,6 +1812,10 @@ impl CleanersPage {
     /// click sequence is swallowed (`flow.rows_moved`, follow-up 2 to PR 24).
     pub fn act(&mut self, hit: &Hit) -> bool {
         let above = self.around_result();
+        // picking a part or a privacy row brings its details back
+        if matches!(hit, Hit::Part(..) | Hit::Privacy(_)) {
+            self.ask = false;
+        }
         let changed = self.act_now(hit);
         let now = self.around_result();
         if above.is_some() && now.is_some() && above != now {
@@ -1938,6 +1948,8 @@ impl CleanersPage {
                     self.preview_start();
                 }
             }
+            Hit::PaneDetails => self.ask = false,
+            Hit::PaneAsk => self.ask = true,
             Hit::PreviewClose => {
                 self.preview = None;
                 if self.sel == Some(Sel::Preview) {
@@ -2640,6 +2652,9 @@ impl CleanersPage {
                     if what == "privacy-sel" {
                         self.reveal = true;
                     }
+                }
+                "ask" => {
+                    self.act(&Hit::PaneAsk);
                 }
                 "safe" => {
                     self.act(&Hit::TickSafe);

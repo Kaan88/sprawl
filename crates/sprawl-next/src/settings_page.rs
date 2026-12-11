@@ -614,12 +614,12 @@ impl SettingsPage {
             }
             Shown::Theme(false) => {
                 let g = self.one_group().unwrap_or(0);
-                format!("Group {} of {}. {} of {} options are drawn here so far.", g + 1, settings_theme::GROUP_NAMES.len(), settings_theme::drawn_count(), sprawl_shell::theme_options::OPTS.len())
+                format!("Group {} of {}. {} of {} options are live here.", g + 1, settings_theme::GROUP_NAMES.len(), settings_theme::drawn_count(), sprawl_shell::theme_options::OPTS.len())
             }
             Shown::Theme(true) => {
                 let (live, all) = (settings_theme::drawn_count(), sprawl_shell::theme_options::OPTS.len());
-                let long = format!("{}. {live} of {all} options are drawn here so far: the looks of the rest wait for the toolkit.", counts(settings_theme::GROUPS));
-                if p.measure(Face::Ui, 12.0, &long) <= room { long } else { format!("{}. {live} of {all} options are drawn so far.", counts(settings_theme::GROUPS)) }
+                let long = format!("{}. {live} of {all} options are live. {}", counts(settings_theme::GROUPS), sprawl_shell::later::THEME_REST);
+                if p.measure(Face::Ui, 12.0, &long) <= room { long } else { format!("{}. {}", counts(settings_theme::GROUPS), sprawl_shell::later::THEME_REST) }
             }
             Shown::All => format!("{}, all on this page", counts(self.built[self.sec].as_ref().map_or(0, |b| b.headings.len()))),
         };
@@ -666,7 +666,7 @@ impl SettingsPage {
         let (long, bad) = match (&self.note, self.closing) {
             (_, true) => ("Sprawl is closing and some changes are not saved.".to_string(), true),
             (Some((t, bad)), _) => (t.clone(), *bad),
-            (None, _) => ("Changes apply when you press Save. Lists that act at once say so.".to_string(), false),
+            (None, _) => ("Changes apply when you press Save.".to_string(), false),
         };
         // the line that fits: the short form of the standing one, or a note over two lines
         let room = (right.x - left.right() - 28.0).max(0.0);
@@ -2366,10 +2366,10 @@ mod tests {
         assert_eq!(r.page.hits()[0].2, "programFolders");
         r.page.key(&KeyName::Enter, Mods::default(), None);
         r.draw();
+        // its Add folder button is fixed until it is wired, so the keyboard cannot rest on it, but
+        // the page went to the group that holds it
+        assert!(r.page.row_rect("programFolders").is_some());
         let at = r.page.built[r.page.section()].as_ref().unwrap();
-        // its Add folder button is fixed until it is wired, so the keyboard cannot rest on it, and
-        // it is not the group's first row either
-        assert_ne!(at.form.focus_id(), at.id_of("scanExclude"));
         assert_ne!(at.id_of("programFolders"), at.id_of("scanExclude"));
         // Light or dark, on the Theme page
         r.page.find_text("light or dark");

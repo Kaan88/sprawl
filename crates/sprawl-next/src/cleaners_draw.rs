@@ -21,6 +21,7 @@ use mdshared_ui::controls::stackbar::{self, Part as BarPart, StackLook};
 use mdshared_ui::gfx::{mix, rgb, Face, Painter, Rect, Rgb};
 use mdshared_ui::glyph;
 use mdshared_ui::scroll;
+use mdshared_ui::segments::{self, Segment};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::toggle::{self, Toggle};
 use sprawl_advisor::cleaners::{Class, Closed, GROUPS};
@@ -711,7 +712,7 @@ fn rail_draw(pg: &CleanersPage, d: &mut D, rail: Rect, geo: &mut Geo) {
     let community = if pg.memory.community_off { ("".to_string(), "Off".to_string()) } else { (pg.community_listed().to_string(), "listed".to_string()) };
     y = rail_row(pg, d, x, y, w, Entry::Community, Mark::Icon(glyph::GLOBE), "Community", &community.0, &community.1);
     let proposals = pg.memory.cleaner_proposals.len();
-    y = rail_row(pg, d, x, y, w, Entry::Proposed, Mark::Icon(glyph::SPARK), "Proposed by the AI", &proposals.to_string(), "to approve");
+    y = rail_row(pg, d, x, y, w, Entry::Proposed, Mark::Icon(glyph::SPARK), "Proposed by the AI", &proposals.to_string(), "proposed");
     let unknown = pg.unclaimed();
     let ub: u64 = unknown.iter().map(|u| u.1).sum();
     let (un, us) = if have { (unknown.len().to_string(), if ub > 0 { size(ub) } else { String::new() }) } else { (String::new(), String::new()) };
@@ -1083,12 +1084,12 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     let days = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::COMMUNITY_DAYS);
     // what is held, and that fetching more waits for 2.1
     let line = if off {
-        format!("Off: winapp2.ini and BleachBit's cleaners are neither shown nor fetched. {}", sprawl_shell::later::COMMUNITY)
+        "Off: winapp2.ini and BleachBit's cleaners are neither shown nor fetched.".to_string()
     } else if st.fetched == 0 {
-        sprawl_shell::later::COMMUNITY.to_string()
+        "No community cleaners are held.".to_string()
     } else {
         let srcs: Vec<String> = st.sources.iter().map(|s| format!("{}: {} cleaners ({})", s.name, s.imported, s.licence)).collect();
-        format!("{}. Fetched {}. Each is checked like your own rules, at least amber, and does nothing until you turn it on. {}", srcs.join(", "), sprawl_shell::format::fmt_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(st.fetched)), sprawl_shell::later::COMMUNITY)
+        format!("{}. Fetched {}. Each is checked like your own rules, at least amber, and does nothing until you turn it on.", srcs.join(", "), sprawl_shell::format::fmt_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(st.fetched)))
     };
     let h = d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, &line, t.t2);
     y += h + 20.0;
@@ -1103,7 +1104,7 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     let pal = d.pal;
     toggle::draw_toggle(d.p, &pal, sw, &Toggle::new(!off), toggle::Look { hovered: false, pressed: false, focused: false, disabled: true });
     y = r.bottom();
-    let r = setting_row(d, view, y, "Fetch every", sprawl_shell::later::COMMUNITY);
+    let r = setting_row(d, view, y, "Fetch every", "");
     d.p.text_right(Face::Ui, 13.0, r.right() - 12.0, r.cy(), &format!("{days} days"), t.t3);
     y = r.bottom();
     let left: usize = st.sources.iter().map(|s| s.left_out.len()).sum();
@@ -1127,8 +1128,8 @@ fn community_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
 fn proposed_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
     let t = d.t;
     let m = &pg.memory;
-    let intro = format!("{} Approving and dismissing the cleaners it proposed waits for then.", sprawl_shell::later::AI);
-    y += 10.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, &intro, t.t2) + 10.0;
+    let intro = sprawl_shell::later::AI;
+    y += 10.0 + d.para(Face::Ui, 12.0, view.x + 12.0, y + 10.0, view.w - 24.0, intro, t.t2) + 10.0;
     d.hline(view.x, y - 1.0, view.w);
     if m.cleaner_proposals.is_empty() {
         return empty_line(d, view, y, "The AI has proposed no cleaner.");
@@ -1181,12 +1182,23 @@ fn unknown_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
 // ---- the details pane --------------------------------------------------------------------
 
 fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo) {
-    let t = d.t;
     let old = d.p.clip(side);
-    // the pane's head: Details (Ask the AI has no tab here until 2.1)
+    // the pane's head: Details and Ask the AI, as the Advisor's (the AI tab says it returns in 2.1)
     let head_cy = side.y + HEAD_H / 2.0;
+    let segs = [Segment::new("Details"), Segment::new("Ask the AI").with_icon(glyph::SPARK)];
+    let sw = segments::bar_width_with(d.p, &segs);
+    let sr = Rect::new(side.x + 12.0, head_cy - segments::SEGMENT_H / 2.0, sw, segments::SEGMENT_H);
+    let hovered = match d.hover {
+        Some(Hit::PaneDetails) => Some(0),
+        Some(Hit::PaneAsk) => Some(1),
+        _ => None,
+    };
     let pal = d.pal;
-    d.p.text(Face::Semibold, 14.0, side.x + 14.0, head_cy, "Details", t.t0, (side.w - 28.0).max(0.0));
+    let rects = segments::draw_selector_with(d.p, &pal, sr, &segs, Some(usize::from(pg.ask)), hovered);
+    if let (Some(a), Some(b)) = (rects.first(), rects.get(1)) {
+        d.hits.push((*a, Hit::PaneDetails));
+        d.hits.push((*b, Hit::PaneAsk));
+    }
     d.hline(side.x, side.y + HEAD_H - 1.0, side.w);
     let view = Rect::new(side.x + 1.0, side.y + HEAD_H, side.w - 1.0, (side.h - HEAD_H).max(0.0));
     geo.side = view;
@@ -1196,6 +1208,7 @@ fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo) {
     let w = view.w - 28.0;
     let y0 = view.y + 12.0 - pg.side_scroll;
     let end = match &pg.sel {
+        _ if pg.ask => placeholder_text(d, view, y0, sprawl_shell::later::AI),
         Some(Sel::Part(_)) => match pg.sel_row() {
             Some((c, p)) => part_details(pg, d, x, y0, w, c, p),
             None => placeholder(d, view, y0),
@@ -1270,8 +1283,11 @@ fn preview_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32) -> 
 }
 
 fn placeholder(d: &mut D, view: Rect, y0: f32) -> f32 {
+    placeholder_text(d, view, y0, "Pick a part to see what it is, what cleaning it costs, where it is and whether its application is open. Nothing goes before you review it and confirm.")
+}
+
+fn placeholder_text(d: &mut D, view: Rect, y0: f32, text: &str) -> f32 {
     let t3 = d.t.t3;
-    let text = "Pick a part to see what it is, what cleaning it costs, where it is and whether its application is open. Nothing goes before you review it and confirm.";
     let w = (view.w - 60.0).max(1.0);
     let y = y0 + 48.0;
     let h = d.p.paragraph_height(Face::Ui, 12.5, w, text);

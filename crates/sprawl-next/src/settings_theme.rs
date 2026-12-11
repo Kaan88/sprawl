@@ -420,7 +420,7 @@ impl ThemeUi {
 
     /// The presets as pictures, and the three buttons under them. Returns the height used.
     fn presets(&mut self, p: &mut Painter, pal: &Palette, ink: &Ink, d: &Draft, r: Rect, pointer: Pointer) -> f32 {
-        Self::heading(p, pal, r, "Preset", "sets every option; the looks not drawn yet are kept in it");
+        Self::heading(p, pal, r, "Preset", "sets every option; those that return in Sprawl 2.1 are kept in it");
         let card = Rect::new(r.x, r.y + HEADING_H, r.w, PRESET_H);
         p.frame(card, 8.0, ink.card, pal.line);
         let current = d.preset();

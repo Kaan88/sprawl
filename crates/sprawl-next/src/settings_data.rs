@@ -350,7 +350,7 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         k if is_admin(k) => sprawl_shell::later::SOON,
         "aiWebLookup" => sprawl_shell::later::AI,
         "communityFetch" | "tuneCommunityDays" => sprawl_shell::later::COMMUNITY,
-        "uninstaller" => sprawl_shell::later::UNINSTALLER_SHORT,
+        "uninstaller" => sprawl_shell::later::UNINSTALLER,
         _ => sprawl_shell::later::SOON,
     }
 }

@@ -1629,5 +1629,12 @@ fn a_cleaners_read_that_comes_back_while_the_tab_is_away_waits() {
 
 #[test]
 fn the_advisors_ask_the_ai_pane_says_the_ai_returns_in_2_1() {
+    let mut pg = page(vec![]);
     assert_eq!(super::NOT_HERE_AI, sprawl_shell::later::AI);
+    assert!(!pg.ask);
+    pg.act(&Hit::PaneAsk);
+    assert!(pg.ask, "the tab opens the pane that says it");
+    drawn(&mut pg, 1360.0, 860.0, true);
+    pg.act(&Hit::PaneDetails);
+    assert!(!pg.ask);
 }

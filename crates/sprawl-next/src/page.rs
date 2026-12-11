@@ -105,7 +105,7 @@ impl StripLine {
 }
 
 /// The footer's line before anything else is said there.
-const FOOT_TIP: &str = "Preview of the port: the map, Advisor and Cleaners come next. Nothing here deletes, renames or moves a file.";
+const FOOT_TIP: &str = "Tip: press F1 for the shortcuts, or right-click a row for its menu.";
 /// The settings key of the results table's columns: widths, sort, order and the hidden ones,
 /// as the toolkit's table writes them. A key of this front end's own, so the WinUI front end's
 /// `searchColsHidden` is left as it is.

@@ -2115,10 +2115,25 @@ fn the_community_proposed_and_unknown_lists_hold_no_ai_or_download_button() {
             let (_, geo) = drawn(&mut pg, w, h, true);
             for (r, hit) in &geo.hits {
                 if r.x >= geo.list.x - 0.5 {
-                    assert!(matches!(hit, Hit::ListBar | Hit::SideBar | Hit::LeftOut | Hit::StatusDetails | Hit::Review | Hit::Preview | Hit::TickSafe | Hit::GoalTick | Hit::Goal | Hit::Why(_)), "{entry:?} at {w}x{h}: {hit:?} at {r:?}");
+                    assert!(matches!(hit, Hit::ListBar | Hit::SideBar | Hit::PaneDetails | Hit::PaneAsk | Hit::LeftOut | Hit::StatusDetails | Hit::Review | Hit::Preview | Hit::TickSafe | Hit::GoalTick | Hit::Goal | Hit::Why(_)), "{entry:?} at {w}x{h}: {hit:?} at {r:?}");
                 }
             }
             assert!(!geo.hits.iter().any(|(_, h)| matches!(h, Hit::Usual)), "{entry:?}: no usual ticks on an AI or community list");
         }
     }
+}
+
+#[test]
+fn the_cleaners_ask_the_ai_tab_shows_a_pane_with_no_details_and_picking_a_part_brings_them_back() {
+    let mut pg = page();
+    pg.act(&Hit::App("app.firefox".into()));
+    pg.act(&Hit::Part("web.firefox-cache".into()));
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(hit_rect(&geo, &Hit::PaneAsk).is_some() && hit_rect(&geo, &Hit::PaneDetails).is_some());
+    pg.act(&Hit::PaneAsk);
+    assert!(pg.ask);
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(hit_rect(&geo, &Hit::Files).is_none() && hit_rect(&geo, &Hit::Explorer).is_none(), "the AI pane holds no part's buttons");
+    pg.act(&Hit::Part("web.firefox-cache".into()));
+    assert!(!pg.ask);
 }

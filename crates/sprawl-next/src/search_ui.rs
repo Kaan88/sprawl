@@ -135,8 +135,8 @@ pub enum Anchor {
     Scope,
 }
 
-/// What a Delete from the results says: it returns in 2.1.
-pub const NOT_HERE_DELETE: &str = sprawl_shell::later::SEARCH_DELETE;
+/// What a Delete from the results says: it comes before 2.0 ships.
+pub const NOT_HERE_DELETE: &str = sprawl_shell::later::SOON;
 /// What the greyed rows of a result's menu are waiting for.
 pub const NOT_HERE_ROWS: &str = sprawl_shell::later::SEARCH_ROWS;
 

@@ -10,6 +10,11 @@ fn banned() -> Vec<String> {
         ["this", " preview"].concat(),
         ["in this", " preview"].concat(),
         ["later step", "s of the port"].concat(),
+        ["preview of the", " port"].concat(),
+        ["come", " next"].concat(),
+        ["wait for the", " toolkit"].concat(),
+        ["not drawn", " yet"].concat(),
+        ["waits for", " then"].concat(),
     ]
 }
 
@@ -39,8 +44,9 @@ fn no_string_of_the_crate_uses_the_preview_or_side_by_side_wording() {
             }
             // the text of a string literal, not a comment after code
             let code = line.split("//").next().unwrap_or(line);
+            let lower = code.to_lowercase();
             for b in &banned {
-                assert!(!code.contains(b.as_str()), "{}:{}: {b}", file.display(), n + 1);
+                assert!(!lower.contains(&b.to_lowercase()), "{}:{}: {b}", file.display(), n + 1);
             }
         }
     }
