@@ -199,7 +199,10 @@ fn a_press_away_from_the_list_or_escape_closes_it_and_a_press_that_slid_off_a_ro
 
 /// A folder of its own in the temp folder with a subfolder, scanned, with a window showing it.
 fn watched(tag: &str) -> (Next, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("sprawl-pulses-{}-{tag}", std::process::id()));
+    // the long form: a runner's temp folder may be written with 8.3 short names, which the scan's
+    // paths are not
+    let base = PathBuf::from(sprawl_shell::watch::long_form(&std::env::temp_dir().display().to_string()));
+    let dir = base.join(format!("sprawl-pulses-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("sub")).unwrap();
     std::fs::write(dir.join("sub").join("old.bin"), b"old").unwrap();
@@ -484,4 +487,30 @@ impl tabs::Body for Running {
 struct Idle;
 impl tabs::Body for Idle {
     fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
+}
+
+#[test]
+fn an_own_delete_in_short_form_is_still_not_a_change_from_outside() {
+    struct Cleaning(Vec<String>);
+    impl tabs::Body for Cleaning {
+        fn paint(&mut self, _: &mut Painter, _: Rect, _: &Frame) {}
+        fn take_own_deletes(&mut self) -> Vec<(Vec<String>, Instant)> {
+            vec![(std::mem::take(&mut self.0), Instant::now())]
+        }
+    }
+    let (mut n, dir) = watched("ownshort");
+    let Some(short) = sprawl_shell::watch::short_form(&dir.display().to_string()) else {
+        eprintln!("SKIPPED: this volume has no 8.3 names (the fake-expander test in sprawl-shell covers the matching)");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    // the scan's root is the long form; the clean-up names its file by the short one
+    n.page.slots[page::ADVISOR_TAB] = tabs::Slot::built(Cleaning(vec![format!(r"{short}\sub\old.bin")]));
+    n.watch_sync();
+    std::thread::sleep(Duration::from_millis(150));
+    std::fs::remove_file(dir.join("sub").join("old.bin")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    n.drain_changes(Instant::now());
+    assert_eq!((n.changes, n.page.map.scene.pulsing()), (0, 0), "an own delete named by its short form does not pulse");
+    let _ = std::fs::remove_dir_all(&dir);
 }

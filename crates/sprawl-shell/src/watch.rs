@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
+    CreateFileW, GetLongPathNameW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -236,35 +236,101 @@ const OWN_FOR: Duration = Duration::from_secs(120);
 
 /// The paths Sprawl itself is deleting (a clean-up, a Delete): the folder changes they make are
 /// not changes from outside, and the map does not pulse for them.
-#[derive(Default)]
-pub struct Own(Vec<(String, Instant)>);
+pub struct Own {
+    items: Vec<(String, Instant)>,
+    /// Gives a path in its long form (8.3 short names written out); see [`long_form`].
+    expand: fn(&str) -> String,
+    /// The root last asked about, as given and as compared (expanded once, not at each taking).
+    root: Option<(PathBuf, String)>,
+}
+
+impl Default for Own {
+    fn default() -> Own {
+        Own::with_expander(long_form)
+    }
+}
+
+/// `path` with 8.3 short names written out in full (`C:\PROGRA~1` is `C:\Program Files`). The
+/// last parts may not exist (a file just deleted), so the longest existing ancestor is expanded
+/// and the rest put back as it was. A path that cannot be expanded is returned as it is.
+pub fn long_form(path: &str) -> String {
+    // a short name always has a `~`: any other path is left alone (and a share that does not
+    // answer is not asked)
+    if !path.contains('~') {
+        return path.to_string();
+    }
+    let mut rest: Vec<&str> = Vec::new();
+    let mut head = path;
+    loop {
+        if !head.is_empty() {
+            let wide: Vec<u16> = head.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut buf = vec![0u16; 1024];
+            let n = unsafe { GetLongPathNameW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+            if n > 0 && n <= buf.len() {
+                let mut out = String::from_utf16_lossy(&buf[..n]);
+                for part in rest.iter().rev() {
+                    out.push('\\');
+                    out.push_str(part);
+                }
+                return out;
+            }
+        }
+        match head.trim_end_matches(['\\', '/']).rfind(['\\', '/']) {
+            Some(i) if i > 0 => {
+                rest.push(&head.trim_end_matches(['\\', '/'])[i + 1..]);
+                head = &head[..i];
+            }
+            _ => return path.to_string(),
+        }
+    }
+}
+
+/// For tests: the 8.3 short form of an existing `path`, if the volume has short names.
+#[doc(hidden)]
+pub fn short_form(path: &str) -> Option<String> {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { windows::Win32::Storage::FileSystem::GetShortPathNameW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+    let short = String::from_utf16_lossy(buf.get(..n)?);
+    (n > 0 && short.contains('~')).then_some(short)
+}
 
 impl Own {
-    /// `paths` (full paths) are being deleted from `at`.
+    /// An `Own` that writes paths out in full with `expand` instead of [`long_form`].
+    pub fn with_expander(expand: fn(&str) -> String) -> Own {
+        Own { items: Vec::new(), expand, root: None }
+    }
+
+    /// `paths` (full paths) are being deleted from `at`. Each is written out in its long form
+    /// here, once, so a short name and the long one of the same folder are the same place.
     pub fn add<S: AsRef<str>>(&mut self, paths: impl IntoIterator<Item = S>, at: Instant) {
-        self.0.extend(paths.into_iter().map(|p| (norm(p.as_ref()), at)));
+        let expand = self.expand;
+        self.items.extend(paths.into_iter().map(|p| (norm(&expand(p.as_ref())), at)));
     }
 
     /// Forgets what is older than two minutes, unless `running`: a clean-up still at work.
     pub fn retain(&mut self, running: bool, now: Instant) {
-        self.0.retain(|(_, at)| running || now.saturating_duration_since(*at) < OWN_FOR);
+        self.items.retain(|(_, at)| running || now.saturating_duration_since(*at) < OWN_FOR);
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.items.is_empty()
     }
 
     /// `seen` (paths relative to `root`) without the paths that are one of Sprawl's own deletes,
     /// or inside one.
-    pub fn from_outside(&self, root: &Path, seen: HashSet<PathBuf>) -> HashSet<PathBuf> {
-        if self.0.is_empty() {
+    pub fn from_outside(&mut self, root: &Path, seen: HashSet<PathBuf>) -> HashSet<PathBuf> {
+        if self.items.is_empty() {
             return seen;
         }
-        let base = norm(&root.to_string_lossy());
+        if self.root.as_ref().is_none_or(|(r, _)| r != root) {
+            self.root = Some((root.to_path_buf(), norm(&(self.expand)(&root.to_string_lossy()))));
+        }
+        let base = self.root.as_ref().map(|(_, b)| b.clone()).unwrap_or_default();
         seen.into_iter()
             .filter(|rel| {
                 let full = norm(&format!("{base}\\{}", rel.to_string_lossy()));
-                !self.0.iter().any(|(o, _)| full == *o || full.strip_prefix(o.as_str()).is_some_and(|r| r.starts_with('\\')))
+                !self.items.iter().any(|(o, _)| full == *o || full.strip_prefix(o.as_str()).is_some_and(|r| r.starts_with('\\')))
             })
             .collect()
     }
@@ -483,6 +549,59 @@ mod tests {
         assert!(!own.is_empty());
         own.retain(false, now + Duration::from_secs(120));
         assert!(own.is_empty());
+    }
+
+    fn fake_long(p: &str) -> String {
+        p.replace("PROGRA~1", "Program Files").replace("progra~1", "Program Files")
+    }
+
+    #[test]
+    fn a_short_name_and_the_long_one_are_the_same_folder_for_the_own_filter() {
+        let now = Instant::now();
+        let gone: HashSet<PathBuf> = [PathBuf::from(r"cache\a.tmp"), PathBuf::from("other")].into();
+        let only_other: HashSet<PathBuf> = [PathBuf::from("other")].into();
+        // own delete given short, root watched long
+        let mut own = Own::with_expander(fake_long);
+        own.add([r"C:\PROGRA~1\App\Cache"], now);
+        assert_eq!(own.from_outside(Path::new(r"C:\Program Files\App"), gone.clone()), only_other);
+        // own delete given long, root watched short
+        let mut own = Own::with_expander(fake_long);
+        own.add([r"C:\Program Files\App\Cache"], now);
+        assert_eq!(own.from_outside(Path::new(r"C:\PROGRA~1\App"), gone.clone()), only_other);
+        // without the expansion they would not match
+        let mut own = Own::with_expander(|p| p.to_string());
+        own.add([r"C:\PROGRA~1\App\Cache"], now);
+        assert_eq!(own.from_outside(Path::new(r"C:\Program Files\App"), gone.clone()), gone);
+    }
+
+    #[test]
+    fn long_form_writes_short_names_out_and_keeps_what_is_gone() {
+        let base = long_form(&std::env::temp_dir().display().to_string());
+        let dir = PathBuf::from(&base).join(format!("dt-long-name-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wide: Vec<u16> = dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe { windows::Win32::Storage::FileSystem::GetShortPathNameW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+        let short = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+        if n == 0 || !short.contains('~') {
+            eprintln!("SKIPPED: this volume has no 8.3 names, so there is no short form to expand (the fake-expander test covers the matching)");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert_eq!(long_form(&short).to_lowercase(), dir.display().to_string().to_lowercase());
+        // a leaf that no longer exists: the folder is written out, the leaf put back as it was
+        let gone = format!(r"{short}\deleted\f.bin");
+        assert_eq!(long_form(&gone).to_lowercase(), format!(r"{}\deleted\f.bin", dir.display()).to_lowercase());
+        // and the filter, with the real expander
+        let mut own = Own::default();
+        own.add([format!(r"{short}\old")], Instant::now());
+        let seen: HashSet<PathBuf> = [PathBuf::from(r"old\a"), PathBuf::from("new")].into();
+        assert_eq!(own.from_outside(&dir, seen.clone()), [PathBuf::from("new")].into());
+        let mut own = Own::default();
+        own.add([dir.join("old").display().to_string()], Instant::now());
+        assert_eq!(own.from_outside(Path::new(&short), seen), [PathBuf::from("new")].into());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
