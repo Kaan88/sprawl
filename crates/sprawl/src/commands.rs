@@ -2487,8 +2487,11 @@ mod tests {
         }
         assert_eq!(keeps_after(&[one.clone(), deep.clone()], &take_of(&q)), std::slice::from_ref(&deep), "the yes to the first question waives only what it listed");
         // a quiet re-check: the yes takes what the question showed, not what the re-check found
-        match after_check(Ok(Surprises { keeps: vec![one.clone()], ..q.clone() }), Some(q.clone())) {
-            AfterCheck::Go(t) => assert_eq!(t.waived, std::slice::from_ref(&one)),
+        // (here less: another window took the entry on P\two off the list meanwhile)
+        let two = PathBuf::from(r"C:\t\P\two");
+        let shown = Surprises { kept: vec![one.clone(), two.clone()], kept_count: 2, keeps: vec![one.clone(), two.clone()], kept_all: vec![one.clone(), two.clone()], ..q.clone() };
+        match after_check(Ok(q.clone()), Some(shown)) {
+            AfterCheck::Go(t) => assert_eq!((t.waived, t.kept), (vec![one.clone(), two.clone()], vec![one.clone(), two])),
             _ => panic!("nothing more: the yes stands"),
         }
         // six more than the question can name could be read now: the rest stay, said so
