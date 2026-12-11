@@ -54,7 +54,8 @@ pub enum Slot {
     Pages(&'static str),
     /// A button.
     Act(Act),
-    /// An option of the Theme page, by its key: fixed, as the looks it picks are not drawn yet.
+    /// An option of the Theme page, by its key: fixed when its look is not drawn yet
+    /// ([`crate::settings_theme::unavailable`]).
     Look(&'static str),
     /// A line of text or a heading's helper: nothing to change.
     Plain,
@@ -125,22 +126,26 @@ fn help_of(p: &Pref) -> String {
     match p.key {
         "privacyCleaners" => "Cookies, history and Explorer's recent lists. Never ticked for you.".into(),
         "scanExclude" => "Full paths separated by semicolons".into(),
-        "searchSnapshots" | "snapshots" => "Search applies this change when the save completes".into(),
+        "searchSnapshots" => "Search applies this change when the save completes".into(),
+        "snapshots" => "After each scan Sprawl saves a snapshot on this PC only.".into(),
+        "snapshot_cap_mb" => "Checked at each save; newest scans are kept.".into(),
+        "tuneKeepFull" => p.help.into(),
         // the WinUI front end's Save also sets up (or removes) the scheduled check; this one
         // saves the switch only, and Sprawl renews the task when it next starts
         "alertLow" | "alertGrowth" => "Saved here; Sprawl sets up its scheduled check at its next start".into(),
-        "startTab" | "oAlwaysAdmin" | "alertDailyScan" | "offline" | "searchHistory" | "snapshot_cap_mb" => first_sentence(p.help),
+        "startTab" | "oAlwaysAdmin" | "alertDailyScan" | "offline" | "searchHistory" => first_sentence(p.help),
         _ => String::new(),
     }
 }
 
 #[cfg(test)]
 #[test]
-fn saved_scan_controls_describe_the_live_save() {
-    for key in ["snapshots", "searchSnapshots"] {
-        let pref = sprawl_shell::prefs::PREFS.iter().find(|p| p.key == key).unwrap();
-        assert_eq!(help_of(pref), "Search applies this change when the save completes");
-    }
+fn saved_scan_controls_describe_saving_and_retention() {
+    let help = |key| help_of(sprawl_shell::prefs::PREFS.iter().find(|p| p.key == key).unwrap());
+    assert_eq!(help("searchSnapshots"), "Search applies this change when the save completes");
+    assert_eq!(help("snapshots"), "After each scan Sprawl saves a snapshot on this PC only.");
+    assert_eq!(help("snapshot_cap_mb"), "Checked at each save; newest scans are kept.");
+    assert_eq!(help("tuneKeepFull"), "Older ones keep only folder totals.");
 }
 
 struct Rows<'a> {
@@ -471,8 +476,8 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
 }
 
 /// The Theme page's group `g` (an index of `THEME_GROUPS`, 1 to 4) as a form of its own: its
-/// options as labelled dropdowns. Light or dark is the draft's `theme`; the others show the look
-/// the settings hold and are fixed (see `settings_theme`).
+/// options as labelled dropdowns. Light or dark is the draft's `theme`; the others are the
+/// draft's picks, the ones whose look is not drawn yet shown fixed (see `settings_theme`).
 pub fn build_theme(d: &Draft, g: usize) -> Built {
     use sprawl_shell::theme_options::{opt, THEME_GROUPS};
     let mut r = Rows::new(d, 0);
@@ -574,8 +579,11 @@ impl Built {
         let offline = d.on("offline");
         for (i, slot) in self.slots.clone().iter().enumerate() {
             let id = i as u32 + 1;
-            if let Slot::Look(_) = slot {
-                self.form.set_disabled(id, Some("Not drawn by the toolkit yet".into()));
+            if let Slot::Look(key) = slot {
+                if let (true, Some(o)) = (values, sprawl_shell::theme_options::opt(key)) {
+                    self.form.set_value(id, Value::Choice(d.look(o)));
+                }
+                self.form.set_disabled(id, crate::settings_theme::unavailable(key).map(String::from));
                 continue;
             }
             let Slot::Pref(key) = slot else {

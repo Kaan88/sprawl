@@ -128,6 +128,7 @@ use sprawl_core::{Progress, Tree, ROOT};
 use sprawl_shell::commands_logic::{self, requested_scan};
 use sprawl_shell::drives::{self, Drive};
 use sprawl_shell::format::{stamp, user_dir};
+use sprawl_shell::history_logic::ScanSnapshot;
 use sprawl_shell::settings::{HistoryChoice, Settings};
 use sprawl_shell::shellmenu::{self, Shown};
 use sprawl_shell::tables_logic::{filter_step, FilterStep};
@@ -187,6 +188,8 @@ enum SearchEffect {
     DiscoverDrives,
     ConfirmScanVolume(u64, String),
     StartScan(Source),
+    /// The scan's generation, and what to save of it.
+    SaveSnapshot(u64, ScanSnapshot),
     Mode(usize),
 }
 
@@ -279,6 +282,8 @@ pub(crate) enum Msg {
     HistoryReady,
     /// The folder watcher saw changes (sent once until they are taken: [`Next::drain_changes`]).
     Changed,
+    /// What the History writer said, and the generation of the scan it saved.
+    SnapshotWarning(u64, String),
 }
 
 /// The search worker's next job: it waits for one, and of those that came meanwhile takes only
@@ -470,6 +475,8 @@ struct Next {
     /// The Settings page while it is open (built when opened, dropped when left), the title the
     /// window had, and the light or dark pick in force (an index of `THEME_CHOICES`).
     settings_open: Option<Box<settings_page::SettingsPage>>,
+    /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
+    theme_io: settings_host::ThemeIo,
     title_before: Option<String>,
     mode: usize,
     /// The newest scan started, and the one asked for while another was stopping.
@@ -496,6 +503,10 @@ struct Next {
     scan_line: Option<String>,
     /// The CSV export being written, if one is: one at a time, and waited for at close.
     export: Option<std::thread::JoinHandle<()>>,
+    /// The History saves still running: the close waits for them a while.
+    snapshot_saves: Vec<std::thread::JoinHandle<()>>,
+    /// How long the close waits for them.
+    snapshot_wait: Duration,
     /// The thread that writes the settings, once one was written.
     writer: Option<SettingsWriter>,
     settings_applied: std::collections::HashMap<&'static str, u64>,
@@ -913,15 +924,26 @@ fn finished_within(job: &std::thread::JoinHandle<()>, most: Duration) -> bool {
     true
 }
 
+/// What the History writer said, as the footer shows it: a save failing for a scan that is no
+/// longer the one on screen (`current` false) names it "an earlier scan". The retention warning
+/// is about no one scan and passes through.
+fn snapshot_said(current: bool, said: String) -> String {
+    if current { said } else { said.replacen("couldn't save this scan", "couldn't save an earlier scan", 1) }
+}
+
 /// What closing has to tell before the window goes: the settings not saved (`flushed`), a CSV
-/// export cut off (`export_done` false). None when all is well.
-fn close_note(flushed: Result<(), String>, export_done: bool) -> Option<String> {
+/// export cut off (`export_done` false), a History save still running (`save_done` false). None
+/// when all is well.
+fn close_note(flushed: Result<(), String>, export_done: bool, save_done: bool) -> Option<String> {
     let mut lines = Vec::new();
     if let Err(why) = flushed {
         lines.push(why);
     }
     if !export_done {
         lines.push("A CSV export was still being written and was cut off: the file in Documents may be incomplete.".to_string());
+    }
+    if !save_done {
+        lines.push("History was still saving the last scan; it may not have been kept.".to_string());
     }
     (!lines.is_empty()).then(|| lines.join("\n\n"))
 }
@@ -1106,6 +1128,7 @@ impl Next {
             #[cfg(test)]
             drive_fixtures: Default::default(),
             settings_open: None,
+            theme_io: settings_host::ThemeIo::SYSTEM,
             title_before: None,
             mode: 0,
             scan_gen: 0,
@@ -1124,6 +1147,8 @@ impl Next {
             scan_ask: 0,
             scan_line: None,
             export: None,
+            snapshot_saves: Vec::new(),
+            snapshot_wait: EXPORT_WAIT,
             writer: None,
             settings_applied: Default::default(),
             map_dt: Instant::now(),
@@ -2045,6 +2070,13 @@ impl Next {
         }
     }
 
+    /// Windows said its colours or theme changed: its accent palette is read again.
+    fn accent_changed(&mut self) {
+        if look::refresh_windows_palette() {
+            self.page.refresh_colors();
+        }
+    }
+
     fn theme(&mut self, cx: &mut Cx<'_, Msg>, dark: bool) {
         // a Light or Dark pick holds against the system's changes
         let dark = if self.mode == 0 { dark } else { self.mode == 2 };
@@ -2159,9 +2191,13 @@ impl Next {
     fn finish_quit(&mut self, memory_limit: Duration) -> Option<String> {
         let flushed = self.writer.as_ref().map_or(Ok(()), |w| w.flush(SETTINGS_CLOSE_WAIT));
         let export_done = self.export.take().is_none_or(|export| finished_within(&export, EXPORT_WAIT));
+        let until = Instant::now() + self.snapshot_wait;
+        // all against the one deadline: once it has passed, the rest are only looked at
+        let save_done = std::mem::take(&mut self.snapshot_saves).iter()
+            .all(|job| finished_within(job, until.saturating_duration_since(Instant::now())));
         let memory = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|slot| slot.body())
             .and_then(|body| body.flush_memory(memory_limit).err());
-        let lines: Vec<_> = [close_note(flushed, export_done), memory].into_iter().flatten().collect();
+        let lines: Vec<_> = [close_note(flushed, export_done, save_done), memory].into_iter().flatten().collect();
         (!lines.is_empty()).then(|| lines.join("\n\n"))
     }
 
@@ -2617,10 +2653,16 @@ impl Next {
                 }
                 // when the scan began (a CSV: when its file was written, if earlier): a
                 // clean-up leaves anything newer alone (the WinUI front end's `scan_began`)
-                let taken = std::time::SystemTime::now();
+                let taken = SystemTime::now();
                 let began = taken.checked_sub(job.started.elapsed()).unwrap_or(taken);
                 self.page.began = Some(if csv { std::fs::metadata(&job.subject).and_then(|m| m.modified()).map_or(began, |t| t.min(began)) } else { began });
-                self.page.tree = Some(Arc::new(tree));
+                let tree = Arc::new(tree);
+                let keep = self.saves && self.page.settings.bool("snapshots") == Some(true);
+                if let Some(snapshot) = ScanSnapshot::new(&tree, taken, keep) {
+                    effect(SearchEffect::SaveSnapshot(gen, snapshot));
+                }
+                self.page.map.taken = taken;
+                self.page.tree = Some(tree);
                 self.page.scan_id = gen;
                 self.page.filtered = None;
                 self.page.filtering = None;
@@ -2765,6 +2807,7 @@ impl Next {
             Msg::Filtered(pattern, base, tree) => self.filtered(pattern, base, tree),
             Msg::Said(note) => self.worker_note(note),
             Msg::Space(subject, asked, space) => { self.page.header.set_space(&subject, asked, space); }
+            Msg::SnapshotWarning(gen, said) => self.page.said = Some(snapshot_said(gen == self.scan_gen, said)),
             // a worker's wake: a Tree View reveal waiting for its view finished here, then
             // handed back for the bodies' background (a clean-up's end, a waiting close), which
             // needs the window's context
@@ -4781,8 +4824,17 @@ impl Next {
                 }
                 cx.request_redraw_all();
             }
-            Event::Theme { dark } => self.theme(cx, dark),
+            Event::Theme { dark } => {
+                self.accent_changed();
+                self.theme(cx, dark)
+            }
+            Event::Focus(true) if look::refresh_windows_palette() => {
+                // the accent was changed in Windows' own Settings while this window was behind
+                self.page.refresh_colors();
+                cx.request_redraw_all();
+            }
             Event::Contrast(_) => {
+                self.accent_changed();
                 let hc = cx.high_contrast();
                 self.page.set_theme(self.page.dark, hc);
                 cx.request_redraw_all();
@@ -4863,6 +4915,14 @@ impl App for Next {
                     }
                 }
                 SearchEffect::StartScan(source) => self.start_scan(cx, source),
+                SearchEffect::SaveSnapshot(gen, snapshot) => {
+                    if let Some(post) = self.post.clone() {
+                        let job = snapshot.spawn(move |said| post.send(Msg::SnapshotWarning(gen, said)));
+                        // the close waits for the saves still running; finished ones are let go
+                        self.snapshot_saves.retain(|job| !job.is_finished());
+                        self.snapshot_saves.push(job);
+                    }
+                }
                 SearchEffect::Mode(mode) => self.set_mode(cx, mode),
             }
         }
@@ -5316,6 +5376,10 @@ pub(crate) struct Args {
     map_times: Option<(PathBuf, PathBuf)>,
     /// Pictures only: the Cleaners page's steps (`--cleaners <step>`, repeatable).
     cleaners: Vec<String>,
+    /// Pictures only: a copied theme's line pasted into the Settings page's draft (`--look`).
+    look: Option<String>,
+    /// Pictures only: the Settings option whose dropdown is open (`--open <key>`).
+    open: Option<String>,
     /// Pictures only: the Advisor page's steps (`--advisor <step>`, repeatable).
     advisor: Vec<String>,
     /// Pictures only: the Advisor's report made on a tab that shows the map (`--advised`), so
@@ -5408,6 +5472,8 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
                 a.map_times = Some((folder, out));
             }
             Some("--cleaners") => a.cleaners.push(text()),
+            Some("--look") => a.look = Some(text()),
+            Some("--open") => a.open = Some(text()),
             Some("--advisor") => a.advisor.push(text()),
             Some("--advised") => a.advised = true,
             Some("--activity") => a.activity = Some(picture_running(&text())?),
@@ -5480,6 +5546,13 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     page.map.history_source = map::HistorySource::Fixture(a.history_root.clone());
     if let Some(section) = &a.settings {
         return settings_picture(a, section, &mut page, &mut gfx, out);
+    }
+    // a copied theme's line (`--look`): the colours the page is drawn in, as a pasted theme gives them
+    if let Some((picks, mode)) = a.look.as_deref().and_then(sprawl_shell::theme_options::parse_line) {
+        page.set_looks(picks);
+        if let Some(m) = mode.filter(|m| *m != 0) {
+            page.set_theme(m == 2, false);
+        }
     }
     if a.about {
         page.tab = page::ABOUT_TAB;
@@ -5729,6 +5802,10 @@ pub(crate) fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &m
     if !a.find.is_empty() {
         sp.find_text(&a.find);
     }
+    if let Some(line) = &a.look {
+        sp.paste_theme(Some(line));
+        page.set_looks(sp.draft.picks().clone());
+    }
     page.title = settings_host::TITLE.into();
     let (w, h) = a.size;
     let view = View { w, h, active: true, maximized: false, caret_on: true, bar_active: false };
@@ -5736,6 +5813,12 @@ pub(crate) fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &m
     let mut p = Painter::new(&mut bmp, gfx, a.scale);
     // drawn once so every part knows its place, then the picture
     for _ in 0..2 {
+        settings_host::paint(page, &mut sp, &mut p, &view);
+    }
+    if let Some(key) = &a.open {
+        if !sp.open_dropdown(key) {
+            return Err(format!("no dropdown {key} on the page shown"));
+        }
         settings_host::paint(page, &mut sp, &mut p, &view);
     }
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
@@ -6204,7 +6287,7 @@ mod tests {
         let flushed = writer.flush(Duration::from_secs(5));
         assert_eq!(flushed, Err("Couldn't save the settings: denied".to_string()));
         assert_eq!(*said.lock().unwrap(), ["Couldn't save the settings: denied"], "an error is said, not dropped");
-        assert_eq!(close_note(flushed, true).as_deref(), Some("Couldn't save the settings: denied"));
+        assert_eq!(close_note(flushed, true, true).as_deref(), Some("Couldn't save the settings: denied"));
         // told once: the next flush with nothing failing since is clean
         assert_eq!(writer.flush(Duration::from_secs(5)), Ok(()));
         // a timing run writes nothing, and makes no writer
@@ -6238,11 +6321,11 @@ mod tests {
             let _ = wait.recv();
         });
         assert!(!finished_within(&export, Duration::from_millis(30)));
-        let note = close_note(flushed, false).unwrap();
+        let note = close_note(flushed, false, true).unwrap();
         assert!(note.contains("took longer") && note.contains("CSV export"), "{note}");
         release.send(()).unwrap();
         assert!(finished_within(&export, Duration::from_secs(5)));
-        assert_eq!(close_note(Ok(()), true), None, "nothing to say");
+        assert_eq!(close_note(Ok(()), true, true), None, "nothing to say");
     }
 
     /// A timed run and a picture's run never write settings, and a `--screenshot` or a
@@ -6832,6 +6915,125 @@ mod tests {
         let mut tree = tree_of(&[(name, 0, 10, false)]);
         tree.root_path = PathBuf::from(root);
         tree
+    }
+
+    #[test]
+    fn history_queues_only_accepted_opted_in_scans_even_with_a_display_filter() {
+        #[derive(Clone, Copy)]
+        enum Completion { Accepted, Stopped, Superseded, Failed, Stale }
+        use Completion::*;
+        let run = |saves, enabled, method, completion| {
+            let mut n = next();
+            n.saves = saves;
+            if enabled {
+                n.page.settings.remember("snapshots", "1");
+            }
+            n.page.filter.field_mut().set_text("*.log");
+            let subject = PathBuf::from(r"C:\HistoryFixture");
+            let progress = Progress::new();
+            if matches!(completion, Stopped) { progress.cancel(); }
+            n.page.header.job = Some(Job { subject: subject.clone(), progress, started: Instant::now() });
+            if matches!(completion, Superseded) { n.pending = Some(Source::Folder(subject.clone())); }
+            let mut tree = fixture_tree(subject.to_str().unwrap(), "hidden-by-filter.bin");
+            tree.method = method;
+            let result = if matches!(completion, Failed) { Err(std::io::Error::other("fixture read failure")) } else { Ok(tree) };
+            let answer = ScanAnswer { root: None, volume: None, observed: Instant::now(), result };
+            let mut saves = 0;
+            let gen = n.scan_gen + u64::from(matches!(completion, Stale));
+            let before = SystemTime::now();
+            assert!(n.dispatch_search_message(&WINDOW, Msg::Scanned(gen, answer), |effect| {
+                if matches!(effect, SearchEffect::SaveSnapshot(..)) { saves += 1; }
+            }).is_none());
+            if saves > 0 {
+                let tree = n.page.tree.as_ref().unwrap();
+                assert_eq!(tree.nodes[1].name, "hidden-by-filter.bin");
+                assert!(n.page.held && n.page.filtered.is_none());
+                assert!((before..=SystemTime::now()).contains(&n.page.map.taken));
+            }
+            saves
+        };
+        use sprawl_core::ScanMethod::{Csv, Walk};
+        assert_eq!(run(true, true, Walk, Accepted), 1);
+        assert_eq!(run(true, false, Walk, Accepted), 0);
+        assert_eq!(run(false, true, Walk, Accepted), 0);
+        assert_eq!(run(true, true, Csv, Accepted), 0);
+        for completion in [Stopped, Superseded, Failed, Stale] {
+            assert_eq!(run(true, true, Walk, completion), 0);
+        }
+    }
+
+    #[test]
+    fn history_write_and_retention_warnings_are_shown_in_the_footer() {
+        let mut n = next();
+        // a big scan on screen: its "N items | size" is at the footer's right, taking room
+        let mut big = fixture_tree(r"D:\Big", "big.bin");
+        big.nodes[ROOT].files = 12_345_678;
+        big.nodes[ROOT].size = 987_654_321_098;
+        n.page.tree = Some(Arc::new(big));
+        let right = {
+            let root = &n.page.shown_tree().unwrap().nodes[ROOT];
+            format!("{} items  |  {}", sprawl_shell::format::thousands(root.items()), listing::size(root.size))
+        };
+        for (kind, warning) in [
+            ("write", "History couldn't save this scan: Access is denied."),
+            ("retention", "History retention couldn't rewrite 1800000000.18d04-0-18f010886314120c.full.dtsn; the snapshots it is built on were kept (Access is denied. (os error 5))."),
+        ] {
+            let gen = n.scan_gen;
+            assert!(n.dispatch_search_message(&WINDOW, Msg::SnapshotWarning(gen, warning.into()), |_| {}).is_none());
+            assert_eq!(n.page.said.as_deref(), Some(warning));
+            let (w, h) = page::MIN_SIZE;
+            let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
+            let mut gfx = Gfx::new();
+            let picture_dir = std::env::var_os("SPRAWL_HISTORY_PICTURES").map(PathBuf::from);
+            for (theme, dark) in [("dark", true), ("light", false)] {
+                n.page.set_theme(dark, false);
+                for scale in [1.0, 1.5] {
+                    let mut bmp = mdshared_text::Bitmap::new((w * scale).round() as u32, (h * scale).round() as u32);
+                    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                    let room = n.page.lay(w, h).foot.w - 72.0 - p.measure(mdshared_ui::gfx::Face::Ui, 12.0, &right);
+                    // the cause comes last and may be clipped; what was kept must show whole
+                    let must = warning.split_once(" (").map_or(warning, |(kept, _)| kept);
+                    assert!(p.measure(mdshared_ui::gfx::Face::Ui, 12.0, must) <= room, "{kind} warning is clipped by the right-hand text");
+                    n.page.paint(&mut p, &view, None);
+                    if let Some(dir) = &picture_dir {
+                        bmp.write_png(&dir.join(format!("next-footer-{kind}-{theme}-{scale}.png"))).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_history_warning_for_an_earlier_scan_does_not_name_the_one_on_screen() {
+        let mut n = next();
+        n.scan_gen = 5;
+        let write = "History couldn't save this scan: Access is denied.";
+        let retention = "History retention couldn't rewrite a.dtsn; the snapshots it is built on were kept (denied).";
+        for (gen, said, shown) in [
+            (5, write, write),
+            (4, write, "History couldn't save an earlier scan: Access is denied."),
+            (4, retention, retention),
+        ] {
+            assert!(n.dispatch_search_message(&WINDOW, Msg::SnapshotWarning(gen, said.into()), |_| {}).is_none());
+            assert_eq!(n.page.said.as_deref(), Some(shown));
+        }
+    }
+
+    #[test]
+    fn closing_waits_for_a_history_save_still_running_and_says_when_it_did_not_finish() {
+        let mut n = next();
+        n.snapshot_wait = Duration::from_millis(60);
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        n.snapshot_saves.push(std::thread::spawn(move || { let _ = wait.recv(); }));
+        let note = n.finish_quit(SETTINGS_FLUSH);
+        assert_eq!(note.as_deref(), Some("History was still saving the last scan; it may not have been kept."));
+        // a save that finishes within the wait is waited for, and nothing is said
+        let (done, ready) = std::sync::mpsc::channel::<()>();
+        n.snapshot_wait = Duration::from_secs(5);
+        n.snapshot_saves.push(std::thread::spawn(move || { let _ = ready.recv_timeout(Duration::from_secs(5)); }));
+        done.send(()).unwrap();
+        assert_eq!(n.finish_quit(SETTINGS_FLUSH), None);
+        release.send(()).unwrap();
     }
 
     #[test]
@@ -8530,6 +8732,82 @@ mod tests {
         assert_eq!(Settings::load_from(&file).get("units"), Some("uGB"));
         assert_eq!(n.page.settings.get("units"), Some("uGB"));
         assert_eq!(listing::units(), 4);
+    }
+
+    thread_local! {
+        /// What the fake clipboard holds and what the fake colour dialog was asked and answers.
+        static CLIPBOARD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        static DIALOG_ASKED: std::cell::RefCell<Vec<(isize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static DIALOG_GIVES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The Theme page's clipboard and colour dialog, never the system's.
+    fn fake_theme_io() -> settings_host::ThemeIo {
+        settings_host::ThemeIo {
+            copy: |t| { CLIPBOARD.with(|c| *c.borrow_mut() = Some(t.to_string())); true },
+            paste: || CLIPBOARD.with(|c| c.borrow().clone()),
+            colour: |owner, from| { DIALOG_ASKED.with(|a| a.borrow_mut().push((owner, from))); DIALOG_GIVES.with(|g| g.get()) },
+        }
+    }
+
+    #[test]
+    fn the_theme_buttons_reach_the_clipboard_and_the_colour_dialog_only_through_the_seam() {
+        let (mut n, _dir, file, _inbox) = writing_window("theme-io", None);
+        n.theme_io = fake_theme_io();
+        n.settings_open = Some(settings_over(&mut n, &file));
+        // Copy theme: the page's line is on the clipboard and the bar says so
+        let line = n.settings_open.as_ref().unwrap().draft.theme_line();
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::CopyTheme(line.clone()), 7), settings_page::Outcome::Redraw);
+        assert_eq!(CLIPBOARD.with(|c| c.borrow().clone()), Some(line));
+        assert_eq!(n.settings_open.as_ref().unwrap().note(), Some((sprawl_shell::theme_options::NOTE_COPIED, false)));
+        // Paste theme: what the clipboard holds, taken as a theme
+        CLIPBOARD.with(|c| *c.borrow_mut() = Some("accent=violet;surfaces=slate;mode=dark".into()));
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::PasteTheme, 7), settings_page::Outcome::Mode(2));
+        let draft = &n.settings_open.as_ref().unwrap().draft;
+        assert_eq!((draft.picks().name("accent"), draft.picks().name("surfaces"), draft.get(settings_data::MODE_KEY)), ("violet", "slate", "2"));
+        // text that is no theme changes nothing
+        CLIPBOARD.with(|c| *c.borrow_mut() = Some("not a theme".into()));
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::PasteTheme, 7), settings_page::Outcome::Redraw);
+        assert_eq!(n.settings_open.as_ref().unwrap().draft.picks().name("accent"), "violet");
+        // the colour dialog: asked with the window and the colour it starts at; cancelled, nothing changes
+        DIALOG_GIVES.with(|g| g.set(None));
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::PickColour(0x0078D4), 9), settings_page::Outcome::Redraw);
+        assert_eq!(n.settings_open.as_ref().unwrap().draft.picks().name("accent"), "violet");
+        DIALOG_GIVES.with(|g| g.set(Some(0x12AB9F)));
+        assert_eq!(n.theme_io_effect(settings_page::Outcome::PickColour(0x0078D4), 9), settings_page::Outcome::Redraw);
+        assert_eq!(n.settings_open.as_ref().unwrap().draft.picks().name("accent"), "#12ab9f");
+        assert_eq!(DIALOG_ASKED.with(|a| a.borrow().clone()), [(9, 0x0078D4), (9, 0x0078D4)]);
+        // none of it reached the user's settings: the draft holds it until Save
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("look."));
+    }
+
+    /// A theme picked in Settings shows on the whole window at once, Cancel takes it back, and a
+    /// Save keeps it in the window's own copy of the settings.
+    #[test]
+    fn a_theme_pick_shows_on_the_window_cancel_takes_it_back_and_save_keeps_it() {
+        let (mut n, _dir, file, _inbox) = writing_window("theme-live", None);
+        let own = n.page.pal;
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.pick_look("surfaces", 3);
+        sp.draft.set_accent_colour(0x12AB9F);
+        n.settings_open = Some(sp);
+        n.page.set_looks(n.settings_open.as_ref().unwrap().draft.picks().clone());
+        assert_eq!(n.page.pal.page, mdshared_ui::gfx::rgb(0x000000));
+        assert_ne!(n.page.pal.accent, own.accent);
+        // Cancel: the saved look is back
+        n.page.set_looks(sprawl_shell::theme_options::Picks::from_settings(|k| n.page.settings.get(k)));
+        assert_eq!(n.page.pal, own);
+        // Save: the window's copy holds the keys and its palette is made from them
+        let sp = n.settings_open.as_mut().unwrap();
+        let out = sp.save();
+        assert_eq!(out, settings_page::Outcome::Saved(vec!["look"]));
+        n.route_settings_outcome(&WINDOW, out, |n, effect| {
+            assert_eq!(effect, settings_page::Outcome::Mode(0));
+            assert_eq!(n.page.settings.get("look.surfaces"), Some("black"));
+            assert_eq!(n.page.settings.get("look.accent"), Some("#12ab9f"));
+            assert_eq!(n.page.looks.name("surfaces"), "black");
+            assert_eq!(n.page.pal.page, mdshared_ui::gfx::rgb(0x000000));
+        });
     }
 
     #[test]

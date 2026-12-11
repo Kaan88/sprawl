@@ -83,25 +83,7 @@ pub fn pick_uninstaller(owner: isize) -> Option<PathBuf> {
 
 /// The stock Windows colour dialog. The theme is not changed unless the user confirms.
 pub(crate) fn pick_colour(owner: isize, initial_rgb: u32) -> Option<u32> {
-    #[repr(C)]
-    struct ChooseColour {
-        size: u32,
-        owner: isize,
-        instance: isize,
-        result: u32,
-        custom: *mut u32,
-        flags: u32,
-        data: isize,
-        hook: usize,
-        template: *const u16,
-    }
-    #[link(name = "comdlg32")]
-    unsafe extern "system" { fn ChooseColorW(c: *mut ChooseColour) -> i32; }
-    let swap = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
-    let mut custom = [0x00FF_FFFF; 16];
-    let mut c = ChooseColour { size: std::mem::size_of::<ChooseColour>() as u32, owner, instance: 0,
-        result: swap(initial_rgb), custom: custom.as_mut_ptr(), flags: 3, data: 0, hook: 0, template: std::ptr::null() };
-    (unsafe { ChooseColorW(&mut c) } != 0).then(|| swap(c.result))
+    sprawl_shell::theme_colours::pick_colour(owner, initial_rgb)
 }
 
 /// Start this program again elevated (the UAC prompt appears) with `args`. False when the
