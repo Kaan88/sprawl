@@ -1033,11 +1033,13 @@ impl State {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
         let (flag, paths) = (stop.clone(), ask.paths.clone());
+        // what the question before couldn't read: the check notes which of it it reads itself
+        let watch: Vec<PathBuf> = prior.as_ref().map(|p| p.unseen.clone()).unwrap_or_default();
         std::thread::spawn(move || {
             // the Keep list as the Delete's worker reads it (with what another window kept, each
             // entry resolved), so the entries a yes waives are named as the worker names them
             let mut spare = spare;
-            let found = sprawl_advisor::memory::refresh_keeps(&mut spare.keep).and_then(|()| sprawl_advisor::clean::surprises(&paths, &spare, 5, &flag));
+            let found = sprawl_advisor::memory::refresh_keeps(&mut spare.keep).and_then(|()| sprawl_advisor::clean::surprises_watching(&paths, &spare, 5, &flag, &watch));
             let _ = tx.send(found);
         });
         self.advisor.delete_check = Some(DeleteCheck { rx, stop, gen: self.tree_gen, ask, prior, started: std::time::Instant::now() });
@@ -1485,10 +1487,12 @@ pub(crate) struct DeleteCheck {
     pub started: std::time::Instant,
 }
 
-/// What a yes to the question built from `found` takes. The one place a [`Take`] that takes
-/// anything is made.
+/// What a yes to the question built from `found` takes: exactly what that question shows (the
+/// Keep entries it lists, every one, are what it waives; what it names as readable now is
+/// all it releases, the rest of what an earlier question promised staying in `unseen`). The one
+/// place a [`Take`] that takes anything is made.
 fn take_of(found: &sprawl_advisor::clean::Surprises) -> Take {
-    Take { new: true, kept: found.kept_all.clone(), waived: found.kept_entries.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone(), unseen: found.unseen.clone() }
+    Take { new: true, kept: found.kept_all.clone(), waived: found.keeps.clone(), replaced: found.replaced.clone(), warn_more: found.warn_more.clone(), asked: found.all_new.clone(), unseen: found.unseen.clone() }
 }
 
 /// What follows a hand-picked Delete's check.
@@ -1511,17 +1515,34 @@ fn after_check(found: Result<sprawl_advisor::clean::Surprises, String>, prior: O
         Err(why) => return AfterCheck::Refused(why),
     };
     let Some(prior) = prior else { return AfterCheck::Ask(found) };
-    // what the question said it would leave (`prior.unseen`, what that question saw) stays left
-    // until a question that shows it readable is answered yes: a re-check that can read some
-    // of it now asks again, saying so (`readable_now`), rather than take it quietly. That
-    // question promises only what it saw itself, so a re-check after it that sees the same
-    // doesn't ask again.
-    use sprawl_advisor::clean::ascii_key;
+    // what the question said it would leave (`prior.unseen`) stays left until a question that
+    // names it as readable is answered yes. Readable means this check opened or listed that
+    // very path (`found.readable`), never that it didn't come up: one it didn't reach (inside a
+    // folder kept or unreadable now) stays promised. A re-check that reads some asks again,
+    // naming them (`readable_now`, up to RELEASES_SHOWN; the rest stay promised, and the
+    // question says so); a re-check that sees what the question saw doesn't ask again.
+    use sprawl_advisor::clean::{ascii_key, RELEASES_SHOWN};
     let now: std::collections::HashSet<String> = found.unseen.iter().map(|p| ascii_key(p)).collect();
-    found.readable_now = prior.unseen.iter().filter(|p| !now.contains(&ascii_key(p))).cloned().collect();
-    // asked again only when there is more than the question said
+    let read: std::collections::HashSet<String> = found.readable.iter().map(|p| ascii_key(p)).collect();
+    let (mut named, mut more, mut still) = (Vec::new(), 0u64, Vec::new());
+    for p in &prior.unseen {
+        let k = ascii_key(p);
+        if now.contains(&k) {
+            continue;
+        }
+        if read.contains(&k) && named.len() < RELEASES_SHOWN {
+            named.push(p.clone());
+        } else {
+            more += u64::from(read.contains(&k));
+            still.push(p.clone());
+        }
+    }
+    found.unseen.extend(still);
+    (found.readable_now, found.readable_more) = (named, more);
+    // asked again only when there is more than the question said; the yes stands then, and
+    // takes what that question showed
     if found.readable_now.is_empty() && !found_more(&prior, &found) {
-        AfterCheck::Go(take_of(&found))
+        AfterCheck::Go(take_of(&prior))
     } else {
         AfterCheck::Ask(found)
     }
@@ -1536,7 +1557,8 @@ fn found_more(before: &sprawl_advisor::clean::Surprises, now: &sprawl_advisor::c
     let more = |was: &std::collections::HashSet<String>, is: &[PathBuf]| is.iter().any(|p| !was.contains(&ascii_key(p)));
     more(&set(a), b)
         || more(&set(&before.kept_all), &now.kept_all)
-        || more(&set(&before.kept_entries), &now.kept_entries)
+        || more(&set(&before.keeps), &now.keeps)
+        || now.keeps_more > before.keeps_more
         || now.replaced.iter().any(|r| !before.replaced.contains(r))
         || more(&set(&before.warn_more), &now.warn_more)
         || more(&set(&before.unseen), &now.unseen)
@@ -1669,6 +1691,15 @@ pub(crate) fn surprise_warning(s: &sprawl_advisor::clean::Surprises) -> String {
         let (is, they) = if s.kept_count == 1 { ("is", "It'll") } else { ("are", "They'll") };
         out.push_str(&format!("{} in here {is} on your Keep list, which Sprawl normally leaves alone. {they} be deleted too:\n{}\n", items(s.kept_count), few(&s.kept, s.kept_count)));
     }
+    // every Keep entry a yes goes past, by name: a yes waives these and no others
+    if !s.keeps.is_empty() {
+        let (one, these) = if s.keeps.len() == 1 { ("This entry", "it") } else { ("These entries", "them") };
+        out.push_str(&format!("{one} of your Keep list would be gone past for this Delete (the list itself keeps {these}):\n{}", few_of(&s.keeps, s.keeps.len() as u64, s.keeps.len())));
+        if s.keeps_more > 0 {
+            out.push_str(&format!("{} more {} of your Keep list in here aren't gone past: what they keep stays.\n", s.keeps_more, if s.keeps_more == 1 { "entry" } else { "entries" }));
+        }
+        out.push('\n');
+    }
     if !s.unseen.is_empty() {
         let n = s.unseen.len() as u64;
         let (they, it) = if n == 1 { ("it", "It") } else { ("them", "They") };
@@ -1677,7 +1708,11 @@ pub(crate) fn surprise_warning(s: &sprawl_advisor::clean::Surprises) -> String {
     if !s.readable_now.is_empty() {
         let n = s.readable_now.len() as u64;
         let (they, them, it) = if n == 1 { ("it was", "it", "It'll") } else { ("they were", "them", "They'll") };
-        out.push_str(&format!("{} in here couldn't be read when Sprawl asked before, so {they} to be left. Sprawl can read {them} now. {it} be deleted too:\n{}\n", items(n), few(&s.readable_now, n)));
+        out.push_str(&format!("{} in here couldn't be read when Sprawl asked before, so {they} to be left. Sprawl can read {them} now. {it} be deleted too:\n{}", items(n), few_of(&s.readable_now, n, s.readable_now.len())));
+        if s.readable_more > 0 {
+            out.push_str(&format!("{} more that couldn't be read before can be now, but aren't named here, so they're still left as they are.\n", items(s.readable_more)));
+        }
+        out.push('\n');
     }
     if s.named_count > 0 {
         let (were, they) = if s.named_count == 1 { ("was", "It'll") } else { ("were", "They'll") };
@@ -2299,8 +2334,8 @@ mod tests {
         use sprawl_advisor::clean::Surprises;
         let dark = PathBuf::from(r"C:\t\dark");
         let asked = Surprises { all_new: Some(vec![]), unseen: vec![dark.clone()], ..Default::default() };
-        // the re-check after a minute reads it
-        let readable = Surprises { all_new: Some(vec![]), ..Default::default() };
+        // the re-check after a minute reads it (opens it itself)
+        let readable = Surprises { all_new: Some(vec![]), readable: vec![dark.clone()], ..Default::default() };
         let again = match after_check(Ok(readable.clone()), Some(asked.clone())) {
             AfterCheck::Ask(again) => again,
             _ => panic!("a re-check that would release it must ask again"),
@@ -2332,13 +2367,69 @@ mod tests {
     fn a_keep_added_after_the_question_keeps() {
         use sprawl_advisor::clean::Surprises;
         let (p, one) = (PathBuf::from(r"C:\t\P"), PathBuf::from(r"C:\t\P\one"));
-        let found = Surprises { all_new: Some(vec![]), kept: vec![one.clone()], kept_count: 1, keeps: vec![one.clone()], kept_all: vec![one.clone()], kept_entries: vec![one.clone()], ..Default::default() };
+        let found = Surprises { all_new: Some(vec![]), kept: vec![one.clone()], kept_count: 1, keeps: vec![one.clone()], kept_all: vec![one.clone()], ..Default::default() };
         let take = take_of(&found);
         assert_eq!(keeps_after(&[one.clone(), p.clone()], &take), std::slice::from_ref(&p), "the entry seen goes, the one added since keeps");
         let spare = sprawl_advisor::clean::Spare { keep: keeps_after(&[one.clone(), p.clone()], &take), ..Default::default() };
         assert!(spare.keeps(&p.join("two")) && spare.keeps(&one), "P\\two stays, and so does P\\one under the new Keep");
-        let again = Surprises { kept_entries: vec![one, p], ..found.clone() };
+        let again = Surprises { keeps: vec![one, p], ..found.clone() };
         assert!(found_more(&found, &again), "a re-check that finds the new entry asks again");
+    }
+
+    /// Astra on PR 27, round 9 #1 and #2: a yes takes exactly what its question showed. The
+    /// Keep entries it lists are all it waives (a nested one found by a re-check is asked about,
+    /// and a yes to the earlier question doesn't waive it); what it names as readable is all it
+    /// releases (past the names, the rest stay and the question says so); and a path the
+    /// re-check didn't open or list itself (inside a folder kept since) isn't readable.
+    #[test]
+    fn a_yes_takes_exactly_what_its_question_showed() {
+        use sprawl_advisor::clean::{Surprises, RELEASES_SHOWN};
+        let (one, deep) = (PathBuf::from(r"C:\t\P\one"), PathBuf::from(r"C:\t\P\one\deep"));
+        let q = Surprises { all_new: Some(vec![]), kept: vec![one.clone()], kept_count: 1, keeps: vec![one.clone()], kept_all: vec![one.clone()], ..Default::default() };
+        let w = surprise_warning(&q);
+        assert!(w.contains("This entry of your Keep list would be gone past") && w.contains(r"C:\t\P\one"), "{w}");
+        // another window keeps P\one\deep before the re-check: asked again, naming it
+        let r = Surprises { keeps: vec![one.clone(), deep.clone()], ..q.clone() };
+        match after_check(Ok(r), Some(q.clone())) {
+            AfterCheck::Ask(a) => assert!(surprise_warning(&a).contains(r"C:\t\P\one\deep")),
+            _ => panic!("a new entry: asked again"),
+        }
+        assert_eq!(keeps_after(&[one.clone(), deep.clone()], &take_of(&q)), std::slice::from_ref(&deep), "the yes to the first question waives only what it listed");
+        // a quiet re-check: the yes takes what the question showed, not what the re-check found
+        match after_check(Ok(Surprises { keeps: vec![one.clone()], ..q.clone() }), Some(q.clone())) {
+            AfterCheck::Go(t) => assert_eq!(t.waived, std::slice::from_ref(&one)),
+            _ => panic!("nothing more: the yes stands"),
+        }
+        // six more than the question can name could be read now: the rest stay, said so
+        let dark: Vec<PathBuf> = (0..RELEASES_SHOWN + 6).map(|i| PathBuf::from(format!(r"C:\t\d{i}"))).collect();
+        let asked = Surprises { all_new: Some(vec![]), unseen: dark.clone(), ..Default::default() };
+        let again = match after_check(Ok(Surprises { all_new: Some(vec![]), readable: dark.clone(), ..Default::default() }), Some(asked.clone())) {
+            AfterCheck::Ask(a) => a,
+            _ => panic!("readable now: asked again"),
+        };
+        assert_eq!(again.readable_now, dark[..RELEASES_SHOWN]);
+        assert_eq!((again.readable_more, again.unseen.clone()), (6, dark[RELEASES_SHOWN..].to_vec()), "the rest stay promised");
+        let w = surprise_warning(&again);
+        assert!(dark[..RELEASES_SHOWN].iter().all(|d| w.contains(&format!("{}\n", d.display()))) && w.contains("6 items more that couldn't be read before"), "every one released is named: {w}");
+        let t = take_of(&again);
+        assert!(dark[RELEASES_SHOWN..].iter().all(|d| keeps_after(&[], &t).contains(d)) && !t.unseen.contains(&dark[0]), "a yes releases the named ones only");
+        // P kept since: the re-check never reached P\private, so it isn't readable, and stays
+        let private = PathBuf::from(r"C:\t\P\private");
+        let asked = Surprises { all_new: Some(vec![]), unseen: vec![private.clone()], ..Default::default() };
+        let p = PathBuf::from(r"C:\t\P");
+        let kept_since = Surprises { all_new: Some(vec![]), kept: vec![p.clone()], kept_count: 1, keeps: vec![p.clone()], kept_all: vec![p], ..Default::default() };
+        match after_check(Ok(kept_since), Some(asked.clone())) {
+            AfterCheck::Ask(a) => {
+                assert!(a.readable_now.is_empty() && a.unseen.contains(&private), "still promised: {a:?}");
+                assert!(!surprise_warning(&a).contains("can read"), "not named as readable");
+            }
+            _ => panic!("a new Keep entry: asked again"),
+        }
+        // not reached, nothing else changed: the yes stands and still leaves it
+        match after_check(Ok(Surprises { all_new: Some(vec![]), ..Default::default() }), Some(asked)) {
+            AfterCheck::Go(t) => assert!(t.unseen.contains(&private)),
+            _ => panic!("nothing seen, nothing released: the yes stands"),
+        }
     }
 
     /// Astra on PR 27, round 6 #1: what the check couldn't see goes into the yes, which keeps

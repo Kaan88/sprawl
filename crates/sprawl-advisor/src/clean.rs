@@ -349,14 +349,16 @@ pub struct Surprises {
     /// Items on the Keep list.
     pub kept: Vec<PathBuf>,
     pub kept_count: u64,
-    /// The Keep entries those kept items fall under.
+    /// The entries of the check's Keep list that cover, or lie inside, one of those kept items
+    /// (ASCII letters folded, as NTFS does), up to [`KEEPS_SHOWN`]: the question lists every one,
+    /// and a yes waives these and no others. One past them, or added to the list after the
+    /// check, keeps, even where it covers an item the question listed.
     pub keeps: Vec<PathBuf>,
+    /// How many more such entries there are than `keeps` holds: they keep, and the question
+    /// says so.
+    pub keeps_more: u64,
     /// Every kept item's path (not only those shown): what the worker no longer keeps.
     pub kept_all: Vec<PathBuf>,
-    /// The entries of the check's Keep list that cover, or lie inside, one of those kept items
-    /// (ASCII letters folded, as NTFS does): the entries a yes waives, and no others. One added
-    /// to the list after the check keeps, even where it covers an item the question listed.
-    pub kept_entries: Vec<PathBuf>,
     /// Picked items that are not the items the scan saw at their paths.
     pub replaced: Vec<Replaced>,
     /// Items protected by their name (a vault, saved passwords, a disk image) that are new or
@@ -374,12 +376,26 @@ pub struct Surprises {
     pub unseen: Vec<PathBuf>,
     /// Set by the app on a re-check, never by [`surprises`]: what an earlier question said it
     /// couldn't read and would leave, which this check could read. The question built from it
-    /// says they go now; only a yes to that question takes them.
+    /// says they go now; only a yes to that question takes them. Only paths this check itself
+    /// opened or listed ([`Surprises::readable`]), and no more than the question names one by
+    /// one ([`RELEASES_SHOWN`]).
     pub readable_now: Vec<PathBuf>,
+    /// Set by the app with `readable_now`: how many more of them could be read now but aren't
+    /// named, so stay as they are (the question says so).
+    pub readable_more: u64,
+    /// Of the paths the check was asked to watch ([`surprises_watching`]), those it opened (a
+    /// file, or a folder it doesn't go into) or listed whole (a folder): what it saw for itself.
+    pub readable: Vec<PathBuf>,
 }
 
 /// See [`Surprises::all_new`].
 pub const ALL_NEW_CAP: usize = 10_000;
+
+/// See [`Surprises::keeps`].
+pub const KEEPS_SHOWN: usize = 20;
+
+/// See [`Surprises::readable_now`].
+pub const RELEASES_SHOWN: usize = 20;
 
 /// Walk `paths` as a Delete with `spare` would, and say what it would leave alone as new since
 /// the scan, kept or not the item scanned (a new folder counts as one item; Keeps and
@@ -393,6 +409,15 @@ pub const ALL_NEW_CAP: usize = 10_000;
 /// [`ALL_NEW_CAP`] items. Nothing it says is known then, and the Delete must not go ahead: a
 /// yes takes new items it wasn't told about ([`Spare::asked`]).
 pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBool) -> Result<Surprises, String> {
+    surprises_watching(paths, spare, shown, stop, &[])
+}
+
+/// [`surprises`], noting which of `watch` (what an earlier question couldn't read) it opened or
+/// listed itself ([`Surprises::readable`]). One it never reached (inside a kept folder, or one
+/// it couldn't read) isn't noted.
+pub fn surprises_watching(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBool, watch: &[PathBuf]) -> Result<Surprises, String> {
+    let watch: std::collections::HashSet<String> = watch.iter().map(|p| ascii_key(p)).collect();
+    let watched = |p: &Path| !watch.is_empty() && watch.contains(&ascii_key(p));
     let mut s = Surprises { all_new: Some(Vec::new()), ..Default::default() };
     // cloud placeholders seen as they are, as the Delete will see them ([`run_ctx`])
     let _shown = win::expose_placeholders()?;
@@ -404,11 +429,10 @@ pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBo
         if odd_name(&p) || spare.protects(&p) {
             continue;
         }
-        if let Some(k) = spare.kept_path(&p) {
+        if spare.kept_path(&p).is_some() {
             s.kept_count += 1;
             if s.kept.len() < shown { s.kept.push(p.clone()); }
             s.kept_all.push(p.clone());
-            if !s.keeps.iter().any(|e| e == k) { s.keeps.push(k.to_path_buf()); }
             continue;
         }
         // what it can't see, the Delete leaves
@@ -448,13 +472,20 @@ pub fn surprises(paths: &[PathBuf], spare: &Spare, shown: usize, stop: &AtomicBo
         }
         if info.attrs & DIRECTORY != 0 && info.attrs & (REPARSE | crate::dupes::NOT_LOCAL) == 0 {
             match list_for_check(&p) {
-                Ok((kids, 0)) => stack.extend(kids.into_iter().rev().map(|k| (k, now_new, false))),
+                Ok((kids, 0)) => {
+                    if watched(&p) { s.readable.push(p.clone()); }
+                    stack.extend(kids.into_iter().rev().map(|k| (k, now_new, false)))
+                }
                 // some names unknown: the folder is left whole
                 _ => unseen(&mut s, &p)?,
             }
+        } else if watched(&p) {
+            s.readable.push(p.clone());
         }
     }
-    s.kept_entries = spare.keep.iter().filter(|k| s.kept_all.iter().any(|p| within_ascii(p, k) || within_ascii(k, p))).cloned().collect();
+    let entries: Vec<PathBuf> = spare.keep.iter().filter(|k| s.kept_all.iter().any(|p| within_ascii(p, k) || within_ascii(k, p))).cloned().collect();
+    s.keeps_more = entries.len().saturating_sub(KEEPS_SHOWN) as u64;
+    s.keeps = entries.into_iter().take(KEEPS_SHOWN).collect();
     Ok(s)
 }
 
@@ -6704,7 +6735,7 @@ pub(crate) mod tests {
         let elsewhere = base.join("elsewhere");
         spare.keep = vec![keep.clone(), inside.clone(), elsewhere];
         let s = surprises(std::slice::from_ref(&base), &spare, 5, &AtomicBool::new(false)).unwrap();
-        assert_eq!(s.kept_entries, [keep.clone(), inside]);
+        assert_eq!(s.keeps, [keep.clone(), inside]);
         spare.keep = vec![keep.clone()];
         let s = surprises(&[base.clone()], &spare, 5, &AtomicBool::new(false)).unwrap();
         assert_eq!((s.kept_count, s.kept.clone(), s.keeps.clone()), (1, vec![keep.clone()], vec![keep.clone()]));
@@ -6720,6 +6751,32 @@ pub(crate) mod tests {
         assert_eq!((o.kept_chosen, o.kept_protected), (0, 1));
         assert!(!keep.exists() && base.join("debug").join("mail.pst").exists());
         let _ = std::fs::remove_dir_all(base.parent().unwrap());
+    }
+
+    /// Astra on PR 27, round 9 #2: what an earlier question couldn't read counts as readable
+    /// only when this check opened or listed it itself. Kept above (another window's Keep on
+    /// `P`), the walk never reaches `P\private`: it isn't noted.
+    #[test]
+    fn only_what_the_check_opened_is_readable() {
+        let base = repo_dir("readable");
+        let p = base.join("P");
+        let private = p.join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("a.txt"), b"a").unwrap();
+        let file = base.join("loose.txt");
+        std::fs::write(&file, b"f").unwrap();
+        let stop = AtomicBool::new(false);
+        let watch = [private.clone(), file.clone(), base.join("gone")];
+        let s = surprises_watching(std::slice::from_ref(&base), &Spare::default(), 5, &stop, &watch).unwrap();
+        let mut seen = s.readable.clone();
+        seen.sort();
+        let mut want = vec![private.clone(), file.clone()];
+        want.sort();
+        assert_eq!(seen, want, "listed, and opened; a path not there isn't");
+        let kept = Spare { keep: vec![p.clone()], ..Default::default() };
+        let s = surprises_watching(std::slice::from_ref(&base), &kept, 5, &stop, &watch).unwrap();
+        assert_eq!(s.readable, [file], "inside a kept folder: never reached, not readable");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn repo_dir(tag: &str) -> PathBuf {
