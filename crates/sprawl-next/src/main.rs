@@ -11129,6 +11129,11 @@ mod tests {
         assert_eq!(n.page.focus, Focus::Rows);
         assert_eq!(n.shortcut(&key(false)), None, "the Advisor goal box's own Delete");
         assert_eq!(n.shortcut(&key(true)), None);
+        // Remembered's preference box likewise
+        let mut adv = crate::advisor_page::AdvisorPage::new(std::rc::Rc::new(std::cell::RefCell::new(cleaners_page::CleanersPage::new())));
+        adv.pref_focused = true;
+        n.page.slots[page::ADVISOR_TAB] = tabs::Slot::built(adv);
+        assert_eq!(n.shortcut(&key(false)), None, "the preference box's own Delete");
         // with the box let go, the keys are the window's again
         let mut adv = crate::advisor_page::AdvisorPage::new(std::rc::Rc::new(std::cell::RefCell::new(cleaners_page::CleanersPage::new())));
         adv.goal_focused = false;
