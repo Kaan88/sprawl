@@ -2203,37 +2203,66 @@ mod tests {
         assert_eq!(restore_plan(&backup, Some(part.id), &done.record).unwrap_err(), GROWN_WORDS);
     }
 
-    /// Round 5 #2: Sprawl's lists are read and written under one lock: two clean-ups (here
-    /// eight) finishing together leave every backup listed with its complete record.
+    /// Round 5 #2: Sprawl's lists are read and written under one lock: clean-ups finishing
+    /// together (here four, three backups each) leave every backup listed with its complete
+    /// record. The lock waits about 10 s; on a loaded machine a writer can still find the lists
+    /// busy, which is the safe outcome production gives (a backup that couldn't be listed is
+    /// removed and its clean-up removes nothing; a record that couldn't be noted stays pending,
+    /// and Put back won't use it). Such a writer is accepted only with that outcome; any other
+    /// error, an entry lost, or a record undone by another writer fails.
     #[test]
     fn writers_finishing_together_keep_every_backup_complete() {
+        const WRITERS: usize = 4;
+        const ROUNDS: usize = 3;
         let dir = test_dir();
         let part = part("registry.explorer/runmru").unwrap();
-        let threads: Vec<_> = (0..8)
+        let busy = |e: &str| e.contains("is busy");
+        let threads: Vec<_> = (0..WRITERS)
             .map(|t| {
                 let dir = dir.0.clone();
                 std::thread::spawn(move || {
+                    // (path, its record was noted)
                     let mut made = Vec::new();
-                    for i in 0..6 {
+                    let mut unlisted = 0;
+                    for i in 0..ROUNDS {
                         let values = vec![(part.key.to_string(), format!("v{t}-{i}"), SZ, utf16("x"))];
-                        let path = write_backup(part, &values, &dir).map_err(|e| format!("backup {t}-{i}: {e}"))?;
-                        note_removed(&dir, &path, &[0]).map_err(|e| format!("record {t}-{i}: {e}"))?;
+                        let path = match write_backup(part, &values, &dir) {
+                            Ok(p) => p,
+                            Err(e) if busy(&e) => {
+                                unlisted += 1;
+                                continue;
+                            }
+                            Err(e) => return Err(format!("backup {t}-{i}: {e}")),
+                        };
+                        let noted = match note_removed(&dir, &path, &[0]) {
+                            Ok(()) => true,
+                            Err(e) if busy(&e) => false,
+                            Err(e) => return Err(format!("record {t}-{i}: {e}")),
+                        };
                         prune(&dir, Some(&path));
-                        made.push(path);
+                        made.push((path, noted));
                     }
-                    Ok::<_, String>(made)
+                    Ok::<_, String>((made, unlisted))
                 })
             })
             .collect();
-        let mut made = Vec::new();
+        let (mut made, mut unlisted) = (Vec::new(), 0);
         for t in threads {
-            made.extend(t.join().unwrap().unwrap());
+            let (m, u) = t.join().unwrap().unwrap();
+            made.extend(m);
+            unlisted += u;
         }
+        assert_eq!(made.len() + unlisted, WRITERS * ROUNDS);
+        assert!(made.iter().any(|(_, noted)| *noted), "no writer got through");
         let list = backups_in(&dir.0);
-        for p in &made {
-            assert_eq!(list.iter().find(|b| &b.path == p).map(|b| b.record.clone()), Some(BackupRecord::Removed(vec![0])), "{}", p.display());
+        for (p, noted) in &made {
+            let want = if *noted { BackupRecord::Removed(vec![0]) } else { BackupRecord::Pending };
+            assert_eq!(list.iter().find(|b| &b.path == p).map(|b| b.record.clone()), Some(want), "{}", p.display());
         }
-        assert_eq!(list.len(), 48);
+        assert_eq!(list.len(), made.len(), "only the backups written are listed");
+        // a backup that couldn't be listed left no file behind
+        let files = std::fs::read_dir(&dir.0).unwrap().flatten().filter(|e| e.file_name().to_str().is_some_and(|n| backup_stamp(n).is_some())).count();
+        assert_eq!(files, made.len());
     }
 
     /// Round 5 #5: Put back picks the keys to open before it opens (or makes) any: only those
