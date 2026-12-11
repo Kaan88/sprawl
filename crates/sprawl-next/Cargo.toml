@@ -24,4 +24,4 @@ sprawl-advisor = { path = "../sprawl-advisor" }
 sprawl-shell = { path = "../sprawl-shell" }
 sprawl-map = { path = "../sprawl-map" }
 # The map's swap chain is handed to the toolkit's composition layer (a DirectComposition visual).
-windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi"] }
+windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Globalization"] }
