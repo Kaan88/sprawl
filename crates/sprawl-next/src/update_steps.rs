@@ -353,7 +353,10 @@ impl Next {
             n.update_say(why);
             Effect::None
         };
-        if let Err(e) = apply::may_install(version, logic::current()) {
+        let m = self.updater.machine.clone();
+        // elevated as the machine says, as Update and restart asked it (the swap's own steps
+        // ask Windows again before they change anything)
+        if let Err(e) = apply::may_install_as((m.elevation)(), version, logic::current()) {
             return fail(self, &e);
         }
         if !self.update_may_change() {
@@ -362,7 +365,6 @@ impl Next {
         if self.update_busy() {
             return fail(self, apply::BUSY_SWAP);
         }
-        let m = self.updater.machine.clone();
         let (Some(exe), Some(dir)) = (m.exe.clone(), m.dir()) else { return Effect::None };
         if let Err(why) = apply::swappable(&exe) {
             return fail(self, &why);

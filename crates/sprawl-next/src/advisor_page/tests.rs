@@ -2594,10 +2594,15 @@ fn the_advisor_takes_its_counts_back_when_its_ticks_come_back_from_cleaners() {
 
 // ---- Remembered: Keep it, Not now, Undo, learning, preferences ------------------------------
 
-/// A folder of the test's own with `names` in it (a Keep checks that its path is there).
+/// A folder of the test's own with `names` in it (a Keep checks that its path is there), by
+/// its long path, as a scan names it: temp_dir() can be an 8.3 short name (a CI runner's is
+/// `C:\Users\RUNNER~1\AppData\Local\Temp`), which a Keep (resolved the long way) never matches
+/// and which reads as another account's folder beside `C:\Users\runneradmin`.
 fn kept_dir(tag: &str, names: &[&str]) -> PathBuf {
     let d = std::env::temp_dir().join(format!("sprawl-adv-keep-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let d = sprawl_core::canonical_root(&d);
     for n in names {
         std::fs::create_dir_all(d.join(n)).unwrap();
     }

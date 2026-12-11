@@ -230,6 +230,23 @@ fn take_until(n: &mut Next, until: impl Fn(&Next) -> bool) {
     }
 }
 
+/// Writes `bytes` to `file`, as another program would, and takes the watcher's changes until
+/// one is counted, writing it again (the same name and bytes) each half second it isn't, for at
+/// most ten seconds. The watcher hears only what changes once its thread is listening, and no
+/// fixed wait after it starts covers a loaded machine (a CI runner running the whole suite at
+/// once): a write made before then is never reported.
+fn write_until_counted(n: &mut Next, file: &Path, bytes: &[u8]) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while n.changes == 0 && Instant::now() < end {
+        std::fs::write(file, bytes).unwrap();
+        let again = Instant::now() + Duration::from_millis(500);
+        while n.changes == 0 && Instant::now() < again {
+            n.drain_changes(Instant::now());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 #[test]
 fn the_watcher_follows_the_scan_on_screen_and_the_switch() {
     let (mut n, dir) = watched("follows");
@@ -276,10 +293,8 @@ fn the_watcher_follows_the_scan_on_screen_and_the_switch() {
 fn a_change_made_by_another_program_pulses_the_map_and_is_counted_in_the_footer() {
     let (mut n, dir) = watched("pulses");
     n.watch_sync();
-    std::thread::sleep(Duration::from_millis(150));
     assert_eq!(n.page.map.scene.pulsing(), 0);
-    std::fs::write(dir.join("sub").join("new.bin"), b"hello").unwrap();
-    take_until(&mut n, |n| n.changes > 0);
+    write_until_counted(&mut n, &dir.join("sub").join("new.bin"), b"hello");
     assert!(n.changes >= 1, "a change was seen");
     assert!(n.page.map.scene.pulsing() > 0, "a tile pulses");
     assert_eq!(n.page.said.as_deref(), Some(sprawl_shell::watch::changes_line(n.changes).as_str()));
