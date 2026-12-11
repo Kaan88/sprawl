@@ -34,7 +34,7 @@ use sprawl_install::{setup_name, FileEntry, Manifest, FILES, MANIFEST, REPO, SIG
 use sprawl_shell::update_apply;
 use sprawl_shell::update_logic::{offer, Avail};
 
-use super::{check, clear, entry, hex, publish_checks, put_in_place, release_assets, staging, write_manifest, COMMIT, HUB_TXT, NOTES_FILE};
+use super::{check, clear, entry, hex, notes_for_file, one_line, publish_checks, put_in_place, release_assets, release_check, release_create_args, remove_stage, staging, write_manifest, COMMIT, HUB_SILENT, HUB_TXT, NOTES_FILE, UNINSTALL_KEY};
 
 /// The release version: the workspace's, which `build` reads from Cargo.toml.
 const V: &str = env!("CARGO_PKG_VERSION");
@@ -75,6 +75,27 @@ fn coverage_lost(what: &str) {
     eprintln!("\n*** COVERAGE SKIPPED (this process is elevated): {what}. Run it unelevated to check it. ***\n");
 }
 
+/// The CHANGELOG section of a release made in a test, and what `build` makes of it: notes.md
+/// and Hub's one line.
+const SECTION: &str = "- notes";
+
+fn made() -> (String, String) {
+    (notes_for_file(SECTION), one_line(SECTION))
+}
+
+/// hub.txt as tools/write-hub-txt.ps1 writes it for this release (`hub_txt_is_written_by_the_real_script`
+/// checks the script's own output against the same rules).
+fn hub_text(v: &str, setup: &FileEntry, line: &str) -> String {
+    let p = "windows-x86_64";
+    format!(
+        "hub: 1\napp: sprawl\nversion: {v}\ndate: 2026-12-11\nnotes: {line}\nnotes.file: {NOTES_FILE}\n{p}.kind: setup\n{p}.exe: {}\n{p}.uninstall: {UNINSTALL_KEY}\n{p}.setup: {n}\n{p}.setup.url: https://github.com/{REPO}/releases/download/v{v}/{n}\n{p}.setup.sha256: {}\n{p}.setup.size: {}\n{p}.setup.silent: {HUB_SILENT}\n{p}.setup.scope: machine\n",
+        check::PROGRAM,
+        setup.sha256,
+        setup.size,
+        n = setup.name
+    )
+}
+
 /// A release folder as `build` makes it, through its own `entry` and `write_manifest`, with
 /// `program` and `dll` as the two program files and stand-in bytes for Setup, signed with the
 /// test key.
@@ -90,8 +111,9 @@ fn release_folder_with(dir: &Path, program: &[u8], dll: &[u8]) -> PathBuf {
     let setup = out.join(setup_name(V));
     std::fs::write(&setup, content(&setup_name(V))).unwrap();
     write_manifest(&out, V, files, &setup, &test_key(), &test_keys()).unwrap();
-    std::fs::write(out.join(NOTES_FILE), "- notes").unwrap();
-    std::fs::write(out.join(HUB_TXT), "hub").unwrap();
+    let (notes, line) = made();
+    std::fs::write(out.join(NOTES_FILE), notes).unwrap();
+    std::fs::write(out.join(HUB_TXT), hub_text(V, &entry(&setup_name(V), &content(&setup_name(V))), &line)).unwrap();
     out
 }
 
@@ -100,8 +122,8 @@ fn release_folder(dir: &Path) -> PathBuf {
     release_folder_with(dir, &content(check::PROGRAM), &content(check::BOOTSTRAP))
 }
 
-/// GitHub's answer for `releases/latest` once `publish` has made the release: the tag `v<V>` and
-/// every asset `publish` uploads.
+/// GitHub's answer for `releases/latest` once `publish` has made the release: the tag `v<V>`,
+/// the release text (notes.md, `--notes-file`) and every asset `publish` uploads.
 fn github_release(out: &Path, v: &str) -> Value {
     let assets: Vec<Value> = release_assets(out, v)
         .iter()
@@ -110,7 +132,8 @@ fn github_release(out: &Path, v: &str) -> Value {
             json!({"name": name, "browser_download_url": format!("https://github.com/{REPO}/releases/download/v{v}/{name}")})
         })
         .collect();
-    json!({"tag_name": format!("v{v}"), "body": "- notes", "assets": assets})
+    let body = std::fs::read_to_string(out.join(NOTES_FILE)).unwrap_or_default();
+    json!({"tag_name": format!("v{v}"), "body": body, "assets": assets})
 }
 
 /// GitHub serving the release's assets from `out`: at most `max` bytes, as 1.0.16's download.
@@ -125,19 +148,35 @@ fn served(out: &Path) -> impl FnMut(&str, usize) -> Result<Vec<u8>, String> + '_
     }
 }
 
+/// The step of 1.0.16's update that refused a release, in the order they run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// `check` (here `offer`): the release, its signed list, the names and assets.
+    Offer,
+    /// `fetch_setup`: a copy installed for all users downloads Setup and checks it.
+    SetupDownload,
+    /// `stage`: a per-user copy downloads each file and checks its size and SHA-256.
+    Staging,
+    /// `preflight`: the staged files checked again.
+    Preflight,
+    /// `swap_in`: the files put in place, with the recovery copy.
+    Swap,
+}
+
 /// What 1.0.16 does with the release in `out` (GitHub's answer `rel`), signed for `keys`:
-/// offers it to a copy of 1.0.16; a per-user copy (in `dir\app`, holding 1.0.16's files) stages
-/// every file, checks the stage and swaps it in; a copy for all users downloads Setup and holds
-/// it checked. Err: what 1.0.16 would say, and nothing after it ran. Elevated, only the offer.
-fn one_oh_sixteen_takes(rel: &Value, out: &Path, dir: &Path, keys: &[[u8; 32]]) -> Result<Avail, String> {
+/// offers it to a copy of 1.0.16; a copy for all users downloads Setup and holds it checked; a
+/// per-user copy (in `dir\app`, holding 1.0.16's files) stages every file, checks the stage and
+/// swaps it in. Err: the step that refused (every step before it went through) and what 1.0.16
+/// would say. Elevated, only the offer runs.
+fn one_oh_sixteen_takes(rel: &Value, out: &Path, dir: &Path, keys: &[[u8; 32]]) -> Result<Avail, (Step, String)> {
     let mut fetch = served(out);
-    let avail = offer(rel, check::FLOOR, false, keys, &mut fetch)?.ok_or("not offered: not newer than 1.0.16")?;
+    let avail = offer(rel, check::FLOOR, false, keys, &mut fetch).and_then(|a| a.ok_or("not offered: not newer than 1.0.16".into())).map_err(|e| (Step::Offer, e))?;
     if !unelevated() {
         coverage_lost("1.0.16's Setup download, staging, preflight and swap of this release");
         return Ok(avail);
     }
     // a copy installed for all users: Setup, checked and held
-    let held = update_apply::fetch_setup(&avail, Some(&dir.join("local")), &mut fetch, &|_| {})?;
+    let held = update_apply::fetch_setup(&avail, Some(&dir.join("local")), &mut fetch, &|_| {}).map_err(|e| (Step::SetupDownload, e))?;
     let setup = avail.setup.as_ref().unwrap();
     assert_eq!(std::fs::read(held.path()).unwrap(), std::fs::read(out.join(&setup.0.name)).unwrap());
     drop(held);
@@ -147,9 +186,9 @@ fn one_oh_sixteen_takes(rel: &Value, out: &Path, dir: &Path, keys: &[[u8; 32]]) 
     for name in FILES {
         std::fs::write(app.join(name), format!("1.0.16's {name}")).unwrap();
     }
-    let staged = update_apply::stage(&avail, &app, &mut fetch, &|_| {})?;
-    sprawl_install::setup::preflight(&app, &staged)?;
-    sprawl_install::setup::swap_in(&app, &avail.version, &staged)?;
+    let staged = update_apply::stage(&avail, &app, &mut fetch, &|_| {}).map_err(|e| (Step::Staging, e))?;
+    sprawl_install::setup::preflight(&app, &staged).map_err(|e| (Step::Preflight, e))?;
+    sprawl_install::setup::swap_in(&app, &avail.version, &staged).map_err(|e| (Step::Swap, e))?;
     for (f, _) in &avail.files {
         assert_eq!(std::fs::read(app.join(&f.name)).unwrap(), std::fs::read(out.join(&f.name)).unwrap(), "{} swapped in", f.name);
     }
@@ -162,7 +201,7 @@ fn a_release_this_tool_writes_is_taken_by_1_0_16s_updater() {
     let dir = scratch("good");
     let out = release_folder(&dir);
     let rel = github_release(&out, V);
-    let avail = one_oh_sixteen_takes(&rel, &out, &dir, &test_keys()).unwrap();
+    let avail = one_oh_sixteen_takes(&rel, &out, &dir, &test_keys()).map_err(|(at, why)| format!("{at:?}: {why}")).unwrap();
     assert_eq!(avail.version, V);
     let names: Vec<&str> = avail.files.iter().map(|(f, _)| f.name.as_str()).collect();
     assert_eq!(names, FILES, "the program and the bootstrap DLL");
@@ -185,10 +224,9 @@ fn resign(out: &Path, m: &Manifest) {
 /// What 1.0.16 does with a bad release.
 #[derive(Clone, Copy, PartialEq)]
 enum Then {
-    /// Refuses it at the offer, elevated or not.
-    Refuses,
-    /// Refuses it at Setup's download or staging, which an elevated run never reaches.
-    RefusesUnelevated,
+    /// Refuses it at this step, every step before it having gone through. Past the offer, an
+    /// elevated run never gets there.
+    RefusedAt(Step),
     /// Takes it: only the build stands in the way (said why in the case's name).
     Takes,
 }
@@ -223,21 +261,29 @@ fn what_1_0_16_refuses_the_build_refuses_too() {
         std::fs::write(out.join(SIGNATURE), hex(&test_key().sign(&bytes).to_bytes())).unwrap();
     };
     let no_dll: Change = |_, m, _| m.files.retain(|f| f.name != check::BOOTSTRAP);
-    let long_notes: Change = |out, _, _| std::fs::write(out.join(NOTES_FILE), vec![b'x'; check::NOTES_MAX as usize + 1]).unwrap();
+    // the release text over the 64 KiB `build` cuts it to; GitHub's answer carries it (the
+    // simulated answer's body is notes.md)
+    let long_notes: Change = |out, _, rel| {
+        let long = "x".repeat(check::NOTES_MAX as usize + 1);
+        std::fs::write(out.join(NOTES_FILE), &long).unwrap();
+        rel["body"] = json!(long);
+    };
+    use Step::*;
     let cases: [(&str, Change, Then); 10] = [
-        ("an uppercase hash", upper, Then::RefusesUnelevated),
-        ("Sprawl.exe, not sprawl.exe", capital, Then::Refuses),
-        ("no Setup entry", no_setup, Then::RefusesUnelevated),
-        ("Setup not uploaded", setup_not_uploaded, Then::Refuses),
-        ("a manifest of another version", other_version, Then::Refuses),
-        ("a manifest of another version with the tag's Setup", other_version_tag_setup, Then::Refuses),
-        ("a size that doesn't match", wrong_size, Then::RefusesUnelevated),
-        ("a manifest over 1 MiB", huge, Then::Refuses),
+        ("an uppercase hash", upper, Then::RefusedAt(Staging)),
+        ("Sprawl.exe, not sprawl.exe", capital, Then::RefusedAt(Offer)),
+        ("no Setup entry", no_setup, Then::RefusedAt(SetupDownload)),
+        ("Setup not uploaded", setup_not_uploaded, Then::RefusedAt(Offer)),
+        ("a manifest of another version", other_version, Then::RefusedAt(Offer)),
+        ("a manifest of another version with the tag's Setup", other_version_tag_setup, Then::RefusedAt(Offer)),
+        ("a size that doesn't match", wrong_size, Then::RefusedAt(Staging)),
+        ("a manifest over 1 MiB", huge, Then::RefusedAt(Offer)),
         // 1.0.16 swaps only what is listed; a per-user copy without the DLL couldn't take the
         // next update, so the build wants it listed
         ("no bootstrap DLL listed (1.0.16 would take it)", no_dll, Then::Takes),
-        // 1.0.16 refuses only GitHub's whole answer over 4 MB, which the build keeps far off
-        ("release notes over 1 MiB (1.0.16 would take them)", long_notes, Then::Takes),
+        // 1.0.16 limits only GitHub's whole answer, to 4 MB (`get_json`, before `check`: outside
+        // this simulation); a body of 64 KiB and a byte is far under it, so 1.0.16 takes it
+        ("release notes over 64 KiB (1.0.16 would take them)", long_notes, Then::Takes),
     ];
     for (what, change, then) in cases {
         let dir = scratch("bad");
@@ -251,14 +297,17 @@ fn what_1_0_16_refuses_the_build_refuses_too() {
         }
         let assets: Vec<PathBuf> = rel["assets"].as_array().unwrap().iter().map(|a| out.join(a["name"].as_str().unwrap())).collect();
         assert!(check::accepted(&out, V, &test_keys(), &assets).is_err(), "the build took {what}");
+        let took = one_oh_sixteen_takes(&rel, &out, &dir, &test_keys());
         match then {
-            Then::Refuses => assert!(one_oh_sixteen_takes(&rel, &out, &dir, &test_keys()).is_err(), "1.0.16 took {what}"),
-            Then::RefusesUnelevated if unelevated() => assert!(one_oh_sixteen_takes(&rel, &out, &dir, &test_keys()).is_err(), "1.0.16 took {what}"),
-            Then::RefusesUnelevated => coverage_lost(&format!("that 1.0.16 refuses {what}")),
-            Then::Takes => {
-                let took = one_oh_sixteen_takes(&rel, &out, &dir, &test_keys());
-                assert!(took.is_ok(), "{what}: {took:?}");
+            Then::RefusedAt(step) if step != Offer && !unelevated() => {
+                assert!(took.is_ok(), "{what}: the offer, the only step run elevated, takes it: {took:?}");
+                coverage_lost(&format!("that 1.0.16 refuses {what} at {step:?}"));
             }
+            Then::RefusedAt(step) => match took {
+                Err((at, why)) => assert_eq!(at, step, "{what}: refused at {at:?} ({why}), not {step:?}"),
+                Ok(_) => panic!("1.0.16 took {what}"),
+            },
+            Then::Takes => assert!(took.is_ok(), "{what}: {took:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -293,17 +342,17 @@ fn publish_checks_the_files_it_uploads_again() {
     let winui = check::tests::program(&[("FileVersion", V), ("ProductVersion", V), ("InternalName", "sprawl"), ("OriginalFilename", check::PROGRAM)]);
     let out = release_folder_with(&dir, &winui, &content(check::BOOTSTRAP));
     assert!(check::accepted(&out, V, &test_keys(), &release_assets(&out, V)).is_ok(), "1.0.16's rules alone would take it");
-    assert!(publish_checks(&out, V, &test_keys()).unwrap_err().contains("not the port"));
+    assert!(publish_checks(&out, V, &test_keys(), &made()).unwrap_err().contains("not the port"));
     let _ = std::fs::remove_dir_all(&dir);
     // stand-in bytes for the program: not even a Windows program
     let dir = scratch("publish-fake");
     let out = release_folder(&dir);
-    assert!(publish_checks(&out, V, &test_keys()).unwrap_err().contains("not a Windows program"));
+    assert!(publish_checks(&out, V, &test_keys(), &made()).unwrap_err().contains("not a Windows program"));
     let _ = std::fs::remove_dir_all(&dir);
     // the port, and a DLL that isn't 1.0.16's
     let dir = scratch("publish-dll");
     let out = release_folder_with(&dir, &port, &content(check::BOOTSTRAP));
-    assert!(publish_checks(&out, V, &test_keys()).unwrap_err().contains(check::BOOTSTRAP));
+    assert!(publish_checks(&out, V, &test_keys(), &made()).unwrap_err().contains(check::BOOTSTRAP));
     let _ = std::fs::remove_dir_all(&dir);
     let Some(dll) = real_dll() else {
         eprintln!("no sdk\\ folder (tools\\setup.ps1): a release that publish takes was not checked");
@@ -311,26 +360,83 @@ fn publish_checks_the_files_it_uploads_again() {
     };
     let dir = scratch("publish-good");
     let out = release_folder_with(&dir, &port, &dll);
-    let assets = publish_checks(&out, V, &test_keys()).unwrap();
+    let assets = publish_checks(&out, V, &test_keys(), &made()).unwrap();
     assert_eq!(assets, release_assets(&out, V));
     // changed after the build: the program, Setup, or a file gone
     let mut grown = port.clone();
     grown.push(0);
     std::fs::write(out.join(check::PROGRAM), &grown).unwrap();
-    assert!(publish_checks(&out, V, &test_keys()).is_err(), "a program changed since the build");
+    assert!(publish_checks(&out, V, &test_keys(), &made()).is_err(), "a program changed since the build");
     std::fs::write(out.join(check::PROGRAM), &port).unwrap();
     std::fs::write(out.join(setup_name(V)), b"another Setup").unwrap();
-    assert!(publish_checks(&out, V, &test_keys()).is_err(), "a Setup changed since the build");
+    assert!(publish_checks(&out, V, &test_keys(), &made()).is_err(), "a Setup changed since the build");
     std::fs::write(out.join(setup_name(V)), content(&setup_name(V))).unwrap();
-    assert!(publish_checks(&out, V, &test_keys()).is_ok());
+    assert!(publish_checks(&out, V, &test_keys(), &made()).is_ok());
+    // a hub.txt from another build, or that doesn't match this one, and notes that aren't
+    // CHANGELOG.md's section as build makes it
+    let good = std::fs::read_to_string(out.join(HUB_TXT)).unwrap();
+    let setup = entry(&setup_name(V), &content(&setup_name(V)));
+    for (what, hub) in [
+        ("an older release's", hub_text("1.0.16", &FileEntry { name: setup_name("1.0.16"), ..setup.clone() }, &made().1)),
+        ("another Setup's hash", good.replace(&setup.sha256, &"0".repeat(64))),
+        ("an uppercase hash", good.replace(&setup.sha256, &setup.sha256.to_ascii_uppercase())),
+        ("another size", good.replace(&format!("size: {}", setup.size), &format!("size: {}", setup.size + 1))),
+        ("a per-user scope", good.replace("scope: machine", "scope: user")),
+        ("other silent arguments", good.replace(HUB_SILENT, "/SILENT")),
+        ("another notes line", good.replace("notes: notes", "notes: old notes")),
+        ("an extra file", format!("{good}windows-x86_64.file: sprawl.exe\n")),
+        ("no date", good.lines().filter(|l| !l.starts_with("date:")).map(|l| format!("{l}\n")).collect()),
+    ] {
+        std::fs::write(out.join(HUB_TXT), &hub).unwrap();
+        assert!(publish_checks(&out, V, &test_keys(), &made()).is_err(), "hub.txt with {what} taken");
+    }
+    std::fs::write(out.join(HUB_TXT), &good).unwrap();
+    assert!(publish_checks(&out, V, &test_keys(), &made()).is_ok());
+    std::fs::write(out.join(NOTES_FILE), "- other notes").unwrap();
+    assert!(publish_checks(&out, V, &test_keys(), &made()).unwrap_err().contains(NOTES_FILE), "notes.md not this build's");
+    std::fs::write(out.join(NOTES_FILE), made().0).unwrap();
     std::fs::remove_file(out.join(HUB_TXT)).unwrap();
-    assert!(publish_checks(&out, V, &test_keys()).is_err(), "hub.txt gone");
+    assert!(publish_checks(&out, V, &test_keys(), &made()).is_err(), "hub.txt gone");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_release_is_created_as_the_latest() {
+    let assets = [PathBuf::from("dist/v9.9.9/sprawl.exe")];
+    let args: Vec<String> = release_create_args("v9.9.9", "0123", "9.9.9", Path::new("dist/v9.9.9/notes.md"), &assets).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert!(args.iter().any(|a| a == "--latest"), "{args:?}");
+    assert!(!args.iter().any(|a| a == "--draft" || a == "--prerelease"));
+    let at = |s: &str| args.iter().position(|a| a == s).unwrap();
+    assert_eq!((args[at("--target") + 1].as_str(), args[at("--notes-file") + 1].as_str()), ("0123", "dist/v9.9.9/notes.md"));
+    assert_eq!(args.last().map(String::as_str), Some("dist/v9.9.9/sprawl.exe"));
 }
 
 #[test]
 fn an_earlier_or_failed_build_leaves_nothing_to_publish() {
     use std::os::windows::fs::OpenOptionsExt;
+    // build clears an earlier build of the version first, before anything else can fail (the
+    // CHANGELOG read, the clean-tree check, the key, the speed guard, cargo): its first steps
+    let src = include_str!("main.rs");
+    let body = &src[src.find("\nfn build() {").unwrap()..];
+    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("no {s}"));
+    let first = at("clear(&out).unwrap_or_else");
+    for later in ["let notes = notes(&v);", "require_clean_tree(", "load_key()", "speed_guard", "--message-format=json-render-diagnostics"] {
+        assert!(first < at(later), "dist is cleared before {later}");
+    }
+    // an earlier build that publish would take, then a build at the same commit that fails at
+    // its first step after the clearing: nothing there can be published
+    let dir = scratch("put-early");
+    let dll = real_dll();
+    let out = release_folder_with(&dir, &check::tests::port(V), dll.as_deref().unwrap_or(b"no sdk"));
+    std::fs::write(out.join(COMMIT), "0123456789abcdef0123456789abcdef01234567").unwrap();
+    if dll.is_some() {
+        assert!(publish_checks(&out, V, &test_keys(), &made()).is_ok(), "publish would take the earlier build");
+    }
+    clear(&out).unwrap();
+    assert!(!out.exists() && publish_checks(&out, V, &test_keys(), &made()).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+    // a path Windows can't even be asked about is not taken for gone
+    assert!(clear(&dir.join("bad\0name")).unwrap_err().contains("could not tell"));
     // the folder a build is made in is not in dist\
     assert!(!staging(V).starts_with("dist"), "{}", staging(V).display());
     let dir = scratch("put");
@@ -355,6 +461,12 @@ fn an_earlier_or_failed_build_leaves_nothing_to_publish() {
     std::fs::create_dir_all(&stage).unwrap();
     assert!(put_in_place(&stage, &out).is_err());
     assert!(stage.exists(), "left for the build's bail, which removes it");
+    // the bail's removal: what it can't remove, it says
+    std::fs::write(stage.join("b-held.exe"), b"held").unwrap();
+    let held_stage = std::fs::OpenOptions::new().read(true).share_mode(0).open(stage.join("b-held.exe")).unwrap();
+    assert!(remove_stage(&stage).is_some_and(|said| said.contains("delete it before building again")));
+    drop(held_stage);
+    assert_eq!(remove_stage(&stage), None);
     drop(held);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -368,12 +480,16 @@ fn the_built_release_is_taken_by_1_0_16s_updater() {
     assert!(unelevated(), "run this unelevated: elevated, 1.0.16's staging, swap and Setup download refuse before they check anything");
     let out = root().join("dist").join(format!("v{V}"));
     assert!(out.join(MANIFEST).is_file(), "no release in {}: run `sprawl-release build` first", out.display());
-    let m = check::verify_release(&out, V, &sprawl_install::PUBLIC_KEYS, &release_assets(&out, V)).unwrap();
+    // the notes as build makes them from this tree's CHANGELOG.md
+    let log = std::fs::read_to_string(root().join("CHANGELOG.md")).unwrap();
+    let section = super::section(&log, V);
+    let notes = (notes_for_file(&section), one_line(&section));
+    let m = check::verify_release(&out, V, &sprawl_install::PUBLIC_KEYS, &release_assets(&out, V), &release_check(&notes)).unwrap();
     check::check_bootstrap(&std::fs::read(out.join(check::BOOTSTRAP)).unwrap()).unwrap();
     check::check_program(&std::fs::read(out.join(check::PROGRAM)).unwrap(), V).unwrap();
     assert!(out.join(COMMIT).is_file());
     let dir = scratch("built");
-    let avail = one_oh_sixteen_takes(&github_release(&out, V), &out, &dir, &sprawl_install::PUBLIC_KEYS).unwrap();
+    let avail = one_oh_sixteen_takes(&github_release(&out, V), &out, &dir, &sprawl_install::PUBLIC_KEYS).map_err(|(at, why)| format!("{at:?}: {why}")).unwrap();
     assert_eq!(avail.files.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>(), m.files);
     let _ = std::fs::remove_dir_all(&dir);
 }
