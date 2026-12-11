@@ -1670,6 +1670,30 @@ fn preview_counts_on_a_fixture_and_deletes_nothing() {
     let _ = std::fs::remove_dir_all(&fx);
 }
 
+/// Round 8 #1 on this tab: with no message before, the Put back's message moves the first
+/// part's button under the pointer; the double-click's second press is swallowed at the press.
+#[test]
+fn put_back_on_this_tab_swallows_the_rest_of_its_sequence_though_the_rows_move() {
+    let mut pg = writing_page();
+    let (done, ids) = crate::advisor_page::tests::three_parts();
+    pg.cleanup.set_done(Some(done));
+    pg.flow.restore_with = Some(crate::advisor_page::tests::restored_ok);
+    assert!(pg.flow.said.is_none());
+    let before = crate::advisor_page::tests::restored();
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+    press(&mut pg, r);
+    release(&mut pg, r);
+    assert_eq!(crate::advisor_page::tests::restored(), before + 1);
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert_eq!(geo.hits.iter().rev().find(|(x, _)| x.contains(r.cx(), r.cy())).map(|(_, h)| h.clone()), Some(Hit::Flow(FlowHit::RegBack(ids[0]))), "the message moved the first part's button under the pointer");
+    pg.handle(&Event::Press { x: r.cx(), y: r.cy(), button: Button::Left, clicks: 2 });
+    release(&mut pg, r);
+    assert_eq!(crate::advisor_page::tests::restored(), before + 1, "the second press puts nothing back");
+    let d = pg.cleanup.done().unwrap();
+    assert!(!d.put_back(&d.registry[0]) && d.put_back(&d.registry[1]));
+}
+
 #[test]
 fn put_back_on_this_tab_acts_once_for_a_double_click() {
     let mut pg = writing_page();
