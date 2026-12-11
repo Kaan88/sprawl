@@ -39,7 +39,7 @@ pub struct Cleanup {
     /// ([`Cleanup::note_edit_review`]): the database and the rows its Preview showed (the ceiling
     /// the run takes), or why it said the edit would be held back. Only an edit shown with rows
     /// runs ([`Cleanup::plan_run`]).
-    reviewed_edits: std::cell::RefCell<std::collections::HashMap<PathBuf, Result<(PathBuf, u64), String>>>,
+    reviewed_edits: EditReceipts,
     /// "These are my own files and I want them gone" is ticked.
     own_ok: bool,
     /// The ticks are the ones Sprawl chose.
@@ -80,6 +80,10 @@ pub struct Cleanup {
     /// until the user touches the row.
     ai_ticked: HashSet<String>,
 }
+
+/// See [`Cleanup::note_edit_review`]: by the finding's path, the database and the rows shown, or
+/// why it was shown held back.
+type EditReceipts = std::cell::RefCell<std::collections::HashMap<PathBuf, Result<(PathBuf, u64), String>>>;
 
 /// What the consent boxes were ticked for ([`Cleanup::sync_confirmation_selection`]).
 type Consented = (HashSet<String>, HashSet<String>, Option<String>, bool);
