@@ -4640,6 +4640,10 @@ pub(crate) struct Args {
     map_times: Option<(PathBuf, PathBuf)>,
     /// Pictures only: the Cleaners page's steps (`--cleaners <step>`, repeatable).
     cleaners: Vec<String>,
+    /// Pictures only: a copied theme's line pasted into the Settings page's draft (`--look`).
+    look: Option<String>,
+    /// Pictures only: the Settings option whose dropdown is open (`--open <key>`).
+    open: Option<String>,
 }
 
 /// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
@@ -4719,6 +4723,8 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
                 a.map_times = Some((folder, out));
             }
             Some("--cleaners") => a.cleaners.push(text()),
+            Some("--look") => a.look = Some(text()),
+            Some("--open") => a.open = Some(text()),
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
@@ -4973,6 +4979,10 @@ pub(crate) fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &m
     if !a.find.is_empty() {
         sp.find_text(&a.find);
     }
+    if let Some(line) = &a.look {
+        sp.paste_theme(Some(line));
+        page.set_looks(sp.draft.picks().clone());
+    }
     page.title = settings_host::TITLE.into();
     let (w, h) = a.size;
     let view = View { w, h, active: true, maximized: false, caret_on: true, bar_active: false };
@@ -4980,6 +4990,12 @@ pub(crate) fn settings_picture(a: &Args, section: &str, page: &mut Page, gfx: &m
     let mut p = Painter::new(&mut bmp, gfx, a.scale);
     // drawn once so every part knows its place, then the picture
     for _ in 0..2 {
+        settings_host::paint(page, &mut sp, &mut p, &view);
+    }
+    if let Some(key) = &a.open {
+        if !sp.open_dropdown(key) {
+            return Err(format!("no dropdown {key} on the page shown"));
+        }
         settings_host::paint(page, &mut sp, &mut p, &view);
     }
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))

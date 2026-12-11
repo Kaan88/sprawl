@@ -1585,6 +1585,22 @@ impl SettingsPage {
         Outcome::Redraw
     }
 
+    /// Opens the dropdown of setting or Theme option `key` as a click on it would (a picture's
+    /// step); false when it is not on screen. Light or dark is `mode`.
+    pub fn open_dropdown(&mut self, key: &str) -> bool {
+        let key = if key == "mode" { MODE_KEY } else { key };
+        let at = self.find_shown(|b| {
+            let id = b.id_of(key).or_else(|| b.look_id(key))?;
+            let i = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+            Some(b.form.control_rect(i))
+        });
+        let Some(at) = at else { return false };
+        self.pointer_move(at.cx(), at.cy());
+        self.press(at.cx(), at.cy(), Mods::default(), 1);
+        self.release(at.cx(), at.cy());
+        true
+    }
+
     /// The row's value in the draft of the page, for tests and the host: a switch as `on`.
     pub fn value(&self, key: &str) -> &str {
         self.draft.get(key)

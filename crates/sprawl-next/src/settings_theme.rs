@@ -25,23 +25,24 @@ use crate::look::Ink;
 use crate::settings_data::Draft;
 use crate::settings_rows::{self, Built};
 
-/// The options whose look this front end cannot draw yet, and why, as the row says it when the
-/// option is fixed. Everything else on the page is live.
+/// The options whose look this front end cannot draw yet, and why in one short line, as the row
+/// says it when the option is fixed. Everything else on the page is live. What each one needs is
+/// in the batch's report (the toolkit's missing look, or this window's wiring).
 pub const UNAVAILABLE: [(&str, &str); 14] = [
-    ("backdrop", "Not drawn yet: Mica and Acrylic need the window's backdrop, which only a window can show"),
-    ("corners", "Not drawn yet: the toolkit has no corner sizes to choose from"),
-    ("chips", "Not drawn yet: chip shapes are in the toolkit's integration branch, not the version this build uses"),
-    ("tabs", "Not drawn yet: the toolkit's tab strip has an underline only"),
-    ("controls", "Not drawn yet: control shapes are in the toolkit's integration branch, not the version this build uses"),
-    ("ticks", "Not drawn yet: round tick boxes are in the toolkit's integration branch, not the version this build uses"),
-    ("bars", "Not drawn yet: the toolkit's bars have no gradient and no thin line at the foot of a cell"),
-    ("selection", "Not drawn yet: the toolkit's rows have no accent bar at the edge"),
-    ("press", "Not drawn yet: the toolkit has press feedback, but no control of this window uses it"),
-    ("motion", "Not drawn yet: it sets the press feedback's travel and time"),
-    ("finish", "Not drawn yet: the toolkit has no lit top edges or accent glow"),
-    ("smalltext", "Not drawn yet: the toolkit has no explanation text style"),
-    ("text", "Not drawn yet: the toolkit has no text size for a whole page"),
-    ("density", "Not drawn yet: the toolkit's tables take their row height from the page"),
+    ("backdrop", "Not drawn yet: needs the live window"),
+    ("corners", "Not drawn yet: no corner sizes"),
+    ("chips", "Not drawn yet: no chip shapes here"),
+    ("tabs", "Not drawn yet: underline tabs only"),
+    ("controls", "Not drawn yet: no control shapes here"),
+    ("ticks", "Not drawn yet: no round ticks here"),
+    ("bars", "Not drawn yet: no gradient or thin bar"),
+    ("selection", "Not drawn yet: no accent bar"),
+    ("press", "Not drawn yet: no control uses it"),
+    ("motion", "Not drawn yet: goes with press feedback"),
+    ("finish", "Not drawn yet: no lit edges or glow"),
+    ("smalltext", "Not drawn yet: no explanation style"),
+    ("text", "Not drawn yet: no page text size"),
+    ("density", "Not drawn yet: no table row height"),
 ];
 
 /// How many of the page's options are live.

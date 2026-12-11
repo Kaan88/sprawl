@@ -226,3 +226,84 @@ pub fn colors_with(picks: &Picks, dark: bool, high_contrast: bool, windows: Opti
     };
     (pal, ink)
 }
+
+#[cfg(test)]
+mod picks_tests {
+    use super::*;
+
+    fn colors(kv: &str, dark: bool) -> (Palette, Ink) {
+        let (picks, _) = sprawl_shell::theme_options::parse_line(kv).unwrap_or_default_picks();
+        colors_with(&picks, dark, false, None)
+    }
+
+    trait OrDefault {
+        fn unwrap_or_default_picks(self) -> (Picks, Option<usize>);
+    }
+
+    impl OrDefault for Option<(Picks, Option<usize>)> {
+        fn unwrap_or_default_picks(self) -> (Picks, Option<usize>) {
+            self.unwrap_or_else(|| (Picks::default(), None))
+        }
+    }
+
+    /// Sprawl's own look is Ink with a breath of Windows' blue: the accent is Windows' (here its
+    /// own blue, no palette) and the surfaces are Ink's, mixed a little towards it.
+    #[test]
+    fn sprawls_own_look_draws_from_the_shared_colours() {
+        let own = Picks::default();
+        for dark in [true, false] {
+            let (pal, ink) = colors_with(&own, dark, false, None);
+            let t = theme_colours::colours(&own.colour_picks(), !dark, &Windows::of(None, !dark));
+            assert_eq!(pal.page, rgb(t["ground"] & 0xFFFFFF), "dark={dark}");
+            assert_eq!(ink.card, rgb(t["card"] & 0xFFFFFF));
+            assert_eq!(pal.on, rgb(t["selected"] & 0xFFFFFF), "the selected row is the accent a quarter into the card");
+            assert_eq!(pal.dark, dark);
+        }
+        let (dark, _) = colors_with(&own, true, false, None);
+        assert_eq!(dark.accent, rgb(0x4CC2FF), "Windows' own blue on a dark page");
+    }
+
+    #[test]
+    fn each_colour_option_changes_what_is_drawn() {
+        let (own, own_ink) = colors("", true);
+        for (kv, what) in [
+            ("surfaces=black", "page"),
+            ("surfaces=slate", "card"),
+            ("accent=iris", "accent"),
+            ("accent=#12ab9f", "accent"),
+            ("strength=stronger;accent=iris", "accent"),
+            ("contrast=strong", "faint"),
+            ("risks=safe", "risk"),
+            ("folders=grey", "folder"),
+        ] {
+            let (pal, ink) = colors(kv, true);
+            let changed = match what {
+                "page" => pal.page != own.page,
+                "card" => ink.card != own_ink.card,
+                "accent" => pal.accent != own.accent,
+                "faint" => pal.faint != own.faint,
+                "risk" => ink.risks != own_ink.risks,
+                _ => pal.folder != own.folder,
+            };
+            assert!(changed, "{kv} changes the {what}");
+        }
+        assert_eq!(colors("accent=#12ab9f", true).0.accent, rgb(0x12AB9F));
+        assert_eq!(colors("accent=#12ab9f", true).0.on_accent, rgb(0x000000), "black on a light accent");
+    }
+
+    #[test]
+    fn the_windows_accent_is_the_one_the_palette_gives() {
+        let own = Picks::default();
+        let mine = [[1, 2, 3], [0xA0, 0xC0, 0xFF], [7, 8, 9], [10, 11, 12], [0x10, 0x30, 0x70], [16, 17, 18], [19, 20, 21]];
+        assert_eq!(colors_with(&own, true, false, Some(mine)).0.accent, rgb(0xA0C0FF), "Light2 on a dark page");
+        assert_eq!(colors_with(&own, false, false, Some(mine)).0.accent, rgb(0x103070), "Dark1 on a light page");
+    }
+
+    #[test]
+    fn a_contrast_theme_keeps_the_systems_colours_whatever_is_picked() {
+        let mut picks = Picks::default();
+        picks.set("surfaces", "black");
+        let (hc, _) = colors_with(&picks, true, true, None);
+        assert_eq!(hc, page_colors(true, true).0);
+    }
+}
