@@ -32,6 +32,8 @@ pub enum Cmd {
     ScanAgain,
     /// File, Select Folder... (F3): a folder picked in Windows' dialog, then scanned.
     SelectFolder,
+    /// File, Select Multiple Folders... (Shift+F3): scan all picks as one tree.
+    SelectMultiple,
     /// File, Open CSV File... (Ctrl+O): a WizTree or Sprawl CSV read in place of a scan.
     OpenCsv,
     /// File, Stop Scan (Esc).
@@ -139,9 +141,7 @@ fn file_nodes() -> Vec<Node<Cmd>> {
     nodes(vec![
         on(Cmd::ScanAgain, "Scan Again", "F5"),
         on(Cmd::SelectFolder, "Select Folder...", "F3"),
-        // the toolkit's folder dialog picks one folder (platform::pick_folder); several at
-        // once wait for a picker that takes many
-        off("Select Multiple Folders...", "Shift+F3"),
+        on(Cmd::SelectMultiple, "Select Multiple Folders...", "Shift+F3"),
         on(Cmd::OpenCsv, "Open CSV File...", "Ctrl+O"),
         on(Cmd::StopScan, "Stop Scan", "Esc"),
         on(Cmd::NewInstance, "New Instance", "Ctrl+N"),
@@ -264,6 +264,7 @@ pub fn shortcut(key: &KeyName, m: Mods) -> Option<Cmd> {
         KeyName::F(8) if plain => Cmd::ShowTypes,
         KeyName::Char('c') if ctrl_shift => Cmd::View(ViewCmd::CopyInfo),
         KeyName::F(3) if plain => Cmd::SelectFolder,
+        KeyName::F(3) if m.shift && !m.ctrl && !m.alt => Cmd::SelectMultiple,
         KeyName::Char('o') if ctrl => Cmd::OpenCsv,
         KeyName::Char('n') if ctrl => Cmd::NewInstance,
         KeyName::Char('f') if ctrl => Cmd::SearchNames,
@@ -342,7 +343,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 24, "Ctrl+Shift+S, F5, F3, Ctrl+O, N, F, Shift+F, E, P, Shift+P, Shift+E, H, F4, Shift+F4, F6, Shift+F6, F8 and Ctrl+Shift+C; the map's F9, Ctrl+Shift+T, Ctrl+Shift+N, F10, F11 and Ctrl+S");
+        assert_eq!(checked, 25, "Ctrl+Shift+S, F5, F3, Shift+F3, Ctrl+O, N, F, Shift+F, E, P, Shift+P, Shift+E, H, F4, Shift+F4, F6, Shift+F6, F8 and Ctrl+Shift+C; the map's F9, Ctrl+Shift+T, Ctrl+Shift+N, F10, F11 and Ctrl+S");
         assert_eq!(shortcut(&KeyName::Char('5'), Mods { ctrl: true, ..Mods::default() }), Some(Cmd::Tab(3)), "Ctrl+5 is Cleaners, as in the WinUI front end");
         assert_eq!(shortcut(&KeyName::Char('4'), Mods { ctrl: true, ..Mods::default() }), None, "Ctrl+4 was the hidden About tab's");
     }

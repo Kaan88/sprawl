@@ -3,17 +3,17 @@
 //! WinUI front end, the three header cards with the drive picker and Scan, the tab row with the
 //! filter box, the footer and the row menu. Of the pages, Search, Tree View, File View and
 //! Cleaners are built; the Advisor's slot (`tabs.rs`) shows a placeholder until its page comes.
-//! It opens on Search.
+//! It opens on the Welcome workspace in Tree View. Use --query to open Search.
 //!
 //! ```text
-//! sprawl-next [<folder>...] [--query <text>]   the window; each folder is read and searched,
-//!                                              with the box holding the text given
+//! sprawl-next [<folder>...] [--query <text>]   open the window and scan the folders together
 //! sprawl-next --time-first-paint [<folder>...] prints the time from the process's creation to
 //!                                              the first frame on screen, and exits
 //! sprawl-next --screenshot <out.png> [<folder>...] [--query <text>] [--dark | --light]
 //!             [--scale <n>] [--size <w>x<h>] [--tab <n>] [--menu <title>[:<downs>]]
 //!             [--by-pointer] [--columns-menu] [--hide <column>] [--scan <folder>]
 //!             [--filter <text>] [--no-header] [--drive-list] [--row-menu <row>]
+//!             [--welcome-fixture]              (sample drive and recent-folder cards)
 //!             [--pick <row>] [--focus filter]
 //!             [--help-list] [--suggest] [--chip-menu <n>] [--saved-menu] [--scope-menu]
 //!             [--scope-drives <roots>] [--reading-dates]
@@ -28,14 +28,14 @@
 //! ```
 //!
 //! `MDSHARED_BACKGROUND=1` keeps the window behind the others and never gives it the keyboard,
-//! for runs nobody watches. With no folder given, the newest saved scans are searched, as the
-//! WinUI front end's Search tab does when no scan is on screen.
+//! for runs nobody watches. Search can read saved scans when there is no scan on screen.
+//! For Search pictures, positional folders remain explicit fixture places.
 //!
 //! The model is plain state ([`page::Page`]); `draw` paints from it and `event` changes it, as
 //! the toolkit's docs/PORTING.md asks. Workers (a scan, reading a place, one search, the filter,
 //! the drives, the settings writer, a CSV export, a dialog) reach the loop only through the host's
-//! proxy. Nothing runs before the first frame but reading the settings file: the drives are
-//! asked for once that frame is on screen, and a scan starts only when asked.
+//! proxy. The drive picker fills after the first frame. Welcome facts and requested scans
+//! are read on workers so the window can draw while those reads run.
 //!
 //! What it writes: settings of its own in Sprawl's settings file (the window's place
 //! `nextWindow`, the results table's columns `nextSearchColumns`) and the two switches it
@@ -82,6 +82,7 @@ pub(crate) mod settings_page;
 pub(crate) mod settings_rows;
 #[allow(dead_code)]
 pub(crate) mod settings_theme;
+mod welcome;
 mod winicon;
 
 use std::path::{Path, PathBuf};
@@ -159,6 +160,7 @@ impl Drop for DialogTurn {
 struct ScanAnswer {
     root: Option<String>,
     volume: Option<drives::VolumeStamp>,
+    combined_volumes: Vec<drives::VolumeStamp>,
     observed: Instant,
     result: std::io::Result<Tree>,
 }
@@ -226,6 +228,7 @@ pub(crate) enum Msg {
     Folder(Option<PathBuf>),
     /// The drives, and the free space of the first one's volume.
     Drives(Instant, drives::DriveInventory, DriveSpace),
+    Welcome(welcome::Welcome),
     /// "Keep a history of searches" was written into the settings file (by the menu, a Settings
     /// Save, a Save at the close prompt), whenever that was: what the file now says, or why the
     /// menu's write failed.
@@ -349,8 +352,19 @@ enum SearchMenu {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Source {
     Folder(PathBuf),
+    Folders(Vec<PathBuf>),
     RowFolder(RowPath),
     Csv(PathBuf),
+}
+
+impl Source {
+    fn from_picks(mut paths: Vec<PathBuf>) -> Option<Self> {
+        match paths.len() {
+            0 => None,
+            1 => paths.pop().map(Self::Folder),
+            _ => Some(Self::Folders(paths)),
+        }
+    }
 }
 
 /// The start-up moments `--time-first-paint` prints, each when it happened.
@@ -429,6 +443,7 @@ struct Next {
     volume_observations: std::collections::BTreeMap<String, Instant>,
     awaiting_scan_volume: Option<ScanAnswer>,
     scan_volume: Option<drives::VolumeStamp>,
+    combined_volumes: Vec<drives::VolumeStamp>,
     #[cfg(test)]
     saved_fixture: Option<PathBuf>,
     #[cfg(test)]
@@ -864,8 +879,19 @@ fn scan_with_volume(folder: Option<&Path>, read: impl FnOnce() -> std::io::Resul
     let after = stamp();
     let unchanged = before == after;
     let root = folder.and_then(drives::drive_root);
-    if unchanged { return ScanAnswer { root, volume: after, observed, result }; }
-    ScanAnswer { root, volume: after, observed, result: Err(std::io::Error::other("The drive changed during the scan")) }
+    if unchanged { return ScanAnswer { root, volume: after, combined_volumes: Vec::new(), observed, result }; }
+    ScanAnswer { root, volume: after, combined_volumes: Vec::new(), observed, result: Err(std::io::Error::other("The drive changed during the scan")) }
+}
+
+fn scan_with_combined_volumes(paths: &[PathBuf], read: impl FnOnce() -> std::io::Result<Tree>, mut probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>) -> ScanAnswer {
+    let roots: std::collections::BTreeSet<_> = paths.iter().filter_map(|path| drives::drive_root(path)).collect();
+    let mut stamps = || roots.iter().filter_map(|root| probe(Path::new(root))).collect::<Vec<_>>();
+    let before = stamps();
+    let result = read();
+    let observed = Instant::now();
+    let after = stamps();
+    let result = if before == after { result } else { Err(std::io::Error::other("The drive changed during the scan")) };
+    ScanAnswer { root: None, volume: None, combined_volumes: after, observed, result }
 }
 
 fn scan_is_elevated() -> bool {
@@ -912,6 +938,12 @@ fn scan_reader_with(
         };
         match &source {
             Source::Folder(p) => scan(p, &progress),
+            Source::Folders(paths) => {
+                #[cfg(test)]
+                { sprawl_core::scan_many_inventory(paths, &progress) }
+                #[cfg(not(test))]
+                { sprawl_core::scan_many(paths, &progress) }
+            }
             Source::RowFolder(row) => with_verified(row, &[], RowUse::Verified, probe, |p, _| scan(p, &progress)).map_err(std::io::Error::other)?,
             Source::Csv(p) => sprawl_core::load_csv(p, &progress),
         }
@@ -959,6 +991,7 @@ impl Next {
             volume_observations: Default::default(),
             awaiting_scan_volume: None,
             scan_volume: None,
+            combined_volumes: Vec::new(),
             #[cfg(test)]
             saved_fixture: None,
             #[cfg(test)]
@@ -1021,6 +1054,9 @@ impl Next {
         }
         if let Some(i) = segments::selector_at(&self.page.tab_rects, x, y) {
             return Some(Hover::Tab(i));
+        }
+        if self.page.welcome_shown() && l.pane.contains(x, y) {
+            return self.page.welcome.target(x, y).map(Hover::Welcome);
         }
         if !self.page.on_search() {
             return self.page.filter.clear_rect(l.filter).is_some_and(|r| r.contains(x, y)).then_some(Hover::FilterClear);
@@ -1157,7 +1193,7 @@ impl Next {
         let old_count = self.page.places.len();
         self.page.places.retain(|p| p.volume.as_ref().is_none_or(|volume| (p.scan && volume.identity.is_none()) || volume.matches(local)));
         let places_removed = old_count != self.page.places.len();
-        let scan_replaced = self.scan_volume.as_ref().is_some_and(|volume| volume.identity.is_some() && !volume.matches(local));
+        let scan_replaced = self.scan_volume.iter().chain(&self.combined_volumes).any(|volume| volume.identity.is_some() && !volume.matches(local));
         if scan_replaced {
             self.clear_live_scan();
             self.page.header.status = "The drive changed. Scan it again to see its files.".into();
@@ -2063,16 +2099,22 @@ impl Next {
         let subject = match &source {
             Source::Folder(p) | Source::Csv(p) => p.clone(),
             Source::RowFolder(row) => row.named_path().to_path_buf(),
+            Source::Folders(_) => PathBuf::from(sprawl_core::MULTIPLE),
         };
         // the folders Settings > Scanning says to skip, read as the WinUI front end's
         // start_scan reads them, each time a scan starts: on the worker, before the walk
         let progress = Progress::new();
         let swapping = proxy.clone();
-        let volume_path = (!matches!(source, Source::Csv(_))).then(|| subject.clone());
+        let volume_path = (!matches!(source, Source::Csv(_) | Source::Folders(_))).then(|| subject.clone());
+        let combined = if let Source::Folders(paths) = &source { Some(paths.clone()) } else { None };
         let read = self.scan_worker(source, progress.clone(), move |own| {
             swapping.send(Msg::Skipping(gen, own));
         });
-        spawn_scan_read(Poster::Host(proxy), gen, volume_path.clone(), read, move || volume_path.as_deref().and_then(drives::volume_stamp));
+        if let Some(paths) = combined {
+            std::thread::spawn(move || proxy.send(Msg::Scanned(gen, scan_with_combined_volumes(&paths, read, drives::volume_stamp))));
+        } else {
+            spawn_scan_read(Poster::Host(proxy), gen, volume_path.clone(), read, move || volume_path.as_deref().and_then(drives::volume_stamp));
+        }
         cx.set_title(&self.title_for(Some(&subject)));
         self.page.header.job = Some(Job { subject, progress, started: Instant::now() });
         self.page.said = None;
@@ -2157,9 +2199,10 @@ impl Next {
         let job = self.page.header.job.take().unwrap();
         self.page.header.ended = true;
         let secs = job.started.elapsed().as_secs_f64();
-        let ScanAnswer { root, volume, observed, result } = answer;
+        let ScanAnswer { root, volume, combined_volumes, observed, result } = answer;
         let unstamped_root = root.map(|root| drives::VolumeStamp { root, identity: None });
-        let current = volume.as_ref().or(unstamped_root.as_ref()).is_none_or(|stamp| self.observe_scan_volume(stamp, observed, effect));
+        let current = volume.as_ref().or(unstamped_root.as_ref()).into_iter().chain(&combined_volumes)
+            .all(|stamp| self.observe_scan_volume(stamp, observed, effect));
         if let Some(source) = self.pending.take() {
             effect(SearchEffect::StartScan(source));
             return;
@@ -2174,6 +2217,7 @@ impl Next {
         match result {
             Ok(tree) => {
                 self.scan_volume = volume;
+                self.combined_volumes = combined_volumes;
                 let csv = tree.method == sprawl_core::ScanMethod::Csv;
                 let root = if csv { tree.root_path.clone() } else { job.subject.clone() };
                 let line = format!("Scan complete in {:.2} seconds ({})", secs, commands_logic::method_label(tree.method));
@@ -2184,13 +2228,14 @@ impl Next {
                 // a CSV names any path it likes: a network one is not asked for its free space
                 let remote = root.to_string_lossy().starts_with(r"\\");
                 hd.space = None;
-                if !(csv && remote) {
+                if root != Path::new(sprawl_core::MULTIPLE) && !(csv && remote) {
                     effect(self.measure_space(root.clone()));
                 }
                 if let Some(tip) = scan_tip(tree.method, scan_is_elevated) {
                     self.page.said = Some(tip);
                 }
                 self.page.tree = Some(Arc::new(tree));
+                // The setup-wizard batch can offer first-scan setup here, after a scan lands.
                 self.page.filtered = None;
                 self.filtering = None;
                 // with text in the filter box the views wait for its view of the new scan,
@@ -2224,6 +2269,7 @@ impl Next {
     /// the old one, is not acted on from now.
     fn clear_live_scan(&mut self) {
         self.scan_volume = None;
+        self.combined_volumes.clear();
         self.page.tree = None;
         self.page.filtered = None;
         self.page.held = false;
@@ -2260,7 +2306,7 @@ impl Next {
         let _ = self.page.more.drop_drive(&stamp.root);
         let before = self.page.places.len();
         self.page.places.retain(|p| p.volume.as_ref().is_none_or(|old| old.root != stamp.root || (stamp.identity.is_some() && old == stamp)));
-        if self.scan_volume.as_ref().is_some_and(|old| old.root == stamp.root && (old != stamp || stamp.identity.is_none())) {
+        if self.scan_volume.iter().chain(&self.combined_volumes).any(|old| old.root == stamp.root && (old != stamp || stamp.identity.is_none())) {
             self.clear_live_scan();
             self.tree_changed();
         } else {
@@ -2536,7 +2582,18 @@ impl Next {
     }
 
     fn view_row_path(&self, path: PathBuf) -> RowPath {
-        RowPath::new(path, self.scan_volume.clone())
+        let stamp = if self.combined_volumes.is_empty() {
+            self.scan_volume.clone()
+        } else {
+            drives::drive_root(&path).and_then(|root| self.combined_volumes.iter().find(|stamp| stamp.root == root).cloned())
+        };
+        // A combined scan's root is a label. It has no on-disk row to act on.
+        let stamp = if path == Path::new(sprawl_core::MULTIPLE)
+            && self.page.tree.as_ref().is_some_and(|tree| tree.nodes[ROOT].name == sprawl_core::MULTIPLE)
+        {
+            Some(drives::VolumeStamp { root: sprawl_core::MULTIPLE.into(), identity: None })
+        } else { stamp };
+        RowPath::new(path, stamp)
     }
 
     fn view_target(&self, surface: Surface, paths: Vec<PathBuf>, picked: usize, on_scan: bool) -> Target {
@@ -2603,7 +2660,7 @@ impl Next {
     }
 
     fn refuses_bench_command(&self, cmd: Cmd) -> bool {
-        self.bench.is_some() && matches!(cmd, Cmd::ExportCsv | Cmd::SaveMap | Cmd::NewInstance | Cmd::SelectFolder | Cmd::OpenCsv | Cmd::Explore | Cmd::CommandPrompt)
+        self.bench.is_some() && matches!(cmd, Cmd::ExportCsv | Cmd::SaveMap | Cmd::NewInstance | Cmd::SelectFolder | Cmd::SelectMultiple | Cmd::OpenCsv | Cmd::Explore | Cmd::CommandPrompt)
     }
 
     /// Runs a command of the menu bar (or its shortcut).
@@ -2621,7 +2678,11 @@ impl Next {
         match cmd {
             Cmd::Off => {}
             Cmd::ScanAgain => self.scan_command(cx, "mScan"),
-            Cmd::SelectFolder => self.pick_source(|| platform::pick_folder(None).map(Source::Folder)),
+            Cmd::SelectFolder | Cmd::SelectMultiple => {
+                if let Some(owner) = winicon::hwnd(cx.window()) {
+                    self.pick_source(move || Source::from_picks(sprawl_shell::dialogs::pick_folders(owner, cmd == Cmd::SelectMultiple)));
+                }
+            }
             // one file, as the WinUI front end's pick_csv: the toolkit's picker takes several
             Cmd::OpenCsv => self.pick_source(|| rfd::FileDialog::new().add_filter("CSV files", &["csv"]).add_filter("All files", &["*"]).pick_file().map(Source::Csv)),
             Cmd::StopScan => self.stop_scan(),
@@ -2893,7 +2954,8 @@ impl Next {
 
     fn search_row_path(&self, row: (u32, u32)) -> Option<RowPath> {
         let (place, id) = self.page.hits.item(row)?;
-        Some(RowPath::new(place.ix.path_of(id), place.volume.clone()))
+        let path = place.ix.path_of(id);
+        Some(if place.scan && !self.combined_volumes.is_empty() { self.view_row_path(path) } else { RowPath::new(path, place.volume.clone()) })
     }
 
     fn run_row(&mut self, cx: &mut Cx<'_, Msg>, cmd: RowCmd, target: Target) {
@@ -3725,7 +3787,12 @@ impl Next {
             self.watch_search_reads(cx);
         }
         let (proxy, folders, profile) = (cx.proxy(), std::mem::take(&mut self.folders), self.saves);
-        if self.bench.is_none() {
+        if profile {
+            let proxy = proxy.clone();
+            std::thread::spawn(move || proxy.send(Msg::Welcome(welcome::Welcome::load())));
+        }
+        if self.time && self.bench.is_none() {
+            // Keep the Search-only first-paint measurement's existing inputs.
             std::thread::spawn(move || {
                 for Pending { label, read } in find::pending(&folders, profile) {
                     if !proxy.send(Msg::Reading(label.clone())) {
@@ -3737,6 +3804,10 @@ impl Next {
                     });
                 }
             });
+        } else if self.bench.is_none() {
+            if let Some(source) = Source::from_picks(folders) {
+                self.start_scan(cx, source);
+            }
         }
         let proxy = cx.proxy();
         platform::watch_system_dark(move || {
@@ -3867,7 +3938,7 @@ impl Next {
                 }
                 return;
             }
-        } else if !matches!(event, Event::Key(_)) || self.page.focus == Focus::Rows {
+        } else if !self.page.welcome_shown() && (!matches!(event, Event::Key(_)) || self.page.focus == Focus::Rows) {
             // the tab's own page, when it has one; the window's chrome keeps its presses
             let over_chrome = match &event {
                 Event::Press { x, y, .. } | Event::PointerMove { x, y } => !l.pane.contains(*x, *y),
@@ -3915,7 +3986,7 @@ impl Next {
                     self.page.touch();
                 }
                 match t {
-                    Some(Hover::Caption(_) | Hover::Tab(_) | Hover::Scan | Hover::Rescan) => {
+                    Some(Hover::Caption(_) | Hover::Tab(_) | Hover::Scan | Hover::Rescan | Hover::Welcome(_)) => {
                         self.page.armed.press(t.unwrap_or(Hover::Clear));
                     }
                     Some(h @ (Hover::Chip(_) | Hover::FilterChip | Hover::Help | Hover::Recent | Hover::UseFilter | Hover::MapBtn | Hover::DeleteBtn | Hover::Scope | Hover::Example(_) | Hover::Suggest(_) | Hover::StripButton(_))) => {
@@ -4003,6 +4074,17 @@ impl Next {
                     Hover::Scan if self.page.header.job.is_some() => self.stop_scan(),
                     Hover::Scan => self.scan_command(cx, "ScanButton"),
                     Hover::Rescan => self.scan_command(cx, "ScanAgain"),
+                    Hover::Welcome(welcome::Action::Folder) => self.run(cx, Cmd::SelectFolder),
+                    Hover::Welcome(action @ (welcome::Action::Earlier | welcome::Action::More)) => {
+                        self.page.welcome.scroll(action == welcome::Action::More);
+                        self.page.hover = None;
+                    }
+                    Hover::Welcome(action) => {
+                        if let Some(path) = self.page.welcome.path(action) {
+                            self.ask_scan();
+                            self.start_scan(cx, Source::Folder(path));
+                        }
+                    }
                     h @ (Hover::Chip(_) | Hover::FilterChip | Hover::Help | Hover::Recent | Hover::UseFilter | Hover::MapBtn | Hover::DeleteBtn | Hover::Scope | Hover::Example(_) | Hover::Suggest(_) | Hover::StripButton(_)) => {
                         self.fire_search(cx.now(), h, &l);
                         self.watch_search_reads(cx);
@@ -4010,6 +4092,13 @@ impl Next {
                     _ => {}
                 }
                 cx.request_redraw_all();
+            }
+            Event::Wheel { dy, .. } if self.page.welcome_shown() && l.pane.contains(self.pointer.0, self.pointer.1) => {
+                if dy != 0.0 && self.page.welcome.scroll(dy < 0.0) {
+                    self.page.armed.cancel();
+                    self.page.hover = None;
+                    cx.request_redraw_all();
+                }
             }
             Event::Wheel { dy, .. } => {
                 if self.page.on_search() && l.note.contains(self.pointer.0, self.pointer.1) {
@@ -4145,6 +4234,7 @@ impl App for Next {
         if let Some(message) = message {
             match message {
                 Msg::Theme => self.theme(cx, platform::system_is_dark()),
+                Msg::Welcome(welcome) => self.page.welcome = welcome,
                 Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
                 Msg::Picked(..) => return,
                 Msg::ScanHere(ask, folder) => {
@@ -4520,6 +4610,7 @@ pub(crate) struct Args {
     filter: String,
     no_header: bool,
     drive_list: bool,
+    welcome_fixture: bool,
     row_menu: Option<usize>,
     focus_filter: bool,
     /// Pictures of Search: the help list open, the suggestions under the box, the history's
@@ -4602,6 +4693,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--filter") => a.filter = text(),
             Some("--no-header") => a.no_header = true,
             Some("--drive-list") => a.drive_list = true,
+            Some("--welcome-fixture") => a.welcome_fixture = true,
             Some("--row-menu") => a.row_menu = text().parse().ok(),
             Some("--focus") => a.focus_filter = text() == "filter",
             Some("--help-list") => a.help = true,
@@ -4680,6 +4772,15 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     }
     if let Some(tab) = a.tab {
         page.tab = tab;
+    } else if a.welcome_fixture || (a.query.is_empty() && a.scan.is_none() && !a.help && !a.saved_menu && !a.scope_menu && a.chip_menu.is_none()) {
+        page.tab = page::TREE_TAB;
+    }
+    if a.welcome_fixture {
+        page.welcome = welcome::fixture();
+        let first = &page.welcome.drives[0];
+        let space = first.space.map(|space| (first.drive.root.clone(), space));
+        let drives = page.welcome.drives.iter().map(|c| Drive { root: c.drive.root.clone(), label: c.drive.label.clone(), kind: c.drive.kind }).collect();
+        page.header.set_drives(drives, space);
     }
     page.show_header = !a.no_header;
     if page.on_search() {
@@ -4692,7 +4793,8 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
             page.sort_by(column);
         }
     }
-    for f in &a.folders {
+    let positional_scan = a.scan.is_none() && !page.on_search();
+    for f in a.folders.iter().filter(|_| !positional_scan) {
         match find::scan(f, &[]) {
             Ok(place) => page.places.push(Arc::new(place)),
             Err(why) => page.failed.push((f.display().to_string(), why)),
@@ -4701,13 +4803,32 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     if !a.query.is_empty() {
         page.field.field_mut().set_text(&a.query);
     }
-    if let Some(folder) = &a.scan {
+    if let Some(folder) = a.scan.as_ref().or_else(|| if positional_scan { a.folders.first() } else { None }) {
         let started = Instant::now();
-        let mut tree = sprawl_core::walk::inventory(folder, &Progress::new()).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let combined = positional_scan && a.folders.len() > 1;
+        let progress = Progress::new();
+        let result = if combined {
+            sprawl_core::scan_many_inventory(&a.folders, &progress)
+        } else if positional_scan && folder.is_file() && folder.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+            sprawl_core::load_csv(folder, &progress)
+        } else {
+            sprawl_core::walk::inventory(folder, &progress)
+        };
+        let mut tree = result.map_err(|e| format!("{}: {e}", folder.display()))?;
         let secs = started.elapsed().as_secs_f64();
-        // `--as`: the folder shown as another path, so no real path is on the picture
-        let shown = a.shown_as.clone().unwrap_or_else(|| folder.clone());
+        // `--as` supplies a display path for a single folder or a display parent for combined roots.
+        let shown = if combined || tree.method == sprawl_core::ScanMethod::Csv { tree.root_path.clone() } else { a.shown_as.clone().unwrap_or_else(|| folder.clone()) };
         tree.root_path = shown.clone();
+        if combined {
+            if let Some(parent) = &a.shown_as {
+                for child in tree.nodes[ROOT].children.clone() {
+                    let name = &mut tree.nodes[child].name;
+                    if let Some(leaf) = Path::new(name).file_name() {
+                        *name = parent.join(leaf).display().to_string();
+                    }
+                }
+            }
+        }
         let folder = &shown;
         let hd = &mut page.header;
         let root_text = folder.display().to_string();
@@ -4951,8 +5072,11 @@ fn main() {
         page.map.history_source = map::HistorySource::Fixture(None);
     }
     marks.step("page made");
+    if !a.time && a.query.is_empty() {
+        page.tab = page::TREE_TAB;
+    }
     if !a.query.is_empty() {
-        // searched as soon as a place is read
+        // searched as soon as the scan is ready
         page.field.field_mut().set_text(&a.query);
         page.ui.reads = sprawl_shell::search_reads::reads_for(&a.query, std::time::SystemTime::now(), None, &Default::default());
     }
@@ -4972,6 +5096,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use crate::row_action::{ROW_DRIVE_CHANGED, ROW_VOLUME_UNRECORDED};
+    mod batch2;
     mod history_walk;
     use super::*;
     use crate::listing::tests::tree_of;

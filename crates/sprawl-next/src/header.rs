@@ -333,6 +333,40 @@ impl Header {
         let subject = self.subject().map(|s| s.display().to_string()).unwrap_or_else(|| "-".into());
         let label = if scanned.is_some() { "Scanned:" } else { "Selected:" };
         let dlabel = self.subject().map(drive_label).unwrap_or_else(|| "Drive:".into());
+        if let Some(s) = scanned.filter(|s| s.root == Path::new(MULTIPLE)) {
+            let parts = s.parts();
+            let details_w = p.measure(Face::Ui, 12.0, "Details") + 2.0;
+            let x = content.x + p.measure(Face::Ui, 12.0, label) + SPREAD;
+            if dotted_width(p, &parts) + details_w + SPREAD > content.right() - x {
+                // Small windows can keep all the combined totals by using the volume's room.
+                p.text(Face::Ui, 12.0, content.x, content.y + 15.0, label, pal.faint, x - content.x);
+                p.text(Face::Semibold, 12.0, x, content.y + 15.0, &subject, ink.text0, content.right() - x - details_w - SPREAD);
+                p.text(Face::Ui, 12.0, content.right() - details_w, content.y + 15.0, "Details", pal.faint, details_w);
+                p.text(Face::Ui, 12.0, content.x, content.y + 35.0, &parts[..2].join("  ·  "), pal.muted, content.w);
+                p.text(Face::Ui, 12.0, content.x, content.y + 52.0, &parts[2..].join("  ·  "), pal.muted, content.w);
+                p.text(Face::Ui, 12.0, content.x, content.y + 72.0, "Drives:  -", pal.faint, content.w);
+                self.rescan_at = Rect::default();
+                return;
+            }
+        }
+        if scanned.is_none() {
+            if let Some((total, free)) = self.space {
+                let parts = drive_parts(total, free, crate::listing::size);
+                let label_w = p.measure(Face::Ui, 12.0, label).max(p.measure(Face::Ui, 12.0, &dlabel));
+                let x = content.x + label_w + SPREAD;
+                if dotted_width(p, &parts) > content.right() - x {
+                    p.text(Face::Ui, 12.0, content.x, content.y + 14.0, label, pal.faint, label_w + 1.0);
+                    p.text(Face::Semibold, 12.0, x, content.y + 14.0, &subject, ink.text0, content.right() - x);
+                    p.text(Face::Ui, 12.0, x, content.y + 29.0, "Not scanned yet", pal.muted, content.right() - x);
+                    p.text(Face::Ui, 12.0, content.x, content.y + 44.0, &dlabel, pal.faint, label_w + 1.0);
+                    for (i, part) in parts.iter().enumerate() {
+                        p.text(Face::Ui, 12.0, x, content.y + 44.0 + i as f32 * 15.0, part, pal.muted, content.right() - x);
+                    }
+                    self.rescan_at = Rect::default();
+                    return;
+                }
+            }
+        }
         // three lines, the grid's first column as wide as its widest label, centred in the card
         let top = content.y + (content.h - 3.0 * LINE_H - 2.0 * LINE_GAP) / 2.0;
         let label_w = p.measure(Face::Ui, 12.0, label).max(p.measure(Face::Ui, 12.0, &dlabel));
@@ -413,6 +447,11 @@ pub struct Look {
     /// The control a held left press went down on, while the pointer is still over it.
     pub pressed: Option<Hover>,
     pub now: Instant,
+}
+
+fn dotted_width(p: &mut Painter, parts: &[String]) -> f32 {
+    let gap = 2.0 * SPREAD + p.measure(Face::Ui, 12.0, "·");
+    parts.iter().map(|part| p.measure(Face::Ui, 12.0, part)).sum::<f32>() + parts.len().saturating_sub(1) as f32 * gap
 }
 
 /// Draws `parts` from `x` on the line through `cy`, `SPREAD` apart with a faint dot between

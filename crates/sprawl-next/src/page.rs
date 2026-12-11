@@ -173,6 +173,7 @@ pub enum Hover {
     Drive,
     Scan,
     Rescan,
+    Welcome(crate::welcome::Action),
     /// The filter box's clear button.
     FilterClear,
     /// Search's filter chips (by their place in [`CHIPS`]), the Filter chip, the "?" and the saved
@@ -383,6 +384,7 @@ pub struct Page {
     pub strip: MenuStrip<Cmd>,
     /// The tab shown, and where each tab was drawn last (the tabs are measured by the painter).
     pub tab: usize,
+    pub welcome: crate::welcome::Welcome,
     pub tab_rects: Vec<Rect>,
     pub field: FramedField,
     pub input: FieldInput,
@@ -516,6 +518,7 @@ impl Page {
             icon_face,
             strip,
             tab: SEARCH_TAB,
+            welcome: crate::welcome::Welcome::default(),
             tab_rects: Vec::new(),
             field,
             input: FieldInput::new().menu_look(menu_look()),
@@ -680,6 +683,10 @@ impl Page {
             l.foot = Rect::new(0.0, h, w, 0.0);
         }
         l
+    }
+
+    pub fn welcome_shown(&self) -> bool {
+        matches!(self.tab, TREE_TAB | FILES_TAB) && self.tree.is_none() && self.header.job.is_none()
     }
 
     /// What of the map the tab shows (1.0.16's `map_room`): none on the Advisor and Cleaners,
@@ -1527,11 +1534,15 @@ impl Page {
         // the pane, and the tab's body in it
         // a body that draws its own cards (the views') has the window's ground round them
         let own_cards = self.slots.get(self.tab).is_some_and(|s| s.own_cards());
-        if !own_cards {
+        let welcome = self.welcome_shown();
+        if welcome || !own_cards {
             p.shadow_with(l.pane, 8.0, pal.dark, 0.35);
             p.frame(l.pane, 8.0, ink.card, pal.line);
         }
-        if self.on_search() {
+        if welcome {
+            let pressed = self.armed.held().copied().filter(|_| self.armed.held() == self.hover.as_ref());
+            self.welcome.paint(p, l.pane, &pal, &ink, self.hover, pressed);
+        } else if self.on_search() {
             self.paint_search(p, v, &l, &strip);
         } else {
             let shown = self.shown_tree().cloned();
