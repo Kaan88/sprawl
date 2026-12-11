@@ -275,3 +275,15 @@ fn settings_saves_the_permissions_through_the_window_s_store() {
     let io = n.settings_open.as_ref().unwrap().draft.env.admin_io;
     assert!(std::ptr::fn_addr_eq(io.set, set as fn(&str, bool) -> Result<(), String>) && std::ptr::fn_addr_eq(io.get, get as fn(&str) -> bool));
 }
+
+/// A Delete of the window's own (Tree View, File View, the Advisor's direct one) holds the
+/// restart as a clean-up does (1.0.16's `admin_restart_refusal`: the restart ends this copy).
+#[test]
+fn a_running_delete_holds_the_restart() {
+    fake(false, true, true);
+    let mut n = window(&[r"C:\"]);
+    n.page.deleting.pretend_running();
+    assert!(!n.restart_admin(0));
+    assert_eq!(n.page.said.as_deref(), Some("A Delete is running: restart as administrator when it has finished."));
+    assert!(launched().is_empty());
+}

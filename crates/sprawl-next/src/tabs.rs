@@ -75,6 +75,8 @@ pub struct Picture {
     /// The Advisor page's steps (`--advisor <step>`, repeatable; see
     /// `AdvisorPage::picture_steps`).
     pub advisor: Vec<String>,
+    /// The History folder a picture reads (`--history-root`): the Advisor's growth reads it.
+    pub history: Option<PathBuf>,
 }
 
 /// The rows a command acts on, as a body keeps them: three different sets, which a command must
@@ -123,6 +125,38 @@ pub enum Took {
     /// The body took it, and asks the window to restart as administrator (the Advisor's "As
     /// administrator" group).
     RestartAdmin,
+    /// The Advisor's direct "Delete..." of the finding at `path`, whose row is node `node` of the
+    /// scan on screen: the window's manual Delete takes it (`deleting.rs`).
+    Delete { node: usize, path: PathBuf },
+    /// The body took it, and asks the window to show something on the map and the tree (the
+    /// Advisor's Show in Tree, and Growth's History and Tideline).
+    Map(MapAsk),
+}
+
+/// What a Delete in a view takes (1.0.16's `delete` on Tree View's or File View's picks).
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeleteRows {
+    /// Nothing picked.
+    Nothing,
+    /// File View: something picked is not a file of the list (1.0.16's `scan_picks_hidden`).
+    Stale,
+    One(usize),
+    /// Several, top-most (or, in Tree View, the marks when one is marked with the keyboard
+    /// elsewhere, as 1.0.16's `delete_many`).
+    Many(Vec<usize>),
+}
+
+/// What a body asks of the tree and the map. Nodes are of the scan on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapAsk {
+    /// Tree View on this row, its ancestors open.
+    Reveal(usize),
+    /// The map's History panel open on the oldest scan, playing.
+    PlayHistory,
+    /// The map's Tideline view.
+    Tideline,
+    /// The map coloured by growth.
+    PaintGrowth,
 }
 
 /// What a body asks of the window between its own events (on a wake): a redraw, the scan
@@ -325,6 +359,27 @@ pub trait Body {
         Done { refused: true, ..Done::default() }
     }
 
+    /// What a Delete takes from the view's picks, with the tree they are nodes of. None: the body
+    /// shows no rows of the scan.
+    fn delete_rows(&self) -> Option<(Arc<Tree>, DeleteRows)> {
+        None
+    }
+
+    /// The Keep list as the body holds it (the Cleaners tab's memory, shared with the Advisor).
+    fn kept_paths(&self) -> Option<Vec<PathBuf>> {
+        None
+    }
+
+    /// The window's manual Delete started (`true`) or ended: no clean-up, uncompress or other
+    /// file operation of the body's starts meanwhile (1.0.16's `file_op` holds `deleting`).
+    fn set_file_op(&mut self, _on: bool) {}
+
+    /// The body reads folders a Delete could be asked to remove, holding them open meanwhile
+    /// (the Cleaners tab's own read: 1.0.16's `advisor.reading`).
+    fn reads_folders(&self) -> bool {
+        false
+    }
+
     /// The row File > Explore Folder, Command Prompt Here and Copy Path act on: the primary row
     /// (the keyboard's row), as the WinUI front end's `selected_path` is off Search. None with
     /// no scan or no such row.
@@ -372,6 +427,9 @@ pub trait Body {
 
     /// The ticks a restart as administrator brought, waiting for the new scan's first report.
     fn carry_over(&mut self, _ticks: std::collections::HashSet<String>, _left: usize) {}
+    /// The History panel's "Advisor > Growth" was pressed, and this body's tab is on show now: a
+    /// body that has a Growth part shows it.
+    fn show_growth(&mut self) {}
 
     /// The body has a review sheet open over it: Settings doesn't open over it (a setting saved
     /// there could change what the sheet's consents were given for).
@@ -395,6 +453,12 @@ pub trait Body {
     /// blinking there). None when none has.
     fn typing(&self) -> Option<Rect> {
         None
+    }
+
+    /// A text box of the body's has the keyboard and takes its editing keys (Delete among
+    /// them), whether or not the window draws its caret.
+    fn box_has_keyboard(&self) -> bool {
+        self.typing().is_some()
     }
 
     /// The caret of the body's box that has the keyboard, blinking on the window's animator:
@@ -441,6 +505,14 @@ impl Slot {
     /// Whether the pane is drawn by `page.rs`'s Search page.
     pub fn is_search(&self) -> bool {
         matches!(self, Slot::Search)
+    }
+
+    /// The built body, when the slot has one, to read.
+    pub fn body_ref(&self) -> Option<&(dyn Body + 'static)> {
+        match self {
+            Slot::Built(b) => Some(b.as_ref()),
+            _ => None,
+        }
     }
 
     /// The built body, when the slot has one.

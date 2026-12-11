@@ -49,6 +49,9 @@ pub enum RowCmd {
     InTree,
     /// Show on Treemap: the map's root becomes the row's folder.
     MapHere,
+    /// Delete (to Recycle Bin), and Delete Permanently (`true`): the manual Delete of what the
+    /// menu was opened on (deleting.rs).
+    Delete(bool),
 }
 
 /// Which list the menu was opened on: the rows it has differ, as in the WinUI front end.
@@ -175,10 +178,12 @@ fn rows(target: &Target, windows_allowed: bool) -> Vec<Row> {
     out.push(row(RowCmd::ExpandAll, "Expand All", '\u{E8A9}', glyph::OUTLINE, target.surface == Surface::Tree));
     // copies the rows on screen of Tree View or File View; Search's results are not those
     out.push(row(RowCmd::CopyInfo, "Copy Name and Size", '\u{E16F}', glyph::COPY, !search));
-    // the three deletes: wired to nothing until they go through the safety gate (plan,
-    // "Rules for every part"); Overwrite is never offered in Search, as in the WinUI front end
-    out.push(Row { sep: true, hint: "Delete", ..row(RowCmd::Off, "Delete (to Recycle Bin)", '\u{E74D}', glyph::DELETE, false) });
-    out.push(Row { hint: "Shift+Delete", red: true, ..row(RowCmd::Off, "Delete Permanently", '\u{E74D}', glyph::DELETE, false) });
+    // the deletes of the scan's rows go through the manual Delete (deleting.rs); Search's rows
+    // from other drives or saved scans have a Delete of their own, not in the port yet; Overwrite
+    // waits for its own step, and is never offered in Search, as in the WinUI front end
+    let deletes = !target.is_other_place() && target.on_scan;
+    out.push(Row { sep: true, hint: "Delete", ..row(RowCmd::Delete(false), "Delete (to Recycle Bin)", '\u{E74D}', glyph::DELETE, deletes) });
+    out.push(Row { hint: "Shift+Delete", red: true, ..row(RowCmd::Delete(true), "Delete Permanently", '\u{E74D}', glyph::DELETE, deletes) });
     out.push(Row { red: true, ..row(RowCmd::Off, "Overwrite and delete...", '\u{E74D}', glyph::SHIELD, false) });
     // Explorer's own menu: one row at a time, and as administrator only when allowed
     let any = !target.paths.is_empty() || target.search.as_ref().is_some_and(|s| !s.rows.is_empty());
@@ -262,14 +267,22 @@ mod tests {
     }
 
     #[test]
-    fn nothing_that_deletes_can_be_chosen_and_the_windows_menu_takes_one_row() {
+    fn only_the_scans_rows_can_be_deleted_and_the_windows_menu_takes_one_row() {
         for surface in [Surface::Tree, Surface::Files, Surface::Search] {
-            let all = rows(&target(surface, 1), true);
-            for r in &all {
-                if r.text.contains("elete") || r.text.contains("Overwrite") {
-                    assert!(!r.enabled && r.cmd == RowCmd::Off, "{} is wired to nothing", r.text);
+            for on_scan in [false, true] {
+                let all = rows(&Target { on_scan, ..target(surface, 1) }, true);
+                for r in &all {
+                    if r.text.contains("Overwrite") {
+                        assert!(!r.enabled && r.cmd == RowCmd::Off, "{} is wired to nothing", r.text);
+                    } else if r.text.contains("elete") {
+                        assert!(matches!(r.cmd, RowCmd::Delete(p) if p == r.text.contains("Permanently")), "{}", r.text);
+                        assert_eq!(r.enabled, on_scan, "{}: only rows of the scan on screen", r.text);
+                    }
                 }
             }
+            // a Search menu whose row is from another drive or a saved scan: no Delete here
+            let other = Target { on_scan: false, search: Some(SearchRows { rows: vec![(1, 1)], primary: Some((1, 1)), primary_on_scan: false, gen: 0, place_gen: 0 }), ..target(surface, 1) };
+            assert!(rows(&other, true).iter().filter(|r| matches!(r.cmd, RowCmd::Delete(_))).all(|r| !r.enabled));
             let windows = |n: usize, allowed: bool| rows(&target(surface, n), allowed).last().map(|r| r.enabled).unwrap();
             assert!(windows(1, true));
             assert!(!windows(2, true), "one row at a time");

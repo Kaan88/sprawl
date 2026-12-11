@@ -69,6 +69,8 @@ pub const ALL_USERS_LATER: &str = sprawl_shell::later::SOON;
 pub struct Card {
     pub content: Content,
     ok: Rect,
+    /// The all-users offer's greyed Install, as drawn (never a hit).
+    install: Rect,
     scroll: Scroll,
     scroll_area: Rect,
     bar: BarPointer,
@@ -78,13 +80,19 @@ pub struct Card {
 
 impl Card {
     pub fn new(content: Content) -> Card {
-        Card { content, ok: Rect::default(), scroll: Scroll::default(), scroll_area: Rect::default(), bar: BarPointer::new(), armed: Armed::new(), hover: false }
+        Card { content, ok: Rect::default(), install: Rect::default(), scroll: Scroll::default(), scroll_area: Rect::default(), bar: BarPointer::new(), armed: Armed::new(), hover: false }
     }
 
     pub fn cancel_press(&mut self) {
         self.armed.cancel();
         self.bar.cancel();
         self.hover = false;
+    }
+
+    /// Where the all-users offer's greyed Install and OK were drawn.
+    #[cfg(test)]
+    pub fn buttons(&self) -> (Rect, Rect) {
+        (self.install, self.ok)
     }
 
     /// The card's text is taller than it shows (it scrolls).
@@ -153,6 +161,7 @@ impl Card {
             // the install, greyed with why: never a hit, never a key
             let w = button::width(body.p, ALL_USERS_BUTTON, Kind::Secondary);
             let install = Rect::new(self.ok.x - 10.0 - w, self.ok.y, w, 30.0);
+            self.install = install;
             button::draw(body.p, pal, install, ALL_USERS_BUTTON, Kind::Secondary, button::Look { disabled: true, high_contrast, ..button::Look::default() });
             body.p.text(Face::Ui, 12.0, x, install.cy(), ALL_USERS_LATER, pal.muted, (install.x - 12.0 - x).max(0.0));
         }

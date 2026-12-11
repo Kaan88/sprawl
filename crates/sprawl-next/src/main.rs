@@ -67,11 +67,15 @@ mod activity;
 #[cfg(test)]
 mod activity_tests;
 mod advisor_draw;
+mod advisor_more_draw;
 mod advisor_page;
 mod clean_flow;
 mod cleaners_draw;
 mod cleaners_page;
 mod clock;
+mod delete_draw;
+mod delete_host;
+mod deleting;
 pub(crate) mod file_view;
 pub(crate) mod find;
 mod flow_draw;
@@ -458,6 +462,8 @@ impl Marks {
 
 struct Next {
     page: Page,
+    /// The Cleaners tab was told a manual Delete runs (`delete_host::delete_settle`).
+    delete_file_op: bool,
     proxy: Option<Proxy<Msg>>,
     /// The settings file being read, on a thread started first thing in `main` so the read
     /// runs beside the making of the window; taken when the window exists.
@@ -1077,10 +1083,14 @@ impl Next {
     /// The window's shortcut `event` is, unless a box's edit menu is open: the menu is a popup,
     /// and the keys are its own while it is (the boxes get the event next, in `event`).
     fn shortcut(&self, event: &Event) -> Option<(Cmd, bool)> {
-        if self.page.input.menu_open() || self.page.filter_input.menu_open() {
+        // a box's edit menu, or the manual Delete's sheet (which takes every event first): the
+        // keys are theirs
+        if self.page.input.menu_open() || self.page.filter_input.menu_open() || self.page.deleting.modal() {
             return None;
         }
-        window_shortcut(event)
+        // Delete and Shift+Delete are a box's own editing keys while it has the keyboard: the
+        // window's boxes, or the shown page's (the Cleaners and Advisor goal boxes)
+        window_shortcut(event).filter(|(cmd, _)| !matches!(cmd, Cmd::Delete(_)) || !(self.typing_box() || self.page_box_has_keyboard()))
     }
 }
 
@@ -1199,6 +1209,7 @@ impl Next {
     fn new(page: Page, settings: Option<std::thread::JoinHandle<Settings>>, folders: Vec<PathBuf>, time: bool, seconds: Option<u64>, marks: Marks) -> Next {
         Next {
             page,
+            delete_file_op: false,
             proxy: None,
             settings,
             folders,
@@ -2027,7 +2038,8 @@ impl Next {
                 self.page.search_map = !self.page.search_map;
                 self.page.said = None;
             }
-            Hover::DeleteBtn => self.page.said = Some(search_ui::NOT_HERE_DELETE.into()),
+            // the same Delete as the key and the menu (to the Recycle Bin), on the picked results
+            Hover::DeleteBtn => self.delete_command(false),
             Hover::Scope => {
                 self.open_scope_menu(l.scope, discover_search_drives);
             }
@@ -2169,6 +2181,11 @@ impl Next {
         if let Some(card) = &mut p.help_card {
             card.cancel_press();
         }
+        if let Some(m) = p.deleting.modals.front_mut() {
+            m.ui().armed = None;
+        }
+        p.delete_card.armed = false;
+        p.delete_bar.cancel();
         if let Some(bar) = &mut p.update_bar {
             bar.cancel_press();
         }
@@ -2291,6 +2308,11 @@ impl Next {
         // the question is modal to this window
         let owner = winicon::hwnd(cx.window());
         let mut ask = |title: &str, text: &str, button: &str| advisor_page::ask_dialog(owner, title, text, button);
+        // a manual Delete running is asked about the same way (1.0.16's `ask_close`)
+        if self.delete_hold_close(&mut ask) {
+            cx.request_redraw_all();
+            return;
+        }
         if self.page.slots.iter_mut().any(|s| s.hold_close(&mut ask)) {
             // what a body that kept the window open says goes in the footer, whatever tab is on
             self.take_said();
@@ -2354,7 +2376,8 @@ impl Next {
     /// for a close has stopped.
     fn take_background(&mut self) -> bool {
         let mut rescans = Vec::new();
-        let mut close = false;
+        // the manual Delete's check and run first (its rescans go in as it ends)
+        let mut close = self.delete_background();
         for slot in &mut self.page.slots {
             let b = slot.background();
             // what a clean-up changed goes into the scan it ran on only: one that replaced it
@@ -2481,6 +2504,8 @@ impl Next {
     /// [`show_tab`](Self::show_tab) at `now`.
     fn show_tab_at(&mut self, now: Instant, i: usize) {
         if i <= page::ABOUT_TAB && i != self.page.tab {
+            // a Delete's check before its question is for the picks of the tab left
+            self.delete_cancel_check();
             // the picks made on the tab go with it (a lost keyboard only lets go of presses)
             if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
                 body.leave();
@@ -3342,6 +3367,13 @@ impl Next {
         }
         let coverage = self.page.header.coverage.as_ref().map(|(c, _)| &c.roots[..]);
         let roots = sprawl_shell::elevate::restart_roots(coverage, self.page.tree.as_deref());
+        // a Delete of the window's own (Tree View, File View, the Advisor's direct one)
+        if self.page.deleting.run.is_some() {
+            if let Some(why) = sprawl_shell::elevate::admin_restart_refusal(false, true, false, false) {
+                self.refuse(why);
+                return false;
+            }
+        }
         let ticks = if self.page.tab == page::ADVISOR_TAB { self.page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()).and_then(|b| b.restart_ticks()) } else { None };
         let args = match sprawl_shell::elevate::restart_args(&roots, ticks.as_deref()) {
             Ok(args) => args,
@@ -3520,6 +3552,7 @@ impl Next {
             }
             Cmd::Units(name) => self.choose_units(name),
             Cmd::Tab(i) => self.show_tab(cx, i),
+            Cmd::Delete(permanent) => self.delete_command(permanent),
         }
         cx.request_redraw_all();
     }
@@ -3722,7 +3755,8 @@ impl Next {
             target.paths
         };
         match cmd {
-            RowCmd::Off => RowRun::Nothing,
+            // the deletes go through the manual Delete before this (`delete_row_menu`)
+            RowCmd::Off | RowCmd::Delete(_) => RowRun::Nothing,
             RowCmd::ExpandAll => RowRun::View(page::TREE_TAB, ViewCmd::ExpandAll),
             RowCmd::CopyInfo => RowRun::View(if target.surface == Surface::Files { page::FILES_TAB } else { page::TREE_TAB }, ViewCmd::CopyInfo),
             _ if paths.is_empty() => RowRun::Nothing,
@@ -3764,9 +3798,32 @@ impl Next {
             cx.request_redraw_all();
             return;
         }
+        if let RowCmd::Delete(permanent) = cmd {
+            self.delete_row_menu(permanent, target);
+            cx.request_redraw_all();
+            return;
+        }
         let action = self.resolve_row(cmd, target);
         self.run_row_action(cx, action);
         cx.request_redraw_all();
+    }
+
+    /// The row menu's Delete and Delete Permanently, on what the menu was opened on: a map tile
+    /// alone, Search's results while their answer is the one on screen, a view's picks.
+    fn delete_row_menu(&mut self, permanent: bool, target: Target) {
+        self.page.said = None;
+        if let Some(tile) = &target.tile {
+            return self.delete_tile(tile, permanent);
+        }
+        if let Some(s) = &target.search {
+            if (s.gen, s.place_gen) != (self.page.hits.gen, self.page.place_gen) || !self.page.live() {
+                self.page.said = Some("The results changed since that menu was opened, so nothing was done.".into());
+                return;
+            }
+            self.delete_search_rows(&s.rows, permanent);
+            return self.delete_settle();
+        }
+        self.delete_command(permanent);
     }
 
     fn run_row_action(&mut self, cx: &mut Cx<'_, Msg>, action: RowRun) {
@@ -4363,6 +4420,14 @@ impl Next {
         self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()).and_then(|b| b.typing())
     }
 
+    /// The shown tab's page has a text box with the keyboard, under the same conditions as
+    /// `body_box` (the page has the keyboard, no popup is open).
+    fn page_box_has_keyboard(&self) -> bool {
+        let p = &self.page;
+        !p.on_search() && !self.popup_open() && p.focus == Focus::Rows && !p.strip.is_active()
+            && p.slots.get(p.tab).and_then(|s| s.body_ref()).is_some_and(|b| b.box_has_keyboard())
+    }
+
     /// Where the input method's window goes for the shown page's box.
     fn body_ime(&mut self) -> Option<Rect> {
         self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()).and_then(|b| b.ime_rect())
@@ -4452,6 +4517,16 @@ impl Next {
             }
             Took::RestartAdmin => {
                 self.run(cx, Cmd::RestartAdmin);
+                true
+            }
+            Took::Delete { node, path } => {
+                self.delete_advisor(node, &path);
+                cx.request_redraw_all();
+                true
+            }
+            Took::Map(ask) => {
+                self.map_ask(&view_of(cx), cx.now(), ask);
+                cx.request_redraw_all();
                 true
             }
             Took::RowMenu { surface, paths, picked, on_scan, x, y, by_key } => {
@@ -4845,6 +4920,10 @@ impl Next {
                 }
             }
         }
+        // the manual Delete's question or message takes every event; its card, the presses on it
+        if self.delete_event(cx, &event) {
+            return;
+        }
         // the update bar, when no popup is over it
         if self.update_bar_event(&event) {
             cx.request_redraw_all();
@@ -4880,6 +4959,11 @@ impl Next {
             if !repeat {
                 self.run(cx, cmd);
             }
+            return;
+        }
+        // Esc cancels a Delete's check before its question (1.0.16's `stop_scan`)
+        if delete_host::is_escape(&event) && self.delete_cancel_check() {
+            cx.request_redraw_all();
             return;
         }
         if let Event::Key(key) = &event {
@@ -5570,7 +5654,7 @@ impl Next {
     /// menu, the drive picker's list, a Search menu): the boxes do not have the keyboard meanwhile.
     fn popup_open(&self) -> bool {
         let p = &self.page;
-        p.help_card.is_some() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
+        p.help_card.is_some() || p.deleting.modal() || p.activity.open || p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
     }
 
     /// The box that has the keyboard and takes typing: the search box on its page, or the filter
@@ -5704,8 +5788,9 @@ pub(crate) struct Args {
     /// administrator" started (`--elevated-restart`), which never restarts again.
     advisor_restart: bool,
     /// Started by Setup when it finished (`--from-setup`): an elevated start opens again as the
-    /// user. Pictures only: the "Install Sprawl for all users?" card open (`--all-users`).
+    /// user.
     from_setup: bool,
+    /// Pictures only: the "Install Sprawl for all users?" card open (`--all-users`).
     all_users: bool,
     ticks: Vec<PathBuf>,
     ticks_left: usize,
@@ -5785,6 +5870,9 @@ pub(crate) struct Args {
     open: Option<String>,
     /// Pictures only: the Advisor page's steps (`--advisor <step>`, repeatable).
     advisor: Vec<String>,
+    /// Pictures only: the manual Delete's card, question or message (`--delete <step>`; see
+    /// `Deleting::picture`).
+    delete: Option<String>,
     /// Pictures only: the Advisor's report made on a tab that shows the map (`--advised`), so
     /// the Risk and Owner colours have a report to colour from.
     advised: bool,
@@ -5900,6 +5988,7 @@ fn args_from(it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, Strin
             Some("--look") => a.look = Some(text()),
             Some("--open") => a.open = Some(text()),
             Some("--advisor") => a.advisor.push(text()),
+            Some("--delete") => a.delete = Some(text()),
             Some("--advised") => a.advised = true,
             Some("--activity") => a.activity = Some(picture_running(&text())?),
             Some("--activity-open") => a.activity_open = true,
@@ -6164,7 +6253,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
         let whole = page.tree.clone();
         let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began: page.began, scan_id: page.scan_id, scanning: false, filtered: page.filter_on() };
-        let pic = Picture { advisor: a.advisor.clone(), ..Picture::default() };
+        let pic = Picture { advisor: a.advisor.clone(), history: a.history_root.clone(), ..Picture::default() };
         if let Some(body) = page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()) {
             body.picture(&pic, l.pane, &f)?;
         }
@@ -6179,7 +6268,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     // a tab with a view in it: set up as the flags ask, over its own layout (drawn above)
     let mut view_row_menu = None;
     if !page.on_search() && page.slots.get(page.tab).is_some_and(|s| s.is_built()) {
-        let pic = Picture { expand: a.expand, picks: a.picks.clone(), run: a.run, sorts: a.sorts.clone(), show: a.show.clone(), hide: a.hide.clone(), ext: a.ext.clone(), columns_menu: a.columns_menu, row_menu: a.row_menu, cleaners: a.cleaners.clone(), advisor: a.advisor.clone() };
+        let pic = Picture { expand: a.expand, picks: a.picks.clone(), run: a.run, sorts: a.sorts.clone(), show: a.show.clone(), hide: a.hide.clone(), ext: a.ext.clone(), columns_menu: a.columns_menu, row_menu: a.row_menu, cleaners: a.cleaners.clone(), advisor: a.advisor.clone(), history: a.history_root.clone() };
         let tree = page.shown_tree().cloned();
         let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
         let whole = page.tree.clone();
@@ -6255,6 +6344,12 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let filter = page.filtered.as_ref().map_or("", |(pattern, _)| pattern.as_str());
         let rows = page.header.coverage_rows(filter).ok_or("--coverage needs --scan <folder>")?;
         page.help_card = Some(help::Card::new(help::Content::Coverage(rows)));
+    }
+    if let Some(step) = &a.delete {
+        let scene = crate::deleting::Scene { shown: page.shown_tree().cloned(), whole: page.tree.clone(), filtered: page.filter_on(), began: page.began, kept: Vec::new(), busy: None, scan_id: page.scan_id };
+        page.deleting.picture(&scene, step)?;
+        // the sheet is drawn once to lay itself out, then the picture
+        page.paint(&mut p, &view, None);
     }
     page.paint(&mut p, &view, None);
     bmp.write_png(out).map_err(|e| format!("{}: {e}", out.display()))
@@ -6428,14 +6523,16 @@ fn main() {
     if policy.profile && always_admin_restart_first(a.elevated_restart) {
         std::process::exit(0);
     }
+    let mut removal = None;
     if policy.profile {
         let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         if installed_copy_steps(&mut machine(), &given, a.from_setup, || Settings::load().bool("oAlwaysAdmin") == Some(true)) {
             std::process::exit(0);
         }
         // from Program Files: the per-user copy goes, as the user, on a thread of its own (its
-        // uninstaller is waited for up to a minute, which 1.0.16 did before its window)
-        std::thread::spawn(|| sprawl_install::lifecycle::remove_per_user_at_start(&mut machine(), false));
+        // uninstaller is waited for up to a minute, which 1.0.16 did before its window); joined
+        // when the window has closed, so "Scan with Sprawl" is always put back
+        removal = Some(std::thread::spawn(|| sprawl_install::lifecycle::remove_per_user_at_start(&mut machine(), false)));
     }
     // The settings (one small file) are read on another thread while the window is made: the
     // window's place, the table's columns and the menus' ticks need them before the first
@@ -6471,7 +6568,12 @@ fn main() {
     // `dark` is kept by the host through the system's settings changes (the toolkit's W14)
     // the map's 3D frame is shown by a composition layer in its slot (toolkit's J1 layers)
     let config = Config::new(page::TITLE).size(page::SIZE.0, page::SIZE.1).min_size(page::MIN_SIZE.0, page::MIN_SIZE.1).app_id("Sprawl").dark(dark).background_from_env().layers(true);
-    if let Err(e) = host::run(config, app) {
+    let run = host::run(config, app);
+    // the per-user copy's removal finishes, the window already gone (nobody waits visibly)
+    if let Some(removal) = removal {
+        let _ = removal.join();
+    }
+    if let Err(e) = run {
         eprintln!("sprawl-next: {e}");
         std::process::exit(1);
     }
@@ -7244,7 +7346,7 @@ mod tests {
     }
 
     #[test]
-    fn the_buttons_of_the_row_do_what_the_winui_front_end_does_and_the_deletes_say_not_here() {
+    fn the_buttons_of_the_row_do_what_the_winui_front_end_does_and_delete_asks_for_picks() {
         let (mut n, _dir) = with_place("buttons");
         let l = n.page.lay(page::SIZE.0, page::SIZE.1);
         // "?" toggles the help list
@@ -7252,8 +7354,9 @@ mod tests {
         assert!(n.page.ui.help && n.page.help_shown());
         n.fire_search(Instant::now(), Hover::Help, &l);
         assert!(!n.page.ui.help);
+        // Delete with nothing picked says to pick first (1.0.16's `say_pick`)
         n.fire_search(Instant::now(), Hover::DeleteBtn, &l);
-        assert_eq!(n.page.said.as_deref(), Some(search_ui::NOT_HERE_DELETE));
+        assert_eq!(n.page.said.as_deref(), Some(sprawl_shell::manual_delete::pick_words(false).0));
         // Use as filter: one pattern goes to the filter box and File View comes up; a search that
         // is more than a pattern says why not
         type_in(&mut n, "report 2024");
@@ -11213,6 +11316,38 @@ mod tests {
         // a folder given at start, for Search
         let place = find::scan(dir.path(), &skips).unwrap();
         assert!(place.ix.len() > 1 && (0..place.ix.len() as u32).all(|id| place.ix.name(id) != "skip.bin"));
+    }
+
+    /// Delete and Shift+Delete are the Cleaners and Advisor goal boxes' own while one has the
+    /// keyboard: never the manual Delete's (1.0.16 took them from the window's boxes only).
+    #[test]
+    fn the_delete_key_is_a_page_goal_boxs_while_it_has_the_keyboard() {
+        let key = |shift: bool| Event::Key(mdshared_ui::host::KeyPress { name: Some(KeyName::Delete), mods: mdshared_ui::keys::Mods { shift, ..Default::default() }, text: None, repeat: false });
+        // the Cleaners goal box
+        let mut n = next();
+        let mut pg = cleaners(false);
+        let _ = cleaners_page::tests::draw_for(&mut pg, WINDOW.w, WINDOW.h);
+        pg.goal_focused = true;
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
+        n.show_tab_at(Instant::now(), page::CLEANERS_TAB);
+        assert_eq!(n.page.focus, Focus::Rows);
+        assert_eq!(n.shortcut(&key(false)), None, "the Cleaners goal box's own Delete");
+        assert_eq!(n.shortcut(&key(true)), None);
+        // the Advisor's "Free at least" box
+        let mut n = next();
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(cleaners_page::CleanersPage::new()));
+        let mut adv = crate::advisor_page::AdvisorPage::new(shared);
+        adv.goal_focused = true;
+        n.page.slots[page::ADVISOR_TAB] = tabs::Slot::built(adv);
+        n.show_tab_at(Instant::now(), page::ADVISOR_TAB);
+        assert_eq!(n.page.focus, Focus::Rows);
+        assert_eq!(n.shortcut(&key(false)), None, "the Advisor goal box's own Delete");
+        assert_eq!(n.shortcut(&key(true)), None);
+        // with the box let go, the keys are the window's again
+        let mut adv = crate::advisor_page::AdvisorPage::new(std::rc::Rc::new(std::cell::RefCell::new(cleaners_page::CleanersPage::new())));
+        adv.goal_focused = false;
+        n.page.slots[page::ADVISOR_TAB] = tabs::Slot::built(adv);
+        assert_eq!(n.shortcut(&key(false)), Some((Cmd::Delete(false), false)));
     }
 
     /// A Cleaners page of the tests' own, with a read taken (its reader answers on the

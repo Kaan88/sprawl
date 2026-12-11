@@ -332,6 +332,8 @@ pub trait Listing {
     }
     /// The tab was left: the picks that were made go (`set_view` of the WinUI front end).
     fn leave(&mut self);
+    /// What a Delete takes from the picks, with the tree they are nodes of.
+    fn delete_rows(&self) -> Option<(Arc<Tree>, crate::tabs::DeleteRows)>;
     /// The commands only Tree View has: folding and the parent. None for another view.
     fn tree_command(&mut self, _cmd: ViewCmd, _area: Rect) -> Option<bool> {
         None
@@ -425,6 +427,9 @@ macro_rules! listing {
             }
             fn leave(&mut self) {
                 self.picks.drop_marks();
+            }
+            fn delete_rows(&self) -> Option<(Arc<Tree>, crate::tabs::DeleteRows)> {
+                <$ty>::delete_rows(self)
             }
             $($extra)*
         }
@@ -861,6 +866,12 @@ impl<V: Listing> Body for ViewBody<V> {
 
     fn primary_path(&self) -> Option<PathBuf> {
         self.menu_target().0
+    }
+
+    fn delete_rows(&self) -> Option<(Arc<Tree>, crate::tabs::DeleteRows)> {
+        // only the scan the view shows (one being prepared has no rows yet)
+        self.shown.as_ref()?;
+        self.view.delete_rows()
     }
 
     fn has_table(&self) -> bool {

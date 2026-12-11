@@ -307,6 +307,8 @@ impl MapView {
                 parts.push(Part::Note("One colour per app".into()));
                 parts.push(Part::Swatch(to_rgb(grey), "No known owner".into()));
             }
+            Paint::Growth if self.advice.as_ref().is_some_and(|a| !a.inputs.growth.is_empty()) => parts.push(Part::Note("Lit: what grew since the scan before".into())),
+            Paint::Growth if self.advice.as_ref().is_some_and(|a| a.inputs.growth.is_empty()) => parts.push(Part::Note("Growth: nothing grew since the scan before.".into())),
             Paint::Growth => parts.push(Part::Note("Growth needs an earlier scan of this folder, a day or more ago. History plays what there is.".into())),
         }
         if parts.is_empty() || self.live.is_some() {
