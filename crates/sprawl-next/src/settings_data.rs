@@ -18,10 +18,13 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sprawl_advisor::config::{AiConfig, Provider};
+use sprawl_advisor::history::Counted;
+use sprawl_shell::history_disk::{HistoryDisk, Job, Worker};
 use sprawl_shell::prefs::{self, Kind, Pref, Sec, PREFS};
 use sprawl_shell::settings::{HistoryChoice, Settings};
 use sprawl_shell::theme_options::{self, Opt, Picks, OPTS, THEME_GROUPS};
@@ -53,8 +56,10 @@ pub struct Env {
     pub backups: Option<Vec<sprawl_advisor::regclean::BackupInfo>>,
     /// How many recent searches are kept.
     pub recent: Option<usize>,
-    /// What the saved scans take, said in words.
-    pub history: Option<String>,
+    /// What History holds, for a picture or a test that has no snapshots folder: a stand-in
+    /// count (`Counted::stand_in`), which no Clear can match. The window counts its own
+    /// ([`Draft::history`]).
+    pub history: Option<Counted>,
     /// The AI request log's size, and how many folder labels the AI gave.
     pub log: String,
     pub labels: String,
@@ -118,7 +123,7 @@ impl Env {
             kept: Some(vec!["D:\\Photos".into(), "C:\\Work\\Tax".into()]),
             backups: Some(demo_backups(1)),
             recent: Some(12),
-            history: Some("38 snapshots, 412 MiB".into()),
+            history: Some(Counted::stand_in(38, 412 << 20, vec![PathBuf::from("C:\\Work"), PathBuf::from("D:\\Photos"), PathBuf::from("E:\\Archive")], Vec::new())),
             log: "214 KiB".into(),
             labels: "31 folder labels".into(),
             elevated: false,
@@ -331,9 +336,85 @@ pub struct Draft {
     looks_orig: Picks,
     custom: Option<(Picks, usize)>,
     custom_orig: Option<(Picks, usize)>,
+    /// Settings > History > History on disk: the count and Clear's two presses (shared with
+    /// the WinUI front end). Not a setting: Clear acts at once, on a worker.
+    pub history: HistoryLink,
     /// What the last Save could not apply (Explorer's menu, a permission the store refused), in
     /// 1.0.16's words; empty after a Save that applied everything.
     pub unapplied: Vec<String>,
+}
+
+/// Where History on disk counts and clears, and how its worker tells the window it is done.
+pub struct HistoryLink {
+    pub disk: HistoryDisk,
+    /// The snapshots folder (`history::base_dir`); None in a picture or a timed run, which
+    /// show [`Env::history`] and never count or clear.
+    pub base: Option<PathBuf>,
+    /// Runs on the worker when its result is in: the window polls the page.
+    pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The Clear workers started: the window waits for them before it closes (not for a count).
+    pub clears: Vec<std::thread::JoinHandle<()>>,
+    /// The count workers started, kept apart so a slow count is never taken for a clear.
+    pub counts: Vec<std::thread::JoinHandle<()>>,
+    /// A second press this soon after Clear armed is the same click: Windows' double-click time.
+    pub gap: Duration,
+}
+
+impl Default for HistoryLink {
+    fn default() -> HistoryLink {
+        HistoryLink {
+            disk: HistoryDisk::default(),
+            base: None,
+            wake: None,
+            clears: Vec::new(),
+            counts: Vec::new(),
+            gap: sprawl_shell::history_disk::double_click_gap(),
+        }
+    }
+}
+
+impl HistoryLink {
+    fn wake(&self) -> impl FnOnce() + Send + 'static {
+        let wake = self.wake.clone();
+        move || {
+            if let Some(w) = wake {
+                w();
+            }
+        }
+    }
+
+    fn keep(&mut self, worker: Option<Worker>) {
+        self.clears.retain(|j| !j.is_finished());
+        self.counts.retain(|j| !j.is_finished());
+        match worker {
+            Some(Worker { job: Job::Clear, handle }) => self.clears.push(handle),
+            Some(Worker { handle, .. }) => self.counts.push(handle),
+            None => {}
+        }
+    }
+
+    /// Counts History when the row is shown and nothing was counted yet.
+    pub fn count_if_needed(&mut self) {
+        if self.base.is_some() && self.disk.counted.is_none() && !self.disk.busy() {
+            let wake = self.wake();
+            let worker = self.disk.count(self.base.clone(), wake);
+            self.keep(worker);
+        }
+    }
+
+    /// A press of Clear (`repeat`: a held key's repeat): counts again and arms, or clears what
+    /// that count showed ([`HistoryDisk::press`]). With no snapshots folder (a picture, a timed
+    /// run) it is refused at once, as 1.0.16's screenshot mode refuses it, and says so.
+    pub fn press(&mut self, repeat: bool) -> Option<String> {
+        if self.base.is_none() {
+            self.disk.disarm();
+            return (!repeat).then(|| "Clear can't run: Sprawl has no snapshots folder here, so there is nothing to clear.".into());
+        }
+        let wake = self.wake();
+        let worker = self.disk.press(self.base.clone(), Instant::now(), self.gap, repeat, wake);
+        self.keep(worker);
+        None
+    }
 }
 
 /// The pseudo-setting a Save of the Theme page's picks is named by: the `look.<option>` keys of
@@ -495,9 +576,11 @@ impl Draft {
         let values = Self::read(&settings, &env);
         let looks = Picks::from_settings(|k| settings.get(k));
         let custom = read_custom(&settings);
+        let history = HistoryLink { disk: HistoryDisk::showing(env.history.clone()), ..Default::default() };
         Draft {
             settings, env, store, writer: None, orig: values.clone(), values, identity: Arc::default(), sequence: 0, saved_at: HashMap::new(), outstanding: HashMap::new(), history_edit: None,
             looks_orig: looks.clone(), looks, custom_orig: custom.clone(), custom, unapplied: Vec::new(),
+            history,
         }
     }
 

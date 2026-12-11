@@ -37,6 +37,9 @@ pub enum Act {
     /// Opens the folder holding the settings (Roaming), or the scan history and logs (Local).
     OpenRoaming,
     OpenLocal,
+    /// History on disk's Clear: the first press arms it, the second clears what the count
+    /// showed (`sprawl_shell::history_disk`).
+    HistoryClear,
     /// Opens the folder the browser clean-ups copy a database to before they edit it
     /// (`sprawl_shell::reg_backups::browser_backup_folder`).
     OpenBrowserBackups,
@@ -81,12 +84,17 @@ enum Mark {
     Dropdown,
     Slider,
     Note,
-    /// A row with nothing to press: its label, its line under it, and no control.
+    /// A row with nothing to press: its label, its line under it (or its value), and no
+    /// control.
     Value,
     Child,
     Controls(RowControls),
     Suffix(FieldSuffix),
     Describe(String),
+    /// Disabled, with this line in the place of its help.
+    Disabled(String),
+    /// A note that wraps into its card as one block (the toolkit's paragraph).
+    Paragraph,
 }
 
 /// A section's form, and what its rows stand for.
@@ -233,6 +241,14 @@ impl<'a> Rows<'a> {
         }
     }
 
+    /// Plain information under the row before it, as one block that wraps into its card (a
+    /// `\n` starts a line): the toolkit's paragraph, with no line above it or inside it.
+    fn paragraph(&mut self, text: &str) -> u32 {
+        let id = self.add(Slot::Plain, |id| Row::toggle(id, text, false));
+        self.mark(id, Mark::Paragraph);
+        id
+    }
+
     /// A button row: the label, a button at the right, perhaps a line under the label.
     fn action(&mut self, act: Act, label: &str, button: &str, help: &str) -> u32 {
         let id = self.add(Slot::Act(act), |id| Row::action(id, label, button));
@@ -308,7 +324,11 @@ impl<'a> Rows<'a> {
             let id = self.add(Slot::Pages(list), |id| Row::action(id, said, "Next"));
             let back = if range.start > 0 { "Previous" } else { "" };
             let next = if range.end < n { "Next" } else { "" };
-            self.mark(id, Mark::Controls(RowControls::new().pill(back).pill_pressable(true).button(next)));
+            // Next ends where the list's own buttons end (Remove, Put back, Add): the toolkit holds
+            // an empty overflow slot right of a Controls button, except in a row with a dropdown
+            // label, whose button sits at the row's edge. No menu is given, so no dropdown is
+            // drawn and none is a Tab stop. (2.1: a toolkit `RowControls` option for this.)
+            self.mark(id, Mark::Controls(RowControls::new().pill(back).pill_pressable(true).button(next).dropdown_label("")));
         }
     }
 
@@ -417,10 +437,45 @@ impl<'a> Rows<'a> {
                 self.action(Act::OpenBrowserBackups, "Browser database backups", reg_backups::OPEN_BROWSER_BACKUPS, "");
             }
             "historyDisk" => {
-                let said = env.history.clone().unwrap_or_else(|| NOT_READ.into());
-                // TODO(wizard.rs `PfB_histClear`, HistoryDiskUpdate): Clear deletes every saved
-                // snapshot and asks twice; it goes through the safety gate when it is built.
-                self.action(Act::NotWired("PfB_histClear: sprawl_advisor::history clear, with its second press"), p.label, "Clear\u{2026}", &said);
+                // 1.0.16's row (wizard.rs `historyDisk`): what History holds, and Clear, which
+                // asks twice; the second press clears what the count on screen showed
+                let h = &d.history;
+                let disk = &h.disk;
+                let summary = if h.base.is_none() && disk.counted.is_none() {
+                    NOT_READ.to_string()
+                } else {
+                    wizard_logic::history_disk_summary(&disk.summary(), crate::listing::size)
+                };
+                // the label and what History holds under it stay put in every state; at the right,
+                // Clear, or while a worker runs what it is doing (no button: nothing to press)
+                let working = if disk.clearing() {
+                    Some("Clearing\u{2026}")
+                } else if disk.arming() {
+                    Some("Counting\u{2026}")
+                } else {
+                    None
+                };
+                if let Some(working) = working {
+                    let id = self.action(Act::HistoryClear, p.label, "", &summary);
+                    self.mark(id, Mark::Controls(RowControls::new().pill(working).pill_pressable(false)));
+                } else if disk.can_clear() || disk.armed() {
+                    self.action(Act::HistoryClear, p.label, if disk.armed() { "Press again to delete them all" } else { "Clear" }, &summary);
+                } else {
+                    let id = self.add(Slot::Plain, |id| Row::text(id, p.label, "").help(summary));
+                    self.mark(id, Mark::Value);
+                }
+                // under it, one block: 1.0.16's help always; once Clear is pressed, what the next
+                // press deletes; once it cleared, what it did
+                let mut text = p.help.to_string();
+                match (&disk.note, disk.armed(), &disk.counted) {
+                    (_, true, Some(Ok(counted))) => text += &format!("\n{}", sprawl_shell::history_disk::confirm_note(counted, crate::listing::size)),
+                    (Some(note), _, _) => text += &format!("\n{note}"),
+                    // no Clear: what History holds is only in folders it can't place
+                    _ => if let Some(note) = disk.only_unknown().and_then(wizard_logic::unknown_note) {
+                        text += &format!("\nNothing to clear: {note}");
+                    },
+                }
+                self.paragraph(&text);
             }
             "ai" => {
                 let ai = &env.ai;
@@ -612,6 +667,12 @@ impl Built {
                 }
                 Mark::Describe(t) => {
                     f.describe_action(*id, t.clone());
+                }
+                Mark::Disabled(why) => {
+                    f.set_disabled(*id, Some(why.clone()));
+                }
+                Mark::Paragraph => {
+                    f.show_as_paragraph(*id);
                 }
             }
         }

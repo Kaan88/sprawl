@@ -12,8 +12,8 @@ description = "Sprawl on the mdshared-ui toolkit: the port's front end."
 # Now at the head of its branch port/integration-layers: port/integration with feat/frosted-menus
 # (frosted menus, the menu bar's joined mode) and main's composition layers (J1) merged in.
 [dependencies]
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "5bd8281e244389639376bb4b8e0daee8586b1a0f", features = ["host", "layers"] }
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "5bd8281e244389639376bb4b8e0daee8586b1a0f" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "e0843a4aed982759abc449fa43667a2d3d50470b", features = ["host", "layers"] }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "e0843a4aed982759abc449fa43667a2d3d50470b" }
 # The toolkit's own winit, named only to reach the window's handle for its icon (winicon.rs).
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 # The toolkit's own file dialog crate (the same version and features), named only for File >

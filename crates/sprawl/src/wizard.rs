@@ -4,7 +4,6 @@
 //! same paths the menus use.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use windows_core::Interface;
 
@@ -18,7 +17,9 @@ use crate::bindings::Microsoft::UI::Xaml::{FocusState, FrameworkElement, UIEleme
 use crate::prefs::{self, Kind, Pref, Sec, PREFS, WIZARD};
 use crate::state::{find, keep, load, text, with, State};
 use crate::ui;
-use crate::wizard_logic::{self, ai_needs_save, choice_number, clear_note, map_animation_choice, on, page_range, request_allowed, switch_draft, PrefPage, SettingsHit};
+use sprawl_shell::history_disk::HistoryDisk;
+
+use crate::wizard_logic::{self, ai_needs_save, choice_number, map_animation_choice, on, page_range, request_allowed, switch_draft, PrefPage, SettingsHit};
 
 pub(crate) use crate::wizard_logic::card_size;
 
@@ -44,9 +45,8 @@ pub(crate) struct PrefUi {
     ai_edited: bool,
     ai_detected: Option<AiConfig>,
     ai_forget_key: Option<config::CredentialTarget>,
-    /// "Clear history" was pressed once: the next press clears.
-    clear_armed: bool,
-    history_disk: HistoryDiskUi,
+    /// Settings > History on disk: the count, and Clear with its two presses (shared code).
+    history_disk: HistoryDisk,
     /// What the last action said, shown at the top of the page.
     pub(crate) note: Option<String>,
     /// The Theme page's picks (themepage.rs).
@@ -68,74 +68,6 @@ pub(crate) struct PrefUi {
     /// None until then, so a render never reads the folder.
     registry_backups: Option<Vec<sprawl_advisor::regclean::BackupInfo>>,
     pub(crate) find_items: Vec<Option<windows_core::IInspectable>>,
-}
-
-#[derive(Default)]
-struct HistoryDiskUi {
-    /// (snapshots, bytes, of them unreadable right now)
-    summary: Option<wizard_logic::HistoryDiskSummary>,
-    job: Option<(bool, Receiver<HistoryDiskUpdate>)>,
-    note: Option<String>,
-}
-
-struct HistoryDiskUpdate {
-    summary: wizard_logic::HistoryDiskSummary,
-    note: Option<String>,
-}
-
-impl HistoryDiskUi {
-    fn can_clear(&self) -> bool {
-        self.job.is_none() && matches!(self.summary, Some(Ok((n, _, _))) if n > 0)
-    }
-
-    fn clearing(&self) -> bool {
-        self.job.as_ref().is_some_and(|(clearing, _)| *clearing)
-    }
-
-    fn start(&mut self, clear: bool) {
-        self.start_with(clear, move || {
-            let base = sprawl_advisor::history::base_dir();
-            let note = clear.then(|| {
-                clear_note(base.as_deref().map_or(Ok(Default::default()), sprawl_advisor::history::clear_report))
-            });
-            // counted as Clear counts them: a snapshot in use is still one (the lenient
-            // listing left it out and could say 0 while Clear found some)
-            let summary = match base.as_deref().map(sprawl_advisor::history::stored) {
-                None => Ok((0, 0, 0)),
-                Some(Ok(s)) => Ok(s),
-                Some(Err(e)) => Err(format!("Couldn't read History: {e}")),
-            };
-            HistoryDiskUpdate { summary, note }
-        });
-    }
-
-    fn start_with(&mut self, clear: bool, work: impl FnOnce() -> HistoryDiskUpdate + Send + 'static) {
-        if self.job.is_some() { return; }
-        let (tx, rx) = mpsc::channel();
-        match std::thread::Builder::new().spawn(move || { let _ = tx.send(work()); }) {
-            Ok(_) => {
-                self.job = Some((clear, rx));
-                if clear { self.note = None; }
-            }
-            Err(e) if clear => self.note = Some(format!("Couldn't start clearing History: {e}")),
-            Err(e) => self.summary = Some(Err(format!("Couldn't read History: {e}"))),
-        }
-    }
-
-    fn poll(&mut self) -> bool {
-        let Some((clear, rx)) = &self.job else { return false; };
-        match rx.try_recv() {
-            Ok(update) => {
-                self.summary = Some(update.summary);
-                if let Some(note) = update.note { self.note = Some(note); }
-            }
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) if *clear => self.note = Some("The History clear worker stopped before reporting a result.".into()),
-            Err(TryRecvError::Disconnected) => self.summary = Some(Err("The History count couldn't be read.".into())),
-        }
-        self.job = None;
-        true
-    }
 }
 
 fn find_settings(query: &str) -> Vec<SettingsHit> {
@@ -649,8 +581,8 @@ impl State {
         self.prefs.page.begin_draft(&draft);
         self.prefs.draft = draft;
         self.prefs.note = None;
-        self.prefs.clear_armed = false;
-        if self.prefs.history_disk.job.is_none() { self.prefs.history_disk.summary = None; }
+        self.prefs.history_disk.disarm();
+        if !self.prefs.history_disk.busy() { self.prefs.history_disk.counted = None; }
         self.prefs.registry_backups = None;
         self.theme_begin();
         // AI: what was saved (Off at first); what is installed is only offered, one click away
@@ -875,8 +807,9 @@ impl State {
         if keys.contains(&"registryBackups") && self.prefs.registry_backups.is_none() && !crate::settings::read_only() {
             self.prefs.registry_backups = Some(sprawl_advisor::regclean::backups());
         }
-        if keys.contains(&"historyDisk") && self.prefs.history_disk.summary.is_none() && self.prefs.history_disk.job.is_none() {
-            self.prefs.history_disk.start(false);
+        if keys.contains(&"historyDisk") && self.prefs.history_disk.counted.is_none() && !self.prefs.history_disk.busy() {
+            // polled each frame (prefs_history_poll): nothing to wake
+            self.prefs.history_disk.count(sprawl_advisor::history::base_dir(), || {});
         }
         shown(self, "WizAi", keys.contains(&"ai"));
         if keys.contains(&"ai") {
@@ -971,7 +904,7 @@ impl State {
         self.prefs_harvest();
         self.prefs.page.select_group(group);
         self.prefs.note = None;
-        self.prefs.clear_armed = false;
+        self.prefs.history_disk.disarm();
         self.prefs_render();
         if let Ok(host) = find::<Border>(&self.root, "PfGroupHost") {
             if let Ok(group) = host.Child().and_then(|p| p.cast::<FrameworkElement>()).and_then(|p| find::<UIElement>(&p, "PfGroup")) {
@@ -1182,17 +1115,23 @@ impl State {
             "historyDisk" => {
                 x += &help(p.help);
                 let disk = &self.prefs.history_disk;
-                let summary = wizard_logic::history_disk_summary(&disk.summary, |bytes| self.size(bytes));
+                let summary = wizard_logic::history_disk_summary(&disk.summary(), |bytes| self.size(bytes));
                 let clear = if disk.clearing() {
                     r#"<Button x:Name="PfB_histClear" Content="Clearing..." IsEnabled="False"/>"#.into()
+                } else if disk.arming() {
+                    r#"<Button x:Name="PfB_histClear" Content="Counting..." IsEnabled="False"/>"#.into()
                 } else if disk.can_clear() {
-                    b("PfB_histClear", if self.prefs.clear_armed { "Press again to delete them all" } else { "Clear" })
+                    b("PfB_histClear", if disk.armed() { "Press again to delete them all" } else { "Clear" })
                 } else { String::new() };
                 x += &format!(
                     r##"<StackPanel Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" VerticalAlignment="Center"/>{}</StackPanel>"##,
                     ui::esc(&summary), clear
                 );
-                if let Some(note) = &disk.note { x += &help(note); }
+                if let Some(note) = &disk.note {
+                    x += &help(note);
+                } else if let Some(note) = disk.only_unknown().and_then(wizard_logic::unknown_note) {
+                    x += &help(&format!("Nothing to clear: {note}"));
+                }
             }
             "registryBackups" => {
                 x += &help(p.help);
@@ -1287,11 +1226,11 @@ impl State {
 
     /// A button inside a page.
     pub(crate) fn prefs_button(&mut self, name: &str) {
-        if name == "PfB_histClear" && !self.prefs.history_disk.can_clear() { return; }
+        if name == "PfB_histClear" && !self.prefs.history_disk.can_clear() && !self.prefs.history_disk.armed() { return; }
         self.prefs_harvest();
         self.prefs.note = None;
         if name != "PfB_histClear" {
-            self.prefs.clear_armed = false;
+            self.prefs.history_disk.disarm();
         }
         match name {
             n if n.starts_with("Tm") => self.theme_button(n),
@@ -1367,10 +1306,12 @@ impl State {
                 crate::win32::copy_text(self.hwnd, &crate::bridge::setup_command());
                 self.prefs.note = Some("Copied the Claude Code setup command.".into());
             }
-            "PfB_histClear" if !self.prefs.clear_armed => self.prefs.clear_armed = true,
+            // the first press arms; the second clears what the count on screen showed
             "PfB_histClear" => {
-                self.prefs.clear_armed = false;
-                self.prefs.history_disk.start(true);
+                // the first press counts again and arms on that count; a second press within the
+                // double-click time of arming is the same click and is ignored
+                let gap = sprawl_shell::history_disk::double_click_gap();
+                self.prefs.history_disk.press(sprawl_advisor::history::base_dir(), std::time::Instant::now(), gap, false, || {});
             }
             "PfB_progAdd" => {
                 if let Some(picked) = crate::dialogs::pick_setting_folder(self.hwnd, "Select a program folder") {
@@ -1676,7 +1617,7 @@ impl State {
             n if n.starts_with("PfSec") => {
                 self.prefs_harvest();
                 self.prefs.note = None;
-                self.prefs.clear_armed = false;
+                self.prefs.history_disk.disarm();
                 self.prefs.page.select(n[5..].parse().unwrap_or(0), 0);
                 self.wizard_show();
             }
@@ -1910,34 +1851,6 @@ impl State {
 mod card_tests {
     use super::{focus_state, xaml};
     use crate::bindings::Microsoft::UI::Xaml::FocusState;
-
-    #[test]
-    fn history_clear_stays_disabled_until_its_worker_posts_the_result() {
-        use super::{HistoryDiskUi, HistoryDiskUpdate};
-        use std::time::{Duration, Instant};
-        let mut disk = HistoryDiskUi { summary: Some(Ok((4, 400, 0))), ..Default::default() };
-        assert!(disk.can_clear());
-        let (started, entered) = std::sync::mpsc::channel();
-        let (release, resume) = std::sync::mpsc::channel();
-        disk.start_with(true, move || {
-            started.send(()).unwrap();
-            resume.recv_timeout(Duration::from_secs(5)).unwrap();
-            HistoryDiskUpdate { summary: Ok((3, 300, 3)), note: Some("Deleted 1 snapshot. Could not clear 3.".into()) }
-        });
-        entered.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(disk.clearing() && !disk.can_clear() && !disk.poll());
-        assert_eq!(disk.summary.as_ref().unwrap().as_ref().unwrap(), &(4, 400, 0));
-        disk.start_with(true, || unreachable!("a clear is already running"));
-        release.send(()).unwrap();
-        let until = Instant::now() + Duration::from_secs(2);
-        while !disk.poll() {
-            assert!(Instant::now() < until);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!disk.clearing() && disk.can_clear());
-        assert_eq!(disk.summary.as_ref().unwrap().as_ref().unwrap(), &(3, 300, 3));
-        assert!(disk.note.as_deref().unwrap().contains("Could not clear 3"));
-    }
 
     #[test]
     fn reset_all_restores_windows_motion_and_respects_admin_permissions() {

@@ -248,6 +248,8 @@ pub struct SettingsPage {
     /// A press went to a form and its release has not come: the form holds it (a slider's
     /// thumb, a text selection), and the pointer leaving the window does not move it.
     held: bool,
+    /// The key being handled is a held key's repeat: it never presses Clear History.
+    key_repeat: bool,
     /// A Keep list edit was just made: the rest of its click sequence (a double-click's second
     /// press) is swallowed, until a single click, so it can't press the row that moved under it.
     keep_swallow: bool,
@@ -321,6 +323,7 @@ impl SettingsPage {
             saved_on_close: Vec::new(),
             ime: None,
             held: false,
+            key_repeat: false,
             keep_swallow: false,
             asking: None,
             asked: 0,
@@ -419,6 +422,7 @@ impl SettingsPage {
         if self.asking.is_some() {
             return;
         }
+        self.disarm();
         self.sec = sec.min(Sec::ALL.len() - 1);
         self.group = 0;
         self.first_page();
@@ -427,6 +431,7 @@ impl SettingsPage {
 
     /// Picks group `g` of the open section (the rail's second level).
     pub fn pick_group(&mut self, g: usize) {
+        self.disarm();
         self.group = g;
         self.first_page();
         if let Some(id) = self.built_all().and_then(|b| b.first.get(g).copied()) {
@@ -480,6 +485,10 @@ impl SettingsPage {
             }
             return;
         }
+        // History on disk is counted, on a worker, when its section is first made
+        if Sec::ALL[sec] == Sec::History {
+            self.draft.history.count_if_needed();
+        }
         let make = |d: &Draft, page: usize| {
             let mut b = settings_rows::build(d, Sec::ALL[sec], only, page);
             b.refresh(d, true);
@@ -499,6 +508,24 @@ impl SettingsPage {
                 }
             }
         }
+    }
+
+    /// Clear History's first press is forgotten (another press, another section or group), as
+    /// 1.0.16 forgets it.
+    fn disarm(&mut self) {
+        if self.draft.history.disk.disarm() {
+            self.remake();
+        }
+    }
+
+    /// History on disk's worker is done: true when the page shows something new (the count, or
+    /// what the clear said).
+    pub fn history_poll(&mut self) -> bool {
+        let changed = self.draft.history.disk.poll();
+        if changed {
+            self.remake();
+        }
+        changed
     }
 
     /// The forms were made from an older draft (a list changed, Cancel, Reset, Save): make them
@@ -1240,6 +1267,8 @@ impl SettingsPage {
     }
 
     fn hit_done(&mut self, hit: Hit) -> Outcome {
+        // a press of the bar, the rail or a result forgets Clear History's first press
+        self.disarm();
         match hit {
             Hit::Back => {
                 if self.draft.dirty() {
@@ -1424,9 +1453,17 @@ impl SettingsPage {
             return Outcome::None;
         }
         match &k.name {
-            Some(name) => self.key(name, k.mods, k.text.as_deref()),
+            Some(name) => self.key_held(name, k.mods, k.text.as_deref(), k.repeat),
             None => Outcome::Unused,
         }
+    }
+
+    /// A key, `repeat` when it is a held key's repeat (which never presses Clear History).
+    pub fn key_held(&mut self, key: &KeyName, mods: Mods, typed: Option<&str>, repeat: bool) -> Outcome {
+        self.key_repeat = repeat;
+        let out = self.key(key, mods, typed);
+        self.key_repeat = false;
+        out
     }
 
     /// A key. `typed` is the text it produced.
@@ -1600,6 +1637,7 @@ impl SettingsPage {
     /// What the box holds changed: find the settings it names. One the page does not show (the
     /// AI's web lookup, with no provider chosen) is not offered.
     pub fn found(&mut self, _before: &str) {
+        self.disarm();
         let ai_off = self.draft.env.ai.provider == sprawl_advisor::config::Provider::Off;
         self.hits = settings_data::find(self.find.text()).into_iter().filter(|h| !(ai_off && h.2 == "aiWebLookup")).collect();
         self.pick = 0;
@@ -1675,6 +1713,7 @@ impl SettingsPage {
     fn changed(&mut self, slot: Option<&Slot>, value: Value) -> Outcome {
         let Some(slot) = slot else { return Outcome::Redraw };
         self.note = None;
+        self.disarm();
         let text = match &value {
             Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
             Value::Choice(i) => i.to_string(),
@@ -1720,6 +1759,10 @@ impl SettingsPage {
 
     fn pressed(&mut self, slot: Option<&Slot>, press: Option<ControlPress>) -> Outcome {
         let Some(slot) = slot else { return Outcome::Redraw };
+        // Clear History is armed by its first press only until anything else is pressed
+        if *slot != Slot::Act(Act::HistoryClear) {
+            self.disarm();
+        }
         match slot {
             Slot::Item(key, i) => {
                 let mut paths = sprawl_advisor::program_folders::parse(self.draft.get(key)).unwrap_or_default();
@@ -1754,6 +1797,16 @@ impl SettingsPage {
             }
             Slot::Act(a @ (Act::OpenRoaming | Act::OpenLocal | Act::OpenBrowserBackups)) => Outcome::Open(*a),
             Slot::Backup(i) => Outcome::AskPutBack(*i),
+            Slot::Act(Act::HistoryClear) => {
+                self.note = None;
+                if let Some(said) = self.draft.history.press(self.key_repeat) {
+                    self.note = Some((said, false));
+                }
+                // the button's words change (and the confirmation shows): the keyboard stays on it
+                self.remake();
+                self.reveal = Some("historyDisk");
+                Outcome::Redraw
+            }
             Slot::KeepItem(path) => {
                 self.note = None;
                 Outcome::Keep(crate::tabs::KeepEdit::Remove(std::path::PathBuf::from(path)))
@@ -1786,6 +1839,7 @@ impl SettingsPage {
     /// is shown, in its group, with why; the draft is kept. After a save the forms show the
     /// settings as written (a list another window changed meanwhile holds both windows' items).
     pub fn save(&mut self) -> Outcome {
+        self.disarm();
         if let Some(bad) = self.draft.invalid() {
             self.open(bad.sec);
             self.group = bad.group;
@@ -1998,6 +2052,268 @@ mod tests {
     fn open(r: &mut Rig, sec: Sec) {
         r.page.open(Sec::ALL.iter().position(|s| *s == sec).unwrap());
         r.draw();
+    }
+
+    /// History on disk's row as the form has it: the button's words (empty while a worker runs:
+    /// its pill is there instead; None for the row with no button), and the paragraph under it,
+    /// as one text and as the lines it wrapped into.
+    struct HistoryRow {
+        button: Option<String>,
+        help: String,
+        text: String,
+        lines: Vec<String>,
+        /// How many rows stand between the row and the next heading: the paragraph alone.
+        under: usize,
+    }
+
+    fn history_row(p: &mut SettingsPage) -> HistoryRow {
+        use mdshared_ui::settings::Row;
+        let mut found = None;
+        p.each_shown(|b| {
+            let rows = b.form.rows();
+            let Some(at) = rows.iter().position(|r| matches!(r, Row::Action { label, .. } | Row::Text { label, .. } if label == "History on disk")) else { return };
+            let (button, help) = match &rows[at] {
+                Row::Action { button, .. } => (Some(button.clone()), String::new()),
+                Row::Text { help, .. } => (None, help.clone()),
+                _ => unreachable!(),
+            };
+            let under = rows[at + 1..].iter().take_while(|r| !matches!(r, Row::Header(_))).count();
+            let (text, id) = match &rows[at + 1] {
+                Row::Toggle { label, id, .. } => (label.clone(), *id),
+                other => panic!("the paragraph follows the row: {other:?}"),
+            };
+            let lines = b.form.paragraph_lines(id).map(<[String]>::to_vec).unwrap_or_default();
+            found = Some(HistoryRow { button, help, text, lines, under });
+        });
+        found.expect("the History on disk row is shown")
+    }
+
+    /// The page's History on disk workers, waited for and taken in.
+    fn history_done(r: &mut Rig) {
+        let h = &mut r.page.draft.history;
+        for job in std::mem::take(&mut h.counts).into_iter().chain(std::mem::take(&mut h.clears)) {
+            job.join().unwrap();
+        }
+        assert!(r.page.history_poll());
+        r.draw();
+    }
+
+    const HELP: &str = "Clear deletes every saved snapshot; scans you make later are kept again if history is on.";
+
+    /// A store of the test's own with scans of `names` saved, and the page on it.
+    fn history_rig(names: &[&str]) -> (Rig, std::path::PathBuf, std::path::PathBuf) {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        let root = r.root.clone().unwrap();
+        let base = root.join("Local").join("Sprawl").join("snapshots");
+        for name in names {
+            save_scan(&root, &base, name, 600);
+        }
+        r.page.draft.history = crate::settings_data::HistoryLink { base: Some(base.clone()), ..Default::default() };
+        (r, root, base)
+    }
+
+    /// The scanned folders History holds, as the store spells them.
+    fn scanned(base: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut roots: Vec<_> = sprawl_advisor::history::list(base).into_iter().map(|e| e.root).collect();
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    /// Saves a scan of folder `name` under `root`; the folder as the scan spells it (the long
+    /// form, where a CI runner's TEMP is an 8.3 short path).
+    fn save_scan(root: &std::path::Path, base: &std::path::Path, name: &str, ago: u64) -> std::path::PathBuf {
+        let data = root.join(name);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("f.bin"), name.as_bytes()).unwrap();
+        let tree = sprawl_core::scan(&data, |_| {}).unwrap();
+        sprawl_advisor::history::prepare(&tree, std::time::SystemTime::now() - std::time::Duration::from_secs(ago), false).save(base, u64::MAX).unwrap();
+        tree.root_path
+    }
+
+    fn clear_button(r: &mut Rig) -> Rect {
+        let row = r.page.row_rect("historyDisk").unwrap();
+        Rect::new(row.right() - 60.0, row.y, 40.0, row.h)
+    }
+
+    /// Settings > History > History on disk on a store of the test's own: counted when the
+    /// section opens; the first press of Clear counts again and arms on that count, so the
+    /// confirmation includes what was saved since; anything else pressed forgets it; the second
+    /// press deletes what was confirmed, says so and counts again. The help line is always
+    /// there, the rest under it in the same block; with nothing to clear, what History holds
+    /// stays under the label.
+    #[test]
+    fn clear_history_counts_again_asks_twice_says_what_goes_and_clears_it() {
+        let (mut r, root, base) = history_rig(&["a", "b"]);
+        r.page.draft.history.gap = std::time::Duration::ZERO;
+        open(&mut r, Sec::History);
+        assert_eq!(history_row(&mut r.page).button, None, "no button while History is being counted");
+        history_done(&mut r);
+        let row = history_row(&mut r.page);
+        assert_eq!((row.button.as_deref(), row.text.as_str(), row.under), (Some("Clear"), HELP, 1));
+        // saved after the section counted: the first press counts again
+        let c = save_scan(&root, &base, "c", 300);
+        let button = clear_button(&mut r);
+        r.click(button);
+        assert!(r.page.draft.history.disk.arming());
+        assert_eq!(history_row(&mut r.page).button.as_deref(), Some(""), "Counting... in the button's place, not pressable");
+        history_done(&mut r);
+        let row = history_row(&mut r.page);
+        assert_eq!(row.button.as_deref(), Some("Press again to delete them all"));
+        let (help, confirm) = row.text.split_once('\n').unwrap();
+        assert_eq!(help, HELP, "the help line stays");
+        let roots = scanned(&base);
+        assert_eq!(roots.len(), 3);
+        assert!(roots.contains(&c), "the folders as the scans spell them");
+        let folders = format!("{}, {} and {}", roots[0].display(), roots[1].display(), roots[2].display());
+        assert!(confirm.starts_with("Deletes 3 snapshots, ") && confirm.ends_with(&format!("They are the History of {folders}.")), "{confirm}");
+        assert_eq!(row.under, 1, "one block under the row");
+        // another press forgets it
+        r.toggle("snapshots");
+        let row = history_row(&mut r.page);
+        assert_eq!((row.button.as_deref(), row.text.as_str()), (Some("Clear"), HELP), "forgotten");
+        assert_eq!(sprawl_advisor::history::list(&base).len(), 3, "nothing deleted");
+        // twice: cleared, said, and counted again
+        let button = clear_button(&mut r);
+        r.click(button);
+        history_done(&mut r);
+        r.click(button);
+        assert!(r.page.draft.history.disk.clearing());
+        assert_eq!(history_row(&mut r.page).button.as_deref(), Some(""), "Clearing... in the button's place; the label is not greyed");
+        history_done(&mut r);
+        assert!(sprawl_advisor::history::list(&base).is_empty());
+        let row = history_row(&mut r.page);
+        assert_eq!(row.button, None, "nothing left to clear");
+        assert_eq!(row.help, "0 snapshots, 0 bytes", "what History holds, under the label as before");
+        assert_eq!(row.text, format!("{HELP}\nDeleted 3 snapshots of History."));
+    }
+
+    /// History holds only files in a folder it can't place: no Clear (it would delete none),
+    /// and the block says where they are.
+    #[test]
+    fn only_files_history_cannot_place_show_no_clear_and_say_where() {
+        let (mut r, root, base) = history_rig(&[]);
+        let stray = base.join("0123456789abcdef");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("root.txt"), root.join("elsewhere").display().to_string()).unwrap();
+        std::fs::write(stray.join("1700000000.fo.dtsn"), b"whose?").unwrap();
+        open(&mut r, Sec::History);
+        history_done(&mut r);
+        let row = history_row(&mut r.page);
+        assert_eq!(row.button, None, "nothing Clear would delete");
+        assert!(row.help.starts_with("1 snapshot"), "{}", row.help);
+        let (help, note) = row.text.split_once('\n').unwrap();
+        assert_eq!(help, HELP);
+        assert!(note.starts_with("Nothing to clear: 1 snapshot file in ") && note.contains("0123456789abcdef"), "{note}");
+        assert_eq!(row.under, 1, "one block under the row");
+    }
+
+    /// Every press that 1.0.16 lets forget Clear's first press forgets it here: a setting, Save
+    /// (its button and Ctrl+S), Reset, Cancel, Back, typing in Find, another section or group.
+    #[test]
+    fn every_other_press_forgets_clear_historys_first_press() {
+        use sprawl_advisor::history::Counted;
+        use sprawl_shell::history_disk::HistoryDisk;
+        let ctrl_s = |p: &mut SettingsPage| { p.key(&KeyName::Char('s'), Mods { ctrl: true, ..Mods::default() }, None); };
+        type Press<'a> = (&'a str, &'a dyn Fn(&mut Rig));
+        let presses: [Press; 10] = [
+            ("a setting", &|r| { r.toggle("snapshots"); }),
+            ("Save", &|r| { r.page.hit_done(Hit::Save); }),
+            ("Ctrl+S", &|r| ctrl_s(&mut r.page)),
+            ("Reset", &|r| { r.page.hit_done(Hit::Reset); }),
+            ("Cancel", &|r| { r.page.hit_done(Hit::Cancel); }),
+            ("Back to Sprawl", &|r| { r.page.hit_done(Hit::Back); }),
+            ("typing in Find", &|r| r.page.find_text("snap")),
+            ("another section", &|r| { r.page.hit_done(Hit::Section(0)); }),
+            ("another group", &|r| { r.page.hit_done(Hit::Sub(1)); }),
+            ("Save while nothing changed", &|r| { r.page.save(); }),
+        ];
+        for (what, press) in presses {
+            let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+            open(&mut r, Sec::History);
+            r.page.draft.history.disk = HistoryDisk::picture_armed(Counted::stand_in(2, 20, vec![std::path::PathBuf::from(r"D:\Data")], Vec::new()));
+            r.page.remake();
+            r.draw();
+            assert_eq!(history_row(&mut r.page).button.as_deref(), Some("Press again to delete them all"));
+            press(&mut r);
+            assert!(!r.page.draft.history.disk.armed(), "{what} forgets the first press");
+        }
+    }
+
+    /// The second click of a double-click, and a held key's repeat, never clear; a press after
+    /// the double-click time does.
+    #[test]
+    fn a_double_click_or_a_held_enter_does_not_clear_history() {
+        let (mut r, _, base) = history_rig(&["a"]);
+        r.page.draft.history.gap = std::time::Duration::from_secs(30);
+        open(&mut r, Sec::History);
+        history_done(&mut r);
+        let button = clear_button(&mut r);
+        r.click(button);
+        history_done(&mut r);
+        assert!(r.page.draft.history.disk.armed());
+        r.click(button);
+        assert!(r.page.draft.history.clears.is_empty() && r.page.draft.history.disk.armed(), "the double-click's second click is ignored");
+        // the keyboard on the button: a held Enter's repeat is ignored, a fresh press (once the
+        // double-click time is over) clears
+        let id = r.page.built[r.page.sec].as_ref().unwrap().id_of("historyDisk").unwrap();
+        r.page.built[r.page.sec].as_mut().unwrap().form.focus_row(id);
+        r.page.draft.history.gap = std::time::Duration::ZERO;
+        r.page.key_held(&KeyName::Enter, Mods::default(), None, true);
+        assert!(r.page.draft.history.clears.is_empty() && r.page.draft.history.disk.armed(), "a held key's repeat is ignored");
+        r.draw();
+        r.page.built[r.page.sec].as_mut().unwrap().form.focus_row(id);
+        r.page.key_held(&KeyName::Enter, Mods::default(), None, false);
+        assert!(r.page.draft.history.disk.clearing(), "a fresh Enter clears");
+        history_done(&mut r);
+        assert!(sprawl_advisor::history::list(&base).is_empty());
+    }
+
+    /// Every state of History on disk at the first window size and the smallest, in both looks
+    /// and scales: the explanation is one block that wraps into its card (no line of it wider
+    /// than the card, no line between its lines), and the section needs no scrollbar.
+    #[test]
+    fn every_history_on_disk_state_fits_its_card_without_a_scrollbar() {
+        for size in [(1360.0, 860.0), crate::page::MIN_SIZE] {
+            for dark in [true, false] {
+                for scale in [1.0, 1.5] {
+                    for step in crate::settings_host::HISTORY_STEPS.iter().copied().chain([""]) {
+                        let mut r = Rig::new(size, scale, dark);
+                        crate::settings_host::picture_history(&mut r.page, step);
+                        open(&mut r, Sec::History);
+                        r.draw();
+                        let row = history_row(&mut r.page);
+                        assert_eq!(row.under, 1, "{step} {size:?}: one block under the row");
+                        assert!(!row.lines.is_empty() && row.lines.len() >= row.text.lines().count(), "{step}: {:?}", row.lines);
+                        let squeeze = |t: &str| t.split_whitespace().collect::<String>();
+                        assert_eq!(squeeze(&row.lines.join(" ")), squeeze(&row.text), "{step}: every word shown");
+                        let room = r.page.row_rect("historyDisk").unwrap().w - 28.0;
+                        let mut gfx = Gfx::new();
+                        let mut bmp = mdshared_text::Bitmap::new(8, 8);
+                        let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                        for l in &row.lines {
+                            assert!(p.measure(Face::Ui, 13.0, l) <= room + 0.5, "{step} {size:?} {scale}: {l:?} is cut");
+                        }
+                        assert!(!r.page.scrolls(), "{step} {size:?} {dark} {scale} has a scrollbar");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A picture's page has no snapshots folder: its first press of Clear is refused, says so,
+    /// and nothing is counted or deleted.
+    #[test]
+    fn a_pictures_clear_history_is_refused_at_the_first_press() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, false);
+        open(&mut r, Sec::History);
+        assert_eq!(history_row(&mut r.page).button.as_deref(), Some("Clear"));
+        assert!(r.page.draft.history.counts.is_empty(), "nothing to count");
+        r.page.pressed(Some(&Slot::Act(Act::HistoryClear)), None);
+        r.draw();
+        assert_eq!(history_row(&mut r.page).button.as_deref(), Some("Clear"), "not armed");
+        assert!(r.page.draft.history.counts.is_empty() && r.page.draft.history.clears.is_empty() && !r.page.draft.history.disk.armed());
+        assert_eq!(r.page.note.as_ref().map(|n| n.0.as_str()), Some("Clear can't run: Sprawl has no snapshots folder here, so there is nothing to clear."));
     }
 
     #[test]
@@ -3305,6 +3621,81 @@ mod tests {
             let put_back = put_back_button(&mut r.page, 0).expect("Put back is drawn");
             assert!((remove.right() - add.right()).abs() < 1.0, "Remove {remove:?} and Add {add:?} ({scale})");
             assert!((put_back.right() - add.right()).abs() < 1.0, "Put back {put_back:?} and Add {add:?} ({scale})");
+        }
+    }
+
+    /// The Next of every paged list (Keep list, backups, program folders, drives) ends where
+    /// that list's own buttons end, at scales 1 and 1.5; the last page has Previous only, and
+    /// Previous turns back.
+    #[test]
+    fn the_paged_lists_next_lines_up_with_their_buttons() {
+        let next_of = |page: &mut SettingsPage, list: &'static str| page.find_shown(|b| {
+            let id = b.slots.iter().position(|s| *s == Slot::Pages(list))? as u32 + 1;
+            let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+            Some((b.form.slot_rect(at, CtlSlot::Button), b.form.slot_rect(at, CtlSlot::Pill)))
+        });
+        let kept: Vec<String> = (1..=6).map(|i| format!("D:\\Kept {i}")).collect();
+        let folders: Vec<String> = (1..=6).map(|i| format!("D:\\Programs\\Suite {i}")).collect();
+        for scale in [1.0, 1.5] {
+            // Cleaning: the Keep list against its Add, the backups against their Put back (one
+            // long list at a time, so each group shows)
+            let cleaning = |kept: Vec<String>, backups: usize| {
+                let mut r = Rig::new((1360.0, 860.0), scale, true);
+                r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+                r.page.draft.env.kept = Some(kept);
+                r.page.draft.env.backups = Some(settings_data::demo_backups(backups));
+                r.page.remake();
+                open(&mut r, Sec::Cleaning);
+                r.draw();
+                r
+            };
+            let mut r = cleaning(kept.clone(), 2);
+            let add = r.page.find_shown(|b| {
+                let id = b.slots.iter().position(|s| *s == Slot::KeepAdd)? as u32 + 1;
+                let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+                Some(b.form.slot_rect(at, CtlSlot::Button)).filter(|r| r.w > 0.0)
+            }).expect("Add is drawn");
+            let (next, back) = next_of(&mut r.page, "neverTouch").expect("the Keep list is paged");
+            assert!(next.w > 0.0 && back.w == 0.0, "Next only on the first page ({scale})");
+            assert!((next.right() - add.right()).abs() < 1.0, "Keep list: Next {next:?} ends where Add {add:?} does ({scale})");
+            let mut r = cleaning(Vec::new(), 6);
+            let put_back = put_back_button(&mut r.page, 0).expect("Put back is drawn");
+            let (next, back) = next_of(&mut r.page, "registryBackups").expect("the backups are paged");
+            assert!(next.w > 0.0 && back.w == 0.0, "Next only on the first page ({scale})");
+            assert!((next.right() - put_back.right()).abs() < 1.0, "backups: Next {next:?} ends where Put back {put_back:?} does ({scale})");
+            // the backups' last page: Previous only, and it turns back
+            let (next, _) = next_of(&mut r.page, "registryBackups").unwrap();
+            r.click(next);
+            let (next, back) = next_of(&mut r.page, "registryBackups").unwrap();
+            assert!(next.w == 0.0 && back.w > 0.0, "the last page has Previous only ({scale})");
+            r.click(back);
+            assert!(put_back_button(&mut r.page, 0).is_some(), "back on the first page ({scale})");
+            // Scanning: the program folders, against their Remove
+            let mut r = Rig::new((1360.0, 860.0), scale, true);
+            r.page.draft.set("programFolders", folders.join(";"));
+            r.page.remake();
+            open(&mut r, Sec::Scanning);
+            r.draw();
+            let remove = r.page.find_shown(|b| {
+                let id = b.slots.iter().position(|s| matches!(s, Slot::Item("programFolders", 0)))? as u32 + 1;
+                let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+                drawn_button(b, at)
+            }).expect("Remove is drawn");
+            let (next, _) = next_of(&mut r.page, "programFolders").unwrap();
+            assert!((next.right() - remove.right()).abs() < 1.0, "programFolders: Next {next:?} ends where Remove {remove:?} does ({scale})");
+            // Search: the drives, against their switches
+            let mut r = Rig::new((1360.0, 860.0), scale, true);
+            r.page.draft.env.drives = (0..10u8).map(|i| (format!("{}:\\", (b'D' + i) as char), format!("Disk {}", i + 1))).collect();
+            r.page.remake();
+            open(&mut r, Sec::Search);
+            r.draw();
+            let switch = r.page.find_shown(|b| {
+                let id = b.slots.iter().position(|s| matches!(s, Slot::Drive(_)))? as u32 + 1;
+                let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+                Some(b.form.control_rect(at)).filter(|r| r.w > 0.0)
+            }).expect("a drive's switch is drawn");
+            let (next, _) = next_of(&mut r.page, "searchDrivesOn").unwrap();
+            assert!((next.right() - switch.right()).abs() < 1.0, "searchDrivesOn: Next {next:?} ends where the switch {switch:?} does ({scale})");
         }
     }
 
