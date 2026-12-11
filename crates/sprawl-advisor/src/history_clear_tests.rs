@@ -233,6 +233,28 @@ fn a_clear_that_cannot_mark_itself_deletes_nothing() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A mark that fails once and would work on the next snapshot isn't tried again: nothing is
+/// deleted, and the Clear says so truly.
+#[test]
+fn a_mark_that_fails_once_is_not_tried_again() {
+    let (dir, base) = scratch("clear-mark-once");
+    for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
+        let root = dir.join(name).display().to_string();
+        prepare(&round(&root, i as u64), ago(600), false).save(&base, u64::MAX).unwrap();
+    }
+    let tries = Cell::new(0);
+    let flaky = |b: &Path| {
+        tries.set(tries.get() + 1);
+        if tries.get() == 1 { Err(io::Error::other("the first try fails")) } else { mark_cleared(b) }
+    };
+    let err = clear_marking(&base, &|_| true, &flaky).expect_err("the mark failed");
+    assert!(err.to_string().contains("nothing was deleted"), "{err}");
+    assert_eq!(tries.get(), 1, "tried once");
+    assert_eq!(list(&base).len(), 3, "nothing deleted");
+    assert!(!base.join(CLEARED_MARK).exists(), "and no mark");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// A mark ahead of the clock (the clock was set back since the clear) doesn't stop saves.
 #[test]
 fn a_mark_from_the_future_does_not_stop_history() {

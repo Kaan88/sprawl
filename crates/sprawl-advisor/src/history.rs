@@ -1191,6 +1191,11 @@ pub fn clear_counted(base: &Path, counted: &Counted) -> io::Result<Cleared> {
 }
 
 fn clear_with(base: &Path, shown: &dyn Fn(&Entry) -> bool) -> io::Result<Cleared> {
+    clear_marking(base, shown, &mark_cleared)
+}
+
+/// [`clear_with`], marking with `mark` ([`mark_cleared`]; a test's own to make it fail).
+fn clear_marking(base: &Path, shown: &dyn Fn(&Entry) -> bool, mark: &dyn Fn(&Path) -> io::Result<()>) -> io::Result<Cleared> {
     crate::require_write()?;
     let Some(base) = existing_store(base)? else { return Ok(Cleared::default()); };
     let _turn = try_lock(&base.path).map_err(|e| match e.raw_os_error() {
@@ -1216,8 +1221,13 @@ fn clear_with(base: &Path, shown: &dyn Fn(&Entry) -> bool) -> io::Result<Cleared
     let unmarked = std::cell::RefCell::new(None);
     let plan = Plan { remove, promote: Vec::new() };
     let deleted = apply_with(&entries, &plan, &check, promote, |e, check| {
+        // once the mark failed nothing is deleted, nor marked again: a mark that works on a
+        // later try would delete the rest while the error says nothing was
+        if unmarked.borrow().is_some() {
+            return Err(io::Error::other("not marked"));
+        }
         if !marked.get() {
-            if let Err(err) = mark_cleared(&base.path) {
+            if let Err(err) = mark(&base.path) {
                 let why = io::Error::new(err.kind(), format!("History couldn't mark itself cleared, so nothing was deleted: {err}"));
                 *unmarked.borrow_mut() = Some(why);
                 return Err(io::Error::other("not marked"));
@@ -1233,7 +1243,7 @@ fn clear_with(base: &Path, shown: &dyn Fn(&Entry) -> bool) -> io::Result<Cleared
         if marked.get() { unmark(&base.path, before); }
     } else {
         // and again, for a scan accepted while this ran (the first mark holds if this one fails)
-        let _ = mark_cleared(&base.path);
+        let _ = mark(&base.path);
     }
     Ok(Cleared { deleted, left: total - deleted, unknown, newer, held })
 }
