@@ -41,7 +41,8 @@ fn installed_dirs(root: &Path) -> Option<HashSet<String>> {
 }
 
 pub fn find(tree: &Tree, facts: &Facts, min: u64) -> Vec<Finding> {
-    if tree.method == sprawl_core::ScanMethod::Csv { return Vec::new(); }
+    // the libraries' manifests are read from disk
+    if tree.method == sprawl_core::ScanMethod::Csv || !crate::live::may("game libraries") { return Vec::new(); }
     let mut out = Vec::new();
     let mut stack = vec![ROOT];
     let mut libraries = 0;

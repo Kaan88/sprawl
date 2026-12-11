@@ -63,6 +63,43 @@ pub mod used;
 pub mod versions;
 pub mod recycle;
 
+/// The reads of this machine an analysis makes beyond the scan and the rule packs it is handed
+/// (each by the name [`watch`](live::watch) gives it): the scanning exclusions in Settings, the
+/// known folders, an on-disk check of each finding, the compression probe (it opens files to
+/// measure them), the fixed drives' free space, the files' last-access times, git, version
+/// managers' settings, archives' indexes, installer packages and versions, and game libraries'
+/// manifests. A sealed analysis ([`advise_report_sealed`]) makes none.
+/// [`live::watch`] shows a test which were asked for on its thread, and answers each with
+/// nothing meanwhile, so the test itself reads none of them.
+pub mod live {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SEEN: RefCell<Option<Vec<&'static str>>> = const { RefCell::new(None) };
+    }
+
+    /// Run `f`, noting each read of this machine asked for on this thread while it runs (each
+    /// answered with nothing).
+    pub fn watch<R>(f: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
+        let before = SEEN.with(|s| s.borrow_mut().replace(Vec::new()));
+        let r = f();
+        let seen = SEEN.with(|s| std::mem::replace(&mut *s.borrow_mut(), before)).unwrap_or_default();
+        (r, seen)
+    }
+
+    /// A read of `what` is about to be made: false while [`watch`] looks (it is noted, and the
+    /// caller answers with nothing).
+    pub(crate) fn may(what: &'static str) -> bool {
+        SEEN.with(|s| match s.borrow_mut().as_mut() {
+            Some(seen) => {
+                seen.push(what);
+                false
+            }
+            None => true,
+        })
+    }
+}
+
 /// "Work offline" (Settings > Network): while set, nothing leaves this PC. Every HTTP request
 /// (update check, community cleaners, AI providers, web lookups) and Claude Code are refused.
 pub static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -280,7 +317,20 @@ pub fn advise_all(tree: &Tree, packs: &[RulePack], facts: &facts::Facts) -> (Vec
 
 /// Run the rules, with the caller's stop signal for live compression verification.
 fn advise_all_until(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, stop: impl Fn() -> bool + Send + Clone + 'static) -> (Vec<Finding>, Vec<(Finding, safety::Rejection)>) {
-    let never = safety::Never::default_list();
+    advise_all_in(tree, packs, facts, stop, true)
+}
+
+/// [`advise_all_until`]; `live` false for a sealed analysis, which reads nothing of the machine
+/// beyond the scan: no scanning exclusions or known folders (its never-list is
+/// [`safety::Never::sealed`], which checks nothing on disk either), no compression probe, no
+/// fixed drives (so no "move it to another drive"), no last-access times, and none of the
+/// finders that read files to find anything (git, version managers, archives' indexes,
+/// installer packages and versions, game libraries). The finders that keep a never-list use
+/// this one, made once.
+fn advise_all_in(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, stop: impl Fn() -> bool + Send + Clone + 'static, live: bool) -> (Vec<Finding>, Vec<(Finding, safety::Rejection)>) {
+    let never = if live { safety::Never::default_list() } else { safety::Never::sealed() };
+    // a finder that reads files to find anything, run only in an analysis that may
+    let read = |f: &dyn Fn() -> Vec<Finding>| if live { f() } else { Vec::new() };
     let mut found = rules::run(tree, packs);
     for f in &mut found {
         // F3: WSL's and Docker's disk files become a shrink Sprawl runs when ticked
@@ -295,20 +345,20 @@ fn advise_all_until(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, stop:
         .into_iter()
         // D: old worktrees, git history to pack, clones to download again (before the build
         // outputs inside them)
-        .chain(devgit::find(tree, &projects, tuning::get(&tuning::PROJECT_IDLE_DAYS)))
+        .chain(read(&|| devgit::find(tree, &projects, tuning::get(&tuning::PROJECT_IDLE_DAYS))))
         .chain(projects::build_outputs(tree, &projects, facts, tuning::get(&tuning::PROJECT_IDLE_DAYS), 100 << 20))
         .chain(anomaly::find(tree))
-        .chain(versions::find(tree, &projects, &facts.apps))
+        .chain(read(&|| versions::find(tree, &projects, &facts.apps)))
         // A3: copies the scan alone shows (same name and size; whole folders), nothing read
-        .chain(dupes::likely(tree, tuning::get(&tuning::DUPES_MIN_MB) << 20, 1 << 30))
+        .chain(dupes::likely_under(tree, tuning::get(&tuning::DUPES_MIN_MB) << 20, 1 << 30, &never))
         // A2: what things are, by their layout (an archive already extracted beside it)
-        .chain(kinds::archives(tree, 50 << 20))
-        .chain(installers::find(tree, facts, 10 << 20))
-        .chain(exe_installers::find(tree, facts, 10 << 20))
-        .chain(game_leftovers::find(tree, facts, 50 << 20))
-        .chain(remedies::compact_until(tree, stop))
+        .chain(read(&|| kinds::archives_under(tree, 50 << 20, &never)))
+        .chain(read(&|| installers::find_under(tree, facts, 10 << 20, &never)))
+        .chain(read(&|| exe_installers::find_under(tree, facts, 10 << 20, &never)))
+        .chain(read(&|| game_leftovers::find(tree, facts, 50 << 20)))
+        .chain(if live { remedies::compact_until(tree, stop) } else { Vec::new() })
         .chain(remedies::onedrive(tree))
-        .chain(remedies::moves(tree, &hidden::fixed_drives()));
+        .chain(if live { remedies::moves(tree, &hidden::fixed_drives()) } else { Vec::new() });
     for f in extra {
         if seen.insert(f.path.to_string_lossy().to_lowercase()) {
             found.push(f);
@@ -316,7 +366,7 @@ fn advise_all_until(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, stop:
     }
     // caches of programs built on Chromium, known by their folder; then caches of programs no
     // cleaner knows, last, so a known one names them first
-    for f in chromium::find(tree, facts, &seen, cleaners::part_min()) {
+    for f in chromium::find_in(tree, facts, &seen, cleaners::part_min(), &never) {
         if seen.insert(f.path.to_string_lossy().to_lowercase()) {
             found.push(f);
         }
@@ -327,7 +377,7 @@ fn advise_all_until(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, stop:
         }
     }
     // folders left by applications that are gone: last, with everything else already known
-    for f in leftovers::find(tree, facts, &seen) {
+    for f in leftovers::find_under(tree, facts, &seen, &never) {
         if seen.insert(f.path.to_string_lossy().to_lowercase()) {
             found.push(f);
         }
@@ -335,7 +385,7 @@ fn advise_all_until(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, stop:
     // big things nothing changed in for a year, as information: what a person looks at first on
     // a drive of games, media or backups, where no rule knows a cache. After everything else,
     // so nothing is said twice.
-    for f in stale::find(tree, facts, &seen) {
+    for f in stale::find_under(tree, facts, &seen, &never, live) {
         if seen.insert(f.path.to_string_lossy().to_lowercase()) {
             found.push(f);
         }
@@ -378,6 +428,13 @@ pub fn advise_report(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, priv
 pub fn advise_report_until(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, privacy_cleaners: bool, stop: impl Fn() -> bool + Send + Clone + 'static) -> Advice {
     let places = if privacy_cleaners { privacy::Places::current() } else { None };
     advise_report_in(tree, packs, facts, privacy_cleaners, places.as_ref(), std::env::var_os("USERPROFILE").as_deref().map(Path::new), "", stop)
+}
+
+/// [`advise_report`] for a run that reads none of the user's (a picture's, a timed run's): the
+/// tree and `packs` only, never the privacy parts, and none of the machine's [`live`] reads.
+pub fn advise_report_sealed(tree: &Tree, packs: &[RulePack], facts: &facts::Facts, stop: impl Fn() -> bool + Send + Clone + 'static) -> Advice {
+    let (findings, held) = advise_all_in(tree, packs, facts, stop, false);
+    Advice { findings, held, ..Advice::default() }
 }
 
 /// The Cleaners findings of an isolated fixture. Its scan, rule packs and profile locations
@@ -455,6 +512,34 @@ pub(crate) mod fixtures {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// A sealed analysis asks for none of the machine's reads beyond the scan; the live one asks
+    /// for each (the watch answers them with nothing, so this test reads none).
+    #[test]
+    fn a_sealed_analysis_reads_nothing_of_the_machine() {
+        let dir = fixtures::dir("sprawl-sealed-analysis");
+        std::fs::create_dir_all(dir.join("Cache")).unwrap();
+        std::fs::write(dir.join(r"Cache\data"), [1u8; 4096]).unwrap();
+        // two copies the scan alone shows (sized, nothing written): a finding every analysis
+        // makes, so its checks run
+        for copy in ["a", "b"] {
+            std::fs::create_dir_all(dir.join(copy)).unwrap();
+            std::fs::File::create(dir.join(copy).join("movie.mkv")).unwrap().set_len(300 << 20).unwrap();
+        }
+        let tree = sprawl_core::scan(&dir, |_| {}).unwrap();
+        let facts = facts::Facts::from_apps(Vec::new());
+        let packs = [RulePack::builtin()];
+        let (sealed, seen) = live::watch(|| advise_report_sealed(&tree, &packs, &facts, || false));
+        assert!(seen.is_empty(), "{seen:?}");
+        let copies = |a: &Advice| a.findings.iter().chain(a.held.iter().map(|(f, _)| f)).any(|f| f.title.contains("copies of movie.mkv"));
+        assert!(copies(&sealed), "the scan's own findings are still made");
+        let (live_advice, mut seen) = live::watch(|| advise_report_until(&tree, &packs, &facts, false, || false));
+        assert!(copies(&live_advice));
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen, ["compression probe", "fixed drives", "game libraries", "git", "installer packages", "installer versions", "known folders", "last-access times", "on-disk checks", "scanning exclusions", "version managers", "zip indexes"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn local_writes_replace_the_name_never_what_it_links_to() {

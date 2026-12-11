@@ -31,7 +31,7 @@ use sprawl_shell::cleaners_logic::{OwnFailed, PV_HELD, PV_NONE, PV_SUB};
 use sprawl_shell::cleanup_logic::key;
 
 use crate::cleaners_page::{is_registry_row, joined, CleanersPage, Entry, Geo, Hit, Piece, Sel, TagTone, Tone};
-use crate::cleaners_page::{NOT_HERE_PREVIEW, NOT_HERE_REVIEW, WHY_BUSY, WHY_FETCH_OFF, WHY_NOT_READ, WHY_NO_USUAL, WHY_OFFLINE};
+use crate::cleaners_page::{WHY_BUSY, WHY_COUNTING, WHY_NOTHING_TICKED, WHY_FETCH_OFF, WHY_NOT_READ, WHY_NO_USUAL, WHY_OFFLINE};
 use crate::listing::size;
 use crate::look::Ink;
 use crate::tabs::{Body, Frame};
@@ -287,6 +287,16 @@ impl D<'_, '_> {
         }
     }
 
+    /// A tick, drawn disabled while the ticks are frozen (a clean-up or another file operation
+    /// runs, `frozen` why): a press on it then says why.
+    fn tick_unless_running(&mut self, cx: f32, cy: f32, state: TickState, hit: Hit, frozen: Option<&str>) {
+        self.tick(cx, cy, state, hit, frozen.is_none());
+        if let Some(why) = frozen {
+            let r = Rect::new((cx - 8.5).round(), (cy - 8.5).round(), 17.0, 17.0);
+            self.hits.push((r.inset(-5.0), Hit::Why(why.into())));
+        }
+    }
+
     /// A row's ground: lit when picked or under the pointer.
     fn row_ground(&mut self, r: Rect, picked: bool, hit: &Hit) {
         if picked {
@@ -386,6 +396,8 @@ pub fn draw(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     again |= clamp(&mut pg.list_scroll, lc, lh);
     again |= clamp(&mut pg.side_scroll, sc, sh);
     again |= clamp(&mut pg.rail_scroll, rc, rh);
+    let (shc, shh) = (geo.sheet_content, geo.sheet_list.h);
+    again |= clamp(&mut pg.flow.sheet_scroll, shc, shh);
     if again {
         p.frame(pane, 8.0, f.ink.card, f.pal.line);
         draw_once(pg, p, pane, f);
@@ -408,10 +420,20 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     let parts: Vec<BarPart> = kinds.iter().zip(&values).map(|(k, v)| BarPart::new(k.1 as f32, kind_colour(GROUPS[k.0]), GROUPS[k.0], v)).collect();
     let legend_w = pane.w - 32.0;
     let legend_h = if parts.is_empty() || pg.report().is_none() { 16.0 } else { stackbar::legend(d.p, Rect::new(0.0, 0.0, legend_w, 16.0), None, &parts).height };
-    let summary_h = SUMMARY_H.max(67.0 + legend_h + 11.0);
+    // while a clean-up runs or its result shows, the bar and the pane are the flow's
+    let flow_busy = pg.cleanup.running().is_some() || pg.cleanup.done().is_some();
+    // and the summary keeps the height it had at the flow's first draw: a read made under the
+    // result (at the run's end, after a Put back) can bring a kind more or one fewer, and the
+    // legend's wrap would move every button in the result. The legend shows the lines that
+    // fit; a new width lays it out again (the window moved everything anyway)
+    let summary_h = match pg.summary_held {
+        Some((w, h)) if flow_busy && w == legend_w => h,
+        _ => SUMMARY_H.max(67.0 + legend_h + 11.0),
+    };
+    pg.summary_held = flow_busy.then_some((legend_w, summary_h));
     let summary = Rect::new(pane.x, pane.y, pane.w, summary_h);
     let bar = Rect::new(pane.x, pane.bottom() - BAR_H, pane.w, BAR_H);
-    let bar_top = shared_bar(pg, &mut d, bar, &mut geo);
+    let bar_top = if flow_busy { bar.y } else { shared_bar(pg, &mut d, bar, &mut geo) };
     let body = Rect::new(pane.x, summary.bottom(), pane.w, (bar_top - summary.bottom()).max(0.0));
     let rail = Rect::new(body.x, body.y, RAIL_W.min(body.w * 0.3), body.h);
     let side = Rect::new(body.right() - SIDE_W.min(body.w * 0.34), body.y, SIDE_W.min(body.w * 0.34), body.h);
@@ -423,7 +445,9 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
     d.vline(rail.right() - 1.0, rail.y, rail.h);
     list_draw(pg, &mut d, list, &mut geo);
     d.vline(side.x, side.y, side.h);
-    side_draw(pg, &mut d, side, &mut geo);
+    if !flow_busy {
+        side_draw(pg, &mut d, side, &mut geo);
+    }
     // the goal box, with its own text and caret
     let goal = geo.goal;
     if goal.w > 0.0 {
@@ -435,11 +459,60 @@ fn draw_once(pg: &mut CleanersPage, p: &mut Painter, pane: Rect, f: &Frame) {
         field::draw(d.p, &gpal, goal, &mut pg.goal, look, f.view.caret_on && focused);
         d.hits.push((goal, Hit::Goal));
     }
-    geo.hits = d.hits;
-    geo.sel_top = d.sel_top;
-    geo.subs = d.subs;
     #[cfg(test)]
-    { geo.rendered_sizes = d.rendered_sizes; }
+    { geo.rendered_sizes = std::mem::take(&mut d.rendered_sizes); }
+    let D { p, hits, hover, held, sel_top, subs, .. } = d;
+    geo.hits = hits;
+    geo.sel_top = sel_top;
+    geo.subs = subs;
+    // the clean-up flow's pieces: the run and the result in the bar and the pane, the review
+    // as a sheet over the page (the same as the Advisor's)
+    if flow_busy || pg.sheet_open() {
+        let mut k = crate::kit::Kit { p, pal, t, hc: f.high_contrast, hits: std::mem::take(&mut geo.hits), hover, held };
+        // the run and the result in the pane, which scrolls (Put back and Check again are always
+        // reachable), with what the flow said last at its top
+        let view = Rect::new(side.x + 1.0, side.y, side.w - 1.0, side.h);
+        // what a press on a disabled control said (why), over what the flow said last
+        let said = crate::flow_draw::said_with(pg.note.as_deref(), pg.flow.said.as_deref());
+        let said = said.as_deref();
+        let content = if let Some(run) = pg.cleanup.running().map(crate::flow_draw::RunView::of) {
+            let old = k.p.clip(view);
+            let c = crate::flow_draw::run_pane(&mut k, view, &run, pg.flow.started_at, said, pg.side_scroll);
+            k.p.restore(old);
+            crate::flow_draw::run_bar(&mut k, bar, &run, pg.flow.stop_pressed);
+            Some(c)
+        } else if let Some(done) = pg.cleanup.done() {
+            let old = k.p.clip(view);
+            let c = crate::flow_draw::done_pane(&mut k, view, done, &pg.flow.lines, pg.flow.started_at, pg.flow.ended_at, said, pg.side_scroll);
+            k.p.restore(old);
+            crate::flow_draw::done_bar(&mut k, bar, done, pg.flow.free_after);
+            Some(c)
+        } else {
+            None
+        };
+        if let Some(c) = content {
+            geo.side = view;
+            geo.side_content = c;
+            if let Some((track, thumb)) = scroll::scrollbar(Rect::new(view.right() - 10.0, view.y, 10.0, view.h), c, view.h, pg.side_scroll) {
+                scroll::draw_scrollbar(k.p, &pal, track, thumb, k.hover == Some(Hit::SideBar));
+                geo.side_bar = Some((track, thumb));
+                k.hits.push((track, Hit::SideBar));
+            }
+        }
+        if pg.sheet_open() {
+            if let Some(a) = pg.active() {
+                let procs = pg.procs.as_ref().map(|(_, p)| p);
+                let review = crate::clean_flow::review(&pg.cleanup, &a, &pg.memory, pg.recycle_on, procs, std::time::SystemTime::now(), &pg.flow.privacy_shown);
+                let shown = |s: &str| pg.shown_text(s);
+                let sg = crate::flow_draw::sheet(&mut k, pane, &review, &pg.cleanup, pg.recycle_on, pg.flow.sheet_scroll, pg.flow.free, &pg.flow.drive, pg.flow.said.as_deref(), &shown);
+                geo.sheet_list = sg.view;
+                geo.sheet_content = sg.content;
+                geo.sheet_bar = sg.bar;
+                geo.sheet_gen = Some(pg.flow.sheet_gen);
+            }
+        }
+        geo.hits = k.hits;
+    }
     pg.geo = geo;
 }
 
@@ -471,7 +544,7 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart]) {
     } else if reading.is_some() {
         Some(WHY_BUSY)
     } else {
-        None
+        pg.frozen()
     };
     d.button_left_of(&mut at, cy, 28.0, "Check again", Some(glyph::RELOAD), Kind::Secondary, Hit::Check, why);
     let (line, details) = pg.status();
@@ -519,7 +592,11 @@ fn summary_bar(pg: &CleanersPage, d: &mut D, r: Rect, parts: &[BarPart]) {
     let pal = d.pal;
     let bar = Rect::new(x, r.y + 48.0, right - x, 12.0);
     stackbar::draw_with(d.p, &pal, bar, parts, &StackLook::default().high_contrast(d.hc).track(t.line));
-    let legend = stackbar::legend(d.p, Rect::new(x, r.y + 67.0, right - x, 16.0), None, parts);
+    let mut legend = stackbar::legend(d.p, Rect::new(x, r.y + 67.0, right - x, 16.0), None, parts);
+    // a summary held under a clean-up's result shows the legend's lines that fit, whole
+    for item in legend.items.iter_mut().filter(|i| i.bottom() > r.bottom() - 11.0 + 0.5) {
+        *item = Rect::default();
+    }
     stackbar::draw_legend(d.p, &pal, &legend, None, parts, d.hc);
 }
 
@@ -682,6 +759,7 @@ fn list_draw(pg: &CleanersPage, d: &mut D, list: Rect, geo: &mut Geo) {
             // always in its place; with no usual ones left to tick (1.0.16 hid it then) it is
             // disabled, and says why
             let why = match pg.report() {
+                _ if pg.frozen().is_some() => pg.frozen(),
                 None => Some(WHY_NOT_READ),
                 Some(_) if pg.usual_keys().is_empty() => Some(WHY_NO_USUAL),
                 Some(_) => None,
@@ -770,7 +848,7 @@ fn apps_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
         let cy = row.cy();
         d.p.icon(if open { glyph::DOWN } else { glyph::RIGHT }, 12.0, x + 21.0, cy, t.t3);
         if let Some(state) = pg.app_state(c) {
-            d.tick(x + 47.0, cy, state, Hit::AppTick(c.id.clone()), true);
+            d.tick_unless_running(x + 47.0, cy, state, Hit::AppTick(c.id.clone()), pg.frozen());
         }
         let bytes = pg.app_bytes(c);
         let size_text = match bytes {
@@ -825,7 +903,7 @@ fn part_row(pg: &CleanersPage, d: &mut D, r: &sprawl_shell::advisor_report::Repo
     d.hits.push((row, hit));
     let cy = row.y + lay.cy;
     match pg.part_state(p) {
-        Some(on) => d.tick(x + 53.0, cy, if on { TickState::Checked } else { TickState::Unchecked }, Hit::PartTick(p.key.clone()), true),
+        Some(on) => d.tick_unless_running(x + 53.0, cy, if on { TickState::Checked } else { TickState::Unchecked }, Hit::PartTick(p.key.clone()), pg.frozen()),
         None if bytes > 0 => {
             if let Some(why) = pg.part_why_not(p) {
                 // locked: a press on the lock says why
@@ -924,7 +1002,7 @@ fn privacy_list(pg: &CleanersPage, d: &mut D, view: Rect, mut y: f32) -> f32 {
             d.hits.push((row_r, hit));
             let cy = row_r.y + lay.cy;
             let ticked = pg.cleanup.privacy_ticked().contains(&k);
-            d.tick(x + 53.0, cy, if ticked { TickState::Checked } else { TickState::Unchecked }, Hit::PrivacyTick(k.clone()), true);
+            d.tick_unless_running(x + 53.0, cy, if ticked { TickState::Checked } else { TickState::Unchecked }, Hit::PrivacyTick(k.clone()), pg.frozen());
             d.dot(x + 76.0, cy, t.privacy);
             d.p.text(Face::Ui, 13.0, title_x, cy, title, t.t0, 150.0);
             d.p.text_right(Face::Ui, 13.0, sx, cy, &right, t.t1);
@@ -1153,6 +1231,7 @@ fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo) {
             None => placeholder(d, view, y0),
         },
         Some(Sel::Status) => status_details(pg, d, x, y0, w),
+        Some(Sel::Preview) => preview_details(pg, d, x, y0, w),
         None => placeholder(d, view, y0),
     };
     d.p.restore(inner);
@@ -1164,6 +1243,56 @@ fn side_draw(pg: &CleanersPage, d: &mut D, side: Rect, geo: &mut Geo) {
         d.hits.push((track, Hit::SideBar));
     }
     d.p.restore(old);
+}
+
+/// What Preview counted: the files that would go, each part's, and the biggest of them
+/// (1.0.16's `preview_xaml`). Nothing was deleted.
+fn preview_details(pg: &CleanersPage, d: &mut D, x: f32, mut y: f32, w: f32) -> f32 {
+    use sprawl_shell::cleaners_logic::{PreviewRun, PREVIEW_FILES};
+    let t = d.t;
+    let thousands = sprawl_shell::format::thousands;
+    let mut right = x + w;
+    d.button_left_of(&mut right, y + 12.0, 26.0, "Close", None, Kind::Secondary, Hit::PreviewClose, None);
+    match &pg.preview {
+        Some(PreviewRun::Done(items, keys)) => {
+            let bytes: u64 = items.iter().filter_map(|it| it.got.as_ref()).map(|g| g.bytes).sum();
+            let files: u64 = items.iter().filter_map(|it| it.got.as_ref()).map(|g| g.files).sum();
+            let head = format!("{} {} would go, {}", thousands(files), if files == 1 { "file" } else { "files" }, size(bytes));
+            y += d.para(Face::Semibold, 15.0, x, y, (right - x - 8.0).max(1.0), &head, t.t0).max(24.0) + 6.0;
+            y += d.para(Face::Ui, 12.5, x, y, w, "Counted now by the clean-up's own tests: what is protected, kept by you, or new since the read stays. Nothing was deleted.", t.t2) + 6.0;
+            if pg.preview_keys() != *keys {
+                y += d.para(Face::Ui, 12.5, x, y, w, "The ticks changed since: preview again for these numbers.", t.warn) + 6.0;
+            }
+            for it in items {
+                let what = match &it.got {
+                    Some(g) => format!("{} files, {}", thousands(g.files), size(g.bytes)),
+                    None => "its program decides".into(),
+                };
+                let ww = d.p.measure(Face::Ui, 12.5, &what);
+                d.p.text_right(Face::Ui, 12.5, x + w, y + 9.0, &what, t.t2);
+                d.p.text(Face::Ui, 12.5, x, y + 9.0, &pg.shown_text(&it.title), t.t1, (w - ww - 10.0).max(0.0));
+                y += 21.0;
+            }
+            let mut biggest: Vec<&(std::path::PathBuf, u64)> = items.iter().filter_map(|it| it.got.as_ref()).flat_map(|g| g.biggest.iter()).collect();
+            biggest.sort_by_key(|(_, b)| std::cmp::Reverse(*b));
+            if !biggest.is_empty() {
+                y = details_lab(d, x, y, "The biggest of them");
+            }
+            for (path, b) in biggest.into_iter().take(PREVIEW_FILES) {
+                let sz = size(*b);
+                let sw = d.p.measure(Face::Ui, 12.0, &sz);
+                d.p.text_right(Face::Ui, 12.0, x + w, y + 8.0, &sz, t.t2);
+                d.p.text(Face::Mono, 11.5, x, y + 8.0, &pg.shown_text(&path.display().to_string()), t.t2, (w - sw - 10.0).max(0.0));
+                y += 18.0;
+            }
+            y
+        }
+        _ => {
+            d.p.text(Face::Semibold, 15.0, x, y + 12.0, "Counting what would go...", t.t0, (right - x - 8.0).max(1.0));
+            y += 30.0;
+            y + d.para(Face::Ui, 12.5, x, y, w, "Nothing is deleted: this only looks.", t.t2)
+        }
+    }
 }
 
 fn placeholder(d: &mut D, view: Rect, y0: f32) -> f32 {
@@ -1496,14 +1625,14 @@ fn shared_bar(pg: &CleanersPage, d: &mut D, bar: Rect, geo: &mut Geo) -> f32 {
         d.vline(x + 4.0, bar.y + 14.0, bar.h - 28.0);
         x += 14.0;
     }
-    // from the right: Review, Preview, the goal, Untick all, Tick the safe ones. The clean-up
-    // flow is the Advisor's step: Review and Preview are in their places, and a press on them
-    // says they are not available here
+    // from the right: Review, Preview, the goal, Untick all, Tick the safe ones
     let mut right = bar.right() - 16.0;
-    d.button_left_of(&mut right, cy, 34.0, &review, None, Kind::Primary, Hit::Review, Some(NOT_HERE_REVIEW));
+    d.button_left_of(&mut right, cy, 34.0, &review, None, Kind::Primary, Hit::Review, none.then_some(WHY_NOTHING_TICKED));
     d.vline(right - 2.0, bar.y + 16.0, bar.h - 32.0);
     right -= 12.0;
-    d.button_left_of(&mut right, cy, 30.0, "Preview", None, Kind::Secondary, Hit::Preview, Some(NOT_HERE_PREVIEW));
+    let counting = matches!(pg.preview, Some(sprawl_shell::cleaners_logic::PreviewRun::Counting(_)));
+    let preview_why = if counting { Some(WHY_COUNTING) } else if picked == 0 { Some(WHY_NOTHING_TICKED) } else { None };
+    d.button_left_of(&mut right, cy, 30.0, "Preview", None, Kind::Secondary, Hit::Preview, preview_why);
     let not_read = (!have).then_some(WHY_NOT_READ);
     d.button_left_of(&mut right, cy, 30.0, "Tick", None, Kind::Secondary, Hit::GoalTick, not_read);
     d.p.text(Face::Ui, 12.0, right - gb_w, cy, "GB", t.t2, gb_w + 1.0);

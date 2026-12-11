@@ -410,7 +410,11 @@ fn hash_of(parts: &[(String, u64, u64)]) -> u64 {
 /// "Find duplicate files" reads the files to be sure. Protected places (Windows, Program Files)
 /// and cloud files are left out.
 pub fn likely(tree: &Tree, min_file: u64, min_folder: u64) -> Vec<Finding> {
-    let never = crate::safety::Never::default_list();
+    likely_under(tree, min_file, min_folder, &crate::safety::Never::default_list())
+}
+
+/// [`likely`] with the analysis's own never-list (a sealed analysis's has no exclusions read).
+pub(crate) fn likely_under(tree: &Tree, min_file: u64, min_folder: u64, never: &crate::safety::Never) -> Vec<Finding> {
     if !never.complete() {
         return Vec::new();
     }

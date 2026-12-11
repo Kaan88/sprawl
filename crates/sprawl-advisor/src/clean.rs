@@ -707,18 +707,64 @@ pub fn run_with(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Re
     run_ctx(path, action, spare, bin, stop, &mut RunCtx::default(), progress)
 }
 
+/// What the review that confirmed a run showed of one privacy part, carried with the part's
+/// work item to the worker (the port's clean-up flow binds it; 1.0.16's front end runs
+/// unbound). The worker compares it with what it finds when it opens the part, and holds the
+/// whole part on any difference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// The part wasn't in the review that confirmed the run: held.
+    Missing,
+    /// A browser set: exactly these files, its side files (`-journal`, `-wal`, `-shm`) included.
+    Files(Vec<PathBuf>),
+    /// A database edit: at most this many rows.
+    Rows(u64),
+    /// A registry part: the fingerprint of its values ([`crate::regclean::fingerprint`]).
+    Values(u64),
+}
+
+/// [`run_with`] for a privacy part bound to what its review showed (`shown`, see [`Shown`]);
+/// None runs as [`run_with`] does.
+pub fn run_shown(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, shown: Option<&Shown>, progress: &mut dyn FnMut(u64)) -> Outcome {
+    run_bound(path, action, spare, bin, stop, &mut RunCtx::default(), shown, progress)
+}
+
 /// [`run_with`] as one of several items of the same Delete, which share `ctx`.
-pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, progress: &mut dyn FnMut(u64)) -> Outcome {
+pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, progress: &mut dyn FnMut(u64)) -> Outcome {
+    run_bound(path, action, spare, bin, stop, ctx, None, progress)
+}
+
+/// Why a part bound to its review is held before it is opened: bound to nothing, or to what
+/// another kind of part shows.
+fn shown_refusal(action: &Action, shown: Option<&Shown>) -> Option<&'static str> {
+    match (action, shown) {
+        (_, None) => None,
+        (_, Some(Shown::Missing)) => Some("left alone: it wasn't in the review that confirmed this clean-up. Review it again"),
+        (Action::Set { .. }, Some(Shown::Files(_))) | (Action::Edit { .. }, Some(Shown::Rows(_))) | (Action::Reg { .. }, Some(Shown::Values(_))) => None,
+        _ => Some("left alone: what the review showed of it isn't what it is. Review it again"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bound(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut Result<crate::recycle::Bin, String>>, stop: &AtomicBool, ctx: &mut RunCtx, shown: Option<&Shown>, progress: &mut dyn FnMut(u64)) -> Outcome {
     let mut o = Outcome::default();
+    if let Some(why) = shown_refusal(action, shown) {
+        o.problem(path, why);
+        return o;
+    }
     // A registry part: no file is touched. The fixed keys are read again now, every value is
     // backed up, and only then are the values removed; the backup's reason comes back as a
-    // problem, with nothing removed when it couldn't be written.
+    // problem, with nothing removed when it couldn't be written. Bound to its review, only while
+    // its values are the ones the review showed.
     if let Action::Reg { part } = action {
         if !crate::regclean::is_id(part) {
             o.problem(path, "left alone: not a registry part Sprawl knows");
             return o;
         }
-        let (reg, problems) = crate::regclean::remove(part);
+        let (reg, problems) = match shown {
+            Some(Shown::Values(fp)) => crate::regclean::remove_reviewed(part, *fp),
+            _ => crate::regclean::remove(part),
+        };
         for p in problems {
             o.problem(path, p);
         }
@@ -772,7 +818,11 @@ pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut
         Action::Set { part, files } => match (crate::privacy::part(part), crate::privacy::Places::current()) {
             (Some(p), Some(places)) if same_path(path, files.first().map_or(Path::new(""), |f| f.as_path())) => {
                 let now = crate::procs::running();
-                set(p, files, spare, stop, &places, now.as_ref(), &crate::inuse::in_use, &mut o, progress)
+                let reviewed = match shown {
+                    Some(Shown::Files(f)) => Some(f.as_slice()),
+                    _ => None,
+                };
+                set(p, files, reviewed, spare, stop, &places, now.as_ref(), &crate::inuse::in_use, &mut o, progress)
             }
             (Some(_), None) => o.problem(path, "left alone: this account's AppData folders couldn't be worked out"),
             _ => o.problem(path, "left alone: not a privacy part Sprawl knows"),
@@ -781,7 +831,11 @@ pub fn run_ctx(path: &Path, action: &Action, spare: &Spare, mut bin: Option<&mut
         Action::Edit { part, file, .. } => match (crate::privacy::part(part), crate::privacy::Places::current()) {
             (Some(p), Some(places)) if same_path(path, file) && p.edit.is_some() => {
                 let now = crate::procs::running();
-                crate::privacy::edit::run(p, file, spare, stop, &places, now.as_ref(), &crate::inuse::in_use, &mut o, progress)
+                let rows = match shown {
+                    Some(Shown::Rows(n)) => Some(*n),
+                    _ => None,
+                };
+                crate::privacy::edit::run(p, file, rows, spare, stop, &places, now.as_ref(), &crate::inuse::in_use, &mut o, progress)
             }
             (Some(_), None) => o.problem(path, "left alone: this account's AppData folders couldn't be worked out"),
             _ => o.problem(path, "left alone: not a privacy part Sprawl knows"),
@@ -1259,11 +1313,56 @@ fn set_members_with_exclusions(part: &crate::privacy::PrivacyPart, files: &[Path
     Ok(out)
 }
 
+/// Why a set's files now (`members`) are not the ones `then` names (`shown`: its review, or
+/// the set as first read), or None when they are exactly those, in any order.
+fn members_differ(members: &[PathBuf], shown: &[PathBuf], then: &str) -> Option<String> {
+    if let Some(extra) = members.iter().find(|m| !shown.iter().any(|s| same_path(m, s))) {
+        return Some(format!("{} is there now and wasn't in {then}", extra.display()));
+    }
+    if let Some(gone) = shown.iter().find(|s| !members.iter().any(|m| same_path(m, s))) {
+        return Some(format!("{} was in {then} and isn't there now", gone.display()));
+    }
+    None
+}
+
+/// A file the part declares (any of [`crate::privacy::PrivacyPart::files`], Chrome's optional
+/// `Shortcuts`, `Visited Links` and `Top Sites` included, or a side file of one) that is in
+/// the set's profile now and isn't among `members`: the set the scan or the review read is not
+/// the whole set any more, and it is held. `members` never grows by it: what goes stays what
+/// was read. Err when Windows can't say whether one is there.
+fn unlisted_member(part: &crate::privacy::PrivacyPart, members: &[PathBuf], places: &crate::privacy::Places) -> Result<Option<PathBuf>, String> {
+    let Some(first) = members.first() else { return Ok(None) };
+    let Some(m) = crate::privacy::member(part, first, places) else { return Err(format!("{} is not one of this part's files", first.display())) };
+    let there = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        // can't tell whether it is there: the set can't be known to be complete
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    };
+    // every declared file and every side file of each, looked for on its own: an orphan
+    // `Shortcuts-wal` with no `Shortcuts` beside it holds the set too
+    for rel in part.files {
+        let file = m.profile.join(rel);
+        let mut each = vec![file.clone()];
+        each.extend(crate::privacy::SIDE_FILES.iter().map(|sfx| PathBuf::from(format!("{}{sfx}", file.display()))));
+        for p in each {
+            if !members.iter().any(|x| same_path(x, &p)) && there(&p)? {
+                return Ok(Some(p));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// What [`set`] would delete now, by its tests other than "is the browser open" and "can each
 /// file be opened alone": all the files of the set, or nothing.
 pub(crate) fn set_preview(part: &crate::privacy::PrivacyPart, files: &[PathBuf], spare: &Spare, places: &crate::privacy::Places) -> Preview {
     use std::os::windows::fs::MetadataExt;
     let Ok(members) = set_members(part, files, places) else { return Preview::default() };
+    // a declared file there now that the set doesn't name: held, so not offered
+    if !matches!(unlisted_member(part, &members, places), Ok(None)) {
+        return Preview::default();
+    }
     let since = spare.since.map(filetime);
     let mut all = Vec::new();
     for m in &members {
@@ -1419,10 +1518,15 @@ pub(crate) fn hold_plain(p: &Path, spare: &Spare) -> Result<HeldFile, String> {
 /// 6. the handles close, and the files go.
 ///
 /// Steps 2 and 3 are the "just before" check; the app makes the same check when the review opens.
+///
+/// `reviewed`: the files the review that confirmed the run showed (its side files included),
+/// when it is bound to one: a set whose files now are not exactly those (a journal or log
+/// written since, one gone) is held whole, before anything else is looked at.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn set(
     part: &crate::privacy::PrivacyPart,
     files: &[PathBuf],
+    reviewed: Option<&[PathBuf]>,
     spare: &Spare,
     stop: &AtomicBool,
     places: &crate::privacy::Places,
@@ -1438,6 +1542,18 @@ pub(crate) fn set(
         Ok(m) => m,
         Err(e) => return o.problem(&at, format!("{e}; {whole}")),
     };
+    if let Some(shown) = reviewed {
+        if let Some(why) = members_differ(&members, shown, "the review") {
+            return o.problem(&at, format!("{why}; {whole}. Review it again"));
+        }
+    }
+    // every file the part declares for this profile, listed again: one there now that the set
+    // doesn't name (a `Shortcuts` made since the scan) holds it
+    match unlisted_member(part, &members, places) {
+        Ok(None) => {}
+        Ok(Some(p)) => return o.problem(&p, format!("is there now and isn't among this set's files; {whole}. Scan again")),
+        Err(e) => return o.problem(&at, format!("{e}; {whole}")),
+    }
     if let Some(gone) = files.iter().find(|f| std::fs::symlink_metadata(f).is_err()) {
         return o.problem(gone, format!("no longer there, so the set changed since the scan; {whole}"));
     }
@@ -1485,6 +1601,23 @@ pub(crate) fn set(
             return o.problem(m, format!("changed since the scan; scan again; {whole}"));
         }
         open.push((m.clone(), h, info));
+    }
+    // every member held now: the set read again before anything is marked, so a side file
+    // written meanwhile (a journal during the usage check) holds the whole set
+    match set_members(part, files, places) {
+        Ok(now) => {
+            if let Some(why) = members_differ(&now, &members, "the set when it was read") {
+                return o.problem(&at, format!("{why}: written while the set was being checked; {whole}"));
+            }
+        }
+        Err(e) => return o.problem(&at, format!("{e}; {whole}")),
+    }
+    // and every file the part declares for this profile, listed again while all are held: one
+    // made meanwhile (Chrome's `Shortcuts` during the usage check) holds the whole set
+    match unlisted_member(part, &members, places) {
+        Ok(None) => {}
+        Ok(Some(p)) => return o.problem(&p, format!("is there now and wasn't in the set when it was read: written while the set was being checked; {whole}")),
+        Err(e) => return o.problem(&at, format!("{e}; {whole}")),
     }
     // Side files first, databases last (`open` has the databases first): should a mark ever fail
     // to be taken back, or the run stop between two closes, a database left without its journal
@@ -3441,6 +3574,28 @@ mod tests {
     use super::*;
     use crate::rules::ps_quote;
     use crate::{Remedy, Risk, Source};
+
+    /// A part bound to "missing" (the review that confirmed the run didn't hold it), or to what
+    /// another kind of part shows, is held before anything of it is opened; unbound, a run is
+    /// 1.0.16's. (The path is nowhere: a run that got past the hold would only find it gone.)
+    #[test]
+    fn a_part_bound_to_nothing_its_review_showed_is_held_first() {
+        let nowhere = std::env::temp_dir().join(format!("sprawl-shown-{}", crate::store::nonce())).join("gone");
+        let run = |action: &Action, shown: Option<&Shown>| run_shown(&nowhere, action, &Spare::default(), None, &AtomicBool::new(false), shown, &mut |_| {});
+        let o = run(&Action::Remove, Some(&Shown::Missing));
+        assert!(o.problems.len() == 1 && o.problems[0].contains("it wasn't in the review that confirmed this clean-up"), "{:?}", o.problems);
+        let o = run(&Action::Remove, Some(&Shown::Rows(3)));
+        assert!(o.problems[0].contains("what the review showed of it isn't what it is"), "{:?}", o.problems);
+        for (action, shown) in [(Action::Set { part: "privacy.chrome/cookies".into(), files: vec![] }, Shown::Rows(1)), (Action::Edit { part: "privacy.firefox/history".into(), file: nowhere.clone(), rows: 1 }, Shown::Files(vec![])), (Action::Reg { part: "registry.explorer/runmru".into() }, Shown::Rows(1))] {
+            assert_eq!(shown_refusal(&action, Some(&shown)), Some("left alone: what the review showed of it isn't what it is. Review it again"), "{action:?}");
+        }
+        assert_eq!(shown_refusal(&Action::Set { part: String::new(), files: vec![] }, Some(&Shown::Files(vec![]))), None);
+        assert_eq!(shown_refusal(&Action::Edit { part: String::new(), file: nowhere.clone(), rows: 0 }, Some(&Shown::Rows(0))), None);
+        assert_eq!(shown_refusal(&Action::Reg { part: String::new() }, Some(&Shown::Values(0))), None);
+        // unbound: as before, it goes on to the item (here: gone)
+        let o = run(&Action::Remove, None);
+        assert!(o.problems.iter().all(|p| !p.contains("review")), "{:?}", o.problems);
+    }
 
     #[test]
     fn recycle_never_falls_back_to_deleting_wof_cloud_or_unknown_reparse_files() {

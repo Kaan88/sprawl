@@ -255,8 +255,8 @@ impl State {
             "mTweaks" | "MapTweaks" => {
                 self.settings_open_at("map");
             }
-            "mAdmin" if admin_restart_refusal(self.advisor.cleanup.running.is_some(), self.advisor.deleting.is_some(), self.advisor.uncompress.is_some(), self.advisor.wiping.is_some()).is_some() => {
-                let why = admin_restart_refusal(self.advisor.cleanup.running.is_some(), self.advisor.deleting.is_some(), self.advisor.uncompress.is_some(), self.advisor.wiping.is_some()).unwrap_or_default();
+            "mAdmin" if admin_restart_refusal(self.advisor.cleanup.running().is_some(), self.advisor.deleting.is_some(), self.advisor.uncompress.is_some(), self.advisor.wiping.is_some()).is_some() => {
+                let why = admin_restart_refusal(self.advisor.cleanup.running().is_some(), self.advisor.deleting.is_some(), self.advisor.uncompress.is_some(), self.advisor.wiping.is_some()).unwrap_or_default();
                 text(&self.root, "FootLeft", why);
             }
             "mAdmin" => {
@@ -488,7 +488,7 @@ impl State {
                 text(&self.root, "FootLeft", &msg);
             }
             "mExit" => {
-                if self.advisor.cleanup.running.is_some() || self.advisor.deleting.is_some() {
+                if self.advisor.cleanup.running().is_some() || self.advisor.deleting.is_some() {
                     return self.ask_close();
                 }
                 self.exit_now();
@@ -733,7 +733,7 @@ impl State {
     /// file operation. Shared by the scan's rows and the Search tab's other-drive rows.
     pub(crate) fn delete_busy_refusal(&self) -> Option<String> {
         if crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) || self.job.is_some()
-            || self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.update.applying
+            || self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.update.applying
             || self.advisor.reading() || !self.shell_rescans.is_empty() {
             return Some("Deletion waits until scanning, Check again and other file operations finish; screenshot runs cannot delete.".into());
         }
@@ -947,7 +947,7 @@ impl State {
             );
             return;
         }
-        if self.advisor.deleting.is_some() && self.advisor.cleanup.running.is_none() {
+        if self.advisor.deleting.is_some() && self.advisor.cleanup.running().is_none() {
             if self.advisor.close_after_delete { return; }
             let (what, stays) = match self.advisor.delete_total.1 {
                 DeleteVerb::Overwrite => ("An Overwrite and delete is still running.", "What is already overwritten and deleted stays so; the rest is left as it was."),
@@ -985,7 +985,7 @@ impl State {
             "Stop and close",
             false,
             |s| {
-                if let Some(r) = &mut s.advisor.cleanup.running {
+                if let Some(r) = s.advisor.cleanup.running_mut() {
                     r.request_stop();
                 }
                 s.advisor.close_after_cleanup = true;
