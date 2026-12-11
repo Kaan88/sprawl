@@ -13,6 +13,7 @@
 //! command that deletes, renames or moves a file.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -46,6 +47,7 @@ use crate::header::{self, Header};
 use crate::look::{self, Ink};
 use crate::menus::{self, Cmd, Ticks, COL_FOLDER, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TICK};
 use crate::rowmenu::{RowMenu, Surface};
+use crate::search_ui::{self, SearchUi};
 use crate::tabs::{self, Frame, Slot};
 
 /// The window's title before a scan is on screen, as the WinUI front end's.
@@ -67,6 +69,17 @@ pub const CLEANERS_TAB: usize = 3;
 pub const ROW_H: f32 = 28.0;
 /// The height of the controls in the search row.
 const CTL_H: f32 = field::HEIGHT;
+/// The tip under the box while nothing is wrong, for what this build does.
+const HINT_HERE: &str = "Enter goes to the results: Enter there opens, Esc comes back here.   ? lists everything the box understands.";
+/// The room a chip's arrow takes at its right end.
+const CHIP_ARROW: f32 = 18.0;
+/// The widest a chip is (its text is cut to fit).
+pub const CHIP_MAX: f32 = 300.0;
+/// The help list's line height and a suggestion's.
+pub const HELP_ROW: f32 = 25.0;
+const SUGGEST_ROW: f32 = 24.0;
+/// The "Search in" button's width.
+const SCOPE_W: f32 = 200.0;
 /// The filter box's width at the tab row's right end, and its placeholder, the WinUI front end's.
 const FILTER_W: f32 = 340.0;
 const FILTER_HINT: &str = "Filter: *.mp4;  node_modules;  *\\cache\\*";
@@ -84,6 +97,7 @@ pub mod icon {
     pub const MAP: char = '\u{E80A}';
     pub const FILE: char = '\u{E7C3}';
     pub const FOLDER: char = '\u{E8B7}';
+    pub const DELETE: char = '\u{E74D}';
 }
 
 /// The menus' look, mdplay's (the owner's music player on the same toolkit, its `Look::menu_look`
@@ -119,10 +133,6 @@ pub fn menu_pal(pal: &Palette) -> Palette {
     Palette { hover: mdshared_ui::gfx::mix(pal.popup, veil, alpha), ..*pal }
 }
 
-/// Under the search box: the words the box understands, in short (the full list is the WinUI
-/// front end's "?" button, not built here yet).
-const HINT: &str = "Type part of a name.  \\folder\\ keeps to a folder,  >1gb to a size,  ext:mp4 to a type.  Down goes to the results, Esc comes back here.";
-
 /// Which part has the keyboard.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Focus {
@@ -146,6 +156,19 @@ pub enum Hover {
     Rescan,
     /// The filter box's clear button.
     FilterClear,
+    /// Search's filter chips (by their place in [`CHIPS`]), the Filter chip, the "?" and the saved
+    /// searches' buttons, "Use as filter", Map, Delete, the "Search in" button, one of the help
+    /// list's examples and one of the suggestions under the box.
+    Chip(usize),
+    FilterChip,
+    Help,
+    Recent,
+    UseFilter,
+    MapBtn,
+    DeleteBtn,
+    Scope,
+    Example(usize),
+    Suggest(usize),
 }
 
 /// Where everything is, logical px, for a window `w` by `h`.
@@ -161,10 +184,15 @@ pub struct Lay {
     pub field: Rect,
     pub help: Rect,
     pub recent: Rect,
+    /// The room for the count line, between the saved searches' button and the buttons.
+    pub count: Rect,
     pub use_filter: Rect,
     /// The Search page's Map button.
     pub map_button: Rect,
+    pub delete: Rect,
     pub chips: Rect,
+    /// The "Search in" button, at the chips' right end.
+    pub scope: Rect,
     pub hint: Rect,
     pub header: Rect,
     pub rows: Rect,
@@ -211,19 +239,76 @@ pub fn lay(w: f32, h: f32, show_header: bool, room: MapRoom) -> Lay {
     let pane = Rect::new(20.0, top, (w - 40.0).max(0.0), pane_h);
     let map_bar = if room == MapRoom::None { Rect::new(20.0, pane.bottom(), (w - 40.0).max(0.0), 0.0) } else { Rect::new(20.0, pane.bottom(), (w - 40.0).max(0.0), crate::map::BAR_H) };
     let map = Rect::new(20.0, map_bar.bottom(), (w - 40.0).max(0.0), map_h);
-    let x = pane.x + 16.0;
-    let field_w = (pane.w * 0.4).clamp(260.0, 520.0);
-    let field = Rect::new(x, pane.y + 12.0, field_w, CTL_H);
-    let help = Rect::new(field.right() + 8.0, field.y, CTL_H, CTL_H);
-    let recent = Rect::new(help.right() + 8.0, field.y, CTL_H, CTL_H);
-    let map_button = Rect::new(pane.right() - 16.0 - 78.0, field.y, 78.0, CTL_H);
-    let use_filter = Rect::new(map_button.x - 8.0 - 112.0, field.y, 112.0, CTL_H);
-    let chips = Rect::new(x, field.bottom() + 8.0, (pane.w - 32.0).max(0.0), chip::HEIGHT);
-    let hint = Rect::new(x, chips.bottom() + 6.0, (pane.w - 32.0).max(0.0), 18.0);
+    // the WinUI front end's Search row: the box takes what the buttons leave, then "?" and the
+    // saved searches, the count line, and Use as filter, Map and Delete at the right end
+    let x = pane.x + 9.0;
+    let top_y = pane.y + 11.0;
+    let delete = Rect::new(pane.right() - 9.0 - 80.0, top_y, 80.0, CTL_H);
+    let map_button = Rect::new(delete.x - 8.0 - 70.0, top_y, 70.0, CTL_H);
+    let use_filter = Rect::new(map_button.x - 8.0 - 100.0, top_y, 100.0, CTL_H);
+    let count_w = 190.0;
+    let recent = Rect::new(use_filter.x - 8.0 - count_w - CTL_H, top_y, CTL_H, CTL_H);
+    let help = Rect::new(recent.x - 8.0 - CTL_H, top_y, CTL_H, CTL_H);
+    let field = Rect::new(x, top_y, (help.x - 8.0 - x).max(120.0), CTL_H);
+    let count = Rect::new(recent.right() + 10.0, top_y, (use_filter.x - 8.0 - recent.right() - 10.0).max(0.0), CTL_H);
+    let chips = Rect::new(x, field.bottom() + 8.0, (pane.w - 18.0).max(0.0), chip::HEIGHT);
+    let scope = Rect::new(chips.right() - SCOPE_W, chips.y, SCOPE_W, chip::HEIGHT);
+    let hint = Rect::new(x, chips.bottom() + 6.0, (pane.w - 18.0).max(0.0), 18.0);
     let header = Rect::new(pane.x + 1.0, hint.bottom() + 8.0, (pane.w - 2.0).max(0.0), table::HEADER_H);
     let note = Rect::new(pane.x + 1.0, pane.bottom() - 33.0, (pane.w - 2.0).max(0.0), 32.0);
     let rows = Rect::new(header.x, header.bottom(), header.w, (note.y - header.bottom()).max(0.0));
-    Lay { title, menu, cards, tabs, filter, pane, field, help, recent, use_filter, map_button, chips, hint, header, rows, note, foot, map_bar, map }
+    Lay { title, menu, cards, tabs, filter, pane, field, help, recent, count, use_filter, map_button, delete, chips, scope, hint, header, rows, note, foot, map_bar, map }
+}
+
+/// The chips' widths, each at most as wide as it wants, to fit `room` with the 6 px between them and
+/// `extra` more chips' share (the Filter chip, kept 120 px): the lit ones, which have text of
+/// their own, give way first, to no less than 90 px.
+pub fn fit_chips(wanted: &[(f32, bool)], room: f32, extra: usize) -> Vec<f32> {
+    let gaps = 6.0 * (wanted.len() + extra).saturating_sub(1) as f32 + 126.0 * extra as f32 - if extra > 0 { 6.0 } else { 0.0 };
+    let total: f32 = wanted.iter().map(|w| w.0).sum::<f32>() + gaps;
+    let mut out: Vec<f32> = wanted.iter().map(|w| w.0).collect();
+    let mut over = total - room;
+    if over <= 0.0 {
+        return out;
+    }
+    for lit_first in [true, false] {
+        for (w, (_, lit)) in out.iter_mut().zip(wanted) {
+            if *lit == lit_first && over > 0.0 {
+                let give = (*w - 90.0).max(0.0).min(over);
+                *w -= give;
+                over -= give;
+            }
+        }
+    }
+    out
+}
+
+/// How many suggestions fit under the box in the window laid out as `l` (at least one): the
+/// list shows that many, and the keys reach no further.
+pub fn suggest_room(l: &Lay) -> usize {
+    (((l.foot.y - l.field.bottom() - 16.0) / SUGGEST_ROW).floor() as usize).max(1)
+}
+
+/// The help list, made once.
+pub fn help_list() -> &'static [(Vec<&'static str>, &'static str)] {
+    static LIST: std::sync::OnceLock<Vec<(Vec<&'static str>, &'static str)>> = std::sync::OnceLock::new();
+    LIST.get_or_init(search_query::help)
+}
+
+/// A folder's path to fit `room`: whole when it does, else its drive and the last folders that
+/// fit after "\...\" (`C:\...\port-search\target`), as the WinUI front end's Folder column.
+fn short_folder(p: &mut Painter, folder: &str, room: f32) -> String {
+    if p.measure(Face::Ui, 13.0, folder) <= room {
+        return folder.to_string();
+    }
+    let parts: Vec<&str> = folder.split('\\').collect();
+    for i in 1..parts.len() {
+        let shorter = format!("{}\\...\\{}", parts[0], parts[i..].join("\\"));
+        if p.measure(Face::Ui, 13.0, &shorter) <= room {
+            return shorter;
+        }
+    }
+    folder.to_string()
 }
 
 /// The smallest rectangle holding both; one of no size is left out.
@@ -274,6 +359,8 @@ pub struct Page {
     pub tab_rects: Vec<Rect>,
     pub field: FramedField,
     pub input: FieldInput,
+    /// The chips, the menus, the help list and the suggestions round the box.
+    pub ui: SearchUi,
     pub table: Table,
     /// The header's menu of columns, while it is open.
     pub col_menu: Option<Menu<ColumnChoice>>,
@@ -284,11 +371,20 @@ pub struct Page {
     /// The places that could not be read: (name, why).
     pub failed: Vec<(String, String)>,
     pub hits: Hits,
+    /// The places' generation: counts every change of [`places`](Self::places) and every reading
+    /// of the scan on screen begun (the places are about to change). An answer carries the one it
+    /// was searched in, and is taken and acted on only while it is still this one.
+    pub place_gen: u64,
     /// A search is running: the rows on screen are the last answer's.
     pub searching: bool,
+    /// How many result rows the last paint drew (each row in view is drawn: none is left out).
+    pub drawn_rows: usize,
     pub focus: Focus,
     /// The row the keyboard is on.
     pub cursor: Option<usize>,
+    /// The result the last left press was on, and the answer it was of: a second press is a
+    /// double press only on the same one.
+    pub last_press: Option<((u32, u32), u64)>,
     /// The rows ticked, as (place, item).
     pub picks: HashSet<(u32, u32)>,
     pub hover: Option<Hover>,
@@ -392,6 +488,7 @@ impl Page {
             tab_rects: Vec::new(),
             field,
             input: FieldInput::new().menu_look(menu_look()),
+            ui: SearchUi::default(),
             table,
             col_menu: None,
             scroll: 0.0,
@@ -399,9 +496,12 @@ impl Page {
             reading: Vec::new(),
             failed: Vec::new(),
             hits: Hits::default(),
+            place_gen: 0,
             searching: false,
+            drawn_rows: 0,
             focus: Focus::Field,
             cursor: None,
+            last_press: None,
             picks: HashSet::new(),
             hover: None,
             armed: Armed::new(),
@@ -565,11 +665,10 @@ impl Page {
     }
 
     /// The tree on screen was replaced (a new scan, a filter on or off): every built body is told,
-    /// and a row menu open on a view's rows closes, since its rows are of the old tree.
+    /// and a row menu open on rows closes: a view's rows are of the old tree, and Search's results
+    /// of the places the old tree was one of.
     pub fn tree_changed(&mut self) {
-        if self.row_menu.as_ref().is_some_and(|m| m.target.surface != Surface::Search) {
-            self.row_menu = None;
-        }
+        self.row_menu = None;
         let shown = self.shown_tree().cloned();
         self.map.tree_changed(shown.as_ref(), self.header.job.is_some());
         self.map.filter = self.filtered.as_ref().map(|(filter, _)| filter.clone()).unwrap_or_default();
@@ -647,13 +746,14 @@ impl Page {
     /// and a row menu open on a result are for the old ones and go. An answer to an older search
     /// is dropped (false).
     pub fn set_hits(&mut self, hits: Hits, newest: u64) -> bool {
-        if hits.gen != newest {
+        if hits.gen != newest || hits.place_gen != self.place_gen {
             return false;
         }
         if self.row_menu.as_ref().is_some_and(|m| m.target.surface == Surface::Search) {
             self.row_menu = None;
         }
         self.hits = hits;
+        self.last_press = None;
         self.searching = false;
         self.scroll = 0.0;
         self.cursor = None;
@@ -664,6 +764,24 @@ impl Page {
             self.focus = Focus::Field;
         }
         true
+    }
+
+    /// The answer on screen is no longer the one to act on (a newer search, the places about to
+    /// change): it stays shown and says "Searching..." while the box has words, and a row menu
+    /// open on it closes. Its rows act again only once a new answer is in.
+    pub fn invalidate(&mut self) {
+        self.searching = !self.field.text().trim().is_empty();
+        if self.row_menu.as_ref().is_some_and(|m| m.target.surface == Surface::Search) {
+            self.row_menu = None;
+        }
+        self.touch();
+    }
+
+    /// The places changed (one added, the scan's replaced or gone), or are about to: an answer
+    /// searched in them before is of other places.
+    pub fn places_changed(&mut self) {
+        self.place_gen += 1;
+        self.touch();
     }
 
     /// Every tick taken off.
@@ -680,6 +798,13 @@ impl Page {
             }
             self.touch();
         }
+    }
+
+    /// Picks the run of rows from `a` to `b` (either way round), and only it.
+    pub fn pick_run(&mut self, a: usize, b: usize) {
+        let (lo, hi) = (a.min(b), a.max(b));
+        self.picks = self.hits.rows.iter().enumerate().filter(|(i, _)| (lo..=hi).contains(i)).map(|(_, &r)| r).collect();
+        self.touch();
     }
 
     /// The header's tick: every row ticked when not all are, none when all are.
@@ -702,53 +827,286 @@ impl Page {
         }
     }
 
-    /// The full paths a command acts on: the ticked rows in the order on screen, or with none
-    /// ticked the keyboard's row. At most `most` of them.
-    pub fn target_paths(&self, most: usize) -> Vec<std::path::PathBuf> {
-        let path = |&(k, id): &(u32, u32)| self.places.get(k as usize).map(|p| p.ix.path_of(id));
-        if self.picks.is_empty() {
-            return self.cursor.and_then(|c| self.hits.rows.get(c)).and_then(path).into_iter().collect();
+    /// Count the command's rows before resolving paths.
+    pub fn target_row_count(&self) -> usize {
+        if !self.live() {
+            return 0;
         }
-        self.hits.rows.iter().filter(|r| self.picks.contains(r)).filter_map(path).take(most).collect()
+        if self.picks.is_empty() {
+            usize::from(self.cursor.is_some_and(|i| i < self.hits.rows.len()))
+        } else {
+            self.picks.len()
+        }
+    }
+
+    /// The rows a command acts on: the ticked rows in the order on screen, or with none ticked
+    /// the keyboard's row; none unless the rows are [`live`](Self::live).
+    pub fn target_rows(&self) -> Vec<(u32, u32)> {
+        if !self.live() {
+            return Vec::new();
+        }
+        if self.picks.is_empty() {
+            self.cursor.and_then(|c| self.hits.rows.get(c)).copied().into_iter().collect()
+        } else {
+            self.hits.rows.iter().filter(|r| self.picks.contains(r)).copied().collect()
+        }
+    }
+
+    /// The full paths of `rows` of the answer on screen, each once (two places may hold the same
+    /// file), at most `most` of them.
+    pub fn paths_of(&self, rows: &[(u32, u32)], most: usize) -> Vec<std::path::PathBuf> {
+        let mut seen = HashSet::new();
+        rows.iter().filter_map(|&row| self.hits.item(row).map(|(p, id)| p.ix.path_of(id))).filter(|p| seen.insert(p.to_string_lossy().to_lowercase())).take(most).collect()
+    }
+
+    /// The row menu's target for results `rows` of the answer on screen: their count (two rows
+    /// of one file are two), whether all are of the scan on screen, and the answer they are of.
+    /// Their paths are made when a command is chosen and its limit is known.
+    pub fn search_target(&self, rows: Vec<(u32, u32)>) -> crate::rowmenu::Target {
+        crate::rowmenu::Target {
+            surface: Surface::Search,
+            paths: Vec::new(),
+            picked: rows.len(),
+            on_scan: self.rows_on_scan(&rows),
+            search: Some(crate::rowmenu::SearchRows { rows, gen: self.hits.gen, place_gen: self.place_gen }),
+        }
+    }
+
+    /// The full paths a command acts on ([`target_rows`](Self::target_rows)), at most `most`.
+    pub fn target_paths(&self, most: usize) -> Vec<std::path::PathBuf> {
+        self.paths_of(&self.target_rows(), most)
+    }
+
+    /// The scan's extensions for what `ext:` suggests (the first 60, biggest first).
+    pub fn suggest_exts(&self) -> Vec<String> {
+        self.places.iter().find(|p| p.scan).map(|p| p.exts.clone()).unwrap_or_default()
+    }
+
+    /// The help list's rows, scrolled as it is.
+    pub fn help_rows(&self, area: Rect) -> Rows {
+        let mut r = Rows::new(HELP_ROW, area.h, self.ui.help_rows);
+        r.scroll = r.clamp_scroll(self.ui.help_scroll);
+        r
+    }
+
+    /// The rows on screen answer what the box holds now and no search is running: only then do
+    /// Open, the menus and the commands act on them (the rows stay shown while a newer search runs).
+    pub fn actionable(&self) -> bool {
+        !self.searching && self.hits.query == self.ui.reads.plain && self.hits.place_gen == self.place_gen
+    }
+
+    /// The results are on screen and are the answer to act on: the one predicate every press,
+    /// key and command on them asks (not while the help list hides them, nor while a newer
+    /// search or a change of the places is pending).
+    pub fn live(&self) -> bool {
+        self.on_search() && !self.help_shown() && self.actionable()
+    }
+
+    /// The box's words read once for as long as they stay the same: the query, the tip under the
+    /// box and the chips they light.
+    pub fn parsed(&self) -> Rc<search_ui::Parsed> {
+        let (text, reads) = (self.field.text(), &self.ui.reads);
+        let mut slot = self.ui.parsed.borrow_mut();
+        if let Some(p) = slot.as_ref().filter(|p| p.text == text && p.plain == reads.plain && p.error == reads.error) {
+            return p.clone();
+        }
+        self.ui.fills.set(self.ui.fills.get() + 1);
+        let p = Rc::new(search_ui::Parsed {
+            text: text.to_string(),
+            plain: reads.plain.clone(),
+            error: reads.error.clone(),
+            query: sprawl_core::query::Query::parse(&reads.plain),
+            hint: sprawl_shell::search_logic::search_hint(reads),
+            lit: search_query::lit(text),
+        });
+        *slot = Some(p.clone());
+        p
+    }
+
+    /// Whether the rows `rows` come from the scan on screen (not a folder read at start or a saved scan).
+    pub fn rows_on_scan(&self, rows: &[(u32, u32)]) -> bool {
+        !rows.is_empty() && rows.iter().all(|&(k, _)| self.hits.places.get(k as usize).is_some_and(|p| p.scan))
     }
 
     /// The bytes of the ticked files (a ticked folder's total is not added to its files').
     fn picked_bytes(&self) -> u64 {
-        self.picks.iter().filter_map(|&(k, id)| self.places.get(k as usize).map(|p| if p.ix.is_dir(id) { 0 } else { p.ix.size(id) })).sum()
+        self.picks.iter().filter_map(|&row| self.hits.item(row).map(|(p, id)| if p.ix.is_dir(id) { 0 } else { p.ix.size(id) })).sum()
     }
 
-    /// The line beside the search buttons: what was found, or why nothing can be.
-    fn count_line(&self) -> (String, bool) {
-        if let Some(e) = &self.hits.error {
-            return (e.clone(), true);
-        }
+    /// The line beside the search buttons: what was found, or why nothing can be. The words are
+    /// the WinUI front end's (`search_reads::search_count`, which takes its own place model).
+    pub fn count_line(&self) -> (String, bool) {
         if self.field.text().trim().is_empty() {
             return (String::new(), false);
+        }
+        let reads = &self.ui.reads;
+        let (_, unclear) = self.parsed().hint;
+        if unclear {
+            let why = if reads.error.is_none() { "Nothing searched: a word can't be understood (see below the box)" } else { "Nothing searched (see below the box)" };
+            return (why.into(), true);
+        }
+        // pending first: an older answer's error is not this search's
+        if self.searching {
+            return ("Searching...".into(), false);
+        }
+        if let Some(e) = &self.hits.error {
+            return (e.clone(), true);
         }
         if self.places.is_empty() {
             return (if self.reading.is_empty() { "Nothing to search yet".into() } else { "Reading...".into() }, false);
         }
         let plural = |n: u64| if n == 1 { "" } else { "s" };
         let (f, d) = (self.hits.files, self.hits.folders);
-        let text = match (f, d) {
-            (0, 0) if self.searching => "Searching...".to_string(),
+        let mut text = match (f, d) {
+            (0, 0) if !self.reading.is_empty() => "Nothing yet; still reading".to_string(),
             (0, 0) => "Nothing found".to_string(),
             (f, 0) => format!("{} file{}, {}", thousands(f), plural(f), crate::listing::size(self.hits.bytes)),
             (0, d) => format!("{} folder{}", thousands(d), plural(d)),
             (f, d) => format!("{} file{} ({}), {} folder{}", thousands(f), plural(f), crate::listing::size(self.hits.bytes), thousands(d), plural(d)),
         };
+        if let Some((shown, all)) = self.hits.capped {
+            // the scan's matches are all listed; the cap is on the places read at start and the saved scans
+            text += &format!("; showing the first {} of {} in the other places", thousands(shown), thousands(all));
+        }
+        if self.filtered.is_some() && self.places.iter().any(|p| p.scan) {
+            text += "; the scan's part is the filtered view";
+        }
         (text, false)
     }
 
-    /// The names of the places searched, for "Search in".
-    fn places_line(&self) -> String {
-        let mut names: Vec<String> = self.places.iter().map(|p| p.root.display().to_string()).collect();
-        names.extend(self.reading.iter().map(|r| format!("{r} (reading)")));
-        if names.is_empty() {
-            "nothing yet".into()
-        } else {
-            names.join(",  ")
+    /// The list of what the box understands is shown: asked for with "?", or in place of the
+    /// results while the box is empty (with its introduction then).
+    pub fn help_shown(&self) -> bool {
+        self.ui.help || self.field.text().trim().is_empty()
+    }
+
+    /// What the no-match panel says: the shared wording, over the places searched.
+    pub fn none_text(&self) -> Option<String> {
+        if self.hits.places.is_empty() {
+            return None;
         }
+        let q = self.field.text().trim();
+        let has_scan = self.hits.places.iter().any(|p| p.scan);
+        let drives: Vec<String> = self.hits.places.iter().filter(|p| !p.scan).map(|p| p.root.display().to_string()).collect();
+        let filter = self.filtered.as_ref().map(|(f, _)| f.as_str());
+        // this preview reads no other drive, so it offers none to add
+        Some(sprawl_shell::search_reads::none_message_with(q, has_scan, &drives, &self.ui.reads, filter, false))
+    }
+
+    /// The panel over the results while nothing matches (the WinUI front end's SearchNone), and
+    /// nothing while a search runs, a word is not understood or there is nothing to search.
+    fn paint_nothing(&self, p: &mut Painter, l: &Lay) {
+        let pal = self.pal;
+        let (_, unclear) = self.parsed().hint;
+        if self.searching || unclear || self.hits.error.is_some() || self.places.is_empty() || !self.reading.is_empty() {
+            return;
+        }
+        let Some(text) = self.none_text() else { return };
+        let mut y = l.rows.y + 23.0;
+        for (i, line) in text.lines().enumerate() {
+            let ink = if i == 0 { pal.text } else { pal.muted };
+            p.text(Face::Ui, 13.0, l.rows.x + 16.0, y, line, ink, (l.rows.w - 32.0).max(0.0));
+            y += 22.0;
+        }
+    }
+
+    /// The help list, over the results' room: each line's examples (a press puts one in the
+    /// box) and what they do; with the box empty, a line of introduction first.
+    fn paint_help(&mut self, p: &mut Painter, l: &Lay, v: &View) {
+        let (pal, ink) = (self.pal, self.ink);
+        p.fill(l.rows, ink.card);
+        let help = help_list();
+        let intro = self.field.text().trim().is_empty();
+        // the introduction is one line when it fits, else two (the sentences apart)
+        const FIRST: &str = "to find it in this scan (and the places this preview reads: Search in lists them).";
+        const SECOND: &str = "The filters under the box write their words into it. Or start from an example:";
+        let lead = p.measure(Face::Semibold, 13.0, "Type a name") + 4.0;
+        let one_line = lead + p.measure(Face::Ui, 13.0, &format!("{FIRST} {SECOND}")) + 40.0 <= l.rows.w;
+        let lines = if !intro { 0 } else if one_line { 1 } else { 2 };
+        let n = help.len() + lines;
+        self.ui.help_rows = n;
+        let mut rows = Rows::new(HELP_ROW, l.rows.h, n);
+        rows.scroll = rows.clamp_scroll(self.ui.help_scroll);
+        self.ui.help_scroll = rows.scroll;
+        self.ui.examples.clear();
+        let desc_x = l.rows.x + 16.0 + 232.0;
+        for i in rows.visible() {
+            let r = rows.rect(l.rows, i);
+            if i < lines {
+                let room = (r.w - 32.0).max(0.0);
+                match (one_line, i) {
+                    (true, _) | (false, 0) => {
+                        let w = p.text(Face::Semibold, 13.0, r.x + 16.0, r.cy(), "Type a name", pal.text, room);
+                        let rest = if one_line { format!("{FIRST} {SECOND}") } else { FIRST.to_string() };
+                        p.text(Face::Ui, 13.0, r.x + 16.0 + w + 4.0, r.cy(), &rest, pal.muted, (room - w - 4.0).max(0.0));
+                    }
+                    _ => {
+                        p.text(Face::Ui, 13.0, r.x + 16.0, r.cy(), SECOND, pal.muted, room);
+                    }
+                }
+                continue;
+            }
+            let (examples, what) = &help[i - lines];
+            let mut x = r.x + 16.0;
+            for e in examples {
+                let w = p.measure(Face::Mono, 12.0, e) + 12.0;
+                let cell = Rect::new(x, r.cy() - 10.0, w, 20.0);
+                if x + w > desc_x - 8.0 {
+                    break;
+                }
+                let at = self.ui.examples.len();
+                let hot = self.hover == Some(Hover::Example(at));
+                p.rbox(cell, 4.0, if hot { ink.edge } else { ink.wash });
+                p.text(Face::Mono, 12.0, x + 6.0, cell.cy(), e, pal.text, w);
+                self.ui.examples.push((cell, e));
+                x += w + 6.0;
+            }
+            p.text(Face::Ui, 12.0, desc_x, r.cy(), what, pal.faint, (r.right() - desc_x - 16.0).max(0.0));
+        }
+        if let Some((track, thumb)) = rows.thumb(l.rows) {
+            scroll::draw_scrollbar(p, &pal, track, thumb, v.bar_active);
+        }
+    }
+
+    /// The suggestions under the box while a keyword is typed, over everything under them.
+    fn paint_suggestions(&mut self, p: &mut Painter, l: &Lay, active: bool) {
+        let room_rows = suggest_room(l);
+        self.ui.suggest_rows.clear();
+        let (pal, ink) = (self.pal, self.ink);
+        let Some(s) = self.ui.suggest.as_ref().filter(|_| active && self.focus == Focus::Field && !self.ui.menu_open()) else { return };
+        if s.items.is_empty() {
+            return;
+        }
+        let shown = s.items.len().min(room_rows);
+        let r = Rect::new(l.field.x, l.field.bottom() + 2.0, l.field.w.min(360.0), SUGGEST_ROW * shown as f32 + 8.0);
+        p.shadow_with(r, 6.0, pal.dark, 0.5);
+        p.frame(r, 6.0, pal.popup, pal.popup_line);
+        for (i, (shown, _)) in s.items.iter().take(shown).enumerate() {
+            let row = Rect::new(r.x + 4.0, r.y + 4.0 + SUGGEST_ROW * i as f32, r.w - 8.0, SUGGEST_ROW);
+            if self.ui.highlight == Some(i) || self.hover == Some(Hover::Suggest(i)) {
+                p.rbox(row, 4.0, pal.hover);
+            }
+            p.text(Face::Mono, 12.0, row.x + 8.0, row.cy(), shown, pal.text, row.w - 16.0);
+            self.ui.suggest_rows.push(row);
+        }
+        let _ = ink;
+    }
+
+    /// The footer's right end on Search: what was found and listed, and the items searched (those
+    /// of the places the search went through, less what the overlap rules left out).
+    pub fn search_footer(&self) -> String {
+        if self.field.text().trim().is_empty() {
+            return String::new();
+        }
+        if self.searching {
+            return "Searching...".to_string();
+        }
+        let shown = if self.hits.capped.is_some() {
+            format!("{} found, {} listed", thousands(self.hits.total()), thousands(self.hits.rows.len() as u64))
+        } else {
+            format!("{} found", thousands(self.hits.total()))
+        };
+        format!("{shown}  |  {} items searched", thousands(self.hits.searched))
     }
 
     /// The line at the foot of the pane: where the results come from.
@@ -767,6 +1125,9 @@ impl Page {
             .iter()
             .map(|p| {
                 let unread = if p.errors > 0 { format!(", {} unreadable", thousands(p.errors)) } else { String::new() };
+                if p.scan {
+                    return format!("This scan: {}", p.root.display());
+                }
                 match p.saved {
                     Some(t) => format!("Results on {} come from its saved scan of {} ({} items{unread}).", p.root.display(), fmt_time(t), thousands(p.items())),
                     None => format!("{} was read at start ({} items{unread}).", p.root.display(), thousands(p.items())),
@@ -774,6 +1135,33 @@ impl Page {
             })
             .collect();
         parts.join("  ")
+    }
+
+    /// A filter chip's pill: lit (the washed fill) when its words are in the box, the card's
+    /// fill and edge otherwise, the quiet hover fill under the pointer or while its menu is open.
+    fn chip_pill(&self, p: &mut Painter, r: Rect, model: &Chip, lit: bool, hovered: bool, open: bool) {
+        let (pal, ink) = (self.pal, self.ink);
+        let mut chip_pal = if lit && !self.high_contrast { Palette { field: ink.wash, popup_line: ink.wash, ..pal } } else { Palette { field: ink.card, popup_line: ink.edge, ..pal } };
+        if (hovered || open) && !lit {
+            chip_pal.field = pal.hover;
+        }
+        chip::draw(p, &chip_pal, r, model, ChoiceLook { hovered: hovered && lit, high_contrast: self.high_contrast, ..ChoiceLook::default() });
+    }
+
+    /// A button with Windows' icon and a word (the button's own drawing takes only the toolkit's
+    /// icons: the box is drawn bare and the icon and the word are put in it as it would).
+    fn icon_word(&self, p: &mut Painter, r: Rect, code: char, stock: &'static str, word: &str, look: button::Look) {
+        let pal = self.pal;
+        if self.icon_face {
+            button::draw(p, &pal, r, "", Kind::Secondary, look);
+            let w = p.measure(Face::Ui, 13.0, word);
+            let x = r.x + (r.w - 16.0 - 7.0 - w) / 2.0;
+            let ink = if look.disabled { pal.faint } else { pal.text };
+            p.system_icon(code, 15.0, Rect::new(x, r.y, 16.0, r.h), ink);
+            p.text(Face::Ui, 13.0, x + 23.0, r.cy(), word, ink, w + 1.0);
+        } else {
+            button::draw_with_icon(p, &pal, r, Some(stock), word, Kind::Secondary, look);
+        }
     }
 
     /// One of Sprawl's icons centred in `r`: from Windows' icon font when it is there, else
@@ -804,6 +1192,9 @@ impl Page {
         if let Some((_, menu)) = &mut self.map.menu {
             menu.place_in(p, window);
         }
+        if let Some((_, menu)) = &mut self.ui.menu {
+            menu.place_in(p, window);
+        }
         if let Some(menu) = self.header.drive.menu_mut() {
             menu.place_in(p, window);
         }
@@ -832,8 +1223,9 @@ impl Page {
         let body = self.slots.get(self.tab).and_then(|s| s.menu_bounds());
         let drives = self.header.drive.menu().map(|m| footprint(m.rect(), m.drawn_bounds()));
         let map = self.map.menu.as_ref().map(|(_, c)| footprint(c.menu(0).map_or(Rect::default(), |m| m.rect()), c.presence_bounds()));
+        let search = self.ui.menu.as_ref().map(|(_, m)| footprint(m.rect(), m.drawn_bounds()));
         let field = |input: &FieldInput| input.menu_open().then(|| input.edit_menu_bounds().unwrap_or_default());
-        [strip, columns, rows, body, drives, map, field(&self.input), field(&self.filter_input)]
+        [strip, columns, rows, body, drives, map, search, field(&self.input), field(&self.filter_input)]
             .into_iter().flatten().reduce(|a, b| if a.w <= 0.0 || b.w <= 0.0 { Rect::default() } else { join(a, b) })
     }
 
@@ -842,6 +1234,9 @@ impl Page {
     pub fn under_changed(&mut self) {
         self.strip.under_changed();
         if let Some(menu) = &mut self.col_menu {
+            menu.under_changed();
+        }
+        if let Some((_, menu)) = &mut self.ui.menu {
             menu.under_changed();
         }
         if let Some(menu) = self.input.menu_mut() {
@@ -893,6 +1288,8 @@ impl Page {
         // selection
         (self.field.text(), self.field.field().caret(), self.filter.field().caret(), self.hits.gen, self.hits.rows.len(), self.searching, self.picks.len(), &self.said).hash(&mut h);
         (self.places.len(), &self.reading, self.failed.len()).hash(&mut h);
+        // the controls round the box: the help list, the suggestions, the reads the box's words ask for
+        (self.ui.help, self.ui.help_scroll.to_bits(), format!("{:?}", self.ui.suggest), self.ui.highlight, &self.ui.reads.plain, &self.ui.reads.error).hash(&mut h);
         // the table: widths, sort, order, hidden columns, an edge being dragged, a title being
         // moved (where its picture and its mark are)
         let moving = self.table.moving().map(|m| (m.column, m.ghost_x.to_bits(), m.mark_x.map(f32::to_bits)));
@@ -1017,7 +1414,10 @@ impl Page {
         let flook = field::Look { focused: filter_focused, hovered_clear: self.hover == Some(Hover::FilterClear), pressed_clear: self.filter.clear_held(), high_contrast: self.high_contrast, ..field::Look::default() };
         // on the window's ground, its placeholder and clear button in the quiet ink, as the
         // mockup's filter box
-        field::draw(p, &Palette { field: ink.ground, muted: pal.faint, ..pal }, l.filter, &mut self.filter, flook, v.caret_on);
+        // (Search has no filter box: its Filter chip stands for it, as in the WinUI front end)
+        if !self.on_search() {
+            field::draw(p, &Palette { field: ink.ground, muted: pal.faint, ..pal }, l.filter, &mut self.filter, flook, v.caret_on);
+        }
 
         // the pane, and the tab's body in it
         // a body that draws its own cards (the views') has the window's ground round them
@@ -1070,9 +1470,7 @@ impl Page {
         let right = if let Some((_, r)) = &body_foot {
             r.clone()
         } else if self.on_search() && !self.places.is_empty() {
-            let searched: u64 = self.places.iter().map(|pl| pl.items()).sum();
-            let shown = if (self.hits.rows.len() as u64) < self.hits.total() { format!("{} found, the first {} shown", thousands(self.hits.total()), thousands(self.hits.rows.len() as u64)) } else { format!("{} found", thousands(self.hits.total())) };
-            format!("{shown}  |  {} items searched", thousands(searched))
+            self.search_footer()
         } else if let Some(t) = self.shown_tree().filter(|_| !self.on_search()) {
             let n = &t.nodes[ROOT];
             format!("{} items  |  {}", thousands(n.items()), crate::listing::size(n.size))
@@ -1101,6 +1499,13 @@ impl Page {
             menu.set_high_contrast(self.high_contrast);
             menu.draw(p, &mpal, v.w, v.h);
         }
+        if self.on_search() {
+            let hc = self.high_contrast;
+            if let Some((_, menu)) = &mut self.ui.menu {
+                menu.set_high_contrast(hc);
+                menu.draw(p, &mpal, v.w, v.h);
+            }
+        }
         let shown = self.shown_tree().cloned();
         let filtered = self.filter_on();
         if let Some(slot) = self.slots.get_mut(self.tab) {
@@ -1128,49 +1533,91 @@ impl Page {
         if let Some(r) = self.field.icon_rect(l.field) {
             self.icon(p, icon::SEARCH, glyph::SEARCH, 15.0, r, pal.muted);
         }
-        let off = button::Look { disabled: true, high_contrast: self.high_contrast, ..button::Look::default() };
-        button::draw(p, &pal, l.help, "?", Kind::Secondary, off);
+        // the buttons at the box's side and the row's right end: "?" and the saved searches
+        // work; Map and Delete are shown as the WinUI front end places them, off
+        let blook = |this: &Page, h: Hover, disabled: bool, open: bool| button::Look {
+            hovered: this.hover == Some(h) && !disabled,
+            pressed: this.armed.shows_pressed(&h, this.hover.as_ref()) && !disabled,
+            open,
+            disabled,
+            high_contrast: this.high_contrast,
+            ..button::Look::default()
+        };
+        let look = blook(self, Hover::Help, false, self.ui.help);
+        button::draw(p, &pal, l.help, "?", Kind::Secondary, look);
+        let look = blook(self, Hover::Recent, false, self.ui.menu.as_ref().is_some_and(|(f, _)| *f == search_ui::Anchor::Saved));
         if self.icon_face {
-            button::draw(p, &pal, l.recent, "", Kind::Secondary, off);
-            p.system_icon(icon::RECENT, 15.0, l.recent, pal.faint);
+            button::draw(p, &pal, l.recent, "", Kind::Secondary, look);
+            p.system_icon(icon::RECENT, 15.0, l.recent, pal.muted);
         } else {
-            icon_button::draw(p, &pal, l.recent, glyph::RECENT, off);
+            icon_button::draw(p, &pal, l.recent, glyph::RECENT, look);
         }
         let (count, bad) = self.count_line();
-        let count_x = l.recent.right() + 16.0;
-        let count_room = (l.use_filter.x - 16.0 - count_x).max(0.0);
-        p.text(Face::Semibold, 14.0, count_x, l.field.cy(), &count, if bad { pal.warn } else { pal.text }, count_room);
-        button::draw(p, &pal, l.use_filter, "Use as filter", Kind::Secondary, off);
-        if self.icon_face {
-            // the button's own drawing takes only the toolkit's icons: the box is drawn bare,
-            // and the icon and the word are put in it as the button would put them
-            button::draw(p, &pal, l.map_button, "", Kind::Secondary, off);
-            let word = p.measure(Face::Ui, 13.0, "Map");
-            let x = l.map_button.x + (l.map_button.w - 16.0 - 7.0 - word) / 2.0;
-            p.system_icon(icon::MAP, 15.0, Rect::new(x, l.map_button.y, 16.0, l.map_button.h), pal.faint);
-            p.text(Face::Ui, 13.0, x + 23.0, l.map_button.cy(), "Map", pal.faint, word + 1.0);
-        } else {
-            button::draw_with_icon(p, &pal, l.map_button, Some(glyph::TREEMAP), "Map", Kind::Secondary, off);
-        }
+        p.text(Face::Ui, 13.0, l.count.x, l.count.cy(), &count, if bad { pal.warn } else { pal.muted }, l.count.w);
+        let look = blook(self, Hover::UseFilter, false, false);
+        button::draw(p, &pal, l.use_filter, "Use as filter", Kind::Secondary, look);
+        let off = blook(self, Hover::MapBtn, true, false);
+        self.icon_word(p, l.map_button, icon::MAP, glyph::TREEMAP, "Map", off);
+        let off = blook(self, Hover::DeleteBtn, true, false);
+        self.icon_word(p, l.delete, icon::DELETE, glyph::DELETE, "Delete", off);
 
-        // the filter chips, lit from the words in the box, and what is searched
-        let lit = search_query::lit(self.field.text());
+        // the filter chips, lit from the words in the box (a lit chip ends in its cross and a
+        // press takes its words out; an unlit one has an arrow and opens its options), the
+        // Filter chip while the filter box holds a pattern, and what is searched
+        let parsed = self.parsed();
+        let lit = &parsed.lit;
+        self.ui.chips.clear();
         let mut x = l.chips.x;
-        for (c, on) in CHIPS.iter().zip(lit.iter()) {
-            let label = on.clone().unwrap_or_else(|| c.title().to_string());
-            let model = Chip::new(label);
-            let w = model.width(p);
+        let room = (l.scope.x - 8.0 - l.chips.x).max(0.0);
+        let models: Vec<(Chip, bool, f32)> = CHIPS
+            .iter()
+            .zip(lit.iter())
+            .map(|(c, on)| {
+                let (label, model) = match on {
+                    Some(v) if !v.is_empty() => (format!("{}: {v}", c.title()), true),
+                    _ => (c.title().to_string(), false),
+                };
+                let chip_model = if model { Chip::new(label).removable() } else { Chip::new(label) };
+                // a chip's text is at most 280 px, as in the WinUI front end
+                let w = (chip_model.width(p) + if model { 0.0 } else { CHIP_ARROW }).min(CHIP_MAX);
+                (chip_model, model, w)
+            })
+            .collect();
+        let widths = fit_chips(&models.iter().map(|m| (m.2, m.1)).collect::<Vec<_>>(), room, usize::from(!self.filter.text().trim().is_empty()));
+        for (k, ((chip_model, model, _), w)) in models.into_iter().zip(widths).enumerate() {
+            let on = &lit[k];
             let r = Rect::new(x, l.chips.y, w, chip::HEIGHT);
-            let chip_pal = if on.is_some() && !self.high_contrast { Palette { field: ink.wash, popup_line: ink.wash, ..pal } } else { Palette { field: ink.card, popup_line: ink.edge, ..pal } };
-            chip::draw(p, &chip_pal, r, &model, ChoiceLook { high_contrast: self.high_contrast, ..ChoiceLook::default() });
+            let hovered = self.hover == Some(Hover::Chip(k));
+            let open = self.ui.open_chip() == Some(k);
+            self.chip_pill(p, r, &chip_model, on.is_some(), hovered, open);
+            if !model {
+                p.icon(glyph::DOWN, 10.0, r.right() - 14.0, r.cy(), pal.muted);
+            }
+            self.ui.chips.push(r);
             x += w + 6.0;
         }
-        let places = self.places_line();
-        let places_w = p.measure(Face::Ui, 12.0, &places).min((l.chips.right() - x - 90.0).max(0.0));
-        let places_x = l.chips.right() - places_w;
-        p.text(Face::Ui, 12.0, places_x, l.chips.cy(), &places, pal.muted, places_w);
-        p.text_right(Face::Ui, 12.0, places_x - 8.0, l.chips.cy(), "Search in", pal.faint);
-        p.text(Face::Ui, 12.0, l.hint.x, l.hint.cy(), HINT, pal.faint, l.hint.w);
+        self.ui.filter_chip = None;
+        let pattern = self.filter.text().trim().to_string();
+        if !pattern.is_empty() {
+            let chip_model = Chip::new(format!("Filter: {pattern}")).removable();
+            let w = chip_model.width(p).min(CHIP_MAX).min((l.scope.x - 8.0 - x).max(0.0));
+            let r = Rect::new(x, l.chips.y, w, chip::HEIGHT);
+            self.chip_pill(p, r, &chip_model, true, self.hover == Some(Hover::FilterChip), false);
+            self.ui.filter_chip = Some(r);
+        }
+        // "Search in": a button with what is searched, over the places' menu
+        let scope = search_ui::scope_label(&self.places, self.reading.len());
+        let hovered = self.hover == Some(Hover::Scope) || self.ui.menu.as_ref().is_some_and(|(f, _)| *f == search_ui::Anchor::Scope);
+        p.frame(l.scope, 6.0, if hovered { pal.hover } else { ink.card }, ink.edge);
+        let word = format!("Search in: {scope}");
+        p.text(Face::Ui, 12.0, l.scope.x + 10.0, l.scope.cy(), &word, pal.muted, (l.scope.w - 34.0).max(0.0));
+        p.icon(glyph::DOWN, 10.0, l.scope.right() - 14.0, l.scope.cy(), pal.muted);
+        let (mut hint, bad_hint) = parsed.hint.clone();
+        // the shared tip promises Ctrl+Enter (show in the tree), which this build has not got yet
+        if hint.starts_with("Enter goes to the results") {
+            hint = HINT_HERE.to_string();
+        }
+        p.text(Face::Ui, 12.0, l.hint.x, l.hint.cy(), &hint, if bad_hint { pal.warn } else { pal.faint }, l.hint.w);
 
         // the results: the header, the rows, the bar
         self.table.layout(l.rows.w - 12.0);
@@ -1189,17 +1636,23 @@ impl Page {
             _ => TickState::Mixed,
         };
         let any_rows = !self.hits.rows.is_empty();
-        table::draw_header_check(p, &pal, self.table.cell(l.header, 0), all, Tick { on: all == TickState::Checked, enabled: any_rows, focused: false });
+        // the tick for every row takes a press only while the rows are the answer to act on
+        table::draw_header_check(p, &pal, self.table.cell(l.header, 0), all, Tick { on: all == TickState::Checked, enabled: any_rows && self.live(), focused: false });
 
         let rows = self.rows(l.rows);
         let clip = p.clip(l.rows);
         let rows_focused = self.focus == Focus::Rows && v.active && !self.strip.is_active();
         let col = |id: u32| self.table.index_of(id).filter(|&k| self.table.is_shown(k));
         let (c_name, c_size, c_modified, c_folder) = (col(COL_NAME), col(COL_SIZE), col(COL_MODIFIED), col(COL_FOLDER));
+        // the box's words parsed once for as long as they stay the same
+        let hl_query = Some(&parsed.query);
+        self.drawn_rows = 0;
         for i in rows.visible() {
             let r = rows.rect(l.rows, i);
             let (k, id) = self.hits.rows[i];
-            let Some(place) = self.places.get(k as usize) else { continue };
+            // the answer's rows index its own places: each resolves
+            let Some((place, _)) = self.hits.item((k, id)) else { continue };
+            self.drawn_rows += 1;
             let ix = &place.ix;
             let picked = self.picks.contains(&(k, id));
             if i % 2 == 1 {
@@ -1225,14 +1678,27 @@ impl Page {
                 let name = ix.name(id);
                 let (tx, room) = (cell.x + 28.0, (cell.w - 28.0 - table::CELL_PAD).max(0.0));
                 let dot = if dir { None } else { name.rfind('.').filter(|&d| d > 0 && d + 1 < name.len()) };
-                match dot {
-                    Some(d) if p.measure(Face::Ui, 13.0, &name) <= room => {
-                        let w = p.text(Face::Ui, 13.0, tx, cell.cy(), &name[..d], strong, room);
-                        p.text(Face::Ui, 13.0, tx + w, cell.cy(), &name[d..], if at_cursor && self.high_contrast { on_sel } else { pal.faint }, room - w);
-                    }
-                    _ => {
-                        p.text(Face::Ui, 13.0, tx, cell.cy(), &name, strong, room);
-                    }
+                // the name in pieces: the first plain word of the box in bold and the link's
+                // colour, the extension a step dimmer (when the whole name fits)
+                let hl = hl_query.and_then(|q| q.highlight(&name)).filter(|&(a, b)| a < b && name.is_char_boundary(a) && name.is_char_boundary(b));
+                let dot = dot.filter(|_| p.measure(Face::Ui, 13.0, &name) <= room);
+                let mut cuts = vec![0, name.len()];
+                cuts.extend(dot);
+                cuts.extend(hl.into_iter().flat_map(|(a, b)| [a, b]));
+                cuts.sort_unstable();
+                cuts.dedup();
+                let dim = if at_cursor && self.high_contrast { on_sel } else { pal.faint };
+                let mut x = tx;
+                for w in cuts.windows(2) {
+                    let (a, b) = (w[0], w[1]);
+                    let (face, colour) = if hl.is_some_and(|(s, e)| a >= s && b <= e) {
+                        (Face::Semibold, if self.high_contrast || at_cursor { strong } else { ink.link })
+                    } else if dot.is_some_and(|d| a >= d) {
+                        (Face::Ui, dim)
+                    } else {
+                        (Face::Ui, strong)
+                    };
+                    x += p.text(face, 13.0, x, cell.cy(), &name[a..b], colour, (tx + room - x).max(0.0));
                 }
                 p.restore(old);
             }
@@ -1245,19 +1711,22 @@ impl Page {
             }
             if let Some(c) = c_folder {
                 let folder = ix.path_of(id).parent().map(|f| f.display().to_string()).unwrap_or_default();
-                table::draw_cell_text(p, self.table.cell(r, c), Align::Left, &folder, quiet);
+                let cell = self.table.cell(r, c);
+                let folder = short_folder(p, &folder, (cell.w - 2.0 * table::CELL_PAD).max(0.0));
+                table::draw_cell_text(p, cell, Align::Left, &folder, quiet);
             }
         }
-        if !any_rows {
-            let (text, _) = self.count_line();
-            let empty = if self.field.text().trim().is_empty() { "Results show here as you type." } else { text.as_str() };
-            let w = p.measure(Face::Ui, 13.0, empty).min(l.rows.w);
-            p.text(Face::Ui, 13.0, l.rows.x + (l.rows.w - w) / 2.0, l.rows.y + (l.rows.h / 3.0).max(ROW_H), empty, pal.faint, l.rows.w);
+        let helping = self.help_shown();
+        if helping {
+            self.paint_help(p, l, v);
+        } else if !any_rows {
+            self.paint_nothing(p, l);
         }
         p.restore(clip);
-        if let Some((track, thumb)) = rows.thumb(l.rows) {
+        if let Some((track, thumb)) = rows.thumb(l.rows).filter(|_| !helping) {
             scroll::draw_scrollbar(p, &pal, track, thumb, v.bar_active);
         }
+        self.paint_suggestions(p, l, v.active);
 
         // where the results come from
         p.fill(Rect::new(l.note.x, l.note.y, l.note.w, px), pal.line);
@@ -1279,15 +1748,80 @@ mod tests {
         for (w, h) in [SIZE, MIN_SIZE] {
             for shown in [true, false] {
                 let l = lay(w, h, shown, MapRoom::None);
-                for r in [l.title, l.menu, l.tabs, l.filter, l.pane, l.field, l.help, l.recent, l.use_filter, l.map_button, l.chips, l.hint, l.header, l.rows, l.note, l.foot] {
+                for r in [l.title, l.menu, l.tabs, l.filter, l.pane, l.field, l.help, l.recent, l.count, l.use_filter, l.map_button, l.delete, l.chips, l.scope, l.hint, l.header, l.rows, l.note, l.foot] {
                     assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= w + 0.01 && r.bottom() <= h + 0.01 && r.w > 0.0 && r.h > 0.0, "{r:?} in {w}x{h}");
                 }
                 assert_eq!(l.cards.h > 0.0, shown);
+                assert_eq!((l.map_bar.h, l.map.h), (0.0, 0.0), "Search reserves no map viewport");
                 assert!(l.filter.y >= l.tabs.y && l.filter.bottom() <= l.tabs.bottom() && l.pane.y >= l.tabs.bottom(), "the filter box sits in the tab row");
                 assert!(l.recent.right() < l.use_filter.x, "the search row's two ends do not meet at {w}");
                 assert!(l.rows.h >= 4.0 * ROW_H, "room for results at {h}");
             }
         }
+    }
+
+    #[test]
+    fn the_count_line_says_what_was_found_or_why_nothing_was_searched_in_the_winui_front_ends_words() {
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-next-count").unwrap();
+        std::fs::write(dir.path().join("a.bin"), vec![b'x'; 2048]).unwrap();
+        let mut page = page();
+        assert_eq!(page.count_line(), (String::new(), false), "an empty box says nothing");
+        page.field.field_mut().set_text("a");
+        assert_eq!(page.count_line().0, "Nothing to search yet");
+        page.reading.push("X:\\".into());
+        assert_eq!(page.count_line().0, "Reading...");
+        page.reading.clear();
+        page.places.push(Arc::new(crate::find::of_scan(&sprawl_core::scan_auto(dir.path(), &sprawl_core::Progress::new()).unwrap())));
+        let found = crate::find::search(&page.places, "a", page.sort(), 1, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert!(page.set_hits(found, 1));
+        assert_eq!(page.count_line(), ("1 file, 2.0 KiB".into(), false));
+        page.set_hits(Hits { gen: 2, ..Hits::default() }, 2);
+        assert_eq!(page.count_line().0, "Nothing found");
+        // a word the box cannot understand: nothing was searched, and the line points at the hint
+        page.field.field_mut().set_text("dm:2026-13");
+        page.ui.reads = sprawl_shell::search_reads::reads_for("dm:2026-13", std::time::SystemTime::now(), None, &Default::default());
+        assert_eq!(page.count_line(), ("Nothing searched: a word can't be understood (see below the box)".into(), true));
+        // the places are named in "Search in"
+        assert_eq!(search_ui::scope_label(&page.places, 0), "this scan");
+        assert_eq!(search_ui::scope_label(&page.places, 2), "this scan, 2 reading");
+    }
+
+    #[test]
+    fn the_boxs_words_are_read_once_per_text_for_the_count_the_hint_the_chips_and_the_names() {
+        let mut page = page();
+        let text = "report ext:jpg";
+        page.field.field_mut().set_text(text);
+        page.ui.reads = sprawl_shell::search_reads::reads_for(text, std::time::SystemTime::now(), None, &Default::default());
+        let fills = page.ui.fills.get();
+        assert_eq!(page.count_line().0, "Nothing to search yet");
+        assert_eq!(page.ui.fills.get(), fills + 1, "the count line takes the reading");
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(SIZE.0 as u32, SIZE.1 as u32);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let v = View { w: SIZE.0, h: SIZE.1, active: true, maximized: false, caret_on: true, bar_active: false };
+        page.paint(&mut p, &v, None);
+        page.paint(&mut p, &v, None);
+        let _ = page.count_line();
+        assert_eq!(page.ui.fills.get(), fills + 1, "the hint, the chips and the names take the same reading");
+        assert_eq!(page.parsed().lit, search_query::lit(text));
+        assert_eq!(page.parsed().hint, sprawl_shell::search_logic::search_hint(&page.ui.reads));
+        // new words: read once more
+        page.field.field_mut().set_text("report");
+        page.ui.reads = sprawl_shell::search_reads::reads_for("report", std::time::SystemTime::now(), None, &Default::default());
+        page.paint(&mut p, &v, None);
+        let _ = page.count_line();
+        assert_eq!(page.ui.fills.get(), fills + 2);
+    }
+
+    #[test]
+    fn a_run_of_results_is_picked_either_way_round_and_only_it() {
+        let mut page = page();
+        page.hits.rows = (0..6).map(|i| (0, i)).collect();
+        page.pick_run(1, 3);
+        assert_eq!(page.picks.len(), 3);
+        assert!((1..=3).all(|i| page.picks.contains(&(0, i))));
+        page.pick_run(5, 4);
+        assert_eq!(page.picks, [(0, 4), (0, 5)].into_iter().collect());
     }
 
     #[test]
@@ -1454,7 +1988,7 @@ mod tests {
         let mut page = page();
         page.places.push(Arc::new(crate::find::scan(dir.path(), &[]).unwrap()));
         page.field.field_mut().set_text("a.bin");
-        assert!(page.set_hits(Hits { gen: 1, rows: Vec::new(), files: 1, folders: 0, bytes: 2048, error: None }, 1));
+        assert!(page.set_hits(Hits { gen: 1, files: 1, bytes: 2048, ..Hits::default() }, 1));
         crate::listing::set_units("uB");
         assert_eq!(page.count_line().0, "1 file, 2,048");
         page.set_units("uKB");
@@ -1465,7 +1999,7 @@ mod tests {
     fn a_row_menu_closes_when_the_rows_it_was_opened_on_are_replaced() {
         use crate::rowmenu::Target;
         let mut page = page();
-        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![std::path::PathBuf::from(r"C:\old")], picked: 1, on_scan: surface != Surface::Search }, 10.0, 10.0, menu_look(), false, true));
+        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![std::path::PathBuf::from(r"C:\old")], picked: 1, on_scan: surface != Surface::Search, search: None }, 10.0, 10.0, menu_look(), false, true));
         for surface in [Surface::Tree, Surface::Files] {
             page.row_menu = menu(surface);
             page.set_hits(Hits { gen: 1, ..Hits::default() }, 1);
@@ -1473,9 +2007,11 @@ mod tests {
             page.tree_changed();
             assert!(page.row_menu.is_none(), "a new scan or filter closes {surface:?}'s menu");
         }
+        // a new scan or filter changes the places the results were searched in: a menu on a result closes too
         page.row_menu = menu(Surface::Search);
         page.tree_changed();
-        assert!(page.row_menu.is_some(), "a new scan leaves a menu on a result open");
+        assert!(page.row_menu.is_none(), "a new scan closes a menu on a result");
+        page.row_menu = menu(Surface::Search);
         assert!(!page.set_hits(Hits { gen: 1, ..Hits::default() }, 2) && page.row_menu.is_some(), "an old answer changes nothing");
         assert!(page.set_hits(Hits { gen: 2, ..Hits::default() }, 2));
         assert!(page.row_menu.is_none(), "a new answer closes a menu on a result");

@@ -14,6 +14,10 @@
 //!             [--by-pointer] [--columns-menu] [--hide <column>] [--scan <folder>]
 //!             [--filter <text>] [--no-header] [--drive-list] [--row-menu <row>]
 //!             [--pick <row>] [--focus filter]
+//!             [--help-list] [--suggest] [--chip-menu <n>] [--saved-menu] [--scope-menu]
+//!             [--recent <a|b>] [--pinned <a|b>]   (Search: the help list, the suggestions,
+//!                                              a chip's menu, the saved searches' menu, the
+//!                                              "Search in" menu, and the history they show)
 //!             [--settings <section> [--group <n>] [--find <text>]]
 //!             [--cleaners <step>...]           (with --tab 3: see CleanersPage::picture_steps)
 //!             [--advisor <step>...]            (with --tab 2: see AdvisorPage::picture_steps)
@@ -73,6 +77,7 @@ mod menus;
 mod page;
 mod question;
 mod rowmenu;
+mod search_ui;
 mod tabs;
 mod tree_view;
 mod views_body;
@@ -113,11 +118,12 @@ use sprawl_core::{Progress, Tree, ROOT};
 use sprawl_shell::commands_logic::{self, requested_scan};
 use sprawl_shell::drives::{self, Drive};
 use sprawl_shell::format::{stamp, user_dir};
-use sprawl_shell::settings::Settings;
+use sprawl_shell::settings::{HistoryChoice, Settings};
 use sprawl_shell::shellmenu::{self, Shown};
 use sprawl_shell::tables_logic::{filter_step, FilterStep};
 
 use find::{Hits, Pending, Place};
+use sprawl_shell::search_query;
 use header::{Job, Scanned};
 use menus::Cmd;
 use page::{caption, Focus, Hover, Page, View};
@@ -159,6 +165,41 @@ impl Drop for DialogTurn {
     }
 }
 
+/// One search for the worker: the places as they are now, the words, the order, and the flag
+/// that says a newer search has begun.
+struct SearchJob {
+    places: Vec<Arc<Place>>,
+    text: String,
+    sort: (sprawl_core::compact::SortBy, bool),
+    gen: u64,
+    /// The page's places' generation the places are of.
+    place_gen: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Where a worker posts a message for the window's thread: the host's proxy, or in a test a
+/// channel the test reads.
+#[derive(Clone)]
+enum Poster {
+    Host(Proxy<Msg>),
+    #[cfg(test)]
+    Test(std::sync::mpsc::Sender<Msg>),
+}
+
+impl Poster {
+    fn send(&self, m: Msg) {
+        match self {
+            Poster::Host(proxy) => {
+                proxy.send(m);
+            }
+            #[cfg(test)]
+            Poster::Test(tx) => {
+                let _ = tx.send(m);
+            }
+        }
+    }
+}
+
 /// What a worker thread tells the loop.
 pub(crate) enum Msg {
     /// The system's light or dark setting may have changed (the settings portal on Linux).
@@ -169,8 +210,22 @@ pub(crate) enum Msg {
     Place(String, Result<Place, String>),
     /// A search's answer.
     Hits(Hits),
+    /// The worker exited, possibly with a search still awaiting its answer.
+    SearchWorkerExited(u64),
+    /// The view on screen read as a place for Search (its names, sizes and times): the reading
+    /// numbered `.0`.
+    ScanPlace(u64, Place),
+    /// A folder picked in Windows' dialog for the Where chip's "Inside a folder...".
+    Folder(Option<PathBuf>),
     /// The drives, and the free space of the first one's volume.
     Drives(Vec<Drive>, Option<(u64, u64)>),
+    /// "Keep a history of searches" was written into the settings file (by the menu, a Settings
+    /// Save, a Save at the close prompt), whenever that was: what the file now says, or why the
+    /// menu's write failed.
+    HistoryLanded(Result<HistoryWrite, String>),
+    HistoryRecovered(Result<(), String>),
+    SettingsSaveFailed(settings_data::SaveAttempt, String),
+    SettingsSavedLate(settings_data::SaveAttempt, Settings),
     /// Scan number `gen` reports on this progress from now on: one made with the folders it
     /// skips, read on its worker.
     Skipping(u64, Arc<Progress>),
@@ -195,11 +250,81 @@ pub(crate) enum Msg {
     HistoryReady,
 }
 
+/// The search worker's next job: it waits for one, and of those that came meanwhile takes only
+/// the newest; `Some` unless that one was cancelled already. Err when the window is gone.
+fn next_job(rx: &std::sync::mpsc::Receiver<SearchJob>) -> Result<Option<SearchJob>, std::sync::mpsc::RecvError> {
+    let mut job = rx.recv()?;
+    while let Ok(newer) = rx.try_recv() {
+        job = newer;
+    }
+    Ok((!job.cancel.load(Ordering::Relaxed)).then_some(job))
+}
+
+/// The search worker: it takes each newest job ([`next_job`]) and gives `answer` the answers of
+/// those not cancelled on the way, until the window is gone.
+fn search_worker(rx: std::sync::mpsc::Receiver<SearchJob>, run: impl Fn(&SearchJob) -> Option<Hits>, answer: impl Fn(Hits)) {
+    while let Ok(next) = next_job(&rx) {
+        if let Some(hits) = next.as_ref().and_then(&run) {
+            answer(hits);
+        }
+    }
+}
+
+struct SearchWorkerExit {
+    worker: u64,
+    post: Poster,
+}
+
+impl Drop for SearchWorkerExit {
+    fn drop(&mut self) {
+        self.post.send(Msg::SearchWorkerExited(self.worker));
+    }
+}
+
+/// One search, as the worker runs it: the answer, stamped with the places' generation it was
+/// searched in; None when a newer search began on the way.
+fn run_job(job: &SearchJob) -> Option<Hits> {
+    let hits = find::search(&job.places, &job.text, job.sort, job.gen, &*job.cancel)?;
+    Some(Hits { place_gen: job.place_gen, ..hits })
+}
+
+/// What a chosen row of the row menu comes to ([`Next::resolve_row`]): what is done outside the
+/// window, with the paths it is done on.
+#[derive(Debug, PartialEq)]
+enum RowRun {
+    /// Nothing (what the footer says, if anything, is said already).
+    Nothing,
+    /// Search's Open: each result opened.
+    Open(Vec<PathBuf>),
+    /// A view's Open: its row opened.
+    OpenOne(PathBuf),
+    Explore(Vec<PathBuf>),
+    ScanHere(PathBuf),
+    CommandPrompt(PathBuf),
+    Copy(Vec<PathBuf>),
+    /// A command of a view's body, on tab `.0`.
+    View(usize, ViewCmd),
+    Windows { path: PathBuf, on_scan: bool, picked: usize },
+    MapHere(PathBuf),
+}
+
+/// What the window does after a key on the Search page.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyAct {
+    /// Not the page's key.
+    Unused,
+    Done,
+    /// The row menu.
+    Menu,
+    /// Open the results.
+    Open,
+}
+
 /// What a secondary press on a Search result opens ([`Next::search_menu`]).
 #[derive(Debug, PartialEq)]
 enum SearchMenu {
     /// Explorer's own menu for the result's path, with the count of results picked.
-    Windows(PathBuf, usize),
+    Windows(PathBuf, usize, bool),
     /// The row menu, on these results.
     Rows(Target),
 }
@@ -239,6 +364,14 @@ struct Next {
     /// The newest search asked for, and its cancel flag.
     gen: u64,
     cancel: Arc<AtomicBool>,
+    /// A key changed the box and its search waits for typing to pause (the "search" timer); a
+    /// search run meanwhile takes its place.
+    typing: bool,
+    /// Where a worker posts to the window's thread (made at start; a test's channel in a test).
+    post: Option<Poster>,
+    /// The view on screen is being read as Search's "this scan": what the places hold of the
+    /// scan is the old view's, so nothing is searched until the reading comes.
+    scan_pending: bool,
     bar: BarPointer,
     /// A left press on the table's header is held: the moves and the release are the table's.
     header_down: bool,
@@ -275,6 +408,17 @@ struct Next {
     mode: usize,
     /// The newest scan started, and the one asked for while another was stopping.
     scan_gen: u64,
+    /// The newest reading of the scan on screen as a place for Search: an older one that comes
+    /// late is dropped.
+    place_seq: u64,
+    /// Where the saved and recent searches are written.
+    history_store: search_ui::HistoryStore,
+    place_latest: Arc<std::sync::atomic::AtomicU64>,
+    /// Where searches are sent: the search worker's queue (made when first needed; a test puts
+    /// its own here and runs the jobs itself).
+    search_tx: Option<std::sync::mpsc::Sender<SearchJob>>,
+    search_worker_id: u64,
+    search_sent: Option<u64>,
     pending: Option<Source>,
     /// The newest scan request ([`ask_scan`](Self::ask_scan)): an answer worked out on a worker
     /// for an older one (a folder looked up, a dialog) starts nothing.
@@ -286,6 +430,7 @@ struct Next {
     export: Option<std::thread::JoinHandle<()>>,
     /// The thread that writes the settings, once one was written.
     writer: Option<SettingsWriter>,
+    settings_applied: std::collections::HashMap<&'static str, u64>,
     /// When the map last moved on (its animation's clock).
     map_dt: Instant,
     /// The map's composition layer was asked for (once).
@@ -298,12 +443,58 @@ struct Next {
 enum SettingsJob {
     Set(&'static str, String),
     /// Answer on this once everything asked for before is written: whether it all was (the
-    /// last failure since the flush before, when one was not).
+    /// failures since the preceding flush).
     Flush(Answer),
     /// A write of its own (the Settings page's Save), run in its turn: everything asked for
     /// before it is written first, and nothing asked for after it is written before it. It
     /// answers its asker itself.
-    Write(Box<dyn FnOnce() + Send>),
+    Write(Box<dyn FnOnce() -> Option<String> + Send>),
+    /// The menu's own history write and its clear, run together in order.
+    SetHistory(HistoryChoice, u64, Option<PathBuf>, Option<Poster>),
+}
+
+/// A saved setting and the result of clearing recent searches on its writer thread.
+struct HistoryWrite {
+    keep: bool,
+    cleared: Option<Result<Option<search_query::History>, String>>,
+    sequence: Option<u64>,
+}
+
+impl HistoryWrite {
+    fn landed(keep: bool, path: Option<&Path>) -> Self {
+        let cleared = path.filter(|_| !keep).map(search_ui::clear_history_if_off);
+        let keep = keep || matches!(cleared, Some(Ok(None)));
+        Self { keep, cleared, sequence: None }
+    }
+
+    fn from_write(written: &Settings, requested_keep: bool, path: Option<&Path>, sequence: u64) -> Self {
+        let keep = sprawl_shell::search_logic::search_keeps_history(written);
+        // Only an opt-out requests a clear. An opt-in refused by the settings write reports
+        // the stored value, including when both choices had the same timestamp.
+        let path = path.filter(|_| !requested_keep);
+        let mut landed = Self::landed(keep, path);
+        landed.sequence = Some(sequence);
+        landed
+    }
+
+    fn error(&self) -> Option<String> {
+        self.cleared.as_ref().and_then(|result| result.as_ref().err()).cloned()
+    }
+}
+
+/// How the settings writer writes a batch of keys.
+type SaveBatch = dyn FnMut(&[(&'static str, String)], Option<HistoryChoice>) -> Result<Settings, String>;
+
+/// The settings writer's batch written, if anything has gathered: a failure is said and kept for
+/// the next flush.
+fn write_batch(save: &mut SaveBatch, report: &dyn Fn(String), batch: &mut Vec<(&'static str, String)>, failed: &mut Vec<String>) {
+    if !batch.is_empty() {
+        if let Err(why) = save(batch, None) {
+            report(why.clone());
+            failed.push(why);
+        }
+        batch.clear();
+    }
 }
 
 /// Where a flush of the settings writer is answered.
@@ -319,20 +510,10 @@ struct SettingsWriter {
 }
 
 impl SettingsWriter {
-    fn spawn(mut save: impl FnMut(&[(&'static str, String)]) -> Result<(), String> + Send + 'static, report: impl Fn(String) + Send + 'static) -> SettingsWriter {
+    fn spawn(mut save: impl FnMut(&[(&'static str, String)], Option<HistoryChoice>) -> Result<Settings, String> + Send + 'static, report: impl Fn(String) + Send + 'static) -> SettingsWriter {
         let (tx, rx) = std::sync::mpsc::channel::<SettingsJob>();
         std::thread::spawn(move || {
-            let mut failed: Option<String> = None;
-            // writes what has gathered, if anything has: a failure is said and kept for the flush
-            let mut write = |batch: &mut Vec<(&'static str, String)>, failed: &mut Option<String>| {
-                if !batch.is_empty() {
-                    if let Err(why) = save(batch) {
-                        report(why.clone());
-                        *failed = Some(why);
-                    }
-                    batch.clear();
-                }
-            };
+            let mut failed = Vec::new();
             while let Ok(first) = rx.recv() {
                 let (mut batch, mut done): (Vec<(&'static str, String)>, Vec<Answer>) = (Vec::new(), Vec::new());
                 for job in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
@@ -343,14 +524,30 @@ impl SettingsWriter {
                         },
                         SettingsJob::Flush(answer) => done.push(answer),
                         SettingsJob::Write(job) => {
-                            write(&mut batch, &mut failed);
-                            job();
+                            write_batch(&mut save, &report, &mut batch, &mut failed);
+                            if let Some(why) = job() {
+                                failed.push(why);
+                            }
+                        }
+                        SettingsJob::SetHistory(choice, sequence, path, post) => {
+                            write_batch(&mut save, &report, &mut batch, &mut failed);
+                            let landed = save(&[], Some(choice))
+                                .map(|written| HistoryWrite::from_write(&written, choice.keep, path.as_deref(), sequence));
+                            let failure = match &landed {
+                                Ok(landed) => landed.error(),
+                                Err(why) => Some(why.clone()),
+                            };
+                            failed.extend(failure);
+                            if let Some(post) = post {
+                                post.send(Msg::HistoryLanded(landed));
+                            }
                         }
                     }
                 }
-                write(&mut batch, &mut failed);
+                write_batch(&mut save, &report, &mut batch, &mut failed);
                 if !done.is_empty() {
-                    let answer = failed.take().map_or(Ok(()), Err);
+                    let answer = if failed.is_empty() { Ok(()) } else { Err(failed.join("\n\n")) };
+                    failed.clear();
                     for to in done {
                         let _ = to.send(answer.clone());
                     }
@@ -363,6 +560,28 @@ impl SettingsWriter {
     /// `key` is to be `value`.
     fn set(&self, key: &'static str, value: String) {
         let _ = self.tx.send(SettingsJob::Set(key, value));
+    }
+
+    fn set_history(&self, choice: HistoryChoice, path: Option<PathBuf>, post: Option<Poster>) {
+        let sequence = settings_data::next_save_sequence();
+        if let Err(std::sync::mpsc::SendError(SettingsJob::SetHistory(_, _, _, Some(post)))) =
+            self.tx.send(SettingsJob::SetHistory(choice, sequence, path, post))
+        {
+            post.send(Msg::HistoryLanded(Err("Sprawl's settings writer stopped, so the setting wasn't saved.".into())));
+        }
+    }
+
+    fn recover_history(&self, path: PathBuf, post: Poster) {
+        let reply = post.clone();
+        let job = move || {
+            let result = search_ui::clear_history_if_off(&path).map(|_| ());
+            let error = result.as_ref().err().cloned();
+            reply.send(Msg::HistoryRecovered(result));
+            error
+        };
+        if self.tx.send(SettingsJob::Write(Box::new(job))).is_err() {
+            post.send(Msg::HistoryRecovered(Err("Sprawl's settings writer stopped before clearing recent searches.".into())));
+        }
     }
 
     /// Waits until everything asked for before is written, at most `most`. Err says what was
@@ -378,20 +597,47 @@ impl SettingsWriter {
         }
     }
 
-    /// Writes `staged` with `save`, in its turn after everything asked for before, and waits for
-    /// it at most `most`: the settings as written (a list another window changed meanwhile
-    /// holds both windows' items), or why they were not.
-    fn write_now(&self, mut staged: Settings, save: impl FnOnce(&mut Settings) -> std::io::Result<()> + Send + 'static, most: Duration) -> Result<Settings, String> {
-        let (answer, done) = std::sync::mpsc::channel();
+    /// Writes the staged keys and handles any history clear before returning the Save result.
+    /// A failed Save whose caller stopped waiting is posted and kept for the close note.
+    fn write_now(&self, draft: (Settings, settings_data::SaveAttempt), save: impl FnOnce(&mut Settings) -> std::io::Result<()> + Send + 'static, most: Duration, post: Option<Poster>, history_path: Option<PathBuf>) -> Result<Settings, settings_data::WriteError> {
+        use settings_data::WriteError;
+        let (answer, done) = std::sync::mpsc::sync_channel(0);
         let job = move || {
-            let _ = answer.send(save(&mut staged).map(|()| staged).map_err(|e| format!("Couldn't save the settings: {e}")));
+            let (mut staged, attempt) = draft;
+            let stamp = sprawl_shell::settings::SEARCH_HISTORY_AT;
+            let requested_keep = staged.bool("searchHistory").filter(|_| staged.has_pending_key(stamp));
+            let written = attempt.write(&mut staged, save).map(|()| staged).map_err(|e| format!("Couldn't save the settings: {e}"));
+            let mut failed = None;
+            if let (Ok(s), Some(keep)) = (&written, requested_keep) {
+                let landed = HistoryWrite::from_write(s, keep, history_path.as_deref(), attempt.sequence);
+                failed = landed.error();
+                if let Some(post) = &post {
+                    post.send(Msg::HistoryLanded(Ok(landed)));
+                }
+            }
+            if let Err(std::sync::mpsc::SendError(late)) = answer.send(written) {
+                match late {
+                    Ok(written) => {
+                        if let Some(post) = &post {
+                            post.send(Msg::SettingsSavedLate(attempt, written));
+                        }
+                    }
+                    Err(why) => {
+                        if let Some(post) = &post {
+                            post.send(Msg::SettingsSaveFailed(attempt, why.clone()));
+                        }
+                        failed = Some(why);
+                    }
+                }
+            }
+            failed
         };
         let stopped = || "Sprawl's settings writer stopped, so the settings weren't saved.".to_string();
-        self.tx.send(SettingsJob::Write(Box::new(job))).map_err(|_| stopped())?;
+        self.tx.send(SettingsJob::Write(Box::new(job))).map_err(|_| WriteError::Failed(stopped()))?;
         match done.recv_timeout(most) {
-            Ok(answer) => answer,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!("Saving the settings took longer than {} seconds, so they may not have been saved: press Save again.", most.as_secs())),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
+            Ok(answer) => answer.map_err(WriteError::Failed),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(WriteError::Waiting(format!("{SAVE_WAIT_TIMEOUT} {} seconds, so they may not have been saved: press Save again.", most.as_secs()))),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(WriteError::Failed(stopped())),
         }
     }
 }
@@ -401,13 +647,13 @@ impl SettingsWriter {
 /// A file that cannot be read is left alone, and said so. The file's `settingsSchema` is not
 /// stamped from here: this front end does not run the WinUI front end's Search-drive migration,
 /// which a stamp would tell it had been done (`Settings::save_unstamped`).
-fn save_settings_file(batch: &[(&'static str, String)]) -> Result<(), String> {
-    save_settings_with(batch, Settings::load(), Settings::save_unstamped)
+fn save_settings_file(batch: &[(&'static str, String)], history: Option<HistoryChoice>) -> Result<Settings, String> {
+    save_settings_with(batch, history, Settings::load(), Settings::save_unstamped)
 }
 
 /// [`save_settings_file`] with the settings as read (`s`) and the save given (the user's file;
 /// a test's temp file).
-fn save_settings_with(batch: &[(&'static str, String)], mut s: Settings, save: impl FnOnce(&mut Settings) -> std::io::Result<()>) -> Result<(), String> {
+fn save_settings_with(batch: &[(&'static str, String)], history: Option<HistoryChoice>, mut s: Settings, save: impl FnOnce(&mut Settings) -> std::io::Result<()>) -> Result<Settings, String> {
     if let Some(why) = s.unreadable() {
         return Err(format!("Settings couldn't be read ({why}), so this change wasn't saved."));
     }
@@ -416,11 +662,19 @@ fn save_settings_with(batch: &[(&'static str, String)], mut s: Settings, save: i
     for (key, value) in batch {
         s.set(key, value.clone());
     }
-    save(&mut s).map_err(|e| format!("Couldn't save the settings: {e}"))
+    if let Some(choice) = history {
+        s.stage_search_history(choice);
+    }
+    save(&mut s).map_err(|e| format!("Couldn't save the settings: {e}"))?;
+    Ok(s)
 }
 
-/// How long closing waits for the settings to be written (the file's lock waits up to 3 s).
+/// How long a Save waits for the writer before reporting that it is still in flight.
 const SETTINGS_FLUSH: Duration = Duration::from_secs(5);
+const SAVE_WAIT_TIMEOUT: &str = "Saving the settings took longer than";
+/// Closing also waits for the history lock after the settings lock (each can take 3 s).
+const SETTINGS_CLOSE_WAIT: Duration = Duration::from_secs(8);
+const SEARCH_TIMER: &str = "search";
 /// How long closing waits for a CSV export still being written.
 const EXPORT_WAIT: Duration = Duration::from_secs(10);
 
@@ -554,6 +808,9 @@ impl Next {
             folders,
             gen: 0,
             cancel: Arc::new(AtomicBool::new(false)),
+            typing: false,
+            post: None,
+            scan_pending: false,
             bar: BarPointer::new(),
             header_down: false,
             place: Saver::new(),
@@ -573,11 +830,21 @@ impl Next {
             title_before: None,
             mode: 0,
             scan_gen: 0,
+            place_seq: 0,
+            history_store: match search_query::history_path().filter(|_| !time && seconds.is_none()) {
+                Some(path) => search_ui::HistoryStore::Disk(path),
+                None => search_ui::HistoryStore::Memory(Vec::new()),
+            },
+            place_latest: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            search_tx: None,
+            search_worker_id: 0,
+            search_sent: None,
             pending: None,
             scan_ask: 0,
             scan_line: None,
             export: None,
             writer: None,
+            settings_applied: Default::default(),
             map_dt: Instant::now(),
             map_layer_tried: false,
             bench: None,
@@ -617,40 +884,508 @@ impl Next {
         if let Some(i) = segments::selector_at(&self.page.tab_rects, x, y) {
             return Some(Hover::Tab(i));
         }
-        if self.page.filter.clear_rect(l.filter).is_some_and(|r| r.contains(x, y)) {
-            return Some(Hover::FilterClear);
-        }
         if !self.page.on_search() {
-            return None;
+            return self.page.filter.clear_rect(l.filter).is_some_and(|r| r.contains(x, y)).then_some(Hover::FilterClear);
+        }
+        let ui = &self.page.ui;
+        // the suggestions float over the rest
+        if let Some(i) = ui.suggest_rows.iter().position(|r| r.contains(x, y)) {
+            return Some(Hover::Suggest(i));
         }
         if self.page.field.clear_rect(l.field).is_some_and(|r| r.contains(x, y)) {
             return Some(Hover::Clear);
         }
+        for (rect, hover) in [(l.help, Hover::Help), (l.recent, Hover::Recent), (l.use_filter, Hover::UseFilter), (l.map_button, Hover::MapBtn), (l.delete, Hover::DeleteBtn), (l.scope, Hover::Scope)] {
+            if rect.contains(x, y) {
+                return Some(hover);
+            }
+        }
+        if let Some(k) = ui.chips.iter().position(|r| r.contains(x, y)) {
+            return Some(Hover::Chip(k));
+        }
+        if ui.filter_chip.is_some_and(|r| r.contains(x, y)) {
+            return Some(Hover::FilterChip);
+        }
         if let Some(hit) = self.page.table.hit(l.header, x, y) {
             return Some(Hover::Header(hit));
+        }
+        if self.page.help_shown() {
+            return ui.examples.iter().position(|(r, _)| r.contains(x, y)).map(Hover::Example);
         }
         self.page.rows(l.rows).row_at(l.rows, x, y).map(Hover::Row)
     }
 
-    /// Starts the search for what the box holds now, on another thread, and cancels the one
-    /// before. With nothing to search or an empty box the rows empty at once.
+    /// Starts the search for what the box holds now, on the search worker, and cancels the one
+    /// before. With nothing to search, an empty box or a query that cannot be used the rows
+    /// empty at once. The `dc:` and `da:` words are the WinUI front end's own reads of each
+    /// match's time on the disk, which this build does not do: they say so and search nothing.
     fn search(&mut self) {
-        self.gen += 1;
-        self.cancel.store(true, Ordering::Relaxed);
-        self.cancel = Arc::new(AtomicBool::new(false));
-        let text = self.page.field.text().to_string();
-        let Some(proxy) = self.proxy.clone() else { return };
-        if self.page.places.is_empty() || text.trim().is_empty() {
-            self.page.set_hits(Hits { gen: self.gen, ..Hits::default() }, self.gen);
+        // a search now takes the place of one waiting for typing to pause
+        self.typing = false;
+        self.invalidate_search();
+        let text = self.page.ui.reads.plain.clone();
+        let dated = !self.page.ui.reads.dates.is_empty();
+        let place_gen = self.page.place_gen;
+        if self.page.places.is_empty() || text.trim().is_empty() || self.page.ui.reads.error.is_some() || dated {
+            let error = dated.then(|| search_ui::NOT_HERE_DATES.to_string());
+            self.page.set_hits(Hits { gen: self.gen, place_gen, query: text, error, ..Hits::default() }, self.gen);
             return;
         }
         self.page.searching = true;
-        let (places, sort, gen, cancel) = (self.page.places.clone(), self.page.sort(), self.gen, self.cancel.clone());
-        std::thread::spawn(move || {
-            if let Some(hits) = find::search(&places, &text, sort, gen, &cancel) {
-                proxy.send(Msg::Hits(hits));
+        if self.scan_pending {
+            // searched once the scan's new reading is in (`take_scan_place`)
+            return;
+        }
+        let job = SearchJob { places: self.page.places.clone(), text, sort: self.page.sort(), gen: self.gen, place_gen, cancel: self.cancel.clone() };
+        if self.search_tx.is_none() {
+            self.start_search_worker(run_job);
+        }
+        if let Some(tx) = &self.search_tx {
+            match tx.send(job) {
+                Ok(()) => self.search_sent = Some(self.gen),
+                Err(_) => {
+                    self.search_tx = None;
+                    self.search_stopped();
+                }
             }
+        }
+    }
+
+    /// The answer on screen is not the one to act on from now: a newer search is to come (the
+    /// search on its way is cancelled and its answer will be dropped), and the page says so.
+    fn invalidate_search(&mut self) {
+        self.gen += 1;
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.page.invalidate();
+    }
+
+    /// The one thread that searches, made when first asked: a search sent while it runs one waits,
+    /// and of those that wait only the newest is run (a cancelled one is not).
+    fn start_search_worker(&mut self, run: impl Fn(&SearchJob) -> Option<Hits> + Send + 'static) {
+        let Some(post) = self.post.clone() else { return };
+        self.search_worker_id += 1;
+        let worker = self.search_worker_id;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _exit = SearchWorkerExit { worker, post: post.clone() };
+            search_worker(rx, run, |hits| post.send(Msg::Hits(hits)));
         });
+        self.search_tx = Some(tx);
+    }
+
+    fn search_worker_exited(&mut self, worker: u64) {
+        if worker != self.search_worker_id {
+            return;
+        }
+        self.search_tx = None;
+        if self.search_sent.take() == Some(self.gen) && self.page.searching {
+            self.search_stopped();
+        }
+    }
+
+    fn search_stopped(&mut self) {
+        self.page.set_hits(Hits {
+            gen: self.gen,
+            place_gen: self.page.place_gen,
+            query: self.page.ui.reads.plain.clone(),
+            error: Some("Search stopped. Change the query to try again.".into()),
+            ..Hits::default()
+        }, self.gen);
+    }
+
+    /// The box's text changed (typed, or written by a chip, an example or a saved search): the
+    /// reads its words ask for are taken again, the suggestions for the word at the caret made,
+    /// and the search run.
+    fn box_changed(&mut self) {
+        self.box_read();
+        self.search();
+    }
+
+    /// A key changed the box at `now`: what the box holds is read and suggested for at once, and
+    /// the search waits for typing to pause (`TYPING_PAUSE_MS`, as in the WinUI front end): when
+    /// the "search" timer is due, or None when the search ran at once. The rows on screen are the
+    /// last answer's and say so ("Searching...") from this moment, and act on nothing.
+    fn box_typed(&mut self, now: Instant) -> Option<Instant> {
+        self.box_read();
+        if self.page.field.text().trim().is_empty() || self.page.places.is_empty() {
+            self.search();
+            return None;
+        }
+        // an answer on its way is of an older word: it is dropped
+        self.invalidate_search();
+        self.typing = true;
+        Some(now + Duration::from_millis(sprawl_shell::search_logic::TYPING_PAUSE_MS as u64))
+    }
+
+    /// Route the Search field's edit outcome to the host's debounce timer.
+    fn search_field_edited(&mut self, out: FieldOutcome, now: Instant, register: impl FnOnce(&'static str, Instant)) -> bool {
+        if out != FieldOutcome::Edited {
+            return false;
+        }
+        if let Some(due) = self.box_typed(now) {
+            register(SEARCH_TIMER, due);
+        }
+        true
+    }
+
+    /// Route the host timer back to Search. An immediate search may have consumed the edit.
+    fn search_timer(&mut self, name: &str) -> bool {
+        if name != SEARCH_TIMER {
+            return false;
+        }
+        if std::mem::take(&mut self.typing) {
+            self.search();
+        }
+        true
+    }
+
+    /// The part of a box change that is not the search.
+    fn box_read(&mut self) {
+        self.page.said = None;
+        self.read_box();
+        self.suggest_again();
+        self.page.touch();
+    }
+
+    /// The suggestions for the word at the caret, made again (the box changed, or the scan's
+    /// extensions came).
+    fn suggest_again(&mut self) {
+        let text = self.page.field.text().to_string();
+        let caret = self.page.field.field().caret().0;
+        let exts = self.page.suggest_exts();
+        let suggest = search_query::suggest(&text, caret, &exts);
+        let ui = &mut self.page.ui;
+        if suggest != ui.suggest {
+            ui.suggest = suggest;
+            ui.highlight = None;
+        }
+        self.page.touch();
+    }
+
+    /// The box's words are read for the dates they ask for and for what cannot be used.
+    fn read_box(&mut self) {
+        let text = self.page.field.text().to_string();
+        let ui = &mut self.page.ui;
+        ui.reads = sprawl_shell::search_reads::reads_for(&text, std::time::SystemTime::now(), self.page.tree.as_deref(), &ui.reads);
+    }
+
+    /// Puts `text` in the box with the caret at byte `at`, gives it the keyboard and searches.
+    fn set_box(&mut self, text: &str, at: usize) {
+        let field = self.page.field.field_mut();
+        field.set_text(text);
+        let behind = text.get(at.min(text.len())..).map_or(0, |t| t.chars().count());
+        for _ in 0..behind {
+            field.key(mdshared_ui::textfield::EditKey::Left, false, false);
+        }
+        self.page.focus = Focus::Field;
+        self.box_changed();
+    }
+
+    /// Option `i` of chip `k` was chosen: its word goes into the box in place of the chip's.
+    fn chip_pick(&mut self, k: usize, i: usize) {
+        let text = self.page.field.text().to_string();
+        let today = search_query::today();
+        match search_ui::apply_pick(&text, k, i, &today) {
+            Some((t, at)) => self.set_box(&t, at),
+            None if search_ui::asks_folder(k, i, &today) => {
+                let Some(proxy) = self.proxy.clone() else { return };
+                let Some(turn) = DialogTurn::take() else { return };
+                std::thread::spawn(move || {
+                    let dir = platform::pick_folder(None);
+                    drop(turn);
+                    proxy.send(Msg::Folder(dir));
+                });
+            }
+            None => {}
+        }
+    }
+
+    /// The saved and recent searches: read from their file when first needed in a window that
+    /// keeps them, empty and in memory in a run that writes nothing (a test, `--seconds`).
+    fn history(&mut self) -> &mut search_query::History {
+        let store = &self.history_store;
+        self.page.ui.history.get_or_insert_with(|| store.load().unwrap_or_default())
+    }
+
+    /// `change` made to the saved and recent searches as they are kept now (their file read
+    /// again, so what another window wrote meanwhile stays) and kept; this window's copy is then
+    /// what was kept. What could not be kept is said, and the copy stays as it was (false).
+    fn history_change(&mut self, change: impl FnOnce(&mut search_query::History)) -> bool {
+        let cache = self.history().clone();
+        match self.history_store.update(&cache, change) {
+            Ok(h) => {
+                self.page.ui.history = Some(h);
+                true
+            }
+            Err(why) => {
+                self.page.said = Some(why);
+                false
+            }
+        }
+    }
+
+    /// The recent searches go, the pinned ones stay.
+    fn clear_recent(&mut self) {
+        self.history_change(|h| h.recent.clear());
+    }
+
+    /// Queue the menu setting and clear together. A timing run only uses its in-memory history.
+    fn set_keep_history(&mut self, keep: bool) {
+        if !self.saves {
+            self.history_landed(Ok(HistoryWrite::landed(keep, None)));
+            return;
+        }
+        let path = self.history_store.disk_path().map(Path::to_path_buf);
+        let post = self.post.clone();
+        let file = path.as_ref().map(|path| path.with_file_name("settings.ini"));
+        let choice = HistoryChoice::capture(keep, settings_data::history_choice_time(), file.as_deref());
+        self.settings_writer().set_history(choice, path, post);
+    }
+
+    /// Reflect a completed history write in the window, including any clear error.
+    fn history_landed(&mut self, landed: Result<HistoryWrite, String>) {
+        match landed {
+            Ok(HistoryWrite { keep, cleared, sequence }) => {
+                if let Some(sequence) = sequence {
+                    let applied = self.settings_applied.entry("searchHistory").or_default();
+                    if *applied > sequence {
+                        if let Some(Err(why)) = cleared {
+                            self.settings_save_failed(why);
+                        }
+                        return;
+                    }
+                    *applied = sequence;
+                }
+                self.page.settings.remember("searchHistory", if keep { "1" } else { "0" });
+                match cleared {
+                    Some(Ok(Some(history))) => self.page.ui.history = Some(history),
+                    Some(Err(why)) => self.settings_save_failed(why),
+                    None if !keep && self.history_store.disk_path().is_none() => self.clear_recent(),
+                    Some(Ok(None)) | None => {}
+                }
+            }
+            Err(why) => self.settings_save_failed(why),
+        }
+        self.page.touch();
+    }
+
+    /// Schedule any unfinished opt-out once the window has presented its first visible frame.
+    fn recover_history_on_startup(&mut self) {
+        if self.saves && !sprawl_shell::search_logic::search_keeps_history(&self.page.settings) {
+            if let (Some(path), Some(post)) = (self.history_store.disk_path(), self.post.clone()) {
+                let path = path.to_path_buf();
+                self.settings_writer().recover_history(path, post);
+            }
+        }
+    }
+
+    fn settings_save_failed(&mut self, why: String) {
+        if let Some(sp) = self.settings_open.as_mut() {
+            sp.say(&why, true);
+        } else {
+            self.page.said = Some(why);
+        }
+    }
+
+    /// A row of the saved and recent searches' menu.
+    fn saved_pick(&mut self, act: search_ui::Saved) {
+        use search_ui::Saved;
+        match act {
+            Saved::Use(q) => {
+                let at = q.len();
+                self.set_box(&q, at);
+            }
+            Saved::Pin(q) => {
+                self.history_change(|h| h.pin(&q));
+            }
+            Saved::Unpin(q) => {
+                self.history_change(|h| h.unpin(&q));
+            }
+            Saved::Clear => self.clear_recent(),
+            Saved::Keep(keep) => self.set_keep_history(keep),
+        }
+    }
+
+    /// Enter in the box, or a result opened: the search is used, so it goes first among the
+    /// recent ones, unless the history is off or a word is not understood.
+    fn note_search(&mut self) {
+        let reads = &self.page.ui.reads;
+        if !sprawl_core::query::Query::parse(&reads.plain).errors().is_empty() || reads.error.is_some() {
+            return;
+        }
+        let q = self.page.field.text().to_string();
+        let cache = self.history().clone();
+        match self.history_store.note(&cache, &self.page.settings, &q) {
+            Ok(history) => self.page.ui.history = Some(history),
+            Err(why) => self.page.said = Some(why),
+        }
+    }
+
+    /// "Use as filter": the box's one pattern becomes the filter and Tree View's neighbour, File
+    /// View, shows it; or the line says why it cannot.
+    fn use_as_filter(&mut self, now: Instant) {
+        match sprawl_shell::search_logic::filter_word(self.page.field.text()) {
+            Err(why) => self.page.said = Some(why),
+            Ok(word) => {
+                self.page.filter.field_mut().set_text(&word);
+                self.apply_filter(false);
+                self.show_tab_at(now, page::FILES_TAB);
+            }
+        }
+    }
+
+    /// The Filter chip's cross: the filter is taken off.
+    fn take_filter_off(&mut self) {
+        self.page.filter.field_mut().set_text("");
+        self.apply_filter(false);
+    }
+
+    /// A button of the Search row or a chip was pressed and let go on itself.
+    fn fire_search(&mut self, now: Instant, hover: Hover, l: &page::Lay) {
+        self.page.ui.close_menu();
+        let text = self.page.field.text().to_string();
+        match hover {
+            Hover::Chip(k) => {
+                let lit = search_query::lit(&text)[k].is_some();
+                if lit {
+                    if let Some((t, at)) = search_ui::take_off(&text, k) {
+                        self.set_box(&t, at);
+                    }
+                } else if let Some(at) = self.page.ui.chips.get(k).copied() {
+                    self.page.ui.menu = search_ui::chip_menu(k, &search_query::today(), at, page::menu_look()).map(|m| (search_ui::Anchor::Chip(k), m));
+                }
+            }
+            Hover::FilterChip => self.take_filter_off(),
+            Hover::Help => {
+                self.page.ui.help = !self.page.ui.help;
+                self.page.ui.help_scroll = 0.0;
+                self.page.focus = Focus::Field;
+            }
+            Hover::Recent => {
+                let keep_on = self.history_store.keeps_history(&self.page.settings);
+                // as kept now: another window may have changed it
+                if let Some(h) = self.history_store.load() {
+                    self.page.ui.history = Some(h);
+                }
+                let h = self.history().clone();
+                self.page.ui.menu = Some((search_ui::Anchor::Saved, search_ui::saved_menu(&h, &text, keep_on, l.recent, page::menu_look())));
+            }
+            Hover::UseFilter => self.use_as_filter(now),
+            Hover::MapBtn => self.page.said = Some(search_ui::NOT_HERE_MAP.into()),
+            Hover::DeleteBtn => self.page.said = Some(search_ui::NOT_HERE_DELETE.into()),
+            Hover::Scope => {
+                let reading = self.page.reading.clone();
+                self.page.ui.menu = Some((search_ui::Anchor::Scope, search_ui::scope_menu(&self.page.places, &reading, l.scope, page::menu_look())));
+            }
+            Hover::Example(i) => {
+                if let Some(&(_, e)) = self.page.ui.examples.get(i) {
+                    let (t, at) = search_query::append(&text, e);
+                    self.page.ui.help = false;
+                    self.set_box(&t, at);
+                }
+            }
+            Hover::Suggest(i) => self.take_suggestion(i),
+            _ => {}
+        }
+        self.page.touch();
+    }
+
+    /// Suggestion `i` replaces the word it was made for.
+    fn take_suggestion(&mut self, i: usize) {
+        let text = self.page.field.text().to_string();
+        let Some(s) = self.page.ui.suggest.take() else { return };
+        self.page.ui.highlight = None;
+        if let Some((t, at)) = search_query::take(&text, &s, i) {
+            self.set_box(&t, at);
+        }
+    }
+
+    /// Gives the open Search menu (a chip's options, the saved searches, "Search in") an event;
+    /// true when it took it. While it is open it is a popup: the pointer and the keys are its.
+    fn search_popup_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if !self.page.on_search() {
+            return false;
+        }
+        let Some((_, menu)) = &mut self.page.ui.menu else { return false };
+        let mut chosen = None;
+        match event {
+            Event::PointerMove { x, y } => {
+                self.pointer = (*x, *y);
+                let _ = menu.route_pointer(*x, *y);
+                cx.set_cursor(Cursor::Default);
+            }
+            Event::Press { x, y, button: Button::Left, .. } => match menu.click(*x, *y) {
+                submenu::Outcome::Chosen(c) => chosen = Some(c),
+                submenu::Outcome::Outside | submenu::Outcome::Close => {
+                    self.page.ui.close_menu();
+                    cx.forget_click();
+                }
+                _ => {}
+            },
+            Event::Press { .. } => {
+                self.page.ui.close_menu();
+            }
+            Event::Release { .. } | Event::Text(_) | Event::MenuKey { .. } => {}
+            Event::Wheel { dy, .. } => {
+                let _ = menu.route_wheel(self.pointer.0, self.pointer.1, *dy);
+            }
+            Event::Key(k) => match k.name {
+                Some(KeyName::Escape) => {
+                    self.page.ui.close_menu();
+                }
+                Some(KeyName::Up) => menu.step(false),
+                Some(KeyName::Down) => menu.step(true),
+                Some(KeyName::Enter | KeyName::Space) if !k.repeat => chosen = menu.chosen(),
+                _ => {}
+            },
+            _ => return false,
+        }
+        if let Some(c) = chosen {
+            self.page.ui.close_menu();
+            match c {
+                search_ui::Pop::Chip(k, i) => self.chip_pick(k, i),
+                search_ui::Pop::Saved(act) => self.saved_pick(act),
+                search_ui::Pop::Nothing => {}
+            }
+        }
+        self.page.touch();
+        cx.request_redraw_all();
+        true
+    }
+
+    /// A key in the search box while suggestions may show: Up, Down, Enter, Tab and Esc may be
+    /// theirs (`search_query::box_key`, as the WinUI front end's). True when the list took it.
+    fn suggest_key(&mut self, name: KeyName, l: &page::Lay) -> bool {
+        use search_query::BoxKey;
+        let code = match name {
+            KeyName::Enter => 13,
+            KeyName::Down => 40,
+            KeyName::Up => 38,
+            KeyName::Tab => 9,
+            KeyName::Escape => 27,
+            _ => return false,
+        };
+        // the keys reach only the suggestions the list has room to show
+        let open = self.page.ui.suggest.as_ref().map_or(0, |s| s.items.len().min(page::suggest_room(l)));
+        match search_query::box_key(code, open, self.page.ui.highlight) {
+            BoxKey::Highlight(h) => self.page.ui.highlight = h,
+            BoxKey::Take(i) => self.take_suggestion(i),
+            BoxKey::Close => {
+                self.page.ui.suggest = None;
+                self.page.ui.highlight = None;
+            }
+            BoxKey::Results => {
+                // Enter or Down with none lit: the list closes, the search is used, and the box's own key goes on
+                self.page.ui.suggest = None;
+                self.page.ui.highlight = None;
+                self.note_search();
+                return false;
+            }
+            BoxKey::Pass => return false,
+        }
+        self.page.touch();
+        true
     }
 
     /// Lets go of every held press without acting: the window lost the keyboard in the middle
@@ -682,10 +1417,20 @@ impl Next {
 
     /// The scroll bar's view of the rows, and its bars, for the toolkit's bar pointer.
     fn bars(&self, area: Rect) -> (Viewport, mdshared_ui::scroll::Bars) {
-        let rows = self.page.rows(area);
+        // the help list over the results has its own bar; the results' is not there to drag
+        let rows = if self.page.on_search() && self.page.help_shown() { self.page.help_rows(area) } else { self.page.rows(area) };
         let mut vp = Viewport::new((0.0, f64::from(rows.content())), (0.0, f64::from(rows.view)));
         vp.offset.1 = f64::from(rows.scroll);
         (vp, (rows.thumb(area), None))
+    }
+
+    /// The scroll bar moved the list to `to`: the help list's, or the results'.
+    fn bar_scrolled(&mut self, to: f32) {
+        if self.page.on_search() && self.page.help_shown() {
+            self.page.ui.help_scroll = to;
+        } else {
+            self.page.scroll = to;
+        }
     }
 
     fn theme(&mut self, cx: &mut Cx<'_, Msg>, dark: bool) {
@@ -709,6 +1454,11 @@ impl Next {
     /// Writes `key` into the settings file, through the window's one writer (made the first time
     /// it is needed). Nothing in a timing run.
     fn write_setting(&mut self, key: &'static str, value: String) {
+        if key == "searchHistory" {
+            self.set_keep_history(value == "1");
+            return;
+        }
+        self.settings_applied.insert(key, settings_data::next_save_sequence());
         if !self.saves {
             return;
         }
@@ -732,16 +1482,18 @@ impl Next {
     /// never land after it and undo it. Unstamped, as every save of this front end. None in a
     /// run that writes no settings.
     pub(crate) fn draft_writer(&mut self) -> Option<settings_data::Writer> {
-        self.draft_writer_with(Settings::save_unstamped)
+        self.draft_writer_with(Settings::save_unstamped, SETTINGS_FLUSH)
     }
 
     /// [`draft_writer`](Self::draft_writer) with the save given (a test's temp file).
-    fn draft_writer_with(&mut self, save: impl Fn(&mut Settings) -> std::io::Result<()> + Clone + Send + 'static) -> Option<settings_data::Writer> {
+    fn draft_writer_with(&mut self, save: impl Fn(&mut Settings) -> std::io::Result<()> + Clone + Send + 'static, most: Duration) -> Option<settings_data::Writer> {
         if !self.saves {
             return None;
         }
         let writer = self.settings_writer().clone();
-        Some(Box::new(move |staged| writer.write_now(staged, save.clone(), SETTINGS_FLUSH)))
+        let post = self.post.clone();
+        let path = self.history_store.disk_path().map(Path::to_path_buf);
+        Some(Box::new(move |staged, attempt| writer.write_now((staged, attempt), save.clone(), most, post.clone(), path.clone())))
     }
 
     /// Closes the window, the place it has now saved first. A scan still reading is stopped.
@@ -774,12 +1526,16 @@ impl Next {
         // every setting asked for is written before the window goes, and a CSV export being
         // written is finished, each waited for a while; what was not is said before the window
         // goes (the footer goes with it)
-        let flushed = self.writer.as_ref().map_or(Ok(()), |w| w.flush(SETTINGS_FLUSH));
+        finish(self.finish_quit(memory_limit));
+    }
+
+    fn finish_quit(&mut self, memory_limit: Duration) -> Option<String> {
+        let flushed = self.writer.as_ref().map_or(Ok(()), |w| w.flush(SETTINGS_CLOSE_WAIT));
         let export_done = self.export.take().is_none_or(|export| finished_within(&export, EXPORT_WAIT));
-        let memory = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|s| s.body())
+        let memory = self.page.slots.get_mut(page::CLEANERS_TAB).and_then(|slot| slot.body())
             .and_then(|body| body.flush_memory(memory_limit).err());
         let lines: Vec<_> = [close_note(flushed, export_done), memory].into_iter().flatten().collect();
-        finish((!lines.is_empty()).then(|| lines.join("\n\n")));
+        (!lines.is_empty()).then(|| lines.join("\n\n"))
     }
 
     /// `why` while a clean-up or an uncompress runs (no scan starts, no Windows menu opens),
@@ -842,6 +1598,7 @@ impl Next {
 
     fn configure_benchmark(&mut self, folder: PathBuf, out: PathBuf) {
         self.saves = false;
+        self.history_store = search_ui::HistoryStore::Memory(Vec::new());
         self.page.map.history_source = map::HistorySource::Fixture(None);
         self.bench = Some(Box::new(map_bench::Bench::new(folder, out)));
     }
@@ -871,13 +1628,16 @@ impl Next {
             self.page.tab = i;
             self.page.col_menu = None;
             self.page.row_menu = None;
+            self.page.ui.close_menu();
+            self.page.map.menu = None;
             self.page.hover = None;
             // the boxes' edit menus close too: one left open would take the keys over the new tab
             self.page.input.close_menu();
             self.page.filter_input.close_menu();
             // a tab with a table of its own has the keyboard on it at once; Search's box takes
             // it back, and the filter box keeps it while it is being typed in
-            if self.page.focus != Focus::Filter {
+            // (a filter box is not on Search: its tab never keeps the focus there)
+            if self.page.focus != Focus::Filter || i == page::SEARCH_TAB {
                 let table = self.page.slots.get(i).is_some_and(|s| s.is_built());
                 self.page.focus = if table { Focus::Rows } else { Focus::Field };
             }
@@ -1073,9 +1833,82 @@ impl Next {
         }
     }
 
-    /// The views' tree was replaced: every built body is told.
+    /// The views' tree was replaced: every built body is told, and Search's answer, searched in
+    /// the old one, is not acted on from now.
     fn tree_changed(&mut self) {
         self.page.tree_changed();
+        self.read_scan_place();
+    }
+
+    fn search_message(&mut self, view: &View, message: Msg, mode: impl FnOnce(&mut Self, usize)) -> Option<Msg> {
+        match message {
+            Msg::ScanPlace(seq, place) => self.take_scan_place(view.active, seq, place),
+            Msg::SearchWorkerExited(worker) => self.search_worker_exited(worker),
+            Msg::HistoryLanded(landed) => self.history_landed(landed),
+            Msg::HistoryRecovered(Ok(_)) => self.page.ui.history = None,
+            Msg::HistoryRecovered(Err(why)) => self.page.said = Some(why),
+            Msg::SettingsSaveFailed(attempt, why) => {
+                if let Some(sp) = self.settings_open.as_mut() {
+                    sp.draft.save_finished(&attempt);
+                }
+                self.settings_save_failed(why);
+            }
+            Msg::SettingsSavedLate(attempt, written) => {
+                if let Some(saved_mode) = self.late_settings_saved(view, attempt, &written) {
+                    mode(self, saved_mode);
+                }
+            }
+            other => return Some(other),
+        }
+        None
+    }
+
+    /// The reading numbered `seq` of the view on screen came: it is searched as "this scan",
+    /// in place of the last, unless a newer reading was asked for meanwhile. The suggestions for a
+    /// word being typed are made again with its extensions.
+    fn take_scan_place(&mut self, active: bool, seq: u64, place: Place) {
+        if seq != self.place_seq {
+            return;
+        }
+        self.scan_pending = false;
+        self.page.places.retain(|p| !p.scan);
+        self.page.places.insert(0, Arc::new(place));
+        self.page.places_changed();
+        self.read_box();
+        // the suggestions for a word being typed take its extensions
+        if active && self.page.focus == Focus::Field && self.settings_open.is_none() && self.typing_box() {
+            self.suggest_again();
+        }
+        self.search();
+    }
+
+    /// The view on screen (the scan, or the filter's view of it) is read as "this scan" for
+    /// Search, on another thread, as the WinUI front end searches the filtered view while a
+    /// filter is on. While a new scan waits for the filter's view of it nothing of the scan is
+    /// searched. From this moment the answer on screen is of the places as they were: it says
+    /// "Searching..." and acts on nothing, and an answer still on its way is dropped.
+    fn read_scan_place(&mut self) {
+        self.place_seq += 1;
+        self.place_latest.store(self.place_seq, Ordering::Relaxed);
+        self.page.places_changed();
+        self.invalidate_search();
+        let Some(tree) = self.page.shown_tree().cloned() else {
+            self.scan_pending = false;
+            self.page.places.retain(|p| !p.scan);
+            self.read_box();
+            self.search();
+            return;
+        };
+        self.scan_pending = true;
+        let (Some(proxy), seq) = (self.proxy.clone(), self.place_seq) else { return };
+        let latest = self.place_latest.clone();
+        std::thread::spawn(move || {
+            // a reading that a newer one has overtaken is not made, nor finished
+            let wanted = || latest.load(Ordering::Relaxed) == seq;
+            if let Some(place) = find::of_scan_until(&tree, wanted).filter(|_| wanted()) {
+                proxy.send(Msg::ScanPlace(seq, place));
+            }
+        });
     }
 
     /// The filter box's text is applied to the scan on screen, on another thread: the views
@@ -1196,6 +2029,20 @@ impl Next {
         }
     }
 
+    fn file_copy_path(&mut self, copy: impl FnOnce(&[PathBuf]) -> String) {
+        let rows = self.page.target_row_count();
+        if !sprawl_shell::search_logic::can_copy(rows) {
+            self.refuse(commands_logic::copy_limit_note(rows, sprawl_shell::search_logic::MAX_COPY));
+            return;
+        }
+        let paths = self.command_paths(sprawl_shell::search_logic::MAX_COPY);
+        if paths.is_empty() {
+            self.refuse(format!("Copy Path: pick {} first.", self.row_word()));
+        } else {
+            self.page.said = Some(copy(&paths));
+        }
+    }
+
     /// What the rows of the page shown are called in a note: Search's results, a view's rows.
     fn row_word(&self) -> &'static str {
         if self.page.on_search() {
@@ -1209,6 +2056,11 @@ impl Next {
     fn switch(&mut self, key: &'static str, on: bool) {
         self.page.set_switch(key, on);
         self.write_setting(key, if on { "1" } else { "0" }.into());
+    }
+
+    fn choose_units(&mut self, name: &'static str) {
+        self.page.set_units(name);
+        self.write_setting("units", name.into());
     }
 
     fn refuses_bench_command(&self, cmd: Cmd) -> bool {
@@ -1241,10 +2093,7 @@ impl Next {
                 self.page.focus = Focus::Field;
                 self.page.field.field_mut().select_all();
             }
-            Cmd::Filter => {
-                self.page.focus = Focus::Filter;
-                self.page.filter.field_mut().select_all();
-            }
+            Cmd::Filter => self.focus_filter(cx.now()),
             Cmd::Explore => {
                 // as the WinUI front end: every picked result, up to ten windows
                 let paths = self.command_paths(MAX_OPEN);
@@ -1259,14 +2108,7 @@ impl Next {
                 Some(p) => command_prompt(p),
                 None => self.refuse(format!("Command Prompt Here: pick {} first.", self.row_word())),
             },
-            Cmd::CopyPath => {
-                let paths = self.command_paths(100_000);
-                if paths.is_empty() {
-                    self.refuse(format!("Copy Path: pick {} first.", self.row_word()));
-                } else {
-                    self.page.said = Some(copy_paths(&paths));
-                }
-            }
+            Cmd::CopyPath => self.file_copy_path(copy_paths),
             Cmd::ExportCsv => {
                 // WizTree's format, so the file loads back here or in WizTree; as the WinUI
                 // front end, nothing with no scan on screen. One export at a time, into a file
@@ -1335,10 +2177,7 @@ impl Next {
                     self.view_command(&view_of(cx), tab, ViewCmd::Layout);
                 }
             }
-            Cmd::Units(name) => {
-                self.page.set_units(name);
-                self.write_setting("units", name.into());
-            }
+            Cmd::Units(name) => self.choose_units(name),
             Cmd::Tab(i) => self.show_tab(cx, i),
         }
         cx.request_redraw_all();
@@ -1357,79 +2196,247 @@ impl Next {
         });
     }
 
-    /// Runs a row of the row menu on what it was opened for.
-    fn run_row(&mut self, cx: &mut Cx<'_, Msg>, cmd: RowCmd, target: Target) {
-        self.page.said = None;
-        if self.bench.is_some() && matches!(cmd, RowCmd::Open | RowCmd::Explore | RowCmd::Windows | RowCmd::CommandPrompt) {
-            self.page.said = Some("That command is unavailable during --map-times.".into());
-            return;
+    /// A key on the Search page (the box, the results). What the window does with it besides
+    /// the page's own state: nothing, redraw, the row menu, or open the results.
+    fn search_key(&mut self, name: KeyName, mods: Mods, repeat: bool, l: &page::Lay) -> KeyAct {
+        // with the help list over the results, they are not there to act on
+        let help = self.page.help_shown();
+        if help && self.page.focus == Focus::Rows {
+            self.page.focus = Focus::Field;
         }
-        let first = target.paths.first().cloned();
-        match cmd {
-            RowCmd::Off => {}
-            RowCmd::Open => {
-                if target.surface == Surface::Search {
-                    // every picked result: a file with its program, a folder in Explorer
-                    if target.paths.len() > MAX_OPEN {
-                        self.page.said = Some(commands_logic::open_limit_note(target.paths.len(), MAX_OPEN));
-                    } else {
-                        self.open_paths(target.paths.clone());
+        let rows = self.page.live() && !self.page.hits.rows.is_empty();
+        if !rows && self.page.focus == Focus::Rows && name != KeyName::Escape {
+            return KeyAct::Unused;
+        }
+        match (self.page.focus, name) {
+            // Enter uses the search: it goes first among the recent ones, and the results have the keyboard
+            (Focus::Field, KeyName::Enter) if !repeat => {
+                self.note_search();
+                if rows {
+                    self.page.focus = Focus::Rows;
+                    if self.page.cursor.is_none() {
+                        self.page.nav(l.rows, Nav::Home);
                     }
-                } else if let Some(p) = first {
-                    let _ = std::process::Command::new(explorer()).arg(p).spawn();
                 }
             }
-            RowCmd::Explore => {
-                for p in target.paths.iter().take(MAX_OPEN) {
+            (Focus::Rows, KeyName::F(10)) if mods.shift => return KeyAct::Menu,
+            (Focus::Field, KeyName::Down | KeyName::Tab) if rows => {
+                self.page.focus = Focus::Rows;
+                if self.page.cursor.is_none() {
+                    self.page.nav(l.rows, Nav::Home);
+                }
+            }
+            (Focus::Rows, KeyName::Escape | KeyName::Tab) => self.page.focus = Focus::Field,
+            (Focus::Rows, KeyName::Up) if self.page.cursor == Some(0) => self.page.focus = Focus::Field,
+            (Focus::Rows, KeyName::Up) => self.page.nav(l.rows, Nav::Up),
+            (Focus::Rows, KeyName::Down) => self.page.nav(l.rows, Nav::Down),
+            (Focus::Rows, KeyName::PageUp) => self.page.nav(l.rows, Nav::PageUp),
+            (Focus::Rows, KeyName::PageDown) => self.page.nav(l.rows, Nav::PageDown),
+            (Focus::Rows, KeyName::Home) => self.page.nav(l.rows, Nav::Home),
+            (Focus::Rows, KeyName::End) => self.page.nav(l.rows, Nav::End),
+            // Enter on the results opens them; Ctrl+Enter (show in the tree) is not here yet
+            (Focus::Rows, KeyName::Enter) if !repeat && mods.ctrl => self.page.said = Some("Not available here: showing a result in Tree View.".into()),
+            (Focus::Rows, KeyName::Enter) if !repeat => return KeyAct::Open,
+            (Focus::Rows, KeyName::Space) if !repeat => {
+                // picks only on rows that are the answer to act on
+                if let Some(c) = self.page.cursor.filter(|_| self.page.live()) {
+                    self.page.toggle_pick(c);
+                }
+            }
+            _ => return KeyAct::Unused,
+        }
+        KeyAct::Done
+    }
+
+    /// A left press on result `i` (`on_tick`: on its check box), `clicks` presses in a row. Ctrl
+    /// adds or takes away the row, Shift picks the run from the keyboard's row, a plain press is
+    /// that row alone, and a second press on the same result of the same answer opens (true).
+    fn press_result(&mut self, i: usize, on_tick: bool, clicks: u32) -> bool {
+        // rows that are not the answer to act on (a search or a change of the places pending,
+        // the help list over them) take no press
+        if !self.page.live() {
+            return false;
+        }
+        self.page.focus = Focus::Rows;
+        // twice is a double press only on the same result of the same answer
+        let here = self.page.hits.rows.get(i).map(|&row| (row, self.page.hits.gen));
+        let double = clicks == 2 && here.is_some() && here == self.page.last_press;
+        self.page.last_press = here;
+        let from = self.page.cursor;
+        if on_tick {
+            self.page.cursor = Some(i);
+            self.page.toggle_pick(i);
+        } else if self.mods.shift && !double {
+            self.page.pick_run(from.unwrap_or(i), i);
+            self.page.cursor = Some(i);
+        } else if self.mods.ctrl && !double {
+            self.page.cursor = Some(i);
+            self.page.toggle_pick(i);
+        } else {
+            self.page.clear_picks();
+            self.page.cursor = Some(i);
+            return double;
+        }
+        false
+    }
+
+    /// Filter...: the filter box has the keyboard. Search has no filter box, so the command goes
+    /// to File View's, as in the WinUI front end; a hidden box is never given the keyboard.
+    fn focus_filter(&mut self, now: Instant) {
+        if self.page.on_search() {
+            self.show_tab_at(now, page::FILES_TAB);
+        }
+        self.page.focus = Focus::Filter;
+        self.page.filter.field_mut().select_all();
+    }
+
+    /// Esc closes the help list over the results, before the box's own Esc clears its words.
+    fn close_help_on_esc(&mut self, name: Option<&KeyName>, repeat: bool) -> bool {
+        if name != Some(&KeyName::Escape) || !self.page.ui.help || repeat {
+            return false;
+        }
+        self.page.ui.help = false;
+        self.page.focus = Focus::Field;
+        self.page.touch();
+        true
+    }
+
+    /// What Open acts on: the picked results (or the keyboard's row) as the row menu's target;
+    /// None when no row is to be acted on. Its limit is checked when it runs, on the rows' count
+    /// ([`resolve_row`](Self::resolve_row)), as for the row menu's Open.
+    fn open_targets(&mut self) -> Option<Target> {
+        let rows = self.page.target_rows();
+        (!rows.is_empty()).then(|| self.page.search_target(rows))
+    }
+
+    /// Enter, or a double press, on the results: the picked results (or the keyboard's row) are
+    /// opened, as the row menu's Open does.
+    fn open_search_rows(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(target) = self.open_targets() {
+            self.run_row(cx, RowCmd::Open, target);
+        }
+    }
+
+    /// What a chosen row of the row menu comes to on what it was opened for: the paths it acts
+    /// on, made now that the command and its limit are known, or nothing (said why). A menu on
+    /// Search results acts only while their answer is the one on screen and to be acted on; Open
+    /// takes at most ten results, counted as rows, and notes the search as the WinUI front end does.
+    fn resolve_row(&mut self, cmd: RowCmd, target: Target) -> RowRun {
+        self.page.said = None;
+        let (paths, rows) = match &target.search {
+            Some(s) => {
+                let same = (s.gen, s.place_gen) == (self.page.hits.gen, self.page.place_gen);
+                if !same || !self.page.live() {
+                    self.page.said = Some("The results changed since that menu was opened, so nothing was done.".into());
+                    return RowRun::Nothing;
+                }
+                if cmd == RowCmd::CopyPath && !sprawl_shell::search_logic::can_copy(s.rows.len()) {
+                    self.page.said = Some(commands_logic::copy_limit_note(s.rows.len(), sprawl_shell::search_logic::MAX_COPY));
+                    return RowRun::Nothing;
+                }
+                let most = match cmd {
+                    RowCmd::Open | RowCmd::Explore => MAX_OPEN,
+                    RowCmd::CopyPath => sprawl_shell::search_logic::MAX_COPY,
+                    _ => 1,
+                };
+                if cmd == RowCmd::Open && s.rows.len() > MAX_OPEN {
+                    self.page.said = Some(commands_logic::open_limit_note(s.rows.len(), MAX_OPEN));
+                    return RowRun::Nothing;
+                }
+                (self.page.paths_of(&s.rows, most), s.rows.len())
+            }
+            None => (target.paths.clone(), target.picked),
+        };
+        let first = paths.first().cloned();
+        match (cmd, first) {
+            (RowCmd::Off, _) => RowRun::Nothing,
+            // Tree View's: the row menu was opened on it, with the row it was opened on as the
+            // keyboard's row
+            (RowCmd::ExpandAll, _) => RowRun::View(page::TREE_TAB, ViewCmd::ExpandAll),
+            (RowCmd::CopyInfo, _) => RowRun::View(if target.surface == Surface::Files { page::FILES_TAB } else { page::TREE_TAB }, ViewCmd::CopyInfo),
+            (_, None) => RowRun::Nothing,
+            (RowCmd::Open, Some(_)) if target.surface == Surface::Search => {
+                // every picked result: a file with its program, a folder in Explorer; used, so noted
+                self.note_search();
+                RowRun::Open(paths)
+            }
+            (RowCmd::Open, Some(p)) => RowRun::OpenOne(p),
+            (RowCmd::Explore, Some(_)) => RowRun::Explore(paths.into_iter().take(MAX_OPEN).collect()),
+            (RowCmd::ScanHere, Some(p)) => RowRun::ScanHere(p),
+            (RowCmd::CommandPrompt, Some(p)) => RowRun::CommandPrompt(p),
+            (RowCmd::CopyPath, Some(_)) => RowRun::Copy(paths),
+            (RowCmd::Windows, Some(p)) => RowRun::Windows { path: p, on_scan: target.on_scan, picked: rows },
+            (RowCmd::MapHere, Some(p)) if target.surface != Surface::Search => RowRun::MapHere(p),
+            (RowCmd::MapHere, Some(_)) => RowRun::Nothing,
+        }
+    }
+
+    /// Runs a row of the row menu on what it was opened for.
+    fn run_row(&mut self, cx: &mut Cx<'_, Msg>, cmd: RowCmd, target: Target) {
+        if self.bench.is_some() && matches!(cmd, RowCmd::Open | RowCmd::Explore | RowCmd::Windows | RowCmd::CommandPrompt) {
+            self.refuse("That command is unavailable during --map-times.");
+            cx.request_redraw_all();
+            return;
+        }
+        match self.resolve_row(cmd, target) {
+            RowRun::Nothing => {}
+            RowRun::Open(paths) => self.open_paths(paths),
+            RowRun::OpenOne(p) => {
+                let _ = std::process::Command::new(explorer()).arg(p).spawn();
+            }
+            RowRun::Explore(paths) => {
+                for p in &paths {
                     platform::reveal_in_file_manager(p);
                 }
             }
-            RowCmd::ScanHere => {
+            RowRun::ScanHere(p) => {
                 // the disk is asked on a worker; the scan starts when it answers, unless another
                 // was asked for or Stop pressed meanwhile
-                if let (Some(p), Some(proxy)) = (first, self.proxy.clone()) {
+                if let Some(proxy) = self.proxy.clone() {
                     let ask = self.ask_scan();
                     std::thread::spawn(move || {
                         proxy.send(Msg::ScanHere(ask, folder_to_scan(p)));
                     });
                 }
             }
-            RowCmd::CommandPrompt => {
-                if let Some(p) = first {
-                    command_prompt(p);
-                }
+            RowRun::CommandPrompt(p) => command_prompt(p),
+            RowRun::Copy(paths) => self.page.said = Some(copy_paths(&paths)),
+            RowRun::View(tab, v) => {
+                self.view_command(&view_of(cx), tab, v);
             }
-            RowCmd::CopyPath => self.page.said = Some(copy_paths(&target.paths)),
-            // Tree View's: the row menu was opened on it, with the row it was opened on as the
-            // keyboard's row
-            RowCmd::ExpandAll => {
-                self.view_command(&view_of(cx), page::TREE_TAB, ViewCmd::ExpandAll);
-            }
-            RowCmd::CopyInfo => {
-                let tab = if target.surface == Surface::Files { page::FILES_TAB } else { page::TREE_TAB };
-                self.view_command(&view_of(cx), tab, ViewCmd::CopyInfo);
-            }
-            RowCmd::Windows => {
-                if let Some(p) = first {
-                    self.windows_menu(cx, p, target.on_scan, target.picked);
-                }
-            }
-            RowCmd::MapHere => {
-                let node = first.and_then(|p| self.page.map.tree().and_then(|t| sprawl_advisor::find_path(t, &p)));
-                if let Some(n) = node {
-                    self.page.map.show_here(n);
+            RowRun::Windows { path, on_scan, picked } => self.windows_menu(cx, path, on_scan, picked),
+            RowRun::MapHere(path) => {
+                let node = self.page.map.tree().and_then(|tree| sprawl_advisor::find_path(tree, &path));
+                if let Some(node) = node {
+                    self.page.map.show_here(node);
                 }
             }
         }
         cx.request_redraw_all();
     }
 
+    /// Why the Windows menu is refused for `path` (`picked` rows, `on_scan`: of the scan on
+    /// screen): several rows, a network path, a row of a scan still reading (the WinUI front
+    /// end's `shell_menu`); None when it may open.
+    fn windows_refusal(&self, path: &Path, on_scan: bool, picked: usize) -> Option<String> {
+        if on_scan && self.page.header.job.is_some() {
+            return Some("A scan is running: the Windows menu for its rows is back when it has finished.".into());
+        }
+        if let Some(why) = shellmenu::unavailable(picked) {
+            return Some(format!("Windows menu: {why}"));
+        }
+        if sprawl_core::local::lexical(path).is_err() {
+            return Some("Windows menu: not for network folders, which Sprawl shows read only. Open the folder in Explorer instead.".into());
+        }
+        None
+    }
+
     /// "Windows menu...": Explorer's own menu for one row, at the pointer. What it does is not
-    /// checked by Sprawl; refused for several rows, a network path, a row of a scan still
-    /// reading, and as administrator unless allowed (the WinUI front end's `shell_menu`).
+    /// checked by Sprawl; refused as [`windows_refusal`](Self::windows_refusal) says, and as
+    /// administrator unless allowed.
     fn windows_menu(&mut self, cx: &mut Cx<'_, Msg>, path: PathBuf, on_scan: bool, picked: usize) {
         if self.bench.is_some() {
-            self.page.said = Some("That command is unavailable during --map-times.".into());
+            self.refuse("That command is unavailable during --map-times.");
             cx.request_redraw_all();
             return;
         }
@@ -1462,16 +2469,9 @@ impl Next {
             self.page.said = Some(why.into());
             return false;
         }
-        if on_scan && self.page.header.job.is_some() {
-            self.page.said = Some("A scan is running: the Windows menu for its rows is back when it has finished.".into());
-            return false;
-        }
-        if let Some(why) = shellmenu::unavailable(picked) {
-            self.page.said = Some(format!("Windows menu: {why}"));
-            return false;
-        }
-        if sprawl_core::local::lexical(path).is_err() {
-            self.page.said = Some("Windows menu: not for network folders, which Sprawl shows read only. Open the folder in Explorer instead.".into());
+        // then Search's own refusals: several rows, a network path, a scan still reading
+        if let Some(why) = self.windows_refusal(path, on_scan, picked) {
+            self.page.said = Some(why);
             return false;
         }
         true
@@ -1493,21 +2493,24 @@ impl Next {
     /// the Windows menu is off for several. None when there is no such result.
     fn search_menu(&mut self, i: usize, shift: bool, by_key: bool) -> Option<SearchMenu> {
         let &row = self.page.hits.rows.get(i)?;
+        // rows that are not the answer to act on are not acted on
+        if !self.page.live() {
+            return None;
+        }
         if !self.page.picks.contains(&row) {
             self.page.clear_picks();
         }
         self.page.cursor = Some(i);
         self.page.focus = Focus::Rows;
-        // the picks, or with none the keyboard's row (`search_delete::count`)
-        let picked = self.page.picks.len().max(1);
-        if shift && !by_key && picked <= 1 {
-            let (k, id) = row;
-            let path = self.page.places.get(k as usize)?.ix.path_of(id);
-            return Some(SearchMenu::Windows(path, picked));
+        // the picks, or with none the keyboard's row (`search_delete::count`), counted as rows
+        let rows = self.page.target_rows();
+        if shift && !by_key && rows.len() <= 1 {
+            let (place, id) = self.page.hits.item(row)?;
+            return Some(SearchMenu::Windows(place.ix.path_of(id), 1, place.scan));
         }
-        let paths = self.page.target_paths(100_000);
-        // a result comes from a saved scan or a folder read at start, never the scan on screen
-        Some(SearchMenu::Rows(Target { surface: Surface::Search, picked: paths.len(), paths, on_scan: false }))
+        // whether they come from the scan on screen (which a command's after-warning and a
+        // running scan's refusal are about) is read from the rows' own places
+        Some(SearchMenu::Rows(self.page.search_target(rows)))
     }
 
     /// Opens the row menu on `target` at `(x, y)`.
@@ -1517,6 +2520,9 @@ impl Next {
         self.page.hover = None;
         self.page.col_menu = None;
         let allowed = !sprawl_core::elevation().unwrap_or(true) || sprawl_shell::admin_store::get(SHELL_MENU_KEY);
+        if target.surface == Surface::Search {
+            self.page.said = Some(search_ui::NOT_HERE_ROWS.into());
+        }
         let mut m = RowMenu::new(target, x, y, page::menu_look(), self.page.icon_face, allowed);
         if by_key {
             m.menu.step(true);
@@ -1979,7 +2985,7 @@ impl Next {
             }
             Took::RowMenu { surface, paths, picked, on_scan, x, y, by_key } => {
                 self.page.focus = Focus::Rows;
-                self.open_row_menu(Target { surface, paths, picked, on_scan }, x, y, by_key);
+                self.open_row_menu(Target { surface, paths, picked, on_scan, search: None }, x, y, by_key);
                 cx.request_redraw_all();
                 true
             }
@@ -2082,6 +3088,12 @@ fn copy_paths(paths: &[PathBuf]) -> String {
     }
 }
 
+#[cfg(test)]
+trait PageDrawHost {
+    fn animation(&mut self) -> Option<&mut mdshared_ui::anim::Animator>;
+    fn ime_focus(&mut self, rect: Option<Rect>);
+}
+
 impl Next {
     fn start(&mut self, now: Instant, finish: impl FnOnce(&mut Self, Settings, Option<PathBuf>)) {
         let settings = self.settings.take().and_then(|reading| reading.join().ok()).unwrap_or_default();
@@ -2153,21 +3165,14 @@ impl Next {
         if press::is_lost(&event) {
             self.let_go(cx);
             self.settings_lost(cx, &event);
+            self.search_window_event(&event, &l);
             if matches!(event, Event::Scale(_)) {
                 self.page.map.invalidate_picks();
             }
-            if event == Event::Focus(false) {
-                // Alt+Tab took the keyboard: the release of Alt never comes, and menus close
-                self.page.strip.close();
-                self.page.col_menu = None;
-                self.page.row_menu = None;
-                self.page.header.drive.close();
-                self.page.map.menu = None;
-                if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
-                    body.hide();
-                }
-            }
             return;
+        }
+        if self.search_window_event(&event, &l) {
+            cx.request_redraw_all();
         }
         // the window's place is saved once it has been still for a moment
         if self.place_event(&event, cx.now(), |name, at| cx.timer_at(name, at)) && matches!(event, Event::Moved { .. }) {
@@ -2178,7 +3183,7 @@ impl Next {
             return;
         }
         // the popups first: the menus of columns and rows, the picker's list, then the bar
-        if self.columns_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.map_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
+        if self.columns_event(cx, &event) || self.search_popup_event(cx, &event) || self.body_menu_event(cx, &event) || self.row_menu_event(cx, &event) || self.map_menu_event(cx, &event) || self.drive_list_event(cx, &event) || self.strip_event(cx, &event) {
             return;
         }
         // the menu bar's shortcuts, which work with its menus closed, before the boxes and the
@@ -2192,7 +3197,7 @@ impl Next {
         }
         // the filter box, on every tab: it answers its own presses, keys, menu and input method
         let filter_focused = self.page.focus == Focus::Filter;
-        let out = self.page.filter.on_event(cx, &mut self.page.filter_input, l.filter, filter_focused, &event);
+        let out = if self.page.on_search() { FieldOutcome::Unused } else { self.page.filter.on_event(cx, &mut self.page.filter_input, l.filter, filter_focused, &event) };
         if out != FieldOutcome::Unused {
             // its caret, selection, input method or menu may have changed
             self.page.touch();
@@ -2217,22 +3222,38 @@ impl Next {
             return;
         }
         if self.page.on_search() {
+            // Esc closes the help list before the box's own Esc clears its words
+            if let Event::Key(k) = &event {
+                if self.close_help_on_esc(k.name.as_ref(), k.repeat) {
+                    cx.request_redraw_all();
+                    return;
+                }
+            }
+            // the suggestions under the box may take Up, Down, Enter, Tab and Esc first
+            if let Event::Key(k) = &event {
+                if self.page.focus == Focus::Field && !k.repeat {
+                    if let Some(name) = k.name.clone() {
+                        if self.suggest_key(name, &l) {
+                            cx.request_redraw_all();
+                            return;
+                        }
+                    }
+                }
+            }
             // the search box: it answers its own presses, keys, menu and input method
             let focused = self.page.focus == Focus::Field;
             let out = self.page.field.on_event(cx, &mut self.page.input, l.field, focused, &event);
             if out != FieldOutcome::Unused {
                 self.page.touch();
             }
+            if self.search_field_edited(out, cx.now(), |name, due| cx.timer_at(name, due)) {
+                cx.request_redraw_all();
+                return;
+            }
             match out {
                 FieldOutcome::Unused => {}
                 FieldOutcome::Focus => {
                     self.page.focus = Focus::Field;
-                    cx.request_redraw_all();
-                    return;
-                }
-                FieldOutcome::Edited => {
-                    self.page.said = None;
-                    self.search();
                     cx.request_redraw_all();
                     return;
                 }
@@ -2242,7 +3263,7 @@ impl Next {
             let (mut vp, bars) = self.bars(l.rows);
             let out = self.bar.input_event(cx, &mut vp, bars, &event);
             if out.scrolled {
-                self.page.scroll = vp.offset.1 as f32;
+                self.bar_scrolled(vp.offset.1 as f32);
             }
             if out.over {
                 if self.page.hover.take().is_some() {
@@ -2273,7 +3294,7 @@ impl Next {
                     return;
                 }
                 let t = self.target(w, h, x, y);
-                let in_text = (self.page.on_search() && self.page.field.text_rect(l.field).contains(x, y)) || self.page.filter.text_rect(l.filter).contains(x, y);
+                let in_text = if self.page.on_search() { self.page.field.text_rect(l.field).contains(x, y) } else { self.page.filter.text_rect(l.filter).contains(x, y) };
                 cx.set_cursor(match t {
                     Some(Hover::Header(HeaderHit::Edge(_))) => Cursor::ResizeEw,
                     None | Some(Hover::Row(_)) if in_text => Cursor::Text,
@@ -2291,27 +3312,28 @@ impl Next {
             }
             Event::Press { x, y, button: Button::Left, clicks } => {
                 let t = self.target(w, h, x, y);
+                // a press anywhere but on the suggestions puts them away
+                if self.page.ui.suggest.is_some() && !matches!(t, Some(Hover::Suggest(_))) {
+                    self.page.ui.suggest = None;
+                    self.page.ui.highlight = None;
+                    self.page.touch();
+                }
                 match t {
                     Some(Hover::Caption(_) | Hover::Tab(_) | Hover::Scan | Hover::Rescan) => {
                         self.page.armed.press(t.unwrap_or(Hover::Clear));
+                    }
+                    Some(h @ (Hover::Chip(_) | Hover::FilterChip | Hover::Help | Hover::Recent | Hover::UseFilter | Hover::MapBtn | Hover::DeleteBtn | Hover::Scope | Hover::Example(_) | Hover::Suggest(_))) => {
+                        self.page.armed.press(h);
                     }
                     Some(Hover::Drive) => {
                         let out = self.page.header.drive.press(self.page.header.picker_at, x, y);
                         self.picked(cx, out);
                     }
-                    Some(Hover::Header(_)) => {
-                        if table::header_check_hit(&self.page.table, l.header, 0, x, y) {
-                            self.page.toggle_all();
-                        } else if self.page.table.press_movable(l.header, x, y).is_some() {
-                            self.header_down = true;
-                        }
-                    }
+                    Some(Hover::Header(_)) => self.press_header(&l, x, y),
                     Some(Hover::Row(i)) => {
-                        self.page.focus = Focus::Rows;
-                        self.page.cursor = Some(i);
                         let row = self.page.rows(l.rows).rect(l.rows, i);
-                        if self.page.table.column_at(row, x) == Some(0) {
-                            self.page.toggle_pick(i);
+                        if self.press_result(i, self.page.table.column_at(row, x) == Some(0), clicks) {
+                            self.open_search_rows(cx);
                         }
                     }
                     Some(Hover::Clear | Hover::FilterClear) => {}
@@ -2333,7 +3355,7 @@ impl Next {
                 Some(Hover::Header(_)) => self.open_columns(cx, x, y),
                 Some(Hover::Row(i)) if self.mods.shift => {
                     match self.search_menu(i, true, false) {
-                        Some(SearchMenu::Windows(path, picked)) => self.windows_menu(cx, path, false, picked),
+                        Some(SearchMenu::Windows(path, picked, on_scan)) => self.windows_menu(cx, path, on_scan, picked),
                         Some(SearchMenu::Rows(target)) => self.open_row_menu(target, x, y, false),
                         None => {}
                     }
@@ -2385,12 +3407,20 @@ impl Next {
                     Hover::Scan if self.page.header.job.is_some() => self.stop_scan(),
                     Hover::Scan => self.scan_command(cx, "ScanButton"),
                     Hover::Rescan => self.scan_command(cx, "ScanAgain"),
+                    h @ (Hover::Chip(_) | Hover::FilterChip | Hover::Help | Hover::Recent | Hover::UseFilter | Hover::MapBtn | Hover::DeleteBtn | Hover::Scope | Hover::Example(_) | Hover::Suggest(_)) => self.fire_search(cx.now(), h, &l),
                     _ => {}
                 }
                 cx.request_redraw_all();
             }
             Event::Wheel { dy, .. } => {
-                if self.page.on_search() && l.rows.contains(self.pointer.0, self.pointer.1) {
+                if self.page.on_search() && self.page.help_shown() && l.rows.contains(self.pointer.0, self.pointer.1) {
+                    let rows = mdshared_ui::rows::Rows::new(page::HELP_ROW, l.rows.h, self.page.ui.help_rows);
+                    let to = rows.clamp_scroll(self.page.ui.help_scroll - dy);
+                    if to != self.page.ui.help_scroll {
+                        self.page.ui.help_scroll = to;
+                        cx.request_redraw_all();
+                    }
+                } else if self.page.on_search() && l.rows.contains(self.pointer.0, self.pointer.1) {
                     let rows = self.page.rows(l.rows);
                     let to = rows.clamp_scroll(rows.scroll - dy);
                     if to != self.page.scroll {
@@ -2402,7 +3432,7 @@ impl Next {
             }
             // the Menu key or Shift+F10 on the results: the keyboard's row's menu, or with no
             // row the columns' menu
-            Event::MenuKey { .. } if self.page.on_search() && self.page.focus == Focus::Rows => self.menu_key(cx, &l),
+            Event::MenuKey { .. } if self.page.on_search() && self.page.focus == Focus::Rows && !self.page.help_shown() => self.menu_key(cx, &l),
             Event::Key(k) => {
                 let Some(name) = k.name else { return };
                 // Esc stops a scan when nothing on the page took it
@@ -2422,29 +3452,11 @@ impl Next {
                 if !self.page.on_search() {
                     return;
                 }
-                let rows = !self.page.hits.rows.is_empty();
-                match (self.page.focus, name) {
-                    (Focus::Rows, KeyName::F(10)) if k.mods.shift => return self.menu_key(cx, &l),
-                    (Focus::Field, KeyName::Down | KeyName::Tab) if rows => {
-                        self.page.focus = Focus::Rows;
-                        if self.page.cursor.is_none() {
-                            self.page.nav(l.rows, Nav::Home);
-                        }
-                    }
-                    (Focus::Rows, KeyName::Escape | KeyName::Tab) => self.page.focus = Focus::Field,
-                    (Focus::Rows, KeyName::Up) if self.page.cursor == Some(0) => self.page.focus = Focus::Field,
-                    (Focus::Rows, KeyName::Up) => self.page.nav(l.rows, Nav::Up),
-                    (Focus::Rows, KeyName::Down) => self.page.nav(l.rows, Nav::Down),
-                    (Focus::Rows, KeyName::PageUp) => self.page.nav(l.rows, Nav::PageUp),
-                    (Focus::Rows, KeyName::PageDown) => self.page.nav(l.rows, Nav::PageDown),
-                    (Focus::Rows, KeyName::Home) => self.page.nav(l.rows, Nav::Home),
-                    (Focus::Rows, KeyName::End) => self.page.nav(l.rows, Nav::End),
-                    (Focus::Rows, KeyName::Space) if !k.repeat => {
-                        if let Some(c) = self.page.cursor {
-                            self.page.toggle_pick(c);
-                        }
-                    }
-                    _ => return,
+                match self.search_key(name, k.mods, k.repeat, &l) {
+                    KeyAct::Unused => return,
+                    KeyAct::Done => {}
+                    KeyAct::Menu => return self.menu_key(cx, &l),
+                    KeyAct::Open => self.open_search_rows(cx),
                 }
                 cx.request_redraw_all();
             }
@@ -2467,6 +3479,7 @@ impl App for Next {
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         self.marks.window = Some(Instant::now());
         self.proxy = Some(cx.proxy());
+        self.post = Some(Poster::Host(cx.proxy()));
         let proxy = cx.proxy();
         self.page.map.history_wake = Some(Arc::new(move || { proxy.send(Msg::HistoryReady); }));
         // the views' scans are made on workers, which wake the window when one is ready
@@ -2505,6 +3518,10 @@ impl App for Next {
     }
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
+        let Some(message) = self.search_message(&view_of(cx), message, |n, mode| n.set_mode(cx, mode)) else {
+            cx.request_redraw_all();
+            return;
+        };
         match message {
             Msg::Theme => {
                 let dark = platform::system_is_dark();
@@ -2518,10 +3535,14 @@ impl App for Next {
                     self.page.reading.remove(at);
                 }
                 match result {
-                    Ok(place) => self.page.places.push(Arc::new(place)),
+                    Ok(place) => {
+                        self.page.places.push(Arc::new(place));
+                        self.page.places_changed();
+                    }
                     Err(why) => self.page.failed.push((label, why)),
                 }
                 // what is typed already is searched in the place that has just come
+                self.read_box();
                 self.search();
             }
             Msg::Hits(hits) => {
@@ -2529,6 +3550,12 @@ impl App for Next {
                     return;
                 }
             }
+            Msg::Folder(Some(dir)) => {
+                let text = self.page.field.text().to_string();
+                let (t, at) = search_ui::apply_folder(&text, &dir.display().to_string());
+                self.set_box(&t, at);
+            }
+            Msg::Folder(None) => {}
             Msg::Drives(list, space) => {
                 self.page.header.set_drives(list, space);
                 if let Some(sp) = self.settings_open.as_mut() {
@@ -2541,6 +3568,7 @@ impl App for Next {
             Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
             Msg::Picked(..) => return,
             Msg::Said(text) => self.worker_note(text),
+            Msg::ScanPlace(..) | Msg::SearchWorkerExited(_) | Msg::HistoryLanded(_) | Msg::HistoryRecovered(_) | Msg::SettingsSaveFailed(..) | Msg::SettingsSavedLate(..) => unreachable!("handled by search_message"),
             Msg::Space(subject, asked, space) => {
                 if !self.page.header.set_space(&subject, asked, space) {
                     return;
@@ -2570,6 +3598,10 @@ impl App for Next {
                 return;
             }
             _ if self.settings_timer(cx, name) => return,
+            _ if self.search_timer(name) => {
+                cx.request_redraw_all();
+                return;
+            }
             _ if self.body_timer(cx, name) => return,
             "filter" => {
                 self.apply_filter(false);
@@ -2588,7 +3620,7 @@ impl App for Next {
         }
         let (mut vp, bars) = self.bars(l.rows);
         if self.bar.on_timer(cx, &mut vp, bars, name).scrolled {
-            self.page.scroll = vp.offset.1 as f32;
+            self.bar_scrolled(vp.offset.1 as f32);
         }
     }
 
@@ -2599,13 +3631,8 @@ impl App for Next {
         let (w, h) = cx.size();
         let active = cx.focused();
         let l = self.page.lay(w, h);
-        let popup = self.page.strip.is_active() || self.page.col_menu.is_some() || self.page.row_menu.is_some() || self.page.slots.get(self.page.tab).is_some_and(|s| s.menu_open()) || self.page.header.drive.is_open();
-        // the box with the keyboard: the search box on its page, or the filter box on any
-        let typing = match self.page.focus {
-            Focus::Field => self.page.on_search() && !popup,
-            Focus::Filter => !popup,
-            Focus::Rows => false,
-        };
+        let popup = self.popup_open();
+        let typing = self.typing_box();
         let focused = typing && active;
         // a box of the tab's page has the keyboard (the Cleaners goal box): its caret blinks
         let body_caret = self.body_caret(cx.anim(), popup, active);
@@ -2681,17 +3708,7 @@ impl App for Next {
         } else {
             self.tab_moved = None;
         }
-        // The input method is allowed while a box has the keyboard, its candidate window by
-        // the box's text. (The framed field gives no caret rectangle to place it exactly.)
-        let menu_open = self.page.input.menu_open() || self.page.filter_input.menu_open();
-        let ime = typing && !menu_open;
-        let text_rect = if self.page.focus == Focus::Filter { self.page.filter.text_rect(l.filter) } else { self.page.field.text_rect(l.field) };
-        let ime_at = match body_box {
-            // the page's box, by its text (none while its edit menu is open)
-            Some(_) => self.body_ime(),
-            None => ime.then_some(text_rect),
-        };
-        cx.set_ime_focus(ime_at);
+        cx.set_ime_focus(self.main_ime_rect(&view, &l, body_box.is_some()));
         self.snap_button(cx, w);
         self.marks.drawn.get_or_insert_with(Instant::now);
     }
@@ -2702,22 +3719,43 @@ impl App for Next {
         if self.map_presented(cx.now(), target, composed) {
             cx.request_redraw_all();
         }
+        if report.ok {
+            if self.bench.is_some() {
+                self.bench_presented(cx);
+            }
+            if report.on_screen && self.page.map.layer.is_none() && !self.map_layer_tried {
+                // Make the composition layer once the first frame is up.
+                self.map_layer_tried = true;
+                self.create_map_layer(cx);
+            }
+        }
+        Next::presented(self, FramePresentation::from(report), |next, at| next.finish_first_paint(cx, at));
+    }
+}
+
+/// The fields of the host's report the application uses, without a window or its context.
+struct FramePresentation {
+    ok: bool,
+    on_screen: bool,
+    at: Instant,
+}
+
+impl From<&Presented> for FramePresentation {
+    fn from(report: &Presented) -> Self {
+        Self { ok: report.ok, on_screen: report.on_screen, at: report.at }
+    }
+}
+
+impl Next {
+    fn presented(&mut self, report: FramePresentation, finish_timing: impl FnOnce(&mut Self, Instant)) {
         if !report.ok {
             return;
         }
-        if self.bench.is_some() {
-            self.bench_presented(cx);
-        }
-        if report.on_screen && self.page.map.layer.is_none() && !self.map_layer_tried {
-            // The map's composition layer: its devices take some milliseconds, made once the
-            // first frame is up. Without one the map is drawn from frames read back.
-            self.map_layer_tried = true;
-            self.create_map_layer(cx);
-        }
         if report.on_screen && !self.drives_asked && !self.time && self.bench.is_none() {
+            self.drives_asked = true;
+            self.recover_history_on_startup();
             // The drive picker's list, read once the first frame is up: asking every drive
             // for its label can wake a sleeping disk, and the window need not wait for it.
-            self.drives_asked = true;
             if let Some(proxy) = self.proxy.clone() {
                 std::thread::spawn(move || {
                     let list = drives::drives();
@@ -2734,11 +3772,15 @@ impl App for Next {
             self.marks.presented_hidden.get_or_insert(report.at);
             return;
         }
+        finish_timing(self, report.at);
+    }
+
+    fn finish_first_paint(&mut self, cx: &mut Cx<'_, Msg>, presented_at: Instant) {
         // The first frame the system took for a window that is shown: it holds the search box,
         // as every frame does. Timed from the process's creation as Windows recorded it.
         let m = &self.marks;
         let at = |t: Option<Instant>| t.map_or_else(|| "?".to_string(), |t| format!("{:.1}", clock::ms(t)));
-        println!("first paint: {:.1} ms", clock::ms(report.at));
+        println!("first paint: {:.1} ms", clock::ms(presented_at));
         println!(
             "  from the process's creation{}: main entered {} ms, window made {} ms, first frame drawn {} ms, presented to the hidden window {} ms, shown and presented {:.1} ms",
             if clock::known() { "" } else { " (NOT KNOWN: counted from main instead)" },
@@ -2746,7 +3788,7 @@ impl App for Next {
             at(m.window),
             at(m.drawn),
             at(m.presented_hidden),
-            clock::ms(report.at),
+            clock::ms(presented_at),
         );
         let steps: Vec<String> = m.steps.iter().map(|(what, t)| format!("{what} {:.1}", clock::ms(*t))).collect();
         println!("  steps: {}", steps.join(", "));
@@ -2754,9 +3796,98 @@ impl App for Next {
         self.time = false;
         cx.exit();
     }
-}
 
-impl Next {
+    /// A popup is open over the page (the bar's menus, the columns' menu, the row menu, a body's
+    /// menu, the drive picker's list, a Search menu): the boxes do not have the keyboard meanwhile.
+    fn popup_open(&self) -> bool {
+        let p = &self.page;
+        p.strip.is_active() || p.col_menu.is_some() || p.row_menu.is_some() || p.slots.get(p.tab).is_some_and(|s| s.menu_open()) || p.header.drive.is_open() || p.ui.menu_open() || p.map.menu.is_some()
+    }
+
+    /// The box that has the keyboard and takes typing: the search box on its page, or the filter
+    /// box on any, while no popup is open.
+    fn typing_box(&self) -> bool {
+        let popup = self.popup_open();
+        match self.page.focus {
+            Focus::Field => self.page.on_search() && !popup,
+            Focus::Filter => !popup,
+            Focus::Rows => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn draw_main_page(&mut self, p: &mut Painter, view: &View, l: &page::Lay, host: &mut impl PageDrawHost) {
+        self.page.paint(p, view, host.animation());
+        host.ime_focus(self.main_ime_rect(view, l, false));
+    }
+
+    fn main_ime_rect(&mut self, view: &View, l: &page::Lay, body_box: bool) -> Option<Rect> {
+        if !view.active {
+            return None;
+        }
+        if body_box { self.body_ime() } else { self.ime_rect(l) }
+    }
+
+    fn search_window_event(&mut self, event: &Event, l: &page::Lay) -> bool {
+        match event {
+            Event::Focus(false) => {
+                self.lost_keyboard();
+                true
+            }
+            Event::Resize { .. } => self.resized(l),
+            _ => false,
+        }
+    }
+
+    /// Where the input method's candidate window goes: by the text of the box that takes typing
+    /// (the framed field gives no caret rectangle to place it exactly); None while no box does
+    /// or a box's edit menu is open.
+    fn ime_rect(&self, l: &page::Lay) -> Option<Rect> {
+        let menu_open = self.page.input.menu_open() || self.page.filter_input.menu_open();
+        let text_rect = if self.page.focus == Focus::Filter { self.page.filter.text_rect(l.filter) } else { self.page.field.text_rect(l.field) };
+        (self.typing_box() && !menu_open).then_some(text_rect)
+    }
+
+    /// The window lost the keyboard (Alt+Tab): the release of Alt never comes, and the menus and
+    /// the suggestions under the box close.
+    fn lost_keyboard(&mut self) {
+        self.page.strip.close();
+        self.page.col_menu = None;
+        self.page.row_menu = None;
+        self.page.ui.close_menu();
+        self.page.ui.suggest = None;
+        self.page.ui.suggest_rows.clear();
+        self.page.ui.highlight = None;
+        self.page.header.drive.close();
+        self.page.map.menu = None;
+        if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
+            body.hide();
+        }
+        self.page.touch();
+    }
+
+    /// The window was resized to the layout `l`: a menu of the Search page hangs from a button
+    /// that moves with the size, and closes; the suggestions are laid out again under the box, and
+    /// the one lit stays lit only while there is room to show it. Whether anything changed.
+    fn resized(&mut self, l: &page::Lay) -> bool {
+        let closed = self.page.ui.close_menu();
+        let room = page::suggest_room(l);
+        let lit = self.page.ui.highlight.take_if(|h| *h >= room).is_some();
+        closed || lit
+    }
+
+    /// A left press on the results' header at `(x, y)`: the tick for every row (only while the
+    /// rows are the answer to act on), or an edge or a title taken to be dragged.
+    fn press_header(&mut self, l: &page::Lay, x: f32, y: f32) {
+        if table::header_check_hit(&self.page.table, l.header, 0, x, y) {
+            if self.page.live() {
+                self.page.toggle_all();
+            }
+        } else if self.page.table.press_movable(l.header, x, y).is_some() {
+            self.header_down = true;
+        }
+    }
+
     /// Windows 11's snap layouts over the maximize button, clear of the resize band.
     fn snap_button(&self, cx: &mut Cx<'_, Msg>, w: f32) {
         if !chrome::NATIVE_FRAME {
@@ -2823,6 +3954,16 @@ struct Args {
     drive_list: bool,
     row_menu: Option<usize>,
     focus_filter: bool,
+    /// Pictures of Search: the help list open, the suggestions under the box, the history's
+    /// recent and pinned searches, a chip's menu (its number in the row), the saved searches' menu
+    /// and the "Search in" menu open.
+    help: bool,
+    suggest: bool,
+    recent: Vec<String>,
+    pinned: Vec<String>,
+    chip_menu: Option<usize>,
+    saved_menu: bool,
+    scope_menu: bool,
     /// Pictures of Tree View and File View (`--tab 0` and `--tab 1`, over `--scan`): the scanned
     /// folder shown as another path, the levels of the tree opened, the rows picked (a click and
     /// Ctrl+clicks, then a Shift+click run; on Search, the results ticked), the titles clicked,
@@ -2895,6 +4036,13 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--drive-list") => a.drive_list = true,
             Some("--row-menu") => a.row_menu = text().parse().ok(),
             Some("--focus") => a.focus_filter = text() == "filter",
+            Some("--help-list") => a.help = true,
+            Some("--suggest") => a.suggest = true,
+            Some("--recent") => a.recent.extend(text().split('|').map(str::to_string)),
+            Some("--pinned") => a.pinned.extend(text().split('|').map(str::to_string)),
+            Some("--chip-menu") => a.chip_menu = text().parse().ok(),
+            Some("--saved-menu") => a.saved_menu = true,
+            Some("--scope-menu") => a.scope_menu = true,
             Some("--show") => a.show.push(text()),
             Some("--as") => a.shown_as = Some(PathBuf::from(text())),
             Some("--expand") => a.expand = text().parse().unwrap_or(0),
@@ -2923,6 +4071,21 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
         }
     }
     Ok(a)
+}
+
+/// The box's words searched now, for a picture: the reads taken and the answer, as
+/// [`Next::box_changed`] and [`Next::search`] make them.
+fn picture_search(page: &mut Page) {
+    let text = page.field.text().to_string();
+    page.ui.reads = sprawl_shell::search_reads::reads_for(&text, std::time::SystemTime::now(), page.tree.as_deref(), &page.ui.reads);
+    let reads = &page.ui.reads;
+    let dated = !reads.dates.is_empty();
+    let hits = if page.places.is_empty() || reads.plain.trim().is_empty() || reads.error.is_some() || dated {
+        Hits { gen: 1, error: dated.then(|| search_ui::NOT_HERE_DATES.to_string()), ..Hits::default() }
+    } else {
+        find::search(&page.places, &reads.plain, page.sort(), 1, &AtomicBool::new(false)).unwrap_or_default()
+    };
+    page.set_hits(Hits { gen: 1, ..hits }, 1);
 }
 
 fn scan_tip(method: sprawl_core::ScanMethod, elevated: impl FnOnce() -> bool) -> Option<String> {
@@ -2965,14 +4128,6 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     }
     if !a.query.is_empty() {
         page.field.field_mut().set_text(&a.query);
-        if let Some(hits) = find::search(&page.places, &a.query, page.sort(), 1, &AtomicBool::new(false)) {
-            page.set_hits(hits, 1);
-        }
-    }
-    if page.on_search() {
-        for &i in &a.picks {
-            page.toggle_pick(i);
-        }
     }
     if let Some(folder) = &a.scan {
         let started = Instant::now();
@@ -3002,11 +4157,33 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
             page.filtered = Some((a.filter.trim().to_string(), Arc::new(filtered)));
         }
         page.began = Some(std::time::SystemTime::now() - started.elapsed());
+        // the scan is a place of Search, as the window makes it when a scan ends
         page.tree = Some(tree);
         page.tree_changed();
+        page.places.retain(|p| !p.scan);
+        if let Some(shown) = page.shown_tree() {
+            page.places.insert(0, Arc::new(find::of_scan(shown)));
+        }
     }
     if !a.filter.is_empty() {
         page.filter.field_mut().set_text(&a.filter);
+    }
+    // the box's words searched, as typing them would (the answer is waited for)
+    if !a.query.is_empty() {
+        picture_search(&mut page);
+    }
+    if page.on_search() {
+        for &i in &a.picks {
+            page.toggle_pick(i);
+        }
+        if a.help {
+            page.ui.help = true;
+        }
+        if !a.recent.is_empty() || !a.pinned.is_empty() {
+            page.ui.history = Some(search_query::History { recent: a.recent.clone(), pinned: a.pinned.clone() });
+        }
+        let caret = page.field.field().caret().0;
+        page.ui.suggest = search_query::suggest(page.field.text(), caret, &page.suggest_exts()).filter(|_| a.suggest);
     }
     if a.focus_filter {
         page.focus = Focus::Filter;
@@ -3054,7 +4231,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         page.focus = Focus::Rows;
     }
     if let Some(Took::RowMenu { surface, paths, picked, on_scan, x, y, .. }) = view_row_menu {
-        let mut m = RowMenu::new(Target { surface, paths, picked, on_scan }, x, y, page::menu_look(), page.icon_face, true);
+        let mut m = RowMenu::new(Target { surface, paths, picked, on_scan, search: None }, x, y, page::menu_look(), page.icon_face, true);
         for _ in 0..4 {
             m.menu.step(true);
         }
@@ -3065,6 +4242,19 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         let mut menu = Menu::new(page.table.column_menu("Reset columns", |c| c), at.cx(), l.header.bottom(), false).with_look(page::menu_look());
         menu.step(true);
         page.col_menu = Some(menu);
+    }
+    if page.on_search() {
+        if let Some(k) = a.chip_menu {
+            let at = page.ui.chips.get(k).copied().ok_or_else(|| format!("no chip {k}"))?;
+            page.ui.menu = search_ui::chip_menu(k, &search_query::today(), at, page::menu_look()).map(|m| (search_ui::Anchor::Chip(k), m));
+        }
+        if a.saved_menu {
+            let h = page.ui.history.clone().unwrap_or_default();
+            page.ui.menu = Some((search_ui::Anchor::Saved, search_ui::saved_menu(&h, page.field.text(), true, l.recent, page::menu_look())));
+        }
+        if a.scope_menu {
+            page.ui.menu = Some((search_ui::Anchor::Scope, search_ui::scope_menu(&page.places, &page.reading, l.scope, page::menu_look())));
+        }
     }
     if a.drive_list {
         let field = page.header.picker_at;
@@ -3080,8 +4270,7 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         page.cursor = Some(i);
         page.focus = Focus::Rows;
         let r = page.rows(l.rows).rect(l.rows, i);
-        let paths = page.target_paths(100_000);
-        let target = Target { surface: Surface::Search, picked: paths.len(), paths, on_scan: false };
+        let target = page.search_target(page.target_rows());
         let mut m = RowMenu::new(target, r.x + 150.0, r.cy(), page::menu_look(), page.icon_face, true);
         for _ in 0..4 {
             m.menu.step(true);
@@ -3171,6 +4360,7 @@ fn main() {
     if !a.query.is_empty() {
         // searched as soon as a place is read
         page.field.field_mut().set_text(&a.query);
+        page.ui.reads = sprawl_shell::search_reads::reads_for(&a.query, std::time::SystemTime::now(), None, &Default::default());
     }
     let mut app = Next::new(page, reading, a.folders, a.time, a.seconds, marks);
     if let Some((folder, out)) = a.map_times {
@@ -3187,6 +4377,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    mod history_walk;
     use super::*;
     use crate::listing::tests::tree_of;
     use std::cell::RefCell;
@@ -3523,7 +4714,7 @@ mod tests {
         let said: Arc<Mutex<Vec<String>>> = Arc::default();
         let (f, w, s) = (file.clone(), writes.clone(), said.clone());
         let writer = SettingsWriter::spawn(
-            move |batch| {
+            move |batch, _| {
                 // a slow disk: what is asked for meanwhile queues up behind this write
                 std::thread::sleep(Duration::from_millis(30));
                 w.lock().unwrap().push(batch.len());
@@ -3531,7 +4722,7 @@ mod tests {
                     return Err("Couldn't save the settings: denied".into());
                 }
                 f.lock().unwrap().extend(batch.iter().cloned());
-                Ok(())
+                Ok(Settings::default())
             },
             move |why| s.lock().unwrap().push(why),
         );
@@ -3570,9 +4761,9 @@ mod tests {
         // a writer that does not answer in time (its save held by the test)
         let (hold, held) = std::sync::mpsc::channel::<()>();
         let writer = SettingsWriter::spawn(
-            move |_| {
+            move |_, _| {
                 let _ = held.recv();
-                Ok(())
+                Ok(Settings::default())
             },
             |_| {},
         );
@@ -3618,6 +4809,10 @@ mod tests {
         assert!(Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), false, None, Marks::default()).saves);
         // a picture: drawn and never a window
         assert_eq!(line(&["--screenshot", "out.png", "--dark"]).unwrap().shot, Some(PathBuf::from("out.png")));
+        // the pictures of Search's controls
+        let search = line(&["--screenshot", "s.png", "--query", "a ext:", "--suggest", "--help-list", "--chip-menu", "2", "--saved-menu", "--scope-menu", "--recent", "x|y", "--pinned", "z"]).unwrap();
+        assert!(search.suggest && search.help && search.saved_menu && search.scope_menu);
+        assert_eq!((search.chip_menu, search.recent, search.pinned), (Some(2), vec!["x".to_string(), "y".to_string()], vec!["z".to_string()]));
         for bad in [&["--screenshot"][..], &["--screenshot", "--dark"], &["--seconds"], &["--seconds", "soon"], &["D:\\a", "--screenshot"]] {
             assert!(line(bad).is_err(), "{bad:?}");
         }
@@ -3629,22 +4824,35 @@ mod tests {
     fn writer_over(file: &Path, gate: Option<std::sync::mpsc::Receiver<()>>) -> SettingsWriter {
         let (file, mut gate) = (file.to_path_buf(), gate);
         SettingsWriter::spawn(
-            move |batch| {
+            move |batch, history| {
                 if let Some(g) = gate.take() {
                     let _ = g.recv();
                 }
-                save_settings_with(batch, Settings::load_from(&file), |s| s.save_unstamped_to(&file))
+                save_settings_with(batch, history, Settings::load_from(&file), |s| s.save_unstamped_to(&file))
             },
             |_| {},
         )
     }
 
-    /// The Settings page as the window opens it, over `file`, its Save through the window's
-    /// writer (`draft_writer`, with the temp file's save).
     fn settings_over(n: &mut Next, file: &Path) -> Box<settings_page::SettingsPage> {
+        settings_over_within(n, file, SETTINGS_FLUSH, None)
+    }
+
+    /// [`settings_over`], its Save waiting at most `most` for the writer, and its write held
+    /// until `gate` opens (a slow disk).
+    fn settings_over_within(n: &mut Next, file: &Path, most: Duration, gate: Option<std::sync::mpsc::Receiver<()>>) -> Box<settings_page::SettingsPage> {
         let mut sp = settings_host::build(n.page.settings.clone(), settings_data::Env::demo(), settings_data::Store::File(file.to_path_buf()), 0, &n.page, true);
         let p = file.to_path_buf();
-        sp.draft.writer = n.draft_writer_with(move |s: &mut Settings| s.save_unstamped_to(&p));
+        let gate = Arc::new(std::sync::Mutex::new(gate));
+        sp.draft.writer = n.draft_writer_with(
+            move |s: &mut Settings| {
+                if let Some(g) = gate.lock().unwrap().take() {
+                    let _ = g.recv();
+                }
+                s.save_unstamped_to(&p)
+            },
+            most,
+        );
         assert!(sp.draft.writer.is_some());
         sp
     }
@@ -3672,7 +4880,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(150));
             open.send(()).unwrap();
         });
-        assert_eq!(sp.save(), settings_page::Outcome::Saved(vec!["units"]));
+        let out = sp.save();
+        assert_eq!(out, settings_page::Outcome::Saved(vec!["units"]));
         release.join().unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("units=uKB\r\n") && text.contains("keepMe=1\r\n"), "the Save's value is the last written: {text}");
@@ -3682,7 +4891,7 @@ mod tests {
         assert_eq!(sp.draft.settings.get("units"), Some("uKB"));
         assert!(!sp.draft.dirty());
         n.settings_open = Some(sp);
-        assert_eq!(n.take_saved(&WINDOW, &["units"]), Some(0));
+        n.route_settings_outcome(&WINDOW, out, |_, effect| assert_eq!(effect, settings_page::Outcome::Mode(0)));
         assert_eq!(n.page.settings.get("units"), Some("uKB"));
         assert_eq!(listing::units(), 2, "KB on screen");
     }
@@ -3701,14 +4910,39 @@ mod tests {
         n.page.set_switch("oHeader", false);
         n.write_setting("oHeader", "0".into());
         let mut sp = settings_over(&mut n, &file);
-        sp.draft.set("decimal", "1");
+        sp.draft.set("oAuto", "0");
         assert_eq!(sp.ask_close(), settings_page::Outcome::Redraw);
         assert!(sp.closing());
         let ctrl = Mods { ctrl: true, ..Mods::default() };
-        assert_eq!(sp.key(&KeyName::Char('s'), ctrl, None), settings_page::Outcome::Quit);
+        let out = sp.key(&KeyName::Char('s'), ctrl, None);
         assert!(!sp.closing() && !sp.draft.dirty());
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, out, |n, effect| {
+            assert_eq!(effect, settings_page::Outcome::Quit);
+            assert_eq!(n.page.settings.get("oAuto"), Some("0"));
+            assert_eq!(n.finish_quit(SETTINGS_FLUSH), None);
+        });
         let disk = Settings::load_from(&file);
-        assert_eq!((disk.get("decimal"), disk.get("oHeader"), disk.get("keepMe")), (Some("1"), Some("0"), Some("1")));
+        assert_eq!((disk.get("oAuto"), disk.get("oHeader"), disk.get("keepMe")), (Some("0"), Some("0"), Some("1")));
+    }
+
+    #[test]
+    fn a_history_switched_off_and_saved_at_the_close_prompt_clears_the_recent_searches() {
+        let (mut n, _dir, file, _inbox) = writing_window("close-history", None);
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("searchHistory", "0");
+        assert_eq!(sp.ask_close(), settings_page::Outcome::Redraw);
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let out = sp.key(&KeyName::Char('s'), ctrl, None);
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, out, |n, effect| {
+            assert_eq!(effect, settings_page::Outcome::Quit);
+            assert_eq!(n.page.settings.get("searchHistory"), Some("0"));
+            assert_eq!(n.finish_quit(SETTINGS_FLUSH), None);
+        });
+        let disk = search_query::history_load_at(&file.with_file_name("searches.txt"));
+        assert!(disk.recent.is_empty());
+        assert_eq!(disk.pinned, ["pinned one"]);
     }
 
     /// A save the writer could not make comes back to the page as why, and the draft is kept.
@@ -3760,9 +4994,10 @@ mod tests {
         // Settings, the header switched off and saved
         let mut sp = settings_over(&mut n, &file);
         sp.draft.set("oHeader", "0");
-        assert_eq!(sp.save(), settings_page::Outcome::Saved(vec!["oHeader"]));
+        let out = sp.save();
+        assert_eq!(out, settings_page::Outcome::Saved(vec!["oHeader"]));
         n.settings_open = Some(sp);
-        n.take_saved(&WINDOW, &["oHeader"]);
+        n.route_settings_outcome(&WINDOW, out, |_, effect| assert_eq!(effect, settings_page::Outcome::Mode(0)));
         assert_eq!(n.page.table.to_setting(), changed, "the table is as it was left");
         assert_eq!(n.page.settings.get(page::TABLE_KEY), Some(changed.as_str()));
         assert_eq!(n.page.settings.get("oHeader"), Some("0"));
@@ -3778,13 +5013,13 @@ mod tests {
         let dir = temp("settings");
         let p = dir.path().join("Sprawl").join("settings.ini");
         let batch = [("nextWindow", "placed".to_string()), (page::TABLE_KEY, "columns".to_string())];
-        save_settings_with(&batch, Settings::default(), |s| s.save_unstamped_to(&p)).unwrap();
+        save_settings_with(&batch, None, Settings::default(), |s| s.save_unstamped_to(&p)).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("nextWindow=placed\r\n") && text.contains("nextSearchColumns=columns\r\n"), "{text}");
         assert!(!text.contains("settingsSchema"), "not stamped: {text}");
         // what the save says went wrong is the footer's line
-        let failed = save_settings_with(&batch, Settings::default(), |_| Err(std::io::Error::other("denied")));
-        assert_eq!(failed, Err("Couldn't save the settings: denied".to_string()));
+        let failed = save_settings_with(&batch, None, Settings::default(), |_| Err(std::io::Error::other("denied")));
+        assert_eq!(failed.err().as_deref(), Some("Couldn't save the settings: denied"));
     }
 
     #[test]
@@ -3806,10 +5041,1885 @@ mod tests {
         }
         let mut n = next();
         n.page.places.push(Arc::new(find::scan(dir.path(), &[]).unwrap()));
+        n.page.field.field_mut().set_text(".bin");
+        n.read_box();
         let hits = find::search(&n.page.places, ".bin", n.page.sort(), 1, &AtomicBool::new(false)).unwrap();
         assert!(n.page.set_hits(hits, 1));
         assert_eq!(n.page.hits.rows.len(), 3);
         (n, dir)
+    }
+
+    /// The window over a folder read as a place, the way the Search tests below want it.
+    fn with_place(tag: &str) -> (Next, sprawl_core::local::OwnedDir) {
+        let dir = temp(tag);
+        std::fs::create_dir_all(dir.path().join("photos")).unwrap();
+        for (name, n) in [("report-1.txt", 300), ("report-2.txt", 800), ("photos\\img.jpg", 5000)] {
+            std::fs::write(dir.path().join(name.replace('\\', "/")), vec![b'x'; n]).unwrap();
+        }
+        let mut n = next();
+        n.page.places.push(Arc::new(find::scan(dir.path(), &[]).unwrap()));
+        n.page.ui.history = Some(search_query::History::default());
+        (n, dir)
+    }
+
+    /// A box of the Search page typed into, as `box_changed` does for a key.
+    fn type_in(n: &mut Next, text: &str) {
+        n.page.field.field_mut().set_text(text);
+        n.box_changed();
+    }
+
+    #[test]
+    fn a_chips_option_writes_its_words_into_the_box_and_the_chip_lights_from_them() {
+        let (mut n, _dir) = with_place("chips");
+        type_in(&mut n, "report");
+        // Size is the third chip; its fifth option is "over 1 GB"
+        n.chip_pick(2, 4);
+        assert_eq!(n.page.field.text(), "report size:>1gb");
+        assert_eq!(search_query::lit(n.page.field.text())[2].as_deref(), Some("over 1 GB"));
+        assert_eq!(n.page.ui.reads.plain, "report size:>1gb", "the reads are of the new words");
+        assert_eq!(n.page.focus, Focus::Field);
+        // a lit chip's press takes its words out
+        let l = n.page.lay(page::SIZE.0, page::SIZE.1);
+        n.page.ui.chips = vec![Rect::new(0.0, 0.0, 10.0, 10.0); 6];
+        n.fire_search(Instant::now(), Hover::Chip(2), &l);
+        assert_eq!(n.page.field.text().trim(), "report");
+        // an unlit chip's press opens its menu, hanging from the chip
+        n.fire_search(Instant::now(), Hover::Chip(0), &l);
+        assert!(matches!(n.page.ui.menu, Some((search_ui::Anchor::Chip(0), _))));
+        // a prompt leaves the caret after its keyword, for the value
+        n.chip_pick(1, 7);
+        assert!(n.page.field.text().ends_with("ext:"), "{:?}", n.page.field.text());
+        assert_eq!(n.page.field.field().caret().0, n.page.field.text().len());
+    }
+
+    #[test]
+    fn the_buttons_of_the_row_do_what_the_winui_front_end_does_and_the_deletes_say_not_here() {
+        let (mut n, _dir) = with_place("buttons");
+        let l = n.page.lay(page::SIZE.0, page::SIZE.1);
+        // "?" toggles the help list
+        n.fire_search(Instant::now(), Hover::Help, &l);
+        assert!(n.page.ui.help && n.page.help_shown());
+        n.fire_search(Instant::now(), Hover::Help, &l);
+        assert!(!n.page.ui.help);
+        // Delete and Map are shown and say so; nothing else happens
+        for (hover, word) in [(Hover::DeleteBtn, "Delete"), (Hover::MapBtn, "map")] {
+            n.page.said = None;
+            n.fire_search(Instant::now(), hover, &l);
+            let said = n.page.said.clone().unwrap_or_default();
+            assert!(said.starts_with("Not available here") && said.contains(word), "{said}");
+        }
+        // Use as filter: one pattern goes to the filter box and File View comes up; a search that
+        // is more than a pattern says why not
+        type_in(&mut n, "report 2024");
+        n.fire_search(Instant::now(), Hover::UseFilter, &l);
+        assert!(n.page.said.as_deref().is_some_and(|s| s.contains("one pattern")), "{:?}", n.page.said);
+        assert!(n.page.filter.text().is_empty() && n.page.on_search());
+        type_in(&mut n, "*.iso");
+        n.fire_search(Instant::now(), Hover::UseFilter, &l);
+        assert_eq!(n.page.filter.text(), "*.iso");
+        assert_eq!(n.page.tab, page::FILES_TAB);
+        // the saved searches' menu opens with what the history holds
+        n.show_tab_at(Instant::now(), page::SEARCH_TAB);
+        n.page.ui.history = Some(search_query::History { recent: vec!["old query".into()], pinned: vec![] });
+        n.fire_search(Instant::now(), Hover::Recent, &l);
+        let Some((search_ui::Anchor::Saved, menu)) = &n.page.ui.menu else { panic!("the saved searches' menu") };
+        assert!(menu.items.iter().any(|i| i.label == "old query"));
+        // leaving the tab closes it
+        n.show_tab_at(Instant::now(), page::FILES_TAB);
+        assert!(n.page.ui.menu.is_none());
+    }
+
+    #[test]
+    fn the_box_reads_its_dates_and_a_word_not_understood_and_the_help_gives_its_examples_to_the_box() {
+        let (mut n, _dir) = with_place("reads");
+        type_in(&mut n, "report dm:2026-13");
+        let (hint, bad) = sprawl_shell::search_logic::search_hint(&n.page.ui.reads);
+        assert!(bad && hint.contains("can't be understood"), "{hint}");
+        assert_eq!(n.page.count_line(), ("Nothing searched: a word can't be understood (see below the box)".into(), true));
+        // dc: and da: are the front end's reads of the disk: said, not searched
+        type_in(&mut n, "report dc:2026");
+        assert!(!n.page.ui.reads.dates.is_empty());
+        assert_eq!(n.page.ui.reads.plain.trim(), "report");
+        // an example from the help is added to what is typed, and the help closes
+        type_in(&mut n, "report");
+        n.page.ui.help = true;
+        n.page.ui.examples = vec![(Rect::new(0.0, 0.0, 10.0, 10.0), "ext:jpg;png")];
+        n.fire_search(Instant::now(), Hover::Example(0), &n.page.lay(page::SIZE.0, page::SIZE.1));
+        assert_eq!(n.page.field.text(), "report ext:jpg;png");
+        assert!(!n.page.ui.help);
+    }
+
+    #[test]
+    fn the_scan_on_screen_is_a_place_of_search_that_follows_the_filter_and_a_late_reading_is_dropped() {
+        let (mut n, _dir) = with_place("scan-place");
+        let scan = Arc::new(tree_of(&[("a.bin", 0, 10, false)]));
+        n.page.tree = Some(scan.clone());
+        n.page.places.insert(0, Arc::new(find::of_scan(&scan)));
+        assert!(n.page.places[0].scan && !n.page.places[1].scan);
+        // a new scan waiting for the filter's view of it: none of the scan is searched meanwhile,
+        // and the folder read at start still is
+        n.page.held = true;
+        n.tree_changed();
+        assert_eq!(n.page.places.iter().filter(|p| p.scan).count(), 0);
+        assert_eq!(n.page.places.len(), 1);
+        // a reading that comes after a newer one was asked for changes nothing; the newest is taken
+        n.page.held = false;
+        let (old, newest) = (n.place_seq, n.place_seq + 1);
+        n.place_seq = newest;
+        n.take_scan_place(true, old, find::of_scan(&scan));
+        assert_eq!(n.page.places.iter().filter(|p| p.scan).count(), 0);
+        n.take_scan_place(true, newest, find::of_scan(&scan));
+        assert!(n.page.places[0].scan && n.page.places.len() == 2);
+        n.take_scan_place(true, newest, find::of_scan(&scan));
+        assert_eq!(n.page.places.len(), 2, "a new reading replaces the last, never adds");
+    }
+
+    #[test]
+    fn suggestions_come_while_a_keyword_is_typed_and_tab_takes_one() {
+        let (mut n, _dir) = with_place("suggest");
+        let l = n.page.lay(page::SIZE.0, page::SIZE.1);
+        type_in(&mut n, "report ext:");
+        let shown = n.page.ui.suggest.as_ref().map(|s| s.items.len()).unwrap_or(0);
+        assert!(shown > 0, "ext: offers the families");
+        assert!(n.suggest_key(KeyName::Up, &l) && n.page.ui.highlight.is_some(), "Up goes into the list; Down with none lit is the results'");
+        assert!(n.suggest_key(KeyName::Tab, &l));
+        assert!(n.page.ui.suggest.is_none() || n.page.field.text() != "report ext:", "{:?}", n.page.field.text());
+        assert!(n.page.field.text().starts_with("report ext:") && n.page.field.text().len() > "report ext:".len());
+        // Esc closes a list that is showing; with none the box keeps the key
+        type_in(&mut n, "x ext:");
+        assert!(n.suggest_key(KeyName::Escape, &l) && n.page.ui.suggest.is_none());
+        assert!(!n.suggest_key(KeyName::Escape, &l));
+        // Enter with nothing highlighted is the box's: it goes to the results
+        type_in(&mut n, "x ext:");
+        assert!(!n.suggest_key(KeyName::Enter, &l));
+    }
+
+    #[test]
+    fn the_controls_are_found_where_they_were_drawn() {
+        let (mut n, _dir) = with_place("targets");
+        type_in(&mut n, "report");
+        let (w, h) = page::SIZE;
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(w as u32, h as u32);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let v = View { w, h, active: true, maximized: false, caret_on: true, bar_active: false };
+        n.page.paint(&mut p, &v, None);
+        let l = n.page.lay(w, h);
+        assert_eq!(n.page.ui.chips.len(), 6);
+        for (k, r) in n.page.ui.chips.clone().into_iter().enumerate() {
+            assert_eq!(n.target(w, h, r.cx(), r.cy()), Some(Hover::Chip(k)));
+        }
+        for (r, hover) in [(l.help, Hover::Help), (l.recent, Hover::Recent), (l.use_filter, Hover::UseFilter), (l.map_button, Hover::MapBtn), (l.delete, Hover::DeleteBtn), (l.scope, Hover::Scope)] {
+            assert_eq!(n.target(w, h, r.cx(), r.cy()), Some(hover));
+        }
+        // the filter chip shows while the filter box holds a pattern, and the box itself is not on this tab
+        assert!(n.page.ui.filter_chip.is_none());
+        n.page.filter.field_mut().set_text("*.log");
+        n.page.paint(&mut p, &v, None);
+        let r = n.page.ui.filter_chip.expect("the Filter chip");
+        assert_eq!(n.target(w, h, r.cx(), r.cy()), Some(Hover::FilterChip));
+        assert_ne!(n.target(w, h, l.filter.cx(), l.filter.cy()), Some(Hover::FilterClear));
+        n.take_filter_off();
+        assert!(n.page.filter.text().is_empty());
+        // the help list's examples are targets while the box is empty
+        type_in(&mut n, "");
+        n.page.paint(&mut p, &v, None);
+        let (r, _) = n.page.ui.examples[0];
+        assert_eq!(n.target(w, h, r.cx(), r.cy()), Some(Hover::Example(0)));
+    }
+
+
+    // ---- the outside review's cases (PR 21): each is a test that fails without its fix
+
+    /// A folder of files (names may hold `/`), sizes given.
+    fn folder_of(tag: &str, files: &[(&str, usize)]) -> sprawl_core::local::OwnedDir {
+        let dir = temp(tag);
+        for (name, n) in files {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![b'x'; *n]).unwrap();
+        }
+        dir
+    }
+
+    fn scan_place_of(dir: &Path) -> Place {
+        find::of_scan(&sprawl_core::scan_auto(dir, &Progress::new()).unwrap())
+    }
+
+    /// The window with a search worker that is a queue the test runs by hand, so `search()` really
+    /// dispatches.
+    fn dispatching() -> (Next, std::sync::mpsc::Receiver<SearchJob>) {
+        let mut n = next();
+        let (tx, rx) = std::sync::mpsc::channel();
+        n.search_tx = Some(tx);
+        (n, rx)
+    }
+
+    /// Runs the newest job asked for, as the worker runs it, and gives its answer to the page as
+    /// the window does (`Msg::Hits`).
+    fn answer(n: &mut Next, rx: &std::sync::mpsc::Receiver<SearchJob>) -> bool {
+        let job = rx.try_iter().last().expect("a search was asked for");
+        let hits = run_job(&job).expect("not cancelled");
+        n.page.set_hits(hits, n.gen)
+    }
+
+    fn name_of(n: &Next, row: (u32, u32)) -> String {
+        let (p, id) = n.page.hits.item(row).expect("the row's place");
+        p.ix.name(id)
+    }
+
+    #[test]
+    fn rows_stay_bound_to_the_places_they_were_found_in_when_the_scan_is_replaced() {
+        let big = folder_of("bound-a", &[("report-1.txt", 10), ("report-2.txt", 20), ("report-3.txt", 30), ("report-4.txt", 40)]);
+        let small = folder_of("bound-b", &[("z.bin", 5)]);
+        let (mut n, rx) = dispatching();
+        n.page.places.push(Arc::new(scan_place_of(big.path())));
+        type_in(&mut n, "report");
+        assert!(answer(&mut n, &rx));
+        let names = |n: &Next| n.page.hits.rows.iter().map(|&r| name_of(n, r)).collect::<Vec<_>>();
+        assert_eq!(names(&n), ["report-4.txt", "report-3.txt", "report-2.txt", "report-1.txt"]);
+        n.page.toggle_pick(0);
+        n.page.toggle_pick(3);
+        // a smaller scan takes the place of the big one (a late reading); the new search is not answered yet
+        n.place_seq += 1;
+        let seq = n.place_seq;
+        n.take_scan_place(true, seq, scan_place_of(small.path()));
+        assert_eq!(n.page.places.len(), 1);
+        // the rows on screen are still the big scan's: they resolve in the places they were found in
+        assert_eq!(names(&n), ["report-4.txt", "report-3.txt", "report-2.txt", "report-1.txt"]);
+        // and when the page's places change under an answer still taken as current, picks and paths
+        // still are its own
+        n.page.searching = false;
+        n.page.hits.query = n.page.ui.reads.plain.clone();
+        n.page.hits.place_gen = n.page.place_gen;
+        n.page.places.clear();
+        let paths = n.page.target_paths(10);
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(paths.iter().all(|p| p.starts_with(big.path())));
+        // painting with fewer places than the rows were found in draws every row, from its own places
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(page::SIZE.0 as u32, page::SIZE.1 as u32);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        n.page.paint(&mut p, &View { w: page::SIZE.0, h: page::SIZE.1, active: true, maximized: false, caret_on: true, bar_active: false }, None);
+        assert_eq!(n.page.drawn_rows, 4, "no row left out");
+    }
+
+    /// Paints the page once at the window's first size (the table's columns, the chips and the
+    /// help list are placed as they are drawn).
+    fn paint_once(n: &mut Next) {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(page::SIZE.0 as u32, page::SIZE.1 as u32);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        n.page.paint(&mut p, &WINDOW, None);
+    }
+
+    #[test]
+    fn a_pending_search_says_so_and_nothing_acts_on_the_rows_of_the_last_one() {
+        let dir = folder_of("pending", &[("a.bin", 10), ("b.bin", 20), ("c.bin", 30)]);
+        let (mut n, rx) = dispatching();
+        n.page.places.push(Arc::new(scan_place_of(dir.path())));
+        type_in(&mut n, ".bin");
+        assert!(answer(&mut n, &rx));
+        assert_eq!(n.page.count_line().0, "3 files, 60 bytes");
+        assert!(n.page.actionable() && n.page.target_paths(10).is_empty());
+        // a row menu opened on a result, then typing on
+        n.search_row_menu(0, 10.0, 10.0, false);
+        let stale = n.page.row_menu.as_ref().map(|m| m.target.clone()).expect("the row menu");
+        assert_eq!(n.page.target_paths(10).len(), 1);
+        type_in(&mut n, ".bi");
+        assert!(n.page.row_menu.is_none(), "a new search closes a menu on the old rows");
+        // the old rows stay shown, say "Searching..." whatever their totals were, and act on nothing
+        assert_eq!(n.page.count_line(), ("Searching...".to_string(), false));
+        assert!(!n.page.actionable() && n.page.target_paths(10).is_empty() && n.command_paths(10).is_empty());
+        assert!(n.search_menu(0, false, false).is_none(), "no row menu on rows of an older search");
+        assert!(n.open_targets().is_none());
+        assert_eq!(n.resolve_row(RowCmd::CopyPath, stale.clone()), RowRun::Nothing, "the menu's command, chosen late, does nothing");
+        assert!(n.page.said.as_deref().is_some_and(|s| s.contains("changed")), "{:?}", n.page.said);
+        // presses, Space and the header's tick on the old rows change nothing while it is pending
+        paint_once(&mut n);
+        let cursor = n.page.cursor;
+        assert!(!n.press_result(1, false, 2), "no open");
+        n.press_result(2, true, 1);
+        n.mods.ctrl = true;
+        n.press_result(1, false, 1);
+        n.mods = Mods::default();
+        n.page.focus = Focus::Rows;
+        let l = n.page.lay(WINDOW.w, WINDOW.h);
+        n.search_key(KeyName::Space, Mods::default(), false, &l);
+        let tick = n.page.table.cell(l.header, 0);
+        n.press_header(&l, tick.cx(), tick.cy());
+        assert!(n.page.picks.is_empty() && n.page.cursor == cursor, "{:?} {:?}", n.page.picks, n.page.cursor);
+        // the old answer arriving late is dropped, the new one is taken
+        let late = find::search(&n.page.places, ".bin", n.page.sort(), n.gen - 1, &AtomicBool::new(false)).unwrap();
+        assert!(!n.page.set_hits(late, n.gen));
+        assert!(!n.page.actionable(), "the dropped answer changed nothing");
+        assert!(answer(&mut n, &rx));
+        assert!(n.page.actionable());
+        n.page.toggle_pick(0);
+        assert_eq!(n.resolve_row(RowCmd::CopyPath, stale), RowRun::Nothing, "a menu of an older answer does nothing on the new one");
+        // an older answer's error is not shown over "Searching..."
+        type_in(&mut n, "a dc:2026");
+        assert!(n.page.hits.error.is_some());
+        n.page.field.field_mut().set_text("a.bin");
+        assert!(n.box_typed(Instant::now()).is_some());
+        assert_eq!(n.page.count_line(), ("Searching...".to_string(), false));
+    }
+
+    /// A new scan, or a filter, changes what Search's "this scan" is: from that moment the answer
+    /// on screen acts on nothing (picks, the row menu, the File menu), a search asked for meanwhile
+    /// waits for the scan's new reading, an answer from before is dropped, and the new reading's
+    /// answer is the one acted on.
+    #[test]
+    fn a_new_scan_or_filter_makes_the_answer_on_screen_inert_until_the_new_one_is_in() {
+        let dir = folder_of("inert", &[("a.bin", 10), ("b.bin", 20), ("c.txt", 30)]);
+        let other = folder_of("inert-new", &[("z.bin", 5)]);
+        let (mut n, rx) = dispatching();
+        let tree = Arc::new(sprawl_core::scan_auto(dir.path(), &Progress::new()).unwrap());
+        n.page.tree = Some(tree.clone());
+        n.page.places.push(Arc::new(find::of_scan(&tree)));
+        type_in(&mut n, ".bin");
+        assert!(answer(&mut n, &rx));
+        assert_eq!(n.page.hits.rows.len(), 2);
+        let then = (n.gen, n.page.place_gen);
+        // b.bin picked, its menu open
+        let b = n.page.hits.rows.iter().position(|&r| name_of(&n, r) == "b.bin").unwrap();
+        n.page.toggle_pick(b);
+        n.search_row_menu(b, 10.0, 10.0, false);
+        let stale = n.page.row_menu.as_ref().map(|m| m.target.clone()).expect("the row menu");
+        for change in ["filter", "scan"] {
+            if change == "filter" {
+                // a filter that leaves b.bin out goes on screen
+                n.page.filter.field_mut().set_text("a.*");
+                n.apply_filter(false);
+                n.filtered("a.*".into(), tree.clone(), sprawl_core::filter_tree(&tree, "a.*"));
+            } else {
+                // a new scan replaces it
+                n.page.tree = Some(Arc::new(sprawl_core::scan_auto(other.path(), &Progress::new()).unwrap()));
+                n.page.filtered = None;
+                n.page.filter.field_mut().set_text("");
+                n.tree_changed();
+            }
+            assert!(n.page.row_menu.is_none(), "{change}: the menu closed");
+            assert!(!n.page.actionable() && n.page.target_paths(10).is_empty() && n.command_paths(10).is_empty(), "{change}: nothing acts");
+            assert!(n.search_menu(b, false, false).is_none() && n.open_targets().is_none());
+            assert_eq!(n.resolve_row(RowCmd::CopyPath, stale.clone()), RowRun::Nothing);
+            assert_eq!(n.page.count_line().0, "Searching...");
+            // typed meanwhile: nothing is searched in the old view
+            type_in(&mut n, ".bi");
+            assert!(rx.try_iter().next().is_none(), "{change}: no search of the old view");
+            // an answer from before the change comes late: dropped
+            let late = find::search(&n.page.places, ".bin", n.page.sort(), then.0, &AtomicBool::new(false)).unwrap();
+            assert!(!n.page.set_hits(Hits { place_gen: then.1, ..late }, n.gen));
+            // and one stamped with the newest search but searched in the old places: dropped too
+            let stale_places = find::search(&n.page.places, ".bi", n.page.sort(), n.gen, &AtomicBool::new(false)).unwrap();
+            assert!(!n.page.set_hits(Hits { place_gen: then.1, ..stale_places }, n.gen), "{change}: of other places");
+            // the scan's new reading comes: searched, and that answer acts
+            let shown = n.page.shown_tree().cloned().unwrap();
+            let seq = n.place_seq;
+            n.take_scan_place(true, seq, find::of_scan(&shown));
+            assert!(answer(&mut n, &rx));
+            assert!(n.page.actionable());
+            let names: Vec<String> = n.page.hits.rows.iter().map(|&r| name_of(&n, r)).collect();
+            assert_eq!(names, if change == "filter" { vec!["a.bin".to_string()] } else { vec!["z.bin".to_string()] });
+        }
+    }
+
+    #[test]
+    fn a_scan_and_a_folder_read_at_start_over_the_same_root_are_counted_once_and_a_filtered_scan_stays_filtered() {
+        let dir = folder_of("overlap", &[("a.txt", 100), ("b.txt", 200), ("sub/c.txt", 300)]);
+        let scan = sprawl_core::scan_auto(dir.path(), &Progress::new()).unwrap();
+        let live = Arc::new(find::of_scan(&scan));
+        let startup = Arc::new(find::scan(dir.path(), &[]).unwrap());
+        let cancel = AtomicBool::new(false);
+        let sort = (sprawl_core::compact::SortBy::Size, true);
+        let hits = find::search(&[live.clone(), startup.clone()], "txt", sort, 1, &cancel).unwrap();
+        assert_eq!((hits.files, hits.rows.len()), (3, 3), "no file twice");
+        let paths: Vec<_> = hits.rows.iter().map(|&r| hits.item(r).map(|(p, id)| p.ix.path_of(id)).unwrap()).collect();
+        assert_eq!(paths.iter().collect::<std::collections::HashSet<_>>().len(), 3);
+        // the scan filtered to one file: what the filter left out does not come back through the startup place
+        let filtered = Arc::new(find::of_scan(&sprawl_core::filter_tree(&scan, "a.txt")));
+        let hits = find::search(&[filtered, startup.clone()], "txt", sort, 2, &cancel).unwrap();
+        assert_eq!(hits.files, 1, "{:?}", hits.rows.iter().map(|&r| hits.item(r).map(|(p, id)| p.ix.name(id))).collect::<Vec<_>>());
+        // a saved scan of the scan's folder, or round it, is left out whole
+        let saved = Arc::new(Place { saved: Some(std::time::SystemTime::now()), ..find::scan(dir.path(), &[]).unwrap() });
+        let hits = find::search(&[live.clone(), saved], "txt", sort, 3, &cancel).unwrap();
+        assert_eq!(hits.files, 3);
+        // a place beside the scan (another folder) still adds its own
+        let other = folder_of("overlap-b", &[("d.txt", 7)]);
+        let hits = find::search(&[live, Arc::new(find::scan(other.path(), &[]).unwrap())], "txt", sort, 4, &cancel).unwrap();
+        assert_eq!(hits.files, 4);
+        // the same file twice in the places opens once
+        let (mut n, rx) = dispatching();
+        n.page.places = vec![Arc::new(find::scan(dir.path(), &[]).unwrap()), Arc::new(find::scan(dir.path(), &[]).unwrap())];
+        type_in(&mut n, "a.txt");
+        assert!(answer(&mut n, &rx));
+        assert_eq!(n.page.hits.rows.len(), 2);
+        n.page.toggle_all();
+        assert_eq!(n.page.target_paths(10).len(), 1, "one path for the two");
+    }
+
+    #[test]
+    fn the_cap_is_on_the_other_places_and_the_wording_says_so() {
+        let many: Vec<(String, usize)> = (0..1_100).map(|i| (format!("f{i:04}.dat"), 1)).collect();
+        let files: Vec<(&str, usize)> = many.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        let dir = folder_of("capped", &files);
+        let scan_dir = folder_of("capped-scan", &[("f-scan.dat", 9)]);
+        let was = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::SEARCH_MAX_HITS);
+        sprawl_advisor::tuning::set(&sprawl_advisor::tuning::SEARCH_MAX_HITS, 1_000);
+        let places = [Arc::new(scan_place_of(scan_dir.path())), Arc::new(find::scan(dir.path(), &[]).unwrap())];
+        let hits = find::search(&places, ".dat", (sprawl_core::compact::SortBy::Size, true), 1, &AtomicBool::new(false)).unwrap();
+        sprawl_advisor::tuning::set(&sprawl_advisor::tuning::SEARCH_MAX_HITS, was);
+        assert_eq!(hits.total(), 1_101);
+        assert_eq!(hits.rows.len(), 1_001, "the scan's match and the first thousand of the others");
+        assert_eq!(hits.capped, Some((1_000, 1_100)));
+        let mut n = next();
+        n.page.places = places.to_vec();
+        n.page.field.field_mut().set_text(".dat");
+        n.read_box();
+        n.page.set_hits(hits, 1);
+        n.gen = 1;
+        let line = n.page.count_line().0;
+        assert!(line.contains("showing the first 1,000 of 1,100 in the other places") && !line.contains("drives"), "{line}");
+        // the footer: what was found and listed (not "the first"), and the items of the places searched
+        assert_eq!(n.page.search_footer(), format!("1,101 found, 1,001 listed  |  {} items searched", sprawl_shell::format::thousands(places.iter().map(|p| p.items()).sum())));
+    }
+
+    /// The footer counts the items of the places searched (not one the overlap rules left out),
+    /// and a no-match message offers no drive to add, which this preview cannot.
+    #[test]
+    fn the_footer_counts_what_was_searched_and_nothing_offers_a_drive_this_preview_cannot_add() {
+        let dir = folder_of("footer", &[("a.txt", 100), ("sub/b.txt", 200), ("sub/c.txt", 300)]);
+        let (mut n, rx) = dispatching();
+        let live = Arc::new(scan_place_of(dir.path()));
+        n.page.places = vec![live.clone(), Arc::new(find::scan(&dir.path().join("sub"), &[]).unwrap())];
+        type_in(&mut n, "txt");
+        assert!(answer(&mut n, &rx));
+        assert_eq!(n.page.search_footer(), format!("3 found  |  {} items searched", live.items()));
+        // the scan alone, and nothing matches
+        n.page.places = vec![live.clone()];
+        n.page.places_changed();
+        type_in(&mut n, "nothing-like-this");
+        assert!(answer(&mut n, &rx));
+        let none = n.page.none_text().expect("a complete search has a no-match headline");
+        assert!(none.starts_with("No") || none.contains("nothing-like-this"), "{none}");
+        assert!(!none.contains("add a drive"), "{none}");
+    }
+
+    fn deliver_settings_message(n: &mut Next, inbox: &std::sync::mpsc::Receiver<Msg>) {
+        let message = inbox.recv_timeout(Duration::from_secs(5)).expect("settings completion");
+        assert!(n.search_message(&WINDOW, message, |_, _| {}).is_none());
+    }
+
+    /// A window that writes its settings into `file` (made with `keepMe=1`), through a writer
+    /// whose first write waits for the gate given, and posts to the channel returned.
+    fn writing_window(tag: &str, gate: Option<std::sync::mpsc::Receiver<()>>) -> (Next, sprawl_core::local::OwnedDir, PathBuf, std::sync::mpsc::Receiver<Msg>) {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target/round12/fixtures");
+        std::fs::create_dir_all(&target).unwrap();
+        let dir = sprawl_core::local::OwnedDir::create_in(&target, tag).unwrap();
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"keepMe=1\r\n", false).unwrap();
+        let mut n = next();
+        n.saves = true;
+        let (posted, inbox) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(posted));
+        n.writer = Some(writer_over(&file, gate));
+        let path = file.with_file_name("searches.txt");
+        search_query::history_update_at(&path, |h| {
+            h.pin("pinned one");
+            h.note("r2");
+            h.note("r1");
+        }).unwrap();
+        n.history_store = search_ui::HistoryStore::Disk(path);
+        (n, dir, file, inbox)
+    }
+
+    #[test]
+    fn switching_recent_searches_off_clears_them_keeps_the_pins_and_only_once_the_write_landed() {
+        // a run that writes no settings: at once
+        let mut n = next();
+        *n.history() = search_query::History { pinned: vec!["pinned one".into()], recent: vec!["r1".into(), "r2".into()] };
+        n.saved_pick(search_ui::Saved::Keep(false));
+        assert_eq!((n.history().recent.len(), n.history().pinned.clone()), (0, vec!["pinned one".to_string()]));
+        assert_eq!(n.page.settings.get("searchHistory"), Some("0"));
+        // the menu, in a window whose disk is slow: nothing changes until the write has landed,
+        // however long it takes, and then the window takes it
+        let (open, gate) = std::sync::mpsc::channel();
+        let (mut n, _dir, file, inbox) = writing_window("history-menu", Some(gate));
+        n.saved_pick(search_ui::Saved::Keep(false));
+        assert_eq!(n.history().recent.len(), 2, "not before the write landed");
+        assert_ne!(n.page.settings.get("searchHistory"), Some("0"));
+        assert!(inbox.recv_timeout(Duration::from_millis(100)).is_err(), "still being written");
+        open.send(()).unwrap();
+        deliver_settings_message(&mut n, &inbox);
+        assert_eq!((n.history().recent.len(), n.history().pinned.clone()), (0, vec!["pinned one".to_string()]));
+        assert_eq!(n.page.settings.get("searchHistory"), Some("0"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("searchHistory=0\r\n"));
+        // an earlier write of another setting failed: the switch's own write landed, so it is taken
+        let mut n = next();
+        n.saves = true;
+        let (posted, inbox) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(posted));
+        n.writer = Some(SettingsWriter::spawn(|batch, history| {
+            if batch.iter().any(|(k, _)| *k == "bad") { return Err("denied".into()); }
+            let mut settings = Settings::default();
+            if let Some(choice) = history { settings.stage_search_history(choice); }
+            Ok(settings)
+        }, |_| {}));
+        *n.history() = search_query::History { pinned: vec![], recent: vec!["r1".into()] };
+        n.write_setting("bad", "1".into());
+        n.set_keep_history(false);
+        deliver_settings_message(&mut n, &inbox);
+        assert_eq!(n.page.settings.get("searchHistory"), Some("0"), "its own result, independent of the earlier failure");
+        assert!(n.history().recent.is_empty());
+        // its write fails: nothing changes, and it is said
+        let mut n = next();
+        n.saves = true;
+        let (posted, inbox) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(posted));
+        n.writer = Some(SettingsWriter::spawn(|_, _| Err("disk full".to_string()), |_| {}));
+        *n.history() = search_query::History { pinned: vec![], recent: vec!["r1".into()] };
+        n.set_keep_history(false);
+        deliver_settings_message(&mut n, &inbox);
+        assert_eq!(n.history().recent, ["r1"], "not cleared");
+        assert!(n.page.said.as_deref().is_some_and(|s| s.contains("disk full")), "{:?}", n.page.said);
+        assert_ne!(n.page.settings.get("searchHistory"), Some("0"));
+    }
+
+    /// Settings' Save with "Keep a history of searches" off: taken by the window at once when it
+    /// is written in time (`take_saved`, what `settings_outcome` runs for Saved), and taken when
+    /// it lands when the Save stopped waiting for it first.
+    #[test]
+    fn a_settings_save_of_the_history_off_clears_the_recent_searches_when_it_lands_even_late() {
+        let (mut n, _dir, file, inbox) = writing_window("history-save", None);
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("searchHistory", "0");
+        let out = sp.save();
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, out, |_, effect| assert_eq!(effect, settings_page::Outcome::Mode(0)));
+        assert_eq!(n.page.settings.get("searchHistory"), Some("0"));
+        deliver_settings_message(&mut n, &inbox);
+        assert_eq!((n.history().recent.len(), n.history().pinned.len()), (0, 1));
+        // a disk slower than the Save waits: the page says it may not be saved, nothing is
+        // cleared; when it lands, the window takes it
+        let (open, gate) = std::sync::mpsc::channel();
+        let (mut n, _dir, file, inbox) = writing_window("history-save-late", None);
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(50), Some(gate));
+        sp.draft.set("searchHistory", "0");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw, "the wait ran out");
+        assert!(sp.note().is_some_and(|(why, bad)| bad && why.contains("took longer")), "{:?}", sp.note());
+        assert_eq!(n.history().recent.len(), 2);
+        open.send(()).unwrap();
+        deliver_settings_message(&mut n, &inbox);
+        assert_eq!((n.history().recent.len(), n.history().pinned.len()), (0, 1));
+        assert_eq!(n.page.settings.get("searchHistory"), Some("0"));
+    }
+
+    fn pause_after_history_opt_out(a: &mut Next, file: &Path) -> std::sync::mpsc::Sender<()> {
+        let (written, off_landed) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let ini = file.to_path_buf();
+        a.writer = Some(SettingsWriter::spawn(move |batch, history| {
+            let settings = save_settings_with(batch, history, Settings::load_from(&ini), |s| s.save_unstamped_to(&ini))?;
+            written.send(()).unwrap();
+            wait.recv().unwrap();
+            Ok(settings)
+        }, |_| {}));
+        a.set_keep_history(false);
+        off_landed.recv_timeout(Duration::from_secs(5)).expect("A wrote the opt-out");
+        resume
+    }
+
+    fn another_history_window(file: &Path) -> (Next, std::sync::mpsc::Receiver<Msg>) {
+        let mut n = next();
+        n.saves = true;
+        n.writer = Some(writer_over(file, None));
+        n.history_store = search_ui::HistoryStore::Disk(file.with_file_name("searches.txt"));
+        let (post, inbox) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(post));
+        (n, inbox)
+    }
+
+    fn turn_history_on_then_off(b: &mut Next, inbox: &std::sync::mpsc::Receiver<Msg>, file: &Path) {
+        for keep in [true, false] {
+            b.saved_pick(search_ui::Saved::Keep(keep));
+            deliver_settings_message(b, inbox);
+            assert_eq!(Settings::load_from(file).bool("searchHistory"), Some(keep));
+        }
+    }
+
+    fn assert_latest_opt_out(a: &Next, b: &mut Next, file: &Path) {
+        type_in(b, "query after the last opt-out");
+        let l = b.page.lay(WINDOW.w, WINDOW.h);
+        b.search_key(KeyName::Enter, Mods::default(), false, &l);
+        let history = search_query::history_load_at(&file.with_file_name("searches.txt"));
+        assert!(history.recent.is_empty(), "a search after the last opt-out was recorded: {:?}", history.recent);
+        assert_eq!(history.pinned, ["pinned one"]);
+        let disk = Settings::load_from(file);
+        assert_eq!(disk.bool("searchHistory"), Some(false));
+        assert!(disk.get(sprawl_shell::settings::SEARCH_HISTORY_AT).unwrap().parse::<u128>().is_ok());
+        assert_eq!(a.page.settings.bool("searchHistory"), Some(false), "A learned the stored value");
+    }
+
+    fn submit_history_at(n: &mut Next, file: &Path, keep: bool, at: u128) {
+        let choice = HistoryChoice::capture(keep, at, Some(file));
+        let path = n.history_store.disk_path().map(Path::to_path_buf);
+        let post = n.post.clone();
+        n.settings_writer().set_history(choice, path, post);
+    }
+
+    #[test]
+    fn a_fresh_history_opt_out_lands_after_clock_rollback() {
+        let (mut a, _dir, file, a_inbox) = writing_window("history-clock-rollback", None);
+        let (mut b, b_inbox) = another_history_window(&file);
+        submit_history_at(&mut a, &file, true, 200);
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(true));
+
+        submit_history_at(&mut b, &file, false, 100);
+        deliver_settings_message(&mut b, &b_inbox);
+        assert_eq!(b.page.settings.bool("searchHistory"), Some(false));
+        assert_eq!(Settings::load_from(&file).get("searchHistory"), Some("0"));
+        assert!(search_query::history_load_at(&file.with_file_name("searches.txt")).recent.is_empty());
+    }
+
+    #[test]
+    fn equal_history_choice_timestamps_favor_off() {
+        let (mut a, _dir, file, a_inbox) = writing_window("history-equal-stamps", None);
+        let (mut b, b_inbox) = another_history_window(&file);
+        submit_history_at(&mut a, &file, true, 200);
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(true));
+        submit_history_at(&mut b, &file, false, 200);
+        deliver_settings_message(&mut b, &b_inbox);
+        assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(false));
+
+        // The revision has not changed since capturing this enable. The tie alone refuses it.
+        submit_history_at(&mut a, &file, true, 200);
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_latest_opt_out(&a, &mut b, &file);
+    }
+
+    #[test]
+    fn legacy_history_opt_out_blocks_a_delayed_port_enable_even_with_identical_bytes() {
+        let (mut a, _dir, file, a_inbox) = writing_window("history-legacy-opt-out", None);
+        let (mut b, b_inbox) = another_history_window(&file);
+        let mut legacy = Settings::load_from(&file);
+        legacy.set_bool("searchHistory", false);
+        legacy.save_to(&file).unwrap();
+        submit_history_at(&mut b, &file, false, 1);
+        deliver_settings_message(&mut b, &b_inbox);
+        a.page.settings = Settings::load_from(&file);
+        let before = std::fs::read(&file).unwrap();
+
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut a, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("searchHistory", "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+        a.settings_open = Some(sp);
+
+        // The WinUI Search menu stages the boolean and calls Settings::save; it leaves the
+        // port's companion stamp alone. save_to uses that same write for the fixture file.
+        let mut legacy = Settings::load_from(&file);
+        for keep in [true, false] {
+            legacy.set_bool("searchHistory", keep);
+            legacy.save_to(&file).unwrap();
+            assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(keep));
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), before, "the old writer restored the same bytes");
+
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut a, &a_inbox);
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_latest_opt_out(&a, &mut b, &file);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(a.settings_open.as_ref().unwrap().draft.get("searchHistory"), "0");
+    }
+
+    #[test]
+    fn a_units_save_retries_history_without_renewing_the_old_enable() {
+        let (mut a, _dir, file, a_inbox) = writing_window("history-units-retry", None);
+        let (mut b, b_inbox) = another_history_window(&file);
+        b.saved_pick(search_ui::Saved::Keep(false));
+        deliver_settings_message(&mut b, &b_inbox);
+        a.page.settings = Settings::load_from(&file);
+
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut a, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("searchHistory", "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+
+        turn_history_on_then_off(&mut b, &b_inbox, &file);
+        let opt_out = Settings::load_from(&file);
+        sp.draft.set("decimal", "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+        resume.send(()).unwrap();
+        assert_eq!(a.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+
+        // Route both history outcomes. The separate Settings completions would also change
+        // the global formatter used by other tests.
+        for _ in 0..2 {
+            deliver_settings_message(&mut a, &a_inbox);
+            let done = a_inbox.recv_timeout(Duration::from_secs(5)).expect("late Settings Save");
+            assert!(matches!(done, Msg::SettingsSavedLate(..)));
+        }
+        assert_latest_opt_out(&a, &mut b, &file);
+        let disk = Settings::load_from(&file);
+        assert_eq!(disk.get(sprawl_shell::settings::SEARCH_HISTORY_AT), opt_out.get(sprawl_shell::settings::SEARCH_HISTORY_AT));
+        assert_eq!(disk.bool("decimal"), Some(true), "the separate units setting was written");
+    }
+
+    fn retry_history_after_a_failed_save(late: bool) {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (mut a, _dir, file, a_inbox) = writing_window("history-failed-save", None);
+        let (mut b, b_inbox) = another_history_window(&file);
+        b.saved_pick(search_ui::Saved::Keep(false));
+        deliver_settings_message(&mut b, &b_inbox);
+        a.page.settings = Settings::load_from(&file);
+
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = if late {
+            settings_over_within(&mut a, &file, Duration::from_millis(30), Some(gate))
+        } else {
+            settings_over(&mut a, &file)
+        };
+        // An exclusive open blocks the real settings write. The directory metadata lookup
+        // can still capture the original history choice.
+        let busy = std::fs::OpenOptions::new().write(true).share_mode(0).open(&file).unwrap();
+        sp.draft.set("searchHistory", "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        if late {
+            assert!(sp.note().is_some_and(|(why, bad)| bad && why.starts_with(SAVE_WAIT_TIMEOUT)));
+            a.settings_open = Some(sp);
+            resume.send(()).unwrap();
+            let failed = a_inbox.recv_timeout(Duration::from_secs(5)).expect("late Save failure");
+            assert!(matches!(failed, Msg::SettingsSaveFailed(..)));
+            assert!(a.search_message(&WINDOW, failed, |_, _| {}).is_none());
+            sp = a.settings_open.take().unwrap();
+        }
+        assert!(sp.note().is_some_and(|(why, bad)| bad && why.starts_with("Couldn't save the settings")));
+        assert!(sp.draft.dirty());
+        assert_eq!(sp.draft.get("searchHistory"), "1");
+        drop(busy);
+
+        turn_history_on_then_off(&mut b, &b_inbox, &file);
+        let opt_out = Settings::load_from(&file);
+        let ini = file.clone();
+        sp.draft.writer = a.draft_writer_with(move |s| s.save_unstamped_to(&ini), SETTINGS_FLUSH);
+        sp.draft.set("decimal", "1");
+        let out = sp.save();
+        assert!(matches!(out, settings_page::Outcome::Saved(ref keys) if keys.contains(&"decimal")), "{out:?}");
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_latest_opt_out(&a, &mut b, &file);
+        let disk = Settings::load_from(&file);
+        assert_eq!(disk.get(sprawl_shell::settings::SEARCH_HISTORY_AT), opt_out.get(sprawl_shell::settings::SEARCH_HISTORY_AT));
+        assert_eq!(disk.bool("decimal"), Some(true), "the unrelated units change still landed");
+        assert_eq!(sp.draft.get("searchHistory"), "0");
+    }
+
+    #[test]
+    fn a_timely_failed_save_does_not_renew_a_history_enable() {
+        retry_history_after_a_failed_save(false);
+    }
+
+    #[test]
+    fn a_late_failed_save_does_not_renew_a_history_enable() {
+        retry_history_after_a_failed_save(true);
+    }
+
+    #[test]
+    fn a_timed_out_history_save_cannot_override_another_windows_later_choice() {
+        let (mut a, _dir, file, a_inbox) = writing_window("history-slow-settings", None);
+        let (mut b, b_inbox) = another_history_window(&file);
+        b.saved_pick(search_ui::Saved::Keep(false));
+        deliver_settings_message(&mut b, &b_inbox);
+        a.page.settings = Settings::load_from(&file);
+
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut a, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("searchHistory", "1");
+        sp.draft.set("oAuto", "0");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+        a.settings_open = Some(sp);
+
+        turn_history_on_then_off(&mut b, &b_inbox, &file);
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut a, &a_inbox);
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_latest_opt_out(&a, &mut b, &file);
+        assert_eq!(Settings::load_from(&file).bool("oAuto"), Some(false), "an unrelated staged key still landed");
+        assert_eq!(a.settings_open.as_ref().unwrap().draft.get("searchHistory"), "0");
+        assert!(!a.settings_open.as_ref().unwrap().draft.dirty());
+    }
+
+    #[test]
+    fn a_delayed_history_menu_choice_cannot_override_another_windows_later_choice() {
+        let (resume, gate) = std::sync::mpsc::channel();
+        let (mut a, _dir, file, a_inbox) = writing_window("history-slow-menu", Some(gate));
+        let (mut b, b_inbox) = another_history_window(&file);
+        b.saved_pick(search_ui::Saved::Keep(false));
+        deliver_settings_message(&mut b, &b_inbox);
+
+        a.saved_pick(search_ui::Saved::Keep(true));
+        turn_history_on_then_off(&mut b, &b_inbox, &file);
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_latest_opt_out(&a, &mut b, &file);
+    }
+
+    #[test]
+    fn a_delayed_history_options_switch_cannot_override_another_windows_later_choice() {
+        let (resume, gate) = std::sync::mpsc::channel();
+        let (mut a, _dir, file, a_inbox) = writing_window("history-slow-options", Some(gate));
+        let (mut b, b_inbox) = another_history_window(&file);
+        b.switch("searchHistory", false);
+        deliver_settings_message(&mut b, &b_inbox);
+
+        a.switch("searchHistory", true);
+        turn_history_on_then_off(&mut b, &b_inbox, &file);
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_latest_opt_out(&a, &mut b, &file);
+    }
+
+    #[test]
+    fn a_delayed_opt_out_clear_preserves_a_query_recorded_after_reenable() {
+        let (mut a, _dir, file, a_inbox) = writing_window("delayed-opt-out", None);
+        let resume = pause_after_history_opt_out(&mut a, &file);
+        assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(false));
+
+        let mut b = next();
+        b.saves = true;
+        b.writer = Some(writer_over(&file, None));
+        let path = file.with_file_name("searches.txt");
+        b.history_store = search_ui::HistoryStore::Disk(path.clone());
+        let (post, b_inbox) = std::sync::mpsc::channel();
+        b.post = Some(Poster::Test(post));
+        b.set_keep_history(true);
+        deliver_settings_message(&mut b, &b_inbox);
+        type_in(&mut b, "query after re-enable");
+        let l = b.page.lay(WINDOW.w, WINDOW.h);
+        b.search_key(KeyName::Enter, Mods::default(), false, &l);
+        let before = std::fs::read(&path).unwrap();
+
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut a, &a_inbox);
+        assert_eq!(a.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+        assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(true));
+        let history = search_query::history_load_at(&path);
+        assert_eq!(history.recent.first().map(String::as_str), Some("query after re-enable"));
+        assert_eq!(history.pinned, ["pinned one"]);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(a.page.settings.bool("searchHistory"), Some(true), "the clear reported the preference it observed");
+
+        a.page.settings.remember("searchHistory", "0");
+        a.fire_search(Instant::now(), Hover::Recent, &l);
+        let (_, menu) = a.page.ui.menu.as_ref().unwrap();
+        let keep = menu.items.iter().find(|item| matches!(item.id, search_ui::Pop::Saved(search_ui::Saved::Keep(_)))).unwrap();
+        assert!(keep.checked, "opening the menu read B's stored preference");
+    }
+
+    #[test]
+    fn an_open_history_menu_keeps_the_value_the_user_chose() {
+        for keep_on in [false, true] {
+            let (mut a, _dir, file, inbox) = writing_window("menu-history-value", None);
+            let mut ini = Settings::load_from(&file);
+            ini.set_bool("searchHistory", keep_on);
+            ini.save_unstamped_to(&file).unwrap();
+            let l = a.page.lay(WINDOW.w, WINDOW.h);
+            a.fire_search(Instant::now(), Hover::Recent, &l);
+            let (_, menu) = a.page.ui.menu.as_ref().unwrap();
+            let item = menu.items.iter().find(|item| matches!(item.id, search_ui::Pop::Saved(search_ui::Saved::Keep(_)))).unwrap();
+            assert_eq!(item.checked, keep_on);
+            let search_ui::Pop::Saved(action) = item.id.clone() else { panic!("history item") };
+
+            let mut b = next();
+            b.saves = true;
+            b.writer = Some(writer_over(&file, None));
+            b.history_store = search_ui::HistoryStore::Disk(file.with_file_name("searches.txt"));
+            b.set_keep_history(!keep_on);
+            assert_eq!(b.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+            assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(!keep_on));
+
+            a.saved_pick(action);
+            deliver_settings_message(&mut a, &inbox);
+            assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(!keep_on));
+        }
+    }
+
+    #[test]
+    fn a_superseded_opt_out_does_not_read_unavailable_history() {
+        let (mut a, _dir, file, inbox) = writing_window("skip-unavailable-history", None);
+        let path = file.with_file_name("searches.txt");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let resume = pause_after_history_opt_out(&mut a, &file);
+        let mut b = next();
+        b.saves = true;
+        b.writer = Some(writer_over(&file, None));
+        b.history_store = search_ui::HistoryStore::Disk(path.clone());
+        b.set_keep_history(true);
+        assert_eq!(b.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut a, &inbox);
+        assert_eq!(a.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+        assert!(a.page.said.is_none(), "{:?}", a.page.said);
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn presented_recovers_history_once_after_a_successful_visible_frame() {
+        let (resume, gate) = std::sync::mpsc::channel();
+        let (mut n, _dir, file, inbox) = writing_window("startup-recovery", Some(gate));
+        let path = file.with_file_name("searches.txt");
+        let mut settings = Settings::load_from(&file);
+        settings.set_bool("searchHistory", false);
+        settings.save_unstamped_to(&file).unwrap();
+        n.page.settings = Settings::load_from(&file);
+        n.time = false;
+
+        let present = |n: &mut Next, ok, on_screen| {
+            n.presented(FramePresentation { ok, on_screen, at: Instant::now() }, |_, _| {
+                panic!("startup recovery is independent of first-paint timing");
+            });
+        };
+        present(&mut n, false, true);
+        present(&mut n, true, false);
+        assert!(!n.drives_asked);
+        assert_eq!(n.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+        assert_eq!(search_query::history_load_at(&path).recent, ["r1", "r2"]);
+        n.writer.as_ref().unwrap().set("oAuto", "0".into());
+        present(&mut n, true, true);
+        assert!(n.drives_asked);
+        present(&mut n, true, true);
+        assert_eq!(search_query::history_load_at(&path).recent, ["r1", "r2"], "the first frame did not wait for the writer");
+        resume.send(()).unwrap();
+        assert_eq!(n.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+        let history = search_query::history_load_at(&path);
+        assert!(history.recent.is_empty(), "startup cleared recents before UI delivery");
+        assert_eq!(history.pinned, ["pinned one"]);
+        deliver_settings_message(&mut n, &inbox);
+        assert!(n.page.said.is_none());
+        assert!(inbox.try_recv().is_err(), "later frames do not enqueue another recovery");
+
+        let blocked = path.with_file_name("blocked-history");
+        std::fs::create_dir(&blocked).unwrap();
+        n.history_store = search_ui::HistoryStore::Disk(blocked);
+        n.drives_asked = false;
+        present(&mut n, true, true);
+        deliver_settings_message(&mut n, &inbox);
+        assert!(n.page.said.as_deref().is_some_and(|why| why.contains("recent searches")));
+    }
+
+    #[test]
+    fn a_second_save_rewrites_timed_out_keys_even_at_the_original_value() {
+        let (mut n, _dir, file, inbox) = writing_window("retry-save", None);
+        let mut initial = Settings::load_from(&file);
+        initial.set_bool("searchHistory", false);
+        initial.set("scanExclude", r"D:\Old");
+        initial.save_unstamped_to(&file).unwrap();
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("searchHistory", "1");
+        sp.draft.set("scanExclude", r"D:\Old;D:\First");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, bad)| bad && why.starts_with(SAVE_WAIT_TIMEOUT)));
+
+        sp.draft.set("searchHistory", "0");
+        sp.draft.set("scanExclude", r"D:\Old");
+        let close_before_retry = sp.ask_close();
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        let retry_waited = sp.note().is_some_and(|(why, bad)| bad && why.starts_with(SAVE_WAIT_TIMEOUT));
+        let close_while_waiting = sp.ask_close();
+        n.settings_open = Some(sp);
+
+        let other = writer_over(&file, None);
+        other.set("scanExclude", r"D:\Old;D:\Other".into());
+        assert_eq!(other.flush(SETTINGS_FLUSH), Ok(()));
+        resume.send(()).unwrap();
+        assert_eq!(n.writer.as_ref().unwrap().flush(SETTINGS_CLOSE_WAIT), Ok(()));
+        let disk = Settings::load_from(&file);
+        assert_eq!(disk.bool("searchHistory"), Some(false));
+        assert_eq!(disk.get("scanExclude"), Some(r"D:\Old;D:\Other"), "the retry undoes its own first edit and preserves the other writer's addition");
+        assert_eq!(close_before_retry, settings_page::Outcome::Redraw);
+        assert_eq!(close_while_waiting, settings_page::Outcome::Redraw);
+        assert!(retry_waited);
+        for _ in 0..4 {
+            deliver_settings_message(&mut n, &inbox);
+        }
+        let close = n.settings_open.as_mut().unwrap().ask_close();
+        n.route_settings_outcome(&WINDOW, close, |n, out| {
+            assert_eq!(out, settings_page::Outcome::Quit);
+            assert_eq!(n.finish_quit(SETTINGS_FLUSH), None);
+        });
+    }
+
+    // Other tests read the global formatter while painting. Run these writer checks alone.
+    fn run_formatter_test_in_child(test: &str) -> bool {
+        const CHILD: &str = "SPRAWL_FORMAT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(CHILD, "1")
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+        true
+    }
+
+    #[test]
+    fn a_late_save_cannot_undo_an_options_units_choice() {
+        if run_formatter_test_in_child("tests::a_late_save_cannot_undo_an_options_units_choice") {
+            return;
+        }
+        let (mut n, _dir, file, inbox) = writing_window("late-save-options-units", None);
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("units", "2");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+
+        n.choose_units("uGB");
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut n, &inbox);
+        assert_eq!(n.writer.as_ref().unwrap().flush(SETTINGS_FLUSH), Ok(()));
+        assert_eq!(Settings::load_from(&file).get("units"), Some("uGB"));
+        assert_eq!(n.page.settings.get("units"), Some("uGB"));
+        assert_eq!(listing::units(), 4);
+    }
+
+    #[test]
+    fn a_reopened_theme_draft_follows_a_late_save_until_the_user_edits_that_theme() {
+        for edited in [false, true] {
+            let (mut n, _dir, file, inbox) = writing_window("theme-reopened", None);
+            let (resume, gate) = std::sync::mpsc::channel();
+            let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+            sp.draft.set(settings_data::MODE_KEY, "1");
+            assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+            assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+            let out = sp.cancel();
+            n.settings_open = Some(sp);
+            n.route_settings_outcome(&WINDOW, out, |n, out| {
+                assert_eq!(out, settings_page::Outcome::Closed);
+                n.settings_open = None;
+            });
+
+            let show_mode = |n: &mut Next, mode| {
+                n.mode = mode;
+                n.page.set_theme(mode == 2, false);
+            };
+            let mut reopened = settings_over(&mut n, &file);
+            assert_eq!(reopened.draft.index(settings_data::MODE_KEY), 0);
+            assert!(!reopened.draft.dirty());
+            if edited {
+                reopened.draft.set(settings_data::MODE_KEY, "2");
+                n.route_settings_outcome(&WINDOW, settings_page::Outcome::Mode(2), |n, out| {
+                    assert_eq!(out, settings_page::Outcome::Mode(2));
+                    show_mode(n, 2);
+                });
+            }
+            n.settings_open = Some(reopened);
+
+            resume.send(()).unwrap();
+            let done = inbox.recv_timeout(Duration::from_secs(5)).expect("late Save finished");
+            assert!(n.search_message(&WINDOW, done, show_mode).is_none());
+            assert_eq!(Settings::load_from(&file).get(settings_data::MODE_KEY), Some("1"));
+            let expected_mode = if edited { 2 } else { 1 };
+            assert_eq!((n.mode, n.page.dark), (expected_mode, edited), "visible mode of the reopened page");
+            let draft = &mut n.settings_open.as_mut().unwrap().draft;
+            assert_eq!(draft.index(settings_data::MODE_KEY), expected_mode);
+            assert_eq!(draft.dirty(), edited);
+            draft.set(settings_data::MODE_KEY, "1");
+            assert!(!draft.dirty(), "Light is the reopened draft's baseline");
+        }
+    }
+
+    #[test]
+    fn a_late_theme_save_updates_the_baseline_but_keeps_the_new_preview() {
+        let (mut n, _dir, file, inbox) = writing_window("late-theme-preview", None);
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set(settings_data::MODE_KEY, "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+        sp.draft.set(settings_data::MODE_KEY, "2");
+        n.settings_open = Some(sp);
+        let show_mode = |n: &mut Next, mode| {
+            n.mode = mode;
+            n.page.set_theme(mode == 2, false);
+        };
+        n.route_settings_outcome(&WINDOW, settings_page::Outcome::Mode(2), |n, out| {
+            let settings_page::Outcome::Mode(mode) = out else { panic!("theme preview") };
+            show_mode(n, mode);
+        });
+        assert_eq!((n.mode, n.page.dark), (2, true));
+
+        resume.send(()).unwrap();
+        let done = inbox.recv_timeout(Duration::from_secs(5)).expect("late Save finished");
+        assert!(n.search_message(&WINDOW, done, show_mode).is_none());
+        assert_eq!(Settings::load_from(&file).get(settings_data::MODE_KEY), Some("1"));
+        assert_eq!(n.page.settings.get(settings_data::MODE_KEY), Some("1"));
+        assert_eq!((n.mode, n.page.dark), (2, true), "the Dark preview stayed visible");
+        let draft = &mut n.settings_open.as_mut().unwrap().draft;
+        assert_eq!(draft.index(settings_data::MODE_KEY), 2);
+        assert!(draft.dirty());
+        draft.set(settings_data::MODE_KEY, "1");
+        assert!(!draft.dirty(), "Light is the saved baseline");
+    }
+
+    #[test]
+    fn a_late_save_of_an_unrelated_key_keeps_the_open_theme_preview() {
+        let (mut n, _dir, file, inbox) = writing_window("late-save-theme", None);
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("oAuto", "0");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, _)| why.starts_with(SAVE_WAIT_TIMEOUT)));
+        sp.draft.set(settings_data::MODE_KEY, "2");
+        n.settings_open = Some(sp);
+        let show_mode = |n: &mut Next, mode| {
+            n.mode = mode;
+            n.page.set_theme(mode == 2, false);
+        };
+        n.route_settings_outcome(&WINDOW, settings_page::Outcome::Mode(2), |n, out| {
+            let settings_page::Outcome::Mode(mode) = out else { panic!("theme preview") };
+            show_mode(n, mode);
+        });
+
+        resume.send(()).unwrap();
+        let done = inbox.recv_timeout(Duration::from_secs(5)).expect("late Save finished");
+        assert!(n.search_message(&WINDOW, done, show_mode).is_none());
+        assert_eq!(n.page.settings.bool("oAuto"), Some(false), "the saved key still applies");
+        assert_eq!(n.mode, 2);
+        assert!(n.page.dark);
+        let sp = n.settings_open.as_ref().unwrap();
+        assert_eq!(sp.draft.index(settings_data::MODE_KEY), 2);
+        assert!(sp.draft.dirty());
+    }
+
+    #[test]
+    fn a_late_save_updates_window_units_and_a_newer_save_wins() {
+        if run_formatter_test_in_child("tests::a_late_save_updates_window_units_and_a_newer_save_wins") {
+            return;
+        }
+        let (mut n, _dir, file, inbox) = writing_window("late-window-units", None);
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("decimal", "1");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        n.settings_open = Some(sp);
+        resume.send(()).unwrap();
+
+        sprawl_shell::format::DECIMAL.store(false, Ordering::Relaxed);
+        deliver_settings_message(&mut n, &inbox);
+        assert_eq!(n.page.settings.bool("decimal"), Some(true));
+        assert_eq!(sprawl_shell::format::size(1000), "1.0 KB");
+
+        let (resume, gate) = std::sync::mpsc::channel();
+        let mut older = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        older.draft.set("oAuto", "0");
+        assert_eq!(older.save(), settings_page::Outcome::Redraw);
+        resume.send(()).unwrap();
+        let old_done = inbox.recv_timeout(Duration::from_secs(5)).expect("older Save finished");
+        assert!(matches!(old_done, Msg::SettingsSavedLate(..)));
+
+        let mut latest = settings_over(&mut n, &file);
+        latest.draft.set("oAuto", "1");
+        let out = latest.save();
+        n.settings_open = Some(latest);
+        n.route_settings_outcome(&WINDOW, out, |_, effect| assert_eq!(effect, settings_page::Outcome::Mode(0)));
+        assert!(n.search_message(&WINDOW, old_done, |_, _| {}).is_none());
+        assert_eq!(n.page.settings.bool("oAuto"), Some(true), "the older message cannot undo a newer Save");
+    }
+
+    #[test]
+    fn a_late_save_rebases_the_open_draft_and_preserves_edits_since_submission() {
+        let (mut n, _dir, file, inbox) = writing_window("late-save-draft", None);
+        let (resume, wait) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(100), Some(wait));
+        sp.draft.set("searchHistory", "0");
+        assert_eq!(sp.save(), settings_page::Outcome::Redraw);
+        assert!(sp.note().is_some_and(|(why, bad)| bad && why.contains("took longer")));
+        sp.draft.set("oAuto", "0");
+        n.settings_open = Some(sp);
+
+        resume.send(()).unwrap();
+        deliver_settings_message(&mut n, &inbox);
+        deliver_settings_message(&mut n, &inbox);
+        assert_eq!(Settings::load_from(&file).bool("searchHistory"), Some(false));
+
+        let ini = file.clone();
+        let writer = n.draft_writer_with(move |s| s.save_unstamped_to(&ini), SETTINGS_FLUSH);
+        let sp = n.settings_open.as_mut().unwrap();
+        sp.draft.writer = writer;
+        assert_eq!(sp.draft.get("oAuto"), "0", "edits after submission survived");
+        sp.draft.set("searchHistory", "1");
+        let out = sp.save();
+        assert!(matches!(out, settings_page::Outcome::Saved(ref keys) if keys.contains(&"searchHistory") && keys.contains(&"oAuto")), "{out:?}: {:?}", sp.note());
+        n.route_settings_outcome(&WINDOW, out, |_, effect| assert_eq!(effect, settings_page::Outcome::Mode(0)));
+        let disk = Settings::load_from(&file);
+        assert_eq!(disk.bool("searchHistory"), Some(true));
+        assert_eq!(disk.bool("oAuto"), Some(false));
+    }
+
+    #[test]
+    fn history_off_clears_disk_from_another_window_and_blocks_its_next_note() {
+        let (mut a, _dir, file, inbox) = writing_window("history-opt-out-two", None);
+        let path = file.with_file_name("searches.txt");
+        a.page.ui.history = Some(search_query::History::default());
+        let mut b = next();
+        b.history_store = search_ui::HistoryStore::Disk(path.clone());
+        let l = b.page.lay(WINDOW.w, WINDOW.h);
+        type_in(&mut b, "from the other window");
+        b.search_key(KeyName::Enter, Mods::default(), false, &l);
+        assert_eq!(search_query::history_load_at(&path).recent.first().unwrap(), "from the other window");
+
+        a.saved_pick(search_ui::Saved::Keep(false));
+        let landed = inbox.recv_timeout(Duration::from_secs(5)).expect("history write completed");
+        assert!(search_query::history_load_at(&path).recent.is_empty(), "the writer cleared disk before UI delivery");
+        assert!(a.search_message(&WINDOW, landed, |_, _| {}).is_none());
+        assert_eq!(a.history().pinned, ["pinned one"]);
+        assert_eq!(b.history().recent.first().unwrap(), "from the other window");
+
+        type_in(&mut b, "after opt-out");
+        b.search_key(KeyName::Enter, Mods::default(), false, &l);
+        assert!(search_query::history_load_at(&path).recent.is_empty());
+        assert!(b.history().recent.is_empty());
+    }
+
+    #[test]
+    fn saving_an_unrelated_setting_from_an_older_draft_does_not_turn_history_back_on() {
+        let (mut n, _dir, file, inbox) = writing_window("history-old-draft", None);
+        let mut sp = settings_over(&mut n, &file);
+        assert!(sprawl_shell::search_logic::search_keeps_history(&sp.draft.settings));
+
+        n.saved_pick(search_ui::Saved::Keep(false));
+        deliver_settings_message(&mut n, &inbox);
+        sp.draft.set("oHeader", "0");
+        let out = sp.save();
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, out, |_, effect| assert_eq!(effect, settings_page::Outcome::Mode(0)));
+
+        assert!(inbox.try_recv().is_err(), "an unrelated Save sent a history completion");
+        assert_eq!(n.page.settings.get("searchHistory"), Some("0"));
+        assert_eq!(Settings::load_from(&file).get("searchHistory"), Some("0"));
+        assert!(!n.page.show_header);
+    }
+
+    #[test]
+    fn closing_during_the_menu_opt_out_flushes_the_clear_and_reports_a_clear_failure() {
+        for broken in [false, true] {
+            let (open, gate) = std::sync::mpsc::channel();
+            let (mut n, _dir, file, inbox) = writing_window("history-close-in-flight", Some(gate));
+            let history = if broken {
+                let bad = file.with_file_name("blocked-history");
+                std::fs::create_dir(&bad).unwrap();
+                n.history_store = search_ui::HistoryStore::Disk(bad.clone());
+                bad
+            } else {
+                file.with_file_name("searches.txt")
+            };
+            n.saved_pick(search_ui::Saved::Keep(false));
+            assert_ne!(Settings::load_from(&file).get("searchHistory"), Some("0"));
+            n.route_settings_outcome(&WINDOW, settings_page::Outcome::Quit, |n, effect| {
+                assert_eq!(effect, settings_page::Outcome::Quit);
+                open.send(()).unwrap();
+                let note = n.finish_quit(SETTINGS_FLUSH);
+                if broken {
+                    assert!(note.is_some_and(|why| why.contains("recent searches")));
+                } else {
+                    assert_eq!(note, None);
+                    let disk = search_query::history_load_at(&history);
+                    assert!(disk.recent.is_empty());
+                    assert_eq!(disk.pinned, ["pinned one"]);
+                }
+            });
+            assert_eq!(Settings::load_from(&file).get("searchHistory"), Some("0"));
+            assert!(matches!(inbox.try_recv(), Ok(Msg::HistoryLanded(_))), "completion was still queued when closing");
+        }
+    }
+
+    #[test]
+    fn a_late_save_failure_reaches_settings_and_the_close_note() {
+        let (mut n, _dir, file, inbox) = writing_window("late-save-failure", None);
+        let (open, gate) = std::sync::mpsc::channel();
+        let mut sp = settings_over_within(&mut n, &file, Duration::from_millis(30), Some(gate));
+        sp.draft.set("oHeader", "0");
+        let out = sp.save();
+        assert!(sp.note().is_some_and(|(why, _)| why.contains("took longer")));
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, out, |_, effect| assert_eq!(effect, settings_page::Outcome::Redraw));
+        std::fs::write(&file, "malformed settings").unwrap();
+        open.send(()).unwrap();
+
+        deliver_settings_message(&mut n, &inbox);
+        let sp = n.settings_open.as_ref().unwrap();
+        assert!(sp.note().is_some_and(|(why, bad)| bad && why.contains("malformed line")));
+        assert!(sp.draft.dirty());
+        assert!(n.finish_quit(SETTINGS_FLUSH).is_some_and(|why| why.contains("malformed line")));
+    }
+
+    /// Two windows over one history file: each change is made to the file as it is then, so one
+    /// window's clear and the other's pin both stay; a history that cannot be kept is said.
+    #[test]
+    fn each_windows_history_change_is_made_to_the_file_as_it_is_and_a_failure_is_said() {
+        let dir = temp("history-two");
+        let path = dir.path().join("Sprawl").join("searches.txt");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let window = || {
+            let mut n = next();
+            n.history_store = search_ui::HistoryStore::Disk(path.clone());
+            n
+        };
+        let (mut a, mut b) = (window(), window());
+        a.page.field.field_mut().set_text("old one");
+        a.read_box();
+        a.note_search();
+        a.saved_pick(search_ui::Saved::Pin("kept pin".into()));
+        // B reads the file now, and keeps that copy
+        assert_eq!(b.history().recent, ["old one"]);
+        // A clears the recent searches; B, from its older copy, pins another: both stay
+        a.saved_pick(search_ui::Saved::Clear);
+        b.saved_pick(search_ui::Saved::Pin("b's pin".into()));
+        let file = search_query::history_load_at(&path);
+        assert!(file.recent.is_empty(), "A's clear stays: {file:?}");
+        assert_eq!(file.pinned, ["kept pin", "b's pin"]);
+        assert_eq!(*b.history(), file, "B's copy is what was kept");
+        // a history whose file cannot be read (a folder in its place): said, and the copy kept
+        let mut c = next();
+        c.history_store = search_ui::HistoryStore::Disk(dir.path().to_path_buf());
+        c.saved_pick(search_ui::Saved::Pin("x".into()));
+        assert!(c.page.said.as_deref().is_some_and(|s| s.contains("recent searches")), "{:?}", c.page.said);
+        assert!(c.history().pinned.is_empty());
+    }
+
+    #[test]
+    fn history_goes_through_a_store_that_is_memory_in_a_run_that_writes_nothing() {
+        let mut n = next();
+        assert!(matches!(n.history_store, search_ui::HistoryStore::Memory(_)), "a test never writes the user's history");
+        let window = Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), false, None, Marks::default());
+        assert!(matches!(window.history_store, search_ui::HistoryStore::Disk(_)));
+        n.saved_pick(search_ui::Saved::Pin("p".into()));
+        n.page.field.field_mut().set_text("x");
+        n.read_box();
+        n.note_search();
+        n.saved_pick(search_ui::Saved::Clear);
+        let search_ui::HistoryStore::Memory(log) = &n.history_store else { unreachable!() };
+        assert_eq!(log.len(), 3, "every change was kept, in memory");
+        assert_eq!(log[1].recent, ["x"]);
+        assert!(log[2].recent.is_empty() && log[2].pinned == ["p"]);
+    }
+
+    #[test]
+    fn the_windows_menu_and_the_row_menu_know_which_results_are_of_the_scan_on_screen() {
+        let live = folder_of("onscan-a", &[("one.bin", 10)]);
+        let other = folder_of("onscan-b", &[("two.bin", 20)]);
+        let (mut n, rx) = dispatching();
+        n.page.places = vec![Arc::new(scan_place_of(live.path())), Arc::new(find::scan(other.path(), &[]).unwrap())];
+        type_in(&mut n, ".bin");
+        assert!(answer(&mut n, &rx));
+        let at = |n: &Next, name: &str| n.page.hits.rows.iter().position(|&r| name_of(n, r) == name).unwrap();
+        let (i_live, i_other) = (at(&n, "one.bin"), at(&n, "two.bin"));
+        assert!(matches!(n.search_menu(i_live, true, false), Some(SearchMenu::Windows(_, 1, true))));
+        assert!(matches!(n.search_menu(i_other, true, false), Some(SearchMenu::Windows(_, 1, false))));
+        // the row menu's Windows menu... gets the row's origin where it runs
+        let Some(SearchMenu::Rows(t)) = n.search_menu(i_live, false, false) else { panic!("rows") };
+        assert!(t.on_scan);
+        let RowRun::Windows { path, on_scan, picked } = n.resolve_row(RowCmd::Windows, t) else { panic!("the Windows menu") };
+        assert_eq!((path, on_scan, picked), (live.path().join("one.bin"), true, 1));
+        // so a running scan refuses it for the scan's rows, not for another place's
+        n.page.header.job = Some(Job { subject: live.path().to_path_buf(), progress: Progress::new(), started: Instant::now() });
+        assert!(n.windows_refusal(&live.path().join("one.bin"), on_scan, 1).is_some_and(|w| w.contains("scan is running")));
+        let Some(SearchMenu::Rows(t)) = n.search_menu(i_other, false, false) else { panic!("rows") };
+        let RowRun::Windows { path, on_scan, .. } = n.resolve_row(RowCmd::Windows, t) else { panic!("the Windows menu") };
+        assert!(!on_scan && n.windows_refusal(&path, on_scan, 1).is_none());
+        n.page.header.job = None;
+        // both picked: not all of the scan, and two rows
+        n.page.toggle_all();
+        let Some(SearchMenu::Rows(t)) = n.search_menu(i_live, false, false) else { panic!("rows") };
+        assert!(!t.on_scan && t.picked == 2);
+        // the open target says the same, and a greyed row's reason is said when the menu opens
+        let t = n.open_targets().unwrap();
+        assert!(!t.on_scan);
+        n.open_row_menu(t, 10.0, 10.0, false);
+        assert!(n.page.said.as_deref().is_some_and(|s| s.starts_with("Not available here")), "{:?}", n.page.said);
+        // Open from the row menu uses the search: noted among the recent ones, as Enter notes it
+        n.page.row_menu = None;
+        n.page.clear_picks();
+        let Some(SearchMenu::Rows(t)) = n.search_menu(i_live, false, false) else { panic!("rows") };
+        assert_eq!(n.resolve_row(RowCmd::Open, t), RowRun::Open(vec![live.path().join("one.bin")]));
+        let search_ui::HistoryStore::Memory(log) = &n.history_store else { unreachable!() };
+        assert_eq!(log.last().map(|h| h.recent.clone()), Some(vec![".bin".to_string()]));
+    }
+
+    /// Two rows of one file are two picks: the Windows menu is off for them, and Open's limit of
+    /// ten counts rows, from the menu as from Enter.
+    #[test]
+    fn the_row_menu_counts_rows_not_paths_for_the_windows_menu_and_opens_limit() {
+        let files: Vec<(String, usize)> = (0..6).map(|i| (format!("d{i}.bin"), 10 + i)).collect();
+        let parts: Vec<(&str, usize)> = files.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        let dir = folder_of("rows-paths", &parts);
+        let (mut n, rx) = dispatching();
+        // the same folder read twice: each file is two rows
+        n.page.places = vec![Arc::new(find::scan(dir.path(), &[]).unwrap()), Arc::new(find::scan(dir.path(), &[]).unwrap())];
+        type_in(&mut n, "d0.bin");
+        assert!(answer(&mut n, &rx));
+        assert_eq!(n.page.hits.rows.len(), 2);
+        n.page.toggle_all();
+        let Some(SearchMenu::Rows(t)) = n.search_menu(0, false, false) else { panic!("rows") };
+        assert_eq!(t.picked, 2);
+        let menu = RowMenu::new(t, 10.0, 10.0, page::menu_look(), false, true);
+        assert!(menu.menu.items.iter().any(|i| i.label == "Windows menu..." && !i.enabled), "two rows: one row at a time");
+        // eleven rows of six files: Open from the menu is refused as Enter refuses it
+        type_in(&mut n, ".bin");
+        assert!(answer(&mut n, &rx));
+        assert_eq!(n.page.hits.rows.len(), 12);
+        for i in 0..11 {
+            n.page.toggle_pick(i);
+        }
+        let t = n.open_targets().expect("the picks");
+        assert_eq!(n.resolve_row(RowCmd::Open, t), RowRun::Nothing);
+        assert!(n.page.said.as_deref().is_some_and(|s| s.contains("10")), "{:?}", n.page.said);
+        let Some(SearchMenu::Rows(t)) = n.search_menu(0, false, false) else { panic!("rows") };
+        assert_eq!(n.resolve_row(RowCmd::Open, t), RowRun::Nothing, "from the menu too");
+        // Copy Path takes every path, each once
+        let Some(SearchMenu::Rows(t)) = n.search_menu(0, false, false) else { panic!("rows") };
+        let RowRun::Copy(paths) = n.resolve_row(RowCmd::CopyPath, t) else { panic!("copy") };
+        assert_eq!(paths.len(), 6);
+    }
+
+    #[test]
+    fn the_help_list_has_the_keyboard_and_the_bar_while_it_is_over_the_results() {
+        let dir = folder_of("help", &[("a.bin", 10), ("b.bin", 20)]);
+        let (mut n, rx) = dispatching();
+        n.page.places.push(Arc::new(scan_place_of(dir.path())));
+        type_in(&mut n, ".bin");
+        assert!(answer(&mut n, &rx));
+        let l = n.page.lay(page::SIZE.0, page::SIZE.1);
+        n.page.ui.help = true;
+        n.page.ui.help_rows = 40;
+        // Enter does not take the keyboard to rows that are hidden, and a row focus is given back to the box
+        assert_eq!(n.search_key(KeyName::Enter, Mods::default(), false, &l), KeyAct::Done);
+        assert_eq!(n.page.focus, Focus::Field);
+        n.page.focus = Focus::Rows;
+        assert_eq!(n.search_key(KeyName::Enter, Mods::default(), false, &l), KeyAct::Done, "the box's Enter, not Open");
+        assert_eq!(n.page.focus, Focus::Field, "and not the hidden rows");
+        assert_eq!(n.search_key(KeyName::Space, Mods::default(), false, &l), KeyAct::Unused);
+        assert!(n.page.picks.is_empty() && n.page.cursor.is_none());
+        // the bar moves the help list, not the results
+        n.bar_scrolled(75.0);
+        assert_eq!((n.page.ui.help_scroll, n.page.scroll), (75.0, 0.0));
+        // the File menu's commands and the header's tick do not reach the hidden rows
+        n.page.cursor = Some(0);
+        assert!(n.command_paths(10).is_empty(), "no path from a hidden row");
+        paint_once(&mut n);
+        let tick = n.page.table.cell(l.header, 0);
+        n.press_header(&l, tick.cx(), tick.cy());
+        assert!(n.page.picks.is_empty(), "the tick for every row does not tick hidden ones");
+        n.page.cursor = None;
+        // Esc closes the help first, and leaves the words in the box
+        assert!(n.close_help_on_esc(Some(&KeyName::Escape), false));
+        assert!(!n.page.ui.help && n.page.field.text() == ".bin");
+        assert!(!n.close_help_on_esc(Some(&KeyName::Escape), false), "with no help, the box's own Esc");
+        n.bar_scrolled(12.0);
+        assert_eq!(n.page.scroll, 12.0);
+    }
+
+    #[test]
+    fn filter_on_search_goes_to_file_views_filter_and_a_hidden_box_never_has_the_keyboard() {
+        let mut n = next();
+        assert!(n.page.on_search());
+        n.focus_filter(Instant::now());
+        assert_eq!((n.page.tab, n.page.focus), (page::FILES_TAB, Focus::Filter));
+        // back on Search: the keyboard is the search box's
+        n.show_tab_at(Instant::now(), page::SEARCH_TAB);
+        assert_eq!(n.page.focus, Focus::Field);
+    }
+
+    #[test]
+    fn a_double_press_is_two_presses_on_the_same_result_of_the_same_answer_and_ctrl_and_shift_pick() {
+        let dir = folder_of("dbl", &[("a.bin", 10), ("b.bin", 20), ("c.bin", 30), ("d.bin", 40)]);
+        let (mut n, rx) = dispatching();
+        n.page.places.push(Arc::new(scan_place_of(dir.path())));
+        type_in(&mut n, ".bin");
+        assert!(answer(&mut n, &rx));
+        assert!(!n.press_result(0, false, 1));
+        assert!(n.press_result(0, false, 2), "twice on one result opens");
+        assert!(!n.press_result(1, false, 1));
+        assert!(!n.press_result(2, false, 2), "the second press is on another result");
+        // a new answer in between: the same place in the list is not the same result
+        assert!(!n.press_result(1, false, 1));
+        type_in(&mut n, ".bin ");
+        assert!(answer(&mut n, &rx));
+        assert!(!n.press_result(1, false, 2));
+        // Ctrl adds and takes away, Shift picks the run, a plain press is one row alone, the tick toggles
+        n.mods.ctrl = true;
+        n.press_result(0, false, 1);
+        n.press_result(2, false, 1);
+        assert_eq!(n.page.picks.len(), 2);
+        n.press_result(2, false, 1);
+        assert_eq!(n.page.picks.len(), 1);
+        n.page.cursor = Some(0);
+        n.mods = Mods { shift: true, ..Mods::default() };
+        n.press_result(3, false, 1);
+        assert_eq!((n.page.picks.len(), n.page.cursor), (4, Some(3)), "from the keyboard's row (0) to 3");
+        n.mods = Mods::default();
+        n.press_result(1, true, 1);
+        assert_eq!(n.page.picks.len(), 3);
+        n.press_result(2, false, 1);
+        assert!(n.page.picks.is_empty() && n.page.cursor == Some(2));
+        // the keyboard: Down from the box, Space picks the keyboard's row, distinct rows
+        n.page.focus = Focus::Field;
+        let l = n.page.lay(page::SIZE.0, page::SIZE.1);
+        n.page.cursor = None;
+        assert_eq!(n.search_key(KeyName::Down, Mods::default(), false, &l), KeyAct::Done);
+        assert_eq!((n.page.focus, n.page.cursor), (Focus::Rows, Some(0)));
+        n.search_key(KeyName::Down, Mods::default(), false, &l);
+        n.search_key(KeyName::Space, Mods::default(), false, &l);
+        assert_eq!(n.page.picks.len(), 1);
+        assert!(n.page.picks.contains(&n.page.hits.rows[1]));
+        assert_eq!(n.search_key(KeyName::Enter, Mods::default(), false, &l), KeyAct::Open);
+    }
+
+    #[test]
+    fn copy_path_limits_search_rows_before_resolving_either_commands_paths() {
+        let (mut n, _dir) = searched();
+        let limit = sprawl_shell::search_logic::MAX_COPY;
+        // Distinct result rows for one path. The number of resolved paths is one at any size.
+        let (k, id) = n.page.hits.rows[0];
+        let place = n.page.hits.places[k as usize].clone();
+        n.page.hits.places = vec![place; limit + 1];
+        n.page.hits.rows = (0..=limit as u32).map(|k| (k, id)).collect();
+        n.page.toggle_all();
+
+        let expected = commands_logic::copy_limit_note(limit + 1, limit);
+        n.file_copy_path(|_| panic!("the oversized selection reached the clipboard"));
+        assert_eq!(n.page.said.as_deref(), Some(expected.as_str()));
+        let target = n.page.search_target(n.page.target_rows());
+        assert_eq!(n.resolve_row(RowCmd::CopyPath, target), RowRun::Nothing);
+        assert_eq!(n.page.said.as_deref(), Some(expected.as_str()));
+
+        n.page.toggle_pick(limit);
+        n.file_copy_path(|paths| {
+            assert_eq!(paths.len(), 1);
+            "copied".into()
+        });
+        assert_eq!(n.page.said.as_deref(), Some("copied"));
+    }
+
+    #[test]
+    fn pending_results_do_not_take_focus_or_move_the_keyboard_row() {
+        let (mut n, _dir) = searched();
+        let l = n.page.lay(WINDOW.w, WINDOW.h);
+        n.invalidate_search();
+        n.page.focus = Focus::Field;
+        n.page.cursor = None;
+        for key in [KeyName::Enter, KeyName::Down, KeyName::Tab] {
+            n.search_key(key, Mods::default(), false, &l);
+            assert_eq!((n.page.focus, n.page.cursor), (Focus::Field, None));
+        }
+
+        n.page.focus = Focus::Rows;
+        n.page.cursor = Some(0);
+        for key in [KeyName::Enter, KeyName::Down, KeyName::Tab] {
+            assert_eq!(n.search_key(key, Mods::default(), false, &l), KeyAct::Unused);
+            assert_eq!((n.page.focus, n.page.cursor), (Focus::Rows, Some(0)));
+        }
+    }
+
+    #[test]
+    fn a_worker_that_panics_after_receiving_a_job_settles_search_and_is_replaced() {
+        let dir = folder_of("worker-panics", &[("a.bin", 10)]);
+        let mut n = next();
+        let (post, inbox) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(post));
+        n.page.places.push(Arc::new(scan_place_of(dir.path())));
+        n.start_search_worker(|job| panic!("test worker accepted search {}", job.gen));
+        type_in(&mut n, "a");
+        assert!(n.page.searching, "the job made it into the worker's queue");
+        let exit = inbox.recv_timeout(Duration::from_secs(5)).expect("worker exit notification");
+        assert!(matches!(exit, Msg::SearchWorkerExited(_)));
+        assert!(n.search_message(&WINDOW, exit, |_, _| {}).is_none());
+        assert!(!n.page.searching);
+        assert!(n.page.hits.error.as_deref().is_some_and(|why| why.contains("Search stopped")));
+        assert!(n.search_tx.is_none());
+
+        type_in(&mut n, "a.bin");
+        let Msg::Hits(hits) = inbox.recv_timeout(Duration::from_secs(5)).expect("replacement worker result") else {
+            panic!("expected a search result");
+        };
+        assert!(n.page.set_hits(hits, n.gen));
+        assert_eq!(n.page.hits.files, 1);
+        assert!(n.page.hits.error.is_none());
+    }
+
+    #[test]
+    fn a_disconnected_search_worker_settles_the_answer_with_an_error() {
+        let dir = folder_of("worker-stopped", &[("a.bin", 10)]);
+        let (mut n, rx) = dispatching();
+        n.page.places.push(Arc::new(scan_place_of(dir.path())));
+        drop(rx);
+        type_in(&mut n, "a");
+        assert!(!n.page.searching);
+        assert!(n.page.hits.error.as_deref().is_some_and(|why| why.contains("Search stopped")));
+        assert!(n.page.hits.rows.is_empty());
+        assert!(n.search_tx.is_none());
+    }
+
+    #[test]
+    fn typing_waits_50_ms_and_a_search_run_meanwhile_takes_its_place() {
+        let dir = folder_of("typing", &[("a.bin", 10)]);
+        let (mut n, rx) = dispatching();
+        n.page.places.push(Arc::new(scan_place_of(dir.path())));
+        let t0 = Instant::now();
+        let mut timer = None;
+        for (i, text) in ["a", "a.", "a.b"].into_iter().enumerate() {
+            n.page.field.field_mut().set_text(text);
+            let at = t0 + Duration::from_millis(i as u64);
+            assert!(n.search_field_edited(FieldOutcome::Edited, at, |name, due| timer = Some((name, due))));
+            assert_eq!(timer, Some(("search", at + Duration::from_millis(50))));
+        }
+        assert!(rx.try_recv().is_err(), "no search ran while typing went on");
+        assert!(n.page.searching);
+        assert!(!n.search_timer("other"));
+        assert!(n.search_timer(timer.take().unwrap().0));
+        assert_eq!(rx.try_iter().count(), 1, "one search after the pause");
+
+        n.page.field.field_mut().set_text("a.bi");
+        assert!(n.search_field_edited(FieldOutcome::Edited, t0, |name, due| timer = Some((name, due))));
+        n.chip_pick(0, 0);
+        assert!(n.search_timer(timer.unwrap().0));
+        assert_eq!(rx.try_iter().count(), 1, "the timer found the search done");
+        // the help list is made once
+        assert!(std::ptr::eq(page::help_list(), page::help_list()));
+    }
+
+    #[test]
+    fn the_search_worker_answers_the_newest_job_and_none_that_was_cancelled() {
+        let dir = folder_of("worker", &[("a.bin", 10), ("b.bin", 20)]);
+        let place = Arc::new(find::scan(dir.path(), &[]).unwrap());
+        let job = |gen: u64, cancelled: bool| SearchJob { places: vec![place.clone()], text: ".bin".into(), sort: (sprawl_core::compact::SortBy::Size, true), gen, place_gen: 7, cancel: Arc::new(AtomicBool::new(cancelled)) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        for g in 1..=3 {
+            tx.send(job(g, false)).unwrap();
+        }
+        // the worker starts with three waiting, as when typing outran it
+        let (to, answers) = std::sync::mpsc::channel::<Hits>();
+        let worker = std::thread::spawn(move || {
+            search_worker(rx, run_job, move |h| {
+                to.send(h).unwrap();
+            })
+        });
+        let first = answers.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((first.gen, first.place_gen, first.files), (3, 7, 2), "the newest, stamped with its places");
+        // one cancelled before the worker took it, then one that is not
+        tx.send(job(4, true)).unwrap();
+        tx.send(job(5, false)).unwrap();
+        drop(tx);
+        worker.join().unwrap();
+        let rest: Vec<u64> = answers.try_iter().map(|h| h.gen).collect();
+        assert_eq!(rest, [5]);
+        // and next_job alone: the newest of what has queued, None for a cancelled one
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(job(8, false)).unwrap();
+        tx.send(job(9, true)).unwrap();
+        assert!(next_job(&rx).unwrap().is_none(), "the newest was cancelled");
+        drop(tx);
+        assert!(next_job(&rx).is_err());
+    }
+
+    #[test]
+    fn long_chips_stay_left_of_search_in_and_a_long_word_is_cut() {
+        // the widths alone
+        let wanted = [(60.0, false), (300.0, true), (300.0, true), (80.0, false), (90.0, false), (70.0, false)];
+        let fit = page::fit_chips(&wanted, 700.0, 0);
+        assert!(fit.iter().sum::<f32>() + 5.0 * 6.0 <= 700.0 + 0.01, "{fit:?}");
+        assert!(fit.iter().zip(&wanted).all(|(f, w)| *f <= w.0 && *f >= 60.0_f32.min(w.0)));
+        assert!(page::fit_chips(&wanted, 2_000.0, 0) == wanted.iter().map(|w| w.0).collect::<Vec<_>>());
+        // drawn: two very long words at the smallest window, and at 1.5
+        let (mut n, _dir) = with_place("chips-long");
+        let long = format!("ext:{} path:{}", "a;".repeat(60), "x".repeat(200));
+        type_in(&mut n, &long);
+        for (w, h, scale) in [page::MIN_SIZE.0, page::MIN_SIZE.1, 1.0].chunks(3).map(|c| (c[0], c[1], c[2])).chain([(page::MIN_SIZE.0, page::MIN_SIZE.1, 1.5)]) {
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut bmp = mdshared_text::Bitmap::new((w * scale) as u32, (h * scale) as u32);
+            let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+            let v = View { w, h, active: true, maximized: false, caret_on: true, bar_active: false };
+            n.page.paint(&mut p, &v, None);
+            let l = n.page.lay(w, h);
+            let last = n.page.ui.chips.last().unwrap();
+            assert!(last.right() <= l.scope.x - 8.0 + 0.5, "chips under Search in at {w}x{h} x{scale}: {:?} {:?}", last, l.scope);
+            assert!(n.page.ui.chips.iter().all(|r| r.w <= page::CHIP_MAX + 0.5));
+            // each chip is found where it is drawn: no chip's rectangle is on another's
+            for (a, b) in n.page.ui.chips.iter().zip(n.page.ui.chips.iter().skip(1)) {
+                assert!(a.right() <= b.x + 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn suggestions_know_the_scans_extensions_close_on_enter_and_fit_the_window() {
+        // the scan has seven types of its own, so ext: offers more than the smallest window shows
+        let dir = folder_of("suggest-ext", &[("a.zzq", 500), ("b.txt", 10), ("c.qa1", 9), ("d.qa2", 8), ("e.qa3", 7), ("f.qa4", 6), ("g.qa5", 5)]);
+        let (mut n, _rx) = dispatching();
+        let l = n.page.lay(page::SIZE.0, page::SIZE.1);
+        // typed before the scan's reading came: the families only; when it comes, its own types too
+        type_in(&mut n, "report ext:z");
+        let items = |n: &Next| n.page.ui.suggest.as_ref().map(|s| s.items.iter().map(|i| i.1.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        assert!(!items(&n).iter().any(|w| w.contains("zzq")));
+        n.page.tree = Some(Arc::new(sprawl_core::scan_auto(dir.path(), &Progress::new()).unwrap()));
+        n.tree_changed();
+        let seq = n.place_seq;
+        n.take_scan_place(true, seq, scan_place_of(dir.path()));
+        assert_eq!(n.page.suggest_exts().first().map(String::as_str), Some("zzq"), "biggest first");
+        assert!(items(&n).iter().any(|w| w.contains("zzq")), "{:?}", items(&n));
+        // Enter with none lit: the list closes and the search is noted (the box's own Enter goes on)
+        n.page.field.field_mut().set_text("report ext:");
+        n.box_changed();
+        assert!(n.page.ui.suggest.is_some());
+        assert!(!n.suggest_key(KeyName::Enter, &l));
+        assert!(n.page.ui.suggest.is_none());
+        let search_ui::HistoryStore::Memory(log) = &n.history_store else { unreachable!() };
+        assert_eq!(log.last().map(|h| h.recent.clone()), Some(vec!["report ext:".to_string()]));
+        // at the smallest window there is room for fewer than are offered: the list shows those
+        // that fit, and the keys reach no further
+        n.page.field.field_mut().set_text("a ext:");
+        n.box_changed();
+        let (w, h) = page::MIN_SIZE;
+        let small = n.page.lay(w, h);
+        let room = page::suggest_room(&small);
+        let offered = n.page.ui.suggest.as_ref().map_or(0, |s| s.items.len());
+        assert!(offered > room, "{offered} offered, room for {room}");
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(w as u32, h as u32);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        n.page.paint(&mut p, &View { w, h, active: true, maximized: false, caret_on: true, bar_active: false }, None);
+        assert_eq!(n.page.ui.suggest_rows.len(), room);
+        assert!(n.page.ui.suggest_rows.iter().all(|r| r.bottom() <= small.foot.y), "inside the window");
+        // Up from the box goes to the last one shown; Down stops there
+        assert!(n.suggest_key(KeyName::Up, &small));
+        assert_eq!(n.page.ui.highlight, Some(room - 1));
+        for _ in 0..offered + 2 {
+            assert!(n.suggest_key(KeyName::Down, &small));
+            assert_eq!(n.page.ui.highlight, Some(room - 1), "no further than shown");
+        }
+        // made bigger then smaller: the one lit stays only while it is shown
+        n.page.ui.highlight = Some(offered - 1);
+        assert!(n.resized(&small));
+        assert_eq!(n.page.ui.highlight, None);
+        // the window loses the keyboard: the list goes
+        n.lost_keyboard();
+        assert!(n.page.ui.suggest.is_none());
+    }
+
+    #[derive(Default)]
+    struct DrawEffects {
+        ime: Vec<Option<Rect>>,
+    }
+
+    impl PageDrawHost for DrawEffects {
+        fn animation(&mut self) -> Option<&mut mdshared_ui::anim::Animator> {
+            None
+        }
+
+        fn ime_focus(&mut self, rect: Option<Rect>) {
+            self.ime.push(rect);
+        }
+    }
+
+    fn draw_in_test(n: &mut Next, view: &View) -> DrawEffects {
+        let l = n.page.lay(view.w, view.h);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(view.w as u32, view.h as u32);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let mut effects = DrawEffects::default();
+        n.draw_main_page(&mut p, view, &l, &mut effects);
+        effects
+    }
+
+    #[test]
+    fn search_draw_sends_ime_focus_and_popups_close_on_host_focus_loss_and_resize() {
+        let mut n = next();
+        let l = n.page.lay(WINDOW.w, WINDOW.h);
+        let by_the_box = Some(n.page.field.text_rect(l.field));
+        assert_eq!(draw_in_test(&mut n, &WINDOW).ime, [by_the_box]);
+
+        n.fire_search(Instant::now(), Hover::Scope, &l);
+        assert!(n.page.ui.menu_open());
+        assert_eq!(draw_in_test(&mut n, &WINDOW).ime, [None]);
+        assert!(n.search_window_event(&Event::Focus(false), &l));
+        assert!(!n.page.ui.menu_open());
+        assert_eq!(draw_in_test(&mut n, &View { active: false, ..WINDOW }).ime, [None]);
+        assert_eq!(draw_in_test(&mut n, &WINDOW).ime, [by_the_box]);
+
+        n.fire_search(Instant::now(), Hover::Recent, &l);
+        assert!(n.page.ui.menu_open());
+        let event = Event::Resize { w: WINDOW.w, h: WINDOW.h };
+        assert!(n.search_window_event(&event, &l));
+        assert!(!n.page.ui.menu_open());
+        assert!(!n.search_window_event(&event, &l));
+    }
+
+    #[test]
+    fn an_inactive_window_does_not_reopen_or_draw_search_suggestions() {
+        let dir = folder_of("suggest-inactive", &[("a.zzz", 10)]);
+        let (mut n, _rx) = dispatching();
+        type_in(&mut n, "ext:");
+        let l = n.page.lay(WINDOW.w, WINDOW.h);
+        n.search_window_event(&Event::Focus(false), &l);
+        let seq = n.place_seq;
+        assert!(n.search_message(&View { active: false, ..WINDOW }, Msg::ScanPlace(seq, scan_place_of(dir.path())), |_, _| {}).is_none());
+        assert!(n.page.ui.suggest.is_none(), "the late scan reopened suggestions");
+
+        assert!(n.search_message(&WINDOW, Msg::ScanPlace(seq, scan_place_of(dir.path())), |_, _| {}).is_none());
+        assert!(n.page.ui.suggest.is_some());
+        draw_in_test(&mut n, &WINDOW);
+        assert!(!n.page.ui.suggest_rows.is_empty(), "suggestions are drawn while the window has focus");
+        draw_in_test(&mut n, &View { active: false, ..WINDOW });
+        assert!(n.page.ui.suggest_rows.is_empty(), "drawing the inactive window exposed suggestions");
+    }
+
+    #[test]
+    fn an_incomplete_extension_query_has_no_no_match_panel() {
+        let dir = folder_of("incomplete-extension", &[("a.bin", 10)]);
+        let (mut n, rx) = dispatching();
+        n.page.places.push(Arc::new(scan_place_of(dir.path())));
+        type_in(&mut n, "ext:");
+        assert!(answer(&mut n, &rx));
+        assert!(n.page.none_text().is_none(), "{:?}", n.page.none_text());
+
+        type_in(&mut n, "ext:zzzz");
+        assert!(answer(&mut n, &rx));
+        let none = n.page.none_text().expect("a complete query gets a no-match panel");
+        assert!(none.contains("ext:zzzz") && none.contains("in this scan"), "{none}");
+    }
+
+    #[test]
+    fn no_match_headline_names_only_the_places_the_job_searched() {
+        let live = folder_of("headline-live", &[("sub/a.bin", 10)]);
+        let skipped = live.path().join("sub");
+        let other = folder_of("headline-other", &[("b.bin", 10)]);
+        let (mut n, rx) = dispatching();
+        n.page.places = vec![
+            Arc::new(find::scan(&skipped, &[]).unwrap()),
+            Arc::new(scan_place_of(live.path())),
+            Arc::new(find::scan(other.path(), &[]).unwrap()),
+        ];
+        n.page.places_changed();
+        type_in(&mut n, "a-name-that-isnt-in-the-fixtures");
+        assert!(answer(&mut n, &rx));
+        let none = n.page.none_text().expect("a complete search has a no-match headline");
+        assert!(none.contains("this scan"), "{none}");
+        assert!(none.contains(other.path().to_str().unwrap()), "{none}");
+        assert!(!none.contains(skipped.to_str().unwrap()), "{none}");
     }
 
     #[test]
@@ -3825,14 +6935,15 @@ mod tests {
         n.page.toggle_pick(1);
         n.page.toggle_pick(2);
         let Some(SearchMenu::Rows(t)) = n.search_menu(2, true, false) else { panic!("the row menu") };
-        assert_eq!((t.picked, t.paths), (2, vec![path(&n, 1), path(&n, 2)]));
+        assert_eq!(t.picked, 2);
+        assert_eq!(n.page.paths_of(&t.search.expect("results").rows, 10), [path(&n, 1), path(&n, 2)]);
         assert_eq!(n.page.cursor, Some(2));
         // on a result that is not picked: it alone, and Explorer's menu for it with a count of one
-        assert_eq!(n.search_menu(0, true, false), Some(SearchMenu::Windows(path(&n, 0), 1)));
+        assert_eq!(n.search_menu(0, true, false), Some(SearchMenu::Windows(path(&n, 0), 1, false)));
         assert!(n.page.picks.is_empty() && n.page.cursor == Some(0));
         // one result picked, Shift+right-click on it: Explorer's menu
         n.page.toggle_pick(1);
-        assert_eq!(n.search_menu(1, true, false), Some(SearchMenu::Windows(path(&n, 1), 1)));
+        assert_eq!(n.search_menu(1, true, false), Some(SearchMenu::Windows(path(&n, 1), 1, false)));
         // the menu key never opens Explorer's menu, nor does a plain right-click
         assert!(matches!(n.search_menu(1, true, true), Some(SearchMenu::Rows(_))));
         assert!(matches!(n.search_menu(1, false, false), Some(SearchMenu::Rows(ref t)) if t.picked == 1));
@@ -4165,7 +7276,7 @@ mod tests {
         let (pg, saved) = cleaners_page::tests::queued_saves_for_close();
         let mut n = next();
         n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
-        let writer = SettingsWriter::spawn(|_| Err("Couldn't save the settings: denied".into()), |_| {});
+        let writer = SettingsWriter::spawn(|_, _| Err("Couldn't save the settings: denied".into()), |_| {});
         writer.set(PLACE_KEY, "test".into());
         n.writer = Some(writer);
         let mut finished = false;

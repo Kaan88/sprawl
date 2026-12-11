@@ -511,7 +511,7 @@ impl Next {
     fn map_row_menu(&mut self, n: usize, x: f32, y: f32) {
         let Some(t) = self.page.map.tree() else { return };
         let path = t.path_of(n);
-        let target = Target { surface: Surface::Tree, paths: vec![path], picked: 1, on_scan: true };
+        let target = Target { surface: Surface::Tree, paths: vec![path], picked: 1, on_scan: true, search: None };
         self.open_row_menu(target, x, y, false);
     }
 

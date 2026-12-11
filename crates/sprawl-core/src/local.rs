@@ -183,6 +183,8 @@ extern "system" {
     fn RtlNtStatusToDosError(status: i32) -> u32;
     fn NtSetInformationFile(handle: *mut core::ffi::c_void, io: *mut IoStatus, info: *const core::ffi::c_void, len: u32, class: u32) -> i32;
     fn NtQueryVolumeInformationFile(handle: *mut core::ffi::c_void, io: *mut IoStatus, info: *mut core::ffi::c_void, len: u32, class: u32) -> i32;
+    fn NtQueryDirectoryFile(handle: *mut core::ffi::c_void, event: *mut core::ffi::c_void, apc: *mut core::ffi::c_void, context: *mut core::ffi::c_void,
+        io: *mut IoStatus, info: *mut core::ffi::c_void, len: u32, class: u32, single: u8, name: *const UnicodeString, restart: u8) -> i32;
 }
 
 /// Whether the volume `f` was opened on is reached through the network, asked of that handle
@@ -257,6 +259,38 @@ fn open_rel_with(dir: &File, name: &str, access: u32, share: u32, how: Dispositi
     }
     // SAFETY: a fresh handle from NtCreateFile.
     Ok((unsafe { File::from_raw_handle(h.cast()) }, status_block.info == 2))
+}
+
+/// Metadata of one plain file, queried through an open directory. No handle to the
+/// file itself is opened, so a writer may replace it even while this lookup is in progress.
+pub struct EntryMetadata {
+    pub id: Option<(u64, u128)>,
+    pub len: u64,
+    pub written_at: u64,
+}
+
+pub fn entry_metadata(folder: &File, name: &str) -> io::Result<EntryMetadata> {
+    check_plain(folder, Kind::Folder)?;
+    let wide = plain_name(name)?;
+    let name = UnicodeString { len: (wide.len() * 2) as u16, max: (wide.len() * 2) as u16, buf: wide.as_ptr() };
+    let mut io = IoStatus { status: 0, info: 0 };
+    // FILE_ID_EXTD_DIR_INFORMATION, including room for a name of up to 255 UTF-16 units.
+    let mut data = [0u64; 75];
+    let null = std::ptr::null_mut();
+    // SAFETY: the handle is synchronous, and the input name and output buffer live for the call.
+    let status = unsafe { NtQueryDirectoryFile(folder.as_raw_handle().cast(), null, null, null, &mut io,
+        data.as_mut_ptr().cast(), std::mem::size_of_val(&data) as u32, 60, 1, &name, 1) };
+    if status < 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32));
+    }
+    let attrs = data[7] as u32;
+    const UNAVAILABLE: u32 = crate::attr::DIRECTORY | crate::attr::REPARSE_POINT | 0x1000 | 0x0004_0000 | 0x0040_0000;
+    if io.info < 88 || attrs & UNAVAILABLE != 0 {
+        return Err(io::Error::other("Not a plain local file"));
+    }
+    let file_id = u128::from(data[9]) | (u128::from(data[10]) << 64);
+    let id = volume_id(folder).filter(|_| file_id != 0).map(|volume| (volume, file_id));
+    Ok(EntryMetadata { id, len: data[5], written_at: data[3] })
 }
 
 /// Attributes of an open handle (FILE_ATTRIBUTE_TAG_INFO).
@@ -729,6 +763,11 @@ impl Drop for OwnedDir {
 /// handle as itself (a link anywhere is an error, never followed) and held while it is read.
 /// None only when a name on the way, or the file, is genuinely not there. At most `max` bytes.
 pub fn read_checked(trusted: &Path, below: &[&str], name: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
+    read_checked_with(trusted, below, name, max, |_| ()).map(|read| read.map(|(bytes, ())| bytes))
+}
+
+/// Read a checked file and inspect its open handle before releasing it.
+pub fn read_checked_with<T>(trusted: &Path, below: &[&str], name: &str, max: u64, inspect: impl FnOnce(&File) -> T) -> io::Result<Option<(Vec<u8>, T)>> {
     use std::io::Read;
     let mut held = directory(trusted)?;
     for part in below {
@@ -747,7 +786,8 @@ pub fn read_checked(trusted: &Path, below: &[&str], name: &str, max: u64) -> io:
     let mut bytes = Vec::new();
     (&mut file).take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max { return Err(io::Error::other("The file is bigger than expected")); }
-    Ok(Some(bytes))
+    let inspected = inspect(&file);
+    Ok(Some((bytes, inspected)))
 }
 
 pub struct LocalFile {

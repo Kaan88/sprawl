@@ -28,6 +28,10 @@ pub struct Place {
     pub saved: Option<SystemTime>,
     /// Folders the read could not open.
     pub errors: u64,
+    /// It is the scan on screen (the header's), searched as "this scan": a new scan replaces it.
+    pub scan: bool,
+    /// The scan's own extensions, biggest first (at most 60), for what `ext:` suggests.
+    pub exts: Vec<String>,
 }
 
 impl Place {
@@ -49,7 +53,41 @@ pub struct Pending {
 pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
     let progress = sprawl_core::Progress::with_exclusions(skips);
     let tree = sprawl_core::scan_auto(folder, &progress).map_err(|e| e.to_string())?;
-    Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors })
+    Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: false, exts: Vec::new() })
+}
+
+/// The scan on screen as a place, read from its tree (the names, sizes and times a search needs).
+pub fn of_scan(tree: &sprawl_core::Tree) -> Place {
+    of_scan_until(tree, || true).expect("never stopped")
+}
+
+/// [`of_scan`], given up (None) as soon as `wanted` says the reading is no longer wanted (a
+/// newer one was asked for), including during index construction and extension counting.
+pub fn of_scan_until(tree: &sprawl_core::Tree, wanted: impl Fn() -> bool) -> Option<Place> {
+    let ix = Arc::new(CompactIndex::build_until(tree, &wanted)?);
+    let exts = extensions(&ix, &wanted)?;
+    Some(Place { ix, root: tree.root_path.clone(), saved: None, errors: tree.errors, scan: true, exts })
+}
+
+/// The 60 extensions that hold the most bytes of `ix`, biggest first, lower case; None when
+/// `wanted` stopped saying so on the way.
+fn extensions(ix: &CompactIndex, wanted: &dyn Fn() -> bool) -> Option<Vec<String>> {
+    let mut by: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for id in 1..ix.len() as u32 {
+        if id.is_multiple_of(4096) && !wanted() {
+            return None;
+        }
+        if ix.is_dir(id) {
+            continue;
+        }
+        let name = ix.name(id);
+        if let Some(d) = name.rfind('.').filter(|&d| d > 0 && d + 1 < name.len()) {
+            *by.entry(name[d + 1..].to_lowercase()).or_default() += ix.size(id);
+        }
+    }
+    let mut all: Vec<(String, u64)> = by.into_iter().collect();
+    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Some(all.into_iter().take(60).map(|(e, _)| e).collect())
 }
 
 /// The places to read at start: each folder given, or with none given the newest full saved
@@ -99,7 +137,7 @@ fn saved_scans(settings: &Settings) -> Vec<Pending> {
             label: format!("{} (saved {})", e.root.display(), sprawl_shell::format::fmt_time(e.taken)),
             read: Box::new(move || {
                 let tree = sprawl_advisor::history::load(&e).map_err(|x| x.to_string())?;
-                Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: e.root.clone(), saved: Some(e.taken), errors: tree.errors })
+                Ok(Place { ix: Arc::new(CompactIndex::build(&tree)), root: e.root.clone(), saved: Some(e.taken), errors: tree.errors, scan: false, exts: Vec::new() })
             }),
         })
         .collect()
@@ -110,12 +148,27 @@ fn saved_scans(settings: &Settings) -> Vec<Pending> {
 pub struct Hits {
     /// Which search it answers: the newest one asked for wins, older answers are dropped.
     pub gen: u64,
-    /// (place, item) in the sort order, at most the Search tab's cap (`searchMaxHits`).
+    /// The page's places as they were when it was asked ([`Page::place_gen`](crate::page::Page::place_gen)):
+    /// an answer from places that changed since is not taken, nor acted on.
+    pub place_gen: u64,
+    /// The words searched (the box's, without the `dc:` and `da:` words): the rows are the answer
+    /// to these, and act only while the box still holds them.
+    pub query: String,
+    /// The places it was searched in, as they were: `rows` index into these, and a scan or a
+    /// filter that changes the page's places meanwhile changes nothing about what these rows are.
+    pub places: Vec<Arc<Place>>,
+    /// (place, item) in the sort order: the scan's matches all, the other places' at most the
+    /// Search tab's cap (`searchMaxHits`).
     pub rows: Vec<(u32, u32)>,
     /// How many matched in all, files and folders, and the files' bytes.
     pub files: u64,
     pub folders: u64,
     pub bytes: u64,
+    /// When the cap kept fewer of the other places' matches than there are: how many it kept and
+    /// how many there are.
+    pub capped: Option<(u64, u64)>,
+    /// The items searched: those of the places searched, less what the overlap rules left out.
+    pub searched: u64,
     /// The first word the box could not understand, in the query's own words.
     pub error: Option<String>,
 }
@@ -123,6 +176,11 @@ pub struct Hits {
 impl Hits {
     pub fn total(&self) -> u64 {
         self.files + self.folders
+    }
+
+    /// The place and item of row `i` of the answer.
+    pub fn item(&self, row: (u32, u32)) -> Option<(&Place, u32)> {
+        self.places.get(row.0 as usize).map(|p| (&**p, row.1))
     }
 }
 
@@ -147,45 +205,33 @@ fn key(ix: &CompactIndex, id: u32, by: SortBy, desc: bool) -> Key {
     }
 }
 
-/// Searches every place for `text` and orders the matches. `None` when `cancel` was set on
-/// the way (a newer search has started).
-pub fn search(places: &[Arc<Place>], text: &str, (by, desc): (SortBy, bool), gen: u64, cancel: &AtomicBool) -> Option<Hits> {
-    let q = Query::parse(text);
-    let mut hits = Hits { gen, ..Hits::default() };
-    if q.is_empty() {
-        return Some(hits);
+/// What tells a search that a newer one has begun: the search worker's flag. A search asks it
+/// between its steps (`at` names the step) and every 4096 items of a long one, and gives up when
+/// it says so.
+pub trait Stop {
+    /// The flag the index's own search polls.
+    fn flag(&self) -> &AtomicBool;
+    /// Whether to give up now, at step `at`.
+    fn stop(&self, at: &'static str) -> bool {
+        let _ = at;
+        self.flag().load(std::sync::atomic::Ordering::Relaxed)
     }
-    if let Some(e) = q.errors().first() {
-        hits.error = Some(e.clone());
-        return Some(hits);
+}
+
+impl Stop for AtomicBool {
+    fn flag(&self) -> &AtomicBool {
+        self
     }
-    let mut lists: Vec<Vec<u32>> = Vec::with_capacity(places.len());
-    for p in places {
-        let mut ids = p.ix.search(&q, cancel)?;
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
-        }
-        for &id in &ids {
-            if p.ix.is_dir(id) {
-                hits.folders += 1;
-            } else {
-                hits.files += 1;
-                hits.bytes += p.ix.size(id);
-            }
-        }
-        p.ix.sort(&mut ids, by, desc);
-        lists.push(ids);
-    }
-    let cap = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::SEARCH_MAX_HITS) as usize;
-    if lists.len() == 1 {
-        hits.rows = lists[0].iter().take(cap).map(|&id| (0, id)).collect();
-        return Some(hits);
-    }
-    // several places: the first `cap` of the sorted lists, merged in the same order
+}
+
+/// The first `cap` rows of `lists` (each sorted already) merged in the same order, `None` when
+/// `cancel` was set on the way.
+fn merge(places: &[Arc<Place>], lists: &[Vec<(u32, u32)>], (by, desc): (SortBy, bool), cap: usize, cancel: &dyn Stop) -> Option<Vec<(u32, u32)>> {
+    let key_of = |row: (u32, u32)| key(&places[row.0 as usize].ix, row.1, by, desc);
     let mut pos = vec![0usize; lists.len()];
-    let head = |k: usize, at: usize| lists[k].get(at).map(|&id| key(&places[k].ix, id, by, desc));
-    let mut heads: Vec<Option<Key>> = (0..lists.len()).map(|k| head(k, 0)).collect();
-    while hits.rows.len() < cap {
+    let mut heads: Vec<Option<Key>> = lists.iter().map(|l| l.first().map(|&r| key_of(r))).collect();
+    let mut rows: Vec<(u32, u32)> = Vec::new();
+    while rows.len() < cap {
         let mut best: Option<usize> = None;
         for k in 0..lists.len() {
             let Some(h) = &heads[k] else { continue };
@@ -204,13 +250,117 @@ pub fn search(places: &[Arc<Place>], text: &str, (by, desc): (SortBy, bool), gen
             }
         }
         let Some(k) = best else { break };
-        hits.rows.push((k as u32, lists[k][pos[k]]));
+        rows.push(lists[k][pos[k]]);
         pos[k] += 1;
-        heads[k] = head(k, pos[k]);
-        if hits.rows.len().is_multiple_of(4096) && cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        heads[k] = lists[k].get(pos[k]).map(|&r| key_of(r));
+        if rows.len().is_multiple_of(4096) && cancel.stop("merge") {
             return None;
         }
     }
+    Some(rows)
+}
+
+/// The scan on screen's root, in the lower case the overlap rules compare.
+fn scan_root(places: &[Arc<Place>]) -> Option<String> {
+    places.iter().find(|p| p.scan).map(|p| sprawl_shell::search_places::norm(&p.root))
+}
+
+/// Searches every place for `text` and orders the matches, with the rules the WinUI front end
+/// has for places that overlap the scan on screen (`sprawl-shell/search_places.rs`): a saved scan
+/// of the scan's folder, or of a folder round it or inside it, is left out whole; so is any other
+/// place whose root is the scan's folder or inside it (the WinUI front end never offers the scan's
+/// own drive again); and what a place read at start holds of the scan's folder is left out, since
+/// the scan (or its filtered view) already says what is there. The scan's matches are all listed;
+/// the other places' are capped. `None` when `cancel` said a newer search has begun.
+pub fn search(places: &[Arc<Place>], text: &str, sort: (SortBy, bool), gen: u64, cancel: &dyn Stop) -> Option<Hits> {
+    let q = Query::parse(text);
+    let mut hits = Hits { gen, query: text.to_string(), ..Hits::default() };
+    if q.is_empty() {
+        return Some(hits);
+    }
+    if let Some(e) = q.errors().first() {
+        hits.error = Some(e.clone());
+        return Some(hits);
+    }
+    let cur = scan_root(places);
+    let (by, desc) = sort;
+    let mut scan_rows: Vec<(u32, u32)> = Vec::new();
+    let mut other_lists: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut others_total = 0u64;
+    for p in places {
+        if let Some(c) = cur.as_deref().filter(|_| !p.scan) {
+            let r = sprawl_shell::search_places::norm(&p.root);
+            if sprawl_shell::search_places::within(&r, c) || (p.saved.is_some() && sprawl_shell::search_places::within(c, &r)) {
+                continue;
+            }
+        }
+        let k = hits.places.len() as u32;
+        hits.places.push(p.clone());
+        let mut ids = p.ix.search(&q, cancel.flag())?;
+        let mut searched = p.items();
+        if cancel.stop("overlap") {
+            return None;
+        }
+        if let Some(c) = cur.as_deref().filter(|_| !p.scan) {
+            if let Some(r) = sprawl_shell::search_places::covered_until(&p.ix, c, || !cancel.stop("overlap walk"))? {
+                let mut kept = 0;
+                for n in 0..ids.len() {
+                    if n.is_multiple_of(4096) && cancel.stop("overlap filter") {
+                        return None;
+                    }
+                    if !r.contains(&ids[n]) {
+                        ids[kept] = ids[n];
+                        kept += 1;
+                    }
+                }
+                ids.truncate(kept);
+                searched = searched.saturating_sub(r.len() as u64);
+            }
+        }
+        hits.searched += searched;
+        for (n, &id) in ids.iter().enumerate() {
+            if n.is_multiple_of(4096) && cancel.stop("count") {
+                return None;
+            }
+            if p.ix.is_dir(id) {
+                hits.folders += 1;
+            } else {
+                hits.files += 1;
+                hits.bytes += p.ix.size(id);
+            }
+        }
+        if cancel.stop("sort") {
+            return None;
+        }
+        p.ix.sort(&mut ids, by, desc);
+        if cancel.stop("rows") {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(ids.len());
+        for (n, id) in ids.into_iter().enumerate() {
+            if n != 0 && n.is_multiple_of(4096) && cancel.stop("row conversion") {
+                return None;
+            }
+            rows.push((k, id));
+        }
+        if p.scan {
+            scan_rows = rows;
+        } else {
+            others_total += rows.len() as u64;
+            other_lists.push(rows);
+        }
+    }
+    let cap = sprawl_advisor::tuning::get(&sprawl_advisor::tuning::SEARCH_MAX_HITS) as usize;
+    let others = merge(&hits.places, &other_lists, sort, cap, cancel)?;
+    if (others.len() as u64) < others_total {
+        hits.capped = Some((others.len() as u64, others_total));
+    }
+    // the scan's rows are in order already: merged only with other places' rows
+    hits.rows = match (scan_rows.is_empty(), others.is_empty()) {
+        (true, _) => others,
+        (false, true) => scan_rows,
+        (false, false) => merge(&hits.places, &[scan_rows, others], sort, usize::MAX, cancel)?,
+    };
     Some(hits)
 }
 
@@ -271,5 +421,143 @@ mod tests {
         assert!(search(&places, "ext:bin", (SortBy::Size, true), 3, &cancel).is_none());
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// A stop that records the steps it was asked at, and says stop at `trip`.
+    struct Steps {
+        flag: AtomicBool,
+        seen: std::cell::RefCell<Vec<&'static str>>,
+        trip: Option<(&'static str, usize)>,
+        progress: std::cell::Cell<usize>,
+    }
+
+    impl Steps {
+        fn new(trip: Option<&'static str>) -> Steps {
+            Self::after(trip.map(|step| (step, 1)))
+        }
+
+        fn after(trip: Option<(&'static str, usize)>) -> Steps {
+            Steps { flag: AtomicBool::new(false), seen: Default::default(), trip, progress: Default::default() }
+        }
+    }
+
+    impl Stop for Steps {
+        fn flag(&self) -> &AtomicBool {
+            &self.flag
+        }
+        fn stop(&self, at: &'static str) -> bool {
+            self.seen.borrow_mut().push(at);
+            let Some((step, poll)) = self.trip else { return false };
+            if step != at {
+                return false;
+            }
+            self.progress.set(self.progress.get() + 1);
+            self.progress.get() == poll
+        }
+    }
+
+    #[test]
+    fn a_newer_search_stops_one_at_each_of_its_steps_and_the_scans_rows_are_not_merged_again() {
+        let dir = fixture("steps");
+        let place = Arc::new(scan(&dir, &[]).unwrap());
+        let all = Steps::new(None);
+        assert!(search(std::slice::from_ref(&place), "file:", (SortBy::Size, true), 1, &all).is_some());
+        let seen = all.seen.borrow().clone();
+        // after the overlap rules, while counting, before the sort, before the rows are made
+        for step in ["overlap", "count", "sort", "rows"] {
+            assert!(seen.contains(&step), "{step} in {seen:?}");
+            assert!(search(std::slice::from_ref(&place), "file:", (SortBy::Size, true), 1, &Steps::new(Some(step))).is_none(), "stopped at {step}");
+        }
+        // the scan on screen alone: its rows are in order already, and never merged again (a merge
+        // asks every 4096 rows)
+        let names: Vec<(String, u32, u64, bool)> = (0..5000).map(|i| (format!("f{i:05}.bin"), 0, 1 + i as u64, false)).collect();
+        let parts: Vec<(&str, usize, u64, bool)> = names.iter().map(|(n, p, s, d)| (n.as_str(), *p as usize, *s, *d)).collect();
+        let tree = crate::listing::tests::tree_of(&parts);
+        let live = Arc::new(of_scan(&tree));
+        let steps = Steps::new(None);
+        let hits = search(std::slice::from_ref(&live), "file:", (SortBy::Size, true), 2, &steps).unwrap();
+        assert_eq!(hits.rows.len(), 5000);
+        assert!(!steps.seen.borrow().contains(&"merge"), "{:?}", steps.seen.borrow().iter().filter(|s| **s == "merge").count());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reading_of_the_scan_overtaken_by_a_newer_one_stops_while_it_counts_the_extensions() {
+        let names: Vec<String> = (0..9000).map(|i| format!("f{i:05}.e{}", i % 7)).collect();
+        let parts: Vec<(&str, usize, u64, bool)> = names.iter().map(|n| (n.as_str(), 0, 3, false)).collect();
+        let tree = crate::listing::tests::tree_of(&parts);
+        assert!(of_scan_until(&tree, || false).is_none(), "not wanted before construction");
+        let asked = std::cell::Cell::new(0);
+        CompactIndex::build_until(&tree, || {
+            asked.set(asked.get() + 1);
+            true
+        }).unwrap();
+        let indexing = asked.replace(0);
+        let wanted = || {
+            asked.set(asked.get() + 1);
+            asked.get() <= indexing + 1
+        };
+        assert!(of_scan_until(&tree, wanted).is_none());
+        assert_eq!(of_scan_until(&tree, || true).map(|p| p.exts.len()), Some(7));
+    }
+
+    #[test]
+    fn the_worker_can_stop_during_overlap_walk_filtering_and_row_conversion() {
+        let names: Vec<String> = (0..9_000).map(|i| format!("f{i:05}.bin")).collect();
+        let mut parts: Vec<_> = names.iter().map(|n| (n.as_str(), 0, 1, false)).collect();
+        let covered = parts.len() + 1;
+        parts.push(("covered", 0, 0, true));
+        parts.extend(names.iter().map(|n| (n.as_str(), covered, 1, false)));
+        let mut tree = crate::listing::tests::tree_of(&parts);
+        tree.root_path = PathBuf::from(r"X:\");
+        let startup = Arc::new(Place { scan: false, ..of_scan(&tree) });
+        let mut live_tree = crate::listing::tests::tree_of(&[]);
+        live_tree.root_path = PathBuf::from(r"X:\covered");
+        let live = Arc::new(of_scan(&live_tree));
+        let places = [startup, live];
+
+        // Three polls while looking for the folder and three while walking its subtree.
+        // The filter sees 18,000 matches, and row conversion still has 9,000 after filtering.
+        let missed: Vec<_> = [("overlap walk", 6), ("overlap filter", 3), ("row conversion", 2)].into_iter().filter(|&(step, poll)| {
+            let stop = Steps::after(Some((step, poll)));
+            let answer = search(&places, "file:", (SortBy::Size, true), 1, &stop);
+            answer.is_some() || stop.progress.get() != poll
+        }).collect();
+        assert!(missed.is_empty(), "did not stop at these phases and polls: {missed:?}");
+        let all = search(&places, "file:", (SortBy::Size, true), 1, &Steps::new(None)).unwrap();
+        assert_eq!(all.files, 9_000);
+    }
+
+    #[test]
+    fn an_obsolete_scan_read_stops_while_building_the_index() {
+        let names: Vec<String> = (0..9_000).map(|i| format!("f{i:05}.bin")).collect();
+        let parts: Vec<_> = names.iter().map(|n| (n.as_str(), 0, 1, false)).collect();
+        let tree = crate::listing::tests::tree_of(&parts);
+        let polls = std::cell::Cell::new(0);
+        let wanted = || {
+            polls.set(polls.get() + 1);
+            polls.get() != 2
+        };
+        assert!(of_scan_until(&tree, wanted).is_none(), "poll the newer reading during construction");
+        assert_eq!(polls.get(), 2);
+        polls.set(0);
+        assert!(of_scan_until(&tree, || {
+            polls.set(polls.get() + 1);
+            true
+        }).is_some());
+        // The wide child list, the main traversal and the extension count all poll.
+        assert!(polls.get() >= 8, "{} polls", polls.get());
+    }
+
+    #[test]
+    fn a_place_read_at_start_inside_the_scans_folder_is_left_out_whole() {
+        let dir = fixture("inside");
+        let live = Arc::new(of_scan(&sprawl_core::scan_auto(&dir, &sprawl_core::Progress::new()).unwrap()));
+        let sub = Arc::new(scan(&dir.join("docs"), &[]).unwrap());
+        let hits = search(&[live.clone(), sub.clone()], "file:", (SortBy::Size, true), 1, &AtomicBool::new(false)).unwrap();
+        assert_eq!((hits.files, hits.rows.len()), (3, 3), "docs' two files once, from the scan");
+        assert_eq!(hits.searched, live.items(), "the folder inside it was not searched");
+        assert!(hits.rows.iter().all(|&(k, _)| k == 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

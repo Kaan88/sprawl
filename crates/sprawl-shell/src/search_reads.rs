@@ -315,6 +315,12 @@ pub fn search_scan(tree: &Tree, index: &Index, q: &Query, dates: ReadDates, canc
 
 /// The settled search's empty-results panel, including ways to widen the search.
 pub fn none_message(q: &str, has_scan: bool, drives: &[String], reads: &Reads, filter: Option<&str>) -> String {
+    none_message_with(q, has_scan, drives, reads, filter, true)
+}
+
+/// [`none_message`] for a front end that can (`add_drives`) or cannot yet add a drive with
+/// Search in: one that cannot does not offer it as a way to widen the search.
+pub fn none_message_with(q: &str, has_scan: bool, drives: &[String], reads: &Reads, filter: Option<&str>, add_drives: bool) -> String {
     // `dc:`/`da:` search only the scan on screen: naming other drives as searched would
     // say the dates had been checked there too
     let place = match (has_scan, drives.is_empty() || !places_searched(&reads.dates)) {
@@ -323,7 +329,7 @@ pub fn none_message(q: &str, has_scan: bool, drives: &[String], reads: &Reads, f
         _ => drives.join(", "),
     };
     let mut ways = vec!["check the words", "take a filter off (a lit button under the box, or its words in the box)"];
-    if drives.is_empty() && places_searched(&reads.dates) {
+    if add_drives && drives.is_empty() && places_searched(&reads.dates) {
         ways.push("add a drive with Search in");
     }
     let mut s = none_headline(q, &place, reads);

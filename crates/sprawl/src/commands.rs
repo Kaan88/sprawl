@@ -1656,7 +1656,19 @@ pub(crate) fn path_refusal(path: &std::path::Path) -> Option<String> {
 /// an entry that only names an item found anywhere ([`sprawl_advisor::safety::found_by_name`])
 /// doesn't refuse, unless the path is in AppData ([`sprawl_advisor::safety::Never::place_hit`]).
 pub(crate) fn path_refusal_with(path: &std::path::Path, named_ok: bool) -> Option<String> {
-    if sprawl_advisor::exclusions::intersects(path, &sprawl_advisor::exclusions::configured()) {
+    path_refusal_by(path, sprawl_advisor::exclusions::configured, |s| {
+        let never = sprawl_advisor::safety::Never::default_list();
+        if !never.complete() { return Err(()); }
+        Ok(if named_ok { never.place_hit(s) } else { never.hit(s) }.map(str::to_owned))
+    })
+}
+
+pub(crate) fn path_refusal_by(
+    path: &std::path::Path,
+    exclusions: impl FnOnce() -> Vec<std::path::PathBuf>,
+    protected: impl FnOnce(&str) -> Result<Option<String>, ()>,
+) -> Option<String> {
+    if sprawl_advisor::exclusions::intersects(path, &exclusions()) {
         return Some("This path contains or is inside a folder excluded in Settings > Scanning.".into());
     }
     let s = path.display().to_string();
@@ -1664,14 +1676,11 @@ pub(crate) fn path_refusal_with(path: &std::path::Path, named_ok: bool) -> Optio
     if !path.is_absolute() || s.contains(['*', '?']) || bad_seg {
         return Some(format!("Sprawl won't delete a path written like this:\n{s}"));
     }
-    let never = sprawl_advisor::safety::Never::default_list();
-    if !never.complete() {
-        return Some("Sprawl couldn't work out where Windows keeps its own folders, so it won't delete anything.".into());
+    match protected(&s) {
+        Err(()) => Some("Sprawl couldn't work out where Windows keeps its own folders, so it won't delete anything.".into()),
+        Ok(Some(p)) => Some(format!("{s}\n\nis protected (it matches {p}). Deleting it could break Windows, an app or your profile.")),
+        Ok(None) => None,
     }
-    if let Some(p) = if named_ok { never.place_hit(&s) } else { never.hit(&s) } {
-        return Some(format!("{s}\n\nis protected (it matches {p}). Deleting it could break Windows, an app or your profile."));
-    }
-    None
 }
 /// The warning put at the top of a hand-picked Delete's question when what goes is, or holds,
 /// items on the never-list only by their name: up to five (path and entry), then how many more;
