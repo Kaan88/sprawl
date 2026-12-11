@@ -162,7 +162,7 @@ pub fn pending(folders: &[PathBuf], profile: bool) -> Vec<Pending> {
         .map(|f| {
             let folder = f.clone();
             Pending { label: f.display().to_string(), read: Box::new(move || {
-                stamped_folder(&folder, sprawl_shell::drives::volume_stamp, || {
+                stamped_folder(&folder, sprawl_shell::drives::scan_stamp, || {
                     let skips = if profile { sprawl_advisor::exclusions::configured() } else { Vec::new() };
                     scan(&folder, &skips)
                 })
@@ -485,7 +485,7 @@ mod tests {
     #[test]
     fn a_startup_folder_keeps_the_stamp_taken_while_reading_it() {
         use sprawl_shell::drives::VolumeStamp;
-        let stamp = VolumeStamp { root: r"D:\".into(), identity: Some((9, "fixture".into())) };
+        let stamp = VolumeStamp { root: r"D:\".into(), identity: Some((9, "fixture".into())), network: None };
         let folder = Path::new(r"D:\Work");
         let mut tree = crate::listing::tests::tree_of(&[("report.pdf", 0, 10, false)]);
         tree.root_path = folder.into();

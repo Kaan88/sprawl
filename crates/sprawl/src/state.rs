@@ -348,7 +348,7 @@ impl State {
             return;
         }
         // a new scan would replace the tree the clean-up is checking and rescanning
-        if self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.update.applying {
+        if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.update.applying {
             text(&self.root, "FootLeft", "A file operation is running: scan again when it has finished.");
             return;
         }
@@ -533,7 +533,7 @@ impl State {
                         timing("scan: from Scan to done", job.started);
                         // Settings > General, "After a scan": open the Advisor (not for a
                         // stopped scan, nor in a screenshot run)
-                        if self.settings.num("afterScan") == Some(1.0) && !job.progress.is_cancelled() && self.shot.is_none()
+                        if sprawl_shell::navigation::open_advisor_after_scan(self.settings.num("afterScan"), job.progress.is_cancelled(), self.shot.is_some())
                             && (self.view != View::Advisor || self.advisor.cleaners_tab_on()) {
                             self.command("TabAdvisor");
                         }
@@ -589,7 +589,7 @@ impl State {
             }
         }
         // Sprawl's own deletes (a clean-up, or Delete in the tree) aren't changes from outside
-        let running = self.advisor.cleanup.running.is_some();
+        let running = self.advisor.cleanup.running().is_some();
         self.own_deletes.retain(|(_, at)| running || at.elapsed().as_secs() < 120);
         if !self.own_deletes.is_empty() {
             seen.retain(|p| {
@@ -1041,14 +1041,14 @@ impl State {
                     }
                     // dev: render a synthetic successful result; never run a cleanup.
                     "preventiondemo" => {
-                        self.advisor.cleanup.done = Some(crate::cleanup::Done {
+                        self.advisor.cleanup.set_done(Some(crate::cleanup::Done {
                             freed: 128 << 20, items: 2,
                             // as a run whose record couldn't be saved shows it (R11)
                             summary: "== demo\r\n".into(), log: Some(Err("screenshot runs save nothing".into())),
                             prevention: ["dev.npm-cache", "win.user-temp"].iter()
                                 .filter_map(|id| sprawl_advisor::prevention::for_rule(id)).collect(),
                             ..Default::default()
-                        });
+                        }));
                         self.render_advisor();
                     }
                     // dev: a sample AI answer in the chat, to see the Markdown drawn; nothing is sent

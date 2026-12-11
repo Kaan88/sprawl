@@ -270,7 +270,8 @@ fn cleanup_scope_in(id: &str, path: &Path, command: &str, nvm_settings: Option<&
 /// Everything F2 finds in `tree` (empty when the toolchains' folders aren't in it). `apps`
 /// are the installed apps, for the versions only their uninstaller removes (.NET, Python).
 pub fn find(tree: &Tree, projects: &[crate::projects::Project], apps: &[crate::facts::App]) -> Vec<Finding> {
-    if tree.method == sprawl_core::ScanMethod::Csv { return Vec::new(); }
+    // its version managers' settings and folders are read from disk
+    if tree.method == sprawl_core::ScanMethod::Csv || !crate::live::may("version managers") { return Vec::new(); }
     let pins = pins(tree, projects);
     let mut out = rust(tree, &pins);
     out.extend(node(tree, &pins));

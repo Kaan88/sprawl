@@ -97,16 +97,29 @@ pub struct ScanCache {
     arrivals: Arrivals,
     /// The order File View keeps its list in, which the worker makes the list in.
     pub files_sort: (usize, bool),
+    types_sort: (usize, bool),
     runner: Runner,
 }
 
 impl Default for ScanCache {
     fn default() -> ScanCache {
-        ScanCache { made: Vec::new(), pending: Vec::new(), arrivals: Arrivals::default(), files_sort: sprawl_shell::tables_logic::DEFAULT_SORTS.files, runner: Runner::Threads }
+        ScanCache { made: Vec::new(), pending: Vec::new(), arrivals: Arrivals::default(), files_sort: sprawl_shell::tables_logic::DEFAULT_SORTS.files, types_sort: sprawl_shell::tables_logic::DEFAULT_SORTS.exts, runner: Runner::Threads }
     }
 }
 
 impl ScanCache {
+    pub fn export_type_rows(&mut self, tree: &Arc<Tree>) -> Vec<sprawl_shell::tables_logic::ExtRow> {
+        use sprawl_shell::tables_logic::{ext_rows, sort_ext_rows};
+
+        self.take_arrivals();
+        let mut rows = self.made.iter().find(|(t, _)| Arc::ptr_eq(t, tree)).map_or_else(|| {
+            let alloc: Vec<_> = tree.nodes.iter().map(|n| n.allocated).collect();
+            ext_rows(tree, &alloc)
+        }, |(_, scan)| scan.exts.clone());
+        sort_ext_rows(&mut rows, self.types_sort);
+        rows
+    }
+
     pub fn shared() -> Rc<RefCell<ScanCache>> {
         Rc::new(RefCell::new(ScanCache::default()))
     }
@@ -651,6 +664,7 @@ impl<V: Listing> ViewBody<V> {
     /// part of it.)
     fn handle(&mut self, event: &Event, mods: Mods, now: Instant, pane: Rect, f: &Frame) -> Handled {
         self.ensure(f.tree);
+        self.fit_type_sort(pane);
         let mut out = Handled { took: Took::Unused, redraw: false, cursor: None };
         // the columns' menu is a popup: it takes the pointer and the keys while it is open
         if self.view.grid().col_menu.is_some() {
@@ -692,7 +706,12 @@ impl<V: Listing> ViewBody<V> {
                 out.took = if took == Took::Unused { Took::Used } else { took };
             }
             Event::Release { x, y, button } => {
+                let before = self.view.types().sort;
                 let r = self.view.release(pane, *x, *y, *button);
+                let after = self.view.types().sort;
+                if before != after {
+                    self.cache.borrow_mut().types_sort = after;
+                }
                 out.took = self.react(&mut out.redraw, r, false, false);
             }
             Event::Wheel { dy, .. } => {
@@ -714,12 +733,23 @@ impl<V: Listing> ViewBody<V> {
             Event::Key(k) if matches!(k.name, Some(KeyName::F(4 | 6 | 8))) => {}
             Event::Key(k) => {
                 // Shift+F10 is the menu key's twin
-                let r = if k.name == Some(KeyName::F(10)) && k.mods.shift { self.view.menu_key(pane) } else { self.view.key(pane, k) };
-                out.took = self.react(&mut out.redraw, r, k.name == Some(KeyName::F(10)), false);
+                let menu = k.name.as_ref().and_then(|name| crate::table_keys::key(name, k.mods)) == Some(crate::table_keys::Action::Menu);
+                let r = if menu { self.view.menu_key(pane) } else { self.view.key(pane, k) };
+                out.took = self.react(&mut out.redraw, r, menu, false);
             }
             _ => {}
         }
         self.finish(out)
+    }
+
+    fn fit_type_sort(&mut self, pane: Rect) {
+        let width = listing::panes(pane).1.w;
+        if width <= 0.0 { return; }
+        let mut cache = self.cache.borrow_mut();
+        let types = self.view.types_mut();
+        types.fit(width);
+        types.set_sort(cache.types_sort);
+        cache.types_sort = types.sort;
     }
 
     fn finish(&mut self, out: Handled) -> Handled {
@@ -734,6 +764,7 @@ impl<V: Listing> ViewBody<V> {
 impl<V: Listing> Body for ViewBody<V> {
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
         self.ensure(f.tree);
+        self.fit_type_sort(pane);
         let bars = (self.bar.active().0, self.types_bar.active().0);
         self.view.draw(p, &skin(f), pane, bars);
     }
@@ -954,7 +985,7 @@ impl<V: Listing> Body for ViewBody<V> {
             }
             ViewCmd::CopyInfo => {
                 let Some(scan) = self.view.scan() else { return Done { refused: true, ..Done::default() } };
-                let text = commands_logic::copy_info(&scan.tree, &scan.alloc, &self.view.copy_rows(), |_| true, listing::size);
+                let text = commands_logic::copy_info(&scan.tree, self.view.copy_rows().into_iter().map(|r| r.0), listing::size);
                 Done { redraw: true, copy: Some((text, "Copied the visible rows to the clipboard".into())), ..Done::default() }
             }
             other => match self.view.tree_command(other, pane) {
@@ -990,7 +1021,7 @@ mod tests {
     fn with_frame<R>(tree: Option<&Arc<Tree>>, f: impl FnOnce(&Frame) -> R) -> R {
         let (pal, ink) = (look::palette(true, false), look::ink(true));
         let view = View { w: 1360.0, h: 860.0, active: true, maximized: false, caret_on: false, bar_active: false };
-        f(&Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree, focused: true })
+        f(&Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree, focused: true, whole: None, began: None, scan_id: 0, scanning: false, filtered: false })
     }
 
     #[test]
@@ -1017,6 +1048,28 @@ mod tests {
         t.tree_changed(None);
         with_frame(None, |fr| t.command(ViewCmd::Layout, PANE, fr));
         assert!(t.view.scan().is_none());
+    }
+
+    #[test]
+    fn f1s_tree_shortcuts_expand_pick_and_open_the_row_menu() {
+        let mut body = super::tree(&Settings::default(), ScanCache::queued());
+        let tree = fixture();
+        with_frame(Some(&tree), |frame| {
+            wait_for_scan(&mut body, frame);
+            let press = |name, mods| Event::Key(mdshared_ui::host::KeyPress { name: Some(name), mods, text: None, repeat: false });
+            let now = Instant::now();
+            assert_eq!(body.view.rows().count(), 4);
+            let star = press(KeyName::Char('*'), Mods::default());
+            assert!(body.handle(&star, Mods::default(), now, PANE, frame).redraw);
+            assert_eq!(body.view.rows().count(), 9);
+
+            let ctrl = Mods { ctrl: true, ..Mods::default() };
+            assert!(body.handle(&press(KeyName::Char('a'), ctrl), ctrl, now, PANE, frame).redraw);
+            assert_eq!(body.view.picks.marked().len(), 9);
+            let shift = Mods { shift: true, ..Mods::default() };
+            let out = body.handle(&press(KeyName::F(10), shift), shift, now, PANE, frame);
+            assert!(matches!(out.took, Took::RowMenu { by_key: true, .. }));
+        });
     }
 
     #[test]
@@ -1344,6 +1397,111 @@ mod tests {
     fn an_empty_file_types_table_leaves_escape_to_others() {
         let mut types = Types::new(None);
         assert!(!types.key(Rect::new(0.0, 0.0, 400.0, 300.0), &KeyName::Escape));
+    }
+
+    #[test]
+    fn file_types_export_uses_the_last_header_sort_from_either_view() {
+        let cache = ScanCache::queued();
+        let settings = Settings::default();
+        let mut tree_view = super::tree(&settings, cache.clone());
+        let mut file_view = super::files(&settings, cache.clone());
+        let tree = Arc::new(crate::listing::tests::tree_of(&[("a.txt", 0, 30, false), ("b.bin", 0, 10, false)]));
+        let mut n = crate::Next::new(crate::page::Page::new(true, false, &settings, false), None, Vec::new(), true, None, crate::Marks::default());
+        n.page.scan_cache = cache;
+        n.page.tree = Some(tree.clone());
+        let dir = sprawl_core::local::OwnedDir::create_in(&std::env::temp_dir(), "sprawl-types-sort").unwrap();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(1360, 860);
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let header = listing::geo(listing::panes(PANE).1).header;
+        let (x, y) = (header.x + 48.0, header.cy());
+        let press = Event::Press { x, y, button: Button::Left, clicks: 1 };
+        let release = Event::Release { x, y, button: Button::Left };
+        let now = Instant::now();
+        with_frame(Some(&tree), |frame| {
+            wait_for_scan(&mut tree_view, frame);
+            Body::paint(&mut tree_view, &mut painter, PANE, frame);
+            tree_view.handle(&press, Mods::default(), now, PANE, frame);
+            tree_view.handle(&release, Mods::default(), now, PANE, frame);
+            assert_eq!(tree_view.view.types().sort, (1, false));
+            wait_for_scan(&mut file_view, frame);
+            Body::paint(&mut file_view, &mut painter, PANE, frame);
+            assert_eq!(file_view.view.types().rows[0].ext, "bin");
+        });
+        for (tab, minute) in [(crate::page::FILES_TAB, "10.00"), (crate::page::SEARCH_TAB, "10.01")] {
+            n.page.tab = tab;
+            n.export_file_types(dir.path(), minute);
+            let csv = std::fs::read_to_string(dir.path().join(format!("Sprawl file types {minute}.csv"))).unwrap();
+            assert!(csv.lines().nth(1).unwrap().starts_with("\"bin\","));
+        }
+        with_frame(Some(&tree), |frame| {
+            file_view.handle(&press, Mods::default(), now, PANE, frame);
+            file_view.handle(&release, Mods::default(), now, PANE, frame);
+            Body::paint(&mut tree_view, &mut painter, PANE, frame);
+            assert_eq!(tree_view.view.types().sort, (1, true));
+        });
+        n.page.tab = crate::page::TREE_TAB;
+        n.export_file_types(dir.path(), "10.02");
+        let csv = std::fs::read_to_string(dir.path().join("Sprawl file types 10.02.csv")).unwrap();
+        assert!(csv.lines().nth(1).unwrap().starts_with("\"txt\","));
+    }
+
+    fn types_with_different_size_and_alloc_order() -> Arc<Tree> {
+        let mut tree = crate::listing::tests::tree_of(&[("a.bin", 0, 30, false), ("b.txt", 0, 10, false)]);
+        tree.nodes[2].allocated = 128;
+        Arc::new(tree)
+    }
+
+    #[test]
+    fn file_types_export_keeps_the_effective_sort_after_resize() {
+        let cache = ScanCache::queued();
+        cache.borrow_mut().types_sort = (5, true);
+        let mut view = super::files(&Settings::default(), cache.clone());
+        let tree = types_with_different_size_and_alloc_order();
+        let wide = Rect { w: 1800.0, ..PANE };
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(1920, 860);
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        with_frame(Some(&tree), |frame| {
+            wait_for_scan(&mut view, frame);
+            Body::paint(&mut view, &mut painter, wide, frame);
+            assert_eq!(view.view.types().sort, (5, true));
+            assert_eq!(view.view.types().rows[0].ext, "txt");
+            let csv = commands_logic::export_types(&cache.borrow_mut().export_type_rows(&tree));
+            assert!(csv.lines().nth(1).unwrap().starts_with("\"txt\","));
+
+            Body::paint(&mut view, &mut painter, PANE, frame);
+            assert_eq!(view.view.types().sort, (4, true));
+            assert_eq!(view.view.types().rows[0].ext, "bin");
+            let csv = commands_logic::export_types(&cache.borrow_mut().export_type_rows(&tree));
+            assert!(csv.lines().nth(1).unwrap().starts_with("\"bin\","));
+
+            Body::paint(&mut view, &mut painter, wide, frame);
+            assert_eq!(view.view.types().sort, (4, true));
+        });
+    }
+
+    #[test]
+    fn file_types_swatch_header_keeps_pane_and_csv_order() {
+        let cache = ScanCache::queued();
+        let mut view = super::tree(&Settings::default(), cache.clone());
+        let tree = types_with_different_size_and_alloc_order();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(1360, 860);
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        with_frame(Some(&tree), |frame| {
+            wait_for_scan(&mut view, frame);
+            Body::paint(&mut view, &mut painter, PANE, frame);
+            let before = commands_logic::export_types(&cache.borrow_mut().export_type_rows(&tree));
+            let header = listing::geo(listing::panes(PANE).1).header;
+            let (x, y) = (header.x + 10.0, header.cy());
+            let now = Instant::now();
+            view.handle(&Event::Press { x, y, button: Button::Left, clicks: 1 }, Mods::default(), now, PANE, frame);
+            view.handle(&Event::Release { x, y, button: Button::Left }, Mods::default(), now, PANE, frame);
+            assert_eq!(view.view.types().sort, (4, true));
+            assert_eq!(view.view.types().rows[0].ext, "bin");
+            assert_eq!(commands_logic::export_types(&cache.borrow_mut().export_type_rows(&tree)), before);
+        });
     }
 
     #[test]

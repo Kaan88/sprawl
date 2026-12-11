@@ -403,7 +403,8 @@ impl Picks {
     pub fn click(&mut self, rows: &impl RowNodes, k: usize, ctrl: bool, shift: bool) {
         self.touch();
         let n = rows.node(k);
-        if shift {
+        let pick = crate::table_keys::pick(ctrl, shift);
+        if pick == crate::table_keys::Pick::Range {
             let from = self.selected_listed(rows).and_then(|s| rows.row_of(s)).unwrap_or(k);
             let (a, b) = (from.min(k), from.max(k));
             self.marked = (a..=b).map(|i| rows.node(i)).collect();
@@ -412,7 +413,7 @@ impl Picks {
             }
             return;
         }
-        if ctrl {
+        if pick == crate::table_keys::Pick::Toggle {
             // the first Ctrl+click picks the row the keyboard was on too; later ones only toggle
             if self.marked.is_empty() {
                 if let Some(s) = self.selected_listed(rows) {
@@ -850,24 +851,27 @@ impl Grid {
 pub fn bar_event(bar: &mut BarPointer, rows: &Rows, area: Rect, event: &Event, now: Instant) -> (BarOutcome, Option<f32>) {
     let mut vp = Viewport::new((0.0, f64::from(rows.content())), (0.0, f64::from(rows.view)));
     vp.offset.1 = f64::from(rows.scroll);
-    let bars = (rows.thumb(area), None);
+    let out = bar_pointer_event(bar, &mut vp, (rows.thumb(area), None), event, now);
+    let scrolled = out.scrolled.then(|| rows.clamp_scroll(vp.offset.1 as f32));
+    (out, scrolled)
+}
+
+pub fn bar_pointer_event(bar: &mut BarPointer, vp: &mut Viewport, bars: scroll::Bars, event: &Event, now: Instant) -> BarOutcome {
     let changed = |c: bool| {
         let mut out = BarOutcome::default();
         out.changed = c;
         out
     };
-    let out = match event {
-        Event::Press { x, y, button: Button::Left, .. } => bar.press(&mut vp, bars, *x, *y, now),
+    match event {
+        Event::Press { x, y, button: Button::Left, .. } => bar.press(vp, bars, *x, *y, now),
         Event::Release { x, y, button: Button::Left } => bar.release(bars, *x, *y),
         Event::Press { x, y, .. } => bar.other_press_taken(bars, *x, *y),
         Event::Release { x, y, .. } => bar.other_release(bars, *x, *y),
-        Event::PointerMove { x, y } => bar.pointer_move(&mut vp, bars, *x, *y),
+        Event::PointerMove { x, y } => bar.pointer_move(vp, bars, *x, *y),
         Event::PointerLeave => changed(bar.leave()),
         Event::Focus(false) | Event::PressLost { .. } => changed(bar.cancel()),
         _ => BarOutcome::default(),
-    };
-    let scrolled = out.scrolled.then(|| rows.clamp_scroll(vp.offset.1 as f32));
-    (out, scrolled)
+    }
 }
 
 /// A pane's card: its shadow, then the fill and the line round it.
@@ -914,7 +918,7 @@ fn types_table(mode: u8) -> Table {
         Column::new(T_TYPE, "File Type", 120.0).min(90.0).flex(1.0),
         Column::new(T_PERCENT, "Percent", 96.0).min(80.0).align(Align::Center),
         Column::new(T_SIZE, "Size", 80.0).min(64.0).align(Align::Right),
-        Column::new(T_ALLOC, "Allocated", 80.0).min(64.0).align(Align::Right),
+        Column::new(T_ALLOC, "Allocated", 100.0).min(96.0).align(Align::Right),
         Column::new(T_FILES, "Files", 70.0).min(50.0).align(Align::Right),
     ]);
     // the columns a narrow pane leaves out, as `ext_cols_of` does
@@ -971,8 +975,16 @@ impl Types {
         self.table.set_sort(Some(Sort { column: self.sort.0 as u32, descending: self.sort.1 }));
     }
 
+    pub fn set_sort(&mut self, sort: (usize, bool)) {
+        let sort = logic::ext_sort_for(self.mode, sort);
+        if sort != self.sort {
+            self.sort = sort;
+            self.sorted();
+        }
+    }
+
     /// Which columns a pane `width` wide shows (`ext_mode_for`), and the table made for them.
-    fn fit(&mut self, width: f32) {
+    pub(crate) fn fit(&mut self, width: f32) {
         let mode = logic::ext_mode_for(f64::from(width));
         if mode != self.mode {
             self.mode = mode;
@@ -1071,10 +1083,8 @@ impl Types {
         if !card.contains(x, y) {
             return false;
         }
-        if self.table.hit(g.header, x, y).is_some() {
-            if self.table.press(g.header, x, y).is_some() {
-                self.header_down = true;
-            }
+        if self.table.press_movable(g.header, x, y).is_some() {
+            self.header_down = true;
             return true;
         }
         if let Some(i) = self.row_rows(&g).row_at(g.rows, x, y) {
@@ -1096,7 +1106,11 @@ impl Types {
             _ => return true,
         };
         let c = self.table.columns().get(k).map_or(0, |c| c.id as usize);
-        self.sort = logic::next_sort(c, EXTS[c].key(), self.sort);
+        let key = EXTS[c].key();
+        if key == logic::Key::None {
+            return true;
+        }
+        self.sort = logic::next_sort(c, key, self.sort);
         self.sorted();
         true
     }
@@ -1115,6 +1129,9 @@ impl Types {
     pub fn key(&mut self, card: Rect, name: &KeyName) -> bool {
         // no types, no keys: Esc goes on to whoever else wants it (`ext_key` of the WinUI front end)
         if self.rows.is_empty() {
+            return false;
+        }
+        if !matches!(crate::table_keys::key(name, Default::default()), Some(crate::table_keys::Action::Move(_) | crate::table_keys::Action::Escape)) {
             return false;
         }
         let Some(code) = vk(name) else { return false };

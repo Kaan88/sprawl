@@ -154,6 +154,9 @@ fn wide_dir(root: &Path) -> Vec<u16> {
 /// Fixed drives: (letter, total, free) bytes.
 #[cfg(windows)]
 pub fn fixed_drives() -> Vec<(char, u64, u64)> {
+    if !crate::live::may("fixed drives") {
+        return Vec::new();
+    }
     #[link(name = "kernel32")]
     extern "system" {
         fn GetLogicalDrives() -> u32;

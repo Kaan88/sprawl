@@ -43,6 +43,17 @@ pub struct Frame<'a> {
     pub tree: Option<&'a Arc<Tree>>,
     /// The body has the keyboard (the window has it, and no box or the menu bar does).
     pub focused: bool,
+    /// The whole scan (never the filter's view of it), when it began, and whether a scan runs:
+    /// what the Advisor looks at and checks a clean-up against.
+    pub whole: Option<&'a Arc<Tree>>,
+    pub began: Option<std::time::SystemTime>,
+    /// The scan on screen by the window's scan generation (0: none): what a clean-up's
+    /// rescans are tagged with.
+    pub scan_id: u64,
+    pub scanning: bool,
+    /// A filter is on: its view on screen, or a new scan held for its view (then `tree` is
+    /// None). The Advisor gives no advice while it is.
+    pub filtered: bool,
 }
 
 /// What a picture's run asks of a view (`--expand`, `--pick`, `--pick-run`, `--sort`, `--show`,
@@ -61,6 +72,9 @@ pub struct Picture {
     /// The Cleaners page's steps (`--cleaners <step>`, repeatable; see
     /// `CleanersPage::picture_steps`).
     pub cleaners: Vec<String>,
+    /// The Advisor page's steps (`--advisor <step>`, repeatable; see
+    /// `AdvisorPage::picture_steps`).
+    pub advisor: Vec<String>,
 }
 
 /// The rows a command acts on, as a body keeps them: three different sets, which a command must
@@ -103,6 +117,22 @@ pub enum Took {
     /// The body took it, and has a setting of its own to keep (the columns it was left with):
     /// the settings key and its line, written through the window's settings code.
     Saved(&'static str, String),
+    /// The body took it, and asks the window to show tab `n` (the Advisor's Application caches
+    /// open the Cleaners tab).
+    Tab(usize),
+}
+
+/// What a body asks of the window between its own events (on a wake): a redraw, the scan
+/// brought up to date after a clean-up (each path read again, or None when it is gone), the
+/// window closed now that a clean-up asked to stop for a close has stopped.
+#[derive(Default)]
+pub struct Background {
+    pub redraw: bool,
+    pub rescans: Vec<(PathBuf, Option<Tree>)>,
+    /// The scan the clean-up ran on (the window's scan generation): the rescans go into that
+    /// scan only, never into one that replaced it.
+    pub rescans_scan: Option<u64>,
+    pub close: bool,
 }
 
 /// A command of the menu bar or the row menu that acts on a view's rows.
@@ -284,6 +314,38 @@ pub trait Body {
         None
     }
 
+    /// Between events, on the window's wakes, whether or not the tab is shown: a clean-up's
+    /// progress and end are taken in here.
+    fn background(&mut self) -> Background {
+        Background::default()
+    }
+
+    /// The window is asked to close. `ask(title, text, button)` puts the window's question and
+    /// says whether `button` was pressed. True when the window stays open for now (a clean-up was
+    /// asked to stop after the item in hand, and [`background`](Self::background) says when to
+    /// close; or the user kept it open).
+    fn hold_close(&mut self, _ask: &mut dyn FnMut(&str, &str, &str) -> bool) -> bool {
+        false
+    }
+
+    /// What the body asks the window to say in its footer, whichever tab is shown (taken once):
+    /// a close it called off, and why.
+    fn take_said(&mut self) -> Option<String> {
+        None
+    }
+
+    /// A clean-up or another file operation (an uncompress) of the body's runs: the window
+    /// starts no scan and opens no Windows menu meanwhile.
+    fn file_op_running(&self) -> bool {
+        false
+    }
+
+    /// The body has a review sheet open over it: Settings doesn't open over it (a setting saved
+    /// there could change what the sheet's consents were given for).
+    fn sheet_open(&self) -> bool {
+        false
+    }
+
     /// The body shows a table of the scan's files and folders, which the file commands (Copy
     /// file and size info, Select Parent, Expand All) act on.
     fn has_table(&self) -> bool {
@@ -448,6 +510,46 @@ impl Slot {
         }
     }
 
+    /// The slot's [`Body::background`].
+    pub fn background(&mut self) -> Background {
+        match self {
+            Slot::Built(b) => b.background(),
+            _ => Background::default(),
+        }
+    }
+
+    /// The slot's [`Body::file_op_running`].
+    pub fn file_op_running(&self) -> bool {
+        match self {
+            Slot::Built(b) => b.file_op_running(),
+            _ => false,
+        }
+    }
+
+    /// The slot's [`Body::sheet_open`].
+    pub fn sheet_open(&self) -> bool {
+        match self {
+            Slot::Built(b) => b.sheet_open(),
+            _ => false,
+        }
+    }
+
+    /// The slot's [`Body::take_said`].
+    pub fn take_said(&mut self) -> Option<String> {
+        match self {
+            Slot::Built(b) => b.take_said(),
+            _ => None,
+        }
+    }
+
+    /// The slot's [`Body::hold_close`].
+    pub fn hold_close(&mut self, ask: &mut dyn FnMut(&str, &str, &str) -> bool) -> bool {
+        match self {
+            Slot::Built(b) => b.hold_close(ask),
+            _ => false,
+        }
+    }
+
     /// The slot's [`Body::stamp`]; a placeholder never changes.
     pub fn stamp(&self) -> u64 {
         match self {
@@ -457,12 +559,23 @@ impl Slot {
     }
 }
 
-/// The tab bodies in `page::TABS` order. Tree View and File View share the map's scan cache,
-/// and the Cleaners body follows this run's policy for profile reads and writes.
+/// The slots in the tab row's order (`page::TABS`): Tree View, File View, the Advisor and
+/// Cleaners built, Search as it is. Tree View and File View share the map's scan cache. The
+/// Advisor holds the Cleaners page: the ticks, the memory and the clean-up are one for both.
+/// `policy`: what this run lets the two pages read and write.
 pub fn slots_with(settings: &Settings, policy: crate::cleaners_page::Policy, cache: std::rc::Rc<std::cell::RefCell<crate::views_body::ScanCache>>) -> Vec<Slot> {
     let mut cleaners = crate::cleaners_page::CleanersPage::with_policy(policy);
     cleaners.settings(settings);
-    vec![Slot::built(crate::views_body::tree(settings, cache.clone())), Slot::built(crate::views_body::files(settings, cache)), Slot::Placeholder, Slot::built(cleaners), Slot::Search]
+    let shared = std::rc::Rc::new(std::cell::RefCell::new(cleaners));
+    let mut advisor = crate::advisor_page::AdvisorPage::new(shared.clone());
+    advisor.apply_settings(settings);
+    vec![
+        Slot::built(crate::views_body::tree(settings, cache.clone())),
+        Slot::built(crate::views_body::files(settings, cache)),
+        Slot::built(advisor),
+        Slot::built(crate::advisor_page::CleanersTab(shared)),
+        Slot::Search,
+    ]
 }
 
 #[cfg(test)]
@@ -482,7 +595,7 @@ mod tests {
         let mut s = slots_with(&Settings::default(), crate::cleaners_page::Policy::SEALED, crate::views_body::ScanCache::shared());
         assert_eq!(s.len(), crate::page::TABS.len());
         assert_eq!(s.iter().position(Slot::is_search), Some(crate::page::SEARCH_TAB));
-        assert!(s[0].body().is_some() && s[1].body().is_some() && s[2].body().is_none() && s[3].body().is_some());
+        assert!(s[0].body().is_some() && s[1].body().is_some() && s[2].body().is_some() && s[3].body().is_some());
         s[2] = Slot::built(Blank);
         assert!(s[2].body().is_some());
         assert_eq!((s[2].stamp(), s[4].stamp()), (7, 0));

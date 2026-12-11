@@ -131,7 +131,7 @@ impl Next {
         let m = &mut self.page.map;
         let busy = m.update(slot.w, slot.h, now);
         let updated = started.elapsed();
-        let covered = menu_needs_picture(self.page.menu_bounds(), slot);
+        let covered = self.page.help_card.is_some() || menu_needs_picture(self.page.menu_bounds(), slot);
         let m = &mut self.page.map;
         let target = cx.map_layer(m);
         let mut layer = !covered && !cx.frosted() && !m.waiting() && target != MapLayer::Absent && m.layer_retry.ready();
@@ -309,10 +309,7 @@ impl Next {
                 return;
             }
             MapHover::Bar(item @ (BarItem::More | BarItem::Paint)) => return self.map_open_menu(item),
-            MapHover::Bar(BarItem::Tweaks) => {
-                self.page.said = Some("Tweaks (the treemap's settings) is not available here yet.".into());
-                return;
-            }
+            MapHover::Bar(BarItem::Tweaks) => return,
             MapHover::Bar(BarItem::History) => {
                 let off = self.page.settings.bool("snapshots") != Some(true);
                 if let Some(said) = m.hist_toggle(off) {
@@ -352,6 +349,7 @@ impl Next {
             mdshared_ui::platform::double_click_time(), |name, due| cx.timer_at(name, due));
         match redraw {
             Redraw::All => cx.request_redraw_all(),
+            Redraw::Tweaks => self.run(cx, Cmd::Tweaks),
             Redraw::Room(r) => cx.request_redraw(r),
             Redraw::Nothing => {}
         }
@@ -376,7 +374,7 @@ impl Next {
 
     /// The pointer over the map's room (the bar, the map, the History panel): true when the
     /// event was the map's.
-    fn map_event(&mut self, view: &View, now: Instant, event: &Event, interval: Duration) -> (bool, Redraw) {
+    pub(crate) fn map_event(&mut self, view: &View, now: Instant, event: &Event, interval: Duration) -> (bool, Redraw) {
         let previous = if matches!(event, Event::Press { .. }) { self.map_press_due.take() } else { None };
         let mut redraw = Redraw::Nothing;
         if self.page.filter_input.menu_open() || self.page.input.menu_open() {
@@ -511,6 +509,9 @@ impl Next {
                     return (false, redraw);
                 }
                 if let Some(fired) = m.armed.release(over.as_ref()) {
+                    if fired == MapHover::Bar(BarItem::Tweaks) {
+                        return (true, Redraw::Tweaks);
+                    }
                     self.map_fire(now, fired);
                     redraw = Redraw::All;
                     return (true, redraw);
@@ -680,6 +681,7 @@ pub(crate) enum Redraw {
     /// the map's slot.
     Room(Rect),
     All,
+    Tweaks,
 }
 
 /// A pointer move over the map: when only the map's hover changed, its room is drawn again; the
@@ -857,6 +859,19 @@ mod tests {
         assert!(n.page.map.layer_retry.exhausted());
         assert_eq!(host.frame(&mut n).0, Some((slot, false)));
         assert!(host.read_back);
+    }
+
+    #[test]
+    fn help_cards_draw_over_the_map_without_a_composition_layer() {
+        let (mut n, slot) = map_window(Mode::Map);
+        let mut host = Headless::new();
+        host.layer = MapLayer::Ready(1);
+        assert_eq!(host.frame(&mut n).0, Some((slot, true)));
+        n.page.help_card = Some(crate::help::Card::new(crate::help::Content::Shortcuts));
+        assert_eq!(host.frame(&mut n).0, Some((slot, false)));
+        assert!(host.read_back);
+        n.page.help_card = None;
+        assert_eq!(host.frame(&mut n).0, Some((slot, true)));
     }
 
     #[test]
@@ -1249,7 +1264,7 @@ mod tests {
         let (mut n, _) = map_window(Mode::Galaxy);
         let path = n.page.map.tree().unwrap().path_of(2);
         let root = drive_root(&path).unwrap();
-        let disk = |serial| VolumeStamp { root: root.clone(), identity: Some((serial, "fixture".into())) };
+        let disk = |serial| VolumeStamp { root: root.clone(), identity: Some((serial, "fixture".into())), network: None };
         n.scan_volume = Some(disk(1));
         let target = n.map_row_target(2).unwrap();
         n.scan_volume = Some(disk(2));

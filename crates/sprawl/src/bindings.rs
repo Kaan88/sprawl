@@ -50537,7 +50537,11 @@ pub mod Microsoft {
                         *mut super::super::super::super::Windows::System::VirtualKey,
                     )
                         -> windows_core::HRESULT,
-                    KeyStatus: usize,
+                    pub KeyStatus: unsafe extern "system" fn(
+                        *mut core::ffi::c_void,
+                        *mut super::super::super::super::Windows::UI::Core::CorePhysicalKeyStatus,
+                    )
+                        -> windows_core::HRESULT,
                     pub Handled: unsafe extern "system" fn(
                         *mut core::ffi::c_void,
                         *mut bool,
@@ -50809,6 +50813,20 @@ pub mod Microsoft {
                         unsafe {
                             let mut result__ = core::mem::zeroed();
                             (windows_core::Interface::vtable(self).Key)(
+                                windows_core::Interface::as_raw(self),
+                                &mut result__,
+                            )
+                            .map(|| result__)
+                        }
+                    }
+                    pub fn KeyStatus(
+                        &self,
+                    ) -> windows_core::Result<
+                        super::super::super::super::Windows::UI::Core::CorePhysicalKeyStatus,
+                    > {
+                        unsafe {
+                            let mut result__ = core::mem::zeroed();
+                            (windows_core::Interface::vtable(self).KeyStatus)(
                                 windows_core::Interface::as_raw(self),
                                 &mut result__,
                             )
@@ -54965,6 +54983,31 @@ pub mod Windows {
                 windows_core::imp::ConstBuffer::from_slice(b"struct(Windows.UI.Color;u1;u1;u1;u1)");
             const NAME: windows_core::imp::ConstBuffer =
                 windows_core::imp::ConstBuffer::from_slice(b"Windows.UI.Color");
+        }
+        pub mod Core {
+            #[repr(C)]
+            #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+            pub struct CorePhysicalKeyStatus {
+                pub RepeatCount: u32,
+                pub ScanCode: u32,
+                pub IsExtendedKey: bool,
+                pub IsMenuKeyDown: bool,
+                pub WasKeyDown: bool,
+                pub IsKeyReleased: bool,
+            }
+            impl windows_core::imp::TypeKind for CorePhysicalKeyStatus {
+                type TypeKind = windows_core::imp::CopyType;
+            }
+            impl windows_core::RuntimeType for CorePhysicalKeyStatus {
+                const SIGNATURE: windows_core::imp::ConstBuffer =
+                    windows_core::imp::ConstBuffer::from_slice(
+                        b"struct(Windows.UI.Core.CorePhysicalKeyStatus;u4;u4;b1;b1;b1;b1)",
+                    );
+                const NAME: windows_core::imp::ConstBuffer =
+                    windows_core::imp::ConstBuffer::from_slice(
+                        b"Windows.UI.Core.CorePhysicalKeyStatus",
+                    );
+            }
         }
         pub mod Xaml {
             pub mod Interop {

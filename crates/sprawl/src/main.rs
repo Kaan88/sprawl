@@ -315,7 +315,7 @@ pub(crate) fn launch() -> windows_core::Result<()> {
     // closing mid clean-up asks first (what is gone stays gone; the rest is left as it was)
     // (Sprawl's own box doesn't block: the close is called off, and "Close anyway" exits)
     win32::on_close(hwnd, || {
-        if with(|s| s.advisor.cleanup.running.is_some() || s.advisor.deleting.is_some() || s.advisor.wiping.is_some()) == Some(true) {
+        if with(|s| s.advisor.cleanup.running().is_some() || s.advisor.deleting.is_some() || s.advisor.wiping.is_some()) == Some(true) {
             with(|s| s.ask_close());
             return false;
         }
@@ -449,7 +449,7 @@ pub(crate) fn launch() -> windows_core::Result<()> {
         let restart = a.advisor && first.is_some();
         // dev: a screenshot run reads no settings; SPRAWL_START_TAB=n stands for "Open Sprawl on"
         let choice = s.settings.num("startTab").or_else(|| s.shot.as_ref().and(std::env::var("SPRAWL_START_TAB").ok()).and_then(|v| v.parse().ok()));
-        let tab = look::start_tab(look::start_choice(choice), s.settings.get("lastTab"), first.is_some(), restart);
+        let tab = sprawl_shell::navigation::start_tab(sprawl_shell::navigation::start_choice(choice), s.settings.get("lastTab"), first.is_some(), restart);
         if restart {
             // ticks only become ticks for findings of the new report; the review still asks
             s.advisor.cleanup.carry_over(a.ticks.iter().take(500).map(|p| crate::cleanup::key(p)).collect(), a.ticks_left);

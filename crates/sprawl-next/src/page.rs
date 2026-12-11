@@ -12,6 +12,7 @@
 //! Deliberately not here: the map and the other tabs' pages (the port's later steps), and every
 //! command that deletes, renames or moves a file.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -58,21 +59,21 @@ pub const TITLE: &str = "Sprawl";
 pub const SIZE: (f32, f32) = (1360.0, 860.0);
 pub const MIN_SIZE: (f32, f32) = (900.0, 560.0);
 
-/// The tab row, in the WinUI front end's order (the About tab it hides is left out). Only
-/// Search has a page in this build; the others are slots (`tabs.rs`).
+/// The visible tabs, in the WinUI front end's order.
 pub const TABS: [&str; 5] = ["Tree View", "File View", "Advisor", "Cleaners", "Search"];
 pub const SEARCH_TAB: usize = 4;
 /// Tree View's and File View's tabs.
 pub const TREE_TAB: usize = 0;
 pub const FILES_TAB: usize = 1;
+pub const ADVISOR_TAB: usize = 2;
+/// About is entered through Help and has no tab button.
+pub const ABOUT_TAB: usize = TABS.len();
 /// The Cleaners tab, in `TABS`.
 pub const CLEANERS_TAB: usize = 3;
 /// A result row's height, logical px.
 pub const ROW_H: f32 = 28.0;
 /// The height of the controls in the search row.
 const CTL_H: f32 = field::HEIGHT;
-/// The tip under the box while nothing is wrong, for what this build does.
-const HINT_HERE: &str = "Enter goes to the results: Enter there opens, Esc comes back here.   ? lists everything the box understands.";
 /// The room a chip's arrow takes at its right end.
 const CHIP_ARROW: f32 = 18.0;
 /// The widest a chip is (its text is cut to fit).
@@ -174,6 +175,7 @@ pub enum Hover {
     Drive,
     Scan,
     Rescan,
+    Coverage,
     /// The filter box's clear button.
     FilterClear,
     /// Search's filter chips (by their place in [`CHIPS`]), the Filter chip, the "?" and the saved
@@ -449,19 +451,32 @@ pub struct Page {
     pub filter_input: FieldInput,
     /// Each tab's body, in the order of [`TABS`].
     pub slots: Vec<Slot>,
+    pub scan_cache: Rc<RefCell<crate::views_body::ScanCache>>,
     /// The count pill each tab shows, when its page has one to show (the Advisor's findings,
     /// the Cleaners' cleaners; those pages bring them).
     pub counts: [Option<u64>; 5],
     /// The row menu, while it is open.
     pub row_menu: Option<RowMenu>,
+    pub help_card: Option<crate::help::Card>,
+    pub about_scroll: crate::help::Scroll,
     /// The scan on screen, whole, and the filter box's view of it while a filter is on (its
     /// pattern with it).
     pub tree: Option<Arc<Tree>>,
     pub filtered: Option<(String, Arc<Tree>)>,
+    /// When the scan on screen began to be read (for a CSV, when the file was written, if
+    /// earlier): a clean-up leaves alone anything newer (the WinUI front end's `scan_began`).
+    pub began: Option<std::time::SystemTime>,
+    /// The scan on screen, by the window's scan generation (0: none yet): a clean-up's rescans
+    /// go into the scan they were made for only. A clean-up's edit of it keeps it.
+    pub scan_id: u64,
     /// A new scan came while the filter box has text: the views show nothing, and the status
     /// line says it is filtering, until the box's view of the new scan is made. (The whole of
     /// it is never shown under a box that asks for less.)
     pub held: bool,
+    /// The filter pattern being made on a thread, if one is: until its view lands, the scan on
+    /// screen counts as filtered for what advises on it (the Advisor), though the views keep
+    /// what they show meanwhile.
+    pub filtering: Option<String>,
     /// The window's title: "[the scan's root]  -  Sprawl", or Sprawl alone.
     pub title: String,
     /// The map under the pane (its bar, the 3D frame and what is drawn over it).
@@ -530,6 +545,8 @@ impl Page {
             ui: SearchUi::default(),
             table,
             col_menu: None,
+            help_card: None,
+            about_scroll: crate::help::Scroll::default(),
             scroll: 0.0,
             places: Vec::new(),
             reading: Vec::new(),
@@ -557,12 +574,16 @@ impl Page {
             show_header: ticks.header,
             filter: FramedField::new().with_placeholder(FILTER_HINT).with_undo(),
             filter_input: FieldInput::new().menu_look(menu_look()),
-            slots: tabs::slots_with(settings, policy, cache),
+            slots: tabs::slots_with(settings, policy, cache.clone()),
+            scan_cache: cache,
             counts: [None; 5],
             row_menu: None,
             tree: None,
             filtered: None,
+            began: None,
+            scan_id: 0,
             held: false,
+            filtering: None,
             title: TITLE.into(),
             map,
             search_map: false,
@@ -700,7 +721,7 @@ impl Page {
 
     /// The Map button requests the Search map. Options > Show > Map still controls its tiles.
     pub fn map_room(&self) -> MapRoom {
-        let views = self.tab == TREE_TAB || self.tab == FILES_TAB;
+        let views = matches!(self.tab, TREE_TAB | FILES_TAB | ABOUT_TAB);
         let search = self.on_search();
         if !sprawl_shell::commands_logic::map_room(!views && !search, search, self.search_map, ||
             views && self.tree.is_none() && self.header.job.is_none())
@@ -728,6 +749,11 @@ impl Page {
                 body.tree_changed(shown.as_ref());
             }
         }
+    }
+
+    /// A filter is on: its view is on screen, a new scan waits for it, or it is being made.
+    pub fn filter_on(&self) -> bool {
+        self.held || self.filtered.is_some() || self.filtering.is_some()
     }
 
     /// The scan on screen as the views show it: the filter's view while a filter is on, and
@@ -1468,7 +1494,7 @@ impl Page {
         // the busy bar of a scan runs by itself: a new step of it every 33 ms while one is running
         hd.job.as_ref().map(|j| Instant::now().saturating_duration_since(j.started).as_millis() / 33).hash(&mut h);
         (&self.title, self.filter.text(), self.focus == Focus::Filter, self.filter.clear_held(), self.counts).hash(&mut h);
-        (self.tree.as_ref().map(Arc::as_ptr), self.filtered.as_ref().map(|(f, _)| f.clone()), self.held, self.slots.get(self.tab).map(Slot::stamp)).hash(&mut h);
+        (self.tree.as_ref().map(Arc::as_ptr), self.filtered.as_ref().map(|(f, _)| f.clone()), self.held, self.filtering.is_some(), self.slots.get(self.tab).map(Slot::stamp)).hash(&mut h);
         // the map: a new frame of it, what the pointer is on, its panels
         self.map.stamp().hash(&mut h);
         h.finish()
@@ -1572,13 +1598,13 @@ impl Page {
             Some(Hover::Tab(i)) => Some(i),
             _ => None,
         };
-        let state = UnderlineState { selected: Some(self.tab), hovered: tab_of(self.hover), pressed: tab_of(self.armed.held().copied()).filter(|_| self.armed.held() == self.hover.as_ref()), focused: None };
+        let state = UnderlineState { selected: (self.tab < TABS.len()).then_some(self.tab), hovered: tab_of(self.hover), pressed: tab_of(self.armed.held().copied()).filter(|_| self.armed.held() == self.hover.as_ref()), focused: None };
         let row = Rect::new(l.tabs.x, l.tabs.y, (l.filter.x - 16.0 - l.tabs.x).max(0.0), l.tabs.h);
         self.tab_rects = match anim {
             Some(anim) => segments::draw_segments_underline_animated(p, &pal, anim, "tabs", row, &tabs, state),
             None => segments::draw_segments_underline(p, &pal, row, &tabs, state),
         };
-        let filter_focused = self.focus == Focus::Filter && v.active && !self.strip.is_active();
+        let filter_focused = self.focus == Focus::Filter && v.active && !self.strip.is_active() && self.help_card.is_none();
         let flook = field::Look { focused: filter_focused, hovered_clear: self.hover == Some(Hover::FilterClear), pressed_clear: self.filter.clear_held(), high_contrast: self.high_contrast, ..field::Look::default() };
         // on the window's ground, its placeholder and clear button in the quiet ink, as the
         // mockup's filter box
@@ -1596,11 +1622,13 @@ impl Page {
         }
         if self.on_search() {
             self.paint_search(p, v, &l, &strip);
+        } else if self.tab == ABOUT_TAB {
+            crate::help::about(p, l.pane, &pal, self.logo.as_ref(), &mut self.about_scroll);
         } else {
             let shown = self.shown_tree().cloned();
-            let focused = v.active && self.focus == Focus::Rows && !self.strip.is_active()
+            let focused = v.active && self.focus == Focus::Rows && !self.strip.is_active() && self.help_card.is_none()
                 && self.col_menu.is_none() && self.row_menu.is_none() && !self.header.drive.is_open();
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused };
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused, whole: self.tree.as_ref(), began: self.began, scan_id: self.scan_id, scanning: self.header.job.is_some(), filtered: self.filter_on() };
             if let Some(slot) = self.slots.get_mut(self.tab) {
                 // with no footer, what the window said shows in the page's own bar
                 if slot.hides_footer() {
@@ -1675,8 +1703,9 @@ impl Page {
             }
         }
         let shown = self.shown_tree().cloned();
+        let filtered = self.filter_on();
         if let Some(slot) = self.slots.get_mut(self.tab) {
-            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false };
+            let f = Frame { view: v, pal: &pal, ink: &ink, high_contrast: self.high_contrast, icon_face: self.icon_face, tree: shown.as_ref(), focused: false, whole: self.tree.as_ref(), began: self.began, scan_id: self.scan_id, scanning: self.header.job.is_some(), filtered };
             slot.paint_menu(p, v.w, v.h, &f);
         }
         if let Some(m) = &mut self.row_menu {
@@ -1690,6 +1719,9 @@ impl Page {
         // the room scrolls and never opens upwards over its own title.
         self.map.paint_menu(p, &mpal, window);
         menu_strip::draw_menus(p, &mpal, &mut self.strip, Rect::new(0.0, l.menu.y, v.w, (v.h - l.menu.y).max(0.0)));
+        if let Some(card) = &mut self.help_card {
+            card.paint(p, window, &pal, &ink, self.high_contrast);
+        }
     }
 
     /// The Search page inside the pane.
@@ -1792,11 +1824,7 @@ impl Page {
         let word = format!("Search in: {scope}");
         p.text(Face::Ui, 12.0, l.scope.x + 10.0, l.scope.cy(), &word, pal.muted, (l.scope.w - 34.0).max(0.0));
         p.icon(glyph::DOWN, 10.0, l.scope.right() - 14.0, l.scope.cy(), pal.muted);
-        let (mut hint, bad_hint) = parsed.hint.clone();
-        // the shared tip promises Ctrl+Enter (show in the tree), which this build has not got yet
-        if hint.starts_with("Enter goes to the results") {
-            hint = HINT_HERE.to_string();
-        }
+        let (hint, bad_hint) = parsed.hint.clone();
         p.text(Face::Ui, 12.0, l.hint.x, l.hint.cy(), &hint, if bad_hint { pal.warn } else { pal.faint }, l.hint.w);
 
         // the results: the header, the rows, the bar

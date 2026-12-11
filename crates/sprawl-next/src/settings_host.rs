@@ -27,14 +27,28 @@ use std::path::PathBuf;
 use mdshared_ui::chrome;
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::host::{Button, Cx, Event};
+use sprawl_shell::prefs::Sec;
 use sprawl_shell::settings::Settings;
 
+use crate::menus::Cmd;
 use crate::page::{caption, Hover, Page, View};
 use crate::settings_data::{self, Env, Store};
 use crate::settings_page::{Outcome, SettingsPage, FIND_TIMER, SCROLL};
 use crate::settings_rows::Act;
 use super::{explorer, Msg, Next};
 use mdshared_ui::chrome::WinButton;
+
+pub fn command_section(cmd: Cmd) -> Option<Sec> {
+    match cmd {
+        Cmd::Settings => Some(Sec::General),
+        Cmd::Tweaks => Some(Sec::Map),
+        _ => None,
+    }
+}
+
+fn section_index(section: Sec) -> usize {
+    Sec::ALL.iter().position(|&s| s == section).unwrap_or(0)
+}
 
 /// The window's title while Settings is open.
 /// What the Theme page asks of the system, behind a seam so that no test touches the real
@@ -57,6 +71,8 @@ impl ThemeIo {
 }
 
 pub const TITLE: &str = "Settings  -  Sprawl";
+/// What a press on Settings says while a review sheet is open.
+pub const SETTINGS_OVER_REVIEW: &str = "Close the review first (Back): Settings can change what it shows.";
 
 /// Where the page's Save writes: the user's own settings file only in a real window (one that
 /// may write settings at all); never in a picture or a timing run.
@@ -178,10 +194,30 @@ fn folder(var: &str) -> Option<PathBuf> {
 }
 
 impl Next {
-    /// Options > Settings... and Ctrl+Shift+S: the page opens over the window, on General.
-    pub(crate) fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.settings_open.is_some() {
-            return;
+    /// Opens Settings on General or the requested section. An open draft stays staged.
+    pub(crate) fn open_settings(&mut self, cx: &mut Cx<'_, Msg>, section: Sec) {
+        let opened = self.open_settings_section(section, platform_dark(), env_of);
+        if opened {
+            cx.set_title("Settings - Sprawl");
+        }
+        cx.request_redraw_all();
+    }
+
+    /// [`open_settings`](Self::open_settings) but the window's title and redraw: true when the
+    /// page opened (an open page goes to the section asked for instead).
+    pub(crate) fn open_settings_section(&mut self, section: Sec, system_dark: bool, env: impl FnOnce(&Page) -> Env) -> bool {
+        let sec = section_index(section);
+        if let Some(sp) = &mut self.settings_open {
+            if !sp.closing() {
+                sp.open(sec);
+            }
+            return false;
+        }
+        // not over a review: a setting saved there (the Recycle Bin) would change what its
+        // consents were given for
+        if let Some(why) = self.settings_refused() {
+            self.page.said = Some(why.into());
+            return false;
         }
         // whatever popup was open is closed; the tab under keeps all it had
         self.page.strip.close();
@@ -192,14 +228,18 @@ impl Next {
         if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
             body.hide();
         }
-        let env = env_of(&self.page);
-        let mut sp = build(self.page.settings.clone(), env, store_for(self.saves), 0, &self.page, platform_dark());
+        let env = env(&self.page);
+        let mut sp = build(self.page.settings.clone(), env, store_for(self.saves), sec, &self.page, system_dark);
         // Save writes through the window's one settings writer, after what the menus asked for
         sp.draft.writer = self.draft_writer();
         self.settings_open = Some(sp);
         self.title_before = Some(std::mem::replace(&mut self.page.title, TITLE.into()));
-        cx.set_title("Settings - Sprawl");
-        cx.request_redraw_all();
+        true
+    }
+
+    /// Why Settings doesn't open now: a review sheet is open on the tab shown.
+    pub(crate) fn settings_refused(&self) -> Option<&'static str> {
+        self.page.slots.get(self.page.tab).is_some_and(|s| s.sheet_open()).then_some(SETTINGS_OVER_REVIEW)
     }
 
     /// Back or Cancel: the page is dropped, the saved light or dark and the title come back.
@@ -381,11 +421,25 @@ impl Next {
         Some(saved_mode(&saved))
     }
 
+    /// The Settings page's window-level shortcuts, before the focused setting takes keys.
+    pub(crate) fn settings_key(&mut self, event: &Event) -> bool {
+        let Some((Cmd::Tweaks, repeat)) = super::window_shortcut(event) else { return false };
+        let Some(sp) = &mut self.settings_open else { return false };
+        if !repeat && !sp.closing() {
+            sp.open(section_index(Sec::Map));
+        }
+        true
+    }
+
     /// While the page is open it has every event but the title row's: the caption buttons and
     /// the drag. True when the event was answered.
     pub(crate) fn settings_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.settings_open.is_none() {
             return false;
+        }
+        if self.settings_key(event) {
+            cx.request_redraw_all();
+            return true;
         }
         let (w, _) = cx.size();
         match event {

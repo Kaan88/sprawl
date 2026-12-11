@@ -291,7 +291,7 @@ impl State {
 
     /// A Delete, Overwrite, uncompress, wipe or clean-up is running.
     fn file_op_running(&self) -> bool {
-        self.advisor.file_op() || self.advisor.cleanup.running.is_some()
+        self.advisor.file_op() || self.advisor.cleanup.running().is_some()
     }
 
     /// Read the `dc:`/`da:` words of what is typed into [`Search::reads`]: the query without

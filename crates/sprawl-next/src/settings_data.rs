@@ -330,11 +330,11 @@ pub fn is_admin(key: &str) -> bool {
 /// - what the preview would save and not act on, where it has the thing they change: the
 ///   results table's columns (it keeps its own), the other drives Search may read (its Search reads none of
 ///   them, and a write of the drive keys would also reset another window's Off list and the
-///   legacy switch), where it opens, what a scan ends on, and the map (it has none).
+///   legacy switch), and showing the map from this section.
 pub fn not_wired(key: &str) -> bool {
     is_admin(key)
         || matches!(key, "aiWebLookup" | "communityFetch" | "oExplorer" | "ai" | "mcp" | "oAlwaysAdmin")
-        || matches!(key, "searchColumns" | "startTab" | "afterScan" | "oTreemap")
+        || matches!(key, "searchColumns" | "oTreemap")
 }
 
 /// Why a setting is fixed, in the words its row gives.
@@ -343,7 +343,7 @@ pub fn not_wired_reason(key: &str) -> &'static str {
         k if is_admin(k) => "Set in Sprawl running as administrator",
         "oAlwaysAdmin" | "oExplorer" | "communityFetch" | "aiWebLookup" => "Not available here: change it in Sprawl",
         "searchColumns" => "Not available here: this preview's results keep their own columns",
-        "startTab" | "afterScan" | "oTreemap" => "Not available here: this preview does not act on it",
+        "oTreemap" => "Not available here: this preview does not act on it",
         _ => "Not available here",
     }
 }
@@ -1078,7 +1078,7 @@ pub(crate) mod tests {
         // a light or dark the window does not know is Like Windows, as the window reads it
         assert_eq!(d.get("theme"), "0");
         assert_eq!(saved_mode(&d.settings), 0);
-        for k in ["oAlwaysAdmin", "adminClaudeCode", "oExplorer", "searchColumns", "startTab", "afterScan", "oTreemap"] {
+        for k in ["oAlwaysAdmin", "adminClaudeCode", "oExplorer", "searchColumns", "oTreemap"] {
             assert!(not_wired(k), "{k}");
         }
     }

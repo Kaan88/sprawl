@@ -8,8 +8,7 @@
 //! the setting's default); the two switches this build has (Show > Header and Scan as Soon as
 //! a Drive Is Picked) change them.
 //!
-//! Every shortcut a working row shows is a key in [`shortcut`], which the application asks
-//! with the menus closed, as the WinUI front end's bar holds its accelerators.
+//! The closed-menu shortcuts and the F1 card use the same bindings as the command rows.
 //!
 //! Deliberately not here: what a command does (the application's, in `main.rs`), and the
 //! tick of "Add Scan with Sprawl to Explorer", which the WinUI front end reads from the
@@ -50,9 +49,14 @@ pub enum Cmd {
     CopyPath,
     /// File, Export to .CSV file... (Ctrl+Shift+E): the scan on screen, in WizTree's format.
     ExportCsv,
+    /// File, Export File Types to CSV file... (Ctrl+Shift+X).
+    ExportTypes,
     Exit,
     /// Options, Settings... (Ctrl+Shift+S): the Settings page over the window.
     Settings,
+    Tweaks,
+    About,
+    Shortcuts,
     /// Options, Show, Header (Ctrl+H): the three cards on or off.
     ShowHeader,
     /// Options, Sort by: the results table's column with this id.
@@ -164,8 +168,7 @@ fn file_nodes() -> Vec<Node<Cmd>> {
         off("Wipe Free Space on the Selected Drive...", ""),
         on(Cmd::ExportCsv, "Export to .CSV file...", "Ctrl+Shift+E").sep(),
         on(Cmd::View(ViewCmd::CopyInfo), "Copy file and size info to clipboard", "Ctrl+Shift+C"),
-        // the file-types table's export writes a file of the user's choosing: not in this build yet
-        off("Export File Types to CSV file...", "Ctrl+Shift+X"),
+        on(Cmd::ExportTypes, "Export File Types to CSV file...", "Ctrl+Shift+X"),
         on(Cmd::Exit, "Exit", "Alt+F4").sep(),
     ])
 }
@@ -238,53 +241,88 @@ pub fn help(s: &Settings) -> TopMenu<Cmd> {
 
 fn help_nodes(s: &Settings) -> Vec<Node<Cmd>> {
     nodes(vec![
-        // the shortcuts page (a rich message box of the WinUI front end): Part 5
-        off("Keyboard Shortcuts", "F1").checked(false),
+        on(Cmd::Shortcuts, "Keyboard Shortcuts", "F1").checked(false),
         // updates: wired to nothing in the window step
         off("Check for Updates", "").checked(false),
         off("Check for Updates Automatically", "").checked(s.bool("oUpdates").unwrap_or(true)),
-        // the About page: Part 5
-        off("About Sprawl", "").checked(false).sep(),
+        on(Cmd::About, "About Sprawl", "").checked(false).sep(),
     ])
 }
 
-/// The command a key asks for with the menus closed: the shortcuts of the rows that work, and
-/// Ctrl+1, 2, 3 and 5 for the tabs. Esc is not here: it stops a scan only when nothing on the
-/// page took it first (the caller's).
-pub fn shortcut(key: &KeyName, m: Mods) -> Option<Cmd> {
-    let plain = !m.ctrl && !m.shift && !m.alt;
-    let ctrl = m.ctrl && !m.shift && !m.alt;
-    let ctrl_shift = m.ctrl && m.shift && !m.alt;
-    Some(match key {
-        KeyName::F(5) if plain => Cmd::ScanAgain,
-        KeyName::F(4) if plain => Cmd::View(ViewCmd::Reset),
-        KeyName::F(4) if m.shift && !m.ctrl && !m.alt => Cmd::View(ViewCmd::ExpandAll),
-        KeyName::F(6) if plain => Cmd::View(ViewCmd::SelectParent),
-        KeyName::F(6) if m.shift && !m.ctrl && !m.alt => Cmd::View(ViewCmd::ReselectChild),
-        KeyName::F(8) if plain => Cmd::ShowTypes,
-        KeyName::Char('c') if ctrl_shift => Cmd::View(ViewCmd::CopyInfo),
-        KeyName::F(3) if plain => Cmd::SelectFolder,
-        KeyName::Char('o') if ctrl => Cmd::OpenCsv,
-        KeyName::Char('n') if ctrl => Cmd::NewInstance,
-        KeyName::Char('f') if ctrl => Cmd::SearchNames,
-        KeyName::Char('f') if ctrl_shift => Cmd::Filter,
-        KeyName::Char('e') if ctrl => Cmd::Explore,
-        KeyName::Char('p') if ctrl => Cmd::CommandPrompt,
-        KeyName::Char('p') if ctrl_shift => Cmd::CopyPath,
-        KeyName::Char('e') if ctrl_shift => Cmd::ExportCsv,
-        KeyName::Char('s') if ctrl_shift => Cmd::Settings,
-        KeyName::Char('h') if ctrl => Cmd::ShowHeader,
-        KeyName::F(9) if plain => Cmd::MapSwitch("oTreemap"),
-        KeyName::Char('t') if ctrl_shift => Cmd::MapSwitch("oTilt"),
-        KeyName::Char('n') if ctrl_shift => Cmd::MapSwitch("oNames"),
-        KeyName::F(10) if plain => Cmd::ZoomIn,
-        KeyName::F(11) if plain => Cmd::ZoomOut,
-        KeyName::Char('s') if ctrl => Cmd::SaveMap,
-        KeyName::Char('1') if ctrl => Cmd::Tab(0),
-        KeyName::Char('2') if ctrl => Cmd::Tab(1),
-        KeyName::Char('3') if ctrl => Cmd::Tab(2),
-        KeyName::Char('5') if ctrl => Cmd::Tab(3),
-        _ => return None,
+pub const TWEAKS_HINT: &str = "Ctrl+T";
+
+const TAB_SHORTCUTS: [(Cmd, &str, &str); 4] = [
+    (Cmd::Tab(crate::page::TREE_TAB), "Ctrl+1", "Tree View"),
+    (Cmd::Tab(crate::page::FILES_TAB), "Ctrl+2", "File View"),
+    (Cmd::Tab(crate::page::ADVISOR_TAB), "Ctrl+3", "Advisor"),
+    (Cmd::Tab(crate::page::CLEANERS_TAB), "Ctrl+5", "Cleaners"),
+];
+
+struct Shortcut {
+    cmd: Cmd,
+    hint: String,
+    label: String,
+    binding: Option<(KeyName, Mods)>,
+}
+
+fn binding(hint: &str) -> Option<(KeyName, Mods)> {
+    // Esc goes to the focused control first. The host handles Alt+F4.
+    if matches!(hint, "Esc" | "Alt+F4") {
+        return None;
+    }
+    let (mods, key) = hint.rsplit_once('+').unwrap_or(("", hint));
+    let name = if let Some(n) = key.strip_prefix('F').filter(|n| !n.is_empty()) {
+        KeyName::F(n.parse().ok()?)
+    } else {
+        KeyName::Char(key.as_bytes().first()?.to_ascii_lowercase() as char)
+    };
+    Some((name, Mods {
+        ctrl: mods.split('+').any(|m| m == "Ctrl"),
+        shift: mods.split('+').any(|m| m == "Shift"),
+        alt: mods.split('+').any(|m| m == "Alt"),
+        ..Mods::default()
+    }))
+}
+
+fn bindings() -> &'static [Shortcut] {
+    use std::sync::OnceLock;
+    static ITEMS: OnceLock<Vec<Shortcut>> = OnceLock::new();
+    fn add(out: &mut Vec<Shortcut>, cmd: Cmd, hint: &str, label: &str) {
+        if cmd != Cmd::Off && !hint.is_empty() {
+            out.push(Shortcut { cmd, hint: hint.into(), label: label.into(), binding: binding(hint) });
+        }
+    }
+    fn visit(out: &mut Vec<Shortcut>, nodes: &[Node<Cmd>]) {
+        for node in nodes {
+            let item = &node.item;
+            if item.enabled {
+                add(out, item.id, &item.hint, &item.label);
+                visit(out, &node.children);
+            }
+        }
+    }
+    ITEMS.get_or_init(|| {
+        let mut out = Vec::new();
+        for (cmd, hint, label) in TAB_SHORTCUTS {
+            add(&mut out, cmd, hint, label);
+        }
+        let s = Settings::default();
+        for menu in [file_nodes(), options_nodes(&s, Ticks::from(&s)), help_nodes(&s)] {
+            visit(&mut out, &menu);
+        }
+        add(&mut out, Cmd::Tweaks, TWEAKS_HINT, "Open Treemap settings");
+        out
+    })
+}
+
+pub fn shortcuts() -> impl Iterator<Item = (Cmd, &'static str, &'static str)> {
+    bindings().iter().map(|row| (row.cmd, row.hint.as_str(), row.label.as_str()))
+}
+
+pub fn shortcut(key: &KeyName, mods: Mods) -> Option<Cmd> {
+    bindings().iter().find_map(|row| {
+        let (name, m) = row.binding.as_ref()?;
+        (name == key && (m.ctrl, m.shift, m.alt) == (mods.ctrl, mods.shift, mods.alt)).then_some(row.cmd)
     })
 }
 
@@ -310,6 +348,14 @@ mod tests {
         let menus = [file(), options(&s, Ticks::from(&s)), help(&s)];
         assert_eq!(menus.iter().map(|m| m.title()).collect::<Vec<_>>(), ["&File", "&Options", "&Help"]);
         assert!(menus.iter().all(|m| !m.is_empty()));
+    }
+
+    #[test]
+    fn the_file_types_menu_item_and_shortcut_run_the_same_command() {
+        let menu = file_nodes();
+        assert!(rows(&menu).contains(&("Export File Types to CSV file...".into(), "Ctrl+Shift+X".into(), true)));
+        assert_eq!(shortcut(&KeyName::Char('x'), Mods { ctrl: true, shift: true, ..Mods::default() }), Some(Cmd::ExportTypes));
+        assert_eq!(shortcut(&KeyName::Char('x'), Mods { ctrl: true, ..Mods::default() }), None);
     }
 
     #[test]
@@ -342,7 +388,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 24, "Ctrl+Shift+S, F5, F3, Ctrl+O, N, F, Shift+F, E, P, Shift+P, Shift+E, H, F4, Shift+F4, F6, Shift+F6, F8 and Ctrl+Shift+C; the map's F9, Ctrl+Shift+T, Ctrl+Shift+N, F10, F11 and Ctrl+S");
+        assert_eq!(checked, 26);
         assert_eq!(shortcut(&KeyName::Char('5'), Mods { ctrl: true, ..Mods::default() }), Some(Cmd::Tab(3)), "Ctrl+5 is Cleaners, as in the WinUI front end");
         assert_eq!(shortcut(&KeyName::Char('4'), Mods { ctrl: true, ..Mods::default() }), None, "Ctrl+4 was the hidden About tab's");
     }

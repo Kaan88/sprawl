@@ -21,6 +21,9 @@ pub fn parse(text: &str) -> Result<Vec<PathBuf>, String> {
 }
 
 pub fn configured() -> Vec<PathBuf> {
+    if !crate::live::may("scanning exclusions") {
+        return refuse_all();
+    }
     let Some(base) = std::env::var_os("APPDATA") else { return refuse_all(); };
     configured_at(&PathBuf::from(base).join("Sprawl/settings.ini"))
 }

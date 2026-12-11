@@ -755,7 +755,7 @@ impl State {
                     return;
                 }
                 if crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) || self.shot.is_some() { return; }
-                if self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() {
+                if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() {
                     text(&self.root, "UpdateStatus", "A scan or file operation is running. Update when it has finished."); return;
                 }
                 let Some(a) = self.update.avail.clone() else { return };
@@ -822,7 +822,7 @@ impl State {
             text(&self.root, "FootLeft", "Sprawl can't download Setup in this run.");
             return;
         }
-        if self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() {
+        if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() {
             text(&self.root, "FootLeft", "A scan or file operation is running. Try again when it has finished.");
             return;
         }
@@ -859,7 +859,7 @@ impl State {
     /// Sprawl when it is done.
     fn run_setup(&mut self, held: HeldSetup) {
         let status = if self.update.all_users { "FootLeft" } else { "UpdateStatus" };
-        if self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() {
+        if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() {
             self.update.applying = false;
             self.update.all_users = false;
             text(&self.root, status, "A scan or file operation started meanwhile; try again when it's done.");
@@ -918,7 +918,7 @@ impl State {
         if let Err(e) = sprawl_install::setup::per_user_only() { return fail(self, e); }
         if !newer(version, current()) { return fail(self, "This update is not newer than this copy of Sprawl.".into()); }
         if crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) || self.shot.is_some() { return fail(self, "Updates are disabled in this run.".into()); }
-        if self.advisor.cleanup.running.is_some() || self.advisor.file_op() || self.job.is_some() {
+        if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() {
             return fail(self, "A scan or file operation is running; press Update again when it's done.".into());
         }
         let Some(exe) = std::env::current_exe().ok() else { return };
