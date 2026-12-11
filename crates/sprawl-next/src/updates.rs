@@ -108,15 +108,18 @@ impl Next {
     /// Looks for a newer release on a worker. `manual`: asked from the Help menu, so it says
     /// what it found; the automatic look says nothing unless something is out.
     pub(crate) fn update_look(&mut self, manual: bool) {
-        if self.updater.running {
-            return;
-        }
         if manual {
             if self.update_offline() {
                 self.page.said = Some(logic::manual_failed_words(sprawl_advisor::OFFLINE_MSG));
                 return;
             }
             self.page.said = Some(logic::LOOKING.into());
+        }
+        if self.updater.running {
+            // a look is out already (the automatic one at start): the user's ask is its
+            // answer's to say
+            self.updater.manual |= manual;
+            return;
         }
         let Some(post) = self.post.clone() else { return };
         self.updater.manual = manual;
@@ -149,7 +152,9 @@ impl Next {
                     update_bar::install_later(&logic::releases_page()),
                 );
                 self.updater.avail = Some(found);
-                self.page.help_card = None;
+                if manual {
+                    self.page.help_card = None;
+                }
                 self.page.update_bar = Some(bar);
                 self.page.touch();
             }
