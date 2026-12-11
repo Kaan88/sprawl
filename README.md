@@ -6,7 +6,7 @@
 
 <p align="center">
   See what fills your disk, then clear it safely.<br>
-  A disk space analyser, cleaner and file search for Windows, in Rust and WinUI 3.
+  A disk space analyser, cleaner and file search for Windows, in Rust.
 </p>
 
 <p align="center">
@@ -47,9 +47,10 @@ paths and regular expressions (`ext:iso size:>1gb dm:lastmonth`). Saved and rece
 
 ![Search](docs/screenshots/search.png)
 
-**Optional AI.** Off by default. With Claude, Claude Code or an OpenAI-compatible server
-(a local model works), it names folders the rules don't know and suggests what to tick. It
-never deletes, never ticks, and what it adds is checked against the scan like any other finding.
+**Optional AI (Sprawl 1.0; returns in 2.1, with MCP).** Off by default. With Claude, Claude
+Code or an OpenAI-compatible server (a local model works), it names folders the rules don't
+know and suggests what to tick. It never deletes, never ticks, and what it adds is checked
+against the scan like any other finding.
 
 ## How it keeps a clean-up safe
 
@@ -62,8 +63,9 @@ never deletes, never ticks, and what it adds is checked against the scan like an
   the bin they would free nothing.
 - A part whose application must be closed is held back while it is open, and the result says
   which program to close.
-- Sprawl is not an uninstaller: it hands an application to Windows' Installed apps, to Steam, or
-  to a program you choose ([how](docs/uninstaller-handoff.md)).
+- Sprawl is not an uninstaller: the Advisor names applications you might uninstall and leaves
+  that to you. Handing one to Windows' Installed apps, to Steam or to a program you choose
+  ([how it works](docs/uninstaller-handoff.md)) returns in Sprawl 2.1.
 - Known limitations and open questions are listed in [the status page](docs/plans/status.md).
 - Nothing leaves your PC unless you turn it on: the AI, community cleaner definitions and the
   daily update check each have a switch, and "Work offline" stops them all.
@@ -72,47 +74,53 @@ never deletes, never ticks, and what it adds is checked against the scan like an
 
 Download `Sprawl-Setup-<version>.exe` from the
 [latest release](https://github.com/Kaan88/sprawl/releases/latest) and run it. It installs for
-you only, in `%LOCALAPPDATA%\Programs\Sprawl`, with a Start menu entry and an entry in
-Settings > Apps for uninstalling. No administrator rights are needed. Sprawl needs the Windows
-App Runtime 1.8; if it's missing, Windows offers to install it the first time Sprawl starts.
+all users of the PC, in `Program Files\Sprawl`, with a Start menu entry and an entry in
+Settings > Apps for uninstalling; Windows asks for administrator rights. Sprawl 2.0 doesn't need
+the Windows App Runtime that 1.0 used. Setup doesn't remove it, since other programs may use it.
 
-Sprawl looks for a new version when it starts (and once a day while open) and asks before updating (Help > Check for Updates;
-Settings > Network turns the automatic check off). Updates are signed: a copy only accepts a release
-whose file list carries Sprawl's Ed25519 signature and whose files match it.
-Self-update runs without administrator rights. A Sprawl running as administrator reopens
-itself without them to install the update (from 1.0.1; 1.0.0 can't, so with Always Run as
-Administrator on, turn it off once or run Setup to get 1.0.1). Before replacing files, it closes other Sprawl
-processes from this exact installation under your
-Windows account, including lingering MCP servers. MCP clients can reconnect after restart.
-It keeps the complete previous program in `.sprawl-recovery` beside the installation. If an update is interrupted,
-open `sprawl.exe` inside that folder, then reinstall with Sprawl Setup. Keep its accompanying
-DLL beside it. Recovery is removed after a matching, complete version starts successfully;
-unknown files in that folder are preserved.
+Sprawl looks for a new version when it starts (and once a day while open) and asks before
+updating (Help > Check for Updates; Settings > Network turns the automatic check off). Updates
+are signed: a copy only takes a release whose file list carries Sprawl's Ed25519 signature, and
+only files that match it. A copy in Program Files updates by running the release's Setup,
+checked against that list first; Windows asks for administrator rights. A Sprawl running as
+administrator hands the update to a copy of itself started without them.
+
+A copy outside Program Files (Sprawl 1.0.4 and before installed per user) updates itself without
+administrator rights. Before replacing files, it closes other Sprawl processes from this exact
+installation under your Windows account, and keeps the complete previous program in
+`.sprawl-recovery` beside the installation. If such an update is interrupted, open `sprawl.exe`
+inside that folder, then reinstall with Sprawl Setup; keep the DLL beside it. The recovery copy
+is removed once a matching, complete version starts; unknown files in that folder are kept.
 
 ## Building
 
-Requirements: Rust (MSVC toolchain), Visual Studio Build Tools, and the
-[Windows App Runtime 1.8](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads).
+Requirements: Rust (MSVC toolchain) and Visual Studio Build Tools with the Windows SDK (its
+`rc.exe` gives the program its icon and version). The first build fetches the
+[mdshared-ui](https://github.com/Kaan88/markdown-shared-rs) toolkit the window is built on.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\setup.ps1   # once: fetch SDK packages into sdk\
-cargo build --release
+cargo build --release -p sprawl-next   # the app: target\release\sprawl.exe
 .\target\release\sprawl.exe [folder]
 ```
 
-Tests:
+`tools\setup.ps1` fetches the Windows App SDK 1.8 packages into `sdk\`. The app doesn't need
+them; the 1.0 front end (`crates/sprawl`) builds against them, and a release ships their
+bootstrap DLL (see Releasing). Plain `cargo build` builds both front ends.
+
+Tests (what CI runs):
 
 ```powershell
-cargo test --release -p sprawl-core -p sprawl-advisor -p sprawl-install -p sprawl
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\setup.ps1   # once
+cargo test --workspace
 ```
 
 The tests delete nothing outside a temporary folder, call no AI provider and download nothing.
+Some still read or write Sprawl's settings folders, so point `APPDATA` and `LOCALAPPDATA` at a
+scratch folder when you run them.
 
-`sprawl --screenshot out.png [folder]` scans, saves a picture of the window and exits: handy for
-checking the look without clicking around. The screenshots above were made this way.
-
-To use a WinUI type or member that isn't projected yet, add it to `crates/bindgen/types.txt` and
-run `cargo run -p sprawl-bindgen` (needs the Windows SDK 10.0.26100 metadata).
+`sprawl.exe --screenshot out.png [folder]` draws the window into a picture, with no window on
+screen, and exits: handy for checking the look without clicking around (the other options are
+at the top of `crates/sprawl-next/src/main.rs`).
 
 ## Layout
 
@@ -124,22 +132,28 @@ crates/
     rules.rs, rules/builtin.toml   the built-in rules and cleaners
     cleaners.rs, chromium.rs, leftovers.rs, projects.rs, stale.rs, facts.rs   what is found, and what it belongs to
     safety.rs       the never-list and the checks every finding passes
-    clean.rs, recycle.rs, privacy.rs   the clean-up itself: delete, Recycle Bin, privacy file sets
+    clean.rs, recycle.rs, privacy.rs, regclean.rs   the clean-up itself: delete, Recycle Bin, privacy file sets, registry parts
     memory.rs, community.rs        your choices, your own and downloaded cleaner definitions
     history.rs, growth.rs, snapshot.rs   scan history
-    llm/, mcp.rs    the optional AI: providers, its tools, the MCP server for Claude Code
-    mcp_scan.rs     the MCP server's own scans (scan_path) and the trees it answers from
-  sprawl/           the WinUI 3 app (XAML built at run time, the map drawn with Direct3D)
-    main.rs, state.rs, commands.rs, ui.rs   start-up, window state, commands, the window's markup
-    tables.rs, treemap.rs, views/           the tree, file and type tables; the map and its views
-    advisor.rs, cleaners.rs, cleanup.rs     the Advisor and Cleaners tabs, the review and the run
-    search.rs, search_box.rs, search_more.rs   the Search tab, its chips, other drives
-    prefs.rs, wizard.rs, settings.rs        every setting described once; Settings and the wizard
-    look.rs, admin.rs, shellmenu.rs, update.rs   shared styles, administrator switches, the Windows menu, updates
+    llm/, mcp.rs    the optional AI: providers, its tools, the MCP server (back in 2.1)
+  sprawl-shell/     no window: what both front ends share. Settings and preferences, Search's
+                    queries and places, the Advisor's and Cleaners' logic, the clean-up flow,
+                    manual Delete, updates (update_logic.rs, update_apply.rs), the Explorer menu,
+                    running as administrator, 1.0's command line (legacy_args.rs)
+  sprawl-map/       the map with no window: the Direct3D 11 renderer, the treemap, City, Galaxy
+                    and the other views
+  sprawl-next/      the app since 2.0, on the mdshared-ui toolkit; builds sprawl.exe
+    main.rs, page.rs, menus.rs, rowmenu.rs   start-up and the command line, the window, its menus
+    tree_view.rs, file_view.rs, search_ui.rs, map.rs, map_host.rs   the views, Search, the map
+    advisor_page.rs, cleaners_page.rs, clean_flow.rs   the Advisor and Cleaners tabs, the review and the run
+    settings_page.rs, settings_rows.rs, settings_data.rs   Settings
+    deleting.rs, updates.rs, update_steps.rs   manual Delete; looking for and applying updates
+  sprawl/           the 1.0 WinUI 3 app: no longer released, kept building and tested as the
+                    reference for how things behaved; builds sprawl-winui.exe
     bindings.rs     generated WinUI projection: do not edit by hand
   sprawl-install/   signed release manifest, swapping an update in, the Apps entry
-  sprawl-release/   builds, signs and publishes a release
-  bindgen/          regenerates bindings.rs from the SDK metadata
+  sprawl-release/   builds, checks, signs and publishes a release
+  bindgen/          regenerates the 1.0 app's bindings.rs from the SDK metadata
 tools/              setup.ps1 (fetch the SDK packages), probe.ps1 (check the build environment)
 installer/          the Inno Setup script
 docs/               plans, audits, the uninstaller hand-off, screenshots
@@ -153,9 +167,19 @@ docs/               plans, audits, the uninstaller hand-off, screenshots
 
 ```powershell
 cargo build --release -p sprawl-release
-.\target\release\sprawl-release build     # scan-speed check, then builds Sprawl, signs, makes the installer with Inno Setup 7, fills dist\v<version>
+.\target\release\sprawl-release build     # scan-speed check, then builds Sprawl, signs, makes the installer with Inno Setup 6, fills dist\v<version>
+cargo test -p sprawl-release -- --ignored  # optional: 1.0.16's updater steps on dist\v<version>
 .\target\release\sprawl-release publish   # creates the GitHub release (needs gh)
 ```
+
+`build` builds the app (`-p sprawl-next`, `sprawl.exe`) and checks that its version block names
+the app and this version. Each release also ships `Microsoft.WindowsAppRuntime.Bootstrap.dll`,
+taken from `sdk\` (run `tools\setup.ps1` first) and checked to be the file 1.0.16 shipped: the
+updater's swap and recovery copy expect it beside `sprawl.exe`, though 2.0 doesn't load it. Last,
+`build` checks the release folder by the rules of 1.0.16's updater, which users of 1.0.16 run to
+get 2.0: the signed list, `sprawl.exe` by that exact name, lowercase SHA-256 hashes, the Setup
+entry, the size limits. `publish` makes the release the latest, not a draft or a prerelease,
+which is the only one 1.0.16 looks at.
 
 `build` first runs `crates/sprawl-core/tests/speed_guard.rs`: Sprawl's folder inventory against a
 plain listing of deep disposable folders. A slowdown like 1.0's (27x there) stops the release.
@@ -178,7 +202,9 @@ ignore this override and always require a version newer than the compiled versio
 
 ## Not built, and what is planned
 
-Not built on purpose: an uninstaller, registry cleaning, secure wiping, scheduled cleaning.
+Not built on purpose: an uninstaller and scheduled cleaning. Registry cleaning is in Cleaners,
+with a backup you can put back. Overwrite and delete and Wipe free space were in 1.0 and return
+in Sprawl 2.1, with the AI, the setup wizard and the alerts ([CHANGELOG](CHANGELOG.md)).
 
 Design notes and further ideas: [feature plans](docs/plans/future-features.md) and
 [where the Advisor could go next](docs/plans/advisor-next.md). These documents also retain
