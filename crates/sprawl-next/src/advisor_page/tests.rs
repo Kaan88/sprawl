@@ -914,6 +914,15 @@ fn clean_up_just_this_is_bound_to_the_findings_identity() {
 fn a_report_made_while_another_tab_shows_waits_until_the_advisor_shows() {
     let mut pg = page(vec![cache()]);
     reviewed(&mut pg);
+    // the review's count of the whole delete (PR 27: "up to" until counted) ends first: its end
+    // is a redraw of its own
+    for _ in 0..500 {
+        pg.background_poll();
+        if !pg.cl.borrow().cleanup.is_measuring() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     pg.visible = false;
     let rules = pg.cl.borrow().memory.rules_gen;
     arrives(&mut pg, (None, Some(report(vec![green("other")], vec![])), rules, Provider::Off));

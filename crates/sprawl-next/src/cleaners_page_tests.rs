@@ -331,7 +331,8 @@ fn an_applications_tick_takes_exactly_its_parts_and_a_partly_ticked_one_is_untic
     // the bar's count follows the ticks
     pg.act(&Hit::AppTick("app.firefox".into()));
     let (picked, privacy, bytes, up_to, _) = pg.ticked_sum();
-    assert_eq!((picked, privacy, bytes, up_to), (2, 0, 630 * MB, false));
+    // whole deletes not counted yet: "up to" (PR 27: exact only once counted in the selection)
+    assert_eq!((picked, privacy, bytes, up_to), (2, 0, 630 * MB, true));
     // a press on an application or a part that isn't listed does nothing
     assert!(!pg.act(&Hit::AppTick("app.gone".into())));
     assert!(!pg.act(&Hit::PartTick("app.gone/cache".into())));
@@ -419,7 +420,8 @@ fn tick_the_safe_ones_untick_all_and_a_goal_tick_exactly_what_1_0_16_ticks() {
     // what comes back by itself: the green parts, never Chrome's amber cache, Slack's orange
     // one or its logs of another account
     assert_eq!(safe.into_iter().collect::<BTreeSet<_>>(), keys(&[FF_CACHE, FF_START, DISCORD]));
-    assert_eq!((bytes, up_to), (630 * MB + (1 << 30), false));
+    // not counted yet: "up to" (PR 27)
+    assert_eq!((bytes, up_to), (630 * MB + (1 << 30), true));
     pg.act(&Hit::TickSafe);
     assert_eq!(pg.ticked_keys(), keys(&[FF_CACHE, FF_START, DISCORD]));
     pg.act(&Hit::Untick);
@@ -1295,7 +1297,9 @@ fn estimated_sizes_say_up_to_wherever_they_are_shown() {
     let (_, _, up_to) = pg.safe();
     assert!(up_to, "Tick the safe ones' size");
     assert!(pg.app_estimate(&pg.rows[row(&pg, "app.firefox")]));
-    assert!(!pg.app_estimate(&pg.rows[row(&pg, "app.discord")]));
+    // a whole delete not counted yet says "up to" too (PR 27); counted, it doesn't
+    // (`the_headline_rail_legend_and_group_draw_the_estimate_qualifier`)
+    assert!(pg.app_estimate(&pg.rows[row(&pg, "app.discord")]));
     assert!(pg.total().2, "headline and All rail total");
     assert!(pg.kinds().iter().any(|&(g, _, _, estimated)| GROUPS[g] == "Browsers" && estimated), "group, legend and rail");
     pg.goal.field_mut().set_text("20");
@@ -1303,13 +1307,49 @@ fn estimated_sizes_say_up_to_wherever_they_are_shown() {
     assert!(pg.note.as_deref().is_some_and(|n| n.starts_with("Only up to ")), "{:?}", pg.note);
 }
 
+/// The parts of [`findings`] this account can tick, each a real folder in a fresh fixture with
+/// one file of its size, read as a scan (so the clean-up's own count finds them as the scan
+/// did); the scan, and the findings over it.
+fn counted_fixture(tag: &str) -> (PathBuf, Arc<Tree>, Vec<Finding>) {
+    let fx = fresh_fixture(tag);
+    let parts = [("web.firefox-cache", FF_CACHE, 6000, Risk::Green), ("app.firefox/startup", FF_START, 3000, Risk::Green), ("app.chrome/cache", CHROME, 20000, Risk::Amber), ("app.discord/cache", DISCORD, 10000, Risk::Green), ("app.slack/cache", SLACK, 3000, Risk::Orange)];
+    for (_, rel, n, _) in parts {
+        let dir = fx.join(rel);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("entry"), vec![0u8; n]).unwrap();
+    }
+    let tree = Arc::new(sprawl_core::scan(&fx, |_| {}).unwrap());
+    let found = parts.iter().map(|&(rule, rel, n, risk)| finding_at(rule, fx.join(rel), n as u64, risk)).collect();
+    (fx, tree, found)
+}
+
+/// A page whose read is `findings` over `tree` (rooted at the fixture `fx`, its account).
+fn page_over(fx: &Path, tree: &Arc<Tree>, findings: Vec<Finding>, gen: u64) -> Own {
+    let mut own = own_of(report_of(gen, findings, Vec::new()));
+    own.tree = tree.clone();
+    own.eligibility = TickEligibility::gather(&own.report, Some(fx), |f| fixture_tool_held(f, false));
+    own
+}
+
 #[test]
 fn the_headline_rail_legend_and_group_draw_the_estimate_qualifier() {
-    let mut f = findings();
-    f[1].set_action(Action::Clear { days: 7 }, false);
-    let mut pg = page();
+    // every part ticked and counted by Preview in the selection: every figure exact (PR 27)
+    let (fx, scanned, f) = counted_fixture("legend");
+    let mut pg = writing_page();
+    pg.picture = true;
+    pg.recycle_on = false;
+    pg.take(page_over(&fx, &scanned, f.clone(), OWN_GEN + 2));
+    for app in ["app.firefox", "app.chrome", "app.discord", "app.slack"] {
+        pg.act(&Hit::AppTick(app.into()));
+    }
+    pg.act(&Hit::Preview);
+    pg.preview_poll();
+    assert!(!pg.total().2, "counted in the selection: exact");
     let (pane, _, exact) = painted(&mut pg, 900.0, 560.0, true, true);
-    pg.take(own_of(report_of(OWN_GEN + 2, f, Vec::new())));
+    // the same parts, Firefox's startup cache keeping its last week: up to, counted or not
+    let mut f = f;
+    f[1].set_action(Action::Clear { days: 7 }, false);
+    pg.take(page_over(&fx, &scanned, f, OWN_GEN + 3));
     let (_, geo, estimated) = painted(&mut pg, 900.0, 560.0, true, true);
     let missing: Vec<_> = ["headline", "rail all", "rail kind", "group"].into_iter().filter(|surface| {
         !geo.rendered_sizes.iter().any(|(where_, label)| where_ == surface && label.starts_with("up to "))
@@ -1320,6 +1360,71 @@ fn the_headline_rail_legend_and_group_draw_the_estimate_qualifier() {
     let bottom = top + 16 * stride;
     assert!(exact.pixels[top..bottom] != estimated.pixels[top..bottom],
         "the estimated and exact sizes must paint different text in the legend");
+    let _ = std::fs::remove_dir_all(&fx);
+}
+
+/// PR 27 round 5 on this tab: a count asked for while one goes (the ticks changed under it) is
+/// owed, and the page's poll makes it once the first ends, for this tab's read: what was ticked
+/// meanwhile is counted too.
+#[test]
+fn a_count_owed_while_one_goes_is_made_by_this_tabs_poll() {
+    let (fx, scanned, f) = counted_fixture("recount");
+    let mut pg = writing_page();
+    pg.picture = true;
+    pg.recycle_on = false;
+    pg.take(page_over(&fx, &scanned, f.clone(), OWN_GEN + 2));
+    pg.act(&Hit::AppTick("app.discord".into()));
+    pg.sync_flow();
+    let world = clean_flow::Live { sealed: false };
+    let count = |pg: &mut CleanersPage| {
+        let o = pg.own.as_ref().unwrap();
+        let a = Active { tree: &o.tree, report: &o.report, began: o.began, privacy_on: pg.privacy_on, bin_on: pg.recycle_on };
+        clean_flow::measure(&mut pg.cleanup, &a, &pg.memory, &world);
+    };
+    count(&mut pg);
+    assert!(pg.cleanup.is_measuring());
+    // the ticks change while it goes, and their count is asked for: owed
+    pg.cleanup.tick_many(vec![key(&f[0].path)]);
+    pg.sync_flow();
+    count(&mut pg);
+    for _ in 0..500 {
+        pg.poll_flow();
+        if !pg.cleanup.review_size(&f[0], false).1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(pg.cleanup.review_size(&f[0], false), (6000, false), "counted by the owed count");
+    let _ = std::fs::remove_dir_all(&fx);
+}
+
+/// PR 27 rounds 5, 8 and 9 on this tab: Preview counts each ticked part in the selection the
+/// ticks make (its plan, where each goes, the Keep list the worker would load) and keeps the
+/// count for the review's figures, which are exact from then on; a Keep saved since (another
+/// window's, read again on the poll) makes them "up to" again, and Preview says its numbers are
+/// stale.
+#[test]
+fn preview_counts_are_the_reviews_figures_until_a_keep_changes_them() {
+    let (fx, scanned, f) = counted_fixture("counts");
+    let mut pg = writing_page();
+    pg.picture = true;
+    pg.recycle_on = false;
+    pg.take(page_over(&fx, &scanned, f.clone(), OWN_GEN + 2));
+    pg.act(&Hit::AppTick("app.discord".into()));
+    let discord = f[3].clone();
+    assert!(pg.cleanup.review_size(&discord, false).1, "not counted yet: up to");
+    pg.act(&Hit::Preview);
+    pg.preview_poll();
+    assert_eq!(pg.cleanup.review_size(&discord, false), (10000, false), "counted by Preview: the review's figure, exact");
+    let Some(sprawl_shell::cleaners_logic::PreviewRun::Done(items, keys)) = &pg.preview else { panic!("counted") };
+    assert!(!pg.preview_stale(items, keys));
+    // a Keep inside it, saved since: the poll reads the Keep list the worker would load again
+    pg.memory.decisions.push(sprawl_advisor::memory::Decision { path: discord.path.join("entry"), title: "kept".into(), verdict: sprawl_advisor::memory::Verdict::Keep, when: 0, exact: true });
+    pg.poll_flow();
+    assert!(pg.cleanup.review_size(&discord, false).1, "a Keep since the count: up to again");
+    let Some(sprawl_shell::cleaners_logic::PreviewRun::Done(items, keys)) = &pg.preview else { panic!("kept") };
+    assert!(pg.preview_stale(items, keys), "Preview says its numbers are stale");
+    let _ = std::fs::remove_dir_all(&fx);
 }
 
 #[test]

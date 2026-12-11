@@ -38,6 +38,8 @@ pub(crate) struct Fake {
     pub(crate) values: RefCell<Option<(usize, u64)>>,
     /// Kept on disk since (the Keep list read again finds them).
     kept: Vec<PathBuf>,
+    /// The saved memory file's time and size, as the counts' Keep list looks at them.
+    stamp: sprawl_shell::cleanup_logic::SavedStamp,
 }
 
 impl Default for Fake {
@@ -54,6 +56,7 @@ impl Default for Fake {
             read_in: RefCell::new(Vec::new()),
             values: RefCell::new(Some((2, 0xA11CE))),
             kept: Vec::new(),
+            stamp: None,
         }
     }
 }
@@ -84,7 +87,7 @@ impl World for Fake {
         self.keeps.clone()
     }
     fn saved_keeps(&self) -> sprawl_shell::cleanup_logic::SavedStamp {
-        None
+        self.stamp
     }
     fn procs(&self) -> Option<HashSet<String>> {
         Some(HashSet::new())
@@ -807,6 +810,256 @@ fn a_child_refuses_a_root_that_leads_out_of_its_fixture_and_a_fixture_is_never_r
     assert!(outside.is_dir());
 }
 
+// ---- PR 27 in the port: what goes is what the sheet showed ------------------------------
+
+/// A Firefox history edit as the engine makes one: its database, and the rows the scan counted.
+pub(crate) fn edit_finding() -> Finding {
+    let path = nowhere().join(r"AppData\Roaming\Mozilla\Firefox\Profiles\p\places.sqlite");
+    let mut f = finding("history", Risk::Amber, Action::Remove);
+    f.path = path.clone();
+    f.source = Source::Rule("privacy.firefox/history".into());
+    f.set_action(Action::Edit { part: "privacy.firefox/history".into(), file: path, rows: 30 }, false);
+    f
+}
+
+/// The executor's preview of [`edit_finding`]'s database: 26 rows, and the side files a clean
+/// close leaves (an empty log, Firefox's index).
+pub(crate) fn edit_preview() -> sprawl_advisor::clean::Preview {
+    let db = edit_finding().path;
+    let side = |sfx: &str| PathBuf::from(format!("{}{sfx}", db.display()));
+    sprawl_advisor::clean::Preview { files: 1, logical: 5 << 20, biggest: vec![(db.clone(), 5 << 20)], rows: 26, sides: vec![(side("-wal"), 0), (side("-shm"), 32768)], ..Default::default() }
+}
+
+/// A Fake whose privacy preview is `p`.
+fn previewing(p: sprawl_advisor::clean::Preview) -> Fake {
+    Fake { full: RefCell::new(Some(p)), ..Fake::default() }
+}
+
+/// `b`'s review drawn as the sheet draws it (the smallest window, dark).
+fn draw_sheet(b: &Bench) -> crate::flow_draw::SheetGeo {
+    let a = b.active();
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
+    on_small(|k| crate::flow_draw::sheet(k, small_pane(), &r, &b.c, true, 0.0, None, "C:", None, &|s: &str| s.to_string()))
+}
+
+/// What a press would hold back, every gate passed (nothing starts).
+fn held_at_press(b: &mut Bench, world: &dyn World) -> Vec<String> {
+    match b.plan(world) {
+        Err(Refusal::NothingPassed(held)) => held,
+        Ok(p) => p.held,
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+/// PR 27 rounds 10 to 12 in the port: a database edit runs only as the sheet on screen showed
+/// it. Read when the review opened but never drawn, a press holds it ("the confirmation didn't
+/// show what it would take out"); drawn, its rows are what a yes runs (here the checks run
+/// again at the press then hold it: its database isn't in the test's scan). The review opened
+/// again forgets the drawn sheet's receipt until it is drawn again.
+#[test]
+fn a_database_edit_runs_only_as_the_drawn_sheet_showed_it() {
+    privacy_off_on_disk();
+    let world = previewing(edit_preview());
+    let mut b = Bench::new(vec![], vec![edit_finding()]);
+    b.review_all_in(&world);
+    b.c.toggle_privacy_ok();
+    let unshown = "history: not cleaned, the confirmation didn't show what it would take out: review it again";
+    let held = held_at_press(&mut b, &world);
+    assert!(held.iter().any(|h| h == unshown), "never drawn: {held:?}");
+    draw_sheet(&b);
+    assert_eq!(b.c.edit_ceiling(&edit_finding()), Ok(26), "the rows the drawn sheet showed are the run's ceiling");
+    let held = held_at_press(&mut b, &world);
+    assert!(!held.iter().any(|h| h == unshown) && held.iter().any(|h| h.starts_with("history: not cleaned")), "drawn: past the receipt, to the checks run again: {held:?}");
+    // the review opened again: the drawn sheet's receipt went with the old review
+    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: true, bin_on: true };
+    assert_eq!(open_review(&mut b.c, &a, &b.memory, &mut b.procs, &world), Opened::Review);
+    b.c.toggle_privacy_ok();
+    let held = held_at_press(&mut b, &world);
+    assert!(held.iter().any(|h| h == unshown), "opened again, not drawn yet: {held:?}");
+}
+
+/// PR 27 round 10 in the port: a database whose browser didn't close cleanly is held with that
+/// reason on the sheet (not "its files couldn't be read") and at the press, and nothing of it is
+/// planned; the sheet records it as held, so no receipt lets it run.
+#[test]
+fn an_unclean_database_is_held_with_its_reason_on_the_sheet_and_at_the_press() {
+    privacy_off_on_disk();
+    use sprawl_advisor::privacy::UNCLEAN;
+    let world = previewing(sprawl_advisor::clean::Preview { held: Some(UNCLEAN.into()), ..Default::default() });
+    let mut b = Bench::new(vec![cache()], vec![edit_finding()]);
+    b.review_all_in(&world);
+    let a = b.active();
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
+    let row = &r.privacy_rows[0];
+    assert!(row.held && r.privacy.is_empty());
+    assert_eq!(crate::flow_draw::privacy_note(row).as_deref(), Some(format!("{UNCLEAN}. It will be held back.").as_str()));
+    assert!(crate::flow_draw::privacy_more(row).is_empty(), "no rows and no side files for a held part");
+    draw_sheet(&b);
+    assert_eq!(b.c.edit_ceiling(&edit_finding()), Err(UNCLEAN.to_string()), "the drawn sheet holds it");
+    let held = held_at_press(&mut b, &world);
+    assert!(held.iter().any(|h| *h == format!("history: not cleaned, {UNCLEAN}")), "{held:?}");
+}
+
+/// PR 27 rounds 9 and 12 in the port: the sheet names a database's side files with their
+/// lengths (what a clean close leaves: copied with it, and SQLite may remove them), and says the
+/// rows as the ceiling they are ("Up to 26 rows"), never "at least"; each line is in what
+/// scrolls, so the sheet grows by them.
+#[test]
+fn the_sheet_names_side_files_and_says_up_to_the_rows() {
+    let mut b = Bench::new(vec![], vec![edit_finding()]);
+    b.review_all_in(&previewing(edit_preview()));
+    let a = b.active();
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
+    let row = &r.privacy_rows[0];
+    assert!(!row.held && row.rows == 26);
+    let more = crate::flow_draw::privacy_more(row);
+    let db = edit_finding().path.display().to_string();
+    assert_eq!(more, [
+        sprawl_shell::cleanup_logic::side_files_words(2),
+        format!("{db}-wal ({})", crate::listing::size(0)),
+        format!("{db}-shm ({})", crate::listing::size(32768)),
+        "Up to 26 rows would go, in one transaction: all of them or none. The file may not get smaller.".to_string(),
+    ]);
+    assert!(!more.iter().any(|l| l.contains("At least")));
+    // drawn: the side files take their lines in what scrolls
+    let with = draw_sheet(&b).content;
+    let mut plain = edit_preview();
+    plain.sides.clear();
+    let mut b2 = Bench::new(vec![], vec![edit_finding()]);
+    b2.review_all_in(&previewing(plain));
+    let without = draw_sheet(&b2).content;
+    assert!(with >= without + 3.0 * 14.0, "{without} -> {with}");
+}
+
+/// PR 27 round 8 in the port: the privacy parts are read in the reviewed selection, with the Keep
+/// list the worker would load: when that list can't be read, the executor's preview gives
+/// nothing, and the sheet holds the part.
+#[test]
+fn a_privacy_part_is_read_in_the_reviewed_selection() {
+    let mut b = Bench::new(vec![], vec![edit_finding()]);
+    let fake = Fake { keeps: Err("the Keep list couldn't be read".into()), ..previewing(edit_preview()) };
+    b.review_all_in(&fake);
+    assert_eq!(*fake.read_in.borrow(), [true], "read in the selection with the page's Recycle Bin setting");
+    // the app's own preview in a selection whose Keep list couldn't be read: nothing
+    let sel = b.c.selection(true);
+    let spare = sprawl_advisor::clean::Spare::default();
+    assert_eq!(Live { sealed: false }.privacy_preview(&edit_finding(), &sel, &spare), None);
+    b.c.set_keeps(&[]);
+    let sel = b.c.selection(true);
+    assert!(Live { sealed: false }.privacy_preview(&edit_finding(), &sel, &spare).is_some(), "read once the list is known (the engine's own checks then find nothing here)");
+}
+
+/// PR 27 round 8 in the port: the Recycle Bin setting is read once per Clean, and the consent is
+/// checked with that very value: a press whose setting differs from the one the review was
+/// consented under is refused as changed, before any plan is made.
+#[test]
+fn the_consent_is_checked_with_the_setting_the_press_reads() {
+    let mut b = Bench::new(vec![mine()], vec![]);
+    b.review_all();
+    b.c.toggle_own_ok();
+    // the page's review is for the Recycle Bin (Active), the press reads "for good"
+    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    let mut changed = false;
+    let h = Hold { memory: &mut b.memory, memory_error: None, recycle_on: false, procs: &mut b.procs, busy: false, memory_changed: &mut changed };
+    assert_eq!(prepare(&mut b.c, Some(&a), h, &b.shown, &Fake::default()).err(), Some(Refusal::Context));
+    assert!(!b.c.own_ok());
+}
+
+/// A folder of its own under the fixture base, with one file in it, old.
+fn counted_dir(tag: &str) -> PathBuf {
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+    let base = fixture_base();
+    let dir = fresh_dir(&base, &format!("sprawl-flow-count-{tag}-{}-{stamp}", std::process::id()));
+    write(&dir.join("old.tmp"), 4096, 30);
+    dir
+}
+
+/// Every count going ends, polled as the page polls.
+fn counted_all(b: &mut Bench, keeps: &mut WorkerKeeps, world: &dyn World) {
+    for _ in 0..500 {
+        poll(&mut b.c, &mut b.memory, keeps, world);
+        if !b.c.is_measuring() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the count didn't end");
+}
+
+/// PR 27 rounds 8 and 9 in the port: a count is made with the Keep list the run's worker would
+/// load (another window's Keeps too), so it is exact against what the worker would leave; each
+/// poll holds the counts to that list, and a Keep saved since (in another window) makes them
+/// "up to" again.
+#[test]
+fn counts_are_held_to_the_keep_list_the_worker_would_load() {
+    let dir = counted_dir("keeps");
+    let mut f = finding("folder", Risk::Green, Action::Remove);
+    f.path = dir.clone();
+    let mut b = Bench::new(vec![f.clone()], vec![]);
+    // a Keep another window saved: on disk, not in this window's own list
+    let other = Fake { kept: vec![dir.join("kept by another window")], ..Fake::default() };
+    b.review_all_in(&other);
+    let mut keeps = WorkerKeeps::default();
+    counted_all(&mut b, &mut keeps, &other);
+    assert_eq!(b.c.review_size(&f, true), (4096, false), "counted with the worker's own list: exact");
+    // another Keep saved since: the saved file changed, the list is read again
+    let later = Fake { kept: vec![dir.join("kept by another window"), dir.join("kept since")], stamp: Some((SystemTime::UNIX_EPOCH, 2)), ..Fake::default() };
+    poll(&mut b.c, &mut b.memory, &mut keeps, &later);
+    assert!(b.c.review_size(&f, true).1, "a Keep added since: up to again");
+    // a list that can't be read: no figure is exact
+    let mut keeps2 = WorkerKeeps::default();
+    let unreadable = Fake { keeps: Err("busy".into()), ..Fake::default() };
+    poll(&mut b.c, &mut b.memory, &mut keeps2, &unreadable);
+    assert!(b.c.review_size(&f, true).1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PR 27 round 5 in the port: a review opened while a count goes (maybe of another selection)
+/// owes one more, made for the report the ticks are bound to once the first ends.
+#[test]
+fn a_count_asked_for_while_one_goes_is_made_after_it() {
+    let dir = counted_dir("recount");
+    let mut f = finding("folder", Risk::Green, Action::Remove);
+    f.path = dir.clone();
+    let mut b = Bench::new(vec![f.clone()], vec![]);
+    b.review_all();
+    assert!(b.c.is_measuring());
+    // asked again while it goes: owed
+    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    measure(&mut b.c, &a, &b.memory, &Fake::default());
+    let mut keeps = WorkerKeeps::default();
+    let mut owed = false;
+    for _ in 0..500 {
+        let p = poll(&mut b.c, &mut b.memory, &mut keeps, &Fake::default());
+        if p.recount {
+            owed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(owed, "the poll says a count is owed once the first ended");
+    let a = Active { tree: &b.tree, report: &b.report, began: SystemTime::now(), privacy_on: false, bin_on: true };
+    assert!(recount(&mut b.c, &a, &b.memory, &Fake::default()), "made for the report the ticks are bound to");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PR 27 round 8 in the port: a figure sent to the Recycle Bin is exact only when the bin's room
+/// was read for the whole plan before the counts were looked up, and every item it sends there
+/// fits (one of the user's own files, read with the real bin's room: read, never written).
+#[test]
+fn a_count_sent_to_the_bin_is_exact_only_with_the_room_read_for_the_plan() {
+    let dir = counted_dir("bin");
+    let mut f = finding("mine", Risk::Orange, Action::Remove);
+    f.path = dir.clone();
+    assert!(sprawl_shell::cleanup_logic::goes_to_bin(&f, true));
+    let mut b = Bench::new(vec![f.clone()], vec![]);
+    b.review_all();
+    let mut keeps = WorkerKeeps::default();
+    counted_all(&mut b, &mut keeps, &Fake::default());
+    assert!(!b.c.review_size(&f, true).1, "the room read for the plan, the count fits: exact");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---- what names a target is never cut short, at the smallest window ----------------------
 
 /// The Advisor's pane at the smallest window (900 by 560), as the window lays it out.
@@ -971,19 +1224,42 @@ pub(crate) fn write(p: &Path, len: u64, age_days: u64) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     let f = std::fs::File::create(p).unwrap();
     f.set_len(len).unwrap();
-    // made, written and opened that long ago: a clean-up that keeps what is recent sees it so
-    use std::os::windows::fs::FileTimesExt;
-    let at = SystemTime::now() - Duration::from_secs(age_days * 86_400);
-    f.set_times(std::fs::FileTimes::new().set_modified(at).set_accessed(at).set_created(at)).unwrap();
+    drop(f);
+    // made, written, opened and changed that long ago: a clean-up that keeps what is recent sees
+    // it so (Clear counts a file's change time too since PR 23)
+    age_all(p, age_days);
 }
 
 /// A folder made, changed and opened `age_days` ago (after its files were written).
 fn age_dir(p: &Path, age_days: u64) {
-    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
-    // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS to open a folder
-    let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(p).unwrap();
+    age_all(p, age_days);
+}
+
+/// All four times of the file or folder at `p` set to `age_days` ago, its change time too
+/// (which std can't set: `SetFileInformationByHandle`, FileBasicInfo).
+fn age_all(p: &Path, age_days: u64) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct Basic {
+        created: i64,
+        accessed: i64,
+        written: i64,
+        changed: i64,
+        attrs: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileInformationByHandle(file: *mut core::ffi::c_void, class: i32, info: *const core::ffi::c_void, size: u32) -> i32;
+    }
     let at = SystemTime::now() - Duration::from_secs(age_days * 86_400);
-    f.set_times(std::fs::FileTimes::new().set_modified(at).set_accessed(at).set_created(at)).unwrap();
+    // a FILETIME: 100 ns since 1601
+    let t = (at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos() / 100) as i64 + 116_444_736_000_000_000;
+    // FILE_WRITE_ATTRIBUTES; FILE_FLAG_BACKUP_SEMANTICS (a folder opens too)
+    let f = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(p).unwrap();
+    let basic = Basic { created: t, accessed: t, written: t, changed: t, attrs: 0 };
+    let ok = unsafe { SetFileInformationByHandle(f.as_raw_handle().cast(), 0, (&basic as *const Basic).cast(), std::mem::size_of::<Basic>() as u32) };
+    assert!(ok != 0, "{}: {}", p.display(), std::io::Error::last_os_error());
 }
 
 /// The fixture's profile: old temporary files and a crash dump (what goes), a new temporary file
