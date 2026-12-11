@@ -6462,8 +6462,8 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     if a.update_offer {
         let (status, warn) = update_picture_status(a.update_state.as_deref())?;
         let mut bar = update_bar::UpdateBar::new(
-            "2.0.0",
-            sprawl_shell::update_logic::offer_title("2.0.0"),
+            "2.0.1",
+            sprawl_shell::update_logic::offer_title("2.0.1"),
             sprawl_shell::update_logic::offer_sub(sprawl_shell::update_logic::current()),
             sprawl_shell::update_logic::plain(UPDATE_OFFER_NOTES),
             String::new(),

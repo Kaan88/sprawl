@@ -2666,7 +2666,7 @@ dependencies = [
 
 [[package]]
 name = "sprawl"
-version = "1.0.16"
+version = "2.0.0"
 dependencies = [
  "serde_json",
  "sprawl-advisor",
@@ -2685,7 +2685,7 @@ dependencies = [
 
 [[package]]
 name = "sprawl-advisor"
-version = "1.0.16"
+version = "2.0.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -2699,14 +2699,14 @@ dependencies = [
 
 [[package]]
 name = "sprawl-bindgen"
-version = "1.0.16"
+version = "2.0.0"
 dependencies = [
  "windows-bindgen",
 ]
 
 [[package]]
 name = "sprawl-core"
-version = "1.0.16"
+version = "2.0.0"
 dependencies = [
  "regex",
  "windows-sys 0.61.2",
@@ -2714,7 +2714,7 @@ dependencies = [
 
 [[package]]
 name = "sprawl-install"
-version = "1.0.16"
+version = "2.0.0"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -2726,7 +2726,7 @@ dependencies = [
 
 [[package]]
 name = "sprawl-map"
-version = "1.0.16"
+version = "2.0.0"
 dependencies = [
  "sprawl-advisor",
  "sprawl-core",
@@ -2736,7 +2736,7 @@ dependencies = [
 
 [[package]]
 name = "sprawl-next"
-version = "1.0.16"
+version = "2.0.0"
 dependencies = [
  "mdshared-text",
  "mdshared-ui",
@@ -2753,7 +2753,7 @@ dependencies = [
 
 [[package]]
 name = "sprawl-release"
-version = "1.0.16"
+version = "2.0.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -2763,7 +2763,7 @@ dependencies = [
 
 [[package]]
 name = "sprawl-shell"
-version = "1.0.16"
+version = "2.0.0"
 dependencies = [
  "ed25519-dalek",
  "serde_json",

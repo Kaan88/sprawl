@@ -36,10 +36,10 @@ fn copy_in_temp(tag: &str) -> PathBuf {
     dir
 }
 
-/// A release of 2.0.0 offering `sprawl.exe` (NEW) and its Setup.
+/// A release newer than this copy (9.0.0) offering `sprawl.exe` (NEW) and its Setup.
 fn two_oh() -> Avail {
     let file = |name: &str, bytes: &[u8]| (FileEntry { name: name.into(), sha256: sha256_hex(bytes), size: bytes.len() as u64 }, format!("https://x/{name}"));
-    Avail { version: "2.0.0".into(), notes: "- new".into(), files: vec![file("sprawl.exe", NEW)], setup: Some(file("Sprawl-Setup-2.0.0.exe", b"setup")) }
+    Avail { version: "9.0.0".into(), notes: "- new".into(), files: vec![file("sprawl.exe", NEW)], setup: Some(file("Sprawl-Setup-9.0.0.exe", b"setup")) }
 }
 
 /// What the fakes saw.
@@ -278,7 +278,7 @@ fn an_elevated_copy_writes_nothing_and_hands_the_version_to_a_copy_without_admin
     m.elevation = Arc::new(|| Some(true));
     let (mut n, _messages) = offering(m.clone());
     assert_eq!(press_update(&mut n), Effect::Quit, "this copy closes");
-    assert_eq!(seen.handed.lock().unwrap().as_slice(), [(dir.join("sprawl.exe"), "2.0.0".to_string())]);
+    assert_eq!(seen.handed.lock().unwrap().as_slice(), [(dir.join("sprawl.exe"), "9.0.0".to_string())]);
     assert_eq!(says(&n), apply::REOPENING);
     assert!(seen.asked.lock().unwrap().is_empty() && seen.fetched.load(Ordering::SeqCst) == 0, "no question, no download while elevated");
     // the start failed: it stays open and says what to do
@@ -305,7 +305,7 @@ fn a_handed_over_update_looks_at_once_waits_for_the_elevated_copy_then_goes_on()
     let (mut n, _, _, messages) = window(Ok(Some(two_oh())));
     n.updater = crate::updates::Updater::with_look(|| Ok(Some(two_oh())));
     n.updater.machine = machine(&dir, NEW, 0, true, &seen);
-    n.updater.resume = Some("2.0.0".into());
+    n.updater.resume = Some("9.0.0".into());
     n.page.settings.remember("oUpdates", "0");
     n.update_tick(Instant::now(), |_| {});
     assert!(n.updater.running, "the switch is off, the hand-off looks anyway");
@@ -379,7 +379,7 @@ fn an_all_users_copy_runs_its_checked_setup_hidden_and_closes_when_it_ends_well(
     assert_eq!(effect, Effect::Hide, "hidden while Setup runs");
     let setups = seen.setups.lock().unwrap().clone();
     assert_eq!(setups.len(), 1);
-    assert!(setups[0].0.starts_with(dir.join("local")) && setups[0].0.ends_with("Sprawl-Setup-2.0.0.exe"), "{setups:?}");
+    assert!(setups[0].0.starts_with(dir.join("local")) && setups[0].0.ends_with("Sprawl-Setup-9.0.0.exe"), "{setups:?}");
     assert_eq!(setups[0].1, "/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RESTARTSPRAWL");
     assert_eq!(says(&n), apply::STARTING_SETUP);
     assert_eq!(next_step(&mut n, &messages), Effect::Exit, "Setup ended well: this copy goes");
@@ -480,7 +480,7 @@ fn a_copy_not_running_as_sprawl_exe_refuses_to_swap_and_touches_nothing() {
     std::fs::create_dir_all(dir.join(".sprawl-update")).unwrap();
     std::fs::write(&staged[0].1, NEW).unwrap();
     n.updater.applying = true;
-    assert_eq!(n.update_answer(Answer::Staged("2.0.0".into(), staged)), Effect::None);
+    assert_eq!(n.update_answer(Answer::Staged("9.0.0".into(), staged)), Effect::None);
     assert!(says(&n).starts_with("This copy of Sprawl runs as sprawl-next.exe"));
     assert_eq!(std::fs::read(dir.join("sprawl.exe")).unwrap(), b"old sprawl.exe");
     assert_eq!((seen.fetched.load(Ordering::SeqCst), seen.stopped.load(Ordering::SeqCst)), (0, 0));
@@ -524,7 +524,7 @@ fn a_hand_off_whose_look_cannot_go_is_dropped_and_never_installs_later_by_itself
     let (mut n, _, _, messages) = window(Ok(None));
     n.updater = crate::updates::Updater::with_look(|| Ok(Some(two_oh())));
     n.updater.machine = machine(&dir, NEW, 0, true, &seen);
-    n.updater.resume = Some("2.0.0".into());
+    n.updater.resume = Some("9.0.0".into());
     n.page.settings.remember("offline", "1");
     let now = Instant::now();
     n.update_tick(now, |_| {});
@@ -581,9 +581,9 @@ fn progress_reads_as_progress_and_failures_as_warnings() {
 
 #[test]
 fn an_elevated_copys_hand_off_reaches_the_window_through_1_0_16s_command_line() {
-    let line: Vec<OsString> = ["--from-setup", "--resume-update", "2.0.0"].iter().map(OsString::from).collect();
+    let line: Vec<OsString> = ["--from-setup", "--resume-update", "9.0.0"].iter().map(OsString::from).collect();
     let sprawl_shell::legacy_args::Route::Open(rest) = sprawl_shell::legacy_args::route(&line) else { panic!("the hand-off opens the window") };
     let a = args_from(rest.into_iter()).unwrap();
-    assert_eq!(a.resume.as_deref(), Some("2.0.0"));
+    assert_eq!(a.resume.as_deref(), Some("9.0.0"));
     assert!(a.folders.is_empty(), "the version is not taken for a folder to scan");
 }

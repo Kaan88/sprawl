@@ -29,9 +29,9 @@ fn release(version: &str) -> Avail {
     Avail { version: version.into(), notes: String::new(), files: Vec::new(), setup: Some((entry, "https://x/setup".into())) }
 }
 
-/// The latest release, 2.0.0, newer than this copy.
+/// The latest release, 9.0.0, newer than this copy.
 fn latest() -> Avail {
-    release("2.0.0")
+    release("9.0.0")
 }
 
 /// What the fakes saw: Setup's runs (its file and arguments).
@@ -200,7 +200,7 @@ fn install_looks_for_the_latest_release_and_runs_its_checked_setup_as_administra
     let setups = seen.setups.lock().unwrap().clone();
     assert_eq!(setups.len(), 1);
     assert_eq!(setups[0].1, apply::SETUP_ARGS);
-    assert_eq!(setups[0].0.file_name().unwrap().to_string_lossy(), sprawl_install::setup_name("2.0.0"));
+    assert_eq!(setups[0].0.file_name().unwrap().to_string_lossy(), sprawl_install::setup_name("9.0.0"));
     assert!(setups[0].0.starts_with(sprawl_core::canonical_root(&parent)) || setups[0].0.starts_with(&parent), "downloaded where the update downloads Setup");
     assert!(n.updater.setup_held.is_some(), "held as checked until this copy has closed");
     assert!(n.page.update_bar.is_none(), "no bar: its words are in the footer");
