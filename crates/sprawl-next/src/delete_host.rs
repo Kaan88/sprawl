@@ -271,3 +271,166 @@ impl Next {
 pub(crate) fn is_escape(event: &Event) -> bool {
     matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape) && !k.repeat)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{find, Marks, Page};
+    use sprawl_shell::settings::Settings;
+    use std::sync::atomic::AtomicBool;
+
+    /// The window over a scan of a folder of its own under the temp folder, its scan the place
+    /// Search searches, every `.bin` found.
+    fn window(tag: &str) -> (Next, PathBuf) {
+        let base = std::env::temp_dir().join(format!("sprawl-next-delhost-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("d")).unwrap();
+        let base = sprawl_core::canonical_root(&base);
+        for (name, n) in [("a.bin", 10), ("b.bin", 20), ("d\\c.bin", 30)] {
+            std::fs::write(base.join(name), vec![b'x'; n]).unwrap();
+        }
+        let began = SystemTime::now();
+        let tree = Arc::new(sprawl_core::scan(&base, |_| {}).unwrap());
+        let mut n = Next::new(Page::new(true, false, &Settings::default(), false), None, Vec::new(), false, None, Marks::default());
+        n.page.tree = Some(tree.clone());
+        n.page.began = Some(began);
+        n.page.scan_id = 1;
+        n.page.places.push(Arc::new(find::of_scan(tree)));
+        n.page.tab = page::SEARCH_TAB;
+        n.page.field.field_mut().set_text(".bin");
+        n.read_box();
+        let hits = find::search(&n.page.places, ".bin", Default::default(), n.page.sort(), 1, &AtomicBool::new(false)).unwrap();
+        assert!(n.page.set_hits(hits, 1));
+        (n, base)
+    }
+
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    /// Search's results of the scan on screen: the keyboard's row is checked, then asked about.
+    #[test]
+    fn a_search_result_of_the_scan_goes_through_the_check() {
+        let (mut n, base) = window("rows");
+        assert!(n.page.live());
+        n.page.cursor = Some(0);
+        n.delete_command(true);
+        assert!(n.page.deleting.checking(), "{:?}", n.page.said);
+        assert!(n.page.deleting.cancel_check());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A tick on a row no longer listed: nothing from an earlier list is deleted, and Search says
+    /// so; with nothing picked it says to pick first.
+    #[test]
+    fn stale_or_missing_search_picks_delete_nothing() {
+        let (mut n, base) = window("stale");
+        n.page.cursor = None;
+        n.delete_command(false);
+        assert_eq!(n.page.said.as_deref(), Some(md::pick_words(false).0));
+        n.page.picks.insert(n.page.hits.rows[0]);
+        n.page.picks.insert((99, 99));
+        n.delete_command(false);
+        assert_eq!(n.page.said.as_deref(), Some(md::pick_words(false).1));
+        assert!(!n.page.deleting.checking() && !n.page.deleting.modal());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Results from another drive or a saved scan (here: a place that isn't the scan on screen)
+    /// are another route's: nothing is deleted, and the window says so, even mixed with the
+    /// scan's own.
+    #[test]
+    fn results_from_other_places_are_not_deleted_here() {
+        let (mut n, base) = window("other");
+        // the scan on screen replaced: its results are of another scan now
+        n.page.tree = Some(Arc::new((**n.page.tree.as_ref().unwrap()).clone()));
+        n.page.cursor = Some(0);
+        n.delete_command(true);
+        assert_eq!(n.page.said.as_deref(), Some(search_ui::NOT_HERE_OTHER_DELETE));
+        assert!(!n.page.deleting.checking() && !n.page.deleting.modal());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A map tile's menu acts only while its scan is the one on screen.
+    #[test]
+    fn a_tile_of_another_scan_is_not_deleted() {
+        let (mut n, base) = window("tile");
+        let other = Arc::new((**n.page.tree.as_ref().unwrap()).clone());
+        n.delete_tile(&MapTile { tree: other, node: 1 }, true);
+        assert!(n.page.said.as_deref().is_some_and(|s| s.contains("scan changed")) && !n.page.deleting.checking());
+        let tree = n.page.tree.clone().unwrap();
+        n.delete_tile(&MapTile { tree, node: 1 }, true);
+        assert!(n.page.deleting.checking());
+        n.page.deleting.cancel_check();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The Delete key is the window's on the rows, and the box's own while it has the keyboard.
+    #[test]
+    fn the_delete_key_is_a_boxs_while_it_has_the_keyboard() {
+        let (mut n, base) = window("key");
+        let key = |shift: bool| Event::Key(mdshared_ui::host::KeyPress { name: Some(KeyName::Delete), mods: mdshared_ui::keys::Mods { shift, ..Default::default() }, text: None, repeat: false });
+        n.page.focus = crate::Focus::Field;
+        assert_eq!(n.shortcut(&key(false)), None, "the search box's own Delete");
+        n.page.focus = crate::Focus::Rows;
+        assert_eq!(n.shortcut(&key(false)), Some((crate::Cmd::Delete(false), false)));
+        assert_eq!(n.shortcut(&key(true)), Some((crate::Cmd::Delete(true), false)));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// While a question is up, the sheet takes the events: a press that began before it was
+    /// drawn, or on another place, answers nothing; the Delete is taken off with No.
+    #[test]
+    fn the_sheet_takes_the_events_and_only_its_buttons_answer() {
+        let (mut n, base) = window("sheet");
+        n.page.deleting.notice("Not deleted", "why");
+        let dc = std::time::Duration::from_millis(500);
+        let now = Instant::now();
+        let press = |x: f32, y: f32, clicks: u32| Event::Press { x, y, button: Button::Left, clicks };
+        let release = |x: f32, y: f32| Event::Release { x, y, button: Button::Left };
+        // not drawn: nothing
+        assert_eq!(n.delete_sheet_event(&press(10.0, 10.0, 1), now, dc), None);
+        {
+            let ui = n.page.deleting.modals.front_mut().unwrap().ui();
+            ui.no = mdshared_ui::gfx::Rect::new(100.0, 100.0, 74.0, 32.0);
+            ui.opened = Some(now - std::time::Duration::from_secs(2));
+        }
+        assert_eq!(n.delete_sheet_event(&release(120.0, 110.0), now, dc), None, "no press began on it");
+        assert_eq!(n.delete_sheet_event(&press(120.0, 110.0, 1), now, dc), None);
+        assert_eq!(n.delete_sheet_event(&release(120.0, 110.0), now, dc), Some(Btn::No));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// What a Delete takes from the views' picks (1.0.16's `delete`): File View only the files
+    /// listed, a pick that isn't one making it stale; Tree View several marks, or one with the
+    /// keyboard elsewhere, as several, top-most.
+    #[test]
+    fn the_views_give_what_1_0_16_deletes() {
+        let (n, base) = window("views");
+        let tree = n.page.tree.clone().unwrap();
+        let at = |p: &str| sprawl_advisor::find_path(&tree, &base.join(p)).unwrap();
+        let (a, d, c) = (at("a.bin"), at("d"), at("d\\c.bin"));
+        let scan = |sort| Some(Arc::new(crate::listing::Scan::from_arc_while(tree.clone(), sort, || true).unwrap()));
+        let mut files = crate::file_view::FileView::new(&Settings::default());
+        files.set_scan(scan(sprawl_shell::tables_logic::DEFAULT_SORTS.files));
+        assert_eq!(files.delete_rows().unwrap().1, DeleteRows::Nothing);
+        files.picks.select(Some(a));
+        assert_eq!(files.delete_rows().unwrap().1, DeleteRows::One(a));
+        files.picks.mark(a);
+        files.picks.mark(c);
+        assert!(matches!(files.delete_rows().unwrap().1, DeleteRows::Many(v) if v.len() == 2));
+        files.picks.mark(d);
+        assert_eq!(files.delete_rows().unwrap().1, DeleteRows::Stale, "a folder is no row of File View");
+        let mut t = crate::tree_view::TreeView::new(&Settings::default());
+        t.set_scan(scan(sprawl_shell::tables_logic::DEFAULT_SORTS.files));
+        t.picks.select(Some(d));
+        assert_eq!(t.delete_rows().unwrap().1, DeleteRows::One(d));
+        t.picks.mark(c);
+        assert_eq!(t.delete_rows().unwrap().1, DeleteRows::Many(vec![c]), "one marked, the keyboard elsewhere");
+        t.picks.mark(d);
+        assert_eq!(t.delete_rows().unwrap().1, DeleteRows::Many(vec![d]), "top-most: d holds c");
+        t.picks.clear_marks();
+        t.picks.select(Some(sprawl_core::ROOT));
+        assert_eq!(t.delete_rows().unwrap().1, DeleteRows::Nothing, "never the root");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
