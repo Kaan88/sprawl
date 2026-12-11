@@ -532,6 +532,23 @@ impl Cleanup {
         self.auto = false;
     }
 
+    /// Take the ticks off `keys`, which left the list (a Keep or a Not now on them), and leave
+    /// the rest as they were chosen: Sprawl's stay Sprawl's (`auto`) and the AI's the AI's, as
+    /// [`Cleanup::findings_changed`] leaves them. A one-row review or a first click on one of
+    /// them goes with it.
+    pub fn drop_ticks(&mut self, keys: impl IntoIterator<Item = String>) {
+        for k in keys {
+            self.ticked.remove(&k);
+            self.ai_ticked.remove(&k);
+            if self.single.as_deref() == Some(k.as_str()) {
+                self.single = None;
+            }
+            if self.armed.as_deref() == Some(k.as_str()) {
+                self.armed = None;
+            }
+        }
+    }
+
     /// Tick `keys` from the AI's suggestion: marked as the AI's until the user touches them.
     pub fn tick_from_ai(&mut self, keys: impl IntoIterator<Item = String>) {
         for k in keys {

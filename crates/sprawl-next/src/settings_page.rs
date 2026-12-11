@@ -104,6 +104,10 @@ pub enum Outcome {
     PutBack(Offer),
     /// Close the window: nothing is left unsaved that the user did not choose to leave.
     Quit,
+    /// The Keep list's Add (of the typed path) or Remove (of the row's path): the window saves
+    /// it at once and gives the page what it says and the list as it is now
+    /// ([`SettingsPage::keep_done`]).
+    Keep(crate::tabs::KeepEdit),
     /// A key the page does not use.
     Unused,
 }
@@ -244,6 +248,9 @@ pub struct SettingsPage {
     /// A press went to a form and its release has not come: the form holds it (a slider's
     /// thumb, a text selection), and the pointer leaving the window does not move it.
     held: bool,
+    /// A Keep list edit was just made: the rest of its click sequence (a double-click's second
+    /// press) is swallowed, until a single click, so it can't press the row that moved under it.
+    keep_swallow: bool,
     /// The Put back question, while it is open: nothing else on the page takes the pointer or
     /// the keys.
     asking: Option<Asking>,
@@ -314,6 +321,7 @@ impl SettingsPage {
             saved_on_close: Vec::new(),
             ime: None,
             held: false,
+            keep_swallow: false,
             asking: None,
             asked: 0,
         }
@@ -387,6 +395,21 @@ impl SettingsPage {
     /// Says something under the bar (an answer to Open), in the quiet or the warning ink.
     pub fn say(&mut self, text: &str, bad: bool) {
         self.note = Some((text.to_string(), bad));
+    }
+
+    /// The window's answer to a Keep list edit ([`Outcome::Keep`]): what it says (`changed`:
+    /// the edit was made and saved; else it is said as a problem), and the Keep list as it is
+    /// now (None: it couldn't be read). The rows are made again (the typed path goes with them).
+    pub fn keep_done(&mut self, said: &str, changed: bool, kept: Option<Vec<String>>) {
+        self.draft.env.kept = kept;
+        let n = self.draft.env.kept.as_ref().map_or(0, Vec::len);
+        let (_, pages) = sprawl_shell::wizard_logic::page_range(n, self.list_page);
+        self.list_page = self.list_page.min(pages.saturating_sub(1));
+        self.note = Some((said.to_string(), !changed));
+        // the rows moved: the rest of the double-click that made the edit is not a press on
+        // the row now under it (the next Keep's Remove)
+        self.keep_swallow = true;
+        self.remake();
     }
 
     /// Opens section `sec`, with its first group.
@@ -1098,6 +1121,13 @@ impl SettingsPage {
                 None => Outcome::None,
             };
         }
+        let swallowing = self.keep_swallow;
+        if clicks < 2 {
+            self.keep_swallow = false;
+        }
+        if clicks >= 2 && swallowing {
+            return Outcome::None;
+        }
         if self.focus == Focus::Find && !self.geo.find.contains(x, y) && self.hit_at(x, y).is_none_or(|h| !matches!(h, Hit::Result(_))) {
             self.close_find();
         }
@@ -1629,6 +1659,15 @@ impl SettingsPage {
                 self.mark_synced(which);
                 out
             }
+            FormOutcome::Action(id) if matches!(slots.get(id as usize - 1), Some(Slot::KeepAdd)) => {
+                // the path typed in the row, as the form has it
+                let typed = match self.find_shown(|b| b.form.value(id)) {
+                    Some(Value::Text(t)) => t,
+                    _ => String::new(),
+                };
+                self.note = None;
+                Outcome::Keep(crate::tabs::KeepEdit::Add(typed))
+            }
             FormOutcome::Action(id) => self.pressed(slots.get(id as usize - 1), press),
         }
     }
@@ -1703,6 +1742,7 @@ impl SettingsPage {
                 } else {
                     let n = match *list {
                         "searchDrivesOn" => self.draft.env.drives.len(),
+                        "neverTouch" => self.draft.env.kept.as_ref().map_or(0, Vec::len),
                         "registryBackups" => self.draft.env.backups.as_ref().map_or(0, Vec::len),
                         _ => sprawl_advisor::program_folders::parse(self.draft.get("programFolders")).map_or(0, |p| p.len()),
                     };
@@ -1714,6 +1754,10 @@ impl SettingsPage {
             }
             Slot::Act(a @ (Act::OpenRoaming | Act::OpenLocal | Act::OpenBrowserBackups)) => Outcome::Open(*a),
             Slot::Backup(i) => Outcome::AskPutBack(*i),
+            Slot::KeepItem(path) => {
+                self.note = None;
+                Outcome::Keep(crate::tabs::KeepEdit::Remove(std::path::PathBuf::from(path)))
+            }
             Slot::Act(Act::NotWired(why)) => {
                 let _ = why;
                 self.note = Some((sprawl_shell::later::SOON.into(), false));
@@ -2483,7 +2527,7 @@ mod tests {
         let rows = r.page.built[r.page.section()].as_ref().unwrap();
         let id = rows.slots.iter().position(|s| matches!(s, Slot::Item(..))).map(|i| i as u32 + 1).expect("the list has rows");
         let i = rows.form.rows().iter().position(|r| r.id() == Some(id)).unwrap();
-        let at = rows.form.slot_rect(i, mdshared_ui::settings::Slot::Button);
+        let at = rows.form.control_rect(i);
         assert!(at.w > 0.0, "its Remove button is drawn");
         r.click(at);
         assert_eq!(r.page.draft.get("programFolders"), "C:\\Windows\\System32", "the first folder is gone from the draft");
@@ -2950,9 +2994,39 @@ mod tests {
         assert_eq!(r.page.value("lift"), dragged);
     }
 
-    /// What the window does not read (the keep list, the backups, Community cleaners) is said
-    /// to be not available here, never "Nothing yet" or Off as if it were known; the alerts and
-    /// Search's saved scans say when they take effect.
+    /// The Keep list's Remove and Add go to the window at once, never through Save: Remove with
+    /// the path its row shows, Add with the path typed (typing is no change to save); the
+    /// window's answer is said, and the list shown is the one it gives.
+    #[test]
+    fn the_keep_lists_add_and_remove_go_to_the_window_at_once() {
+        use crate::tabs::KeepEdit;
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+        open(&mut r, Sec::Cleaning);
+        let slots = r.page.find_shown(|b| Some(b.slots.clone())).unwrap();
+        let id_of = |slot: &Slot| slots.iter().position(|s| s == slot).map(|i| i as u32 + 1).unwrap();
+        let routed = |o: FormOutcome| Routed { o, slots: slots.clone(), press: None, which: None };
+        let photos = id_of(&Slot::KeepItem("D:\\Photos".into()));
+        assert_eq!(r.page.after(routed(FormOutcome::Action(photos))), Outcome::Keep(KeepEdit::Remove("D:\\Photos".into())));
+        let add = id_of(&Slot::KeepAdd);
+        let typed = Value::Text("E:\\Keep me".into());
+        r.page.after(routed(FormOutcome::Changed { id: add, value: typed.clone() }));
+        assert_eq!(r.page.edits, 0, "typing a path is nothing to save");
+        r.page.find_shown(|b| Some(b.form.set_value(add, typed.clone())));
+        assert_eq!(r.page.after(routed(FormOutcome::Action(add))), Outcome::Keep(KeepEdit::Add("E:\\Keep me".into())));
+        r.page.keep_done("Added E:\\Keep me to the Keep list.", true, Some(vec!["D:\\Photos".into(), "C:\\Work\\Tax".into(), "E:\\Keep me".into()]));
+        assert_eq!(r.page.note, Some(("Added E:\\Keep me to the Keep list.".into(), false)));
+        r.draw();
+        let shown = r.page.find_shown(|b| Some(b.slots.clone())).unwrap();
+        assert!(shown.contains(&Slot::KeepItem("E:\\Keep me".into())));
+        r.page.keep_done("Couldn't save the Keep list. Nothing was removed.", false, Some(vec![]));
+        assert_eq!(r.page.note.as_ref().map(|n| n.1), Some(true), "said as a problem");
+        assert_eq!(r.page.edits, 0);
+    }
+
+    /// What the window does not read (the backups, Community cleaners) is said to be not read,
+    /// and a Keep list that couldn't be read says so, never "Nothing yet" or Off as if it were
+    /// known; the alerts and Search's saved scans say when they take effect.
     #[test]
     fn what_the_window_does_not_read_says_not_available_here() {
         let notes = |page: &mut SettingsPage| page.find_shown(|b| Some(b.form.rows().iter().filter_map(|r| match r {
@@ -2963,7 +3037,7 @@ mod tests {
         r.page = SettingsPage::new(Settings::default(), Env::default(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);
         let shown = notes(&mut r.page);
-        assert!(shown.iter().any(|l| l == sprawl_shell::later::SOON), "the keep list says so: {shown:?}");
+        assert!(shown.iter().any(|l| l == "Couldn't read the Keep list."), "a Keep list not read says so: {shown:?}");
         assert!(shown.iter().any(|l| l == settings_rows::BACKUPS_NOT_READ), "the backups say none were read: {shown:?}");
         assert!(!shown.iter().any(|l| l.starts_with("Nothing yet") || l.starts_with("No backups yet")), "{shown:?}");
         open(&mut r, Sec::Ai);
@@ -2972,7 +3046,7 @@ mod tests {
         // with the lists read (the stand-ins), they are shown as they are
         r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);
-        assert!(notes(&mut r.page).iter().all(|l| l != sprawl_shell::later::SOON && l != settings_rows::BACKUPS_NOT_READ));
+        assert!(notes(&mut r.page).iter().all(|l| l != sprawl_shell::later::SOON && l != settings_rows::BACKUPS_NOT_READ && l != "Couldn't read the Keep list."));
     }
 
     /// Ten fixed drives at the smallest window: Search's drive rows come a page at a time, so its
@@ -3211,18 +3285,78 @@ mod tests {
         r
     }
 
+    /// The Keep list's Remove buttons, its Add and the backups' Put back end where the page's
+    /// other buttons end (the action row's own button: no room left for an overflow button).
+    #[test]
+    fn the_keep_lists_and_backups_buttons_line_up() {
+        for scale in [1.0, 1.5] {
+            let mut r = Rig::new((1360.0, 860.0), scale, true);
+            r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+            r.page.draft.env.backups = Some(settings_data::demo_backups(2));
+            r.page.remake();
+            open(&mut r, Sec::Cleaning);
+            r.draw();
+            let remove = keep_remove_button(&mut r.page, "D:\\Photos").unwrap();
+            let add = r.page.find_shown(|b| {
+                let id = b.slots.iter().position(|s| *s == Slot::KeepAdd)? as u32 + 1;
+                let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+                Some(b.form.slot_rect(at, CtlSlot::Button)).filter(|r| r.w > 0.0)
+            }).expect("Add is drawn");
+            let put_back = put_back_button(&mut r.page, 0).expect("Put back is drawn");
+            assert!((remove.right() - add.right()).abs() < 1.0, "Remove {remove:?} and Add {add:?} ({scale})");
+            assert!((put_back.right() - add.right()).abs() < 1.0, "Put back {put_back:?} and Add {add:?} ({scale})");
+        }
+    }
+
     /// The slots of the rows on screen, in order.
     fn shown_slots(page: &mut SettingsPage) -> Vec<Slot> {
         page.find_shown(|b| Some(b.form.rows().iter().filter_map(|r| r.id()).map(|id| b.slot(id).cloned().unwrap()).collect())).unwrap()
     }
 
     /// The Put back button of backup `i` as drawn: None when its row has none on screen.
+    /// Where the Remove of the Keep row for `path` is drawn.
+    fn keep_remove_button(page: &mut SettingsPage, path: &str) -> Option<Rect> {
+        page.find_shown(|b| {
+            let id = b.slots.iter().position(|s| *s == Slot::KeepItem(path.into()))? as u32 + 1;
+            let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
+            drawn_button(b, at)
+        })
+    }
+
+    /// A double-click on a Keep's Remove removes that Keep only: the rows move up when it goes,
+    /// and the second press, which lands on the next Keep's Remove, is swallowed; a single click
+    /// after it presses again.
+    #[test]
+    fn a_double_click_on_remove_removes_one_keep() {
+        use crate::tabs::KeepEdit;
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+        open(&mut r, Sec::Cleaning);
+        r.draw();
+        let first = keep_remove_button(&mut r.page, "D:\\Photos").expect("the first Keep's Remove is drawn");
+        assert_eq!(press_at(&mut r, first, 1), Outcome::Keep(KeepEdit::Remove("D:\\Photos".into())));
+        r.page.keep_done("D:\\Photos removed from the Keep list.", true, Some(vec!["C:\\Work\\Tax".into()]));
+        r.draw();
+        let moved = keep_remove_button(&mut r.page, "C:\\Work\\Tax").unwrap();
+        assert!(moved.contains(first.cx(), first.cy()), "the next Keep's Remove is where the first was");
+        assert_eq!(press_at(&mut r, first, 2), Outcome::None, "the double-click's second press");
+        assert_eq!(press_at(&mut r, first, 3), Outcome::None, "nor a third");
+        // a single click is the user's again
+        assert_eq!(press_at(&mut r, first, 1), Outcome::Keep(KeepEdit::Remove("C:\\Work\\Tax".into())));
+    }
+
     fn put_back_button(page: &mut SettingsPage, i: usize) -> Option<Rect> {
         page.find_shown(|b| {
             let id = b.slots.iter().position(|s| *s == Slot::Backup(i))? as u32 + 1;
             let at = b.form.rows().iter().position(|r| r.id() == Some(id))?;
-            Some(b.form.slot_rect(at, CtlSlot::Button)).filter(|r| r.w > 0.0)
+            drawn_button(b, at)
         })
+    }
+
+    /// Where row `at`'s button is drawn: its trailing controls' button when it has them, else
+    /// the action row's own.
+    fn drawn_button(b: &Built, at: usize) -> Option<Rect> {
+        Some(b.form.slot_rect(at, CtlSlot::Button)).filter(|r| r.w > 0.0).or(Some(b.form.control_rect(at))).filter(|r| r.w > 0.0)
     }
 
     fn press_at(r: &mut Rig, at: Rect, clicks: u32) -> Outcome {

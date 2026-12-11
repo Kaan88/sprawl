@@ -14,7 +14,7 @@ Read-only audit by a GPT-6.2 Sol worker of `v1.0.16` against `port/next-preview`
 | 8 | merged (PR 39, 4724e7a0) |
 | 9 | part 1 merged (PR 33, 9bec49f6); part 2 deferred to 2.1 |
 | 10 | deferred to 2.1 |
-| 11 | building (`port/port-keep-remembered`) |
+| 11 | merged (PR 48, 5e2497a2) |
 | 12 | deferred to 2.1 |
 | 13 | merged (PR 41, d3439464) |
 | 14 | deferred to 2.1 |
