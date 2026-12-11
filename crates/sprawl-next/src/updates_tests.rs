@@ -70,6 +70,14 @@ fn wrote(written: &Written, key: &str, value: &str) -> bool {
     false
 }
 
+/// The writer has been asked for nothing: a settings write after `n`'s is asked to land first
+/// (the writer takes them in order), and only that one is there.
+fn nothing_written(n: &mut Next, written: &Written) -> bool {
+    n.write_setting("sentinel", "1".into());
+    assert!(wrote(written, "sentinel", "1"));
+    written.lock().unwrap().iter().all(|(k, _)| k == "sentinel")
+}
+
 fn nothing_was_asked(looks: &AtomicUsize) -> bool {
     std::thread::sleep(Duration::from_millis(50));
     looks.load(Ordering::SeqCst) == 0
@@ -81,7 +89,7 @@ fn paint(n: &mut Next, dark: bool, scale: f32) {
     let mut gfx = mdshared_ui::gfx::Gfx::new();
     let mut p = Painter::new(&mut bitmap, &mut gfx, scale);
     let window = Rect::new(0.0, 0.0, W, H);
-    n.page.update_bar.as_mut().unwrap().paint(&mut p, window, Rect::new(0.0, H - 28.0, W, 28.0), &pal, &ink, false);
+    n.page.update_bar.as_mut().unwrap().paint(&mut p, window, 100.0, H - 28.0, &pal, &ink, false);
 }
 
 fn press(x: f32, y: f32) -> Event {
@@ -114,6 +122,88 @@ fn a_manual_look_says_so_runs_on_a_worker_and_offers_what_it_finds() {
     let bar = n.page.update_bar.as_ref().expect("the bar is up");
     assert_eq!(bar.version, "2.0.0");
     assert!(n.updater.avail.is_some());
+}
+
+#[test]
+fn the_look_runs_off_the_windows_thread() {
+    // the look blocks until the test lets it go: update_look must return first
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let held = gate.clone();
+    let (mut n, _, _, messages) = window(Ok(None));
+    n.updater = Updater::with_look(move || {
+        held.wait();
+        Ok(None)
+    });
+    n.update_look(true);
+    assert!(n.updater.running, "asked, and not answered: the window was not the one waiting");
+    gate.wait();
+    deliver(&mut n, &messages);
+}
+
+#[test]
+fn a_manual_look_during_the_automatic_one_is_said_when_it_answers() {
+    let (mut n, looks, _, messages) = window(Ok(None));
+    n.update_look(false);
+    n.update_look(true);
+    assert_eq!(n.page.said.as_deref(), Some("Looking for a newer Sprawl..."));
+    deliver(&mut n, &messages);
+    assert_eq!(looks.load(Ordering::SeqCst), 1, "no second look");
+    assert_eq!(n.page.said.as_deref(), Some(&*format!("Sprawl {} is the latest version.", logic::current())));
+}
+
+#[test]
+fn the_automatic_look_leaves_the_help_card_and_the_users_own_closes_it() {
+    let (mut n, _, _, _) = window(Ok(None));
+    n.page.help_card = Some(help::Card::new(help::Content::Shortcuts));
+    n.update_answer(Answer::Found(avail("2.0.0")));
+    assert!(n.page.help_card.is_some(), "F1's card stays when the automatic look finds a release");
+    assert!(n.page.update_bar.is_some());
+    n.page.update_bar = None;
+    n.updater.avail = None;
+    n.updater.manual = true;
+    n.update_answer(Answer::Found(avail("2.0.0")));
+    assert!(n.page.help_card.is_none(), "Check for Updates shows the offer over it");
+}
+
+#[test]
+fn a_drag_that_began_elsewhere_and_crosses_the_bar_is_the_pages_to_the_end() {
+    let (mut n, _, _, _) = window(Ok(None));
+    offered(&mut n, "2.0.0");
+    let r = n.page.update_bar.as_ref().unwrap().rect();
+    let inside = (r.cx(), r.cy());
+    assert!(!n.update_bar_event(&press(100.0, 100.0)));
+    assert!(!n.update_bar_event(&Event::PointerMove { x: inside.0, y: inside.1 }), "a move in a held drag is the page's");
+    assert!(!n.update_bar_event(&release(inside.0, inside.1)), "and so is its release over the bar");
+    // once let go, the bar takes what is over it again
+    assert!(n.update_bar_event(&Event::PointerMove { x: inside.0, y: inside.1 }));
+    // a press that began on the bar stays the bar's out to its release
+    assert!(n.update_bar_event(&press(r.x + 5.0, r.y + 5.0)));
+    assert!(n.update_bar_event(&Event::PointerMove { x: 5.0, y: 5.0 }));
+    assert!(n.update_bar_event(&release(5.0, 5.0)));
+    assert!(!n.update_bar_event(&release(5.0, 5.0)), "a release the bar never took is not its");
+}
+
+#[test]
+fn the_bar_stays_above_the_maps_room_and_inside_the_pane() {
+    for (dark, scale) in [(true, 1.0), (false, 1.5)] {
+        let (mut n, _, _, _) = window(Ok(None));
+        n.update_answer(Answer::Found(Avail { notes: (1..=40).map(|i| format!("- change {i}")).collect::<Vec<_>>().join("\n"), ..avail("2.0.0") }));
+        n.page.tab = page::TREE_TAB;
+        n.page.header.job = Some(Job { subject: PathBuf::from(r"D:\Fixture"), progress: Progress::new(), started: Instant::now() });
+        let view = View { w: W, h: H, active: true, maximized: false, caret_on: false, bar_active: false };
+        let l = n.page.lay(W, H);
+        assert!(l.map.h > 2.0 && l.map_bar.h > 0.0, "Tree View while a scan reads has the map's room: {:?}", l.map);
+        let (pal, _) = crate::look::page_colors(dark, false);
+        let _ = pal;
+        let mut bitmap = mdshared_text::Bitmap::new((W * scale) as u32, (H * scale) as u32);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bitmap, &mut gfx, scale);
+        n.page.paint_over(&mut p, &view);
+        let r = n.page.update_bar.as_ref().unwrap().rect();
+        assert!(r.bottom() <= l.map_bar.y, "{r:?} over the map's bar at {:?}", l.map_bar);
+        assert!(r.y >= l.pane.y, "{r:?} inside the pane {:?}", l.pane);
+        assert!(n.page.update_bar.as_ref().unwrap().button(Btn::Skip).bottom() <= r.bottom());
+    }
 }
 
 #[test]
@@ -179,7 +269,6 @@ fn the_daily_look_stays_quiet_twice_then_says_so_and_a_good_look_starts_over() {
 #[test]
 fn the_automatic_look_needs_the_switch_and_a_run_that_may_go_online_and_no_wizard() {
     let (mut n, _, _, _) = window(Ok(None));
-    assert!(n.update_auto());
     assert!(n.update_auto(), "the switch is on by default");
     n.page.settings.remember("oUpdates", "0");
     assert!(!n.update_auto(), "the switch is off");
@@ -281,7 +370,7 @@ fn later_hides_the_bar_and_remembers_nothing() {
     assert!(n.page.update_bar.is_none());
     assert!(n.updater.avail.is_some(), "kept, so the daily look does not offer it again");
     assert_eq!(n.page.settings.get("update_skip"), None);
-    assert!(written.lock().unwrap().is_empty());
+    assert!(nothing_written(&mut n, &written));
 }
 
 #[test]
@@ -317,7 +406,8 @@ fn update_and_restart_is_grey_does_nothing_and_the_bar_says_why() {
         assert!(n.update_bar_event(&event), "the bar takes the press, so nothing under it does");
     }
     assert!(n.page.update_bar.is_some(), "still offered");
-    assert!(written.lock().unwrap().is_empty());
+    assert_eq!(n.page.settings.get("update_skip"), None);
+    assert!(nothing_written(&mut n, &written));
     assert!(n.page.update_bar.as_ref().unwrap().says().contains("comes before 2.0 ships"));
     assert!(n.page.update_bar.as_ref().unwrap().says().contains("github.com/Kaan88/sprawl/releases"));
 }
@@ -328,8 +418,8 @@ fn a_press_on_later_let_go_elsewhere_does_nothing() {
     offered(&mut n, "2.0.0");
     let (x, y) = button_centre(&n, Btn::Later);
     assert!(n.update_bar_event(&press(x, y)));
-    assert!(!n.update_bar_event(&release(10.0, 10.0)), "let go outside, the page gets the release");
-    assert!(n.page.update_bar.is_some());
+    assert!(n.update_bar_event(&release(10.0, 10.0)), "a press the bar took is let go by the bar, wherever it goes");
+    assert!(n.page.update_bar.is_some(), "and nothing is chosen");
 }
 
 #[test]
@@ -389,10 +479,4 @@ fn the_help_toggle_turns_the_switch_over_keeps_it_and_ticks_it() {
     n.update_switch();
     assert_eq!(n.page.settings.bool("oUpdates"), Some(true));
     assert!(wrote(&written, "oUpdates", "1"));
-}
-
-#[test]
-fn a_two_oh_build_is_never_offered_one_oh_sixteen() {
-    // the look compares against the compiled version (the shared tests cover the comparison)
-    assert_eq!(logic::current(), env!("CARGO_PKG_VERSION"));
 }

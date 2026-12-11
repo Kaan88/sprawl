@@ -64,6 +64,11 @@ pub struct UpdateBar {
     bar: BarPointer,
     armed: Armed<Btn>,
     hover: Option<Btn>,
+    /// A left press that began on the bar is held: its moves and its release are the bar's.
+    /// A press that began elsewhere (a scroll bar's thumb under the bar's corner) is the page's
+    /// until it is let go, wherever it goes.
+    own_press: bool,
+    foreign_press: bool,
 }
 
 impl UpdateBar {
@@ -81,6 +86,8 @@ impl UpdateBar {
             bar: BarPointer::new(),
             armed: Armed::new(),
             hover: None,
+            own_press: false,
+            foreign_press: false,
         }
     }
 
@@ -88,17 +95,6 @@ impl UpdateBar {
     #[cfg(test)]
     pub fn rect(&self) -> Rect {
         self.rect
-    }
-
-    /// What the bar covers of a window `window` wide and tall, for the map's composition layer
-    /// that must not draw over it: where it was drawn, or where it will be before it was.
-    pub fn bounds(&self, window: Rect) -> Rect {
-        if self.rect.w > 0.0 {
-            self.rect
-        } else {
-            let w = WIDTH.min(window.w - 2.0 * RIGHT).max(0.0);
-            Rect::new(window.right() - RIGHT - w, window.bottom() - 36.0 - 360.0, w, 360.0)
-        }
     }
 
     #[cfg(test)]
@@ -120,6 +116,8 @@ impl UpdateBar {
         self.armed.cancel();
         self.bar.cancel();
         self.hover = None;
+        self.own_press = false;
+        self.foreign_press = false;
     }
 
     fn scrollbar(&self) -> Option<(Rect, Rect)> {
@@ -147,28 +145,40 @@ impl UpdateBar {
         }
         match event {
             Event::PointerMove { x, y } => {
+                if self.foreign_press {
+                    self.hover = None;
+                    return Out::Unused;
+                }
                 self.hover = self.button_at(*x, *y).filter(|b| *b != Btn::Now);
-                if self.rect.contains(*x, *y) { Out::Used } else { Out::Unused }
+                if self.rect.contains(*x, *y) || self.own_press { Out::Used } else { Out::Unused }
             }
             Event::PointerLeave => {
                 self.hover = None;
                 Out::Unused
             }
-            Event::Press { x, y, button: Button::Left, .. } if self.rect.contains(*x, *y) => {
+            Event::Press { x, y, button: Button::Left, .. } => {
+                if !self.rect.contains(*x, *y) {
+                    self.foreign_press = true;
+                    return Out::Unused;
+                }
+                self.own_press = true;
                 if let Some(b) = self.button_at(*x, *y).filter(|b| *b != Btn::Now) {
                     self.armed.press(b);
                 }
                 Out::Used
             }
             Event::Press { x, y, .. } if self.rect.contains(*x, *y) => Out::Used,
-            Event::Release { x, y, button: Button::Left } => {
+            Event::Release { button: Button::Left, .. } if self.foreign_press => {
+                self.foreign_press = false;
+                Out::Unused
+            }
+            Event::Release { x, y, button: Button::Left } if self.own_press => {
+                self.own_press = false;
                 let over = self.button_at(*x, *y);
                 match self.armed.release(over.as_ref()) {
                     Some(Btn::Later) => Out::Later,
                     Some(Btn::Skip) => Out::Skip,
-                    Some(Btn::Now) => Out::Used,
-                    None if self.rect.contains(*x, *y) => Out::Used,
-                    None => Out::Unused,
+                    _ => Out::Used,
                 }
             }
             Event::Wheel { .. } if self.rect.contains(pointer.0, pointer.1) => {
@@ -180,16 +190,19 @@ impl UpdateBar {
     }
 
     /// Draws the bar in the corner of `window`, its bottom above `foot`.
-    pub fn paint(&mut self, p: &mut Painter, window: Rect, foot: Rect, pal: &Palette, ink: &Ink, high_contrast: bool) {
+    /// `top` and `bottom` are the room it may use: above the footer and, where the map shows,
+    /// above the map's room (a map under the bar would be a read-back picture).
+    pub fn paint(&mut self, p: &mut Painter, window: Rect, top: f32, bottom: f32, pal: &Palette, ink: &Ink, high_contrast: bool) {
         let width = WIDTH.min(window.w - 2.0 * RIGHT).max(120.0);
         let inner_w = width - 2.0 * PAD_X;
         let notes_h = p.paragraph_height_wrapped(Face::Ui, 12.0, inner_w - 14.0, &self.notes, Wrap::Anywhere);
-        // the window's room caps the notes, so a short window scrolls them
-        let room = (foot.y - ABOVE_FOOT - 120.0 - 2.0 * PAD_Y - 100.0).max(40.0);
-        let visible = notes_h.min(NOTES_MAX).min(room);
         let status_h = if self.status.is_empty() { 0.0 } else { p.paragraph_height_wrapped(Face::Ui, 12.0, inner_w, &self.status, Wrap::Anywhere) + 6.0 };
-        let height = PAD_Y + 20.0 + 6.0 + 16.0 + 6.0 + visible + 6.0 + status_h + BUTTON_H + PAD_Y;
-        let card = Rect::new(window.right() - RIGHT - width, foot.y - ABOVE_FOOT - height, width, height);
+        let fixed = PAD_Y + 20.0 + 6.0 + 16.0 + 6.0 + 6.0 + status_h + BUTTON_H + PAD_Y;
+        // the room caps the notes, so a short one scrolls them
+        let room = (bottom - ABOVE_FOOT - top - fixed).max(40.0);
+        let visible = notes_h.min(NOTES_MAX).min(room);
+        let height = fixed + visible;
+        let card = Rect::new(window.right() - RIGHT - width, bottom - ABOVE_FOOT - height, width, height);
         self.rect = card;
         p.shadow(card, 8.0, pal.dark);
         p.frame(card, 8.0, pal.popup, if high_contrast { pal.line } else { ink.link });

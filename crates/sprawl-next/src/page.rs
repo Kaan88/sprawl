@@ -1732,7 +1732,11 @@ impl Page {
         }
 
         if let Some(bar) = &mut self.update_bar {
-            bar.paint(p, window, l.foot, &pal, &ink, self.high_contrast);
+            // above the footer, and above the map's room where one shows: the map's 3D frame is
+            // a layer the bar cannot be drawn over, and under a bar it would fall back to a
+            // read-back picture for as long as the offer stays
+            let bottom = if l.map_bar.h > 0.0 { l.map_bar.y.min(l.foot.y) } else { l.foot.y };
+            bar.paint(p, window, l.pane.y + 8.0, bottom, &pal, &ink, self.high_contrast);
         }
 
         // the popups, over everything else: the boxes' edit menus, the picker's list, the

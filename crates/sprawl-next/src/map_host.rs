@@ -137,9 +137,7 @@ impl Next {
         let m = &mut self.page.map;
         let busy = m.update(slot.w, slot.h, now);
         let updated = started.elapsed();
-        let window = Rect::new(0.0, 0.0, view.w, view.h);
-        // the update bar is drawn in the window's bitmap: over the map's room the map is a picture
-        let covered = self.page.help_card.is_some() || menu_needs_picture(self.page.menu_bounds(), slot) || menu_needs_picture(self.page.update_bar.as_ref().map(|b| b.bounds(window)), slot);
+        let covered = self.page.help_card.is_some() || menu_needs_picture(self.page.menu_bounds(), slot);
         let m = &mut self.page.map;
         let target = cx.map_layer(m);
         let mut layer = !covered && !cx.frosted() && !m.waiting() && target != MapLayer::Absent && m.layer_retry.ready();
