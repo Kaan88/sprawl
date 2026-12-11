@@ -348,13 +348,8 @@ impl Next {
     }
 
     pub(crate) fn map_event_to_host(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let before = self.pending_map_reveal.as_ref().map(|(due, _)| *due);
-        let (taken, redraw) = self.map_event(&crate::view_of(cx), cx.now(), event);
-        if let Some((due, _)) = &self.pending_map_reveal {
-            if Some(*due) != before {
-                cx.timer_at("map-reveal", *due);
-            }
-        }
+        let (taken, redraw) = self.map_input(&crate::view_of(cx), cx.now(), event,
+            mdshared_ui::platform::double_click_time(), |name, due| cx.timer_at(name, due));
         match redraw {
             Redraw::All => cx.request_redraw_all(),
             Redraw::Room(r) => cx.request_redraw(r),
@@ -366,9 +361,23 @@ impl Next {
         taken
     }
 
+    fn map_input(&mut self, view: &View, now: Instant, event: &Event, interval: Duration,
+        mut arm: impl FnMut(&str, Instant),
+    ) -> (bool, Redraw) {
+        let before = self.pending_map_reveal.as_ref().map(|(due, _)| *due);
+        let result = self.map_event(view, now, event, interval);
+        if let Some((due, _)) = &self.pending_map_reveal {
+            if Some(*due) != before {
+                arm("map-reveal", *due);
+            }
+        }
+        result
+    }
+
     /// The pointer over the map's room (the bar, the map, the History panel): true when the
     /// event was the map's.
-    pub(crate) fn map_event(&mut self, view: &View, now: Instant, event: &Event) -> (bool, Redraw) {
+    fn map_event(&mut self, view: &View, now: Instant, event: &Event, interval: Duration) -> (bool, Redraw) {
+        let previous = if matches!(event, Event::Press { .. }) { self.map_press_due.take() } else { None };
         let mut redraw = Redraw::Nothing;
         if self.page.filter_input.menu_open() || self.page.input.menu_open() {
             return (false, redraw);
@@ -430,12 +439,17 @@ impl Next {
                     return (true, redraw);
                 }
                 let Some(hit) = m.hit(x, y, slot) else { return (false, redraw) };
-                self.pending_map_reveal = None;
                 match hit {
                     MapHover::Map if m.presented == Some(slot) => {
                         let double_click = button == Button::Left && clicks == 2;
                         if double_click {
+                            if self.pending_map_reveal.as_ref().is_some_and(|(due, _)| Some(*due) == previous) {
+                                self.pending_map_reveal = None;
+                            }
                             m.zoom_at(x - slot.x, y - slot.y);
+                        }
+                        if button == Button::Left {
+                            self.map_press_due = Some(now + interval);
                         }
                         m.press_at(x - slot.x, y - slot.y);
                         m.held = Some(button);
@@ -473,9 +487,8 @@ impl Next {
                         Button::Left if still && slot.contains(x, y) => {
                             if let Some(n) = over {
                                 if self.page.on_search() {
-                                    if let Some(tree) = self.page.map.tree().cloned() {
-                                        let due = now + mdshared_ui::platform::double_click_time();
-                                        self.pending_map_reveal = Some((due, crate::rowmenu::MapTile { tree, node: n }));
+                                    if let (Some(due), Some(tree)) = (self.map_press_due, self.page.map.tree().cloned()) {
+                                        self.pending_map_reveal.get_or_insert((due, crate::rowmenu::MapTile { tree, node: n }));
                                     }
                                 } else {
                                     self.map_reveal(view, now, n);
@@ -513,7 +526,6 @@ impl Next {
                 }
                 let delta = (dy * 120.0 / 40.0).round() as i32;
                 if delta != 0 && m.wheel_at(px - slot.x, py - slot.y, delta) {
-                    self.pending_map_reveal = None;
                     redraw = Redraw::All;
                 }
                 true
@@ -523,7 +535,11 @@ impl Next {
         (taken, redraw)
     }
 
-    pub(crate) fn finish_map_reveal(&mut self, view: &View, now: Instant) -> bool {
+    pub(crate) fn map_timer(&mut self, view: &View, now: Instant, name: &str) -> Option<bool> {
+        (name == "map-reveal").then(|| self.finish_map_reveal(view, now))
+    }
+
+    fn finish_map_reveal(&mut self, view: &View, now: Instant) -> bool {
         let Some((_, tile)) = self.pending_map_reveal.take_if(|(due, _)| *due <= now) else { return false };
         if self.page.on_search() && self.page.map_slot(view).is_some() && tile.still_shown(self.page.shown_tree()) {
             self.map_reveal(view, now, tile.node);
@@ -989,7 +1005,7 @@ mod tests {
 
     fn event(n: &mut Next, event: Event) -> (bool, Redraw) {
         let mut result = (false, Redraw::Nothing);
-        n.event(event, MapLayer::Absent, |n, event, _, _| result = n.map_event(&VIEW, Instant::now(), &event));
+        n.event(event, MapLayer::Absent, |n, event, _, _| result = n.map_input(&VIEW, Instant::now(), &event, Duration::from_millis(500), |_, _| {}));
         result
     }
 
@@ -1121,40 +1137,84 @@ mod tests {
         assert_eq!(n.resolve_row(crate::RowCmd::MapHere, target), crate::RowRun::MapHere(2));
     }
 
+    struct MapClicks {
+        start: Instant,
+        interval: Duration,
+        clicks: mdshared_ui::clicks::ClickCounter<Button>,
+        timer: Option<(String, Instant)>,
+    }
+
+    impl MapClicks {
+        fn new() -> Self {
+            Self { start: Instant::now(), interval: Duration::from_millis(500), clicks: Default::default(), timer: None }
+        }
+
+        fn input(&mut self, n: &mut Next, ms: u64, point: (f32, f32), press: bool) -> bool {
+            let now = self.start + Duration::from_millis(ms);
+            let (x, y) = point;
+            let button = Button::Left;
+            let event = if press {
+                let clicks = self.clicks.press(now, point, button, self.interval, (2.0, 2.0));
+                Event::Press { x, y, button, clicks }
+            } else {
+                Event::Release { x, y, button }
+            };
+            n.map_input(&VIEW, now, &event, self.interval, |name, due| self.timer = Some((name.into(), due))).0
+        }
+
+        fn deliver(&mut self, n: &mut Next, ms: u64) -> Option<bool> {
+            let now = self.start + Duration::from_millis(ms);
+            let (name, _) = self.timer.take_if(|(_, due)| *due <= now)?;
+            n.map_timer(&VIEW, now, &name)
+        }
+    }
+
     #[test]
     fn two_complete_search_map_clicks_zoom_and_cancel_the_pending_reveal() {
         let (mut n, slot) = search_map_window(Mode::Galaxy);
-        let (x, y) = pointer_on_folder(&n, slot);
-        let start = Instant::now();
-        for (ms, input) in [
-            (0, Event::Press { x, y, button: Button::Left, clicks: 1 }),
-            (1, Event::Release { x, y, button: Button::Left }),
-            (2, Event::Press { x, y, button: Button::Left, clicks: 2 }),
-            (3, Event::Release { x, y, button: Button::Left }),
-        ] {
-            assert!(n.map_event(&VIEW, start + Duration::from_millis(ms), &input).0);
+        let point = pointer_on_folder(&n, slot);
+        let mut clicks = MapClicks::new();
+        for (ms, press) in [(0, true), (40, false), (150, true), (200, false)] {
+            assert!(clicks.input(&mut n, ms, point, press));
             assert_eq!(n.page.tab, page::SEARCH_TAB);
-            if ms == 1 {
-                assert!(n.pending_map_reveal.is_some());
+            if ms == 40 {
+                assert!(clicks.timer.is_some());
                 assert_eq!(n.page.map.root, 0);
             }
         }
         assert_eq!(n.page.map.root, 1);
-        assert!(!n.finish_map_reveal(&VIEW, start + Duration::from_secs(10)));
+        assert_eq!(clicks.deliver(&mut n, 500), Some(false));
         assert_eq!(n.page.tab, page::SEARCH_TAB);
     }
 
     #[test]
     fn a_single_search_map_click_reveals_only_when_its_deadline_passes() {
         let (mut n, slot) = search_map_window(Mode::Galaxy);
-        let (x, y) = pointer_on_folder(&n, slot);
-        event(&mut n, Event::Press { x, y, button: Button::Left, clicks: 1 });
-        event(&mut n, Event::Release { x, y, button: Button::Left });
-        let (due, _) = n.pending_map_reveal.clone().unwrap();
-        assert!(!n.finish_map_reveal(&VIEW, due - Duration::from_millis(1)));
+        let point = pointer_on_folder(&n, slot);
+        let mut clicks = MapClicks::new();
+        assert!(clicks.input(&mut n, 0, point, true));
+        assert!(clicks.input(&mut n, 400, point, false));
+        assert_eq!(clicks.deliver(&mut n, 499), None);
         assert_eq!(n.page.tab, page::SEARCH_TAB);
-        assert!(n.finish_map_reveal(&VIEW, due));
+        assert_eq!(clicks.deliver(&mut n, 500), Some(true));
         assert_eq!(n.page.tab, page::TREE_TAB);
+    }
+
+    #[test]
+    fn a_press_at_650_ms_keeps_the_first_tile_when_timer_delivery_is_late() {
+        let (mut n, slot) = search_map_window(Mode::Galaxy);
+        let point = pointer_on_folder(&n, slot);
+        let tile = n.page.map.node_at(point.0 - slot.x, point.1 - slot.y).unwrap();
+        let mut clicks = MapClicks::new();
+        assert!(clicks.input(&mut n, 0, point, true));
+        assert!(clicks.input(&mut n, 400, point, false));
+        // The event loop can deliver a press before it drains an already due timer.
+        assert!(clicks.input(&mut n, 650, point, true));
+        assert_eq!(clicks.deliver(&mut n, 650), Some(true));
+        assert_eq!(n.page.tab, page::TREE_TAB);
+        let shown = n.page.slots[page::TREE_TAB].body().and_then(|body| body.primary_node());
+        let waiting = n.pending_tree_reveal.as_ref().map(|(_, node)| *node);
+        assert_eq!(shown.or(waiting), Some(tile));
     }
 
     #[test]
@@ -1195,7 +1255,7 @@ mod tests {
         n.scan_volume = Some(disk(2));
         let RowRun::Explore(rows) = n.resolve_row(RowCmd::Explore, target.clone()) else { panic!("Show in Explorer") };
         let note = explore_rows_with(&rows, |_| Some(disk(2)), |_| panic!("replacement metadata"),
-            |_| None::<()>, |_| panic!("replacement resolution"), |_, _| panic!("replacement disk"));
+            |_| None::<()>, |_| crate::row_action::PathAliases::default(), |_| panic!("replacement resolution"), |_, _| panic!("replacement disk"));
         assert_eq!(note, Some(Err(ROW_DRIVE_CHANGED.into())));
         assert_eq!(n.resolve_row(RowCmd::MapHere, target), RowRun::MapHere(2));
     }

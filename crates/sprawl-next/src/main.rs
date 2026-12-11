@@ -410,6 +410,7 @@ struct Next {
     tab_moved: Option<Instant>,
     pending_tree_reveal: Option<(Arc<Tree>, usize)>,
     pending_map_reveal: Option<(Instant, rowmenu::MapTile)>,
+    map_press_due: Option<Instant>,
     /// The caret's blink time, read from the system at start.
     blink: Option<Duration>,
     /// Where the pointer was last, for the wheel and the menus.
@@ -952,6 +953,7 @@ impl Next {
             tab_moved: None,
             pending_tree_reveal: None,
             pending_map_reveal: None,
+            map_press_due: None,
             blink: None,
             pointer: (-1.0, -1.0),
             mods: Mods::default(),
@@ -1856,6 +1858,7 @@ impl Next {
         p.table.cancel();
         p.map.cancel_gesture();
         self.pending_map_reveal = None;
+        self.map_press_due = None;
         self.header_down = false;
         if let Some(body) = p.slots.get_mut(p.tab).and_then(|s| s.body()) {
             body.let_go();
@@ -2028,6 +2031,7 @@ impl Next {
             }
             self.pending_tree_reveal = None;
             self.pending_map_reveal = None;
+            self.map_press_due = None;
             self.page.tab = i;
             self.page.col_menu = None;
             self.page.row_menu = None;
@@ -3611,7 +3615,7 @@ impl Next {
     fn open_paths(&self, paths: Vec<RowPath>) {
         let Some(proxy) = self.proxy.clone() else { return };
         std::thread::spawn(move || {
-            let said = open_rows_with(&paths, drives::volume_stamp,
+            let said = open_rows_with(&paths, row_action::path_aliases, drives::volume_stamp,
                 |p| std::fs::metadata(p).ok().map(|m| m.is_dir()),
                 drives::resolved_volume_stamp,
                 |p| std::process::Command::new(explorer()).arg(p).spawn().map(|_| ()));
@@ -3631,6 +3635,7 @@ impl Next {
             if let Some(note) = explore_rows_with(&rows, drives::volume_stamp,
                 |p| std::fs::metadata(p).ok().map(|m| m.is_dir()),
                 |p| sprawl_core::local::directory(p).ok(),
+                row_action::path_aliases,
                 drives::resolved_volume_stamp,
                 |window, check| sprawl_shell::explorer::reveal_window_with(window, check),
             ) {
@@ -3674,6 +3679,7 @@ impl Next {
 /// Open each distinct path at most once, checking every selected row that supplies it.
 fn open_rows_with(
     rows: &[RowPath],
+    aliases: impl FnMut(&Path) -> row_action::PathAliases,
     mut probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
     mut is_folder: impl FnMut(&Path) -> Option<bool>,
     mut resolved_probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
@@ -3681,23 +3687,22 @@ fn open_rows_with(
 ) -> Option<Result<String, String>> {
     let mut said = None;
     let mut refused = None;
-    let mut seen = std::collections::HashSet::new();
-    for (i, row) in rows.iter().enumerate() {
-        let key = row.path_key();
-        if !seen.insert(key.clone()) { continue; }
-        let duplicates: Vec<_> = rows[i + 1..].iter().filter(|r| r.path_key() == key).collect();
+    for group in row_action::group_paths(rows, RowPath::named_path, aliases).into_iter().take(MAX_OPEN) {
+        let (row, duplicates) = (group[0], &group[1..]);
         let result = (|| {
-            with_verified(row, &duplicates, RowUse::Open, &mut probe, |_, _| ())?;
+            with_verified(row, duplicates, RowUse::Open, &mut probe, |_, _| ())?;
             let path = row.named_path();
             let Some(folder) = is_folder(path) else {
                 return Err(format!("{} isn't there any more. Scan again to update the results.", path.display()));
             };
-            with_verified(row, &duplicates, RowUse::Open, &mut probe, |_, _| ())?;
-            with_verified(row, &duplicates, RowUse::Open, &mut resolved_probe, |_, _| ())?;
-            if !row.has_volume() && duplicates.iter().all(|row| !row.has_volume()) {
-                // Unstamped rows can still open. A local drive must resolve to its own volume.
-                if let Some(current) = probe(path) {
-                    RowPath::new(path.to_path_buf(), Some(current)).verify(&mut resolved_probe)?;
+            with_verified(row, duplicates, RowUse::Open, &mut probe, |_, _| ())?;
+            for origin in duplicates.iter().copied().chain(std::iter::once(row)) {
+                with_verified(origin, &[], RowUse::Open, &mut resolved_probe, |_, _| ())?;
+                if !origin.has_volume() {
+                    // Unstamped rows can still open. A local drive must resolve to its own volume.
+                    if let Some(current) = probe(origin.named_path()) {
+                        RowPath::new(origin.named_path().to_path_buf(), Some(current)).verify(&mut resolved_probe)?;
+                    }
                 }
             }
             launch(path).map_err(|err| format!("Couldn't open {}: {err}", path.display()))?;
@@ -3707,7 +3712,6 @@ fn open_rows_with(
             Ok(note) => said = Some(note),
             Err(why) => { refused.get_or_insert(why); }
         }
-        if seen.len() == MAX_OPEN { break; }
     }
     refused.map(Err).or_else(|| said.map(Ok))
 }
@@ -4229,16 +4233,16 @@ impl App for Next {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if let Some(redraw) = self.map_timer(&view_of(cx), cx.now(), name) {
+            if redraw {
+                cx.request_redraw_all();
+            }
+            return;
+        }
         match name {
             "close" => return self.close_window(cx),
             "bench" | "bench-deadline" => return self.bench_timer(cx, name),
             "map-layer" => return self.create_map_layer(cx),
-            "map-reveal" => {
-                if self.finish_map_reveal(&view_of(cx), cx.now()) {
-                    cx.request_redraw_all();
-                }
-                return;
-            }
             "place" => {
                 if let Some(value) = self.place.capture(cx.now(), cx.window()).filter(|_| self.saves) {
                     self.write_setting(PLACE_KEY, value);
@@ -5693,7 +5697,7 @@ mod tests {
         assert_eq!(folder_to_scan(&keep.join("keep.bin")), Some(keep.clone()));
         assert_eq!(folder_to_scan(&dir.path().join("gone").join("x.bin")), None);
         let row = RowPath::new(dir.path().join("gone"), None);
-        let said = open_rows_with(&[row], |_| None, |p| std::fs::metadata(p).ok().map(|m| m.is_dir()), |_| None, |_| panic!("gone"));
+        let said = open_rows_with(&[row], |_| row_action::PathAliases::default(), |_| None, |p| std::fs::metadata(p).ok().map(|m| m.is_dir()), |_| None, |_| panic!("gone"));
         assert!(said.unwrap().unwrap_err().contains("isn't there any more"));
     }
 
@@ -8113,6 +8117,72 @@ mod tests {
         assert_ne!(body(&mut n, page::TREE_TAB).primary_node(), Some(4));
     }
 
+    fn check_alias_orders(explore: bool) {
+        use row_action::PathAliases;
+
+        let first = Path::new(r"D:\Work\Docs.txt");
+        let second = Path::new(r"D:\Work\docs.txt");
+        for (case_sensitive, same_identity) in [(false, false), (true, true), (true, false)] {
+            let aliases = |path: &Path| {
+                let file = case_sensitive.then(|| ("fixture-volume".into(), 1, if same_identity || path == first { 10 } else { 11 }));
+                let insensitive_parent = (!case_sensitive).then(|| first.parent().unwrap().to_path_buf());
+                PathAliases { file, insensitive_parent }
+            };
+            for paths in [[first, second], [second, first]] {
+                for refusal in [None, Some("recorded"), Some("effective")] {
+                    let rows: Vec<_> = paths.iter().map(|&p| {
+                        let serial = if refusal == Some("recorded") && p == first { 2 } else { 1 };
+                        RowPath::new(p.to_path_buf(), Some(disk_stamp(serial)))
+                    }).collect();
+                    let checked = std::cell::RefCell::new(Vec::new());
+                    let mut launched = Vec::new();
+                    let resolved = |path: &Path| {
+                        checked.borrow_mut().push(path.to_path_buf());
+                        (refusal != Some("effective") || path != first).then(|| disk_stamp(1))
+                    };
+                    let metadata = |p: &Path| Some(p.extension().is_none());
+                    let note = if explore {
+                        explore_rows_with(&rows, |_| Some(disk_stamp(1)), metadata, |_| None::<()>, aliases, resolved,
+                            |window, check| {
+                                check(&window.folder)?;
+                                for file in &window.files { check(file)?; }
+                                launched.extend(window.files.iter().cloned());
+                                Ok(true)
+                            })
+                    } else {
+                        open_rows_with(&rows, aliases, |_| Some(disk_stamp(1)), metadata, resolved, |path| {
+                            launched.push(path.to_path_buf());
+                            Ok(())
+                        })
+                    };
+                    let one_target = !case_sensitive || same_identity;
+                    let expected: Vec<_> = match (one_target, refusal) {
+                        (true, Some(_)) => Vec::new(),
+                        (true, None) => vec![paths[0].to_path_buf()],
+                        (false, Some(_)) => vec![second.to_path_buf()],
+                        (false, None) => paths.iter().map(|p| p.to_path_buf()).collect(),
+                    };
+                    assert_eq!(launched, expected, "case_sensitive={case_sensitive}, same_identity={same_identity}, paths={paths:?}, refusal={refusal:?}");
+                    let checked = checked.into_inner();
+                    assert!(launched.iter().all(|path| checked.iter().any(|seen| seen.as_os_str() == path.as_os_str())));
+                    if refusal.is_some() {
+                        assert_eq!(note, Some(Err(ROW_DRIVE_CHANGED.into())));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_aliases_check_every_origin_in_both_orders_and_keep_distinct_case_names() {
+        check_alias_orders(false);
+    }
+
+    #[test]
+    fn explorer_aliases_check_every_origin_in_both_orders_and_keep_distinct_case_names() {
+        check_alias_orders(true);
+    }
+
     #[test]
     fn search_and_map_open_refuse_a_late_redirect_to_another_volume() {
         let mut n = stamped_search();
@@ -8128,7 +8198,7 @@ mod tests {
         let unstamped = RowPath::new(tile.named_path().into(), None);
         for rows in [search, vec![tile], vec![unstamped]] {
             let redirected = std::cell::Cell::new(false);
-            let note = open_rows_with(&rows, |_| Some(disk_stamp(1)), |_| {
+            let note = open_rows_with(&rows, |_| row_action::PathAliases::default(), |_| Some(disk_stamp(1)), |_| {
                 redirected.set(true);
                 Some(true)
             }, |_| (!redirected.get()).then(|| disk_stamp(1)), |_| panic!("a target on another volume reached Explorer"));
@@ -8152,7 +8222,7 @@ mod tests {
         for action in [n.resolve_search_reveal(), n.resolve_row(RowCmd::Explore, target)] {
             let RowRun::Explore(rows) = action else { panic!("Explorer route") };
             assert_eq!(explore_rows_with(&rows, |_| panic!("unstamped"), |_| panic!("unstamped"),
-                |_| None::<()>, |_| panic!("unstamped"), |_, _| panic!("unstamped")), Some(Err(ROW_VOLUME_UNRECORDED.into())));
+                |_| None::<()>, |_| row_action::PathAliases::default(), |_| panic!("unstamped"), |_, _| panic!("unstamped")), Some(Err(ROW_VOLUME_UNRECORDED.into())));
         }
     }
 
@@ -8254,7 +8324,7 @@ mod tests {
     fn check_search_actions(open: &[RowPath], windows: &RowPath, serial: Option<u32>) {
         let probe = |_: &Path| serial.map(disk_stamp);
         let launched = std::cell::Cell::new(false);
-        let said = open_rows_with(open, probe, |_| Some(false), probe, |_| { launched.set(true); Ok(()) }).unwrap();
+        let said = open_rows_with(open, |_| row_action::PathAliases::default(), probe, |_| Some(false), probe, |_| { launched.set(true); Ok(()) }).unwrap();
         let shown = std::cell::Cell::new(false);
         let result = windows.show_windows_with(probe, |_, _| {
             shown.set(true);
@@ -8273,10 +8343,10 @@ mod tests {
     fn refuses_swapped_row_action(action: RowRun) {
         let probe = |_: &Path| Some(disk_stamp(2));
         let note = match action {
-            RowRun::Open(rows) => open_rows_with(&rows, probe, |_| panic!("stale metadata"), |_| panic!("stale target"), |_| panic!("stale Open")).and_then(Result::err),
-            RowRun::OpenOne(row) => open_rows_with(&[row], probe, |_| panic!("stale metadata"), |_| panic!("stale target"), |_| panic!("stale Open One")).and_then(Result::err),
+            RowRun::Open(rows) => open_rows_with(&rows, |_| row_action::PathAliases::default(), probe, |_| panic!("stale metadata"), |_| panic!("stale target"), |_| panic!("stale Open")).and_then(Result::err),
+            RowRun::OpenOne(row) => open_rows_with(&[row], |_| row_action::PathAliases::default(), probe, |_| panic!("stale metadata"), |_| panic!("stale target"), |_| panic!("stale Open One")).and_then(Result::err),
             RowRun::Explore(rows) => explore_rows_with(&rows, probe, |_| panic!("stale metadata"),
-                |_| None::<()>, |_| panic!("stale resolution"), |_, _| panic!("stale reveal")).and_then(Result::err),
+                |_| None::<()>, |_| row_action::PathAliases::default(), |_| panic!("stale resolution"), |_, _| panic!("stale reveal")).and_then(Result::err),
             RowRun::CommandPrompt(row) => command_prompt_with(&row, probe, |_| panic!("stale folder"), |_| panic!("stale prompt")).err(),
             RowRun::ScanHere(row) => row.scan_folder_with(probe, |_| panic!("stale scan folder")).err(),
             RowRun::Windows { path, .. } => path.show_windows_with(probe, |_, _| panic!("stale shell menu")).err(),
@@ -8455,7 +8525,7 @@ mod tests {
                 let RowRun::Explore(rows) = action else { panic!("Reveal action") };
                 let mut revealed = std::collections::HashSet::new();
                 let note = explore_rows_with(&rows, |_| Some(disk_stamp(2)), |path| Some(path.extension().is_none()),
-                    |_| None::<()>, |_| Some(disk_stamp(2)), |window, check| {
+                    |_| None::<()>, |_| row_action::PathAliases::default(), |_| Some(disk_stamp(2)), |window, check| {
                         check(&window.folder)?;
                         for file in &window.files {
                             check(file)?;
@@ -8476,7 +8546,7 @@ mod tests {
         let mut n = stamped_search();
         let (mut open, _) = search_actions(&mut n);
         open.insert(0, RowPath::new(open[0].named_path().to_path_buf(), None));
-        let said = open_rows_with(&open, |_| Some(disk_stamp(2)), |_| Some(false), |_| Some(disk_stamp(2)), |_| panic!("stale duplicate"));
+        let said = open_rows_with(&open, |_| row_action::PathAliases::default(), |_| Some(disk_stamp(2)), |_| Some(false), |_| Some(disk_stamp(2)), |_| panic!("stale duplicate"));
         assert_eq!(said, Some(Err(ROW_DRIVE_CHANGED.into())));
     }
 
@@ -8484,10 +8554,10 @@ mod tests {
     fn an_unstamped_result_can_open_an_existing_path_but_cannot_show_shell_verbs() {
         let row = RowPath::new(PathBuf::from(r"D:\Work\saved.pdf"), None);
         let opened = std::cell::Cell::new(false);
-        let said = open_rows_with(std::slice::from_ref(&row), |_| None,
+        let said = open_rows_with(std::slice::from_ref(&row), |_| row_action::PathAliases::default(), |_| None,
             |_| Some(false), |_| panic!("no recorded drive"), |_| { opened.set(true); Ok(()) });
         assert!(opened.get() && said.unwrap().unwrap().starts_with("Opening"));
-        let missing = open_rows_with(std::slice::from_ref(&row), |_| None,
+        let missing = open_rows_with(std::slice::from_ref(&row), |_| row_action::PathAliases::default(), |_| None,
             |_| None, |_| panic!("missing resolved path"), |_| panic!("missing path"));
         assert!(missing.unwrap().unwrap_err().contains("isn't there any more"));
         let result = row.show_windows_with(|_| panic!("no recorded drive"), |_, _| panic!("no shell menu"));
@@ -9459,7 +9529,7 @@ mod tests {
         for failed in [Some(0), Some(1), Some(2), None] {
             let mut called = Vec::new();
             let rows = paths.iter().map(|p| RowPath::new(p.clone(), None)).collect::<Vec<_>>();
-            let result = open_rows_with(&rows, |_| None, |_| Some(false), |_| None, |path| {
+            let result = open_rows_with(&rows, |_| row_action::PathAliases::default(), |_| None, |_| Some(false), |_| None, |path| {
                 called.push(path.to_path_buf());
                 if failed == Some(called.len() - 1) { Err(std::io::Error::other("open failed")) } else { Ok(()) }
             });
@@ -9467,7 +9537,7 @@ mod tests {
             let expected = failed.map_or(Ok("Opening three".into()), |i| Err(format!("Couldn't open {}: open failed", paths[i].display())));
             assert_eq!(result, Some(expected));
         }
-        assert!(open_rows_with(&[], |_| None, |_| panic!("no metadata"), |_| None, |_| panic!("nothing to open")).is_none());
+        assert!(open_rows_with(&[], |_| row_action::PathAliases::default(), |_| None, |_| panic!("no metadata"), |_| None, |_| panic!("nothing to open")).is_none());
     }
 
     #[test]
@@ -9480,7 +9550,7 @@ mod tests {
         n.page.tab = page::CLEANERS_TAB;
         pg.borrow_mut().act(&cleaners_page::Hit::Why("An older Cleaners note.".into()));
         let row = RowPath::new(path.clone(), None);
-        let result = open_rows_with(&[row], |_| None, |p| std::fs::metadata(p).ok().map(|m| m.is_dir()), |_| None, |attempt| {
+        let result = open_rows_with(&[row], |_| row_action::PathAliases::default(), |_| None, |p| std::fs::metadata(p).ok().map(|m| m.is_dir()), |_| None, |attempt| {
             assert_eq!(attempt, path);
             Err(std::io::Error::other("fixture Explorer failure"))
         });
@@ -9498,7 +9568,7 @@ mod tests {
         n.page.tab = page::CLEANERS_TAB;
         pg.borrow_mut().act(&cleaners_page::Hit::Why("An older Cleaners note.".into()));
         let row = RowPath::new(dir.path().join("gone"), None);
-        let gone = open_rows_with(&[row], |_| None, |p| std::fs::metadata(p).ok().map(|m| m.is_dir()), |_| None, |_| panic!("gone")).unwrap().unwrap_err();
+        let gone = open_rows_with(&[row], |_| row_action::PathAliases::default(), |_| None, |p| std::fs::metadata(p).ok().map(|m| m.is_dir()), |_| None, |_| panic!("gone")).unwrap().unwrap_err();
         n.worker_note(Err(gone.clone()));
         assert!(pg.borrow().bar_pieces().first().is_some_and(|p| p.keep && p.text == gone));
         n.worker_note(Err("Couldn't save the settings: denied".into()));

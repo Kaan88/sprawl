@@ -1,14 +1,14 @@
 //! Explorer navigation for stamped rows. The work runs off the UI thread.
 
 use std::collections::{HashMap, HashSet};
-use std::{ffi::OsStr, path::Path};
+use std::path::{Path, PathBuf};
 
 use sprawl_shell::{
     commands_logic, drives::{drive_root, VolumeStamp}, explorer::{self, Window},
     search_logic::{gone_note, nearest_existing_path, MAX_OPEN},
 };
 
-use crate::row_action::{with_verified, RowPath, RowUse, ROW_VOLUME_UNRECORDED};
+use crate::row_action::{group_paths, with_verified, PathAliases, RowPath, RowUse, ROW_VOLUME_UNRECORDED};
 
 /// Keep every origin of a duplicate until it has been checked. Group the surviving paths
 /// by Explorer window, with the original drive stamp retained for derived folders.
@@ -17,25 +17,19 @@ pub(crate) fn explore_rows_with<Pin>(
     mut probe: impl FnMut(&Path) -> Option<VolumeStamp>,
     mut metadata: impl FnMut(&Path) -> Option<bool>,
     mut pin_folder: impl FnMut(&Path) -> Option<Pin>,
+    aliases: impl FnMut(&Path) -> PathAliases,
     mut resolved_probe: impl FnMut(&Path) -> Option<VolumeStamp>,
     mut reveal: impl FnMut(&Window, &mut dyn FnMut(&Path) -> Result<(), String>) -> Result<bool, String>,
 ) -> Option<Result<String, String>> {
-    let mut groups: Vec<Vec<&RowPath>> = Vec::new();
-    let mut indices: HashMap<&OsStr, usize> = HashMap::new();
-    for row in rows {
-        let index = *indices.entry(row.named_path().as_os_str()).or_insert_with(|| {
-            groups.push(Vec::new());
-            groups.len() - 1
-        });
-        groups[index].push(row);
-    }
+    let groups = group_paths(rows, RowPath::named_path, aliases);
     let total = groups.len();
     let mut refused = None;
     let mut gone = 0;
     let mut nowhere = 0;
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
-    let mut origins = HashMap::new();
+    let mut origins: HashMap<PathBuf, Vec<RowPath>> = HashMap::new();
+    let mut selected_folders = HashSet::new();
     let mut derived_folders = HashSet::new();
     for group in groups {
         let row = group[0];
@@ -68,39 +62,65 @@ pub(crate) fn explore_rows_with<Pin>(
             gone += 1;
             derived_folders.insert(path.clone());
         }
-        let derived = row.at(&path);
+        let target = origins.entry(path.clone()).or_default();
+        if path == row.named_path() {
+            target.extend(group.iter().rev().map(|row| (*row).clone()));
+        } else {
+            target.extend(group.iter().rev().map(|row| row.at(&path)));
+        }
         if seen.insert(path.as_os_str().to_owned()) {
-            if !is_dir {
-                if let Some(parent) = path.parent() {
-                    origins.entry(parent.to_path_buf()).or_insert_with(|| row.at(parent));
-                }
+            if is_dir {
+                selected_folders.insert(path.clone());
+            } else if let Some(parent) = path.parent() {
+                origins.entry(parent.to_path_buf()).or_default().push(row.at(parent));
             }
-            origins.insert(path.clone(), derived);
             paths.push((path, is_dir));
         }
     }
     let Some(windows) = explorer::group_windows(paths, MAX_OPEN) else {
         return Some(Err(commands_logic::explore_folders_limit_note(total, MAX_OPEN)));
     };
-    for window in &windows {
-        // A named ancestor is pinned while Explorer consumes the path.
+    for mut window in windows {
         let mut pins = HashMap::new();
-        let result = reveal(window, &mut |path| {
-            let row = origins.get(path).ok_or_else(|| ROW_VOLUME_UNRECORDED.to_string())?;
-            row.verify(&mut probe)?;
-            if derived_folders.contains(path) {
-                let pin = pin_folder(path).ok_or_else(|| format!("{} is no longer the original folder.", path.display()))?;
-                pins.insert(path.to_path_buf(), pin);
-            } else if path == window.folder && metadata(path) != Some(true) {
-                return Err(format!("{} is no longer a folder.", path.display()));
+        loop {
+            let mut blocked = None;
+            let result = reveal(&window, &mut |path| {
+                let result = (|| {
+                    let group = origins.get(path).ok_or_else(|| ROW_VOLUME_UNRECORDED.to_string())?;
+                    for row in group {
+                        row.verify(&mut probe)?;
+                    }
+                    if derived_folders.contains(path) {
+                        let pin = pin_folder(path).ok_or_else(|| format!("{} is no longer the original folder.", path.display()))?;
+                        pins.insert(path.to_path_buf(), pin);
+                    } else if path == window.folder && metadata(path) != Some(true) {
+                        return Err(format!("{} is no longer a folder.", path.display()));
+                    }
+                    for row in group {
+                        row.verify(&mut resolved_probe)?;
+                    }
+                    Ok(())
+                })();
+                if result.is_err() {
+                    blocked = Some(path.to_path_buf());
+                }
+                result
+            });
+            match result {
+                Ok(true) => {}
+                Ok(false) => { refused.get_or_insert_with(|| format!("Couldn't open {} in Explorer.", window.folder.display())); }
+                Err(why) => {
+                    refused.get_or_insert(why);
+                    // A check refused before the Shell handoff. Keep other targets in this window.
+                    if let Some(index) = blocked.and_then(|p| window.files.iter().position(|file| *file == p)) {
+                        window.files.remove(index);
+                        if !window.files.is_empty() || selected_folders.contains(&window.folder) {
+                            continue;
+                        }
+                    }
+                }
             }
-            // The resolved stamp also rejects junctions and mounts on another disk.
-            row.verify(&mut resolved_probe)
-        });
-        match result {
-            Ok(true) => {}
-            Ok(false) => { refused.get_or_insert_with(|| format!("Couldn't open {} in Explorer.", window.folder.display())); }
-            Err(why) => { refused.get_or_insert(why); }
+            break;
         }
     }
     refused.map(Err).or_else(|| (gone != 0 || nowhere != 0).then(|| Ok(gone_note(total, gone, nowhere))))
@@ -110,7 +130,7 @@ pub(crate) fn explore_rows_with<Pin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, path::PathBuf};
+    use std::cell::Cell;
     use crate::row_action::ROW_DRIVE_CHANGED;
 
     fn stamp(path: &Path, serial: u32) -> Option<VolumeStamp> {
@@ -134,7 +154,7 @@ mod tests {
         rows.push(folder.clone());
         let metadata = |p: &Path| Some(p == folder.named_path());
         let mut launched = Vec::new();
-        let result = explore_rows_with(&rows, |p| stamp(p, 1), metadata, |_| None::<()>, same_disk, |window, check| {
+        let result = explore_rows_with(&rows, |p| stamp(p, 1), metadata, |_| None::<()>, |_| PathAliases::default(), same_disk, |window, check| {
             check(&window.folder)?;
             for file in &window.files { check(file)?; }
             launched.push((window.folder.clone(), window.files.len()));
@@ -143,7 +163,7 @@ mod tests {
         assert_eq!(result, None);
         assert_eq!(launched, [(folder.named_path().to_path_buf(), 15)]);
         rows.extend((0..10).map(|i| row(&format!(r"D:\docs{i}\file.txt"))));
-        assert_eq!(explore_rows_with(&rows, |p| stamp(p, 1), metadata, |_| None::<()>, same_disk,
+        assert_eq!(explore_rows_with(&rows, |p| stamp(p, 1), metadata, |_| None::<()>, |_| PathAliases::default(), same_disk,
             |_, _| panic!("above the window cap")), Some(Err(commands_logic::explore_folders_limit_note(26, 10))));
     }
 
@@ -154,7 +174,7 @@ mod tests {
         let mut shown = Vec::new();
         let result = explore_rows_with(&rows, |p| stamp(p, 1),
             |p| if p == folder.join("removed") { Some(false) } else { None },
-            |p| (p == folder).then_some(()), same_disk, |window, check| {
+            |p| (p == folder).then_some(()), |_| PathAliases::default(), same_disk, |window, check| {
                 check(&window.folder)?;
                 assert!(window.files.is_empty());
                 shown.push(window.folder.clone());
@@ -171,7 +191,7 @@ mod tests {
         let path = r"D:\docs\old\file.txt";
         let folder = Path::new(r"D:\docs");
         let result = explore_rows_with(&[row(path)], |p| stamp(p, serial.get()),
-            |_| None, |p| (p == folder).then_some(()), same_disk, |window, check| {
+            |_| None, |p| (p == folder).then_some(()), |_| PathAliases::default(), same_disk, |window, check| {
                 assert_eq!(window.folder, folder);
                 serial.set(2);
                 check(&window.folder)?;
@@ -186,7 +206,7 @@ mod tests {
     fn explorer_refuses_a_fallback_that_resolves_to_another_disk() {
         let folder = Path::new(r"D:\junction");
         let result = explore_rows_with(&[row(r"D:\junction\gone.txt")], |p| stamp(p, 1),
-            |_| None, |p| (p == folder).then_some(()), |_| stamp(Path::new(r"E:\elsewhere"), 1), |window, check| {
+            |_| None, |p| (p == folder).then_some(()), |_| PathAliases::default(), |_| stamp(Path::new(r"E:\elsewhere"), 1), |window, check| {
                 assert_eq!(window.folder, folder);
                 check(&window.folder)?;
                 panic!("another disk reached Explorer")
@@ -203,7 +223,7 @@ mod tests {
         let metadata = |p: &Path| (p == rejected || p == folder).then_some(true);
         let rows = [row(r"D:\work\old\missing.txt")];
         let note = explore_rows_with(&rows, same_disk, metadata,
-            |p| (p == folder && !replaced.get()).then_some(()), same_disk, |window, check| {
+            |p| (p == folder && !replaced.get()).then_some(()), |_| PathAliases::default(), same_disk, |window, check| {
                 assert_eq!(window.folder, folder);
                 replaced.set(true);
                 check(&window.folder)?;
@@ -217,7 +237,7 @@ mod tests {
         let folder = row(r"D:\work");
         let changed = Cell::new(false);
         let result = explore_rows_with(&[folder], same_disk, |_| Some(!changed.get()), |_| None::<()>,
-            same_disk, |window, check| {
+            |_| PathAliases::default(), same_disk, |window, check| {
                 changed.set(true);
                 check(&window.folder)?;
                 panic!("a replacement file reached Explorer as a folder")
@@ -231,7 +251,7 @@ mod tests {
         let rows: Vec<_> = paths.iter().map(|p| row(p)).collect();
         let mut actual = Vec::new();
         let result = explore_rows_with(&rows, same_disk, |p| Some(p.file_name().unwrap() != "item"),
-            |_| None::<()>, same_disk, |window, check| {
+            |_| None::<()>, |_| PathAliases::default(), same_disk, |window, check| {
                 check(&window.folder)?;
                 for file in &window.files {
                     check(file)?;
