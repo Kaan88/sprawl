@@ -1795,10 +1795,15 @@ pub(crate) fn path_refusal_with(path: &std::path::Path, named_ok: bool) -> Optio
     }
     None
 }
+/// How many name-protected items a Delete's warning names one by one ([`named_warning`]).
+pub(crate) const NAMED_SHOWN: usize = 20;
+
 /// The warning put at the top of a hand-picked Delete's question when what goes is, or holds,
-/// items on the never-list only by their name: up to five (path and entry), then how many more;
-/// and every such item, for the worker ([`DeleteBasis::warned`]). Empty and None when there are
-/// none.
+/// items on the never-list only by their name: up to [`NAMED_SHOWN`] (path and entry), then how
+/// many more stay; and exactly the items it names, for the worker ([`DeleteBasis::warned`]).
+/// Every item it doesn't name stays protected: so one that holds an unnamed one, or lies inside
+/// one, isn't named either (it would take it, or never be reached). Empty and None when there
+/// are none.
 pub(crate) fn named_warning(t: &sprawl_core::Tree, nodes: &[usize], never: &sprawl_advisor::safety::Never) -> (String, Warned) {
     let mut hits: Vec<(String, String)> = Vec::new();
     for &n in nodes {
@@ -1812,9 +1817,29 @@ pub(crate) fn named_warning(t: &sprawl_core::Tree, nodes: &[usize], never: &spra
         return (String::new(), None);
     }
     hits.sort();
-    let warned = sprawl_advisor::clean::warned_set(hits.iter().map(|(at, _)| PathBuf::from(at)));
-    let list: String = hits.iter().take(5).map(|(at, p)| format!("{at}  ({p})\n")).collect();
-    let more = if hits.len() > 5 { format!("...and {} more\n", hits.len() - 5) } else { String::new() };
+    hits.dedup();
+    // the first ones are named; one that holds an item not named, or lies inside one, isn't
+    // named either, until none does: what the worker may take is exactly what is named
+    let mut shown: Vec<(String, String)> = hits.iter().take(NAMED_SHOWN).cloned().collect();
+    let mut left: Vec<PathBuf> = hits.iter().skip(NAMED_SHOWN).map(|(at, _)| PathBuf::from(at)).collect();
+    loop {
+        let (keep, out): (Vec<_>, Vec<_>) = shown.into_iter().partition(|(at, _)| {
+            let at = std::path::Path::new(at);
+            !left.iter().any(|o| sprawl_advisor::clean::within_ascii(o, at) || sprawl_advisor::clean::within_ascii(at, o))
+        });
+        shown = keep;
+        if out.is_empty() {
+            break;
+        }
+        left.extend(out.into_iter().map(|(at, _)| PathBuf::from(at)));
+    }
+    let warned = sprawl_advisor::clean::warned_set(shown.iter().map(|(at, _)| PathBuf::from(at)));
+    let list: String = shown.iter().map(|(at, p)| format!("{at}  ({p})\n")).collect();
+    let more = match left.len() {
+        0 => String::new(),
+        1 => "...and 1 more like these, which stays: Sprawl leaves it, and what is in it, alone\n".to_string(),
+        n => format!("...and {n} more like these, which stay: Sprawl leaves them, and what is in them, alone\n"),
+    };
     (format!("Careful: this looks like saved passwords, cookies, site storage, chat data, a password vault, mail, a wallet or a disk image:\n{list}{more}\nGo ahead only if you don't need it (a test or leftover browser profile, say). Sprawl would normally leave these alone.\n\n"), Some(warned))
 }
 
@@ -2073,8 +2098,8 @@ mod tests {
     use super::*;
 
     /// A hand-picked Delete on a leftover test browser profile outside AppData (here in the
-    /// repository's target folder): warned about (up to five items, then how many more), not
-    /// refused. Overwrite and Search's Delete still refuse; a place on the never-list, and what
+    /// repository's target folder): warned about (up to twenty items, then how many more stay),
+    /// not refused. Overwrite and Search's Delete still refuse; a place on the never-list, and what
     /// is protected by name in AppData, is refused by every Delete.
     #[test]
     fn a_test_profile_is_warned_about_not_refused() {
@@ -2105,8 +2130,8 @@ mod tests {
         assert!(path_refusal_with(&prof, true).is_none());
         let (w, warned) = named_warning(&tree, &[n], &never);
         assert!(w.starts_with("Careful:") && w.contains("cookies, site storage, chat data"), "{w}");
-        assert!(w.contains("Cookies") && w.contains("Login Data") && w.contains("...and 3 more"), "{w}");
-        // every hit is in the set the worker goes by, not only the five shown
+        assert!(w.contains("Cookies") && w.contains("Login Data") && w.contains("disk5.vhdx") && !w.contains("...and"), "{w}");
+        // all eight are named, and each is in the set the worker goes by
         let warned = warned.unwrap();
         assert_eq!(warned.len(), 8);
         let spare = sprawl_advisor::clean::Spare { warned: Some(warned), ..Default::default() };
@@ -2129,6 +2154,49 @@ mod tests {
             let p = std::path::Path::new(p);
             assert!(path_refusal(p).is_some() && path_refusal_with(p, true).is_some(), "{}", p.display());
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 10 #5: the worker takes only the name-protected items the warning
+    /// names. Past twenty, the rest stay protected and the question says so; a named folder
+    /// that holds one not named isn't named either (it would take it), nor what is inside it.
+    #[test]
+    fn the_worker_takes_only_the_named_items_the_warning_names() {
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let base = repo.join("target").join(format!("sprawl-delete-named-{}", std::process::id()));
+        let never = sprawl_advisor::safety::Never::default_list();
+        if never.in_app_data(&base.to_string_lossy()) {
+            eprintln!("skipped: the checkout is inside AppData, and this test needs a folder outside it");
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        let many = base.join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        let disks: Vec<PathBuf> = (0..NAMED_SHOWN + 5).map(|i| many.join(format!("disk{i:02}.vhdx"))).collect();
+        for d in &disks {
+            std::fs::write(d, b"x").unwrap();
+        }
+        let tb = base.join("Thunderbird").join("Profiles");
+        std::fs::create_dir_all(&tb).unwrap();
+        for i in 0..NAMED_SHOWN {
+            std::fs::write(tb.join(format!("a{i:02}.vhdx")), b"x").unwrap();
+        }
+        let tree = sprawl_core::scan(&base, |_| {}).unwrap();
+        let n = sprawl_advisor::find_path(&tree, &many).unwrap();
+        let (w, warned) = named_warning(&tree, &[n], &never);
+        let warned = warned.unwrap();
+        assert_eq!(warned.as_slice(), &disks[..NAMED_SHOWN], "exactly the ones named");
+        assert!(w.contains("disk19.vhdx") && !w.contains("disk20.vhdx") && w.contains("...and 5 more like these, which stay"), "{w}");
+        // the Delete, as its worker goes by the warning: the named ones go, the rest stay
+        let spare = sprawl_advisor::clean::Spare { warned: Some(warned), ..Default::default() };
+        let o = sprawl_advisor::clean::run(&many, &sprawl_advisor::clean::Action::Remove, &spare, &std::sync::atomic::AtomicBool::new(false), &mut |_| {});
+        assert!(disks[..NAMED_SHOWN].iter().all(|d| !d.exists()), "{:?}", o.problems);
+        assert!(disks[NAMED_SHOWN..].iter().all(|d| d.exists()), "the ones not named stay");
+        // a named folder holding 20 named items: 21 in all, so the folder holds one not named;
+        // neither it nor what is inside it is named, and all of it stays
+        let t = sprawl_advisor::find_path(&tree, &tb).unwrap();
+        let (w, warned) = named_warning(&tree, &[t], &never);
+        assert!(warned.unwrap().is_empty() && w.contains("...and 21 more like these, which stay"), "{w}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
