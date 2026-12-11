@@ -11,7 +11,7 @@ use std::sync::Arc;
 use sprawl_core::search::{Index, Query};
 
 use crate::format::fmt_time;
-pub(crate) use crate::search_logic::{can_copy, can_open, gone_note, hidden_from, hidden_to, item_applies, nearest_existing, picked_in_order, picked_selected, scan_targets, LENS_MATCH, MAX_COPY, MAX_OPEN, OVERWRITE_ONLY, SCAN_ONLY};
+pub(crate) use crate::search_logic::{can_copy, can_open, gone_note, hidden_from, hidden_to, item_applies, nearest_existing, picked_in_order, picked_selected, scan_targets, MAX_COPY, MAX_OPEN, OVERWRITE_ONLY, SCAN_ONLY};
 use crate::search_logic::{filter_word, folder_ranks_if, index_built, picks_hidden, prune_marked, search_lens, second_tap, sort_for_hidden, Changes, Tap, COL_KEYS, SORT_HERE, TYPING_PAUSE_MS};
 use crate::search_more::sort_by;
 use crate::search_places::merge_rows;

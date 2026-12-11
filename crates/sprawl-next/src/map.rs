@@ -155,12 +155,14 @@ pub(crate) enum MapLayer {
 /// of what can be won back. Made again when the report or the tree changes.
 pub struct MapAdvice {
     /// The tree, the report and its lens by identity: what this was made from.
-    id: (usize, u64, usize),
+    id: (usize, u64, usize, usize),
     /// Counts the reports taken (the views' cache is of one of them).
     pub rev: u64,
     pub inputs: MapInputs,
     /// The report's lens when something in the tree is lit by it (the treemap darkens the rest).
     pub lens: Option<Arc<Vec<u8>>>,
+    /// What grew, as the Growth colour lights it (the same Arc each frame).
+    pub growth_lens: Option<Arc<Vec<u8>>>,
 }
 
 pub struct MapView {
@@ -635,14 +637,16 @@ impl MapView {
             }
             return;
         };
-        let id = (Arc::as_ptr(t) as usize, r.tree, Arc::as_ptr(&r.lens) as usize);
+        // growth arrives after the report: its arrival makes the inputs again
+        let id = (Arc::as_ptr(t) as usize, r.tree, Arc::as_ptr(&r.lens) as usize, r.growth.as_ref().map_or(0, |g| 1 + g.grew.len()));
         if self.advice.as_ref().is_some_and(|c| c.id == id) {
             return;
         }
         self.advice_rev += 1;
         let inputs = map_inputs(t, r);
         let lens = inputs.risk.iter().any(|&c| c > 0).then(|| r.lens.clone());
-        self.advice = Some(MapAdvice { id, rev: self.advice_rev, inputs, lens });
+        let growth_lens = (!inputs.growth.is_empty()).then(|| Arc::new(inputs.growth.clone()));
+        self.advice = Some(MapAdvice { id, rev: self.advice_rev, inputs, lens, growth_lens });
         self.drawn_once = false;
     }
 
@@ -650,7 +654,15 @@ impl MapView {
     /// the rest, on every tab that shows the map, but not over a scan's live picture (its node
     /// numbers are its own). None when nothing is lit.
     pub fn paint_lens(&self) -> Option<Arc<Vec<u8>>> {
-        (self.views.paint == Paint::Risk && self.live.is_none()).then(|| self.advice.as_ref()?.lens.clone()).flatten()
+        if self.live.is_some() {
+            return None;
+        }
+        match self.views.paint {
+            Paint::Risk => self.advice.as_ref()?.lens.clone(),
+            // what grew lights, the rest darkens (1.0.16 colours the treemap by it on every tab)
+            Paint::Growth => self.advice.as_ref()?.growth_lens.clone(),
+            _ => None,
+        }
     }
 
     /// The colours, reclaimable bytes and risk of every node for the views: the Advisor's report
@@ -667,7 +679,8 @@ impl MapView {
         let colours = self.scan.as_ref().map_or(&empty, |s| &s.colours);
         let none = MapInputs::default();
         let inputs = self.advice.as_ref().map_or(&none, |a| &a.inputs);
-        let out = views::node_colours(&t, paint, &inputs.risk, None, &inputs.owners, colours);
+        let growth = (!inputs.growth.is_empty()).then_some(&inputs.growth[..]);
+        let out = views::node_colours(&t, paint, &inputs.risk, growth, &inputs.owners, colours);
         self.views.set_cache(self.gen, paint, report, out, inputs.reclaim.clone(), inputs.risk.clone());
     }
 

@@ -1763,16 +1763,7 @@ impl State {
 /// The map lens for a part: its nodes and everything under them lit. A node number that isn't
 /// in `t` is left out, never indexed.
 pub(crate) fn part_lens(t: &sprawl_core::Tree, nodes: Vec<usize>) -> Vec<u8> {
-    let mut v = vec![0u8; t.nodes.len()];
-    let mut stack = nodes;
-    while let Some(k) = stack.pop() {
-        if k >= v.len() {
-            continue;
-        }
-        v[k] = crate::search::LENS_MATCH;
-        stack.extend_from_slice(&t.nodes[k].children);
-    }
-    v
+    sprawl_shell::advisor_follow::part_lens(t, nodes)
 }
 
 
@@ -1789,7 +1780,7 @@ mod own_failed_tests {
         let node = |parent: Option<usize>, children: Vec<usize>| Node { is_dir: true, parent, children, ..Default::default() };
         let t = Tree { volumes: Vec::new(), root_path: r"C:\Data".into(), nodes: vec![node(None, vec![1]), node(Some(0), vec![2]), node(Some(1), Vec::new())], errors: 0, method: ScanMethod::Walk };
         let v = part_lens(&t, vec![1, 633_807]);
-        assert_eq!(v, vec![0, crate::search::LENS_MATCH, crate::search::LENS_MATCH]);
+        assert_eq!(v, vec![0, sprawl_shell::search_logic::LENS_MATCH, sprawl_shell::search_logic::LENS_MATCH]);
     }
 
 
