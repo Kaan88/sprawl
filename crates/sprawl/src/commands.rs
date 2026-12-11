@@ -8,12 +8,10 @@ use sprawl_core::ROOT;
 use crate::bindings::Microsoft::UI::Xaml::Controls::Primitives::Selector;
 use crate::bindings::Microsoft::UI::Xaml::Controls::{ColumnDefinition, RowDefinition};
 use crate::bindings::Microsoft::UI::Xaml::{FocusState, GridLength, GridUnitType, UIElement, Visibility};
-use crate::commands_logic::{self, admin_restart_refusal, requested_scan, ADMIN_ARGS_MAX, ANTIALIAS, SCAN_COMMANDS, SORT_PREFIX, SORT_REVERSE, TOGGLES, UNITS};
+use crate::commands_logic::{self, admin_restart_refusal, requested_scan, ANTIALIAS, SCAN_COMMANDS, SORT_PREFIX, SORT_REVERSE, TOGGLES, UNITS};
 use crate::format::{stamp, user_dir};
 use crate::state::{find, text, State, Units, View};
 
-/// Kept free inside that for ` --ticks-left <n>`, which is added after the last tick.
-const TICKS_LEFT_ROOM: usize = 32;
 use crate::state::Source;
 use crate::{dialogs, paint, win32};
 
@@ -260,53 +258,23 @@ impl State {
                 text(&self.root, "FootLeft", why);
             }
             "mAdmin" => {
-                // each root the scan really had: a scan of several folders is named after the
-                // literal "Multiple", which the new copy would then try to scan (Fable P3-9)
-                let roots: Vec<PathBuf> = match self.coverage.as_ref() {
-                    Some(c) if !c.roots.is_empty() => c.roots.clone(),
-                    _ => self
-                        .tree
-                        .as_ref()
-                        .filter(|t| t.method != sprawl_core::ScanMethod::Csv && t.nodes[ROOT].name != sprawl_core::MULTIPLE)
-                        .map(|t| vec![t.root_path.clone()])
-                        .unwrap_or_default(),
+                // each root the scan really had (a scan of several folders is named after the
+                // literal "Multiple", which the new copy would then try to scan: Fable P3-9), and
+                // from the Advisor its ticks: the shared code builds the line
+                let roots = sprawl_shell::elevate::restart_roots(self.coverage.as_ref().map(|c| &c.roots[..]), self.tree.as_deref());
+                let ticked: Option<Vec<String>> = (self.view == View::Advisor).then(|| self.advisor.cleanup.ticked().iter().cloned().collect());
+                let arg = match sprawl_shell::elevate::restart_args(&roots, ticked.as_deref()) {
+                    Ok(arg) => arg,
+                    Err(why) => {
+                        text(&self.root, "FootLeft", why);
+                        return;
+                    }
                 };
-                let mut arg = roots.iter().map(|r| dialogs::quote(r)).collect::<Vec<_>>().join(" ");
-                // Windows stops at 32,767 characters, and over that ShellExecuteW fails and
-                // nothing at all happens. The folders themselves are the scan: too many of them
-                // is said, never quietly dropped.
-                if arg.len() > ADMIN_ARGS_MAX {
-                    text(&self.root, "FootLeft", "This scan has too many folders to hand to a new copy. Scan fewer at once, or start Sprawl as administrator yourself.");
-                    return;
-                }
-                // from the Advisor: the new copy opens it again with the same ticks. Those that
-                // don't fit are counted and said there instead.
-                if self.view == View::Advisor && !arg.is_empty() {
-                    arg += " --advisor";
-                    let ticked = self.advisor.cleanup.ticked();
-                    let room = ADMIN_ARGS_MAX - TICKS_LEFT_ROOM;
-                    let mut carried = 0;
-                    for k in ticked.iter().take(500) {
-                        let one = format!(" --tick {}", dialogs::quote(std::path::Path::new(k.as_str())));
-                        if arg.len() + one.len() > room {
-                            break;
-                        }
-                        arg += &one;
-                        carried += 1;
-                    }
-                    let left = ticked.len() - carried;
-                    if left > 0 {
-                        arg += &format!(" {} {left}", crate::TICKS_LEFT_ARG);
-                    }
-                }
-                if sprawl_core::is_elevated() {
-                    text(&self.root, "FootLeft", "Sprawl is already running as administrator.");
-                } else if !sprawl_install::machine::may_elevate() {
-                    self.offer_all_users();
-                } else if dialogs::restart_elevated(self.hwnd, &arg) {
-                    std::process::exit(0);
-                } else {
-                    text(&self.root, "FootLeft", "Sprawl didn't restart as administrator.");
+                match sprawl_shell::elevate::route(sprawl_core::is_elevated(), sprawl_install::machine::may_elevate()) {
+                    sprawl_shell::elevate::Route::Already => text(&self.root, "FootLeft", sprawl_shell::elevate::ALREADY),
+                    sprawl_shell::elevate::Route::NotAllowed => self.offer_all_users(),
+                    sprawl_shell::elevate::Route::Launch if dialogs::restart_elevated(self.hwnd, &arg) => std::process::exit(0),
+                    sprawl_shell::elevate::Route::Launch => text(&self.root, "FootLeft", sprawl_shell::elevate::DIDNT),
                 }
             }
             "oExplorer" => {

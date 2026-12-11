@@ -406,6 +406,31 @@ impl Source {
     }
 }
 
+/// What Restart as Administrator asks of the system, behind a seam so that no test starts a
+/// process or shows the UAC prompt: whether Sprawl is elevated, whether this copy may be started
+/// elevated, and the launch (`runas` with these arguments, owned by this window; true when it
+/// started).
+#[derive(Clone, Copy)]
+pub(crate) struct ElevateIo {
+    pub is_elevated: fn() -> bool,
+    pub may_elevate: fn() -> bool,
+    pub launch: fn(isize, &str) -> bool,
+}
+
+fn not_elevated() -> bool {
+    false
+}
+
+fn launches_nothing(_: isize, _: &str) -> bool {
+    false
+}
+
+impl ElevateIo {
+    const SYSTEM: ElevateIo = ElevateIo { is_elevated: sprawl_core::is_elevated, may_elevate: sprawl_shell::elevate::may_elevate, launch: sprawl_shell::elevate::restart_elevated };
+    /// Not elevated, may not elevate, starts nothing.
+    const NONE: ElevateIo = ElevateIo { is_elevated: not_elevated, may_elevate: not_elevated, launch: launches_nothing };
+}
+
 /// The start-up moments `--time-first-paint` prints, each when it happened.
 #[derive(Default)]
 struct Marks {
@@ -500,6 +525,15 @@ struct Next {
     settings_open: Option<Box<settings_page::SettingsPage>>,
     /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
     theme_io: settings_host::ThemeIo,
+    /// Restart as Administrator's questions to the system and its launch: the system's only in the
+    /// window `main` makes for a real run; every other `Next` (tests, pictures, timed runs) has
+    /// the one that starts nothing.
+    elevate: ElevateIo,
+    /// The administrator permissions' store, which Settings' Save writes: likewise.
+    admin_io: settings_data::AdminIo,
+    /// A restart as administrator from the Advisor (`--advisor`): the ticks it carried over
+    /// (`--tick`) and how many it could not (`--ticks-left`).
+    advisor_restart: Option<(std::collections::HashSet<String>, usize)>,
     title_before: Option<String>,
     mode: usize,
     /// The newest scan started, and the one asked for while another was stopping.
@@ -1192,6 +1226,9 @@ impl Next {
             drive_fixtures: Default::default(),
             settings_open: None,
             theme_io: settings_host::ThemeIo::SYSTEM,
+            elevate: ElevateIo::NONE,
+            admin_io: settings_data::AdminIo::NONE,
+            advisor_restart: None,
             title_before: None,
             mode: 0,
             scan_gen: 0,
@@ -2370,6 +2407,11 @@ impl Next {
 
     fn apply_startup_settings(&mut self, settings: &Settings, now: Instant) -> Option<Source> {
         self.page.apply_settings(settings);
+        // "Always run as administrator" is on but this copy may not elevate: say why at start
+        // (1.0.16 then offers to install for all users, which comes with the installed-copy batch)
+        if settings.bool("oAlwaysAdmin") == Some(true) && !(self.elevate.is_elevated)() && !(self.elevate.may_elevate)() {
+            self.page.said = Some(sprawl_shell::elevate::WHY_NOT_ELEVATED.into());
+        }
         if self.bench.is_some() {
             return self.bench_begin(now).map(Source::Folder);
         }
@@ -2381,7 +2423,16 @@ impl Next {
             page::SEARCH_TAB
         } else {
             let choice = sprawl_shell::navigation::start_choice(settings.num("startTab"));
-            let id = sprawl_shell::navigation::start_tab(choice, settings.get("lastTab"), folder, false);
+            // a restart as administrator from the Advisor opens it again, with the ticks it
+            // carried waiting for the new scan's first report (1.0.16: only with a folder)
+            let restart = folder.then(|| self.advisor_restart.take()).flatten();
+            let advisor_restart = restart.is_some();
+            if let Some((ticks, left)) = restart {
+                if let Some(body) = self.page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()) {
+                    body.carry_over(ticks, left);
+                }
+            }
+            let id = sprawl_shell::navigation::start_tab(choice, settings.get("lastTab"), folder, advisor_restart);
             sprawl_shell::navigation::START_TABS.iter().position(|&tab| tab == id).unwrap_or(page::TREE_TAB)
         };
         self.show_tab_at(now, tab);
@@ -3252,13 +3303,54 @@ impl Next {
         self.write_setting(key, if on { "1" } else { "0" }.into());
     }
 
+    /// Options > Restart as Administrator (and the Advisor's button), as 1.0.16's `mAdmin`: not
+    /// while a file operation runs; the new copy gets the scan's own roots and, from the Advisor,
+    /// its ticks; then already elevated, a copy that may not elevate, or the UAC prompt (`owner`
+    /// its window). True when the elevated copy started: this window then closes.
+    fn restart_admin(&mut self, owner: isize) -> bool {
+        if let Some(why) = self.page.slots.iter().find_map(|s| s.restart_refusal()) {
+            self.refuse(why);
+            return false;
+        }
+        let coverage = self.page.header.coverage.as_ref().map(|(c, _)| &c.roots[..]);
+        let roots = sprawl_shell::elevate::restart_roots(coverage, self.page.tree.as_deref());
+        let ticks = if self.page.tab == page::ADVISOR_TAB { self.page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()).and_then(|b| b.restart_ticks()) } else { None };
+        let args = match sprawl_shell::elevate::restart_args(&roots, ticks.as_deref()) {
+            Ok(args) => args,
+            Err(why) => {
+                self.refuse(why);
+                return false;
+            }
+        };
+        match sprawl_shell::elevate::route((self.elevate.is_elevated)(), (self.elevate.may_elevate)()) {
+            sprawl_shell::elevate::Route::Already => self.page.said = Some(sprawl_shell::elevate::ALREADY.into()),
+            // 1.0.16 then offers to install for all users: that offer comes with the installed-copy batch
+            sprawl_shell::elevate::Route::NotAllowed => self.refuse(sprawl_shell::elevate::WHY_NOT_ELEVATED),
+            sprawl_shell::elevate::Route::Launch => {
+                if (self.elevate.launch)(owner, &args) {
+                    return true;
+                }
+                self.page.said = Some(sprawl_shell::elevate::DIDNT.into());
+            }
+        }
+        false
+    }
+
+    /// Options > Always Run as Administrator: the setting the next start reads (it says nothing,
+    /// as 1.0.16's switch said nothing).
+    fn toggle_always_admin(&mut self) {
+        let on = self.page.settings.bool("oAlwaysAdmin") != Some(true);
+        self.page.set_map_switch("oAlwaysAdmin", if on { "1" } else { "0" });
+        self.write_setting("oAlwaysAdmin", if on { "1" } else { "0" }.into());
+    }
+
     fn choose_units(&mut self, name: &'static str) {
         self.page.set_units(name);
         self.write_setting("units", name.into());
     }
 
     fn refuses_bench_command(&self, cmd: Cmd) -> bool {
-        self.bench.is_some() && matches!(cmd, Cmd::ExportCsv | Cmd::ExportTypes | Cmd::SaveMap | Cmd::NewInstance | Cmd::SelectFolder | Cmd::SelectMultiple | Cmd::OpenCsv | Cmd::Explore | Cmd::CommandPrompt)
+        self.bench.is_some() && matches!(cmd, Cmd::ExportCsv | Cmd::ExportTypes | Cmd::SaveMap | Cmd::NewInstance | Cmd::SelectFolder | Cmd::SelectMultiple | Cmd::OpenCsv | Cmd::Explore | Cmd::CommandPrompt | Cmd::RestartAdmin)
     }
 
     /// Runs a command of the menu bar (or its shortcut).
@@ -3369,6 +3461,13 @@ impl Next {
                 let on = !self.page.header.auto_scan;
                 self.switch("oAuto", on);
             }
+            Cmd::RestartAdmin => {
+                let owner = winicon::hwnd(cx.window()).unwrap_or(0);
+                if self.restart_admin(owner) {
+                    return self.quit_window(cx);
+                }
+            }
+            Cmd::AlwaysAdmin => self.toggle_always_admin(),
             Cmd::Sort(_) | Cmd::Reverse | Cmd::SortTitle(_) => unreachable!("handled by dispatch_options"),
             Cmd::View(ViewCmd::CopyInfo) => self.copy_info(&view_of(cx), platform::set_clipboard_text),
             // folding and the parent are Tree View's, whichever tab is shown
@@ -4310,6 +4409,10 @@ impl Next {
             Took::Tab(i) => {
                 self.show_tab(cx, i);
                 cx.request_redraw_all();
+                true
+            }
+            Took::RestartAdmin => {
+                self.run(cx, Cmd::RestartAdmin);
                 true
             }
             Took::RowMenu { surface, paths, picked, on_scan, x, y, by_key } => {
@@ -5541,6 +5644,14 @@ fn holds(outer: Rect, inner: Rect) -> bool {
 #[derive(Default)]
 pub(crate) struct Args {
     folders: Vec<PathBuf>,
+    /// A restart as administrator from the Advisor (1.0.16's bare `--advisor`, in a run that is no
+    /// picture: a picture's `--advisor <step>` is its own), the ticks it carried (each `--tick
+    /// <path>`) and how many it could not (`--ticks-left <n>`); and the copy "Always run as
+    /// administrator" started (`--elevated-restart`), which never restarts again.
+    advisor_restart: bool,
+    ticks: Vec<PathBuf>,
+    ticks_left: usize,
+    elevated_restart: bool,
     time: bool,
     seconds: Option<u64>,
     shot: Option<PathBuf>,
@@ -5639,12 +5750,20 @@ fn args() -> Result<Args, String> {
     args_from(std::env::args_os().skip(1))
 }
 
-fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, String> {
+fn args_from(it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, String> {
+    let given: Vec<std::ffi::OsString> = it.collect();
+    // a picture's flags are its own (its `--advisor <step>`); 1.0.16's restart flags are not one
+    let picture = given.iter().any(|x| x == "--screenshot");
+    let mut it = given.into_iter();
     let mut a = Args { scale: 1.0, size: page::SIZE, ..Args::default() };
     while let Some(x) = it.next() {
         let mut text = || it.next().map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
         match x.to_str() {
             Some("--time-first-paint") => a.time = true,
+            Some(sprawl_shell::elevate::ADVISOR_ARG) if !picture => a.advisor_restart = true,
+            Some(sprawl_shell::elevate::TICK_ARG) => a.ticks.extend(it.next().map(PathBuf::from)),
+            Some(sprawl_shell::elevate::TICKS_LEFT_ARG) => a.ticks_left = text().parse().unwrap_or(0),
+            Some(sprawl_shell::elevate::ELEVATED_RESTART_ARG) => a.elevated_restart = true,
             Some("--seconds") => a.seconds = Some(text().parse().map_err(|_| "--seconds needs the number of seconds to stay open".to_string())?),
             Some("--screenshot") => {
                 let out = it.next().filter(|v| !v.to_string_lossy().starts_with("--"));
@@ -6115,6 +6234,24 @@ fn startup_settings(policy: cleaners_page::Policy, load: impl FnOnce() -> Settin
     policy.profile.then(|| std::thread::spawn(load))
 }
 
+/// 1.0.16's `restart_elevated_first`: with "Always run as administrator" on, this copy not
+/// elevated and allowed to be, and no hand-off or earlier restart (`elevated_restart`) on the
+/// command line, the elevated copy is started with this copy's arguments. True when it started.
+/// (Removing a per-user copy first, as 1.0.16 does, comes with the installed-copy batch.)
+fn always_admin_restart_first(elevated_restart: bool) -> bool {
+    let given: Vec<String> = std::env::args_os().skip(1).map(|x| x.to_string_lossy().into_owned()).collect();
+    let hand_off = given.iter().any(|x| x == "--resume-update" || x == "--remove-per-user");
+    // the setting is read only after the checks that need no file
+    if !sprawl_shell::elevate::always_admin_restart(false, hand_off, elevated_restart, sprawl_core::is_elevated(), sprawl_shell::elevate::may_elevate(), true) {
+        return false;
+    }
+    if Settings::load().bool("oAlwaysAdmin") != Some(true) {
+        return false;
+    }
+    let Some(line) = sprawl_shell::elevate::always_admin_args(&given) else { return false };
+    sprawl_shell::elevate::restart_elevated_apart(line)
+}
+
 fn main() {
     let main = Instant::now();
     clock::born();
@@ -6136,6 +6273,12 @@ fn main() {
     if !policy.profile {
         seal_diagnostic_profile();
     }
+    // "Always run as administrator": the elevated copy is asked for first (the UAC prompt
+    // shows), before the window, and this copy quits; declined, it goes on without
+    // administrator rights. Never for a timed run, nor a copy that restart started.
+    if policy.profile && always_admin_restart_first(a.elevated_restart) {
+        std::process::exit(0);
+    }
     // The settings (one small file) are read on another thread while the window is made: the
     // window's place, the table's columns and the menus' ticks need them before the first
     // frame, and the read costs a few milliseconds the window need not wait for.
@@ -6150,6 +6293,15 @@ fn main() {
     }
     marks.step("page made");
     let mut app = Next::new(page, reading, a.folders, a.time, a.seconds, marks);
+    // the one window that may restart elevated and write the administrator permissions (a timed
+    // run keeps the seams that do nothing)
+    if policy.profile {
+        app.elevate = ElevateIo::SYSTEM;
+        app.admin_io = settings_data::AdminIo::SYSTEM;
+    }
+    if a.advisor_restart {
+        app.advisor_restart = Some((sprawl_shell::elevate::carried_ticks(&a.ticks), a.ticks_left));
+    }
     // Searched as soon as a place is read. An explicit empty query also opens Search.
     app.set_launch_query(a.query.as_deref());
     if let Some((folder, out)) = a.map_times {
@@ -6167,6 +6319,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use crate::row_action::{ROW_DRIVE_CHANGED, ROW_VOLUME_UNRECORDED};
+    mod admin_restart;
     mod batch2;
     mod help_nav;
     mod history_walk;

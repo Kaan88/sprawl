@@ -152,8 +152,14 @@ pub fn with_saved(s: &Settings, from: &Settings, saved: &[&'static str]) -> Sett
 
 /// A picture's section (`--settings <id>`): its id, the settings shown and what the page is
 /// told of the system ([`Env::demo`]'s stand-ins). `treemap` is `map`; `<id>+folders` lists nine
-/// program folders, `<id>+drives` ten fixed drives (stand-ins), to see the lists paged.
+/// program folders, `<id>+drives` ten fixed drives (stand-ins), to see the lists paged, and
+/// `<id>+elevated` the page as Sprawl running as administrator shows it.
 pub fn picture_section(section: &str) -> (&str, Settings, Env) {
+    // `<id>+elevated`: as Sprawl running as administrator shows it (stand-ins: nothing is asked)
+    let (section, elevated) = match section.strip_suffix("+elevated") {
+        Some(id) => (id, true),
+        None => (section, false),
+    };
     let (id, folders, drives) = match (section.strip_suffix("+folders"), section.strip_suffix("+drives")) {
         (Some(id), _) => (id, true, false),
         (_, Some(id)) => (id, false, true),
@@ -166,6 +172,10 @@ pub fn picture_section(section: &str) -> (&str, Settings, Env) {
         s.set("programFolders", list.join(";"));
     }
     let mut env = Env::demo();
+    if elevated {
+        env.elevated = true;
+        env.admin = vec![("adminShellMenu", true), ("adminClaudeCode", true)];
+    }
     if drives {
         env.drives = (0..10u8).map(|i| (format!("{}:\\", (b'D' + i) as char), format!("Disk {}", i + 1))).collect();
     }
@@ -228,7 +238,10 @@ impl Next {
         if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
             body.hide();
         }
-        let env = env(&self.page);
+        let mut env = env(&self.page);
+        // Save writes the administrator permissions through the window's own store (the
+        // system's only in the window `main` makes)
+        env.admin_io = self.admin_io;
         let mut sp = build(self.page.settings.clone(), env, store_for(self.saves), sec, &self.page, system_dark);
         // Save writes through the window's one settings writer, after what the menus asked for
         sp.draft.writer = self.draft_writer();

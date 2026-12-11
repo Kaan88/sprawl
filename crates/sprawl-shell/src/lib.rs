@@ -25,6 +25,7 @@ pub mod welcome;
 pub mod shellmenu;
 pub mod admin_store;
 pub mod explorer_menu;
+pub mod elevate;
 pub mod cleanup_logic;
 pub mod wiping_logic;
 pub mod advisor_report;

@@ -2,17 +2,11 @@
 //! "Scan with Sprawl" entry in Explorer's right-click menu (per user, no admin needed).
 
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
     REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-fn hwnd(h: isize) -> HWND {
-    HWND(h as *mut _)
-}
 
 pub use sprawl_shell::dialogs::{pick_csv, pick_folders, pick_setting_folder, pick_uninstaller};
 
@@ -21,19 +15,8 @@ pub(crate) fn pick_colour(owner: isize, initial_rgb: u32) -> Option<u32> {
     sprawl_shell::theme_colours::pick_colour(owner, initial_rgb)
 }
 
-/// Start this program again elevated (the UAC prompt appears) with `args`. False when the
-/// user declined or it failed.
-pub fn restart_elevated(owner: isize, args: &str) -> bool {
-    // a copy other programs running as the user can change is never started elevated
-    if !sprawl_install::machine::may_elevate() {
-        return false;
-    }
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let r = unsafe {
-        ShellExecuteW(Some(hwnd(owner)), w!("runas"), &HSTRING::from(exe.as_os_str()), &HSTRING::from(args), PCWSTR::null(), SW_SHOWNORMAL)
-    };
-    r.0 as isize > 32
-}
+/// Start this program again elevated (the UAC prompt appears) with `args`: the shared code's.
+pub use sprawl_shell::elevate::restart_elevated;
 
 /// SHELLEXECUTEINFOW, as shell32 lays it out.
 #[repr(C)]
@@ -92,105 +75,6 @@ pub fn run_elevated_process(owner: isize, exe: &std::path::Path, args: &str) -> 
     Some((info.process != 0).then(|| unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(info.process as _) }))
 }
 
-/// Command-line argument quoting for a path, as CommandLineToArgvW reads it back: an embedded
-/// `"` is escaped, and a run of backslashes before a `"` or the closing quote is doubled
-/// (`C:\` becomes `"C:\\"`; `"C:\"` would read as `C:"`).
-pub fn quote(p: &std::path::Path) -> String {
-    quote_arg(&p.display().to_string())
-}
-
-/// [`quote`] for any argument.
-pub fn quote_arg(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    let mut slashes = 0usize;
-    for c in s.chars() {
-        match c {
-            '\\' => slashes += 1,
-            '"' => {
-                // the backslashes before it doubled, then the quote escaped
-                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
-                out.push('"');
-                slashes = 0;
-            }
-            _ => {
-                out.extend(std::iter::repeat_n('\\', slashes));
-                out.push(c);
-                slashes = 0;
-            }
-        }
-    }
-    // before the closing quote, doubled
-    out.extend(std::iter::repeat_n('\\', slashes * 2));
-    out.push('"');
-    out
-}
-
-#[cfg(test)]
-mod quote_tests {
-    use super::quote_arg;
-
-    /// How CommandLineToArgvW splits a command line (its rules since 2008).
-    fn argv(line: &str) -> Vec<String> {
-        let (mut out, mut cur, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
-        let cs: Vec<char> = line.chars().collect();
-        let mut i = 0;
-        while i < cs.len() {
-            let c = cs[i];
-            if c == '\\' {
-                let mut n = 0;
-                while i < cs.len() && cs[i] == '\\' {
-                    n += 1;
-                    i += 1;
-                }
-                if cs.get(i) == Some(&'"') {
-                    cur.extend(std::iter::repeat_n('\\', n / 2));
-                    if n % 2 == 1 {
-                        cur.push('"');
-                        i += 1;
-                    }
-                } else {
-                    cur.extend(std::iter::repeat_n('\\', n));
-                }
-                any = true;
-                continue;
-            }
-            if c == '"' {
-                if quoted && cs.get(i + 1) == Some(&'"') {
-                    cur.push('"');
-                    i += 2;
-                    continue;
-                }
-                quoted = !quoted;
-                any = true;
-            } else if c == ' ' && !quoted {
-                if any {
-                    out.push(std::mem::take(&mut cur));
-                    any = false;
-                }
-            } else {
-                cur.push(c);
-                any = true;
-            }
-            i += 1;
-        }
-        if any {
-            out.push(cur);
-        }
-        out
-    }
-
-    #[test]
-    fn quoted_arguments_read_back_as_they_were() {
-        for s in [r"C:\", r"C:\x\\", r"C:\Program Files\x", r#"a"b"#, r#"a\"b"#, r#"\\"x\"#, "", "plain", r"\\server\share\"] {
-            let q = quote_arg(s);
-            assert_eq!(argv(&format!("{q} {q}")), vec![s.to_string(), s.to_string()], "{s:?} quoted as {q}");
-        }
-        assert_eq!(quote_arg(r"C:\"), r#""C:\\""#);
-        assert_eq!(quote_arg(r"C:\x\\"), r#""C:\x\\\\""#);
-        assert_eq!(quote_arg(r#"a"b"#), r#""a\"b""#);
-    }
-}
 
 const MENU_KEYS: [&str; 2] = [r"Software\Classes\Directory\shell\Sprawl", r"Software\Classes\Drive\shell\Sprawl"];
 

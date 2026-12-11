@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 sprawl-core = { path = "../sprawl-core" }
 sprawl-advisor = { path = "../sprawl-advisor" }
+# may_elevate: a restart as administrator only from a copy installed for all users
+sprawl-install = { path = "../sprawl-install" }
 
 [dependencies.windows]
 version = "0.62"

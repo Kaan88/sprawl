@@ -623,6 +623,9 @@ impl Built {
                 Some("Not available here: this preview does not read it")
             } else if not_wired(key) {
                 Some(not_wired_reason(key))
+            } else if crate::settings_data::is_admin(key) && !d.env.elevated {
+                // greyed unless elevated: the store they are kept in takes no other writer
+                Some(crate::settings_data::ADMIN_ONLY)
             } else if offline && matches!(*key, "oUpdates" | "communityFetch" | "aiWebLookup") {
                 Some("Work offline is on")
             } else if *key == "alertDailyScan" && !(d.on("alertGrowth") && d.on("snapshots")) {

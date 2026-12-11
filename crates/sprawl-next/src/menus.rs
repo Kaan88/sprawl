@@ -76,6 +76,11 @@ pub enum Cmd {
     Units(&'static str),
     /// Options, Scan as Soon as a Drive Is Picked.
     AutoScan,
+    /// Options, Restart as Administrator (and the Advisor's button): this copy started again
+    /// elevated with the scan's roots, and from the Advisor its ticks.
+    RestartAdmin,
+    /// Options, Always Run as Administrator: the setting the next start reads.
+    AlwaysAdmin,
     /// Ctrl+1, 2, 3 and 5: a tab (no menu row has these, as in the WinUI front end).
     Tab(usize),
     /// Options, Show, Map (F9), and Options, Map's switches: the setting's key (`oTreemap`,
@@ -178,7 +183,6 @@ pub fn options(s: &Settings, t: Ticks) -> TopMenu<Cmd> {
 }
 
 fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
-    let tick = |text: &str, hint: &str, key: &str, default: bool| off(text, hint).checked(s.bool(key).unwrap_or(default));
     // the map's switches, which this build has
     let map = |text: &str, hint: &str, key: &'static str, default: bool| on(Cmd::MapSwitch(key), text, hint).checked(s.bool(key).unwrap_or(default));
     let aa = |text: &str, value: &'static str| on(Cmd::Antialias(value), text, "").checked(s.get("aa").unwrap_or("aaMedium") == value);
@@ -223,9 +227,8 @@ fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
             ]),
         ),
         Node::new(on(Cmd::AutoScan, "Scan as Soon as a Drive Is Picked", "").checked(t.auto_scan)),
-        // elevation: wired to nothing in the window step
-        Node::new(off("Restart as Administrator", "").checked(false).sep()),
-        Node::new(tick("Always Run as Administrator", "", "oAlwaysAdmin", false)),
+        Node::new(on(Cmd::RestartAdmin, "Restart as Administrator", "").checked(false).sep()),
+        Node::new(on(Cmd::AlwaysAdmin, "Always Run as Administrator", "").checked(s.bool("oAlwaysAdmin").unwrap_or(false))),
         // writes Explorer's menu keys in the registry; that code is still the WinUI front
         // end's (dialogs.rs): Part 5
         Node::new(off("Add \"Scan with Sprawl\" to Explorer", "").checked(false)),

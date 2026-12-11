@@ -1666,3 +1666,45 @@ fn a_cleaners_read_that_comes_back_while_the_tab_is_away_waits() {
     assert!(shared.borrow_mut().poll());
     assert!(shared.borrow().own.is_some());
 }
+
+/// A restart as administrator from the Advisor carries its ticks: they wait for the new scan's
+/// first report, become ticks only for findings that can still be ticked, say how many did not
+/// fit, and open no review and run nothing (1.0.16's `cleanup_defaults`).
+#[test]
+fn ticks_carried_over_a_restart_become_ticks_only_where_they_still_can() {
+    let mut pg = page(vec![green("a"), green("b")]);
+    let ka = k(&pg, 0);
+    pg.carry_over(std::collections::HashSet::from([ka.clone(), r"c:\gone\x".to_string()]), 2);
+    pg.ticks_owed = true;
+    painted(&mut pg);
+    assert_eq!(ticked(&pg), std::collections::BTreeSet::from([ka]));
+    assert_eq!(pg.note.as_deref(), Some("2 of the ticks couldn't be carried over the restart: tick those again."));
+    assert!(pg.cl.borrow().cleanup.pending().is_none());
+    assert!(!pg.sheet_open() && pg.cl.borrow().cleanup.running().is_none(), "the review still asks");
+    // all carried: nothing is said
+    let mut pg = page(vec![green("a")]);
+    let ka = k(&pg, 0);
+    pg.carry_over(std::collections::HashSet::from([ka.clone()]), 0);
+    pg.ticks_owed = true;
+    painted(&mut pg);
+    assert_eq!(ticked(&pg), std::collections::BTreeSet::from([ka.clone()]));
+    assert_eq!(pg.note, None);
+    // and what a restart from here carries is these ticks, in order
+    assert_eq!(pg.restart_ticks(), [ka]);
+}
+
+#[test]
+fn the_restart_waits_for_a_clean_up_or_an_uncompress() {
+    let pg = page(vec![green("a")]);
+    assert_eq!(pg.restart_refusal(), None);
+    pg.cl.borrow_mut().flow.file_op = true;
+    assert_eq!(pg.restart_refusal(), Some("Compression is being undone: restart as administrator when it has finished."));
+}
+
+/// The "As administrator" group's Restart as administrator asks the window to restart.
+#[test]
+fn the_admin_group_s_button_asks_the_window_to_restart() {
+    let mut pg = page(vec![green("a")]);
+    assert!(!pg.act(&Hit::RestartAdmin));
+    assert!(pg.want_restart);
+}

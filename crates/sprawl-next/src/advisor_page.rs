@@ -191,6 +191,8 @@ pub enum Hit {
     CleanOne,
     ShowCommand,
     Explorer,
+    /// The "As administrator" group's Restart as administrator.
+    RestartAdmin,
     /// Remembered: Uncompress a folder Sprawl compressed, or Forget one that is gone, by the
     /// record's folder.
     Uncompress(String),
@@ -428,6 +430,8 @@ pub struct AdvisorPage {
     pub demo_run: Option<RunView>,
     /// The tab the window is asked to open (Application caches opens Cleaners).
     want_tab: Option<usize>,
+    /// The "As administrator" group's Restart as administrator was pressed: the window restarts.
+    want_restart: bool,
     /// A report arrived under a Cleaners run or its result: its ticks are set once that is gone
     /// (the result's held privacy ticks are the Cleaners read's, for Check again).
     ticks_owed: bool,
@@ -503,6 +507,7 @@ impl AdvisorPage {
             window_said: None,
             demo_run: None,
             want_tab: None,
+            want_restart: false,
             ticks_owed: false,
             question: ask_dialog,
             owner: None,
@@ -726,7 +731,15 @@ impl AdvisorPage {
         // ticks for a new report: the user's own that still apply, else none (Sprawl never
         // ticks a delete by itself)
         if cl.cleanup.ticked_for() != Some(r.tree) {
-            if !cl.cleanup.auto() && cl.cleanup.ticked_for().is_some() {
+            if let Some(p) = cl.cleanup.pending() {
+                // carried over a restart as administrator: ticks only for findings of this report
+                // that can still be ticked, and the review still asks (1.0.16's `cleanup_defaults`)
+                let ticked = still_tickable(&r.findings, &r.counted, p);
+                let left = cl.cleanup.adopt_pending(ticked, r.tree);
+                if left > 0 {
+                    self.note = Some(carried_note(left));
+                }
+            } else if !cl.cleanup.auto() && cl.cleanup.ticked_for().is_some() {
                 let kept = still_tickable(&r.findings, &r.counted, cl.cleanup.ticked());
                 cl.cleanup.keep_ticks(kept, r.tree);
             } else {
@@ -1128,6 +1141,10 @@ impl AdvisorPage {
             Hit::ShowCommand => self.show_command = !self.show_command,
             Hit::Uncompress(path) => self.uncompress_ask(&path),
             Hit::Forget(path) => self.forget(&path),
+            Hit::RestartAdmin => {
+                self.want_restart = true;
+                return false;
+            }
             Hit::Explorer => {
                 if let Some(path) = self.sel_path() {
                     show_in_explorer(&path);
@@ -1915,6 +1932,31 @@ impl AdvisorPage {
     pub fn take_tab(&mut self) -> Option<usize> {
         self.want_tab.take()
     }
+
+    /// The ticks a restart as administrator carries over, sorted (the shared clean-up's keys).
+    pub fn restart_ticks(&self) -> Vec<String> {
+        let mut ticks: Vec<String> = self.cl.borrow().cleanup.ticked().iter().cloned().collect();
+        ticks.sort();
+        ticks
+    }
+
+    /// Why Restart as Administrator waits, while a clean-up or an uncompress runs (1.0.16's
+    /// `admin_restart_refusal`: the restart ends this copy at once).
+    pub fn restart_refusal(&self) -> Option<&'static str> {
+        let cl = self.cl.borrow();
+        sprawl_shell::elevate::admin_restart_refusal(cl.cleanup.running().is_some(), false, self.uncompress.is_some() || cl.flow.file_op, false)
+    }
+
+    /// The ticks a restart as administrator brought (`--tick`, `--ticks-left`): they wait for the
+    /// first report of the new scan, which takes only those that can still be ticked.
+    pub fn carry_over(&mut self, ticks: HashSet<String>, left: usize) {
+        self.cl.borrow_mut().cleanup.carry_over(ticks, left);
+    }
+}
+
+/// What the Advisor says when a restart as administrator could not carry every tick (1.0.16's words).
+pub fn carried_note(left: usize) -> String {
+    format!("{left} of the ticks couldn't be carried over the restart: tick those again.")
 }
 
 /// A picture's run: the ticks as a clean-up running through them would show them, the first
@@ -2054,6 +2096,18 @@ impl AdvisorPage {
 }
 
 impl Body for AdvisorPage {
+    fn restart_refusal(&self) -> Option<&'static str> {
+        AdvisorPage::restart_refusal(self)
+    }
+
+    fn restart_ticks(&self) -> Option<Vec<String>> {
+        Some(AdvisorPage::restart_ticks(self))
+    }
+
+    fn carry_over(&mut self, ticks: HashSet<String>, left: usize) {
+        AdvisorPage::carry_over(self, ticks, left);
+    }
+
     fn map_advice(&self) -> Option<(&Arc<Tree>, &Report)> {
         Some((self.analysed.as_ref()?, self.report.as_ref()?))
     }
@@ -2130,6 +2184,9 @@ impl Body for AdvisorPage {
         }
         if let Some(tab) = self.take_tab() {
             return Took::Tab(tab);
+        }
+        if std::mem::take(&mut self.want_restart) {
+            return Took::RestartAdmin;
         }
         if took { Took::Used } else { Took::Unused }
     }
@@ -2233,6 +2290,11 @@ fn run_stamp(cl: &CleanersPage) -> u64 {
 pub struct CleanersTab(pub Shared);
 
 impl Body for CleanersTab {
+    fn restart_refusal(&self) -> Option<&'static str> {
+        let cl = self.0.borrow();
+        sprawl_shell::elevate::admin_restart_refusal(cl.cleanup.running().is_some(), false, cl.flow.file_op, false)
+    }
+
     fn take_own_deletes(&mut self) -> Vec<(Vec<String>, std::time::Instant)> {
         self.0.try_borrow_mut().map(|mut cl| std::mem::take(&mut cl.own_started)).unwrap_or_default()
     }

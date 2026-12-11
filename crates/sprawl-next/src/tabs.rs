@@ -120,6 +120,9 @@ pub enum Took {
     /// The body took it, and asks the window to show tab `n` (the Advisor's Application caches
     /// open the Cleaners tab).
     Tab(usize),
+    /// The body took it, and asks the window to restart as administrator (the Advisor's "As
+    /// administrator" group).
+    RestartAdmin,
 }
 
 /// What a body asks of the window between its own events (on a wake): a redraw, the scan
@@ -355,6 +358,21 @@ pub trait Body {
         false
     }
 
+    /// Why Restart as Administrator waits for this body (a clean-up or an uncompress of its
+    /// runs: the restart ends this copy at once), else None.
+    fn restart_refusal(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// The Advisor's ticks, which a restart as administrator from it carries over. None: not the
+    /// Advisor.
+    fn restart_ticks(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    /// The ticks a restart as administrator brought, waiting for the new scan's first report.
+    fn carry_over(&mut self, _ticks: std::collections::HashSet<String>, _left: usize) {}
+
     /// The body has a review sheet open over it: Settings doesn't open over it (a setting saved
     /// there could change what the sheet's consents were given for).
     fn sheet_open(&self) -> bool {
@@ -537,6 +555,14 @@ impl Slot {
         match self {
             Slot::Built(b) => b.background(),
             _ => Background::default(),
+        }
+    }
+
+    /// The slot's [`Body::restart_refusal`].
+    pub fn restart_refusal(&self) -> Option<&'static str> {
+        match self {
+            Slot::Built(b) => b.restart_refusal(),
+            _ => None,
         }
     }
 

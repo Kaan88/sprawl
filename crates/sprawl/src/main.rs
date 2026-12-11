@@ -109,14 +109,14 @@ struct Args {
 }
 
 /// Put first on the command line of "Always run as administrator"'s restart.
-const ELEVATED_RESTART_ARG: &str = "--elevated-restart";
+use sprawl_shell::elevate::ELEVATED_RESTART_ARG;
 
 /// Setup's [Run] entries pass this (installer/sprawl.iss).
 const FROM_SETUP_ARG: &str = "--from-setup";
 /// The helper an elevated copy starts without administrator rights to remove the per-user copy.
 const REMOVE_PER_USER_ARG: &str = "--remove-per-user";
 /// How many ticks a restart as administrator had to leave behind (the command line is finite).
-pub(crate) const TICKS_LEFT_ARG: &str = "--ticks-left";
+use sprawl_shell::elevate::TICKS_LEFT_ARG;
 
 fn args() -> Args {
     let mut a = Args { shot: None, folders: Vec::new(), advisor: false, ticks: Vec::new(), ticks_left: 0, resume: None, from_setup: false, remove_per_user: false, elevated_restart: false };
@@ -124,11 +124,11 @@ fn args() -> Args {
     while let Some(x) = it.next() {
         if x == "--screenshot" {
             a.shot = it.next().map(PathBuf::from);
-        } else if x == "--advisor" {
+        } else if x == sprawl_shell::elevate::ADVISOR_ARG {
             a.advisor = true;
         } else if x == update::RESUME_ARG {
             a.resume = Some(it.next().map(|v| v.to_string_lossy().into_owned()).unwrap_or_default());
-        } else if x == "--tick" {
+        } else if x == sprawl_shell::elevate::TICK_ARG {
             a.ticks.extend(it.next().map(PathBuf::from));
         } else if x == TICKS_LEFT_ARG {
             a.ticks_left = it.next().and_then(|v| v.to_string_lossy().parse().ok()).unwrap_or(0);
@@ -452,7 +452,7 @@ pub(crate) fn launch() -> windows_core::Result<()> {
         let tab = sprawl_shell::navigation::start_tab(sprawl_shell::navigation::start_choice(choice), s.settings.get("lastTab"), first.is_some(), restart);
         if restart {
             // ticks only become ticks for findings of the new report; the review still asks
-            s.advisor.cleanup.carry_over(a.ticks.iter().take(500).map(|p| crate::cleanup::key(p)).collect(), a.ticks_left);
+            s.advisor.cleanup.carry_over(sprawl_shell::elevate::carried_ticks(&a.ticks), a.ticks_left);
             s.command("TabAdvisor");
         } else {
             s.open_on(tab);
@@ -784,7 +784,8 @@ fn uncloak_once(hwnd: win32::HWND) {
 fn restart_elevated_first() -> bool {
     let a = args();
     // a copy this restart started never restarts again (the elevation may not have taken)
-    if a.shot.is_some() || a.resume.is_some() || a.remove_per_user || a.elevated_restart || sprawl_core::is_elevated() || !sprawl_install::machine::may_elevate() {
+    // (the setting is read only after the checks that need no file)
+    if !sprawl_shell::elevate::always_admin_restart(a.shot.is_some(), a.resume.is_some() || a.remove_per_user, a.elevated_restart, sprawl_core::is_elevated(), sprawl_install::machine::may_elevate(), true) {
         return false;
     }
     if settings::Settings::load().bool("oAlwaysAdmin") != Some(true) {
@@ -792,29 +793,16 @@ fn restart_elevated_first() -> bool {
     }
     // an argument with a quote in it can't be a folder, and isn't passed on to an elevated copy
     let given: Vec<String> = std::env::args_os().skip(1).map(|x| x.to_string_lossy().into_owned()).collect();
-    if given.iter().any(|x| x.contains('"')) {
-        return false;
-    }
+    let Some(line) = sprawl_shell::elevate::always_admin_args(&given) else { return false };
     // Installed for all users now: the per-user copy is removed by this copy, as the user,
     // before the restart (the elevated copy may run as another administrator account, whose
     // profile doesn't hold it)
     if sprawl_install::machine::is_protected_copy() && sprawl_install::machine::per_user_install().is_some() {
         remove_per_user_copy();
     }
-    let line = std::iter::once(ELEVATED_RESTART_ARG.to_string()).chain(given.iter().map(|x| dialogs::quote_arg(x))).collect::<Vec<_>>().join(" ");
     // ShellExecute wants COM; this thread's apartment is left for WinUI to set up, so the
     // request goes from a thread of its own
-    std::thread::spawn(move || {
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
-        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
-        let started = dialogs::restart_elevated(0, &line);
-        if com {
-            unsafe { CoUninitialize() };
-        }
-        started
-    })
-    .join()
-    .unwrap_or(false)
+    sprawl_shell::elevate::restart_elevated_apart(line)
 }
 
 fn main() {
