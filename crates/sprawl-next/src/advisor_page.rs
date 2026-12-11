@@ -402,6 +402,10 @@ pub struct AdvisorPage {
     pub goal_focused: bool,
     /// What the bar says instead of its sizes: why a press did nothing, or what a goal ticked.
     pub note: Option<String>,
+    /// What the page was told without a press while a clean-up's result showed (an Uncompress
+    /// that ended, a close that waits for one): said under the result's rows, where appearing
+    /// moves no Put back; `note`, above them, is left as it was. Gone with the next press.
+    pub note_below: Option<String>,
     pub window_note: Option<String>,
     pub hover: Option<Hit>,
     armed: Armed<Hit>,
@@ -481,6 +485,7 @@ impl AdvisorPage {
             goal_input: FieldInput::new().timer_name(GOAL_TIMER),
             goal_focused: false,
             note: None,
+            note_below: None,
             window_note: None,
             hover: None,
             armed: Armed::default(),
@@ -1040,6 +1045,7 @@ impl AdvisorPage {
         // pointer (round 10)
         if !matches!(hit, Hit::Flow(FlowHit::RegBack(_))) {
             self.note = None;
+            self.note_below = None;
         }
         if let Some(why) = self.frozen().filter(|_| Self::changes_ticks(hit)) {
             self.note = Some(why.into());
@@ -1417,25 +1423,48 @@ impl AdvisorPage {
         if ok {
             cl.memory.compressed.retain(|current| current != &u.record);
             cl.save_memory_now();
-            self.note = Some("Uncompressed: the files are stored as before.".into());
-        } else {
-            self.note = Some(format!("Uncompress didn't finish: {msg}"));
         }
         drop(cl);
-        self.touch();
+        self.say_unpressed(if ok { "Uncompressed: the files are stored as before.".into() } else { format!("Uncompress didn't finish: {msg}") });
         Some(ok)
+    }
+
+    /// Whether a clean-up's result shows in the pane, whichever tab's run it was.
+    fn result_shows(&self) -> bool {
+        self.cl.borrow().cleanup.done().is_some()
+    }
+
+    /// What was said under a result that is gone (dismissed on either tab) is the bar's note
+    /// now, where the next press clears it as before; never kept for a later result.
+    pub fn note_after_result(&mut self) {
+        if self.note_below.is_some() && !self.result_shows() {
+            self.note = self.note_below.take();
+        }
+    }
+
+    /// The page is told `text` without a press of its own (follow-up 1 to PR 24): with a
+    /// clean-up's result showing, it goes under the result's rows and the note above them stays
+    /// as it was, so nothing moves under the pointer; otherwise it is the note.
+    fn say_unpressed(&mut self, text: String) {
+        if self.result_shows() {
+            self.note_below = Some(text);
+        } else {
+            self.note = Some(text);
+            self.note_below = None;
+        }
+        self.touch();
     }
 
     /// An Uncompress a close was waiting for ended without finishing: the close is called off,
     /// and the window stays open with what went wrong (seen before Sprawl closes).
     fn stay_open_after_failed_uncompress(&mut self) {
         self.close_after_uncompress = false;
-        let why = self.note.take().unwrap_or_default();
-        let note = format!("{why} {STAYED_OPEN_AFTER_UNCOMPRESS}").trim_start().to_string();
+        // what went wrong, where [`say_unpressed`](Self::say_unpressed) put it
+        let why = if self.result_shows() { self.note_below.take() } else { self.note.take() };
+        let note = format!("{} {STAYED_OPEN_AFTER_UNCOMPRESS}", why.unwrap_or_default()).trim_start().to_string();
         // said by the window too, whichever tab is shown
         self.window_said = Some(note.clone());
-        self.note = Some(note);
-        self.touch();
+        self.say_unpressed(note);
     }
 
     /// What the window says in its footer for this page, taken once ([`Body::take_said`]).
@@ -1527,8 +1556,7 @@ impl AdvisorPage {
             let (title, text, button) = CLOSE_AFTER_UNCOMPRESS;
             if ask(title, text, button) {
                 self.close_after_uncompress = true;
-                self.note = Some(CLOSING_AFTER_UNCOMPRESS.into());
-                self.touch();
+                self.say_unpressed(CLOSING_AFTER_UNCOMPRESS.into());
             }
             return true;
         }

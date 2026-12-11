@@ -1824,6 +1824,15 @@ impl Done {
         }
     }
 
+    /// What a Put back said, kept under the registry rows: one line for each part on the result
+    /// at most, the oldest going first, so pressing Put back again and again can't grow the list
+    /// (Fable on PR 24). The lines are under the rows, so none going moves a Put back.
+    pub fn say_registry(&mut self, said: String) {
+        self.registry_said.push(said);
+        let extra = self.registry_said.len().saturating_sub(self.registry.len().max(1));
+        self.registry_said.drain(..extra);
+    }
+
     /// The run did something and left nothing to warn of.
     pub fn fine(&self) -> bool {
         let d = self;

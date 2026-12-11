@@ -443,6 +443,9 @@ pub struct Geo {
     pub goal_has_keyboard: bool,
     #[cfg(test)]
     pub rendered_sizes: Vec<(&'static str, String)>,
+    /// The summary's legend items as drawn (an item not drawn has no width).
+    #[cfg(test)]
+    pub legend: Vec<Rect>,
 }
 
 pub struct CleanersPage {
@@ -530,6 +533,11 @@ pub struct CleanersPage {
     pub note: Option<String>,
     note_required: bool,
     note_first: bool,
+    /// What the window refused without a press here while a clean-up's result showed: said
+    /// under the result's rows, where appearing or going moves no Put back; `note`, above them,
+    /// is left as it was. Gone with the next press, the next thing the window says, or the
+    /// result.
+    pub note_below: Option<String>,
     /// What the window said last (a command's answer): the footer's line, which this page has
     /// in its bar instead.
     pub window_note: Option<String>,
@@ -613,6 +621,7 @@ impl CleanersPage {
             note: None,
             note_required: false,
             note_first: false,
+            note_below: None,
             window_note: None,
             hover: None,
             armed: Armed::default(),
@@ -1195,6 +1204,11 @@ impl CleanersPage {
         // a result dismissed (on either tab) lets the summary take its own height again
         if self.cleanup.running().is_none() && self.cleanup.done().is_none() {
             self.summary_held = None;
+        }
+        // what was said under a result goes with it (the window's bar still says it), never
+        // kept for the next one
+        if self.cleanup.done().is_none() {
+            self.note_below = None;
         }
         // Put back wrote registry values back: this tab's read is made again (the summary's
         // height is held while the result shows, so its legend can't move the result)
@@ -1794,8 +1808,26 @@ impl CleanersPage {
 
     // ---- what a press does ---------------------------------------------------------------
 
+    /// What shows above a clean-up result's rows (a press's note, what the flow said), or None
+    /// with no result showing.
+    fn above_result(&self) -> Option<Option<String>> {
+        self.cleanup.done().map(|_| crate::flow_draw::said_with(self.note.as_deref(), self.flow.said.as_deref()))
+    }
+
     /// A press taken (its release on the same thing): what it does. True when the page changed.
+    /// One that changed what shows above a result's rows moved them under the pointer: the rest
+    /// of its click sequence is swallowed (`flow.rows_moved`, follow-up 2 to PR 24).
     pub fn act(&mut self, hit: &Hit) -> bool {
+        let above = self.above_result();
+        let changed = self.act_now(hit);
+        let now = self.above_result();
+        if above.is_some() && now.is_some() && above != now {
+            self.flow.rows_moved = true;
+        }
+        changed
+    }
+
+    fn act_now(&mut self, hit: &Hit) -> bool {
         self.invalidate_hits();
         // a note shows above the result's rows: Put back keeps it, so nothing moves under the
         // pointer (round 10)
@@ -1803,6 +1835,7 @@ impl CleanersPage {
             self.note = None;
             self.note_required = true;
             self.note_first = false;
+            self.note_below = None;
         }
         // while a clean-up runs the plan is fixed: nothing changes the ticks, the remembered
         // choices or the read
@@ -2770,10 +2803,14 @@ impl Body for CleanersPage {
 
     fn show_said(&mut self, said: Option<&str>) {
         if self.window_note.as_deref() != said {
-            if self.note_first {
+            // a refusal goes when the window says something else; one above a result's rows
+            // stays until a press (going, it would move them under the pointer), one under
+            // them goes (follow-up 1 to PR 24)
+            if self.note_first && self.cleanup.done().is_none() {
                 self.note = None;
                 self.note_first = false;
             }
+            self.note_below = None;
             self.window_note = said.map(str::to_string);
             self.invalidate_hits();
             self.touch();
@@ -2782,9 +2819,15 @@ impl Body for CleanersPage {
 
     fn show_refusal(&mut self, reason: &str) {
         self.window_note = Some(reason.into());
-        self.note = Some(reason.into());
-        self.note_required = true;
-        self.note_first = true;
+        // with a result showing, said under its rows: above them it would move them under the
+        // pointer, with no press (follow-up 1 to PR 24)
+        if self.cleanup.done().is_some() {
+            self.note_below = Some(reason.into());
+        } else {
+            self.note = Some(reason.into());
+            self.note_required = true;
+            self.note_first = true;
+        }
         self.invalidate_hits();
         self.touch();
     }

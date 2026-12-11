@@ -206,6 +206,57 @@ fn a_note_above_the_result_stays_through_a_put_back() {
     assert!(gone.is_empty(), "the note went after {gone:?}");
 }
 
+/// Follow-up 1 to PR 24: what the page is told without a press (an Uncompress that finished or
+/// failed, a close that waits for one, one that failed while it waited) moves no Put back while
+/// a clean-up's result shows, with or without a note above the rows: it is said under them, and
+/// the note above stays as it was. Once the result is gone it is the bar's note.
+#[test]
+fn what_comes_without_a_press_moves_no_put_back() {
+    let c = Compressed { path: r"C:\sprawl-test-nowhere\compressed".into(), alg: "xpress8k".into(), when: 0, saved: 1 << 20, size: 2 << 20, partial: false };
+    let triggers: [(&str, &str); 4] = [
+        ("finished", "Uncompressed: the files are stored as before."),
+        ("failed", "Uncompress didn't finish: the drive is full"),
+        ("close waits", CLOSING_AFTER_UNCOMPRESS),
+        ("failed while the close waits", "Uncompress didn't finish: the drive is full"),
+    ];
+    let mut moved = Vec::new();
+    for above in [None, Some(WHY_RUNNING)] {
+        for (what, words) in triggers {
+            let mut pg = page(vec![]);
+            let (done, _) = three_parts();
+            pg.cl.borrow_mut().cleanup.set_done(Some(done));
+            let (tx, rx) = channel();
+            pg.uncompress = Some(Uncompressing { record: c.clone(), rx, status: String::new() });
+            pg.cl.borrow_mut().flow.file_op = true;
+            if what == "failed while the close waits" {
+                assert!(pg.hold_close(&mut |_, _, button| button == CLOSE_AFTER_UNCOMPRESS.2));
+            }
+            pg.note = above.map(str::to_string);
+            drawn_at(&mut pg, 1360.0, 860.0, 1.0);
+            let before = put_back_rects(&pg);
+            assert_eq!(before.len(), 3);
+            match what {
+                "finished" => tx.send((true, String::new())).unwrap(),
+                "close waits" => assert!(pg.hold_close(&mut |_, _, button| button == CLOSE_AFTER_UNCOMPRESS.2)),
+                _ => tx.send((false, "the drive is full".into())).unwrap(),
+            }
+            let _ = pg.background_poll();
+            drawn_at(&mut pg, 1360.0, 860.0, 1.0);
+            if put_back_rects(&pg) != before {
+                moved.push((above.is_some(), what));
+            }
+            assert_eq!(pg.note.as_deref(), above, "{what}: the note above the rows stays as it was");
+            let below = pg.note_below.clone().unwrap_or_default();
+            assert!(below.starts_with(words), "{what}: said under the rows: {below:?}");
+            // the result dismissed (on the other tab: no press here): the bar's note now
+            pg.cl.borrow_mut().cleanup.set_done(None);
+            drawn_at(&mut pg, 1360.0, 860.0, 1.0);
+            assert!(pg.note.as_deref().is_some_and(|n| n.starts_with(words)) && pg.note_below.is_none(), "{what}: {:?}", pg.note);
+        }
+    }
+    assert!(moved.is_empty(), "a Put back moved after (note above, trigger) {moved:?}");
+}
+
 /// Round 8 #1, kept as a second guard (round 9 #3): a press on a Put back button within the
 /// double-click time of a Put back that acted does nothing, at scales 1 and 1.5. A part that
 /// left some values keeps its button under the pointer: the double-click's second press, a
