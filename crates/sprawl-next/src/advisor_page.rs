@@ -1812,9 +1812,26 @@ impl AdvisorPage {
                     self.cl.borrow_mut().flow.started_at = Some(SystemTime::now() - std::time::Duration::from_secs(95));
                 }
                 "done" => demo_done(self),
+                "apps" => self.picture_apps(arg)?,
                 _ => return Err(format!("no Advisor step {s}")),
             }
         }
+        Ok(())
+    }
+
+    /// `apps:<name>=<folder>;...`: the programs of a picture's fixture, each owning the folder it
+    /// names (a picture reads no installed programs), so the map's Owner colour has owners. The
+    /// owners are worked out as the report's are, from the facts' own `owner_map`.
+    fn picture_apps(&mut self, arg: &str) -> Result<(), String> {
+        let apps = arg.split(';').filter(|x| !x.is_empty()).map(|x| {
+            let (name, folder) = x.split_once('=').ok_or_else(|| format!("apps:{x}: <name>=<folder>"))?;
+            Ok(sprawl_advisor::facts::App { name: name.into(), publisher: None, kind: sprawl_advisor::facts::AppKind::Installed, locations: vec![PathBuf::from(folder)], last_used: None, how_to_remove: String::new() })
+        }).collect::<Result<Vec<_>, String>>()?;
+        let tree = self.analysed.clone().ok_or("the scan has no report to give owners")?;
+        let facts = sprawl_advisor::facts::Facts::from_apps(apps);
+        let r = self.report.as_mut().ok_or("the scan has no report to give owners")?;
+        r.owners = facts.owner_map(&tree);
+        r.apps = facts.apps.iter().map(|a| a.name.clone()).collect();
         Ok(())
     }
 

@@ -90,7 +90,10 @@ pub fn prepare(page: &mut Page, s: &MapShot, view: &View, scale: f32, folder: Op
         }
         page.map.hist_seek(pos);
     }
-    page.map.scene.lens = page.search_map_lens().map(|lens| (lens, true));
+    // the Advisor's report for this tree (a picture asked for with --advised): the Risk and
+    // Owner colours, and a search's lens, else the Risk colour's
+    page.map.set_advice(page.slots.get_mut(crate::page::ADVISOR_TAB).and_then(|s| s.body()).and_then(|b| b.map_advice()));
+    page.map.scene.lens = page.search_map_lens().or_else(|| page.map.paint_lens()).map(|lens| (lens, true));
     // three seconds of frames at 60 a second, the pointer put down a third of the way in
     let steps = 180;
     for i in 0..steps {

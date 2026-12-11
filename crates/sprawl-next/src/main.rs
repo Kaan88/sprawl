@@ -5317,6 +5317,14 @@ pub(crate) struct Args {
     cleaners: Vec<String>,
     /// Pictures only: the Advisor page's steps (`--advisor <step>`, repeatable).
     advisor: Vec<String>,
+    /// Pictures only: the Advisor's report made on a tab that shows the map (`--advised`), so
+    /// the Risk and Owner colours have a report to colour from.
+    advised: bool,
+    /// Pictures only: what runs, for the activity pill (`--activity <jobs>`, a comma-separated
+    /// list of `scan=<name>`, `filter`, `sort`, `names`, `drives=<a;b>`, `cleaners`, `fetch`,
+    /// `preview`, `check`, `ai`, `dupes`, `cleanup=<TabAdvisor|TabCleaners>`), and its list open.
+    activity: Option<sprawl_shell::jobs::Running>,
+    activity_open: bool,
 }
 
 /// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
@@ -5400,10 +5408,40 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             }
             Some("--cleaners") => a.cleaners.push(text()),
             Some("--advisor") => a.advisor.push(text()),
+            Some("--advised") => a.advised = true,
+            Some("--activity") => a.activity = Some(picture_running(&text())?),
+            Some("--activity-open") => a.activity_open = true,
             _ => a.folders.push(PathBuf::from(x)),
         }
     }
     Ok(a)
+}
+
+/// The jobs a picture shows in the activity pill: `scan=Games,filter,drives=E:;F:,cleanup=TabCleaners`.
+fn picture_running(spec: &str) -> Result<sprawl_shell::jobs::Running, String> {
+    let mut r = sprawl_shell::jobs::Running::default();
+    for part in spec.split(',').filter(|p| !p.is_empty()) {
+        let (what, arg) = part.split_once('=').unwrap_or((part, ""));
+        match what {
+            "scan" => r.scan = Some(arg.to_string()),
+            "filter" => r.filtering = true,
+            "sort" => r.sorting = true,
+            "names" => r.names = true,
+            "drives" => r.drives = arg.split(';').map(str::to_string).collect(),
+            "cleaners" => r.cleaners_read = true,
+            "fetch" => r.fetch = true,
+            "preview" => r.preview = true,
+            "check" => r.check = true,
+            "ai" => r.ai = true,
+            "dupes" => r.dupes = true,
+            "cleanup" => r.cleanup = Some(match arg {
+                "TabCleaners" => "TabCleaners",
+                _ => "TabAdvisor",
+            }),
+            other => return Err(format!("--activity: no job {other}")),
+        }
+    }
+    Ok(r)
 }
 
 /// The box's words searched now, for a picture: the reads taken and the answer, as
@@ -5553,6 +5591,15 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
     if a.focus_filter {
         page.focus = Focus::Filter;
     }
+    // the activity pill with what the picture says runs (listed, as after 0.4 s), its list open
+    if let Some(running) = &a.activity {
+        let now = Instant::now();
+        page.activity.poll(running, now);
+        page.activity.poll(running, now + Duration::from_secs(1));
+        if a.activity_open {
+            page.activity.toggle();
+        }
+    }
     let (w, h) = a.size;
     let view = View { w, h, active: true, maximized: false, caret_on: true, bar_active: false };
     let mut bmp = mdshared_text::Bitmap::new((w * a.scale).round() as u32, (h * a.scale).round() as u32);
@@ -5573,6 +5620,19 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         }
         if *downs > 0 {
             page.strip.key(&KeyName::Right, Mods::default());
+        }
+    }
+    // the Advisor's report on the scan, made on this thread, when the picture asks for it on a
+    // tab that has the map
+    if a.advised {
+        let l = page.lay(w, h);
+        let tree = page.shown_tree().cloned();
+        let (pal, ink, high_contrast, icon_face) = (page.pal, page.ink, page.high_contrast, page.icon_face);
+        let whole = page.tree.clone();
+        let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast, icon_face, tree: tree.as_ref(), focused: false, whole: whole.as_ref(), began: page.began, scan_id: page.scan_id, scanning: false, filtered: page.filter_on() };
+        let pic = Picture { advisor: a.advisor.clone(), ..Picture::default() };
+        if let Some(body) = page.slots.get_mut(page::ADVISOR_TAB).and_then(|s| s.body()) {
+            body.picture(&pic, l.pane, &f)?;
         }
     }
     // the map, when the tab shows one: set up as the flags ask, its frame drawn and read back

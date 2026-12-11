@@ -25,7 +25,10 @@ pub const PILL_H: f32 = 32.0;
 /// The air between the pill and the filter box (1.0.16's right margin, 352, less the box's 340).
 const GAP: f32 = 12.0;
 /// The least the pill is drawn at in a narrow window; below it there is no room beside the tabs.
-const PILL_MIN_W: f32 = 120.0;
+/// Under [`PILL_TEXT_W`] it is only the spinner and how many more jobs run, which is all that
+/// fits between the tabs and the filter box at the window's least width.
+const PILL_MIN_W: f32 = 44.0;
+const PILL_TEXT_W: f32 = 120.0;
 /// The list's width: 1.0.16's `MinWidth="320" MaxWidth="520"`.
 const LIST_MIN_W: f32 = 320.0;
 const LIST_MAX_W: f32 = 520.0;
@@ -150,8 +153,11 @@ impl Activity {
         if !more.is_empty() {
             right -= p.text_right(Face::Semibold, 12.0, right, cy, &more, pal.text) + 8.0;
         }
-        let x = r.x + ROW_PAD + 14.0 + 8.0;
-        p.text(Face::Ui, 12.0, x, cy, &line, pal.text, (right - x).max(0.0));
+        // too narrow for the job's words: the spinner and the count, and the list says the rest
+        if r.w >= PILL_TEXT_W {
+            let x = r.x + ROW_PAD + 14.0 + 8.0;
+            p.text(Face::Ui, 12.0, x, cy, &line, pal.text, (right - x).max(0.0));
+        }
     }
 
     /// The list under the pill, drawn over everything else: a card with "Running now" and a row
@@ -365,6 +371,9 @@ mod tests {
         // a narrower room: the pill gives way, down to its least
         let r = Activity::pill_rect(filter, 700.0).unwrap();
         assert!(r.w < PILL_W && r.w >= PILL_MIN_W && r.x >= 700.0 + GAP - 0.01);
-        assert!(Activity::pill_rect(filter, 800.0).is_none());
+        // the window's least width: the spinner and the count still fit between tabs and box
+        let r = Activity::pill_rect(Rect::new(540.0, 100.0, 340.0, 32.0), 466.0).unwrap();
+        assert!(r.w >= PILL_MIN_W && r.w < PILL_TEXT_W && r.x >= 466.0 + GAP - 0.01, "{r:?}");
+        assert!(Activity::pill_rect(filter, 860.0).is_none(), "no room at all: none");
     }
 }
