@@ -2424,11 +2424,16 @@ mod tests {
         assert!(done.backup.starts_with(&dir.0) && done.backup.exists());
         // the backup holds both values, under the fixed key, as the exact bytes
         let backup = read_backup(&done.backup).unwrap();
-        assert_eq!((backup.version, backup.part.as_str(), backup.values.len()), (1, part.id, 2));
+        // this Sprawl's version (the released 1.0.16 refuses it), its record in Sprawl's own file
+        assert_eq!((backup.version, backup.part.as_str(), backup.values.len()), (BACKUP_VERSION, part.id, 2));
+        assert!(backup.is_recorded());
+        let mut names: Vec<&str> = backup.values.iter().map(|v| v.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["MRUListEx", "a"], "each value once, by its own name");
         for v in &backup.values {
             assert_eq!(v.key, part.key);
             let original = if v.name == "a" { (SZ, utf16("notepad")) } else { (BINARY, vec![0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]) };
-            assert_eq!((v.kind, unhex(&v.data).unwrap()), original);
+            assert_eq!((v.kind, unhex(&v.data).unwrap()), original, "{}", v.name);
         }
         // every value is gone, the key is not
         assert!(read_all(part, &root).unwrap().is_empty());
@@ -2618,27 +2623,36 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         let path = dir.0.read_dir().unwrap().map(|e| e.unwrap().path()).find(|p| backup_stamp(&p.file_name().unwrap().to_string_lossy()).is_some()).unwrap();
         let bytes = std::fs::read(&path).unwrap();
+        // the crafted files are listed and recorded as a completed clean-up's are (version 2,
+        // its record in Sprawl's own file, which value went noted): the record check passes, so
+        // each refusal below is the one it is about. The same payload unchanged is taken
+        remember_done(&dir.0, "good.json", &bytes, part.id, 1, &[0]);
+        assert!(restore_plan(&dir.0.join("good.json"), Some(part.id), &BackupRecord::Removed(vec![0])).is_ok(), "a crafted backup passes the record check");
         let mut backup: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(backup["version"], serde_json::json!(BACKUP_VERSION));
         backup["values"][0]["key"] = serde_json::json!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-        remember(&dir.0, "bad.json", &serde_json::to_vec(&backup).unwrap(), part.id, 1);
+        remember_done(&dir.0, "bad.json", &serde_json::to_vec(&backup).unwrap(), part.id, 1, &[0]);
         let err = restore_in(&dir.0.join("bad.json"), &root, None, &BackupRecord::Snapshot).unwrap_err();
         assert!(err.contains("not one of the fixed keys") && err.contains("nothing was put back"), "{err}");
         // the fixed key is still empty: the refused file wrote nothing anywhere
         assert!(read_all(part, &root).unwrap().is_empty());
 
         // a subkey under a part that has none
+        assert!(!part.subkeys);
         let mut backup: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         backup["values"][0]["key"] = serde_json::json!(format!(r"{}\sub", part.key));
-        remember(&dir.0, "bad2.json", &serde_json::to_vec(&backup).unwrap(), part.id, 1);
+        remember_done(&dir.0, "bad2.json", &serde_json::to_vec(&backup).unwrap(), part.id, 1, &[0]);
         let err = restore_in(&dir.0.join("bad2.json"), &root, None, &BackupRecord::Snapshot).unwrap_err();
-        assert!(err.contains("not one of the fixed keys"), "{err}");
+        assert!(err.contains("not one of the fixed keys") && err.contains("nothing was put back"), "{err}");
         assert!(read_all(part, &root).unwrap().is_empty());
 
         // a part Sprawl doesn't know
         let mut backup: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         backup["part"] = serde_json::json!("registry.explorer/passwords");
-        remember(&dir.0, "bad3.json", &serde_json::to_vec(&backup).unwrap(), "registry.explorer/passwords", 1);
-        assert!(restore_in(&dir.0.join("bad3.json"), &root, None, &BackupRecord::Snapshot).is_err());
+        remember_done(&dir.0, "bad3.json", &serde_json::to_vec(&backup).unwrap(), "registry.explorer/passwords", 1, &[0]);
+        let err = restore_in(&dir.0.join("bad3.json"), &root, None, &BackupRecord::Snapshot).unwrap_err();
+        assert!(err.contains("is not a registry part Sprawl knows"), "{err}");
+        assert!(read_all(part, &root).unwrap().is_empty());
 
         // a file of the backup shape that Sprawl never wrote
         let planted = dir.0.join(format!("{PREFIX}0000000001-cc.json"));
@@ -2993,6 +3007,16 @@ mod tests {
         m.files.retain(|e| e.name != name);
         m.files.push(ManifestFile { name: name.into(), sha256: hash_hex(bytes), part: part.into(), values, removed: None, pending: false });
         save_manifest(dir, &m).unwrap();
+    }
+
+    /// Put bytes in Sprawl's lists as a completed clean-up's backup is: listed with its hash,
+    /// its record pending first, then which values went (`went`) noted (for crafted test
+    /// backups of this Sprawl's version, whose record is in Sprawl's own file).
+    fn remember_done(dir: &Path, name: &str, bytes: &[u8], part: &str, values: usize, went: &[usize]) {
+        let path = dir.join(name);
+        crate::write_local(&path, bytes, true).unwrap();
+        remember_backup(dir, &path, bytes, part, values).unwrap();
+        note_removed(dir, &path, went).unwrap();
     }
 
     /// A symbolic link key at `parent\name`, pointing at `target`, for the tests.
