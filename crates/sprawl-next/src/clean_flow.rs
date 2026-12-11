@@ -814,9 +814,9 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
             if c.running().is_some() || h.busy || world.read_only() {
                 return out;
             }
-            // the record by its backup and part, never by its place: a second press where the
-            // button was finds nothing (the record is gone), not the next part
-            let Some(rec) = c.done().and_then(|d| d.registry.iter().find(|r| reg_id(r) == id)).cloned() else { return out };
+            // the record by its backup and part, never by its place; one put back already acts
+            // on nothing (its row shows no button)
+            let Some(rec) = c.done().and_then(|d| d.registry.iter().find(|r| reg_id(r) == id && !d.put_back(r))).cloned() else { return out };
             let restore = flow.restore_with.unwrap_or(sprawl_advisor::regclean::restore);
             // bound to the record this row shows: a record that grew since writes nothing
             flow.said = Some(match restore(&rec.backup, Some(&rec.part), &rec.record) {
@@ -824,12 +824,11 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
                 // changed for the reports to read again
                 Ok(r) if r.wrote_nothing() => r.words(&rec.title),
                 Ok(r) => {
+                    // the row stays where it is, its button replaced by a plain line: no other
+                    // part's button moves under the pointer
                     if let Some(d) = c.done_mut() {
-                        d.registry.retain(|r| reg_id(r) != id);
+                        d.mark_put_back(&rec);
                     }
-                    // the rows moved under the pointer: the rest of this click sequence acts on
-                    // nothing (a double-click's second press would land on the next part)
-                    flow.rows_moved = true;
                     // both tabs' reports read again, so their registry counts match what is back
                     flow.remake_advisor = true;
                     flow.remake_cleaners = true;

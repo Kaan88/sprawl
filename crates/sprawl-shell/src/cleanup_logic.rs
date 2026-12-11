@@ -519,6 +519,9 @@ pub struct Done {
     /// Registry parts that went, with the backup each can be put back from.
     pub registry_items: usize,
     pub registry: Vec<sprawl_advisor::regclean::Done>,
+    /// The registry parts put back from this result (by backup and part): each keeps its row,
+    /// its button replaced by a plain line, so nothing moves under the pointer.
+    pub registry_put_back: Vec<(PathBuf, String)>,
     pub privacy_open: Vec<String>,
     /// The folders holding the copies of databases edited in this run.
     pub edit_backups: Vec<PathBuf>,
@@ -1806,6 +1809,18 @@ impl Running {
 }
 
 impl Done {
+    /// Whether registry part `r` of this result was put back (its row shows no button).
+    pub fn put_back(&self, r: &sprawl_advisor::regclean::Done) -> bool {
+        self.registry_put_back.iter().any(|(b, p)| *b == r.backup && *p == r.part)
+    }
+
+    /// Registry part `r` was put back: its row stays where it is, without its button.
+    pub fn mark_put_back(&mut self, r: &sprawl_advisor::regclean::Done) {
+        if !self.put_back(r) {
+            self.registry_put_back.push((r.backup.clone(), r.part.clone()));
+        }
+    }
+
     /// The run did something and left nothing to warn of.
     pub fn fine(&self) -> bool {
         let d = self;

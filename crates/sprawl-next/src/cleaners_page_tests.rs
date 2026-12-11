@@ -1680,16 +1680,19 @@ fn put_back_on_this_tab_acts_once_for_a_double_click() {
     let before = crate::advisor_page::tests::restored();
     let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
     let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[0]))).unwrap();
+    let next = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
     press(&mut pg, r);
     release(&mut pg, r);
     assert_eq!(crate::advisor_page::tests::restored(), before + 1);
+    // round 7 #1: the row stays, with no button; the next part's button is at its own place
     let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
-    assert_eq!(geo.hits.iter().rev().find(|(x, _)| x.contains(r.cx(), r.cy())).map(|(_, h)| h.clone()), Some(Hit::Flow(FlowHit::RegBack(ids[1]))), "the next part's button is where the pressed one was");
+    assert!(geo.hits.iter().all(|(x, h)| !(x.contains(r.cx(), r.cy()) && matches!(h, Hit::Flow(FlowHit::RegBack(_))))), "no Put back under the pointer");
+    assert_eq!(hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))), Some(next));
     // the double-click's second press
     pg.handle(&Event::Press { x: r.cx(), y: r.cy(), button: Button::Left, clicks: 2 });
     release(&mut pg, r);
     assert_eq!(crate::advisor_page::tests::restored(), before + 1, "nothing more is put back");
-    assert_eq!(pg.cleanup.done().unwrap().registry.len(), 2);
+    assert_eq!(pg.cleanup.done().unwrap().registry.len(), 3);
 }
 
 #[test]

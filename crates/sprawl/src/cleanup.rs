@@ -391,18 +391,7 @@ impl State {
             // what happened to them, in plain words
             let gone = done_words(d);
             let gone = gone.as_str();
-            let mut reg = String::new();
-            if !d.registry.is_empty() {
-                reg += r##"<TextBlock Text="Registry entries removed. Each part's values were copied to a backup first: Put back writes the removed values back; values written since stay." FontSize="{$fs12}" Foreground="{$text2}" TextWrapping="Wrap"/>"##;
-                for (i, r) in d.registry.iter().enumerate() {
-                    reg += &format!(
-                        r##"<Grid ColumnSpacing="10"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{}" ToolTipService.ToolTip="{0}" FontSize="{{$fs12}}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/><StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" {num} FontSize="{{$fs12}}" Foreground="{{$text2}}" VerticalAlignment="Center"/><Button x:Name="AdvRegBack{i}" Content="Put back"/></StackPanel></Grid>"##,
-                        ui::esc(&r.title),
-                        if r.removed == 1 { "1 value".to_string() } else { format!("{} values", r.removed) },
-                        num = crate::look::NUM
-                    );
-                }
-            }
+            let reg = registry_rows(d);
             x += &format!(
                 r##"<Border Padding="14,12" CornerRadius="{{$rc8}}" Background="{bg}" BorderBrush="{border}" BorderThickness="1"><StackPanel Spacing="6"><Grid><StackPanel Orientation="Horizontal" Spacing="10"><FontIcon Glyph="{glyph}" FontSize="{{$fs16}}" Foreground="{colour}"/><TextBlock Text="{}" {num} FontSize="{{$fs15}}" FontWeight="SemiBold"/></StackPanel><Button x:Name="AdvCleanedOk" HorizontalAlignment="Right" Content="OK"/></Grid>{reg}<TextBlock Text="{gone} The tree, the map and the findings are updated.{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" TextWrapping="Wrap"/><StackPanel Orientation="Horizontal" Spacing="8"><Button x:Name="AdvCleanMore" Content="Find more with AI"/>{log}</StackPanel>"##,
                 ui::esc(&head),
@@ -841,6 +830,31 @@ pub(crate) fn open_log(p: &Path) -> std::io::Result<()> {
     std::process::Command::new(notepad).arg(p).spawn().map(|_| ())
 }
 
+
+/// The result's registry parts, each with its Put back. A part put back keeps its row where it
+/// is, its button replaced by a plain "Put back" line the button's size (an unnamed sizer that
+/// takes no press, wired to nothing), so no other part's button moves under the pointer.
+pub(crate) fn registry_rows(d: &sprawl_shell::cleanup_logic::Done) -> String {
+    let mut reg = String::new();
+    if d.registry.is_empty() {
+        return reg;
+    }
+    reg += r##"<TextBlock Text="Registry entries removed. Each part's values were copied to a backup first: Put back writes the removed values back; values written since stay." FontSize="{$fs12}" Foreground="{$text2}" TextWrapping="Wrap"/>"##;
+    for (i, r) in d.registry.iter().enumerate() {
+        let action = if d.put_back(r) {
+            r##"<Grid><Button Content="Put back" Opacity="0" IsHitTestVisible="False" IsTabStop="False" AutomationProperties.AccessibilityView="Raw"/><TextBlock Text="Put back" FontSize="{$fs12}" Foreground="{$text2}" HorizontalAlignment="Center" VerticalAlignment="Center"/></Grid>"##.to_string()
+        } else {
+            format!(r##"<Button x:Name="AdvRegBack{i}" Content="Put back"/>"##)
+        };
+        reg += &format!(
+            r##"<Grid ColumnSpacing="10"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{}" ToolTipService.ToolTip="{0}" FontSize="{{$fs12}}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/><StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" {num} FontSize="{{$fs12}}" Foreground="{{$text2}}" VerticalAlignment="Center"/>{action}</StackPanel></Grid>"##,
+            ui::esc(&r.title),
+            if r.removed == 1 { "1 value".to_string() } else { format!("{} values", r.removed) },
+            num = crate::look::NUM
+        );
+    }
+    reg
+}
 #[cfg(test)]
 mod admin_tests {
     use super::*;

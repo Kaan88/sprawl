@@ -998,8 +998,11 @@ pub(crate) fn three_parts() -> (sprawl_shell::cleanup_logic::Done, Vec<u64>) {
     (sprawl_shell::cleanup_logic::Done { registry: recs, ..Default::default() }, ids)
 }
 
+/// Round 7 #1: a part put back keeps its row where it is, with no button: the next part's
+/// button stays at its own place, and a double-click's second press (or any later press) where
+/// the first button was puts nothing back.
 #[test]
-fn put_back_acts_once_for_a_double_click_though_the_next_part_moves_under_it() {
+fn put_back_keeps_its_row_so_nothing_moves_under_the_pointer() {
     let mut pg = page(vec![]);
     let (done, ids) = three_parts();
     pg.cl.borrow_mut().cleanup.set_done(Some(done));
@@ -1009,20 +1012,25 @@ fn put_back_acts_once_for_a_double_click_though_the_next_part_moves_under_it() {
     RESTORED.with(|r| r.set(0));
     drawn(&mut pg, 1360.0, 860.0, true);
     let r = hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(ids[0]))).unwrap();
+    let next = hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
     press_at(&mut pg, r, 1);
     release_at(&mut pg, r);
-    assert_eq!((restored(), pg.cl.borrow().cleanup.done().unwrap().registry.len()), (1, 2), "the first part put back");
+    assert_eq!((restored(), pg.cl.borrow().cleanup.done().unwrap().registry.len()), (1, 3), "the first part put back; its row stays");
     // what was put back: both tabs' reports are made again (the flags a real restore sets)
     assert!(pg.cl.borrow().flow.remake_advisor && pg.cl.borrow().flow.remake_cleaners);
     drawn(&mut pg, 1360.0, 860.0, true);
-    assert_eq!(pg.hit_at(r.cx(), r.cy()), Some(Hit::Flow(FlowHit::RegBack(ids[1]))), "the next part's button is where the pressed one was");
-    // the double-click's second press: nothing more is put back
-    press_at(&mut pg, r, 2);
-    release_at(&mut pg, r);
-    assert_eq!((restored(), pg.cl.borrow().cleanup.done().unwrap().registry.len()), (1, 2));
-    // a click of its own is a press of its own
-    press_at(&mut pg, r, 1);
-    release_at(&mut pg, r);
+    assert_ne!(pg.hit_at(r.cx(), r.cy()), Some(Hit::Flow(FlowHit::RegBack(ids[0]))), "the put-back row has no button");
+    assert_ne!(pg.hit_at(r.cx(), r.cy()), Some(Hit::Flow(FlowHit::RegBack(ids[1]))), "no other part's button moved under the pointer");
+    assert_eq!(hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(ids[1]))), Some(next), "the next part's button is at its own place");
+    // the double-click's second press, and a click of its own later: nothing more is put back
+    for clicks in [2, 1] {
+        press_at(&mut pg, r, clicks);
+        release_at(&mut pg, r);
+        assert_eq!((restored(), pg.cl.borrow().cleanup.done().unwrap().registry.len()), (1, 3));
+    }
+    // the next part's own button puts it back
+    press_at(&mut pg, next, 1);
+    release_at(&mut pg, next);
     assert_eq!(restored(), 2);
 }
 

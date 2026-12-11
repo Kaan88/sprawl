@@ -365,7 +365,16 @@ fn done_pane_in<H: Clone + PartialEq + From<FlowHit>>(k: &mut Kit<H>, area: Rect
         for r in &d.registry {
             let cy = y + 15.0;
             let mut right = x + w;
-            k.button_left_of(&mut right, cy, 28.0, "Put back", None, Kind::Secondary, H::from(FlowHit::RegBack(crate::clean_flow::reg_id(r))), false);
+            if d.put_back(r) {
+                // put back: the row stays, its button replaced by a plain line of the button's
+                // width that takes no press, so nothing moves under the pointer
+                let bw = k.button_w("Put back", None, Kind::Secondary);
+                let lw = k.p.measure(Face::Ui, 12.0, "Put back");
+                k.p.text_right(Face::Ui, 12.0, right - (bw - lw) / 2.0, cy, "Put back", t.t2);
+                right -= bw + 8.0;
+            } else {
+                k.button_left_of(&mut right, cy, 28.0, "Put back", None, Kind::Secondary, H::from(FlowHit::RegBack(crate::clean_flow::reg_id(r))), false);
+            }
             let n = if r.removed == 1 { "1 value".to_string() } else { format!("{} values", r.removed) };
             let nw = k.p.measure(Face::Ui, 12.0, &n);
             k.p.text_right(Face::Ui, 12.0, right, cy, &n, t.t2);
