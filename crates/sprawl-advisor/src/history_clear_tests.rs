@@ -299,22 +299,32 @@ fn a_mark_that_is_not_a_small_plain_file_does_not_stop_history() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// A mark in use for a moment (being written) is read again: the save goes through.
+/// A mark in use for a moment (being written) is read again: the save goes through. One in use
+/// throughout fails this one save (said, not dropped quietly), and the next reads it again.
 #[test]
 fn a_mark_in_use_for_a_moment_is_read_again() {
     let (dir, base) = scratch("busy-mark");
-    let a = dir.join("a").display().to_string();
-    prepare(&round(&a, 0), ago(900), false).save(&base, u64::MAX).unwrap();
+    fs::create_dir_all(&base).unwrap();
     let mark = base.join(CLEARED_MARK);
-    fs::write(&mark, nanos(SystemTime::now() - Duration::from_secs(600)).to_string()).unwrap();
-    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&mark).unwrap();
+    let at = SystemTime::now() - Duration::from_secs(600);
+    fs::write(&mark, nanos(at).to_string()).unwrap();
+    let hold = || fs::OpenOptions::new().read(true).share_mode(0).open(&mark).unwrap();
+    // in use for a moment
+    let held = hold();
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(30));
         drop(held);
     });
-    prepare(&round(&a, 1), ago(60), false).save(&base, u64::MAX).unwrap();
+    assert!(!cleared_since(&base, SystemTime::now()).unwrap(), "read again once it was let go");
     release.join().unwrap();
-    assert_eq!(list(&base).len(), 2);
+    assert!(cleared_since(&base, at - Duration::from_secs(1)).unwrap(), "and read right");
+    // in use throughout: this save fails, nothing is refused for good
+    let held = hold();
+    assert!(cleared_since(&base, SystemTime::now()).is_err_and(|e| e.raw_os_error() == Some(32)));
+    drop(held);
+    let a = dir.join("a").display().to_string();
+    prepare(&round(&a, 0), SystemTime::now(), false).save(&base, u64::MAX).unwrap();
+    assert_eq!(list(&base).len(), 1);
     fs::remove_dir_all(dir).unwrap();
 }
 
