@@ -59,4 +59,4 @@ These need a person at the PC (UAC prompts, Explorer, a real update). Some need 
 - Clear History leaves last.txt: covered_by_recent then skips saving a subfolder scan within a day of a cleared drive scan (pre-existing, from PR 37 review).
 - Flaky CI test: sprawl-advisor mcp::tests::a_stalled_gui_permission_gate_releases_the_pipe_and_grants_no_late_access waits 2 s for `ready` (mcp.rs:1161); timed out on a slow runner (PR 35 CI 48726577643). Widen it.
 - 2.1: a running manual Delete does not show in the activity pill (1.0.16 did not list it either).
-- Settings backups paging: the "Next" button stops short of the other buttons' right edge (PR 47 paging; fixed with PR 37's pin round if done there).
+- Settings paging rows (Keep list, backups, program folders, drives): "Next" is put at the right edge through `.dropdown_label("")` with no menu, a side effect of the toolkit's Controls layout (PR 37). A test pins the line-up. 2.1: a real `RowControls` right-edge option in the toolkit, and Previous as a right-edge button too.
