@@ -256,7 +256,7 @@ impl State {
         }
         let running = Running::start(plan, held, spare);
         let at = std::time::Instant::now();
-        self.own_deletes.extend(running.items().iter().map(|it| (it.path.to_string_lossy().trim_end_matches('\\').to_lowercase(), at)));
+        self.own_deletes.add(running.items().iter().map(|it| it.path.to_string_lossy().into_owned()), at);
         self.advisor.cleanup.started(running);
         self.advisor_redraw();
     }

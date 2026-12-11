@@ -194,6 +194,9 @@ pub enum Hover {
     Suggest(usize),
     /// The Refresh or Try again button of the strip's line `.0` under the results.
     StripButton(usize),
+    /// The activity pill, and row `.0` of its list.
+    Activity,
+    ActivityRow(usize),
 }
 
 /// Where everything is, logical px, for a window `w` by `h`.
@@ -485,6 +488,8 @@ pub struct Page {
     pub map: crate::map::MapView,
     pub search_map: bool,
     search_lens: Option<Arc<Vec<u8>>>,
+    /// The activity pill beside the tabs and its list of what runs now.
+    pub activity: crate::activity::Activity,
     /// The page's draw revision: counts the changes [`under_stamp`](Self::under_stamp) does not
     /// read itself (which results are ticked, a box's caret, selection and input method, a
     /// switch or unit changed), bumped by [`touch`](Self::touch).
@@ -591,6 +596,7 @@ impl Page {
             map,
             search_map: false,
             search_lens: None,
+            activity: Default::default(),
             rev: 0,
         }
     }
@@ -1431,7 +1437,8 @@ impl Page {
         let map = self.map.menu.as_ref().map(|(_, c)| footprint(c.menu(0).map_or(Rect::default(), |m| m.rect()), c.presence_bounds()));
         let search = self.ui.menu.as_ref().map(|(_, m)| footprint(m.rect(), m.drawn_bounds()));
         let field = |input: &FieldInput| input.menu_open().then(|| input.edit_menu_bounds().unwrap_or_default());
-        [strip, columns, rows, body, drives, map, search, field(&self.input), field(&self.filter_input)]
+        let activity = self.activity.bounds();
+        [strip, columns, rows, body, drives, map, search, field(&self.input), field(&self.filter_input), activity]
             .into_iter().flatten().reduce(|a, b| if a.w <= 0.0 || b.w <= 0.0 { Rect::default() } else { join(a, b) })
     }
 
@@ -1618,6 +1625,15 @@ impl Page {
             Some(anim) => segments::draw_segments_underline_animated(p, &pal, anim, "tabs", row, &tabs, state),
             None => segments::draw_segments_underline(p, &pal, row, &tabs, state),
         };
+        // the activity pill between the tabs and the filter box, when something runs
+        let tabs_right = self.tab_rects.iter().map(|r| r.right()).fold(l.tabs.x, f32::max);
+        match crate::activity::Activity::pill_rect(l.filter, tabs_right) {
+            Some(r) => {
+                let (hovered, pressed) = (self.hover == Some(Hover::Activity), self.armed.shows_pressed(&Hover::Activity, self.hover.as_ref()));
+                self.activity.paint_pill(p, &pal, &ink, self.high_contrast, r, hovered, pressed, Instant::now());
+            }
+            None => self.activity.pill = Rect::default(),
+        }
         let filter_focused = self.focus == Focus::Filter && v.active && !self.strip.is_active() && self.help_card.is_none();
         let flook = field::Look { focused: filter_focused, hovered_clear: self.hover == Some(Hover::FilterClear), pressed_clear: self.filter.clear_held(), high_contrast: self.high_contrast, ..field::Look::default() };
         // on the window's ground, its placeholder and clear button in the quiet ink, as the
@@ -1740,6 +1756,12 @@ impl Page {
         if let Some(card) = &mut self.help_card {
             card.paint(p, window, &pal, &ink, self.high_contrast);
         }
+        // the list of what runs, under the pill
+        let row = match self.hover {
+            Some(Hover::ActivityRow(i)) => Some(i),
+            _ => None,
+        };
+        self.activity.paint_list(p, &mpal, self.high_contrast, window, row);
     }
 
     /// The Search page inside the pane.

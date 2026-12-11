@@ -8,15 +8,15 @@ Read-only audit by a GPT-6.2 Sol worker of `v1.0.16` against `port/next-preview`
 | 2 | merged (PR 31, 5b23cd89) |
 | 3 | merged (PR 29, fadfe9e6) |
 | 4 | merged (PR 28, 26b25da0) |
-| 5 | PR 35, round 2 |
+| 5 | merged (PR 35, 1d15accc) |
 | 6 | merged (PR 32, a8ad5647) |
 | 7 | PR 37, in review |
-| 8 | building (`port/port-advisor-more`) |
+| 8 | PR 39, round 2 |
 | 9 | part 1 merged (PR 33, 9bec49f6); part 2 deferred to 2.1 |
 | 10 | deferred to 2.1 |
 | 11 | not started |
 | 12 | deferred to 2.1 |
-| 13 | not started |
+| 13 | building (`port/port-manual-delete`) |
 | 14 | deferred to 2.1 |
 | 15 | deferred to 2.1 |
 | 16 | deferred to 2.1 |
