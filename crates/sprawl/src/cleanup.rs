@@ -842,7 +842,8 @@ pub(crate) fn registry_rows(d: &sprawl_shell::cleanup_logic::Done) -> String {
     reg += r##"<TextBlock Text="Registry entries removed. Each part's values were copied to a backup first: Put back writes the removed values back; values written since stay." FontSize="{$fs12}" Foreground="{$text2}" TextWrapping="Wrap"/>"##;
     for (i, r) in d.registry.iter().enumerate() {
         let action = if d.put_back(r) {
-            r##"<Grid><Button Content="Put back" Opacity="0" IsHitTestVisible="False" IsTabStop="False" AutomationProperties.AccessibilityView="Raw"/><TextBlock Text="Put back" FontSize="{$fs12}" Foreground="{$text2}" HorizontalAlignment="Center" VerticalAlignment="Center"/></Grid>"##.to_string()
+            // a keyboard stop that does nothing on Enter: the focus goes here after the Put back
+            format!(r##"<ContentControl x:Name="AdvRegDone{i}" IsTabStop="True" UseSystemFocusVisuals="True" AutomationProperties.Name="Put back: done"><Grid><Button Content="Put back" Opacity="0" IsHitTestVisible="False" IsTabStop="False" AutomationProperties.AccessibilityView="Raw"/><TextBlock Text="Put back" FontSize="{{$fs12}}" Foreground="{{$text2}}" HorizontalAlignment="Center" VerticalAlignment="Center"/></Grid></ContentControl>"##)
         } else {
             format!(r##"<Button x:Name="AdvRegBack{i}" Content="Put back"/>"##)
         };

@@ -205,6 +205,12 @@ pub(crate) struct Advisor {
     pub(crate) reg_press: Option<(RegId, bool)>,
 }
 
+/// Whether a key-down on a Put back button is ignored: a repeat of a key held down
+/// (`KeyStatus.WasKeyDown`), so a held Enter puts back one part at most.
+pub(crate) fn reg_key_ignored(was_key_down: bool) -> bool {
+    was_key_down
+}
+
 /// A registry record's identity on the result, as its Put back button was wired to it: its
 /// backup file and its part (never its place in the list).
 pub(crate) type RegId = (PathBuf, String);
@@ -238,12 +244,27 @@ impl Advisor {
         Some(rec)
     }
 
+    /// A Put back of `rec` wrote `r`: the part is done only when nothing it could put back
+    /// stayed; one that left some values (written over since) keeps its button, and its words
+    /// say what stayed.
+    pub(crate) fn reg_restored(&mut self, rec: &sprawl_advisor::regclean::Done, r: &sprawl_advisor::regclean::Restored) {
+        if r.finished() {
+            self.reg_wrote(rec);
+        }
+    }
+
     /// A Put back of `rec` wrote: its row stays where it is, its button replaced by a plain
     /// line, so no other part's button moves under the pointer (WinUI raises Click on release:
     /// a double-click's second press would otherwise put back the next part).
+    ///
+    /// The keyboard goes to the done line (a stop that does nothing on Enter): the button it was
+    /// on is gone, and a held Enter must not land on the next part's Put back.
     pub(crate) fn reg_wrote(&mut self, rec: &sprawl_advisor::regclean::Done) {
         if let Some(d) = self.cleanup.done_mut() {
             d.mark_put_back(rec);
+            if let Some(i) = d.registry.iter().position(|r| r.backup == rec.backup && r.part == rec.part) {
+                self.focus_after = Some(format!("AdvRegDone{i}"));
+            }
         }
     }
 }
@@ -1833,6 +1854,17 @@ impl State {
                     // the press, seen before the Button handles it: Click comes on release, and
                     // whether it may act is decided here
                     if let Some(el) = piece.find::<UIElement>(name) {
+                        // a key held down: its repeats press nothing (Enter held on one part's
+                        // Put back never reaches the next part's)
+                        if let Ok(t) = el.PreviewKeyDown(|_, e| {
+                            if let Some(e) = e.as_ref() {
+                                if reg_key_ignored(e.KeyStatus().is_ok_and(|k| k.WasKeyDown)) {
+                                    let _ = e.SetHandled(true);
+                                }
+                            }
+                        }) {
+                            keep(t);
+                        }
                         let pressed = id.clone();
                         let handler = PointerEventHandler::new(move |_, _| {
                             with(|s| s.registry_pressed(&pressed));
@@ -2212,7 +2244,7 @@ impl State {
             // nothing written: the part keeps its row and its Put back
             Ok(r) if r.wrote_nothing() => self.adv_say(&r.words(&rec.title)),
             Ok(r) => {
-                self.advisor.reg_wrote(&rec);
+                self.advisor.reg_restored(&rec, &r);
                 self.refresh_registry_advice();
                 self.adv_say(&r.words(&rec.title));
             }
@@ -4297,6 +4329,17 @@ mod reg_back_tests {
         // a click that reaches the first part's place acts on nothing, at any time
         assert!(a.reg_back_target(&first).is_none());
         assert_eq!(a.reg_back_target(&second).map(|r| r.part), Some("registry.second".to_string()));
+        // round 8 (Fable): the keyboard goes to the done line, a stop that does nothing on Enter
+        assert_eq!(a.focus_after.as_deref(), Some("AdvRegDone0"));
+        assert!(first_row.contains(r#"<ContentControl x:Name="AdvRegDone0" IsTabStop="True""#), "{first_row}");
+        // a key held down on a Put back: its repeats are ignored, the first press isn't
+        assert!(super::reg_key_ignored(true) && !super::reg_key_ignored(false));
+        // round 8 (Fable): a Put back that wrote some values and left others is not done
+        let partial = sprawl_advisor::regclean::Restored { written: 1, conflicts: vec!["K\\a".into()], ..Default::default() };
+        a.focus_after = None;
+        a.reg_restored(&rec("second"), &partial);
+        assert!(a.reg_back_target(&second).is_some() && a.focus_after.is_none(), "its button stays");
+        assert!(crate::cleanup::registry_rows(a.cleanup.done().unwrap()).contains(r#"x:Name="AdvRegBack1""#));
         // a part that is gone acts on nothing, never on the next
         a.cleanup.done_mut().unwrap().registry.remove(1);
         assert!(a.reg_back_target(&second).is_none());

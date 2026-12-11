@@ -648,6 +648,17 @@ impl Restored {
         self.written == 0
     }
 
+    /// It wrote some values and left others the clean-up removed (written over since, or a list
+    /// whose order changed): the part is not done, and its Put back stays offered.
+    pub fn left_some(&self) -> bool {
+        self.written > 0 && (!self.conflicts.is_empty() || !self.lists_changed.is_empty())
+    }
+
+    /// Every value it could put back is back: the part's row is done (its Put back goes).
+    pub fn finished(&self) -> bool {
+        !self.wrote_nothing() && !self.left_some()
+    }
+
     /// What Put back says, for the part titled `title`.
     pub fn words(&self, title: &str) -> String {
         let n = self.written;
@@ -664,6 +675,9 @@ impl Restored {
         if self.not_removed > 0 {
             let k = self.not_removed;
             s += &format!(" {k} {} the clean-up didn't remove {} not written.", if k == 1 { "value" } else { "values" }, if k == 1 { "was" } else { "were" });
+        }
+        if self.left_some() {
+            s += " Some of its values stayed as they are, so its Put back is still offered.";
         }
         s
     }
@@ -1828,6 +1842,10 @@ mod tests {
         assert_eq!(key.value("url2"), Some((SZ, utf16(r"C:\b"))));
         assert_eq!((r.written, r.already, r.conflicts.clone()), (1, 1, vec![r"TypedPaths\url1".to_string()]), "{r:?}");
         assert!(r.words(typed.title).contains("1 value written since the clean-up was left as it is (TypedPaths\\url1)"), "{}", r.words(typed.title));
+        // round 8 (Fable): written some and left some: not done, and its Put back stays offered
+        if r.written > 0 {
+            assert!(r.left_some() && !r.finished() && r.words(typed.title).ends_with("its Put back is still offered."));
+        }
     }
 
     /// A clean-up that removed only some values (one changed under it): Put back writes only
@@ -2139,6 +2157,21 @@ mod tests {
         // a released clean-up rewrites the list: the record stays
         released_clean_up(&dir.0, None);
         assert_eq!(listed(&dir.0, &path), BackupRecord::Removed(vec![1]));
+    }
+
+    /// Round 8 (Fable): a Put back that wrote some values and left others (written over since,
+    /// or a list whose order changed) is not done; one that wrote them all is; one that wrote
+    /// nothing is neither.
+    #[test]
+    fn a_partial_put_back_is_not_done() {
+        let all = Restored { written: 2, ..Restored::default() };
+        assert!(all.finished() && !all.left_some() && !all.words("P").contains("still offered"));
+        let conflict = Restored { written: 1, conflicts: vec!["K\\a".into()], ..Restored::default() };
+        assert!(!conflict.finished() && conflict.left_some() && conflict.words("P").ends_with("so its Put back is still offered."));
+        let list = Restored { written: 1, lists_changed: vec!["K".into()], ..Restored::default() };
+        assert!(!list.finished() && list.left_some());
+        let none = Restored { conflicts: vec!["K\\a".into()], ..Restored::default() };
+        assert!(!none.finished() && !none.left_some() && none.wrote_nothing());
     }
 
     /// Round 5 #1: Put back is bound to the record it was offered with. A record that grew past

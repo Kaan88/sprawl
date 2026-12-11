@@ -828,9 +828,12 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
                 Ok(r) if r.wrote_nothing() => r.words(&rec.title),
                 Ok(r) => {
                     // the row stays where it is, its button replaced by a plain line: no other
-                    // part's button moves under the pointer
-                    if let Some(d) = c.done_mut() {
-                        d.mark_put_back(&rec);
+                    // part's button moves under the pointer. A part that left some values (written
+                    // over since) is not done: it keeps its button, and says what stayed
+                    if r.finished() {
+                        if let Some(d) = c.done_mut() {
+                            d.mark_put_back(&rec);
+                        }
                     }
                     // both tabs' reports read again, so their registry counts match what is back
                     flow.remake_advisor = true;

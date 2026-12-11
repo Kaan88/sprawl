@@ -112,6 +112,8 @@ Microsoft.UI.Xaml.Input.RightTappedEventHandler
 Microsoft.UI.Xaml.Input.KeyEventHandler
 Microsoft.UI.Xaml.Input.KeyRoutedEventArgs::Key
 Microsoft.UI.Xaml.Input.KeyRoutedEventArgs::Handled
+# a key held down: its repeats are ignored on Put back
+Microsoft.UI.Xaml.Input.KeyRoutedEventArgs::KeyStatus
 Microsoft.UI.Xaml.Input.PointerRoutedEventArgs::Handled
 Microsoft.UI.Input.PointerPoint::Properties
 Microsoft.UI.Input.PointerPointProperties::IsLeftButtonPressed

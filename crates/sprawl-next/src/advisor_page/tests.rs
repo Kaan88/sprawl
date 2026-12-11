@@ -1051,6 +1051,31 @@ fn restored_none(_: &Path, _: Option<&str>, _: &sprawl_advisor::regclean::Backup
     Ok(sprawl_advisor::regclean::Restored { list_held: 3, lists_changed: vec![r"Software\X\RunMRU".into()], ..Default::default() })
 }
 
+/// Put back's restore in a test that wrote one value and left one written over since.
+fn restored_partial(_: &Path, _: Option<&str>, _: &sprawl_advisor::regclean::BackupRecord) -> Result<sprawl_advisor::regclean::Restored, String> {
+    RESTORED.with(|r| r.set(r.get() + 1));
+    Ok(sprawl_advisor::regclean::Restored { written: 1, conflicts: vec![r"TypedPaths\url2".into()], ..Default::default() })
+}
+
+/// Round 8 (Fable): a Put back that wrote some values and left others is not done: the part
+/// keeps its button, says what stayed, and was read again (something was written).
+#[test]
+fn a_put_back_that_left_some_values_keeps_its_button() {
+    let mut pg = page(vec![]);
+    let (done, ids) = three_parts();
+    pg.cl.borrow_mut().cleanup.set_done(Some(done));
+    pg.cl.borrow_mut().flow.restore_with = Some(restored_partial);
+    RESTORED.with(|r| r.set(0));
+    pg.act(&Hit::Flow(FlowHit::RegBack(ids[0])));
+    assert_eq!((restored(), put_back_parts(&pg, &ids)), (1, vec![false, false, false]), "not done");
+    let cl = pg.cl.borrow();
+    assert!(cl.flow.remake_advisor && cl.flow.remake_cleaners);
+    assert!(cl.flow.said.as_deref().is_some_and(|s| s.contains("left as it is") && s.contains("its Put back is still offered")), "{:?}", cl.flow.said);
+    drop(cl);
+    drawn(&mut pg, 1360.0, 860.0, true);
+    assert!(hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(ids[0]))).is_some(), "its button stays");
+}
+
 pub(crate) fn restored() -> usize {
     RESTORED.with(Cell::get)
 }
