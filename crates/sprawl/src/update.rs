@@ -36,6 +36,12 @@ fn owns_its_folder(exe: Option<&std::path::Path>) -> Result<(), String> {
     exe.map_or(Err("this program's path is unknown".into()), apply::swappable)
 }
 
+/// What the start's clean-up may clear: the program's folder only when this copy `owns` it
+/// ([`owns_its_folder`]), and the Setup downloads under `%LOCALAPPDATA%\Sprawl` either way.
+fn startup_cleanup_folders(owns: bool, program_dir: Option<PathBuf>, setup_parent: Option<PathBuf>) -> (Option<PathBuf>, Option<PathBuf>) {
+    (program_dir.filter(|_| owns), setup_parent)
+}
+
 #[test]
 fn the_reference_build_leaves_the_ports_folder_alone() {
     use std::path::Path;
@@ -52,7 +58,11 @@ fn the_reference_build_leaves_the_ports_folder_alone() {
     let guard = "owns_its_folder(std::env::current_exe().ok().as_deref())";
     assert_eq!(src.matches(guard).count(), 3, "the guard in update_poll, UpdateNow and update_swap");
     let first = at(guard);
-    assert!(first < at("apply::startup_cleanup(apply::program_dir()"), "before the start's clean-up");
+    assert!(first < at("apply::startup_cleanup(dir.as_deref(), downloads.as_deref())"), "before the start's clean-up");
+    // the reference build still clears its own Setup downloads, not the folder
+    let (dir, parent) = (PathBuf::from(r"D:\work\target\debug"), PathBuf::from(r"C:\Users\x\AppData\Local\Sprawl"));
+    assert_eq!(startup_cleanup_folders(false, Some(dir.clone()), Some(parent.clone())), (None, Some(parent.clone())));
+    assert_eq!(startup_cleanup_folders(true, Some(dir.clone()), Some(parent.clone())), (Some(dir), Some(parent)));
     let second = first + 1 + src[first + 1..].find(guard).unwrap();
     assert!(second < at("let others = sprawl_install::processes::count_other_instances()"), "before the per-user swap");
     assert!(second > at("return self.start_setup(a);"), "after Setup's path, which an all-users copy may take");
@@ -183,10 +193,11 @@ impl State {
     pub(crate) fn update_poll(&mut self) {
         if !self.update.started {
             self.update.started = true;
-            // only a copy that runs as sprawl.exe clears its folder: the reference build's is the port's
-            let owns = owns_its_folder(std::env::current_exe().ok().as_deref()).is_ok();
-            if owns && !crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) && self.shot.is_none() && sprawl_install::setup::per_user_only().is_ok() {
-            apply::startup_cleanup(apply::program_dir().as_deref(), apply::setup_parent().as_deref());
+            // only a copy that runs as sprawl.exe clears its folder (the reference build's is the
+            // port's); every copy clears its own old Setup downloads
+            let (dir, downloads) = startup_cleanup_folders(owns_its_folder(std::env::current_exe().ok().as_deref()).is_ok(), apply::program_dir(), apply::setup_parent());
+            if !crate::settings::READ_ONLY.load(std::sync::atomic::Ordering::Relaxed) && self.shot.is_none() && sprawl_install::setup::per_user_only().is_ok() {
+            apply::startup_cleanup(dir.as_deref(), downloads.as_deref());
             }
             // every start looks (a release since yesterday's look is offered at once)
             self.update.schedule.start(std::time::Instant::now());
