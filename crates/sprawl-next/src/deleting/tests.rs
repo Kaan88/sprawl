@@ -345,11 +345,13 @@ fn the_advisors_delete_is_strict_to_the_bin_and_refuses_a_stale_row() {
 }
 
 /// Closing with a Delete running asks first; a yes stops it after the item in hand and closes
-/// once it has; No keeps it running and the window open; a check is only cancelled.
+/// once it has; No keeps it running and the window open; a check is only cancelled. What the
+/// stopped Delete did is still handed on, and a close called off after it (another page's
+/// question) leaves nothing waiting: the next Delete ends without closing the window.
 #[test]
 fn close_asks_stops_the_delete_and_closes_when_it_has() {
     let base = temp("close");
-    let scene = scanned(&base, &["a.bin"]);
+    let scene = scanned(&base, &["a.bin", "b.bin"]);
     let mut d = deleting(Fake::default());
     let mut never = |_: &str, _: &str, _: &str| -> bool { panic!("nothing runs: nothing to ask") };
     assert!(!d.hold_close(&mut never));
@@ -368,7 +370,18 @@ fn close_asks_stops_the_delete_and_closes_when_it_has() {
     assert!(d.close_after);
     assert!(d.hold_close(&mut never), "asked once");
     let end = settle(&mut d, &scene);
-    assert!(end.close && end.rescans.is_empty(), "closes once it has stopped");
+    assert!(end.close, "closes once it has stopped");
+    assert!(!d.close_after, "the close is the window's now");
+    assert_eq!(end.rescans.is_empty(), base.join("a.bin").exists(), "what it did is handed on: {:?}", end.rescans);
+    assert!(d.foot.is_some(), "and said");
+    // the window's close was called off: the next Delete runs to its end, and the window stays
+    d.modals.clear();
+    d.one(&scene, node(&scene, &base.join("b.bin")), true, Picked::ByHand);
+    settle(&mut d, &scene);
+    click_yes(&mut d, &scene);
+    let end = settle(&mut d, &scene);
+    assert!(!end.close && !base.join("b.bin").exists(), "no close left over");
+    assert!(matches!(end.rescans.as_slice(), [(p, None)] if p == &base.join("b.bin")));
     let _ = std::fs::remove_dir_all(&base);
 }
 

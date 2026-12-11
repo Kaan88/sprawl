@@ -514,10 +514,10 @@ impl Deleting {
         if let Some(f) = done {
             let run = self.run.take().unwrap();
             out.redraw = true;
-            if self.close_after {
-                out.close = true;
-                return out;
-            }
+            // a close waiting for the Delete is the window's now; what the Delete did is still
+            // taken in and said, for a window whose close is called off after all (another
+            // page's question)
+            out.close = std::mem::take(&mut self.close_after);
             self.foot = Some(md::foot_done(f.took_new));
             out.rescans = f.results;
             out.rescans_scan = run.scan_id;
@@ -528,10 +528,7 @@ impl Deleting {
         } else if gone {
             self.run = None;
             out.redraw = true;
-            if self.close_after {
-                out.close = true;
-                return out;
-            }
+            out.close = std::mem::take(&mut self.close_after);
             self.foot = Some(md::STOPPED_UNEXPECTEDLY.into());
         }
         let _ = scene;
