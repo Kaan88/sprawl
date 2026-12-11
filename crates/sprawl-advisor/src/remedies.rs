@@ -1778,6 +1778,16 @@ mod compress_tests {
         assert_eq!(on_disk(&dir), None);
     }
 
+    /// The list a front end loads (`program_folders::load`, from its settings) is the one the
+    /// compression rule reads: a user's own program library is a place it looks.
+    #[test]
+    fn a_loaded_program_folder_is_read_by_the_compression_rule() {
+        crate::program_folders::load(r"D:\Games\Library");
+        assert_eq!(CompactPolicy::current().folders, vec![PathBuf::from(r"D:\Games\Library")]);
+        crate::program_folders::load("");
+        assert!(CompactPolicy::current().folders.is_empty());
+    }
+
     /// The command's normal safety and WOF path, and the undo of a configured program, on a
     /// disposable tree. No real settings are used to opt this fixture in.
     #[test]

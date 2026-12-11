@@ -475,6 +475,9 @@ struct Next {
     /// The settings file being read, on a thread started first thing in `main` so the read
     /// runs beside the making of the window; taken when the window exists.
     settings: Option<std::thread::JoinHandle<Settings>>,
+    /// Loads the program folders the Advisor's compression rule reads
+    /// (`sprawl_advisor::program_folders::load`; a test's recorder in tests).
+    program_folders: fn(&str),
     query_given: bool,
     /// The folders given on the command line, read once the window exists.
     folders: Vec<PathBuf>,
@@ -1228,6 +1231,7 @@ impl Next {
             delete_file_op: false,
             proxy: None,
             settings,
+            program_folders: sprawl_advisor::program_folders::load,
             folders,
             query_given: false,
             gen: 0,
@@ -4805,6 +4809,9 @@ trait PageDrawHost {
 impl Next {
     fn start(&mut self, now: Instant, finish: impl FnOnce(&mut Self, Settings, Option<Source>)) {
         let settings = self.settings.take().and_then(|reading| reading.join().ok()).unwrap_or_default();
+        // once, before any rule runs (a scan may start next): the compression rule reads this
+        // snapshot of the program folders, never the file (1.0.16's `main`)
+        settings_host::apply_program_folders(&settings, self.program_folders);
         let startup_scan = self.apply_startup_settings(&settings, now);
         finish(self, settings, startup_scan);
     }
@@ -7401,6 +7408,53 @@ mod tests {
     /// The results table's columns changed (a column resized, one hidden from its menu) and kept
     /// through `save_table`; a Settings Save of an unrelated setting then leaves the table as
     /// it is.
+    thread_local! {
+        /// What this test's window handed to `program_folders` (see `folders_loaded`).
+        static FOLDERS_LOADED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn folders_loaded(text: &str) {
+        FOLDERS_LOADED.with(|l| l.borrow_mut().push(text.to_string()));
+    }
+
+    /// 1.0.16 loads the program folders the compression rule reads once at start, before any
+    /// rule runs, and again after a Save that changed them; the port did neither.
+    #[test]
+    fn the_program_folders_are_loaded_at_start_and_after_a_save_that_changes_them() {
+        let mut n = next();
+        n.program_folders = folders_loaded;
+        let mut settings = Settings::default();
+        settings.remember("programFolders", r"D:\Games\Library");
+        n.settings = Some(std::thread::spawn(move || settings));
+        n.start(Instant::now(), |_, _, _| {
+            FOLDERS_LOADED.with(|l| assert_eq!(*l.borrow(), [r"D:\Games\Library"], "loaded before the start's scan can begin"));
+        });
+        FOLDERS_LOADED.with(|l| l.borrow_mut().clear());
+        let dir = temp("program-folders-save");
+        let file = dir.path().join("Sprawl").join("settings.ini");
+        sprawl_advisor::write_local(&file, b"programFolders=D:\\Games\\Library\r\n", false).unwrap();
+        let mut n = Next::new(Page::new(true, false, &Settings::load_from(&file), false), None, Vec::new(), true, None, Marks::default());
+        n.program_folders = folders_loaded;
+        n.saves = true;
+        n.writer = Some(writer_over(&file, None));
+        // a Save of something else leaves them as they are
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("oHeader", "0");
+        let out = sp.save();
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, out, |_, _| {});
+        FOLDERS_LOADED.with(|l| assert!(l.borrow().is_empty(), "{:?}", l.borrow()));
+        // a Save after one was removed (Settings > Scanning's list) loads the list as saved
+        let mut sp = settings_over(&mut n, &file);
+        sp.draft.set("programFolders", r"D:\Games\Library; E:\Steam");
+        let out = sp.save();
+        assert_eq!(out, settings_page::Outcome::Saved(vec!["programFolders"]));
+        n.settings_open = Some(sp);
+        n.route_settings_outcome(&WINDOW, out, |_, _| {});
+        FOLDERS_LOADED.with(|l| assert_eq!(*l.borrow(), [r"D:\Games\Library; E:\Steam"]));
+        assert_eq!(n.writer.as_ref().unwrap().flush(Duration::from_secs(5)), Ok(()));
+    }
+
     #[test]
     fn a_table_change_then_an_unrelated_settings_save_keeps_the_table_as_it_is() {
         let dir = temp("table-save");
