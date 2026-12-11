@@ -135,10 +135,10 @@ pub enum Anchor {
     Scope,
 }
 
-/// The wording of a command this build does not do, as the Settings page says it.
-pub const NOT_HERE_DELETE: &str = "Not available here: Delete from the results comes in a later step of the port.";
+/// What a Delete from the results says: it returns in 2.1.
+pub const NOT_HERE_DELETE: &str = sprawl_shell::later::SEARCH_DELETE;
 /// What the greyed rows of a result's menu are waiting for.
-pub const NOT_HERE_ROWS: &str = "Not available here: Delete, Delete Permanently and Overwrite come in later steps of the port.";
+pub const NOT_HERE_ROWS: &str = sprawl_shell::later::SEARCH_ROWS;
 
 /// The controls' state.
 #[derive(Default)]

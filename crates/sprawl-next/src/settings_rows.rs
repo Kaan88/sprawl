@@ -16,7 +16,7 @@ use crate::settings_data::{not_wired, not_wired_reason, typed, Draft, OPEN_LOCAL
 
 /// What a row says of what this preview does not read (the keep list, the backups, what the
 /// saved scans take): never a count or a "Nothing yet" it does not know.
-const NOT_READ: &str = "Not available here";
+const NOT_READ: &str = sprawl_shell::later::SOON;
 
 /// The results table's columns Settings > Search can hide, by their place in `COL_KEYS` less
 /// one (Name, the first, is always shown).
@@ -353,7 +353,7 @@ impl<'a> Rows<'a> {
                 // Add and Remove act at once on the Advisor's memory, so they are left for the
                 // step that wires the Advisor in (`PfB_keepAdd`, `PfB_unkeep<i>`, memory::keep_path).
                 match &env.kept {
-                    None => self.note("Not available here: this preview does not read the keep list."),
+                    None => self.note(sprawl_shell::later::SOON),
                     Some(kept) if kept.is_empty() => self.note("Nothing yet. Keep on a finding adds it here."),
                     Some(_) => {}
                 }
@@ -372,7 +372,7 @@ impl<'a> Rows<'a> {
                     self.mark(id, Mark::Controls(RowControls::new().button("Put back")));
                 }
                 match &env.backups {
-                    None => self.note("Not available here: this preview does not read the backups."),
+                    None => self.note(sprawl_shell::later::SOON),
                     Some(b) if b.is_empty() => self.note("No backups yet. They are made when you clean a registry list in Cleaners."),
                     Some(_) => {}
                 }
@@ -472,12 +472,6 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
                 }
             }
             r.key = None;
-        }
-        match *name {
-            // the buttons act at once in Sprawl; here they do nothing, and say so
-            "Keep list" => r.describe(name, "Add and Remove are not available yet."),
-            "Privacy and backups" => r.describe(name, "Put back is not available yet."),
-            _ => {}
         }
     }
     finish(r, only, true, sec != Sec::Ai)
@@ -602,6 +596,14 @@ impl Built {
                     }
                     Slot::Act(Act::NotWired(why)) if why.starts_with("PfB_mcpCopy") => {
                         self.form.set_disabled(id, Some(sprawl_shell::later::MCP.into()));
+                    }
+                    // a text box takes the room under its label: the short wording
+                    Slot::Act(Act::NotWired(why)) if why.starts_with("PfB_keepAdd") => {
+                        self.form.set_disabled(id, Some(sprawl_shell::later::SOON_SHORT.into()));
+                    }
+                    // every other button that is not wired yet belongs to 2.0
+                    Slot::Act(Act::NotWired(_)) => {
+                        self.form.set_disabled(id, Some(sprawl_shell::later::SOON.into()));
                     }
                     // the columns and the drives follow the setting they are kept in
                     Slot::Column(_) if not_wired("searchColumns") => {

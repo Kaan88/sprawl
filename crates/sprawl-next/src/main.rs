@@ -61,6 +61,8 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod wording_tests;
 mod advisor_draw;
 mod advisor_page;
 mod clean_flow;

@@ -65,11 +65,11 @@ pub type Shared = Rc<RefCell<CleanersPage>>;
 
 /// What the Ask the AI tab says, and the rail entries this step leaves out.
 pub const NOT_HERE_AI: &str = sprawl_shell::later::AI;
-pub const NOT_HERE_GROWTH: &str = "Not available here: Growth comes with History's step.";
-pub const NOT_HERE_REMEMBERED: &str = "Not available here: what you kept, rules and learning are changed in 1.0.16's Remembered for now.";
+pub const NOT_HERE_GROWTH: &str = sprawl_shell::later::SOON;
+pub const NOT_HERE_REMEMBERED: &str = sprawl_shell::later::SOON;
 /// What Remembered says over the folders Sprawl compressed (1.0.16's words).
 pub const COMPRESSED_HEAD: &str = "Folders Sprawl compressed. An update writes new files uncompressed: when the folder is offered again in Findings, compress it again. Uncompress puts every file back as it was; it needs the space it saved free on the drive.";
-pub const NOT_HERE_UNSEEN: &str = "Not counted here: the space the scan can't see (shadow copies, the file table) is worked out in a later step.";
+pub const NOT_HERE_UNSEEN: &str = sprawl_shell::later::SOON;
 /// The timer of a text selection that scrolls at the edge of the goal box.
 pub const GOAL_TIMER: &str = "advisor-goal";
 

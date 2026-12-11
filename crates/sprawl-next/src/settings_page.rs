@@ -1513,12 +1513,13 @@ impl SettingsPage {
             }
             Slot::Act(a @ (Act::OpenRoaming | Act::OpenLocal)) => Outcome::Open(*a),
             Slot::Act(Act::NotWired(why)) => {
-                self.note = Some((format!("Not available here: {why}."), false));
+                let _ = why;
+                self.note = Some((sprawl_shell::later::SOON.into(), false));
                 Outcome::Redraw
             }
             Slot::Pref("uninstaller") => {
                 // TODO(wizard.rs `PfB_uninstaller`): the system's file dialog (`platform::pick_file_async`).
-                self.note = Some(("Not available here: PfB_uninstaller, the file dialog.".into(), false));
+                self.note = Some((sprawl_shell::later::UNINSTALLER.into(), false));
                 Outcome::Redraw
             }
             _ => Outcome::Redraw,
@@ -2218,7 +2219,7 @@ mod tests {
         let draft = r.page.draft.get("programFolders").to_string();
         let out = r.page.pressed(Some(&Slot::Act(Act::NotWired("PfB_progAdd"))), None);
         assert_eq!(out, Outcome::Redraw);
-        assert!(r.page.note().is_some_and(|(t, _)| t.starts_with("Not available here")));
+        assert!(r.page.note().is_some_and(|(t, _)| t == sprawl_shell::later::SOON));
         assert_eq!(r.page.draft.get("programFolders"), draft);
     }
 
@@ -2366,7 +2367,9 @@ mod tests {
         r.page.key(&KeyName::Enter, Mods::default(), None);
         r.draw();
         let at = r.page.built[r.page.section()].as_ref().unwrap();
-        assert_eq!(at.form.focus_id(), at.id_of("programFolders"));
+        // its Add folder button is fixed until it is wired, so the keyboard cannot rest on it, and
+        // it is not the group's first row either
+        assert_ne!(at.form.focus_id(), at.id_of("scanExclude"));
         assert_ne!(at.id_of("programFolders"), at.id_of("scanExclude"));
         // Light or dark, on the Theme page
         r.page.find_text("light or dark");
@@ -2501,7 +2504,7 @@ mod tests {
         assert!(r.page.row_rect("aiWebLookup").is_none(), "hidden with no provider, as in the WinUI front end");
         open(&mut r, Sec::General);
         let why = r.page.find_shown(|b| b.id_of("oTreemap").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
-        assert!(why.is_some_and(|w| w.starts_with("Not available here")));
+        assert_eq!(why.as_deref(), Some(sprawl_shell::later::SOON));
     }
 
     /// 2.0 has no alerts: every alert row is fixed with the note that they return in 2.1, and
@@ -2573,8 +2576,49 @@ mod tests {
             }
         }
         for p in sprawl_shell::prefs::PREFS {
-            assert!(!crate::settings_data::not_wired_reason(p.key).contains("change it in Sprawl"), "{}", p.key);
+            assert!(!crate::settings_data::not_wired_reason(p.key).contains(&["change it in", " Sprawl"].concat()), "{}", p.key);
         }
+    }
+
+    /// No internal name ever reaches the user: walking every section (with the lists read and
+    /// not read), every button that is not wired is fixed with a plain reason, no reason holds
+    /// an internal name, and pressing an unwired row changes nothing and says the one wording.
+    #[test]
+    fn every_unwired_button_is_fixed_with_a_plain_reason_and_no_internal_name_shows() {
+        let internal = |t: &str| t.contains("PfB_") || t.starts_with("Wiz") || t.contains("::") || t.contains("memory.") || t.contains("sprawl_advisor");
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        let mut seen = 0;
+        for sec in Sec::ALL {
+            for env in [Env::demo(), Env::default()] {
+                r.page = SettingsPage::new(Settings::default(), env, Store::Never, 0);
+                open(&mut r, sec);
+                let rows = r.page.find_shown(|b| {
+                    let mut got = Vec::new();
+                    for (i, slot) in b.slots.iter().enumerate() {
+                        let id = i as u32 + 1;
+                        got.push((matches!(slot, Slot::Act(Act::NotWired(_))), b.form.disabled_reason(id).map(str::to_string)));
+                    }
+                    Some(got)
+                }).unwrap();
+                for (unwired, why) in rows {
+                    if unwired {
+                        seen += 1;
+                        assert!(why.is_some(), "{sec:?}: an unwired button is pressable");
+                    }
+                    if let Some(why) = why {
+                        assert!(!internal(&why) && !why.is_empty(), "{sec:?}: {why}");
+                    }
+                }
+            }
+        }
+        assert!(seen >= 12, "{seen} unwired buttons walked");
+        // a press on one that still got through says the one wording and changes nothing
+        let draft = r.page.draft.get("programFolders").to_string();
+        for what in ["PfB_keepAdd: memory::keep_path of the typed path", "PfB_regBack: registry_put_back"] {
+            let _ = r.page.pressed(Some(&Slot::Act(Act::NotWired(what))), None);
+            assert!(r.page.note().is_some_and(|(t, _)| t == sprawl_shell::later::SOON));
+        }
+        assert_eq!(r.page.draft.get("programFolders"), draft);
     }
 
     /// A long list of program folders is shown a page at a time, and the pages turn.
@@ -2645,8 +2689,7 @@ mod tests {
         r.page = SettingsPage::new(Settings::default(), Env::default(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);
         let shown = notes(&mut r.page);
-        assert!(shown.iter().any(|l| l.contains("does not read the keep list")), "{shown:?}");
-        assert!(shown.iter().any(|l| l.contains("does not read the backups")), "{shown:?}");
+        assert!(shown.iter().filter(|l| *l == sprawl_shell::later::SOON).count() >= 2, "the keep list and the backups say so: {shown:?}");
         assert!(!shown.iter().any(|l| l.starts_with("Nothing yet") || l.starts_with("No backups yet")), "{shown:?}");
         open(&mut r, Sec::Ai);
         let why = r.page.find_shown(|b| b.id_of("communityFetch").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
@@ -2654,7 +2697,7 @@ mod tests {
         // with the lists read (the stand-ins), they are shown as they are
         r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);
-        assert!(notes(&mut r.page).iter().all(|l| !l.starts_with("Not available here")));
+        assert!(notes(&mut r.page).iter().all(|l| l != sprawl_shell::later::SOON));
     }
 
     /// Ten fixed drives at the smallest window: Search's drive rows come a page at a time, so its

@@ -1168,7 +1168,7 @@ impl Page {
         let help = help_list();
         let intro = self.field.text().trim().is_empty();
         // the introduction is one line when it fits, else two (the sentences apart)
-        const FIRST: &str = "to find it in this scan (and the places this preview reads: Search in lists them).";
+        const FIRST: &str = "to find it in this scan (and the places Search in lists).";
         const SECOND: &str = "The filters under the box write their words into it. Or start from an example:";
         let lead = p.measure(Face::Semibold, 13.0, "Type a name") + 4.0;
         let one_line = lead + p.measure(Face::Ui, 13.0, &format!("{FIRST} {SECOND}")) + 40.0 <= l.rows.w;

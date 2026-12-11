@@ -333,7 +333,7 @@ pub fn is_admin(key: &str) -> bool {
 ///   legacy switch), and showing the map from this section.
 pub fn not_wired(key: &str) -> bool {
     is_admin(key)
-        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "oExplorer" | "ai" | "mcp" | "oAlwaysAdmin")
+        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "oExplorer" | "ai" | "mcp" | "oAlwaysAdmin" | "uninstaller")
         || is_alert(key)
         || matches!(key, "searchColumns" | "oTreemap")
 }
@@ -347,13 +347,11 @@ pub fn is_alert(key: &str) -> bool {
 pub fn not_wired_reason(key: &str) -> &'static str {
     match key {
         k if is_alert(k) => sprawl_shell::later::ALERTS_KEPT,
-        k if is_admin(k) => "Not available yet: it comes before 2.0 ships.",
+        k if is_admin(k) => sprawl_shell::later::SOON,
         "aiWebLookup" => sprawl_shell::later::AI,
         "communityFetch" | "tuneCommunityDays" => sprawl_shell::later::COMMUNITY,
-        "oAlwaysAdmin" | "oExplorer" => "Not available yet: it comes before 2.0 ships.",
-        "searchColumns" => "Not available here: this preview's results keep their own columns",
-        "oTreemap" => "Not available here: this preview does not act on it",
-        _ => "Not available here",
+        "uninstaller" => sprawl_shell::later::UNINSTALLER_SHORT,
+        _ => sprawl_shell::later::SOON,
     }
 }
 

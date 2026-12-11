@@ -1630,5 +1630,4 @@ fn a_cleaners_read_that_comes_back_while_the_tab_is_away_waits() {
 #[test]
 fn the_advisors_ask_the_ai_pane_says_the_ai_returns_in_2_1() {
     assert_eq!(super::NOT_HERE_AI, sprawl_shell::later::AI);
-    assert!(!super::NOT_HERE_AI.contains("Not available here"));
 }
