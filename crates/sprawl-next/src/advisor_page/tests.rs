@@ -1030,7 +1030,7 @@ fn a_report_made_between_a_press_and_its_release_cant_redirect_it() {
     press_at(&mut pg, tick_a, 1);
     // a recheck of the same tree lands, the rows the other way round
     let rules = pg.cl.borrow().memory.rules_gen;
-    arrives(&mut pg, (None, Some(report(vec![green("b"), green("a")], vec![])), rules, Provider::Off));
+    arrives(&mut pg, (None, Some(report(vec![green("b"), green("a")], vec![])), rules));
     assert!(pg.poll_analysis());
     release_at(&mut pg, tick_a);
     assert!(ticked(&pg).is_empty(), "the press held went with the old rows");
@@ -1071,7 +1071,7 @@ fn a_report_made_while_another_tab_shows_waits_until_the_advisor_shows() {
     reviewed(&mut pg);
     pg.visible = false;
     let rules = pg.cl.borrow().memory.rules_gen;
-    arrives(&mut pg, (None, Some(report(vec![green("other")], vec![])), rules, Provider::Off));
+    arrives(&mut pg, (None, Some(report(vec![green("other")], vec![])), rules));
     assert!(!pg.background_poll().redraw);
     assert_eq!(pg.report.as_ref().unwrap().findings[0].title, "cache", "not installed while away");
     assert!(pg.cl.borrow().cleanup.is_reviewing(), "the ticks under the other tab's review are not rebound");
@@ -1089,10 +1089,10 @@ fn rules_owed_are_settled_only_by_a_report_made() {
         cl.memory.rules_gen
     };
     // a recheck that failed (or was stopped): what was owed stays owed
-    arrives(&mut pg, (None, None, rules, Provider::Off));
+    arrives(&mut pg, (None, None, rules));
     pg.poll_analysis();
     assert!(pg.cl.borrow().memory.check_owed(), "a failed check settles nothing");
-    arrives(&mut pg, (None, Some(report(vec![cache()], vec![])), rules, Provider::Off));
+    arrives(&mut pg, (None, Some(report(vec![cache()], vec![])), rules));
     pg.poll_analysis();
     assert!(!pg.cl.borrow().memory.check_owed());
 }
@@ -1493,7 +1493,7 @@ fn an_advisor_report_that_arrives_under_a_cleaners_result_keeps_its_held_privacy
     }
     // the Advisor's own report is made again meanwhile (a recheck after the clean-up) and lands
     let rules = pg.cl.borrow().memory.rules_gen;
-    arrives(&mut pg, (None, Some(report(vec![cache(), green("new")], vec![])), rules, Provider::Off));
+    arrives(&mut pg, (None, Some(report(vec![cache(), green("new")], vec![])), rules));
     assert!(pg.poll_analysis());
     assert!(!pg.cl.borrow().cleanup.privacy_ticked().is_empty(), "the held part stays ticked");
     // Check again still finds it: the Cleaners tab's review of it opens again
@@ -1549,7 +1549,7 @@ fn a_timed_runs_report_is_not_measured_live() {
     pg.picture = false;
     let up_to = finding("old", Risk::Green, Action::Clear { days: 30 });
     let rules = pg.cl.borrow().memory.rules_gen;
-    arrives(&mut pg, (None, Some(report(vec![up_to], vec![])), rules, Provider::Off));
+    arrives(&mut pg, (None, Some(report(vec![up_to], vec![])), rules));
     assert!(pg.poll_analysis());
     assert!(!pg.cl.borrow().cleanup.is_measuring(), "nothing measured live");
 }
@@ -1665,4 +1665,16 @@ fn a_cleaners_read_that_comes_back_while_the_tab_is_away_waits() {
     // taken when the tab shows (its own poll)
     assert!(shared.borrow_mut().poll());
     assert!(shared.borrow().own.is_some());
+}
+
+#[test]
+fn the_advisors_ask_the_ai_pane_says_the_ai_returns_in_2_1() {
+    let mut pg = page(vec![]);
+    assert_eq!(super::NOT_HERE_AI, sprawl_shell::later::AI);
+    assert!(!pg.ask);
+    pg.act(&Hit::PaneAsk);
+    assert!(pg.ask, "the tab opens the pane that says it");
+    drawn(&mut pg, 1360.0, 860.0, true);
+    pg.act(&Hit::PaneDetails);
+    assert!(!pg.ask);
 }

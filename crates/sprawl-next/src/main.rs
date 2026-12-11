@@ -61,6 +61,8 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod wording_tests;
 mod activity;
 #[cfg(test)]
 mod activity_tests;
@@ -5636,7 +5638,7 @@ impl Args {
 /// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
 /// `--seconds` with no number, would otherwise open a window that writes the user's settings.
 fn args() -> Result<Args, String> {
-    args_from(std::env::args_os().skip(1))
+    args_from(legacy_command_line().into_iter())
 }
 
 fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, String> {
@@ -6113,6 +6115,38 @@ fn run_policy(a: &Args) -> cleaners_page::Policy {
 
 fn startup_settings(policy: cleaners_page::Policy, load: impl FnOnce() -> Settings + Send + 'static) -> Option<std::thread::JoinHandle<Settings>> {
     policy.profile.then(|| std::thread::spawn(load))
+}
+
+/// 1.0.16's command line, before anything else starts: the scheduled alert task's `--check`,
+/// an MCP client's `--mcp`, Windows' `--uninstall` and the hand-off flags never open a window
+/// (`sprawl_shell::legacy_args`). The flags that only start a window are dropped from what the
+/// normal parser sees.
+fn legacy_command_line() -> Vec<std::ffi::OsString> {
+    let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let route = sprawl_shell::legacy_args::route(&given);
+    let stdin = std::io::stdin();
+    // stdout is the MCP client's: only `--mcp` writes to it
+    if let Some(code) = sprawl_shell::legacy_args::run_headless(&route, stdin.lock(), std::io::stdout().lock()) {
+        if let sprawl_shell::legacy_args::Route::Uninstall { silent } = route {
+            eprintln!("sprawl-next: {}", sprawl_shell::legacy_args::UNINSTALL_NOTE);
+            if !silent {
+                legacy_note_box(sprawl_shell::legacy_args::UNINSTALL_NOTE);
+            }
+        }
+        std::process::exit(code);
+    }
+    match route {
+        sprawl_shell::legacy_args::Route::Open(rest) => rest,
+        _ => given,
+    }
+}
+
+/// A plain notice box (OK only), for the one legacy flag a person starts by clicking.
+fn legacy_note_box(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND};
+    let (t, c) = (question::wide(text), question::wide("Sprawl"));
+    // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; no owner window
+    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND) };
 }
 
 fn main() {
