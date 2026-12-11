@@ -9,10 +9,10 @@ Read-only audit by a GPT-6.2 Sol worker of `v1.0.16` against `port/next-preview`
 | 3 | merged (PR 29, fadfe9e6) |
 | 4 | merged (PR 28, 26b25da0) |
 | 5 | building (`port/port-activity-map`) |
-| 6 | PR 32, round 2 done (base merge) |
-| 7 | not started |
+| 6 | merged (PR 32, a8ad5647) |
+| 7 | building (`port/port-history-clear`) |
 | 8 | not started |
-| 9 | part 1: PR 33, round 2 done (base merge); part 2 after the toolkit pin moves |
+| 9 | part 1 merged (PR 33, 9bec49f6); part 2 after the toolkit pin moves |
 | 10 | not started |
 | 11 | not started |
 | 12 | not started |
