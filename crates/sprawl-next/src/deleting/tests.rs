@@ -13,11 +13,14 @@ fn temp(tag: &str) -> PathBuf {
     sprawl_core::canonical_root(&base)
 }
 
-/// The test's effects: no folders skipped, its own Keep list, its own bin (or none).
+/// The test's effects: no folders skipped, its own Keep list, its own bin (or none). `hold`:
+/// while the test holds it, the worker waits at its first item (it reads the Keep list before
+/// each item; the check reads it too), so the test can act with a Delete surely running.
 #[derive(Default)]
 struct Fake {
     keeps: std::sync::Mutex<Vec<PathBuf>>,
     bin: Option<PathBuf>,
+    hold: Option<Arc<std::sync::Mutex<()>>>,
 }
 
 impl Effects for Fake {
@@ -25,6 +28,9 @@ impl Effects for Fake {
         Vec::new()
     }
     fn refresh_keeps(&self, keep: &mut Vec<PathBuf>) -> Result<(), String> {
+        if let Some(hold) = &self.hold {
+            drop(hold.lock());
+        }
         keep.extend(self.keeps.lock().unwrap().iter().cloned());
         Ok(())
     }
@@ -320,7 +326,8 @@ fn a_busy_window_or_a_delete_in_hand_refuses() {
     let base = temp("busy");
     let scene = scanned(&base, &["a.bin", "b.bin"]);
     let (a, b) = (node(&scene, &base.join("a.bin")), node(&scene, &base.join("b.bin")));
-    let mut d = deleting(Fake::default());
+    let hold = Arc::new(std::sync::Mutex::new(()));
+    let mut d = deleting(Fake { hold: Some(hold.clone()), ..Fake::default() });
     let busy = Scene { busy: Some(md::BUSY.into()), ..scanned(&base, &[]) };
     d.one(&busy, node(&busy, &base.join("a.bin")), true, Picked::ByHand);
     assert!(!d.checking() && text_of(&d) == md::BUSY);
@@ -330,10 +337,16 @@ fn a_busy_window_or_a_delete_in_hand_refuses() {
     assert_eq!(text_of(&d), md::CHECKING, "a check in hand");
     d.modals.clear();
     settle(&mut d, &scene);
+    let held = hold.lock().unwrap();
     click_yes(&mut d, &scene);
+    assert!(d.run.is_some(), "the Delete runs, held at its first item");
     d.one(&scene, b, true, Picked::ByHand);
-    assert!(text_of(&d) == md::BUSY || d.run.is_none(), "a Delete running: {}", text_of(&d));
+    assert_eq!(text_of(&d), md::BUSY, "a Delete running");
+    assert!(!d.checking());
+    drop(held);
+    d.modals.clear();
     settle(&mut d, &scene);
+    assert!(!base.join("a.bin").exists() && base.join("b.bin").exists(), "only the first Delete's item");
     let _ = std::fs::remove_dir_all(&base);
 }
 
