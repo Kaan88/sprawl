@@ -22,7 +22,8 @@ Done on `port/release-2.0` (batch 24). The requirements came from PR 45's body a
 - [x] 1.0.16's acceptance as a test: `crates/sprawl-release/src/accept_tests.rs` runs `verify`, `offer` (1.0.16's `check`), `fetch_setup`, `stage`, `preflight` and `swap_in` on a release the tool writes; `sprawl_install_is_1_0_16s_own_code` compares that crate with the `v1.0.16` tag. After a real build: `cargo test -p sprawl-release -- --ignored`.
 - [x] Setup keeps `AppId=Sprawl` (`Sprawl_is1`), `CloseApplications=yes`, `{autopf}\Sprawl` and the `[Run]` entries (`setup_keeps_what_1_0_16_counts_on`); the App Runtime sentence is gone from its welcome page (Setup never installed it; nothing removes it).
 - [x] Version 2.0.0; `newer("2.0.0", "1.0.16")`. CHANGELOG `## 2.0.0` section; README describes 2.0.
-- [x] CI: no step change; `cargo test --workspace` and `clippy --workspace` already cover the port, WinUI and the release tool.
+- [x] CI: `cargo test --workspace` and `clippy --workspace` already covered the port, WinUI and the release tool. Round 2 added two steps: fetching only the `v1.0.16` tag (for the drift tests) and a "Coverage note" that says in the run's summary what the elevated runner can't exercise.
+- [x] Round 3 (PR 53 re-check): Back to Sprawl's own is a full Theme reset again (only Restore keeps the 2.1 options); a program-folders Save remakes the Advisor's report; WinUI's reference build still clears its own Setup downloads; `build` clears `dist\v<version>` first; only "not found" counts as gone; two cargo programs named `sprawl` are refused; `verify_release` checks hub.txt and notes.md; `publish` passes `--latest`; the acceptance tests name the step that refused.
 - [x] Round 2 (PR 53 reviews): `publish` re-checks `dist` (`check::verify_release`); `build` works in `target\release-staging` and moves the release into `dist` only when every check passed; the program's path comes from cargo's JSON; `check_program` reads the PE header (x64); CI fetches the `v1.0.16` tag and notes what its elevated runner can't cover; WinUI (`sprawl-winui.exe`) never clears or swaps the port's folder; the port loads `programFolders`; Restore keeps the 2.1 Theme options.
 
 Still needs hands:
@@ -90,3 +91,9 @@ Still needs hands:
   - The VC++ runtime: the port is built without `crt-static`; check on the clean-VM hand check that it starts without the redistributable, or link it statically.
   - `tools/fetch-pkg.ps1` reuses an extracted package folder that is already there, even a damaged one: check it (or its hash) before reusing.
   - The Restore test pins the 14 Theme options that return in 2.1; once they are live, drop them from `settings_theme::UNAVAILABLE` and Restore resets them again.
+- PR 53 round 3, for 2.1 (release tool):
+  - A private publication snapshot: copy `dist\v<version>` somewhere only the tool writes, check that copy, and upload from it, so the uploaded bytes are the checked bytes even if `dist` changes during `publish`.
+  - A lock on `build` and `publish`, and a staging folder unique to each build (`target\release-staging\v<version>` is shared by two runs at once).
+  - A release receipt tying the commit to the manifest's digest (today `commit.txt` holds the commit alone).
+  - `check_program`: parse the PE resource directory and import table properly, instead of searching the bytes for the version strings and `MddBootstrapInitialize`.
+  - Tests: give the clean-up log its own folder in tests (a seam over `cleanup_logic`'s log directory), so no test can write or prune the real `%LOCALAPPDATA%\Sprawl\Cleanup logs`.

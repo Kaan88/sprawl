@@ -38,7 +38,9 @@ is removed.
 in the manner of BleachBit. The tab reads only the folders the cleaners look at, so it works
 without a scan. Preview counts what the ticked parts would remove now, without removing
 anything; Review lists the items before a clean-up starts. Privacy cleaners (browser cookies and
-history, per profile) are off until you switch them on, and are never mixed with space cleaning.
+history, per profile) are off until you switch them on, and need their own consent in the review
+("I understand what each of these removes"); with it, they can run in the same clean-up as the
+space cleaners.
 
 ![The Cleaners tab](docs/screenshots/cleaners.png)
 
@@ -73,10 +75,11 @@ against the scan like any other finding.
   that to you. Handing one to Windows' Installed apps, to Steam or to a program you choose
   ([how it works](docs/uninstaller-handoff.md)) returns in Sprawl 2.1.
 - Known limitations and open questions are listed in [the status page](docs/plans/status.md).
-- The AI and community cleaner downloads are off until you turn them on. The daily update check
-  is on by default: it sends only a request for the list of Sprawl's releases on GitHub. Turn it
-  off in Settings > AI and connections > Offline and downloads, or stop all three with "Work
-  offline".
+- The AI and community cleaner downloads aren't in 2.0; they return in 2.1, off until you turn
+  them on. The daily update check is on by default: it asks GitHub for the latest release's
+  details and, when there is a newer version, fetches its signed file list and signature.
+  Nothing to install is downloaded until you press Update. Turn it off in Settings > AI and
+  connections > Offline and downloads, or stop it with "Work offline".
 
 ## Install
 
@@ -118,18 +121,17 @@ cargo build --release -p sprawl-next   # the app: target\release\sprawl.exe
 them; the 1.0 front end (`crates/sprawl`) builds against them, and a release ships their
 bootstrap DLL (see Releasing). Plain `cargo build` builds both front ends.
 
-Tests (what CI runs):
+Tests (what CI runs). First, a warning: they delete nothing outside temporary folders, call no
+AI provider and download nothing, but some still touch your account. Unless `APPDATA` and
+`LOCALAPPDATA` point at a scratch folder, some read your real settings and write clean-up logs
+into your real `%LOCALAPPDATA%\Sprawl\Cleanup logs`, which keeps only its newest 50, so they
+can push your own older logs out; the registry-cleaning tests create and remove keys under
+`HKCU\Software\SprawlTest-*`. Point both variables at a scratch folder first:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\setup.ps1   # once
 cargo test --workspace
 ```
-
-The tests delete nothing outside temporary folders, call no AI provider and download nothing,
-but some still touch your account. Unless `APPDATA` and `LOCALAPPDATA` point at a scratch
-folder, some read your real settings and write empty clean-up logs into
-`%LOCALAPPDATA%\Sprawl\Cleanup logs`; the registry-cleaning tests create and remove keys under
-`HKCU\Software\SprawlTest-*`. Point both variables at a scratch folder when you run them.
 
 `sprawl.exe --screenshot out.png [folder]` draws the window into a picture, with no window on
 screen, and exits: handy for checking the look without clicking around (the other options are
@@ -179,14 +181,15 @@ docs/               plans, audits, the uninstaller hand-off, screenshots
 2. Raise `version` in `Cargo.toml` (`[workspace.package]`) and add a `## <version> — <date>`
    section to `CHANGELOG.md`; its first line is the one-line note Hub shows. Commit and push:
    `build` and `publish` both want a clean tree.
-3. Build the release tool on its own, then let it build and sign, check the result, and publish,
-   from a shell without administrator rights:
+3. Build the release tool on its own and run its tests, then let it build, check the result,
+   and publish, from a shell without administrator rights:
 
 ```powershell
 cargo build --release -p sprawl-release
-.\target\release\sprawl-release build     # scan-speed check, then builds Sprawl, signs, makes the installer with Inno Setup 6, fills dist\v<version>
+cargo test -p sprawl-release               # the tool's own checks, and 1.0.16's updater on a release it writes
+.\target\release\sprawl-release build     # scan-speed check, builds Sprawl and its Setup (Inno Setup 6), then signs both, fills dist\v<version>
 cargo test -p sprawl-release -- --ignored  # 1.0.16's updater steps on dist\v<version> (refuses to run elevated)
-.\target\release\sprawl-release publish   # checks dist\v<version> again, then creates the GitHub release (needs gh)
+.\target\release\sprawl-release publish   # checks dist\v<version> again, then creates the GitHub release as the latest (needs gh)
 ```
 
 `build` builds the app (`-p sprawl-next`, `sprawl.exe`) and checks that its version block names
@@ -195,8 +198,9 @@ taken from `sdk\` (run `tools\setup.ps1` first) and checked to be the file 1.0.1
 updater's swap and recovery copy expect it beside `sprawl.exe`, though 2.0 doesn't load it. Last,
 `build` checks the release folder by the rules of 1.0.16's updater, which users of 1.0.16 run to
 get 2.0: the signed list, `sprawl.exe` by that exact name, lowercase SHA-256 hashes, the Setup
-entry, the size limits. `publish` makes the release the latest, not a draft or a prerelease,
-which is the only one 1.0.16 looks at.
+entry, the size limits; and that notes.md and hub.txt are this release's. `publish` checks all of
+it again, then creates the release with `--latest`, not as a draft or a prerelease: the latest
+release is the only one 1.0.16 looks at.
 
 `build` first runs `crates/sprawl-core/tests/speed_guard.rs`: Sprawl's folder inventory against a
 plain listing of deep disposable folders. A slowdown like 1.0's (27x there) stops the release.
