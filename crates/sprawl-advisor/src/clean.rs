@@ -369,8 +369,9 @@ pub struct Surprises {
     /// changed since the scan, in what the Delete's warning covers.
     pub named: Vec<PathBuf>,
     pub named_count: u64,
-    /// Those of them the warning didn't name themselves (made since, inside a warned folder):
-    /// added to the warned set on yes, so they go; any other such item appearing later stays.
+    /// Those of `named` (the ones the question names) the warning didn't name themselves (made
+    /// since, inside a warned folder): added to the warned set on yes, so they go; the rest of
+    /// `named_count`, and any such item appearing later, stay.
     pub warn_more: Vec<PathBuf>,
     /// Every new and named item counted, to tell later which ones the question had. None past
     /// [`ALL_NEW_CAP`] of them.
@@ -465,8 +466,11 @@ pub fn surprises_watching(paths: &[PathBuf], spare: &Spare, shown: usize, stop: 
             // not protected, so a name the warning covers: listed when new or changed
             if in_new || spare.is_new(&p, &info) {
                 s.named_count += 1;
-                if s.named.len() < shown { s.named.push(p.clone()); }
-                if !spare.warned_exactly(&p) { s.warn_more.push(p.clone()); }
+                // a yes takes only what the question names: past those, it stays protected
+                if s.named.len() < shown {
+                    s.named.push(p.clone());
+                    if !spare.warned_exactly(&p) { s.warn_more.push(p.clone()); }
+                }
                 note(&mut s, &p);
                 now_new = true;
             }
@@ -659,10 +663,10 @@ impl Spare {
         self.warned.as_ref().is_some_and(|w| w.iter().any(|w| within_ascii(p, w)))
     }
 
-    /// `p` itself is one of the items the Delete's warning named.
+    /// `p` itself is one of the items the Delete's warning named, exactly as it named it: a
+    /// grant, so another spelling (`a.kdbx` for a named `A.kdbx`) isn't it.
     pub fn warned_exactly(&self, p: &Path) -> bool {
-        let n = p.components().count();
-        self.warned.as_ref().is_some_and(|w| w.iter().any(|w| w.components().count() == n && within_ascii(p, w)))
+        self.warned.as_ref().is_some_and(|w| w.iter().any(|w| w.as_path() == p))
     }
 
     /// `p` is protected by its name and goes only because a folder above it was warned about:
@@ -6799,6 +6803,40 @@ pub(crate) mod tests {
         let kept = Spare { keep: vec![p.clone()], ..Default::default() };
         let s = surprises_watching(std::slice::from_ref(&base), &kept, 5, &stop, &watch).unwrap();
         assert_eq!(s.readable, [file], "inside a kept folder: never reached, not readable");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Fable and Astra on PR 27, round 10 (round 11 #2): the re-check's name warning grants
+    /// only what it names. Six vaults changed under a warned Thunderbird profile, five named:
+    /// those go, the sixth stays. And a named `A.kdbx` doesn't grant `a.kdbx`.
+    #[test]
+    fn the_name_warning_grants_only_what_it_names() {
+        let base = repo_dir("named-grant");
+        let tb = base.join("Thunderbird").join("Profiles");
+        std::fs::create_dir_all(&tb).unwrap();
+        std::fs::write(tb.join("prefs.js"), b"p").unwrap();
+        let mut spare = scanned_now(&base);
+        let vaults: Vec<PathBuf> = (0..6).map(|i| tb.join(format!("v{i}.kdbx"))).collect();
+        for v in &vaults {
+            std::fs::write(v, b"v").unwrap();
+        }
+        spare.warned = Some(warned_set([tb.clone()]));
+        let s = surprises(std::slice::from_ref(&tb), &spare, 5, &AtomicBool::new(false)).unwrap();
+        assert_eq!((s.named_count, s.named.len()), (6, 5), "{s:?}");
+        assert_eq!(s.warn_more, s.named, "only the ones named are granted");
+        // the Delete, as the yes gives it: the warning and the named ones
+        spare.warned = Some(warned_set(std::iter::once(tb.clone()).chain(s.warn_more.iter().cloned())));
+        spare.take_new = true;
+        let o = run(&tb, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+        let left: Vec<&PathBuf> = vaults.iter().filter(|v| v.exists()).collect();
+        assert_eq!(left.len(), 1, "{:?}", o.problems);
+        assert!(!s.named.contains(left[0]), "the one not named stays");
+        // `A.kdbx` named, `a.kdbx` there: not the item named, so it stays
+        let lower = tb.join("a.kdbx");
+        std::fs::write(&lower, b"v").unwrap();
+        spare.warned = Some(warned_set([tb.clone(), tb.join("A.kdbx")]));
+        run(&tb, &Action::Remove, &spare, &AtomicBool::new(false), &mut |_| {});
+        assert!(lower.exists(), "another spelling isn't granted");
         let _ = std::fs::remove_dir_all(&base);
     }
 

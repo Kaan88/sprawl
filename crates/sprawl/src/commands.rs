@@ -1738,8 +1738,15 @@ pub(crate) fn surprise_warning(s: &sprawl_advisor::clean::Surprises) -> String {
         out.push('\n');
     }
     if s.named_count > 0 {
-        let (were, they) = if s.named_count == 1 { ("was", "It'll") } else { ("were", "They'll") };
-        out.push_str(&format!("{} in here {were} changed after the scan, and {} protected by name (a password vault, saved passwords, mail, a disk image and the like). {they} be deleted too:\n{}\n", items(s.named_count), if s.named_count == 1 { "is" } else { "are" }, few(&s.named, s.named_count)));
+        // only those named go; the rest stay protected, and the question says so
+        let n = s.named.len() as u64;
+        let (were, they) = if n == 1 { ("was", "It'll") } else { ("were", "They'll") };
+        out.push_str(&format!("{} in here {were} changed after the scan, and {} protected by name (a password vault, saved passwords, mail, a disk image and the like). {they} be deleted too:\n{}", items(n), if n == 1 { "is" } else { "are" }, few_of(&s.named, n, s.named.len())));
+        let more = s.named_count.saturating_sub(n);
+        if more > 0 {
+            out.push_str(&format!("{} more like these {}: Sprawl leaves {} alone.\n", items(more), if more == 1 { "stays" } else { "stay" }, if more == 1 { "it" } else { "them" }));
+        }
+        out.push('\n');
     }
     out
 }
@@ -2381,6 +2388,10 @@ mod tests {
         assert!(w.starts_with(r"This is not the folder that was scanned: another disk or folder is at D:\x now."), "{w}");
         assert!(w.contains("1 item in here was changed after the scan, and is protected by name") && w.contains(r"D:\x\a.kdbx"), "{w}");
         assert!(w.contains("2 items in here were created or changed after the scan"), "{w}");
+        // round 11 #2: more changed than the question names: only those named are said to go
+        let more = sprawl_advisor::clean::Surprises { named: vec![PathBuf::from(r"D:\x\a.kdbx")], named_count: 3, ..Default::default() };
+        let w = surprise_warning(&more);
+        assert!(w.contains("1 item in here was changed after the scan") && w.contains("2 items more like these stay: Sprawl leaves them alone."), "{w}");
     }
 
     /// The worker's Keep list: the entries the check found for the kept items the question
