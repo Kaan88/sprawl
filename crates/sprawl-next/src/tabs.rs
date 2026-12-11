@@ -122,6 +122,9 @@ pub enum Took {
     /// The body took it, and asks the window to show tab `n` (the Advisor's Application caches
     /// open the Cleaners tab).
     Tab(usize),
+    /// The body took it, and asks the window to restart as administrator (the Advisor's "As
+    /// administrator" group).
+    RestartAdmin,
     /// The Advisor's direct "Delete..." of the finding at `path`, whose row is node `node` of the
     /// scan on screen: the window's manual Delete takes it (`deleting.rs`).
     Delete { node: usize, path: PathBuf },
@@ -410,6 +413,21 @@ pub trait Body {
         false
     }
 
+    /// Why Restart as Administrator waits for this body (a clean-up or an uncompress of its
+    /// runs: the restart ends this copy at once), else None.
+    fn restart_refusal(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// The Advisor's ticks, which a restart as administrator from it carries over. None: not the
+    /// Advisor.
+    fn restart_ticks(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    /// The ticks a restart as administrator brought, waiting for the new scan's first report.
+    fn carry_over(&mut self, _ticks: std::collections::HashSet<String>, _left: usize) {}
+
     /// What of the body's runs, for Settings' registry Put back (1.0.16's
     /// `registry_put_back_refusal`): a clean-up, another file operation (an uncompress).
     fn put_back_busy(&self) -> sprawl_shell::reg_backups::Busy {
@@ -630,6 +648,14 @@ impl Slot {
         match self {
             Slot::Built(b) => b.background(),
             _ => Background::default(),
+        }
+    }
+
+    /// The slot's [`Body::restart_refusal`].
+    pub fn restart_refusal(&self) -> Option<&'static str> {
+        match self {
+            Slot::Built(b) => b.restart_refusal(),
+            _ => None,
         }
     }
 

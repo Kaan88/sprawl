@@ -41,6 +41,10 @@ pub const THEME_REST: &str = returns_in!("The other theme options", "return");
 /// Choosing the program that uninstalls an application (its Browse button in Settings).
 pub const UNINSTALLER: &str = "Returns in Sprawl 2.1.";
 
+/// The administrator permissions whose features return in 2.1 (handing an application to the
+/// uninstaller, Claude Code and Codex, MCP tools reading the disk), under their switches.
+pub const PERMISSIONS: &str = "Returns in Sprawl 2.1.";
+
 /// The one wording for what is not wired yet and belongs to 2.0 (the keep list's Add and Remove,
 /// registry Put back, administrator and Explorer, updates, and the rest of what
 /// Settings cannot act on yet). Short, so it fits under a label beside a text box.

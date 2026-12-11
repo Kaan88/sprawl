@@ -477,7 +477,7 @@ pub fn build(d: &Draft, sec: Sec, only: Option<usize>, list_page: usize) -> Buil
             match *key {
                 // the five permissions sit under the switch they depend on, after the warning
                 "adminShellMenu" => {
-                    r.note("While Sprawl runs as administrator, also allow the five below. Each lets something else act with administrator rights.");
+                    r.note("While Sprawl runs as administrator, also allow the two below that work now. Each lets something else act with administrator rights.");
                     r.key = Some(key);
                     r.pref(p);
                 }
@@ -661,6 +661,9 @@ impl Built {
             }
             let reason = if not_wired(key) {
                 Some(not_wired_reason(key))
+            } else if crate::settings_data::is_admin(key) && !d.env.elevated {
+                // greyed unless elevated: the store they are kept in takes no other writer
+                Some(crate::settings_data::ADMIN_ONLY)
             } else if offline && matches!(*key, "oUpdates" | "communityFetch" | "aiWebLookup") {
                 Some("Work offline is on")
             } else if *key == "alertDailyScan" && !(d.on("alertGrowth") && d.on("snapshots")) {
