@@ -1,5 +1,7 @@
 # Sprawl's checks on Windows: the workspace's tests and clippy, on every pull request and on
-# the branches work is merged into. Sprawl is a Windows app (WinUI 3), so there is one job.
+# the branches work is merged into. Sprawl is a Windows app, so there is one job. --workspace
+# covers both front ends: the port (sprawl-next, released as sprawl.exe) and WinUI (sprawl,
+# the behaviour reference, built as sprawl-winui.exe), and the release tool's checks.
 name: CI
 
 on:
@@ -32,8 +34,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # The Windows App SDK's NuGet packages (metadata and the bootstrap library) into sdk/;
-      # the script only downloads and unzips.
+      # The Windows App SDK's NuGet packages (metadata and the bootstrap library) into sdk/,
+      # for WinUI's build and the bootstrap DLL every release still ships; the script only
+      # downloads and unzips.
       - name: Windows App SDK packages
         shell: pwsh
         run: ./tools/setup.ps1
