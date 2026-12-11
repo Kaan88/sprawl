@@ -101,17 +101,20 @@ fn the_restart_carries_the_scan_s_roots_quoted() {
 
 #[test]
 fn already_elevated_not_allowed_and_declined_say_1_0_16_s_words_and_stay() {
-    for (elevated, may, starts, said) in [
-        (true, true, true, "Sprawl is already running as administrator."),
-        (false, false, true, elevate::WHY_NOT_ELEVATED),
-        (false, true, false, "Sprawl didn't restart as administrator."),
-    ] {
-        fake(elevated, may, starts);
+    for (elevated, starts, said) in [(true, true, "Sprawl is already running as administrator."), (false, false, "Sprawl didn't restart as administrator.")] {
+        fake(elevated, true, starts);
         let mut n = window(&[r"C:\"]);
         assert!(!n.restart_admin(0));
         assert_eq!(n.page.said.as_deref(), Some(said));
-        assert_eq!(launched().len(), usize::from(!elevated && may), "the prompt is asked for only when it may be");
+        assert_eq!(launched().len(), usize::from(!elevated), "the prompt is asked for only when it may be");
+        assert!(n.page.help_card.is_none());
     }
+    // a copy that may not elevate: why, and 1.0.16's offer to install for all users
+    fake(false, false, true);
+    let mut n = window(&[r"C:\"]);
+    assert!(!n.restart_admin(0));
+    assert_eq!(n.page.help_card.as_ref().map(|c| &c.content), Some(&help::Content::AllUsers));
+    assert!(launched().is_empty());
 }
 
 #[test]
@@ -218,13 +221,14 @@ fn always_run_on_in_a_copy_that_may_not_elevate_says_why_at_start() {
     let mut s = Settings::default();
     s.set("oAlwaysAdmin", "1");
     n.apply_startup_settings(&s, Instant::now());
-    assert_eq!(n.page.said.as_deref(), Some(elevate::WHY_NOT_ELEVATED));
+    assert_eq!(n.page.help_card.as_ref().map(|c| &c.content), Some(&help::Content::AllUsers), "why, and the offer, at start");
     // a copy that may: nothing is said here (the restart was asked for before the window)
     fake(false, true, true);
     let mut n = next();
     n.elevate = FAKE;
     n.apply_startup_settings(&s, Instant::now());
     assert_eq!(n.page.said, None);
+    assert!(n.page.help_card.is_none());
     assert!(launched().is_empty(), "nothing is started once the window is up");
 }
 

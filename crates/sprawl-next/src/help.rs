@@ -64,7 +64,7 @@ pub const ALL_USERS_TITLE: &str = "Install Sprawl for all users?";
 pub const ALL_USERS_OFFER: &str = "Install Sprawl for all users to run it as administrator. Sprawl downloads the latest Setup, checks it against the signed release, and runs it; Windows asks for administrator rights. Setup puts Sprawl in Program Files and removes this copy; your settings and scans stay.";
 /// The offer's button, greyed, and why.
 pub const ALL_USERS_BUTTON: &str = "Install for all users";
-pub const ALL_USERS_LATER: &str = "Comes before 2.0 ships.";
+pub const ALL_USERS_LATER: &str = sprawl_shell::later::SOON;
 
 pub struct Card {
     pub content: Content,
@@ -85,6 +85,12 @@ impl Card {
         self.armed.cancel();
         self.bar.cancel();
         self.hover = false;
+    }
+
+    /// The card's text is taller than it shows (it scrolls).
+    #[cfg(test)]
+    pub fn scrolls(&self) -> bool {
+        self.scroll.max > 0.0
     }
 
     fn scrollbar(&self) -> Option<(Rect, Rect)> {
@@ -242,7 +248,24 @@ pub struct Scroll {
 }
 
 impl Scroll {
-    fn layout(&mut self, height: f32, visible: f32) {
+    /// The content's height and the part of it in view: for a scroll bar.
+    pub fn height(&self) -> f32 {
+        self.max + self.visible
+    }
+
+    pub fn visible(&self) -> f32 {
+        self.visible
+    }
+
+    pub fn top(&self) -> f32 {
+        self.top
+    }
+
+    pub fn set_top(&mut self, top: f32) {
+        self.top = top.clamp(0.0, self.max);
+    }
+
+    pub(crate) fn layout(&mut self, height: f32, visible: f32) {
         self.visible = visible;
         self.max = (height - visible).max(0.0);
         self.top = self.top.min(self.max);

@@ -300,6 +300,11 @@ fn compress_scope_in(reviewed: &ReviewedCompression, spare: &crate::clean::Spare
     if stop.load(Ordering::Relaxed) {
         return Ok(sprawl_core::wof::Done { stopped: true, ..Default::default() });
     }
+    // the checks below refuse a cloud or offline item, and any reparse point but WOF's, by
+    // what Windows shows of it: so cloud placeholders are shown as they are on this thread
+    // while the folder is read, whatever Windows would show this program by default (as a
+    // clean-up, [`crate::clean::run_ctx`]). If they can't be, nothing is read.
+    let _shown = crate::clean::win::expose_placeholders()?;
     let root = sprawl_core::local::directory(path).map_err(|e| e.to_string())?;
     let path = &root.path;
     if root.identity().map_err(|e| e.to_string())? != reviewed.id {
@@ -318,6 +323,8 @@ fn compress_scope_in(reviewed: &ReviewedCompression, spare: &crate::clean::Spare
     }
     let tails = policy.never.tail_matcher();
     let check = |p: &Path, _dir: bool| -> Result<bool, String> {
+        #[cfg(test)]
+        crate::clean::win::note_mode();
         if crate::exclusions::intersects(p, excluded) {
             return Err(format!("{} is a folder you skip, so nothing was compressed", p.display()));
         }
@@ -338,7 +345,45 @@ fn compress_scope_in(reviewed: &ReviewedCompression, spare: &crate::clean::Spare
         if stop.load(Ordering::Relaxed) { return Ok(sprawl_core::wof::Done { stopped: true, ..Default::default() }); }
         return Err("the folder no longer qualifies as the program or library reviewed".into());
     }
-    Ok(sprawl_core::wof::compress(&plan, alg, stop, progress))
+    // each worker opens the planned files again on its own thread: placeholders are shown as
+    // they are there too, or it takes no file (and when none can, nothing is compressed)
+    let worker = || -> Result<Box<dyn std::any::Any>, String> {
+        #[cfg(test)]
+        if worker_test_fails(path) {
+            return Err("Windows wouldn't show cloud files as they are on this thread (a test's refusal)".into());
+        }
+        let shown = crate::clean::win::expose_placeholders()?;
+        #[cfg(test)]
+        worker_test_note(path);
+        Ok(Box::new(shown))
+    };
+    let done = sprawl_core::wof::compress_on(&plan, alg, stop, &worker, progress);
+    match &done.refused {
+        Some(why) => Err(format!("{why}, so nothing was compressed")),
+        None => Ok(done),
+    }
+}
+
+/// Tests: per folder compressed, whether its workers' guard is to fail, and the placeholder
+/// mode each worker had once guarded.
+#[cfg(test)]
+pub(crate) static WORKERS: std::sync::Mutex<Vec<WorkerTest>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests: a folder, whether its workers' guard fails, the modes they had once guarded.
+#[cfg(test)]
+pub(crate) type WorkerTest = (PathBuf, bool, Vec<Option<i8>>);
+
+#[cfg(test)]
+fn worker_test_fails(path: &Path) -> bool {
+    WORKERS.lock().unwrap().iter().any(|w| crate::clean::same_path(&w.0, path) && w.1)
+}
+
+#[cfg(test)]
+fn worker_test_note(path: &Path) {
+    let mode = crate::clean::win::placeholder_mode();
+    if let Some(w) = WORKERS.lock().unwrap().iter_mut().find(|w| crate::clean::same_path(&w.0, path)) {
+        w.2.push(mode);
+    }
 }
 
 /// The command is one of Sprawl's own compress commands.
@@ -1817,6 +1862,92 @@ mod compress_tests {
             assert!(compress().is_err_and(|e| e.contains("is a link")));
             let _ = std::fs::remove_dir(dir.join("sub").join("link"));
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 4 #4: a reviewed compression refuses a folder holding a cloud or
+    /// offline item, by its own checks (nothing in it is compressed). Those checks go by what
+    /// Windows shows of each item, so the folder is read with cloud placeholders shown as they
+    /// are, whatever mode the thread had, which is put back after; where Windows won't show
+    /// them, nothing is read and nothing is compressed.
+    #[test]
+    fn a_reviewed_compression_refuses_cloud_items_and_sees_placeholders() {
+        let text: String = (0..60_000).map(|i| format!("line {i} of a very compressible text file\n")).collect();
+        let fill = |dir: &Path| {
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("a.txt"), &text).unwrap();
+            std::fs::write(dir.join("sub").join("b.json"), &text).unwrap();
+        };
+        let compressed = |dir: &Path| sprawl_core::walk::walk(dir, &sprawl_core::Progress::new()).unwrap().nodes.iter().filter(|n| !n.is_dir && n.is_compressed()).count();
+        let base = crate::fixtures::dir("sprawl-compress-cloud");
+        let (cloud, shown, refused) = (base.join("cloud"), base.join("shown"), base.join("refused"));
+        for d in [&cloud, &shown, &refused] {
+            fill(d);
+        }
+        std::fs::write(cloud.join("sub").join("online.bin"), &text).unwrap();
+        crate::clean::tests::mark_offline(&cloud.join("sub").join("online.bin"));
+        let go = |dir: &Path| {
+            let policy = runtime_policy(dir);
+            let command = format!("{COMPRESS}xpress8k {}", ps_quote(&format!("{}\\*", dir.display())));
+            let receipt = review_compression_in(dir, &command, &policy).unwrap();
+            compress_scope_in(&receipt, &crate::clean::Spare::default(), &AtomicBool::new(false), &mut |_| {}, &policy, &[], &mut CompressionBatch::default())
+        };
+        // a cloud or offline file: the whole folder is refused by the plan's own check
+        let e = go(&cloud).unwrap_err();
+        assert!(e.contains("is a cloud or offline item, so nothing was compressed"), "{e}");
+        assert_eq!(compressed(&cloud), 0);
+        let Some(before) = crate::clean::win::placeholder_mode() else { return };
+        // this thread as Windows may set a program by default: placeholders disguised
+        assert!(crate::clean::win::set_placeholder_mode(1).is_some_and(|m| m >= 0));
+        crate::clean::win::MODES_SEEN.with(|m| *m.borrow_mut() = Some(Vec::new()));
+        let d = go(&shown).unwrap();
+        let seen = crate::clean::win::MODES_SEEN.with(|m| m.borrow_mut().take()).unwrap();
+        assert_eq!((d.compressed, d.failed), (2, 0), "{d:?}");
+        assert!(seen.len() >= 3 && seen.iter().all(|m| *m == Some(2)), "every item checked with placeholders shown: {seen:?}");
+        assert_eq!(crate::clean::win::placeholder_mode(), Some(1), "the thread's own mode is put back");
+        crate::clean::win::EXPOSE_FAILS.with(|f| f.set(true));
+        crate::clean::win::MODES_SEEN.with(|m| *m.borrow_mut() = Some(Vec::new()));
+        let e = go(&refused);
+        crate::clean::win::EXPOSE_FAILS.with(|f| f.set(false));
+        let seen = crate::clean::win::MODES_SEEN.with(|m| m.borrow_mut().take()).unwrap();
+        assert_eq!(e.unwrap_err(), "Windows wouldn't show cloud files as they are on this thread (a test's refusal)");
+        assert!(seen.is_empty(), "nothing was checked: {seen:?}");
+        assert_eq!(compressed(&refused), 0);
+        crate::clean::win::set_placeholder_mode(before);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Astra on PR 27, round 5 #4: each compression worker opens the planned files with cloud
+    /// placeholders shown as they are on its own thread; where Windows won't show them there,
+    /// no worker opens a file, nothing is compressed, and the run says why.
+    #[test]
+    fn compression_workers_see_placeholders_or_take_nothing() {
+        let Some(_) = crate::clean::win::placeholder_mode() else { return };
+        let text: String = (0..60_000).map(|i| format!("line {i} of a very compressible text file\n")).collect();
+        let compressed = |dir: &Path| sprawl_core::walk::walk(dir, &sprawl_core::Progress::new()).unwrap().nodes.iter().filter(|n| !n.is_dir && n.is_compressed()).count();
+        let base = crate::fixtures::dir("sprawl-compress-workers");
+        let (shown, refused) = (base.join("shown"), base.join("refused"));
+        for d in [&shown, &refused] {
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+            std::fs::write(d.join("a.txt"), &text).unwrap();
+            std::fs::write(d.join("sub").join("b.json"), &text).unwrap();
+        }
+        WORKERS.lock().unwrap().extend([(shown.clone(), false, Vec::new()), (refused.clone(), true, Vec::new())]);
+        let go = |dir: &Path| {
+            let policy = runtime_policy(dir);
+            let command = format!("{COMPRESS}xpress8k {}", ps_quote(&format!("{}\\*", dir.display())));
+            let receipt = review_compression_in(dir, &command, &policy).unwrap();
+            compress_scope_in(&receipt, &crate::clean::Spare::default(), &AtomicBool::new(false), &mut |_| {}, &policy, &[], &mut CompressionBatch::default())
+        };
+        let d = go(&shown).unwrap();
+        let e = go(&refused);
+        let seen = WORKERS.lock().unwrap().iter().find(|w| w.0 == shown).map(|w| w.2.clone()).unwrap();
+        WORKERS.lock().unwrap().retain(|w| w.0 != shown && w.0 != refused);
+        assert_eq!((d.compressed, d.failed), (2, 0), "{d:?}");
+        assert!(!seen.is_empty() && seen.iter().all(|m| *m == Some(2)), "each worker with placeholders shown: {seen:?}");
+        let e = e.unwrap_err();
+        assert!(e.contains("cloud files") && e.contains("nothing was compressed"), "{e}");
+        assert_eq!(compressed(&refused), 0);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

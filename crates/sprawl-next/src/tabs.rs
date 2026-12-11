@@ -462,7 +462,7 @@ impl Slot {
                 p.restore(old);
             }
             Slot::Placeholder => {
-                let text = format!("{tab} is not in this preview yet.");
+                let text = format!("{tab}: {}", sprawl_shell::later::SOON);
                 let w = p.measure(Face::Ui, 14.0, &text).min(pane.w);
                 p.text(Face::Ui, 14.0, pane.x + (pane.w - w) / 2.0, pane.y + pane.h / 3.0, &text, f.pal.faint, pane.w);
             }

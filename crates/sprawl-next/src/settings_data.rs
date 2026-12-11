@@ -141,10 +141,10 @@ pub const ADMIN_LIVE: [&str; 2] = ["adminShellMenu", "adminUserTools"];
 pub const ADMIN_LATER: [&str; 3] = ["adminHandOff", "adminClaudeCode", "adminMcpDisk"];
 
 /// Why a permission whose feature returns in 2.1 is fixed.
-pub const RETURNS_IN_2_1: &str = "Returns in Sprawl 2.1.";
+pub const RETURNS_IN_2_1: &str = sprawl_shell::later::PERMISSIONS;
 
 /// Why a permission this build acts on is fixed when Sprawl is not elevated.
-pub const ADMIN_ONLY: &str = "Set in Sprawl running as administrator";
+pub const ADMIN_ONLY: &str = "Changed only while Sprawl runs as administrator";
 
 /// "Scan with Sprawl" in Explorer's menu, behind a seam so that no test or picture writes the
 /// registry: [`MenuIo::SYSTEM`] is the shared code's (`sprawl_shell::explorer_menu`, the user's
@@ -435,18 +435,25 @@ pub fn is_admin(key: &str) -> bool {
 ///   legacy switch), and showing the map from this section.
 pub fn not_wired(key: &str) -> bool {
     ADMIN_LATER.contains(&key)
-        || matches!(key, "aiWebLookup" | "communityFetch" | "ai" | "mcp")
+        || matches!(key, "aiWebLookup" | "communityFetch" | "tuneCommunityDays" | "ai" | "mcp" | "uninstaller")
+        || is_alert(key)
         || matches!(key, "searchColumns" | "oTreemap")
+}
+
+/// The alert settings: held and shown, but nothing acts on them until Sprawl 2.1.
+pub fn is_alert(key: &str) -> bool {
+    matches!(key, "alertLow" | "alertFreeGb" | "alertGrowth" | "alertGrowGb" | "alertDailyScan")
 }
 
 /// Why a setting is fixed, in the words its row gives.
 pub fn not_wired_reason(key: &str) -> &'static str {
     match key {
+        k if is_alert(k) => sprawl_shell::later::ALERTS_KEPT,
         k if ADMIN_LATER.contains(&k) => RETURNS_IN_2_1,
-        "communityFetch" | "aiWebLookup" => "Not available here: change it in Sprawl",
-        "searchColumns" => "Not available here: this preview's results keep their own columns",
-        "oTreemap" => "Not available here: this preview does not act on it",
-        _ => "Not available here",
+        "aiWebLookup" => sprawl_shell::later::AI,
+        "communityFetch" | "tuneCommunityDays" => sprawl_shell::later::COMMUNITY,
+        "uninstaller" => sprawl_shell::later::UNINSTALLER,
+        _ => sprawl_shell::later::SOON,
     }
 }
 
@@ -667,7 +674,8 @@ impl Draft {
             },
             (Store::Real, None) => return Err("Couldn't save the settings: this window has no settings writer.".into()),
             (Store::File(path), None) => {
-                staged.save_to(path).map_err(|e| format!("Couldn't save the settings: {e}"))?;
+                // a refusal by the save's own checks is a sentence of its own, said as it is
+                staged.save_to(path).map_err(|e| sprawl_shell::settings::save_error_words("Couldn't save the settings", &e))?;
                 staged
             }
         };
@@ -1381,7 +1389,8 @@ pub(crate) mod tests {
         one.save().unwrap();
         let written = std::fs::read(&file).unwrap();
         let why = two.save().unwrap_err();
-        assert!(why.starts_with("Couldn't save the settings") && why.contains("at most 100"), "{why}");
+        // the check's own sentence, as it is (not after "Couldn't save the settings:")
+        assert!(why.starts_with("The folders to skip, with what another Sprawl window added meanwhile, can't be used") && why.contains("at most 100"), "{why}");
         assert_eq!(std::fs::read(&file).unwrap(), written, "the file is unchanged");
         assert!(two.dirty() && two.get("scanExclude").ends_with("D:\\Two"), "the draft is kept");
         let _ = std::fs::remove_dir_all(root);

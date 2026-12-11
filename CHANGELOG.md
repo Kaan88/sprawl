@@ -3,6 +3,10 @@
 Each release of Sprawl is listed here, newest first. The section for a version is what the
 in-app updater shows.
 
+## Unreleased
+
+- Settings: when two Sprawl windows together would save more than 100 folders to skip, or a settings file too big to read back, the save is refused and says why. Before, it was written, and scans then skipped every drive.
+
 ## 1.0.16 — 2026-12-09
 
 Fixes from two outside reviews of the code shipped in 1.0.10 to 1.0.13. Neither review found a way for Sprawl to delete or wipe the wrong thing.

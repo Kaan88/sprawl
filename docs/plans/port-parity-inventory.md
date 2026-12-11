@@ -16,16 +16,16 @@ Read-only audit by a GPT-6.2 Sol worker of `v1.0.16` against `port/next-preview`
 | 10 | deferred to 2.1 |
 | 11 | not started |
 | 12 | deferred to 2.1 |
-| 13 | building (`port/port-manual-delete`) |
+| 13 | PR 41, round 2 done; safety review next |
 | 14 | deferred to 2.1 |
 | 15 | deferred to 2.1 |
 | 16 | deferred to 2.1 |
 | 17 | deferred to 2.1 |
-| 18 | not started |
-| 19 | not started |
-| 20 | 2.0: stand-in only (`--check` quiet); full feature 2.1 |
-| 21 | 2.0: stand-in only (`--mcp` says 2.1); full feature 2.1 |
-| 22 | not started |
+| 18 | 18a merged (PR 43, 4fec2191); 18b+18c PR 46, in review |
+| 19 | building (`port/port-backup-recovery`) |
+| 20 | stand-in merged (PR 40, e163877f): `--check` exits quietly; full feature 2.1 |
+| 21 | stand-in merged (PR 40, e163877f): `--mcp` says 2.1; full feature 2.1 |
+| 22 | 22a merged (PR 42, bb389a4e); 22b PR 45, round 2 |
 | 23 | deferred to 2.1 |
 | 24 | not started |
 

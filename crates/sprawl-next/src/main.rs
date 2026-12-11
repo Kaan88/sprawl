@@ -61,6 +61,8 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod wording_tests;
 mod activity;
 #[cfg(test)]
 mod activity_tests;
@@ -83,6 +85,10 @@ mod map_draw;
 mod map_bench;
 mod map_host;
 mod map_shot;
+mod update_bar;
+mod updates;
+#[cfg(test)]
+mod updates_tests;
 pub(crate) mod menus;
 pub(crate) mod page;
 mod question;
@@ -294,6 +300,8 @@ pub(crate) enum Msg {
     Changed,
     /// What the History writer said, and the generation of the scan it saved.
     SnapshotWarning(u64, String),
+    /// A look for a newer release answered.
+    Update(updates::Answer),
 }
 
 /// The search worker's next job: it waits for one, and of those that came meanwhile takes only
@@ -507,6 +515,8 @@ struct Next {
     under_asked: bool,
     /// The drives have been asked for (once the first frame is on screen).
     drives_asked: bool,
+    /// Help > Check for Updates and the automatic look: its worker's state and what is offered.
+    updater: updates::Updater,
     drive_request_pending: bool,
     local_inventory: drives::LocalVolumes,
     /// Only a complete inventory makes an unlisted letter unavailable at this time.
@@ -904,7 +914,7 @@ impl SettingsWriter {
                     staged.set("lastTab", tab);
                 }
                 attempt.write(&mut staged, save)
-            }).map(|()| staged).map_err(|e| format!("Couldn't save the settings: {e}"));
+            }).map(|()| staged).map_err(|e| settings_save_failed(&e));
             let scope = (written.is_ok() && scope_changed).then(|| revision.fetch_add(1, Ordering::SeqCst) + 1);
             let mut failed = None;
             if let (Ok(s), Some(keep)) = (&written, requested_keep) {
@@ -957,7 +967,8 @@ fn save_settings_with(batch: &[(&'static str, String)], history: Option<HistoryC
     if let Some(why) = s.unreadable() {
         return Err(format!("Settings couldn't be read ({why}), so this change wasn't saved."));
     }
-    // a file the readers would refuse is never written (the WinUI front end's saves do not ask)
+    // a file the readers would refuse is never written (every copy's save checks, the WinUI
+    // front end's too: asking changes nothing)
     s.check_writes();
     for (key, value) in batch {
         s.set(key, value.clone());
@@ -965,8 +976,14 @@ fn save_settings_with(batch: &[(&'static str, String)], history: Option<HistoryC
     if let Some(choice) = history {
         s.stage_search_history(choice);
     }
-    save(&mut s).map_err(|e| format!("Couldn't save the settings: {e}"))?;
+    save(&mut s).map_err(|e| settings_save_failed(&e))?;
     Ok(s)
+}
+
+/// What a failed settings save says: its checks' refusal as it is (a sentence of its own),
+/// anything else after "Couldn't save the settings".
+fn settings_save_failed(e: &std::io::Error) -> String {
+    sprawl_shell::settings::save_error_words("Couldn't save the settings", e)
 }
 
 /// How long a Save waits for the writer before reporting that it is still in flight.
@@ -1216,6 +1233,7 @@ impl Next {
             under: None,
             under_asked: false,
             drives_asked: false,
+            updater: updates::Updater::default(),
             drive_request_pending: false,
             local_inventory: Default::default(),
             inventory_at: None,
@@ -2150,6 +2168,9 @@ impl Next {
         p.map.cancel_gesture();
         if let Some(card) = &mut p.help_card {
             card.cancel_press();
+        }
+        if let Some(bar) = &mut p.update_bar {
+            bar.cancel_press();
         }
         self.pending_map_reveal = None;
         self.map_press_due = None;
@@ -3412,6 +3433,8 @@ impl Next {
         }
         match cmd {
             Cmd::Off | Cmd::About | Cmd::Shortcuts | Cmd::Settings | Cmd::Tweaks => {}
+            Cmd::CheckUpdates => self.update_look(true),
+            Cmd::UpdatesAuto => self.update_switch(),
             Cmd::ScanAgain => self.scan_command(cx, "mScan"),
             Cmd::SelectFolder | Cmd::SelectMultiple => {
                 if let Some(owner) = winicon::hwnd(cx.window()) {
@@ -4822,6 +4845,11 @@ impl Next {
                 }
             }
         }
+        // the update bar, when no popup is over it
+        if self.update_bar_event(&event) {
+            cx.request_redraw_all();
+            return;
+        }
         // the popups first: the list of what runs, the menus of columns and rows, the picker's
         // list, then the bar
         match self.activity_input(w, h, &event) {
@@ -5197,6 +5225,9 @@ impl App for Next {
         views_body::wake_with(move || {
             proxy.send(Msg::Prepared);
         });
+        // a count of what the "up to" items would free wakes it too: its figures are taken in
+        // on the wake (the Advisor's poll), not at the next press or move
+        sprawl_shell::cleanup_logic::wake_counts_with(views_body::wake);
         winicon::set(cx.window());
         self.marks.step("window icon set");
         // the map's device and shaders are made on a thread of their own meanwhile
@@ -5276,6 +5307,7 @@ impl App for Next {
                 }
                 Msg::Welcome(..) => return,
                 Msg::Prepared => self.background(cx),
+                Msg::Update(answer) => self.update_answer(answer),
                 Msg::Picked(ask, Some(source)) if self.scan_answer(ask) => self.start_scan(cx, source),
                 Msg::Picked(..) => return,
                 Msg::ScanHere(ask, folder) => {
@@ -5299,6 +5331,11 @@ impl App for Next {
             if let Some(at) = changes_rearm(more, cx.now()) {
                 cx.timer_at("changes", at);
             }
+            cx.request_redraw_all();
+            return;
+        }
+        if name == "update" {
+            self.update_tick(cx.now(), |at| cx.timer_at("update", at));
             cx.request_redraw_all();
             return;
         }
@@ -5422,6 +5459,7 @@ impl App for Next {
             cx.animating(r);
         }
         self.register_body_timer(|name, at| cx.timer_at(name, at));
+        self.update_tick(cx.now(), |at| cx.timer_at("update", at));
         if self.page.header.job.is_some() && self.page.show_header {
             // the bar runs and the count of items read goes up while a scan reads
             cx.animating(header::cards(l.cards).select);
@@ -5684,6 +5722,8 @@ pub(crate) struct Args {
     tab: Option<usize>,
     about: bool,
     shortcuts: bool,
+    /// `--update-offer`: the update bar, with release notes made up for the picture.
+    update_offer: bool,
     coverage: bool,
     menu: Option<(String, usize)>,
     /// Pictures only: the menu is opened by a press on its title, as the pointer opens it (no
@@ -5767,7 +5807,7 @@ impl Args {
 /// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
 /// `--seconds` with no number, would otherwise open a window that writes the user's settings.
 fn args() -> Result<Args, String> {
-    args_from(std::env::args_os().skip(1))
+    args_from(legacy_command_line().into_iter())
 }
 
 fn args_from(it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, String> {
@@ -5805,6 +5845,7 @@ fn args_from(it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, Strin
             }
             Some("--about") => a.about = true,
             Some("--shortcuts") => a.shortcuts = true,
+            Some("--update-offer") => a.update_offer = true,
             Some("--coverage") => a.coverage = true,
             Some("--tab") => a.tab = text().parse().ok().filter(|t| *t < page::TABS.len()),
             Some("--menu") => {
@@ -5868,6 +5909,9 @@ fn args_from(it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, Strin
     }
     Ok(a)
 }
+
+/// The release notes the `--update-offer` picture shows (Markdown, as a release's body is).
+const UPDATE_OFFER_NOTES: &str = "- **Sprawl 2.0** runs on a new window toolkit\n- Search, Advisor and Cleaners keep their rules\n- Faster first paint\n- `Settings` has every section on one page\n\n## Fixes\n- The map keeps its place after a rescan\n- Cleaners lists what a clean-up would free before it runs\n- Recent searches stay on this PC";
 
 /// The jobs a picture shows in the activity pill: `scan=Games,filter,drives=E:;F:,cleanup=TabCleaners`.
 fn picture_running(spec: &str) -> Result<sprawl_shell::jobs::Running, String> {
@@ -6194,6 +6238,15 @@ fn screenshot(a: &Args, out: &std::path::Path) -> Result<(), String> {
         }
         page.row_menu = Some(m);
     }
+    if a.update_offer {
+        page.update_bar = Some(update_bar::UpdateBar::new(
+            "2.0.0",
+            sprawl_shell::update_logic::offer_title("2.0.0"),
+            sprawl_shell::update_logic::offer_sub(sprawl_shell::update_logic::current()),
+            sprawl_shell::update_logic::plain(UPDATE_OFFER_NOTES),
+            update_bar::install_later(&sprawl_shell::update_logic::releases_page()),
+        ));
+    }
     if a.shortcuts {
         page.help_card = Some(help::Card::new(help::Content::Shortcuts));
     } else if a.all_users {
@@ -6269,50 +6322,28 @@ fn startup_settings(policy: cleaners_page::Policy, load: impl FnOnce() -> Settin
     policy.profile.then(|| std::thread::spawn(load))
 }
 
-/// 1.0.16's `restart_elevated_first`: with "Always run as administrator" on, this copy not
-/// elevated and allowed to be, and no hand-off or earlier restart (`elevated_restart`) on the
-/// command line, the elevated copy is started with this copy's arguments. True when it started.
-/// (Removing a per-user copy first, as 1.0.16 does, comes with the installed-copy batch.)
 /// The machine for the installed copy's start steps (`sprawl_install::lifecycle`), with
 /// "Scan with Sprawl" through its shared code.
 fn machine() -> sprawl_install::lifecycle::Machine {
     sprawl_install::lifecycle::Machine { explorer_menu_installed: sprawl_shell::explorer_menu::installed, set_explorer_menu: sprawl_shell::explorer_menu::set }
 }
 
-/// 1.0.16's routes that never open a window, before anything else: Settings > Apps'
-/// `--uninstall [/S]` (the shared uninstall), `--migrate-alert-task` (nothing), and the helper
-/// `--remove-per-user` an elevated copy starts as the user. Some(code) when this run ends here.
-fn install_route(given: &[String], helper: impl FnOnce(bool), uninstall: impl FnOnce(bool)) -> Option<i32> {
-    let shot = given.iter().any(|x| x == "--screenshot");
-    match sprawl_install::lifecycle::route(given, shot) {
-        sprawl_install::lifecycle::Route::Open => None,
-        sprawl_install::lifecycle::Route::MigrateAlertTask => Some(0),
-        sprawl_install::lifecycle::Route::Uninstall { quiet } => {
-            uninstall(quiet);
-            Some(0)
-        }
-        sprawl_install::lifecycle::Route::RemovePerUser => {
-            helper(shot);
-            Some(0)
-        }
-    }
-}
-
 /// The installed copy's steps before the window, as 1.0.16's `launch` ran them (a real run
 /// only): the per-user copy opens the copy in Program Files instead; after Setup an elevated
-/// start opens again as the user (unless "Always run as administrator" is on); and, from Program
-/// Files, the per-user copy is removed. True when this copy ends here.
+/// start opens again as the user (unless "Always run as administrator" is on). True when this
+/// copy ends here.
 fn installed_copy_steps(sys: &mut impl sprawl_install::lifecycle::System, given: &[std::ffi::OsString], from_setup: bool, always_admin: impl FnOnce() -> bool) -> bool {
     if sprawl_install::lifecycle::redirect_to_all_users(sys, false, false, given) {
         return true;
     }
     // the setting is read only for a start Setup made
-    if from_setup && sprawl_install::lifecycle::drop_admin_after_setup(sys, false, true, always_admin()) {
-        return true;
-    }
-    false
+    from_setup && sprawl_install::lifecycle::drop_admin_after_setup(sys, false, true, always_admin())
 }
 
+/// 1.0.16's `restart_elevated_first`: with "Always run as administrator" on, this copy not
+/// elevated and allowed to be, and no hand-off or earlier restart (`elevated_restart`) on the
+/// command line, the per-user copy is removed first (from Program Files) and the elevated copy
+/// is started with this copy's arguments. True when it started.
 fn always_admin_restart_first(elevated_restart: bool) -> bool {
     let given: Vec<String> = std::env::args_os().skip(1).map(|x| x.to_string_lossy().into_owned()).collect();
     let hand_off = given.iter().any(|x| x == "--resume-update" || x == "--remove-per-user");
@@ -6331,16 +6362,48 @@ fn always_admin_restart_first(elevated_restart: bool) -> bool {
     sprawl_shell::elevate::restart_elevated_apart(line)
 }
 
+/// 1.0.16's command line, before anything else starts (`sprawl_shell::legacy_args`): the
+/// scheduled alert task's `--check` and an MCP client's `--mcp` never open a window; Settings >
+/// Apps' `--uninstall [/S]` is the shared uninstall, and `--remove-per-user` the helper an
+/// elevated copy starts as the user (`run_install_route`). What opens the window is given to the
+/// window's parser as it came.
+fn legacy_command_line() -> Vec<std::ffi::OsString> {
+    let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let route = sprawl_shell::legacy_args::route(&given);
+    if let Some(code) = run_install_route(&route, &mut machine(), sprawl_install::setup::uninstall) {
+        std::process::exit(code);
+    }
+    let stdin = std::io::stdin();
+    // stdout is the MCP client's: only `--mcp` writes to it
+    if let Some(code) = sprawl_shell::legacy_args::run_headless(&route, stdin.lock(), std::io::stdout().lock()) {
+        std::process::exit(code);
+    }
+    match route {
+        sprawl_shell::legacy_args::Route::Open(rest) => rest,
+        _ => given,
+    }
+}
+
+/// The installed copy's two routes, run: `--uninstall [/S]` (`uninstall(quiet)`) and the
+/// `--remove-per-user` helper (only from Program Files, only unelevated). Some(exit code) when
+/// this run ends here.
+fn run_install_route(route: &sprawl_shell::legacy_args::Route, sys: &mut impl sprawl_install::lifecycle::System, uninstall: impl FnOnce(bool)) -> Option<i32> {
+    match route {
+        sprawl_shell::legacy_args::Route::Uninstall { silent } => {
+            uninstall(*silent);
+            Some(0)
+        }
+        sprawl_shell::legacy_args::Route::RemovePerUser => {
+            sprawl_install::lifecycle::remove_per_user_helper(sys, false);
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
 fn main() {
     let main = Instant::now();
     clock::born();
-    let given: Vec<String> = std::env::args_os().skip(1).map(|x| x.to_string_lossy().into_owned()).collect();
-    let helper = |shot| {
-        sprawl_install::lifecycle::remove_per_user_helper(&mut machine(), shot);
-    };
-    if let Some(code) = install_route(&given, helper, sprawl_install::setup::uninstall) {
-        std::process::exit(code);
-    }
     let a = match args() {
         Ok(a) => a,
         Err(why) => {
@@ -6421,6 +6484,7 @@ mod tests {
     mod batch2;
     mod explorer_menu;
     mod help_nav;
+    mod install_lifecycle;
     mod history_walk;
     use super::*;
     use crate::listing::tests::tree_of;
@@ -7093,6 +7157,18 @@ mod tests {
         // what the save says went wrong is the footer's line
         let failed = save_settings_with(&batch, None, Settings::default(), |_| Err(std::io::Error::other("denied")));
         assert_eq!(failed.err().as_deref(), Some("Couldn't save the settings: denied"));
+    }
+
+    /// A save its own checks refuse (a file bigger than Sprawl reads back) says the check's
+    /// sentence as it is, not wrapped in "Couldn't save the settings: ...".
+    #[test]
+    fn a_save_the_checks_refuse_says_why_in_its_own_sentence() {
+        let dir = temp("settings-refused");
+        let p = dir.path().join("Sprawl").join("settings.ini");
+        let batch = [("nextWindow", "x".repeat(2 << 20))];
+        let failed = save_settings_with(&batch, None, Settings::default(), |s| s.save_unstamped_to(&p));
+        assert_eq!(failed.err().as_deref(), Some("The settings would be bigger than the 1 MiB Sprawl can read, so they weren't saved."));
+        assert!(!p.exists(), "nothing written");
     }
 
     #[test]

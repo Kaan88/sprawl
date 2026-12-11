@@ -614,12 +614,12 @@ impl SettingsPage {
             }
             Shown::Theme(false) => {
                 let g = self.one_group().unwrap_or(0);
-                format!("Group {} of {}. {} of {} options are drawn here so far.", g + 1, settings_theme::GROUP_NAMES.len(), settings_theme::drawn_count(), sprawl_shell::theme_options::OPTS.len())
+                format!("Group {} of {}. {} of {} options are live here.", g + 1, settings_theme::GROUP_NAMES.len(), settings_theme::drawn_count(), sprawl_shell::theme_options::OPTS.len())
             }
             Shown::Theme(true) => {
                 let (live, all) = (settings_theme::drawn_count(), sprawl_shell::theme_options::OPTS.len());
-                let long = format!("{}. {live} of {all} options are drawn here so far: the looks of the rest wait for the toolkit.", counts(settings_theme::GROUPS));
-                if p.measure(Face::Ui, 12.0, &long) <= room { long } else { format!("{}. {live} of {all} options are drawn so far.", counts(settings_theme::GROUPS)) }
+                let long = format!("{}. {live} of {all} options are live. {}", counts(settings_theme::GROUPS), sprawl_shell::later::THEME_REST);
+                if p.measure(Face::Ui, 12.0, &long) <= room { long } else { format!("{}. {}", counts(settings_theme::GROUPS), sprawl_shell::later::THEME_REST) }
             }
             Shown::All => format!("{}, all on this page", counts(self.built[self.sec].as_ref().map_or(0, |b| b.headings.len()))),
         };
@@ -666,7 +666,7 @@ impl SettingsPage {
         let (long, bad) = match (&self.note, self.closing) {
             (_, true) => ("Sprawl is closing and some changes are not saved.".to_string(), true),
             (Some((t, bad)), _) => (t.clone(), *bad),
-            (None, _) => ("Changes apply when you press Save. Lists that act at once say so.".to_string(), false),
+            (None, _) => ("Changes apply when you press Save.".to_string(), false),
         };
         // the line that fits: the short form of the standing one, or a note over two lines
         let room = (right.x - left.right() - 28.0).max(0.0);
@@ -1513,12 +1513,13 @@ impl SettingsPage {
             }
             Slot::Act(a @ (Act::OpenRoaming | Act::OpenLocal)) => Outcome::Open(*a),
             Slot::Act(Act::NotWired(why)) => {
-                self.note = Some((format!("Not available here: {why}."), false));
+                let _ = why;
+                self.note = Some((sprawl_shell::later::SOON.into(), false));
                 Outcome::Redraw
             }
             Slot::Pref("uninstaller") => {
                 // TODO(wizard.rs `PfB_uninstaller`): the system's file dialog (`platform::pick_file_async`).
-                self.note = Some(("Not available here: PfB_uninstaller, the file dialog.".into(), false));
+                self.note = Some((sprawl_shell::later::UNINSTALLER.into(), false));
                 Outcome::Redraw
             }
             _ => Outcome::Redraw,
@@ -2287,7 +2288,7 @@ mod tests {
         let draft = r.page.draft.get("programFolders").to_string();
         let out = r.page.pressed(Some(&Slot::Act(Act::NotWired("PfB_progAdd"))), None);
         assert_eq!(out, Outcome::Redraw);
-        assert!(r.page.note().is_some_and(|(t, _)| t.starts_with("Not available here")));
+        assert!(r.page.note().is_some_and(|(t, _)| t == sprawl_shell::later::SOON));
         assert_eq!(r.page.draft.get("programFolders"), draft);
     }
 
@@ -2413,7 +2414,8 @@ mod tests {
         r.size = (1360.0, 860.0);
         r.draw();
         let reason = r.page.find_shown(|b| b.id_of("alertDailyScan").map(|id| b.form.disabled_reason(id).map(str::to_string)));
-        assert_eq!(reason, Some(None), "Also read my user folder is allowed now");
+        // alerts are held until 2.1: the row stays fixed whatever the settings it depends on
+        assert_eq!(reason, Some(Some(sprawl_shell::later::ALERTS_KEPT.to_string())), "Also read my user folder says alerts return in 2.1");
     }
 
     /// Find through its box: Ctrl+F gives it the keyboard, a word that names no setting says
@@ -2433,8 +2435,10 @@ mod tests {
         assert_eq!(r.page.hits()[0].2, "programFolders");
         r.page.key(&KeyName::Enter, Mods::default(), None);
         r.draw();
+        // its Add folder button is fixed until it is wired, so the keyboard cannot rest on it, but
+        // the page went to the group that holds it
+        assert!(r.page.row_rect("programFolders").is_some());
         let at = r.page.built[r.page.section()].as_ref().unwrap();
-        assert_eq!(at.form.focus_id(), at.id_of("programFolders"));
         assert_ne!(at.id_of("programFolders"), at.id_of("scanExclude"));
         // Light or dark, on the Theme page
         r.page.find_text("light or dark");
@@ -2554,13 +2558,13 @@ mod tests {
     }
 
     /// The settings this page shows and does not change are disabled with their reason: MCP's
-    /// Copy (this preview serves no MCP), the AI's web lookup hidden with no provider.
+    /// Copy (MCP returns in 2.1), the AI's web lookup hidden with no provider.
     #[test]
     fn what_the_preview_cannot_do_is_shown_so() {
         let mut r = Rig::new((1360.0, 860.0), 1.0, true);
         open(&mut r, Sec::Ai);
         let mcp = r.page.find_shown(|b| b.id_of("mcp").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
-        assert!(mcp.is_some_and(|why| why.contains("no MCP")));
+        assert_eq!(mcp.as_deref(), Some(sprawl_shell::later::MCP));
         assert!(r.page.row_rect("aiWebLookup").is_some(), "a provider is chosen in the demo");
         let mut env = Env::demo();
         env.ai.provider = sprawl_advisor::config::Provider::Off;
@@ -2569,7 +2573,121 @@ mod tests {
         assert!(r.page.row_rect("aiWebLookup").is_none(), "hidden with no provider, as in the WinUI front end");
         open(&mut r, Sec::General);
         let why = r.page.find_shown(|b| b.id_of("oTreemap").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
-        assert!(why.is_some_and(|w| w.starts_with("Not available here")));
+        assert_eq!(why.as_deref(), Some(sprawl_shell::later::SOON));
+    }
+
+    /// 2.0 has no alerts: every alert row is fixed with the note that they return in 2.1, and
+    /// what 1.0.16 saved for them is still what the rows hold.
+    #[test]
+    fn the_alert_rows_say_alerts_return_in_2_1_and_keep_their_saved_values() {
+        let mut stored = Settings::default();
+        stored.set("alertLow", "1");
+        stored.set("alertGrowth", "1");
+        stored.set("alertFreeGb", "2");
+        stored.set("alertGrowGb", "3");
+        stored.set("alertDailyScan", "1");
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page = SettingsPage::new(stored, Env::demo(), Store::Never, 0);
+        open(&mut r, Sec::History);
+        r.draw();
+        for key in ["alertLow", "alertFreeGb", "alertGrowth", "alertGrowGb", "alertDailyScan"] {
+            let why = r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string)));
+            assert_eq!(why, Some(Some(sprawl_shell::later::ALERTS_KEPT.to_string())), "{key}");
+        }
+        assert_eq!(r.page.draft.get("alertLow"), "1");
+        assert_eq!(r.page.draft.get("alertFreeGb"), "2");
+        assert_eq!(r.page.draft.get("alertGrowGb"), "3");
+        assert_eq!(r.page.draft.get("alertDailyScan"), "1");
+        assert_eq!(r.page.edits, 0, "showing the rows changes nothing");
+    }
+
+    /// The AI and the community are 2.1's: every control for them is fixed with the shared note
+    /// (the provider rows, the web lookup, the request log, what the AI said about folders, the
+    /// community switch and its interval), and no row anywhere tells the user to change a
+    /// setting "in Sprawl", which was the WinUI front end's.
+    #[test]
+    fn ai_and_community_controls_say_they_return_in_2_1_and_no_row_sends_you_to_sprawl() {
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
+        open(&mut r, Sec::Ai);
+        let why = r.page.find_shown(|b| b.id_of("aiWebLookup").map(|id| b.form.disabled_reason(id).map(str::to_string)));
+        assert_eq!(why, Some(Some(sprawl_shell::later::AI.to_string())), "aiWebLookup");
+        for key in ["communityFetch", "tuneCommunityDays"] {
+            let why = r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string)));
+            assert_eq!(why, Some(Some(sprawl_shell::later::COMMUNITY.to_string())), "{key}");
+        }
+        // the actions: the provider's rows, the log's Open and Clear, and Forget
+        let acts = r.page.find_shown(|b| {
+            let mut got = Vec::new();
+            for (i, slot) in b.slots.iter().enumerate() {
+                if let Slot::Act(Act::NotWired(what)) = slot {
+                    let ai = what.starts_with("Wiz") || ["PfB_logOpen", "PfB_logClear", "PfB_aiForget"].iter().any(|k| what.starts_with(k));
+                    if ai {
+                        got.push((what.to_string(), b.form.disabled_reason(i as u32 + 1).map(str::to_string)));
+                    }
+                }
+            }
+            Some(got)
+        }).unwrap();
+        assert!(acts.len() >= 5, "{acts:?}");
+        for (what, why) in &acts {
+            assert_eq!(why.as_deref(), Some(sprawl_shell::later::AI), "{what}");
+        }
+        // nowhere is the user sent to "Sprawl" to change a setting
+        for sec in Sec::ALL {
+            for env in [Env::demo(), Env::default()] {
+                r.page = SettingsPage::new(Settings::default(), env, Store::Never, 0);
+                open(&mut r, sec);
+                let reasons = r.page.find_shown(|b| Some((1..=b.slots.len() as u32).filter_map(|id| b.form.disabled_reason(id).map(str::to_string)).collect::<Vec<_>>())).unwrap();
+                for why in reasons {
+                    assert!(!why.contains("in Sprawl") || why.contains("Sprawl 2."), "{sec:?}: {why}");
+                }
+            }
+        }
+        for p in sprawl_shell::prefs::PREFS {
+            assert!(!crate::settings_data::not_wired_reason(p.key).contains(&["change it in", " Sprawl"].concat()), "{}", p.key);
+        }
+    }
+
+    /// No internal name ever reaches the user: walking every section (with the lists read and
+    /// not read), every button that is not wired is fixed with a plain reason, no reason holds
+    /// an internal name, and pressing an unwired row changes nothing and says the one wording.
+    #[test]
+    fn every_unwired_button_is_fixed_with_a_plain_reason_and_no_internal_name_shows() {
+        let internal = |t: &str| t.contains("PfB_") || t.starts_with("Wiz") || t.contains("::") || t.contains("memory.") || t.contains("sprawl_advisor");
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        let mut seen = 0;
+        for sec in Sec::ALL {
+            for env in [Env::demo(), Env::default()] {
+                r.page = SettingsPage::new(Settings::default(), env, Store::Never, 0);
+                open(&mut r, sec);
+                let rows = r.page.find_shown(|b| {
+                    let mut got = Vec::new();
+                    for (i, slot) in b.slots.iter().enumerate() {
+                        let id = i as u32 + 1;
+                        got.push((matches!(slot, Slot::Act(Act::NotWired(_))), b.form.disabled_reason(id).map(str::to_string)));
+                    }
+                    Some(got)
+                }).unwrap();
+                for (unwired, why) in rows {
+                    if unwired {
+                        seen += 1;
+                        assert!(why.is_some(), "{sec:?}: an unwired button is pressable");
+                    }
+                    if let Some(why) = why {
+                        assert!(!internal(&why) && !why.is_empty(), "{sec:?}: {why}");
+                    }
+                }
+            }
+        }
+        assert!(seen >= 12, "{seen} unwired buttons walked");
+        // a press on one that still got through says the one wording and changes nothing
+        let draft = r.page.draft.get("programFolders").to_string();
+        for what in ["PfB_keepAdd: memory::keep_path of the typed path", "PfB_regBack: registry_put_back"] {
+            let _ = r.page.pressed(Some(&Slot::Act(Act::NotWired(what))), None);
+            assert!(r.page.note().is_some_and(|(t, _)| t == sprawl_shell::later::SOON));
+        }
+        assert_eq!(r.page.draft.get("programFolders"), draft);
     }
 
     /// A long list of program folders is shown a page at a time, and the pages turn.
@@ -2640,16 +2758,15 @@ mod tests {
         r.page = SettingsPage::new(Settings::default(), Env::default(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);
         let shown = notes(&mut r.page);
-        assert!(shown.iter().any(|l| l.contains("does not read the keep list")), "{shown:?}");
-        assert!(shown.iter().any(|l| l.contains("does not read the backups")), "{shown:?}");
+        assert!(shown.iter().filter(|l| *l == sprawl_shell::later::SOON).count() >= 2, "the keep list and the backups say so: {shown:?}");
         assert!(!shown.iter().any(|l| l.starts_with("Nothing yet") || l.starts_with("No backups yet")), "{shown:?}");
         open(&mut r, Sec::Ai);
         let why = r.page.find_shown(|b| b.id_of("communityFetch").map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap();
-        assert!(why.is_some_and(|w| w.contains("does not read it")));
+        assert_eq!(why.as_deref(), Some(sprawl_shell::later::COMMUNITY));
         // with the lists read (the stand-ins), they are shown as they are
         r.page = SettingsPage::new(Settings::default(), Env::demo(), Store::Never, 0);
         open(&mut r, Sec::Cleaning);
-        assert!(notes(&mut r.page).iter().all(|l| !l.starts_with("Not available here")));
+        assert!(notes(&mut r.page).iter().all(|l| l != sprawl_shell::later::SOON));
     }
 
     /// Ten fixed drives at the smallest window: Search's drive rows come a page at a time, so its
