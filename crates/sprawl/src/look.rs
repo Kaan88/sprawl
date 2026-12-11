@@ -1542,29 +1542,9 @@ impl State {
 
 // ---------------------------------------------------------------- the tab Sprawl opens on
 
-/// The tabs Sprawl can open on, in the order of `prefs::OPEN_ON` after "the tab used last".
-pub(crate) const START_TABS: [&str; 5] = ["TabTree", "TabFiles", "TabAdvisor", "TabCleaners", "TabSearch"];
-
-/// The "Open Sprawl on" setting as an index into `prefs::OPEN_ON` (0: the tab used last).
-pub(crate) fn start_choice(v: Option<f64>) -> usize {
-    v.filter(|v| v.is_finite() && *v >= 0.0).map_or(0, |v| (v as usize).min(START_TABS.len()))
-}
-
-/// The tab to open at start. A folder given on the command line or by Explorer is scanned and
-/// shown in Tree View; the restart as administrator from the Advisor goes back to the Advisor;
-/// otherwise the setting, where 0 is the tab used last (Tree View when none is known).
-pub(crate) fn start_tab(choice: usize, last: Option<&str>, folder: bool, advisor_restart: bool) -> &'static str {
-    if advisor_restart {
-        return "TabAdvisor";
-    }
-    if folder {
-        return "TabTree";
-    }
-    match choice {
-        1..=5 => START_TABS[choice - 1],
-        _ => last.and_then(|l| START_TABS.iter().find(|t| **t == l).copied()).unwrap_or("TabTree"),
-    }
-}
+pub(crate) use sprawl_shell::navigation::{start_choice, start_tab};
+#[cfg(test)]
+use sprawl_shell::navigation::START_TABS;
 
 thread_local! {
     /// Frames drawn so far, and a tab switch that waits for the window to be drawn first.

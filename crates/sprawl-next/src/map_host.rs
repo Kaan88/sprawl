@@ -131,7 +131,7 @@ impl Next {
         let m = &mut self.page.map;
         let busy = m.update(slot.w, slot.h, now);
         let updated = started.elapsed();
-        let covered = menu_needs_picture(self.page.menu_bounds(), slot);
+        let covered = self.page.coverage_card.is_some() || menu_needs_picture(self.page.menu_bounds(), slot);
         let m = &mut self.page.map;
         let target = cx.map_layer(m);
         let mut layer = !covered && !cx.frosted() && !m.waiting() && target != MapLayer::Absent && m.layer_retry.ready();
@@ -857,6 +857,19 @@ mod tests {
         assert!(n.page.map.layer_retry.exhausted());
         assert_eq!(host.frame(&mut n).0, Some((slot, false)));
         assert!(host.read_back);
+    }
+
+    #[test]
+    fn coverage_card_draws_over_a_composition_map_layer() {
+        let (mut n, slot) = map_window(Mode::Map);
+        let mut host = Headless::new();
+        host.layer = MapLayer::Ready(1);
+        assert_eq!(host.frame(&mut n).0, Some((slot, true)));
+        n.page.coverage_card = Some(crate::coverage_card::Card::new(vec![("Scanned", "fixture".into())]));
+        assert_eq!(host.frame(&mut n).0, Some((slot, false)));
+        assert!(host.read_back);
+        n.page.coverage_card = None;
+        assert_eq!(host.frame(&mut n).0, Some((slot, true)));
     }
 
     #[test]
