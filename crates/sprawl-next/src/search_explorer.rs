@@ -134,7 +134,7 @@ mod tests {
     use crate::row_action::ROW_DRIVE_CHANGED;
 
     fn stamp(path: &Path, serial: u32) -> Option<VolumeStamp> {
-        Some(VolumeStamp { root: drive_root(path)?, identity: Some((serial, "fixture".into())) })
+        Some(VolumeStamp { root: drive_root(path)?, identity: Some((serial, "fixture".into())), network: None })
     }
 
     fn row(path: &str) -> RowPath {

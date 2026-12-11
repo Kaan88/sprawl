@@ -13,6 +13,7 @@ pub mod wizard_logic;
 pub mod prefs;
 pub mod theme_options;
 pub mod commands_logic;
+pub mod clipboard;
 pub mod tables_logic;
 pub mod tables_rows_logic;
 pub mod drives;

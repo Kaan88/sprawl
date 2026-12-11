@@ -351,6 +351,8 @@ enum KeyAct {
     Menu,
     /// Open the results.
     Open,
+    /// Copy the results as files.
+    CopyFiles,
     /// Reveal the focused result in Tree View or Explorer.
     Reveal,
 }
@@ -1267,7 +1269,7 @@ impl Next {
         self.volume_observations.clear();
         let local = &self.local_inventory;
         let old_count = self.page.places.len();
-        self.page.places.retain(|p| p.volume.as_ref().is_none_or(|volume| (p.scan && volume.identity.is_none()) || volume.matches(local)));
+        self.page.places.retain(|p| p.volume.as_ref().is_none_or(|volume| volume.network.is_some() || (p.scan && volume.identity.is_none()) || volume.matches(local)));
         let places_removed = old_count != self.page.places.len();
         let scan_replaced = self.scan_volume.as_ref().is_some_and(|volume| volume.identity.is_some() && !volume.matches(local));
         if scan_replaced {
@@ -1306,7 +1308,7 @@ impl Next {
         if let Some(path) = self.drive_fixtures.get(&root) {
             let path = path.clone();
             let identity = self.local_inventory.get(&root).cloned().flatten();
-            let stamp = drives::VolumeStamp { root: root.clone(), identity };
+            let stamp = drives::VolumeStamp { root: root.clone(), identity, network: None };
             self.page.more.read_drive_using(root, Vec::new, move |_| Some(stamp.clone()), move |_| sprawl_core::scan_std(&path, |_| {}));
         }
         #[cfg(not(test))]
@@ -2345,9 +2347,10 @@ impl Next {
             }
             result
         };
-        // the read's completion is stamped with the volume it was read from (Search places);
-        // the window's title is set by `start_scan`, which has the context
-        spawn_scan_read(Poster::Host(proxy), gen, volume_path.clone(), read, move || volume_path.as_deref().and_then(drives::volume_stamp));
+        // the read's completion is stamped with the volume it was read from (Search places; a
+        // mapped network letter too); the window's title is set by `start_scan`, which has the
+        // context
+        spawn_scan_read(Poster::Host(proxy), gen, volume_path.clone(), read, move || volume_path.as_deref().and_then(drives::scan_stamp));
         self.page.header.job = Some(Job { subject: subject.clone(), progress, started: Instant::now() });
         self.page.said = None;
         Some(subject)
@@ -2436,8 +2439,11 @@ impl Next {
         self.page.header.ended = true;
         let secs = job.started.elapsed().as_secs_f64();
         let ScanAnswer { root, volume, observed, result } = answer;
-        let unstamped_root = root.map(|root| drives::VolumeStamp { root, identity: None });
-        let current = volume.as_ref().or(unstamped_root.as_ref()).is_none_or(|stamp| self.observe_scan_volume(stamp, observed, effect));
+        let unstamped_root = root.map(|root| drives::VolumeStamp { root, identity: None, network: None });
+        // Local drive inventory cannot confirm a network mapping. The scan worker checked
+        // the UNC target around the read, and file copy rechecks it against that evidence.
+        let current = volume.as_ref().or(unstamped_root.as_ref())
+            .is_none_or(|stamp| stamp.network.is_some() || self.observe_scan_volume(stamp, observed, effect));
         if let Some(source) = self.pending.take() {
             effect(SearchEffect::StartScan(source));
             return;
@@ -2540,7 +2546,7 @@ impl Next {
         let Some(mut answer) = self.awaiting_scan_volume.take() else { return };
         if answer.volume != stamp {
             let Some(old) = answer.volume.take() else { return };
-            answer.volume = stamp.or(Some(drives::VolumeStamp { root: old.root, identity: None }));
+            answer.volume = stamp.or(Some(drives::VolumeStamp { root: old.root, identity: None, network: None }));
             answer.result = Err(std::io::Error::other("The drive changed during the scan"));
         }
         answer.observed = observed;
@@ -2584,7 +2590,9 @@ impl Next {
                 }
                 match result {
                     Ok(place) if place.volume.as_ref().is_some_and(|stamp| {
-                        (self.inventory_at.is_some() || self.local_inventory.contains_key(&stamp.root)) && !stamp.matches(&self.local_inventory)
+                        stamp.network.is_none()
+                            && (self.inventory_at.is_some() || self.local_inventory.contains_key(&stamp.root))
+                            && !stamp.matches(&self.local_inventory)
                     }) => {
                         self.page.failed.push((label, "The drive changed while reading this folder.".into()));
                     }
@@ -2888,6 +2896,23 @@ impl Next {
         }
     }
 
+    fn search_copy_files(
+        &mut self,
+        probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
+        copy: impl FnOnce(&[PathBuf], &mut row_action::CopyCheck<'_>) -> Result<bool, String>,
+    ) {
+        self.page.said = Some(sprawl_shell::clipboard::copy_search_files(self.page.target_row_count(), || {
+            let rows = self.page.target_rows().into_iter().filter_map(|row| self.search_row_path(row));
+            row_action::copy_rows_with(rows, probe, copy)
+        }));
+    }
+
+    fn export_file_types(&mut self, documents: &Path, stamp: &str) {
+        let Some(tree) = self.page.shown_tree() else { return };
+        let rows = self.page.scan_cache.borrow_mut().export_type_rows(tree);
+        self.page.said = Some(commands_logic::save_types(documents, stamp, &rows));
+    }
+
     /// What the rows of the page shown are called in a note: Search's results, a view's rows.
     fn row_word(&self) -> &'static str {
         if self.page.on_search() {
@@ -2909,7 +2934,7 @@ impl Next {
     }
 
     fn refuses_bench_command(&self, cmd: Cmd) -> bool {
-        self.bench.is_some() && matches!(cmd, Cmd::ExportCsv | Cmd::SaveMap | Cmd::NewInstance | Cmd::SelectFolder | Cmd::OpenCsv | Cmd::Explore | Cmd::CommandPrompt)
+        self.bench.is_some() && matches!(cmd, Cmd::ExportCsv | Cmd::ExportTypes | Cmd::SaveMap | Cmd::NewInstance | Cmd::SelectFolder | Cmd::OpenCsv | Cmd::Explore | Cmd::CommandPrompt)
     }
 
     /// Runs a command of the menu bar (or its shortcut).
@@ -2977,6 +3002,7 @@ impl Next {
                 self.run_row_action(cx, action);
             }
             Cmd::CopyPath => self.file_copy_path(copy_paths),
+            Cmd::ExportTypes => self.export_file_types(&user_dir("Documents"), &stamp()),
             Cmd::ExportCsv => {
                 // WizTree's format, so the file loads back here or in WizTree; as the WinUI
                 // front end, nothing with no scan on screen. One export at a time, into a file
@@ -3016,7 +3042,7 @@ impl Next {
                 self.switch("oAuto", on);
             }
             Cmd::Sort(_) | Cmd::Reverse | Cmd::SortTitle(_) => unreachable!("handled by dispatch_options"),
-            Cmd::View(ViewCmd::CopyInfo) => self.copy_info(&view_of(cx)),
+            Cmd::View(ViewCmd::CopyInfo) => self.copy_info(&view_of(cx), platform::set_clipboard_text),
             // folding and the parent are Tree View's, whichever tab is shown
             Cmd::View(v) => self.tree_command(&view_of(cx), cx.now(), v),
             Cmd::ShowTypes => {
@@ -3052,6 +3078,9 @@ impl Next {
         let help = self.page.help_shown();
         if help && self.page.focus == Focus::Rows {
             self.page.focus = Focus::Field;
+        }
+        if self.page.focus == Focus::Rows && name == KeyName::Char('c') && mods.ctrl && !mods.shift && !mods.alt {
+            return if repeat { KeyAct::Done } else { KeyAct::CopyFiles };
         }
         let rows = self.page.live() && !self.page.hits.rows.is_empty();
         if !rows && self.page.focus == Focus::Rows && name != KeyName::Escape {
@@ -3684,15 +3713,39 @@ impl Next {
         Some(done)
     }
 
-    /// File > Copy file and size info: the rows on screen of the table shown; a tab with no
-    /// table of the scan's files (Search, Cleaners) says so.
-    fn copy_info(&mut self, view: &View) {
+    /// File > Copy file and size info: the displayed rows of the scan in the current tab.
+    fn copy_info(&mut self, view: &View, copy: impl FnOnce(&str) -> bool) {
         let tab = self.page.tab;
-        if self.page.slots.get(tab).is_some_and(|s| s.has_table()) {
+        if self.page.on_search() {
+            self.copy_search_info(copy);
+        } else if self.page.slots.get(tab).is_some_and(|s| s.has_table()) {
             self.view_command(view, tab, ViewCmd::CopyInfo);
         } else {
             self.refuse(COPY_INFO_REFUSAL);
         }
+    }
+
+    fn copy_search_info(&mut self, copy: impl FnOnce(&str) -> bool) {
+        if !self.page.live() {
+            self.page.said = Some(if self.page.help_shown() {
+                "Show the Search results before copying file and size info."
+            } else {
+                "Wait for Search to show the current results before copying file and size info."
+            }.into());
+            return;
+        }
+        let Some(tree) = self.page.shown_tree() else { return };
+        let rows = self.page.hits.rows.iter().filter_map(|&row| {
+            let (place, id) = self.page.hits.item(row)?;
+            let nodes = place.nodes.as_ref().filter(|n| place.scan && Arc::ptr_eq(&n.tree, tree))?;
+            nodes.of.get(id as usize).map(|&node| node as usize)
+        });
+        let text = commands_logic::copy_info(tree, rows, listing::size);
+        self.page.said = Some(if copy(&text) {
+            "Copied the visible rows to the clipboard".into()
+        } else {
+            "Couldn't put the rows on the clipboard.".into()
+        });
     }
 
     fn worker_note(&mut self, note: Result<String, String>) {
@@ -4501,6 +4554,10 @@ impl Next {
                     KeyAct::Done => {}
                     KeyAct::Menu => return self.menu_key(cx, &l),
                     KeyAct::Open => self.open_search_rows(cx),
+                    KeyAct::CopyFiles => self.search_copy_files(drives::scan_stamp, |paths, recheck| {
+                        let Some(owner) = winicon::hwnd(cx.window()) else { return Ok(false) };
+                        sprawl_shell::clipboard::copy_files_checked(owner, paths, recheck)
+                    }),
                     KeyAct::Reveal => {
                         let action = self.resolve_search_reveal();
                         self.run_row_action(cx, action);
@@ -5384,7 +5441,7 @@ fn seal_diagnostic_profile() {
 }
 
 /// What File > Copy file and size info says on a tab with no table of the scan's files.
-const COPY_INFO_REFUSAL: &str = "Copy file and size info: open Tree View or File View first.";
+const COPY_INFO_REFUSAL: &str = "Copy file and size info: open Tree View, File View or Search first.";
 
 /// A picture or timed run is sealed. An interactive run can use its own profile.
 fn run_policy(a: &Args) -> cleaners_page::Policy {
@@ -5505,6 +5562,31 @@ mod tests {
         let scope = n.export_scope().unwrap().unwrap();
         assert!(Arc::ptr_eq(&scope, &filtered), "the filter's view, as the WinUI front end exports its shown tree");
         assert_eq!(scope.nodes[ROOT].size, 10);
+    }
+
+    #[test]
+    fn file_types_export_writes_the_visible_scan_once_at_the_release_name() {
+        let dir = temp("export-types");
+        let stamp = "2026-12-10 10.15";
+        let path = dir.path().join("Sprawl file types 2026-12-10 10.15.csv");
+        let mut n = next();
+        n.export_file_types(dir.path(), stamp);
+        assert!(!path.exists());
+
+        let mut whole = tree_of(&[("a.mp4", 0, 10, false), ("b.txt", 0, 20, false)]);
+        whole.nodes[2].allocated = 512;
+        n.page.filtered = Some(("*.txt".into(), Arc::new(sprawl_core::filter_tree(&whole, "*.txt"))));
+        n.page.tree = Some(Arc::new(whole));
+        n.export_file_types(dir.path(), stamp);
+        let csv = "Extension,File Type,Percent,Size,Allocated,Files\r\n\"txt\",\"Text Document\",100.0,20,512,1\r\n";
+        assert_eq!(std::fs::read(&path).unwrap(), csv.as_bytes());
+        assert_eq!(n.page.said, Some(format!("Saved {}", path.display())));
+
+        std::fs::write(&path, "existing file").unwrap();
+        n.export_file_types(dir.path(), stamp);
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing file");
+        assert!(n.page.said.as_deref().unwrap().starts_with("Couldn't save: "));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -6461,7 +6543,7 @@ mod tests {
             let folder = format!("{drive}Live");
             n.page.header.job = Some(Job { subject: PathBuf::from(&folder), progress: Progress::new(), started: Instant::now() });
             let tree = fixture_tree(&folder, name);
-            let stamp = drives::VolumeStamp { root: drive.into(), identity: Some((serial, "fixture".into())) };
+            let stamp = drives::VolumeStamp { root: drive.into(), identity: Some((serial, "fixture".into())), network: None };
             spawn_scan_read(post.clone(), n.scan_gen, Some(PathBuf::from(folder)), move || Ok(tree), move || Some(stamp.clone()));
             let scanned = messages.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(matches!(scanned, Msg::Scanned(..)));
@@ -6514,7 +6596,7 @@ mod tests {
         assert!(n.awaiting_scan_volume.is_some());
         assert!(messages.try_recv().is_err(), "the unconfirmed scan has not started indexing");
         assert_eq!(name_of(&n, n.page.hits.rows[0]), "disk-b.bin");
-        let confirmed = drives::VolumeStamp { root: r"E:\".into(), identity: Some((3, "fixture".into())) };
+        let confirmed = drives::VolumeStamp { root: r"E:\".into(), identity: Some((3, "fixture".into())), network: None };
         let reply = Msg::ScanVolumeConfirmed(n.scan_gen, Instant::now(), Some(confirmed));
         assert!(n.dispatch_search_message(&WINDOW, reply, |_| {}).is_none());
         index(&mut n);
@@ -6528,7 +6610,7 @@ mod tests {
         assert_eq!(name_of(&n, n.page.hits.rows[0]), "attached-after-inventory.bin");
         publish(&mut n, 5, r"G:\", "unconfirmed.bin", &mut effects);
         assert!(n.awaiting_scan_volume.is_some());
-        let different = drives::VolumeStamp { root: r"G:\".into(), identity: Some((6, "fixture".into())) };
+        let different = drives::VolumeStamp { root: r"G:\".into(), identity: Some((6, "fixture".into())), network: None };
         let reply = Msg::ScanVolumeConfirmed(n.scan_gen, Instant::now(), Some(different));
         assert!(n.dispatch_search_message(&WINDOW, reply, |_| {}).is_none());
         assert!(n.awaiting_scan_volume.is_none());
@@ -6543,7 +6625,7 @@ mod tests {
             let (send, messages) = std::sync::mpsc::channel();
             n.post = Some(Poster::Test(send.clone()));
             let folder = PathBuf::from(r"D:\Live");
-            let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: Some((1, "fixture".into())) };
+            let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: Some((1, "fixture".into())), network: None };
             let prepare = |n: &mut Next| {
                 n.scan_gen += 1;
                 n.page.header.job = Some(Job { subject: folder.clone(), progress: Progress::new(), started: Instant::now() });
@@ -6586,7 +6668,7 @@ mod tests {
         let (mut n, _answers) = dispatching();
         let (send, messages) = std::sync::mpsc::channel();
         n.post = Some(Poster::Test(send.clone()));
-        let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: Some((1, "fixture".into())) };
+        let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: Some((1, "fixture".into())), network: None };
         let folder = PathBuf::from(r"D:\Live");
         n.scan_gen += 1;
         n.page.header.job = Some(Job { subject: folder.clone(), progress: Progress::new(), started: Instant::now() });
@@ -6598,7 +6680,7 @@ mod tests {
         }
         let mut startup = find::of_scan(Arc::new(fixture_tree(r"C:\Startup", "startup.bin")));
         startup.scan = false;
-        startup.volume = Some(drives::VolumeStamp { root: r"C:\".into(), identity: Some((2, "fixture".into())) });
+        startup.volume = Some(drives::VolumeStamp { root: r"C:\".into(), identity: Some((2, "fixture".into())), network: None });
         assert!(n.dispatch_search_message(&WINDOW, Msg::Place("startup fixture".into(), Ok(startup)), |_| {}).is_none());
         assert!(n.page.places.iter().any(|p| p.root == Path::new(r"C:\Startup")));
         assert!(n.dispatch_search_message(&WINDOW, Msg::Drives(Instant::now(), fixture_inventory(&[(r"D:\", 1)]), None),
@@ -8467,7 +8549,7 @@ mod tests {
     }
 
     fn disk_stamp(serial: u32) -> drives::VolumeStamp {
-        drives::VolumeStamp { root: r"D:\".into(), identity: Some((serial, "fixture".into())) }
+        drives::VolumeStamp { root: r"D:\".into(), identity: Some((serial, "fixture".into())), network: None }
     }
 
     fn stamped_search() -> Next {
@@ -8825,7 +8907,7 @@ mod tests {
             let folder = PathBuf::from(r"D:\Work");
             n.scan_gen += 1;
             n.page.header.job = Some(Job { subject: folder.clone(), progress: Progress::new(), started: Instant::now() });
-            let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: None };
+            let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: None, network: None };
             spawn_scan_read(Poster::Test(send), n.scan_gen, Some(folder), || Ok(fixture_tree(r"D:\Work", "report.pdf")), move || Some(stamp.clone()));
             let scanned = messages.recv_timeout(Duration::from_secs(5)).unwrap();
             let deliver_inventory = |n: &mut Next| {
@@ -9174,6 +9256,181 @@ mod tests {
             "copied".into()
         });
         assert_eq!(n.page.said.as_deref(), Some("copied"));
+    }
+
+    #[test]
+    fn ctrl_c_copies_files_only_when_the_search_rows_have_the_keyboard() {
+        let mut n = stamped_search();
+        let l = n.page.lay(WINDOW.w, WINDOW.h);
+        let mods = Mods { ctrl: true, ..Mods::default() };
+        n.page.focus = Focus::Field;
+        assert_eq!(n.search_key(KeyName::Char('c'), mods, false, &l), KeyAct::Unused);
+        n.page.focus = Focus::Rows;
+        assert_eq!(n.search_key(KeyName::Char('c'), Mods { shift: true, ..mods }, false, &l), KeyAct::Unused);
+        assert_eq!(n.search_key(KeyName::Char('c'), mods, false, &l), KeyAct::CopyFiles);
+        n.search_copy_files(|_| Some(disk_stamp(1)), |paths, recheck| {
+            recheck()?;
+            assert_eq!(paths, [PathBuf::from(r"D:\Work\report.pdf")]);
+            Ok(true)
+        });
+        assert_eq!(n.page.said.as_deref(), Some("1 copied as a file: Paste in Explorer to copy it."));
+    }
+
+    #[test]
+    fn search_file_copy_checks_every_origin_before_using_the_clipboard() {
+        let mut n = stamped_search();
+        let (_, id) = n.page.hits.rows[0];
+        let mut other = find::of_scan(Arc::new(fixture_tree(r"D:\Work", "report.pdf")));
+        other.scan = false;
+        other.volume = Some(disk_stamp(2));
+        n.page.hits.places.push(Arc::new(other));
+        n.page.hits.rows.push((1, id));
+        n.page.toggle_all();
+
+        n.search_copy_files(|_| Some(disk_stamp(1)), |_, _| panic!("copied a path from a swapped drive"));
+        assert_eq!(n.page.said.as_deref(), Some(ROW_DRIVE_CHANGED));
+
+        let saved = Arc::get_mut(&mut n.page.hits.places[1]).unwrap();
+        saved.saved = Some(std::time::SystemTime::UNIX_EPOCH);
+        saved.volume = None;
+        n.search_copy_files(|_| Some(disk_stamp(1)), |_, _| panic!("copied an unverified saved scan"));
+        assert_eq!(n.page.said.as_deref(), Some(ROW_VOLUME_UNRECORDED));
+
+        Arc::get_mut(&mut n.page.hits.places[1]).unwrap().volume = Some(disk_stamp(1));
+        n.search_copy_files(|_| Some(disk_stamp(1)), |paths, recheck| {
+            recheck()?;
+            assert_eq!(paths, [PathBuf::from(r"D:\Work\report.pdf")], "the duplicate is copied once after both origins pass");
+            Ok(false)
+        });
+        assert!(n.page.said.as_deref().unwrap().starts_with("Couldn't put the results on the clipboard"));
+    }
+
+    #[test]
+    fn search_copy_info_writes_all_listed_on_scan_rows_in_order() {
+        let mut n = next();
+        n.page.field.field_mut().set_text("ext:bin");
+        n.read_box();
+        n.page.hits.query = n.page.ui.reads.plain.clone();
+        assert!(n.page.live());
+        let mut tree = tree_of(&[("a.bin", 0, 12, false), ("b.bin", 0, 34, false)]);
+        tree.nodes[1].allocated = 512;
+        tree.nodes[2].allocated = 1024;
+        let tree = Arc::new(tree);
+        let scan = find::of_scan(tree.clone());
+        let item = |name| (1..scan.ix.len() as u32).find(|&id| scan.ix.name(id) == name).unwrap();
+        let (a, b) = (item("a.bin"), item("b.bin"));
+        let mut other = find::of_scan(tree.clone());
+        other.scan = false;
+        n.page.tree = Some(tree);
+        n.page.hits.places = vec![Arc::new(scan), Arc::new(other)];
+        n.page.hits.rows = vec![(0, b), (1, a), (0, a)];
+        n.page.toggle_pick(2);
+
+        let size = listing::size;
+        let want = format!("Name\tSize\tAllocated\tItems\tFiles\r\nC:\\fixture\\b.bin\t{}\t{}\t1\t1\r\nC:\\fixture\\a.bin\t{}\t{}\t1\t1\r\n",
+            size(34), size(1024), size(12), size(512));
+        n.copy_info(&WINDOW, |s| {
+            assert_eq!(s, want);
+            true
+        });
+        assert_eq!(n.page.said.as_deref(), Some("Copied the visible rows to the clipboard"));
+    }
+
+    #[test]
+    fn mapped_search_copy_requires_the_scan_mapping_and_refuses_a_remap() {
+        let mapping = |target: &str| drives::VolumeStamp {
+            root: r"Z:\".into(), identity: None, network: Some(target.encode_utf16().collect()),
+        };
+        let first = mapping(r"\\host\original\team");
+        let other = mapping(r"\\host\replacement");
+        let folder = Path::new(r"Z:\Work");
+        let tree = || Ok(fixture_tree(r"Z:\Work", "report.pdf"));
+        let mut changed = [Some(first.clone()), Some(other.clone())].into_iter();
+        let aborted = scan_with_volume(Some(folder), tree, || changed.next().unwrap());
+        assert!(aborted.result.is_err(), "the mapping changed while scanning");
+
+        let (mut n, answers) = dispatching();
+        let (sender, messages) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(sender));
+        n.page.header.job = Some(Job { subject: folder.into(), progress: Progress::new(), started: Instant::now() });
+        let scanned = scan_with_volume(Some(folder), tree, || Some(first.clone()));
+        n.scanned(n.scan_gen, scanned, &mut |effect| {
+            assert!(!matches!(effect, SearchEffect::DiscoverDrives | SearchEffect::ConfirmScanVolume(..)));
+        });
+        let indexed = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(indexed, Msg::ScanPlace(..)));
+        n.dispatch_search_message(&WINDOW, indexed, |_| {});
+        n.dispatch_search_message(&WINDOW, Msg::Drives(Instant::now(), fixture_inventory(&[]), None), |_| {});
+        n.set_box("ext:pdf", 7);
+        assert!(answer(&mut n, &answers));
+        n.page.cursor = Some(0);
+
+        n.search_copy_files(|_| Some(first.clone()), |paths, recheck| {
+            recheck()?;
+            assert_eq!(paths, [PathBuf::from(r"\\host\original\team\Work\report.pdf")]);
+            Ok(true)
+        });
+        assert!(n.page.said.as_deref().unwrap().contains("Paste in Explorer"));
+        n.search_copy_files(|_| Some(other.clone()), |_, _| panic!("published a remapped drive"));
+        assert_eq!(n.page.said.as_deref(), Some(ROW_DRIVE_CHANGED));
+        n.page.hits.places[0] = Arc::new(find::of_scan(n.page.tree.clone().unwrap()));
+        n.search_copy_files(|_| Some(first.clone()), |_, _| panic!("published a drive with no scan-time identity"));
+        assert_eq!(n.page.said.as_deref(), Some(ROW_VOLUME_UNRECORDED));
+    }
+
+    #[test]
+    fn mapped_startup_place_survives_an_early_local_drive_inventory() {
+        let (mut n, answers) = dispatching();
+        n.dispatch_search_message(&WINDOW, Msg::Drives(Instant::now(), fixture_inventory(&[(r"D:\", 1)]), None), |_| {});
+        assert!(n.inventory_at.is_some());
+        let stamp = drives::VolumeStamp {
+            root: r"Z:\".into(), identity: None, network: Some(r"\\host\share".encode_utf16().collect()),
+        };
+        let mut place = find::of_scan(Arc::new(fixture_tree(r"Z:\Startup", "report.pdf")));
+        place.scan = false;
+        place.volume = Some(stamp.clone());
+        n.dispatch_search_message(&WINDOW, Msg::Place("mapped startup".into(), Ok(place)), |_| {});
+        assert!(n.page.failed.is_empty());
+        n.set_box("ext:pdf", 7);
+        assert!(answer(&mut n, &answers));
+        n.page.cursor = Some(0);
+        n.search_copy_files(|_| Some(stamp.clone()), |paths, check| {
+            check()?;
+            assert_eq!(paths, [PathBuf::from(r"\\host\share\Startup\report.pdf")]);
+            Ok(true)
+        });
+        assert!(n.page.said.as_deref().unwrap().contains("Paste in Explorer"));
+    }
+
+    #[test]
+    fn search_copy_info_refuses_hidden_pending_and_superseded_results() {
+        let mut n = stamped_search();
+        n.page.tree = n.page.hits.places[0].nodes.as_ref().map(|n| n.tree.clone());
+        n.page.ui.help = true;
+        n.copy_info(&WINDOW, |_| panic!("help hides the results"));
+        assert!(n.page.said.as_deref().unwrap().starts_with("Show the Search results"));
+        n.page.ui.help = false;
+        n.page.searching = true;
+        n.copy_info(&WINDOW, |_| panic!("the query or sort is pending"));
+        assert!(n.page.said.as_deref().unwrap().contains("current results"));
+        n.page.searching = false;
+        n.page.place_gen += 1;
+        n.copy_info(&WINDOW, |_| panic!("the places have superseded the answer"));
+        assert!(n.page.said.as_deref().unwrap().contains("current results"));
+    }
+
+    #[test]
+    fn search_copy_info_includes_listed_rows_beyond_the_file_copy_limit() {
+        let mut n = stamped_search();
+        n.page.tree = n.page.hits.places[0].nodes.as_ref().map(|n| n.tree.clone());
+        let count = sprawl_shell::search_logic::MAX_COPY + 1;
+        n.page.hits.rows = vec![n.page.hits.rows[0]; count];
+        n.copy_info(&WINDOW, |text| {
+            assert_eq!(text.lines().skip(1).count(), count);
+            assert!(text.lines().last().unwrap().starts_with("D:\\Work\\report.pdf\t"));
+            true
+        });
+        assert_eq!(n.page.said.as_deref(), Some("Copied the visible rows to the clipboard"));
     }
 
     #[test]
@@ -9817,7 +10074,7 @@ mod tests {
     fn the_file_commands_on_a_tab_with_no_table_say_so_or_act_on_tree_view() {
         let mut n = next();
         n.page.tab = page::CLEANERS_TAB;
-        n.copy_info(&WINDOW);
+        n.copy_info(&WINDOW, |_| panic!("Cleaners has no scan table"));
         assert_eq!(n.page.said.as_deref(), Some(COPY_INFO_REFUSAL));
         // Select Parent from Cleaners acts on Tree View's own row, as from Search
         let a = fixture();
@@ -10038,7 +10295,7 @@ mod tests {
         n.tree_command(&WINDOW, Instant::now(), ViewCmd::ExpandAll);
         let waiting = preparing_note(page::TREE_TAB);
         assert!(pg.borrow().bar_pieces().first().is_some_and(|p| p.keep && p.text == waiting));
-        n.copy_info(&WINDOW);
+        n.copy_info(&WINDOW, |_| panic!("Cleaners has no scan table"));
         let mut gfx = Gfx::new();
         let mut bmp = mdshared_text::Bitmap::new(900, 560);
         let view = View { w: 900.0, h: 560.0, ..WINDOW };

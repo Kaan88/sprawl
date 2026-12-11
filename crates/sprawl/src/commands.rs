@@ -454,7 +454,7 @@ impl State {
             }
             "mCopyInfo" if has_tree => {
                 let t = self.tree.as_ref().unwrap();
-                let s = commands_logic::copy_info(t, &self.alloc, &self.rows, |r| self.scan_row(r), |n| self.size(n));
+                let s = commands_logic::copy_info(t, self.rows.iter().filter(|r| self.scan_row(r)).map(|r| r.0), |n| self.size(n));
                 win32::copy_text(self.hwnd, &s);
                 text(&self.root, "FootLeft", "Copied the visible rows to the clipboard");
             }
@@ -484,8 +484,8 @@ impl State {
                 text(&self.root, "FootLeft", &msg);
             }
             "mExportTypes" if has_tree => {
-                let s = commands_logic::export_types(&self.exts);
-                self.save_text("Sprawl file types", &s);
+                let msg = commands_logic::save_types(&user_dir("Documents"), &stamp(), &self.exts);
+                text(&self.root, "FootLeft", &msg);
             }
             "mExit" => {
                 if self.advisor.cleanup.running().is_some() || self.advisor.deleting.is_some() {
@@ -727,12 +727,6 @@ impl State {
             _ => return,
         }
         self.render_map();
-    }
-
-    pub(crate) fn save_text(&self, base: &str, s: &str) {
-        let path = user_dir("Documents").join(format!("{base} {}.csv", stamp()));
-        let msg = commands_logic::save_result(&path, sprawl_advisor::write_local(&path, s.as_bytes(), false));
-        text(&self.root, "FootLeft", &msg);
     }
 
     /// Why no Delete may start now, if so: another job, a read-only run, a clean-up or other

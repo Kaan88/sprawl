@@ -102,7 +102,6 @@ extern "system" {
     fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
     fn GlobalLock(mem: isize) -> *mut c_void;
     fn GlobalUnlock(mem: isize) -> i32;
-    fn GlobalFree(mem: isize) -> isize;
     fn MoveFileW(from: *const u16, to: *const u16) -> i32;
 }
 
@@ -306,71 +305,6 @@ pub fn copy_text(owner: HWND, text: &str) -> bool {
         };
         CloseClipboard();
         ok
-    }
-}
-
-/// A DROPFILES block (CF_HDROP): the 20-byte header (offset of the names, a point, "not client
-/// area", "wide names") and every path as UTF-16 ending in NUL, then one more NUL.
-pub fn hdrop_bytes(paths: &[std::path::PathBuf]) -> Vec<u8> {
-    use std::os::windows::ffi::OsStrExt;
-    let mut b = Vec::new();
-    for v in [20u32, 0, 0, 0, 1] {
-        b.extend_from_slice(&v.to_le_bytes());
-    }
-    for p in paths {
-        for c in p.as_os_str().encode_wide().chain(std::iter::once(0)) {
-            b.extend_from_slice(&c.to_le_bytes());
-        }
-    }
-    b.extend_from_slice(&0u16.to_le_bytes());
-    b
-}
-
-/// A block of global memory (GMEM_MOVEABLE | GMEM_ZEROINIT) holding `bytes`, for the clipboard;
-/// 0 when it can't be made (nothing is left allocated then).
-unsafe fn global_with(bytes: &[u8]) -> isize {
-    let mem = GlobalAlloc(0x0002 | 0x0040, bytes.len());
-    if mem == 0 {
-        return 0;
-    }
-    let p = GlobalLock(mem) as *mut u8;
-    if p.is_null() {
-        GlobalFree(mem);
-        return 0;
-    }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-    GlobalUnlock(mem);
-    mem
-}
-
-/// Put the block `mem` on the clipboard as `format`. The system owns the block only once
-/// SetClipboardData has taken it; on any failure it is freed here. The clipboard is opened (and
-/// so emptied) only now that there is something to put on it.
-unsafe fn clipboard_take(owner: HWND, format: u32, mem: isize) -> bool {
-    if mem == 0 {
-        return false;
-    }
-    if OpenClipboard(owner) == 0 {
-        GlobalFree(mem);
-        return false;
-    }
-    EmptyClipboard();
-    let ok = SetClipboardData(format, mem) != 0;
-    if !ok {
-        GlobalFree(mem);
-    }
-    CloseClipboard();
-    ok
-}
-
-/// Put `paths` on the clipboard as files (CF_HDROP, copy), so Paste in Explorer copies them.
-/// The block is made before the clipboard is touched, so a failure leaves what was on it.
-pub fn copy_files(owner: HWND, paths: &[std::path::PathBuf]) -> bool {
-    let bytes = hdrop_bytes(paths);
-    unsafe {
-        let mem = global_with(&bytes);
-        // CF_HDROP
-        clipboard_take(owner, 15, mem)
     }
 }
 
