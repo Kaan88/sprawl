@@ -76,13 +76,31 @@ pub fn version_value(exe: &[u8], key: &str) -> Option<String> {
     None
 }
 
-/// The port's `sprawl.exe` at version `v`: a Windows program whose version block says
+/// `IMAGE_FILE_MACHINE_AMD64`: the only machine Setup installs for (`x64compatible`).
+pub const MACHINE_X64: u16 = 0x8664;
+
+/// A PE image for x64: `MZ`, the real `PE\0\0` signature at `e_lfanew` (the DWORD at 0x3C), and
+/// the COFF header's Machine after it.
+pub fn check_pe_x64(exe: &[u8]) -> Result<(), String> {
+    if !exe.starts_with(b"MZ") {
+        return Err(format!("{PROGRAM} is not a Windows program (no MZ header)"));
+    }
+    let at = exe.get(0x3C..0x40).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or(format!("{PROGRAM} is cut short"))?;
+    if at < 0x40 || exe.get(at..at.saturating_add(4)) != Some(b"PE\0\0".as_slice()) {
+        return Err(format!("{PROGRAM} is not a Windows program (no PE header where its MZ header points)"));
+    }
+    let machine = exe.get(at + 4..at + 6).map(|b| u16::from_le_bytes([b[0], b[1]])).unwrap_or(0);
+    if machine != MACHINE_X64 {
+        return Err(format!("{PROGRAM} is not built for x64 (machine {machine:#06x})"));
+    }
+    Ok(())
+}
+
+/// The port's `sprawl.exe` at version `v`: an x64 Windows program whose version block says
 /// `sprawl.exe`, the port's package and `v`, and that doesn't start the Windows App Runtime
 /// (WinUI's program does: `MddBootstrapInitialize`).
 pub fn check_program(exe: &[u8], v: &str) -> Result<(), String> {
-    if !exe.starts_with(b"MZ") {
-        return Err(format!("{PROGRAM} is not a Windows program"));
-    }
+    check_pe_x64(exe)?;
     let said = |key: &str| version_value(exe, key);
     let Some(name) = said("OriginalFilename") else {
         return Err(format!("{PROGRAM} has no version block (built without the Windows SDK's rc.exe?): it would have no icon or version, and can't be checked"));
@@ -114,14 +132,40 @@ pub fn check_bootstrap(dll: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Where `build` takes each of `FILES` from: the program from cargo's `release` folder, the DLL
-/// from `sdk\` under the repository `root`.
-pub fn source(name: &str, release: &Path, root: &Path) -> Result<PathBuf, String> {
+/// Where `build` takes each of `FILES` from: the program where cargo said it put it
+/// (`program`, from [`exe_from_cargo`]), the DLL from `sdk\` under the repository `root`.
+pub fn source(name: &str, program: &Path, root: &Path) -> Result<PathBuf, String> {
     match name {
-        PROGRAM => Ok(release.join(PROGRAM)),
+        PROGRAM => Ok(program.to_path_buf()),
         BOOTSTRAP => Ok(root.join(BOOTSTRAP_SOURCE)),
         other => Err(format!("this tool doesn't know where {other} comes from (sprawl_install::FILES changed?)")),
     }
+}
+
+/// The bytes of `name` from `from` ([`source`]), with what to do when it isn't there.
+pub fn read_source(name: &str, from: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(from).map_err(|e| match name {
+        BOOTSTRAP if e.kind() == std::io::ErrorKind::NotFound => {
+            format!("{BOOTSTRAP} is not at {}: run tools\\setup.ps1 first (it fetches the Windows App SDK 1.8 packages into sdk\\)", from.display())
+        }
+        _ => format!("{name} ({}): {e}", from.display()),
+    })
+}
+
+/// The program cargo built for bin `bin`, from its `--message-format=json` lines on stdout (the
+/// `compiler-artifact` message whose target is that bin, and its `executable`).
+pub fn exe_from_cargo(stdout: &str, bin: &str) -> Result<PathBuf, String> {
+    let mut found = None;
+    for line in stdout.lines().filter(|l| l.starts_with('{')) {
+        let Ok(m) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let is_bin = m["target"]["kind"].as_array().is_some_and(|k| k.iter().any(|k| k == "bin"));
+        if m["reason"] == "compiler-artifact" && m["target"]["name"] == bin && is_bin {
+            if let Some(exe) = m["executable"].as_str() {
+                found = Some(PathBuf::from(exe));
+            }
+        }
+    }
+    found.ok_or(format!("cargo didn't say where it built the program `{bin}`"))
 }
 
 /// `check_program` or `check_bootstrap`, by name.
@@ -193,8 +237,24 @@ pub fn accepted(out: &Path, v: &str, keys: &[[u8; 32]], assets: &[PathBuf]) -> R
     Ok(m)
 }
 
+/// Everything about the release in `out` that `publish` uploads (`assets`) and 1.0.16 and Setup
+/// rely on, checked on the files themselves: [`accepted`], every asset there, and each of
+/// `FILES` the port's program at `v` or the DLL 1.0.16 shipped. `build` runs it last and
+/// `publish` again just before the upload.
+pub fn verify_release(out: &Path, v: &str, keys: &[[u8; 32]], assets: &[PathBuf]) -> Result<Manifest, String> {
+    if let Some(missing) = assets.iter().find(|p| !p.is_file()) {
+        return Err(format!("{} is not there", missing.display()));
+    }
+    let m = accepted(out, v, keys, assets)?;
+    for name in FILES {
+        let bytes = std::fs::read(out.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        check_file(name, &bytes, v)?;
+    }
+    Ok(m)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A version block's string entry as rc.exe writes it: lengths, type, the key and its NUL,
@@ -213,8 +273,20 @@ mod tests {
         b
     }
 
-    fn program(pairs: &[(&str, &str)]) -> Vec<u8> {
-        let mut exe = b"MZ\x90\0 a program's code and data".to_vec();
+    /// The headers of an x64 PE image: `MZ`, `e_lfanew` at 0x3C pointing at 0x40, `PE\0\0`
+    /// there and the machine after it.
+    pub(crate) fn pe(machine: u16) -> Vec<u8> {
+        let mut exe = vec![0u8; 0x40];
+        exe[..2].copy_from_slice(b"MZ");
+        exe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        exe.extend(b"PE\0\0");
+        exe.extend(machine.to_le_bytes());
+        exe.extend(b" a program's code and data");
+        exe
+    }
+
+    pub(crate) fn program(pairs: &[(&str, &str)]) -> Vec<u8> {
+        let mut exe = pe(MACHINE_X64);
         while !exe.len().is_multiple_of(4) {
             exe.push(0);
         }
@@ -224,7 +296,7 @@ mod tests {
         exe
     }
 
-    fn port(v: &str) -> Vec<u8> {
+    pub(crate) fn port(v: &str) -> Vec<u8> {
         program(&[("FileDescription", "Sprawl disk space analyser"), ("FileVersion", v), ("ProductVersion", v), ("InternalName", PORT_PACKAGE), ("OriginalFilename", PROGRAM)])
     }
 
@@ -257,8 +329,52 @@ mod tests {
         mixed.extend(b"MddBootstrapInitialize");
         assert!(check_program(&mixed, "2.0.0").unwrap_err().contains("WinUI"));
         // no version block at all (no rc.exe), or not a program
-        assert!(check_program(b"MZ just code", "2.0.0").unwrap_err().contains("no version block"));
+        assert!(check_program(&pe(MACHINE_X64), "2.0.0").unwrap_err().contains("no version block"));
         assert!(check_program(&port("2.0.0")[2..], "2.0.0").is_err());
+    }
+
+    #[test]
+    fn the_program_is_a_real_x64_pe_image() {
+        assert_eq!(check_pe_x64(&pe(MACHINE_X64)), Ok(()));
+        // MZ and the port's version block, but no PE header where e_lfanew points
+        let mut fake = b"MZ just code".to_vec();
+        fake.extend(&port("2.0.0")[0x46..]);
+        assert!(version_value(&fake, "InternalName").is_some());
+        assert!(check_program(&fake, "2.0.0").unwrap_err().contains("no PE header"));
+        let mut moved = port("2.0.0");
+        moved[0x3C..0x40].copy_from_slice(&0x44u32.to_le_bytes());
+        assert!(check_program(&moved, "2.0.0").unwrap_err().contains("no PE header"));
+        let mut far = port("2.0.0");
+        far[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(check_program(&far, "2.0.0").is_err());
+        // x86 and ARM64 images
+        for machine in [0x014c, 0xAA64] {
+            let mut other = port("2.0.0");
+            other[0x44..0x46].copy_from_slice(&u16::to_le_bytes(machine));
+            assert!(check_program(&other, "2.0.0").unwrap_err().contains("x64"), "{machine:#x}");
+        }
+    }
+
+    #[test]
+    fn the_program_is_where_cargo_says_it_built_it() {
+        let lines = [
+            r#"{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"sprawl_core"},"executable":null}"#,
+            r#"{"reason":"compiler-artifact","target":{"kind":["custom-build"],"name":"build-script-build"},"executable":null}"#,
+            "warning: not JSON",
+            r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"sprawl"},"executable":"D:\\x\\release\\sprawl.exe"}"#,
+            r#"{"reason":"build-finished","success":true}"#,
+        ]
+        .join("\n");
+        assert_eq!(exe_from_cargo(&lines, "sprawl").unwrap(), PathBuf::from(r"D:\x\release\sprawl.exe"));
+        assert!(exe_from_cargo(&lines, "sprawl-winui").is_err());
+        assert!(exe_from_cargo(r#"{"reason":"build-finished","success":true}"#, "sprawl").is_err());
+    }
+
+    #[test]
+    fn a_missing_bootstrap_dll_says_to_run_setup_ps1() {
+        let e = read_source(BOOTSTRAP, Path::new(r"C:\nowhere\sdk\Microsoft.WindowsAppRuntime.Bootstrap.dll")).unwrap_err();
+        assert!(e.contains(r"tools\setup.ps1"), "{e}");
+        assert!(!read_source(PROGRAM, Path::new(r"C:\nowhere\sprawl.exe")).unwrap_err().contains("setup.ps1"));
     }
 
     #[test]
@@ -273,13 +389,13 @@ mod tests {
 
     #[test]
     fn every_released_file_has_a_source_and_a_check() {
-        let (release, root) = (Path::new("target/dist/release"), Path::new("repo"));
+        let (program, root) = (Path::new("target/dist/release/sprawl.exe"), Path::new("repo"));
         for name in FILES {
-            assert!(source(name, release, root).is_ok(), "{name}");
+            assert!(source(name, program, root).is_ok(), "{name}");
             assert!(check_file(name, b"", "2.0.0").is_err(), "{name}");
         }
-        assert_eq!(source(PROGRAM, release, root).unwrap(), release.join("sprawl.exe"));
-        assert!(source("other.dll", release, root).is_err());
+        assert_eq!(source(PROGRAM, program, root).unwrap(), program);
+        assert!(source("other.dll", program, root).is_err());
         assert!(FILES.contains(&PROGRAM) && FILES.contains(&BOOTSTRAP));
     }
 }

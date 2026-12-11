@@ -92,11 +92,13 @@ fn section(log: &str, v: &str) -> String {
 }
 
 fn run(cmd: &mut Command) {
+    try_run(cmd).unwrap_or_else(|e| fail(e));
+}
+
+fn try_run(cmd: &mut Command) -> Result<(), String> {
     let what = format!("{cmd:?}");
     let ok = cmd.status().is_ok_and(|s| s.success());
-    if !ok {
-        fail(format!("failed: {what}"));
-    }
+    if ok { Ok(()) } else { Err(format!("failed: {what}")) }
 }
 
 /// The one line of the notes Hub shows beside the version: the first line of the CHANGELOG
@@ -273,6 +275,59 @@ fn dist(v: &str) -> PathBuf {
     Path::new("dist").join(format!("v{v}"))
 }
 
+/// Where `build` makes release `v` before it is put in `dist` (outside `dist`, so a run that
+/// fails leaves nothing there).
+fn staging(v: &str) -> PathBuf {
+    Path::new("target").join("release-staging").join(format!("v{v}"))
+}
+
+/// `dir` gone, or why not. `commit.txt` goes first: with it gone, nothing left of an earlier
+/// build can be published.
+fn clear(dir: &Path) -> Result<(), String> {
+    let commit = dir.join(COMMIT);
+    if std::fs::symlink_metadata(&commit).is_ok() {
+        std::fs::remove_file(&commit).map_err(|e| format!("{} could not be removed ({e})", commit.display()))?;
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    if std::fs::symlink_metadata(dir).is_ok() {
+        return Err(format!("{} could not be emptied (a program may hold a file in it); close it and build again", dir.display()));
+    }
+    Ok(())
+}
+
+/// The finished release in `stage` becomes `out`, replacing an earlier build of the version.
+fn put_in_place(stage: &Path, out: &Path) -> Result<(), String> {
+    clear(out)?;
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(stage, out).map_err(|e| format!("{} could not be moved to {} ({e})", stage.display(), out.display()))
+}
+
+/// A failed build after the release folder was started: it goes, so nothing built or signed in
+/// this run stays.
+fn bail(stage: &Path, e: impl std::fmt::Display) -> ! {
+    let _ = std::fs::remove_dir_all(stage);
+    fail(e)
+}
+
+/// What `publish` uploads from `out`, once [`check::verify_release`] has checked those very
+/// files again: a folder changed or damaged since `build` is refused.
+fn publish_checks(out: &Path, v: &str, keys: &[[u8; 32]]) -> Result<Vec<PathBuf>, String> {
+    if !out.join(SIGNATURE).exists() {
+        return Err(format!("{} is not built; run `build` first", out.display()));
+    }
+    if !out.join(HUB_TXT).exists() {
+        return Err(format!("{} has no {HUB_TXT} (built before Hub support); run `build` again", out.display()));
+    }
+    if !out.join(NOTES_FILE).exists() {
+        return Err(format!("{} has no {NOTES_FILE}; run `build` again", out.display()));
+    }
+    let assets = release_assets(out, v);
+    check::verify_release(out, v, keys, &assets).map_err(|e| format!("{} can't be published: {e}; run `build` again", out.display()))?;
+    Ok(assets)
+}
+
 /// The manifest's entry for a file of `bytes`: its size and lowercase SHA-256.
 fn entry(name: &str, bytes: &[u8]) -> FileEntry {
     FileEntry { name: name.to_string(), sha256: sha256_hex(bytes), size: bytes.len() as u64 }
@@ -320,63 +375,70 @@ fn build() {
     // on disposable data, in release mode, before anything is built or signed.
     run(Command::new("cargo").args(["test", "--release", "-p", "sprawl-core", "--test", "speed_guard", "--", "--ignored"]));
     // one cargo at a time
-    // the port's program (sprawl.exe), not WinUI's (sprawl-winui.exe, never released again)
-    run(Command::new("cargo").args(["build", "--release", "-p", check::PORT_PACKAGE, "--bin", "sprawl", "--target-dir", "target/dist"]).env("CARGO_ENCODED_RUSTFLAGS", &flags));
+    // the port's program (sprawl.exe), not WinUI's (sprawl-winui.exe, never released again);
+    // where it is, cargo says (its JSON messages on stdout; its diagnostics still on stderr)
+    let built = Command::new("cargo")
+        .args(["build", "--release", "-p", check::PORT_PACKAGE, "--bin", "sprawl", "--target-dir", "target/dist", "--message-format=json-render-diagnostics"])
+        .env("CARGO_ENCODED_RUSTFLAGS", &flags)
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .unwrap_or_else(|e| fail(format!("cargo: {e}")));
+    if !built.status.success() {
+        fail("cargo build of the port failed (its message is above)");
+    }
+    let program = check::exe_from_cargo(&String::from_utf8_lossy(&built.stdout), "sprawl").unwrap_or_else(|e| fail(e));
+    // An earlier build of this version goes first, its commit.txt above all; this one is made
+    // outside dist\ and moved there only once every check has passed.
     let out = dist(&v);
-    let _ = std::fs::remove_dir_all(&out);
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| fail(e));
-    let release = Path::new("target").join("dist").join("release");
+    clear(&out).unwrap_or_else(|e| fail(e));
+    let stage = staging(&v);
+    clear(&stage).unwrap_or_else(|e| fail(e));
+    std::fs::create_dir_all(&stage).unwrap_or_else(|e| fail(e));
     let mut files = Vec::new();
     for name in FILES {
         // the program from the build, the bootstrap DLL from sdk\ (tools\setup.ps1); each
         // checked: the port at this version, and the DLL 1.0.16 shipped
-        let from = check::source(name, &release, &root).unwrap_or_else(|e| fail(e));
-        let bytes = std::fs::read(&from).unwrap_or_else(|e| fail(format!("{name} ({}): {e}", from.display())));
-        check::check_file(name, &bytes, &v).unwrap_or_else(|e| fail(e));
+        let from = check::source(name, &program, &root).unwrap_or_else(|e| bail(&stage, e));
+        let bytes = check::read_source(name, &from).unwrap_or_else(|e| bail(&stage, e));
+        check::check_file(name, &bytes, &v).unwrap_or_else(|e| bail(&stage, e));
         files.push(entry(name, &bytes));
-        std::fs::write(out.join(name), &bytes).unwrap_or_else(|e| fail(e));
+        std::fs::write(stage.join(name), &bytes).unwrap_or_else(|e| bail(&stage, e));
     }
     // the installer: Inno Setup 6 (what GitHub's runners have) (installer/sprawl.iss), from the same files
     let iscc = std::env::var_os("SPRAWL_ISCC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"));
     if !iscc.is_file() {
-        fail(format!("Inno Setup 6 not found at {} (set SPRAWL_ISCC)", iscc.display()));
+        bail(&stage, format!("Inno Setup 6 not found at {} (set SPRAWL_ISCC)", iscc.display()));
     }
-    run(Command::new(&iscc)
+    try_run(Command::new(&iscc)
         .arg("/Q")
         .arg(format!("/DAppVersion={v}"))
         // the files just hashed (the copies in the release folder), not the build folder
-        .arg(format!("/DSourceDir={}", root.join(&out).display()))
-        .arg(format!("/O{}", root.join(&out).display()))
-        .arg(root.join("installer").join("sprawl.iss")));
-    let setup = out.join(format!("Sprawl-Setup-{v}.exe"));
+        .arg(format!("/DSourceDir={}", root.join(&stage).display()))
+        .arg(format!("/O{}", root.join(&stage).display()))
+        .arg(root.join("installer").join("sprawl.iss")))
+    .unwrap_or_else(|e| bail(&stage, e));
+    let setup = stage.join(format!("Sprawl-Setup-{v}.exe"));
     if !setup.is_file() {
-        fail(format!("Inno Setup didn't make {}", setup.display()));
+        bail(&stage, format!("Inno Setup didn't make {}", setup.display()));
     }
-    // a copy next to the builds, for trying it out
-    let _ = std::fs::copy(&setup, Path::new("target").join(format!("Sprawl-Setup-{v}.exe")));
-    write_manifest(&out, &v, files, &setup, &key, &sprawl_install::PUBLIC_KEYS).unwrap_or_else(|e| fail(e));
+    write_manifest(&stage, &v, files, &setup, &key, &sprawl_install::PUBLIC_KEYS).unwrap_or_else(|e| bail(&stage, e));
     // hub.txt: what the Hub launcher reads to find this release (tools/write-hub-txt.ps1)
     // the full notes go first: hub.txt names them, and they are uploaded with it
-    std::fs::write(out.join(NOTES_FILE), notes_for_file(&notes)).unwrap_or_else(|e| fail(e));
-    write_hub_txt(shell, &Path::new("tools").join("write-hub-txt.ps1"), &out, &v, &one_line(&notes), NOTES_FILE, &setup).unwrap_or_else(|e| fail(e));
-    // last: the whole folder, as 1.0.16's updater will take it from the release
-    check::accepted(&out, &v, &sprawl_install::PUBLIC_KEYS, &release_assets(&out, &v)).unwrap_or_else(|e| fail(format!("1.0.16 would refuse this release: {e}")));
-    std::fs::write(out.join(COMMIT), &commit).unwrap_or_else(|e| fail(e));
+    std::fs::write(stage.join(NOTES_FILE), notes_for_file(&notes)).unwrap_or_else(|e| bail(&stage, e));
+    write_hub_txt(shell, &Path::new("tools").join("write-hub-txt.ps1"), &stage, &v, &one_line(&notes), NOTES_FILE, &setup).unwrap_or_else(|e| bail(&stage, e));
+    // last: the whole folder, as 1.0.16's updater will take it from the release, and every file
+    check::verify_release(&stage, &v, &sprawl_install::PUBLIC_KEYS, &release_assets(&stage, &v)).unwrap_or_else(|e| bail(&stage, format!("1.0.16 would refuse this release: {e}")));
+    std::fs::write(stage.join(COMMIT), &commit).unwrap_or_else(|e| bail(&stage, e));
+    put_in_place(&stage, &out).unwrap_or_else(|e| bail(&stage, e));
+    // a copy next to the builds, for trying it out
+    let _ = std::fs::copy(out.join(format!("Sprawl-Setup-{v}.exe")), Path::new("target").join(format!("Sprawl-Setup-{v}.exe")));
     println!("Sprawl {v} is ready in {} (commit {commit})", out.display());
 }
 
 fn publish() {
     let v = version();
     let out = dist(&v);
-    if !out.join(SIGNATURE).exists() {
-        fail(format!("{} is not built; run `build` first", out.display()));
-    }
-    if !out.join(HUB_TXT).exists() {
-        fail(format!("{} has no {HUB_TXT} (built before Hub support); run `build` again", out.display()));
-    }
-    if !out.join(NOTES_FILE).exists() {
-        fail(format!("{} has no {NOTES_FILE}; run `build` again", out.display()));
-    }
+    publish_checks(&out, &v, &sprawl_install::PUBLIC_KEYS).unwrap_or_else(|e| fail(e));
     let tag = format!("v{v}");
     // A copy that already has this version never takes it again (an update has to be strictly
     // newer), so a release is never replaced: the version goes up instead.
@@ -395,7 +457,8 @@ fn publish() {
     if built != head {
         fail(format!("{} was built from {built}, but HEAD is now {head}; check out that commit or run `build` again", out.display()));
     }
-    let assets = release_assets(&out, &v);
+    // the files about to be uploaded, checked again right before the upload
+    let assets = publish_checks(&out, &v, &sprawl_install::PUBLIC_KEYS).unwrap_or_else(|e| fail(e));
     let mut cmd = Command::new("gh");
     // the tag goes on the commit that was built, not on whatever main points at
     cmd.args(["release", "create", &tag, "--repo", REPO, "--target", &built, "--title", &format!("Sprawl {v}"), "--notes-file"]).arg(out.join(NOTES_FILE));
