@@ -693,13 +693,10 @@ impl Built {
                 continue;
             }
             let Slot::Pref(key) = slot else {
-                match slot {
-                    // the AI rows (shown as the draft of a provider that is saved by the AI
-                    // step), MCP's Copy and Add folder: each says when it returns
-                    Slot::Act(Act::NotWired(why)) => {
-                        self.form.set_disabled(id, Some(unwired_reason(why).into()));
-                    }
-                    _ => {}
+                // the AI rows (shown as the draft of a provider that is saved by the AI step),
+                // MCP's Copy and Add folder: each says when it returns
+                if let Slot::Act(Act::NotWired(why)) = slot {
+                    self.form.set_disabled(id, Some(unwired_reason(why).into()));
                 }
                 continue;
             };
