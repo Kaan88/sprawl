@@ -23,7 +23,7 @@ fn avail(version: &str) -> Avail {
 
 type Written = Arc<Mutex<Vec<(String, String)>>>;
 
-/// A window that has started: its first frame is up, the wizard is done, and a look is the
+/// A window that has started: its first frame is up and a look is the
 /// fixed `answer`, counted in the second value. What the settings writer is asked to write is
 /// the third.
 fn window(answer: Result<Option<Avail>, String>) -> (Next, Arc<AtomicUsize>, Written, std::sync::mpsc::Receiver<Msg>) {
@@ -49,7 +49,6 @@ fn window(answer: Result<Option<Avail>, String>) -> (Next, Arc<AtomicUsize>, Wri
         },
         |_| {},
     ));
-    n.page.settings.remember("wizard_done", "1");
     (n, looks, written, messages)
 }
 
@@ -178,7 +177,7 @@ fn the_daily_look_stays_quiet_twice_then_says_so_and_a_good_look_starts_over() {
 }
 
 #[test]
-fn the_automatic_look_needs_the_switch_the_wizard_and_a_run_that_may_go_online() {
+fn the_automatic_look_needs_the_switch_and_a_run_that_may_go_online_and_no_wizard() {
     let (mut n, _, _, _) = window(Ok(None));
     assert!(n.update_auto());
     assert!(n.update_auto(), "the switch is on by default");
@@ -189,8 +188,7 @@ fn the_automatic_look_needs_the_switch_the_wizard_and_a_run_that_may_go_online()
     assert!(!n.update_auto(), "working offline");
     n.page.settings.remember("offline", "0");
     n.page.settings.remember("wizard_done", "0");
-    assert!(!n.update_auto(), "the wizard is not done");
-    n.page.settings.remember("wizard_done", "1");
+    assert!(n.update_auto(), "the port has no wizard to wait for");
     n.profile = false;
     assert!(!n.update_auto(), "a timing run");
     n.profile = true;
@@ -230,16 +228,16 @@ fn a_switch_that_is_off_sends_nothing_at_start_or_a_day_later() {
 }
 
 #[test]
-fn the_wizard_holds_the_first_look_and_its_end_lets_it_go() {
+fn a_fresh_profile_with_no_wizard_done_gets_its_first_look_after_the_first_frame() {
     let (mut n, looks, _, messages) = window(Ok(None));
-    n.page.settings.remember("wizard_done", "0");
+    n.page.settings = Settings::default();
+    assert_eq!(n.page.settings.bool("wizard_done"), None);
+    n.drives_asked = false;
     let now = Instant::now();
     n.update_tick(now, |_| {});
-    assert!(nothing_was_asked(&looks), "nothing goes out before the user has seen the Network page");
-    n.update_tick(now + Duration::from_secs(60), |_| {});
-    assert!(nothing_was_asked(&looks));
-    n.page.settings.remember("wizard_done", "1");
-    n.update_tick(now + Duration::from_secs(120), |_| {});
+    assert!(nothing_was_asked(&looks), "not before the first frame");
+    n.drives_asked = true;
+    n.update_tick(now, |_| {});
     deliver(&mut n, &messages);
     assert_eq!(looks.load(Ordering::SeqCst), 1);
 }

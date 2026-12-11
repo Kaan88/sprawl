@@ -69,36 +69,33 @@ const SKIP_KEY: &str = "update_skip";
 const FAILS_KEY: &str = "update_fails";
 
 impl Next {
-    fn wizard_done(&self) -> bool {
-        self.page.settings.bool("wizard_done") == Some(true)
-    }
-
     /// Whether Work offline, or a sealed profile, keeps every request in.
     fn update_offline(&self) -> bool {
         self.page.settings.offline() || sprawl_advisor::offline()
     }
 
-    /// The automatic look may go out: the switch is on, not offline, not a timing run, and the
-    /// setup wizard is done (Astra R06: nothing goes out before the user has seen the Network
-    /// page).
+    /// The automatic look may go out: the switch is on, not offline, and not a timing run. The
+    /// port has no setup wizard (it is 2.1's), so nothing holds the first look for one: the
+    /// shared schedule can hold for a wizard, and 2.1's wizard should restore the hold here
+    /// (pass its `wizard_done` to `first_look` and `release`, and to `auto_allowed`).
     pub(crate) fn update_auto(&self) -> bool {
-        self.page.settings.bool("oUpdates").unwrap_or(true) && logic::auto_allowed(self.wizard_done()) && !self.update_offline() && self.profile && self.saves
+        self.page.settings.bool("oUpdates").unwrap_or(true) && !self.update_offline() && self.profile && self.saves
     }
 
-    /// Each frame and each "update" timer: the first look when the first frame is up, the held
-    /// look once the wizard is done, the daily one when due. `arm` sets the "update" timer.
+    /// Each frame and each "update" timer: the first look when the first frame is up, the
+    /// look, the daily one when due. `arm` sets the "update" timer.
     pub(crate) fn update_tick(&mut self, now: Instant, arm: impl FnOnce(Instant)) {
         if !self.updater.started && self.drives_asked && self.profile && self.bench.is_none() && !self.time {
             self.updater.started = true;
             self.updater.schedule.start(now);
-            if self.updater.schedule.first_look(self.update_auto(), self.wizard_done()) {
+            if self.updater.schedule.first_look(self.update_auto(), true) {
                 self.update_look(false);
             }
         }
         if !self.updater.started {
             return;
         }
-        self.updater.schedule.release(now, self.wizard_done());
+        self.updater.schedule.release(now, true);
         if self.updater.schedule.due(now, !self.updater.running && self.updater.avail.is_none()) && self.update_auto() {
             self.update_look(false);
         }

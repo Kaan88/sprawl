@@ -5757,7 +5757,7 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
 }
 
 /// The release notes the `--update-offer` picture shows (Markdown, as a release's body is).
-const UPDATE_OFFER_NOTES: &str = "## What's new\n- **Sprawl 2.0** runs on a new window toolkit\n- Search, Advisor and Cleaners keep their rules\n- Faster first paint\n- `Settings` has every section on one page\n\n## Fixes\n- The map keeps its place after a rescan\n- Cleaners lists what a clean-up would free before it runs\n- Recent searches stay on this PC";
+const UPDATE_OFFER_NOTES: &str = "- **Sprawl 2.0** runs on a new window toolkit\n- Search, Advisor and Cleaners keep their rules\n- Faster first paint\n- `Settings` has every section on one page\n\n## Fixes\n- The map keeps its place after a rescan\n- Cleaners lists what a clean-up would free before it runs\n- Recent searches stay on this PC";
 
 /// The jobs a picture shows in the activity pill: `scan=Games,filter,drives=E:;F:,cleanup=TabCleaners`.
 fn picture_running(spec: &str) -> Result<sprawl_shell::jobs::Running, String> {
