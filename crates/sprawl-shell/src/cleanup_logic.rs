@@ -48,6 +48,9 @@ pub struct Cleanup {
     running: Option<Running>,
     /// The last clean-up's result, shown until dismissed.
     done: Option<Done>,
+    /// How many results were set to show: the number of the one showing, which tells a later
+    /// result from it.
+    results: u64,
     /// What a pattern or keep-days item would free now, counted when the review opens (by path key).
     measured: std::collections::HashMap<String, u64>,
     measuring: Option<Receiver<(String, u64)>>,
@@ -242,6 +245,12 @@ impl Cleanup {
         self.done.as_ref()
     }
 
+    /// The number of the result showing (see [`Cleanup::set_done`]): what was said about one
+    /// result is told from a later one by it.
+    pub fn result_no(&self) -> u64 {
+        self.results
+    }
+
     /// The last clean-up's result, to change what it shows (a registry part put back).
     pub fn done_mut(&mut self) -> Option<&mut Done> {
         self.done.as_mut()
@@ -262,6 +271,9 @@ impl Cleanup {
 
     /// The result to show (a run's tally, or one made by hand), or None when it is dismissed.
     pub fn set_done(&mut self, done: Option<Done>) {
+        if done.is_some() {
+            self.results += 1;
+        }
         self.done = done;
     }
 

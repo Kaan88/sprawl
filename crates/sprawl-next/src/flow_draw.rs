@@ -424,6 +424,18 @@ pub fn said_with(note: Option<&str>, said: Option<&str>) -> Option<String> {
     }
 }
 
+/// The box under a result's rows, told `new` without a press while the result shows: `new` is
+/// added after what the box says (unless it says that last already), so the box never gets
+/// shorter. Shorter, it could pull the rows down under a resting pointer when the pane is
+/// scrolled to its end (round 2 of PR 34).
+pub fn below_with(old: Option<String>, new: &str) -> String {
+    match old {
+        Some(o) if o == new || o.ends_with(&format!("\n{new}")) => o,
+        Some(o) => format!("{o}\n{new}"),
+        None => new.to_string(),
+    }
+}
+
 // ---- the review sheet -------------------------------------------------------------------------
 
 /// What the sheet's list holds, row by row, so its height is known before it is drawn.

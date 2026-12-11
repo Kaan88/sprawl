@@ -247,8 +247,9 @@ fn what_comes_without_a_press_moves_no_put_back() {
                 continue;
             }
             assert_eq!(pg.note.as_deref(), above, "{what}: the note above the rows stays as it was");
+            // said last under the rows (a close that waited, said before it, stays above it)
             let below = pg.note_below.clone().unwrap_or_default();
-            assert!(below.starts_with(words), "{what}: said under the rows: {below:?}");
+            assert!(below.rsplit('\n').next().is_some_and(|l| l.starts_with(words)), "{what}: said under the rows: {below:?}");
             // the result dismissed (on the other tab: no press here): the bar's note now
             pg.cl.borrow_mut().cleanup.set_done(None);
             drawn_at(&mut pg, 1360.0, 860.0, 1.0);
@@ -256,6 +257,34 @@ fn what_comes_without_a_press_moves_no_put_back() {
         }
     }
     assert!(moved.is_empty(), "a Put back moved after (note above, trigger) {moved:?}");
+}
+
+/// Round 2 of PR 34: what was said under a result goes with that result, whichever tab
+/// dismisses it. Dismissed on the Cleaners tab and followed by a later result before the Advisor
+/// draws again, what was said last is the bar's note, never shown under the later result. While its result
+/// shows, something said later is added after it (the box never gets shorter without a press).
+#[test]
+fn what_was_said_under_a_result_goes_with_it() {
+    let mut pg = page(vec![]);
+    let (done, _) = three_parts();
+    pg.cl.borrow_mut().cleanup.set_done(Some(done));
+    drawn_at(&mut pg, 1360.0, 860.0, 1.0);
+    pg.say_unpressed("Uncompress didn't finish: the drive is full".into());
+    pg.say_unpressed("Uncompressed: the files are stored as before.".into());
+    assert_eq!(pg.note_below.as_deref(), Some("Uncompress didn't finish: the drive is full\nUncompressed: the files are stored as before."), "added after, never replaced");
+    drawn_at(&mut pg, 1360.0, 860.0, 1.0);
+    // the Cleaners tab dismisses it and a later clean-up ends; the Advisor hasn't drawn since
+    pg.cl.borrow_mut().cleanup.set_done(None);
+    let (later, _) = three_parts();
+    pg.cl.borrow_mut().cleanup.set_done(Some(later));
+    drawn_at(&mut pg, 1360.0, 860.0, 1.0);
+    assert!(pg.note_below.is_none(), "kept under the later result: {:?}", pg.note_below);
+    assert_eq!(pg.note.as_deref(), Some("Uncompressed: the files are stored as before."), "what was said last, the bar's note");
+    // said under the later result, it is that result's and stays under it
+    pg.note = None;
+    pg.say_unpressed("Uncompressed: the files are stored as before.".into());
+    drawn_at(&mut pg, 1360.0, 860.0, 1.0);
+    assert_eq!(pg.note_below.as_deref(), Some("Uncompressed: the files are stored as before."));
 }
 
 /// A press on the Advisor that changes what shows above a result's rows (here its note going)

@@ -534,9 +534,10 @@ pub struct CleanersPage {
     note_required: bool,
     note_first: bool,
     /// What the window refused without a press here while a clean-up's result showed: said
-    /// under the result's rows, where appearing or going moves no Put back; `note`, above them,
-    /// is left as it was. Gone with the next press, the next thing the window says, or the
-    /// result.
+    /// under the result's rows, where appearing moves no Put back; `note`, above them, is left
+    /// as it was. Gone only with the next press here or with the result: going (or getting
+    /// shorter) without a press, it could pull the rows down under the pointer when the pane is
+    /// scrolled to its end, so a later refusal is added after it (round 2 of PR 34).
     pub note_below: Option<String>,
     /// What the window said last (a command's answer): the footer's line, which this page has
     /// in its bar instead.
@@ -1808,19 +1809,20 @@ impl CleanersPage {
 
     // ---- what a press does ---------------------------------------------------------------
 
-    /// What shows above a clean-up result's rows (a press's note, what the flow said), or None
-    /// with no result showing.
-    fn above_result(&self) -> Option<Option<String>> {
-        self.cleanup.done().map(|_| crate::flow_draw::said_with(self.note.as_deref(), self.flow.said.as_deref()))
+    /// What shows around a clean-up result's rows: above them (a press's note, what the flow
+    /// said) and in the box under them; None with no result showing.
+    fn around_result(&self) -> Option<(Option<String>, Option<String>)> {
+        self.cleanup.done().map(|_| (crate::flow_draw::said_with(self.note.as_deref(), self.flow.said.as_deref()), self.note_below.clone()))
     }
 
     /// A press taken (its release on the same thing): what it does. True when the page changed.
-    /// One that changed what shows above a result's rows moved them under the pointer: the rest
-    /// of its click sequence is swallowed (`flow.rows_moved`, follow-up 2 to PR 24).
+    /// One that changed what shows above a result's rows moved them under the pointer, and so
+    /// may one that took the box under them away (the pane scrolled to its end): the rest of its
+    /// click sequence is swallowed (`flow.rows_moved`, follow-up 2 to PR 24).
     pub fn act(&mut self, hit: &Hit) -> bool {
-        let above = self.above_result();
+        let above = self.around_result();
         let changed = self.act_now(hit);
-        let now = self.above_result();
+        let now = self.around_result();
         if above.is_some() && now.is_some() && above != now {
             self.flow.rows_moved = true;
         }
@@ -2803,14 +2805,17 @@ impl Body for CleanersPage {
 
     fn show_said(&mut self, said: Option<&str>) {
         if self.window_note.as_deref() != said {
-            // a refusal goes when the window says something else; one above a result's rows
-            // stays until a press (going, it would move them under the pointer), one under
-            // them goes (follow-up 1 to PR 24)
-            if self.note_first && self.cleanup.done().is_none() {
-                self.note = None;
-                self.note_first = false;
+            // a refusal goes when the window says something else, but around a result's rows
+            // it stays until a press: above them going would move them under the pointer, and
+            // so would the box under them going with the pane scrolled to its end (follow-up 1
+            // to PR 24, round 2 of PR 34)
+            if self.cleanup.done().is_none() {
+                if self.note_first {
+                    self.note = None;
+                    self.note_first = false;
+                }
+                self.note_below = None;
             }
-            self.note_below = None;
             self.window_note = said.map(str::to_string);
             self.invalidate_hits();
             self.touch();
@@ -2820,9 +2825,10 @@ impl Body for CleanersPage {
     fn show_refusal(&mut self, reason: &str) {
         self.window_note = Some(reason.into());
         // with a result showing, said under its rows: above them it would move them under the
-        // pointer, with no press (follow-up 1 to PR 24)
+        // pointer, with no press (follow-up 1 to PR 24); after what the box says already, which
+        // stays (round 2 of PR 34)
         if self.cleanup.done().is_some() {
-            self.note_below = Some(reason.into());
+            self.note_below = Some(crate::flow_draw::below_with(self.note_below.take(), reason));
         } else {
             self.note = Some(reason.into());
             self.note_required = true;

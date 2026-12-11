@@ -1858,13 +1858,13 @@ fn put_back_rects(geo: &Geo) -> Vec<(u64, Rect)> {
 
 /// Follow-up 1 to PR 24: what the window tells this tab without a press moves no Put back
 /// while a clean-up's result shows, at scales 1 and 1.5. A refusal that comes then is said under
-/// the rows; the window's next message takes it away from there, and leaves a refusal note that
-/// was above the rows before the result came where it is (until a press).
+/// the rows; the window's next message leaves it there, and leaves a refusal note that was above
+/// the rows before the result came where it is (both until a press: round 2 of PR 34).
 #[test]
 fn what_the_window_says_moves_no_put_back_under_a_result() {
     let mut moved = Vec::new();
     for scale in [1.0, 1.5] {
-        for what in ["a refusal comes", "the next message drops one under the rows", "the next message drops one above the rows"] {
+        for what in ["a refusal comes", "the next message comes after one under the rows", "the next message drops one above the rows"] {
             let mut pg = writing_page();
             if what.ends_with("above the rows") {
                 // refused before the result came: the refusal note is first in the bar
@@ -1892,7 +1892,7 @@ fn what_the_window_says_moves_no_put_back_under_a_result() {
                 moved.push((scale, what));
                 continue;
             }
-            let below = if what == "a refusal comes" { Some("Preparing Tree View. Try again in a moment.") } else { None };
+            let below = if what.ends_with("above the rows") { None } else { Some("Preparing Tree View. Try again in a moment.") };
             assert_eq!(pg.note_below.as_deref(), below, "{what}");
         }
     }
@@ -1903,6 +1903,55 @@ fn what_the_window_says_moves_no_put_back_under_a_result() {
     assert_eq!(pg.bar_pieces().first().map(|p| p.text.as_str()), Some("Preparing Tree View. Try again in a moment."));
     pg.show_said(Some("Copied the path."));
     assert!(pg.note.is_none() && pg.note_below.is_none());
+}
+
+/// Round 2 of PR 34: with a result taller than the pane, scrolled to its end, what the window
+/// tells this tab without a press moves no Put back at scales 1 and 1.5: the box under the rows
+/// neither goes (the window's next message) nor gets shorter (a shorter refusal after a longer
+/// one), so the pane's end, and the rows, stay where they are. A press here takes the box away,
+/// and swallows the rest of its click sequence.
+#[test]
+fn what_the_window_says_moves_no_put_back_scrolled_to_the_end() {
+    const LONG: &str = "Sprawl can't do that while the drive is being read. It goes on by itself when the read ends; try again then, or press Stop on the read first if it should go now.";
+    const SHORT: &str = "Preparing Tree View. Try again in a moment.";
+    let mut moved = Vec::new();
+    for scale in [1.0, 1.5] {
+        for what in ["the window's next message", "a shorter refusal"] {
+            let mut pg = writing_page();
+            let (done, _) = crate::advisor_page::tests::three_parts();
+            pg.cleanup.set_done(Some(done));
+            pg.show_refusal(LONG);
+            pg.side_scroll = 1e6;
+            let (_, geo) = drawn_at(&mut pg, 1360.0, 620.0, scale);
+            assert!(geo.side_content > geo.side.h + 40.0, "the result is taller than the pane: {} in {}", geo.side_content, geo.side.h);
+            assert!((pg.side_scroll - (geo.side_content - geo.side.h)).abs() < 0.5, "scrolled to its end");
+            let before = put_back_rects(&geo);
+            assert_eq!(before.len(), 3);
+            if what == "a shorter refusal" {
+                pg.show_refusal(SHORT);
+            } else {
+                pg.show_said(Some("Copied the path."));
+            }
+            let (_, geo) = drawn_at(&mut pg, 1360.0, 620.0, scale);
+            if put_back_rects(&geo) != before {
+                moved.push((scale, what));
+            }
+        }
+    }
+    assert!(moved.is_empty(), "a Put back moved after {moved:?}");
+    // a press here (a rail row, which changes nothing above the rows) takes the box away: the
+    // rest of its sequence is swallowed
+    let mut pg = writing_page();
+    let (done, _) = crate::advisor_page::tests::three_parts();
+    pg.cleanup.set_done(Some(done));
+    pg.show_refusal(SHORT);
+    let (_, geo) = drawn_at(&mut pg, 1360.0, 620.0, 1.0);
+    let rail = geo.hits.iter().find_map(|(_, h)| matches!(h, Hit::Rail(_)).then(|| h.clone())).unwrap();
+    pg.flow.rows_moved = false;
+    let above = crate::flow_draw::said_with(pg.note.as_deref(), pg.flow.said.as_deref());
+    pg.act(&rail);
+    assert_eq!(crate::flow_draw::said_with(pg.note.as_deref(), pg.flow.said.as_deref()), above, "nothing above the rows changed");
+    assert!(pg.note_below.is_none() && pg.flow.rows_moved);
 }
 
 /// Follow-up 2 to PR 24: a press on this tab that changes what shows above a result's rows
