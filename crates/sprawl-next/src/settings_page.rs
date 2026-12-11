@@ -2204,6 +2204,37 @@ mod tests {
         assert_eq!(pick_look(&mut r, "accent", 0), Outcome::Redraw, "the dropdown is open at Custom colour: Enter keeps it");
     }
 
+    /// Settings > Scanning's administrator rows, as 1.0.16 shows them: Always run as administrator
+    /// is a live switch; the Windows menu and clean-up commands only while elevated (the store
+    /// they are kept in takes no other writer); the three whose features return in 2.1 show their
+    /// value, greyed with that reason, elevated or not.
+    #[test]
+    fn the_administrator_rows_are_live_only_where_this_build_acts_on_them() {
+        let why = |r: &mut Rig, key: &str| r.page.find_shown(|b| b.id_of(key).map(|id| b.form.disabled_reason(id).map(str::to_string))).unwrap_or_else(|| panic!("{key} is shown"));
+        for elevated in [false, true] {
+            let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+            r.page.draft.env.elevated = elevated;
+            open(&mut r, Sec::Scanning);
+            assert_eq!(why(&mut r, "oAlwaysAdmin"), None);
+            for key in crate::settings_data::ADMIN_LIVE {
+                assert_eq!(why(&mut r, key), (!elevated).then(|| crate::settings_data::ADMIN_ONLY.to_string()), "{key}");
+            }
+            for key in crate::settings_data::ADMIN_LATER {
+                assert_eq!(why(&mut r, key).as_deref(), Some("Returns in Sprawl 2.1."), "{key}");
+            }
+        }
+        // the store refused a change: the page says so in 1.0.16's words
+        let mut r = Rig::new((1360.0, 860.0), 1.0, true);
+        r.page.draft.env.elevated = true;
+        open(&mut r, Sec::Scanning);
+        r.toggle("adminShellMenu");
+        assert_eq!(r.page.value("adminShellMenu"), "1");
+        let save = r.page.button_rect("save");
+        assert_eq!(r.click(save), Outcome::Saved(vec!["adminShellMenu"]));
+        assert_eq!(r.page.note(), Some(("Not all settings could be applied: the windows menu (as administrator) is unchanged (this run does not change it).", true)));
+        assert_eq!(r.page.value("adminShellMenu"), "0", "the switch shows what the store holds");
+    }
+
     /// "Add Scan with Sprawl to Explorer" is a live switch: Save adds the entry (through the
     /// window's seam, a fake here) and nothing of it goes into the file; when it cannot be
     /// changed the page says so in 1.0.16's words and the switch shows the registry's state.

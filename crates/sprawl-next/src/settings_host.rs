@@ -152,8 +152,14 @@ pub fn with_saved(s: &Settings, from: &Settings, saved: &[&'static str]) -> Sett
 
 /// A picture's section (`--settings <id>`): its id, the settings shown and what the page is
 /// told of the system ([`Env::demo`]'s stand-ins). `treemap` is `map`; `<id>+folders` lists nine
-/// program folders, `<id>+drives` ten fixed drives (stand-ins), to see the lists paged.
+/// program folders, `<id>+drives` ten fixed drives (stand-ins), to see the lists paged, and
+/// `<id>+elevated` the page as Sprawl running as administrator shows it.
 pub fn picture_section(section: &str) -> (&str, Settings, Env) {
+    // `<id>+elevated`: as Sprawl running as administrator shows it (stand-ins: nothing is asked)
+    let (section, elevated) = match section.strip_suffix("+elevated") {
+        Some(id) => (id, true),
+        None => (section, false),
+    };
     let (id, folders, drives) = match (section.strip_suffix("+folders"), section.strip_suffix("+drives")) {
         (Some(id), _) => (id, true, false),
         (_, Some(id)) => (id, false, true),
@@ -166,6 +172,10 @@ pub fn picture_section(section: &str) -> (&str, Settings, Env) {
         s.set("programFolders", list.join(";"));
     }
     let mut env = Env::demo();
+    if elevated {
+        env.elevated = true;
+        env.admin = vec![("adminShellMenu", true), ("adminClaudeCode", true)];
+    }
     if drives {
         env.drives = (0..10u8).map(|i| (format!("{}:\\", (b'D' + i) as char), format!("Disk {}", i + 1))).collect();
     }
@@ -229,6 +239,9 @@ impl Next {
             body.hide();
         }
         let mut env = env(&self.page);
+        // Save writes the administrator permissions through the window's own store (the
+        // system's only in the window `main` makes)
+        env.admin_io = self.admin_io;
         // "Scan with Sprawl" is read, and Save adds or removes it, through the window's own seam
         // (the registry's only in the window `main` makes)
         env.menu = self.explorer_menu;
@@ -374,6 +387,12 @@ impl Next {
     /// units, the panes). A File Types pane hidden gives up the keyboard, as the menu's switch
     /// has it do. The light or dark saved, to show; None with no page open.
     pub(crate) fn take_saved(&mut self, view: &View, keys: &[&'static str]) -> Option<usize> {
+        // 1.0.16 applies the administrator switches at Save (`admin_flags`): a clean-up already
+        // running holds tool commands back from now on, not only from its next review. Read from
+        // the store as written (the store that does nothing reads off, the safe way)
+        if keys.contains(&crate::clean_flow::USER_TOOLS_KEY) {
+            sprawl_advisor::ELEVATED_USER_TOOLS.store((self.admin_io.get)(crate::clean_flow::USER_TOOLS_KEY), std::sync::atomic::Ordering::Relaxed);
+        }
         let sp = self.settings_open.as_ref()?;
         let written = sp.draft.settings.clone();
         // Explorer's menu is not in the file: Options ticks what the Save left in the registry

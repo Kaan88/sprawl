@@ -122,6 +122,9 @@ pub enum Took {
     /// The body took it, and asks the window to show tab `n` (the Advisor's Application caches
     /// open the Cleaners tab).
     Tab(usize),
+    /// The body took it, and asks the window to restart as administrator (the Advisor's "As
+    /// administrator" group).
+    RestartAdmin,
     /// The Advisor's direct "Delete..." of the finding at `path`, whose row is node `node` of the
     /// scan on screen: the window's manual Delete takes it (`deleting.rs`).
     Delete { node: usize, path: PathBuf },
@@ -410,6 +413,20 @@ pub trait Body {
         false
     }
 
+    /// Why Restart as Administrator waits for this body (a clean-up or an uncompress of its
+    /// runs: the restart ends this copy at once), else None.
+    fn restart_refusal(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// The Advisor's ticks, which a restart as administrator from it carries over. None: not the
+    /// Advisor.
+    fn restart_ticks(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    /// The ticks a restart as administrator brought, waiting for the new scan's first report.
+    fn carry_over(&mut self, _ticks: std::collections::HashSet<String>, _left: usize) {}
     /// The History panel's "Advisor > Growth" was pressed, and this body's tab is on show now: a
     /// body that has a Growth part shows it.
     fn show_growth(&mut self) {}
@@ -610,6 +627,14 @@ impl Slot {
         match self {
             Slot::Built(b) => b.background(),
             _ => Background::default(),
+        }
+    }
+
+    /// The slot's [`Body::restart_refusal`].
+    pub fn restart_refusal(&self) -> Option<&'static str> {
+        match self {
+            Slot::Built(b) => b.restart_refusal(),
+            _ => None,
         }
     }
 
