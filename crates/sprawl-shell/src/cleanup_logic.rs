@@ -35,6 +35,11 @@ pub struct Cleanup {
     /// External commands shown as runnable in the review, not just ticked.
     reviewed_tools: std::cell::RefCell<std::collections::HashMap<(PathBuf, String), Result<clean::ReviewedExternal, String>>>,
     reviewed_compressions: std::cell::RefCell<std::collections::HashMap<(PathBuf, String), Result<sprawl_advisor::remedies::ReviewedCompression, String>>>,
+    /// Privacy edits as the confirmation last showed them, by the finding's path
+    /// ([`Cleanup::note_edit_review`]): the database and the rows its Preview showed (the ceiling
+    /// the run takes), or why it said the edit would be held back. Only an edit shown with rows
+    /// runs ([`Cleanup::plan_run`]).
+    reviewed_edits: std::cell::RefCell<std::collections::HashMap<PathBuf, Result<(PathBuf, u64), String>>>,
     /// "These are my own files and I want them gone" is ticked.
     own_ok: bool,
     /// The ticks are the ones Sprawl chose.
@@ -121,6 +126,7 @@ impl Cleanup {
     pub fn begin_review(&mut self) {
         self.reviewed_tools.get_mut().clear();
         self.reviewed_compressions.get_mut().clear();
+        self.reviewed_edits.get_mut().clear();
         self.review = true;
     }
 
@@ -130,6 +136,7 @@ impl Cleanup {
         self.review = false;
         self.reviewed_tools.get_mut().clear();
         self.reviewed_compressions.get_mut().clear();
+        self.reviewed_edits.get_mut().clear();
         self.confirmation_selection = None;
         self.measuring = None;
     }
@@ -145,6 +152,7 @@ impl Cleanup {
         self.privacy_ok = false;
         self.reviewed_tools.get_mut().clear();
         self.reviewed_compressions.get_mut().clear();
+        self.reviewed_edits.get_mut().clear();
         self.confirmation_selection = Some(next);
         true
     }
@@ -162,6 +170,7 @@ impl Cleanup {
             self.single = None;
             self.armed = None;
             self.measuring = None;
+            self.reviewed_edits.get_mut().clear();
             self.gen += 1;
             return had;
         }
@@ -177,6 +186,8 @@ impl Cleanup {
         self.ai_ticked.clear();
         self.measured.clear();
         self.measuring = None;
+        // what a confirmation showed was for the report it was on
+        self.reviewed_edits.get_mut().clear();
         self.gen += 1;
         self.context = next;
         true
@@ -850,6 +861,14 @@ pub fn held_in_app(f: &Finding) -> Option<String> {
 /// Why the run would leave `f` as it is: [`held_in_app`], or a Recycle Bin it should go to
 /// that its drive doesn't have (a network drive). Sprawl never deletes for good instead.
 /// `bin_on`: Settings > Cleaning, "Send my own files to the Recycle Bin".
+/// A privacy edit's `action` held to `shown`, the rows its confirmation showed
+/// ([`Cleanup::edit_ceiling`]): never more than that. Anything else is left as it is.
+fn cap_edit(action: &mut Action, shown: Option<u64>) {
+    if let (Action::Edit { rows, .. }, Some(shown)) = (action, shown) {
+        *rows = (*rows).min(shown);
+    }
+}
+
 pub fn held_here(f: &Finding, bin_on: bool) -> Option<String> {
     held_in_app(f).or_else(|| {
         let why = goes_to_bin(f, bin_on).then(|| sprawl_advisor::recycle::no_bin(&f.path)).flatten()?;
@@ -1598,6 +1617,32 @@ impl Cleanup {
         }
     }
 
+    /// The confirmation showed the privacy edit `f` with `preview` (its Preview, None when it
+    /// couldn't be made): rows that would go, which become the run's ceiling for that database,
+    /// or a line saying it will be held back, which holds it. The last one shown counts; every
+    /// other finding is ignored.
+    pub fn note_edit_review(&self, f: &Finding, preview: Option<&clean::Preview>) {
+        let Some(Action::Edit { file, .. }) = &f.action else { return };
+        let shown = match preview {
+            Some(p) if p.rows > 0 && p.files > 0 && p.held.is_none() => Ok((file.clone(), p.rows)),
+            Some(p) => Err(p.held.clone().unwrap_or_else(|| "its files couldn't be read when the confirmation was shown".into())),
+            None => Err("its files couldn't be read when the confirmation was shown".into()),
+        };
+        self.reviewed_edits.borrow_mut().insert(f.path.clone(), shown);
+    }
+
+    /// The ceiling a run of the privacy edit `f` takes: the rows its confirmation showed, for
+    /// that database, while the review is open. Err: why it stays (held back there, or never
+    /// shown).
+    pub fn edit_ceiling(&self, f: &Finding) -> Result<u64, String> {
+        let Some(Action::Edit { file, .. }) = &f.action else { return Err("it isn't a database edit".into()) };
+        match self.reviewed_edits.borrow().get(&f.path) {
+            Some(Ok((shown, rows))) if self.review && shown == file && *rows > 0 => Ok(*rows),
+            Some(Err(why)) if self.review => Err(why.clone()),
+            _ => Err("the confirmation didn't show what it would take out: review it again".into()),
+        }
+    }
+
     /// Of the ticked findings, those the run may take as far as the review goes, and the
     /// reasons for the rest. A command held back on screen cannot become runnable behind that
     /// review, even if another instance removed a protection. The executor also checks current
@@ -1652,6 +1697,18 @@ impl Cleanup {
                 held.push(format!("{}: not cleaned. {}", f.title, sprawl_advisor::memory::keep_reason(keep)));
                 continue;
             }
+            // a privacy edit runs only as its confirmation showed it: with rows, for that
+            // database, which are its ceiling; one the confirmation held back stays
+            let edit_ceiling = match &f.action {
+                Some(Action::Edit { .. }) => match self.edit_ceiling(&f) {
+                    Ok(rows) => Some(rows),
+                    Err(why) => {
+                        held.push(format!("{}: not cleaned, {why}", f.title));
+                        continue;
+                    }
+                },
+                _ => None,
+            };
             // the same checks as when it was found, against this scan; a registry part has no
             // path in the tree: its own module reads the fixed keys again and backs them up. A
             // finding merely *named* registry.* without an executable action never skips this.
@@ -1671,10 +1728,11 @@ impl Cleanup {
                     }
                 }
             };
-            let Some((action, _)) = clean::action(&f) else {
+            let Some((mut action, _)) = clean::action(&f) else {
                 held.push(format!("{}: not cleaned, its command is not one Sprawl can run", f.title));
                 continue;
             };
+            cap_edit(&mut action, edit_ceiling);
             let reviewed = if let Some(command) = external_command(&f) {
                 let tools = self.reviewed_tools.borrow();
                 let Some(Ok(receipt)) = tools.get(&(f.path.clone(), command)).filter(|r| r.as_ref().is_ok_and(|r| r.matches_finding(&f))) else {
@@ -3591,6 +3649,57 @@ mod run_tests {
         let plan = c.plan_run(std::iter::once(good), &mut held, &t, &never, &clean::Spare::default(), &c.selection(false), |_| None, |_| None);
         assert!(plan.items().is_empty());
         assert_eq!(held, [format!("good: {said}")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra on PR 27, round 9 (round 10 #2): a held edit doesn't run. The confirmation's
+    /// Preview failed (a log beside the database, or its files unreadable), or was never shown:
+    /// the run is handed no work for that database, says why, and the database is byte for
+    /// byte as it was. Shown with rows, the edit takes those rows as its ceiling, while the
+    /// review is open and for that database only.
+    #[test]
+    fn a_held_edit_does_not_run() {
+        let dir = fixture("held-edit");
+        let db = dir.join("places.sqlite");
+        std::fs::write(&db, b"a history database").unwrap();
+        let before = std::fs::read(&db).unwrap();
+        let mut f = finding(&db, Risk::Amber, Remedy::Delete, Action::Edit { part: "privacy.firefox/history".into(), file: db.clone(), rows: 26 });
+        f.source = Source::Rule("privacy.firefox/history".into());
+        let t = rescan(&dir).unwrap();
+        let never = sprawl_advisor::safety::Never::default_list();
+        let plan = |c: &mut Cleanup| {
+            let mut held = Vec::new();
+            consent_to(c, false);
+            let p = c.plan_run(std::iter::once(f.clone()), &mut held, &t, &never, &clean::Spare::default(), &c.selection(false), |_| None, |_| None);
+            (p.work.len(), held)
+        };
+        let mut c = Cleanup::default();
+        c.begin_review();
+        let unclean = sprawl_advisor::privacy::UNCLEAN;
+        // shown held back, for a log beside it: held, in those words
+        c.note_edit_review(&f, Some(&clean::Preview { held: Some(unclean.to_string()), ..Default::default() }));
+        assert_eq!(plan(&mut c), (0, vec![format!("{}: not cleaned, {unclean}", f.title)]));
+        // shown with no files (they couldn't be read), or with no Preview at all
+        c.note_edit_review(&f, Some(&clean::Preview::default()));
+        assert_eq!(plan(&mut c), (0, vec![format!("{}: not cleaned, its files couldn't be read when the confirmation was shown", f.title)]));
+        c.note_edit_review(&f, None);
+        assert_eq!(plan(&mut c).0, 0);
+        // never shown in this review
+        c.begin_review();
+        assert_eq!(plan(&mut c), (0, vec![format!("{}: not cleaned, the confirmation didn't show what it would take out: review it again", f.title)]));
+        assert_eq!(std::fs::read(&db).unwrap(), before, "the database is byte for byte as it was");
+        // shown with rows: those are the ceiling, for that database, while the review is open
+        let shown = clean::Preview { files: 1, rows: 20, biggest: vec![(db.clone(), 18)], ..Default::default() };
+        c.note_edit_review(&f, Some(&shown));
+        assert_eq!(c.edit_ceiling(&f), Ok(20));
+        let mut action = f.action.clone().unwrap();
+        cap_edit(&mut action, c.edit_ceiling(&f).ok());
+        assert!(matches!(action, Action::Edit { rows: 20, .. }), "the run is handed the rows shown: {action:?}");
+        let mut other = f.clone();
+        other.action = Some(Action::Edit { part: "privacy.firefox/history".into(), file: dir.join("other.sqlite"), rows: 26 });
+        assert!(c.edit_ceiling(&other).is_err(), "another database isn't the one shown");
+        c.close_review();
+        assert!(c.edit_ceiling(&f).is_err(), "the review closed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

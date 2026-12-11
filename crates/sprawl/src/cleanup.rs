@@ -837,6 +837,9 @@ impl State {
                 _ => None,
             };
             let preview = sel.job(f).and_then(|j| j.preview(&spare, 0)).map(|(p, _)| p);
+            // what this shows is what a yes runs: an edit shown with rows runs with them as its
+            // ceiling; one shown as held back stays
+            self.advisor.cleanup.note_edit_review(f, preview.as_ref());
             let files: Vec<String> = preview.as_ref().map(|p| p.biggest.iter().map(|(p, b)| format!("{} ({})", p.display(), self.size(*b))).collect()).unwrap_or_default();
             let rows = preview.as_ref().map_or(0, |p| p.rows);
             let n = reg.map_or(0, |p| self.registry_values(p.id));

@@ -44,7 +44,7 @@ use crate::finding::{Action, Finding, Remedy, Risk, Source};
 
 pub(crate) mod edit;
 
-pub use edit::{backup_root, FORMS_VERSIONS, KEEP_BACKUPS, PLACES_VERSIONS};
+pub use edit::{backup_root, FORMS_VERSIONS, KEEP_BACKUPS, PLACES_VERSIONS, UNCLEAN};
 pub(crate) use edit::rows as edit_rows;
 
 /// The settings key the app stores the switch under, and passes in as `privacy_cleaners`.
