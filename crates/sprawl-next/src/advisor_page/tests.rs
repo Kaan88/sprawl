@@ -1520,3 +1520,31 @@ fn a_cleaners_read_that_comes_back_while_the_tab_is_away_waits() {
     assert!(shared.borrow_mut().poll());
     assert!(shared.borrow().own.is_some());
 }
+
+/// PR 27 round 5 on the Advisor: a count owed while one goes, with the ticks bound to the
+/// Advisor's report, is made by the Advisor's own poll for its report (the Cleaners tab's poll,
+/// whose read it isn't, leaves it to the Advisor): nothing stays owed.
+#[test]
+fn a_count_owed_for_the_advisors_report_is_made_by_its_poll() {
+    let mut pg = page(vec![cache()]);
+    reviewed(&mut pg);
+    assert!(pg.cl.borrow().cleanup.is_measuring());
+    {
+        let cl = pg.cl.clone();
+        let mut cl = cl.borrow_mut();
+        let cl = &mut *cl;
+        let a = pg.active_with(cl.recycle_on).unwrap();
+        clean_flow::measure(&mut cl.cleanup, &a, &cl.memory, &clean_flow::Live { sealed: true });
+    }
+    let mut made = false;
+    for _ in 0..500 {
+        pg.background_poll();
+        assert!(!pg.cl.borrow().flow.recount_owed, "taken by the Advisor's poll");
+        if !pg.cl.borrow().cleanup.is_measuring() {
+            made = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(made);
+}

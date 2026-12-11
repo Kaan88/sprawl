@@ -1080,6 +1080,68 @@ fn a_change_of_terms_drops_the_drawn_sheets_receipt() {
     assert!(b.c.edit_ceiling(&edit_finding()).is_err(), "the receipt went with the consents");
 }
 
+/// Pictures of the review sheet with PR 27's privacy rows: a database edit naming its side files
+/// and "Up to" its rows, one held because its browser didn't close cleanly, and a cookie set;
+/// dark and light, at 1x and 1.5x: the whole sheet page by page (1000 by 900), and the smallest
+/// window (900 by 560) scrolled to its end. Written to `SPRAWL_PICTURE_DIR`; run by hand.
+#[test]
+#[ignore = "pictures: run by hand with SPRAWL_PICTURE_DIR"]
+fn picture_the_sheets_privacy_rows() {
+    let Some(dir) = std::env::var_os("SPRAWL_PICTURE_DIR").map(PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    let clean = edit_finding();
+    let mut unclean = edit_finding();
+    unclean.path = nowhere().join(r"AppData\Roaming\Mozilla\Firefox\Profiles\work\places.sqlite");
+    unclean.title = "Firefox: Browsing history (work)".into();
+    unclean.set_action(Action::Edit { part: "privacy.firefox/history".into(), file: unclean.path.clone(), rows: 12 }, false);
+    let mut clean = clean;
+    clean.title = "Firefox: Browsing history (default-release)".into();
+    let cookies = privacy_finding();
+    let mut b = Bench::new(vec![cache()], vec![clean.clone(), unclean.clone(), cookies.clone()]);
+    b.review_all_in(&previewing(edit_preview()));
+    // each part as the executor's preview read it
+    let held = sprawl_advisor::clean::Preview { held: Some(sprawl_advisor::privacy::UNCLEAN.into()), ..Default::default() };
+    b.shown.parts.insert(key(&unclean.path), ShownPart { values: None, files: Vec::new(), rows: 0, preview: Some(held) });
+    let jar = cookies.path.clone();
+    let set = sprawl_advisor::clean::Preview { files: 2, biggest: vec![(jar.clone(), 20480), (PathBuf::from(format!("{}-journal", jar.display())), 0)], ..Default::default() };
+    b.shown.parts.insert(key(&cookies.path), ShownPart { files: set.biggest.clone(), rows: 0, values: None, preview: Some(set) });
+    b.c.toggle_privacy_ok();
+    let a = b.active();
+    let r = review(&b.c, &a, &b.memory, true, None, SystemTime::now(), &b.shown);
+    for dark in [true, false] {
+        for scale in [1.0f32, 1.5] {
+            for (w, h, end) in [(1000.0f32, 900.0f32, false), (900.0, 560.0, true)] {
+                let draw = |scroll: f32, out: Option<&Path>| {
+                    let mut gfx = mdshared_ui::gfx::Gfx::new();
+                    let mut bmp = mdshared_text::Bitmap::new((w * scale).round() as u32, (h * scale).round() as u32);
+                    let geo = {
+                        let mut p = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, scale);
+                        let (pal, ink) = (crate::look::palette(dark, false), crate::look::ink(dark));
+                        p.fill(mdshared_ui::gfx::Rect::new(0.0, 0.0, w, h), pal.page);
+                        let t = crate::cleaners_draw::tones(&pal, &ink, false);
+                        let mut k: crate::kit::Kit<crate::flow_draw::FlowHit> = crate::kit::Kit { p: &mut p, pal, t, hc: false, hits: Vec::new(), hover: None, held: None };
+                        let mut pane = crate::page::lay(w, h, true, crate::page::MapRoom::None).pane;
+                        pane.h = h - 10.0 - pane.y;
+                        crate::flow_draw::sheet(&mut k, pane, &r, &b.c, true, scroll, Some((500 << 30, 120 << 30)), "C:", None, &|s: &str| s.to_string())
+                    };
+                    if let Some(out) = out {
+                        bmp.write_png(out).unwrap();
+                    }
+                    geo
+                };
+                let geo = draw(0.0, None);
+                let last = (geo.content - geo.view.h).max(0.0);
+                // the whole sheet page by page at the larger size; its end at the smallest window
+                let scrolls: Vec<f32> = if end { vec![last] } else { (0..).map(|i| (i as f32 * (geo.view.h - 40.0)).min(last)).take_while(|&y| y < last).chain([last]).collect() };
+                for (i, scroll) in scrolls.into_iter().enumerate() {
+                    let name = format!("sheet-privacy-{}-{}x-{}-{}.png", if dark { "dark" } else { "light" }, scale, w as u32, if end { "end".to_string() } else { format!("p{i}") });
+                    draw(scroll, Some(&dir.join(name)));
+                }
+            }
+        }
+    }
+}
+
 // ---- what names a target is never cut short, at the smallest window ----------------------
 
 /// The Advisor's pane at the smallest window (900 by 560), as the window lays it out.
