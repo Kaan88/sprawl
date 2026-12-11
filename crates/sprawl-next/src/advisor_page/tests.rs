@@ -258,6 +258,41 @@ fn what_comes_without_a_press_moves_no_put_back() {
     assert!(moved.is_empty(), "a Put back moved after (note above, trigger) {moved:?}");
 }
 
+/// A press on the Advisor that changes what shows above a result's rows (here its note going)
+/// moves them under the pointer: the rest of its click sequence is swallowed, so a
+/// double-click's second press on a Put back puts nothing back; a single click then acts. A
+/// press that changes nothing above the rows sets nothing.
+#[test]
+fn a_press_that_moves_the_result_swallows_the_rest_of_its_sequence() {
+    let mut pg = page(vec![]);
+    let (done, ids) = three_parts();
+    pg.cl.borrow_mut().cleanup.set_done(Some(done));
+    pg.cl.borrow_mut().flow.restore_with = Some(restored_partial);
+    pg.note = Some(WHY_RUNNING.into());
+    drawn_at(&mut pg, 1360.0, 860.0, 1.0);
+    let before = put_back_rects(&pg);
+    let rail = pg.geo.hits.iter().find_map(|(r, h)| matches!(h, Hit::Rail(_)).then_some(*r)).unwrap();
+    press_at(&mut pg, rail, 1);
+    release_at(&mut pg, rail);
+    assert!(pg.note.is_none());
+    drawn_at(&mut pg, 1360.0, 860.0, 1.0);
+    assert_ne!(put_back_rects(&pg), before, "the note going moved the rows");
+    let r = hit_rect(&pg, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+    let n = restored();
+    press_at(&mut pg, r, 2);
+    release_at(&mut pg, r);
+    assert_eq!(restored(), n, "the second press puts nothing back");
+    press_at(&mut pg, r, 1);
+    release_at(&mut pg, r);
+    assert_eq!(restored(), n + 1, "a single click acts");
+    // a press that changes nothing above the rows sets nothing
+    pg.cl.borrow_mut().flow.put_back_at = None;
+    pg.cl.borrow_mut().flow.rows_moved = false;
+    press_at(&mut pg, rail, 1);
+    release_at(&mut pg, rail);
+    assert!(!pg.cl.borrow().flow.rows_moved);
+}
+
 /// Round 8 #1, kept as a second guard (round 9 #3): a press on a Put back button within the
 /// double-click time of a Put back that acted does nothing, at scales 1 and 1.5. A part that
 /// left some values keeps its button under the pointer: the double-click's second press, a

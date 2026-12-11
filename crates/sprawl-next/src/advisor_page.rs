@@ -1039,8 +1039,27 @@ impl AdvisorPage {
         matches!(h, Hit::Tick(_) | Hit::GroupTick(..) | Hit::TickSafe | Hit::Untick | Hit::GoalTick | Hit::Goal | Hit::Check | Hit::CleanOne | Hit::Review)
     }
 
+    /// What shows above a clean-up result's rows in the pane (this page's note, what the flow
+    /// said), or None with no result showing.
+    fn above_result(&self) -> Option<Option<String>> {
+        let cl = self.cl.borrow();
+        cl.cleanup.done().map(|_| crate::flow_draw::said_with(self.note.as_deref(), cl.flow.said.as_deref()))
+    }
+
     /// A press taken (its release on the same thing): what it does. True when the page changed.
+    /// One that changed what shows above a result's rows moved them under the pointer: the rest
+    /// of its click sequence is swallowed (`flow.rows_moved`, as on the Cleaners tab).
     pub fn act(&mut self, hit: &Hit) -> bool {
+        let above = self.above_result();
+        let changed = self.act_now(hit);
+        let now = self.above_result();
+        if above.is_some() && now.is_some() && above != now {
+            self.cl.borrow_mut().flow.rows_moved = true;
+        }
+        changed
+    }
+
+    fn act_now(&mut self, hit: &Hit) -> bool {
         // a note shows above the result's rows: Put back keeps it, so nothing moves under the
         // pointer (round 10)
         if !matches!(hit, Hit::Flow(FlowHit::RegBack(_))) {
