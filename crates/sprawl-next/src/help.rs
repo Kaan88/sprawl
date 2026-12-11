@@ -280,6 +280,7 @@ mod tests {
             ("Enter", table_keys::ENTER, vec![(K::Enter, Enter)], Mods::default()),
             ("*", "Expand the picked branch (Tree View)", vec![(K::Char('*'), ExpandBranch)], Mods::default()),
             ("Ctrl+A", "Pick all rows (Tree and File View)", vec![(K::Char('a'), SelectAll)], Mods { ctrl: true, ..Mods::default() }),
+            ("Ctrl+C", table_keys::COPY_FILES, vec![(K::Char('c'), CopyFiles)], Mods { ctrl: true, ..Mods::default() }),
             ("Esc", table_keys::ESC, vec![(K::Escape, Escape)], Mods::default()),
             ("Tab", "Move between the Search box and results", vec![(K::Tab, Tab)], Mods::default()),
             ("Space", "Toggle a pick (Search)", vec![(K::Space, TogglePick)], Mods::default()),
@@ -319,6 +320,21 @@ mod tests {
             assert_eq!(menus::shortcut(&KeyName::Escape, mods), None);
             assert_eq!(menus::shortcut(&KeyName::Enter, mods), None);
         }
+    }
+
+    /// Search's Ctrl+C (copy the picked results as files, PR 28) has its row on the card, in
+    /// 1.0.16's words, and one binding: no other row of the card has the key, and no menu
+    /// command dispatches it (the menu's Copy file and size info is Ctrl+Shift+C).
+    #[test]
+    fn search_ctrl_c_has_one_row_and_one_binding() {
+        let rows: Vec<_> = shortcut_columns().into_iter().flatten().flat_map(|(_, rows)| rows).collect();
+        let ctrl_c: Vec<_> = rows.iter().filter(|(keys, _)| *keys == "Ctrl+C").collect();
+        assert_eq!(ctrl_c, [&("Ctrl+C", "Copy the picked results as files (Search)")]);
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        assert_eq!(table_keys::key(&KeyName::Char('c'), ctrl), Some(Action::CopyFiles));
+        assert_eq!(table_keys::key(&KeyName::Char('c'), Mods::default()), Some(Action::Find), "a plain c still jumps to a name");
+        assert_eq!(menus::shortcut(&KeyName::Char('c'), ctrl), None);
+        assert!(table_keys::each_key_bound_once());
     }
 
     #[test]

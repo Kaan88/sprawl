@@ -17,6 +17,8 @@ pub enum Action {
     ExpandBranch,
     Menu,
     Find,
+    /// Ctrl+C on Search's results: the picked results on the clipboard as files.
+    CopyFiles,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +57,9 @@ pub const ENTER: &str = "Toggle a folder or open a Search result; Ctrl+Enter sho
 /// Esc's row: the lists', and a clean-up review's Back (one key, one row on the card).
 pub const ESC: &str = "Clear picks or return to the Search box; on a clean-up review, go back";
 
+/// Ctrl+C's row: Search's copy of the picked results as files (1.0.16's words).
+pub const COPY_FILES: &str = "Copy the picked results as files (Search)";
+
 const BINDINGS: &[Binding] = &[
     Binding {
         hint: "Shift+navigation keys",
@@ -73,6 +78,7 @@ const BINDINGS: &[Binding] = &[
     Binding { hint: "Enter", description: ENTER, input: Keys(&[(K::Enter, Enter)], Any) },
     Binding { hint: "*", description: "Expand the picked branch (Tree View)", input: Keys(&[(K::Char('*'), ExpandBranch)], Any) },
     Binding { hint: "Ctrl+A", description: "Pick all rows (Tree and File View)", input: Keys(&[(K::Char('a'), SelectAll)], Ctrl) },
+    Binding { hint: "Ctrl+C", description: COPY_FILES, input: Keys(&[(K::Char('c'), CopyFiles)], Ctrl) },
     Binding { hint: "Esc", description: ESC, input: Keys(&[(K::Escape, Escape)], Any) },
     Binding { hint: "Tab", description: "Move between the Search box and results", input: Keys(&[(K::Tab, Tab)], Any) },
     Binding { hint: "Space", description: "Toggle a pick (Search)", input: Keys(&[(K::Space, TogglePick)], Any) },
