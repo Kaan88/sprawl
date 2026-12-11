@@ -250,7 +250,7 @@ impl Next {
         std::thread::spawn(move || {
             post.send(Msg::Update(match look() {
                 Ok(Some(found)) => Answer::Found(found),
-                Ok(None) => Answer::Failed(ALL_USERS_NONE.into()),
+                Ok(None) => Answer::Latest,
                 Err(why) => Answer::Failed(why),
             }));
         });

@@ -123,8 +123,8 @@ impl Card {
             self.hover = false;
             return false;
         }
-        // only the all-users offer has a second button
-        let install = self.content == Content::AllUsers && self.install.w > 0.0;
+        // only the all-users offer draws a second button (no other card sets its place)
+        let install = self.install.w > 0.0;
         match event {
             // the keys answer the default: OK, or the offer's No
             Event::Key(key) if !key.repeat && matches!(key.name, Some(KeyName::Enter | KeyName::Escape | KeyName::Space)) => return true,
