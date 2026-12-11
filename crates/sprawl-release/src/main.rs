@@ -64,6 +64,16 @@ fn version() -> String {
 /// The CHANGELOG.md section for `v` (the text under `## <v>` up to the next `## `).
 fn notes(v: &str) -> String {
     let log = std::fs::read_to_string("CHANGELOG.md").unwrap_or_else(|_| fail("no CHANGELOG.md"));
+    let s = section(&log, v);
+    if s.is_empty() {
+        fail(format!("CHANGELOG.md has no `## {v}` section; write it first"));
+    }
+    s
+}
+
+/// The text of `log` under `## <v>` (the version may be in brackets, a date may follow) up to
+/// the next `## `, trimmed; empty when there is none.
+fn section(log: &str, v: &str) -> String {
     let mut out = Vec::new();
     let mut on = false;
     for line in log.lines() {
@@ -78,11 +88,7 @@ fn notes(v: &str) -> String {
             out.push(line);
         }
     }
-    let s = out.join("\n").trim().to_string();
-    if s.is_empty() {
-        fail(format!("CHANGELOG.md has no `## {v}` section; write it first"));
-    }
-    s
+    out.join("\n").trim().to_string()
 }
 
 fn run(cmd: &mut Command) {
@@ -436,6 +442,23 @@ mod tests {
         // anything else is a question that couldn't be asked, never a free pass
         assert!(release_exists(false, "could not connect to api.github.com").is_err());
         assert!(release_exists(false, "gh auth login required").is_err());
+    }
+
+    #[test]
+    fn this_version_has_its_changelog_section_and_a_one_line_summary() {
+        let v = env!("CARGO_PKG_VERSION");
+        let log = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("CHANGELOG.md")).unwrap();
+        let notes = section(&log, v);
+        assert!(!notes.is_empty(), "CHANGELOG.md has no `## {v}` section");
+        assert!(!notes.contains("\n## "), "the section stops at the next version");
+        // Hub's line: the section's first line, whole (not cut), and a sentence
+        let line = one_line(&notes);
+        assert_eq!(line, notes.lines().next().unwrap().trim());
+        assert!(line.ends_with('.') && !line.ends_with("..."), "{line}");
+        assert!(notes_for_file(&notes) == notes, "the notes fit notes.md whole");
+        // the heading's own forms
+        assert_eq!(section("## [1.2.3] — 2026-01-01\n\n- a\n## 1.2.2\n- b", "1.2.3"), "- a");
+        assert_eq!(section("## Unreleased\n- a\n", "1.2.3"), "");
     }
 
     #[test]
