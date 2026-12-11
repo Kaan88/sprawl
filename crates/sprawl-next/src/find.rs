@@ -123,11 +123,13 @@ pub fn scan(folder: &Path, skips: &[PathBuf]) -> Result<Place, String> {
 }
 
 /// Index the visible scan, retaining the tree for allocated sizes and date reads.
+#[cfg(test)]
 pub fn of_scan(tree: Arc<Tree>) -> Place {
     of_scan_until(tree, || true).expect("never stopped")
 }
 
 /// Stop work on an index that was superseded while being built.
+#[cfg(test)]
 pub fn of_scan_until(tree: Arc<Tree>, wanted: impl Fn() -> bool) -> Option<Place> {
     let scan_roots = sp::current_roots(Some(&tree));
     of_scan_with_roots(tree, scan_roots, wanted)
