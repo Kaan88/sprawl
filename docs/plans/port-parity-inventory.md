@@ -6,7 +6,7 @@ Read-only audit by a GPT-6.2 Sol worker of `v1.0.16` against `port/next-preview`
 |---|---|
 | 1 | PR 30, round 2 |
 | 2 | PR 31, in review |
-| 3 | PR 29, round 3 |
+| 3 | merged (PR 29, fadfe9e6) |
 | 4 | PR 28, round 2 |
 | 5 | not started |
 | 6 | building (Sol, `port/port-history-writer`) |
