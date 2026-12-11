@@ -1801,8 +1801,14 @@ impl State {
             Ok(b) => {
                 let xaml = self.advisor_foot_xaml();
                 match self.advisor.slot_foot.show(&b, &xaml, in_place) {
-                    Ok(s) => Some(s),
+                    Ok(s) => {
+                        // what the confirmation shows is on screen now: a yes runs that
+                        self.advisor.cleanup.shown_edit_reviews();
+                        Some(s)
+                    }
                     Err(e) => {
+                        // the review still on screen stays what a yes runs
+                        self.advisor.cleanup.unshown_edit_reviews();
                         eprintln!("advisor foot failed to load: {}", e.message());
                         // never silently: the old bar stays, and a press would look like it did nothing
                         crate::state::text(&self.root, "StatusText", &format!("Sprawl couldn't draw this part of the Advisor (a bug inside Sprawl: {}). Nothing was changed.", e.message()));
@@ -1816,7 +1822,10 @@ impl State {
                     }
                 }
             }
-            Err(_) => None,
+            Err(_) => {
+                self.advisor.cleanup.unshown_edit_reviews();
+                None
+            }
         };
         let whole = shown.whole;
         let pieces: Vec<crate::reconcile::Loaded> = shown.loaded.into_iter().chain(foot.into_iter().flat_map(|f| f.loaded)).collect();

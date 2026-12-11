@@ -40,6 +40,10 @@ pub struct Cleanup {
     /// the run takes), or why it said the edit would be held back. Only an edit shown with rows
     /// runs ([`Cleanup::plan_run`]).
     reviewed_edits: EditReceipts,
+    /// What the confirmation being drawn shows for each privacy edit, kept apart until it is on
+    /// screen ([`Cleanup::shown_edit_reviews`]); a draw that fails to load drops it
+    /// ([`Cleanup::unshown_edit_reviews`]), and the review still on screen stays in force.
+    drawn_edits: EditReceipts,
     /// "These are my own files and I want them gone" is ticked.
     own_ok: bool,
     /// The ticks are the ones Sprawl chose.
@@ -1621,10 +1625,11 @@ impl Cleanup {
         }
     }
 
-    /// The confirmation showed the privacy edit `f` with `preview` (its Preview, None when it
-    /// couldn't be made): rows that would go, which become the run's ceiling for that database,
-    /// or a line saying it will be held back, which holds it. The last one shown counts; every
-    /// other finding is ignored.
+    /// The confirmation being drawn shows the privacy edit `f` with `preview` (its Preview,
+    /// None when it couldn't be made): rows that would go, which become the run's ceiling for
+    /// that database, or a line saying it will be held back, which holds it. Nothing counts
+    /// until that confirmation is on screen ([`Cleanup::shown_edit_reviews`]); every other
+    /// finding is ignored.
     pub fn note_edit_review(&self, f: &Finding, preview: Option<&clean::Preview>) {
         let Some(Action::Edit { file, .. }) = &f.action else { return };
         let shown = match preview {
@@ -1632,7 +1637,19 @@ impl Cleanup {
             Some(p) => Err(p.held.clone().unwrap_or_else(|| "its files couldn't be read when the confirmation was shown".into())),
             None => Err("its files couldn't be read when the confirmation was shown".into()),
         };
-        self.reviewed_edits.borrow_mut().insert(f.path.clone(), shown);
+        self.drawn_edits.borrow_mut().insert(f.path.clone(), shown);
+    }
+
+    /// The confirmation just drawn is on screen: what it shows for each privacy edit is what a
+    /// yes runs, in place of what the one before showed.
+    pub fn shown_edit_reviews(&self) {
+        let drawn = std::mem::take(&mut *self.drawn_edits.borrow_mut());
+        *self.reviewed_edits.borrow_mut() = drawn;
+    }
+
+    /// The confirmation just drawn didn't load: the one still on screen stays what a yes runs.
+    pub fn unshown_edit_reviews(&self) {
+        self.drawn_edits.borrow_mut().clear();
     }
 
     /// The ceiling a run of the privacy edit `f` takes: the rows its confirmation showed, for
@@ -3682,11 +3699,14 @@ mod run_tests {
         let unclean = sprawl_advisor::privacy::UNCLEAN;
         // shown held back, for a log beside it: held, in those words
         c.note_edit_review(&f, Some(&clean::Preview { held: Some(unclean.to_string()), ..Default::default() }));
+        c.shown_edit_reviews();
         assert_eq!(plan(&mut c), (0, vec![format!("{}: not cleaned, {unclean}", f.title)]));
         // shown with no files (they couldn't be read), or with no Preview at all
         c.note_edit_review(&f, Some(&clean::Preview::default()));
+        c.shown_edit_reviews();
         assert_eq!(plan(&mut c), (0, vec![format!("{}: not cleaned, its files couldn't be read when the confirmation was shown", f.title)]));
         c.note_edit_review(&f, None);
+        c.shown_edit_reviews();
         assert_eq!(plan(&mut c).0, 0);
         // never shown in this review
         c.begin_review();
@@ -3695,6 +3715,8 @@ mod run_tests {
         // shown with rows: those are the ceiling, for that database, while the review is open
         let shown = clean::Preview { files: 1, rows: 20, biggest: vec![(db.clone(), 18)], ..Default::default() };
         c.note_edit_review(&f, Some(&shown));
+        assert!(c.edit_ceiling(&f).is_err(), "drawn, not yet on screen");
+        c.shown_edit_reviews();
         assert_eq!(c.edit_ceiling(&f), Ok(20));
         let mut action = f.action.clone().unwrap();
         cap_edit(&mut action, c.edit_ceiling(&f).ok());
@@ -3705,6 +3727,30 @@ mod run_tests {
         c.close_review();
         assert!(c.edit_ceiling(&f).is_err(), "the review closed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra on PR 27, round 11 #4: a receipt counts only once its review is on screen. A
+    /// confirmation showing the edit held is on screen; a new draw with rows fails to load: the
+    /// one on screen (held) stays what a yes runs.
+    #[test]
+    fn a_receipt_counts_only_once_its_review_is_shown() {
+        let db = PathBuf::from(r"C:\t\places.sqlite");
+        let mut f = finding(&db, Risk::Amber, Remedy::Delete, Action::Edit { part: "privacy.firefox/history".into(), file: db.clone(), rows: 26 });
+        f.source = Source::Rule("privacy.firefox/history".into());
+        let mut c = Cleanup::default();
+        c.begin_review();
+        let unclean = sprawl_advisor::privacy::UNCLEAN;
+        c.note_edit_review(&f, Some(&clean::Preview { held: Some(unclean.to_string()), ..Default::default() }));
+        c.shown_edit_reviews();
+        assert_eq!(c.edit_ceiling(&f), Err(unclean.to_string()));
+        // drawn again with rows, and the draw didn't load
+        c.note_edit_review(&f, Some(&clean::Preview { files: 1, rows: 26, biggest: vec![(db.clone(), 1)], ..Default::default() }));
+        c.unshown_edit_reviews();
+        assert_eq!(c.edit_ceiling(&f), Err(unclean.to_string()), "the review on screen still holds it");
+        // and a later draw that loads shows what it shows
+        c.note_edit_review(&f, Some(&clean::Preview { files: 1, rows: 26, biggest: vec![(db.clone(), 1)], ..Default::default() }));
+        c.shown_edit_reviews();
+        assert_eq!(c.edit_ceiling(&f), Ok(26));
     }
 
     /// What each refresh of the Keep list does, in turn: fails, or finds a new Keep.
