@@ -875,14 +875,7 @@ impl State {
                     if gen == self.tree_gen {
                         match result {
                             Ok(d) => {
-                                // the interrupted-link notice rides along in the same list and
-                                // is not a set of copies
-                                let n = d.findings.iter().filter(|f| f.source != sprawl_advisor::finding::Source::Rule(sprawl_advisor::dupes::INTERRUPTED.into())).count();
-                                self.advisor.dupes_note = Some(match (n, d.partial) {
-                                    (0, false) => "No duplicate files of 50 MB or more.".to_string(),
-                                    (0, true) => "Stopped before finding duplicates.".to_string(),
-                                    (_, p) => format!("{n} sets of duplicates: {} in copies beyond one of each{}.", crate::format::size(d.wasted), if p { " (stopped early: there may be more)" } else { "" }),
-                                });
+                                self.advisor.dupes_note = Some(sprawl_shell::advisor_follow::dupes_note(&d, crate::format::size));
                                 self.append_findings(d.findings);
                             }
                             Err(e) => self.advisor.dupes_note = Some(e),
@@ -1503,32 +1496,7 @@ impl State {
         let (Some(t), Some(r)) = (self.tree.clone(), self.advice()) else { return };
         let Some(g) = &r.growth else { return };
         let gen = r.tree;
-        let mut grew: Vec<(usize, usize, i64)> = g
-            .grew
-            .iter()
-            .filter(|w| w.delta > 0 && w.node < t.nodes.len())
-            .map(|w| {
-                let mut depth = 0;
-                let mut k = w.node;
-                while let Some(p) = t.nodes[k].parent {
-                    depth += 1;
-                    k = p;
-                }
-                (depth, w.node, w.delta)
-            })
-            .collect();
-        let max = grew.iter().map(|w| w.2).max().unwrap_or(1).max(1) as f64;
-        grew.sort();
-        let mut lens = vec![0u8; t.nodes.len()];
-        for (_, n, delta) in grew {
-            let share = delta as f64 / max;
-            let code = 10 + [0.05, 0.15, 0.35, 0.65].iter().filter(|&&s| share > s).count() as u8;
-            let mut stack = vec![n];
-            while let Some(k) = stack.pop() {
-                lens[k] = code;
-                stack.extend_from_slice(&t.nodes[k].children);
-            }
-        }
+        let lens = sprawl_shell::advisor_follow::growth_lens(&t, g);
         self.advisor.growth_lens = Some((gen, Arc::new(lens)));
     }
 
@@ -2378,21 +2346,9 @@ impl State {
         let pick = |g: Group| -> Vec<usize> {
             let mut l: Vec<usize> = (0..r.findings.len())
                 .filter(|&i| r.in_findings_list(i) && !r.findings[i].in_active_project() && r.findings[i].group() == g && !by_cleaners.contains(&i))
-                .filter(|&i| match o {
-                    Only::All => true,
-                    Only::Runnable => crate::cleanup::untickable(&r.findings[i], r.counted[i]).is_none(),
-                    Only::Decide => r.findings[i].risk == Risk::Orange,
-                    Only::Compressed => false,
-                })
+                .filter(|&i| o.allows(&r.findings[i], r.counted[i]))
                 .collect();
-            let gain = |i: usize| std::cmp::Reverse(r.findings[i].expected_gain());
-            match s {
-                Sort::Size => l.sort_by_key(|&i| gain(i)),
-                Sort::Recommended => l.sort_by_key(|&i| (self.advisor.memory.learning.priority(&r.findings[i]), r.findings[i].risk, std::cmp::Reverse((r.findings[i].confidence * 100.0) as i32), gain(i))),
-                // the surer first within a risk
-                Sort::Risk => l.sort_by_key(|&i| (r.findings[i].risk, std::cmp::Reverse((r.findings[i].confidence * 100.0) as i32), gain(i))),
-                Sort::Owner => l.sort_by_key(|&i| (r.findings[i].owner.clone().unwrap_or_else(|| "~".into()).to_lowercase(), gain(i))),
-            }
+            l.sort_by(|&a, &b| sprawl_shell::advisor_follow::compare(s, &self.advisor.memory.learning, &r.findings[a], &r.findings[b]));
             l
         };
         let list = pick(Group::Clean);
@@ -2515,31 +2471,8 @@ impl State {
     fn goal_plans(&self, r: &Report) -> Vec<sprawl_advisor::goal::OptionPlan> {
         let Some(need) = self.goal_bytes() else { return Vec::new() };
         let Some(tree) = self.active_tree() else { return Vec::new() };
-        let path = tree.path_of(sprawl_core::ROOT);
-        let text = path.to_string_lossy();
-        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-        let volume = text.chars().next().filter(|c| c.is_ascii_alphabetic() && text.get(1..2) == Some(":"));
-        let mut findings = r.findings.clone();
-        // the review's own figure for each, to choose the picks; an option's bytes, and whether
-        // they are only an upper bound, come from one call on its own picks together
-        // (`plan_figure`)
-        for f in &mut findings {
-            let (bytes, _) = self.review_size(f);
-            if f.gain.is_none() { f.bytes = bytes; }
-        }
-        let kept = self.advisor.memory.kept_paths();
-        let games: Vec<_> = r.games.iter().filter(|g| !sprawl_advisor::finding::other_account(&g.path, std::env::var_os("USERPROFILE").as_deref().map(std::path::Path::new))
-            && !self.advisor.memory.learning.managed_libraries.iter().any(|lib| sprawl_advisor::finding::within(&g.path, lib))
-            && self.advisor.memory.hides(&g.path).is_none()
-            && !kept.iter().any(|k| sprawl_advisor::finding::within(k, &g.path) || sprawl_advisor::finding::within(&g.path, k))).cloned().collect();
-        // Respect the same current gates as a tick in the list, before suggesting an option.
-        let counted: Vec<bool> = findings.iter().enumerate().map(|(i, f)| r.counted.get(i).copied().unwrap_or(false)
-            && !r.quiet.contains(&crate::cleanup::key(&f.path))
-            && crate::cleanup::untickable(f, true).is_none() && crate::cleanup::held_in_app(f).is_none()).collect();
-        let drives = volume.map(|v| sprawl_advisor::goal::destinations(v, &sprawl_advisor::hidden::fixed_drives())).unwrap_or_default();
-        let bin_on = self.recycle_on();
-        let figure = |picked: &[usize]| self.advisor.cleanup.plan_figure(&picked.iter().map(|&i| &r.findings[i]).collect::<Vec<_>>(), bin_on);
-        sprawl_advisor::goal::options(&findings, &counted, &figure, &games, &drives, volume, need)
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        sprawl_shell::advisor_follow::goal_plans(r, &tree.path_of(sprawl_core::ROOT), &self.advisor.memory, home.as_deref(), &|f| self.review_size(f).0, &|picked| self.advisor.cleanup.plan_figure(&picked.iter().map(|&i| &r.findings[i]).collect::<Vec<_>>(), self.recycle_on()), need, &sprawl_shell::advisor_follow::fixed_destinations)
     }
 
     fn goal_options_xaml(&self, r: &Report) -> String {
@@ -2732,32 +2665,7 @@ impl State {
         let gen = self.tree_gen;
         let Some(t) = self.tree.clone() else { return };
         let Some(r) = self.advisor.report.as_mut().filter(|r| r.tree == gen) else { return };
-        // the duplicates of an earlier search go, and the files the scan only guessed at (A3):
-        // this search has read them (copies of whole folders stay: it doesn't compare folders)
-        let keep: Vec<bool> = r
-            .findings
-            .iter()
-            .map(|f| {
-                f.source != Source::Rule("remedy.duplicates".into())
-                    && f.source != Source::Rule(sprawl_advisor::dupes::LIKELY.into())
-                    && f.source != Source::Rule(sprawl_advisor::dupes::INTERRUPTED.into())
-            })
-            .collect();
-        let mut k = keep.iter();
-        r.findings.retain(|_| *k.next().unwrap_or(&true));
-        let mut k = keep.iter();
-        r.nodes.retain(|_| *k.next().unwrap_or(&true));
-        let mut k = keep.iter();
-        r.counted.retain(|_| *k.next().unwrap_or(&true));
-        // the user's decisions count for these too
-        let (list, hidden) = self.advisor.memory.filter(list);
-        let Some(r) = self.advisor.report.as_mut().filter(|r| r.tree == gen) else { return };
-        r.kept.extend(hidden);
-        for f in list {
-            r.nodes.push(sprawl_advisor::find_path(&t, &f.path));
-            r.counted.push(true);
-            r.findings.push(f);
-        }
+        sprawl_shell::advisor_follow::append_findings(r, &t, &self.advisor.memory, list);
         self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
         self.advisor.open = None;
         self.advisor.in_use = None;
@@ -2769,27 +2677,8 @@ impl State {
     fn merge_growth(&mut self) {
         let gen = self.tree_gen;
         let Some(t) = self.tree.clone() else { return };
-        let Some(r) = self.advisor.report.as_ref().filter(|r| r.tree == gen) else { return };
-        let Some(g) = r.growth.as_ref() else { return };
-        let id = Source::Rule(sprawl_advisor::growth::ID.into());
-        if r.findings.iter().any(|f| f.source == id || f.evidence.iter().any(|e| e.starts_with("Grew by "))) {
-            return;
-        }
-        let list = sprawl_advisor::growth::findings(g, &t, std::time::SystemTime::now());
-        let (list, hidden) = self.advisor.memory.filter(list);
         let Some(r) = self.advisor.report.as_mut().filter(|r| r.tree == gen) else { return };
-        r.kept.extend(hidden);
-        let key = |p: &std::path::Path| p.to_string_lossy().to_lowercase();
-        for gf in list {
-            if let Some(f) = r.findings.iter_mut().find(|f| key(&f.path) == key(&gf.path)) {
-                let at = f.evidence.len().min(1);
-                f.evidence.insert(at, gf.evidence[0].clone());
-                continue;
-            }
-            r.nodes.push(sprawl_advisor::find_path(&t, &gf.path));
-            r.counted.push(true);
-            r.findings.push(gf);
-        }
+        sprawl_shell::advisor_follow::merge_growth(r, &t, &self.advisor.memory, std::time::SystemTime::now());
         self.advisor.cleanup.findings_changed(&r.findings, &mut r.counted);
     }
 

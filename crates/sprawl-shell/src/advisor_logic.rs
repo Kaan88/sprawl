@@ -39,7 +39,7 @@ pub enum Section {
     Memory,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Sort {
     #[default]
     Recommended,
@@ -49,7 +49,7 @@ pub enum Sort {
 }
 
 /// Which findings the list shows.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Only {
     #[default]
     All,
