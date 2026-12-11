@@ -507,9 +507,22 @@ pub fn current_root(tree: Option<&Tree>) -> Option<String> {
     tree.filter(|t| t.root_path.as_os_str() != sprawl_core::MULTIPLE).map(|t| norm(&t.root_path))
 }
 
+/// Every path covered by the unfiltered scan on screen.
+pub fn current_roots(tree: Option<&Tree>) -> Vec<String> {
+    tree.map_or_else(Vec::new, |tree| tree.component_roots().iter().map(|path| norm(path)).collect())
+}
+
+pub fn overlaps_roots(path: &str, roots: &[String]) -> bool {
+    roots.iter().any(|root| within(path, root) || within(root, path))
+}
+
 /// Fixed drives offered beyond the scan on screen.
 pub fn offered_drives(fixed: Vec<String>, cur: Option<&str>) -> Vec<String> {
     fixed.into_iter().filter(|d| cur.is_none_or(|c| norm(Path::new(d)) != c)).collect()
+}
+
+pub fn offered_drives_for_roots(fixed: Vec<String>, roots: &[String]) -> Vec<String> {
+    fixed.into_iter().filter(|d| !roots.contains(&norm(Path::new(d)))).collect()
 }
 
 /// A row's value for the sort, comparable across places (and with the scan's rows), the way

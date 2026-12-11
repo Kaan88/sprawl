@@ -206,6 +206,12 @@ pub(crate) struct Advisor {
     pub(crate) put_back_at: Option<(std::time::Instant, u32)>,
 }
 
+/// How late after a Put back that acted a press may be handled and still be held by its own
+/// input time ([`Advisor::reg_click`]): longer than any stall of the UI thread a Put back makes
+/// (its restore and the result drawn again), short enough that a message clock that stopped or
+/// went back holds Put back only for a moment.
+pub(crate) const PUT_BACK_LATE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Whether a key-down on a Put back button is ignored: a repeat of a key held down
 /// (`KeyStatus.WasKeyDown`), so a held Enter puts back one part at most.
 pub(crate) fn reg_key_ignored(was_key_down: bool) -> bool {
@@ -228,12 +234,16 @@ impl Advisor {
     /// for input of time `input` (ms, `GetMessageTime`): the record it acts on. None when the
     /// record is gone or put back, or when the press came within `sequence` (the double-click
     /// time) of a Put back that acted, by the input's own time or by when it was handled (a
-    /// press handled late still counts by when it was made; either one holds it). One that acts
-    /// starts a new sequence.
+    /// press handled late still counts by when it was made; either one holds it). The input's
+    /// own time holds a press only while it is handled within [`PUT_BACK_LATE`] of the Put back
+    /// that acted: a message clock that stopped or went back can't refuse Put back for good.
+    /// One that acts starts a new sequence.
     pub(crate) fn reg_click(&mut self, id: &RegId, now: std::time::Instant, input: u32, sequence: std::time::Duration) -> Option<sprawl_advisor::regclean::Done> {
         let within = self.put_back_at.is_some_and(|(at, at_input)| {
-            // a press timed before the last one (a clock that went back) counts as within
-            now.saturating_duration_since(at) < sequence || i64::from(input.wrapping_sub(at_input) as i32) < sequence.as_millis() as i64
+            let handled = now.saturating_duration_since(at);
+            // a press timed before the last one (a clock that went back), or at the same time (a
+            // clock that didn't move), counts as within, until the bound
+            handled < sequence || (handled < PUT_BACK_LATE.max(sequence) && i64::from(input.wrapping_sub(at_input) as i32) < sequence.as_millis() as i64)
         });
         if within {
             return None;
@@ -4319,6 +4329,16 @@ mod reg_back_tests {
         assert_eq!(a.reg_click(&id("second"), t0 + Duration::from_millis(1000), m0.wrapping_add(1000), dbl).map(|r| r.part), Some("registry.second".to_string()));
         // a press handled within the time of that one, whatever its own time says: held
         assert!(a.reg_click(&id("third"), t0 + Duration::from_millis(1100), m0.wrapping_add(9000), dbl).is_none());
+        // Fable on PR 24: a message clock that stopped (every press at the same input time)
+        // holds Put back only until the bound, then a press acts by when it was handled
+        let t1 = t0 + Duration::from_millis(1000);
+        let m1 = m0.wrapping_add(1000);
+        let late = super::PUT_BACK_LATE;
+        assert!(a.reg_click(&id("third"), t1 + late - Duration::from_millis(1), m1, dbl).is_none(), "within the bound: held, failing safe");
+        assert!(a.reg_click(&id("third"), t1 + late - Duration::from_millis(1), m1.wrapping_sub(5), dbl).is_none(), "a clock that went back: held");
+        assert_eq!(a.reg_click(&id("third"), t1 + late, m1, dbl).map(|r| r.part), Some("registry.third".to_string()), "past the bound: acts");
+        // and that one starts a new sequence: the next press at the same stuck time is held
+        assert!(a.reg_click(&id("second"), t1 + late + Duration::from_millis(600), m1, dbl).is_none());
         let xaml = crate::cleanup::registry_rows(a.cleanup.done().unwrap());
         assert!(xaml.contains(r#"x:Name="AdvRegBack2" Content="Put back" ClickMode="Press""#), "{xaml}");
     }

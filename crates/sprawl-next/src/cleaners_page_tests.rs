@@ -655,6 +655,20 @@ fn painted(pg: &mut CleanersPage, w: f32, h: f32, dark: bool, focused: bool) -> 
     (pane, pg.geo.clone(), bmp)
 }
 
+/// [`drawn`] at the window's DPI `scale`, dark.
+fn drawn_at(pg: &mut CleanersPage, w: f32, h: f32, scale: f32) -> (Rect, Geo) {
+    let mut gfx = Gfx::new();
+    let mut bmp = mdshared_text::Bitmap::new((w * scale) as u32, (h * scale) as u32);
+    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+    let (pal, ink) = (look::palette(true, false), look::ink(true));
+    let view = View { w, h, active: true, maximized: false, caret_on: false, bar_active: false };
+    let f = Frame { view: &view, pal: &pal, ink: &ink, high_contrast: false, icon_face: false, tree: None, focused: true, whole: None, began: None, scan_id: 0, scanning: false, filtered: false };
+    let mut pane = crate::page::lay(w, h, true, crate::page::MapRoom::None).pane;
+    pane.h = h - 10.0 - pane.y;
+    crate::cleaners_draw::draw(pg, &mut p, pane, &f);
+    (pane, pg.geo.clone())
+}
+
 fn hit_rect(geo: &Geo, h: &Hit) -> Option<Rect> {
     geo.hits.iter().find(|(_, x)| x == h).map(|(r, _)| *r)
 }
@@ -2028,6 +2042,178 @@ fn a_read_under_the_result_moves_no_put_back() {
         assert_ne!(geo.rail.y, summary_before, "{what}: at this width the legend wraps differently for the two reads");
     }
     assert!(moved.is_empty(), "a Put back moved after {moved:?}");
+}
+
+/// Fable on PR 24: the summary's legend is cut to the lines that fit only while the summary's
+/// height is held under a clean-up's result. Not held, at scales 1, 1.25, 1.5 and 1.75 and at
+/// widths where the legend takes one line and two, every line draws, the last one included
+/// (its snapped place may end a hair past the unsnapped height it was given). A result shown
+/// over the same legend keeps every line too.
+#[test]
+fn the_legends_last_line_draws_whenever_the_summary_is_its_own() {
+    let mut cut = Vec::new();
+    let mut lines = BTreeSet::new();
+    for scale in [1.0, 1.25, 1.5, 1.75] {
+        for w in (560..=1400).step_by(20) {
+            let w = w as f32;
+            let mut pg = page();
+            pg.take(own_of(report_of(OWN_GEN + 2, five_kinds(), Vec::new())));
+            let (_, geo) = drawn_at(&mut pg, w, 860.0, scale);
+            assert_eq!(geo.legend.len(), 5, "x{scale} {w}: five kinds");
+            let tops: BTreeSet<i32> = geo.legend.iter().filter(|r| r.w > 0.0).map(|r| r.y.round() as i32).collect();
+            lines.insert(tops.len());
+            if geo.legend.iter().any(|r| r.w <= 0.0) {
+                cut.push((scale, w, "its own"));
+            }
+            // a result shown over the same legend: held at the height it was given
+            let (done, _) = crate::advisor_page::tests::three_parts();
+            pg.cleanup.set_done(Some(done));
+            let (_, geo) = drawn_at(&mut pg, w, 860.0, scale);
+            if geo.legend.iter().any(|r| r.w <= 0.0) {
+                cut.push((scale, w, "held"));
+            }
+        }
+    }
+    assert!(cut.is_empty(), "a legend line was not drawn at {cut:?}");
+    assert!(lines.contains(&1) && lines.contains(&2), "one line and two were drawn: {lines:?}");
+}
+
+/// Every Put back button on the page as drawn, by its part, with its place.
+fn put_back_rects(geo: &Geo) -> Vec<(u64, Rect)> {
+    geo.hits.iter().filter_map(|(r, h)| match h { Hit::Flow(FlowHit::RegBack(id)) => Some((*id, *r)), _ => None }).collect()
+}
+
+/// Follow-up 1 to PR 24: what the window tells this tab without a press moves no Put back
+/// while a clean-up's result shows, at scales 1 and 1.5. A refusal that comes then is said under
+/// the rows; the window's next message leaves it there, and leaves a refusal note that was above
+/// the rows before the result came where it is (both until a press: round 2 of PR 34).
+#[test]
+fn what_the_window_says_moves_no_put_back_under_a_result() {
+    let mut moved = Vec::new();
+    for scale in [1.0, 1.5] {
+        for what in ["a refusal comes", "the next message comes after one under the rows", "the next message drops one above the rows"] {
+            let mut pg = writing_page();
+            if what.ends_with("above the rows") {
+                // refused before the result came: the refusal note is first in the bar
+                pg.show_refusal("Preparing Tree View. Try again in a moment.");
+            }
+            let (done, _) = crate::advisor_page::tests::three_parts();
+            pg.cleanup.set_done(Some(done));
+            if what.ends_with("under the rows") {
+                pg.show_refusal("Preparing Tree View. Try again in a moment.");
+                if pg.note_below.is_none() || pg.note.is_some() {
+                    moved.push((scale, "a refusal under a result went above its rows"));
+                    continue;
+                }
+            }
+            let (_, geo) = drawn_at(&mut pg, 1360.0, 860.0, scale);
+            let before = put_back_rects(&geo);
+            assert_eq!(before.len(), 3);
+            if what == "a refusal comes" {
+                pg.show_refusal("Preparing Tree View. Try again in a moment.");
+            } else {
+                pg.show_said(Some("Copied the path."));
+            }
+            let (_, geo) = drawn_at(&mut pg, 1360.0, 860.0, scale);
+            if put_back_rects(&geo) != before {
+                moved.push((scale, what));
+                continue;
+            }
+            let below = if what.ends_with("above the rows") { None } else { Some("Preparing Tree View. Try again in a moment.") };
+            assert_eq!(pg.note_below.as_deref(), below, "{what}");
+        }
+    }
+    assert!(moved.is_empty(), "a Put back moved when {moved:?}");
+    // with no result, a refusal is the bar's first note and the next message drops it, as before
+    let mut pg = writing_page();
+    pg.show_refusal("Preparing Tree View. Try again in a moment.");
+    assert_eq!(pg.bar_pieces().first().map(|p| p.text.as_str()), Some("Preparing Tree View. Try again in a moment."));
+    pg.show_said(Some("Copied the path."));
+    assert!(pg.note.is_none() && pg.note_below.is_none());
+}
+
+/// Round 2 of PR 34: with a result taller than the pane, scrolled to its end, what the window
+/// tells this tab without a press moves no Put back at scales 1 and 1.5: the box under the rows
+/// neither goes (the window's next message) nor gets shorter (a shorter refusal after a longer
+/// one), so the pane's end, and the rows, stay where they are. A press here takes the box away,
+/// and swallows the rest of its click sequence.
+#[test]
+fn what_the_window_says_moves_no_put_back_scrolled_to_the_end() {
+    const LONG: &str = "Sprawl can't do that while the drive is being read. It goes on by itself when the read ends; try again then, or press Stop on the read first if it should go now.";
+    const SHORT: &str = "Preparing Tree View. Try again in a moment.";
+    let mut moved = Vec::new();
+    for scale in [1.0, 1.5] {
+        for what in ["the window's next message", "a shorter refusal"] {
+            let mut pg = writing_page();
+            let (done, _) = crate::advisor_page::tests::three_parts();
+            pg.cleanup.set_done(Some(done));
+            pg.show_refusal(LONG);
+            pg.side_scroll = 1e6;
+            let (_, geo) = drawn_at(&mut pg, 1360.0, 620.0, scale);
+            assert!(geo.side_content > geo.side.h + 40.0, "the result is taller than the pane: {} in {}", geo.side_content, geo.side.h);
+            assert!((pg.side_scroll - (geo.side_content - geo.side.h)).abs() < 0.5, "scrolled to its end");
+            let before = put_back_rects(&geo);
+            assert_eq!(before.len(), 3);
+            if what == "a shorter refusal" {
+                pg.show_refusal(SHORT);
+            } else {
+                pg.show_said(Some("Copied the path."));
+            }
+            let (_, geo) = drawn_at(&mut pg, 1360.0, 620.0, scale);
+            if put_back_rects(&geo) != before {
+                moved.push((scale, what));
+            }
+        }
+    }
+    assert!(moved.is_empty(), "a Put back moved after {moved:?}");
+    // a press here (a rail row, which changes nothing above the rows) takes the box away: the
+    // rest of its sequence is swallowed
+    let mut pg = writing_page();
+    let (done, _) = crate::advisor_page::tests::three_parts();
+    pg.cleanup.set_done(Some(done));
+    pg.show_refusal(SHORT);
+    let (_, geo) = drawn_at(&mut pg, 1360.0, 620.0, 1.0);
+    let rail = geo.hits.iter().find_map(|(_, h)| matches!(h, Hit::Rail(_)).then(|| h.clone())).unwrap();
+    pg.flow.rows_moved = false;
+    let above = crate::flow_draw::said_with(pg.note.as_deref(), pg.flow.said.as_deref());
+    pg.act(&rail);
+    assert_eq!(crate::flow_draw::said_with(pg.note.as_deref(), pg.flow.said.as_deref()), above, "nothing above the rows changed");
+    assert!(pg.note_below.is_none() && pg.flow.rows_moved);
+}
+
+/// Follow-up 2 to PR 24: a press on this tab that changes what shows above a result's rows
+/// (here a note going) moves them under the pointer: the rest of its click sequence is
+/// swallowed, so a double-click's second press puts nothing back; a single click then acts.
+#[test]
+fn a_press_that_moves_the_result_swallows_the_rest_of_its_sequence() {
+    let mut pg = writing_page();
+    let (done, ids) = crate::advisor_page::tests::three_parts();
+    pg.cleanup.set_done(Some(done));
+    pg.flow.restore_with = Some(crate::advisor_page::tests::restored_partial);
+    pg.note = Some(WHY_BUSY.into());
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    let before = put_back_rects(&geo);
+    let rail = geo.hits.iter().find_map(|(r, h)| matches!(h, Hit::Rail(_)).then_some(*r)).unwrap();
+    press(&mut pg, rail);
+    release(&mut pg, rail);
+    assert!(pg.note.is_none());
+    assert!(pg.flow.rows_moved, "the rows moved under the pointer");
+    let (_, geo) = drawn(&mut pg, 1360.0, 860.0, true);
+    assert_ne!(put_back_rects(&geo), before, "the note going moved the rows");
+    let r = hit_rect(&geo, &Hit::Flow(FlowHit::RegBack(ids[1]))).unwrap();
+    let restored = crate::advisor_page::tests::restored();
+    pg.handle(&Event::Press { x: r.cx(), y: r.cy(), button: Button::Left, clicks: 2 });
+    release(&mut pg, r);
+    assert_eq!(crate::advisor_page::tests::restored(), restored, "the second press puts nothing back");
+    press(&mut pg, r);
+    release(&mut pg, r);
+    assert_eq!(crate::advisor_page::tests::restored(), restored + 1, "a single click acts");
+    // a press that changes nothing above the rows moves nothing
+    pg.flow.put_back_at = None;
+    pg.flow.rows_moved = false;
+    press(&mut pg, rail);
+    release(&mut pg, rail);
+    assert!(!pg.flow.rows_moved);
 }
 
 /// Round 9 #3 on this tab: the second guard. A part that left some values keeps its button

@@ -59,6 +59,9 @@ pub struct Cleanup {
     running: Option<Running>,
     /// The last clean-up's result, shown until dismissed.
     done: Option<Done>,
+    /// How many results were set to show: the number of the one showing, which tells a later
+    /// result from it.
+    results: u64,
     /// What an item would free now, counted by the run's own tests (by path key), with what it
     /// was counted in: shown as counted only while that is as it is now ([`Cleanup::counted`]).
     measured: std::collections::HashMap<String, Counted>,
@@ -310,6 +313,12 @@ impl Cleanup {
         self.done.as_ref()
     }
 
+    /// The number of the result showing (see [`Cleanup::set_done`]): what was said about one
+    /// result is told from a later one by it.
+    pub fn result_no(&self) -> u64 {
+        self.results
+    }
+
     /// The last clean-up's result, to change what it shows (a registry part put back).
     pub fn done_mut(&mut self) -> Option<&mut Done> {
         self.done.as_mut()
@@ -325,6 +334,9 @@ impl Cleanup {
 
     /// The result to show (a run's tally, or one made by hand), or None when it is dismissed.
     pub fn set_done(&mut self, done: Option<Done>) {
+        if done.is_some() {
+            self.results += 1;
+        }
         self.done = done;
     }
 }
@@ -2425,6 +2437,15 @@ impl Done {
         if !self.put_back(r) {
             self.registry_put_back.push((r.backup.clone(), r.part.clone()));
         }
+    }
+
+    /// What a Put back said, kept under the registry rows: one line for each part on the result
+    /// at most, the oldest going first, so pressing Put back again and again can't grow the list
+    /// (Fable on PR 24). The lines are under the rows, so none going moves a Put back.
+    pub fn say_registry(&mut self, said: String) {
+        self.registry_said.push(said);
+        let extra = self.registry_said.len().saturating_sub(self.registry.len().max(1));
+        self.registry_said.drain(..extra);
     }
 
     /// The run did something and left nothing to warn of.

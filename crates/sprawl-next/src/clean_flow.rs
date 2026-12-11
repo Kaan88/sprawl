@@ -976,7 +976,7 @@ pub fn act(c: &mut Cleanup, flow: &mut FlowState, hit: crate::flow_draw::FlowHit
                 Err(e) => format!("The backup couldn't be put back: {e}"),
             };
             if let Some(d) = c.done_mut() {
-                d.registry_said.push(said);
+                d.say_registry(said);
             }
         }
         FlowHit::PrivacyAgain => {

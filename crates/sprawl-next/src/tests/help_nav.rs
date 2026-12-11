@@ -50,7 +50,7 @@ fn finish_scan(n: &mut Next, subject: &str, method: sprawl_core::ScanMethod, can
     let mut tree = fixture_tree(subject, "one.txt");
     tree.method = method;
     let result = if fail { Err(std::io::Error::other("fixture failed")) } else { Ok(tree) };
-    n.scanned(n.scan_gen, ScanAnswer { root: None, volume: None, observed: Instant::now(), result }, &mut |_| {});
+    n.scanned(n.scan_gen, ScanAnswer { root: None, volume: None, combined_volumes: Vec::new(), confirmed: Default::default(), observed: Instant::now(), result }, &mut |_| {});
 }
 
 fn details_rows(n: &mut Next) -> Vec<(&'static str, String)> {
@@ -119,7 +119,7 @@ fn relative_scan_details_use_the_resolved_root_and_its_exclusions() {
     n.page.header.job = Some(Job { subject: relative, progress: progress.clone(), started: Instant::now() });
     n.skipping(n.scan_gen, progress, vec![skip.clone()]);
     let expected = tree.root_path.display().to_string();
-    n.scanned(n.scan_gen, ScanAnswer { root: None, volume: None, observed: Instant::now(), result: Ok(tree) }, &mut |_| {});
+    n.scanned(n.scan_gen, ScanAnswer { root: None, volume: None, combined_volumes: Vec::new(), confirmed: Default::default(), observed: Instant::now(), result: Ok(tree) }, &mut |_| {});
     let rows = details_rows(&mut n);
     assert_eq!(rows[0], ("Scanned", expected));
     assert!(rows.iter().any(|(label, words)| *label == "Skipped" && words.contains(skip.to_string_lossy().as_ref())));
@@ -248,7 +248,7 @@ fn startup_uses_saved_choices_and_restores_the_last_tab_written_at_close() {
     assert_eq!(reopened.page.tab, page::FILES_TAB);
 
     reopened.folders.push(dir.path().to_path_buf());
-    assert_eq!(reopened.apply_startup_settings(&saved, now).as_deref(), Some(dir.path()));
+    assert_eq!(reopened.apply_startup_settings(&saved, now), Some(Source::Folder(dir.path().to_path_buf())));
     assert_eq!(reopened.page.tab, page::TREE_TAB);
 }
 
