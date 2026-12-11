@@ -416,6 +416,12 @@ pub trait Body {
         None
     }
 
+    /// A text box of the body's has the keyboard and takes its editing keys (Delete among
+    /// them), whether or not the window draws its caret.
+    fn box_has_keyboard(&self) -> bool {
+        self.typing().is_some()
+    }
+
     /// The caret of the body's box that has the keyboard, blinking on the window's animator:
     /// whether it is shown now.
     fn caret(&mut self, _anim: &mut mdshared_ui::anim::Animator, _blink: Option<std::time::Duration>, _focused: bool) -> bool {
@@ -460,6 +466,14 @@ impl Slot {
     /// Whether the pane is drawn by `page.rs`'s Search page.
     pub fn is_search(&self) -> bool {
         matches!(self, Slot::Search)
+    }
+
+    /// The built body, when the slot has one, to read.
+    pub fn body_ref(&self) -> Option<&(dyn Body + 'static)> {
+        match self {
+            Slot::Built(b) => Some(b.as_ref()),
+            _ => None,
+        }
     }
 
     /// The built body, when the slot has one.

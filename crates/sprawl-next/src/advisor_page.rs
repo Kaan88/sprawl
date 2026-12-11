@@ -2155,6 +2155,11 @@ impl Body for AdvisorPage {
         }
     }
 
+    fn box_has_keyboard(&self) -> bool {
+        // its goal box draws its own caret (no `typing`), and takes the keys as `event` does
+        self.goal_focused && !self.sheet_open()
+    }
+
     fn paint(&mut self, p: &mut Painter, pane: Rect, f: &Frame) {
         self.settle_shown(f);
         self.bind_shown();

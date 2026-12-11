@@ -1038,8 +1038,9 @@ impl Next {
         if self.page.input.menu_open() || self.page.filter_input.menu_open() {
             return None;
         }
-        // Delete and Shift+Delete are a box's own editing keys while it has the keyboard
-        window_shortcut(event).filter(|(cmd, _)| !matches!(cmd, Cmd::Delete(_)) || !self.typing_box())
+        // Delete and Shift+Delete are a box's own editing keys while it has the keyboard: the
+        // window's boxes, or the shown page's (the Cleaners and Advisor goal boxes)
+        window_shortcut(event).filter(|(cmd, _)| !matches!(cmd, Cmd::Delete(_)) || !(self.typing_box() || self.page_box_has_keyboard()))
     }
 }
 
@@ -4276,6 +4277,14 @@ impl Next {
             return None;
         }
         self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()).and_then(|b| b.typing())
+    }
+
+    /// The shown tab's page has a text box with the keyboard, under the same conditions as
+    /// `body_box` (the page has the keyboard, no popup is open).
+    fn page_box_has_keyboard(&self) -> bool {
+        let p = &self.page;
+        !p.on_search() && !self.popup_open() && p.focus == Focus::Rows && !p.strip.is_active()
+            && p.slots.get(p.tab).and_then(|s| s.body_ref()).is_some_and(|b| b.box_has_keyboard())
     }
 
     /// Where the input method's window goes for the shown page's box.
@@ -10978,6 +10987,38 @@ mod tests {
         // a folder given at start, for Search
         let place = find::scan(dir.path(), &skips).unwrap();
         assert!(place.ix.len() > 1 && (0..place.ix.len() as u32).all(|id| place.ix.name(id) != "skip.bin"));
+    }
+
+    /// Delete and Shift+Delete are the Cleaners and Advisor goal boxes' own while one has the
+    /// keyboard: never the manual Delete's (1.0.16 took them from the window's boxes only).
+    #[test]
+    fn the_delete_key_is_a_page_goal_boxs_while_it_has_the_keyboard() {
+        let key = |shift: bool| Event::Key(mdshared_ui::host::KeyPress { name: Some(KeyName::Delete), mods: mdshared_ui::keys::Mods { shift, ..Default::default() }, text: None, repeat: false });
+        // the Cleaners goal box
+        let mut n = next();
+        let mut pg = cleaners(false);
+        let _ = cleaners_page::tests::draw_for(&mut pg, WINDOW.w, WINDOW.h);
+        pg.goal_focused = true;
+        n.page.slots[page::CLEANERS_TAB] = tabs::Slot::built(pg);
+        n.show_tab_at(Instant::now(), page::CLEANERS_TAB);
+        assert_eq!(n.page.focus, Focus::Rows);
+        assert_eq!(n.shortcut(&key(false)), None, "the Cleaners goal box's own Delete");
+        assert_eq!(n.shortcut(&key(true)), None);
+        // the Advisor's "Free at least" box
+        let mut n = next();
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(cleaners_page::CleanersPage::new()));
+        let mut adv = crate::advisor_page::AdvisorPage::new(shared);
+        adv.goal_focused = true;
+        n.page.slots[page::ADVISOR_TAB] = tabs::Slot::built(adv);
+        n.show_tab_at(Instant::now(), page::ADVISOR_TAB);
+        assert_eq!(n.page.focus, Focus::Rows);
+        assert_eq!(n.shortcut(&key(false)), None, "the Advisor goal box's own Delete");
+        assert_eq!(n.shortcut(&key(true)), None);
+        // with the box let go, the keys are the window's again
+        let mut adv = crate::advisor_page::AdvisorPage::new(std::rc::Rc::new(std::cell::RefCell::new(cleaners_page::CleanersPage::new())));
+        adv.goal_focused = false;
+        n.page.slots[page::ADVISOR_TAB] = tabs::Slot::built(adv);
+        assert_eq!(n.shortcut(&key(false)), Some((Cmd::Delete(false), false)));
     }
 
     /// A Cleaners page of the tests' own, with a read taken (its reader answers on the
