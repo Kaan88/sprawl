@@ -402,6 +402,14 @@ pub struct AdvisorPage {
     pub goal_focused: bool,
     /// What the bar says instead of its sizes: why a press did nothing, or what a goal ticked.
     pub note: Option<String>,
+    /// What the page was told without a press while a clean-up's result showed (an Uncompress
+    /// that ended, a close that waits for one): said under the result's rows, where appearing
+    /// moves no Put back; `note`, above them, is left as it was. Gone with the next press, or
+    /// with its result (then the bar's note); something said later is added after it, so it
+    /// never gets shorter without a press (round 2 of PR 34).
+    pub note_below: Option<String>,
+    /// The number of the result `note_below` was said under ([`Cleanup::result_no`](sprawl_shell::cleanup_logic::Cleanup::result_no)).
+    note_below_for: u64,
     pub window_note: Option<String>,
     pub hover: Option<Hit>,
     armed: Armed<Hit>,
@@ -481,6 +489,8 @@ impl AdvisorPage {
             goal_input: FieldInput::new().timer_name(GOAL_TIMER),
             goal_focused: false,
             note: None,
+            note_below: None,
+            note_below_for: 0,
             window_note: None,
             hover: None,
             armed: Armed::default(),
@@ -1034,12 +1044,33 @@ impl AdvisorPage {
         matches!(h, Hit::Tick(_) | Hit::GroupTick(..) | Hit::TickSafe | Hit::Untick | Hit::GoalTick | Hit::Goal | Hit::Check | Hit::CleanOne | Hit::Review)
     }
 
+    /// What shows around a clean-up result's rows in the pane: above them (this page's note,
+    /// what the flow said) and in the box under them; None with no result showing.
+    fn around_result(&self) -> Option<(Option<String>, Option<String>)> {
+        let cl = self.cl.borrow();
+        cl.cleanup.done().map(|_| (crate::flow_draw::said_with(self.note.as_deref(), cl.flow.said.as_deref()), self.note_below.clone()))
+    }
+
     /// A press taken (its release on the same thing): what it does. True when the page changed.
+    /// One that changed what shows above a result's rows moved them under the pointer, and so
+    /// may one that took the box under them away (the pane scrolled to its end): the rest of its
+    /// click sequence is swallowed (`flow.rows_moved`, as on the Cleaners tab).
     pub fn act(&mut self, hit: &Hit) -> bool {
+        let above = self.around_result();
+        let changed = self.act_now(hit);
+        let now = self.around_result();
+        if above.is_some() && now.is_some() && above != now {
+            self.cl.borrow_mut().flow.rows_moved = true;
+        }
+        changed
+    }
+
+    fn act_now(&mut self, hit: &Hit) -> bool {
         // a note shows above the result's rows: Put back keeps it, so nothing moves under the
         // pointer (round 10)
         if !matches!(hit, Hit::Flow(FlowHit::RegBack(_))) {
             self.note = None;
+            self.note_below = None;
         }
         if let Some(why) = self.frozen().filter(|_| Self::changes_ticks(hit)) {
             self.note = Some(why.into());
@@ -1417,25 +1448,71 @@ impl AdvisorPage {
         if ok {
             cl.memory.compressed.retain(|current| current != &u.record);
             cl.save_memory_now();
-            self.note = Some("Uncompressed: the files are stored as before.".into());
-        } else {
-            self.note = Some(format!("Uncompress didn't finish: {msg}"));
         }
         drop(cl);
-        self.touch();
+        self.say_unpressed(if ok { "Uncompressed: the files are stored as before.".into() } else { format!("Uncompress didn't finish: {msg}") });
         Some(ok)
+    }
+
+    /// Whether a clean-up's result shows in the pane, whichever tab's run it was.
+    fn result_shows(&self) -> bool {
+        self.cl.borrow().cleanup.done().is_some()
+    }
+
+    /// What was said last under a result that is gone (dismissed on either tab, a later one
+    /// showing or none) is the bar's note now, where the next press clears it as before; never
+    /// shown under a later result. Run before the page draws and before it is told something.
+    pub fn note_after_result(&mut self) {
+        let showing = {
+            let cl = self.cl.borrow();
+            cl.cleanup.done().map(|_| cl.cleanup.result_no())
+        };
+        if showing != Some(self.note_below_for) {
+            if let Some(below) = self.note_below.take() {
+                self.note = below.rsplit('\n').next().map(str::to_string);
+            }
+        }
+    }
+
+    /// The page is told `text` without a press of its own (follow-up 1 to PR 24): with a
+    /// clean-up's result showing, it goes under the result's rows and the note above them stays
+    /// as it was, so nothing moves under the pointer; otherwise it is the note.
+    fn say_unpressed(&mut self, text: String) {
+        self.note_after_result();
+        if self.result_shows() {
+            // after what the box says already: it never gets shorter without a press
+            self.note_below = Some(crate::flow_draw::below_with(self.note_below.take(), &text));
+            self.note_below_for = self.cl.borrow().cleanup.result_no();
+        } else {
+            self.note = Some(text);
+            self.note_below = None;
+        }
+        self.touch();
     }
 
     /// An Uncompress a close was waiting for ended without finishing: the close is called off,
     /// and the window stays open with what went wrong (seen before Sprawl closes).
     fn stay_open_after_failed_uncompress(&mut self) {
         self.close_after_uncompress = false;
-        let why = self.note.take().unwrap_or_default();
-        let note = format!("{why} {STAYED_OPEN_AFTER_UNCOMPRESS}").trim_start().to_string();
+        self.note_after_result();
+        // what went wrong, where [`say_unpressed`](Self::say_unpressed) put it: under a result,
+        // the box's last line (what came before it stays, so the box never gets shorter)
+        let why = if self.result_shows() {
+            let below = self.note_below.take().unwrap_or_default();
+            match below.rsplit_once('\n') {
+                Some((before, last)) => {
+                    self.note_below = Some(before.to_string());
+                    Some(last.to_string())
+                }
+                None => Some(below),
+            }
+        } else {
+            self.note.take()
+        };
+        let note = format!("{} {STAYED_OPEN_AFTER_UNCOMPRESS}", why.unwrap_or_default()).trim_start().to_string();
         // said by the window too, whichever tab is shown
         self.window_said = Some(note.clone());
-        self.note = Some(note);
-        self.touch();
+        self.say_unpressed(note);
     }
 
     /// What the window says in its footer for this page, taken once ([`Body::take_said`]).
@@ -1527,8 +1604,7 @@ impl AdvisorPage {
             let (title, text, button) = CLOSE_AFTER_UNCOMPRESS;
             if ask(title, text, button) {
                 self.close_after_uncompress = true;
-                self.note = Some(CLOSING_AFTER_UNCOMPRESS.into());
-                self.touch();
+                self.say_unpressed(CLOSING_AFTER_UNCOMPRESS.into());
             }
             return true;
         }

@@ -494,6 +494,30 @@ fn put_back_waits_for_other_work_and_says_why_it_failed() {
     assert_eq!(b.c.done().unwrap().registry_said.len(), 1);
 }
 
+/// Fable on PR 24: what Put back says is kept for the parts on the result, no more: a part
+/// pressed again and again (its backup unreadable, so it keeps its button) says each time, the
+/// newest last, and the list stays as long as the parts.
+#[test]
+fn what_put_back_says_is_capped_to_the_parts_on_the_result() {
+    use crate::flow_draw::FlowHit;
+    let mut b = Bench::new(vec![], vec![]);
+    // each refusal names its backup, so the lines kept can be told apart
+    let mut flow = FlowState { restore_with: Some(|p, _, _| Err(p.display().to_string())), ..FlowState::default() };
+    let rec = |n: &str| sprawl_advisor::regclean::Done { part: format!("registry.{n}"), title: n.into(), removed: 1, backup: nowhere().join(format!("{n}.reg")), record: sprawl_advisor::regclean::BackupRecord::Removed(vec![0]) };
+    let (first, second) = (rec("first"), rec("second"));
+    b.c.set_done(Some(sprawl_shell::cleanup_logic::Done { registry: vec![first.clone(), second.clone()], ..Default::default() }));
+    for (i, r) in [&first, &second, &first, &second, &first].into_iter().enumerate() {
+        flow.put_back_at = None;
+        act_on(&mut b, &mut flow, FlowHit::RegBack(reg_id(r)), &Fake::default());
+        let said = &b.c.done().unwrap().registry_said;
+        assert_eq!(said.len(), (i + 1).min(2), "press {i}: {said:?}");
+    }
+    let d = b.c.done().unwrap();
+    assert_eq!(d.registry.len(), 2, "both parts keep their rows");
+    assert!(d.registry_said.iter().all(|s| s.starts_with("The backup couldn't be put back: ")), "{:?}", d.registry_said);
+    assert!(d.registry_said[0].ends_with("second.reg") && d.registry_said[1].ends_with("first.reg"), "the newest last: {:?}", d.registry_said);
+}
+
 #[test]
 fn put_back_is_bound_to_its_backup_and_part_not_its_place() {
     use crate::flow_draw::FlowHit;
@@ -898,7 +922,7 @@ fn a_registry_parts_title_on_the_result_wraps_and_is_never_cut() {
         let d = sprawl_shell::cleanup_logic::Done { registry: vec![sprawl_advisor::regclean::Done { part: "registry.p".into(), title: title.into(), removed: 2, backup: PathBuf::from("b.reg"), record: sprawl_advisor::regclean::BackupRecord::Removed(vec![0, 1]) }], ..Default::default() };
         let mut pane = small_pane();
         pane.w = 396.0;
-        on_small(|k| crate::flow_draw::done_pane(k, pane, &d, &[], None, None, None, 0.0))
+        on_small(|k| crate::flow_draw::done_pane(k, pane, &d, &[], None, None, None, None, 0.0))
     };
     let (short, long) = (content("Run box history"), content(&long_name("part")));
     assert!(long >= short + 14.0, "{short} -> {long}");

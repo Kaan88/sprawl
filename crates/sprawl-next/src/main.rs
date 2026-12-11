@@ -3252,15 +3252,16 @@ impl Next {
         if help && self.page.focus == Focus::Rows {
             self.page.focus = Focus::Field;
         }
-        if self.page.focus == Focus::Rows && name == KeyName::Char('c') && mods.ctrl && !mods.shift && !mods.alt {
+        // Ctrl+C, as the F1 card lists it (Ctrl+Shift+C is the menu's Copy file and size info)
+        use table_keys::Action;
+        let action = table_keys::key(&name, mods);
+        if self.page.focus == Focus::Rows && action == Some(Action::CopyFiles) && !mods.shift && !mods.alt {
             return if repeat { KeyAct::Done } else { KeyAct::CopyFiles };
         }
         let rows = self.page.live() && !self.page.hits.rows.is_empty();
         if !rows && self.page.focus == Focus::Rows && name != KeyName::Escape {
             return KeyAct::Unused;
         }
-        use table_keys::Action;
-        let action = table_keys::key(&name, mods);
         match (self.page.focus, action) {
             // Enter uses the search: it goes first among the recent ones, and the results have the keyboard
             (Focus::Field, Some(Action::Enter)) if !repeat => {
@@ -9109,6 +9110,23 @@ mod tests {
         assert_eq!(body(&mut n, page::TREE_TAB).primary_node(), Some(4));
         let (rows, _) = n.body_command(&WINDOW, page::TREE_TAB, ViewCmd::CopyInfo).unwrap().copy.unwrap();
         assert!(rows.contains("sub") && rows.contains("big.bin"), "{rows}");
+    }
+
+    /// Fable on PR 24: a worker's wake (`Msg::Prepared`) finishes a Tree View reveal waiting for
+    /// its view, and is handed back all the same, so the bodies' background (a clean-up's end, a
+    /// waiting "Stop and close") still runs on it.
+    #[test]
+    fn a_prepared_wake_finishes_a_waiting_reveal_and_is_handed_back() {
+        let mut n = next();
+        let tree = fixture();
+        let (cache, _) = with_views(&mut n, &tree, true);
+        n.map_reveal(&WINDOW, Instant::now(), 4);
+        assert!(n.pending_tree_reveal.is_some(), "the reveal waits for Tree View's view");
+        cache.borrow_mut().run_queued();
+        let back = n.dispatch_search_message(&WINDOW, Msg::Prepared, |_| {});
+        assert!(matches!(back, Some(Msg::Prepared)), "handed back for the bodies' background");
+        assert!(n.pending_tree_reveal.is_none());
+        assert_eq!(body(&mut n, page::TREE_TAB).primary_node(), Some(4), "the waiting reveal finished");
     }
 
     #[test]
