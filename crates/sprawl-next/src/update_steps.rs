@@ -45,6 +45,13 @@ pub(crate) enum Effect {
 }
 
 type Shared<F> = Arc<F>;
+type FetchFn = dyn Fn(&str, usize) -> Result<Vec<u8>, String> + Send + Sync;
+type CountFn = dyn Fn() -> Result<usize, String> + Send + Sync;
+type WaitFn = dyn Fn(Duration) -> Result<usize, String> + Send + Sync;
+type HandOffFn = dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync;
+type SetupFn = dyn Fn(isize, &Path, &str) -> Option<Option<std::os::windows::io::OwnedHandle>> + Send + Sync;
+type RestartFn = dyn Fn(&Path, &[OsString]) -> bool + Send + Sync;
+type AskFn = dyn Fn(Option<isize>, &str, &str, &str) -> bool + Send + Sync;
 
 /// What applying an update touches outside the window. [`Machine::default`] is the real one
 /// (in a test build, an inert one: no file, no network, no process, no prompt).
@@ -55,7 +62,7 @@ pub(crate) struct Machine {
     /// Where Setup is downloaded (`%LOCALAPPDATA%\Sprawl`).
     pub setup_parent: Option<PathBuf>,
     /// A release's file: its URL and the most bytes to take.
-    pub fetch: Shared<dyn Fn(&str, usize) -> Result<Vec<u8>, String> + Send + Sync>,
+    pub fetch: Shared<FetchFn>,
     /// Whether this copy runs as administrator (None: Windows couldn't say).
     pub elevation: Shared<dyn Fn() -> Option<bool> + Send + Sync>,
     /// Installed for all users, in Program Files: Setup updates it.
@@ -64,17 +71,17 @@ pub(crate) struct Machine {
     pub installed: Shared<dyn Fn() -> bool + Send + Sync>,
     /// The other Sprawl processes of this installation: how many, stopping them, and waiting
     /// for those this copy can't stop (an elevated one closing).
-    pub count_others: Shared<dyn Fn() -> Result<usize, String> + Send + Sync>,
-    pub stop_others: Shared<dyn Fn() -> Result<usize, String> + Send + Sync>,
-    pub wait_for_admin: Shared<dyn Fn(Duration) -> Result<usize, String> + Send + Sync>,
+    pub count_others: Shared<CountFn>,
+    pub stop_others: Shared<CountFn>,
+    pub wait_for_admin: Shared<WaitFn>,
     /// Start `exe` without administrator rights to install `version`.
-    pub hand_off: Shared<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>,
+    pub hand_off: Shared<HandOffFn>,
     /// Run Setup as administrator, owned by the window (see `update_apply::run_elevated_process`).
-    pub run_setup: Shared<dyn Fn(isize, &Path, &str) -> Option<Option<std::os::windows::io::OwnedHandle>> + Send + Sync>,
+    pub run_setup: Shared<SetupFn>,
     /// Start the new Sprawl with these arguments: whether it started.
-    pub restart: Shared<dyn Fn(&Path, &[OsString]) -> bool + Send + Sync>,
+    pub restart: Shared<RestartFn>,
     /// The window's question (title, text, the action's button): true for the action.
-    pub ask: Shared<dyn Fn(Option<isize>, &str, &str, &str) -> bool + Send + Sync>,
+    pub ask: Shared<AskFn>,
 }
 
 impl Machine {

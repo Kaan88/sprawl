@@ -171,10 +171,9 @@ impl State {
         // the wizard was finished or skipped: the first look happens now, if the switch is on
         self.update.schedule.release(std::time::Instant::now(), self.settings.bool("wizard_done") == Some(true));
         // left open: a day later, unless a release is already offered or a check is running
-        if self.update.schedule.due(std::time::Instant::now(), self.update.rx.is_none() && self.update.avail.is_none()) {
-            if self.update_auto() {
-                self.update_check(false);
-            }
+        // (`due` first: it moves the next look a day on either way)
+        if self.update.schedule.due(std::time::Instant::now(), self.update.rx.is_none() && self.update.avail.is_none()) && self.update_auto() {
+            self.update_check(false);
         }
         let Some(rx) = &self.update.rx else { return };
         let msg = match rx.try_recv() {
