@@ -365,6 +365,12 @@ pub fn backup_label(b: &BackupInfo) -> String {
     }
 }
 
+/// Whether Settings offers Put back for `b`: never while its record is pending (or missing,
+/// for a backup this Sprawl wrote).
+pub fn put_back_offered(b: &BackupInfo) -> bool {
+    b.record != BackupRecord::Pending
+}
+
 /// Settings' question before a Put back of `b`, or why it is not offered: the count is of the
 /// values its clean-up removed; an older Sprawl's backup is named as a full snapshot.
 pub fn put_back_question(b: &BackupInfo) -> Result<String, String> {
@@ -386,19 +392,19 @@ pub fn backups() -> Vec<BackupInfo> {
 }
 
 pub(crate) fn backups_in(dir: &Path) -> Vec<BackupInfo> {
-    let manifest = load_manifest(dir);
-    let records = read_records(dir);
-    let mut out: Vec<BackupInfo> = manifest
-        .files
-        .iter()
-        .filter_map(|e| {
+    let mut out: Vec<BackupInfo> = known_backups(dir)
+        .into_iter()
+        .filter_map(|(e, record)| {
             let when = backup_stamp(&e.name)?;
             let path = dir.join(&e.name);
             if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
                 return None;
             }
             let p = part(&e.part)?;
-            Some(BackupInfo { path, part: e.part.clone(), title: p.title.to_string(), when, values: e.values, record: record_for(&records, e) })
+            // a backup this Sprawl wrote whose record is missing is never listed as an older
+            // Sprawl's full snapshot: its own file says where its record was (pending)
+            let record = if record == BackupRecord::Snapshot && payload_recorded(&path) { BackupRecord::Pending } else { record };
+            Some(BackupInfo { path, part: e.part.clone(), title: p.title.to_string(), when, values: e.values, record })
         })
         .collect();
     out.sort_by(|a, b| b.when.cmp(&a.when).then_with(|| b.path.cmp(&a.path)));
@@ -694,13 +700,15 @@ fn restore_plan(path: &Path, expect: Option<&str>, shown: &BackupRecord) -> Resu
     let backup: Backup = serde_json::from_slice(&bytes).map_err(|e| format!("{} is not a backup file Sprawl can read ({e})", path.display()))?;
     // a backup that says its record is in Sprawl's own record file is never a full snapshot,
     // whatever the list says (1.0.16 rewrites that list without any record)
-    let record = if backup.recorded && record == BackupRecord::Snapshot { BackupRecord::Pending } else { record };
+    let record = if backup.is_recorded() && record == BackupRecord::Snapshot { BackupRecord::Pending } else { record };
     let removed = bound_record(record, shown)?;
     let part = part(&backup.part).ok_or_else(|| format!("\"{}\" is not a registry part Sprawl knows", safe(&backup.part)))?;
     if expect.is_some_and(|e| e != backup.part) {
         return Err(format!("the backup is for {}, not {}, so nothing was put back", safe(&backup.part), safe(expect.unwrap_or(""))));
     }
-    if backup.version != 1 {
+    // 1: an older Sprawl's (or the port's earlier) backup; 2: this Sprawl's, which the
+    // released 1.0.16 refuses (it would write every value back, record or not)
+    if backup.version != 1 && backup.version != BACKUP_VERSION {
         return Err(format!("this backup is from another version of Sprawl ({})", backup.version));
     }
     if backup.values.len() > 10_000 {
@@ -1147,6 +1155,35 @@ struct Backup {
     recorded: bool,
 }
 
+/// The version of the backups this Sprawl writes. The released 1.0.16 puts back only version
+/// 1, and writes every value of it back (no record, no check for a value written since): a
+/// version 2 backup is refused there, so only a Sprawl that reads its record puts it back.
+const BACKUP_VERSION: u32 = 2;
+
+impl Backup {
+    /// Its record of which values went is in [`RECORDS`]: never a full snapshot.
+    fn is_recorded(&self) -> bool {
+        self.recorded || self.version >= BACKUP_VERSION
+    }
+}
+
+/// The part of a backup file that says whether its record is in [`RECORDS`].
+#[derive(Deserialize)]
+struct PayloadMark {
+    version: u32,
+    #[serde(default)]
+    recorded: bool,
+}
+
+/// Whether the backup file at `path` says its record is in [`RECORDS`] (this Sprawl wrote it).
+/// A file that can't be read says nothing.
+fn payload_recorded(path: &Path) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_BACKUP) {
+        return false;
+    }
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<PayloadMark>(&b).ok()).is_some_and(|m| m.recorded || m.version >= BACKUP_VERSION)
+}
+
 #[derive(Serialize, Deserialize)]
 struct BackupValue {
     /// The fixed key, or (for the two parts with subkeys) one of its immediate subkeys.
@@ -1206,6 +1243,12 @@ struct Records {
 struct RecordEntry {
     name: String,
     sha256: String,
+    /// The backup's part and how many values it holds, so it is found from its record alone
+    /// when [`MANIFEST`] doesn't list it (a released writer published an older list).
+    #[serde(default)]
+    part: String,
+    #[serde(default)]
+    values: usize,
     /// Which of the backup's values the clean-up removed (their places in it), noted after the
     /// deletes.
     #[serde(default)]
@@ -1233,6 +1276,9 @@ const RECORDS_VERSION: u32 = 1;
 /// holds every backup (pending). A backup with no entry is what the list itself says: an older
 /// Sprawl's full snapshot (Put back still reads the backup's own mark, [`Backup::recorded`]).
 fn record_for(records: &Result<Records, String>, e: &ManifestFile) -> BackupRecord {
+    if e.listed_record() == BackupRecord::Pending {
+        return BackupRecord::Pending;
+    }
     let Ok(records) = records else { return BackupRecord::Pending };
     let mut named = records.files.iter().filter(|r| r.name == e.name).peekable();
     if named.peek().is_none() {
@@ -1244,10 +1290,28 @@ fn record_for(records: &Result<Records, String>, e: &ManifestFile) -> BackupReco
     }
 }
 
+/// Every backup listed: [`MANIFEST`]'s entries, and those [`RECORDS`] holds that the list
+/// doesn't (a released 1.0.16 writing back a list it read before this Sprawl's entry went in
+/// drops it there), each with its record.
+fn known_backups(dir: &Path) -> Vec<(ManifestFile, BackupRecord)> {
+    let manifest = load_manifest(dir);
+    let records = read_records(dir);
+    let mut out: Vec<(ManifestFile, BackupRecord)> = manifest.files.iter().map(|e| (e.clone(), record_for(&records, e))).collect();
+    if let Ok(r) = &records {
+        for x in &r.files {
+            if x.part.is_empty() || out.iter().any(|(e, _)| e.name == x.name) {
+                continue;
+            }
+            out.push((ManifestFile { name: x.name.clone(), sha256: x.sha256.clone(), part: x.part.clone(), values: x.values, removed: None, pending: false }, x.record()));
+        }
+    }
+    out
+}
+
 fn write_backup(part: &RegPart, values: &[Value], dir: &Path) -> Result<PathBuf, String> {
     let when = now();
     let backup = Backup {
-        version: 1,
+        version: BACKUP_VERSION,
         part: part.id.into(),
         when,
         values: values
@@ -1279,15 +1343,15 @@ fn verified_backup_bytes(path: &Path) -> Result<(Vec<u8>, BackupRecord), String>
     }
     let Some(dir) = path.parent() else { return Err("the backup has no folder".into()) };
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return Err("the backup's name isn't text".into()) };
-    let manifest = load_manifest(dir);
-    let Some(entry) = manifest.files.iter().find(|e| e.name == name) else {
+    let known = known_backups(dir);
+    let Some((entry, record)) = known.into_iter().find(|(e, _)| e.name == name) else {
         return Err("this file is not one of the backups Sprawl wrote, so nothing was put back".into());
     };
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if hash_hex(&bytes) != entry.sha256 {
         return Err("this backup changed since Sprawl wrote it, so nothing was put back".into());
     }
-    Ok((bytes, record_for(&read_records(dir), entry)))
+    Ok((bytes, record))
 }
 
 fn read_backup(path: &Path) -> Result<Backup, String> {
@@ -1362,11 +1426,12 @@ fn remember_backup(dir: &Path, path: &Path, bytes: &[u8], part: &str, values: us
     let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { return Err("the backup's name isn't text".into()) };
     let sha256 = hash_hex(bytes);
     locked(dir, || {
+        migrate_inline(dir)?;
         // pending until the deletes are done and which values went is noted
         let mut r = read_records(dir)?;
         r.version = RECORDS_VERSION;
         r.files.retain(|e| e.name != name);
-        r.files.push(RecordEntry { name: name.clone(), sha256: sha256.clone(), removed: None, pending: true });
+        r.files.push(RecordEntry { name: name.clone(), sha256: sha256.clone(), part: part.into(), values, removed: None, pending: true });
         save_records(dir, &r)?;
         let mut m = read_manifest(dir)?;
         m.version = 1;
@@ -1395,7 +1460,7 @@ fn hash_hex(bytes: &[u8]) -> String {
 
 /// The backup file holds exactly the values read, for the same part.
 fn backup_matches(b: &Backup, part: &RegPart, values: &[Value]) -> bool {
-    b.version == 1
+    b.version == BACKUP_VERSION
         && b.part == part.id
         && b.values.len() == values.len()
         && b.values.iter().zip(values).all(|(v, (key, name, kind, data))| v.key == *key && v.name == *name && v.kind == *kind && unhex(&v.data).is_ok_and(|d| d == *data))
@@ -1421,8 +1486,31 @@ fn prune_with(dir: &Path, keep: Option<&Path>, clock: impl FnOnce() -> u64) {
     });
 }
 
+/// Move the records an earlier build of the port kept in [`MANIFEST`] itself (`removed`,
+/// `pending`) into [`RECORDS`], the lists' lock held: a released 1.0.16 rewriting the list would
+/// drop them there. A backup [`RECORDS`] already names keeps its record there. The list is
+/// written back with 1.0.16's fields only, after the records are saved.
+fn migrate_inline(dir: &Path) -> Result<(), String> {
+    let mut m = read_manifest(dir)?;
+    if !m.files.iter().any(|e| e.removed.is_some() || e.pending) {
+        return Ok(());
+    }
+    let mut r = read_records(dir)?;
+    r.version = RECORDS_VERSION;
+    for e in m.files.iter_mut().filter(|e| e.removed.is_some() || e.pending) {
+        if !r.files.iter().any(|x| x.name == e.name) {
+            r.files.push(RecordEntry { name: e.name.clone(), sha256: e.sha256.clone(), part: e.part.clone(), values: e.values, removed: e.removed.clone(), pending: e.pending });
+        }
+        e.removed = None;
+        e.pending = false;
+    }
+    save_records(dir, &r)?;
+    save_manifest(dir, &m)
+}
+
 /// [`prune`], the lock held.
 fn prune_held(dir: &Path, keep: Option<&Path>, now: u64) {
+    let _ = migrate_inline(dir);
     let Ok(mut m) = read_manifest(dir) else { return };
     let before = m.files.len();
     let mut protected = 0usize;
@@ -1857,6 +1945,7 @@ mod tests {
         let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&backup).unwrap()).unwrap();
         assert_eq!(file["recorded"], serde_json::json!(true), "this Sprawl's backup says where its record is");
         file.as_object_mut().unwrap().remove("recorded");
+        file["version"] = serde_json::json!(1);
         let old_name = format!("{PREFIX}0000000001-0d.json");
         remember(&dir.0, &old_name, &serde_json::to_vec(&file).unwrap(), part.id, 3);
         let old = dir.0.join(&old_name);
@@ -1944,10 +2033,112 @@ mod tests {
         // the record file gone too: a backup this Sprawl wrote says so itself, so it is held
         // as pending, never put back as a full snapshot
         std::fs::remove_file(dir.0.join(RECORDS)).unwrap();
-        assert_eq!(listed(&dir.0, &recorded), BackupRecord::Snapshot, "the list alone can't tell");
+        // (round 6 #9: Settings lists it as pending, from the file itself, and offers no Put back)
+        assert_eq!(listed(&dir.0, &recorded), BackupRecord::Pending);
+        let info = backups_in(&dir.0).into_iter().find(|b| b.path == recorded).unwrap();
+        assert!(!put_back_offered(&info) && backup_label(&info) == "record incomplete");
         assert_eq!(restore_plan(&recorded, Some(part.id), &BackupRecord::Snapshot).unwrap_err(), PENDING_WORDS);
         // and 1.0.16 still reads and writes the list after all of this
         released_clean_up(&dir.0, None);
+    }
+
+    /// The shape 1.0.16 reads a backup file into (v1.0.16 regclean.rs: `Backup`).
+    #[derive(Deserialize)]
+    struct ReleasedBackup {
+        version: u32,
+        #[allow(dead_code)]
+        part: String,
+        #[allow(dead_code)]
+        when: u64,
+        #[allow(dead_code)]
+        values: Vec<serde_json::Value>,
+    }
+
+    /// 1.0.16's own check before its Put back writes anything (v1.0.16 regclean.rs:406).
+    fn released_accepts(bytes: &[u8]) -> Result<(), String> {
+        let b: ReleasedBackup = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if b.version != 1 {
+            return Err(format!("this backup is from another version of Sprawl ({})", b.version));
+        }
+        Ok(())
+    }
+
+    /// Round 6 #1: a new backup's payload is version 2, which the released 1.0.16 refuses (it
+    /// would write every value back, record or not); this Sprawl puts it back as before, and
+    /// still puts back an older Sprawl's version 1. `written.json` stays version 1.
+    #[test]
+    fn a_new_backup_is_version_2_and_the_released_put_back_refuses_it() {
+        let dir = test_dir();
+        let part = part("registry.explorer/typedpaths").unwrap();
+        let key = MemKey::with(&[("url1", SZ, &utf16(r"C:\a"))]);
+        let keys: Vec<(String, &dyn KeyIo)> = vec![(part.key.to_string(), &key)];
+        let (done, _, backup) = remove_values(part, &read_mem(part, &key), &dir.0, None, &keys);
+        let (done, backup) = (done.unwrap(), backup.unwrap());
+        let bytes = std::fs::read(&backup).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["version"], serde_json::json!(2));
+        assert!(released_accepts(&bytes).unwrap_err().contains("another version of Sprawl (2)"));
+        let (_, values, removed) = restore_plan(&backup, Some(part.id), &done.record).unwrap();
+        assert_eq!(put_back(&values, removed.as_deref(), &keys).unwrap().written, 1);
+        // the list itself is still the version 1.0.16 reads
+        released_clean_up(&dir.0, None);
+        // an older Sprawl's version 1 backup: both read it
+        let old = br#"{"version":1,"part":"registry.explorer/typedpaths","when":2,"values":[]}"#;
+        assert!(released_accepts(old).is_ok());
+        let old_name = format!("{PREFIX}0000000002-0f.json");
+        remember(&dir.0, &old_name, old, part.id, 0);
+        assert!(restore_plan(&dir.0.join(&old_name), Some(part.id), &BackupRecord::Snapshot).is_ok());
+    }
+
+    /// Round 6 #4: a backup a released writer dropped from `written.json` (it wrote back a list
+    /// it read before this Sprawl's entry went in) is still found from its own record: listed
+    /// with it, and put back by it.
+    #[test]
+    fn a_backup_dropped_from_the_list_is_found_from_its_record() {
+        let dir = test_dir();
+        let part = part("registry.explorer/typedpaths").unwrap();
+        released_clean_up_seed(&dir.0);
+        let before = std::fs::read(dir.0.join(MANIFEST)).unwrap();
+        let key = MemKey::with(&[("url1", SZ, &utf16(r"C:\a")), ("url2", SZ, &utf16(r"C:\b"))]);
+        let keys: Vec<(String, &dyn KeyIo)> = vec![(part.key.to_string(), &key)];
+        let (done, _, backup) = remove_values(part, &read_mem(part, &key), &dir.0, None, &keys);
+        let (done, backup) = (done.unwrap(), backup.unwrap());
+        // the released writer publishes the list it read before
+        crate::write_local(&dir.0.join(MANIFEST), &before, true).unwrap();
+        assert!(!String::from_utf8(std::fs::read(dir.0.join(MANIFEST)).unwrap()).unwrap().contains(backup.file_name().unwrap().to_str().unwrap()));
+        let info = backups_in(&dir.0).into_iter().find(|b| b.path == backup).expect("listed from its record");
+        assert_eq!((info.values, info.record.clone()), (2, BackupRecord::Removed(vec![0, 1])));
+        let (_, values, removed) = restore_plan(&backup, Some(part.id), &done.record).unwrap();
+        assert_eq!(put_back(&values, removed.as_deref(), &keys).unwrap().written, 2);
+    }
+
+    /// An empty `written.json`, as a released 1.0.16 leaves it before any clean-up of its own.
+    fn released_clean_up_seed(dir: &Path) {
+        crate::write_local(&dir.join(MANIFEST), br#"{"version":1,"files":[]}"#, true).unwrap();
+    }
+
+    /// Round 6 #7: a record an earlier build of the port kept in `written.json` itself moves into
+    /// `removals.json` under the lists' lock, so a released 1.0.16 rewriting the list can't erase
+    /// it; the list keeps 1.0.16's fields only.
+    #[test]
+    fn an_inline_record_moves_to_the_record_file() {
+        let dir = test_dir();
+        let part = part("registry.explorer/typedpaths").unwrap();
+        let body = br#"{"version":1,"part":"registry.explorer/typedpaths","when":3,"values":[]}"#;
+        let name = format!("{PREFIX}0000000003-1a.json");
+        remember(&dir.0, &name, body, part.id, 2);
+        let mut m = read_manifest(&dir.0).unwrap();
+        m.files[0].removed = Some(vec![1]);
+        save_manifest(&dir.0, &m).unwrap();
+        let path = dir.0.join(&name);
+        assert_eq!(listed(&dir.0, &path), BackupRecord::Removed(vec![1]));
+        // the next write of the lists (here a prune) moves it
+        prune(&dir.0, None);
+        let text = String::from_utf8(std::fs::read(dir.0.join(MANIFEST)).unwrap()).unwrap();
+        assert!(!text.contains("removed") && !text.contains("pending"), "{text}");
+        assert!(read_records(&dir.0).unwrap().files.iter().any(|r| r.name == name && r.removed == Some(vec![1])));
+        // a released clean-up rewrites the list: the record stays
+        released_clean_up(&dir.0, None);
+        assert_eq!(listed(&dir.0, &path), BackupRecord::Removed(vec![1]));
     }
 
     /// Round 5 #1: Put back is bound to the record it was offered with. A record that grew past

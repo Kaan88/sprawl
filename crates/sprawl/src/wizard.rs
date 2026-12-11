@@ -1208,7 +1208,8 @@ impl State {
                         r##"<Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text2}}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/><StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8"><TextBlock Text="{}" FontSize="{{$fs12}}" Foreground="{{$text3}}" VerticalAlignment="Center"/>{}</StackPanel></Grid>"##,
                         ui::esc(&bk.title),
                         ui::esc(&format!("{when} · {}", sprawl_advisor::regclean::backup_label(bk))),
-                        b(&format!("PfB_regBack{i}"), "Put back")
+                        // a backup whose record is pending (or missing) is never put back: no button
+                        if sprawl_advisor::regclean::put_back_offered(bk) { b(&format!("PfB_regBack{i}"), "Put back") } else { String::new() }
                     );
                 }
                 x += &b("PfB_browserBackups", "Open browser backup folder");
