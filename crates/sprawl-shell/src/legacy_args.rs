@@ -6,8 +6,9 @@
 //! line the way 1.0.16's `main` and `args` did; [`run_headless`] answers the ones that must
 //! never open a window. Nothing here touches the profile, the registry, a task or the network.
 //!
-//! Flags the install and update batches will own (`--uninstall`, `--resume-update`,
-//! `--remove-per-user`) only do something safe here: nothing, quietly.
+//! Flags the install batch will own (`--uninstall`, `--remove-per-user`) only do something safe
+//! here: nothing, quietly. `--resume-update <version>` opens the window, which takes the
+//! hand-off (`update_apply::resume_request`) and installs that version.
 
 use std::ffi::OsString;
 use std::io::{BufRead, Read, Write};
@@ -23,13 +24,12 @@ pub enum Route {
     MigrateAlertTask,
     /// `--uninstall [/S]` (first): Settings > Apps. Nothing is removed in 2.0 yet.
     Uninstall { silent: bool },
-    /// `--resume-update <version>` (anywhere): an elevated copy's hand-off. Nothing to resume yet.
-    ResumeUpdate,
     /// `--remove-per-user` (anywhere): the helper that removes the per-user copy. Nothing yet.
     RemovePerUser,
     /// Anything else opens the window. These are what is left for the normal parser, with the
     /// 1.0.16 flags that carry no meaning here taken out (`--from-setup`, `--elevated-restart`,
-    /// `--advisor`, `--tick <path>`, `--ticks-left <n>`).
+    /// `--advisor`, `--tick <path>`, `--ticks-left <n>`). An elevated copy's hand-off,
+    /// `--resume-update <version>` (anywhere), is kept with its version for the window.
     Open(Vec<OsString>),
 }
 
@@ -53,9 +53,6 @@ pub fn route(args: &[OsString]) -> Route {
     if text.contains(&"--remove-per-user") {
         return Route::RemovePerUser;
     }
-    if text.contains(&"--resume-update") {
-        return Route::ResumeUpdate;
-    }
     let mut rest = Vec::new();
     let mut it = args.iter().zip(&text);
     while let Some((arg, t)) = it.next() {
@@ -63,6 +60,13 @@ pub fn route(args: &[OsString]) -> Route {
             "--from-setup" | "--elevated-restart" | "--advisor" => {}
             "--tick" | "--ticks-left" => {
                 it.next();
+            }
+            // the hand-off and its version stay together, whatever the version looks like
+            "--resume-update" => {
+                rest.push(arg.clone());
+                if let Some((version, _)) = it.next() {
+                    rest.push(version.clone());
+                }
             }
             _ => rest.push(arg.clone()),
         }
@@ -76,7 +80,7 @@ pub fn route(args: &[OsString]) -> Route {
 pub fn run_headless(route: &Route, input: impl BufRead, output: impl Write) -> Option<i32> {
     match route {
         Route::Open(_) => None,
-        Route::Check | Route::MigrateAlertTask | Route::ResumeUpdate | Route::RemovePerUser => Some(0),
+        Route::Check | Route::MigrateAlertTask | Route::RemovePerUser => Some(0),
         Route::Uninstall { .. } => Some(1),
         Route::Mcp => {
             serve_unavailable(input, output);
@@ -171,7 +175,11 @@ mod tests {
         assert_eq!(routed(&["--migrate-alert-task"]), Route::MigrateAlertTask);
         assert_eq!(routed(&["--uninstall"]), Route::Uninstall { silent: false });
         assert_eq!(routed(&["--uninstall", "/S"]), Route::Uninstall { silent: true });
-        assert_eq!(routed(&["--resume-update", "2.0.0"]), Route::ResumeUpdate);
+        // the hand-off opens the window, which installs that version (update_apply)
+        assert_eq!(routed(&["--resume-update", "2.0.0"]), Route::Open(words(&["--resume-update", "2.0.0"])));
+        assert_eq!(routed(&["--from-setup", "--resume-update", "2.0.0"]), Route::Open(words(&["--resume-update", "2.0.0"])));
+        assert_eq!(routed(&["--resume-update", "--from-setup"]), Route::Open(words(&["--resume-update", "--from-setup"])), "its value is never read as a flag");
+        assert_eq!(headless(&routed(&["--resume-update", "2.0.0"]), "").0, None, "not headless: a window opens");
         assert_eq!(routed(&["--remove-per-user"]), Route::RemovePerUser);
         // the first-argument flags are the first argument only, as in 1.0.16
         assert_eq!(routed(&["C:\\Data", "--check"]), Route::Open(words(&["C:\\Data", "--check"])));
@@ -192,7 +200,7 @@ mod tests {
 
     #[test]
     fn check_and_the_other_no_ops_exit_zero_and_write_nothing() {
-        for line in [&["--check"][..], &["--migrate-alert-task"], &["--resume-update", "2.0.0"], &["--remove-per-user"]] {
+        for line in [&["--check"][..], &["--migrate-alert-task"], &["--remove-per-user"]] {
             let (code, out) = headless(&routed(line), "");
             assert_eq!(code, Some(0), "{line:?}");
             assert_eq!(out, "", "{line:?}");
