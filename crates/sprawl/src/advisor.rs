@@ -196,6 +196,28 @@ pub(crate) struct Advisor {
     pub(crate) close_after_wipe: bool,
     /// Close when the running clean-up has stopped (after the item in hand).
     pub(crate) close_after_cleanup: bool,
+    /// When a Put back last took its row off the result: the rows moved under the pointer, so
+    /// the rest of that click sequence acts on nothing (a double-click's second click would
+    /// land on the next part's button).
+    pub(crate) reg_rows_moved: Option<std::time::Instant>,
+}
+
+/// A registry record's identity on the result, as its Put back button was wired to it: its
+/// backup file and its part (never its place in the list).
+pub(crate) type RegId = (PathBuf, String);
+
+impl Advisor {
+    /// The record a Put back button wired to `id` acts on now: found by its backup and part, at
+    /// whatever place it has; none when it is gone, or when the rows moved less than `sequence`
+    /// (the double-click time) before `now`.
+    pub(crate) fn reg_back_target(&self, id: &RegId, now: std::time::Instant, sequence: std::time::Duration) -> Option<(usize, sprawl_advisor::regclean::Done)> {
+        if self.reg_rows_moved.is_some_and(|t| now.saturating_duration_since(t) < sequence) {
+            return None;
+        }
+        let d = self.cleanup.done()?;
+        let i = d.registry.iter().position(|r| r.backup == id.0 && r.part == id.1)?;
+        Some((i, d.registry[i].clone()))
+    }
 }
 
 impl Advisor {
@@ -1777,12 +1799,16 @@ impl State {
                     )
                 }
                 // a registry part's values, put back from the backup the clean-up wrote
-                "AdvRegBack" if i < reg_count => click(
-                    name,
-                    Box::new(move || {
-                        with(|s| s.registry_restore(i));
-                    }),
-                ),
+                // bound to the record the row shows, by its backup and part, not its place
+                "AdvRegBack" if i < reg_count => {
+                    let Some(id) = self.advisor.cleanup.done().and_then(|d| d.registry.get(i)).map(|r| (r.backup.clone(), r.part.clone())) else { continue };
+                    click(
+                        name,
+                        Box::new(move || {
+                            with(|s| s.registry_restore(&id));
+                        }),
+                    )
+                }
                 // R7c: a row Sprawl doesn't tick: the first click says why, the second ticks it
                 "AdvU" if i < count => click(
                     name,
@@ -2132,9 +2158,10 @@ impl State {
 
     /// Put the `i`th registry part's values back from the backup the clean-up wrote, and say
     /// what was put back.
-    pub(crate) fn registry_restore(&mut self, i: usize) {
+    pub(crate) fn registry_restore(&mut self, id: &RegId) {
         if self.advisor.cleanup.running().is_some() || self.advisor.file_op() || self.job.is_some() || self.update.applying { return; }
-        let Some(rec) = self.advisor.cleanup.done().and_then(|d| d.registry.get(i)).cloned() else { return };
+        let sequence = std::time::Duration::from_millis(crate::win32::double_click_ms());
+        let Some((i, rec)) = self.advisor.reg_back_target(id, std::time::Instant::now(), sequence) else { return };
         // bound to the record the row shows: one that grew since writes nothing
         match sprawl_advisor::regclean::restore(&rec.backup, Some(&rec.part), &rec.record) {
             // nothing written: the part keeps its row and its Put back
@@ -2143,6 +2170,7 @@ impl State {
                 if let Some(d) = self.advisor.cleanup.done_mut() {
                     d.registry.remove(i);
                 }
+                self.advisor.reg_rows_moved = Some(std::time::Instant::now());
                 self.refresh_registry_advice();
                 self.adv_say(&r.words(&rec.title));
             }
@@ -4157,6 +4185,39 @@ mod script_tests {
 }
 
 
+
+#[cfg(test)]
+mod reg_back_tests {
+    use sprawl_advisor::regclean::{BackupRecord, Done};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    fn rec(n: &str) -> Done {
+        Done { part: format!("registry.{n}"), title: n.into(), removed: 1, backup: PathBuf::from(format!("{n}.json")), record: BackupRecord::Removed(vec![0]) }
+    }
+
+    /// Round 6 #2: WinUI's result-row Put back acts on the record its button was wired to, by its
+    /// backup and part, wherever that row is now; one gone finds nothing (never the next
+    /// part), and the rest of a click sequence after the rows moved acts on nothing.
+    #[test]
+    fn put_back_is_bound_to_the_backup_its_row_shows() {
+        let mut a = super::Advisor::default();
+        a.cleanup.set_done(Some(crate::cleanup_logic::Done { registry: vec![rec("first"), rec("second")], ..Default::default() }));
+        let second: super::RegId = (PathBuf::from("second.json"), "registry.second".into());
+        let first: super::RegId = (PathBuf::from("first.json"), "registry.first".into());
+        let dbl = Duration::from_millis(500);
+        let now = Instant::now();
+        assert_eq!(a.reg_back_target(&second, now, dbl).map(|(i, r)| (i, r.part)), Some((1, "registry.second".to_string())));
+        // the first row goes (its Put back wrote): the second button still acts on the second
+        a.cleanup.done_mut().unwrap().registry.remove(0);
+        assert!(a.reg_back_target(&first, now, dbl).is_none(), "a row that is gone acts on nothing, not on the next");
+        assert_eq!(a.reg_back_target(&second, now, dbl).map(|(i, r)| (i, r.part)), Some((0, "registry.second".to_string())));
+        // the rows just moved: the rest of that click sequence is ignored, a later click isn't
+        a.reg_rows_moved = Some(now);
+        assert!(a.reg_back_target(&second, now + Duration::from_millis(100), dbl).is_none());
+        assert!(a.reg_back_target(&second, now + Duration::from_millis(600), dbl).is_some());
+    }
+}
 
 #[cfg(test)]
 mod memory_tests {
