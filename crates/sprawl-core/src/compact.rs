@@ -95,8 +95,27 @@ impl CompactIndex {
 
     /// Build an index while it is still wanted, including within wide directories.
     pub fn build_until(tree: &Tree, wanted: impl Fn() -> bool) -> Option<CompactIndex> {
+        Self::build_into(tree, None, wanted)
+    }
+
+    /// Build the index and record the tree's node for each item ID.
+    pub fn build_with_nodes(tree: &Tree) -> (CompactIndex, Vec<u32>) {
+        Self::build_with_nodes_until(tree, || true).expect("an uncancelled index build completes")
+    }
+
+    /// Build an index and its node map while the scan is still wanted.
+    pub fn build_with_nodes_until(tree: &Tree, wanted: impl Fn() -> bool) -> Option<(CompactIndex, Vec<u32>)> {
+        let mut nodes = Vec::new();
+        let ix = Self::build_into(tree, Some(&mut nodes), wanted)?;
+        Some((ix, nodes))
+    }
+
+    fn build_into(tree: &Tree, mut nodes: Option<&mut Vec<u32>>, wanted: impl Fn() -> bool) -> Option<CompactIndex> {
         if !wanted() {
             return None;
+        }
+        if let Some(nodes) = &mut nodes {
+            nodes.reserve(tree.nodes.len());
         }
         let n0 = tree.nodes.len();
         let mut ix = CompactIndex { root: tree.root_path.clone(), ..Default::default() };
@@ -164,6 +183,9 @@ impl CompactIndex {
                 ix.abs.push((id, node.name.as_str().into()));
             }
             ix.parent.push(parent);
+            if let Some(nodes) = nodes.as_deref_mut() {
+                nodes.push(old as u32);
+            }
             ix.size.push(node.size);
             ix.modified.push(node.modified.map_or(NO_TIME, unix_secs));
             ix.flags.push(flags);
@@ -342,6 +364,12 @@ impl CompactIndex {
     /// The items that match `q` (never the root), in index order. `None` when `cancel` was
     /// set on the way. A query with [`Query::errors`] finds nothing.
     pub fn search(&self, q: &Query, cancel: &AtomicBool) -> Option<Vec<u32>> {
+        let hits = self.search_candidates(q, cancel)?;
+        Some(self.duplicate_matches(q, hits))
+    }
+
+    /// Match the query before applying its duplicate tests, so callers can mask overlapping rows first.
+    pub fn search_candidates(&self, q: &Query, cancel: &AtomicBool) -> Option<Vec<u32>> {
         let n = self.len();
         if n <= 1 || q.is_empty() || !q.errors().is_empty() {
             return Some(Vec::new());
@@ -363,9 +391,7 @@ impl CompactIndex {
             early.iter().all(|t| t.matches(&it))
         };
         let hits = par_filter(n, cancel, cheap)?;
-        let mut hits = hits;
         if path_terms.is_empty() {
-            hits = self.dupes(q, hits);
             return Some(hits.into_iter().map(|i| i as u32).collect());
         }
 
@@ -404,20 +430,19 @@ impl CompactIndex {
             runs.extend(p?);
         }
         runs.sort_unstable_by_key(|r| r.0);
-        let hits: Vec<usize> = runs.into_iter().flat_map(|r| r.1).map(|i| i as usize).collect();
-        Some(self.dupes(q, hits).into_iter().map(|i| i as u32).collect())
+        Some(runs.into_iter().flat_map(|r| r.1).collect())
     }
 
     /// `dupe:` and `sizedupe:`: among the matches of the rest of the query, the ones with a copy.
-    fn dupes(&self, q: &Query, hits: Vec<usize>) -> Vec<usize> {
+    pub fn duplicate_matches(&self, q: &Query, hits: Vec<u32>) -> Vec<u32> {
         let mut hits = hits;
         if q.dupe {
-            let keep = crate::query::keep_shared(hits.len(), |k| Some(self.low(hits[k])));
+            let keep = crate::query::keep_shared(hits.len(), |k| Some(self.low(hits[k] as usize)));
             hits = keep.into_iter().map(|k| hits[k]).collect();
         }
         if q.size_dupe {
             let keep = crate::query::keep_shared(hits.len(), |k| {
-                let i = hits[k];
+                let i = hits[k] as usize;
                 (self.flags[i] & DIR == 0).then_some(self.size[i])
             });
             hits = keep.into_iter().map(|k| hits[k]).collect();
@@ -745,6 +770,24 @@ mod tests {
         }
         assert_eq!(tree_paths(&t, &Query::parse("compressed:")).len(), 2);
         assert!(!Query::parse("compressed:unknown").errors().is_empty());
+    }
+
+    /// `build_with_nodes` gives the node each item was made from, and the same index as `build`:
+    /// a cut-off branch has no item and no node.
+    #[test]
+    fn each_item_knows_its_node() {
+        for t in [sample(), multiple()] {
+            let (c, nodes) = CompactIndex::build_with_nodes(&t);
+            assert_eq!(nodes.len(), c.len());
+            for id in 0..c.len() as u32 {
+                let n = nodes[id as usize] as usize;
+                assert_eq!(c.path_of(id), t.path_of(n), "{id}");
+                assert_eq!((c.size(id), c.is_dir(id)), (t.nodes[n].size, t.nodes[n].is_dir));
+            }
+            let plain = CompactIndex::build(&t);
+            assert_eq!((plain.len(), plain.memory()), (c.len(), c.memory()));
+        }
+        assert!(!CompactIndex::build_with_nodes(&sample()).1.contains(&8), "the cut-off node is no item");
     }
 
     #[test]

@@ -22,8 +22,12 @@ pub fn max_hits() -> usize {
 /// first `shown` of all `total` in the sort order on screen (a sort orders every match before the
 /// cap is taken, so another sort lists others).
 pub fn capped_note(shown: usize, total: usize) -> String {
+    capped_note_in(shown, total, "on other drives")
+}
+
+pub(crate) fn capped_note_in(shown: usize, total: usize, where_: &str) -> String {
     if shown > 0 && total > shown {
-        format!("; showing the first {} of {} on other drives", thousands(shown as u64), thousands(total as u64))
+        format!("; showing the first {} of {} {where_}", thousands(shown as u64), thousands(total as u64))
     } else {
         String::new()
     }
@@ -31,6 +35,7 @@ pub fn capped_note(shown: usize, total: usize) -> String {
 
 /// A place that isn't the scan on screen, as a search-only index.
 pub struct Place {
+    pub volume: Option<crate::drives::VolumeStamp>,
     pub ix: Arc<CompactIndex>,
     /// From a saved scan: its date.
     pub as_of: Option<SystemTime>,
@@ -186,7 +191,7 @@ impl Places {
             std::thread::spawn(move || {
                 let r = sprawl_advisor::history::load(&e).map_err(|x| x.to_string()).map(|t| {
                     let ix = Arc::new(CompactIndex::build(&t));
-                    Place { ix, as_of: Some(e.taken), read_at: SystemTime::now(), errors: t.errors, drive: None }
+                    Place { volume: None, ix, as_of: Some(e.taken), read_at: SystemTime::now(), errors: t.errors, drive: None }
                 });
                 let _ = tx.send(r);
             });
@@ -197,20 +202,38 @@ impl Places {
     /// True when a drive read started and the caller should refresh its status. Keep the old
     /// index, generation and picks until [`Self::poll_reading`] asks for invalidation.
     pub fn read_drive(&mut self, root: String) -> bool {
+        let path = std::path::PathBuf::from(&root);
+        self.read_drive_using(root, sprawl_advisor::exclusions::configured, crate::drives::volume_stamp, move |progress| sprawl_core::scan_auto(&path, progress))
+    }
+
+    #[doc(hidden)]
+    pub fn read_drive_using(&mut self, root: String, exclusions: impl FnOnce() -> Vec<std::path::PathBuf> + Send + 'static, mut stamp: impl FnMut(&Path) -> Option<crate::drives::VolumeStamp> + Send + 'static, read: impl FnOnce(&sprawl_core::Progress) -> std::io::Result<sprawl_core::Tree> + Send + 'static) -> bool {
         if self.reading.iter().any(|r| r.drive.as_deref() == Some(&root)) {
             return false;
         }
         self.failed.retain(|f| f.0 != root);
-        let progress = sprawl_advisor::exclusions::progress();
+        let progress = sprawl_core::Progress::new();
         let (tx, rx) = channel();
         let (p2, r2) = (progress.clone(), root.clone());
         std::thread::spawn(move || {
-            let r = match sprawl_core::scan_auto(Path::new(&r2), &p2) {
+            if p2.is_cancelled() { return; }
+            p2.set_exclusions(&exclusions());
+            if p2.is_cancelled() { return; }
+            let path = Path::new(&r2);
+            let before = stamp(path);
+            let tree = read(&p2);
+            let r = match tree {
                 // switched off meanwhile: nobody waits for it
                 _ if p2.is_cancelled() => return,
                 Ok(t) => {
-                    let ix = Arc::new(CompactIndex::build(&t));
-                    Ok(Place { ix, as_of: None, read_at: SystemTime::now(), errors: t.errors, drive: Some(r2) })
+                    let after = stamp(path);
+                    if before != after {
+                        let _ = tx.send(Err("The drive changed while reading it.".into()));
+                        return;
+                    }
+                    let Some(ix) = CompactIndex::build_until(&t, || !p2.is_cancelled()) else { return };
+                    let ix = Arc::new(ix);
+                    Ok(Place { volume: after, ix, as_of: None, read_at: SystemTime::now(), errors: t.errors, drive: Some(r2) })
                 }
                 Err(e) => Err(e.to_string()),
             };
@@ -273,12 +296,29 @@ impl Places {
     pub fn reset_scope(&mut self, on: BTreeSet<String>, off: BTreeSet<String>) -> bool {
         self.drives_on = on;
         self.drives_off = off;
+        self.reset_saved_scans();
+        true
+    }
+
+    pub fn reset_saved_scans(&mut self) {
         self.reading.retain(|r| r.drive.is_some());
         for p in &mut self.places {
             if p.as_ref().is_some_and(|p| p.drive.is_none()) { *p = None; }
         }
         self.snapshots_tried = false;
-        true
+    }
+
+    /// The drive lists changed (Search in, Settings): each drive switched off is dropped (its
+    /// read stopped, its place and failure gone), then the new lists are kept and the saved
+    /// scans go, to be chosen again with the new lists. Always returns true: clear the old
+    /// results, then bump the generation and invalidate picks.
+    #[must_use = "reconciling the scope requires a generation bump and pick invalidation"]
+    pub fn reconcile(&mut self, on: BTreeSet<String>, off: BTreeSet<String>) -> bool {
+        let disabled: Vec<String> = self.drives_on.difference(&on).cloned().collect();
+        for d in disabled {
+            let _ = self.drop_drive(&d);
+        }
+        self.reset_scope(on, off)
     }
 
     /// Drive `root` switched off: its read is stopped and forgotten, its place and failure go.
@@ -314,9 +354,15 @@ impl Places {
 
     /// The proposed drive lists after toggling `root`, for the caller to persist.
     pub fn toggle_drive(&self, root: String) -> (BTreeSet<String>, BTreeSet<String>) {
+        let enabled = !self.drives_on.contains(&root);
+        self.drive_choice(root, enabled)
+    }
+
+    pub fn drive_choice(&self, root: String, enabled: bool) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut on = self.drives_on.clone();
         let mut off = self.drives_off.clone();
-        if on.remove(&root) {
+        if !enabled {
+            on.remove(&root);
             off.insert(root);
         } else {
             off.remove(&root);
@@ -508,10 +554,18 @@ pub fn scan_val(t: &sprawl_core::Tree, n: usize, by: SortBy, desc: bool) -> Sort
 /// The first `cap` of several sorted lists, merged in the same order (`desc`: biggest key
 /// first). Equal keys keep the list order.
 pub fn merge_capped<K: Ord>(lists: &[Vec<u32>], key: impl Fn(usize, u32) -> K, desc: bool, cap: usize) -> Vec<(usize, usize)> {
+    merge_capped_until(lists, key, desc, cap, || false).expect("never cancelled")
+}
+
+/// Merge sorted lists, checking for cancellation before each batch of rows.
+pub fn merge_capped_until<K: Ord>(lists: &[Vec<u32>], key: impl Fn(usize, u32) -> K, desc: bool, cap: usize, stop: impl Fn() -> bool) -> Option<Vec<(usize, usize)>> {
     let mut pos = vec![0usize; lists.len()];
     let mut heads: Vec<Option<K>> = lists.iter().enumerate().map(|(k, l)| l.first().map(|&id| key(k, id))).collect();
     let mut out = Vec::new();
     while out.len() < cap {
+        if out.len().is_multiple_of(4096) && stop() {
+            return None;
+        }
         let mut best: Option<usize> = None;
         for k in 0..lists.len() {
             let Some(h) = &heads[k] else { continue };
@@ -534,7 +588,7 @@ pub fn merge_capped<K: Ord>(lists: &[Vec<u32>], key: impl Fn(usize, u32) -> K, d
         pos[k] += 1;
         heads[k] = lists[k].get(pos[k]).map(|&id| key(k, id));
     }
-    out
+    Some(out)
 }
 
 /// Every slot's matches sorted, and the first MAX_HITS of them merged.
@@ -649,6 +703,11 @@ pub fn set_list(s: &str) -> BTreeSet<String> {
 
 /// The newest full saved scan of each uncovered root, up to the requested count.
 pub fn saved_scans(entries: Vec<sprawl_advisor::history::Entry>, cur: Option<&str>, drives_on: &BTreeSet<String>, count: usize) -> Vec<sprawl_advisor::history::Entry> {
+    saved_scans_with(entries, cur, drives_on, count, |_| true)
+}
+
+/// Select saved scans after checking additional overlap rules for the caller’s live places.
+pub fn saved_scans_with(entries: Vec<sprawl_advisor::history::Entry>, cur: Option<&str>, drives_on: &BTreeSet<String>, count: usize, eligible: impl Fn(&str) -> bool) -> Vec<sprawl_advisor::history::Entry> {
     // the newest full snapshot of each root, newest roots first
     let mut newest: Vec<sprawl_advisor::history::Entry> = Vec::new();
     for e in entries.into_iter().rev().filter(|e| e.full) {
@@ -656,7 +715,7 @@ pub fn saved_scans(entries: Vec<sprawl_advisor::history::Entry>, cur: Option<&st
             continue;
         }
         let r = norm(&e.root);
-        if cur.is_some_and(|c| within(c, &r) || within(&r, c)) {
+        if !eligible(&r) || cur.is_some_and(|c| within(c, &r) || within(&r, c)) {
             continue;
         }
         // a drive read now is newer than any saved scan on it
@@ -665,6 +724,15 @@ pub fn saved_scans(entries: Vec<sprawl_advisor::history::Entry>, cur: Option<&st
         }
         newest.push(e);
     }
+    // A covering snapshot owns a nested root when it is at least as recent. Do this
+    // before the cap so an older nested snapshot cannot crowd out an independent root.
+    let roots: Vec<_> = newest.iter().map(|entry| (norm(&entry.root), entry.taken)).collect();
+    let mut at = 0;
+    newest.retain(|_| {
+        let (root, taken) = &roots[at];
+        at += 1;
+        !roots.iter().any(|(other, other_taken)| other != root && other_taken >= taken && within(root, other))
+    });
     newest.truncate(count);
     newest
 }
@@ -674,6 +742,40 @@ mod tests {
     use super::*;
     use sprawl_core::{Node, Tree};
     use std::path::PathBuf;
+
+    #[test]
+    fn a_drive_fixture_uses_the_supplied_exclusions_and_reader() {
+        let mut places = Places::default();
+        let fixture = PathBuf::from(r"Q:\fixture");
+        let skip = fixture.join("skip");
+        let path = skip.clone();
+        let (observed, events) = channel();
+        assert!(places.read_drive_using(r"Q:\".into(), move || vec![skip], |_| None, move |progress| {
+            observed.send(progress.excludes(&path)).unwrap();
+            Ok(tree(r"Q:\fixture", &[("kept.bin", false, 0, 4)]))
+        }));
+        assert!(events.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
+    fn a_drive_can_be_cancelled_while_its_worker_resolves_exclusions() {
+        let (entered, worker) = channel();
+        let (release, resume) = channel();
+        let root = r"Q:\";
+        let mut places = Places::default();
+        assert!(places.read_drive_using(root.into(), move || {
+            entered.send(std::thread::current().id()).unwrap();
+            let _ = resume.recv_timeout(std::time::Duration::from_secs(2));
+            Vec::new()
+        }, |_| None, |_| panic!("cancelled read reached its reader")));
+        assert_ne!(worker.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), std::thread::current().id());
+        let progress = places.reading[0].progress.clone().unwrap();
+        assert!(!progress.is_cancelled());
+        let _ = places.drop_drive(root);
+        assert!(progress.is_cancelled());
+        release.send(()).unwrap();
+        assert!(!places.is_reading());
+    }
 
     fn tree(root: &str, names: &[(&str, bool, usize, u64)]) -> Tree {
         let mut nodes = vec![Node { name: root.into(), is_dir: true, ..Default::default() }];
@@ -688,7 +790,7 @@ mod tests {
     }
 
     fn place(t: &Tree, drive: &str) -> Option<Arc<Place>> {
-        Some(Arc::new(Place { ix: Arc::new(CompactIndex::build(t)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some(drive.into()) }))
+        Some(Arc::new(Place { volume: None, ix: Arc::new(CompactIndex::build(t)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some(drive.into()) }))
     }
 
     #[test]

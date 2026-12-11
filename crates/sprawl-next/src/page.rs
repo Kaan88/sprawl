@@ -36,18 +36,19 @@ use mdshared_ui::segments::{self, Segment, UnderlineState};
 use mdshared_ui::table::{self, Align, Column, ColumnChoice, HeaderHit, HeaderStyle, RowState, Selection, Sort, SortMark, Table};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
-use sprawl_core::compact::SortBy;
 use sprawl_core::{Tree, ROOT};
 use sprawl_shell::format::{fmt_time, thousands};
 use sprawl_shell::search_query::{self, CHIPS};
 use sprawl_shell::settings::Settings;
 
-use crate::find::{Hits, Place};
+use crate::find::{By, Hits, Place};
 use crate::header::{self, Header};
 use crate::look::{self, Ink};
-use crate::menus::{self, Cmd, Ticks, COL_FOLDER, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TICK};
+use crate::menus::{self, Cmd, Ticks, COL_ALLOC, COL_FOLDER, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TICK};
 use crate::rowmenu::{RowMenu, Surface};
 use crate::search_ui::{self, SearchUi};
+use sprawl_shell::search_places::{self, Places};
+use sprawl_shell::search_reads;
 use crate::tabs::{self, Frame, Slot};
 
 /// The window's title before a scan is on screen, as the WinUI front end's.
@@ -83,6 +84,24 @@ const SCOPE_W: f32 = 200.0;
 /// The filter box's width at the tab row's right end, and its placeholder, the WinUI front end's.
 const FILTER_W: f32 = 340.0;
 const FILTER_HINT: &str = "Filter: *.mp4;  node_modules;  *\\cache\\*";
+/// The strip under the results (1.0.16's SearchMore): a line's height, the least the strip
+/// takes, and the room above and below its lines.
+const STRIP_LINE: f32 = 20.0;
+const STRIP_LEAST: f32 = 32.0;
+const STRIP_PAD: (f32, f32) = (4.0, 6.0);
+
+struct StripLine {
+    text: String,
+    warning: bool,
+    button: Option<(&'static str, String)>,
+}
+
+impl StripLine {
+    fn text(text: String) -> Self {
+        Self { text, warning: false, button: None }
+    }
+}
+
 /// The footer's line before anything else is said there.
 const FOOT_TIP: &str = "Preview of the port: the map, Advisor and Cleaners come next. Nothing here deletes, renames or moves a file.";
 /// The settings key of the results table's columns: widths, sort, order and the hidden ones,
@@ -169,6 +188,8 @@ pub enum Hover {
     Scope,
     Example(usize),
     Suggest(usize),
+    /// The Refresh or Try again button of the strip's line `.0` under the results.
+    StripButton(usize),
 }
 
 /// Where everything is, logical px, for a window `w` by `h`.
@@ -218,7 +239,12 @@ pub enum MapRoom {
 /// Where everything is for a window `w` by `h`, with the header cards shown or not and the map
 /// as `room` says: the pane and the map share the room under the tabs as 1.0.16's rows do
 /// (1.5 to 1.25), with the map's bar between them.
+#[cfg(test)]
 pub fn lay(w: f32, h: f32, show_header: bool, room: MapRoom) -> Lay {
+    lay_strip(w, h, show_header, room, STRIP_LEAST)
+}
+
+fn lay_strip(w: f32, h: f32, show_header: bool, room: MapRoom, strip_h: f32) -> Lay {
     let title = Rect::new(0.0, 0.0, w, chrome::TITLE_H);
     let menu = Rect::new(0.0, title.bottom(), w, menu_strip::HEIGHT);
     let cards = Rect::new(0.0, menu.bottom(), w, if show_header { header::ROW_H } else { 0.0 });
@@ -255,7 +281,8 @@ pub fn lay(w: f32, h: f32, show_header: bool, room: MapRoom) -> Lay {
     let scope = Rect::new(chips.right() - SCOPE_W, chips.y, SCOPE_W, chip::HEIGHT);
     let hint = Rect::new(x, chips.bottom() + 6.0, (pane.w - 18.0).max(0.0), 18.0);
     let header = Rect::new(pane.x + 1.0, hint.bottom() + 8.0, (pane.w - 2.0).max(0.0), table::HEADER_H);
-    let note = Rect::new(pane.x + 1.0, pane.bottom() - 33.0, (pane.w - 2.0).max(0.0), 32.0);
+    let strip_h = strip_h.min(pane.bottom() - 1.0 - header.bottom() - 4.0 * ROW_H).max(STRIP_LEAST);
+    let note = Rect::new(pane.x + 1.0, pane.bottom() - 1.0 - strip_h, (pane.w - 2.0).max(0.0), strip_h);
     let rows = Rect::new(header.x, header.bottom(), header.w, (note.y - header.bottom()).max(0.0));
     Lay { title, menu, cards, tabs, filter, pane, field, help, recent, count, use_filter, map_button, delete, chips, scope, hint, header, rows, note, foot, map_bar, map }
 }
@@ -365,11 +392,24 @@ pub struct Page {
     /// The header's menu of columns, while it is open.
     pub col_menu: Option<Menu<ColumnChoice>>,
     pub scroll: f32,
+    /// What is searched: the scan on screen, the folders given at start, and Search in's places
+    /// (`more`), in that order.
     pub places: Vec<Arc<Place>>,
-    /// The places still being read, by name.
+    /// The folders given at start still being read, by name.
     pub reading: Vec<String>,
-    /// The places that could not be read: (name, why).
+    /// The folders given at start that could not be read: (name, why).
     pub failed: Vec<(String, String)>,
+    /// Search in's places, as 1.0.16 keeps them (shared): the other drives switched on and the
+    /// newest saved scans, being read, read or failed.
+    pub more: Places,
+    /// A `dc:`/`da:` search waits for a file operation to end, and runs again then.
+    pub dated_wait: bool,
+    /// A date query reached the worker and its answer has yet to arrive.
+    pub date_reading: bool,
+    /// The strip under the results' height, as last measured (`paint` measures it first).
+    strip_h: f32,
+    strip_scroll: usize,
+    strip_scroll_max: usize,
     pub hits: Hits,
     /// The places' generation: counts every change of [`places`](Self::places) and every reading
     /// of the scan on screen begun (the places are about to change). An answer carries the one it
@@ -460,6 +500,7 @@ impl Page {
             table::check_column(COL_TICK),
             Column::new(COL_NAME, "Name", 360.0).min(160.0).flex(3.0),
             Column::new(COL_SIZE, "Size", 96.0).min(72.0).align(Align::Right),
+            Column::new(COL_ALLOC, "Allocated", 96.0).min(72.0).align(Align::Right),
             Column::new(COL_MODIFIED, "Modified", 140.0).min(110.0),
             Column::new(COL_FOLDER, "Folder", 440.0).min(160.0).flex(2.0),
         ])
@@ -495,6 +536,12 @@ impl Page {
             places: Vec::new(),
             reading: Vec::new(),
             failed: Vec::new(),
+            more: Places::default(),
+            dated_wait: false,
+            date_reading: false,
+            strip_h: STRIP_LEAST,
+            strip_scroll: 0,
+            strip_scroll_max: 0,
             hits: Hits::default(),
             place_gen: 0,
             searching: false,
@@ -639,7 +686,7 @@ impl Page {
 
     /// Where everything is now, for a window `w` by `h`.
     pub fn lay(&self, w: f32, h: f32) -> Lay {
-        let mut l = lay(w, h, self.show_header, self.map_room());
+        let mut l = lay_strip(w, h, self.show_header, self.map_room(), self.strip_h);
         // Cleaners has a bar of its own and takes the room otherwise reserved for the footer.
         if self.slots.get(self.tab).is_some_and(|s| s.hides_footer()) {
             l.pane.h = (h - 10.0 - l.pane.y).max(0.0);
@@ -707,13 +754,14 @@ impl Page {
     }
 
     /// What the results are sorted by, from the table's header.
-    pub fn sort(&self) -> (SortBy, bool) {
+    pub fn sort(&self) -> (By, bool) {
         let s = self.table.sort().unwrap_or(Sort { column: COL_SIZE, descending: true });
         let by = match s.column {
-            COL_NAME => SortBy::Name,
-            COL_MODIFIED => SortBy::Modified,
-            COL_FOLDER => SortBy::Folder,
-            _ => SortBy::Size,
+            COL_NAME => By::Name,
+            COL_ALLOC => By::Allocated,
+            COL_MODIFIED => By::Modified,
+            COL_FOLDER => By::Folder,
+            _ => By::Size,
         };
         (by, s.descending)
     }
@@ -721,7 +769,7 @@ impl Page {
     /// Options, Sort by: the column with this id, biggest or newest first for sizes and
     /// dates and A to Z for the rest. False when the table is sorted that way already.
     pub fn sort_by(&mut self, column: u32) -> bool {
-        let to = Sort { column, descending: matches!(column, COL_SIZE | COL_MODIFIED) };
+        let to = Sort { column, descending: matches!(column, COL_SIZE | COL_ALLOC | COL_MODIFIED) };
         let changed = self.table.sort().map(|s| s.column) != Some(column);
         if changed {
             self.table.set_sort(Some(to));
@@ -752,7 +800,17 @@ impl Page {
         if self.row_menu.as_ref().is_some_and(|m| m.target.surface == Surface::Search) {
             self.row_menu = None;
         }
+        if let Some(said) = &hits.said {
+            self.ui.reads.notes.clone_from(&said.notes);
+            self.ui.reads.unread = said.unread;
+            self.ui.reads.unknown = said.unknown;
+            self.ui.reads.partial = said.partial;
+            self.ui.reads.too_many = said.too_many;
+            self.ui.reads.decided = said.decided;
+        }
         self.hits = hits;
+        self.date_reading = false;
+        self.dated_wait = false;
         self.last_press = None;
         self.searching = false;
         self.scroll = 0.0;
@@ -770,6 +828,8 @@ impl Page {
     /// change): it stays shown and says "Searching..." while the box has words, and a row menu
     /// open on it closes. Its rows act again only once a new answer is in.
     pub fn invalidate(&mut self) {
+        self.date_reading = false;
+        self.dated_wait = false;
         self.searching = !self.field.text().trim().is_empty();
         if self.row_menu.as_ref().is_some_and(|m| m.target.surface == Surface::Search) {
             self.row_menu = None;
@@ -892,7 +952,7 @@ impl Page {
     /// The rows on screen answer what the box holds now and no search is running: only then do
     /// Open, the menus and the commands act on them (the rows stay shown while a newer search runs).
     pub fn actionable(&self) -> bool {
-        !self.searching && self.hits.query == self.ui.reads.plain && self.hits.place_gen == self.place_gen
+        !self.searching && self.hits.query == self.ui.reads.plain && self.hits.dates == self.ui.reads.dates && self.hits.place_gen == self.place_gen
     }
 
     /// The results are on screen and are the answer to act on: the one predicate every press,
@@ -947,31 +1007,36 @@ impl Page {
         }
         // pending first: an older answer's error is not this search's
         if self.searching {
-            return ("Searching...".into(), false);
+            let status = if self.dated_wait {
+                search_reads::DATED_WAIT_NOTE
+            } else if self.date_reading {
+                search_reads::READING_NOTE
+            } else {
+                "Searching..."
+            };
+            return (status.into(), false);
         }
         if let Some(e) = &self.hits.error {
             return (e.clone(), true);
         }
-        if self.places.is_empty() {
-            return (if self.reading.is_empty() { "Nothing to search yet".into() } else { "Reading...".into() }, false);
+        let reading = self.more.is_reading() || !self.reading.is_empty();
+        if self.places.is_empty() && !self.more.is_reading() && !self.reading.is_empty() {
+            return ("Reading...".into(), false);
         }
-        let plural = |n: u64| if n == 1 { "" } else { "s" };
-        let (f, d) = (self.hits.files, self.hits.folders);
-        let mut text = match (f, d) {
-            (0, 0) if !self.reading.is_empty() => "Nothing yet; still reading".to_string(),
-            (0, 0) => "Nothing found".to_string(),
-            (f, 0) => format!("{} file{}, {}", thousands(f), plural(f), crate::listing::size(self.hits.bytes)),
-            (0, d) => format!("{} folder{}", thousands(d), plural(d)),
-            (f, d) => format!("{} file{} ({}), {} folder{}", thousands(f), plural(f), crate::listing::size(self.hits.bytes), thousands(d), plural(d)),
+        if self.places.is_empty() && !reading {
+            return ("Nothing to search yet".into(), false);
+        }
+        let found = search_reads::Found {
+            files: self.hits.files,
+            folders: self.hits.folders,
+            bytes: self.hits.bytes,
+            others: self.hits.capped.map_or((0, 0), |(shown, all)| (shown as usize, all as usize)),
+            includes_startup: self.hits.places.iter().any(|p| !p.scan && p.slot.is_none()),
+            reading,
+            has_places: self.places.iter().any(|p| !p.scan),
+            filtered: self.filtered.is_some() && self.places.iter().any(|p| p.scan),
         };
-        if let Some((shown, all)) = self.hits.capped {
-            // the scan's matches are all listed; the cap is on the places read at start and the saved scans
-            text += &format!("; showing the first {} of {} in the other places", thousands(shown), thousands(all));
-        }
-        if self.filtered.is_some() && self.places.iter().any(|p| p.scan) {
-            text += "; the scan's part is the filtered view";
-        }
-        (text, false)
+        (search_reads::count_words(reads, &found, crate::listing::size), false)
     }
 
     /// The list of what the box understands is shown: asked for with "?", or in place of the
@@ -989,8 +1054,8 @@ impl Page {
         let has_scan = self.hits.places.iter().any(|p| p.scan);
         let drives: Vec<String> = self.hits.places.iter().filter(|p| !p.scan).map(|p| p.root.display().to_string()).collect();
         let filter = self.filtered.as_ref().map(|(f, _)| f.as_str());
-        // this preview reads no other drive, so it offers none to add
-        Some(sprawl_shell::search_reads::none_message_with(q, has_scan, &drives, &self.ui.reads, filter, false))
+        let can_add = self.offered_drives().iter().any(|d| !self.more.drives_on().contains(d));
+        Some(search_reads::none_message_with(q, has_scan, &drives, &self.ui.reads, filter, can_add))
     }
 
     /// The panel over the results while nothing matches (the WinUI front end's SearchNone), and
@@ -998,7 +1063,7 @@ impl Page {
     fn paint_nothing(&self, p: &mut Painter, l: &Lay) {
         let pal = self.pal;
         let (_, unclear) = self.parsed().hint;
-        if self.searching || unclear || self.hits.error.is_some() || self.places.is_empty() || !self.reading.is_empty() {
+        if self.searching || unclear || self.hits.error.is_some() || self.places.is_empty() || !self.reading.is_empty() || self.more.is_reading() {
             return;
         }
         let Some(text) = self.none_text() else { return };
@@ -1102,39 +1167,95 @@ impl Page {
             return "Searching...".to_string();
         }
         let shown = if self.hits.capped.is_some() {
-            format!("{} found, {} listed", thousands(self.hits.total()), thousands(self.hits.rows.len() as u64))
+            format!("{} found, {} listed", thousands(self.hits.matches()), thousands(self.hits.rows.len() as u64))
         } else {
-            format!("{} found", thousands(self.hits.total()))
+            format!("{} found", thousands(self.hits.matches()))
         };
         format!("{shown}  |  {} items searched", thousands(self.hits.searched))
     }
 
-    /// The line at the foot of the pane: where the results come from.
-    fn note_line(&self) -> String {
-        if let Some((name, why)) = self.failed.first() {
-            return format!("Couldn't read {name}: {why}");
+    fn strip_lines(&self) -> Vec<StripLine> {
+        let offer = self.offered_drives();
+        let (entries, note) = self.more.strip(self.shown_tree().map(Arc::as_ref), &offer);
+        let mut lines: Vec<_> = entries.into_iter().map(|(kind, mut text, drive)| {
+            if kind == "rereading" {
+                text.push_str("  Refreshing...");
+            }
+            let button = drive.filter(|d| offer.contains(d)).and_then(|d| match kind {
+                "read" => Some(("Refresh", d)),
+                "failed" => Some(("Try again", d)),
+                _ => None,
+            });
+            StripLine { text, warning: kind == "failed", button }
+        }).collect();
+        for p in self.places.iter().filter(|p| !p.scan && p.slot.is_none()) {
+            let unread = if p.errors == 0 { String::new() } else { format!(", {} unreadable", thousands(p.errors)) };
+            lines.push(StripLine::text(format!("{} was read at start ({} items{unread}).", p.root.display(), thousands(p.items()))));
         }
         if !self.reading.is_empty() {
-            return format!("Reading {}...  The box takes your typing meanwhile, and the results fill in when it is read.", self.reading.join(", "));
+            lines.push(StripLine::text(format!("Reading {}...", self.reading.join(", "))));
         }
-        if self.places.is_empty() {
-            return "No scan to search yet. This preview searches a folder given to it at start (sprawl-next <folder>), or Sprawl's saved scans when scan history is on.".into();
+        for (name, why) in &self.failed {
+            lines.push(StripLine { text: format!("Couldn't read {name}: {why}"), warning: true, button: None });
         }
-        let parts: Vec<String> = self
-            .places
-            .iter()
-            .map(|p| {
-                let unread = if p.errors > 0 { format!(", {} unreadable", thousands(p.errors)) } else { String::new() };
-                if p.scan {
-                    return format!("This scan: {}", p.root.display());
-                }
-                match p.saved {
-                    Some(t) => format!("Results on {} come from its saved scan of {} ({} items{unread}).", p.root.display(), fmt_time(t), thousands(p.items())),
-                    None => format!("{} was read at start ({} items{unread}).", p.root.display(), thousands(p.items())),
-                }
-            })
-            .collect();
-        parts.join("  ")
+        if self.dated_wait {
+            lines.insert(0, StripLine::text(search_reads::DATED_WAIT_NOTE.into()));
+        } else if self.date_reading {
+            lines.insert(0, StripLine::text(search_reads::READING_NOTE.into()));
+        }
+        lines.push(StripLine::text(note.trim().into()));
+        lines
+    }
+
+    fn paint_strip(&mut self, p: &mut Painter, l: &Lay, lines: &[StripLine]) {
+        let pal = self.pal;
+        self.ui.strip_buttons.clear();
+        p.fill(Rect::new(l.note.x, l.note.y, l.note.w, p.px()), pal.line);
+        let shown = ((l.note.h - STRIP_PAD.0 - STRIP_PAD.1) / STRIP_LINE).max(1.0) as usize;
+        self.strip_scroll_max = lines.len().saturating_sub(shown);
+        self.strip_scroll = self.strip_scroll.min(self.strip_scroll_max);
+        let shown_entries = lines.iter().skip(self.strip_scroll).take(shown.saturating_sub(1));
+        for (i, line) in shown_entries.chain(lines.last()).enumerate() {
+            let r = Rect::new(l.note.x + 15.0, l.note.y + STRIP_PAD.0 + i as f32 * STRIP_LINE, (l.note.w - 30.0).max(0.0), STRIP_LINE);
+            let mut text_w = r.w;
+            if let Some((word, drive)) = &line.button {
+                let w = p.measure(Face::Ui, 12.0, word) + 24.0;
+                let x = (r.x + p.measure(Face::Ui, 12.0, &line.text) + 12.0).min(r.right() - w);
+                let at = Rect::new(x, r.y, w, r.h);
+                let i = self.ui.strip_buttons.len();
+                self.ui.strip_buttons.push((at, drive.clone()));
+                button::draw(p, &pal, at, word, Kind::Secondary, button::Look {
+                    hovered: self.hover == Some(Hover::StripButton(i)),
+                    ..button::Look::default()
+                });
+                text_w = (x - r.x - 8.0).max(0.0);
+            }
+            p.text(Face::Ui, 12.0, r.x, r.cy(), &line.text, if line.warning { pal.warn } else { pal.faint }, text_w);
+        }
+    }
+
+    pub fn scroll_strip(&mut self, dy: f32) -> bool {
+        if dy == 0.0 {
+            return false;
+        }
+        let old = self.strip_scroll;
+        let rows = (-dy / STRIP_LINE).round();
+        let rows = if rows == 0.0 { -dy.signum() } else { rows };
+        self.strip_scroll = old.saturating_add_signed(rows as isize).min(self.strip_scroll_max);
+        self.strip_scroll != old
+    }
+
+    pub fn fixed_search_drives(&self) -> Vec<String> {
+        self.header.drives.iter().filter(|d| d.kind == 3).map(|d| d.root.clone()).collect()
+    }
+
+    pub fn offered_drives(&self) -> Vec<String> {
+        let cur = search_places::current_root(self.shown_tree().map(Arc::as_ref));
+        search_places::offered_drives(self.fixed_search_drives(), cur.as_deref())
+    }
+
+    pub fn scope_menu(&self, at: Rect) -> Menu<search_ui::Pop> {
+        search_ui::scope_menu(&self.places, &self.more, &self.offered_drives(), at, menu_look())
     }
 
     /// A filter chip's pill: lit (the washed fill) when its words are in the box, the card's
@@ -1363,6 +1484,8 @@ impl Page {
     /// the map's line and ground.
     pub fn paint_base(&mut self, p: &mut Painter, v: &View, anim: Option<&mut Animator>) {
         let (pal, ink) = (self.pal, self.ink);
+        let strip = if self.on_search() { self.strip_lines() } else { Vec::new() };
+        self.strip_h = STRIP_PAD.0 + strip.len() as f32 * STRIP_LINE + STRIP_PAD.1;
         let l = self.lay(v.w, v.h);
         let window = Rect::new(0.0, 0.0, v.w, v.h);
         p.fill(window, pal.page);
@@ -1427,7 +1550,7 @@ impl Page {
             p.frame(l.pane, 8.0, ink.card, pal.line);
         }
         if self.on_search() {
-            self.paint_search(p, v, &l);
+            self.paint_search(p, v, &l, &strip);
         } else {
             let shown = self.shown_tree().cloned();
             let focused = v.active && self.focus == Focus::Rows && !self.strip.is_active()
@@ -1524,7 +1647,7 @@ impl Page {
     }
 
     /// The Search page inside the pane.
-    fn paint_search(&mut self, p: &mut Painter, v: &View, l: &Lay) {
+    fn paint_search(&mut self, p: &mut Painter, v: &View, l: &Lay, strip: &[StripLine]) {
         let (pal, ink) = (self.pal, self.ink);
         // the search row; the box shows no caret while the menu bar has the keyboard
         let box_focused = self.focus == Focus::Field && v.active && !self.strip.is_active();
@@ -1553,7 +1676,13 @@ impl Page {
             icon_button::draw(p, &pal, l.recent, glyph::RECENT, look);
         }
         let (count, bad) = self.count_line();
-        p.text(Face::Ui, 13.0, l.count.x, l.count.cy(), &count, if bad { pal.warn } else { pal.muted }, l.count.w);
+        // The full date-read status has its own line under the table.
+        let count = match count.as_str() {
+            search_reads::DATED_WAIT_NOTE => "Waiting for file operation...",
+            search_reads::READING_NOTE => "Reading dates...",
+            count => count,
+        };
+        p.text(Face::Ui, 13.0, l.count.x, l.count.cy(), count, if bad { pal.warn } else { pal.muted }, l.count.w);
         let look = blook(self, Hover::UseFilter, false, false);
         button::draw(p, &pal, l.use_filter, "Use as filter", Kind::Secondary, look);
         let off = blook(self, Hover::MapBtn, true, false);
@@ -1606,7 +1735,12 @@ impl Page {
             self.ui.filter_chip = Some(r);
         }
         // "Search in": a button with what is searched, over the places' menu
-        let scope = search_ui::scope_label(&self.places, self.reading.len());
+        let offer = self.offered_drives();
+        let scope = if offer.iter().any(|d| self.more.drives_on().contains(d)) {
+            self.more.drive_label(&offer, self.places.iter().any(|p| p.scan))
+        } else {
+            search_ui::scope_label(&self.places, self.reading.len() + self.more.pending_reads())
+        };
         let hovered = self.hover == Some(Hover::Scope) || self.ui.menu.as_ref().is_some_and(|(f, _)| *f == search_ui::Anchor::Scope);
         p.frame(l.scope, 6.0, if hovered { pal.hover } else { ink.card }, ink.edge);
         let word = format!("Search in: {scope}");
@@ -1643,6 +1777,7 @@ impl Page {
         let clip = p.clip(l.rows);
         let rows_focused = self.focus == Focus::Rows && v.active && !self.strip.is_active();
         let col = |id: u32| self.table.index_of(id).filter(|&k| self.table.is_shown(k));
+        let c_alloc = col(COL_ALLOC);
         let (c_name, c_size, c_modified, c_folder) = (col(COL_NAME), col(COL_SIZE), col(COL_MODIFIED), col(COL_FOLDER));
         // the box's words parsed once for as long as they stay the same
         let hl_query = Some(&parsed.query);
@@ -1705,6 +1840,9 @@ impl Page {
             if let Some(c) = c_size {
                 table::draw_cell_text(p, self.table.cell(r, c), Align::Right, &crate::listing::size(ix.size(id)), strong);
             }
+            if let (Some(c), Some(allocated)) = (c_alloc, place.alloc(id)) {
+                table::draw_cell_text(p, self.table.cell(r, c), Align::Right, &crate::listing::size(allocated), strong);
+            }
             if let Some(c) = c_modified {
                 let when = ix.modified(id).map(fmt_time).unwrap_or_default();
                 table::draw_cell_text(p, self.table.cell(r, c), Align::Left, &when, quiet);
@@ -1728,10 +1866,7 @@ impl Page {
         }
         self.paint_suggestions(p, l, v.active);
 
-        // where the results come from
-        p.fill(Rect::new(l.note.x, l.note.y, l.note.w, px), pal.line);
-        let note = self.note_line();
-        p.text(Face::Ui, 12.0, l.note.x + 15.0, l.note.cy(), &note, if self.failed.is_empty() { pal.faint } else { pal.warn }, (l.note.w - 30.0).max(0.0));
+        self.paint_strip(p, l, strip);
     }
 }
 
@@ -1741,6 +1876,33 @@ mod tests {
 
     fn page() -> Page {
         Page::new(true, false, &Settings::default(), false)
+    }
+
+    #[test]
+    fn search_strip_lists_excluded_fixed_drives_and_shared_read_failures() {
+        let mut page = page();
+        let off = r"Q:\".to_string();
+        let on = r"R:\".to_string();
+        let network = r"S:\".to_string();
+        page.header.set_drives(vec![
+            sprawl_shell::drives::Drive { root: off.clone(), label: "Off".into(), kind: 3 },
+            sprawl_shell::drives::Drive { root: on.clone(), label: "On".into(), kind: 3 },
+            sprawl_shell::drives::Drive { root: network.clone(), label: "Network".into(), kind: 4 },
+        ], None);
+        let _ = page.more.reconcile([on.clone()].into(), Default::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let progress = sprawl_core::Progress::new();
+        page.more.queue_read_for_test(on.clone(), Some(on.clone()), Some(progress), rx);
+        assert!(page.strip_lines().iter().any(|line| line.text == format!("Reading {on} starting")));
+        tx.send(Err("fixture access denied".into())).ok().unwrap();
+        assert!(page.more.poll_reading(0));
+        let lines = page.strip_lines();
+        let failure = lines.iter().find(|l| l.warning).unwrap();
+        assert_eq!(failure.text, format!("{on} could not be read: fixture access denied"));
+        assert_eq!(failure.button, Some(("Try again", on.clone())));
+        let note = &lines.last().unwrap().text;
+        assert!(note.starts_with(&format!("Not included: {off}.")), "{note}");
+        assert!(!note.contains(&on) && !note.contains(&network), "{note}");
     }
 
     #[test]
@@ -1771,8 +1933,8 @@ mod tests {
         page.reading.push("X:\\".into());
         assert_eq!(page.count_line().0, "Reading...");
         page.reading.clear();
-        page.places.push(Arc::new(crate::find::of_scan(&sprawl_core::scan_auto(dir.path(), &sprawl_core::Progress::new()).unwrap())));
-        let found = crate::find::search(&page.places, "a", page.sort(), 1, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        page.places.push(Arc::new(crate::find::of_scan(Arc::new(sprawl_core::scan_auto(dir.path(), &sprawl_core::Progress::new()).unwrap()))));
+        let found = crate::find::search(&page.places, "a", Default::default(), page.sort(), 1, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         assert!(page.set_hits(found, 1));
         assert_eq!(page.count_line(), ("1 file, 2.0 KiB".into(), false));
         page.set_hits(Hits { gen: 2, ..Hits::default() }, 2);
@@ -1827,9 +1989,9 @@ mod tests {
     #[test]
     fn the_header_names_the_sort_and_an_old_answer_is_dropped() {
         let mut page = page();
-        assert_eq!(page.sort(), (SortBy::Size, true));
+        assert_eq!(page.sort(), (By::Size, true));
         page.table.toggle_sort(1);
-        assert_eq!(page.sort().0, SortBy::Name);
+        assert_eq!(page.sort().0, By::Name);
         assert!(!page.set_hits(Hits { gen: 3, ..Hits::default() }, 4));
         assert!(page.set_hits(Hits { gen: 4, ..Hits::default() }, 4));
     }
@@ -1839,11 +2001,11 @@ mod tests {
         let mut page = page();
         assert!(!page.sort_by(COL_SIZE), "sorted by size as it opens");
         assert!(page.sort_by(COL_NAME));
-        assert_eq!(page.sort(), (SortBy::Name, false));
+        assert_eq!(page.sort(), (By::Name, false));
         page.sort_reverse();
-        assert_eq!(page.sort(), (SortBy::Name, true));
+        assert_eq!(page.sort(), (By::Name, true));
         assert!(page.sort_by(COL_MODIFIED));
-        assert_eq!(page.sort(), (SortBy::Modified, true));
+        assert_eq!(page.sort(), (By::Modified, true));
     }
 
     #[test]
@@ -1999,7 +2161,7 @@ mod tests {
     fn a_row_menu_closes_when_the_rows_it_was_opened_on_are_replaced() {
         use crate::rowmenu::Target;
         let mut page = page();
-        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![std::path::PathBuf::from(r"C:\old")], picked: 1, on_scan: surface != Surface::Search, search: None }, 10.0, 10.0, menu_look(), false, true));
+        let menu = |surface| Some(RowMenu::new(Target { surface, paths: vec![crate::row_action::RowPath::new(r"C:\old".into(), None)], picked: 1, on_scan: surface != Surface::Search, search: None }, 10.0, 10.0, menu_look(), false, true));
         for surface in [Surface::Tree, Surface::Files] {
             page.row_menu = menu(surface);
             page.set_hits(Hits { gen: 1, ..Hits::default() }, 1);
@@ -2030,7 +2192,7 @@ mod tests {
         s.set(TABLE_KEY, &line);
         let again = Page::new(true, false, &s, false);
         assert!(!again.table.is_shown(modified));
-        assert_eq!(again.table.shown().collect::<Vec<_>>(), [tick, name, folder, size]);
+        assert_eq!(again.table.shown().collect::<Vec<_>>(), [tick, name, folder, size, again.table.index_of(COL_ALLOC).unwrap()]);
         assert_eq!(again.table.to_setting(), line);
     }
 }

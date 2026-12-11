@@ -90,6 +90,19 @@ pub const COL_NAME: u32 = 1;
 pub const COL_SIZE: u32 = 2;
 pub const COL_MODIFIED: u32 = 3;
 pub const COL_FOLDER: u32 = 4;
+/// Allocated, which came after the others (ids are kept in the saved columns' line).
+pub const COL_ALLOC: u32 = 5;
+
+pub fn sort_title(column: u32) -> Option<&'static str> {
+    Some(match column {
+        COL_NAME => "Name",
+        COL_SIZE => "Size",
+        COL_ALLOC => "Allocated",
+        COL_MODIFIED => "Modified",
+        COL_FOLDER => "Folder",
+        _ => return None,
+    })
+}
 
 /// The switches the menus tick that this build can change, as they stand now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,9 +212,7 @@ fn options_nodes(s: &Settings, t: Ticks) -> Vec<Node<Cmd>> {
             nodes(vec![
                 sort("Name", COL_NAME),
                 sort("Size", COL_SIZE),
-                // the Search table has no Allocated, Items or Files column: on it they say so,
-                // as the WinUI front end's do
-                Item::new(Cmd::SortTitle("Allocated"), "Allocated"),
+                sort("Allocated", COL_ALLOC),
                 sort("Modified", COL_MODIFIED),
                 Item::new(Cmd::SortTitle("Items"), "Items"),
                 Item::new(Cmd::SortTitle("Files"), "Files"),

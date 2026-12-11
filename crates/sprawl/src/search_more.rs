@@ -161,9 +161,8 @@ pub(crate) fn sort_by(col: usize) -> SortBy {
 /// Reconcile the data already held by Search before starting new work. Dropping a saved
 /// scan's receiver ensures an old load cannot publish after a scope change.
 fn reconcile_scope(m: &mut More, on: BTreeSet<String>, off: BTreeSet<String>) {
-    let disabled: Vec<_> = m.scope.drives_on().difference(&on).cloned().collect();
-    for d in disabled { more_drop_drive(m, &d); }
-    let bump = m.scope.reset_scope(on, off);
+    // the drives switched off are dropped, then the scope reset (`Places::reconcile`, shared)
+    let bump = m.scope.reconcile(on, off);
     m.running = None;
     m.hits.clear();
     m.all = Arc::new(Vec::new());
@@ -731,7 +730,9 @@ impl State {
     }
 }
 
-/// Drive `root` switched off: its read, place, failure and picks go.
+/// Drive `root` switched off: its read, place, failure and picks go. (A scope change drops its
+/// drives through `Places::reconcile`; this is the one drive's step, as its test takes it.)
+#[cfg(test)]
 fn more_drop_drive(m: &mut More, root: &str) {
     if m.scope.drop_drive(root) {
         m.bump();
@@ -761,7 +762,7 @@ mod tests {
     }
 
     fn place(t: &Tree, drive: &str) -> Arc<Place> {
-        Arc::new(Place { ix: Arc::new(CompactIndex::build(t)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some(drive.into()) })
+        Arc::new(Place { volume: None, ix: Arc::new(CompactIndex::build(t)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some(drive.into()) })
     }
 
     #[test]
@@ -859,7 +860,7 @@ mod tests {
         assert!(!m.scope.is_reading());
         assert!(m.place(0).is_none(), "its slot is empty, not reused");
         assert!(m.sel.is_none() && m.gen != gen);
-        assert!(tx.send(Ok(Place { ix: Arc::new(CompactIndex::build(&t)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some("D:\\".into()) })).is_err(), "nobody takes the result");
+        assert!(tx.send(Ok(Place { volume: None, ix: Arc::new(CompactIndex::build(&t)), as_of: None, read_at: SystemTime::now(), errors: 0, drive: Some("D:\\".into()) })).is_err(), "nobody takes the result");
         // a row of a slot that is gone, or an id past its index, is no item
         assert!(m.item(0, 1).is_none());
         m.scope.push_place_for_test(place(&t, "D:\\"));

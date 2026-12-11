@@ -125,14 +125,21 @@ fn help_of(p: &Pref) -> String {
     match p.key {
         "privacyCleaners" => "Cookies, history and Explorer's recent lists. Never ticked for you.".into(),
         "scanExclude" => "Full paths separated by semicolons".into(),
-        // read once, at start: what Search has loaded stays until then
-        "searchSnapshots" => "Search here takes a change at its next start".into(),
-        "snapshots" => "This preview's Search takes a change at its next start".into(),
+        "searchSnapshots" | "snapshots" => "Search applies this change when the save completes".into(),
         // the WinUI front end's Save also sets up (or removes) the scheduled check; this one
         // saves the switch only, and Sprawl renews the task when it next starts
         "alertLow" | "alertGrowth" => "Saved here; Sprawl sets up its scheduled check at its next start".into(),
         "startTab" | "oAlwaysAdmin" | "alertDailyScan" | "offline" | "searchHistory" | "snapshot_cap_mb" => first_sentence(p.help),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn saved_scan_controls_describe_the_live_save() {
+    for key in ["snapshots", "searchSnapshots"] {
+        let pref = sprawl_shell::prefs::PREFS.iter().find(|p| p.key == key).unwrap();
+        assert_eq!(help_of(pref), "Search applies this change when the save completes");
     }
 }
 
