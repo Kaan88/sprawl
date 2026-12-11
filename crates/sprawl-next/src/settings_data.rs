@@ -942,7 +942,7 @@ impl Draft {
 
     /// Restore preference defaults (1.0.16's `PfB_resetAll`): the defaults of every setting staged
     /// in the draft, the administrator switches only when elevated, and the Theme page back to
-    /// Sprawl's own but for its options that return in 2.1 ([`Draft::reset_theme`]). The settings that return in 2.1 ([`not_wired`]: the alerts, community
+    /// Sprawl's own but for its options that return in 2.1 ([`Draft::restore_theme`]). The settings that return in 2.1 ([`not_wired`]: the alerts, community
     /// cleaners, the uninstaller, Search's columns, the AI's web lookup, three administrator
     /// switches) keep their saved values, as Save never writes them. Save writes them; Cancel keeps the preferences. What is not a preference
     /// stays: scan history, saved searches, the Keep list, program folders, what the Advisor
@@ -951,7 +951,7 @@ impl Draft {
     pub fn restore_all(&mut self) {
         let keys: Vec<&'static str> = PREFS.iter().map(|p| p.key).collect();
         self.reset(&keys);
-        self.reset_theme();
+        self.restore_theme();
     }
 
     /// The choice picked for Theme page option `o` (not `mode`), as the settings keep it.
@@ -1041,11 +1041,12 @@ impl Draft {
         true
     }
 
-    /// Theme reset, the Theme part of Restore preference defaults: Back to Sprawl's own (the
-    /// WinUI front end's `theme_reset`) for the live options, light or dark and the user's own
-    /// set; the options that return in 2.1 ([`crate::settings_theme::UNAVAILABLE`]) keep their
-    /// saved picks, as the page's note and the CHANGELOG say of every 2.1 setting.
-    pub fn reset_theme(&mut self) {
+    /// The Theme part of Restore preference defaults (only that): Back to Sprawl's own for the
+    /// live options, light or dark and the user's own set; the options that return in 2.1
+    /// ([`crate::settings_theme::UNAVAILABLE`]) keep their saved picks, as Restore's note and the
+    /// CHANGELOG say of every 2.1 setting. The Theme page's own Back to Sprawl's own and its
+    /// Reset are [`Draft::back_to_own`], a full reset (1.0.16's `theme_reset`).
+    pub fn restore_theme(&mut self) {
         let kept: Vec<(&str, String)> = crate::settings_theme::UNAVAILABLE.iter().map(|(k, _)| (*k, self.looks_orig.name(k).to_string())).collect();
         self.back_to_own();
         for (k, saved) in kept {
@@ -1640,8 +1641,8 @@ pub(crate) mod tests {
         let before = d.picks().clone();
         assert!(!d.paste_theme("hello world") && !d.paste_theme(&"accent=iris;".repeat(500)));
         assert_eq!(d.picks(), &before, "nothing changed");
-        // Theme reset is the same as Back to Sprawl's own
-        d.reset_theme();
+        // Restore's Theme part: Sprawl's own, but for what returns in 2.1 (none set here)
+        d.restore_theme();
         assert_eq!((d.picks(), d.get(MODE_KEY), d.custom()), (&Picks::default(), "0", None));
     }
 
