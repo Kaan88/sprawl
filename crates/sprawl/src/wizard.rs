@@ -690,7 +690,7 @@ impl State {
             "afterScan" => self.settings.num("afterScan").unwrap_or(0.0).clamp(0.0, 1.0).to_string(),
             "theme" => (self.settings.num("theme").unwrap_or(0.0).clamp(0.0, (crate::theme::CHOICES.len() - 1) as f64) as usize).to_string(),
             "alertFreeGb" | "alertGrowGb" => self.settings.num(p.key).unwrap_or(1.0).clamp(0.0, 3.0).to_string(),
-            "startTab" => crate::look::start_choice(self.settings.num("startTab")).to_string(),
+            "startTab" => sprawl_shell::navigation::start_choice(self.settings.num("startTab")).to_string(),
             "snapshot_cap_mb" => {
                 let cap = self.settings.num("snapshot_cap_mb").unwrap_or(1024.0) as u32;
                 prefs::CAPS_MB.iter().position(|&c| c == cap).unwrap_or(1).to_string()

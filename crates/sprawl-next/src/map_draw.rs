@@ -164,7 +164,6 @@ impl MapView {
         let lit = self.lit(item);
         let hovered = self.hover == Some(MapHover::Bar(item));
         let pressed = self.armed.shows_pressed(&MapHover::Bar(item), self.hover.as_ref());
-        let off = item == BarItem::Tweaks;
         let fill = if lit {
             if pressed {
                 mix(pal.accent, pal.on_accent, 0.12)
@@ -173,9 +172,9 @@ impl MapView {
             } else {
                 pal.accent
             }
-        } else if pressed && !off {
+        } else if pressed {
             mix(s.item(), pal.text, 0.12)
-        } else if hovered && !off {
+        } else if hovered {
             mix(s.item(), pal.text, 0.06)
         } else {
             s.item()
@@ -186,8 +185,6 @@ impl MapView {
         }
         let ink = if lit {
             pal.on_accent
-        } else if off {
-            pal.faint
         } else {
             pal.text
         };
