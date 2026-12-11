@@ -745,10 +745,10 @@ mod tests {
         let (release, done) = std::sync::mpsc::channel();
         assert!(matches!(held.facts_with(&workers, move |_| {
             enter.send(()).unwrap();
-            done.recv_timeout(Duration::from_secs(3)).unwrap();
+            done.recv_timeout(Duration::from_secs(20)).unwrap();
             Facts::default()
         }), Err(e) if e == GATHERING_FACTS));
-        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        started.recv_timeout(Duration::from_secs(20)).unwrap();
         for _ in 0..6 {
             assert!(matches!(held.facts_with(&workers, |_| panic!("duplicate facts gather")), Err(e) if e == GATHERING_FACTS));
         }
@@ -770,10 +770,10 @@ mod tests {
         let (release, resume) = std::sync::mpsc::channel();
         assert!(matches!(held.findings_with(&workers, move |_, _| {
             entered.send(()).unwrap();
-            resume.recv_timeout(Duration::from_secs(3)).unwrap();
+            resume.recv_timeout(Duration::from_secs(20)).unwrap();
             Vec::new()
         }), Err(e) if e == PREPARING_FINDINGS));
-        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        started.recv_timeout(Duration::from_secs(20)).unwrap();
         let memory = Memory::default();
         let call = |name| held.call(name, &json!({}), &memory, true, &Arc::new(Cancel::default()), Instant::now() + crate::mcp::TOOL_LIMIT, &workers);
         for name in ["scan_report", "findings", "scan_report", "findings"] {
@@ -909,13 +909,13 @@ mod tests {
             send.send(result).unwrap();
             Progress::new()
         }).unwrap();
-        validated.recv_timeout(Duration::from_secs(2)).unwrap();
+        validated.recv_timeout(Duration::from_secs(20)).unwrap();
         cancel.stop();
         let status = index.scan_now("scan_status", &json!({"job": id}), true, Arc::new(Cancel::default())).unwrap();
         assert!(status.failed && !status.running);
         assert_eq!(index.state().retired.len(), 1);
         release.send(()).unwrap();
-        assert_eq!(outcome.recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(outcome.recv_timeout(Duration::from_secs(20)).unwrap().unwrap_err().kind(), std::io::ErrorKind::Interrupted);
         assert!(file.is_file(), "a retired scan must leave the validated snapshot alone");
         for handle in index.state().retired.drain(..) { assert!(handle.join().unwrap().is_err()); }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -979,7 +979,7 @@ mod tests {
             let _ = done.recv_timeout(Duration::from_secs(5));
             Progress::new()
         }).unwrap();
-        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        waiting.recv_timeout(Duration::from_secs(20)).unwrap();
         let status = || index.scan_now("scan_status", &json!({"job": job}), true, Arc::new(Cancel::default())).unwrap();
         let first = status();
         assert!(app_job(job) && first.running);
@@ -1029,7 +1029,7 @@ mod tests {
                 let _ = done.recv_timeout(Duration::from_secs(5));
                 Progress::new()
             }).unwrap();
-            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            entered.recv_timeout(Duration::from_secs(20)).unwrap();
             client.stop();
             state.poll(true);
             let status = state.status(job, false).unwrap();

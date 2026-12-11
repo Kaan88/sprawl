@@ -578,3 +578,12 @@ fn progress_reads_as_progress_and_failures_as_warnings() {
     assert!(n.page.update_bar.as_ref().unwrap().says_warning());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn an_elevated_copys_hand_off_reaches_the_window_through_1_0_16s_command_line() {
+    let line: Vec<OsString> = ["--from-setup", "--resume-update", "2.0.0"].iter().map(OsString::from).collect();
+    let sprawl_shell::legacy_args::Route::Open(rest) = sprawl_shell::legacy_args::route(&line) else { panic!("the hand-off opens the window") };
+    let a = args_from(rest.into_iter()).unwrap();
+    assert_eq!(a.resume.as_deref(), Some("2.0.0"));
+    assert!(a.folders.is_empty(), "the version is not taken for a folder to scan");
+}

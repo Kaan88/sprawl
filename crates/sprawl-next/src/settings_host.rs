@@ -94,12 +94,12 @@ pub fn build(settings: Settings, env: Env, store: Store, sec: usize, page: &Page
 
 /// What the page shows of the system, from what the window already has (the fixed drives it
 /// read on its thread after the first frame) and from the machine, read only: the AI provider,
-/// whether a key is saved for it, the five administrator permissions, Explorer's menu. A
-/// picture uses [`Env::demo`] instead and never asks.
+/// whether a key is saved for it, the five administrator permissions. Explorer's menu is read
+/// by the caller, through the window's [`MenuIo`](settings_data::MenuIo). A picture uses
+/// [`Env::demo`] instead and never asks.
 pub fn env_of(page: &Page) -> Env {
     let mut env = Env { drives: fixed(page), elevated: sprawl_core::is_elevated(), ..Env::default() };
     env.admin = settings_data::ADMIN.iter().map(|k| (*k, sprawl_shell::admin_store::get(k))).collect();
-    env.explorer = sprawl_shell::explorer_menu::installed();
     env.ai = sprawl_advisor::config::AiConfig::load();
     // read only: `has_key` would move a key kept under the app's old name
     env.has_key = sprawl_advisor::config::key_saved(env.ai.provider, &env.ai.base_url);
@@ -228,7 +228,11 @@ impl Next {
         if let Some(body) = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body()) {
             body.hide();
         }
-        let env = env(&self.page);
+        let mut env = env(&self.page);
+        // "Scan with Sprawl" is read, and Save adds or removes it, through the window's own seam
+        // (the registry's only in the window `main` makes)
+        env.menu = self.explorer_menu;
+        env.explorer = (self.explorer_menu.installed)();
         let mut sp = build(self.page.settings.clone(), env, store_for(self.saves), sec, &self.page, system_dark);
         // Save writes through the window's one settings writer, after what the menus asked for
         sp.draft.writer = self.draft_writer();
@@ -372,6 +376,12 @@ impl Next {
     pub(crate) fn take_saved(&mut self, view: &View, keys: &[&'static str]) -> Option<usize> {
         let sp = self.settings_open.as_ref()?;
         let written = sp.draft.settings.clone();
+        // Explorer's menu is not in the file: Options ticks what the Save left in the registry
+        if keys.contains(&"oExplorer") {
+            let there = sp.draft.env.explorer;
+            self.page.set_explorer_menu(there);
+        }
+        let sp = self.settings_open.as_ref()?;
         self.settings_applied.extend(keys.iter().map(|&key| (key, sp.draft.saved_at(key))));
         if keys.contains(&"searchDrivesOn") {
             self.scope_applied = self.scope_revision();

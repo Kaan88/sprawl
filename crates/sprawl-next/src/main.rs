@@ -61,6 +61,8 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod wording_tests;
 mod activity;
 #[cfg(test)]
 mod activity_tests;
@@ -511,6 +513,9 @@ struct Next {
     settings_open: Option<Box<settings_page::SettingsPage>>,
     /// What the Theme page asks of the system: the text clipboard and the Windows colour dialog.
     theme_io: settings_host::ThemeIo,
+    /// "Scan with Sprawl" in Explorer: the registry's only in the window `main` makes; every
+    /// other `Next` (tests, pictures) has the one that touches nothing.
+    explorer_menu: settings_data::MenuIo,
     title_before: Option<String>,
     mode: usize,
     /// The newest scan started, and the one asked for while another was stopping.
@@ -878,7 +883,7 @@ impl SettingsWriter {
                     staged.set("lastTab", tab);
                 }
                 attempt.write(&mut staged, save)
-            }).map(|()| staged).map_err(|e| format!("Couldn't save the settings: {e}"));
+            }).map(|()| staged).map_err(|e| settings_save_failed(&e));
             let scope = (written.is_ok() && scope_changed).then(|| revision.fetch_add(1, Ordering::SeqCst) + 1);
             let mut failed = None;
             if let (Ok(s), Some(keep)) = (&written, requested_keep) {
@@ -931,7 +936,8 @@ fn save_settings_with(batch: &[(&'static str, String)], history: Option<HistoryC
     if let Some(why) = s.unreadable() {
         return Err(format!("Settings couldn't be read ({why}), so this change wasn't saved."));
     }
-    // a file the readers would refuse is never written (the WinUI front end's saves do not ask)
+    // a file the readers would refuse is never written (every copy's save checks, the WinUI
+    // front end's too: asking changes nothing)
     s.check_writes();
     for (key, value) in batch {
         s.set(key, value.clone());
@@ -939,8 +945,14 @@ fn save_settings_with(batch: &[(&'static str, String)], history: Option<HistoryC
     if let Some(choice) = history {
         s.stage_search_history(choice);
     }
-    save(&mut s).map_err(|e| format!("Couldn't save the settings: {e}"))?;
+    save(&mut s).map_err(|e| settings_save_failed(&e))?;
     Ok(s)
+}
+
+/// What a failed settings save says: its checks' refusal as it is (a sentence of its own),
+/// anything else after "Couldn't save the settings".
+fn settings_save_failed(e: &std::io::Error) -> String {
+    sprawl_shell::settings::save_error_words("Couldn't save the settings", e)
 }
 
 /// How long a Save waits for the writer before reporting that it is still in flight.
@@ -1204,6 +1216,7 @@ impl Next {
             drive_fixtures: Default::default(),
             settings_open: None,
             theme_io: settings_host::ThemeIo::SYSTEM,
+            explorer_menu: settings_data::MenuIo::NONE,
             title_before: None,
             mode: 0,
             scan_gen: 0,
@@ -2427,6 +2440,9 @@ impl Next {
 
     fn apply_startup_settings(&mut self, settings: &Settings, now: Instant) -> Option<Source> {
         self.page.apply_settings(settings);
+        // as 1.0.16's `apply_settings`: the old name's entry moved over, then the tick read
+        (self.explorer_menu.migrate)();
+        self.page.set_explorer_menu((self.explorer_menu.installed)());
         if self.bench.is_some() {
             return self.bench_begin(now).map(Source::Folder);
         }
@@ -3309,6 +3325,14 @@ impl Next {
         self.write_setting(key, if on { "1" } else { "0" }.into());
     }
 
+    /// Options > Add "Scan with Sprawl" to Explorer: the entry added or removed, and what 1.0.16
+    /// said of it in the footer. The tick is then what the registry has.
+    fn toggle_explorer_menu(&mut self) {
+        let on = !self.page.explorer_menu;
+        self.page.said = Some(explorer_menu_said((self.explorer_menu.set)(on), on).into());
+        self.page.set_explorer_menu((self.explorer_menu.installed)());
+    }
+
     fn choose_units(&mut self, name: &'static str) {
         self.page.set_units(name);
         self.write_setting("units", name.into());
@@ -3428,6 +3452,7 @@ impl Next {
                 let on = !self.page.header.auto_scan;
                 self.switch("oAuto", on);
             }
+            Cmd::ExplorerMenu => self.toggle_explorer_menu(),
             Cmd::Sort(_) | Cmd::Reverse | Cmd::SortTitle(_) => unreachable!("handled by dispatch_options"),
             Cmd::View(ViewCmd::CopyInfo) => self.copy_info(&view_of(cx), platform::set_clipboard_text),
             // folding and the parent are Tree View's, whichever tab is shown
@@ -5146,6 +5171,9 @@ impl App for Next {
         views_body::wake_with(move || {
             proxy.send(Msg::Prepared);
         });
+        // a count of what the "up to" items would free wakes it too: its figures are taken in
+        // on the wake (the Advisor's poll), not at the next press or move
+        sprawl_shell::cleanup_logic::wake_counts_with(views_body::wake);
         winicon::set(cx.window());
         self.marks.step("window icon set");
         // the map's device and shaders are made on a thread of their own meanwhile
@@ -5723,7 +5751,7 @@ impl Args {
 /// The command line, or why it cannot be run: a `--screenshot` with no picture to write, or a
 /// `--seconds` with no number, would otherwise open a window that writes the user's settings.
 fn args() -> Result<Args, String> {
-    args_from(std::env::args_os().skip(1))
+    args_from(legacy_command_line().into_iter())
 }
 
 fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, String> {
@@ -5811,7 +5839,8 @@ fn args_from(mut it: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, S
             Some("--advised") => a.advised = true,
             Some("--activity") => a.activity = Some(picture_running(&text())?),
             Some("--activity-open") => a.activity_open = true,
-            _ => a.folders.push(PathBuf::from(x)),
+            // a folder or drive; Explorer's "Scan with Sprawl" gives a drive's root as `C:"`
+            _ => a.folders.push(PathBuf::from(sprawl_shell::explorer_menu::folder_arg(x))),
         }
     }
     Ok(a)
@@ -6223,6 +6252,16 @@ fn seal_diagnostic_profile() {
     sprawl_advisor::set_read_only(true);
 }
 
+/// What the footer says after Options > Add "Scan with Sprawl" to Explorer (1.0.16's words):
+/// whether it was `done`, and whether it was to add (`on`) or remove.
+fn explorer_menu_said(done: bool, on: bool) -> &'static str {
+    match (done, on) {
+        (true, true) => "Added \"Scan with Sprawl\" to the right-click menu of folders and drives.",
+        (true, false) => "Removed \"Scan with Sprawl\" from Explorer.",
+        (false, _) => "Couldn't change Explorer's menu.",
+    }
+}
+
 /// What File > Copy file and size info says on a tab with no table of the scan's files.
 const COPY_INFO_REFUSAL: &str = "Copy file and size info: open Tree View, File View or Search first.";
 
@@ -6233,6 +6272,38 @@ fn run_policy(a: &Args) -> cleaners_page::Policy {
 
 fn startup_settings(policy: cleaners_page::Policy, load: impl FnOnce() -> Settings + Send + 'static) -> Option<std::thread::JoinHandle<Settings>> {
     policy.profile.then(|| std::thread::spawn(load))
+}
+
+/// 1.0.16's command line, before anything else starts: the scheduled alert task's `--check`,
+/// an MCP client's `--mcp`, Windows' `--uninstall` and the hand-off flags never open a window
+/// (`sprawl_shell::legacy_args`). The flags that only start a window are dropped from what the
+/// normal parser sees.
+fn legacy_command_line() -> Vec<std::ffi::OsString> {
+    let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let route = sprawl_shell::legacy_args::route(&given);
+    let stdin = std::io::stdin();
+    // stdout is the MCP client's: only `--mcp` writes to it
+    if let Some(code) = sprawl_shell::legacy_args::run_headless(&route, stdin.lock(), std::io::stdout().lock()) {
+        if let sprawl_shell::legacy_args::Route::Uninstall { silent } = route {
+            eprintln!("sprawl-next: {}", sprawl_shell::legacy_args::UNINSTALL_NOTE);
+            if !silent {
+                legacy_note_box(sprawl_shell::legacy_args::UNINSTALL_NOTE);
+            }
+        }
+        std::process::exit(code);
+    }
+    match route {
+        sprawl_shell::legacy_args::Route::Open(rest) => rest,
+        _ => given,
+    }
+}
+
+/// A plain notice box (OK only), for the one legacy flag a person starts by clicking.
+fn legacy_note_box(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND};
+    let (t, c) = (question::wide(text), question::wide("Sprawl"));
+    // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; no owner window
+    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND) };
 }
 
 fn main() {
@@ -6276,6 +6347,9 @@ fn main() {
         Some(Err(why)) => app.updater.resume_error = Some(why),
         None => {}
     }
+    // the one window that may add, remove and move "Scan with Sprawl" (a timed run is sealed:
+    // the shared code then touches nothing)
+    app.explorer_menu = settings_data::MenuIo::SYSTEM;
     // Searched as soon as a place is read. An explicit empty query also opens Search.
     app.set_launch_query(a.query.as_deref());
     if let Some((folder, out)) = a.map_times {
@@ -6294,6 +6368,7 @@ fn main() {
 mod tests {
     use crate::row_action::{ROW_DRIVE_CHANGED, ROW_VOLUME_UNRECORDED};
     mod batch2;
+    mod explorer_menu;
     mod help_nav;
     mod history_walk;
     use super::*;
@@ -6967,6 +7042,18 @@ mod tests {
         // what the save says went wrong is the footer's line
         let failed = save_settings_with(&batch, None, Settings::default(), |_| Err(std::io::Error::other("denied")));
         assert_eq!(failed.err().as_deref(), Some("Couldn't save the settings: denied"));
+    }
+
+    /// A save its own checks refuse (a file bigger than Sprawl reads back) says the check's
+    /// sentence as it is, not wrapped in "Couldn't save the settings: ...".
+    #[test]
+    fn a_save_the_checks_refuse_says_why_in_its_own_sentence() {
+        let dir = temp("settings-refused");
+        let p = dir.path().join("Sprawl").join("settings.ini");
+        let batch = [("nextWindow", "x".repeat(2 << 20))];
+        let failed = save_settings_with(&batch, None, Settings::default(), |s| s.save_unstamped_to(&p));
+        assert_eq!(failed.err().as_deref(), Some("The settings would be bigger than the 1 MiB Sprawl can read, so they weren't saved."));
+        assert!(!p.exists(), "nothing written");
     }
 
     #[test]

@@ -44,7 +44,7 @@ use crate::finding::{Action, Finding, Remedy, Risk, Source};
 
 pub(crate) mod edit;
 
-pub use edit::{backup_root, FORMS_VERSIONS, KEEP_BACKUPS, PLACES_VERSIONS};
+pub use edit::{backup_root, FORMS_VERSIONS, KEEP_BACKUPS, PLACES_VERSIONS, UNCLEAN};
 pub(crate) use edit::rows as edit_rows;
 
 /// The settings key the app stores the switch under, and passes in as `privacy_cleaners`.
@@ -54,6 +54,13 @@ pub const SETTING: &str = "privacyCleaners";
 /// The files that belong to a database and go with it or not at all: SQLite's rollback journal,
 /// write-ahead log and shared-memory index.
 pub const SIDE_FILES: &[&str] = &["-journal", "-wal", "-shm"];
+
+/// What an edit's count of `rows` says, in the finding and in the confirmation: "Up to 23 rows
+/// would go". Never "at least": the edit takes them in one transaction, which a table Sprawl
+/// doesn't know (or a browser starting) rolls back whole ([`edit::rows`]).
+pub fn rows_words(rows: u64) -> String {
+    format!("Up to {rows} row{} would go", if rows == 1 { "" } else { "s" })
+}
 
 /// Words no privacy text may use: each says or implies that the files are beyond recovery, or
 /// that removing them is without cost. For the app's own wording as well as this file's.
@@ -463,13 +470,20 @@ pub fn find(tree: &Tree) -> Vec<Finding> {
 }
 
 pub(crate) fn find_in(tree: &Tree, places: &Places) -> Vec<Finding> {
-    find_with(tree, places, profile_names, edit::rows)
+    find_all_in(tree, places).0
 }
 
 /// A fixture's profile names come from its inventory. Reading a browser's settings is
-/// unnecessary for the fixture's findings and could follow a replaced directory.
+/// unnecessary for the fixture's findings and could follow a replaced directory. No database
+/// is read and no side file looked at: an edit is never offered from a fixture.
 pub(crate) fn find_fixture(tree: &Tree, places: &Places) -> Vec<Finding> {
-    find_with(tree, places, |_, _| HashMap::new(), |_, _| None)
+    find_with(tree, places, |_, _| HashMap::new(), |_, _| None, |_| false).0
+}
+
+/// [`find_in`], and the parts held before any check, each with why: a database edit whose
+/// browser left a log beside it ([`edit::UNCLEAN`]), shown with no figure and no action.
+pub(crate) fn find_all_in(tree: &Tree, places: &Places) -> (Vec<Finding>, Vec<(Finding, String)>) {
+    find_with(tree, places, profile_names, edit::rows, edit::unclean)
 }
 
 fn find_with(
@@ -477,8 +491,10 @@ fn find_with(
     places: &Places,
     names_for: impl Fn(&Browser, &Places) -> HashMap<String, String>,
     count_rows: impl Fn(Edit, &Path) -> Option<u64>,
-) -> Vec<Finding> {
+    unclean: impl Fn(&Path) -> bool,
+) -> (Vec<Finding>, Vec<(Finding, String)>) {
     let mut out = Vec::new();
+    let mut held = Vec::new();
     for b in BROWSERS {
         let base = places.profiles(b);
         let Some(n) = crate::find_path(tree, &base) else { continue };
@@ -549,7 +565,14 @@ fn find_with(
                 }
                 let where_it_is = format!("Profile \"{shown}\", in {}", tree.path_of(prof).display());
                 let closed = format!("Only with {} closed: checked when you review it and again just before.", b.short);
+                let mut why_held: Option<&str> = None;
                 let (action, bytes, evidence) = match part.edit {
+                    // a log the browser left beside the database holds rows the file doesn't:
+                    // no figure is made, and the part is held with why, with no action
+                    Some(_) if unclean(&files[0]) => {
+                        why_held = Some(edit::UNCLEAN);
+                        (None, 0, vec![part.cost.to_string(), part.why.to_string(), where_it_is, format!("{}: {}", edit::UNCLEAN, files[0].display()), closed, DELETED_NOTE.to_string()])
+                    }
                     // rows taken out of one database: measured read-only now, and never counted
                     // as space. A database Sprawl can't read, or has nothing to take out of, is
                     // not offered.
@@ -563,12 +586,12 @@ fn find_with(
                             part.cost.to_string(),
                             part.why.to_string(),
                             where_it_is,
-                            format!("At least {rows} row{} would go, in {}", if rows == 1 { "" } else { "s" }, files[0].display()),
+                            format!("{}, in {}", rows_words(rows), files[0].display()),
                             format!("A checked copy is kept in {} before it is edited; the last {KEEP_BACKUPS} copies are kept; ones older than 30 days go at the next edit.", backups.display()),
                             closed,
                             DELETED_NOTE.to_string(),
                         ];
-                        (Action::Edit { part: part.rule_id(), file: files[0].clone(), rows }, 0, evidence)
+                        (Some(Action::Edit { part: part.rule_id(), file: files[0].clone(), rows }), 0, evidence)
                     }
                     None => {
                         let list: Vec<String> = members.iter().map(|(m, b)| format!("{m} ({})", sprawl_core::format_size(*b))).collect();
@@ -580,10 +603,10 @@ fn find_with(
                             closed,
                             DELETED_NOTE.to_string(),
                         ];
-                        (Action::Set { part: part.rule_id(), files: files.clone() }, bytes, evidence)
+                        (Some(Action::Set { part: part.rule_id(), files: files.clone() }), bytes, evidence)
                     }
                 };
-                out.push(Finding {
+                let f = Finding {
                     path: files[0].clone(),
                     owner: Some(b.name.into()),
                     bytes,
@@ -598,16 +621,20 @@ fn find_with(
                     trusted: true,
                     builtin: true,
                     on_path: true,
-                    action: Some(action),
+                    action,
                     admin: false,
                     carved: Vec::new(),
                     gain: None,
                     forced_from: None,
-                });
+                };
+                match why_held {
+                    Some(why) => held.push((f, why.to_string())),
+                    None => out.push(f),
+                }
             }
         }
     }
-    out
+    (out, held)
 }
 
 #[cfg(test)]
@@ -728,7 +755,7 @@ pub(crate) mod tests {
             assert!(def.parts.iter().flat_map(|p| &p.paths).all(|p| p.starts_with(expected.to_string_lossy().as_ref())));
         }
         let tree = sprawl_core::scan(&base, |_| {}).unwrap();
-        let findings = find_with(&tree, &places, |_, _| HashMap::new(), |_, _| Some(2));
+        let (findings, _) = find_with(&tree, &places, |_, _| HashMap::new(), |_, _| Some(2), |_| false);
         let found = findings.iter().find(|f| matches!(f.action, Some(Action::Edit { .. }))).unwrap();
         let expected = places.local.join(r"Sprawl\backups\privacy");
         assert!(found.evidence.iter().any(|e| e.starts_with("A checked copy is kept in ") && e.contains(expected.to_str().unwrap())), "{:?}", found.evidence);

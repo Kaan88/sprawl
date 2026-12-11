@@ -105,7 +105,7 @@ impl StripLine {
 }
 
 /// The footer's line before anything else is said there.
-const FOOT_TIP: &str = "Preview of the port: the map, Advisor and Cleaners come next. Nothing here deletes, renames or moves a file.";
+const FOOT_TIP: &str = "Tip: press F1 for the shortcuts, or right-click a row for its menu.";
 /// The settings key of the results table's columns: widths, sort, order and the hidden ones,
 /// as the toolkit's table writes them. A key of this front end's own, so the WinUI front end's
 /// `searchColsHidden` is left as it is.
@@ -450,6 +450,8 @@ pub struct Page {
     /// The three header cards, and whether they are shown (Options > Show > Header).
     pub header: Header,
     pub show_header: bool,
+    /// "Scan with Sprawl" is in Explorer's menu, as the window last read it (Options ticks it).
+    pub explorer_menu: bool,
     /// The filter box at the tab row's right, and its input state (its edit menu, the input
     /// method).
     pub filter: FramedField,
@@ -531,7 +533,7 @@ impl Page {
             table.apply_setting(saved);
         }
         let logo = mdshared_text::image::decode(include_bytes!("../../../assets/sprawl-256.png"), mdshared_text::image::Limits::new(256, 256 * 256)).ok();
-        let ticks = Ticks::from(settings);
+        let ticks = Ticks::from(settings, false);
         let mut strip = MenuStrip::new(vec![menus::file(), menus::options(settings, ticks), menus::help(settings)]).with_menu_look(menu_look()).joined(true);
         // the views' tables and the map share the scans prepared for the tree on screen
         let cache = crate::views_body::ScanCache::shared();
@@ -584,6 +586,7 @@ impl Page {
             settings: settings.clone(),
             header: Header::new(ticks.auto_scan),
             show_header: ticks.header,
+            explorer_menu: false,
             filter: FramedField::new().with_placeholder(FILTER_HINT).with_undo(),
             filter_input: FieldInput::new().menu_look(menu_look()),
             slots: tabs::slots_with(settings, policy, cache.clone()),
@@ -616,7 +619,7 @@ impl Page {
         if let Some(saved) = settings.get(TABLE_KEY) {
             self.table.apply_setting(saved);
         }
-        let ticks = Ticks::from(settings);
+        let ticks = Ticks::from(settings, self.explorer_menu);
         self.show_header = ticks.header;
         self.header.auto_scan = ticks.auto_scan;
         self.settings = settings.clone();
@@ -647,7 +650,7 @@ impl Page {
                 self.table.apply_setting(saved);
             }
         }
-        let ticks = Ticks::from(settings);
+        let ticks = Ticks::from(settings, self.explorer_menu);
         if has("oHeader") {
             self.show_header = ticks.header;
         }
@@ -724,8 +727,15 @@ impl Page {
         self.touch();
     }
 
+    /// Whether "Scan with Sprawl" is in Explorer's menu, as just read: Options ticks it.
+    pub fn set_explorer_menu(&mut self, on: bool) {
+        self.explorer_menu = on;
+        self.options_menu();
+        self.touch();
+    }
+
     fn options_menu(&mut self) {
-        let ticks = Ticks { header: self.show_header, auto_scan: self.header.auto_scan, types: self.settings.bool("oTypes").unwrap_or(true) };
+        let ticks = Ticks { header: self.show_header, auto_scan: self.header.auto_scan, types: self.settings.bool("oTypes").unwrap_or(true), explorer: self.explorer_menu };
         self.strip.set_menu(1, menus::options(&self.settings, ticks));
     }
 
@@ -1186,7 +1196,7 @@ impl Page {
         let help = help_list();
         let intro = self.field.text().trim().is_empty();
         // the introduction is one line when it fits, else two (the sentences apart)
-        const FIRST: &str = "to find it in this scan (and the places this preview reads: Search in lists them).";
+        const FIRST: &str = "to find it in this scan (and the places Search in lists).";
         const SECOND: &str = "The filters under the box write their words into it. Or start from an example:";
         let lead = p.measure(Face::Semibold, 13.0, "Type a name") + 4.0;
         let one_line = lead + p.measure(Face::Ui, 13.0, &format!("{FIRST} {SECOND}")) + 40.0 <= l.rows.w;

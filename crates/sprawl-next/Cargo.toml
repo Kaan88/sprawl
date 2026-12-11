@@ -32,3 +32,5 @@ windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition", "W
 [dev-dependencies]
 # The release file names, hashes and recovery folder name, for the update tests.
 sprawl-install = { path = "../sprawl-install" }
+# No test reads the real Recycle Bin's room for its figures.
+sprawl-shell = { path = "../sprawl-shell", features = ["test-support"] }
