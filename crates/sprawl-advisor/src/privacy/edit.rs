@@ -467,34 +467,36 @@ impl Schema {
     /// The deletes, in the order they must run, and whether each counts as rows taken out. Every
     /// DELETE counts, in the review's figure and against its ceiling; only the bookkeeping
     /// UPDATEs don't: they take no row out, and only reset what stays (its visit count and last
-    /// visit) and ask Firefox to work its ranking out again.
+    /// visit) and ask Firefox to work its ranking out again. Each is `UPDATE OR ABORT`: a
+    /// table's own `ON CONFLICT REPLACE` would otherwise delete a kept row, uncounted, where an
+    /// update collides with it; aborted, the whole edit rolls back.
     fn statements(&self, kind: Edit) -> Vec<(String, bool)> {
         match kind {
             Edit::FirefoxHistory => {
                 let mut v: Vec<(String, bool)> = self.history_ops().into_iter().map(|(d, _)| (d, true)).collect();
                 // what stays keeps its place but no history: Firefox's own counts say none
-                v.push(("UPDATE moz_places SET visit_count = 0, last_visit_date = NULL".to_string(), false));
+                v.push(("UPDATE OR ABORT moz_places SET visit_count = 0, last_visit_date = NULL".to_string(), false));
                 // and its ranking is asked to be worked out again from nothing, rather than kept
                 // from the visits that are gone
                 if self.places_recalc {
-                    v.push(("UPDATE moz_places SET recalc_frecency = 1".to_string(), false));
+                    v.push(("UPDATE OR ABORT moz_places SET recalc_frecency = 1".to_string(), false));
                 }
                 if self.places_recalc_alt {
-                    v.push(("UPDATE moz_places SET recalc_alt_frecency = 1".to_string(), false));
+                    v.push(("UPDATE OR ABORT moz_places SET recalc_alt_frecency = 1".to_string(), false));
                 }
                 if !self.places_recalc && !self.places_recalc_alt {
-                    v.push(("UPDATE moz_places SET frecency = -1".to_string(), false));
+                    v.push(("UPDATE OR ABORT moz_places SET frecency = -1".to_string(), false));
                 }
                 if self.has_origins {
                     if self.origins_recalc {
-                        v.push(("UPDATE moz_origins SET recalc_frecency = 1".to_string(), false));
+                        v.push(("UPDATE OR ABORT moz_origins SET recalc_frecency = 1".to_string(), false));
                     }
                     if self.origins_recalc_alt {
-                        v.push(("UPDATE moz_origins SET recalc_alt_frecency = 1".to_string(), false));
+                        v.push(("UPDATE OR ABORT moz_origins SET recalc_alt_frecency = 1".to_string(), false));
                     }
                     if !self.origins_recalc && !self.origins_recalc_alt {
                         // an origin's own "work this out again" is 0 (there is no -1 for it)
-                        v.push(("UPDATE moz_origins SET frecency = 0".to_string(), false));
+                        v.push(("UPDATE OR ABORT moz_origins SET frecency = 0".to_string(), false));
                     }
                 }
                 v
@@ -654,6 +656,13 @@ fn edit_database(kind: Edit, db: &Path, browser: &str, ceiling: u64, guard: &dyn
     edit_open(conn, kind, browser, ceiling, guard).map_err(|e| format!("{e}; {ROLLED_BACK}"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: run just before the edit's transaction begins (to change the database between
+    /// the read-only check and the write lock).
+    pub(crate) static BEFORE_BEGIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
 /// The read-write half of [`edit_database`]. `ceiling`: the most rows the confirmation said
 /// would go; an edit that would take out more is rolled back whole.
 fn edit_open(mut conn: Connection, kind: Edit, browser: &str, ceiling: u64, guard: &dyn Fn() -> Result<(), String>) -> Result<u64, String> {
@@ -661,9 +670,15 @@ fn edit_open(mut conn: Connection, kind: Edit, browser: &str, ceiling: u64, guar
     // every row keyed to a page that goes is removed by a statement of its own below, and each
     // one is counted; SQLite's own cascades would take some of them silently, so they are off
     conn.execute_batch("PRAGMA foreign_keys = OFF").map_err(|e| format!("the database couldn't be prepared ({e})"))?;
-    let schema = Schema::check(&conn, kind, browser)?;
+    #[cfg(test)]
+    if let Some(f) = BEFORE_BEGIN.with(|h| h.borrow_mut().take()) {
+        f();
+    }
     // one transaction for every delete: any failure rolls all of it back
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| format!("the edit couldn't be started ({e})"))?;
+    // the check that counts is made here, with the write lock held: nothing can add a trigger
+    // or change a table between it and the deletes (the read-only one before is a preflight)
+    let schema = Schema::check(&tx, kind, browser)?;
     // broken links already in the database are its own (the browser repairs them): refuse before
     // anything of Sprawl's is written, and don't blame the edit for them
     match foreign_key_orphan(&tx) {
@@ -1336,6 +1351,63 @@ INSERT INTO meta (key, value) VALUES ('version', '90');
         drop(places_db(&other, 89));
         planted(&other, "CREATE TRIGGER elsewhere AFTER INSERT ON moz_keywords BEGIN SELECT 1; END;");
         assert_eq!(apply(Edit::FirefoxHistory, &other, &[], &base.join("bk-other"), "Firefox", &Spare::default()), Ok(26));
+    }
+
+    /// Astra on PR 27, round 11 #5: the check that counts is made inside the edit's own
+    /// transaction. A trigger added after the read-only check, just before the write lock, holds
+    /// the edit: no visit goes and the bookmarks are all there.
+    #[test]
+    fn a_trigger_added_before_the_write_lock_holds_the_edit() {
+        let base = dir("late-trigger");
+        let db_path = base.join("places.sqlite");
+        drop(places_db(&db_path, 89));
+        let at = db_path.clone();
+        BEFORE_BEGIN.with(|h| *h.borrow_mut() = Some(Box::new(move || {
+            open(&at).execute_batch("CREATE TRIGGER planted AFTER DELETE ON moz_meta BEGIN DELETE FROM moz_bookmarks; END;").unwrap();
+        })));
+        let err = apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &Spare::default()).unwrap_err();
+        assert!(err.contains("trigger Sprawl doesn't know (\"planted\" on moz_meta)"), "{err}");
+        let c = open(&db_path);
+        assert_eq!((count(&c, "SELECT COUNT(*) FROM moz_historyvisits"), count(&c, "SELECT COUNT(*) FROM moz_bookmarks"), count(&c, "SELECT COUNT(*) FROM moz_meta")), (7, 2, 4));
+    }
+
+    /// Astra on PR 27, round 11 #5: a table whose column says `ON CONFLICT REPLACE` can't turn a
+    /// bookkeeping update into an uncounted delete of a kept page: the update aborts, and the
+    /// whole edit rolls back.
+    #[test]
+    fn a_replace_conflict_never_deletes_a_kept_page() {
+        let base = dir("replace");
+        let plain = base.join("plain.sqlite");
+        {
+            let c = places_db(&plain, 89);
+            // and nothing with a declared foreign key on the bookmarked page, so no later check
+            // would notice it gone: only the update itself can keep it
+            c.execute_batch("UPDATE moz_places SET recalc_frecency = id + 10; DELETE FROM moz_places_extra WHERE place_id = 1;").unwrap();
+        }
+        // the same rows, in a schema whose recalc_frecency is UNIQUE ON CONFLICT REPLACE
+        let db_path = base.join("places.sqlite");
+        // moz_places's column (the first of the two such: moz_origins has one too)
+        let schema = PLACES.replacen("recalc_frecency INTEGER NOT NULL DEFAULT 0,\n  alt_frecency", "recalc_frecency INTEGER NOT NULL DEFAULT 0 UNIQUE ON CONFLICT REPLACE,\n  alt_frecency", 1);
+        assert_ne!(schema, PLACES, "the fixture's column is where the test expects it");
+        {
+            let c = open(&db_path);
+            c.execute_batch(&schema).unwrap();
+            c.pragma_update(None, "user_version", 89).unwrap();
+            c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            c.execute("ATTACH ?1 AS src", [plain.to_string_lossy()]).unwrap();
+            let tables: Vec<String> = { let mut s = c.prepare("SELECT name FROM src.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").unwrap(); s.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect() };
+            for t in tables {
+                c.execute_batch(&format!("INSERT INTO main.{t} SELECT * FROM src.{t}")).unwrap();
+            }
+            c.execute_batch("DETACH src").unwrap();
+        }
+        assert_eq!((count(&open(&db_path), "SELECT COUNT(*) FROM moz_places"), count(&open(&db_path), "SELECT COUNT(*) FROM moz_origins")), (5, 4));
+        let r = apply(Edit::FirefoxHistory, &db_path, &[], &base.join("backups"), "Firefox", &Spare::default());
+        let c = open(&db_path);
+        let kept: Vec<i64> = { let mut s = c.prepare("SELECT id FROM moz_places WHERE id IN (1, 4) ORDER BY id").unwrap(); s.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect() };
+        assert_eq!(kept, [1, 4], "the bookmarked and the keyworded page are both there: {r:?}");
+        assert!(r.as_ref().is_err_and(|e| e.contains("rolled back")), "{r:?}");
+        assert_eq!(count(&c, "SELECT COUNT(*) FROM moz_historyvisits"), 7, "rolled back whole");
     }
 
     /// A file with another name (a hard link) is refused, and one that changed since the scan.
