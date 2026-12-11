@@ -19,7 +19,7 @@ Your settings, Keep list, scan history, the Advisor's memory and your backups ar
 
 ### Coming back in Sprawl 2.1
 
-These were in 1.0 and are not in 2.0 yet. Where they had a button or a setting, it is greyed and says so. Your settings for them are kept.
+These were in 1.0 and are not in 2.0 yet. Where they had a button, a menu item or a setting, it is greyed. Your settings for them are kept.
 
 - The AI features, and MCP for Claude Code and Codex.
 - The setup wizard.
