@@ -414,11 +414,10 @@ impl State {
     /// copies them.
     pub(crate) fn search_copy_files(&mut self) {
         // counted before any path is built: Ctrl+A may have picked millions of rows
-        let note = sprawl_shell::clipboard::copy_search_files(
-            self.menu_target_count(),
-            || Ok(self.menu_paths()),
-            |paths| sprawl_shell::clipboard::copy_files(self.hwnd, paths),
-        );
+        use sprawl_shell::clipboard::{copy_files, copy_search_files, copy_search_paths};
+        let note = copy_search_files(self.menu_target_count(), || {
+            copy_search_paths(&self.menu_paths(), |paths| Ok(copy_files(self.hwnd, paths)))
+        });
         text(&self.root, "SearchInfo", &note);
     }
 }

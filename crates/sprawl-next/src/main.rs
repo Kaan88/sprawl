@@ -1157,7 +1157,7 @@ impl Next {
         self.volume_observations.clear();
         let local = &self.local_inventory;
         let old_count = self.page.places.len();
-        self.page.places.retain(|p| p.volume.as_ref().is_none_or(|volume| (p.scan && volume.identity.is_none()) || volume.matches(local)));
+        self.page.places.retain(|p| p.volume.as_ref().is_none_or(|volume| volume.network.is_some() || (p.scan && volume.identity.is_none()) || volume.matches(local)));
         let places_removed = old_count != self.page.places.len();
         let scan_replaced = self.scan_volume.as_ref().is_some_and(|volume| volume.identity.is_some() && !volume.matches(local));
         if scan_replaced {
@@ -1196,7 +1196,7 @@ impl Next {
         if let Some(path) = self.drive_fixtures.get(&root) {
             let path = path.clone();
             let identity = self.local_inventory.get(&root).cloned().flatten();
-            let stamp = drives::VolumeStamp { root: root.clone(), identity };
+            let stamp = drives::VolumeStamp { root: root.clone(), identity, network: None };
             self.page.more.read_drive_using(root, Vec::new, move |_| Some(stamp.clone()), move |_| sprawl_core::scan_std(&path, |_| {}));
         }
         #[cfg(not(test))]
@@ -2074,7 +2074,7 @@ impl Next {
         let read = self.scan_worker(source, progress.clone(), move |own| {
             swapping.send(Msg::Skipping(gen, own));
         });
-        spawn_scan_read(Poster::Host(proxy), gen, volume_path.clone(), read, move || volume_path.as_deref().and_then(drives::volume_stamp));
+        spawn_scan_read(Poster::Host(proxy), gen, volume_path.clone(), read, move || volume_path.as_deref().and_then(drives::scan_stamp));
         cx.set_title(&self.title_for(Some(&subject)));
         self.page.header.job = Some(Job { subject, progress, started: Instant::now() });
         self.page.said = None;
@@ -2160,8 +2160,11 @@ impl Next {
         self.page.header.ended = true;
         let secs = job.started.elapsed().as_secs_f64();
         let ScanAnswer { root, volume, observed, result } = answer;
-        let unstamped_root = root.map(|root| drives::VolumeStamp { root, identity: None });
-        let current = volume.as_ref().or(unstamped_root.as_ref()).is_none_or(|stamp| self.observe_scan_volume(stamp, observed, effect));
+        let unstamped_root = root.map(|root| drives::VolumeStamp { root, identity: None, network: None });
+        // Local drive inventory cannot confirm a network mapping. The scan worker checked
+        // the UNC target around the read, and file copy rechecks it against that evidence.
+        let current = volume.as_ref().or(unstamped_root.as_ref())
+            .is_none_or(|stamp| stamp.network.is_some() || self.observe_scan_volume(stamp, observed, effect));
         if let Some(source) = self.pending.take() {
             effect(SearchEffect::StartScan(source));
             return;
@@ -2246,7 +2249,7 @@ impl Next {
         let Some(mut answer) = self.awaiting_scan_volume.take() else { return };
         if answer.volume != stamp {
             let Some(old) = answer.volume.take() else { return };
-            answer.volume = stamp.or(Some(drives::VolumeStamp { root: old.root, identity: None }));
+            answer.volume = stamp.or(Some(drives::VolumeStamp { root: old.root, identity: None, network: None }));
             answer.result = Err(std::io::Error::other("The drive changed during the scan"));
         }
         answer.observed = observed;
@@ -2586,45 +2589,19 @@ impl Next {
 
     fn search_copy_files(
         &mut self,
-        mut probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
-        copy: impl FnOnce(&[PathBuf]) -> bool,
+        probe: impl FnMut(&Path) -> Option<drives::VolumeStamp>,
+        copy: impl FnOnce(&[PathBuf], &mut row_action::CopyCheck<'_>) -> Result<bool, String>,
     ) {
-        self.page.said = Some(sprawl_shell::clipboard::copy_search_files(
-            self.page.target_row_count(),
-            || {
-                let mut seen = std::collections::HashSet::new();
-                let mut paths = Vec::new();
-                for row in self.page.target_rows() {
-                    let Some((place, _)) = self.page.hits.item(row) else { continue };
-                    let Some(path) = self.search_row_path(row) else { continue };
-                    let live_scan = place.scan && place.nodes.as_ref().is_some_and(|n| n.tree.method != sprawl_core::ScanMethod::Csv);
-                    let use_ = if live_scan { RowUse::Open } else { RowUse::Verified };
-                    // Check every origin, even when a path is also listed by another place.
-                    with_verified(&path, &[], use_, &mut probe, |verified, _| {
-                        if seen.insert(path.path_key()) {
-                            paths.push(verified.to_path_buf());
-                        }
-                    })?;
-                }
-                Ok(paths)
-            },
-            copy,
-        ));
+        self.page.said = Some(sprawl_shell::clipboard::copy_search_files(self.page.target_row_count(), || {
+            let rows = self.page.target_rows().into_iter().filter_map(|row| self.search_row_path(row));
+            row_action::copy_rows_with(rows, probe, copy)
+        }));
     }
 
     fn export_file_types(&mut self, documents: &Path, stamp: &str) {
-        let Some(tree) = self.page.shown_tree().cloned() else { return };
-        let current = self.page.slots.get_mut(self.page.tab).and_then(|s| s.body());
-        let shown = current.and_then(|body| body.file_types(&tree));
-        let note = if let Some(rows) = shown {
-            commands_logic::save_types(documents, stamp, rows)
-        } else {
-            let alloc: Vec<_> = tree.nodes.iter().map(|n| n.allocated).collect();
-            let mut rows = sprawl_shell::tables_logic::ext_rows(&tree, &alloc);
-            sprawl_shell::tables_logic::sort_ext_rows(&mut rows, sprawl_shell::tables_logic::DEFAULT_SORTS.exts);
-            commands_logic::save_types(documents, stamp, &rows)
-        };
-        self.page.said = Some(note);
+        let Some(tree) = self.page.shown_tree() else { return };
+        let rows = self.page.scan_cache.borrow_mut().export_type_rows(tree);
+        self.page.said = Some(commands_logic::save_types(documents, stamp, &rows));
     }
 
     /// What the rows of the page shown are called in a note: Search's results, a view's rows.
@@ -3358,12 +3335,27 @@ impl Next {
     }
 
     fn copy_search_info(&mut self, copy: impl FnOnce(&str) -> bool) {
+        if !self.page.live() {
+            self.page.said = Some(if self.page.help_shown() {
+                "Show the Search results before copying file and size info."
+            } else {
+                "Wait for Search to show the current results before copying file and size info."
+            }.into());
+            return;
+        }
         let Some(tree) = self.page.shown_tree() else { return };
         let rows = self.page.hits.rows.iter().filter_map(|&row| {
             let (place, id) = self.page.hits.item(row)?;
             let nodes = place.nodes.as_ref().filter(|n| place.scan && Arc::ptr_eq(&n.tree, tree))?;
             nodes.of.get(id as usize).map(|&node| node as usize)
         });
+        let count = rows.clone().count();
+        if !sprawl_shell::search_logic::can_copy(count) {
+            let count = sprawl_shell::format::thousands(count as u64);
+            let limit = sprawl_shell::format::thousands(sprawl_shell::search_logic::MAX_COPY as u64);
+            self.page.said = Some(format!("{count} rows to copy. Narrow Search to {limit} on-scan results or fewer."));
+            return;
+        }
         let text = commands_logic::copy_info(tree, rows, listing::size);
         self.page.said = Some(if copy(&text) {
             "Copied the visible rows to the clipboard".into()
@@ -4126,8 +4118,9 @@ impl Next {
                     KeyAct::Done => {}
                     KeyAct::Menu => return self.menu_key(cx, &l),
                     KeyAct::Open => self.open_search_rows(cx),
-                    KeyAct::CopyFiles => self.search_copy_files(drives::volume_stamp, |paths| {
-                        winicon::hwnd(cx.window()).is_some_and(|owner| sprawl_shell::clipboard::copy_files(owner, paths))
+                    KeyAct::CopyFiles => self.search_copy_files(drives::scan_stamp, |paths, recheck| {
+                        let Some(owner) = winicon::hwnd(cx.window()) else { return Ok(false) };
+                        sprawl_shell::clipboard::copy_files_checked(owner, paths, recheck)
                     }),
                 }
                 cx.request_redraw_all();
@@ -6069,7 +6062,7 @@ mod tests {
             let folder = format!("{drive}Live");
             n.page.header.job = Some(Job { subject: PathBuf::from(&folder), progress: Progress::new(), started: Instant::now() });
             let tree = fixture_tree(&folder, name);
-            let stamp = drives::VolumeStamp { root: drive.into(), identity: Some((serial, "fixture".into())) };
+            let stamp = drives::VolumeStamp { root: drive.into(), identity: Some((serial, "fixture".into())), network: None };
             spawn_scan_read(post.clone(), n.scan_gen, Some(PathBuf::from(folder)), move || Ok(tree), move || Some(stamp.clone()));
             let scanned = messages.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(matches!(scanned, Msg::Scanned(..)));
@@ -6122,7 +6115,7 @@ mod tests {
         assert!(n.awaiting_scan_volume.is_some());
         assert!(messages.try_recv().is_err(), "the unconfirmed scan has not started indexing");
         assert_eq!(name_of(&n, n.page.hits.rows[0]), "disk-b.bin");
-        let confirmed = drives::VolumeStamp { root: r"E:\".into(), identity: Some((3, "fixture".into())) };
+        let confirmed = drives::VolumeStamp { root: r"E:\".into(), identity: Some((3, "fixture".into())), network: None };
         let reply = Msg::ScanVolumeConfirmed(n.scan_gen, Instant::now(), Some(confirmed));
         assert!(n.dispatch_search_message(&WINDOW, reply, |_| {}).is_none());
         index(&mut n);
@@ -6136,7 +6129,7 @@ mod tests {
         assert_eq!(name_of(&n, n.page.hits.rows[0]), "attached-after-inventory.bin");
         publish(&mut n, 5, r"G:\", "unconfirmed.bin", &mut effects);
         assert!(n.awaiting_scan_volume.is_some());
-        let different = drives::VolumeStamp { root: r"G:\".into(), identity: Some((6, "fixture".into())) };
+        let different = drives::VolumeStamp { root: r"G:\".into(), identity: Some((6, "fixture".into())), network: None };
         let reply = Msg::ScanVolumeConfirmed(n.scan_gen, Instant::now(), Some(different));
         assert!(n.dispatch_search_message(&WINDOW, reply, |_| {}).is_none());
         assert!(n.awaiting_scan_volume.is_none());
@@ -6151,7 +6144,7 @@ mod tests {
             let (send, messages) = std::sync::mpsc::channel();
             n.post = Some(Poster::Test(send.clone()));
             let folder = PathBuf::from(r"D:\Live");
-            let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: Some((1, "fixture".into())) };
+            let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: Some((1, "fixture".into())), network: None };
             let prepare = |n: &mut Next| {
                 n.scan_gen += 1;
                 n.page.header.job = Some(Job { subject: folder.clone(), progress: Progress::new(), started: Instant::now() });
@@ -6194,7 +6187,7 @@ mod tests {
         let (mut n, _answers) = dispatching();
         let (send, messages) = std::sync::mpsc::channel();
         n.post = Some(Poster::Test(send.clone()));
-        let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: Some((1, "fixture".into())) };
+        let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: Some((1, "fixture".into())), network: None };
         let folder = PathBuf::from(r"D:\Live");
         n.scan_gen += 1;
         n.page.header.job = Some(Job { subject: folder.clone(), progress: Progress::new(), started: Instant::now() });
@@ -6206,7 +6199,7 @@ mod tests {
         }
         let mut startup = find::of_scan(Arc::new(fixture_tree(r"C:\Startup", "startup.bin")));
         startup.scan = false;
-        startup.volume = Some(drives::VolumeStamp { root: r"C:\".into(), identity: Some((2, "fixture".into())) });
+        startup.volume = Some(drives::VolumeStamp { root: r"C:\".into(), identity: Some((2, "fixture".into())), network: None });
         assert!(n.dispatch_search_message(&WINDOW, Msg::Place("startup fixture".into(), Ok(startup)), |_| {}).is_none());
         assert!(n.page.places.iter().any(|p| p.root == Path::new(r"C:\Startup")));
         assert!(n.dispatch_search_message(&WINDOW, Msg::Drives(Instant::now(), fixture_inventory(&[(r"D:\", 1)]), None),
@@ -8075,7 +8068,7 @@ mod tests {
     }
 
     fn disk_stamp(serial: u32) -> drives::VolumeStamp {
-        drives::VolumeStamp { root: r"D:\".into(), identity: Some((serial, "fixture".into())) }
+        drives::VolumeStamp { root: r"D:\".into(), identity: Some((serial, "fixture".into())), network: None }
     }
 
     fn stamped_search() -> Next {
@@ -8192,7 +8185,7 @@ mod tests {
             let folder = PathBuf::from(r"D:\Work");
             n.scan_gen += 1;
             n.page.header.job = Some(Job { subject: folder.clone(), progress: Progress::new(), started: Instant::now() });
-            let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: None };
+            let stamp = drives::VolumeStamp { root: r"D:\".into(), identity: None, network: None };
             spawn_scan_read(Poster::Test(send), n.scan_gen, Some(folder), || Ok(fixture_tree(r"D:\Work", "report.pdf")), move || Some(stamp.clone()));
             let scanned = messages.recv_timeout(Duration::from_secs(5)).unwrap();
             let deliver_inventory = |n: &mut Next| {
@@ -8546,9 +8539,10 @@ mod tests {
         n.page.focus = Focus::Rows;
         assert_eq!(n.search_key(KeyName::Char('c'), Mods { shift: true, ..mods }, false, &l), KeyAct::Unused);
         assert_eq!(n.search_key(KeyName::Char('c'), mods, false, &l), KeyAct::CopyFiles);
-        n.search_copy_files(|_| Some(disk_stamp(1)), |paths| {
+        n.search_copy_files(|_| Some(disk_stamp(1)), |paths, recheck| {
+            recheck()?;
             assert_eq!(paths, [PathBuf::from(r"D:\Work\report.pdf")]);
-            true
+            Ok(true)
         });
         assert_eq!(n.page.said.as_deref(), Some("1 copied as a file: Paste in Explorer to copy it."));
     }
@@ -8564,19 +8558,20 @@ mod tests {
         n.page.hits.rows.push((1, id));
         n.page.toggle_all();
 
-        n.search_copy_files(|_| Some(disk_stamp(1)), |_| panic!("copied a path from a swapped drive"));
+        n.search_copy_files(|_| Some(disk_stamp(1)), |_, _| panic!("copied a path from a swapped drive"));
         assert_eq!(n.page.said.as_deref(), Some(ROW_DRIVE_CHANGED));
 
         let saved = Arc::get_mut(&mut n.page.hits.places[1]).unwrap();
         saved.saved = Some(std::time::SystemTime::UNIX_EPOCH);
         saved.volume = None;
-        n.search_copy_files(|_| Some(disk_stamp(1)), |_| panic!("copied an unverified saved scan"));
+        n.search_copy_files(|_| Some(disk_stamp(1)), |_, _| panic!("copied an unverified saved scan"));
         assert_eq!(n.page.said.as_deref(), Some(ROW_VOLUME_UNRECORDED));
 
         Arc::get_mut(&mut n.page.hits.places[1]).unwrap().volume = Some(disk_stamp(1));
-        n.search_copy_files(|_| Some(disk_stamp(1)), |paths| {
+        n.search_copy_files(|_| Some(disk_stamp(1)), |paths, recheck| {
+            recheck()?;
             assert_eq!(paths, [PathBuf::from(r"D:\Work\report.pdf")], "the duplicate is copied once after both origins pass");
-            false
+            Ok(false)
         });
         assert!(n.page.said.as_deref().unwrap().starts_with("Couldn't put the results on the clipboard"));
     }
@@ -8584,6 +8579,10 @@ mod tests {
     #[test]
     fn search_copy_info_writes_all_listed_on_scan_rows_in_order() {
         let mut n = next();
+        n.page.field.field_mut().set_text("ext:bin");
+        n.read_box();
+        n.page.hits.query = n.page.ui.reads.plain.clone();
+        assert!(n.page.live());
         let mut tree = tree_of(&[("a.bin", 0, 12, false), ("b.bin", 0, 34, false)]);
         tree.nodes[1].allocated = 512;
         tree.nodes[2].allocated = 1024;
@@ -8606,6 +8605,74 @@ mod tests {
             true
         });
         assert_eq!(n.page.said.as_deref(), Some("Copied the visible rows to the clipboard"));
+    }
+
+    #[test]
+    fn mapped_search_copy_requires_the_scan_mapping_and_refuses_a_remap() {
+        let mapping = |target: &str| drives::VolumeStamp {
+            root: r"Z:\".into(), identity: None, network: Some(target.encode_utf16().collect()),
+        };
+        let first = mapping(r"\\host\original");
+        let other = mapping(r"\\host\replacement");
+        let folder = Path::new(r"Z:\Work");
+        let tree = || Ok(fixture_tree(r"Z:\Work", "report.pdf"));
+        let mut changed = [Some(first.clone()), Some(other.clone())].into_iter();
+        let aborted = scan_with_volume(Some(folder), tree, || changed.next().unwrap());
+        assert!(aborted.result.is_err(), "the mapping changed while scanning");
+
+        let (mut n, answers) = dispatching();
+        let (sender, messages) = std::sync::mpsc::channel();
+        n.post = Some(Poster::Test(sender));
+        n.page.header.job = Some(Job { subject: folder.into(), progress: Progress::new(), started: Instant::now() });
+        let scanned = scan_with_volume(Some(folder), tree, || Some(first.clone()));
+        n.scanned(n.scan_gen, scanned, &mut |effect| {
+            assert!(!matches!(effect, SearchEffect::DiscoverDrives | SearchEffect::ConfirmScanVolume(..)));
+        });
+        let indexed = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(indexed, Msg::ScanPlace(..)));
+        n.dispatch_search_message(&WINDOW, indexed, |_| {});
+        n.dispatch_search_message(&WINDOW, Msg::Drives(Instant::now(), fixture_inventory(&[]), None), |_| {});
+        n.set_box("ext:pdf", 7);
+        assert!(answer(&mut n, &answers));
+        n.page.cursor = Some(0);
+
+        n.search_copy_files(|_| Some(first.clone()), |paths, recheck| {
+            recheck()?;
+            assert_eq!(paths, [PathBuf::from(r"Z:\Work\report.pdf")]);
+            Ok(true)
+        });
+        assert!(n.page.said.as_deref().unwrap().contains("Paste in Explorer"));
+        n.search_copy_files(|_| Some(other.clone()), |_, _| panic!("published a remapped drive"));
+        assert_eq!(n.page.said.as_deref(), Some(ROW_DRIVE_CHANGED));
+        n.page.hits.places[0] = Arc::new(find::of_scan(n.page.tree.clone().unwrap()));
+        n.search_copy_files(|_| Some(first.clone()), |_, _| panic!("published a drive with no scan-time identity"));
+        assert_eq!(n.page.said.as_deref(), Some(ROW_VOLUME_UNRECORDED));
+    }
+
+    #[test]
+    fn search_copy_info_refuses_hidden_pending_and_superseded_results() {
+        let mut n = stamped_search();
+        n.page.tree = n.page.hits.places[0].nodes.as_ref().map(|n| n.tree.clone());
+        n.page.ui.help = true;
+        n.copy_info(&WINDOW, |_| panic!("help hides the results"));
+        assert!(n.page.said.as_deref().unwrap().starts_with("Show the Search results"));
+        n.page.ui.help = false;
+        n.page.searching = true;
+        n.copy_info(&WINDOW, |_| panic!("the query or sort is pending"));
+        assert!(n.page.said.as_deref().unwrap().contains("current results"));
+        n.page.searching = false;
+        n.page.place_gen += 1;
+        n.copy_info(&WINDOW, |_| panic!("the places have superseded the answer"));
+        assert!(n.page.said.as_deref().unwrap().contains("current results"));
+    }
+
+    #[test]
+    fn search_copy_info_caps_on_scan_rows_before_formatting_paths() {
+        let mut n = stamped_search();
+        n.page.tree = n.page.hits.places[0].nodes.as_ref().map(|n| n.tree.clone());
+        n.page.hits.rows = vec![n.page.hits.rows[0]; sprawl_shell::search_logic::MAX_COPY + 1];
+        n.copy_info(&WINDOW, |_| panic!("the oversized report reached the clipboard"));
+        assert_eq!(n.page.said.as_deref(), Some("100,001 rows to copy. Narrow Search to 100,000 on-scan results or fewer."));
     }
 
     #[test]

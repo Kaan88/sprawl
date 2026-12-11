@@ -1,6 +1,7 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use sprawl_shell::{drives::VolumeStamp, shellmenu::Shown};
+use sprawl_shell::{clipboard::copy_search_paths, drives::{drive_root, VolumeStamp}, shellmenu::Shown};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RowPath {
@@ -10,6 +11,8 @@ pub(crate) struct RowPath {
 
 pub(crate) const ROW_DRIVE_CHANGED: &str = "The drive has changed. Scan it again before acting on this row.";
 pub(crate) const ROW_VOLUME_UNRECORDED: &str = "This row has no recorded volume identity. Scan its drive first.";
+
+pub(crate) type CopyCheck<'a> = dyn FnMut() -> Result<(), String> + 'a;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum RowUse {
@@ -60,7 +63,8 @@ pub(crate) fn with_verified<T>(
 ) -> Result<T, String> {
     let mut recheck = || {
         for target in std::iter::once(row).chain(duplicates.iter().copied()) {
-            match &target.volume {
+            // These row actions use local volume identities. File copy also checks mappings.
+            match target.volume.as_ref().filter(|stamp| stamp.network.is_none()) {
                 Some(stamp) if stamp.identity.is_some() => {
                     if probe(&target.path).as_ref() != Some(stamp) {
                         return Err(ROW_DRIVE_CHANGED.into());
@@ -74,4 +78,95 @@ pub(crate) fn with_verified<T>(
     };
     recheck()?;
     Ok(action(&row.path, &mut recheck))
+}
+
+/// Check every origin against its drive's observation, including duplicate paths.
+/// The second round checks the same roots immediately before publishing.
+pub(crate) fn copy_rows_with(
+    rows: impl IntoIterator<Item = RowPath>,
+    mut probe: impl FnMut(&Path) -> Option<VolumeStamp>,
+    copy: impl FnOnce(&[PathBuf], &mut CopyCheck<'_>) -> Result<bool, String>,
+) -> Result<(usize, bool), String> {
+    let mut observed = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    for row in rows {
+        let expected = row.volume.as_ref().filter(|stamp| stamp.confirmed())
+            .ok_or(ROW_VOLUME_UNRECORDED)?;
+        let root = drive_root(&row.path).ok_or(ROW_VOLUME_UNRECORDED)?;
+        if root != expected.root {
+            return Err(ROW_DRIVE_CHANGED.into());
+        }
+        let current = observed.entry(root).or_insert_with_key(|root| probe(Path::new(root)));
+        if current.as_ref() != Some(expected) {
+            return Err(ROW_DRIVE_CHANGED.into());
+        }
+        if seen.insert(row.path.as_os_str().to_os_string()) {
+            paths.push(row.path);
+        }
+    }
+    copy_search_paths(&paths, |paths| copy(paths, &mut || {
+        for (root, stamp) in &observed {
+            if probe(Path::new(root)).as_ref() != stamp.as_ref() {
+                return Err(ROW_DRIVE_CHANGED.into());
+            }
+        }
+        Ok(())
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn stamp(serial: u32) -> VolumeStamp {
+        VolumeStamp { root: r"D:\".into(), identity: Some((serial, "disk".into())), network: None }
+    }
+
+    #[test]
+    fn exact_duplicates_collapse_and_case_distinct_paths_remain() {
+        let paths = [PathBuf::from(r"D:\Report.txt"), PathBuf::from(r"D:\report.txt")];
+        let rows = [&paths[0], &paths[1], &paths[0]].map(|p| RowPath::new(p.clone(), Some(stamp(1))));
+        assert_eq!(copy_rows_with(rows, |_| Some(stamp(1)), |got, check| {
+            check()?;
+            assert_eq!(got, paths);
+            Ok(true)
+        }), Ok((2, true)));
+    }
+
+    #[test]
+    fn many_rows_probe_a_root_once_per_round_and_conflicting_origins_refuse() {
+        let rows = || (0..2048).map(|i| RowPath::new(format!(r"D:\report-{i}.txt").into(), Some(stamp(1))));
+        let calls = Cell::new(0);
+        let probe = |root: &Path| {
+            assert_eq!(root, Path::new(r"D:\"));
+            calls.set(calls.get() + 1);
+            Some(stamp(1))
+        };
+        assert_eq!(copy_rows_with(rows(), probe, |paths, check| {
+            assert_eq!(paths.len(), 2048);
+            assert_eq!(calls.get(), 1, "one initial observation");
+            check()?;
+            assert_eq!(calls.get(), 2, "one pre-publish check");
+            Ok(true)
+        }), Ok((2048, true)));
+
+        calls.set(0);
+        let conflicting = RowPath::new(r"D:\report-0.txt".into(), Some(stamp(2)));
+        assert_eq!(copy_rows_with(rows().chain([conflicting]), probe, |_, _| panic!("conflicting origin")),
+            Err(ROW_DRIVE_CHANGED.into()));
+        assert_eq!(calls.get(), 1, "a conflict needs no extra query");
+    }
+
+    #[test]
+    fn drive_replaced_after_the_first_observation_refuses_at_publish() {
+        let mut observations = [Some(stamp(1)), Some(stamp(2))].into_iter();
+        let rows = [RowPath::new(r"D:\report.txt".into(), Some(stamp(1)))];
+        let result = copy_rows_with(rows, |_| observations.next().unwrap(), |_, check| {
+            check()?;
+            panic!("published after replacement")
+        });
+        assert_eq!(result, Err(ROW_DRIVE_CHANGED.into()));
+    }
 }

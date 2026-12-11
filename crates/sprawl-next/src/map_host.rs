@@ -1021,7 +1021,7 @@ mod tests {
         let (mut n, _) = map_window(Mode::Galaxy);
         let path = n.page.map.tree().unwrap().path_of(2);
         let root = drive_root(&path).unwrap();
-        let disk = |serial| VolumeStamp { root: root.clone(), identity: Some((serial, "fixture".into())) };
+        let disk = |serial| VolumeStamp { root: root.clone(), identity: Some((serial, "fixture".into())), network: None };
         n.scan_volume = Some(disk(1));
         let target = n.map_row_target(2).unwrap();
         n.scan_volume = Some(disk(2));
